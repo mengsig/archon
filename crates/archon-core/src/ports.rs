@@ -507,8 +507,9 @@ pub trait AgentBackend: Send + Sync {
         Ok(None)
     }
 
-    /// Put `content` in `to`'s inbox. Safe to retry with the same
-    /// `idempotency_key` and content: Aether delivers it once.
+    /// Put `content` in `to`'s inbox, labelled an authenticated operator
+    /// instruction: only for the operator's own words; Archon's go by
+    /// [`Self::send_note`]. Retry-safe per `idempotency_key` and content.
     async fn send_message(
         &self,
         to: &AetherAgentId,

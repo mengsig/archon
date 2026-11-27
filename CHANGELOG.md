@@ -38,6 +38,13 @@ restart aetherd.
   unreadable reviewer result no longer interrupts the lead, which left Codex
   leads parked on their inbox. The contract says a lead's Aether parent, a run node, never
   replies, so leads ask with `question`.
+- No message from archond reaches a stage agent labelled an authenticated
+  operator instruction any more. The hung-call wake, deadline warning, quota
+  report and release, roster, resume and record request, inspection clear,
+  clarification assumption, refusal echo, initiative contract and
+  orchestrator steers go as Archon's own note. Only the operator's words keep
+  the label: an operator's steer note, now headed "Archon relays the
+  operator's steer", a design note and chat to the orchestrator.
 
 ## 1.6.6
 

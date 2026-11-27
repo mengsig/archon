@@ -86,8 +86,8 @@ pub(super) fn takeover(
     // Notes steered in while it was parked reached the reviewers, not it.
     let item = store.run(run)?.item;
     let mut message = message.clone();
-    for note in steer::notes_since(store, &item, parked_at)? {
-        message.push_str(&format!("\n\n{}", steer::note_message(&note)));
+    for (by, note) in steer::notes_since(store, &item, parked_at)? {
+        message.push_str(&format!("\n\n{}", steer::note_message(&note, by)));
     }
     Ok(Takeover::Resume(KeptAgent {
         agent,
@@ -359,7 +359,7 @@ pub(super) async fn hand_over(
     let handed = match ctx.backend.update_agent(agent, update).await {
         Ok(()) => {
             bind_spend_window(ctx, stage, agent).await?;
-            ctx.backend.send_message(agent, &kept.message, key).await
+            ctx.backend.send_note(agent, &kept.message, key).await
         }
         Err(error) => Err(error),
     };
@@ -614,7 +614,7 @@ async fn ask_for_record(
          If there is no commit to ship, start the message with `FAILED:` and say why.\n"
     );
     let key = format!("{}:record", stage.id);
-    match ctx.backend.send_message(agent, &text, &key).await {
+    match ctx.backend.send_note(agent, &text, &key).await {
         Ok(()) => {}
         Err(error) if unanswered(&error) => {
             tracing::info!(stage = %stage.id, %agent, %error, "record request unanswered; the next sweep asks again");

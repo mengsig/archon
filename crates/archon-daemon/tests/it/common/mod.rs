@@ -1406,6 +1406,18 @@ impl FakeBackend {
             .collect()
     }
 
+    /// Deliveries sent with `send_message`, which Aether labels an
+    /// authenticated operator instruction: recipient, text.
+    pub fn relayed(&self) -> Vec<(AetherAgentId, String)> {
+        let state = self.state();
+        state
+            .delivered
+            .iter()
+            .filter(|(key, ..)| !state.note_keys.contains(key))
+            .map(|(_, to, content)| (to.clone(), content.clone()))
+            .collect()
+    }
+
     /// The held stage agent's turn ended: it is `completed` in Aether.
     pub fn end_turn(&self, agent: &AetherAgentId) {
         let held = self.state().in_turn.remove(agent);

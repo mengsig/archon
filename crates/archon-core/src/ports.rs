@@ -525,6 +525,17 @@ pub trait AgentBackend: Send + Sync {
         idempotency_key: &str,
     ) -> Result<(), ArchonError>;
 
+    /// Tell `to` Archon's `note`, then lift the quota block Aether holds it
+    /// under, which only a person's message or a resume lifts. Retry-safe per key.
+    async fn release_quota_hold(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<(), ArchonError> {
+        self.send_note(to, note, idempotency_key).await
+    }
+
     /// [`Self::send_message`] with pictures. A backend that cannot carry
     /// them sends the text with a note that a picture exists, never the
     /// picture.

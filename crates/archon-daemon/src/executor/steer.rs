@@ -51,11 +51,16 @@ pub(crate) struct Asked<'a> {
     pub plan: Option<(PlannedPlan, Option<ModelReasons>)>,
 }
 
-/// What an agent is told when a steer amended its task's brief.
-pub(crate) fn note_message(note: &str) -> String {
+/// What an agent is told when a steer amended its task's brief, naming who
+/// wrote the note: Archon relays it, and only the operator's is theirs.
+pub(crate) fn note_message(note: &str, by: SteeredBy) -> String {
     assert!(!note.trim().is_empty(), "a note says something");
+    let source = match by {
+        SteeredBy::Operator => "Archon relays the operator's steer",
+        SteeredBy::Orchestrator => "Archon steer from the orchestrator",
+    };
     format!(
-        "Archon steer: the brief of your task was amended. Take the amendment into account and \
+        "{source}: the brief of your task was amended. Take the amendment into account and \
          go on with your work; it does not restart your task.\n\n{}",
         note.trim()
     )
@@ -352,9 +357,10 @@ fn owe_live(
                 tune.choice
                     .as_ref()
                     .and(change.note.as_deref())
-                    .map(note_message),
+                    .map(|note| note_message(note, by)),
             ),
             helpers: None,
+            relay: relays(by) && change.note.is_some(),
         };
         spawn::save_spawn(store, id, &stored)?;
         if !lead.is_empty() {
@@ -367,7 +373,8 @@ fn owe_live(
             }
             let helpers = Delivery {
                 key: NotificationId::new().as_str().to_owned(),
-                helpers: Some(note_message(note)),
+                helpers: Some(note_message(note, by)),
+                relay: relays(by),
                 ..Delivery::default()
             };
             owed::owe(store, id, helpers)?;
@@ -403,6 +410,12 @@ fn regranted(stored: &mut StoredSpawn, tune: &Tune) -> Option<f64> {
     (stored.request.aether_cost_budget == Some(true)).then_some(now)
 }
 
+/// Whether a steer's note is the operator's own words, relayed as theirs;
+/// anything else reaches an agent as Archon's note.
+fn relays(by: SteeredBy) -> bool {
+    by == SteeredBy::Operator
+}
+
 /// What the stage's own agent is told: its new model, the note, or both.
 fn lead_message(change: &Change, tune: &Tune, by: SteeredBy) -> Option<String> {
     let retuned = tune.choice.as_ref().map(|choice| {
@@ -412,7 +425,7 @@ fn lead_message(change: &Change, tune: &Tune, by: SteeredBy) -> Option<String> {
             choice.model, choice.effort
         )
     });
-    let note = change.note.as_deref().map(note_message);
+    let note = change.note.as_deref().map(|note| note_message(note, by));
     match (retuned, note) {
         (Some(retuned), Some(note)) => Some(format!("{retuned}\n\n{note}")),
         (retuned, note) => retuned.or(note),

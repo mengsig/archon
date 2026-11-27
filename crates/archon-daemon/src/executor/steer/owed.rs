@@ -48,6 +48,10 @@ pub(super) struct Delivery {
     pub note: RefusedNote,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helpers: Option<String>,
+    /// The text carries the operator's own note, so it goes as their relayed
+    /// message; otherwise, and for a step owed before this, as Archon's note.
+    #[serde(default)]
+    pub relay: bool,
 }
 
 /// What a refused model step tells the lead, since its model did not change.
@@ -226,7 +230,7 @@ async fn make(
             ctx.backend.interrupt(agent).await?;
         }
         if let Some(text) = lead {
-            ctx.backend.send_message(agent, text, &delivery.key).await?;
+            tell(ctx, agent, text, &delivery.key, delivery.relay).await?;
         }
         Ok((refused_model, lead))
     };
@@ -536,6 +540,21 @@ async fn refused(
     .await
 }
 
+/// Only the operator's relayed words go as a message, which Aether labels an
+/// authenticated operator instruction; Archon's own text goes as its note.
+async fn tell(
+    ctx: &DaemonContext,
+    to: &AetherAgentId,
+    text: &str,
+    key: &str,
+    relay: bool,
+) -> Result<(), ArchonError> {
+    if relay {
+        return ctx.backend.send_message(to, text, key).await;
+    }
+    ctx.backend.send_note(to, text, key).await
+}
+
 /// Tell every live agent beneath `lead`; one that ended needs no telling.
 async fn tell_helpers(
     ctx: &DaemonContext,
@@ -551,7 +570,7 @@ async fn tell_helpers(
     for helper in helpers.iter().filter(|h| h.state == DescendantState::Live) {
         assert_ne!(&helper.agent, lead, "an agent is not beneath itself");
         let key = format!("{}:{}", delivery.key, helper.agent);
-        match ctx.backend.send_message(&helper.agent, text, &key).await {
+        match tell(ctx, &helper.agent, text, &key, delivery.relay).await {
             Ok(()) => {}
             Err(error) if resume::unanswered(&error) => return Ok(false),
             Err(refusal) => {

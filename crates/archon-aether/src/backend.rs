@@ -220,6 +220,12 @@ fn block_reason(agent: &Agent) -> Option<&str> {
 
 /// Whether Aether blocked `agent` for inspection: a tool call it started has
 /// no known outcome. Waiting changes nothing, so it is no hold.
+/// Archon's own note as a trigger payload: Aether labels a trigger with its
+/// source, never as an authenticated operator instruction.
+fn note_payload(note: &str) -> serde_json::Value {
+    serde_json::json!({ "note": note })
+}
+
 fn is_blocked_for_inspection(agent: &Agent) -> bool {
     block_reason(agent) == Some("inspection")
 }
@@ -935,7 +941,7 @@ impl AgentBackend for AetherBackend {
         let mut resumed = Vec::with_capacity(blocked.len());
         for agent in blocked {
             let key = format!("{idempotency_key}:{agent}");
-            client.send_message(&agent, note, &[], &key).await?;
+            client.trigger(&agent, note_payload(note), &key).await?;
             match client.resume(&agent).await {
                 Ok(()) => resumed.push(agent),
                 // Someone else may have resumed it since the tree was read.
@@ -1014,11 +1020,37 @@ impl AgentBackend for AetherBackend {
     ) -> Result<(), ArchonError> {
         assert!(!note.trim().is_empty(), "a note says something");
         assert!(!idempotency_key.is_empty(), "notes are always keyed");
-        let payload = serde_json::json!({ "note": note });
         self.link
             .client()?
-            .trigger(to, payload, idempotency_key)
+            .trigger(to, note_payload(note), idempotency_key)
             .await
+    }
+
+    /// Told first, so the note is in its inbox when the probe turn starts.
+    async fn release_quota_hold(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<(), ArchonError> {
+        assert!(!note.trim().is_empty(), "a released agent is told why");
+        assert!(!idempotency_key.is_empty(), "the note is sent once");
+        let client = self.link.client()?;
+        let exhausted = |agent: &Agent| block_reason(agent) == Some("exhausted");
+        client
+            .trigger(to, note_payload(note), idempotency_key)
+            .await?;
+        if !exhausted(&client.get_agent(to).await?) {
+            return Ok(());
+        }
+        match client.resume(to).await {
+            Ok(()) => Ok(()),
+            // Its probe may have run, or someone resumed it, since it was read.
+            Err(refusal) => match client.get_agent(to).await {
+                Ok(now) if !exhausted(&now) => Ok(()),
+                _ => Err(refusal),
+            },
+        }
     }
 
     async fn send_message_with_attachments(

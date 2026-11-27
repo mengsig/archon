@@ -694,6 +694,19 @@ fn delivered(seq: u64, item: u64, text: &str) -> Value {
     agent_event(seq, json!({"type": "inbox.delivered", "item": item}))
 }
 
+/// The delivery of Archon's `note` to the agent's inbox as item `item`.
+fn noted(seq: u64, item: u64, note: &str) -> Value {
+    let kind = json!({
+        "kind": "external_trigger", "source": "archon", "operator": false,
+        "payload": {"note": note},
+    });
+    let item = json!({
+        "id": "inb_1", "agent_id": AGENT, "seq": item,
+        "delivered_at": "2026-10-14T10:00:00Z", "kind": kind,
+    });
+    agent_event(seq, json!({"type": "inbox.delivered", "item": item}))
+}
+
 fn said(seq: u64, text: &str) -> Value {
     let content = json!([{"type": "text", "text": text}]);
     let kind = json!({"type": "agent.message", "role": "assistant", "content": content});
@@ -756,6 +769,33 @@ async fn a_resumed_agents_answer_is_read_once_its_turn_ended() {
     assert_eq!(reads[3]["after"], 10, "read forward from the delivery");
     let own = reads.iter().all(|read| read["query"]["agent"] == AGENT);
     assert!(own, "only the agent's own events are asked for: {reads:?}");
+}
+
+/// A kept agent is resumed by Archon's note: its answer is read from the
+/// turn that took the note, and another source's same text is not it.
+#[tokio::test]
+async fn a_resumed_agents_answer_follows_archons_note() {
+    const FINDINGS: &str = "Fix the two findings.";
+    let (_dir, fake) = fake_aether().await;
+    let backend = backend(&fake, any_model()).await;
+    let agent = AetherAgentId::parse(AGENT).unwrap();
+    let events = |events: Vec<Value>| Scripted::reply("events", json!(events));
+    let mut foreign = noted(9, 3, FINDINGS);
+    foreign["kind"]["item"]["kind"]["source"] = json!("webhook");
+    fake.script("get_agent", Scripted::reply("agent", idle_agent()));
+    fake.script("get_events", events(vec![foreign, noted(10, 4, FINDINGS)]));
+    let turn = vec![
+        agent_event(
+            11,
+            json!({"type": "inbox.consumed", "up_to": 4, "items": []}),
+        ),
+        said(12, "Fixed both."),
+    ];
+    fake.script("get_events", events(turn));
+    let outcome = backend.resumed_outcome(&agent, FINDINGS).await.unwrap();
+    assert_eq!(outcome, Some(completed_outcome("Fixed both.")));
+    let reads = fake.received_named("get_events");
+    assert_eq!(reads[1]["after"], 10, "read forward from Archon's note");
 }
 
 fn completed_outcome(summary: &str) -> StageOutcome {
@@ -1517,10 +1557,7 @@ async fn clear_inspection_tells_then_resumes_only_the_agents_blocked_for_inspect
         "list_agents",
         Scripted::reply("agents", json!([lead, blocked.clone(), quota])),
     );
-    fake.set_default(
-        "send_message",
-        Scripted::reply("message_sent", json!({"message_id": "msg_1"})),
-    );
+    fake.set_default("trigger", Scripted::ok());
     fake.set_default("resume", Scripted::reply("agents", json!([blocked])));
     let backend = backend(&fake, any_model()).await;
     let lead_id = AetherAgentId::parse(LEAD).unwrap();
@@ -1536,16 +1573,22 @@ async fn clear_inspection_tells_then_resumes_only_the_agents_blocked_for_inspect
         .unwrap();
 
     assert_eq!(resumed, [AetherAgentId::parse(BLOCKED).unwrap()]);
-    let told = fake.received_named("send_message");
+    assert!(
+        fake.received_named("send_message").is_empty(),
+        "never a message"
+    );
+    let told = fake.received_named("trigger");
     assert_eq!(told.len(), 1, "{told:?}");
-    assert_eq!(told[0]["to"], BLOCKED);
+    assert_eq!(told[0]["agent"], BLOCKED);
+    assert_eq!(told[0]["source"], "archon", "Archon's own note");
+    assert_eq!(told[0]["payload"], json!({"note": "check the state first"}));
     let order: Vec<String> = fake
         .received()
         .iter()
         .filter_map(|frame| frame["cmd"].as_str().map(str::to_owned))
-        .filter(|cmd| cmd == "send_message" || cmd == "resume")
+        .filter(|cmd| cmd == "trigger" || cmd == "resume")
         .collect();
-    assert_eq!(order, ["send_message", "resume"], "told before it runs");
+    assert_eq!(order, ["trigger", "resume"], "told before it runs");
     let resume = &fake.received_named("resume")[0];
     assert_eq!(resume["agent"], BLOCKED);
     assert_eq!(
@@ -1562,10 +1605,7 @@ async fn a_refused_resume_is_an_error_not_a_resumed_agent() {
         json!({"state": "blocked", "reason": {"block": "inspection", "detail": "x"}});
     fake.set_default("get_agent", Scripted::reply("agent", blocked.clone()));
     fake.set_default("list_agents", Scripted::reply("agents", json!([blocked])));
-    fake.set_default(
-        "send_message",
-        Scripted::reply("message_sent", json!({"message_id": "msg_1"})),
-    );
+    fake.set_default("trigger", Scripted::ok());
     fake.script(
         "resume",
         Scripted::refuse("invalid_argument", "agent is not under inspection"),
@@ -1602,10 +1642,7 @@ async fn a_refusal_for_an_agent_resumed_meanwhile_is_skipped() {
         "list_agents",
         Scripted::reply("agents", json!([lead, helper])),
     );
-    fake.set_default(
-        "send_message",
-        Scripted::reply("message_sent", json!({"message_id": "msg_1"})),
-    );
+    fake.set_default("trigger", Scripted::ok());
     fake.script(
         "resume",
         Scripted::refuse("invalid_argument", "agent is not under inspection"),
@@ -1619,6 +1656,52 @@ async fn a_refusal_for_an_agent_resumed_meanwhile_is_skipped() {
         .unwrap();
     assert_eq!(resumed, [AetherAgentId::parse(HELPER).unwrap()]);
     assert_eq!(fake.received_named("resume").len(), 2);
+}
+
+/// A replacement reviewer still parked on its spent quota is told as Archon,
+/// then resumed: a trigger alone does not lift the block a message used to.
+#[tokio::test]
+async fn a_quota_hold_is_released_by_archons_note_and_a_resume() {
+    let (_dir, fake) = fake_aether().await;
+    let mut exhausted = fake::agent(AGENT, None);
+    exhausted["status"] = json!({"state": "blocked", "reason":
+        {"block": "exhausted", "class": "quota_exhausted", "detail": "x"}});
+    let mut waiting = fake::agent(AGENT, None);
+    waiting["status"] = json!({"state": "waiting", "condition": {"on": "inbox"}});
+    fake.set_default("trigger", Scripted::ok());
+    fake.script("get_agent", Scripted::reply("agent", exhausted));
+    fake.script("resume", Scripted::reply("agents", json!([])));
+    fake.script("get_agent", Scripted::reply("agent", waiting));
+    let backend = backend(&fake, any_model()).await;
+    let agent = AetherAgentId::parse(AGENT).unwrap();
+    backend
+        .release_quota_hold(&agent, "Archon switched your review.", "q:1")
+        .await
+        .unwrap();
+    backend
+        .release_quota_hold(&agent, "Archon switched your review.", "q:2")
+        .await
+        .unwrap();
+
+    assert!(
+        fake.received_named("send_message").is_empty(),
+        "never a message"
+    );
+    let told = fake.received_named("trigger");
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0]["source"], "archon");
+    assert_eq!(told[0]["payload"]["note"], "Archon switched your review.");
+    let order: Vec<String> = fake
+        .received()
+        .iter()
+        .filter_map(|frame| frame["cmd"].as_str().map(str::to_owned))
+        .filter(|cmd| cmd == "trigger" || cmd == "resume")
+        .collect();
+    assert_eq!(
+        order,
+        ["trigger", "resume", "trigger"],
+        "only the blocked agent is resumed, after it is told"
+    );
 }
 
 /// Claude Code reports list-price dollars whether or not its login bills

@@ -1785,3 +1785,74 @@ async fn enforce_budget(h: &Harness, stage: &StageRun) {
     let mut store = h.ctx.store.lock().await;
     store.kv_set(&key, &spawn.to_string()).expect("kv");
 }
+
+/// The operator's note keeps its provenance: it reaches the lead and its
+/// helpers as the operator's relayed message, labelled as Archon's relay.
+#[tokio::test]
+async fn an_operator_note_is_relayed_as_the_operators_with_its_provenance() {
+    let h = harness().await;
+    let (item, working) = implementing(&h, "relayed").await;
+    let lead = agent(&working);
+    let helper = h.backend.delegate(&lead, MODEL);
+    steer(&h, &item.id, note(NOTE)).await.expect("steered");
+
+    assert!(h.backend.notes().is_empty(), "{:?}", h.backend.notes());
+    let mut relayed = h.backend.relayed();
+    relayed.sort();
+    let mut expected = vec![lead, helper];
+    expected.sort();
+    assert_eq!(
+        relayed.iter().map(|(to, _)| to.clone()).collect::<Vec<_>>(),
+        expected
+    );
+    for (_, text) in &relayed {
+        assert!(
+            text.starts_with("Archon relays the operator's steer:"),
+            "{text}"
+        );
+        assert!(text.contains(NOTE), "{text}");
+    }
+}
+
+/// An orchestrator's note and a model change alone are not the operator's
+/// words: each reaches the agents as Archon's note, never as a relay.
+#[tokio::test]
+async fn an_orchestrator_note_and_a_bare_model_steer_go_as_archons_notes() {
+    let h = harness().await;
+    let (item, working) = implementing(&h, "not the operator").await;
+    let lead = agent(&working);
+    let helper = h.backend.delegate(&lead, MODEL);
+    let by_orchestrator = Request::SteerItem {
+        item: item.id.clone(),
+        steer: note(NOTE),
+    };
+    h.orchestrator(by_orchestrator).await.expect("steered");
+    let retune = Steer {
+        model: Some(REVIEW_MODEL.parse().unwrap()),
+        effort: Some(Effort::Low),
+        ..Steer::default()
+    };
+    steer(&h, &item.id, retune).await.expect("steered");
+
+    assert!(h.backend.relayed().is_empty(), "{:?}", h.backend.relayed());
+    let notes = h.backend.notes();
+    assert_eq!(
+        notes.len(),
+        3,
+        "the note to both, the model to the lead: {notes:?}"
+    );
+    let told = |to: &AetherAgentId, starts: &str| {
+        notes
+            .iter()
+            .any(|(at, text)| at == to && text.starts_with(starts))
+    };
+    let from_orchestrator = "Archon steer from the orchestrator:";
+    assert!(
+        told(&lead, from_orchestrator) && told(&helper, from_orchestrator),
+        "{notes:?}"
+    );
+    assert!(
+        told(&lead, "Archon steer (operator): you now run on"),
+        "{notes:?}"
+    );
+}

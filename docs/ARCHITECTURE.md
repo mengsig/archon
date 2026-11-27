@@ -172,9 +172,10 @@ Aether restarted, which triggers reconciliation (§16).
 | Create run node | `create_agent {start:false}` | See §4.5. `idempotency_key` = `<run id>:node:<generation>`. |
 | Create stage agent | `create_agent` | See §4.5. `idempotency_key` = stage run id; `parent` = the run node. |
 | Operator → orchestrator | `send_message {to, content, idempotency_key}` | Key = feed item id. |
-| Team roster | `send_message {to, content, idempotency_key}` | Key = `roster:<stage run>:v<version>`; §13.1. |
+| Team roster | `trigger {agent, source:"archon", payload:{note}, idempotency_key}` | Key = `roster:<stage run>:v<version>`; §13.1. |
 | Wake orchestrator with Archon news | `trigger {agent, source:"archon", payload, idempotency_key}` | Payload schema in §5.4. |
 | Review note to a stage lead | `trigger {agent, source:"archon", payload:{note}, idempotency_key}` | §8.7. A trigger, not `send_message`, so Aether never labels Archon's note an operator instruction. |
+| Any other archond text to a stage agent | `trigger {agent, source:"archon", payload:{note}, idempotency_key}` | `AgentBackend::send_note`: hung-call wake, deadline warning, quota report and release (then `resume` while still exhausted), inspection clear (then `resume`), resume and record request (§6.7), clarification assumption, refusal echo, initiative contract, and a steer that is not the operator's note. Only the operator's own words go as `send_message`: chat to the orchestrator, an operator steer note and a design note; `tests/it/operator_marker.rs` fails on any other call. |
 | Answer an `ask_user` | `reply_to_question {to, question_seq, content}` | Used when the question came from Aether's `ask_user`. |
 | Read results | `get_task {id}` | `TaskStatus::{Completed{result:{summary,artifacts,structured}}, Failed{error,structured}, Cancelled{reason}}`. |
 | Inspect agents | `get_agent {id}`, `list_agents {query}` | Supervisor and reconciliation. |
@@ -1825,7 +1826,7 @@ refused (§11). `Steer::check` refuses one that changes nothing.
 
 | Field | On a running item | On an item with no live run |
 | --- | --- | --- |
-| `note` | Amends the brief (`## Amendment (<UTC time>)`) and the run's `task.brief`, so every prompt rendered from then on has it. Every live stage agent is sent it, and so is every live agent beneath one. | Amends the brief. |
+| `note` | Amends the brief (`## Amendment (<UTC time>)`) and the run's `task.brief`, so every prompt rendered from then on has it. Every live stage agent is sent it, and so is every live agent beneath one: an operator's note as their relayed message, headed "Archon relays the operator's steer", an orchestrator's as Archon's note. | Amends the brief. |
 | `model`, `effort` (+ `stage`) | Changes every choice of the stage in the item's plan, checked against the model policy (§7.4), and patches the stage's live agents. `stage` defaults to the running stage. | Changes the plan; `stage` is required. |
 | `budget_usd` | Sets the item's cap. A live agent that carries a cap of its own gets the difference, a team's roles each their share; a live agent beneath it whose cap is lower is raised to the same. | Sets the item's cap. |
 | `extend_minutes` | Moves the deadline of every stage run working now, and of every live agent beneath its stage agent whose deadline is earlier. | Refused. |
@@ -1962,7 +1963,7 @@ stage are created as before, a fresh agent per attempt.
   the agent over (`resume::takeover`). `update_agent` gives it the stage's
   deadline and, when its creation set a cost cap, a cap of what its earlier
   attempts spent plus the new attempt's grant (`resume::regranted_cap`).
-  `send_message`, keyed by the stage run, gives it
+  Archon's note (`send_note`), keyed by the stage run, gives it
   `sections::resume_message`: the findings, and how to hand in. The stage
   run is `running` with the same agent and no task. Notes steered in while
   the agent was parked are added to the message.
@@ -4564,7 +4565,7 @@ and never fails the merge.
   re-issue sends the stored request and leaves the worktree alone.
 - **Roster.** Once every role of the attempt has an agent (the latest
   stage run of each slot), each running role is sent one roster with
-  `send_message`: every role's name, agent id, worktree and branch
+  Archon's note (`send_note`): every role's name, agent id, worktree and branch
   (`executor::roster`). Its version is 1 plus the number of agents
   replaced in the attempt, derived from the persisted stage runs, and
   `kv.team_roster:<stage run>` records the last version a stage run

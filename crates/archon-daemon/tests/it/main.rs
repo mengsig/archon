@@ -93,6 +93,7 @@ mod notification_center;
 mod onto;
 mod onto_local;
 mod operator_authority;
+mod operator_marker;
 mod operator_merge;
 mod operator_settings;
 mod ops;

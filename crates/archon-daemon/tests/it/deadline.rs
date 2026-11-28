@@ -336,6 +336,13 @@ async fn sweep(h: &Harness) {
 
 fn warnings(h: &Harness, stage: &StageRun) -> Vec<String> {
     let key = format!("{}:deadline-warning", stage.id);
+    assert!(
+        h.backend
+            .relayed()
+            .iter()
+            .all(|(_, text)| !text.contains("deadline")),
+        "a warning is Archon's note, never labelled the operator's"
+    );
     let calls = h.backend.message_calls();
     calls.into_iter().filter(|k| *k == key).collect()
 }

@@ -184,7 +184,7 @@ pub(super) async fn release(
         reason = "provider quota exhausted",
         "releasing quota hold on replacement reviewer"
     );
-    // Aether keeps the old exhaustion block until an operator message wakes it.
+    // Aether keeps the old exhaustion block until a person's message or a resume lifts it.
     let text = format!(
         "Archon switched your review from {} to {} because of provider quota. {}",
         wait.source, reviewer.model, "Continue the same review under its existing instructions."
@@ -193,7 +193,7 @@ pub(super) async fn release(
     bounded(
         1,
         ctx.backend
-            .send_message(&reviewer.agent, &text, &message_key),
+            .release_quota_hold(&reviewer.agent, &text, &message_key),
     )
     .await?;
     ctx.store.lock().await.kv_delete(key)

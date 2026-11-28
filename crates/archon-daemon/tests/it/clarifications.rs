@@ -184,9 +184,10 @@ async fn timeout_records_the_actual_fallback_and_retries_delivery_after_restart(
     clarifications::expire(&h.ctx, record.deadline)
         .await
         .unwrap();
+    // The recorded assumption is Archon's note, never the operator's words.
     let delivered: Vec<_> = h
         .backend
-        .messages()
+        .notes()
         .into_iter()
         .filter(|(_, t)| t.contains(record.id.as_str()))
         .collect();

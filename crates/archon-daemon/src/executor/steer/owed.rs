@@ -21,6 +21,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::context::DaemonContext;
 use crate::executor::{FollowUp, notify, resume};
+use crate::legacy_owed;
 
 /// `kv`: `steer_owed:<stage run>` → the JSON list of [`Delivery`], oldest first.
 const KEY_PREFIX: &str = "steer_owed:";
@@ -48,6 +49,9 @@ pub(super) struct Delivery {
     pub note: RefusedNote,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helpers: Option<String>,
+    /// The text is the operator's own note alone, so it goes as their relayed
+    /// message; otherwise as Archon's note, as is a step owed before this was kept.
+    pub relay: bool,
 }
 
 /// What a refused model step tells the lead, since its model did not change.
@@ -57,7 +61,8 @@ pub(super) enum RefusedNote {
     /// A step owed before notes were split from `lead`: `lead` is told as before.
     #[default]
     Lead,
-    /// The operator's note alone, or nothing.
+    /// The steer's note alone, or nothing: a step owed since notes are steps of
+    /// their own tells nothing, its model notice being the only text it has.
     Note(Option<String>),
 }
 
@@ -113,8 +118,34 @@ fn load(store: &Store, stage: &StageRunId) -> Result<Vec<Delivery>, ArchonError>
     let Some(raw) = store.kv_get(&key(stage))? else {
         return Ok(Vec::new());
     };
-    serde_json::from_str(&raw)
-        .map_err(|e| ArchonError::Corrupt(format!("steer owed to stage run {stage}: {e}")))
+    let corrupt = |e: serde_json::Error| {
+        ArchonError::Corrupt(format!("steer owed to stage run {stage}: {e}"))
+    };
+    let mut list: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(corrupt)?;
+    for step in &mut list {
+        mark_legacy(step)?;
+    }
+    serde_json::from_value(serde_json::Value::Array(list)).map_err(corrupt)
+}
+
+/// A step owed before `relay` was kept names no author, so it never goes as the
+/// operator's words: it is Archon's note, its text marked as of unknown provenance.
+fn mark_legacy(step: &mut serde_json::Value) -> Result<(), ArchonError> {
+    let fields = step
+        .as_object_mut()
+        .ok_or_else(|| ArchonError::Corrupt("a steer step is not an object".into()))?;
+    if fields.contains_key("relay") {
+        return Ok(());
+    }
+    for text in ["lead", "helpers"] {
+        legacy_owed::mark_text(fields, text)?;
+    }
+    if let Some(serde_json::Value::Object(refused)) = fields.get_mut("note") {
+        legacy_owed::mark_text(refused, "note")?;
+    }
+    fields.insert("relay".into(), serde_json::Value::Bool(false));
+    assert_eq!(fields.get("relay"), Some(&serde_json::Value::Bool(false)));
+    Ok(())
 }
 
 /// Owe `delivery` to live `stage`, after what it is owed already; store it
@@ -225,30 +256,31 @@ async fn make(
         if interrupt && !resumed {
             ctx.backend.interrupt(agent).await?;
         }
+        let mut held = None;
         if let Some(text) = lead {
-            ctx.backend.send_message(agent, text, &delivery.key).await?;
+            held = Some(tell_lead(ctx, agent, text, &delivery.key, delivery.relay).await?);
         }
-        Ok((refused_model, lead))
+        Ok((refused_model, held))
     };
-    let (refused_model, lead) = match told.await {
+    let (refused_model, held) = match told.await {
         Ok(told) => told,
         Err(error) if resume::unanswered(&error) => {
             tracing::info!(stage = %stage.id, %agent, %error, "steer not delivered; the next sweep retries");
             return Ok(false);
         }
         Err(error) if error.is_store() => return Err(error),
-        Err(refusal) => return refused(ctx, stage, &refusal, &[]).await.map(|()| true),
+        Err(refusal) => return refused(ctx, stage, &refusal, None).await.map(|()| true),
     };
     assert!(
         refused_model.is_none() || delivery.choice.is_some(),
         "only a model step has its model refused"
     );
-    if let Some(text) = lead.filter(|_| resumed) {
+    if let Some(text) = held.filter(|_| resumed) {
         resume::told(&mut *ctx.store.lock().await, &stage.id, text)?;
     }
     if let Some(refusal) = refused_model {
-        let arrived = arrived(delivery, lead.is_some());
-        refused(ctx, stage, &refusal, &arrived).await?;
+        let arrived = arrived(delivery, held.is_some());
+        refused(ctx, stage, &refusal, Some(&arrived)).await?;
     }
     Ok(true)
 }
@@ -502,24 +534,29 @@ fn arrived(delivery: &Delivery, told: bool) -> Vec<&'static str> {
         .collect()
 }
 
-/// Say on the item that Aether refused a steer for a running agent, naming what
-/// of it `arrived` all the same; what it stored applies to the stage's next agents.
+/// Say on the item that Aether refused a steer step for a running agent: the whole
+/// step, or with `arrived` its model alone, naming what of the step reached the
+/// agent all the same. What the steer stored applies to the stage's next agents.
 async fn refused(
     ctx: &DaemonContext,
     stage: &StageRun,
     refusal: &ArchonError,
-    arrived: &[&str],
+    arrived: Option<&[&str]>,
 ) -> Result<(), ArchonError> {
     tracing::warn!(stage = %stage.id, %refusal, "Aether refused a steer for a running agent");
     let run = ctx.store.lock().await.run(&stage.run)?;
     assert_eq!(run.id, stage.run, "the store returns the run asked for");
     let (stage_id, attempt) = (&stage.stage_id, stage.attempt);
     let text = match arrived {
-        [] => format!(
+        None => format!(
             "A steer did not reach the running agent of stage `{stage_id}` (attempt {attempt}): \
              {refusal}. What it stored applies to the stage's next agents."
         ),
-        parts => format!(
+        Some([]) => format!(
+            "A steer's model was refused for the running agent of stage `{stage_id}` (attempt \
+             {attempt}): {refusal}. The model it stored applies to the stage's next agents."
+        ),
+        Some(parts) => format!(
             "A steer's model was refused for the running agent of stage `{stage_id}` (attempt \
              {attempt}): {refusal}. Its {} reached the agent; the model it stored applies to \
              the stage's next agents.",
@@ -534,6 +571,45 @@ async fn refused(
         Some(&run.id),
     )
     .await
+}
+
+/// Only the operator's relayed words go as a message, which Aether labels an
+/// authenticated operator instruction; Archon's own text goes as its note.
+pub(in crate::executor) async fn tell(
+    ctx: &DaemonContext,
+    to: &AetherAgentId,
+    text: &str,
+    key: &str,
+    relay: bool,
+) -> Result<(), ArchonError> {
+    if relay {
+        return ctx.backend.send_message(to, text, key).await;
+    }
+    ctx.backend.send_note(to, text, key).await
+}
+
+/// [`tell`] the lead `text`, returning what its inbox now holds under `key`: a
+/// legacy step an earlier archond sent as a message there holds it unmarked.
+async fn tell_lead<'a>(
+    ctx: &DaemonContext,
+    to: &AetherAgentId,
+    text: &'a str,
+    key: &str,
+    relay: bool,
+) -> Result<&'a str, ArchonError> {
+    if relay {
+        tell(ctx, to, text, key, relay).await?;
+        return Ok(text);
+    }
+    if ctx.backend.send_note_unless_message(to, text, key).await? {
+        return Ok(text);
+    }
+    let unmarked = legacy_owed::unmarked(text);
+    assert!(
+        !unmarked.trim().is_empty(),
+        "the earlier message said something"
+    );
+    Ok(unmarked)
 }
 
 /// Tell every live agent beneath `lead`; one that ended needs no telling.
@@ -551,7 +627,7 @@ async fn tell_helpers(
     for helper in helpers.iter().filter(|h| h.state == DescendantState::Live) {
         assert_ne!(&helper.agent, lead, "an agent is not beneath itself");
         let key = format!("{}:{}", delivery.key, helper.agent);
-        match ctx.backend.send_message(&helper.agent, text, &key).await {
+        match tell(ctx, &helper.agent, text, &key, delivery.relay).await {
             Ok(()) => {}
             Err(error) if resume::unanswered(&error) => return Ok(false),
             Err(refusal) => {
@@ -560,4 +636,37 @@ async fn tell_helpers(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::legacy_owed::UNKNOWN_PROVENANCE;
+
+    /// A step owed before `relay` was kept is Archon's note with every text it
+    /// can tell marked once, its refused-model note too; a recorded one is kept.
+    #[test]
+    fn a_legacy_step_is_archons_note_marked_once() {
+        let mut step = serde_json::json!({
+            "key": "k", "lead": "lead", "helpers": "helpers", "note": {"note": "note"},
+        });
+        mark_legacy(&mut step).unwrap();
+        let marked = step.clone();
+        mark_legacy(&mut step).unwrap();
+        assert_eq!(step, marked, "marked once");
+        let step: Delivery = serde_json::from_value(step).unwrap();
+        assert!(!step.relay, "no authority without provenance");
+        let mark = |said: &str| format!("{UNKNOWN_PROVENANCE} {said}");
+        assert_eq!(step.lead, Some(mark("lead")));
+        assert_eq!(step.helpers, Some(mark("helpers")));
+        assert_eq!(step.note, RefusedNote::Note(Some(mark("note"))));
+
+        let mut bare = serde_json::json!({"key": "k", "lead": "lead", "note": "lead"});
+        mark_legacy(&mut bare).unwrap();
+        assert_eq!(bare["note"], "lead", "a pre-split step tells its lead");
+        let mut recorded = serde_json::json!({"key": "k", "lead": "lead", "relay": true});
+        mark_legacy(&mut recorded).unwrap();
+        assert_eq!(recorded["lead"], "lead");
+        assert_eq!(recorded["relay"], true, "a recorded provenance is kept");
+    }
 }

@@ -1406,6 +1406,18 @@ impl FakeBackend {
             .collect()
     }
 
+    /// Deliveries sent with `send_message`, which Aether labels an
+    /// authenticated operator instruction: recipient, text.
+    pub fn relayed(&self) -> Vec<(AetherAgentId, String)> {
+        let state = self.state();
+        state
+            .delivered
+            .iter()
+            .filter(|(key, ..)| !state.note_keys.contains(key))
+            .map(|(_, to, content)| (to.clone(), content.clone()))
+            .collect()
+    }
+
     /// The held stage agent's turn ended: it is `completed` in Aether.
     pub fn end_turn(&self, agent: &AetherAgentId) {
         let held = self.state().in_turn.remove(agent);
@@ -2061,7 +2073,9 @@ impl AgentBackend for FakeBackend {
         if let Some(error) = state.outcome_failures.pop_front() {
             return Err(error);
         }
-        let told = |(_, to, text): &(String, AetherAgentId, String)| to == agent && text == message;
+        let told = |(_, to, text): &(String, AetherAgentId, String)| {
+            to == agent && archon_core::ports::is_told(text, message)
+        };
         assert!(
             state.delivered.iter().any(told),
             "asked about a message never sent"
@@ -2095,16 +2109,37 @@ impl AgentBackend for FakeBackend {
             .await
     }
 
-    /// Delivered like a message, so `messages()` lists it, and marked a note.
+    /// Delivered like a message, so `messages()` lists it, and marked a note. A key
+    /// a message already took counts as sent, as the Aether backend takes it.
     async fn send_note(
         &self,
         to: &AetherAgentId,
         note: &str,
         idempotency_key: &str,
     ) -> Result<(), ArchonError> {
+        self.send_note_unless_message(to, note, idempotency_key)
+            .await
+            .map(drop)
+    }
+
+    async fn send_note_unless_message(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<bool, ArchonError> {
+        let as_message = {
+            let state = self.state();
+            let mut delivered = state.delivered.iter();
+            !state.note_keys.contains(idempotency_key)
+                && delivered.any(|(key, at, _)| key == idempotency_key && at == to)
+        };
+        if as_message {
+            return Ok(false);
+        }
         self.send_message(to, note, idempotency_key).await?;
         self.state().note_keys.insert(idempotency_key.to_owned());
-        Ok(())
+        Ok(true)
     }
 
     async fn send_message_with_attachments(

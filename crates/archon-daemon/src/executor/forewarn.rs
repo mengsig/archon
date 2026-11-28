@@ -60,7 +60,7 @@ pub(super) async fn sweep(
             continue;
         };
         let key = format!("{}:deadline-warning", stage.id);
-        match ctx.backend.send_message(agent, &text, &key).await {
+        match ctx.backend.send_note(agent, &text, &key).await {
             Ok(()) => {}
             Err(error) if resume::unanswered(&error) => {
                 tracing::info!(stage = %stage.id, %error, "deadline warning unanswered; sent again next sweep");

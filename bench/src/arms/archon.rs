@@ -483,6 +483,16 @@ pub fn update_outcome(
     }
 }
 
+/// Whether an item goes into the results as never bounded: the deadline had
+/// passed before any update was sent (`outcome` is `None`), or passed during it.
+pub fn is_unbounded(expired_before_send: bool, outcome: Option<&UpdateOutcome>) -> bool {
+    assert!(
+        !expired_before_send || outcome.is_none(),
+        "no update is sent once the deadline has passed"
+    );
+    expired_before_send || outcome == Some(&UpdateOutcome::Late)
+}
+
 /// Tell the daemon the trial's limit for every item it does not bound yet;
 /// stages spawned from then on are stopped by it and told it. Items the
 /// deadline came too late for (it has passed, or passed during the call)
@@ -498,16 +508,15 @@ pub async fn bound_items<Fut: Future<Output = Result<(), ArchonError>>>(
         let Some(request) = limit_request(item, deadline) else {
             continue;
         };
-        if deadline <= now() {
+        let expired = deadline <= now();
+        let outcome = if expired {
+            None
+        } else {
+            let reply = send(request).await;
+            Some(update_outcome(reply, deadline <= now())?)
+        };
+        if is_unbounded(expired, outcome.as_ref()) {
             unbounded.insert(item.id.clone());
-            continue;
-        }
-        let reply = send(request).await;
-        match update_outcome(reply, deadline <= now())? {
-            UpdateOutcome::Late => {
-                unbounded.insert(item.id.clone());
-            }
-            UpdateOutcome::Bounded | UpdateOutcome::Settled => {}
         }
     }
     Ok(())

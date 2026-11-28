@@ -1232,6 +1232,20 @@ mod limit {
         assert!(update_outcome(Err(other), true).is_err());
     }
 
+    #[test]
+    fn what_is_recorded_for_an_item_the_deadline_missed() {
+        use crate::arms::archon::{UpdateOutcome::*, is_unbounded};
+        let table = [
+            (true, None, true),
+            (false, Some(Late), true),
+            (false, Some(Bounded), false),
+            (false, Some(Settled), false),
+        ];
+        for (expired, outcome, recorded) in table {
+            assert_eq!(is_unbounded(expired, outcome.as_ref()), recorded);
+        }
+    }
+
     #[tokio::test]
     async fn bound_items_records_late_items_once_and_surfaces_early_errors() {
         use crate::arms::archon::bound_items;

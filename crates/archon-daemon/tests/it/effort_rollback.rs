@@ -3,9 +3,10 @@
 //! `effort_rollback/` were written by 1.6.3's code (`ARCHON_BLESS=1` there),
 //! then re-blessed for the review-carry wording (C3) and the review holder's
 //! reviewer-count, verbatim-JSON and risk wording, for the orchestrator's
-//! retry-or-report rule and its rule for items editing the same files, and
-//! for the re-review test-gap and cap-bound rules. These changes apply with
-//! and without effort sizing.
+//! retry-or-report rule and its rule for items editing the same files, for
+//! the re-review test-gap and cap-bound rules, and for the deadline's reserve
+//! for verification and hand-off. These changes apply with and without effort
+//! sizing.
 //! One input differs since: dispatch holds an item while the catalog lists no
 //! model, so the harness lists some, and the contracts' worker line reads as
 //! 1.6.3 worded it for such a catalog ("places none of", not "is empty").
@@ -95,6 +96,11 @@ fn stable(h: &Harness, text: &str, request: Option<&SpawnRequest>) -> String {
             let shown = deadline.format("%Y-%m-%d %H:%M UTC").to_string();
             text = text.replace(&shown, "<deadline>");
         }
+        // The reserve's start is a clock time too: `from HH:MM UTC, for final ...`.
+        let tail = " UTC, for final verification";
+        if let Some(at) = text.find(tail).filter(|at| *at >= 5) {
+            text.replace_range(at - 5..at, "<reserve>");
+        }
         if let Some(item) = request.labels.get("archon.item") {
             text = text.replace(item, "<item>");
         }
@@ -112,6 +118,7 @@ async fn enqueue(
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(common::REPO_NAME.into())),
         pipeline: Some(pipeline.into()),
         title: format!("a {pipeline} change"),

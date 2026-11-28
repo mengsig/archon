@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::model::{Effort, ModelPlan};
-use archon_core::ports::{DescendantState, resumed_reply_outcome};
+use archon_core::ports::{AgentBackend, DescendantState, resumed_reply_outcome};
 use archon_core::protocol::{Reply, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{PipelineRun, RecordRepair, StageOutcome, StageRun, StageState};
@@ -546,6 +546,7 @@ async fn an_unanswered_resume_is_repeated_under_its_key() {
     let calls = h.backend.message_calls();
     assert_eq!(calls, [fix.id.to_string(), fix.id.to_string()]);
     assert_eq!(h.backend.messages().len(), 1, "delivered once");
+    assert_eq!(h.backend.notes().len(), 1, "the findings are Archon's note");
     assert_eq!(h.backend.requests().len(), 2, "no fresh implementer");
 }
 
@@ -590,13 +591,14 @@ async fn a_resumed_attempt_that_says_failed_fails_its_stage() {
 /// The kept implementer ends its fix with `summary` and no ship record; it is
 /// asked once for the record, and that message is returned.
 async fn ends_without_its_record(h: &Harness, fix: &StageRun, summary: &str) -> String {
-    let before = h.backend.messages().len();
+    let before = h.backend.notes().len();
     h.backend
         .answer(&agent(fix), resumed_reply_outcome(summary));
     let ended = executor::turn_ended(&h.ctx, &agent(fix)).await;
     ended.expect("turn end");
     h.dispatch().await;
-    let messages = h.backend.messages();
+    // The record request is Archon's note, never a relayed operator message.
+    let messages = h.backend.notes();
     assert_eq!(messages.len(), before + 1, "asked once: {messages:?}");
     let (to, asked) = messages.last().cloned().expect("the request");
     assert_eq!(to, agent(fix));
@@ -971,23 +973,31 @@ async fn a_kept_agent_is_resumed_only_on_the_choice_it_runs_now() {
     }
 }
 
-/// A note steered in while the implementer waits parked is not sent to it
-/// then: it comes with the findings it is resumed with.
+/// Notes steered in while the implementer waits parked are not sent to it then:
+/// each follows the findings it is resumed with under its own key, the operator's
+/// as their relayed words and the orchestrator's as Archon's note, and the fix
+/// settles on what it says once it took the last of them.
 #[tokio::test]
-async fn a_note_steered_while_the_agent_is_parked_comes_with_the_findings() {
+async fn notes_steered_while_the_agent_is_parked_follow_the_findings_by_author() {
+    const THEIRS: &str = "Keep the greeting in English.";
     let h = harness().await;
     let (item, first) = implemented(&h, "noted mid-review").await;
     let implementer = agent(&first);
     let reviewer = agent(&running(&h, "review").await);
-    let note = Steer {
-        note: Some(NOTE.into()),
+    let note = |text: &str| Steer {
+        note: Some(text.into()),
         ..Steer::default()
     };
-    steer(&h, &item, note).await;
+    steer(&h, &item, note(NOTE)).await;
+    let by_orchestrator = Request::SteerItem {
+        item: item.id.clone(),
+        steer: note(THEIRS),
+    };
+    h.orchestrator(by_orchestrator).await.expect("steered");
     let told: Vec<AetherAgentId> = h.backend.messages().into_iter().map(|m| m.0).collect();
     assert_eq!(
         told,
-        [reviewer],
+        [reviewer.clone(), reviewer],
         "only the agent working now is told at once"
     );
 
@@ -995,7 +1005,188 @@ async fn a_note_steered_while_the_agent_is_parked_comes_with_the_findings() {
     assert_eq!(agent(&fix), implementer, "the kept agent takes the fix");
     let resumed = h.backend.resumed_with(&fix);
     assert!(resumed.contains(FINDINGS), "{resumed}");
-    assert!(resumed.contains(NOTE), "{resumed}");
+    assert!(
+        !resumed.contains(NOTE) && !resumed.contains(THEIRS),
+        "{resumed}"
+    );
+    let to_implementer = |sent: Vec<(AetherAgentId, String)>| -> Vec<String> {
+        let sent = sent.into_iter().filter(|(to, _)| *to == implementer);
+        sent.map(|(_, text)| text).collect()
+    };
+    let relayed = to_implementer(h.backend.relayed());
+    assert_eq!(relayed.len(), 1, "{relayed:?}");
+    assert!(
+        relayed[0].starts_with("Archon relays the operator's steer:") && relayed[0].contains(NOTE),
+        "{relayed:?}"
+    );
+    let notes = to_implementer(h.backend.notes());
+    let at = notes.iter().position(|text| *text == resumed);
+    let after = &notes[at.expect("the findings go as Archon's note") + 1..];
+    assert_eq!(after.len(), 1, "the orchestrator's note follows: {notes:?}");
+    assert!(
+        after[0].starts_with("Archon steer from the orchestrator:") && after[0].contains(THEIRS),
+        "{notes:?}"
+    );
+    let spawn = h.kv(&format!("spawn_request:{}", fix.id)).await;
+    let spawn: serde_json::Value = serde_json::from_str(&spawn.expect("stored")).unwrap();
+    assert_eq!(
+        spawn["resume"]["message"], after[0],
+        "it settles on the last note"
+    );
+    assert!(spawn["resume"].get("notes").is_none(), "{spawn}");
+
+    answers(&h, &fix, "kept the greeting in English").await;
+    let stages = h.stages(&item.id).await;
+    let fixed = stages.iter().find(|s| s.id == fix.id).expect("the fix");
+    assert_eq!(fixed.state, StageState::Completed);
+}
+
+/// A steer an earlier archond owed a resumed fix and sent as its message, but did
+/// not record as sent before the upgrade, is marked and counts as sent under its
+/// key: the fix still settles on the answer to that message, on its kept agent.
+#[tokio::test]
+async fn a_legacy_steer_a_resumed_fix_took_before_the_upgrade_keeps_its_answer() {
+    const OLD: &str = "Archon steer: the brief of your task was amended.\n\nUse the v2 client.";
+    let h = harness().await;
+    let (item, first) = implemented(&h, "steered across the upgrade").await;
+    let implementer = agent(&first);
+    let fix = sent_back(&h).await;
+    assert_eq!(agent(&fix), implementer, "the kept agent takes the fix");
+    let sent = h
+        .backend
+        .send_message(&implementer, OLD, "legacy-steer")
+        .await;
+    sent.expect("the earlier archond's message");
+    let owed = format!("steer_owed:{}", fix.id);
+    let legacy = serde_json::json!([{"key": "legacy-steer", "lead": OLD}]);
+    let stored = h.ctx.store.lock().await.kv_set(&owed, &legacy.to_string());
+    stored.expect("kv");
+
+    h.dispatch().await;
+    assert_eq!(h.kv(&owed).await, None, "the step counts as sent");
+    let spawn = h.kv(&format!("spawn_request:{}", fix.id)).await;
+    let spawn: serde_json::Value = serde_json::from_str(&spawn.expect("stored")).unwrap();
+    assert_eq!(
+        spawn["resume"]["message"], OLD,
+        "anchored on the unmarked message the inbox holds"
+    );
+    let told: Vec<String> = h.backend.messages().into_iter().map(|m| m.1).collect();
+    assert_eq!(
+        told.iter().filter(|text| text.contains(OLD)).count(),
+        1,
+        "{told:?}"
+    );
+    assert!(
+        h.backend
+            .notes()
+            .iter()
+            .all(|(_, text)| !text.contains(OLD))
+    );
+    answers(&h, &fix, "moved to the v2 client").await;
+    let stages = h.stages(&item.id).await;
+    let fixed = stages.iter().find(|s| s.id == fix.id).expect("the fix");
+    assert_eq!(
+        fixed.state,
+        StageState::Completed,
+        "not lost as infrastructure"
+    );
+    assert_eq!(fixed.summary.as_deref(), Some("moved to the v2 client"));
+    assert_eq!(agent(fixed), implementer);
+}
+
+/// A legacy steer no earlier archond sent goes as Archon's marked note, and the
+/// resumed fix is anchored on that marked note, the text its inbox holds.
+#[tokio::test]
+async fn a_legacy_steer_never_sent_anchors_a_resumed_fix_on_its_marked_note() {
+    const OLD: &str = "Archon steer: the brief of your task was amended.\n\nUse the v2 client.";
+    let h = harness().await;
+    let (item, first) = implemented(&h, "legacy steer sent after the upgrade").await;
+    let implementer = agent(&first);
+    let fix = sent_back(&h).await;
+    let owed = format!("steer_owed:{}", fix.id);
+    let legacy = serde_json::json!([{"key": "legacy-steer", "lead": OLD}]);
+    let stored = h.ctx.store.lock().await.kv_set(&owed, &legacy.to_string());
+    stored.expect("kv");
+
+    h.dispatch().await;
+    assert_eq!(h.kv(&owed).await, None, "the step was sent");
+    let marked = format!("(queued before upgrade; provenance unknown) {OLD}");
+    assert!(
+        h.backend
+            .notes()
+            .contains(&(implementer.clone(), marked.clone()))
+    );
+    assert!(
+        h.backend
+            .relayed()
+            .iter()
+            .all(|(_, text)| !text.contains(OLD))
+    );
+    let spawn = h.kv(&format!("spawn_request:{}", fix.id)).await;
+    let spawn: serde_json::Value = serde_json::from_str(&spawn.expect("stored")).unwrap();
+    assert_eq!(spawn["resume"]["message"], marked.as_str());
+    answers(&h, &fix, "moved to the v2 client").await;
+    let stages = h.stages(&item.id).await;
+    let fixed = stages.iter().find(|s| s.id == fix.id).expect("the fix");
+    assert_eq!(fixed.state, StageState::Completed);
+    assert_eq!(agent(fixed), implementer);
+}
+
+/// A resumed fix's running state and the parked note it settles on commit
+/// together: a failed anchor write leaves it spawning with its notes parked.
+#[tokio::test]
+async fn a_refused_anchor_write_leaves_the_resumed_fix_spawning() {
+    const PARKED: &str = "Keep the greeting short.";
+    let h = harness().await;
+    let (item, first) = implemented(&h, "anchor written with running").await;
+    running(&h, "review").await;
+    let parked = Steer {
+        note: Some(PARKED.into()),
+        ..Steer::default()
+    };
+    steer(&h, &item, parked).await;
+    let db = rusqlite::Connection::open(&h.ctx.paths.store).expect("db");
+    let refuse = |event: &str| {
+        format!(
+            "CREATE TRIGGER refuse_anchor_{event} BEFORE {event} ON kv \
+             WHEN NEW.key LIKE 'spawn_request:%' AND NEW.value NOT LIKE '%\"notes\"%' \
+             AND NEW.value LIKE '%{PARKED}%' BEGIN SELECT RAISE(ABORT, 'anchor refused'); END;"
+        )
+    };
+    db.execute_batch(&(refuse("INSERT") + &refuse("UPDATE")))
+        .expect("triggers");
+
+    h.settle_running(|_| review(false)).await;
+    let pass = executor::coordination::reconcile(&h.ctx).await;
+    pass.expect("coordination pass");
+    let refused = archon_daemon::dispatcher::dispatch_once(&h.ctx).await;
+    let fix = h
+        .live_stages()
+        .await
+        .into_iter()
+        .find(|s| s.stage_id == "implement");
+    let fix = fix.expect("the fix attempt");
+    assert_eq!(fix.state, StageState::Spawning, "{refused:?}");
+    let spawn = h.kv(&format!("spawn_request:{}", fix.id)).await;
+    let spawn = spawn.expect("stored");
+    assert!(
+        spawn.contains("\"notes\"") && spawn.contains(PARKED),
+        "{spawn}"
+    );
+
+    db.execute_batch("DROP TRIGGER refuse_anchor_INSERT; DROP TRIGGER refuse_anchor_UPDATE;")
+        .expect("dropped");
+    h.dispatch().await;
+    let resumed = running(&h, "implement").await;
+    assert_eq!(
+        (resumed.id.clone(), agent(&resumed)),
+        (fix.id.clone(), agent(&first))
+    );
+    let spawn = h.kv(&format!("spawn_request:{}", fix.id)).await;
+    let spawn: serde_json::Value = serde_json::from_str(&spawn.expect("stored")).unwrap();
+    let message = spawn["resume"]["message"].as_str().expect("anchor");
+    assert!(message.contains(PARKED), "{spawn}");
+    assert!(spawn["resume"].get("notes").is_none(), "{spawn}");
 }
 
 /// A resumed attempt settles on its turn's last word, so a steer leaves the

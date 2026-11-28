@@ -21,6 +21,7 @@ async fn text_errand(with_repo: bool) {
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: with_repo.then(|| RepoRef(REPO_NAME.into())),
         pipeline: Some("errand".into()),
         title: "summarize the options".into(),

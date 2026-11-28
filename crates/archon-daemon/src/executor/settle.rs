@@ -699,11 +699,6 @@ pub(super) fn settled_stage(
 /// and do not use up `limits.infra_retries` (ARCHITECTURE §6.3).
 const MAX_DISK_FULL_RETRIES: usize = 5;
 
-/// Wakes per slot of agents that failed on their engine's login. Each waits
-/// for a probe to find the engine logged in, so only probes that wrongly
-/// find it so spend them; none uses up `limits.infra_retries`.
-const MAX_LOGIN_WAKES: usize = 48;
-
 /// How long an infrastructure retry waits out a cause that clears with time.
 const TRANSIENT_WAIT_MINUTES: i64 = 5;
 
@@ -788,7 +783,9 @@ impl RetryKind {
             Self::DiskFull => MAX_DISK_FULL_RETRIES,
             Self::Refused => archon_pipeline::swarm::MAX_CORRECTIONS,
             Self::Timeout => 1,
-            Self::EngineLogin => MAX_LOGIN_WAKES,
+            // Each wake waits for a probe to find the login, so they are paced, not
+            // counted: an outage leaves the item waiting, never failed.
+            Self::EngineLogin => usize::MAX,
         }
     }
 }
@@ -824,7 +821,7 @@ async fn infra_retry(
             .report_full(error, FullDisk::Aether, Instant::now());
     }
     if kind == RetryKind::EngineLogin {
-        engine_wait::hold(ctx, stage, error).await?;
+        engine_wait::hold(ctx, stage).await?;
     }
     respawn(ctx, table, (stage, run, all), outcome, error, kind).await
 }
@@ -872,7 +869,8 @@ pub(super) async fn deadline_stopped(
 
 /// Reserve the replacement of `stage`'s slot, which ended with `outcome` on
 /// `error`, as the retry of `kind` it is; `None` when the slot has none left.
-/// A run that took a deadline wake is the slot's last: what ends it is final.
+/// A run that took a deadline wake is the slot's last: what ends it is final,
+/// unless its engine's login failed, which is no end of the agent's own.
 async fn respawn(
     ctx: &DaemonContext,
     table: &mut RunTable,
@@ -888,7 +886,9 @@ async fn respawn(
         ),
         "a {kind:?} retry replaces a matching outcome, not {outcome:?}"
     );
-    if run.state.is_terminal() || took_deadline_wake(&*ctx.store.lock().await, stage)? {
+    let last =
+        kind != RetryKind::EngineLogin && took_deadline_wake(&*ctx.store.lock().await, stage)?;
+    if run.state.is_terminal() || last {
         return Ok(None);
     }
     let slot: Vec<&StageRun> = all
@@ -926,7 +926,11 @@ async fn respawn(
         return Ok(None);
     };
     assert!(!woken || wake.is_some(), "only a planned wake is kept");
-    let text = retry_text(stage, run, error, kind, woken, waits, (retry, limit));
+    let shown = match kind {
+        RetryKind::EngineLogin => archon_core::engine_login::LOGIN_REFUSED.to_owned(),
+        _ => archon_core::engine_login::engine_safe(error),
+    };
+    let text = retry_text(stage, run, &shown, kind, woken, waits, (retry, limit));
     progress(ctx, run, text).await?;
     // Issued at once, or by the sweep once a disk hold ends; in either
     // case after what the failed agent delegated is stopped and reaped.
@@ -994,7 +998,7 @@ fn retry_text(
     });
     let count = match (kind, woken) {
         (RetryKind::Timeout, _) => "it times out if Aether cannot wake it".to_owned(),
-        (RetryKind::EngineLogin, _) => format!("no retry spent; wait {retry} of {limit}"),
+        (RetryKind::EngineLogin, _) => format!("no retry spent; wait {retry}"),
         (_, true) => "a fresh agent if Aether cannot wake it".to_owned(),
         (_, false) => format!("{retry} of {limit}"),
     };

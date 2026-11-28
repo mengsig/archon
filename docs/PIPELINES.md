@@ -202,7 +202,13 @@ once is set by `[limits]` instead.
   never shortened. An item may override it per stage with `stage_timeouts`
   (`enqueue`, `update_item`, `steer_item`) within `[limits] max_stage_timeout_minutes`.
   The agent's contract names the deadline that applies, so give a stage
-  that builds and tests room for both.
+  that builds and tests room for both. An item `deadline` (its caller's wall
+  limit, ARCHITECTURE "Item deadline") shortens a stage whose window would end
+  later: the contract then names the item's deadline and says it binds.
+  Either way it reserves the window's last fifth, at least 10 minutes and
+  never over half of it, for final verification, review and hand-off: no new
+  work starts then, and time running out never makes unverified work pass.
+  The daemon's deadline warning comes as that reserve begins.
 - Every `{{placeholder}}` in a prompt is a known variable (see below). The
   `team.*` variables are only allowed in a team stage's prompt.
 

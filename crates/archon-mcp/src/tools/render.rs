@@ -388,6 +388,13 @@ fn item_detail(detail: &ItemDetail) -> String {
             .collect();
         let _ = write!(text, "\nStage timeouts: {}", timeouts.join(", "));
     }
+    if let Some(deadline) = item.deadline {
+        let _ = write!(
+            text,
+            "\nDeadline: {}",
+            deadline.format("%Y-%m-%d %H:%M UTC")
+        );
+    }
     for (stage, policy) in &detail.worker_policies {
         let _ = write!(text, "\nWorkers {stage}: {}", policy.describe());
     }
@@ -889,7 +896,15 @@ fn daemon_status(status: &DaemonStatus) -> String {
         + &stage_warnings_text(&status.stage_warnings)
         + &message_caps_text(&status.message_caps)
         + &clarifications_text(&status.clarifications)
+        + &engine_holds_text(&status.engine_holds)
         + &stale_text(status.health.as_ref())
+}
+
+fn engine_holds_text(holds: &[archon_core::protocol::EngineHoldStatus]) -> String {
+    holds
+        .iter()
+        .map(|hold| format!("\nPaused: {}.", hold.describe()))
+        .collect()
 }
 
 fn clarifications_text(records: &[archon_core::agent_message::Clarification]) -> String {

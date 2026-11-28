@@ -63,8 +63,8 @@ fn version_line(note: &DesignNote, undone: &BTreeMap<String, String>) -> String 
     line
 }
 
-/// The part of a note's message about its chain and its references, and the
-/// referenced after pictures to attach (at most [`MAX_REF_PICTURES`]).
+/// The part of a note's context about its chain and its references, and the
+/// referenced after pictures for the operator's words (at most [`MAX_REF_PICTURES`]).
 pub(crate) fn message_block(note: &DesignNote, all: &[DesignNote]) -> (String, Vec<DesignAssetId>) {
     let mut text = String::new();
     let undone = undone_by(all);
@@ -99,7 +99,10 @@ pub(crate) fn message_block(note: &DesignNote, all: &[DesignNote]) -> (String, V
                 && let Some(after) = &r.after_asset
             {
                 pictures.push(after.clone());
-                text.push_str(&format!("    after picture of {} attached\n", r.id));
+                text.push_str(&format!(
+                    "    after picture of {} attached to the operator's message\n",
+                    r.id
+                ));
             }
         }
     }
@@ -738,7 +741,8 @@ mod tests {
             .map(|n| n.after_asset.clone().unwrap())
             .collect();
         assert_eq!(pictures, expected, "the first three references, in order");
-        assert_eq!(text.matches("attached\n").count(), 3, "{text}");
+        let attached = "attached to the operator's message\n";
+        assert_eq!(text.matches(attached).count(), 3, "{text}");
         assert!(text.contains("untrusted"), "{text}");
         assert!(
             text.contains("  - D4: "),

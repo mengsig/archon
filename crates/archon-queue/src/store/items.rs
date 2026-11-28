@@ -57,6 +57,9 @@ fn request_value(item: &QueueItem, asked: &Asked) -> serde_json::Value {
     if !item.stage_timeouts.is_empty() {
         value["stage_timeouts"] = serde_json::json!(item.stage_timeouts);
     }
+    if let Some(deadline) = &item.deadline {
+        value["deadline"] = serde_json::json!(deadline);
+    }
     if let Some(supersedes) = &item.supersedes {
         value["supersedes"] = serde_json::json!(supersedes);
     }

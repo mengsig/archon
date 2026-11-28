@@ -968,6 +968,15 @@ pub fn parse_stage_timeout(text: &str) -> Result<(String, u32), String> {
     }
 }
 
+/// `--timeout` as a positive age, such as 90m or 4h.
+fn parse_item_timeout(text: &str) -> Result<archon_core::age::Age, String> {
+    match archon_core::age::Age::parse(text) {
+        Ok(age) if age.secs() > 0 => Ok(age),
+        Ok(_) => Err(format!("{text:?}: a timeout is longer than zero")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// File inputs are decoded here; policy and pipeline validation belong to archond.
 #[derive(Debug, Args)]
 pub struct QueueAddArgs {
@@ -1018,6 +1027,13 @@ pub struct QueueAddArgs {
     /// A stage's timeout in minutes, as STAGE=MINUTES; repeat for several.
     #[arg(long, value_name = "STAGE=MINUTES", value_parser = parse_stage_timeout)]
     pub stage_timeout: Vec<(String, u32)>,
+    /// Wall limit for the whole item (RFC 3339): no stage agent runs past it,
+    /// and each is told it when it comes before the stage's own timeout.
+    #[arg(long, value_name = "RFC3339", conflicts_with = "timeout")]
+    pub deadline: Option<archon_core::Timestamp>,
+    /// The same wall limit as an age from now, such as 90m or 4h.
+    #[arg(long, value_name = "AGE", value_parser = parse_item_timeout)]
+    pub timeout: Option<archon_core::age::Age>,
     /// Review family: strict, standard or none; omitted uses daemon defaults.
     #[arg(long)]
     pub review: Option<archon_core::autonomy::ReviewLevel>,

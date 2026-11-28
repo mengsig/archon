@@ -12,6 +12,7 @@ use std::time::Duration;
 use archon_aether::AetherClient;
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::engine_login::EngineRefusal;
 use archon_core::error::ArchonError;
 use archon_core::mcp_tools::SERVER_NAME;
 use archon_core::notify::NotificationKind;
@@ -310,7 +311,7 @@ async fn keeps_failing(
     failures: u32,
     problem: &str,
 ) -> Result<(), ArchonError> {
-    assert_eq!(failures, HEALS_BEFORE_BLOCKER, "told once per streak");
+    assert!(failures >= HEALS_BEFORE_BLOCKER, "told after a streak");
     assert!(!problem.is_empty(), "the operator is told what failed");
     let most = REVIVAL_BACKOFF[REVIVAL_BACKOFF.len() - 1].as_secs() / 60;
     let text = format!(
@@ -355,10 +356,10 @@ async fn relink(ctx: &DaemonContext, failed: Backoff, now: Timestamp) -> Result<
     );
     match super::relink_orchestrator(ctx).await {
         Ok(relinked) => relinked_ok(ctx, relinked.as_ref(), failed.revivals).await,
-        Err(error) if error.is_store() => Err(error),
+        Err(refusal) if refusal.error.is_store() => Err(refusal.into_error()),
         // Losing Aether mid-restart says nothing about the restart.
-        Err(lost) if !ctx.aether.is_connected() => Err(lost),
-        Err(error) => relink_failed(ctx, &error, now).await,
+        Err(lost) if !ctx.aether.is_connected() => Err(lost.into_error()),
+        Err(refusal) => relink_failed(ctx, &refusal, now).await,
     }
 }
 
@@ -394,39 +395,49 @@ async fn relinked_ok(
     Ok(())
 }
 
+/// A restart for the tools that failed with `refusal`. One that held a
+/// provider was announced with that hold, so it brings no streak `Blocker`.
 async fn relink_failed(
     ctx: &DaemonContext,
-    error: &ArchonError,
+    refusal: &EngineRefusal,
     now: Timestamp,
 ) -> Result<(), ArchonError> {
+    let error = &refusal.error;
     assert!(!error.is_store(), "a store failure is not a failed restart");
     let counted = {
         let mut state = ctx.supervisor.mcp.lock().await;
         // Another path may have replaced the orchestrator meanwhile.
         if state.relink_pending {
-            state.failed_relinks = state.failed_relinks.revived(now);
+            let held = refusal.held.is_some();
+            state.failed_relinks = state.failed_relinks.revived_on(now, held);
             state.assert_consistent();
             let failed = state.failed_relinks;
-            Some((failed.revivals, failed.deferred_until(now)))
+            Some((failed, failed.deferred_until(now)))
         } else {
             None
         }
     };
-    let Some((failures, due)) = counted else {
+    let Some((failed, due)) = counted else {
         tracing::info!(%error, "restarting the orchestrator failed, but it was replaced meanwhile");
         return Ok(());
     };
+    let failures = failed.revivals;
     tracing::warn!(%error, failures, "restarting the orchestrator for Archon's tools failed");
     let text = format!(
         "The archon MCP server is ready, but restarting the orchestrator so it gets Archon's tools back failed ({error}).{}",
         retry_note(due)
     );
     feed::system(ctx, text).await?;
-    if failures == HEALS_BEFORE_BLOCKER {
+    if failed.owes_blocker(HEALS_BEFORE_BLOCKER) && refusal.held.is_none() {
         let problem = format!(
             "The archon MCP server is ready again, but Archon could not restart the orchestrator to give it Archon's tools back: {failures} restarts failed in a row (last: {error}). Until then the orchestrator has none of Archon's tools."
         );
         keeps_failing(ctx, failures, &problem).await?;
+        let mut state = ctx.supervisor.mcp.lock().await;
+        // Unless the streak ended while its blocker went out.
+        if state.failed_relinks.revivals >= failures {
+            state.failed_relinks = state.failed_relinks.told();
+        }
     }
     Ok(())
 }

@@ -471,3 +471,20 @@ pub(in crate::executor) fn attach(
     stage.structured = Some(Value::Object(structured));
     Ok(previous)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reviewer re-reviews by answering another reviewer's ID, never one
+    /// Archon gave its own finding, which reads as self-assigned.
+    #[test]
+    fn a_reviewer_answers_only_the_ids_of_other_reviewers() {
+        let ids = ["agt_first:1", "agt_first:2", "agt_second:1"].map(String::from);
+        let recorded = RecordedIds(ids.into());
+        let for_second: Vec<String> = recorded.for_reviewer("agt_second").into_iter().collect();
+        assert_eq!(for_second, ["agt_first:1", "agt_first:2"]);
+        assert_eq!(recorded.for_reviewer("agt_third").len(), 3);
+        assert!(RecordedIds::default().for_reviewer("agt_first").is_empty());
+    }
+}

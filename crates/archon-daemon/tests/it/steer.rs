@@ -254,10 +254,24 @@ async fn a_note_and_a_new_model_reach_the_running_agent_without_a_cancel() {
         "the new model runs now"
     );
     let messages = h.backend.messages();
-    assert_eq!(messages.len(), 1, "{messages:?}");
-    assert_eq!(messages[0].0, lead);
-    assert!(messages[0].1.contains(NOTE), "{}", messages[0].1);
-    assert!(messages[0].1.contains(REVIEW_MODEL), "{}", messages[0].1);
+    assert_eq!(
+        messages.len(),
+        2,
+        "the model notice, then the note: {messages:?}"
+    );
+    assert!(messages.iter().all(|(to, _)| *to == lead), "{messages:?}");
+    let notice = messages[0].clone();
+    assert!(notice.1.contains(REVIEW_MODEL), "{}", notice.1);
+    assert!(!notice.1.contains(NOTE), "the note is apart: {}", notice.1);
+    assert_eq!(h.backend.notes(), [notice], "the model notice is Archon's");
+    let relayed = h.backend.relayed();
+    assert_eq!(relayed.len(), 1, "{relayed:?}");
+    assert!(relayed[0].1.contains(NOTE), "{}", relayed[0].1);
+    assert!(
+        !relayed[0].1.contains(REVIEW_MODEL),
+        "Archon's words never ride under the operator's label: {}",
+        relayed[0].1
+    );
 
     let still = running(&h, "implement").await.remove(0);
     assert_eq!(still.id, working.id, "the same attempt goes on");
@@ -478,12 +492,15 @@ async fn a_patch_aether_refuses_is_reported_and_kept_for_the_next_agents() {
         "no turn ends for a refused patch"
     );
     let feed = h.notices(NotificationKind::Progress).await;
-    let told = feed
-        .iter()
-        .find(|n| n.contains("did not reach the running agent"));
+    let told = feed.iter().find(|n| n.contains("model was refused"));
     assert!(
-        told.is_some_and(|n| n.contains("model not allowed here")),
+        told.is_some_and(|n| n.contains("model not allowed here")
+            && n.contains("applies to the stage's next agents")),
         "{feed:?}"
+    );
+    assert!(
+        !feed.iter().any(|n| n.contains("did not reach")),
+        "a refused model is not reported as a steer that did not arrive: {feed:?}"
     );
     assert_eq!(h.kv(&format!("steer_owed:{}", working.id)).await, None);
     assert_eq!(running(&h, "implement").await[0].id, working.id);
@@ -1694,6 +1711,14 @@ async fn a_refused_deferred_model_still_tells_the_lead_its_note() {
         updates.iter().all(|(_, u)| u.choice.is_none()),
         "{updates:?}"
     );
+    let feed = h.notices(NotificationKind::Progress).await;
+    let told = feed.iter().find(|n| n.contains("model was refused"));
+    let told = told.expect("the refusal is reported");
+    assert!(!told.contains("did not reach"), "the note did: {told}");
+    assert!(
+        !told.contains("reached the agent"),
+        "nothing else of it: {told}"
+    );
     let owed = h.kv(&format!("steer_owed:{}", working.id)).await;
     assert_eq!(owed, None, "nothing is left owed");
 }
@@ -1733,47 +1758,92 @@ async fn a_model_aether_refuses_still_sends_the_steps_note_and_extension() {
         "{}",
         messages[0].1
     );
+    assert_eq!(h.backend.relayed(), messages, "the note is the operator's");
     assert!(h.backend.interrupts().is_empty(), "no turn ends");
     let feed = h.notices(NotificationKind::Progress).await;
     let told = feed.iter().find(|n| n.contains("model was refused"));
     let told = told.expect("the refusal is reported");
     assert!(
-        told.contains("note and deadline extension reached the agent"),
-        "{told}"
+        told.contains("Its deadline extension reached the agent"),
+        "the model step's own parts: {told}"
     );
     assert!(!told.contains("did not reach"), "{told}");
     assert_eq!(h.kv(&format!("steer_owed:{}", working.id)).await, None);
 }
 
+/// Marks the text of a steer owed before its author was recorded.
+const UNKNOWN_PROVENANCE: &str = "(queued before upgrade; provenance unknown)";
+
+/// Owe `steps`, as an archond before `relay` was kept wrote them, to `stage`,
+/// and have Aether refuse the model they ask for.
+async fn owe_legacy_refused(h: &Harness, stage: &StageRun, steps: serde_json::Value) -> String {
+    let owed = format!("steer_owed:{}", stage.id);
+    assert!(
+        steps
+            .as_array()
+            .is_some_and(|all| all.iter().all(|step| step.get("relay").is_none()))
+    );
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&owed, &steps.to_string())
+        .expect("kv");
+    h.backend.fail_next_update(ArchonError::Invalid(
+        "aether: model not allowed here".into(),
+    ));
+    owed
+}
+
 /// A model step owed before its note was split from the lead's message keeps
 /// the old delivery when refused: the lead's message is told and its turn ends.
+/// It names no author, so it goes as Archon's note, marked.
 #[tokio::test]
 async fn a_refused_model_step_owed_before_split_notes_tells_its_lead_message() {
     const LEAD: &str = "the lead message an older daemon owed";
     let h = harness().await;
     let (_item, working) = implementing(&h, "an owed legacy step").await;
-    let owed = format!("steer_owed:{}", working.id);
     let legacy = serde_json::json!([{
         "key": "legacy-step",
         "choice": choice(MODEL, Effort::Low),
         "interrupt": true,
         "lead": LEAD,
     }]);
-    h.ctx
-        .store
-        .lock()
-        .await
-        .kv_set(&owed, &legacy.to_string())
-        .expect("kv");
-    h.backend.fail_next_update(ArchonError::Invalid(
-        "aether: model not allowed here".into(),
-    ));
+    let owed = owe_legacy_refused(&h, &working, legacy).await;
 
     h.dispatch().await;
-    let messages = h.backend.messages();
-    assert_eq!(messages.len(), 1, "{messages:?}");
-    assert_eq!(messages[0], (agent(&working), LEAD.to_owned()));
+    let told = (agent(&working), format!("{UNKNOWN_PROVENANCE} {LEAD}"));
+    assert_eq!(h.backend.messages(), std::slice::from_ref(&told));
+    assert_eq!(h.backend.notes(), [told], "never the operator's");
+    assert!(h.backend.relayed().is_empty(), "{:?}", h.backend.relayed());
     assert_eq!(h.backend.interrupts(), [agent(&working)]);
+    assert_eq!(h.kv(&owed).await, None, "nothing is left owed");
+}
+
+/// A refused model step owed with its note split out, before `relay` was kept:
+/// the lead keeps its turn and hears that note alone, marked, as Archon's note.
+#[tokio::test]
+async fn a_refused_model_steps_legacy_note_goes_as_archons_note() {
+    const NOTE: &str = "the note an older daemon owed beside its model";
+    let h = harness().await;
+    let (_item, working) = implementing(&h, "an owed legacy note").await;
+    let legacy = serde_json::json!([{
+        "key": "legacy-note-step",
+        "choice": choice(MODEL, Effort::Low),
+        "interrupt": true,
+        "lead": "you now run on another model",
+        "note": {"note": NOTE},
+    }]);
+    let owed = owe_legacy_refused(&h, &working, legacy).await;
+
+    h.dispatch().await;
+    let told = (agent(&working), format!("{UNKNOWN_PROVENANCE} {NOTE}"));
+    assert_eq!(h.backend.notes(), [told], "marked once, as Archon's");
+    assert!(h.backend.relayed().is_empty(), "{:?}", h.backend.relayed());
+    assert!(
+        h.backend.interrupts().is_empty(),
+        "a refused step keeps the turn"
+    );
     assert_eq!(h.kv(&owed).await, None, "nothing is left owed");
 }
 
@@ -1786,4 +1856,141 @@ async fn enforce_budget(h: &Harness, stage: &StageRun) {
     spawn["request"]["aether_cost_budget"] = true.into();
     let mut store = h.ctx.store.lock().await;
     store.kv_set(&key, &spawn.to_string()).expect("kv");
+}
+
+/// The operator's note keeps its provenance: it reaches the lead and its
+/// helpers as the operator's relayed message, labelled as Archon's relay.
+#[tokio::test]
+async fn an_operator_note_is_relayed_as_the_operators_with_its_provenance() {
+    let h = harness().await;
+    let (item, working) = implementing(&h, "relayed").await;
+    let lead = agent(&working);
+    let helper = h.backend.delegate(&lead, MODEL);
+    steer(&h, &item.id, note(NOTE)).await.expect("steered");
+
+    assert!(h.backend.notes().is_empty(), "{:?}", h.backend.notes());
+    let mut relayed = h.backend.relayed();
+    relayed.sort();
+    let mut expected = vec![lead, helper];
+    expected.sort();
+    assert_eq!(
+        relayed.iter().map(|(to, _)| to.clone()).collect::<Vec<_>>(),
+        expected
+    );
+    for (_, text) in &relayed {
+        assert!(
+            text.starts_with("Archon relays the operator's steer:"),
+            "{text}"
+        );
+        assert!(text.contains(NOTE), "{text}");
+    }
+}
+
+/// An orchestrator's note and a model change alone are not the operator's
+/// words: each reaches the agents as Archon's note, never as a relay.
+#[tokio::test]
+async fn an_orchestrator_note_and_a_bare_model_steer_go_as_archons_notes() {
+    let h = harness().await;
+    let (item, working) = implementing(&h, "not the operator").await;
+    let lead = agent(&working);
+    let helper = h.backend.delegate(&lead, MODEL);
+    let by_orchestrator = Request::SteerItem {
+        item: item.id.clone(),
+        steer: note(NOTE),
+    };
+    h.orchestrator(by_orchestrator).await.expect("steered");
+    let retune = Steer {
+        model: Some(REVIEW_MODEL.parse().unwrap()),
+        effort: Some(Effort::Low),
+        ..Steer::default()
+    };
+    steer(&h, &item.id, retune).await.expect("steered");
+
+    assert!(h.backend.relayed().is_empty(), "{:?}", h.backend.relayed());
+    let notes = h.backend.notes();
+    assert_eq!(
+        notes.len(),
+        3,
+        "the note to both, the model to the lead: {notes:?}"
+    );
+    let told = |to: &AetherAgentId, starts: &str| {
+        notes
+            .iter()
+            .any(|(at, text)| at == to && text.starts_with(starts))
+    };
+    let from_orchestrator = "Archon steer from the orchestrator:";
+    assert!(
+        told(&lead, from_orchestrator) && told(&helper, from_orchestrator),
+        "{notes:?}"
+    );
+    assert!(
+        told(&lead, "Archon steer (operator): you now run on"),
+        "{notes:?}"
+    );
+}
+
+/// What an archond before `relay` was kept left owed to `stage`: its steps
+/// without `relay`.
+async fn as_owed_before_relay(h: &Harness, stage: &archon_core::id::StageRunId) {
+    let key = format!("steer_owed:{stage}");
+    let raw = h.kv(&key).await.expect("a steer is owed");
+    let mut steps: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    assert!(!steps.is_empty(), "something is owed");
+    for step in &mut steps {
+        let fields = step.as_object_mut().expect("a step");
+        assert!(
+            fields.remove("relay").is_some(),
+            "a step records its provenance"
+        );
+    }
+    let legacy = serde_json::to_string(&steps).unwrap();
+    h.ctx.store.lock().await.kv_set(&key, &legacy).unwrap();
+}
+
+/// A steer owed across an upgrade names no author, so even the operator's note
+/// goes as Archon's note, marked; a steer recorded after it is relayed as theirs.
+#[tokio::test]
+async fn a_steer_owed_before_the_upgrade_goes_as_archons_note() {
+    let h = harness().await;
+    let (item, working) = implementing(&h, "upgraded meanwhile").await;
+    let lead = agent(&working);
+    h.backend
+        .fail_next_message(ArchonError::Unavailable("aetherd is restarting".into()));
+    steer(&h, &item.id, note(NOTE))
+        .await
+        .expect("stored anyway");
+    as_owed_before_relay(&h, &working.id).await;
+    h.dispatch().await;
+    assert_eq!(h.kv(&format!("steer_owed:{}", working.id)).await, None);
+    let relayed = h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, text)| !text.contains(NOTE)),
+        "no authority without provenance: {relayed:?}"
+    );
+    let notes = h.backend.notes();
+    assert!(
+        notes.iter().any(|(to, text)| *to == lead
+            && text.starts_with(UNKNOWN_PROVENANCE)
+            && text.contains(NOTE)),
+        "{notes:?}"
+    );
+
+    let theirs = "Prefer the existing helper.";
+    steer(&h, &item.id, note(theirs)).await.expect("steered");
+    h.dispatch().await;
+    let relayed = h.backend.relayed();
+    assert!(
+        relayed
+            .iter()
+            .any(|(to, text)| *to == lead && text.contains(theirs)),
+        "a recorded operator steer is still theirs: {relayed:?}"
+    );
+    assert!(
+        h.backend
+            .notes()
+            .iter()
+            .all(|(_, text)| !text.contains(theirs)),
+        "{:?}",
+        h.backend.notes()
+    );
 }

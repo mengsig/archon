@@ -26,6 +26,7 @@ use archon_core::reference::ReferenceKind;
 use archon_core::repo::affected::{Affected, selects};
 use archon_core::repo::{Repo, RepoTiers};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun, StageState};
+use archon_core::steer::SteeredBy;
 use archon_pipeline::contract;
 use archon_pipeline::spec::MAX_TIMEOUT_MINUTES;
 use archon_pipeline::{PipelineSpec, SpawnPlan};
@@ -196,6 +197,18 @@ pub(crate) struct KeptAgent {
     /// once the agent was asked for the record (§6.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_record: Option<String>,
+    /// Notes steered in while it was parked, told after `message`, oldest first.
+    /// A hand-over stored before they were kept apart has them in `message`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<ParkedNote>,
+}
+
+/// A steer's note a kept agent missed while parked, with who wrote it: only the
+/// operator's goes as their relayed words, any other as Archon's note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ParkedNote {
+    pub by: SteeredBy,
+    pub text: String,
 }
 
 /// The branch a team slot's worker worktree must have checked out.

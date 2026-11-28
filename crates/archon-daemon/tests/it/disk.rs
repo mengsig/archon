@@ -7,6 +7,8 @@ use crate::common;
 
 use std::time::Instant;
 
+use archon_aether::AetherEvent;
+use archon_aether::events::EventKind;
 use archon_core::config::Config;
 use archon_core::error::ArchonError;
 use archon_core::notify::{FeedEntry, NotificationKind};
@@ -14,6 +16,7 @@ use archon_core::protocol::{DiskStatus, Reply, Request};
 use archon_core::queue::QueueState;
 use archon_core::run::{StageOutcome, StageState};
 use archon_daemon::disk::{FullCause, FullDisk};
+use archon_daemon::pump;
 use common::Harness;
 
 const GIB: u64 = 1 << 30;
@@ -358,6 +361,98 @@ async fn an_infrastructure_disk_full_failure_needs_no_free_space_check() {
             .any(|p| p.contains("once disk space is free (1 of 5)")),
         "{progress:?}"
     );
+}
+
+/// Aether's `kind` for the one running stage's agent, handled as its event stream delivers it.
+async fn deliver(h: &Harness, kind: EventKind) -> archon_core::run::StageRun {
+    let running = h.running().await;
+    assert_eq!(running.len(), 1, "one stage runs");
+    let stage = running.into_iter().next().unwrap();
+    let event = AetherEvent {
+        seq: 1,
+        at: archon_core::now(),
+        agent: stage.aether_agent.clone(),
+        task: stage.aether_task.clone(),
+        parent: None,
+        run: None,
+        kind,
+    };
+    pump::handle_fleet_event(&h.ctx, &event)
+        .await
+        .expect("handled");
+    stage
+}
+
+/// Every alert, progress line and the failed stage's error, none of which may show `secret`.
+async fn assert_never_shown(h: &Harness, item: &archon_core::id::QueueItemId, secret: &str) {
+    let mut shown = h.notices(NotificationKind::Blocker).await;
+    shown.extend(h.notices(NotificationKind::Progress).await);
+    shown.extend(system_lines(h).await);
+    if let StageState::Failed { error } = &h.stages(item).await[0].state {
+        shown.push(error.clone());
+    }
+    assert!(shown.len() > 1, "something was shown: {shown:?}");
+    assert!(shown.iter().all(|s| !s.contains(secret)), "{shown:?}");
+}
+
+/// An agent Aether failed on a full disk, in words no engine wrapped, holds
+/// for space; the words themselves are never shown.
+#[tokio::test]
+async fn an_unwrapped_disk_full_agent_failure_holds_and_shows_none_of_its_words() {
+    let h = Harness::with_config(without_low_disk_hold()).await;
+    let item = h.enqueue("agent's disk filled").await;
+    h.dispatch().await;
+    h.set_free_bytes(GIB / 2);
+    let error = "write failed: ENOSPC token=hunter2".into();
+    deliver(&h, EventKind::AgentFailed { error }).await;
+    h.dispatch().await;
+
+    let stages = h.stages(&item.id).await;
+    assert_eq!(stages.len(), 2, "a replacement is reserved");
+    assert_eq!(stages[1].state, StageState::Spawning, "held for space");
+    let progress = h.notices(NotificationKind::Progress).await;
+    assert!(
+        progress
+            .iter()
+            .any(|p| p.contains("once disk space is free (1 of 5)")),
+        "{progress:?}"
+    );
+    assert_never_shown(&h, &item.id, "hunter2").await;
+}
+
+/// A task Aether failed with an engine's wrapped disk-full words, on a full
+/// disk, waits for space and keeps its infra retry; its words are never shown.
+#[tokio::test]
+async fn a_wrapped_disk_full_task_failure_waits_for_space_and_keeps_its_infra_retry() {
+    let h = Harness::with_config(without_low_disk_hold()).await;
+    let item = h.enqueue("engine's disk filled mid-task").await;
+    h.dispatch().await;
+    h.set_free_bytes(GIB / 2);
+    let error =
+        "model error from claude-code/opus: Unknown: write: No space left on device token=hunter2";
+    let failed = EventKind::TaskFailed {
+        error: error.into(),
+        structured: None,
+    };
+    deliver(&h, failed).await;
+    h.dispatch().await;
+
+    let stages = h.stages(&item.id).await;
+    assert_eq!(stages.len(), 2, "a replacement is reserved");
+    assert_eq!(stages[1].state, StageState::Spawning, "held for space");
+    assert_eq!(h.backend.requests().len(), 1, "not issued while held");
+    assert_never_shown(&h, &item.id, "hunter2").await;
+
+    h.set_free_bytes(100 * GIB);
+    h.dispatch().await;
+    assert_eq!(h.backend.requests().len(), 2, "issued once space is back");
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "engine died".into(),
+        infra: true,
+    })
+    .await;
+    h.dispatch().await;
+    assert_eq!(h.running().await.len(), 1, "the infra retry was left");
 }
 
 /// A run cancelled while its replacement waits for disk space retires at

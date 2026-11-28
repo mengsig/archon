@@ -204,6 +204,7 @@ fn linked_status() -> archon_core::protocol::DaemonStatus {
         clarifications: Vec::new(),
         github_outbox: Vec::new(),
         github_outbox_pending: 0,
+        engine_holds: Vec::new(),
     }
 }
 

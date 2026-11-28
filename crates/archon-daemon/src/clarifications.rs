@@ -203,7 +203,7 @@ async fn deliver_assumption(
     );
     assert!(record.resolution.is_some());
     ctx.backend
-        .send_message(&record.agent, &text, &delivered)
+        .send_note(&record.agent, &text, &delivered)
         .await?;
     ctx.store.lock().await.kv_set(&delivered, "true")
 }

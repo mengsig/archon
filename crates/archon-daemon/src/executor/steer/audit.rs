@@ -4,7 +4,7 @@
 use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId};
-use archon_core::steer::{MAX_STEER_RECORDS, SteerRecord};
+use archon_core::steer::{MAX_STEER_RECORDS, SteerRecord, SteeredBy};
 use archon_queue::Store;
 
 /// `kv`: `steers:<item>` → the JSON list of [`SteerRecord`], oldest first.
@@ -64,18 +64,18 @@ pub(crate) fn history_update(
     Ok((key(item), serde_json::to_string(&all)?))
 }
 
-/// The notes steered into `item` after `since`, oldest first: what an agent
-/// that was not working then has not been told.
+/// The notes steered into `item` after `since` and who steered each, oldest
+/// first: what an agent that was not working then has not been told.
 pub(crate) fn notes_since(
     store: &Store,
     item: &QueueItemId,
     since: Timestamp,
-) -> Result<Vec<String>, ArchonError> {
-    let notes: Vec<String> = records(store, item)?
+) -> Result<Vec<(SteeredBy, String)>, ArchonError> {
+    let notes: Vec<(SteeredBy, String)> = records(store, item)?
         .into_iter()
         .filter(|record| record.at > since)
-        .filter_map(|record| record.note)
+        .filter_map(|record| record.note.map(|note| (record.by, note)))
         .collect();
-    assert!(notes.iter().all(|note| !note.trim().is_empty()));
+    assert!(notes.iter().all(|(_, note)| !note.trim().is_empty()));
     Ok(notes)
 }

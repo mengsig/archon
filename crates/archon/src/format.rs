@@ -211,6 +211,9 @@ fn link_lines(out: &mut String, status: &DaemonStatus, verbose: bool) {
     if unlisted > 0 {
         let _ = writeln!(out, "github outbox: {unlisted} more not confirmed posted");
     }
+    for hold in &status.engine_holds {
+        let _ = writeln!(out, "paused: {}", sanitize_line(&hold.describe()));
+    }
     if let Some(host) = &status.host_load {
         let _ = writeln!(out, "host: {}", host_load_line(host));
     }
@@ -1069,6 +1072,7 @@ pub(crate) mod tests {
             clarifications: Vec::new(),
             github_outbox: Vec::new(),
             github_outbox_pending: 0,
+            engine_holds: Vec::new(),
         }
     }
 

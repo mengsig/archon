@@ -684,9 +684,10 @@ async fn a_lead_hung_in_a_tool_call_is_woken_once_then_its_stage_retried() {
         vec![agent.clone()],
         "mail it never read is no progress; the lead alone is interrupted"
     );
+    // Archon's note, never a message labelled an operator instruction.
     let notes: Vec<String> = h
         .backend
-        .messages()
+        .notes()
         .into_iter()
         .filter(|(to, text)| {
             *to == agent && text.contains("hung for 21 min and was interrupted; continue")

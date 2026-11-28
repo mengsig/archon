@@ -13,7 +13,7 @@ use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::blockers::open_blockers;
+use super::blockers::open_blockers_at;
 use super::rounds::{load_from, same_commit};
 use crate::worktree;
 pub(super) use previous::prior_findings;
@@ -138,8 +138,8 @@ impl Recorded {
     }
 }
 
-/// The blocking finding IDs open before `reviewer`, judged by [`open_blockers`] as the
-/// list the lead is handed is: its earlier attempts' `prior` findings and the `reports` of
+/// The blocking finding IDs open before `reviewer`, judged by [`open_blockers_at`] as
+/// the list the lead is handed is: its earlier attempts' `prior` findings and the `reports` of
 /// each reviewer Aether created before it, or no longer lists, resolved by commit ancestry.
 /// None, settling nothing, when the branch cannot be read.
 fn blockers_before(
@@ -169,9 +169,10 @@ fn blockers_before(
         return BTreeSet::new();
     }
     let judged = worktree::commit_id(workspace, "HEAD").and_then(|head| {
-        // `open_blockers` lists blockers even with no `HEAD` to judge their resolution by.
-        head.ok_or_else(|| ArchonError::Invalid("the branch has no readable HEAD".into()))?;
-        open_blockers(workspace, &earlier, prior)
+        // One read of `HEAD` decides both: with none, blockers are still listed, unjudged.
+        let head =
+            head.ok_or_else(|| ArchonError::Invalid("the branch has no readable HEAD".into()))?;
+        open_blockers_at(workspace, Some(&head), &earlier, prior)
     });
     match judged {
         Ok(open) => open.into_iter().map(|(id, _)| id).collect(),

@@ -51,8 +51,23 @@ pub(super) fn open_blockers<'r>(
     reports: &'r [Report],
     prior: &'r [Finding],
 ) -> Result<Vec<(String, &'r str)>, ArchonError> {
+    let branch = worktree::commit_id(workspace, "HEAD")?;
+    open_blockers_at(workspace, branch.as_deref(), reports, prior)
+}
+
+/// [`open_blockers`] judged at `branch`, the commit the caller read `HEAD` as.
+pub(super) fn open_blockers_at<'r>(
+    workspace: &Path,
+    branch: Option<&str>,
+    reports: &'r [Report],
+    prior: &'r [Finding],
+) -> Result<Vec<(String, &'r str)>, ArchonError> {
+    assert!(
+        branch.is_none_or(|id| !id.is_empty()),
+        "a branch commit has an ID"
+    );
     let mut history = History::new(workspace);
-    let reads = place(workspace, &mut history, reports)?;
+    let reads = place(workspace, &mut history, branch, reports)?;
     let mut open: BTreeMap<String, &'r str> = BTreeMap::new();
     for fail in reads.iter().filter(|read| !read.pass) {
         let origin = fail.head.as_deref().map_or(Origin::Superseded, Origin::At);
@@ -83,16 +98,16 @@ pub(super) fn open_blockers<'r>(
 fn place<'r>(
     workspace: &Path,
     history: &mut impl Ancestry,
+    branch: Option<&str>,
     reports: &'r [Report],
 ) -> Result<Vec<Read<'r>>, ArchonError> {
-    let branch = worktree::commit_id(workspace, "HEAD")?;
     let mut reads = Vec::with_capacity(reports.len());
     for report in reports {
         let (Some(pass), Some(named)) = (report.pass, report.head.as_deref()) else {
             continue;
         };
         let mut head = worktree::commit_id(workspace, named)?;
-        if let (Some(at), Some(branch)) = (&head, &branch)
+        if let (Some(at), Some(branch)) = (&head, branch)
             && !history.holds(at, branch)?
         {
             head = None;

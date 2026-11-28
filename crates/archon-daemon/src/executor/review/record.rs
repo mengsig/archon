@@ -1,6 +1,7 @@
 mod previous;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
@@ -12,6 +13,7 @@ use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::blockers::open_blockers;
 use super::rounds::{load_from, same_commit};
 pub(super) use previous::prior_findings;
 pub(in crate::executor) use previous::prior_handoff;
@@ -87,18 +89,18 @@ impl Report {
     }
 }
 
-/// What `stage`'s review has on record: its attempt's tally of reports and its
-/// earlier attempts' findings, read to name the blockers open before each reviewer.
+/// What a stage's review has on record: its workspace, its attempt's tally of reports and
+/// its earlier attempts' findings, read to name the blockers open before each reviewer.
 /// `None` when that record cannot be read: then no blocker is settled.
-pub(super) struct Recorded(Option<(StageRun, Vec<Report>, Vec<Finding>)>);
+pub(super) struct Recorded(Option<(PathBuf, Vec<Report>, Vec<Finding>)>);
 
 impl Recorded {
     /// The record of `stage`'s review; one that cannot be read settles nothing,
     /// so every reviewer's pass is read as it was before any blocker settled.
     pub fn load(store: &Store, stage: &StageRun) -> Self {
         let read = load_from(store, &stage.id).and_then(|tally| {
-            let prior = prior_findings(store, stage)?;
-            Ok((stage.clone(), tally.reports, prior))
+            let workspace = store.run(&stage.run)?.workspace;
+            Ok((workspace, tally.reports, prior_findings(store, stage)?))
         });
         match read {
             Ok(record) => Self(Some(record)),
@@ -109,21 +111,38 @@ impl Recorded {
         }
     }
 
+    /// A record as a test states it.
+    #[cfg(test)]
+    pub fn of(workspace: &Path, reports: &[Report], prior: &[Finding]) -> Self {
+        Self(Some((workspace.into(), reports.to_vec(), prior.to_vec())))
+    }
+
     /// [`blockers_before`] `reviewer`, among the lead's children `beneath`.
     pub fn blockers_before(&self, beneath: &[Descendant], reviewer: &str) -> BTreeSet<String> {
-        let Some((stage, reports, prior)) = &self.0 else {
+        let reports = self.0.as_ref().map_or(&[][..], |(_, reports, _)| reports);
+        self.blockers_among(reports, beneath, reviewer)
+    }
+
+    /// [`Self::blockers_before`], from a tally's `reports` in hand rather than as stored.
+    pub fn blockers_among(
+        &self,
+        reports: &[Report],
+        beneath: &[Descendant],
+        reviewer: &str,
+    ) -> BTreeSet<String> {
+        let Some((workspace, _, prior)) = &self.0 else {
             return BTreeSet::new();
         };
-        blockers_before(stage, (reports, prior), beneath, reviewer)
+        blockers_before(workspace, (reports, prior), beneath, reviewer)
     }
 }
 
-/// The blocking finding IDs still open in `stage`'s review before `reviewer`, as the
-/// review's own rounds record them: its earlier attempts' `prior` findings and the
-/// `reports` of each reviewer Aether created before it, or no longer lists, less
-/// those the rounds record as resolved. These are the IDs it was handed to verify.
-pub(super) fn blockers_before(
-    stage: &StageRun,
+/// The blocking finding IDs open before `reviewer`, judged by [`open_blockers`] as the
+/// list the lead is handed is: its earlier attempts' `prior` findings and the `reports` of
+/// each reviewer Aether created before it, or no longer lists, resolved by commit ancestry.
+/// None, settling nothing, when the branch cannot be read.
+fn blockers_before(
+    workspace: &Path,
     (reports, prior): (&[Report], &[Finding]),
     beneath: &[Descendant],
     reviewer: &str,
@@ -131,7 +150,7 @@ pub(super) fn blockers_before(
     assert!(!reviewer.is_empty(), "a reviewer names its agent");
     let place = |agent: &str| beneath.iter().position(|d| d.agent.as_str() == agent);
     let own = place(reviewer);
-    let mut earlier: Vec<Report> = reports
+    let earlier: Vec<Report> = reports
         .iter()
         .filter(|report| report.agent != reviewer)
         .filter(|report| match (place(&report.agent), own) {
@@ -145,17 +164,16 @@ pub(super) fn blockers_before(
         earlier.iter().all(|report| report.agent != reviewer),
         "a reviewer's own report is never earlier"
     );
-    // The order the review's rounds are recorded in, when Aether lists them all.
-    if earlier.iter().all(|report| place(&report.agent).is_some()) {
-        earlier.sort_by_key(|report| place(&report.agent));
+    if earlier.is_empty() && !prior.iter().any(|f| f.blocking && f.is_open()) {
+        return BTreeSet::new();
     }
-    let rounds = Rounds::new(stage, &earlier, prior.to_vec(), 1);
-    rounds
-        .findings
-        .values()
-        .filter(|finding| finding.blocking && finding.is_open())
-        .map(|finding| finding.id.clone())
-        .collect()
+    match open_blockers(workspace, &earlier, prior) {
+        Ok(open) => open.into_iter().map(|(id, _)| id).collect(),
+        Err(error) => {
+            tracing::warn!(%reviewer, %error, "open blockers unreadable: no blocker mention is settled");
+            BTreeSet::new()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

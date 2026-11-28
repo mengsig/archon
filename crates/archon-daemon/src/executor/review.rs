@@ -1298,7 +1298,9 @@ mod tests {
     use archon_core::aether_ids::AetherTaskId;
     use archon_core::id::PipelineRunId;
     use archon_core::model::ModelRef;
+    use std::path::Path;
 
+    use super::coverage::tests::{commit, git};
     use super::*;
 
     fn agent(id: &str) -> AetherAgentId {
@@ -1429,52 +1431,88 @@ mod tests {
         }
     }
 
-    /// The blockers a reviewer must resolve by ID are those the review's own record
-    /// held open before it: an earlier attempt's, and earlier-created reviewers' not
-    /// since resolved; never its own, a later reviewer's or a follow-up.
+    /// The blockers a reviewer must resolve by ID are those open before it as the lead's
+    /// handed list judges them: an earlier attempt's, and earlier-created reviewers' not
+    /// resolved by a read past them; never its own, a later reviewer's or a follow-up.
     #[test]
     fn a_reviewer_s_earlier_blockers_are_those_still_open_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        git(&repo, &["init", "-q", "--initial-branch=run"]);
+        let first = commit(&repo, "first.txt");
+        git(&repo, &["checkout", "-q", "-b", "aside"]);
+        let aside = commit(&repo, "aside.txt");
+        git(&repo, &["checkout", "-q", "run"]);
+        let (second, third) = (commit(&repo, "second.txt"), commit(&repo, "third.txt"));
+        let fails = |head: &str| {
+            report(
+                "agt_r1",
+                head,
+                &[("auth bypass", true), ("rename", false)],
+                &[],
+            )
+        };
+        let reports = |resolving_at: &str| {
+            [
+                fails(&first),
+                report("agt_r2", resolving_at, &[], &["agt_r1:1", "agt_old:1"]),
+                report("agt_r3", &third, &[("later", true)], &[]),
+            ]
+        };
+        let prior = prior_findings();
+        // A pass off the branch, or at the failed head, reads past nothing.
+        for head in [&aside, &first] {
+            let open = open_before(&repo, &reports(head), &prior, "agt_r3");
+            let expected: &[&str] = match head == &aside {
+                true => &["agt_old:1", "agt_r1:1"],
+                false => &["agt_r1:1"],
+            };
+            assert_eq!(open, expected, "{head}");
+        }
+        let past = reports(&second);
+        assert!(open_before(&repo, &past, &prior, "agt_r3").is_empty());
+        assert_eq!(
+            open_before(&repo, &past, &prior, "agt_r2"),
+            ["agt_old:1", "agt_r1:1"]
+        );
+        assert_eq!(open_before(&repo, &past, &prior, "agt_r1"), ["agt_old:1"]);
+        // One Aether no longer lists may follow any of them: every other report counts.
+        assert_eq!(open_before(&repo, &past, &prior, "agt_gone"), ["agt_r3:1"]);
+        assert!(
+            open_before(&repo, &[], &[], "agt_r1").is_empty(),
+            "a first review"
+        );
+        let unreadable = open_before(&repo.join("missing"), &past, &prior, "agt_r2");
+        assert!(
+            unreadable.is_empty(),
+            "an unreadable branch settles nothing"
+        );
+    }
+
+    /// [`record::Recorded`]'s answer for `reviewer` among four reviewers of one lead.
+    fn open_before(
+        workspace: &Path,
+        reports: &[record::Report],
+        prior: &[record::Finding],
+        reviewer: &str,
+    ) -> Vec<String> {
         use DescendantState::Completed;
-        let stage = attempt(&PipelineRunId::new(), 2, "agt_lead");
         let beneath =
             ["agt_r1", "agt_r2", "agt_r3", "agt_r4"].map(|id| child(id, "agt_lead", Completed));
-        let prior: Vec<record::Finding> = serde_json::from_value(serde_json::json!([
+        let recorded = record::Recorded::of(workspace, reports, prior);
+        let open = recorded.blockers_before(&beneath, reviewer);
+        open.into_iter().collect()
+    }
+
+    /// An earlier attempt's open blocker and its resolved one.
+    fn prior_findings() -> Vec<record::Finding> {
+        serde_json::from_value(serde_json::json!([
             {"id": "agt_old:1", "description": "leak", "blocking": true,
              "found_in": {"stage": "s", "number": 1}, "resolved_in": null},
             {"id": "agt_old:2", "description": "race", "blocking": true,
              "found_in": {"stage": "s", "number": 1}, "resolved_in": {"stage": "s", "number": 2}},
         ]))
-        .unwrap();
-        let reports = [
-            report(
-                "agt_r1",
-                "aaaaaaa",
-                &[("auth bypass", true), ("rename", false)],
-                &[],
-            ),
-            report("agt_r2", "bbbbbbb", &[("overflow", true)], &["agt_r1:1"]),
-            report("agt_r3", "ccccccc", &[("own", true)], &[]),
-            report("agt_r4", "ddddddd", &[("later", true)], &[]),
-        ];
-        let before = |reviewer| {
-            let ids = record::blockers_before(&stage, (&reports, &prior), &beneath, reviewer);
-            ids.into_iter().collect::<Vec<_>>()
-        };
-        assert_eq!(before("agt_r1"), ["agt_old:1"]);
-        // An earlier attempt's reviewer read again owes even its own open blocker.
-        assert_eq!(
-            before("agt_old"),
-            ["agt_old:1", "agt_r2:1", "agt_r3:1", "agt_r4:1"]
-        );
-        assert_eq!(before("agt_r2"), ["agt_old:1", "agt_r1:1"]);
-        assert_eq!(before("agt_r3"), ["agt_old:1", "agt_r2:1"]);
-        // One Aether no longer lists may follow any of them: every other report counts.
-        assert_eq!(
-            before("agt_gone"),
-            ["agt_old:1", "agt_r2:1", "agt_r3:1", "agt_r4:1"]
-        );
-        let first = record::blockers_before(&stage, (&[], &[]), &beneath, "agt_r1");
-        assert!(first.is_empty(), "a first review settles nothing");
+        .unwrap()
     }
 
     /// A kept agent's earlier attempt delegated too, so no earlier reviewer

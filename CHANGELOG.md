@@ -8,12 +8,13 @@
   a pass even when its prose names them (`Verdict: PASS. The blocker was
   fixed.`), not refused as a disputed pass. It settles them when its
   `verdict` is `pass`, it lists no finding but `"blocking": false` ones, and
-  its `resolved_findings` names every blocking finding ID the review's own
-  record held open before it; unknown IDs count for nothing. Only the words
-  `blocker`, `blockers` and `blocking` stop disputing it: every other check of
-  the prose reads as before (`(risk high)`, `No open issues were
-  investigated`, a `FAIL` line). With no open blocker on record, or a record
-  that cannot be read, the prose is read as before.
+  its `resolved_findings` names every blocking finding ID open before it,
+  judged by commit ancestry as the list the lead is handed is; unknown IDs
+  count for nothing. Only the words `blocker`, `blockers` and `blocking` stop
+  disputing it: every other check of the prose reads as before (`(risk
+  high)`, `No open issues were investigated`, a `FAIL` line). With no open
+  blocker, or a record or branch that cannot be read, the prose is read as
+  before.
 
 ## 1.6.7
 

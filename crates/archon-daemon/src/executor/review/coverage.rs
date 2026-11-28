@@ -1026,7 +1026,7 @@ fn short(commit: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::executor::review) mod tests {
     use super::*;
 
     /// A straight history `c1`..`c9`: each commit follows the one before.
@@ -1605,14 +1605,14 @@ mod tests {
     }
 
     /// Git in `dir` with no config but the repository's own and a throwaway identity.
-    fn git(dir: &Path, args: &[&str]) -> String {
+    pub(in crate::executor::review) fn git(dir: &Path, args: &[&str]) -> String {
         let who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
         let git = worktree::daemon_git::DaemonGit::sealed_in(dir).args(who);
         git.args(args.iter().copied()).text().unwrap()
     }
 
     /// Commit `file` in `dir`; the new commit.
-    fn commit(dir: &Path, file: &str) -> String {
+    pub(in crate::executor::review) fn commit(dir: &Path, file: &str) -> String {
         std::fs::write(dir.join(file), file).unwrap();
         git(dir, &["add", file]);
         git(dir, &["commit", "-q", "-m", file]);

@@ -285,24 +285,15 @@ async fn update_reports(
         .filter(|c| !tally.has_read(&c.agent) || tally.owes_reread(&c.agent))
         .collect();
     let changed = recovered || !unread.is_empty();
-    let prior = match unread.is_empty() {
-        true => Ok(Vec::new()),
-        false => record::prior_findings(&*ctx.store.lock().await, stage),
+    let recorded = match unread.is_empty() {
+        true => None,
+        false => Some(record::Recorded::load(&*ctx.store.lock().await, stage)),
     };
-    if let Err(error) = &prior {
-        tracing::warn!(stage = %stage.id, %error, "earlier review record unreadable: no blocker mention is settled");
-    }
     for child in unread {
         // The tally in hand, not the stored one: it holds the reports read just now.
-        let earlier = match &prior {
-            Ok(prior) => record::blockers_before(
-                stage,
-                (&tally.reports, prior),
-                beneath,
-                child.agent.as_str(),
-            ),
-            Err(_) => BTreeSet::new(),
-        };
+        let earlier = recorded.as_ref().map_or_else(BTreeSet::new, |recorded| {
+            recorded.blockers_among(&tally.reports, beneath, child.agent.as_str())
+        });
         // Unreadable yet: no child is skipped, so the event or settle is retried.
         let verdict = verdict_of(ctx, child, &earlier).await?;
         if let Some(verdict) = &verdict

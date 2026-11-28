@@ -1363,6 +1363,8 @@ struct StoredTally {
     #[serde(default)]
     lead_wait_head: Option<ReadCommit>,
     #[serde(default)]
+    confirm_sent: Option<crate::Timestamp>,
+    #[serde(default)]
     confirmed: bool,
 }
 

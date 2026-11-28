@@ -410,3 +410,57 @@ async fn a_delayed_retry_released_early_counts_its_window_from_its_start() {
         "the warning counts the contract's window"
     );
 }
+
+/// The minutes a contract's deadline section says the agent has from its start.
+fn contract_minutes(told: &str) -> u32 {
+    let (head, _) = told
+        .split_once(" minutes after your start")
+        .expect("the deadline section states the window");
+    let digits = head.rsplit(' ').next().expect("a number before it");
+    digits.parse().expect("whole minutes")
+}
+
+/// A stage-bound delayed retry released by its engine is given back the time
+/// it waited, and warned from the same window its contract states.
+#[tokio::test]
+async fn a_stage_bound_release_warns_from_the_window_its_contract_states() {
+    let h = Harness::new().await;
+    h.ctx
+        .engines
+        .report(ENGINE, LOGIN, std::time::Instant::now());
+    h.backend.log_out(ENGINE, "claude-code is not logged in");
+    let item_deadline = archon_core::now() + chrono::Duration::hours(10);
+    enqueued_by(&h, "stage-bound hold", item_deadline).await;
+    h.dispatch().await;
+    let not_before = archon_core::now() + chrono::Duration::minutes(5);
+    // Exactly 60 minutes from its start, so a second's wait makes it 61, with a larger reserve.
+    let reserved = not_before + chrono::Duration::minutes(60);
+    let key = {
+        let mut store = h.ctx.store.lock().await;
+        let stages = store.live_stage_runs().expect("live stages");
+        let key = format!("spawn_request:{}", stages[0].id);
+        let raw = store.kv_get(&key).expect("kv").expect("stored spawn");
+        let mut spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        spawn["not_before"] = serde_json::to_value(not_before).expect("timestamp");
+        spawn["request"]["deadline"] = serde_json::to_value(reserved).expect("timestamp");
+        spawn["timeout_minutes"] = serde_json::json!(60);
+        store.kv_set(&key, &spawn.to_string()).expect("kv set");
+        key
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    h.backend.log_in(ENGINE);
+    h.dispatch().await;
+
+    let raw = h.kv(&key).await.expect("stored spawn");
+    let spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let moved: Timestamp =
+        serde_json::from_value(spawn["request"]["deadline"].clone()).expect("a deadline");
+    assert!(moved > reserved, "the hold's wait is given back");
+    assert!(moved <= item_deadline, "never past the item's deadline");
+    let told = spawn["request"]["instructions"].as_str().expect("text");
+    assert_eq!(contract_minutes(told), 61, "{told}");
+    assert_eq!(
+        spawn["timeout_minutes"], 61,
+        "the warning counts the contract's window"
+    );
+}

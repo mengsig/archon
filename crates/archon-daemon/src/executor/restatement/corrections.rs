@@ -11,6 +11,7 @@ use archon_pipeline::review::Claim;
 use archon_pipeline::{Refusal, Remedy};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::Attempt;
 use crate::context::DaemonContext;
@@ -37,17 +38,20 @@ struct AtHead {
 }
 
 impl Corrections {
-    /// Why a record of `head` claiming `claim` is refused whatever else it holds.
+    /// Why a record of `head` claiming `claim` ([`claimed`]) is refused whatever else it holds.
     pub(super) fn bars(&self, head: &str, claim: Option<Claim>) -> Option<String> {
         assert!(!head.is_empty(), "a record is of a head");
         let at = self.heads.get(head)?;
         if at.spent.is_some() {
             return at.spent.clone();
         }
-        let (was, now) = at.claim.zip(claim)?;
-        (now > was).then(|| {
+        let was = at.claim?;
+        // A record claiming nothing drops a refused fail, though not a pass.
+        let lenient = claim.map_or(was == Claim::Fail, |now| now > was);
+        lenient.then(|| {
+            let now = claim.map_or_else(|| "nothing".to_owned(), |now| format!("{now:?}"));
             format!(
-                "{REVIEW_NOT_ON_RECORD}: `review.verdict` claims {now:?}, but a refused record \
+                "{REVIEW_NOT_ON_RECORD}: `review.verdict` claims {now}, but a refused record \
                  of head {} claimed {was:?}, and a correction never changes the verdict. \
                  Expected: the same verdict, or a new commit with the fix and its review",
                 short(head)
@@ -94,6 +98,15 @@ impl Corrections {
     fn any_spent(&self) -> Option<&str> {
         self.heads.values().find_map(|at| at.spent.as_deref())
     }
+}
+
+/// What a submitted record claims of the review; a `no_change` one claims nothing,
+/// as the gate reads no review of it.
+pub(super) fn claimed(structured: Option<&Value>) -> Option<Claim> {
+    if archon_pipeline::ship::no_change_reason(structured).is_some() {
+        return None;
+    }
+    Claim::of(structured)
 }
 
 fn short(head: &str) -> &str {
@@ -149,7 +162,7 @@ pub(in crate::executor) async fn bound(
         return Ok(outcome);
     };
     let barred = match head_of(&run.workspace).await {
-        Ok(head) => state.bars(&head, Claim::of(structured.as_ref())),
+        Ok(head) => state.bars(&head, claimed(structured.as_ref())),
         // Nothing to compare with: what the cap already refused stays refused.
         Err(error) => state.any_spent().map(|why| format!("{why} ({error})")),
     };
@@ -219,6 +232,8 @@ mod tests {
         }
         assert_eq!(failed.bars(HEAD, Some(Claim::Fail)), None);
         assert_eq!(failed.bars(NEXT, Some(Claim::Pass)), None);
+        let why = failed.bars(HEAD, None).expect("a dropped fail");
+        assert!(why.contains("claims nothing"), "{why}");
         // Neither a later submission nor one claiming nothing forgets the fail.
         let (later, _) = Corrections::refuse(Some(&failed), HEAD, None, malformed());
         assert!(later.bars(HEAD, Some(Claim::Pass)).is_some());
@@ -228,5 +243,16 @@ mod tests {
         let (passed, _) = refused(None, Claim::Pass);
         assert!(passed.bars(HEAD, Some(Claim::Skipped)).is_some());
         assert_eq!(passed.bars(HEAD, Some(Claim::Fail)), None);
+        assert_eq!(passed.bars(HEAD, None), None, "nothing left to ship");
+    }
+
+    #[test]
+    fn a_no_change_record_claims_nothing_of_the_review() {
+        let review = serde_json::json!({"verdict": "fail"});
+        let reviewed = serde_json::json!({"review": review});
+        assert_eq!(claimed(Some(&reviewed)), Some(Claim::Fail));
+        let unchanged = serde_json::json!({"no_change": {"reason": "done"}, "review": review});
+        assert_eq!(claimed(Some(&unchanged)), None);
+        assert_eq!(claimed(None), None);
     }
 }

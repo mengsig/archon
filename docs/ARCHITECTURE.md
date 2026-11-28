@@ -3239,8 +3239,10 @@ by stage attempt and branch head in the store's `record_corrections:` key, and
 infers nothing from a refusal's words: past two corrections the
 refusal is final, and settlement fails a completion still at that head with
 it, as it does one whose review claims more than a refused record of that
-head did. The key is dropped with the attempt. Settlement offers no
-correction of its own: the repair turn above is unchanged. A resumed
+head did, or nothing (a `no_change` record) after a refused `fail`. The key is
+dropped with the attempt. Settlement offers no correction of its own: replies
+settled as sent and failed ones never reach the cap, and the repair turn above
+is unchanged. A resumed
 agent's reply that goes on after its record block is its summary whole, so
 its lines are read where they stand in its Markdown. A stage that owes no record
 is judged as before. A run failed on a second broken record may still get

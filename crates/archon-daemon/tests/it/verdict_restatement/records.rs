@@ -468,3 +468,55 @@ async fn a_correction_never_turns_a_failed_review_into_a_pass() {
     };
     assert!(error.contains("never changes the verdict"), "{error}");
 }
+
+#[tokio::test]
+async fn a_correction_never_drops_a_failed_review_by_claiming_no_change() {
+    for failed_first in [false, true] {
+        let h = Harness::new().await;
+        let item = adaptive_item(&h).await;
+        let lead = only_running(&h, "build").await;
+        if failed_first {
+            let failed = json!({"review": {"verdict": "fail", "reviewers": []}});
+            refusal(precheck(&h, &lead, failed).await);
+        }
+        let unchanged = json!({"no_change": {"reason": "already done"}});
+        let answered = precheck(&h, &lead, unchanged.clone()).await;
+        if failed_first {
+            let why = refusal(answered);
+            assert!(why.contains("claims nothing"), "{why}");
+        } else {
+            assert!(matches!(answered, Ok(Reply::Ok)), "{answered:?}");
+        }
+        settle(&h, SUMMARY, unchanged).await;
+        match h.run(&item.id).await.state {
+            RunState::Failed { error, .. } if failed_first => {
+                assert!(error.contains("never changes the verdict"), "{error}");
+            }
+            state => assert!(!failed_first, "the fail stands: {state:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_tree_beside_a_held_review_is_a_counted_correction() {
+    let h = Harness::new().await;
+    let (item, lead, proposed) = reviewed_lead(&h).await;
+    let workspace = h.run(&item.id).await.workspace;
+    let mut wrong = proposed.clone();
+    wrong["tree"] = git(&workspace, &["rev-parse", "HEAD~1^{tree}"]).into();
+    let told = refusal(precheck(&h, &lead, wrong).await);
+    assert!(told.contains("the ship record names tree"), "{told}");
+    let right = proposed["tree"].as_str().expect("a recorded tree");
+    assert!(told.contains(right), "{told}");
+    assert!(told.contains("2 correction(s) left"), "{told}");
+
+    assert!(matches!(
+        precheck(&h, &lead, proposed.clone()).await,
+        Ok(Reply::Ok)
+    ));
+    settle(&h, SUMMARY, proposed).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+}

@@ -87,6 +87,9 @@ enum Checked {
     /// read from this fork.
     Held(Held, String, Option<String>),
     Refused(String),
+    /// The passes hold, but the ship record names another tree than the head's:
+    /// rewriting the record answers that.
+    Misrecorded(String),
     /// A named delta read needs an anchor, and the earlier reviewers were not
     /// read: why it is refused if none anchors it.
     Unanchored(String),
@@ -219,29 +222,37 @@ async fn reviewers(
         (owed, &carried),
         shipped,
     );
+    let lead = (lead, beneath.as_slice());
     let checked = checked.await?;
+    conclude(ctx, lead, &carried, chosen, checked).await
+}
+
+/// The finding the check of `lead`'s `chosen` reviewers comes to.
+async fn conclude(
+    ctx: &DaemonContext,
+    (lead, beneath): (&AetherAgentId, &[Descendant]),
+    carried: &Carried,
+    chosen: Chosen<'_>,
+    checked: Checked,
+) -> Result<Finding, ArchonError> {
     let Chosen {
         picked,
         verdicts,
         corrections,
     } = chosen;
+    assert_eq!(picked.len(), verdicts.len(), "one verdict per reviewer");
     Ok(match checked {
         Checked::Held(held, head, fork) => {
-            let found = found(
-                ctx,
-                (&picked, &carried),
-                (held, head),
-                verdicts,
-                corrections,
-            )
-            .await?;
+            assert!(is_commit_id(&head), "the passes are held to a commit");
+            let found = found(ctx, (&picked, carried), (held, head), verdicts, corrections).await?;
             Ok(Found { fork, ..found })
         }
         Checked::Refused(why) if !corrections.is_empty() => Err(Refusal::work(format!(
             "{why} ({})",
-            lead_children(&beneath, lead)
+            lead_children(beneath, lead)
         ))),
         Checked::Refused(why) => Err(Refusal::work(why)),
+        Checked::Misrecorded(why) => Err(Refusal::new(why, Remedy::Rewrite)),
         Checked::Unanchored(_) => unreachable!("the earlier reviewers were read"),
     })
 }
@@ -1166,7 +1177,12 @@ fn on_branch(
     if let Some(tree) = expect.shipped
         && let Err(why) = coverage::holds_tree(workspace, &head, tree)?
     {
-        return Ok(Checked::Refused(why));
+        // A rewrite of the record answers it only when the passes already hold the head.
+        let held = coverage::counted(&mut history, &placed, &head, expect.owed)?;
+        return Ok(match held {
+            Ok(_) => Checked::Misrecorded(why),
+            Err(_) => Checked::Refused(why),
+        });
     }
     if let Some(why) = moved_off(expect.reviewed_pr, &head) {
         return Ok(Checked::Refused(why));

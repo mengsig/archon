@@ -32,12 +32,13 @@ impl RecordCheck {
                 "the stage contract changed during precheck; submit again".into(),
             ));
         }
-        let claim = Claim::of(sent.structured);
         let kept = corrections::load(&store, &stage)?;
-        if let Some(why) = kept.as_ref().and_then(|kept| kept.bars(&head, claim)) {
+        let claims = corrections::claimed(sent.structured);
+        if let Some(why) = kept.as_ref().and_then(|kept| kept.bars(&head, claims)) {
             return Err(ArchonError::Invalid(why));
         }
         if let Some(refusal) = refusal {
+            let claim = Claim::of(sent.structured);
             let (next, told) = Corrections::refuse(kept.as_ref(), &head, claim, refusal);
             corrections::save(&mut store, &stage, &next)?;
             tracing::info!(stage = %stage.id, %told, "record refused before completion");
@@ -66,17 +67,20 @@ impl RecordCheck {
             structured: sent.structured.cloned(),
         };
         if owed.ship_record {
-            outcome = ship::verify_record(ctx, &self.run, outcome).await?;
-        }
-        let outcome = refresh::verify_unreviewed(ctx, &self.run, owed, outcome).await?;
-        let (outcome, _) = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
-        Ok(match outcome {
-            StageOutcome::Completed { structured, .. } => {
-                archon_pipeline::check_records(owed, structured.as_ref()).err()
+            let (resolved, refusal) = ship::check_record(ctx, &self.run, outcome).await?;
+            if refusal.is_some() {
+                return Ok(refusal);
             }
-            // A claim the worktree or the branch contradicts is no matter of wording.
-            StageOutcome::Failed { error, .. } => Some(Refusal::work(error)),
-            other => unreachable!("record verification cannot produce {other:?}"),
-        })
+            outcome = resolved;
+        }
+        let refusal = refresh::refused_unreviewed(ctx, &self.run, owed, &outcome).await?;
+        if refusal.is_some() {
+            return Ok(refusal);
+        }
+        let (outcome, _) = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
+        let StageOutcome::Completed { structured, .. } = outcome else {
+            unreachable!("review verification keeps a completion completed, not {outcome:?}")
+        };
+        Ok(archon_pipeline::check_records(owed, structured.as_ref()).err())
     }
 }

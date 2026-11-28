@@ -31,12 +31,9 @@ pub fn check_rules(checks: &Checks, fast: FastCheck<'_>) -> String {
     if let Some(branch) = fast.integration {
         rules.push(integration_rule(branch));
     }
-    if rules.is_empty() {
-        rules.push(
-            "Run the focused checks for what your change affects, including the crates or \
-         packages that depend on it."
-                .to_owned(),
-        );
+    let selects_dependents = checks.fast.as_deref().is_some_and(affected::selects);
+    if !selects_dependents {
+        rules.push(DEPENDENTS_RULE.to_owned());
     }
     rules.push(full_suite_rule(
         checks.full.as_deref(),
@@ -52,6 +49,9 @@ pub fn check_rules(checks: &Checks, fast: FastCheck<'_>) -> String {
     let bullets: String = rules.iter().map(|rule| format!("- {rule}\n")).collect();
     format!("\n## Checks\n\n{bullets}")
 }
+
+const DEPENDENTS_RULE: &str = "Focused checks must cover what your change affects, including \
+     the crates or packages that depend on it, not only the ones it edits.";
 
 /// Whether the agent runs the full suite: only a configured integration gate
 /// tests the final tree, so without one the agent runs it and reports a gap.
@@ -278,13 +278,33 @@ mod tests {
     }
 
     #[test]
+    fn focused_checks_cover_dependents_unless_the_fast_check_selects_them() {
+        let gated = FastCheck {
+            integration: Some("next"),
+            ..FastCheck::default()
+        };
+        for (checks, fast) in [
+            (Checks::default(), gated),
+            (checks(Some("make quick"), None), FastCheck::default()),
+            (checks(Some("make quick"), None), gated),
+            (checks(None, Some("make ci")), FastCheck::default()),
+        ] {
+            let text = check_rules(&checks, fast);
+            assert!(text.contains("that depend on it"), "{text}");
+        }
+        let selecting = check_rules(
+            &checks(Some("cargo test {packages:-p}"), None),
+            FastCheck::default(),
+        );
+        assert!(!selecting.contains("that depend on it"), "{selecting}");
+        assert!(selecting.contains("depending on them"), "{selecting}");
+    }
+
+    #[test]
     fn a_repository_without_checks_gets_no_section() {
         assert_eq!(check_rules(&Checks::default(), FastCheck::default()), "");
         let full_only = check_rules(&checks(None, Some("make ci")), FastCheck::default());
-        assert!(
-            full_only.contains("focused checks for what your change affects"),
-            "{full_only}"
-        );
+        assert!(full_only.contains("that depend on it"), "{full_only}");
         assert!(full_only.contains("(`make ci`)"), "{full_only}");
     }
 

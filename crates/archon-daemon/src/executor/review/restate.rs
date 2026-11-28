@@ -16,6 +16,7 @@ use archon_core::id::StageRunId;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::StageRun;
 
+use super::record::RecordedIds;
 use super::{result_of, verdict_in};
 use crate::context::DaemonContext;
 use crate::executor::resume;
@@ -47,8 +48,9 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Some(child) = settled_reviewer(&beneath, lead, reviewer) else {
         return Ok(());
     };
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage)?;
     let why = match result_of(ctx, child).await? {
-        Ok(outcome) => match verdict_in(outcome) {
+        Ok(outcome) => match verdict_in(outcome, &child.agent, &recorded) {
             Ok(_) => return Ok(()),
             Err(why) => why,
         },

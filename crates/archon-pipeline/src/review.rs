@@ -4,6 +4,7 @@
 use archon_core::run::{LineKind, Verdict as Said, markdown_lines, strip_label, summary_json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 use crate::spec::ReviewDuty;
 
@@ -116,10 +117,6 @@ impl ReviewFinding {
                 .filter(|c| !c.is_empty()),
         }
     }
-
-    fn is_test_gap(&self) -> bool {
-        self.category.as_deref() == Some(TEST_GAP)
-    }
 }
 
 /// What a reviewer must do when its result gives no verdict Archon can read.
@@ -137,66 +134,68 @@ impl Verdict {
     /// block), or a `VERDICT: PASS|FAIL` line beside `head:` and `base:` lines.
     /// Prose with none of these is never read as a verdict.
     /// A pass counts only when nothing else in the result disputes it; a
-    /// fail always fails, whatever findings it lists.
-    pub fn read_result(summary: &str, structured: Option<&Value>) -> Result<Self, String> {
-        let read = Self::read_stated(summary, structured)?;
-        let taken_back = Said::pass_disputed(summary, structured) || Said::json_taken_back(summary);
-        if read.pass && taken_back {
-            return Err(disputed_pass(summary));
-        }
-        Ok(read.with_new_test_gaps_as_follow_ups())
-    }
-
-    /// A re-review, which answers earlier IDs, reads a test gap it finds anew
-    /// as a follow-up; a fail left with no other blocker passes with them.
-    /// The whole reads judged the tests once, so later rounds converge, while
-    /// a defect, or an earlier ID still open, blocks as before.
-    fn with_new_test_gaps_as_follow_ups(mut self) -> Self {
-        let re_review = !self.resolved_findings.is_empty()
-            || self.listed_findings.iter().any(|f| f.id.is_some());
-        if !re_review {
-            return self;
-        }
+    /// fail always fails, whatever findings it lists, unless it is a
+    /// re-review whose only blockers are new test gaps.
+    /// `earlier` holds the finding IDs Archon recorded for other reviewers.
+    pub fn read_result(
+        summary: &str,
+        structured: Option<&Value>,
+        earlier: &BTreeSet<String>,
+    ) -> Result<Self, String> {
+        let mut structured = structured.cloned();
+        let mut json = summary_json(summary);
+        let re_review = [structured.as_ref(), json.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|data| answers_earlier(data, earlier));
         let mut demoted = 0;
-        for finding in &mut self.listed_findings {
-            if finding.blocking && finding.id.is_none() && finding.is_test_gap() {
-                finding.blocking = false;
-                demoted += 1;
+        if re_review {
+            for data in [structured.as_mut(), json.as_mut()].into_iter().flatten() {
+                demoted += demote_new_test_gaps(data);
             }
         }
-        if demoted == 0 {
-            return self;
+        let read = Self::read_stated(summary, structured.as_ref(), json)?;
+        let follow_up = |finding: &Value| re_review && is_new_test_gap(finding);
+        let disputed = Said::pass_disputed_beside(summary, structured.as_ref(), &follow_up);
+        if read.pass && (disputed || Said::json_taken_back(summary)) {
+            return Err(disputed_pass(summary));
         }
-        self.blocking_findings = self
-            .listed_findings
-            .iter()
-            .filter(|f| f.blocking)
-            .map(|f| f.description.clone())
-            .collect();
-        self.blocking = Some(self.blocking_findings.len());
-        if self.blocking_findings.is_empty() {
-            self.pass = true;
-        }
+        Ok(read.passed_beside_new_test_gaps(demoted))
+    }
+
+    /// A re-review reads a test gap it finds anew as a follow-up, so a fail
+    /// whose `demoted` gaps were its only blockers passes with them. The whole
+    /// reads judged the tests once, so later rounds converge, while a defect,
+    /// or an earlier ID still open, blocks as before.
+    fn passed_beside_new_test_gaps(mut self, demoted: usize) -> Self {
         assert!(
             self.blocking <= self.findings,
             "blocking findings are among those listed"
         );
-        assert!(
-            self.blocking_findings.len() + demoted <= self.listed_findings.len(),
-            "each demoted gap is listed beside the blockers left"
+        assert_eq!(
+            self.blocking_findings.len(),
+            self.listed_findings.iter().filter(|f| f.blocking).count(),
+            "each blocking finding is described"
         );
+        if demoted > 0 && self.blocking_findings.is_empty() {
+            self.pass = true;
+        }
         self
     }
 
     /// The verdict the result states, from the first form it gives one in.
-    fn read_stated(summary: &str, structured: Option<&Value>) -> Result<Self, String> {
+    /// `json` is the summary's JSON, its findings reclassified as `structured`'s are.
+    fn read_stated(
+        summary: &str,
+        structured: Option<&Value>,
+        json: Option<Value>,
+    ) -> Result<Self, String> {
         if structured.is_some_and(|data| Said::from_structured(data).is_some()) {
             let read = Self::read(structured)?;
             read.claims_agree(summary, structured)?;
             return Ok(read);
         }
         // JSON that states no verdict (a test report) is evidence; the lines decide.
-        let json = summary_json(summary);
         if let Some(data) = json.clone().filter(|data| data.get("verdict").is_some()) {
             let read = Self::read_json(data, summary, structured)?;
             read.claims_agree(summary, structured)?;
@@ -379,6 +378,44 @@ impl Verdict {
         );
         read
     }
+}
+
+/// Whether `data` resolves or lists any ID Archon recorded `earlier`: only
+/// that makes a re-review, never an ID the reviewer made up or gave itself.
+fn answers_earlier(data: &Value, earlier: &BTreeSet<String>) -> bool {
+    let resolved = ReviewFinding::resolved(data.get("resolved_findings"));
+    let listed = data.get("findings").and_then(Value::as_array);
+    let listed_ids = listed
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.get("id").and_then(finding_id));
+    let mut ids = resolved.iter().map(String::as_str).chain(listed_ids);
+    ids.any(|id| earlier.contains(id))
+}
+
+/// Whether `finding` is a blocking test gap that names no earlier ID.
+fn is_new_test_gap(finding: &Value) -> bool {
+    let category = finding.get("category").and_then(Value::as_str);
+    let test_gap = category.is_some_and(|c| c.trim().eq_ignore_ascii_case(TEST_GAP));
+    test_gap && Said::blocks(finding) && finding.get("id").and_then(finding_id).is_none()
+}
+
+/// Mark each new test gap `data` lists `"blocking": false`; how many it marked.
+fn demote_new_test_gaps(data: &mut Value) -> usize {
+    let Some(findings) = data.get_mut("findings").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut demoted = 0;
+    for finding in findings.iter_mut().filter(|f| is_new_test_gap(f)) {
+        let fields = finding.as_object_mut().expect("a finding with a category");
+        fields.insert("blocking".into(), Value::Bool(false));
+        demoted += 1;
+    }
+    assert!(
+        findings.iter().all(|f| !is_new_test_gap(f)),
+        "no new test gap is left blocking"
+    );
+    demoted
 }
 
 fn finding_id(value: &Value) -> Option<&str> {
@@ -843,6 +880,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A result read with no finding recorded before it.
+    fn first_read(summary: &str, structured: Option<&Value>) -> Result<Verdict, String> {
+        Verdict::read_result(summary, structured, &BTreeSet::new())
+    }
+
     const ONE: ReviewDuty = ReviewDuty {
         reviewers: 1,
         may_skip: false,
@@ -871,14 +913,14 @@ mod tests {
             "Done.\n```json\n{{\"verdict\": \"FAIL\", \"head\": \"{HEAD}\", \"findings\": [{{}}, {{}}]}}\n```\n"
         );
         assert_eq!(
-            Verdict::read_result(&fenced, None).unwrap_err(),
+            first_read(&fenced, None).unwrap_err(),
             "its finding is unreadable: {}"
         );
         let fenced = fenced.replace("{}, {}", "{\"title\":\"first\"}, {\"title\":\"second\"}");
-        let read = Verdict::read_result(&fenced, None).unwrap();
+        let read = first_read(&fenced, None).unwrap();
         assert!(!read.pass && read.head == HEAD && read.findings == Some(2));
         let line = format!("Looks right.\nhead: {HEAD}\nbase: 1234567abc\nverdict: Pass\n");
-        let read = Verdict::read_result(&line, None).unwrap();
+        let read = first_read(&line, None).unwrap();
         assert!(read.pass && read.head == HEAD && read.base.as_deref() == Some("1234567abc"));
         assert_eq!(read.findings, None);
     }
@@ -888,26 +930,23 @@ mod tests {
         let text = format!(
             "```json\n{{\"verdict\": \"pass\", \"head\": \"{HEAD}\"}}\n```\nhead: {HEAD}\nVERDICT: FAIL"
         );
-        let error = Verdict::read_result(&text, None).unwrap_err();
+        let error = first_read(&text, None).unwrap_err();
         assert!(error.contains("disagree"), "{error}");
     }
 
     #[test]
     fn prose_without_a_verdict_is_refused_with_what_to_do() {
         let prose = "Blocking findings: the parser drops the tail.";
-        let error = Verdict::read_result(prose, None).unwrap_err();
+        let error = first_read(prose, None).unwrap_err();
         assert!(
             error.contains("VERDICT: PASS") && error.contains("structured"),
             "{error}"
         );
         let two = "```json\n{}\n```\n```json\n{}\n```";
-        assert!(
-            Verdict::read_result(two, None).is_err(),
-            "two blocks are no verdict"
-        );
-        let headless = Verdict::read_result("VERDICT: PASS", None).unwrap_err();
+        assert!(first_read(two, None).is_err(), "two blocks are no verdict");
+        let headless = first_read("VERDICT: PASS", None).unwrap_err();
         assert!(headless.contains("head: <commit>"), "{headless}");
-        let unclear = Verdict::read_result("VERDICT: looks fine", None).unwrap_err();
+        let unclear = first_read("VERDICT: looks fine", None).unwrap_err();
         assert!(unclear.contains("\"VERDICT: looks fine\""), "{unclear}");
         assert!(
             unclear.contains("all follow-ups or advice is a pass"),
@@ -924,41 +963,41 @@ mod tests {
             ", but tests fail",
         ] {
             let held = format!("Verdict: pass. {tail}\nhead: {HEAD}\nbase: 1234567");
-            let error = Verdict::read_result(&held, None).unwrap_err();
+            let error = first_read(&held, None).unwrap_err();
             assert!(error.contains(tail), "{tail}: {error}");
         }
         for tail in ["No issues found.", "Nothing is broken."] {
             let kept = format!("Verdict: pass. {tail}\nhead: {HEAD}\nbase: 1234567");
-            assert!(Verdict::read_result(&kept, None).unwrap().pass, "{tail}");
+            assert!(first_read(&kept, None).unwrap().pass, "{tail}");
         }
     }
 
     #[test]
     fn a_verdict_line_is_read_wherever_it_stands_beside_structured_without_one() {
         let late = format!("Prose first.\n\n**Verdict:** PASS\nhead: {HEAD}");
-        assert!(Verdict::read_result(&late, None).unwrap().pass);
+        assert!(first_read(&late, None).unwrap().pass);
         let mid = format!("**Verdict:** PASS\nhead: {HEAD}\nThen more prose.");
-        assert!(Verdict::read_result(&mid, None).unwrap().pass);
+        assert!(first_read(&mid, None).unwrap().pass);
         let held = format!("**Verdict:** PASS\nhead: {HEAD}\nThen more prose, but CI is red.");
         assert!(
-            Verdict::read_result(&held, None).is_err(),
+            first_read(&held, None).is_err(),
             "prose may take a pass back"
         );
         let findings = json!({"head": HEAD, "base": "1234567", "findings": [{"title": "nit"}]});
-        let read = Verdict::read_result("Two nits.\nVERDICT: Passed", Some(&findings)).unwrap();
+        let read = first_read("Two nits.\nVERDICT: Passed", Some(&findings)).unwrap();
         assert!(read.pass && read.head == HEAD);
         assert_eq!(
             (read.base.as_deref(), read.findings),
             (Some("1234567"), Some(1))
         );
         let in_result = json!({"result": "FAILED", "head": HEAD});
-        assert!(!Verdict::read_result("", Some(&in_result)).unwrap().pass);
+        assert!(!first_read("", Some(&in_result)).unwrap().pass);
         let abbreviated = format!("VERDICT: PASS\nhead: {}", &HEAD[..7]);
-        let read = Verdict::read_result(&abbreviated, Some(&findings)).unwrap();
+        let read = first_read(&abbreviated, Some(&findings)).unwrap();
         assert_eq!(read.head, HEAD[..7]);
         let json_verdict = json!({"verdict": "pass"}).to_string();
         let commits = json!({"head": HEAD, "findings": []});
-        let read = Verdict::read_result(&json_verdict, Some(&commits)).unwrap();
+        let read = first_read(&json_verdict, Some(&commits)).unwrap();
         assert!(read.pass && read.head == HEAD && read.findings == Some(0));
     }
 
@@ -966,41 +1005,37 @@ mod tests {
     fn a_malformed_or_quoted_verdict_never_reads_as_a_pass() {
         for given in [json!(""), json!(null), json!(true), json!("  ")] {
             let structured = json!({"verdict": given, "head": HEAD, "status": "pass"});
-            let refused = Verdict::read_result("VERDICT: PASS", Some(&structured));
+            let refused = first_read("VERDICT: PASS", Some(&structured));
             assert!(refused.is_err(), "{structured}: {refused:?}");
         }
         let quoted = format!("Example:\n> VERDICT: PASS\n\nVERDICT: not passed\nhead: {HEAD}");
-        let refused = Verdict::read_result(&quoted, Some(&json!({"head": HEAD}))).unwrap_err();
+        let refused = first_read(&quoted, Some(&json!({"head": HEAD}))).unwrap_err();
         assert!(refused.contains("\"VERDICT: not passed\""), "{refused}");
         for said in ["PASS or FAIL", "PASS, or FAIL", "PASS (or FAIL)"] {
             let choice = format!("VERDICT: {said}\nhead: {HEAD}");
-            assert!(Verdict::read_result(&choice, None).is_err(), "{said}");
+            assert!(first_read(&choice, None).is_err(), "{said}");
         }
         let failed = json!({"result": "FAIL — tests failed", "head": HEAD});
-        let read = Verdict::read_result("VERDICT: PASS", Some(&failed)).unwrap();
+        let read = first_read("VERDICT: PASS", Some(&failed)).unwrap();
         assert!(!read.pass, "the structured result decides");
         let content = format!("```text\n```not-a-close\nVERDICT: PASS\n```\nhead: {HEAD}");
-        assert!(Verdict::read_result(&content, None).is_err());
+        assert!(first_read(&content, None).is_err());
         let indented = format!("```\n    ```\nVERDICT: PASS\n```\nhead: {HEAD}");
-        assert!(Verdict::read_result(&indented, None).is_err());
+        assert!(first_read(&indented, None).is_err());
         let mixed = format!("```\n \t```\nVERDICT: PASS\n```\nhead: {HEAD}");
-        assert!(Verdict::read_result(&mixed, None).is_err());
+        assert!(first_read(&mixed, None).is_err());
         let tabbed = format!(" \tVERDICT: PASS\nhead: {HEAD}");
-        assert!(Verdict::read_result(&tabbed, None).is_err());
+        assert!(first_read(&tabbed, None).is_err());
         let opening = json!({"status": "FAIL — tests failed\nVERDICT: PASS", "head": HEAD});
-        assert!(
-            !Verdict::read_result("VERDICT: PASS", Some(&opening))
-                .unwrap()
-                .pass
-        );
+        assert!(!first_read("VERDICT: PASS", Some(&opening)).unwrap().pass);
         let choice = json!({"status": "PASS or FAIL", "head": HEAD});
-        let refused = Verdict::read_result("VERDICT: PASS", Some(&choice)).unwrap_err();
+        let refused = first_read("VERDICT: PASS", Some(&choice)).unwrap_err();
         assert!(refused.contains("\"PASS or FAIL\""), "{refused}");
         let explained = format!("VERDICT: PASS — all tests pass\nhead: {HEAD}");
-        assert!(Verdict::read_result(&explained, None).unwrap().pass);
+        assert!(first_read(&explained, None).unwrap().pass);
         let pass = json!({"verdict": "pass", "head": HEAD});
         for summary in ["VERDICT: FAIL", "VERDICT: PASS — CI must pass before merge"] {
-            let refused = Verdict::read_result(summary, Some(&pass)).unwrap_err();
+            let refused = first_read(summary, Some(&pass)).unwrap_err();
             assert!(
                 refused.contains("summary's final `VERDICT:` line"),
                 "{refused}"
@@ -1008,39 +1043,35 @@ mod tests {
         }
         let failed = json!({"verdict": "fail", "head": HEAD, "findings": [{"title": "defect"}]});
         for summary in [failed.to_string(), format!("```json\n{failed}\n```")] {
-            let refused = Verdict::read_result(&summary, Some(&pass)).unwrap_err();
+            let refused = first_read(&summary, Some(&pass)).unwrap_err();
             assert!(refused.contains("JSON verdict does not"), "{refused}");
         }
-        assert!(
-            Verdict::read_result("VERDICT: PASS", Some(&pass))
-                .unwrap()
-                .pass
-        );
+        assert!(first_read("VERDICT: PASS", Some(&pass)).unwrap().pass);
         let evidence =
             json!({"head": HEAD, "findings": [{"severity": "blocking", "title": "loss"}]});
-        let refused = Verdict::read_result("VERDICT: PASS", Some(&evidence)).unwrap_err();
+        let refused = first_read("VERDICT: PASS", Some(&evidence)).unwrap_err();
         assert!(refused.contains("lists a blocking finding"), "{refused}");
         for key in ["result", "status"] {
             let failed = json!({key: "fail", "head": HEAD}).to_string();
-            assert!(Verdict::read_result(&failed, Some(&pass)).is_err(), "{key}");
+            assert!(first_read(&failed, Some(&pass)).is_err(), "{key}");
         }
         let wrapped = json!({"summary": "VERDICT: FAIL", "structured": pass}).to_string();
-        assert!(Verdict::read_result(&wrapped, None).is_err());
-        assert!(Verdict::read_result(&wrapped, Some(&pass)).is_err());
+        assert!(first_read(&wrapped, None).is_err());
+        assert!(first_read(&wrapped, Some(&pass)).is_err());
         let blocked =
             json!({"verdict": "pass", "head": HEAD, "findings": [{"severity": "blocking"}]});
-        let refused = Verdict::read_result("", Some(&blocked)).unwrap_err();
+        let refused = first_read("", Some(&blocked)).unwrap_err();
         assert_eq!(
             refused,
             "its finding is unreadable: {\"severity\":\"blocking\"}"
         );
         let held = format!("VERDICT: PASS — merge only with green CI\nhead: {HEAD}");
-        assert!(Verdict::read_result(&held, None).is_err());
+        assert!(first_read(&held, None).is_err());
         let trailing = format!("VERDICT: PASS\nhead: {HEAD}\nDo not merge yet.");
-        assert!(Verdict::read_result(&trailing, None).is_err());
+        assert!(first_read(&trailing, None).is_err());
         let pass = json!({"verdict": "pass", "head": HEAD});
         let fenced = format!("```json\n{pass}\n```\nVERDICT: not passed");
-        let refused = Verdict::read_result(&fenced, None).unwrap_err();
+        let refused = first_read(&fenced, None).unwrap_err();
         assert!(refused.contains("\"VERDICT: not passed\""), "{refused}");
     }
 
@@ -1051,17 +1082,17 @@ mod tests {
             "Verdict: pass. No blocking findings; the change is covered by tests.",
             "Checked the diff.\n\n**VERDICT: PASS**",
         ] {
-            let read = Verdict::read_result(summary, Some(&pass)).unwrap();
+            let read = first_read(summary, Some(&pass)).unwrap();
             assert!(read.pass, "{summary}");
             assert_eq!(read.blocking, Some(0), "{summary}");
         }
         let lines = format!("- verdict: pass. Nothing to fix.\nhead: {HEAD}");
-        assert!(Verdict::read_result(&lines, None).unwrap().pass);
+        assert!(first_read(&lines, None).unwrap().pass);
         let held = "Verdict: pass. Do not merge until CI is green.";
-        let refused = Verdict::read_result(held, Some(&pass)).unwrap_err();
+        let refused = first_read(held, Some(&pass)).unwrap_err();
         assert!(refused.contains(&format!("reads {held:?}")), "{refused}");
         let long = format!("Verdict: pass — but {}", "x ".repeat(500));
-        let refused = Verdict::read_result(&long, Some(&pass)).unwrap_err();
+        let refused = first_read(&long, Some(&pass)).unwrap_err();
         assert!(
             refused.contains("reads \"Verdict: pass — but x x"),
             "{refused}"
@@ -1071,11 +1102,11 @@ mod tests {
             "the quote is clipped: {refused}"
         );
         let blocked = json!({"verdict": "pass", "head": HEAD, "findings": [{"title": "defect", "blocking": true}]});
-        let refused = Verdict::read_result("Verdict: pass.", Some(&blocked)).unwrap_err();
+        let refused = first_read("Verdict: pass.", Some(&blocked)).unwrap_err();
         assert!(refused.contains("lists a blocking finding"), "{refused}");
         let unreadable = json!({"verdict": "pass", "head": HEAD, "findings": [{"blocking": true}]});
         assert_eq!(
-            Verdict::read_result("Verdict: pass.", Some(&unreadable)).unwrap_err(),
+            first_read("Verdict: pass.", Some(&unreadable)).unwrap_err(),
             "its finding is unreadable: {\"blocking\":true}"
         );
     }
@@ -1089,23 +1120,23 @@ mod tests {
             format!("Example:\n> head: {newer}\n\nVERDICT: PASS"),
             format!("- Example:\n  head: {newer}\n\nVERDICT: PASS"),
         ] {
-            let read = Verdict::read_result(&example, Some(&read_commits)).unwrap();
+            let read = first_read(&example, Some(&read_commits)).unwrap();
             assert_eq!(read.head, HEAD, "{example:?}");
             assert_eq!(read.base.as_deref(), Some("1234567"), "{example:?}");
         }
         let fenced_only = format!("```\nhead: {newer}\n```\nVERDICT: PASS");
-        assert!(Verdict::read_result(&fenced_only, None).is_err());
+        assert!(first_read(&fenced_only, None).is_err());
         let pass = json!({"verdict": "pass"});
         for label in ["head", "base"] {
             let other = format!("VERDICT: PASS\n{label}: {newer}");
-            let refused = Verdict::read_result(&other, Some(&read_commits)).unwrap_err();
+            let refused = first_read(&other, Some(&read_commits)).unwrap_err();
             assert!(refused.contains("names two commits"), "{refused}");
             let json_line = format!("```json\n{pass}\n```\n{label}: {newer}");
-            let refused = Verdict::read_result(&json_line, Some(&read_commits)).unwrap_err();
+            let refused = first_read(&json_line, Some(&read_commits)).unwrap_err();
             assert!(refused.contains("names two commits"), "{refused}");
             let mut own = json!({"verdict": "pass", "head": HEAD, "base": "1234567"});
             own[label] = json!(newer);
-            let refused = Verdict::read_result(&own.to_string(), Some(&read_commits)).unwrap_err();
+            let refused = first_read(&own.to_string(), Some(&read_commits)).unwrap_err();
             assert!(refused.contains("names two commits"), "{refused}");
         }
         let given = json!({"verdict": "pass", "head": HEAD, "base": "1234567"});
@@ -1115,24 +1146,24 @@ mod tests {
             format!("```json\n{{\"verdict\": \"pass\", \"head\": \"{newer}\"}}\n```"),
             format!("head: {newer}\nhead: {HEAD}\nVERDICT: PASS"),
         ] {
-            let refused = Verdict::read_result(&summary, Some(&given)).unwrap_err();
+            let refused = first_read(&summary, Some(&given)).unwrap_err();
             assert!(
                 refused.contains("names two commits"),
                 "{summary:?}: {refused}"
             );
         }
         let twice = format!("head: {newer}\nhead: {HEAD}\nVERDICT: PASS");
-        let refused = Verdict::read_result(&twice, None).unwrap_err();
+        let refused = first_read(&twice, None).unwrap_err();
         assert!(refused.contains("names two commits"), "{refused}");
         let report =
             format!("Tests:\n```json\n{{\"tests\": 214}}\n```\nhead: {HEAD}\nVERDICT: PASS");
-        assert!(Verdict::read_result(&report, None).unwrap().pass);
+        assert!(first_read(&report, None).unwrap().pass);
         let claims =
             format!("```json\n{{\"head\": \"{newer}\"}}\n```\nhead: {HEAD}\nVERDICT: PASS");
-        let refused = Verdict::read_result(&claims, None).unwrap_err();
+        let refused = first_read(&claims, None).unwrap_err();
         assert!(refused.contains("names two commits"), "{refused}");
         let agreeing = format!("```json\n{pass}\n```\nhead: {}", &HEAD[..7]);
-        let read = Verdict::read_result(&agreeing, Some(&read_commits)).unwrap();
+        let read = first_read(&agreeing, Some(&read_commits)).unwrap();
         assert_eq!(read.head, HEAD);
     }
 
@@ -1149,19 +1180,12 @@ mod tests {
             format!("Blocking issue found.\n- Example of a pass:\n  ```json\n  {pass}\n  ```"),
             format!("Blocking issue found.\n1. Example:\n   ```json\n   {pass}\n   ```"),
         ] {
-            assert!(
-                Verdict::read_result(&example, Some(&failing)).is_err(),
-                "{example:?}"
-            );
+            assert!(first_read(&example, Some(&failing)).is_err(), "{example:?}");
         }
         let top = format!("Done.\n~~~JSON\n{pass}\n~~~");
-        assert!(Verdict::read_result(&top, Some(&failing)).unwrap().pass);
+        assert!(first_read(&top, Some(&failing)).unwrap().pass);
         let unclosed = format!("Done.\n```json\n{pass}");
-        assert!(
-            Verdict::read_result(&unclosed, Some(&failing))
-                .unwrap()
-                .pass
-        );
+        assert!(first_read(&unclosed, Some(&failing)).unwrap().pass);
     }
 
     #[test]
@@ -1192,7 +1216,7 @@ mod tests {
             {"file": "...", "line": 104, "blocking": true, "summary": "...", "failure_scenario": "..."}
         ]);
         let data = json!({"verdict": "fail", "head": HEAD, "findings": findings});
-        let read = Verdict::read_result("", Some(&data)).unwrap();
+        let read = first_read("", Some(&data)).unwrap();
         assert_eq!(read.blocking, Some(3));
         assert_eq!(
             read.blocking_findings,
@@ -1213,16 +1237,21 @@ mod tests {
         ] {
             for verdict in ["pass", "fail"] {
                 let data = json!({"verdict": verdict, "head": HEAD, "findings": [finding]});
-                let error = Verdict::read_result("", Some(&data)).unwrap_err();
+                let error = first_read("", Some(&data)).unwrap_err();
                 assert!(error.starts_with("its finding is unreadable: "));
                 assert!(error.contains(&finding.to_string()));
             }
         }
         let listed = json!({"head": HEAD, "findings": [{}]});
         assert_eq!(
-            Verdict::read_result("VERDICT: FAIL", Some(&listed)).unwrap_err(),
+            first_read("VERDICT: FAIL", Some(&listed)).unwrap_err(),
             "its finding is unreadable: {}"
         );
+    }
+
+    /// The IDs Archon recorded for an earlier round's reviewer.
+    fn earlier() -> BTreeSet<String> {
+        ["agt_prior:1", "agt_prior:2"].map(String::from).into()
     }
 
     /// A re-review answers earlier IDs: a test gap it finds anew is a
@@ -1235,7 +1264,7 @@ mod tests {
             "verdict": "fail", "head": HEAD,
             "resolved_findings": ["agt_prior:1"], "findings": [gap]
         });
-        let read = Verdict::read_result("VERDICT: FAIL", Some(&data)).unwrap();
+        let read = Verdict::read_result("VERDICT: FAIL", Some(&data), &earlier()).unwrap();
         assert!(read.pass, "only a new gap was left");
         assert_eq!((read.findings, read.blocking), (Some(1), Some(0)));
         assert!(!read.listed_findings[0].blocking);
@@ -1243,8 +1272,55 @@ mod tests {
 
         let continued = json!({"title": "Other", "blocking": false, "id": "agt_prior:2"});
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [gap, continued]});
-        let read = Verdict::read_result("", Some(&data)).unwrap();
+        let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
         assert!(read.pass, "an earlier ID's disposition makes a re-review");
+    }
+
+    /// A re-review that passes beside a new gap it marked blocking passes:
+    /// the gap is reclassified before the pass is held to its findings.
+    #[test]
+    fn a_re_review_passes_beside_a_new_test_gap_marked_blocking() {
+        let gap =
+            json!({"title": "No test for the retry", "blocking": true, "category": "test-gap"});
+        let data = json!({
+            "verdict": "pass", "head": HEAD,
+            "resolved_findings": ["agt_prior:1"], "findings": [gap]
+        });
+        let read = Verdict::read_result("VERDICT: PASS", Some(&data), &earlier()).unwrap();
+        assert!(read.pass);
+        assert_eq!((read.findings, read.blocking), (Some(1), Some(0)));
+
+        let summary = format!("```json\n{data}\n```");
+        let read = Verdict::read_result(&summary, None, &earlier()).unwrap();
+        assert!(read.pass, "the summary's JSON is reclassified too");
+        assert!(
+            first_read(&summary, None).is_err(),
+            "a first read's gap blocks"
+        );
+    }
+
+    /// A re-review's pass beside a real blocker is still refused, whether
+    /// its verdict or the summary's JSON lists that blocker.
+    #[test]
+    fn a_re_review_pass_beside_a_real_blocker_is_disputed() {
+        let gap =
+            json!({"title": "No test for the retry", "blocking": true, "category": "test-gap"});
+        let defect = json!({"title": "Retry never stops", "blocking": true});
+        let data = json!({
+            "verdict": "pass", "head": HEAD,
+            "resolved_findings": ["agt_prior:1"], "findings": [gap, defect]
+        });
+        let error = Verdict::read_result("", Some(&data), &earlier()).unwrap_err();
+        assert!(error.contains("lists a blocking finding"), "{error}");
+
+        let clean = json!({
+            "verdict": "pass", "head": HEAD,
+            "resolved_findings": ["agt_prior:1"], "findings": [gap]
+        });
+        let listed = json!({"verdict": "pass", "head": HEAD, "findings": [gap, defect]});
+        let summary = format!("```json\n{listed}\n```");
+        let error = Verdict::read_result(&summary, Some(&clean), &earlier()).unwrap_err();
+        assert!(error.contains("lists a blocking finding"), "{error}");
     }
 
     /// A first read's gap blocks, as does a re-review's defect or an earlier
@@ -1254,7 +1330,7 @@ mod tests {
         let gap =
             json!({"title": "No test for the timeout", "blocking": true, "category": "test-gap"});
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [gap]});
-        let read = Verdict::read_result("", Some(&data)).unwrap();
+        let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
         assert!(!read.pass, "the whole read judges the tests");
         assert_eq!(read.blocking, Some(1));
 
@@ -1264,15 +1340,36 @@ mod tests {
             "verdict": "fail", "head": HEAD,
             "resolved_findings": ["agt_prior:1"], "findings": [gap, defect]
         });
-        let read = Verdict::read_result("", Some(&data)).unwrap();
+        let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
         assert!(!read.pass, "a defect blocks");
         assert_eq!(read.blocking_findings, ["Lock released twice"]);
 
         let open = json!({"title": "Still untested", "blocking": true, "category": "test-gap", "id": "agt_prior:1"});
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [open]});
-        let read = Verdict::read_result("", Some(&data)).unwrap();
+        let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
         assert!(!read.pass, "an open earlier ID blocks");
         assert_eq!(read.blocking, Some(1));
+    }
+
+    /// Only IDs Archon recorded make a re-review: a first read that gives
+    /// IDs of its own, or unknown ones, keeps its test gaps blocking.
+    #[test]
+    fn a_read_naming_no_recorded_id_keeps_its_test_gaps_blocking() {
+        let gap =
+            json!({"title": "No test for the timeout", "blocking": true, "category": "test-gap"});
+        let own = json!({"title": "Typo", "blocking": false, "id": "agt_self:2"});
+        let unknown = json!({
+            "verdict": "fail", "head": HEAD,
+            "resolved_findings": ["agt_ghost:1"], "findings": [gap, own]
+        });
+        for earlier in [BTreeSet::new(), earlier()] {
+            let read = Verdict::read_result("", Some(&unknown), &earlier).unwrap();
+            assert!(!read.pass, "{earlier:?}");
+            assert_eq!(read.blocking, Some(1), "{earlier:?}");
+        }
+        let passed = json!({"verdict": "pass", "head": HEAD, "findings": [gap, own]});
+        let error = Verdict::read_result("", Some(&passed), &earlier()).unwrap_err();
+        assert!(error.contains("lists a blocking finding"), "{error}");
     }
 
     /// A pass stands beside follow-ups and falls to a blocking finding; a fail
@@ -1284,12 +1381,12 @@ mod tests {
             {"title": "Tidy the comment", "blocking": false, "severity": "low"}
         ]);
         let data = json!({"verdict": "fail", "head": HEAD, "findings": follow_ups});
-        let read = Verdict::read_result("", Some(&data)).unwrap();
+        let read = first_read("", Some(&data)).unwrap();
         assert!(!read.pass, "a fail with follow-ups alone still fails");
         assert_eq!((read.findings, read.blocking), (Some(2), Some(0)));
         assert!(read.blocking_findings.is_empty());
         let data = json!({"verdict": "pass", "head": HEAD, "findings": follow_ups});
-        assert!(Verdict::read_result("", Some(&data)).unwrap().pass);
+        assert!(first_read("", Some(&data)).unwrap().pass);
 
         let mixed = json!([
             {"title": "Drops the tail", "blocking": true},
@@ -1297,16 +1394,16 @@ mod tests {
             {"title": "Unmarked", "severity": "medium"}
         ]);
         let data = json!({"verdict": "fail", "head": HEAD, "findings": mixed});
-        let read = Verdict::read_result("", Some(&data)).unwrap();
+        let read = first_read("", Some(&data)).unwrap();
         assert!(!read.pass);
         assert_eq!(read.blocking, Some(2));
         assert_eq!(read.blocking_findings, ["Drops the tail", "Unmarked"]);
 
         let empty = json!({"verdict": "fail", "head": HEAD, "findings": []});
-        assert!(!Verdict::read_result("", Some(&empty)).unwrap().pass);
+        assert!(!first_read("", Some(&empty)).unwrap().pass);
         let marked_high = json!([{"title": "x", "blocking": false, "severity": "high"}]);
         let data = json!({"verdict": "fail", "head": HEAD, "findings": marked_high});
-        let read = Verdict::read_result("", Some(&data)).unwrap();
+        let read = first_read("", Some(&data)).unwrap();
         assert_eq!(
             (read.pass, read.blocking),
             (false, Some(0)),
@@ -1314,15 +1411,15 @@ mod tests {
         );
         let data = json!({"verdict": "pass", "head": HEAD, "findings": marked_high});
         assert!(
-            Verdict::read_result("", Some(&data)).unwrap().pass,
+            first_read("", Some(&data)).unwrap().pass,
             "nor disputes a pass"
         );
         let unmarked_high = json!([{"title": "x", "severity": "high"}]);
         let data = json!({"verdict": "fail", "head": HEAD, "findings": unmarked_high});
-        assert!(!Verdict::read_result("", Some(&data)).unwrap().pass);
+        assert!(!first_read("", Some(&data)).unwrap().pass);
         let pass_blocking = json!([{"title": "x", "blocking": true}]);
         let data = json!({"verdict": "pass", "head": HEAD, "findings": pass_blocking});
-        let refused = Verdict::read_result("", Some(&data)).unwrap_err();
+        let refused = first_read("", Some(&data)).unwrap_err();
         assert!(
             refused.contains("passes but lists a blocking finding"),
             "{refused}"
@@ -1373,7 +1470,7 @@ mod tests {
             (summary.as_str(), None),
             ("VERDICT: FAIL", Some(&metadata)),
         ] {
-            let read = Verdict::read_result(summary, result).unwrap();
+            let read = first_read(summary, result).unwrap();
             assert!(!read.pass);
             assert_eq!(read.blocking, Some(2));
             assert_eq!(read.listed_findings[0].id.as_deref(), Some("agt_prior:1"));
@@ -1649,7 +1746,7 @@ mod tests {
             assert!(result.get("structured").is_none());
             let summary = result["summary"].as_str().unwrap();
             let data: Value = serde_json::from_str(summary).unwrap();
-            let verdict = Verdict::read_result(summary, result.get("structured")).unwrap();
+            let verdict = first_read(summary, result.get("structured")).unwrap();
             assert_eq!(verdict.pass, pass, "{}", review["agent"]);
             assert_eq!(verdict.head, data["head"]);
             assert_eq!(verdict.base.as_deref(), data["base"].as_str());
@@ -1668,7 +1765,7 @@ mod tests {
             let summary = review["result"]["summary"].as_str().unwrap();
             let data: Value = serde_json::from_str(summary).unwrap();
             assert!(data.get("verdict").is_none(), "{}", review["agent"]);
-            let verdict = Verdict::read_result(summary, None).unwrap();
+            let verdict = first_read(summary, None).unwrap();
             assert!(verdict.pass, "{}", review["agent"]);
             assert_eq!(verdict.head, data["structured"]["head"]);
             assert_eq!(verdict.base.as_deref(), data["structured"]["base"].as_str());
@@ -1680,7 +1777,7 @@ mod tests {
         let pass = json!({"verdict": "pass", "head": "abcdef1"});
         let fail = json!({"verdict": "fail", "head": "1234567"});
         let own = json!({"verdict": "fail", "head": "1234567", "summary": "s", "structured": pass});
-        let verdict = Verdict::read_result(&own.to_string(), None).unwrap();
+        let verdict = first_read(&own.to_string(), None).unwrap();
         assert!(!verdict.pass, "a top-level verdict is the reviewer's own");
         for refused in [
             json!({"summary": "s", "structured": "pass"}),
@@ -1689,34 +1786,31 @@ mod tests {
             json!({"summary": 1, "structured": pass}),
             json!({"summary": "s", "structured": {"summary": "s", "structured": fail}}),
         ] {
-            assert!(
-                Verdict::read_result(&refused.to_string(), None).is_err(),
-                "{refused}"
-            );
+            assert!(first_read(&refused.to_string(), None).is_err(), "{refused}");
         }
         let wrapped = json!({"summary": "s", "structured": fail}).to_string();
-        assert!(!Verdict::read_result(&wrapped, None).unwrap().pass);
+        assert!(!first_read(&wrapped, None).unwrap().pass);
     }
 
     #[test]
     fn summary_json_never_overrides_a_structured_verdict_or_error() {
         let pass = json!({"verdict": "pass", "head": "abcdef1"}).to_string();
         let fail = json!({"verdict": "fail", "head": "abcdef1"});
-        let verdict = Verdict::read_result(&pass, Some(&fail)).unwrap();
+        let verdict = first_read(&pass, Some(&fail)).unwrap();
         assert!(!verdict.pass);
         assert_eq!(verdict.head, "abcdef1");
         let elsewhere = json!({"verdict": "fail", "head": "1234567"});
-        let refused = Verdict::read_result(&pass, Some(&elsewhere)).unwrap_err();
+        let refused = first_read(&pass, Some(&elsewhere)).unwrap_err();
         assert!(refused.contains("names two commits"), "{refused}");
         let headless = json!({"verdict": "pass"});
-        assert!(Verdict::read_result(&pass, Some(&headless)).is_err());
+        assert!(first_read(&pass, Some(&headless)).is_err());
         for verdictless in [
             Value::Null,
             json!("pass"),
             json!({}),
             json!({"findings": []}),
         ] {
-            let read = Verdict::read_result(&pass, Some(&verdictless)).unwrap();
+            let read = first_read(&pass, Some(&verdictless)).unwrap();
             assert!(read.pass, "{verdictless}: falls back to the summary");
         }
     }
@@ -1740,15 +1834,11 @@ mod tests {
             json!({"verdict": "pass", "head": "HEAD"}).to_string(),
             json!({"verdict": "pass", "head": "abcdef1", "base": "main"}).to_string(),
         ] {
-            assert!(Verdict::read_result(&summary, None).is_err(), "{summary}");
+            assert!(first_read(&summary, None).is_err(), "{summary}");
         }
-        assert!(
-            Verdict::read_result(&format!(" \n{pass}\n"), None)
-                .unwrap()
-                .pass
-        );
+        assert!(first_read(&format!(" \n{pass}\n"), None).unwrap().pass);
         // The JSON names the commit and states the pass; the line after it agrees.
-        let read = Verdict::read_result(&format!("{pass}\nVERDICT: PASS"), None).unwrap();
+        let read = first_read(&format!("{pass}\nVERDICT: PASS"), None).unwrap();
         assert!(read.pass && read.head == "abcdef1");
     }
 
@@ -1766,7 +1856,7 @@ mod tests {
         for review in reviews {
             let (agent, result) = (&review["agent"], &review["result"]);
             let summary = result["summary"].as_str().unwrap();
-            let read = Verdict::read_result(summary, result.get("structured"));
+            let read = first_read(summary, result.get("structured"));
             match review["now"].as_str().unwrap() {
                 "pass" => {
                     let read = read.unwrap_or_else(|e| panic!("{agent}: {e}"));
@@ -1797,7 +1887,7 @@ mod tests {
         for review in reviews {
             let (agent, result) = (&review["agent"], &review["result"]);
             let summary = result["summary"].as_str().unwrap();
-            let read = Verdict::read_result(summary, result.get("structured"));
+            let read = first_read(summary, result.get("structured"));
             match review["now"].as_str().unwrap() {
                 "pass" => {
                     let read = read.unwrap_or_else(|e| panic!("{agent}: {e}"));
@@ -1823,7 +1913,7 @@ mod tests {
             let read = Verdict::read(Some(&given(word, json!([follow_up])))).unwrap();
             assert!(read.pass && read.blocking == Some(0), "{word}");
             let summary = given(word, json!([])).to_string();
-            assert!(Verdict::read_result(&summary, None).unwrap().pass, "{word}");
+            assert!(first_read(&summary, None).unwrap().pass, "{word}");
         }
         let word = "approve_with_nonblocking_finding";
         let blocking = json!([{"title": "t", "blocking": true}]);
@@ -1849,7 +1939,7 @@ mod tests {
                 Some(given("approve_with_nonblocking_finding_pending", json!([]))),
             ),
         ] {
-            let read = Verdict::read_result(&summary, structured.as_ref());
+            let read = first_read(&summary, structured.as_ref());
             assert!(read.is_err(), "{summary} {structured:?}: {read:?}");
         }
     }
@@ -1859,9 +1949,9 @@ mod tests {
         let pass = json!({"verdict": "pass", "head": HEAD, "base": "1234567"}).to_string();
         let fail = json!({"verdict": "fail", "head": HEAD}).to_string();
         let explained = format!("{pass}\n\nChecks: 12 tests passed; `git diff --check` clean.");
-        let read = Verdict::read_result(&explained, None).unwrap();
+        let read = first_read(&explained, None).unwrap();
         assert!(read.pass && read.base.as_deref() == Some("1234567"));
-        let read = Verdict::read_result(&format!("{fail}\n\nVERDICT: FAIL"), None).unwrap();
+        let read = first_read(&format!("{fail}\n\nVERDICT: FAIL"), None).unwrap();
         assert!(!read.pass);
         let blocking = json!({"verdict": "pass", "head": HEAD,
             "findings": [{"title": "t", "blocking": true}]});
@@ -1882,15 +1972,15 @@ mod tests {
             format!("{pass}\n```json\n{fail}\n```\nVERDICT: PASS"),
             format!("{pass}\nAll checks pass. VERDICT: PASS"),
         ] {
-            let refused = Verdict::read_result(&summary, None);
+            let refused = first_read(&summary, None);
             assert!(refused.is_err(), "{summary}: {refused:?}");
         }
         let structured = json!({"verdict": "pass", "head": HEAD});
         let taken_back = format!("{pass}\n\nDo not merge yet.");
-        assert!(Verdict::read_result(&taken_back, Some(&structured)).is_err());
+        assert!(first_read(&taken_back, Some(&structured)).is_err());
         let report = json!({"tests": 12}).to_string();
         let explained = format!("{report}\nOnly docs changed.\nhead: {HEAD}\nVERDICT: PASS");
-        assert!(Verdict::read_result(&explained, None).unwrap().pass);
+        assert!(first_read(&explained, None).unwrap().pass);
     }
 
     /// A summary opening with JSON keeps every check a fenced block or a
@@ -1905,21 +1995,18 @@ mod tests {
         let blocking = fenced(json!({"findings": [{"title": "t", "blocking": true}]}));
         let elsewhere = fenced(json!({"head": "fedcba9876543"}));
         let line_form = format!("{pass}\n{fail}\nhead: {HEAD}\nVERDICT: PASS");
-        assert!(
-            Verdict::read_result(&line_form, None).is_err(),
-            "{line_form}"
-        );
+        assert!(first_read(&line_form, None).is_err(), "{line_form}");
         for summary in [
             format!("{report}\n{fail}"),
             format!("{report}\n{blocking}"),
             format!("{report}\n{elsewhere}"),
             format!("{{draft\n{fail}"),
         ] {
-            let read = Verdict::read_result(&summary, Some(&structured));
+            let read = first_read(&summary, Some(&structured));
             assert!(read.is_err(), "{summary}: {read:?}");
         }
         let second = format!("{pass}\nAlso:\n{{\"head\": \"fedcba9876543\"}}");
-        assert!(Verdict::read_result(&second, None).is_err(), "{second}");
+        assert!(first_read(&second, None).is_err(), "{second}");
     }
 
     /// A result `word` gives as its verdict, with `findings`, on each path a
@@ -1929,12 +2016,9 @@ mod tests {
         let line = format!("Reviewed.\nhead: {HEAD}\nVERDICT: {word}");
         let listed = json!({"findings": findings});
         [
-            ("structured", Verdict::read_result("Reviewed.", Some(&data))),
-            (
-                "summary JSON",
-                Verdict::read_result(&data.to_string(), None),
-            ),
-            ("VERDICT line", Verdict::read_result(&line, Some(&listed))),
+            ("structured", first_read("Reviewed.", Some(&data))),
+            ("summary JSON", first_read(&data.to_string(), None)),
+            ("VERDICT line", first_read(&line, Some(&listed))),
         ]
     }
 
@@ -2045,7 +2129,7 @@ mod tests {
             format!("```json\n{fail}\n```"),
         ] {
             for structured in [Some(&blocking), None] {
-                let read = Verdict::read_result(&summary, structured).expect(&summary);
+                let read = first_read(&summary, structured).expect(&summary);
                 assert!(!read.pass, "{summary} {structured:?}");
                 assert_eq!(read.blocking, Some(0), "its own list is read");
             }
@@ -2056,7 +2140,7 @@ mod tests {
             json!({"verdict": "fail", "findings": blocking["findings"]})
         );
         for summary in [summary.as_str(), "Done."] {
-            let read = Verdict::read_result(summary, Some(&structured)).unwrap();
+            let read = first_read(summary, Some(&structured)).unwrap();
             assert!(!read.pass, "{summary}");
         }
     }
@@ -2076,14 +2160,14 @@ mod tests {
                 json!({"verdict": "pass", "head": HEAD, "base": null})
             ),
         ] {
-            let read = Verdict::read_result(&summary, None).expect(&summary);
+            let read = first_read(&summary, None).expect(&summary);
             assert_eq!(read.base.as_deref(), Some(OLD), "{summary}");
         }
         let lined = format!(
             "{}\nhead: {HEAD}\nVERDICT: PASS",
             json!({"verdict": "pass"})
         );
-        let read = Verdict::read_result(&lined, None).expect(&lined);
+        let read = first_read(&lined, None).expect(&lined);
         assert_eq!((read.head.as_str(), read.base), (HEAD, None));
         let based = json!({"verdict": "pass", "head": HEAD, "base": OLD});
         for summary in [
@@ -2093,11 +2177,11 @@ mod tests {
             format!("{headed}\nbase: the whole change\nVERDICT: PASS"),
             format!("{}\nbase: {OLD}\nVERDICT: PASS", json!({"verdict": "pass"})),
         ] {
-            let read = Verdict::read_result(&summary, None);
+            let read = first_read(&summary, None);
             assert!(read.is_err(), "{summary}: {read:?}");
         }
         let structured = json!({"base": "fedcba9876543"});
-        let read = Verdict::read_result(&unbased, Some(&structured));
+        let read = first_read(&unbased, Some(&structured));
         assert!(read.is_err(), "{read:?}");
     }
 

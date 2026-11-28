@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::confirm::{self, Confirmation, Eligibility, Status};
 use super::handoff;
-use super::record::{self, Finding, Report, Rounds};
+use super::record::{self, Finding, RecordedIds, Report, Rounds};
 use super::{result_of, verdict_in};
 use crate::context::DaemonContext;
 
@@ -305,7 +305,8 @@ async fn update_reports(
     let changed = recovered || !unread.is_empty();
     for child in unread {
         // Unreadable yet: no child is skipped, so the event or settle is retried.
-        let verdict = verdict_of(ctx, child).await?;
+        let recorded = recorded_in(ctx, stage, tally).await?;
+        let verdict = verdict_of(ctx, child, &recorded).await?;
         if let Some(verdict) = &verdict
             && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
         {
@@ -937,10 +938,21 @@ fn reports_in_creation_order(reports: &mut [Report], beneath: &[Descendant]) {
     }
 }
 
+/// The finding IDs `tally` records for `stage`, as a re-review answers them.
+async fn recorded_in(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    tally: &Tally,
+) -> Result<RecordedIds, ArchonError> {
+    let store = ctx.store.lock().await;
+    RecordedIds::in_tally(&store, stage, &tally.reports, &tally.prior_findings)
+}
+
 /// `child`'s verdict; `None` for a result that is no verdict, which counts for nothing.
 async fn verdict_of(
     ctx: &DaemonContext,
     child: &Descendant,
+    recorded: &RecordedIds,
 ) -> Result<Option<Verdict>, ArchonError> {
     let outcome = match result_of(ctx, child).await? {
         Ok(outcome) => outcome,
@@ -949,7 +961,7 @@ async fn verdict_of(
             return Ok(None);
         }
     };
-    Ok(verdict_in(outcome).ok())
+    Ok(verdict_in(outcome, &child.agent, recorded).ok())
 }
 
 async fn backfill_reports(
@@ -959,6 +971,7 @@ async fn backfill_reports(
     tally: &mut Tally,
 ) -> Result<bool, ArchonError> {
     let original = tally.reports.len();
+    let recorded = recorded_in(ctx, stage, tally).await?;
     for fail in &tally.fails {
         if tally.reports.iter().any(|r| r.agent == fail.agent) {
             continue;
@@ -969,7 +982,7 @@ async fn backfill_reports(
         }
         let report = match child {
             Some(child) if child.state == DescendantState::Completed && child.task.is_some() => {
-                match verdict_of(ctx, child)
+                match verdict_of(ctx, child, &recorded)
                     .await?
                     .filter(|v| blocks(v) && same_commit(&v.head, &fail.head))
                 {

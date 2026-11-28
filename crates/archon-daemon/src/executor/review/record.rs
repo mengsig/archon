@@ -115,6 +115,62 @@ impl Report {
     }
 }
 
+/// The finding IDs Archon recorded for a stage's reviews, an earlier
+/// attempt's included: the IDs a real re-review answers.
+#[derive(Debug, Default)]
+pub(super) struct RecordedIds(BTreeSet<String>);
+
+impl RecordedIds {
+    /// The IDs `stage`'s saved tally records.
+    pub fn of(store: &Store, stage: &StageRun) -> Result<Self, ArchonError> {
+        let tally = load_from(store, &stage.id)?;
+        Self::in_tally(store, stage, &tally.reports, &tally.prior_findings)
+    }
+
+    /// The IDs Archon gives `reports` and the `prior` findings they follow;
+    /// before the first report, those an earlier attempt handed on.
+    pub fn in_tally(
+        store: &Store,
+        stage: &StageRun,
+        reports: &[Report],
+        prior: &[Finding],
+    ) -> Result<Self, ArchonError> {
+        if reports.is_empty() {
+            assert!(
+                prior.is_empty(),
+                "prior findings are kept with a first report"
+            );
+            let handed_on = prior_findings(store, stage)?;
+            return Ok(Self(handed_on.into_iter().map(|f| f.id).collect()));
+        }
+        let rounds = Rounds::new(stage, reports, prior.to_vec(), 1);
+        let ids: BTreeSet<String> = rounds.findings.into_keys().collect();
+        assert!(
+            ids.len() >= prior.len(),
+            "a round keeps the findings it follows"
+        );
+        Ok(Self(ids))
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    /// The IDs of findings other reviewers than `agent` reported: an ID
+    /// Archon gave `agent`'s own finding makes no re-review of it.
+    pub fn for_reviewer(&self, agent: &str) -> BTreeSet<String> {
+        assert!(!agent.is_empty(), "a reviewer's agent id");
+        let others: BTreeSet<String> = self
+            .0
+            .iter()
+            .filter(|id| id.split_once(':').is_none_or(|(by, _)| by != agent))
+            .cloned()
+            .collect();
+        assert!(others.len() <= self.0.len());
+        others
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Finding {
     pub id: String,

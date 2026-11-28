@@ -77,19 +77,35 @@ impl Verdict {
     /// `VERDICT:` line or [`summary_json`] verdict reading other than pass,
     /// or a blocking finding in `structured` or that JSON.
     pub fn pass_disputed(summary: &str, structured: Option<&serde_json::Value>) -> bool {
-        Self::findings_dispute(summary, structured) || Self::words_dispute(summary)
+        Self::pass_disputed_beside(summary, structured, &|_| false)
+    }
+
+    /// [`Self::pass_disputed`], reading each finding `follow_up` picks as a
+    /// follow-up whatever its mark: a review gate reclassifies some.
+    pub fn pass_disputed_beside(
+        summary: &str,
+        structured: Option<&serde_json::Value>,
+        follow_up: &dyn Fn(&serde_json::Value) -> bool,
+    ) -> bool {
+        Self::findings_dispute(summary, structured, follow_up) || Self::words_dispute(summary)
     }
 
     /// Whether `structured`, the summary's JSON or a wrapped summary's JSON
-    /// lists a finding that [blocks](Self::blocks) a pass.
-    fn findings_dispute(summary: &str, structured: Option<&serde_json::Value>) -> bool {
+    /// lists a finding that [blocks](Self::blocks) a pass and is no `follow_up`.
+    fn findings_dispute(
+        summary: &str,
+        structured: Option<&serde_json::Value>,
+        follow_up: &dyn Fn(&serde_json::Value) -> bool,
+    ) -> bool {
         let json = summary_json(summary);
         // A summary written as `{summary, structured}` holds a summary of its own, read one level deep.
         let inner_json = wrapped_summary(summary).as_deref().and_then(summary_json);
+        let blocks = |finding: &serde_json::Value| Self::blocks(finding) && !follow_up(finding);
         [structured, json.as_ref(), inner_json.as_ref()]
             .into_iter()
             .flatten()
-            .any(Self::lists_blocking)
+            .filter_map(|data| data.get("findings")?.as_array())
+            .any(|findings| findings.iter().any(blocks))
     }
 
     /// Whether the summary's words, or a wrapped summary's, read as anything but pass.
@@ -2063,6 +2079,12 @@ mod tests {
         assert_eq!(Verdict::extract(summary, Some(&blocked)), Verdict::Unknown);
         assert!(Verdict::pass_disputed(summary, Some(&blocked)));
         assert!(!Verdict::pass_disputed(summary, Some(&pass)));
+        let reclassified = |f: &serde_json::Value| f["blocking"] == true;
+        assert!(!Verdict::pass_disputed_beside(
+            summary,
+            Some(&blocked),
+            &reclassified
+        ));
     }
 
     #[test]

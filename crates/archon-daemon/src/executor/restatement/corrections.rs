@@ -1,8 +1,7 @@
-//! The bounded correction of a refused record. While its agent runs, a malformed
-//! record may be resubmitted [`RECORD_CORRECTIONS`] times at one branch head; one
-//! more and the stage fails with that refusal. A new head starts over, and owes its
-//! review as ever. A correction never makes a record claim more than the refused one.
+//! The bounded correction of a refused record: [`RECORD_CORRECTIONS`] resubmissions at each
+//! branch head before the stage fails. A correction never claims more than the refused record.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use archon_core::error::ArchonError;
@@ -26,13 +25,18 @@ pub(super) struct Refusal {
     pub malformed: bool,
 }
 
-/// What a stage attempt's refused records at one head stand at.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What a stage attempt's refused records stand at, by branch head: a head left
+/// and returned to keeps its count and its claim.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Corrections {
-    head: String,
-    /// Malformed records refused at `head`.
+    heads: BTreeMap<String, AtHead>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AtHead {
+    /// Malformed records refused at this head.
     malformed: u32,
-    /// The strictest review verdict a refused record of `head` claimed.
+    /// The strictest review verdict a refused record of this head claimed.
     claim: Option<Claim>,
     /// Why the stage fails, once the cap is reached.
     spent: Option<String>,
@@ -42,13 +46,11 @@ impl Corrections {
     /// Why a record of `head` claiming `claim` is refused whatever else it holds.
     pub(super) fn bars(&self, head: &str, claim: Option<Claim>) -> Option<String> {
         assert!(!head.is_empty(), "a record is of a head");
-        if self.head != head {
-            return None;
+        let at = self.heads.get(head)?;
+        if at.spent.is_some() {
+            return at.spent.clone();
         }
-        if self.spent.is_some() {
-            return self.spent.clone();
-        }
-        let (was, now) = self.claim.zip(claim)?;
+        let (was, now) = at.claim.zip(claim)?;
         (now > was).then(|| {
             format!(
                 "{REVIEW_NOT_ON_RECORD}: `review.verdict` claims {now:?}, but a refused record \
@@ -67,37 +69,35 @@ impl Corrections {
         claim: Option<Claim>,
         refusal: Refusal,
     ) -> (Self, String) {
-        let prior = prior.filter(|prior| prior.head == head);
-        assert!(
-            prior.is_none_or(|prior| prior.spent.is_none()),
-            "a spent head is never counted again"
-        );
-        let malformed = prior.map_or(0, |p| p.malformed) + u32::from(refusal.malformed);
-        let claimed = prior.and_then(|p| p.claim).into_iter().chain(claim).min();
+        let mut next = prior.cloned().unwrap_or_default();
+        let at = next.heads.entry(head.to_owned()).or_default();
+        assert!(at.spent.is_none(), "a spent head is never counted again");
+        at.malformed += u32::from(refusal.malformed);
+        at.claim = at.claim.into_iter().chain(claim).min();
         let why = refusal.why;
-        let spent = (malformed > RECORD_CORRECTIONS).then(|| {
+        at.spent = (at.malformed > RECORD_CORRECTIONS).then(|| {
             format!(
-                "{why}. Record correction cap reached: {malformed} malformed records at head {}",
+                "{why}. Record correction cap reached: {} malformed records at head {}",
+                at.malformed,
                 short(head)
             )
         });
-        let told = match &spent {
+        let told = match &at.spent {
             Some(spent) => format!("{spent}. The stage fails with this: call `fail_task` with it"),
             None if refusal.malformed => format!(
                 "{why}. Correct the record and call `submit_verdict` again before you finish: \
                  {} correction(s) left at head {}",
-                RECORD_CORRECTIONS + 1 - malformed,
+                RECORD_CORRECTIONS + 1 - at.malformed,
                 short(head)
             ),
             None => why,
         };
-        let next = Self {
-            head: head.to_owned(),
-            malformed,
-            claim: claimed,
-            spent,
-        };
         (next, told)
+    }
+
+    /// Why a head whose cap is spent was refused, of any head.
+    fn any_spent(&self) -> Option<&str> {
+        self.heads.values().find_map(|at| at.spent.as_deref())
     }
 }
 
@@ -156,7 +156,7 @@ pub(in crate::executor) async fn bound(
     let barred = match head_of(&run.workspace).await {
         Ok(head) => state.bars(&head, Claim::of(structured.as_ref())),
         // Nothing to compare with: what the cap already refused stays refused.
-        Err(error) => state.spent.map(|why| format!("{why} ({error})")),
+        Err(error) => state.any_spent().map(|why| format!("{why} ({error})")),
     };
     Ok(match barred {
         Some(error) => StageOutcome::Failed {
@@ -199,7 +199,11 @@ mod tests {
         assert!(why.contains("cap reached: 3 malformed"), "{why}");
         assert_eq!(third.bars(NEXT, Some(Claim::Pass)), None, "a new head");
         let (fresh, told) = Corrections::refuse(Some(&third), NEXT, None, malformed());
-        assert_eq!(fresh.malformed, 1, "{told}");
+        assert!(told.contains("2 correction(s) left"), "{told}");
+        assert!(
+            fresh.bars(HEAD, Some(Claim::Pass)).is_some(),
+            "a head returned to stays spent"
+        );
     }
 
     #[test]
@@ -212,7 +216,7 @@ mod tests {
             };
             let (next, told) = Corrections::refuse(state.as_ref(), HEAD, None, unread);
             assert_eq!(told, "no reviewer passed the head");
-            assert_eq!((next.malformed, &next.spent), (0, &None));
+            assert_eq!((next.heads[HEAD].malformed, next.any_spent()), (0, None));
             state = Some(next);
         }
     }
@@ -229,6 +233,9 @@ mod tests {
         // Neither a later submission nor one claiming nothing forgets the fail.
         let (later, _) = Corrections::refuse(Some(&failed), HEAD, None, malformed());
         assert!(later.bars(HEAD, Some(Claim::Pass)).is_some());
+        // A refusal at another head forgets neither.
+        let (moved, _) = Corrections::refuse(Some(&later), NEXT, None, malformed());
+        assert!(moved.bars(HEAD, Some(Claim::Pass)).is_some());
         let (passed, _) = refused(None, Claim::Pass);
         assert!(passed.bars(HEAD, Some(Claim::Skipped)).is_some());
         assert_eq!(passed.bars(HEAD, Some(Claim::Fail)), None);

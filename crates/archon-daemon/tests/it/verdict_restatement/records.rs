@@ -1,12 +1,13 @@
+use archon_core::autonomy::ReviewLevel;
 use archon_core::error::ArchonError;
-use archon_core::protocol::Reply;
+use archon_core::protocol::{Reply, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{RunState, StageOutcome, StageRun};
 use serde_json::{Value, json};
 
 use super::{call, failure, forwarded_reply, only_running, settle};
-use crate::common::delivery::{change, pass_by, reviewed_by, shipped_by, verdict_on};
-use crate::common::{Harness, REVIEW_MODEL};
+use crate::common::delivery::{add_origin, change, pass_by, reviewed_by, shipped_by, verdict_on};
+use crate::common::{Harness, REPO_NAME, REVIEW_MODEL, enqueue_request, git};
 use crate::executor::adaptive_item;
 
 const SUMMARY: &str = "Built and reviewed.";
@@ -230,6 +231,69 @@ async fn the_correction_cap_fails_the_stage_with_the_last_refusal() {
     let refused = archon_pipeline::record_refusal(&error).expect("a record refusal");
     assert!(refused.contains("`pr.title` must be one line"), "{error}");
     assert!(refused.contains(&late), "{error}");
+}
+
+/// An `adaptive` item, dispatched, that owes three reviewers.
+async fn strict_item(h: &Harness) -> QueueItem {
+    add_origin(h);
+    let mut request = enqueue_request(REPO_NAME, "adaptive", "strict", Default::default());
+    request.autonomy.review = Some(ReviewLevel::Strict);
+    let Reply::Item(item) = h.cli(Request::Enqueue(request)).await.unwrap() else {
+        panic!("enqueue replies with the item");
+    };
+    h.dispatch().await;
+    *item
+}
+
+#[tokio::test]
+async fn too_few_named_reviewers_are_corrected_within_the_cap() {
+    for correct in [true, false] {
+        let h = Harness::new().await;
+        let item = strict_item(&h).await;
+        let lead = only_running(&h, "build").await;
+        let parent = lead.aether_agent.as_ref().unwrap();
+        let reviewers: Vec<_> = (0..3)
+            .map(|_| h.backend.delegate(parent, REVIEW_MODEL))
+            .collect();
+        let proposed = record(reviewed_by(&h, &lead, SUMMARY, &reviewers).await);
+        let mut short = proposed.clone();
+        short["review"] = pass_by(&reviewers[..1])["review"].clone();
+        for left in ["2 correction(s) left", "1 correction(s) left"] {
+            let told = refusal(precheck(&h, &lead, short.clone()).await);
+            assert!(told.contains("review level needs 3"), "{told}");
+            assert!(told.contains(left), "{told}");
+        }
+        if correct {
+            assert!(matches!(
+                precheck(&h, &lead, proposed.clone()).await,
+                Ok(Reply::Ok)
+            ));
+            settle(&h, SUMMARY, proposed).await;
+            assert!(matches!(
+                h.state(&item.id).await,
+                QueueState::Succeeded { .. }
+            ));
+        } else {
+            let told = refusal(precheck(&h, &lead, short).await);
+            assert!(told.contains("cap reached"), "{told}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_head_left_and_returned_to_keeps_its_spent_cap() {
+    let h = Harness::new().await;
+    let (_, lead, proposed) = reviewed_lead(&h).await;
+    for _ in 0..3 {
+        refusal(precheck(&h, &lead, untitled(&proposed)).await);
+    }
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let moved = change(&workspace);
+    refusal(precheck(&h, &lead, untitled(&moved)).await);
+    let head = proposed["commit"].as_str().unwrap();
+    git(&workspace, &["reset", "--quiet", "--hard", head]);
+    let why = refusal(precheck(&h, &lead, proposed).await);
+    assert!(why.contains("cap reached"), "{why}");
 }
 
 #[tokio::test]

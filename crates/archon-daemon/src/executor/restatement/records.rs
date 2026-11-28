@@ -2,7 +2,8 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::protocol::Reply;
 use archon_core::run::StageOutcome;
-use archon_pipeline::review::Claim;
+use archon_pipeline::review::{self as review_record, Claim};
+use archon_pipeline::spec::Owed;
 
 use super::corrections::{self, Corrections, Refusal};
 use super::{RecordCheck, Submitted, check, contract, held_stage};
@@ -61,9 +62,9 @@ impl RecordCheck {
             why,
             malformed: true,
         };
-        let unheld = |why| Refusal {
+        let unheld = |why: String| Refusal {
+            malformed: miscounted(owed, sent, &why),
             why,
-            malformed: false,
         };
         if sent.structured.is_none() {
             return Ok(archon_pipeline::record_defect(owed, None).map(malformed));
@@ -93,4 +94,12 @@ impl RecordCheck {
             other => unreachable!("record verification cannot produce {other:?}"),
         })
     }
+}
+
+/// Whether `why` refuses the record for how many reviewers it names, which
+/// only rewriting `review.reviewers` answers.
+fn miscounted(owed: Owed, sent: &Submitted<'_>, why: &str) -> bool {
+    let needed = owed.review.map_or(0, |duty| duty.reviewers);
+    let named = sent.structured.and_then(review_record::claimed_reviewers);
+    needed > 0 && named.is_some_and(|named| why.contains(&review::wrong_count(named.len(), needed)))
 }

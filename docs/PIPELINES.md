@@ -1082,10 +1082,11 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   A *malformed* record, one that rewriting alone can answer (no `structured`,
   a missing or invalid `commit`, `tree`, `pr.title` or `pr.body`, a review
   with no readable verdict, a skip without its `reason` or where none is
-  allowed, or a pass naming no reviewer), gets two corrections at the same
-  branch head. A third such refusal there is final: later submissions are
-  refused and the stage fails with that refusal. A new commit starts over and
-  needs its review as ever. What needs more than a rewrite, such as a
+  allowed, or a pass naming too few or too many reviewers), gets two
+  corrections at the same branch head. A third such refusal there is final:
+  later submissions are refused and the stage fails with that refusal. A new
+  commit starts over and needs its review as ever; a head the branch returns
+  to keeps its count. What needs more than a rewrite, such as a
   reviewer that did not pass the head, is not counted. At one head, a
   correction never turns a refused record's `fail` into a pass, or its pass
   into `skipped`. Only `submit_verdict` offers corrections: an agent that

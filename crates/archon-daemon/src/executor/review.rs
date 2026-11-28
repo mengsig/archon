@@ -875,6 +875,15 @@ fn transient(error: &ArchonError) -> bool {
     )
 }
 
+/// Why a pass naming `named` reviewers names too few or too many for `owed`.
+pub(super) fn wrong_count(named: usize, owed: u32) -> String {
+    assert!(owed >= 1, "only an owed review is checked");
+    format!(
+        "it names {named} reviewer(s), and this item's review level needs {owed} \
+         (at most {MAX_NAMED_REVIEWERS}), each a different agent"
+    )
+}
+
 /// The `named` agents as distinct direct children of `lead` that completed
 /// a task, or why one is not.
 fn pick_named<'a>(
@@ -888,11 +897,7 @@ fn pick_named<'a>(
         return Err("`review.reviewers` names no reviewer agent".into());
     }
     if named.len() < owed as usize || named.len() > MAX_NAMED_REVIEWERS {
-        return Err(format!(
-            "it names {} reviewer(s), and this item's review level needs {owed} \
-             (at most {MAX_NAMED_REVIEWERS}), each a different agent",
-            named.len()
-        ));
+        return Err(wrong_count(named.len(), owed));
     }
     let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
     let mut picked: Vec<&Descendant> = Vec::with_capacity(named.len());

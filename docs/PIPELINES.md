@@ -1408,10 +1408,12 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   open findings, whatever the level; only the first whole-change read takes
   three where the level asks for three. Follow-ups (non-blocking findings)
   are listed in the `pr.body` and left. A re-review confirms the previous
-  round's open findings by ID and reviews the new delta. A real blocker
-  anywhere fails. A re-review reads a missing or weak test it finds anew,
-  marked `"category": "test-gap"`, as a follow-up, so fix rounds converge;
-  defects still block. At three failed rounds, finish committing fixes for every
+  round's open findings by ID and reviews the new delta. A delta reviewer
+  fails only on a defect in the commits it reads, or an open finding left
+  unfixed: a new finding in code a pass already read is `"blocking": false`.
+  A re-review reads a missing or weak test it finds anew, marked
+  `"category": "test-gap"`, as a follow-up, so fix rounds converge; defects
+  still block. At three failed rounds, finish committing fixes for every
   open blocker with `Review-Fix: <id>` trailers and wait for Archon to request
   one final confirmation; Archon sends it, or ends the stage after 30 minutes
   with no new commit and nothing the lead delegated running. Large finding lists are linked from the handoff.

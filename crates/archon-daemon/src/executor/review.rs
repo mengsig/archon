@@ -1461,6 +1461,11 @@ mod tests {
             ids.into_iter().collect::<Vec<_>>()
         };
         assert_eq!(before("agt_r1"), ["agt_old:1"]);
+        // An earlier attempt's reviewer read again owes even its own open blocker.
+        assert_eq!(
+            before("agt_old"),
+            ["agt_old:1", "agt_r2:1", "agt_r3:1", "agt_r4:1"]
+        );
         assert_eq!(before("agt_r2"), ["agt_old:1", "agt_r1:1"]);
         assert_eq!(before("agt_r3"), ["agt_old:1", "agt_r2:1"]);
         // One Aether no longer lists may follow any of them: every other report counts.

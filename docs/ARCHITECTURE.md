@@ -3015,6 +3015,15 @@ A field that is exactly `approve_with_nonblocking_finding(s)` or
 `pass_disputed` and the head checks still hold it; a `VERDICT:` line or
 prose with those words is not read as one.
 
+One exception, for a reviewer's result only (§8.2): its prose's `blocker`,
+`blockers` and `blocking` take nothing back when its `structured` result has
+`verdict` `"pass"`, lists no finding but `"blocking": false` ones, and names in
+`resolved_findings` every blocking finding ID the review's own record held open
+before that reviewer: those of earlier attempts' `review_rounds` and of the
+reports of reviewers created before it (`record::blockers_before`). Every other
+check of the prose holds. With no open blocker on record, or a record archond
+cannot read, the result is read as above, as is a stage's own verdict.
+
 **Restatement before completion.** Aether cannot ask a finished agent
 again, and archond reads the verdict when the task settles
 (`executor/settle.rs`), so the one question comes before that. A contract

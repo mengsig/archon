@@ -120,8 +120,8 @@ impl Recorded {
 
 /// The blocking finding IDs still open in `stage`'s review before `reviewer`, as the
 /// review's own rounds record them: its earlier attempts' `prior` findings and the
-/// `reports` of each reviewer Aether created before it, or no longer lists, resolved
-/// only by a recorded pass. These are the IDs the reviewer was handed to verify.
+/// `reports` of each reviewer Aether created before it, or no longer lists, less
+/// those the rounds record as resolved. These are the IDs it was handed to verify.
 pub(super) fn blockers_before(
     stage: &StageRun,
     (reports, prior): (&[Report], &[Finding]),
@@ -131,7 +131,7 @@ pub(super) fn blockers_before(
     assert!(!reviewer.is_empty(), "a reviewer names its agent");
     let place = |agent: &str| beneath.iter().position(|d| d.agent.as_str() == agent);
     let own = place(reviewer);
-    let earlier: Vec<Report> = reports
+    let mut earlier: Vec<Report> = reports
         .iter()
         .filter(|report| report.agent != reviewer)
         .filter(|report| match (place(&report.agent), own) {
@@ -141,26 +141,21 @@ pub(super) fn blockers_before(
         })
         .cloned()
         .collect();
+    assert!(
+        earlier.iter().all(|report| report.agent != reviewer),
+        "a reviewer's own report is never earlier"
+    );
+    // The order the review's rounds are recorded in, when Aether lists them all.
+    if earlier.iter().all(|report| place(&report.agent).is_some()) {
+        earlier.sort_by_key(|report| place(&report.agent));
+    }
     let rounds = Rounds::new(stage, &earlier, prior.to_vec(), 1);
-    let blockers: BTreeSet<String> = rounds
+    rounds
         .findings
         .values()
         .filter(|finding| finding.blocking && finding.is_open())
         .map(|finding| finding.id.clone())
-        .collect();
-    assert!(
-        prior
-            .iter()
-            .filter(|finding| finding.blocking && finding.is_open())
-            .all(|finding| rounds.findings.contains_key(&finding.id)),
-        "every earlier attempt's open blocker is on record"
-    );
-    let own_id = format!("{reviewer}:");
-    assert!(
-        blockers.iter().all(|id| !id.starts_with(&own_id)),
-        "a reviewer's own findings are never earlier"
-    );
-    blockers
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

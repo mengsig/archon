@@ -1796,6 +1796,8 @@ mod tests {
         for disputed in [
             "Verdict: PASS (risk high). Four blocking findings are fixed; one blocker remains.",
             "Verdict: FAIL. All five blocking findings are verified fixed.",
+            "Verdict: PASS. The blocker was fixed and remains open.",
+            "Verdict: PASS. The blocker remains open and was fixed.",
         ] {
             let read = Verdict::read_result(disputed, Some(&structured));
             assert!(read.is_err(), "{disputed}: {read:?}");

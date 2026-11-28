@@ -353,6 +353,7 @@ pub(crate) fn settled_blockers(explanation: &str) -> Vec<bool> {
 
 /// Whether the words after a blocker close it: a [`CLOSED`] word or `closed`
 /// after at most [`MAX_CLOSE_FILLERS`] fillers. A bare `verified` or `confirmed` closes nothing.
+/// The clause's last status word decides: `fixed and remains open` stays open.
 fn closes(rest: &[&str]) -> bool {
     let skipped = rest
         .iter()
@@ -363,6 +364,34 @@ fn closes(rest: &[&str]) -> bool {
         skipped <= MAX_CLOSE_FILLERS.min(rest.len()),
         "fillers lie within the clause"
     );
-    rest.get(skipped)
-        .is_some_and(|word| CLOSED.contains(word) || *word == "closed")
+    if !rest.get(skipped).is_some_and(|word| is_closing(word)) {
+        return false;
+    }
+    let last_open = (skipped + 1..rest.len())
+        .rev()
+        .find_map(|at| status_open(rest[at], rest[at - 1]));
+    last_open != Some(true)
+}
+
+fn is_closing(word: &str) -> bool {
+    CLOSED.contains(&word) || word == "closed"
+}
+
+/// Whether `word`, after `before`, says a blocker is open (`remains open`, `not fixed`)
+/// or closed (`fixed`, `nothing remaining`); `None` for a word that says neither.
+fn status_open(word: &str, before: &str) -> Option<bool> {
+    let open = REMAIN.contains(&word)
+        || LINGER.contains(&word)
+        || STILL.contains(&word)
+        || LISTING.contains(&word)
+        || word == "unresolved";
+    if !open && !is_closing(word) {
+        return None;
+    }
+    let negated = denies(before) || ["not", "never"].contains(&before);
+    assert!(
+        !(open && is_closing(word)),
+        "a status word is open or closed"
+    );
+    Some(open != negated)
 }

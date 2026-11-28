@@ -2087,6 +2087,7 @@ mod tests {
             "Verdict: PASS (risk high). All five blocking findings are verified fixed…",
             "Verdict: pass. The two blockers were resolved.",
             "Verdict: pass. Blocking finding closed in abcdef1.",
+            "Verdict: pass. The blocker was fixed and nothing remains.",
         ] {
             assert!(!Verdict::pass_disputed(summary, Some(&pass)), "{summary}");
             assert_eq!(Verdict::extract(summary, Some(&pass)), Verdict::Pass);
@@ -2103,6 +2104,13 @@ mod tests {
             "Verdict: PASS. Regression tests are still red.",
             "Verdict: PASS. Regression tests expose a vulnerability.",
             "Verdict: FAIL. All five blocking findings are verified fixed.",
+            "Verdict: PASS. The blocker was fixed and remains open.",
+            "Verdict: PASS. The blocker was fixed but is still open.",
+            "Verdict: PASS. The blocker was resolved and is now unresolved.",
+            "Verdict: PASS. The blocker was addressed and is outstanding.",
+            "Verdict: PASS. The blocker was fixed and then not fixed.",
+            "Verdict: PASS. The blocker remains open and was fixed.",
+            "Verdict: PASS. The blocker is unresolved and fixed.",
         ] {
             assert!(Verdict::pass_disputed(summary, Some(&pass)), "{summary}");
             assert_ne!(Verdict::extract(summary, Some(&pass)), Verdict::Pass);

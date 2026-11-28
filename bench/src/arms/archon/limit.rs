@@ -27,6 +27,9 @@ pub struct ArchonLimit {
     /// Seconds from the trial start to the passed deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_secs: Option<u64>,
+    /// Items first seen live after the deadline passed, so never bounded by it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unbounded_items: u32,
     /// The daemon's protocol; below [`DEADLINE_PROTOCOL`] nothing is passed.
     pub protocol: u32,
 }
@@ -37,9 +40,14 @@ impl ArchonLimit {
         Self {
             passed: supported,
             deadline_secs: supported.then(|| deadline_offset(timeout).as_secs()),
+            unbounded_items: 0,
             protocol,
         }
     }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 pub fn supports_deadline(protocol: u32) -> bool {

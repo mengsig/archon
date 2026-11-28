@@ -47,12 +47,17 @@ with tool permission prompts bypassed. `archon`, `aether` and `claude` use the s
 `archon` and `aether` run on the same Aether daemon.
 
 What each arm is told about the limit: the prompt never states it. Only `archon`
-is also given it as an item `deadline` (daemon protocol 27), set on every item
-the orchestrator queues, two minutes (at most a quarter of the limit) before the
-bench's kill so hand-off can finish; its stage agents then see it in their
-contract. `aether`, `claude` and `codex` get no limit and are only killed at it.
-A daemon older than protocol 27 gets nothing; `archon_limit` in `results.jsonl`
-records `passed`, the deadline's offset and the protocol.
+is also given it as an item `deadline` (daemon protocol 27), two minutes (at most
+a quarter of the limit) before the bench's kill so hand-off can finish; stage
+agents spawned after it is set see it in their contract. `aether`, `claude` and
+`codex` get no limit and are only killed at it. The orchestrator, not the bench,
+queues the items, so the bench sets the deadline on each one it observes (a poll
+every 5 seconds): a stage spawned before that first poll keeps its stage window,
+and an item first seen after the deadline is not bounded and is counted in
+`unbounded_items`. A daemon below protocol 27 is sent nothing. This client
+requires the daemon's exact protocol, so such a daemon is reached only by a bench
+built from its own release; `archon_limit` in `results.jsonl` records `passed`,
+the deadline's offset, `unbounded_items` and the protocol.
 
 Live test and benchmark runs use `claude-code/claude-haiku-5-5` or
 `codex/gpt-6-luna` under the operator's model rule. Plain `run` defaults to

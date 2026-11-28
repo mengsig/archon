@@ -1186,6 +1186,7 @@ mod limit {
             ArchonLimit {
                 passed: true,
                 deadline_secs: Some(3480),
+                unbounded_items: 0,
                 protocol: DEADLINE_PROTOCOL,
             }
         );
@@ -1200,11 +1201,30 @@ mod limit {
             ArchonLimit {
                 passed: false,
                 deadline_secs: None,
+                unbounded_items: 0,
                 protocol: DEADLINE_PROTOCOL - 1,
             }
         );
         let json = serde_json::to_value(&old).unwrap();
         assert!(json.get("deadline_secs").is_none());
+    }
+
+    #[test]
+    fn late_items_are_recorded_and_older_results_still_read() {
+        let mut limit = ArchonLimit::for_daemon(DEADLINE_PROTOCOL, HOUR);
+        assert!(
+            serde_json::to_value(&limit)
+                .unwrap()
+                .get("unbounded_items")
+                .is_none()
+        );
+        limit.unbounded_items = 2;
+        let back: ArchonLimit =
+            serde_json::from_value(serde_json::to_value(&limit).unwrap()).unwrap();
+        assert_eq!(back.unbounded_items, 2);
+        let old: ArchonLimit =
+            serde_json::from_str(r#"{"passed":true,"deadline_secs":10,"protocol":27}"#).unwrap();
+        assert_eq!(old.unbounded_items, 0);
     }
 
     #[test]

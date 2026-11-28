@@ -9,7 +9,7 @@
 //! proxy dials the default socket. An operator daemon already there is
 //! refused rather than hijacked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::autonomy::ReviewLevel;
 use archon_core::error::ArchonError;
-use archon_core::id::RepoId;
+use archon_core::id::{QueueItemId, RepoId};
 use archon_core::notify::{FeedEntry, FeedItem};
 use archon_core::protocol::{ClientKind, ItemDetail, ItemQuery, Reply, RepoAdd, Request};
 use archon_core::queue::{QueueItem, QueueState};
@@ -289,7 +289,7 @@ async fn session(input: &TrialInput<'_>, client: &ArchonClient) -> anyhow::Resul
     let aether_socket = &input.settings.private_sockets()?.aether;
     let mut replies = ReplyLog::start(client, aether_socket).await?;
     let started = Instant::now();
-    let limit = ArchonLimit::for_daemon(client.welcome().protocol_version, input.timeout);
+    let mut limit = ArchonLimit::for_daemon(client.welcome().protocol_version, input.timeout);
     let deadline = limit
         .passed
         .then(|| deadline_at(archon_core::now(), input.timeout));
@@ -301,6 +301,7 @@ async fn session(input: &TrialInput<'_>, client: &ArchonClient) -> anyhow::Resul
         })
         .await
         .context("sending the prompt with Say")?;
+    let mut unbounded = BTreeSet::new();
     let (timed_out, finished) = wait_until_settled(
         client,
         baseline,
@@ -308,8 +309,10 @@ async fn session(input: &TrialInput<'_>, client: &ArchonClient) -> anyhow::Resul
         aether_socket,
         input.timeout,
         deadline,
+        &mut unbounded,
     )
     .await?;
+    limit.unbounded_items = unbounded.len() as u32;
     let wall_secs = finished.duration_since(started).as_secs_f64();
     let feed = feed_after(client, baseline).await?;
     let current = orchestrator_agent(client).await?;
@@ -426,13 +429,14 @@ async fn wait_until_settled(
     aether_socket: &Path,
     timeout: Duration,
     item_deadline: Option<Timestamp>,
+    unbounded: &mut BTreeSet<QueueItemId>,
 ) -> anyhow::Result<(bool, Instant)> {
     let deadline = Instant::now() + timeout;
     let mut settle = Settle::default();
     loop {
         let observed = observe(client, baseline, replies, aether_socket).await?;
         if let Some(limit) = item_deadline {
-            bound_items(client, &observed.items, limit).await?;
+            bound_items(client, &observed.items, limit, unbounded).await?;
         }
         if settle.update(&observed, Instant::now()) {
             let quiet_since = settle.quiet_since().expect("settled means quiet");
@@ -455,21 +459,31 @@ async fn wait_until_settled(
 }
 
 /// Tell the daemon the trial's limit for every item it does not bound yet;
-/// stages spawned from then on are stopped by it and told it.
+/// stages spawned from then on are stopped by it and told it. Items the
+/// deadline came too late for (it has passed, or passed during the call)
+/// go into `unbounded` and are recorded, never silently skipped.
 async fn bound_items(
     client: &ArchonClient,
     items: &[QueueItem],
     deadline: Timestamp,
+    unbounded: &mut BTreeSet<QueueItemId>,
 ) -> anyhow::Result<()> {
-    // The daemon refuses a deadline that has passed; by then every item already holds it.
-    if deadline <= archon_core::now() {
-        return Ok(());
-    }
-    for request in items.iter().filter_map(|i| limit_request(i, deadline)) {
+    for item in items {
+        let Some(request) = limit_request(item, deadline) else {
+            continue;
+        };
+        if deadline <= archon_core::now() {
+            unbounded.insert(item.id.clone());
+            continue;
+        }
         match client.request(request).await {
             Ok(_) => {}
             // The item settled between the look and the update.
             Err(ArchonError::InvalidTransition(_)) => {}
+            // The daemon refuses a deadline that passed while the call was in flight.
+            Err(ArchonError::Invalid(_)) if deadline <= archon_core::now() => {
+                unbounded.insert(item.id.clone());
+            }
             Err(e) => return Err(e).context("passing the trial limit as an item deadline"),
         }
     }

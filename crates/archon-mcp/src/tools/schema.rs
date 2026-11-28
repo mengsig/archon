@@ -411,6 +411,10 @@ fn stage_timeouts() -> Value {
         "additionalProperties": {"type": "integer", "minimum": 1}})
 }
 
+fn item_deadline() -> Value {
+    json!({"type": "string", "description": "RFC 3339 wall limit for the item; no stage runs past it."})
+}
+
 pub(super) fn model_reasons() -> Value {
     json!({"type": "object", "description": "Why per stage id (not pipeline).",
         "additionalProperties": {"type": "string", "maxLength": MAX_MODEL_REASON_CHARS}})
@@ -742,6 +746,7 @@ fn enqueue() -> ToolDefinition {
                 "budget_usd": budget(),
                 "intent": {"type": "object", "description": "Approved intent id, version and optional requirement subset", "properties": {"id": {"type": "string"}, "version": {"type": "integer", "minimum": 1}, "requirements": {"type": "array", "items": {"type": "string"}}}, "required": ["id", "version"], "additionalProperties": false},
                 "stage_timeouts": stage_timeouts(),
+                "deadline": item_deadline(),
                 "idempotency_key": {"type": "string", "description": "A repeat with the same key and arguments returns the first item."},
                 "autonomy": autonomy(),
                 "origin": {
@@ -779,6 +784,7 @@ fn update_item() -> ToolDefinition {
                 "add_depends_on": string_list("More items that must succeed first."),
                 "budget_usd": budget(),
                 "stage_timeouts": stage_timeouts(),
+                "deadline": item_deadline(),
                 "brief_append": brief_append(),
                 "autonomy": {"type": "object", "description": "As in steer_item; all a succeeded item takes."},
             }),

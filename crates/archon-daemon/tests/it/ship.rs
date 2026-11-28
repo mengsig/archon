@@ -119,6 +119,7 @@ async fn enqueue(
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(pipeline.into()),
         title: format!("a change through {pipeline}"),

@@ -4,10 +4,12 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::notify::NotificationKind;
 use archon_core::run::{StageRun, StageState};
+use archon_pipeline::contract;
 use archon_queue::Store;
 
 use super::resume;
@@ -116,7 +118,8 @@ pub(crate) fn blocker_text(hold: &EngineHold, reminder: bool) -> String {
 }
 
 /// The spawns of `issue` no engine hold keeps back. A spawn that may have
-/// reached Aether goes on, as does one of a finished run, which settles.
+/// reached Aether goes on, as does one of a finished run, which settles, and
+/// one past its item's deadline, which its claim fails.
 pub(super) async fn ready(
     ctx: &DaemonContext,
     issue: BTreeSet<StageRunId>,
@@ -127,9 +130,10 @@ pub(super) async fn ready(
     let store = ctx.store.lock().await;
     let mut ready = BTreeSet::new();
     for id in &issue {
-        let waits = waiting_spawn(&store, id)?
-            .is_some_and(|spawn| ctx.engines.is_held(engine_of(&spawn)))
-            && !store.run(&store.stage_run(id)?.run)?.state.is_terminal();
+        let now = archon_core::now();
+        let waits = waiting_spawn(&store, id)?.is_some_and(|spawn| {
+            ctx.engines.is_held(engine_of(&spawn)) && !spawn.item_deadline.is_some_and(|d| d <= now)
+        }) && !store.run(&store.stage_run(id)?.run)?.state.is_terminal();
         if !waits {
             ready.insert(id.clone());
         }
@@ -148,6 +152,35 @@ fn waiting_spawn(store: &Store, id: &StageRunId) -> Result<Option<StoredSpawn>, 
         Ok(stored) if stored.parent == ParentBinding::Pending => Ok(Some(stored)),
         Ok(_) | Err(ArchonError::NotFound(_)) => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+/// Tell `stored`'s fresh agent the deadline its hold moved it to, so its
+/// contract states when it is stopped, counted from when it starts: `now`, or
+/// a delayed retry's `not_before`. `unbound` is before the item caps it.
+fn restate_deadline(stored: &mut StoredSpawn, unbound: Timestamp, now: Timestamp) {
+    let start = stored.not_before.map_or(now, |until| until.max(now));
+    let Some(at) = stored.request.deadline.filter(|at| *at > start) else {
+        return;
+    };
+    assert!(
+        at <= unbound,
+        "the item deadline only shortens a moved window"
+    );
+    let seconds = (at - start).num_seconds().max(1);
+    let minutes = u32::try_from((seconds + 59) / 60).expect("a window fits in minutes");
+    let binds = match at < unbound {
+        true => archon_core::deadline::Binds::Item,
+        false => archon_core::deadline::Binds::Stage,
+    };
+    let window = archon_core::deadline::Effective { at, minutes, binds };
+    // The warning is timed and worded from the same window, so both name one reserve.
+    if stored.timeout_minutes > 0 {
+        stored.timeout_minutes = minutes;
+    }
+    assert!(minutes >= 1, "a held window keeps a minute");
+    if let Some(restated) = contract::restate_deadline(&stored.request.instructions, window) {
+        stored.request.instructions = restated;
     }
 }
 
@@ -186,14 +219,15 @@ pub(crate) async fn release(ctx: &DaemonContext, hold: &EngineHold) -> Result<us
         else {
             continue;
         };
-        let moved = deadline + waited;
+        let moved = archon_core::deadline::bounded(deadline + waited, stored.item_deadline);
         stored.request.deadline = Some(moved);
+        restate_deadline(&mut stored, deadline + waited, now);
         stored.resume = stored
             .resume
             .map(|kept| resume::with_moved_deadline(kept, moved));
         assert!(
-            moved > deadline,
-            "a waiting spawn's deadline only moves later"
+            moved >= deadline,
+            "a waiting spawn's deadline never moves earlier"
         );
         spawn::save_spawn(&mut store, &stage.id, &stored)?;
     }

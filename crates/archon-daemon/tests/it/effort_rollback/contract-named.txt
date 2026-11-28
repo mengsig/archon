@@ -95,6 +95,7 @@ Use `"fail"` with findings for failures. The `verdict` is exactly `"pass"` or `"
 ## Deadline
 
 - Archon stops you and every agent you delegated to at <deadline>, 180 minutes after your start, and the stage fails. If your task has you commit, commit each working step as you go, so a retry builds on it. Finish with time to spare.
+- Keep the last 36 minutes, from <reserve> UTC, for final verification, review and hand-off: start no new work then, and give no child a task that cannot end before it. Finish verifying, commit what works and report. Time running out never makes unverified work pass: name what is unverified or unfinished.
 
 ## Build cache
 

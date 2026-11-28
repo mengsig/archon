@@ -755,6 +755,7 @@ async fn item_override_needs_verified_consent_and_preserves_the_repository_ceili
             model_plan: Default::default(),
             model_reasons: None,
             stage_timeouts: Default::default(),
+            deadline: None,
             budget_usd: None,
             idempotency_key: None,
             autonomy: Default::default(),

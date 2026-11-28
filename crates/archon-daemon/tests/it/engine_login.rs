@@ -236,6 +236,12 @@ async fn a_waiting_wake_gets_back_the_time_it_waited() {
     let at = moved.format("%Y-%m-%d %H:%M UTC").to_string();
     assert!(told.contains(&at), "told the moved deadline {at}: {told}");
     assert_eq!(told.matches("Archon now stops you").count(), 1, "{told}");
+    assert_eq!(
+        told.matches("Keep the last").count(),
+        1,
+        "the reserve: {told}"
+    );
+    assert!(told.contains("never makes unverified work pass"), "{told}");
 }
 
 /// Aether's `kind` for `stage`'s agent, as its event stream carries it.

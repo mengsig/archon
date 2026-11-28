@@ -1605,6 +1605,7 @@ pub fn enqueue_request(
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(repo.into())),
         pipeline: Some(pipeline.into()),
         title: title.into(),

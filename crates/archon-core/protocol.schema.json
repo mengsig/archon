@@ -7059,6 +7059,14 @@
             "null"
           ]
         },
+        "deadline": {
+          "description": "The caller's wall limit for the whole item; it must lie ahead. Stage\nagents are stopped by it and told it when it is earlier than theirs.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "depends_on": {
           "default": [],
           "items": {
@@ -9455,6 +9463,14 @@
             "null"
           ]
         },
+        "deadline": {
+          "description": "A new wall limit for the whole item, which must lie ahead; stage\nagents spawned from then on are bounded by it.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "model_plan": {
           "anyOf": [
             {
@@ -9621,6 +9637,14 @@
         "created_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "deadline": {
+          "description": "The caller's wall limit for the whole item: no stage agent's deadline\nlies past it, and no stage starts once it passed.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "dependencies": {
           "description": "Items that must have succeeded before this one dispatches.",
@@ -13637,6 +13661,14 @@
           "format": "date-time",
           "type": "string"
         },
+        "deadline": {
+          "description": "The caller's wall limit for the whole item: no stage agent's deadline\nlies past it, and no stage starts once it passed.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "dependencies": {
           "description": "Items that must have succeeded before this one dispatches.",
           "items": {
@@ -14574,6 +14606,14 @@
                 "created_at": {
                   "format": "date-time",
                   "type": "string"
+                },
+                "deadline": {
+                  "description": "The caller's wall limit for the whole item: no stage agent's deadline\nlies past it, and no stage starts once it passed.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "dependencies": {
                   "description": "Items that must have succeeded before this one dispatches.",
@@ -23410,7 +23450,7 @@
     "design_unsubscribe"
   ],
   "min_web_protocol_version": 23,
-  "protocol_version": 26,
+  "protocol_version": 27,
   "server_frame": {
     "$ref": "#/$defs/ServerFrame"
   },

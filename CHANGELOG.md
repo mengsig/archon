@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Added
+
+- An item may carry a `deadline`, its caller's wall limit for the whole item:
+  `enqueue` and `update_item` take it (RFC 3339), and `archon queue add` has
+  `--deadline` and `--timeout <age>`, resolved once at enqueue. Each stage
+  agent's deadline is the earlier of its stage's window and the item's
+  deadline, so the agent and every child it delegates to stop by it, the
+  contract names it and says when it binds, and the deadline warning fires
+  against it. No wake, hold, steer extension or delayed retry moves a stage
+  past it, and a stage that would start after it fails `item deadline passed`
+  instead. Before, an agent planned for its full stage window and the caller
+  cut it off mid-work. The protocol is now 27.
+
+### Changed
+
+- The stage contract's deadline section reserves the window's last fifth (at
+  least 10 minutes, never over half) for final verification, review and
+  hand-off, and says time running out never makes unverified work pass. The
+  deadline warning now comes as that reserve begins, so a short stage is
+  warned 10 minutes before its end instead of a fifth.
+
 ## 1.6.7
 
 Released 2026-11-28.

@@ -646,6 +646,7 @@ fn item_in(state: QueueState, updated_secs_ago: i64) -> QueueItem {
         autonomy: archon_core::autonomy::Autonomy::default(),
         origin: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         supersedes: None,
         fresh_retries: 0,
         routed_provider: None,

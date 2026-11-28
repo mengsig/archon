@@ -22,6 +22,7 @@ pub mod config_files;
 pub mod conversation;
 pub mod cost;
 pub mod crash;
+pub mod deadline;
 pub mod delegation;
 pub mod design;
 pub mod effort_sizing;

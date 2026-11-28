@@ -1262,6 +1262,7 @@ async fn at_proposal_gate(h: &Harness, title: &str) -> QueueItem {
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(PIPELINE.into()),
         title: title.into(),
@@ -1407,6 +1408,7 @@ async fn inserting_a_stage_preserves_the_delegated_reviewer_plan() {
             },
             origin: None,
             stage_timeouts: Default::default(),
+            deadline: None,
         }))
         .await
         .unwrap()

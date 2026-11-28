@@ -1532,8 +1532,9 @@ in a new worktree off the base branch (§13).
   the model; the woken run settles on the agent's answer. A refused wake,
   a second stop at a deadline, or any failure of the woken run settles for
   good, with no fresh agent. One stamped earlier stays `infra` however late
-  Archon receives it. With a fifth of a stage's `timeout_minutes` left
-  before its stored deadline, the sweep sends the running agent one warning
+  Archon receives it. As the contract's reserve begins (a fifth of the
+  stage's effective window, at least 10 minutes and never over half) before
+  its stored deadline, the sweep sends the running agent one warning
   to commit what works and report (a run woken at its deadline gets none);
   a send Aether did not answer is repeated by the next sweep.
   After the cancel (and for an agent Aether forgot) the sweep reads the
@@ -2505,6 +2506,17 @@ deadline instead of the pipeline's `timeout_minutes`, within
 `[limits] max_stage_timeout_minutes` (default 1440). Updates and steers merge the map
 and it applies from the next stage spawned; `steer_item`'s `extend_minutes` still
 moves the deadline of stages running now. `get_item` shows the map.
+
+**Item deadline.** `enqueue` and `update_item` take `deadline`, an RFC 3339 time
+ahead: the caller's wall limit for the whole item (`archon queue add --deadline`,
+or `--timeout 4h` resolved once at enqueue). Each stage agent's deadline is the
+earlier of its stage's window and the item's deadline, frozen when it is
+reserved; that deadline is the one Aether enforces, the sweep warns against and
+the contract names, saying when the item's binds. Nothing moves a stage deadline
+past it: a deadline wake, a hold, a steer's `extend_minutes` and a delayed retry
+are all capped at it. A stage that would start at or after it is not spawned:
+it fails `item deadline passed`, and the item with it. Only `update_item` changes
+the deadline, from the next stage spawned.
 
 `model_evidence` (`archon model-evidence`) computes observations on demand from
 existing stage runs and the spend ledger, with optional repo, pipeline, stage
@@ -4063,11 +4075,11 @@ can reach the socket (§5.5).
 | `list_repos` | `{}` | `RepoList` |
 | `model_policy` | `{repo?}` | `ModelPolicy` |
 | `register_repo` | `{path, name?, ship?, base_branch?, default_pipeline?}` | `RepoAdd` (never raises a ceiling) |
-| `enqueue` | `{repo?, pipeline?, title, brief, priority?, depends_on?, onto?, tags?, model_plan?, model_reasons?, budget_usd?, stage_timeouts?, idempotency_key?, autonomy?, origin?}` | `Enqueue` |
+| `enqueue` | `{repo?, pipeline?, title, brief, priority?, depends_on?, onto?, tags?, model_plan?, model_reasons?, budget_usd?, stage_timeouts?, deadline?, idempotency_key?, autonomy?, origin?}` | `Enqueue` |
 | `list_queue` | `{states?, repo?, pipeline?, tag?, limit?}` | `ListItems` |
 | `get_item` | `{item}` | `GetItem` (stage summaries and errors clipped at 1500 characters, naming `get_stage`, and the run unless it is the latest) |
 | `get_stage` | `{item, run?, stage?, attempt?, slot?, offset?, limit?}` | `GetStage` |
-| `update_item` | `{item, priority?, model_plan?, model_reasons?, tags?, add_depends_on?, budget_usd?, stage_timeouts?, brief_append?}` | `UpdateItem` (not after success; on a running item `model_plan` and `brief_append` are steered into its run, §6.6; neither while dispatching) |
+| `update_item` | `{item, priority?, model_plan?, model_reasons?, tags?, add_depends_on?, budget_usd?, stage_timeouts?, deadline?, brief_append?}` | `UpdateItem` (not after success; on a running item `model_plan` and `brief_append` are steered into its run, §6.6; neither while dispatching) |
 | `steer_item` | `{item, note?, stage?, model?, effort?, budget_usd?, stage_timeouts?, extend_minutes?, abort_stage?, then?: retry\|skip\|goto, goto?, insert_stage?: {stage, from?, after?}, switch_pipeline?}` | `SteerItem` (§6.6; at least one change) |
 | `enqueue_initiative` | `{title, contract, atomic?, members: [{repo, brief, title?, pipeline?, model_plan?, autonomy?, after?}], idempotency_key?}` | `EnqueueInitiative` (§8.9; members validated as enqueues, created together) |
 | `update_initiative` | `{initiative, contract_append \| contract}` | `UpdateInitiative` (§8.9) |

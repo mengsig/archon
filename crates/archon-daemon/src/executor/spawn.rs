@@ -13,6 +13,7 @@ use archon_core::autonomy::ToolsMode;
 use archon_core::catalog::{StageKind, WorkspaceMode};
 use archon_core::config::{BuildCache, Config};
 use archon_core::cost::ItemBudget;
+use archon_core::deadline;
 use archon_core::delegation::Narrowed;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId, StageRunId};
@@ -52,6 +53,9 @@ const MAX_TRANSPORT_ERRORS: u32 = 5;
 /// run fail. Each waits out a disk-full hold, so they are minutes apart;
 /// the cap ends the loop when the full disk is one Archon cannot see.
 const MAX_DISK_FULL_SPAWNS: u32 = 5;
+
+/// How a stage fails that would start at or after its item's deadline.
+pub(super) const ITEM_DEADLINE_PASSED: &str = "item deadline passed";
 
 /// How a stage whose workspace is gone fails, before the path.
 pub(super) const WORKSPACE_MISSING: &str = StageOutcome::WORKSPACE_MISSING;
@@ -115,6 +119,10 @@ pub(crate) struct StoredSpawn {
     pub wake_retune: Option<ModelChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_findings: Option<super::review::FindingsFile>,
+    /// The item's deadline as the spawn was reserved: no move of
+    /// `request.deadline` (a wake, a hold, a steer, a delayed retry) passes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_deadline: Option<Timestamp>,
 }
 
 impl StoredSpawn {
@@ -288,10 +296,12 @@ pub(super) fn move_deadline(
 }
 
 /// Whether stage run `id` may be issued at `now`; one without a stored
-/// request is, so that issuing settles it.
+/// request is, so that issuing settles it, as is one past its item's
+/// deadline, which its claim fails.
 pub(super) fn due(store: &Store, id: &StageRunId, now: Timestamp) -> Result<bool, ArchonError> {
     match load_spawn(store, id) {
-        Ok(spawn) => Ok(spawn.not_before.is_none_or(|until| until <= now)),
+        Ok(spawn) => Ok(spawn.not_before.is_none_or(|until| until <= now)
+            || spawn.item_deadline.is_some_and(|at| at <= now)),
         Err(ArchonError::NotFound(_)) => Ok(true),
         Err(error) => Err(error),
     }
@@ -384,21 +394,6 @@ pub(crate) fn runs_awaiting_spawn(store: &Store) -> Result<Vec<Option<AetherRunI
         runs.push(joins);
     }
     Ok(runs)
-}
-
-/// The stage deadline: exactly `timeout_minutes` after `start`. Pipelines
-/// load only with `1..=MAX_TIMEOUT_MINUTES`, so nothing is clamped here.
-pub(crate) fn deadline(start: Timestamp, timeout_minutes: u32) -> Timestamp {
-    assert!(
-        (1..=MAX_TIMEOUT_MINUTES).contains(&timeout_minutes),
-        "pipeline validation bounds timeout_minutes, got {timeout_minutes}"
-    );
-    let timeout = chrono::Duration::minutes(i64::from(timeout_minutes));
-    let deadline = start
-        .checked_add_signed(timeout)
-        .expect("30 days past a stage's start is a representable time");
-    debug_assert!(deadline > start);
-    deadline
 }
 
 /// The item's budget (its own, else the per-item cap) and its spend;
@@ -892,12 +887,12 @@ impl Target<'_> {
         super::model_catalog::delegates(plan, self.item)
     }
 
-    /// The stage contract, with its reviewers' models, its deadline `until`, the run's
-    /// own sections and, when the agent can delegate, the rules and model policy for that.
+    /// The stage contract, with its reviewers' models, its effective deadline `window`, the
+    /// run's own sections and, when the agent can delegate, the rules and model policy for that.
     fn instructions(
         &self,
         plan: &SpawnPlan,
-        until: Timestamp,
+        window: deadline::Effective,
         (workers, effort): (Option<&Narrowed>, EffortContract),
     ) -> String {
         assert!(!plan.instructions.is_empty(), "every stage has a contract");
@@ -905,8 +900,11 @@ impl Target<'_> {
         let policy = RepoEnv::new(self.repo.cloned())
             .map(|env| env.policy_in(self.config, &self.catalog.aliases()));
         let reviewers = reviewer_rules(plan, &policy, self, effort);
-        let minutes = plan.timeout_minutes;
-        let deadline = contract::deadline_rule(plan.kind, plan.workspace, minutes, until);
+        assert_eq!(
+            window.minutes, plan.timeout_minutes,
+            "the plan holds its window"
+        );
+        let deadline = contract::deadline_rule(plan.kind, plan.workspace, window);
         let contract = format!(
             "{}{reviewers}{deadline}{}",
             plan.instructions, self.sections
@@ -1036,6 +1034,39 @@ fn omit_oversized_references(request: &mut SpawnRequest) -> Result<(), ArchonErr
     Ok(())
 }
 
+/// Shorten `plan`'s window, starting at `now`, to end by the item's `item`
+/// deadline: its effective deadline. One already passed keeps the item's
+/// deadline, so the spawn is refused when claimed ([`ITEM_DEADLINE_PASSED`]).
+fn bound_by_item(
+    plan: &mut SpawnPlan,
+    item: Option<Timestamp>,
+    now: Timestamp,
+) -> deadline::Effective {
+    let stage_minutes = plan.timeout_minutes;
+    assert!(
+        (1..=MAX_TIMEOUT_MINUTES).contains(&stage_minutes),
+        "pipeline validation bounds timeout_minutes, got {stage_minutes}"
+    );
+    let window = deadline::effective(now, stage_minutes, item).unwrap_or_else(|| {
+        let at = item.expect("only an item deadline passes");
+        deadline::Effective {
+            at,
+            minutes: 1,
+            binds: deadline::Binds::Item,
+        }
+    });
+    assert!(
+        window.minutes <= stage_minutes,
+        "the item only shortens the window"
+    );
+    assert!(
+        item.is_none_or(|item| window.at <= item),
+        "never past the item's deadline"
+    );
+    plan.timeout_minutes = window.minutes;
+    window
+}
+
 fn resolve_stage_timing(
     store: &Store,
     target: &Target<'_>,
@@ -1094,6 +1125,9 @@ fn reserve_one(
     // Woken or fresh, the agent runs what a new one of its slot would.
     hold_new_agent(target, &mut held);
     let timing = resolve_stage_timing(store, target, &mut held, retry.as_ref());
+    // A delayed retry's window starts when it may be issued: it loses no working time.
+    let start = retry.as_ref().and_then(|r| r.not_before).unwrap_or(now);
+    let window = bound_by_item(&mut held, target.item.deadline, start);
     let wake_retune = ran
         .filter(|ran| *ran != held.choice)
         .map(|_| held.choice.clone());
@@ -1104,7 +1138,7 @@ fn reserve_one(
     // Decided once, here: the request's words and the record of them agree.
     let effort = EffortContract::of(target.config.models.effort_sizing());
     let issued = (&id, workers.as_ref(), effort);
-    let mut request = build_request(target, plan, issued, budget, now, nth);
+    let mut request = build_request(target, plan, issued, budget, window, nth);
     let observes = super::acceptance::observes_requirements(store, target.run, &plan.stage_id)?;
     let intent = (target.references, plan.reports_requirements || observes);
     super::acceptance::attach(store, target.item, &mut request, intent)?;
@@ -1130,6 +1164,7 @@ fn reserve_one(
         issued_reviewers: plan.reviewers.clone(),
         wake_retune,
         review_findings: None,
+        item_deadline: target.item.deadline,
     };
     bind_takeover(store, &target.run.id, plan, &mut spawn, now, retry)?;
     let note = workers.and_then(|narrowed| narrowed.note);
@@ -1146,14 +1181,11 @@ fn bind_takeover(
     retry: Option<Retry>,
 ) -> Result<(), ArchonError> {
     let not_before = retry.as_ref().and_then(|r| r.not_before);
-    if let Some(until) = not_before {
-        // Held as it is reserved, so no sweep issues it early; it loses no working time.
-        assert!(until > now, "a retry waits until later");
-        spawn.request.deadline = spawn
-            .request
-            .deadline
-            .map(|deadline| deadline + (until - now));
-    }
+    // Held as it is reserved, so no sweep issues it early; its window starts then.
+    assert!(
+        not_before.is_none_or(|until| until > now),
+        "a retry waits until later"
+    );
     // An infrastructure replacement is a fresh agent: the kept one was lost.
     let (resume, replaces) = match resume::takeover(store, run, plan, retry.is_some())? {
         Takeover::Fresh => (None, None),
@@ -1175,7 +1207,7 @@ fn bind_takeover(
             extension > chrono::Duration::zero(),
             "an extension lies ahead"
         );
-        spawn.request.deadline = Some(now + extension);
+        spawn.request.deadline = Some(deadline::bounded(now + extension, spawn.item_deadline));
     }
     let wake = retry.and_then(|r| r.wake);
     let woken = wake.is_some();
@@ -1314,7 +1346,7 @@ fn build_request(
     plan: &SpawnPlan,
     (id, workers, effort): (&StageRunId, Option<&Narrowed>, EffortContract),
     budget: Option<f64>,
-    now: Timestamp,
+    window: deadline::Effective,
     retry: Option<usize>,
 ) -> SpawnRequest {
     let (run, item) = (target.run, target.item);
@@ -1329,7 +1361,7 @@ fn build_request(
             .is_none_or(|root| workspace.starts_with(root)),
         "a team run's agents work under its team directory"
     );
-    let until = deadline(now, plan.timeout_minutes);
+    let until = window.at;
     SpawnRequest {
         references: Vec::new(),
         host_context: Default::default(),
@@ -1338,7 +1370,7 @@ fn build_request(
         // Every reserved spawn is bound to the run's node before it is sent.
         name: naming::stage_agent_name(naming::Placement::UnderRunNode, plan, retry),
         objective: plan.prompt.clone(),
-        instructions: target.instructions(plan, until, (workers, effort)),
+        instructions: target.instructions(plan, window, (workers, effort)),
         choice: plan.choice.clone(),
         workspace,
         repository: target.repo.map(|repo| repo.name.clone()),
@@ -1842,7 +1874,8 @@ async fn restart_wake_clock(
         spawn.deadline_wake && !spawn.wake_asked,
         "a wake not yet asked"
     );
-    let fresh = archon_core::now() + chrono::Duration::minutes(settle::DEADLINE_WAKE_MINUTES);
+    let wake = archon_core::now() + chrono::Duration::minutes(settle::DEADLINE_WAKE_MINUTES);
+    let fresh = deadline::bounded(wake, spawn.item_deadline);
     // The told deadline is exact to the minute: a shorter wait moves nothing.
     let waited = |told: &Timestamp| fresh - *told >= chrono::Duration::minutes(1);
     let Some(told) = spawn.request.deadline.filter(waited) else {
@@ -2179,6 +2212,15 @@ async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonEr
         }
         Err(e) => return Err(e),
     };
+    if let Some(at) = passed_item_deadline(&spawn, &run, archon_core::now()) {
+        let error = format!("{ITEM_DEADLINE_PASSED} at {at}; no stage starts after it");
+        let refused = StageOutcome::Failed {
+            error,
+            infra: false,
+        };
+        let follow = settle::settle_locked(ctx, &mut table, id, refused).await?;
+        return Ok(Claimed::Settled(Box::new(follow)));
+    }
     let worker = spawn.team.as_ref().map(|slot| team::Worker {
         item: run.item.clone(),
         run: run.id.clone(),
@@ -2202,6 +2244,21 @@ async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonEr
         worker,
         item: run.item,
     })))
+}
+
+/// The item deadline `spawn` would start at or after at `now`, while its
+/// run goes on; a finished run's spawn is settled as such instead.
+fn passed_item_deadline(
+    spawn: &StoredSpawn,
+    run: &PipelineRun,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    let at = spawn.item_deadline.filter(|at| *at <= now)?;
+    assert!(
+        spawn.request.deadline.is_none_or(|stage| stage <= at),
+        "a stage deadline never lies past its item's"
+    );
+    (!run.state.is_terminal()).then_some(at)
 }
 
 /// The policy decision a claim can make: the effort always, the model only

@@ -1402,6 +1402,76 @@ mod tests {
         }
     }
 
+    /// `agent`'s report of `head`: its `(description, blocking)` findings and the IDs it resolved.
+    fn report(
+        agent: &str,
+        head: &str,
+        found: &[(&str, bool)],
+        resolved: &[&str],
+    ) -> record::Report {
+        let findings: Vec<review::ReviewFinding> = found
+            .iter()
+            .map(|(description, blocking)| review::ReviewFinding {
+                description: (*description).into(),
+                blocking: *blocking,
+                id: None,
+            })
+            .collect();
+        record::Report {
+            agent: agent.into(),
+            model: "a/review".into(),
+            pass: Some(!found.iter().any(|(_, blocking)| *blocking)),
+            head: Some(head.into()),
+            base: None,
+            finding_count: Some(findings.len()),
+            findings,
+            resolved_findings: resolved.iter().map(|id| (*id).to_owned()).collect(),
+        }
+    }
+
+    /// The blockers a reviewer must resolve by ID are those the review's own record
+    /// held open before it: an earlier attempt's, and earlier-created reviewers' not
+    /// since resolved; never its own, a later reviewer's or a follow-up.
+    #[test]
+    fn a_reviewer_s_earlier_blockers_are_those_still_open_before_it() {
+        use DescendantState::Completed;
+        let stage = attempt(&PipelineRunId::new(), 2, "agt_lead");
+        let beneath =
+            ["agt_r1", "agt_r2", "agt_r3", "agt_r4"].map(|id| child(id, "agt_lead", Completed));
+        let prior: Vec<record::Finding> = serde_json::from_value(serde_json::json!([
+            {"id": "agt_old:1", "description": "leak", "blocking": true,
+             "found_in": {"stage": "s", "number": 1}, "resolved_in": null},
+            {"id": "agt_old:2", "description": "race", "blocking": true,
+             "found_in": {"stage": "s", "number": 1}, "resolved_in": {"stage": "s", "number": 2}},
+        ]))
+        .unwrap();
+        let reports = [
+            report(
+                "agt_r1",
+                "aaaaaaa",
+                &[("auth bypass", true), ("rename", false)],
+                &[],
+            ),
+            report("agt_r2", "bbbbbbb", &[("overflow", true)], &["agt_r1:1"]),
+            report("agt_r3", "ccccccc", &[("own", true)], &[]),
+            report("agt_r4", "ddddddd", &[("later", true)], &[]),
+        ];
+        let before = |reviewer| {
+            let ids = record::blockers_before(&stage, (&reports, &prior), &beneath, reviewer);
+            ids.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(before("agt_r1"), ["agt_old:1"]);
+        assert_eq!(before("agt_r2"), ["agt_old:1", "agt_r1:1"]);
+        assert_eq!(before("agt_r3"), ["agt_old:1", "agt_r2:1"]);
+        // One Aether no longer lists may follow any of them: every other report counts.
+        assert_eq!(
+            before("agt_gone"),
+            ["agt_old:1", "agt_r2:1", "agt_r3:1", "agt_r4:1"]
+        );
+        let first = record::blockers_before(&stage, (&[], &[]), &beneath, "agt_r1");
+        assert!(first.is_empty(), "a first review settles nothing");
+    }
+
     /// A kept agent's earlier attempt delegated too, so no earlier reviewer
     /// of its can be told to be this attempt's.
     #[test]

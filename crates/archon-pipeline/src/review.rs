@@ -854,6 +854,98 @@ mod tests {
 
     const HEAD: &str = "abcdef1234567";
 
+    /// The blocking finding IDs a review held open before a re-review.
+    fn open_before() -> BTreeSet<String> {
+        ["agt_first:1", "agt_first:2"].map(str::to_owned).into()
+    }
+
+    /// A re-review's structured pass that resolves `resolved`, listing `findings`.
+    fn re_review(resolved: &[&str], findings: Value) -> Value {
+        json!({"verdict": "pass", "head": HEAD, "findings": findings, "resolved_findings": resolved})
+    }
+
+    #[test]
+    fn a_re_review_that_resolves_every_open_blocker_passes_whatever_its_prose_says_of_them() {
+        let both = re_review(&["agt_first:1", "agt_first:2"], json!([]));
+        for prose in [
+            "Verdict: PASS. The blocker was fixed.",
+            "Verdict: pass. Both blocking findings are verified fixed.",
+            "Verdict: PASS.\nThe blockers were fixed.\nTests pass.",
+        ] {
+            let read = Verdict::read_result_after(prose, Some(&both), &open_before());
+            assert!(
+                read.as_ref().is_ok_and(|read| read.pass),
+                "{prose}: {read:?}"
+            );
+            // With no record of earlier blockers, its prose disputes it as before.
+            assert!(Verdict::read_result(prose, Some(&both)).is_err(), "{prose}");
+        }
+        let follow_up = json!([{"description": "rename x", "blocking": false}]);
+        let with_follow_up = re_review(&["agt_first:1", "agt_first:2"], follow_up);
+        let prose = "Verdict: PASS. The blocker was fixed.";
+        assert!(Verdict::read_result_after(prose, Some(&with_follow_up), &open_before()).is_ok());
+    }
+
+    #[test]
+    fn blocker_mentions_stay_disputed_unless_every_open_blocker_is_resolved_by_id() {
+        let prose = "Verdict: PASS. The blocker was fixed.";
+        let open = open_before();
+        let blocking = json!([{"description": "auth bypass", "blocking": true}]);
+        let unmarked = json!([{"description": "auth bypass"}]);
+        let both = ["agt_first:1", "agt_first:2"];
+        for structured in [
+            re_review(&["agt_first:1"], json!([])),
+            re_review(&["agt_other:1", "agt_other:2"], json!([])),
+            re_review(&["agt_first:1", "agt_first:3"], json!([])),
+            re_review(&[], json!([])),
+            re_review(&both, blocking),
+            re_review(&both, unmarked),
+            re_review(&both, json!("none")),
+            json!({"verdict": "pass", "head": HEAD, "findings": [], "resolved_findings": "agt_first:1"}),
+        ] {
+            let read = Verdict::read_result_after(prose, Some(&structured), &open);
+            assert!(read.is_err(), "{structured}: {read:?}");
+        }
+        let settled = re_review(&both, json!([]));
+        let none_open = BTreeSet::new();
+        assert!(Verdict::read_result_after(prose, Some(&settled), &none_open).is_err());
+        assert!(Verdict::read_result_after(prose, None, &open).is_err());
+        let failed =
+            json!({"verdict": "fail", "head": HEAD, "findings": [], "resolved_findings": both});
+        let read = Verdict::read_result_after(prose, Some(&failed), &open).unwrap();
+        assert!(!read.pass, "a fail always fails");
+    }
+
+    /// What the merge-gate reviews of #512 found passing: disputed with no
+    /// settled blockers, and still disputed by any other check when settled.
+    #[test]
+    fn the_reviewed_mixed_passes_stay_disputed() {
+        let settled = re_review(&["agt_first:1", "agt_first:2"], json!([]));
+        for prose in [
+            "Verdict: PASS. The blocker was fixed. Authentication bypass in login.rs.",
+            "Verdict: PASS (risk high). All five blocking findings are verified fixed.",
+            "Verdict: PASS. No open issues were investigated.",
+            "Verdict: PASS.\nThe blocker was fixed.\nIt remains open.",
+            "Verdict: PASS. The blocker was fixed. It remains open.",
+            "Verdict: PASS. The blocker was fixed. It reopened.",
+            "Verdict: PASS. The blocker was fixed. It regressed.",
+        ] {
+            let read = Verdict::read_result(prose, Some(&settled));
+            assert!(read.is_err(), "{prose}: {read:?}");
+        }
+        for prose in [
+            "Verdict: PASS (risk high). All five blocking findings are verified fixed.",
+            "Verdict: PASS. No open issues were investigated.",
+            "Verdict: PASS. The blocker was fixed. Tests still fail.",
+            "Verdict: FAIL. The blockers were fixed.",
+        ] {
+            let read = Verdict::read_result_after(prose, Some(&settled), &open_before());
+            assert!(read.is_err(), "{prose}: {read:?}");
+        }
+        let split = "Verdict: PASS.\nNothing remains\nopen.";
+        assert!(Verdict::read_result_after(split, Some(&settled), &open_before()).is_ok());
+    }
+
     #[test]
     fn a_result_in_a_fenced_json_block_or_a_verdict_line_is_a_verdict() {
         let fenced = format!(

@@ -317,9 +317,13 @@ fn agent_failed(error: &str, status: Option<&Value>) -> StageOutcome {
         error,
         structured: status,
     };
-    let error = match is_login_failure(error) || refused_login(signal) {
-        true => archon_core::engine_login::LOGIN_REFUSED.to_owned(),
-        false => archon_core::engine_login::engine_safe(error),
+    let error = if is_login_failure(error) || refused_login(signal) {
+        archon_core::engine_login::LOGIN_REFUSED.to_owned()
+    } else if crate::disk::is_disk_full(error) {
+        // Unwrapped disk text is no engine's to classify, yet it may carry secrets.
+        archon_core::engine_login::EngineErrorClass::DiskFull.describe()
+    } else {
+        archon_core::engine_login::engine_safe(error)
     };
     assert!(!error.is_empty(), "a failure says what failed");
     StageOutcome::Failed { error, infra: true }

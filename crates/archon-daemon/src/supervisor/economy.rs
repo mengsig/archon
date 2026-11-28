@@ -457,14 +457,25 @@ pub(super) async fn announce_owed(ctx: &DaemonContext) -> Result<(), ArchonError
 }
 
 /// Tell the operator `tried` failed [`REFRESH_TRIES`] or more times, if it
-/// owes that and is still the latest attempt: the note and its record as
-/// told are written together, so a newer attempt is never overwritten.
+/// owes that and is still the latest attempt (see [`tell_if_current`]).
 async fn announce_failures(ctx: &DaemonContext, tried: &RefreshTried) -> Result<(), ArchonError> {
     let mut store = ctx.store.lock().await;
+    let told = tell_if_current(&mut store, tried)?;
+    drop(store);
+    crate::feed::publish(ctx, told.into_iter().collect());
+    Ok(())
+}
+
+/// Append `tried`'s owed alert with its record as told, in one save, when it
+/// is still `store`'s latest attempt: a newer attempt is never overwritten.
+fn tell_if_current(
+    store: &mut Store,
+    tried: &RefreshTried,
+) -> Result<Option<archon_core::notify::FeedItem>, ArchonError> {
     if !tried.owes_alert()
-        || parse_kv::<RefreshTried>(&store, REFRESH_TRIED_KEY)?.as_ref() != Some(tried)
+        || parse_kv::<RefreshTried>(store, REFRESH_TRIED_KEY)?.as_ref() != Some(tried)
     {
-        return Ok(());
+        return Ok(None);
     }
     let text = format!(
         "The orchestrator's refresh after the upgrade failed {} times; Archon keeps trying every {} minutes while it is idle, or `archon orchestrator restart` refreshes it now.",
@@ -487,9 +498,7 @@ async fn announce_failures(ctx: &DaemonContext, tried: &RefreshTried) -> Result<
     let record = serde_json::to_string(&told)?;
     let item =
         store.append_feed_with_kv(entry, archon_core::now(), &[(REFRESH_TRIED_KEY, &record)])?;
-    drop(store);
-    crate::feed::publish(ctx, vec![item]);
-    Ok(())
+    Ok(Some(item))
 }
 
 /// Whether held news is due at the time it is now that the caller holds `store`,
@@ -903,6 +912,41 @@ mod tests {
         assert!(retry_due(4, Some(&failed), at(5)), "retried");
         let spent = tried(4, REFRESH_TRIES + 20, -10);
         assert!(retry_due(4, Some(&spent), now), "never gives up for good");
+    }
+
+    /// A snapshot a newer attempt replaced before its alert went out (startup
+    /// read it, then a refresh tried again) is not told, nor written back.
+    #[test]
+    fn a_stale_refresh_snapshot_is_not_told_over_a_newer_attempt() {
+        let mut store = Store::open_in_memory().unwrap();
+        let tried = |tries, minutes| RefreshTried {
+            generation: 4,
+            tries,
+            at: at(minutes),
+            error: Some("busy".into()),
+            told: false,
+            held: false,
+        };
+        let stale = tried(REFRESH_TRIES, 0);
+        let newer = tried(REFRESH_TRIES + 1, 10);
+        let raw = serde_json::to_string(&newer).unwrap();
+        store.kv_set(REFRESH_TRIED_KEY, &raw).unwrap();
+
+        assert!(tell_if_current(&mut store, &stale).unwrap().is_none());
+        assert_eq!(store.kv_get(REFRESH_TRIED_KEY).unwrap(), Some(raw));
+        assert!(
+            store.feed_after(0, 10).unwrap().is_empty(),
+            "no stale alert"
+        );
+
+        let item = tell_if_current(&mut store, &newer).unwrap();
+        assert!(item.is_some(), "the latest attempt is told");
+        let kept = parse_kv::<RefreshTried>(&store, REFRESH_TRIED_KEY).unwrap();
+        assert_eq!(
+            kept.map(|t| (t.tries, t.told)),
+            Some((REFRESH_TRIES + 1, true))
+        );
+        assert_eq!(store.feed_after(0, 10).unwrap().len(), 1, "told once");
     }
 
     #[test]

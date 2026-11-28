@@ -44,7 +44,11 @@ restart aetherd.
   clarification assumption, refusal echo, initiative contract and
   orchestrator steers go as Archon's own note. Only the operator's words keep
   the label: an operator's steer note, now headed "Archon relays the
-  operator's steer", a design note and chat to the orchestrator. A steer's
+  operator's steer", chat to the orchestrator, and a design note's words and
+  the operator's answers in its thread, now headed "Archon relays the
+  operator's words", with its pictures. The note's context (app details,
+  chain, references, instructions, and on a resume the agent's and Archon's
+  thread entries) goes just before them as Archon's note. A steer's
   model notice goes as Archon's note apart from the note beside it, and the
   notes steered in while a kept agent was parked follow its resume note each
   under its own key, as its author's; a refused model is reported as such,

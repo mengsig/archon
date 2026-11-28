@@ -12,7 +12,10 @@ use archon_core::protocol::Reply;
 use archon_queue::store::{NewDesignNote, NoteChange, Store};
 use sha2::{Digest, Sha256};
 
-use super::delivery::{Owed, agent_key, note_message, pending_note_delivery, queued_payload};
+use super::delivery::{
+    Owed, agent_key, note_message, note_owed, pending_note_delivery, queued_payload,
+    queued_payloads,
+};
 use super::{DesignService, note_view, refuse, status_change};
 use crate::context::DaemonContext;
 
@@ -642,23 +645,16 @@ impl DesignService {
         let base = note.base_commit.as_deref().ok_or_else(|| {
             ArchonError::Corrupt(format!("{} was sent without a base commit", note.id))
         })?;
-        let (text, more) = note_message(session, note, base, notes);
+        let owed = note_owed(
+            &format!("design:{}:{}:{delivery}", session.id, note.id),
+            note_message(session, note, base, notes),
+            note.send_picture
+                .then(|| note.before_asset.clone())
+                .flatten(),
+            &note.item,
+        );
         let mut store = ctx.store.lock().await;
-        let raw = queued_payload(
-            &store,
-            session,
-            Owed {
-                key: format!("design:{}:{}:{delivery}", session.id, note.id),
-                text,
-                asset: note
-                    .send_picture
-                    .then(|| note.before_asset.clone())
-                    .flatten(),
-                item: note.item.clone(),
-                more,
-                archon: false,
-            },
-        )?;
+        let raw = queued_payloads(&store, session, owed)?;
         store.design_note_transition(
             &note.item,
             &note.id,

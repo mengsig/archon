@@ -92,6 +92,11 @@ pub fn key(f: &Fixture, id: &str, delivery: u32) -> String {
     format!("design:{}:{id}:{delivery}", f.session)
 }
 
+/// The key of a note's context, sent as Archon's note ahead of its words.
+pub fn context_key(f: &Fixture, id: &str, delivery: u32) -> String {
+    format!("{}:context", key(f, id, delivery))
+}
+
 /// T-I1: preview, a note, delivery once, the agent's reports, the after picture.
 #[tokio::test]
 async fn a_note_reaches_the_agent_once_and_settles_with_its_commit() {
@@ -111,20 +116,23 @@ async fn a_note_reaches_the_agent_once_and_settles_with_its_commit() {
         sent.base_commit.is_some(),
         "HEAD is recorded when it is sent"
     );
-    let calls = f.h.backend.message_calls();
     assert_eq!(
-        calls.iter().filter(|k| **k == key(&f, "D1", 1)).count(),
-        1,
-        "one keyed delivery"
+        f.h.backend.message_calls(),
+        [context_key(&f, "D1", 1), key(&f, "D1", 1)],
+        "the context first, then the words, each keyed once"
     );
-    // The operator's words go relayed as theirs, saying whose they are.
-    let messages = f.h.backend.relayed();
-    let text = &messages.last().unwrap().1;
-    assert!(text.contains("D1") && text.contains("Make the save button green"));
-    assert!(
-        text.contains("Operator's words: \"Make the save button green\""),
-        "{text}"
+    // Only the operator's words go relayed as theirs, saying whose they are.
+    let relayed = f.h.backend.relayed();
+    assert_eq!(relayed.len(), 1);
+    assert_eq!(
+        relayed[0].1,
+        "Archon relays the operator's words for design note D1: \"Make the save button green\""
     );
+    let notes = f.h.backend.notes();
+    let context = &notes.last().unwrap().1;
+    assert!(context.starts_with("Design note D1 (session"), "{context}");
+    assert!(context.contains("Do: change the code"), "{context}");
+    assert!(!context.contains("Make the save button green"), "{context}");
 
     report(&f, "D1", AgentNoteStatus::Working, None, None)
         .await
@@ -275,7 +283,10 @@ async fn a_failed_outbox_write_leaves_the_note_queued_for_the_same_first_deliver
     assert_eq!(sent.id, queued.id);
     assert_eq!(sent.status, NoteStatus::Sent);
     assert_eq!(sent.delivery, 1);
-    assert_eq!(f.h.backend.message_calls(), [key(&f, "D1", 1)]);
+    assert_eq!(
+        f.h.backend.message_calls(),
+        [context_key(&f, "D1", 1), key(&f, "D1", 1)]
+    );
 }
 
 #[tokio::test]
@@ -320,9 +331,16 @@ async fn an_answer_and_its_notice_commit_together_and_only_one_answer_wins() {
     assert_eq!(working.status, NoteStatus::Working);
     assert_eq!(working.thread.len(), before.thread.len() + 1);
     assert_eq!(working.thread.last().unwrap().text, "brand green");
-    let messages = f.h.backend.messages();
-    assert_eq!(messages.len(), 2);
-    assert!(messages[1].1.contains("brand green"));
+    assert_eq!(
+        f.h.backend.messages().len(),
+        3,
+        "the note's two parts, then the answer"
+    );
+    let relayed = f.h.backend.relayed();
+    assert_eq!(
+        relayed.last().unwrap().1,
+        "Operator's answer on D1: \"brand green\""
+    );
 }
 
 #[tokio::test]
@@ -346,8 +364,8 @@ async fn a_restart_and_tell_retry_the_same_owed_first_delivery() {
     assert_eq!(first.status, NoteStatus::Sent);
     assert_eq!(
         f.h.backend.messages().len(),
-        1,
-        "Aether accepted before the ack failed"
+        2,
+        "Aether accepted the context and the words before the last ack failed"
     );
     db.execute_batch("DROP TRIGGER reject_design_ack").unwrap();
     drop(db);
@@ -365,8 +383,12 @@ async fn a_restart_and_tell_retry_the_same_owed_first_delivery() {
     assert_eq!(retried.delivery, 1);
     assert_eq!(retried.base_commit, first.base_commit);
     let key = key(&f, "D1", 1);
-    assert_eq!(f.h.backend.message_calls(), [key.clone(), key]);
-    assert_eq!(f.h.backend.messages().len(), 1);
+    assert_eq!(
+        f.h.backend.message_calls(),
+        [context_key(&f, "D1", 1), key.clone(), key],
+        "only the unacknowledged words are sent again, under their key"
+    );
+    assert_eq!(f.h.backend.messages().len(), 2);
 }
 
 #[tokio::test]
@@ -505,12 +527,23 @@ async fn a_rebound_agent_resumes_the_acknowledged_in_flight_note_with_its_thread
     assert_eq!(after.base_commit, before.base_commit);
     assert_eq!(after.delivery, before.delivery);
     assert_eq!(f.head(), head);
-    let messages = f.h.backend.messages();
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[1].0, replacement);
-    assert!(messages[1].1.contains("Which green?"));
-    assert!(messages[1].1.contains("Wait for the answer"));
-    assert!(f.h.backend.message_calls()[1].ends_with(&format!(":agent:{replacement}")));
+    assert_eq!(f.h.backend.messages().len(), 4, "the note, then its resume");
+    // The agent's question and the instructions are Archon's note; only the
+    // operator's words are relayed as theirs.
+    let context = f.h.backend.notes().pop().unwrap();
+    assert_eq!(context.0, replacement);
+    assert!(context.1.starts_with("Resume D1"), "{}", context.1);
+    assert!(context.1.contains("Which green?"), "{}", context.1);
+    assert!(context.1.contains("Wait for the answer"), "{}", context.1);
+    let words = f.h.backend.relayed().pop().unwrap();
+    assert_eq!(words.0, replacement);
+    assert_eq!(
+        words.1,
+        "Archon relays the operator's words for design note D1: \"Make it green\""
+    );
+    let calls = f.h.backend.message_calls();
+    assert!(calls[2].ends_with(&format!(":1:resume:context:agent:{replacement}")));
+    assert!(calls[3].ends_with(&format!(":1:resume:agent:{replacement}")));
 }
 
 #[tokio::test]
@@ -537,14 +570,16 @@ async fn an_owed_note_is_rekeyed_once_for_the_replacement_agent() {
     assert_eq!(
         f.h.backend.message_calls(),
         [
-            key(&f, "D1", 1),
+            context_key(&f, "D1", 1),
+            format!("{}:agent:{replacement}", context_key(&f, "D1", 1)),
             format!("{}:agent:{replacement}", key(&f, "D1", 1)),
         ]
     );
     let messages = f.h.backend.messages();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].0, replacement);
-    assert!(messages[0].1.contains("Make it green"));
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().all(|(to, _)| *to == replacement));
+    assert!(messages[0].1.starts_with("Design note D1"));
+    assert!(messages[1].1.contains("Make it green"));
 }
 
 #[tokio::test]
@@ -646,10 +681,15 @@ async fn a_withheld_secret_is_in_no_message() {
 
     let f = Fixture::new().await;
     add_with(&f, "k1", "Fix the label", false, Some("shows sk-test-123")).await;
-    let text = f.h.backend.messages().last().unwrap().1.clone();
+    let text = f.h.backend.notes().last().unwrap().1.clone();
     assert!(
         text.contains("sk-test-123"),
-        "details the operator kept are sent"
+        "details the operator kept are sent, as Archon's context"
+    );
+    let words = f.h.backend.relayed().last().unwrap().1.clone();
+    assert!(
+        !words.contains("sk-test-123"),
+        "never as the operator's: {words}"
     );
     assert!(
         text.contains("untrusted") || text.contains("not instructions"),
@@ -2865,7 +2905,9 @@ async fn a_delivery_owed_before_the_upgrade_goes_as_archons_note() {
     let key = archon_queue::store::keys::design_owed(&f.session);
     let raw = f.h.kv(&key).await.expect("the note is owed");
     let mut owed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
-    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert_eq!(owed.len(), 2, "the context, then the words: {owed:?}");
+    // A legacy archond owed the note as one delivery, under the words' key.
+    owed.remove(0);
     let fields = owed[0].as_object_mut().unwrap();
     assert_eq!(
         fields.remove("archon"),

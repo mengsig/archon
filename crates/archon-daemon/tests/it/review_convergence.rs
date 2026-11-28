@@ -338,6 +338,58 @@ async fn a_retried_confirmation_delivery_starts_the_bound_when_it_arrives() {
     assert_eq!(confirmations.count(), 1, "the lead is told once");
 }
 
+/// The first send reached the lead but its acknowledgement was lost, or archond
+/// died before saving it: a retry long after starts the bound no later than one
+/// bound after that first send, so no number of retries keeps the stage waiting.
+#[tokio::test]
+async fn a_lost_delivery_acknowledgement_cannot_extend_the_bound() {
+    for (sent_ago, ends) in [
+        (REVIEW_CAP_WAIT_MINUTES + 1, false),
+        (REVIEW_CAP_WAIT_MINUTES * 2 + 1, true),
+    ] {
+        let (review, third) = Loop::pending_cap(Fixes::All).await;
+        let h = &review.h;
+        h.backend
+            .fail_next_message(ArchonError::Unavailable("no delivery receipt".into()));
+        let lost = pump::handle_fleet_event(&h.ctx, &third).await;
+        assert!(matches!(lost, Err(ArchonError::Unavailable(_))));
+        let mut tally = read_tally(h, &review.lead).await;
+        assert!(
+            tally["confirm_sent"].is_string(),
+            "the first send is kept: {tally}"
+        );
+        let sent = archon_core::now() - chrono::Duration::minutes(sent_ago);
+        tally["confirm_sent"] = json!(sent);
+        write_tally(h, &review.lead, &tally).await;
+
+        h.dispatch().await;
+        let state = review.stage().await.state;
+        if ends {
+            let StageState::Failed { error } = state else {
+                panic!("a send two bounds ago leaves no time: {state:?}");
+            };
+            assert!(
+                error.contains("no confirmation reviewer passed or failed"),
+                "{error}"
+            );
+            continue;
+        }
+        assert_eq!(state, StageState::Running, "the bound has not passed");
+        let tally = read_tally(h, &review.lead).await;
+        let start: archon_core::Timestamp =
+            serde_json::from_value(tally["lead_wait"].clone()).unwrap();
+        let latest = sent + chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES);
+        assert_eq!(
+            start, latest,
+            "capped one bound after the first send: {tally}"
+        );
+        assert!(
+            tally["confirm_sent"].is_null() && tally["fix_wait"].is_null(),
+            "{tally}"
+        );
+    }
+}
+
 async fn stage_of(h: &Harness, lead: &StageRun) -> StageRun {
     h.ctx.store.lock().await.stage_run(&lead.id).unwrap()
 }

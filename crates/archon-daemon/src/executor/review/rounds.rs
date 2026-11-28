@@ -119,7 +119,7 @@ pub(in crate::executor) fn review_fix_waiting(
 ) -> Result<bool, ArchonError> {
     let tally = load_from(store, stage)?;
     assert!(
-        tally.stopped.is_none() || tally.lead_wait.is_none(),
+        tally.stopped.is_none() || (tally.lead_wait.is_none() && tally.confirm_sent.is_none()),
         "a stopped review waits for nothing"
     );
     assert!(
@@ -638,8 +638,9 @@ async fn confirmation_refusal(
     match confirm.status(lead, beneath, &tally.reports, &findings) {
         Status::Passed => {
             let waited = tally.lead_wait.take().is_some();
+            let unsent = tally.confirm_sent.take().is_some();
             let newly = !std::mem::replace(&mut tally.confirmed, true);
-            if tally.fix_wait.take().is_some() || waited || newly {
+            if tally.fix_wait.take().is_some() || waited || unsent || newly {
                 save(ctx, &stage.id, tally).await?;
             }
             return Ok(None);
@@ -655,6 +656,7 @@ async fn confirmation_refusal(
             confirm.prepare_delivery(lead, beneath, &findings);
             // The bound starts again once the instructions reach the lead.
             tally.lead_wait = None;
+            tally.confirm_sent = Some(archon_core::now());
             save(ctx, &stage.id, tally).await?;
         }
         // Delivered once the fix wait closed: the sweep only checks the bound.
@@ -663,20 +665,56 @@ async fn confirmation_refusal(
         }
         Status::Waiting => {}
     }
+    deliver_confirmation(ctx, stage, lead, tally).await
+}
+
+/// Send the confirmation instructions, again after a restart or a lost
+/// acknowledgement; the refusal, if the lead cannot receive them.
+async fn deliver_confirmation(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    tally: &mut Tally,
+) -> Result<Option<String>, ArchonError> {
+    assert!(tally.fix_wait.is_some(), "the instructions are still owed");
     let confirm = tally
         .confirm
         .as_ref()
         .expect("a confirmation owes its note");
     let refusal = confirm.tell(ctx, stage, lead).await?;
-    let delivered_at = confirm.head.clone();
-    // Delivered now, or again after a restart: the lead owes the confirmation reviewer from here.
-    if refusal.is_none() && tally.fix_wait.take().is_some() {
-        tally.lead_wait = Some(archon_core::now());
-        tally.lead_wait_head = Some(delivered_at);
-        save(ctx, &stage.id, tally).await?;
+    if let Some(why) = refusal {
+        return Ok(Some(format!(
+            "the lead could not receive the confirmation instructions: {why}"
+        )));
     }
-    Ok(refusal
-        .map(|why| format!("the lead could not receive the confirmation instructions: {why}")))
+    let head = confirm.head.clone();
+    tally.fix_wait = None;
+    let sent = tally.confirm_sent.take();
+    tally.lead_wait = Some(delivered_bound_start(sent, archon_core::now()));
+    tally.lead_wait_head = Some(head);
+    save(ctx, &stage.id, tally).await?;
+    Ok(None)
+}
+
+/// The bound starts at delivery, but no later than one bound after the first
+/// send: Aether keeps no receipt, so that send may already have arrived.
+fn delivered_bound_start(
+    first_sent: Option<archon_core::Timestamp>,
+    acknowledged: archon_core::Timestamp,
+) -> archon_core::Timestamp {
+    let Some(sent) = first_sent else {
+        return acknowledged;
+    };
+    let start = acknowledged.min(sent + chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES));
+    assert!(
+        start <= acknowledged,
+        "the bound never starts in the future"
+    );
+    assert!(
+        start >= sent.min(acknowledged),
+        "the bound never starts before the first send"
+    );
+    start
 }
 
 /// Start the bound on a confirmation delivered by a tally saved before it existed.
@@ -705,6 +743,7 @@ async fn stop(
     tally.fix_wait = None;
     tally.lead_wait = None;
     tally.lead_wait_head = None;
+    tally.confirm_sent = None;
     tally.stopped = Some(reason.clone());
     save(ctx, &stage.id, tally).await?;
     Ok(Capped {
@@ -1036,6 +1075,10 @@ pub(super) struct Tally {
     /// The branch head the wait on the lead last saw; a new one restarts `lead_wait`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lead_wait_head: Option<String>,
+    /// When archond first sent the confirmation instructions, kept until a
+    /// send is acknowledged; it caps how late the bound can start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirm_sent: Option<archon_core::Timestamp>,
     /// The confirmation reviewer passed: the capped review waits for nothing more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     confirmed: bool,
@@ -1287,6 +1330,21 @@ mod tests {
         }
     }
     #[test]
+    fn a_late_acknowledgement_starts_the_bound_at_most_one_bound_after_the_first_send() {
+        let bound = chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES);
+        let sent = archon_core::now();
+        let prompt = sent + chrono::Duration::seconds(5);
+        assert_eq!(delivered_bound_start(Some(sent), prompt), prompt);
+        assert_eq!(
+            delivered_bound_start(None, prompt + bound * 3),
+            prompt + bound * 3
+        );
+        for late in [bound * 2, bound * 50] {
+            assert_eq!(delivered_bound_start(Some(sent), sent + late), sent + bound);
+        }
+    }
+
+    #[test]
     fn parallel_reviewers_of_one_head_are_one_round() {
         let fails = [
             fail("aaaaaaa1", &["a"]),
@@ -1395,11 +1453,19 @@ mod tests {
             ]),
             lead_wait: Some(archon_core::now()),
             lead_wait_head: Some("c".repeat(40)),
+            confirm_sent: Some(archon_core::now()),
             confirmed: true,
             ..Tally::default()
         };
         let stored = serde_json::to_string(&tally).unwrap();
-        for field in ["findings_notes", "lead_wait", "lead_wait_head", "confirmed"] {
+        let fields = [
+            "findings_notes",
+            "lead_wait",
+            "lead_wait_head",
+            "confirm_sent",
+            "confirmed",
+        ];
+        for field in fields {
             assert!(stored.contains(field), "{field}: {stored}");
         }
         let read: archon_core::run::TalliedFails = serde_json::from_str(&stored).unwrap();

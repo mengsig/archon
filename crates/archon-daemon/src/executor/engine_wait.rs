@@ -62,7 +62,8 @@ fn blocker_text(hold: &EngineHold) -> String {
 }
 
 /// The spawns of `issue` no engine hold keeps back. A spawn that may have
-/// reached Aether goes on, as does one of a finished run, which settles.
+/// reached Aether goes on, as does one of a finished run, which settles, and
+/// one past its item's deadline, which its claim fails.
 pub(super) async fn ready(
     ctx: &DaemonContext,
     issue: BTreeSet<StageRunId>,
@@ -73,9 +74,10 @@ pub(super) async fn ready(
     let store = ctx.store.lock().await;
     let mut ready = BTreeSet::new();
     for id in &issue {
-        let waits = waiting_spawn(&store, id)?
-            .is_some_and(|spawn| ctx.engines.is_held(engine_of(&spawn)))
-            && !store.run(&store.stage_run(id)?.run)?.state.is_terminal();
+        let now = archon_core::now();
+        let waits = waiting_spawn(&store, id)?.is_some_and(|spawn| {
+            ctx.engines.is_held(engine_of(&spawn)) && !spawn.item_deadline.is_some_and(|d| d <= now)
+        }) && !store.run(&store.stage_run(id)?.run)?.state.is_terminal();
         if !waits {
             ready.insert(id.clone());
         }

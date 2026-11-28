@@ -34,7 +34,8 @@ fn warning(deadline: Timestamp, timeout_minutes: u32, item: bool) -> String {
         "Archon: {whose} is {} (about {left} min from now), when Archon stops you \
          and every agent you delegated to. Start nothing new: finish verifying, commit what \
          works, run no check you cannot wait for in the foreground, and report as your \
-         instructions ask before then, naming what is unverified or unfinished.",
+         instructions ask before then, naming what is unverified or unfinished: time running \
+         out never makes unverified work pass.",
         deadline.format("%Y-%m-%d %H:%M UTC"),
     );
     assert!(
@@ -137,6 +138,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("about 30 min"), "{text}");
+        assert!(text.contains("never makes unverified work pass"), "{text}");
         assert_eq!(
             text,
             warning(deadline, 150, false),

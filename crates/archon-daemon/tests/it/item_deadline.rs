@@ -11,6 +11,9 @@ use archon_core::queue::{QueueItem, QueueState};
 use archon_core::steer::Steer;
 use common::Harness;
 
+const ENGINE: &str = "claude-code";
+const LOGIN: &str = "model error from claude-code/claude-sonnet-5: Auth: OAuth token has expired";
+
 async fn enqueue_by(h: &Harness, title: &str, deadline: Timestamp) -> Result<Reply, ArchonError> {
     let mut request =
         common::enqueue_request(common::REPO_NAME, common::PIPELINE, title, common::plan());
@@ -185,4 +188,91 @@ async fn a_steer_never_extends_a_stage_past_its_item_deadline() {
         raised.into_iter().all(|at| at <= deadline),
         "never past the item's"
     );
+}
+
+/// Pass the item's deadline of `item` and of its spawning stage's stored
+/// request, which `edit` may change further, as time passing would.
+async fn pass_the_deadline(h: &Harness, item: &QueueItem, edit: impl Fn(&mut serde_json::Value)) {
+    let past = archon_core::now() - chrono::Duration::seconds(1);
+    let mut store = h.ctx.store.lock().await;
+    let mut stored = store.item(&item.id).expect("item");
+    stored.deadline = Some(past);
+    store.update_item(&stored).expect("update");
+    let stages = store.live_stage_runs().expect("live stages");
+    let spawning = stages
+        .iter()
+        .find(|s| s.state == archon_core::run::StageState::Spawning)
+        .expect("a spawning stage");
+    let key = format!("spawn_request:{}", spawning.id);
+    let raw = store.kv_get(&key).expect("kv").expect("stored spawn");
+    let mut spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    // Its stage deadline was reserved no later than the item's.
+    spawn["item_deadline"] = serde_json::to_value(past).expect("timestamp");
+    spawn["request"]["deadline"] = serde_json::to_value(past).expect("timestamp");
+    edit(&mut spawn);
+    store.kv_set(&key, &spawn.to_string()).expect("kv set");
+}
+
+fn failed_past_its_deadline(item: &QueueItem) {
+    match &item.state {
+        QueueState::Failed { error, .. } => {
+            assert!(error.contains("item deadline passed"), "{error}")
+        }
+        other => panic!("expected a failed item, got {other:?}"),
+    }
+}
+
+/// A retry delayed past its item's deadline does not wait out its delay: it
+/// is claimed at the deadline and fails, so the item ends on time.
+#[tokio::test]
+async fn a_delayed_retry_past_the_item_deadline_fails_at_the_deadline() {
+    let h = Harness::new().await;
+    let item = enqueued_by(
+        &h,
+        "backing off",
+        archon_core::now() + chrono::Duration::hours(1),
+    )
+    .await;
+    h.ctx
+        .engines
+        .report(ENGINE, LOGIN, std::time::Instant::now());
+    h.backend.log_out(ENGINE, "claude-code is not logged in");
+    h.dispatch().await;
+    let later = archon_core::now() + chrono::Duration::hours(2);
+    pass_the_deadline(&h, &item, |spawn| {
+        spawn["not_before"] = serde_json::to_value(later).expect("timestamp");
+    })
+    .await;
+    h.backend.log_in(ENGINE);
+    h.dispatch().await;
+    h.dispatch().await;
+
+    assert!(h.backend.requests().is_empty(), "no agent spawned");
+    failed_past_its_deadline(&h.item(&item.id).await);
+}
+
+/// A stage held back by a logged-out engine is claimed once its item's
+/// deadline passed, though the engine is still held, and fails.
+#[tokio::test]
+async fn a_stage_held_by_its_engine_fails_once_the_item_deadline_passed() {
+    let h = Harness::new().await;
+    h.ctx
+        .engines
+        .report(ENGINE, LOGIN, std::time::Instant::now());
+    h.backend.log_out(ENGINE, "claude-code is not logged in");
+    let item = enqueued_by(
+        &h,
+        "engine out",
+        archon_core::now() + chrono::Duration::hours(1),
+    )
+    .await;
+    h.dispatch().await;
+    assert!(h.backend.requests().is_empty(), "held by its engine");
+    pass_the_deadline(&h, &item, |_| {}).await;
+    h.dispatch().await;
+    h.dispatch().await;
+
+    assert!(h.ctx.engines.is_held(ENGINE), "the engine is still out");
+    assert!(h.backend.requests().is_empty(), "no agent spawned");
+    failed_past_its_deadline(&h.item(&item.id).await);
 }

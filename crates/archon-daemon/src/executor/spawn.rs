@@ -283,10 +283,12 @@ pub(super) fn move_deadline(
 }
 
 /// Whether stage run `id` may be issued at `now`; one without a stored
-/// request is, so that issuing settles it.
+/// request is, so that issuing settles it, as is one past its item's
+/// deadline, which its claim fails.
 pub(super) fn due(store: &Store, id: &StageRunId, now: Timestamp) -> Result<bool, ArchonError> {
     match load_spawn(store, id) {
-        Ok(spawn) => Ok(spawn.not_before.is_none_or(|until| until <= now)),
+        Ok(spawn) => Ok(spawn.not_before.is_none_or(|until| until <= now)
+            || spawn.item_deadline.is_some_and(|at| at <= now)),
         Err(ArchonError::NotFound(_)) => Ok(true),
         Err(error) => Err(error),
     }
@@ -1019,7 +1021,7 @@ fn omit_oversized_references(request: &mut SpawnRequest) -> Result<(), ArchonErr
     Ok(())
 }
 
-/// Shorten `plan`'s window, starting `now`, to end by the item's `item`
+/// Shorten `plan`'s window, starting at `now`, to end by the item's `item`
 /// deadline: its effective deadline. One already passed keeps the item's
 /// deadline, so the spawn is refused when claimed ([`ITEM_DEADLINE_PASSED`]).
 fn bound_by_item(
@@ -1110,7 +1112,9 @@ fn reserve_one(
     // Woken or fresh, the agent runs what a new one of its slot would.
     hold_new_agent(target, &mut held);
     let timing = resolve_stage_timing(store, target, &mut held, retry.as_ref());
-    let window = bound_by_item(&mut held, target.item.deadline, now);
+    // A delayed retry's window starts when it may be issued: it loses no working time.
+    let start = retry.as_ref().and_then(|r| r.not_before).unwrap_or(now);
+    let window = bound_by_item(&mut held, target.item.deadline, start);
     let wake_retune = ran
         .filter(|ran| *ran != held.choice)
         .map(|_| held.choice.clone());
@@ -1164,13 +1168,11 @@ fn bind_takeover(
     retry: Option<Retry>,
 ) -> Result<(), ArchonError> {
     let not_before = retry.as_ref().and_then(|r| r.not_before);
-    if let Some(until) = not_before {
-        // Held as it is reserved, so no sweep issues it early; it loses no working time.
-        assert!(until > now, "a retry waits until later");
-        let item = spawn.item_deadline;
-        spawn.request.deadline =
-            (spawn.request.deadline).map(|at| deadline::bounded(at + (until - now), item));
-    }
+    // Held as it is reserved, so no sweep issues it early; its window starts then.
+    assert!(
+        not_before.is_none_or(|until| until > now),
+        "a retry waits until later"
+    );
     // An infrastructure replacement is a fresh agent: the kept one was lost.
     let (resume, replaces) = match resume::takeover(store, run, plan, retry.is_some())? {
         Takeover::Fresh => (None, None),

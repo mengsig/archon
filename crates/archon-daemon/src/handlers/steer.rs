@@ -136,7 +136,7 @@ async fn steer_and_update(
     let revised = match stored? {
         items::SteeredUpdate::Stored(stored) => items::finish_update(ctx, id, *stored).await,
         items::SteeredUpdate::RunEnded(patch) => {
-            let updating: Erased<'_, _> = Box::pin(items::update(ctx, id, patch, asked.by.into()));
+            let updating: Erased<'_, _> = Box::pin(items::update(ctx, id, *patch, asked.by.into()));
             updating.await?
         }
     };

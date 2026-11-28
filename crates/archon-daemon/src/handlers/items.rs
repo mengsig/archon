@@ -674,7 +674,7 @@ pub(super) enum SteeredUpdate {
     Stored(Box<Stored>),
     /// The steer ended the run (a skipped stage can leave the next one
     /// nothing to run), so the patch is applied by [`update`] afterwards.
-    RunEnded(ItemPatch),
+    RunEnded(Box<ItemPatch>),
 }
 
 /// [`update`] of an item whose live run the caller just steered, with the
@@ -689,7 +689,7 @@ pub(super) async fn update_steered(
     let current = ctx.store.lock().await.item(id)?;
     assert_eq!(&current.id, id, "the store returns the item asked for");
     if !matches!(current.state, QueueState::Running { .. }) {
-        return Ok(SteeredUpdate::RunEnded(patch));
+        return Ok(SteeredUpdate::RunEnded(Box::new(patch)));
     }
     let prepared = prepare_update(ctx, current, patch, (Ceiling::Enforced, by)).await?;
     let stored = Box::pin(store_prepared(ctx, table, id, prepared)).await?;

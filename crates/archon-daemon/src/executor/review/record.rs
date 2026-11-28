@@ -179,30 +179,40 @@ impl RecordedIds {
         })
     }
 
-    pub fn extend(&mut self, other: Self) {
-        self.handed_on.extend(other.handed_on);
-        self.reported.extend(other.reported);
-        self.created.extend(other.created);
+    /// The attempt among one lead's `attempts`, oldest first, that read `agent`:
+    /// only the IDs it held can that review have answered.
+    pub fn reading<'a>(attempts: &'a [Self], agent: &str) -> Option<&'a Self> {
+        assert!(!agent.is_empty(), "a reviewer's agent id");
+        attempts
+            .iter()
+            .find(|ids| ids.reported.iter().any(|(by, _)| by == agent))
     }
 
     /// The IDs a re-review by `agent` answers: those handed on, and those of
     /// reports by reviewers created before it, which it may have been given.
+    /// No ID of its own findings, or of a reviewer created after it, counts.
     pub fn for_reviewer(&self, agent: &str) -> BTreeSet<String> {
         assert!(!agent.is_empty(), "a reviewer's agent id");
-        let mut ids = self.handed_on.clone();
-        let Some(&own) = self.created.get(agent) else {
-            return ids;
+        let own = self.created.get(agent);
+        // `None` for a reviewer another lead delegated, which `created` does not list.
+        let precedes = |by: &str| match self.created.get(by) {
+            _ if by == agent => Some(false),
+            at => at.map(|at| own.is_some_and(|own| at < own)),
         };
-        for (by, found) in &self.reported {
-            let before = by != agent && self.created.get(by).is_some_and(|&at| at < own);
-            if before {
-                ids.extend(found.iter().cloned());
-            }
-        }
-        // A resumed lead's reviewer may have its own IDs handed on: they make no re-review.
-        let own_id = |id: &String| id.split_once(':').is_some_and(|(by, _)| by == agent);
-        ids.retain(|id| !own_id(id));
-        ids
+        let reported = self
+            .reported
+            .iter()
+            .filter(|(by, _)| precedes(by) == Some(true))
+            .flat_map(|(_, found)| found);
+        self.handed_on
+            .iter()
+            .chain(reported)
+            .filter(|id| {
+                id.split_once(':')
+                    .is_some_and(|(by, _)| precedes(by) != Some(false))
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -515,16 +525,14 @@ pub(in crate::executor) fn attach(
 mod tests {
     use super::*;
 
-    fn recorded(created: &[&str]) -> RecordedIds {
-        let reported = [("agt_first", 2), ("agt_second", 1)].map(|(by, n)| {
-            (
-                by.to_owned(),
-                (1..=n).map(|i| format!("{by}:{i}")).collect(),
-            )
-        });
+    fn recorded(handed_on: &[&str], reported: &[(&str, usize)], created: &[&str]) -> RecordedIds {
+        let ids = |by: &str, n: usize| (1..=n).map(|i| format!("{by}:{i}")).collect();
         RecordedIds {
-            handed_on: ["agt_prior:1".to_owned()].into(),
-            reported: reported.into(),
+            handed_on: handed_on.iter().map(|id| id.to_string()).collect(),
+            reported: reported
+                .iter()
+                .map(|&(by, n)| (by.to_owned(), ids(by, n)))
+                .collect(),
             created: created
                 .iter()
                 .enumerate()
@@ -533,25 +541,48 @@ mod tests {
         }
     }
 
+    fn answerable(ids: &RecordedIds, agent: &str) -> Vec<String> {
+        ids.for_reviewer(agent).into_iter().collect()
+    }
+
     /// A reviewer answers the IDs handed on and those of reviewers created
     /// before it, never its own nor a later reviewer's it could only guess.
     #[test]
     fn a_reviewer_answers_only_the_ids_of_earlier_reviewers() {
-        let ids = recorded(&["agt_first", "agt_second", "agt_third"]);
-        let for_second: Vec<String> = ids.for_reviewer("agt_second").into_iter().collect();
+        let ids = recorded(
+            &["agt_prior:1"],
+            &[("agt_first", 2), ("agt_second", 1)],
+            &["agt_first", "agt_second", "agt_third"],
+        );
+        let for_second = answerable(&ids, "agt_second");
         assert_eq!(for_second, ["agt_first:1", "agt_first:2", "agt_prior:1"]);
-        let for_first: Vec<String> = ids.for_reviewer("agt_first").into_iter().collect();
-        assert_eq!(
-            for_first,
-            ["agt_prior:1"],
-            "the later reviewer's IDs are guesses"
-        );
-        assert_eq!(ids.for_reviewer("agt_third").len(), 4);
-        assert_eq!(
-            ids.for_reviewer("agt_unlisted").len(),
-            1,
-            "only what was handed on"
-        );
+        assert_eq!(answerable(&ids, "agt_first"), ["agt_prior:1"]);
+        assert_eq!(answerable(&ids, "agt_third").len(), 4);
+        assert_eq!(answerable(&ids, "agt_unlisted"), ["agt_prior:1"]);
         assert!(RecordedIds::default().for_reviewer("agt_first").is_empty());
+    }
+
+    /// A resumed lead's later attempt is handed IDs of reviewers created after
+    /// an earlier attempt's: a carried read of that attempt answers none.
+    #[test]
+    fn a_carried_read_answers_only_what_its_own_attempt_held() {
+        let created = ["agt_first", "agt_later"];
+        let attempts = [
+            recorded(&[], &[("agt_first", 1)], &created),
+            recorded(
+                &["agt_first:1", "agt_later:1"],
+                &[("agt_later", 1)],
+                &created,
+            ),
+        ];
+        let first = RecordedIds::reading(&attempts, "agt_first").expect("read once");
+        assert!(answerable(first, "agt_first").is_empty());
+        assert!(
+            answerable(&attempts[1], "agt_first").is_empty(),
+            "not even handed on"
+        );
+        let later = RecordedIds::reading(&attempts, "agt_later").expect("read once");
+        assert_eq!(answerable(later, "agt_later"), ["agt_first:1"]);
+        assert!(RecordedIds::reading(&attempts, "agt_never").is_none());
     }
 }

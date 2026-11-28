@@ -2723,9 +2723,10 @@ Fewer fail the run with the reasons. Review rounds count commits with at least
 one blocking fail.
 
 Later rounds converge on what the first reads judged. The whole-change reads
-judge the change's tests once; a re-review, a verdict that answers earlier IDs
-in `resolved_findings` or `findings[].id`, that finds a missing or weak test
-anew marks it `"category": "test-gap"`, and Archon reads it as a follow-up
+judge the change's tests once; a re-review, a verdict that answers in
+`resolved_findings` or `findings[].id` an ID Archon recorded before it (handed
+on by an earlier attempt, or of a reviewer created before this one; never an
+unknown ID or one of its own), that finds a missing or weak test anew marks it `"category": "test-gap"`, and Archon reads it as a follow-up
 whatever its `blocking` mark (`Verdict::read_result`). A re-review fail whose
 only blockers were such gaps reads as a pass with them as follow-ups, so a fix
 round no longer starts another because each reviewer finds one more test to

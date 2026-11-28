@@ -351,7 +351,8 @@ async fn carried_reads(
                 continue;
             }
         };
-        let recorded = recorded_by(ctx, &stages, (earlier, &beneath)).await?;
+        let attempts = recorded_by(ctx, &stages, (earlier, &beneath)).await?;
+        let unread = RecordedIds::default();
         let children = beneath.iter().filter(|d| d.parent == *earlier);
         let (reviewers, others): (Vec<&Descendant>, Vec<&Descendant>) =
             children.partition(|d| d.role.eq_ignore_ascii_case(REVIEWER_ROLE));
@@ -361,8 +362,9 @@ async fn carried_reads(
             .filter(|d| d.state == DescendantState::Completed && d.task.is_some());
         for child in done {
             // What cannot be read carries nothing: the run needs its own review instead.
+            let recorded = RecordedIds::reading(&attempts, child.agent.as_str()).unwrap_or(&unread);
             let read = result_of(ctx, child).await?;
-            let verdict = match read.and_then(|o| verdict_in(o, &child.agent, &recorded)) {
+            let verdict = match read.and_then(|o| verdict_in(o, &child.agent, recorded)) {
                 Ok(verdict) => verdict,
                 Err(why) => {
                     tracing::warn!(agent = %child.agent, %why, "an earlier run's review is not carried");
@@ -390,22 +392,23 @@ async fn carried_reads(
     Ok(carried)
 }
 
-/// The finding IDs recorded for the attempts in `stages` that `lead`, with
-/// its descendants `beneath`, ran.
+/// The finding IDs recorded for each of the attempts in `stages` that `lead`,
+/// with its descendants `beneath`, ran, oldest first.
 async fn recorded_by(
     ctx: &DaemonContext,
     stages: &[StageRun],
     (lead, beneath): (&AetherAgentId, &[Descendant]),
-) -> Result<RecordedIds, ArchonError> {
+) -> Result<Vec<RecordedIds>, ArchonError> {
     let store = ctx.store.lock().await;
-    let mut recorded = RecordedIds::default();
     let led = stages
         .iter()
         .filter(|s| s.aether_agent.as_ref() == Some(lead));
-    for stage in led {
-        recorded.extend(RecordedIds::of(&store, stage, beneath)?);
-    }
-    Ok(recorded)
+    let attempts = led
+        .map(|stage| RecordedIds::of(&store, stage, beneath))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(!attempts.is_empty(), "an earlier lead ran an attempt");
+    assert!(attempts.len() <= stages.len(), "one record per attempt");
+    Ok(attempts)
 }
 
 /// A reviewer whose fail an earlier attempt in `stages` recorded but whose verdict is not

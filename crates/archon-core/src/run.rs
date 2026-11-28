@@ -92,7 +92,7 @@ impl Verdict {
 
     /// Whether `structured`, the summary's JSON or a wrapped summary's JSON
     /// lists a finding that [blocks](Self::blocks) a pass and is no `follow_up`.
-    fn findings_dispute(
+    pub fn findings_dispute(
         summary: &str,
         structured: Option<&serde_json::Value>,
         follow_up: &dyn Fn(&serde_json::Value) -> bool,
@@ -523,7 +523,7 @@ pub fn summary_json(summary: &str) -> Option<serde_json::Value> {
 }
 
 /// The inner `summary` of a summary written as `{summary, structured}`.
-fn wrapped_summary(summary: &str) -> Option<String> {
+pub fn wrapped_summary(summary: &str) -> Option<String> {
     let data = raw_summary_json(summary).filter(is_wrapper)?;
     Some(
         data["summary"]

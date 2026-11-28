@@ -115,16 +115,30 @@ impl Report {
     }
 }
 
-/// The finding IDs Archon recorded for a stage's reviews, an earlier
-/// attempt's included: the IDs a real re-review answers.
+/// The finding IDs Archon recorded for a stage's reviews: those an earlier
+/// attempt handed on, and each report's, beside when its reviewer was created.
 #[derive(Debug, Default)]
-pub(super) struct RecordedIds(BTreeSet<String>);
+pub(super) struct RecordedIds {
+    handed_on: BTreeSet<String>,
+    reported: Vec<(String, Vec<String>)>,
+    created: BTreeMap<String, usize>,
+}
 
 impl RecordedIds {
-    /// The IDs `stage`'s saved tally records.
-    pub fn of(store: &Store, stage: &StageRun) -> Result<Self, ArchonError> {
+    /// The IDs `stage`'s saved tally records; `beneath` lists its lead's
+    /// descendants in creation order.
+    pub fn of(
+        store: &Store,
+        stage: &StageRun,
+        beneath: &[Descendant],
+    ) -> Result<Self, ArchonError> {
         let tally = load_from(store, &stage.id)?;
-        Self::in_tally(store, stage, &tally.reports, &tally.prior_findings)
+        Self::in_tally(
+            store,
+            stage,
+            (&tally.reports, &tally.prior_findings),
+            beneath,
+        )
     }
 
     /// The IDs Archon gives `reports` and the `prior` findings they follow;
@@ -132,42 +146,63 @@ impl RecordedIds {
     pub fn in_tally(
         store: &Store,
         stage: &StageRun,
-        reports: &[Report],
-        prior: &[Finding],
+        (reports, prior): (&[Report], &[Finding]),
+        beneath: &[Descendant],
     ) -> Result<Self, ArchonError> {
+        let created = beneath
+            .iter()
+            .enumerate()
+            .map(|(at, d)| (d.agent.to_string(), at))
+            .collect();
         if reports.is_empty() {
             assert!(
                 prior.is_empty(),
                 "prior findings are kept with a first report"
             );
-            let handed_on = prior_findings(store, stage)?;
-            return Ok(Self(handed_on.into_iter().map(|f| f.id).collect()));
+            let handed_on = prior_findings(store, stage)?.into_iter().map(|f| f.id);
+            return Ok(Self {
+                handed_on: handed_on.collect(),
+                reported: Vec::new(),
+                created,
+            });
         }
         let rounds = Rounds::new(stage, reports, prior.to_vec(), 1);
-        let ids: BTreeSet<String> = rounds.findings.into_keys().collect();
-        assert!(
-            ids.len() >= prior.len(),
-            "a round keeps the findings it follows"
-        );
-        Ok(Self(ids))
+        let reported: Vec<(String, Vec<String>)> = rounds
+            .reviews()
+            .map(|review| (review.agent.to_owned(), review.finding_ids.clone()))
+            .collect();
+        assert_eq!(reported.len(), reports.len(), "one review per report");
+        Ok(Self {
+            handed_on: prior.iter().map(|f| f.id.clone()).collect(),
+            reported,
+            created,
+        })
     }
 
     pub fn extend(&mut self, other: Self) {
-        self.0.extend(other.0);
+        self.handed_on.extend(other.handed_on);
+        self.reported.extend(other.reported);
+        self.created.extend(other.created);
     }
 
-    /// The IDs of findings other reviewers than `agent` reported: an ID
-    /// Archon gave `agent`'s own finding makes no re-review of it.
+    /// The IDs a re-review by `agent` answers: those handed on, and those of
+    /// reports by reviewers created before it, which it may have been given.
     pub fn for_reviewer(&self, agent: &str) -> BTreeSet<String> {
         assert!(!agent.is_empty(), "a reviewer's agent id");
-        let others: BTreeSet<String> = self
-            .0
-            .iter()
-            .filter(|id| id.split_once(':').is_none_or(|(by, _)| by != agent))
-            .cloned()
-            .collect();
-        assert!(others.len() <= self.0.len());
-        others
+        let mut ids = self.handed_on.clone();
+        let Some(&own) = self.created.get(agent) else {
+            return ids;
+        };
+        for (by, found) in &self.reported {
+            let before = by != agent && self.created.get(by).is_some_and(|&at| at < own);
+            if before {
+                ids.extend(found.iter().cloned());
+            }
+        }
+        // A resumed lead's reviewer may have its own IDs handed on: they make no re-review.
+        let own_id = |id: &String| id.split_once(':').is_some_and(|(by, _)| by == agent);
+        ids.retain(|id| !own_id(id));
+        ids
     }
 }
 
@@ -290,6 +325,10 @@ impl<'a> Rounds<'a> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    fn reviews(&self) -> impl Iterator<Item = &Review<'a>> {
+        self.rounds.iter().flat_map(|round| &round.reviews)
     }
 
     fn at_head(&self, head: &str) -> Option<&Round<'_>> {
@@ -476,15 +515,43 @@ pub(in crate::executor) fn attach(
 mod tests {
     use super::*;
 
-    /// A reviewer re-reviews by answering another reviewer's ID, never one
-    /// Archon gave its own finding, which reads as self-assigned.
+    fn recorded(created: &[&str]) -> RecordedIds {
+        let reported = [("agt_first", 2), ("agt_second", 1)].map(|(by, n)| {
+            (
+                by.to_owned(),
+                (1..=n).map(|i| format!("{by}:{i}")).collect(),
+            )
+        });
+        RecordedIds {
+            handed_on: ["agt_prior:1".to_owned()].into(),
+            reported: reported.into(),
+            created: created
+                .iter()
+                .enumerate()
+                .map(|(at, a)| (a.to_string(), at))
+                .collect(),
+        }
+    }
+
+    /// A reviewer answers the IDs handed on and those of reviewers created
+    /// before it, never its own nor a later reviewer's it could only guess.
     #[test]
-    fn a_reviewer_answers_only_the_ids_of_other_reviewers() {
-        let ids = ["agt_first:1", "agt_first:2", "agt_second:1"].map(String::from);
-        let recorded = RecordedIds(ids.into());
-        let for_second: Vec<String> = recorded.for_reviewer("agt_second").into_iter().collect();
-        assert_eq!(for_second, ["agt_first:1", "agt_first:2"]);
-        assert_eq!(recorded.for_reviewer("agt_third").len(), 3);
+    fn a_reviewer_answers_only_the_ids_of_earlier_reviewers() {
+        let ids = recorded(&["agt_first", "agt_second", "agt_third"]);
+        let for_second: Vec<String> = ids.for_reviewer("agt_second").into_iter().collect();
+        assert_eq!(for_second, ["agt_first:1", "agt_first:2", "agt_prior:1"]);
+        let for_first: Vec<String> = ids.for_reviewer("agt_first").into_iter().collect();
+        assert_eq!(
+            for_first,
+            ["agt_prior:1"],
+            "the later reviewer's IDs are guesses"
+        );
+        assert_eq!(ids.for_reviewer("agt_third").len(), 4);
+        assert_eq!(
+            ids.for_reviewer("agt_unlisted").len(),
+            1,
+            "only what was handed on"
+        );
         assert!(RecordedIds::default().for_reviewer("agt_first").is_empty());
     }
 }

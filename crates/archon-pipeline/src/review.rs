@@ -1,7 +1,9 @@
 //! The review a pipeline declares one of its stages holds (ARCHITECTURE §8.2): what its
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
-use archon_core::run::{LineKind, Verdict as Said, markdown_lines, strip_label, summary_json};
+use archon_core::run::{
+    LineKind, Verdict as Said, markdown_lines, strip_label, summary_json, wrapped_summary,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -142,42 +144,53 @@ impl Verdict {
         structured: Option<&Value>,
         earlier: &BTreeSet<String>,
     ) -> Result<Self, String> {
-        let mut structured = structured.cloned();
-        let mut json = summary_json(summary);
-        let re_review = [structured.as_ref(), json.as_ref()]
+        let json = summary_json(summary);
+        let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
+        let re_review = [structured, json.as_ref(), inner.as_ref()]
             .into_iter()
             .flatten()
             .any(|data| answers_earlier(data, earlier));
-        let mut demoted = 0;
+        let follow_up = |finding: &Value| re_review && is_new_test_gap(finding);
+        let (mut reclassified, mut reclassified_json) = (structured.cloned(), json.clone());
         if re_review {
-            for data in [structured.as_mut(), json.as_mut()].into_iter().flatten() {
-                demoted += demote_new_test_gaps(data);
+            for data in [reclassified.as_mut(), reclassified_json.as_mut()] {
+                data.into_iter().for_each(demote_new_test_gaps);
             }
         }
-        let read = Self::read_stated(summary, structured.as_ref(), json)?;
-        let follow_up = |finding: &Value| re_review && is_new_test_gap(finding);
-        let disputed = Said::pass_disputed_beside(summary, structured.as_ref(), &follow_up);
-        if read.pass && (disputed || Said::json_taken_back(summary)) {
-            return Err(disputed_pass(summary));
+        let read = Self::read_stated(summary, reclassified.as_ref(), reclassified_json)?;
+        if read.pass {
+            let disputed = Said::pass_disputed_beside(summary, reclassified.as_ref(), &follow_up);
+            if disputed || Said::json_taken_back(summary) {
+                return Err(disputed_pass(summary));
+            }
+            return Ok(read);
         }
-        Ok(read.passed_beside_new_test_gaps(demoted))
+        let blocked = Said::findings_dispute(summary, reclassified.as_ref(), &follow_up);
+        if !re_review || blocked || read.blocking != Some(0) {
+            return Ok(read);
+        }
+        // The same findings as stated: any blocker among them was a new test gap.
+        let stated = Self::read_stated(summary, structured, json)?;
+        assert_eq!(stated.findings, read.findings, "both reads judge one list");
+        Ok(read.passed_beside_new_test_gaps(stated.blocking.unwrap_or(0)))
     }
 
     /// A re-review reads a test gap it finds anew as a follow-up, so a fail
-    /// whose `demoted` gaps were its only blockers passes with them. The whole
-    /// reads judged the tests once, so later rounds converge, while a defect,
-    /// or an earlier ID still open, blocks as before.
+    /// whose blockers were all such gaps, `demoted` of them, passes with them.
+    /// The whole reads judged the tests once, so later rounds converge, while
+    /// a defect, or an earlier ID still open, blocks as before.
     fn passed_beside_new_test_gaps(mut self, demoted: usize) -> Self {
-        assert!(
-            self.blocking <= self.findings,
-            "blocking findings are among those listed"
-        );
+        assert!(!self.pass, "only a fail is converted");
         assert_eq!(
-            self.blocking_findings.len(),
-            self.listed_findings.iter().filter(|f| f.blocking).count(),
-            "each blocking finding is described"
+            self.blocking,
+            Some(0),
+            "no blocker is left beside the demoted gaps"
         );
-        if demoted > 0 && self.blocking_findings.is_empty() {
+        assert!(
+            demoted <= self.listed_findings.len(),
+            "each demoted gap is listed"
+        );
+        if demoted > 0 {
             self.pass = true;
         }
         self
@@ -400,22 +413,21 @@ fn is_new_test_gap(finding: &Value) -> bool {
     test_gap && Said::blocks(finding) && finding.get("id").and_then(finding_id).is_none()
 }
 
-/// Mark each new test gap `data` lists `"blocking": false`; how many it marked.
-fn demote_new_test_gaps(data: &mut Value) -> usize {
+/// Mark each new test gap `data` lists `"blocking": false`.
+fn demote_new_test_gaps(data: &mut Value) {
     let Some(findings) = data.get_mut("findings").and_then(Value::as_array_mut) else {
-        return 0;
+        return;
     };
-    let mut demoted = 0;
+    let listed = findings.len();
     for finding in findings.iter_mut().filter(|f| is_new_test_gap(f)) {
         let fields = finding.as_object_mut().expect("a finding with a category");
         fields.insert("blocking".into(), Value::Bool(false));
-        demoted += 1;
     }
+    assert_eq!(findings.len(), listed, "reclassifying drops no finding");
     assert!(
         findings.iter().all(|f| !is_new_test_gap(f)),
         "no new test gap is left blocking"
     );
-    demoted
 }
 
 fn finding_id(value: &Value) -> Option<&str> {
@@ -1321,6 +1333,64 @@ mod tests {
         let summary = format!("```json\n{listed}\n```");
         let error = Verdict::read_result(&summary, Some(&clean), &earlier()).unwrap_err();
         assert!(error.contains("lists a blocking finding"), "{error}");
+    }
+
+    /// A fail converts only when the findings it was read from blocked on new
+    /// gaps alone and nothing else in the result blocks: a gap in other JSON,
+    /// or a real blocker beside it, leaves the fail standing.
+    #[test]
+    fn a_re_review_fail_converts_only_on_its_own_new_gaps() {
+        let gap =
+            json!({"title": "No test for the retry", "blocking": true, "category": "test-gap"});
+        let follow_up = json!({"title": "Rename the helper", "blocking": false});
+        let defect = json!({"title": "Retry never stops", "blocking": true});
+        let fail = |findings: Value| {
+            json!({
+                "verdict": "fail", "head": HEAD,
+                "resolved_findings": ["agt_prior:1"], "findings": findings
+            })
+        };
+        let fenced = |findings: Value| {
+            let data = json!({"verdict": "fail", "head": HEAD, "findings": findings});
+            format!("```json\n{data}\n```")
+        };
+        let followed = fail(json!([follow_up]));
+        let read =
+            Verdict::read_result(&fenced(json!([gap])), Some(&followed), &earlier()).unwrap();
+        assert!(!read.pass, "its own findings held follow-ups alone");
+
+        let gapped = fail(json!([gap]));
+        let read =
+            Verdict::read_result(&fenced(json!([defect])), Some(&gapped), &earlier()).unwrap();
+        assert!(!read.pass, "the summary's JSON lists a real blocker");
+        assert!(
+            Verdict::read_result("", Some(&gapped), &earlier())
+                .unwrap()
+                .pass
+        );
+    }
+
+    /// A wrapped summary's inner JSON that answers an earlier ID makes a
+    /// re-review: its new gap disputes no pass.
+    #[test]
+    fn a_wrapped_summary_s_earlier_id_makes_a_re_review() {
+        let gap =
+            json!({"title": "No test for the retry", "blocking": true, "category": "test-gap"});
+        let inner = json!({
+            "verdict": "pass", "head": HEAD,
+            "resolved_findings": ["agt_prior:1"], "findings": [gap]
+        });
+        let wrapper = json!({
+            "summary": format!("```json\n{inner}\n```"),
+            "structured": {"verdict": "pass", "head": HEAD, "findings": []}
+        });
+        let summary = wrapper.to_string();
+        let read = Verdict::read_result(&summary, None, &earlier()).unwrap();
+        assert!(read.pass);
+        assert!(
+            first_read(&summary, None).is_err(),
+            "a first read's gap blocks"
+        );
     }
 
     /// A first read's gap blocks, as does a re-review's defect or an earlier

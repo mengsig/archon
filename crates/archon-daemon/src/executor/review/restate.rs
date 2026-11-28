@@ -48,7 +48,7 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Some(child) = settled_reviewer(&beneath, lead, reviewer) else {
         return Ok(());
     };
-    let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage)?;
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage, &beneath)?;
     let why = match result_of(ctx, child).await? {
         Ok(outcome) => match verdict_in(outcome, &child.agent, &recorded) {
             Ok(_) => return Ok(()),

@@ -305,7 +305,7 @@ async fn update_reports(
     let changed = recovered || !unread.is_empty();
     for child in unread {
         // Unreadable yet: no child is skipped, so the event or settle is retried.
-        let recorded = recorded_in(ctx, stage, tally).await?;
+        let recorded = recorded_in(ctx, stage, tally, beneath).await?;
         let verdict = verdict_of(ctx, child, &recorded).await?;
         if let Some(verdict) = &verdict
             && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
@@ -938,14 +938,16 @@ fn reports_in_creation_order(reports: &mut [Report], beneath: &[Descendant]) {
     }
 }
 
-/// The finding IDs `tally` records for `stage`, as a re-review answers them.
+/// The finding IDs `tally` records for `stage`, its lead's descendants `beneath`.
 async fn recorded_in(
     ctx: &DaemonContext,
     stage: &StageRun,
     tally: &Tally,
+    beneath: &[Descendant],
 ) -> Result<RecordedIds, ArchonError> {
     let store = ctx.store.lock().await;
-    RecordedIds::in_tally(&store, stage, &tally.reports, &tally.prior_findings)
+    let reports = (tally.reports.as_slice(), tally.prior_findings.as_slice());
+    RecordedIds::in_tally(&store, stage, reports, beneath)
 }
 
 /// `child`'s verdict; `None` for a result that is no verdict, which counts for nothing.
@@ -971,7 +973,7 @@ async fn backfill_reports(
     tally: &mut Tally,
 ) -> Result<bool, ArchonError> {
     let original = tally.reports.len();
-    let recorded = recorded_in(ctx, stage, tally).await?;
+    let recorded = recorded_in(ctx, stage, tally, beneath).await?;
     for fail in &tally.fails {
         if tally.reports.iter().any(|r| r.agent == fail.agent) {
             continue;

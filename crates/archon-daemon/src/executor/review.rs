@@ -200,7 +200,7 @@ async fn reviewers(
         }
     };
     let carried = carried_reads(ctx, run, stage, lead).await?;
-    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage)?;
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
     // With earlier runs' reads on record, a delta reviewer may be all this run names.
     let owed_named = if carried.reads.is_empty() { owed } else { 1 };
     let chosen = match choose(ctx, (lead, &recorded), &beneath, named, owed_named).await? {
@@ -343,7 +343,6 @@ async fn carried_reads(
     // Listed children of another role, a worker say: their fails are no review to carry.
     let mut not_reviewers: Vec<String> = Vec::new();
     for &earlier in &leads {
-        let recorded = recorded_by(ctx, &stages, earlier).await?;
         let beneath = match ctx.backend.descendants(earlier).await {
             Ok(beneath) => beneath,
             Err(error) if transient(&error) => return Err(error),
@@ -352,6 +351,7 @@ async fn carried_reads(
                 continue;
             }
         };
+        let recorded = recorded_by(ctx, &stages, (earlier, &beneath)).await?;
         let children = beneath.iter().filter(|d| d.parent == *earlier);
         let (reviewers, others): (Vec<&Descendant>, Vec<&Descendant>) =
             children.partition(|d| d.role.eq_ignore_ascii_case(REVIEWER_ROLE));
@@ -390,11 +390,12 @@ async fn carried_reads(
     Ok(carried)
 }
 
-/// The finding IDs recorded for the attempts in `stages` that `lead` ran.
+/// The finding IDs recorded for the attempts in `stages` that `lead`, with
+/// its descendants `beneath`, ran.
 async fn recorded_by(
     ctx: &DaemonContext,
     stages: &[StageRun],
-    lead: &AetherAgentId,
+    (lead, beneath): (&AetherAgentId, &[Descendant]),
 ) -> Result<RecordedIds, ArchonError> {
     let store = ctx.store.lock().await;
     let mut recorded = RecordedIds::default();
@@ -402,7 +403,7 @@ async fn recorded_by(
         .iter()
         .filter(|s| s.aether_agent.as_ref() == Some(lead));
     for stage in led {
-        recorded.extend(RecordedIds::of(&store, stage)?);
+        recorded.extend(RecordedIds::of(&store, stage, beneath)?);
     }
     Ok(recorded)
 }

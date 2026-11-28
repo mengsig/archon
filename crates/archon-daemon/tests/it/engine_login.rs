@@ -370,7 +370,7 @@ async fn a_stage_agent_suspended_on_its_login_keeps_its_stage_and_alerts_once() 
     assert_eq!(running.len(), 2, "both items run");
     h.backend
         .log_out(ENGINE, "claude-code: Failed to authenticate");
-    let reason = "exhausted: claude-code provider_auth; next probe 10:05";
+    let reason = "provider_auth: claude-code refused the sign-in; next probe 10:05";
     for stage in &running {
         let blocked = EventKind::AgentBlocked {
             reason: reason.into(),

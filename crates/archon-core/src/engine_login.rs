@@ -123,7 +123,16 @@ mod tests {
         let classed = json!({"block": "exhausted", "class": "provider_auth"});
         let quota = json!({"block": "exhausted", "class": "usage_limit"});
         let failure = |error, structured| AuthSignal::Failure { error, structured };
-        let table: [(AuthSignal<'_>, bool); 14] = [
+        // Aether 1.4.5's names (docs/engines.md there): a task's `structured`,
+        // a blocked agent's reason line and its row's class.
+        let aether = json!({"kind": "provider_auth", "provider": "claude-code", "class": "auth"});
+        let refused = "provider_auth: claude-code refused the sign-in; next probe 10:05";
+        let table: [(AuthSignal<'_>, bool); 16] = [
+            (
+                failure("model error from claude-code: Auth: 401", Some(&aether)),
+                true,
+            ),
+            (AuthSignal::BlockedEvent(refused), true),
             (failure("the turn ended", Some(&kinded)), true),
             (failure("x", Some(&nested)), true),
             (failure("provider_auth: claude-code refused", None), true),

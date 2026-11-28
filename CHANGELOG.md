@@ -11,7 +11,10 @@
   review-round cap, archond ends the stage itself after 30 minutes with no
   new commit, nothing the lead delegated running and a fix trailer or the
   confirmation still missing, rather than leave the lead waiting, and tells
-  the lead which `Review-Fix` trailers it still owes. The findings note's
+  the lead which `Review-Fix` trailers it still owes. The 30 minutes start
+  again at each new commit and when the confirmation instructions arrive;
+  instructions Aether acknowledges no send of within 30 minutes end the
+  stage too. The findings note's
   open blockers are now the gate's own, so a retry keeps a carried blocker's
   one ID and only a pass that holds for the head resolves one.
 

@@ -677,44 +677,39 @@ async fn deliver_confirmation(
     tally: &mut Tally,
 ) -> Result<Option<String>, ArchonError> {
     assert!(tally.fix_wait.is_some(), "the instructions are still owed");
+    assert!(tally.stopped.is_none(), "a stopped review sends nothing");
+    // Kept before any send: Aether keeps no receipt, so an earlier send may have arrived.
+    let first_sent = match tally.confirm_sent {
+        Some(sent) => sent,
+        None => {
+            let sent = archon_core::now();
+            tally.confirm_sent = Some(sent);
+            save(ctx, &stage.id, tally).await?;
+            sent
+        }
+    };
+    let unacknowledged = archon_core::now().signed_duration_since(first_sent);
+    if unacknowledged >= chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES) {
+        return Ok(Some(format!(
+            "the lead could not receive the confirmation instructions: no send was \
+             acknowledged within {REVIEW_CAP_WAIT_MINUTES} minutes of the first"
+        )));
+    }
     let confirm = tally
         .confirm
         .as_ref()
         .expect("a confirmation owes its note");
-    let refusal = confirm.tell(ctx, stage, lead).await?;
-    if let Some(why) = refusal {
+    if let Some(why) = confirm.tell(ctx, stage, lead).await? {
         return Ok(Some(format!(
             "the lead could not receive the confirmation instructions: {why}"
         )));
     }
-    let head = confirm.head.clone();
+    tally.lead_wait_head = Some(confirm.head.clone());
     tally.fix_wait = None;
-    let sent = tally.confirm_sent.take();
-    tally.lead_wait = Some(delivered_bound_start(sent, archon_core::now()));
-    tally.lead_wait_head = Some(head);
+    tally.confirm_sent = None;
+    tally.lead_wait = Some(archon_core::now());
     save(ctx, &stage.id, tally).await?;
     Ok(None)
-}
-
-/// The bound starts at delivery, but no later than one bound after the first
-/// send: Aether keeps no receipt, so that send may already have arrived.
-fn delivered_bound_start(
-    first_sent: Option<archon_core::Timestamp>,
-    acknowledged: archon_core::Timestamp,
-) -> archon_core::Timestamp {
-    let Some(sent) = first_sent else {
-        return acknowledged;
-    };
-    let start = acknowledged.min(sent + chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES));
-    assert!(
-        start <= acknowledged,
-        "the bound never starts in the future"
-    );
-    assert!(
-        start >= sent.min(acknowledged),
-        "the bound never starts before the first send"
-    );
-    start
 }
 
 /// Start the bound on a confirmation delivered by a tally saved before it existed.
@@ -1075,8 +1070,8 @@ pub(super) struct Tally {
     /// The branch head the wait on the lead last saw; a new one restarts `lead_wait`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lead_wait_head: Option<String>,
-    /// When archond first sent the confirmation instructions, kept until a
-    /// send is acknowledged; it caps how late the bound can start.
+    /// When archond first sent the confirmation instructions, kept until a send
+    /// is acknowledged: none acknowledged within the bound ends the stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirm_sent: Option<archon_core::Timestamp>,
     /// The confirmation reviewer passed: the capped review waits for nothing more.
@@ -1329,21 +1324,6 @@ mod tests {
             findings: findings.iter().map(|t| (*t).to_owned()).collect(),
         }
     }
-    #[test]
-    fn a_late_acknowledgement_starts_the_bound_at_most_one_bound_after_the_first_send() {
-        let bound = chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES);
-        let sent = archon_core::now();
-        let prompt = sent + chrono::Duration::seconds(5);
-        assert_eq!(delivered_bound_start(Some(sent), prompt), prompt);
-        assert_eq!(
-            delivered_bound_start(None, prompt + bound * 3),
-            prompt + bound * 3
-        );
-        for late in [bound * 2, bound * 50] {
-            assert_eq!(delivered_bound_start(Some(sent), sent + late), sent + bound);
-        }
-    }
-
     #[test]
     fn parallel_reviewers_of_one_head_are_one_round() {
         let fails = [

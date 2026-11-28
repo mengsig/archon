@@ -116,15 +116,42 @@ pub fn instructions(
 /// the reserve kept for verification and hand-off ([`deadline::reserve_minutes`]).
 /// Only a stage that may commit hears of committing, and only if its task has it commit.
 pub fn deadline_rule(kind: StageKind, mode: WorkspaceMode, window: deadline::Effective) -> String {
-    let minutes = window.minutes;
-    assert!(minutes >= 1, "validated stages have a timeout");
+    assert!(window.minutes >= 1, "validated stages have a timeout");
     let commits =
         mode == WorkspaceMode::Worktree && matches!(kind, StageKind::Work | StageKind::Team);
+    render_deadline(commits, window)
+}
+
+/// Contract `instructions` with its deadline section restated for `window`,
+/// as when an engine hold moves an unissued stage's deadline; `None` without one.
+pub fn restate_deadline(instructions: &str, window: deadline::Effective) -> Option<String> {
+    let start = instructions.find(DEADLINE_HEADING)?;
+    let section = &instructions[start..];
+    let reserve_line = section.find(RESERVE_RULE)?;
+    let end = start + reserve_line + section[reserve_line + 1..].find('\n')? + 2;
+    let commits = instructions[start..end].contains(COMMIT_HAND_OFF);
+    let restated = format!(
+        "{}{}{}",
+        &instructions[..start],
+        render_deadline(commits, window),
+        &instructions[end..]
+    );
+    assert_eq!(
+        restated.matches(DEADLINE_HEADING).count(),
+        instructions.matches(DEADLINE_HEADING).count(),
+        "one deadline section replaced by one"
+    );
+    Some(restated)
+}
+
+fn render_deadline(commits: bool, window: deadline::Effective) -> String {
+    let minutes = window.minutes;
+    assert!(minutes >= 1, "a window has at least a minute");
     let (pace, hand_off) = match commits {
         true => (
             "If your task has you commit, commit each working step as you go, so a \
              retry builds on it. Finish",
-            "commit what works and report",
+            COMMIT_HAND_OFF,
         ),
         false => ("Finish", "report"),
     };
@@ -139,8 +166,8 @@ pub fn deadline_rule(kind: StageKind, mode: WorkspaceMode, window: deadline::Eff
     let rule = format!(
         "\n## Deadline\n\n\
          - Archon stops you and every agent you delegated to at {at}, {minutes} minutes \
-         after your start, and the stage fails.{why} {pace} with time to spare.\n\
-         - Keep the last {reserve} minutes, from {from}, for final verification, review and \
+         after your start, and the stage fails.{why} {pace} with time to spare.\
+         {RESERVE_RULE}{reserve} minutes, from {from}, for final verification, review and \
          hand-off: start no new work then, and give no child a task that cannot end before \
          it. Finish verifying, {hand_off}. Time running out never makes unverified work \
          pass: name what is unverified or unfinished.\n",
@@ -802,6 +829,9 @@ const REVIEWER_RULE: &str = "- Delegate every reviewer with role `reviewer`";
 const NAMED_REVIEWERS: &str = ", each on one of these models, taken in turn: ";
 const PROFILE_REVIEWERS: &str = ", on ";
 const DEADLINE_HEADING: &str = "\n## Deadline\n";
+/// How the deadline section's last line opens, and a committing stage's hand-off.
+const RESERVE_RULE: &str = "\n- Keep the last ";
+const COMMIT_HAND_OFF: &str = "commit what works and report";
 const DELEGATION_HEADING: &str = "\n## Delegation\n";
 
 /// The effort rule contract `instructions` states, as rendered here: `None`
@@ -1425,6 +1455,36 @@ mod tests {
         );
         assert!(work.contains("never makes unverified work pass"), "{work}");
         assert!(!work.contains("item's own deadline"), "{work}");
+    }
+
+    #[test]
+    fn a_restated_deadline_replaces_only_the_deadline_section() {
+        let stage = deadline::Binds::Stage;
+        let told = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, window(60, stage));
+        let contract = format!("task\n{told}\n## Delegation\n\n- rules\n");
+        let moved = deadline::Effective {
+            at: "2026-10-30T15:35:00Z".parse().unwrap(),
+            minutes: 60,
+            binds: stage,
+        };
+        let restated = restate_deadline(&contract, moved).unwrap();
+        let fresh = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, moved);
+        assert_eq!(
+            restated,
+            format!("task\n{fresh}\n## Delegation\n\n- rules\n")
+        );
+        assert!(restated.contains("from 15:23 UTC"), "{restated}");
+        let report = deadline_rule(
+            StageKind::Report,
+            WorkspaceMode::Worktree,
+            window(60, stage),
+        );
+        let restated = restate_deadline(&report, moved).unwrap();
+        assert!(
+            !restated.contains("commit"),
+            "the hand-off is kept: {restated}"
+        );
+        assert_eq!(restate_deadline("no deadline", moved), None);
     }
 
     #[test]

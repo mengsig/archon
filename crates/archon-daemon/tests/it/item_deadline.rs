@@ -276,3 +276,53 @@ async fn a_stage_held_by_its_engine_fails_once_the_item_deadline_passed() {
     assert!(h.backend.requests().is_empty(), "no agent spawned");
     failed_past_its_deadline(&h.item(&item.id).await);
 }
+
+/// A stage held by its engine is told, when issued, the deadline the hold
+/// moved it to, and the reserve from it, not those it was reserved with.
+#[tokio::test]
+async fn a_stage_released_by_its_engine_is_told_its_moved_deadline() {
+    let h = Harness::new().await;
+    h.ctx
+        .engines
+        .report(ENGINE, LOGIN, std::time::Instant::now());
+    h.backend.log_out(ENGINE, "claude-code is not logged in");
+    let item = enqueued_by(
+        &h,
+        "engine back",
+        archon_core::now() + chrono::Duration::hours(1),
+    )
+    .await;
+    h.dispatch().await;
+    assert!(h.backend.requests().is_empty(), "held by its engine");
+    {
+        let mut store = h.ctx.store.lock().await;
+        let stages = store.live_stage_runs().expect("live stages");
+        assert_eq!(stages.len(), 1, "one stage of {}", item.id);
+        let key = format!("spawn_request:{}", stages[0].id);
+        let raw = store.kv_get(&key).expect("kv").expect("stored spawn");
+        let mut spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        let told = spawn["request"]["instructions"].as_str().expect("text");
+        let (head, rest) = told.split_once("at 20").expect("the stage deadline");
+        let stale = format!("{head}at 2000-01-01 00:00{}", &rest[14..]);
+        spawn["request"]["instructions"] = serde_json::Value::String(stale);
+        store.kv_set(&key, &spawn.to_string()).expect("kv set");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    h.backend.log_in(ENGINE);
+    h.dispatch().await;
+
+    let request = h.backend.requests().pop().expect("issued once logged in");
+    let moved = request.deadline.expect("a deadline");
+    let at = moved.format("%Y-%m-%d %H:%M UTC").to_string();
+    assert!(
+        request.instructions.contains(&at),
+        "told {at}: {}",
+        request.instructions
+    );
+    assert!(
+        !request.instructions.contains("2000-01-01"),
+        "{}",
+        request.instructions
+    );
+    assert_eq!(request.instructions.matches("\n## Deadline\n").count(), 1);
+}

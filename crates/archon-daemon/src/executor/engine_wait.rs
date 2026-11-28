@@ -4,10 +4,12 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::notify::NotificationKind;
 use archon_core::run::{StageRun, StageState};
+use archon_pipeline::contract;
 use archon_queue::Store;
 
 use super::resume;
@@ -99,6 +101,28 @@ fn waiting_spawn(store: &Store, id: &StageRunId) -> Result<Option<StoredSpawn>, 
     }
 }
 
+/// Tell `stored`'s fresh agent the deadline its hold moved it to, so its
+/// contract states when it is stopped, from `now`: `unbound` is before the item caps it.
+fn restate_deadline(stored: &mut StoredSpawn, unbound: Timestamp, now: Timestamp) {
+    let Some(at) = stored.request.deadline.filter(|at| *at > now) else {
+        return;
+    };
+    assert!(
+        at <= unbound,
+        "the item deadline only shortens a moved window"
+    );
+    let seconds = (at - now).num_seconds().max(1);
+    let minutes = u32::try_from((seconds + 59) / 60).expect("a window fits in minutes");
+    let binds = match at < unbound {
+        true => archon_core::deadline::Binds::Item,
+        false => archon_core::deadline::Binds::Stage,
+    };
+    let window = archon_core::deadline::Effective { at, minutes, binds };
+    if let Some(restated) = contract::restate_deadline(&stored.request.instructions, window) {
+        stored.request.instructions = restated;
+    }
+}
+
 fn engine_of(spawn: &StoredSpawn) -> &str {
     let engine = spawn.request.choice.model.provider.as_str();
     assert!(!engine.is_empty(), "a model names its engine");
@@ -136,6 +160,7 @@ pub(crate) async fn release(ctx: &DaemonContext, hold: &EngineHold) -> Result<us
         };
         let moved = archon_core::deadline::bounded(deadline + waited, stored.item_deadline);
         stored.request.deadline = Some(moved);
+        restate_deadline(&mut stored, deadline + waited, now);
         stored.resume = stored
             .resume
             .map(|kept| resume::with_moved_deadline(kept, moved));

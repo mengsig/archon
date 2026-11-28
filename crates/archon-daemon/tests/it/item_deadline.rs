@@ -326,3 +326,44 @@ async fn a_stage_released_by_its_engine_is_told_its_moved_deadline() {
     );
     assert_eq!(request.instructions.matches("\n## Deadline\n").count(), 1);
 }
+
+/// A stage whose engine hold ate into its item-capped window is warned from
+/// the window left, as its restated contract says, not the one it was reserved with.
+#[tokio::test]
+async fn an_item_capped_release_shrinks_the_window_its_warning_counts() {
+    let h = Harness::new().await;
+    h.ctx
+        .engines
+        .report(ENGINE, LOGIN, std::time::Instant::now());
+    h.backend.log_out(ENGINE, "claude-code is not logged in");
+    let deadline = archon_core::now() + chrono::Duration::minutes(30);
+    enqueued_by(&h, "capped hold", deadline).await;
+    h.dispatch().await;
+    let key = {
+        let mut store = h.ctx.store.lock().await;
+        let stages = store.live_stage_runs().expect("live stages");
+        let key = format!("spawn_request:{}", stages[0].id);
+        let raw = store.kv_get(&key).expect("kv").expect("stored spawn");
+        let mut spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        // As if reserved 60 minutes before the item deadline, then held.
+        spawn["timeout_minutes"] = serde_json::json!(60);
+        store.kv_set(&key, &spawn.to_string()).expect("kv set");
+        key
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    h.backend.log_in(ENGINE);
+    h.dispatch().await;
+
+    let request = h.backend.requests().pop().expect("issued once logged in");
+    assert!(
+        request.instructions.contains("30 minutes after your start"),
+        "{}",
+        request.instructions
+    );
+    let raw = h.kv(&key).await.expect("stored spawn");
+    let spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    assert_eq!(
+        spawn["timeout_minutes"], 30,
+        "the warning counts the window left"
+    );
+}

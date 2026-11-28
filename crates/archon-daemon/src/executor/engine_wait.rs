@@ -118,6 +118,11 @@ fn restate_deadline(stored: &mut StoredSpawn, unbound: Timestamp, now: Timestamp
         false => archon_core::deadline::Binds::Stage,
     };
     let window = archon_core::deadline::Effective { at, minutes, binds };
+    // The warning is timed and worded from the window, so it shrinks with it.
+    if binds == archon_core::deadline::Binds::Item {
+        stored.timeout_minutes = stored.timeout_minutes.min(minutes);
+    }
+    assert!(stored.timeout_minutes >= 1, "a held window keeps a minute");
     if let Some(restated) = contract::restate_deadline(&stored.request.instructions, window) {
         stored.request.instructions = restated;
     }

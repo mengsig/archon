@@ -311,7 +311,7 @@ async fn keeps_failing(
     failures: u32,
     problem: &str,
 ) -> Result<(), ArchonError> {
-    assert_eq!(failures, HEALS_BEFORE_BLOCKER, "told once per streak");
+    assert!(failures >= HEALS_BEFORE_BLOCKER, "told after a streak");
     assert!(!problem.is_empty(), "the operator is told what failed");
     let most = REVIVAL_BACKOFF[REVIVAL_BACKOFF.len() - 1].as_secs() / 60;
     let text = format!(
@@ -411,26 +411,32 @@ async fn relink_failed(
             state.failed_relinks = state.failed_relinks.revived(now);
             state.assert_consistent();
             let failed = state.failed_relinks;
-            Some((failed.revivals, failed.deferred_until(now)))
+            Some((failed, failed.deferred_until(now)))
         } else {
             None
         }
     };
-    let Some((failures, due)) = counted else {
+    let Some((failed, due)) = counted else {
         tracing::info!(%error, "restarting the orchestrator failed, but it was replaced meanwhile");
         return Ok(());
     };
+    let failures = failed.revivals;
     tracing::warn!(%error, failures, "restarting the orchestrator for Archon's tools failed");
     let text = format!(
         "The archon MCP server is ready, but restarting the orchestrator so it gets Archon's tools back failed ({error}).{}",
         retry_note(due)
     );
     feed::system(ctx, text).await?;
-    if failures == HEALS_BEFORE_BLOCKER && refusal.held.is_none() {
+    if failed.owes_blocker(HEALS_BEFORE_BLOCKER) && refusal.held.is_none() {
         let problem = format!(
             "The archon MCP server is ready again, but Archon could not restart the orchestrator to give it Archon's tools back: {failures} restarts failed in a row (last: {error}). Until then the orchestrator has none of Archon's tools."
         );
         keeps_failing(ctx, failures, &problem).await?;
+        let mut state = ctx.supervisor.mcp.lock().await;
+        // Unless the streak ended while its blocker went out.
+        if state.failed_relinks.revivals >= failures {
+            state.failed_relinks = state.failed_relinks.told();
+        }
     }
     Ok(())
 }

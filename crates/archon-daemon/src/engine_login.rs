@@ -20,6 +20,13 @@ pub const HOLDS_KEY: &str = "engine_login_holds";
 struct StoredHold {
     error: String,
     held_at: Timestamp,
+    /// A record without it was kept once its outage was announced.
+    #[serde(default = "announced_before")]
+    announced: bool,
+}
+
+fn announced_before() -> bool {
+    true
 }
 
 /// The first probe of a held engine comes this long after the hold starts.
@@ -53,6 +60,9 @@ pub struct EngineHold {
     pub next_probe: Instant,
     /// It started right after the engine's last hold lifted.
     pub relapse: bool,
+    /// Whether the operator was told of the outage: its `Blocker` was posted,
+    /// or claimed for posting (see [`EngineLoginWatch::to_announce`]).
+    pub announced: bool,
 }
 
 /// The engine holds shared by settles, spawns and the dispatcher. The first
@@ -96,8 +106,8 @@ impl EngineLoginWatch {
     }
 
     /// Hold again the engines the store says were held when archond stopped,
-    /// announced already, with their first probe a wait from `now`; returns
-    /// how many. An unreadable record holds nothing and is dropped, loudly.
+    /// announced or still owing their `Blocker`, with their first probe a
+    /// wait from `now`; returns how many. An unreadable record holds nothing and is dropped, loudly.
     pub fn restore(&self, store: &mut Store, now: Instant) -> Result<usize, ArchonError> {
         let Some(raw) = store.kv_get(HOLDS_KEY)? else {
             return Ok(0);
@@ -121,6 +131,7 @@ impl EngineLoginWatch {
                 interval: self.first_probe,
                 next_probe: now + self.first_probe,
                 relapse: false,
+                announced: hold.announced,
             };
             state.held.insert(engine, restored);
         }
@@ -137,6 +148,7 @@ impl EngineLoginWatch {
                 let kept = StoredHold {
                     error: hold.error.clone(),
                     held_at: hold.held_at,
+                    announced: hold.announced,
                 };
                 (hold.engine.clone(), kept)
             })
@@ -175,9 +187,31 @@ impl EngineLoginWatch {
             interval,
             next_probe: now + interval,
             relapse: relapsed.is_some(),
+            announced: relapsed.as_ref().is_some_and(|lifted| lifted.announced),
         };
         state.held.insert(engine.to_owned(), hold.clone());
         Some(hold)
+    }
+
+    /// One hold whose outage the operator was not told of, marked told now so
+    /// no other caller posts it too; the caller posts its `Blocker`, or calls
+    /// [`Self::untold`] when that fails. `None` when every hold was told.
+    pub fn to_announce(&self) -> Option<EngineHold> {
+        let mut state = self.lock();
+        let hold = state.held.values_mut().find(|hold| !hold.announced)?;
+        hold.announced = true;
+        assert!(!hold.engine.is_empty(), "a hold names its engine");
+        Some(hold.clone())
+    }
+
+    /// `engine`'s `Blocker` could not be posted: its outage is owed again.
+    pub fn untold(&self, engine: &str) {
+        let mut state = self.lock();
+        let Some(hold) = state.held.get_mut(engine) else {
+            return;
+        };
+        assert!(hold.announced, "only a claimed announcement is undone");
+        hold.announced = false;
     }
 
     /// Whether `engine` is held now.
@@ -214,7 +248,8 @@ impl EngineLoginWatch {
         let mut state = self.lock();
         let mut due = Vec::new();
         for hold in state.held.values_mut() {
-            if now.saturating_duration_since(hold.alerted_at) < REMINDER {
+            let recent = now.saturating_duration_since(hold.alerted_at) < REMINDER;
+            if !hold.announced || recent {
                 continue;
             }
             hold.alerted_at = now;
@@ -311,10 +346,46 @@ mod tests {
     }
 
     #[test]
+    fn an_outage_is_told_once_and_again_only_when_its_post_failed() {
+        let watch = EngineLoginWatch::system();
+        let now = Instant::now();
+        let hold = watch.report("claude-code", LOGIN, now).expect("starts");
+        assert!(!hold.announced, "owed until posted");
+        let claimed = watch.to_announce().expect("owed");
+        assert_eq!(claimed.engine, "claude-code");
+        assert!(watch.to_announce().is_none(), "claimed once");
+        watch.untold("claude-code");
+        assert!(
+            watch.remind(now + REMINDER).is_empty(),
+            "no reminder of the untold"
+        );
+        assert!(
+            watch.to_announce().is_some(),
+            "owed again after a failed post"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("archon.db")).unwrap();
+        watch.untold("claude-code");
+        watch.save(&mut store).unwrap();
+        let restored = EngineLoginWatch::system();
+        assert_eq!(restored.restore(&mut store, now).unwrap(), 1);
+        assert!(
+            restored.to_announce().is_some(),
+            "still owed after a restart"
+        );
+        let older = r#"{"codex":{"error":"x","held_at":"2026-11-28T00:00:00Z"}}"#;
+        store.kv_set(HOLDS_KEY, older).unwrap();
+        let restored = EngineLoginWatch::system();
+        assert_eq!(restored.restore(&mut store, now).unwrap(), 1);
+        assert!(restored.to_announce().is_none(), "an older record was told");
+    }
+
+    #[test]
     fn a_hold_reminds_the_operator_once_per_period() {
         let watch = EngineLoginWatch::system();
         let start = Instant::now();
         watch.report("claude-code", LOGIN, start);
+        watch.to_announce().expect("its first alert is owed");
         assert!(
             watch.remind(start + REMINDER / 2).is_empty(),
             "told at the start"

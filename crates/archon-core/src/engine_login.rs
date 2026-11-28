@@ -37,7 +37,8 @@ const AUTH_FALLBACK_TEXT: &str = "Failed to authenticate";
 const SECRET_RUN: usize = 16;
 const SECRET_LETTERS: usize = 32;
 
-/// A word assigned to one of these (lowercased, then `=` or `:`) is a secret.
+/// A word assigned to one of these (lowercased, then `=` or `:`) is a secret,
+/// as is one after it that is not plain prose (see [`is_prose_word`]).
 const SECRET_KEYS: [&str; 5] = ["token", "key", "secret", "password", "authorization"];
 
 /// What Aether reported that may name an engine's refused login.
@@ -151,22 +152,36 @@ fn says_login_refused(message: &str) -> bool {
 }
 
 /// The model error class and message of `body`, past its engine's wrapper;
-/// `None` when `body` has none of Aether's wrappers.
+/// `None` when `body` has none of Aether's wrappers, or names a class Aether lacks.
 fn engine_detail(body: &str) -> Option<(Option<&str>, &str)> {
     if let Some(rest) = body.strip_prefix("model error from ") {
         let (link, detail) = rest.split_once(": ")?;
         if link.is_empty() || link.contains(char::is_whitespace) {
             return None;
         }
-        let classed = detail
+        return match detail
             .split_once(": ")
-            .filter(|(class, _)| MODEL_ERROR_CLASSES.contains(class));
-        return Some(classed.map_or((None, detail), |(class, message)| (Some(class), message)));
+            .filter(|(head, _)| is_class_word(head))
+        {
+            Some((class, message)) if MODEL_ERROR_CLASSES.contains(&class) => {
+                Some((Some(class), message))
+            }
+            Some(_) => None,
+            None => Some((None, detail)),
+        };
     }
     let message = NATIVE_ENGINES
         .iter()
         .find_map(|engine| body.strip_prefix(engine)?.strip_prefix(" failed: "))?;
     Some((None, message))
+}
+
+/// Whether `head` is worded as a model error class is (`RateLimit`): one
+/// capitalised word of letters and digits, unlike a message's own words.
+fn is_class_word(head: &str) -> bool {
+    let mut chars = head.chars();
+    let capital = chars.next().is_some_and(|c| c.is_ascii_uppercase());
+    capital && chars.all(|c| c.is_ascii_alphanumeric())
 }
 
 /// Whether `message` starts with `word` as a whole phrase: what follows is
@@ -206,7 +221,8 @@ pub fn redact(text: &str) -> String {
             continue;
         }
         if !word.is_empty() {
-            let after_key = key == SecretKey::Bearer || (key == SecretKey::Named && assigned);
+            let named = key == SecretKey::Named && (assigned || !is_prose_word(&word));
+            let after_key = key == SecretKey::Bearer || named;
             let secret = after_key || word.starts_with("sk-") || has_secret_run(&word);
             key = SecretKey::of(&word);
             assigned = false;
@@ -243,14 +259,16 @@ impl EngineRefusal {
     /// (`invalid argument: `) would hide the reply's code and the engine's
     /// words, and redacted.
     pub fn of(error: ArchonError) -> Self {
-        let (error, text) = redact_error(error);
-        let login = text.as_deref().is_some_and(aether_login_text);
+        let (error, raw) = redact_error(error);
+        // Read before redacting: a hidden word ("token: could") may be the signal.
+        let login = raw.as_deref().is_some_and(aether_login_text);
         let shown = error.to_string();
         assert!(
-            text.as_deref().is_none_or(|text| shown.contains(text)),
+            raw.as_deref()
+                .is_none_or(|raw| shown.contains(&redact(raw))),
             "the error carries the redacted text"
         );
-        assert!(!login || text.is_some(), "a login is read from the text");
+        assert!(!login || raw.is_some(), "a login is read from the text");
         Self {
             error,
             login,
@@ -285,8 +303,8 @@ impl From<ArchonError> for EngineRefusal {
     }
 }
 
-/// `error` with the text its variant carries redacted, and that text.
-/// A variant with no free text (`Io`, `Design`) is kept as it is.
+/// `error` with the text its variant carries redacted, and that text as it
+/// was, to classify only. A variant with no free text (`Io`, `Design`) is kept.
 fn redact_error(error: ArchonError) -> (ArchonError, Option<String>) {
     type Wrap = fn(String) -> ArchonError;
     let (text, wrap): (String, Wrap) = match error {
@@ -301,8 +319,7 @@ fn redact_error(error: ArchonError) -> (ArchonError, Option<String>) {
         ArchonError::Forbidden(text) => (text, ArchonError::Forbidden),
         other => return (other, None),
     };
-    let text = redact(&text);
-    (wrap(text.clone()), Some(text))
+    (wrap(redact(&text)), Some(text))
 }
 
 /// What a word says of the word after it: `Bearer` gives a secret, a key
@@ -329,6 +346,16 @@ impl SecretKey {
 
 fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "-_./+".contains(c)
+}
+
+/// Whether `word`, after a key such as `token` with no `=` or `:`, reads as
+/// prose ("token has expired"): a short word of lowercase letters, capitalised
+/// at most. Anything else there may be the key's value.
+fn is_prose_word(word: &str) -> bool {
+    let letters = word.trim_end_matches('.');
+    let mut chars = letters.chars();
+    let lead = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
+    lead && letters.len() < SECRET_RUN && chars.all(|c| c.is_ascii_lowercase())
 }
 
 /// Whether `word` has a long run of letters and digits: [`SECRET_RUN`] of
@@ -410,7 +437,7 @@ mod tests {
     /// stage's own words (a test's `postgres: `) ever pause a provider.
     #[test]
     fn an_older_aethers_login_text_is_read_in_its_exact_wording_only() {
-        let table: [(&str, bool); 39] = [
+        let table: [(&str, bool); 43] = [
             (
                 "model error from claude-code/opus: Failed to authenticate. API Error: 401",
                 true,
@@ -464,6 +491,10 @@ mod tests {
                 "unavailable: model error from claude-code/opus: Unknown: OAuth session expired",
                 true,
             ),
+            (
+                "internal: claude-code failed: OAuth token: could not be refreshed",
+                true,
+            ),
             ("claude-code failed: API Error: 401", false),
             ("model error from claude-code/opus: Server: 401", false),
             ("OAuth session expired. Please run /login", false),
@@ -479,6 +510,12 @@ mod tests {
                 "model error from claude-code/opus: Fancy: Failed to authenticate",
                 false,
             ),
+            ("model error from p/m: Fancy: OAuth session expired", false),
+            (
+                "model error from claude-code/opus: Error: Please run /login",
+                false,
+            ),
+            ("model error from p/m: Auth2: Failed to authenticate", false),
             (
                 "model error from claude code: Failed to authenticate",
                 false,
@@ -528,6 +565,7 @@ mod tests {
         let legacy = "aether: model error from claude-code/opus: Failed to authenticate. \
                       token=sk-ant-oat01-x9";
         let native = "unavailable: claude-code failed: Failed to authenticate. sk-ant-oat01-x9";
+        let hidden = "internal: claude-code failed: OAuth token: could not be refreshed";
         let other = "aether: agent agt_1 is not failed";
         let context = "aether: tests: postgres: Failed to authenticate. sk-ant-oat01-x9";
         type Wrap = fn(String) -> ArchonError;
@@ -546,6 +584,7 @@ mod tests {
             for (text, login) in [
                 (legacy, true),
                 (native, true),
+                (hidden, true),
                 (other, false),
                 (context, false),
             ] {
@@ -616,6 +655,19 @@ mod tests {
         }
         assert!(!redact("ask-ant-x sk-ant-y").contains("sk-ant-y"));
         assert_eq!(redact("OAuth token has expired"), "OAuth token has expired");
+        let prose = "Invalid API key · Please run /login";
+        assert_eq!(redact(prose), prose, "prose after a key is kept");
+        for value in [
+            "the token abcdefghijklmnop was refused",
+            "token 0123456789",
+            "secret Zm9vYmFy here",
+            "key AbCdEf.",
+        ] {
+            let shown = redact(value);
+            let kept = ["abcdefghijklmnop", "0123456789", "Zm9vYmFy", "AbCdEf"];
+            assert!(kept.iter().all(|v| !shown.contains(v)), "{shown}");
+            assert!(shown.contains("[redacted]"), "{shown}");
+        }
     }
 
     #[test]

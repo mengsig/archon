@@ -18,6 +18,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Probe every held engine whose probe is due. A probe that fails, or that
 /// Aether does not answer, leaves the engine held, probed later.
 pub(crate) async fn check(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    engine_wait::announce(ctx).await?;
     for hold in ctx.engines.remind(Instant::now()) {
         let text = engine_wait::blocker_text(&hold, true);
         executor::notify(ctx, NotificationKind::Blocker, &text, None, None).await?;
@@ -93,6 +94,7 @@ mod tests {
             interval: Duration::from_secs(300),
             next_probe: Instant::now(),
             relapse: false,
+            announced: true,
         };
         let text = recovered_text(&hold, now, 3);
         assert!(text.contains("after 9 h 47 min out; 3 stage(s)"), "{text}");

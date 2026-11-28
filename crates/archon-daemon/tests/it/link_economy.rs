@@ -1090,6 +1090,41 @@ async fn a_refresh_refused_on_the_login_holds_the_engine_with_its_one_alert() {
     assert!(notes.iter().all(|n| !n.contains("sk-ant")), "{notes:?}");
 }
 
+/// Tries held on the engine's login use up no announcement: the first
+/// failed try past them that is no login announces the failing refresh once.
+#[tokio::test]
+async fn a_refresh_failing_after_held_tries_is_still_announced_once() {
+    const AUTH: &str = "claude-code failed: Failed to authenticate";
+    let harness = Harness::new().await;
+    harness.connect().await;
+    let agents = agent_table(&harness);
+    create(&harness, &agents, ORCH).await;
+    as_if_created_by_an_older_build(&harness).await;
+    set_state(&agents, ORCH, "waiting");
+    // The first attempt starts the generation; the next three are its tries
+    // up to the threshold, all held.
+    for _ in 0..4 {
+        let refused = Scripted::refuse("internal", AUTH);
+        harness.fake.script("create_agent", refused);
+    }
+    let down = Scripted::refuse("internal", "still down");
+    harness.fake.set_default("create_agent", down);
+    let now = archon_core::now();
+    for attempt in 0..6 {
+        let at = now + TimeDelta::minutes(11 * attempt);
+        let failed = supervisor::economize(&harness.ctx, at).await;
+        failed.expect_err("the successor was not created");
+    }
+    assert!(harness.ctx.engines.is_held("claude-code"));
+    let notes = harness.system_notes().await;
+    let announced: Vec<_> = notes
+        .iter()
+        .filter(|n| n.contains("refresh after"))
+        .collect();
+    assert_eq!(announced.len(), 1, "{notes:?}");
+    assert!(announced[0].contains("failed 4 times"), "{announced:?}");
+}
+
 #[tokio::test]
 async fn a_refresh_whose_successor_never_starts_is_announced_and_stays_delayed() {
     let harness = Harness::new().await;

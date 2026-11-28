@@ -31,8 +31,8 @@ pub(super) async fn hold(
 
 /// Hold `engine`, whose agent (a stage's or the orchestrator's) failed or
 /// was suspended on its login with `error`. The hold that starts an outage
-/// is announced with one `Blocker`; one already held, or a relapse right
-/// after the last hold lifted, is the same outage and is not announced again.
+/// is announced with one `Blocker` (see [`announce`]); one already held, or a
+/// relapse right after the last hold lifted, is the same outage and is not.
 /// `error` is redacted before it is kept, logged or shown.
 pub(crate) async fn report(
     ctx: &DaemonContext,
@@ -42,16 +42,31 @@ pub(crate) async fn report(
     assert!(!engine.is_empty(), "a model names its engine");
     assert!(!error.trim().is_empty(), "a login failure says what failed");
     let error = archon_core::engine_login::redact(error);
-    let Some(hold) = ctx.engines.report(engine, &error, Instant::now()) else {
-        return Ok(());
-    };
-    ctx.engines.save(&mut *ctx.store.lock().await)?;
-    tracing::warn!(%engine, %error, relapse = hold.relapse, "engine login failed; holding the engine");
-    if hold.relapse {
-        return Ok(());
+    if let Some(hold) = ctx.engines.report(engine, &error, Instant::now()) {
+        ctx.engines.save(&mut *ctx.store.lock().await)?;
+        tracing::warn!(%engine, %error, relapse = hold.relapse, "engine login failed; holding the engine");
     }
-    let text = blocker_text(&hold, false);
-    super::notify(ctx, NotificationKind::Blocker, &text, None, None).await
+    announce(ctx).await
+}
+
+/// Post the `Blocker` of every outage not yet told. A hold counts as told
+/// only once its post went out, so one that failed is posted by the next
+/// report or probe round, also after a restart that restored it untold.
+pub(crate) async fn announce(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    while let Some(hold) = ctx.engines.to_announce() {
+        assert!(
+            !hold.error.trim().is_empty(),
+            "the blocker says what failed"
+        );
+        let text = blocker_text(&hold, false);
+        let posted = super::notify(ctx, NotificationKind::Blocker, &text, None, None).await;
+        if let Err(error) = posted {
+            ctx.engines.untold(&hold.engine);
+            return Err(error);
+        }
+        ctx.engines.save(&mut *ctx.store.lock().await)?;
+    }
+    Ok(())
 }
 
 /// What the operator reads when an engine is held, or reminded that it

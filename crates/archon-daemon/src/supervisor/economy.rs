@@ -73,6 +73,10 @@ pub struct RefreshTried {
     pub at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether its failed tries were announced. A refusal held on its
+    /// engine's login announces none, so a later failed try still owes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
 }
 
 impl RefreshTried {
@@ -85,6 +89,7 @@ impl RefreshTried {
             tries: earlier.map_or(1, |tried| tried.tries.saturating_add(1)),
             at: now,
             error: None,
+            told: earlier.is_some_and(|tried| tried.told),
         }
     }
 }
@@ -239,8 +244,13 @@ async fn keep_failure(
     };
     write_kv(ctx, REFRESH_TRIED_KEY, &failed).await?;
     assert!(failed.tries > 0, "a failed refresh was tried");
-    if failed.tries == REFRESH_TRIES && !held {
-        announce_failures(ctx).await?;
+    if failed.tries >= REFRESH_TRIES && !failed.told && !held {
+        announce_failures(ctx, failed.tries).await?;
+        let told = RefreshTried {
+            told: true,
+            ..failed
+        };
+        write_kv(ctx, REFRESH_TRIED_KEY, &told).await?;
     }
     Ok(error)
 }
@@ -427,10 +437,14 @@ async fn begin_refresh(
     Ok(Some(attempt))
 }
 
-/// Tell the operator the refresh failed [`REFRESH_TRIES`] times.
-async fn announce_failures(ctx: &DaemonContext) -> Result<(), ArchonError> {
+/// Tell the operator the refresh failed `tries` times, [`REFRESH_TRIES`] or more.
+async fn announce_failures(ctx: &DaemonContext, tries: u32) -> Result<(), ArchonError> {
+    assert!(
+        tries >= REFRESH_TRIES,
+        "announced after the tries it allows"
+    );
     let text = format!(
-        "The orchestrator's refresh after the upgrade failed {REFRESH_TRIES} times; Archon keeps trying every {} minutes while it is idle, or `archon orchestrator restart` refreshes it now.",
+        "The orchestrator's refresh after the upgrade failed {tries} times; Archon keeps trying every {} minutes while it is idle, or `archon orchestrator restart` refreshes it now.",
         REFRESH_RETRY.num_minutes()
     );
     crate::feed::system(ctx, text).await?;
@@ -805,6 +819,7 @@ mod tests {
             tries,
             at: at(minutes),
             error: Some("busy".into()),
+            told: false,
         };
         assert!(retry_due(4, None, now), "never tried");
         let older = tried(3, REFRESH_TRIES, 0);
@@ -828,6 +843,7 @@ mod tests {
             tries: 1,
             at: at(0),
             error: None,
+            told: false,
         };
         assert_eq!(delay_reason(Some(&running)), waiting, "no failure yet");
         let failed = RefreshTried {

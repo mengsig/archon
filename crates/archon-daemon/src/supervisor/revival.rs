@@ -42,6 +42,10 @@ pub struct Backoff {
     pub revivals: u32,
     /// When the latest of them ran.
     pub last: Option<Timestamp>,
+    /// Whether the streak's one `Blocker` went out. A failure held on its
+    /// engine's login posts none, so the next one past the threshold owes it.
+    #[serde(default)]
+    pub told: bool,
 }
 
 impl Backoff {
@@ -61,7 +65,21 @@ impl Backoff {
         Self {
             revivals: self.revivals.saturating_add(1),
             last: Some(now),
+            told: self.told,
         }
+    }
+
+    /// Whether the streak, `threshold` revivals or more long, still owes its
+    /// `Blocker`: none went out, as for a threshold failure held on its login.
+    pub fn owes_blocker(&self, threshold: u32) -> bool {
+        assert!(threshold > 0, "a streak is told after a failure");
+        self.revivals >= threshold && !self.told
+    }
+
+    /// The streak once its `Blocker` went out.
+    pub fn told(self) -> Self {
+        assert!(self.revivals > 0, "only a streak is told of");
+        Self { told: true, ..self }
     }
 }
 
@@ -164,12 +182,12 @@ fn reviving_now(state: &str) -> ArchonError {
 /// failed agent's, is not logged in, it names the login step, not a restart.
 pub(super) async fn keeps_failing(
     ctx: &DaemonContext,
-    backoff: &Backoff,
+    backoff: Backoff,
     provider: &str,
     error: Option<&str>,
 ) -> Result<(), ArchonError> {
-    assert_eq!(
-        backoff.revivals, REVIVALS_BEFORE_BLOCKER,
+    assert!(
+        backoff.owes_blocker(REVIVALS_BEFORE_BLOCKER),
         "told once per streak"
     );
     assert!(!provider.is_empty(), "an agent's model names its provider");
@@ -186,7 +204,7 @@ pub(super) async fn keeps_failing(
         backoff.revivals
     );
     feed::notify(ctx, NotificationKind::Blocker, text, None, None).await?;
-    Ok(())
+    save(ctx, &backoff.told()).await
 }
 
 /// Why `provider` is not logged in, as Aether's `auth_status` says; `None`
@@ -231,9 +249,9 @@ pub(super) async fn failed(
         .deferred_until(now)
         .expect("a revival that just ran is followed by a pause");
     schedule(ctx, due);
-    if backoff.revivals == REVIVALS_BEFORE_BLOCKER && refusal.held.is_none() {
+    if backoff.owes_blocker(REVIVALS_BEFORE_BLOCKER) && refusal.held.is_none() {
         let error = refusal.error.to_string();
-        keeps_failing(ctx, &backoff, provider, Some(&error)).await?;
+        keeps_failing(ctx, backoff, provider, Some(&error)).await?;
     }
     Ok(refusal)
 }

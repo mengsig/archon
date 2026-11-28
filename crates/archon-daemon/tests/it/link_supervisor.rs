@@ -1104,6 +1104,7 @@ async fn a_new_generation_refused_on_its_login_holds_its_own_engine_on_every_try
     let streak = supervisor::Backoff {
         revivals: supervisor::REVIVALS_BEFORE_BLOCKER - 1,
         last: Some(archon_core::now() - chrono::TimeDelta::hours(1)),
+        told: false,
     };
     let streak = serde_json::to_string(&streak).unwrap();
     harness.set_kv("orchestrator_backoff", &streak).await;
@@ -1215,6 +1216,7 @@ async fn a_revival_failing_on_no_login_carries_no_hold_though_its_engine_is_held
     let streak = supervisor::Backoff {
         revivals: supervisor::REVIVALS_BEFORE_BLOCKER - 1,
         last: Some(archon_core::now() - chrono::TimeDelta::hours(1)),
+        told: false,
     };
     let streak = serde_json::to_string(&streak).unwrap();
     harness.set_kv("orchestrator_backoff", &streak).await;
@@ -1233,6 +1235,58 @@ async fn a_revival_failing_on_no_login_carries_no_hold_though_its_engine_is_held
     assert_eq!(blockers.len(), 1, "the streak's own: {blockers:?}");
     assert!(blockers[0].contains("stopped"), "{blockers:?}");
     assert!(blockers[0].contains("the store is locked"), "{blockers:?}");
+}
+
+/// A revival held on its engine's login at the streak's threshold posts only
+/// the outage's alert, and leaves the streak's own blocker owed: the next
+/// failure that is no login, past the threshold, still posts it.
+#[tokio::test]
+async fn a_held_revival_at_the_threshold_leaves_the_streak_blocker_owed() {
+    const AUTH: &str = "claude-code failed: Failed to authenticate. token=sk-ant-oat01-secret";
+    let harness = Harness::new().await;
+    harness.connect().await;
+    harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
+    agent_table(&harness, &[(ORCH, "failed")]);
+    let an_hour_ago = Some(archon_core::now() - chrono::TimeDelta::hours(1));
+    let streak = supervisor::Backoff {
+        revivals: supervisor::REVIVALS_BEFORE_BLOCKER - 1,
+        last: an_hour_ago,
+        told: false,
+    };
+    let streak = serde_json::to_string(&streak).unwrap();
+    harness.set_kv("orchestrator_backoff", &streak).await;
+    harness
+        .fake
+        .script("wake", Scripted::refuse("internal", AUTH));
+    let held = supervisor::ensure_orchestrator(&harness.ctx).await;
+    held.expect_err("the wake is refused on its login");
+    assert!(harness.ctx.engines.is_held("claude-code"));
+    let raw = harness.kv("orchestrator_backoff").await.expect("kept");
+    let streak: supervisor::Backoff = serde_json::from_str(&raw).unwrap();
+    assert_eq!(streak.revivals, supervisor::REVIVALS_BEFORE_BLOCKER);
+    assert!(!streak.told, "the outage's alert is not the streak's");
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert_eq!(blockers.len(), 1, "only the outage's: {blockers:?}");
+
+    let due = supervisor::Backoff {
+        last: an_hour_ago,
+        ..streak
+    };
+    let due = serde_json::to_string(&due).unwrap();
+    harness.set_kv("orchestrator_backoff", &due).await;
+    let locked = Scripted::refuse("internal", "the store is locked");
+    harness.fake.script("wake", locked.clone());
+    harness.fake.set_default("cancel", locked);
+    let failed = supervisor::ensure_orchestrator(&harness.ctx).await;
+    failed.expect_err("the wake is refused");
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert_eq!(blockers.len(), 2, "the streak's comes now: {blockers:?}");
+    let streak_blocker = &blockers[1];
+    assert!(streak_blocker.contains("stopped 4 times"), "{blockers:?}");
+    assert!(!streak_blocker.contains("sk-ant"), "{blockers:?}");
+    let raw = harness.kv("orchestrator_backoff").await.expect("kept");
+    let streak: supervisor::Backoff = serde_json::from_str(&raw).unwrap();
+    assert!(streak.told, "told once per streak");
 }
 
 /// An error no engine answered, though it reads like a refused login (here

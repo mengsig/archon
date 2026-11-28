@@ -1003,9 +1003,9 @@ async fn revive(
     }
     record_revival(ctx, &id, how).await?;
     // A death on a refused login was announced with its provider's hold.
-    if backoff.revivals == REVIVALS_BEFORE_BLOCKER && died_held.is_none() {
+    if backoff.owes_blocker(REVIVALS_BEFORE_BLOCKER) && died_held.is_none() {
         let error = dead.status.get("error").and_then(serde_json::Value::as_str);
-        revival::keeps_failing(ctx, &backoff, &dead.model.provider, error).await?;
+        revival::keeps_failing(ctx, backoff, &dead.model.provider, error).await?;
     }
     tracing::info!(%id, revivals = backoff.revivals, "orchestrator {} again", how.verb());
     Ok(id)

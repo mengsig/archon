@@ -1,7 +1,11 @@
 //! The review a pipeline declares one of its stages holds (ARCHITECTURE §8.2): what its
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
-use archon_core::run::{LineKind, Verdict as Said, markdown_lines, strip_label, summary_json};
+use std::collections::BTreeSet;
+
+use archon_core::run::{
+    BlockerMentions, LineKind, Verdict as Said, markdown_lines, strip_label, summary_json,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -124,8 +128,24 @@ impl Verdict {
     /// A pass counts only when nothing else in the result disputes it; a
     /// fail always fails, whatever findings it lists.
     pub fn read_result(summary: &str, structured: Option<&Value>) -> Result<Self, String> {
+        Self::read_result_after(summary, structured, &BTreeSet::new())
+    }
+
+    /// [`Self::read_result`] for a reviewer whose review recorded the `earlier` blocking
+    /// finding IDs before it. Its prose's blocker mentions (`The blocker was fixed`)
+    /// dispute no pass when its `structured` verdict [settles every one](settles_every).
+    pub fn read_result_after(
+        summary: &str,
+        structured: Option<&Value>,
+        earlier: &BTreeSet<String>,
+    ) -> Result<Self, String> {
         let read = Self::read_stated(summary, structured)?;
-        let taken_back = Said::pass_disputed(summary, structured) || Said::json_taken_back(summary);
+        let mentions = match structured.is_some_and(|data| settles_every(data, earlier)) {
+            true => BlockerMentions::Settled,
+            false => BlockerMentions::Dispute,
+        };
+        let disputed = Said::pass_disputed_reading(summary, structured, mentions);
+        let taken_back = disputed || Said::json_taken_back_reading(summary, mentions);
         if read.pass && taken_back {
             return Err(disputed_pass(summary));
         }
@@ -323,6 +343,31 @@ impl Verdict {
         );
         read
     }
+}
+
+/// Whether a reviewer's `structured` result settles every `earlier` blocking finding:
+/// its `verdict` is `"pass"`, each finding it lists is marked `"blocking": false`, and
+/// its `resolved_findings` names each earlier ID. With no earlier blocker it settles none.
+fn settles_every(structured: &Value, earlier: &BTreeSet<String>) -> bool {
+    if earlier.is_empty() {
+        return false;
+    }
+    let verdict = structured.get("verdict").and_then(Value::as_str);
+    let passes = verdict.is_some_and(|word| word.trim().eq_ignore_ascii_case("pass"));
+    let findings = match structured.get("findings") {
+        None | Some(Value::Null) => Some(&[][..]),
+        Some(listed) => listed.as_array().map(Vec::as_slice),
+    };
+    let follow_ups = findings.is_some_and(|listed| listed.iter().all(Said::is_follow_up));
+    let resolved: BTreeSet<String> = ReviewFinding::resolved(structured.get("resolved_findings"))
+        .into_iter()
+        .collect();
+    let settles = passes && follow_ups && earlier.is_subset(&resolved);
+    assert!(
+        !settles || !Said::lists_blocking(structured),
+        "a verdict that settles its blockers lists none"
+    );
+    settles
 }
 
 fn finding_id(value: &Value) -> Option<&str> {
@@ -1785,46 +1830,6 @@ mod tests {
         let report = json!({"tests": 12}).to_string();
         let explained = format!("{report}\nOnly docs changed.\nhead: {HEAD}\nVERDICT: PASS");
         assert!(Verdict::read_result(&explained, None).unwrap().pass);
-    }
-
-    #[test]
-    fn a_structured_pass_whose_prose_reports_blockers_fixed_passes_the_gate() {
-        let structured = json!({"verdict": "pass", "head": HEAD, "findings": []});
-        for fixed in [
-            "Verdict: PASS (risk high). All five blocking findings are verified fixed…",
-            "Verdict: PASS. The blocker was fixed, nothing remains open.",
-            "Verdict: PASS. The blocker was fixed.",
-            "Verdict: PASS. The blocker was fixed and nothing remains.",
-            "Verdict: PASS. The blocker was fixed; no blockers remain.",
-            "Verdict: PASS. The blocker was fixed, none remain open.",
-            "Verdict: PASS. The blocker was fixed. No open findings.",
-            "Verdict: PASS. The blocker was fixed. No remaining issues.",
-        ] {
-            let read = Verdict::read_result(fixed, Some(&structured));
-            assert!(
-                read.as_ref().is_ok_and(|read| read.pass),
-                "{fixed}: {read:?}"
-            );
-        }
-        for disputed in [
-            "Verdict: PASS (risk high). Four blocking findings are fixed; one blocker remains.",
-            "Verdict: FAIL. All five blocking findings are verified fixed.",
-            "Verdict: PASS. The blocker was fixed and remains open.",
-            "Verdict: PASS. The blocker remains open and was fixed.",
-            "Verdict: PASS. The blocker was fixed, it remains open.",
-            "Verdict: PASS. It remains open, the blocker was fixed.",
-            "Verdict: PASS. The blocker was fixed and remains open in code that was fixed.",
-            "Verdict: PASS. The blocker was fixed. It remains open.",
-            "Verdict: PASS. The blocker was fixed but is still open.",
-            "Verdict: PASS. The blocker was never fixed.",
-            "Verdict: PASS.\nThe blocker was fixed.\nIt remains open.",
-            "Verdict: PASS. Two blockers were fixed; one remains open.",
-            "Verdict: PASS. The blocker was fixed. It reopened.",
-            "Verdict: PASS. The blocker was fixed. It regressed.",
-        ] {
-            let read = Verdict::read_result(disputed, Some(&structured));
-            assert!(read.is_err(), "{disputed}: {read:?}");
-        }
     }
 
     /// A summary opening with JSON keeps every check a fenced block or a

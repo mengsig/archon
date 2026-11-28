@@ -17,7 +17,7 @@ pub(super) use previous::prior_findings;
 pub(in crate::executor) use previous::prior_handoff;
 use previous::{previous, update_previous};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Report {
     pub agent: String,
     pub model: String,
@@ -85,6 +85,82 @@ impl Report {
             resolved_findings: ReviewFinding::resolved(field("resolved_findings")),
         })
     }
+}
+
+/// What `stage`'s review has on record: its attempt's tally of reports and its
+/// earlier attempts' findings, read to name the blockers open before each reviewer.
+/// `None` when that record cannot be read: then no blocker is settled.
+pub(super) struct Recorded(Option<(StageRun, Vec<Report>, Vec<Finding>)>);
+
+impl Recorded {
+    /// The record of `stage`'s review; one that cannot be read settles nothing,
+    /// so every reviewer's pass is read as it was before any blocker settled.
+    pub fn load(store: &Store, stage: &StageRun) -> Self {
+        let read = load_from(store, &stage.id).and_then(|tally| {
+            let prior = prior_findings(store, stage)?;
+            Ok((stage.clone(), tally.reports, prior))
+        });
+        match read {
+            Ok(record) => Self(Some(record)),
+            Err(error) => {
+                tracing::warn!(stage = %stage.id, %error, "review record unreadable: no blocker mention is settled");
+                Self(None)
+            }
+        }
+    }
+
+    /// [`blockers_before`] `reviewer`, among the lead's children `beneath`.
+    pub fn blockers_before(&self, beneath: &[Descendant], reviewer: &str) -> BTreeSet<String> {
+        let Some((stage, reports, prior)) = &self.0 else {
+            return BTreeSet::new();
+        };
+        blockers_before(stage, (reports, prior), beneath, reviewer)
+    }
+}
+
+/// The blocking finding IDs still open in `stage`'s review before `reviewer`, as the
+/// review's own rounds record them: its earlier attempts' `prior` findings and the
+/// `reports` of each reviewer Aether created before it, or no longer lists, resolved
+/// only by a recorded pass. These are the IDs the reviewer was handed to verify.
+pub(super) fn blockers_before(
+    stage: &StageRun,
+    (reports, prior): (&[Report], &[Finding]),
+    beneath: &[Descendant],
+    reviewer: &str,
+) -> BTreeSet<String> {
+    assert!(!reviewer.is_empty(), "a reviewer names its agent");
+    let place = |agent: &str| beneath.iter().position(|d| d.agent.as_str() == agent);
+    let own = place(reviewer);
+    let earlier: Vec<Report> = reports
+        .iter()
+        .filter(|report| report.agent != reviewer)
+        .filter(|report| match (place(&report.agent), own) {
+            (Some(at), Some(own)) => at < own,
+            // Order unknown: counting it asks more of the reviewer, never less.
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    let rounds = Rounds::new(stage, &earlier, prior.to_vec(), 1);
+    let blockers: BTreeSet<String> = rounds
+        .findings
+        .values()
+        .filter(|finding| finding.blocking && finding.is_open())
+        .map(|finding| finding.id.clone())
+        .collect();
+    assert!(
+        prior
+            .iter()
+            .filter(|finding| finding.blocking && finding.is_open())
+            .all(|finding| rounds.findings.contains_key(&finding.id)),
+        "every earlier attempt's open blocker is on record"
+    );
+    let own_id = format!("{reviewer}:");
+    assert!(
+        blockers.iter().all(|id| !id.starts_with(&own_id)),
+        "a reviewer's own findings are never earlier"
+    );
+    blockers
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -285,9 +285,26 @@ async fn update_reports(
         .filter(|c| !tally.has_read(&c.agent) || tally.owes_reread(&c.agent))
         .collect();
     let changed = recovered || !unread.is_empty();
+    let prior = match unread.is_empty() {
+        true => Ok(Vec::new()),
+        false => record::prior_findings(&*ctx.store.lock().await, stage),
+    };
+    if let Err(error) = &prior {
+        tracing::warn!(stage = %stage.id, %error, "earlier review record unreadable: no blocker mention is settled");
+    }
     for child in unread {
+        // The tally in hand, not the stored one: it holds the reports read just now.
+        let earlier = match &prior {
+            Ok(prior) => record::blockers_before(
+                stage,
+                (&tally.reports, prior),
+                beneath,
+                child.agent.as_str(),
+            ),
+            Err(_) => BTreeSet::new(),
+        };
         // Unreadable yet: no child is skipped, so the event or settle is retried.
-        let verdict = verdict_of(ctx, child).await?;
+        let verdict = verdict_of(ctx, child, &earlier).await?;
         if let Some(verdict) = &verdict
             && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
         {
@@ -734,10 +751,12 @@ fn reports_in_creation_order(reports: &mut [Report], beneath: &[Descendant]) {
     }
 }
 
-/// `child`'s verdict; `None` for a result that is no verdict, which counts for nothing.
+/// `child`'s verdict, read beside the `earlier` blocking finding IDs its review recorded
+/// before it; `None` for a result that is no verdict, which counts for nothing.
 async fn verdict_of(
     ctx: &DaemonContext,
     child: &Descendant,
+    earlier: &BTreeSet<String>,
 ) -> Result<Option<Verdict>, ArchonError> {
     let outcome = match result_of(ctx, child).await? {
         Ok(outcome) => outcome,
@@ -746,7 +765,7 @@ async fn verdict_of(
             return Ok(None);
         }
     };
-    Ok(verdict_in(outcome).ok())
+    Ok(verdict_in(outcome, earlier).ok())
 }
 
 async fn backfill_reports(
@@ -766,7 +785,8 @@ async fn backfill_reports(
         }
         let report = match child {
             Some(child) if child.state == DescendantState::Completed && child.task.is_some() => {
-                match verdict_of(ctx, child)
+                // Read for its fail alone, which no settled blocker changes.
+                match verdict_of(ctx, child, &BTreeSet::new())
                     .await?
                     .filter(|v| blocks(v) && same_commit(&v.head, &fail.head))
                 {

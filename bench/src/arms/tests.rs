@@ -1232,6 +1232,52 @@ mod limit {
         assert!(update_outcome(Err(other), true).is_err());
     }
 
+    #[tokio::test]
+    async fn bound_items_records_late_items_once_and_surfaces_early_errors() {
+        use crate::arms::archon::bound_items;
+        use std::cell::{Cell, RefCell};
+        use std::collections::BTreeSet;
+        let deadline = archon_core::now() + chrono::Duration::hours(1);
+        let items: Vec<QueueItem> = (0..3).map(|m| item(QueueState::Queued, None, m)).collect();
+        let before = || deadline - chrono::Duration::minutes(1);
+        let after = || deadline + chrono::Duration::minutes(1);
+
+        // Deadline already passed: nothing is sent, every live item is recorded.
+        let sent = Cell::new(0);
+        let mut late = BTreeSet::new();
+        let count = |_: Request| {
+            sent.set(sent.get() + 1);
+            std::future::ready(Ok(()))
+        };
+        bound_items(&items, deadline, after, count, &mut late)
+            .await
+            .unwrap();
+        assert_eq!((sent.get(), late.len()), (0, 3));
+
+        // Expiry during the call: the refusal is recorded, not raised.
+        let mut late = BTreeSet::new();
+        let clock = RefCell::new(vec![
+            after(),
+            before(),
+            after(),
+            before(),
+            after(),
+            before(),
+        ]);
+        let now = || clock.borrow_mut().pop().unwrap();
+        let refuse =
+            |_: Request| std::future::ready(Err(ArchonError::Invalid("must lie ahead".into())));
+        bound_items(&items, deadline, now, refuse, &mut late)
+            .await
+            .unwrap();
+        assert_eq!(late.len(), 3);
+
+        // The same refusal before the deadline is a real failure.
+        let mut late = BTreeSet::new();
+        let err = bound_items(&items, deadline, before, refuse, &mut late).await;
+        assert!(err.is_err() && late.is_empty());
+    }
+
     #[test]
     fn late_items_are_recorded_and_older_results_still_read() {
         let mut limit = ArchonLimit::for_daemon(DEADLINE_PROTOCOL, HOUR);

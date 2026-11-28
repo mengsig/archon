@@ -10,6 +10,7 @@
 //! refused rather than hijacked.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -436,7 +437,8 @@ async fn wait_until_settled(
     loop {
         let observed = observe(client, baseline, replies, aether_socket).await?;
         if let Some(limit) = item_deadline {
-            bound_items(client, &observed.items, limit, unbounded).await?;
+            let send = |request| async move { client.request(request).await.map(drop) };
+            bound_items(&observed.items, limit, archon_core::now, send, unbounded).await?;
         }
         if settle.update(&observed, Instant::now()) {
             let quiet_since = settle.quiet_since().expect("settled means quiet");
@@ -485,22 +487,23 @@ pub fn update_outcome(
 /// stages spawned from then on are stopped by it and told it. Items the
 /// deadline came too late for (it has passed, or passed during the call)
 /// go into `unbounded` and are recorded, never silently skipped.
-async fn bound_items(
-    client: &ArchonClient,
+pub async fn bound_items<Fut: Future<Output = Result<(), ArchonError>>>(
     items: &[QueueItem],
     deadline: Timestamp,
+    now: impl Fn() -> Timestamp,
+    send: impl Fn(Request) -> Fut,
     unbounded: &mut BTreeSet<QueueItemId>,
 ) -> anyhow::Result<()> {
     for item in items {
         let Some(request) = limit_request(item, deadline) else {
             continue;
         };
-        if deadline <= archon_core::now() {
+        if deadline <= now() {
             unbounded.insert(item.id.clone());
             continue;
         }
-        let reply = client.request(request).await;
-        match update_outcome(reply.map(drop), deadline <= archon_core::now())? {
+        let reply = send(request).await;
+        match update_outcome(reply, deadline <= now())? {
             UpdateOutcome::Late => {
                 unbounded.insert(item.id.clone());
             }

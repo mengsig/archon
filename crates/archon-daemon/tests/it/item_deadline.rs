@@ -12,7 +12,8 @@ use archon_core::steer::Steer;
 use common::Harness;
 
 const ENGINE: &str = "claude-code";
-const LOGIN: &str = "model error from claude-code/claude-sonnet-5: Auth: OAuth token has expired";
+const LOGIN: archon_daemon::engine_login::LoginCause =
+    archon_daemon::engine_login::LoginCause::StageFailed;
 
 async fn enqueue_by(h: &Harness, title: &str, deadline: Timestamp) -> Result<Reply, ArchonError> {
     let mut request =

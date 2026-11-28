@@ -942,7 +942,7 @@ async fn an_orchestrator_failing_to_authenticate_alerts_once_and_holds_its_engin
     failing_orchestrator_with(
         &harness,
         "claude-code",
-        "Failed to authenticate. API Error: 401",
+        "claude-code failed: Failed to authenticate. API Error: 401",
     );
 
     supervisor::ensure_orchestrator(&harness.ctx).await.unwrap();
@@ -976,7 +976,8 @@ async fn an_orchestrator_revival_refused_on_its_login_holds_its_engine() {
     harness.connect().await;
     harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
     agent_table(&harness, &[(ORCH, "failed")]);
-    let refused = "provider_auth: claude-code refused the sign-in; next probe 10:05";
+    let refused = "claude-code failed: Failed to authenticate: OAuth session expired and could \
+                   not be refreshed";
     harness.fake.script(
         "wake",
         Scripted::refuse("invalid_transition", "not wakeable"),
@@ -1002,7 +1003,8 @@ async fn an_orchestrator_wake_refused_on_its_login_holds_its_engine_and_restarts
     harness.connect().await;
     harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
     agent_table(&harness, &[(ORCH, "failed")]);
-    let refused = "provider_auth: claude-code refused the sign-in; token=sk-ant-oat01-secret";
+    let refused =
+        "model error from claude-code/opus: Failed to authenticate. token=sk-ant-oat01-secret";
     harness
         .fake
         .script("wake", Scripted::refuse("internal", refused));
@@ -1025,7 +1027,7 @@ async fn an_orchestrator_wake_refused_on_its_login_holds_its_engine_and_restarts
 /// holds the engine: one redacted alert, no replacement, no failed item.
 #[tokio::test]
 async fn every_revival_step_refused_on_its_login_holds_its_engine_under_any_code() {
-    const AUTH: &str = "provider_auth: claude-code refused; token=sk-ant-oat01-secret";
+    const AUTH: &str = "claude-code failed: Failed to authenticate. token=sk-ant-oat01-secret";
     const LEGACY: &str = "model error from claude-code/opus: Failed to authenticate. 401";
     let not_wakeable = || Scripted::refuse("invalid_transition", "not wakeable");
     let gone = || Scripted::refuse("not_found", "no checkpoint");
@@ -1088,7 +1090,7 @@ async fn every_revival_step_refused_on_its_login_holds_its_engine_under_any_code
 /// afresh and is read the same way: no second alert.
 #[tokio::test]
 async fn a_new_generation_refused_on_its_login_holds_its_own_engine_on_every_try() {
-    const AUTH: &str = "provider_auth: claude-code refused; token=sk-ant-oat01-secret";
+    const AUTH: &str = "claude-code failed: Failed to authenticate. token=sk-ant-oat01-secret";
     let harness = Harness::new().await;
     harness.connect().await;
     harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
@@ -1141,12 +1143,104 @@ async fn a_new_generation_refused_on_its_login_holds_its_own_engine_on_every_try
     assert!(!blockers[0].contains("sk-ant"), "{blockers:?}");
 }
 
+/// Every path to a new generation (none stored yet, one Aether forgot, an
+/// unfinished refresh, the operator's restart) carries a refused creation's
+/// hold back: the creation's engine is held, the error comes back redacted,
+/// and the outage has one alert however often it is tried.
+#[tokio::test]
+async fn every_new_generation_path_refused_on_its_login_holds_its_engine_once() {
+    const AUTH: &str =
+        "model error from claude-code/opus: Failed to authenticate. token=sk-ant-oat01-secret";
+    let paths = [
+        "none stored",
+        "vanished",
+        "unfinished refresh",
+        "operator restart",
+    ];
+    for path in paths {
+        let harness = Harness::new().await;
+        harness.connect().await;
+        let states = agent_table(&harness, &[]);
+        if path != "none stored" {
+            harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
+        }
+        if path == "unfinished refresh" {
+            harness.set_kv(keys::ORCHESTRATOR_GENERATION, "1").await;
+            harness.set_kv("orchestrator_refresh_unfinished", "1").await;
+            states
+                .lock()
+                .unwrap()
+                .insert(ORCH.into(), "cancelled".into());
+        }
+        if path == "operator restart" {
+            states.lock().unwrap().insert(ORCH.into(), "running".into());
+            harness.fake.set_default("cancel", Scripted::ok());
+        }
+        harness
+            .fake
+            .set_default("create_agent", Scripted::refuse("internal", AUTH));
+        for attempt in 0..2 {
+            let refused = match path {
+                "operator restart" => supervisor::restart_orchestrator(&harness.ctx).await,
+                _ => supervisor::ensure_orchestrator(&harness.ctx).await,
+            };
+            let error = refused.expect_err(path).to_string();
+            assert!(!error.contains("sk-ant"), "{path} #{attempt}: {error}");
+            assert!(error.contains("Failed to authenticate"), "{path}: {error}");
+        }
+        assert_eq!(
+            harness.fake.received_named("create_agent").len(),
+            2,
+            "{path}"
+        );
+        assert!(harness.ctx.engines.is_held("claude-code"), "{path}: held");
+        let blockers = harness.notifications(NotificationKind::Blocker).await;
+        assert_eq!(blockers.len(), 1, "{path}: one alert: {blockers:?}");
+        assert!(
+            blockers[0].contains("claude /login"),
+            "{path}: {blockers:?}"
+        );
+        assert!(!blockers[0].contains("sk-ant"), "{path}: {blockers:?}");
+    }
+}
+
+/// A revival that fails on what no engine answered for, though the engine
+/// is held already, carries no hold: the streak's own blocker still comes.
+#[tokio::test]
+async fn a_revival_failing_on_no_login_carries_no_hold_though_its_engine_is_held() {
+    let harness = Harness::new().await;
+    harness.connect().await;
+    harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
+    agent_table(&harness, &[(ORCH, "failed")]);
+    let streak = supervisor::Backoff {
+        revivals: supervisor::REVIVALS_BEFORE_BLOCKER - 1,
+        last: Some(archon_core::now() - chrono::TimeDelta::hours(1)),
+    };
+    let streak = serde_json::to_string(&streak).unwrap();
+    harness.set_kv("orchestrator_backoff", &streak).await;
+    let now = std::time::Instant::now();
+    harness
+        .ctx
+        .engines
+        .report("claude-code", "held earlier", now);
+    let locked = Scripted::refuse("internal", "the store is locked");
+    harness.fake.script("wake", locked.clone());
+    harness.fake.set_default("cancel", locked);
+
+    let revived = supervisor::ensure_orchestrator(&harness.ctx).await;
+    revived.expect_err("the wake is refused");
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert_eq!(blockers.len(), 1, "the streak's own: {blockers:?}");
+    assert!(blockers[0].contains("stopped"), "{blockers:?}");
+    assert!(blockers[0].contains("the store is locked"), "{blockers:?}");
+}
+
 /// An error no engine answered, though it reads like a refused login (here
 /// the status read before the create), holds no engine and posts no outage
 /// alert: only Aether's answer to a create names an engine.
 #[tokio::test]
 async fn a_new_generation_failing_before_its_create_holds_no_engine() {
-    const AUTH: &str = "provider_auth: claude-code refused; token=sk-ant-oat01-secret";
+    const AUTH: &str = "claude-code failed: Failed to authenticate. token=sk-ant-oat01-secret";
     let harness = Harness::new().await;
     harness.connect().await;
     harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;

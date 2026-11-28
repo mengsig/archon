@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use archon_core::Timestamp;
+use archon_core::engine_login::EngineRefusal;
 use archon_core::error::ArchonError;
 use archon_core::notify::NotificationKind;
 use archon_queue::store::Store;
@@ -172,10 +173,6 @@ pub(super) async fn keeps_failing(
         "told once per streak"
     );
     assert!(!provider.is_empty(), "an agent's model names its provider");
-    if ctx.engines.is_held(provider) {
-        tracing::info!(%provider, "orchestrator keeps failing on a held engine; its outage was announced");
-        return Ok(());
-    }
     let cause = error
         .map(|e| format!(" (last error: {})", archon_core::engine_login::redact(e)))
         .unwrap_or_default();
@@ -210,18 +207,23 @@ async fn login_problem(ctx: &DaemonContext, provider: &str) -> Option<String> {
     archon_aether::auth::login_problem(provider, &auth)
 }
 
-/// A revival Aether answered with an error, returned for the caller to report.
-/// One that says Aether itself is in trouble counts in the paced streak.
+/// A revival of an agent on `provider` that Aether answered with `refusal`,
+/// returned for the caller to report. One that says Aether itself is in
+/// trouble counts in the paced streak; one that holds a provider was
+/// announced with that hold, so it brings no streak `Blocker`.
 pub(super) async fn failed(
     ctx: &DaemonContext,
     backoff: Backoff,
     now: Timestamp,
     provider: &str,
-    on_login: bool,
-    error: ArchonError,
-) -> Result<ArchonError, ArchonError> {
-    if !matches!(error, ArchonError::Aether(_) | ArchonError::Protocol(_)) {
-        return Ok(error);
+    refusal: EngineRefusal,
+) -> Result<EngineRefusal, ArchonError> {
+    assert!(!provider.is_empty(), "an agent's model names its provider");
+    if !matches!(
+        refusal.error,
+        ArchonError::Aether(_) | ArchonError::Protocol(_)
+    ) {
+        return Ok(refusal);
     }
     let backoff = backoff.revived(now);
     save(ctx, &backoff).await?;
@@ -229,11 +231,11 @@ pub(super) async fn failed(
         .deferred_until(now)
         .expect("a revival that just ran is followed by a pause");
     schedule(ctx, due);
-    // A refused login was held and announced on the engine Aether refused.
-    if backoff.revivals == REVIVALS_BEFORE_BLOCKER && !on_login {
-        keeps_failing(ctx, &backoff, provider, Some(&error.to_string())).await?;
+    if backoff.revivals == REVIVALS_BEFORE_BLOCKER && refusal.held.is_none() {
+        let error = refusal.error.to_string();
+        keeps_failing(ctx, &backoff, provider, Some(&error)).await?;
     }
-    Ok(error)
+    Ok(refusal)
 }
 
 /// An orchestrator turn ended with Aether status `next`. One that ended

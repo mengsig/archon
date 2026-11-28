@@ -329,7 +329,7 @@ async fn an_older_aethers_failed_to_authenticate_text_holds_the_engine_too() {
     h.backend.log_out(ENGINE, "claude-code is not logged in");
     tasks_fail(
         &h,
-        "claude-code: Failed to authenticate. API Error: 401",
+        "claude-code failed: Failed to authenticate. API Error: 401",
         None,
     )
     .await;

@@ -59,19 +59,12 @@ pub enum AuthSignal<'a> {
 /// Whether `signal` reports its engine's refused login. Every name Archon
 /// matches lives here: the `provider_auth` kind (as `kind` or `class`, at the
 /// top or under `error`, `failure` or `reason`), an older Aether's
-/// "Failed to authenticate", and a suspension `exhausted` on `credentials`.
-/// A stage's own `BLOCKED:` or `ESCALATE:` report is never the engine's.
+/// "Failed to authenticate" in its own wording (see [`aether_login_text`]),
+/// and a suspension `exhausted` on `credentials`.
 pub fn refused_login(signal: AuthSignal<'_>) -> bool {
     match signal {
         AuthSignal::Failure { error, structured } => {
-            if structured.is_some_and(names_provider_auth) {
-                return true;
-            }
-            let lead = error.trim_start();
-            let own = lead.starts_with(StageOutcome::BLOCKED_PREFIX)
-                || lead.starts_with(StageOutcome::ESCALATE_PREFIX);
-            let message = engine_message(lead);
-            !own && (leads_with(message, PROVIDER_AUTH) || leads_with(message, AUTH_FALLBACK_TEXT))
+            structured.is_some_and(names_provider_auth) || aether_login_text(error)
         }
         AuthSignal::BlockedEvent(reason) => {
             let lower = reason.to_ascii_lowercase();
@@ -86,27 +79,94 @@ pub fn refused_login(signal: AuthSignal<'_>) -> bool {
     }
 }
 
-/// The heads Aether and its engines put before an engine's message: an
-/// engine (`claude-code`, or `claude-code/opus`), Archon's client or an Aether code.
-const ENGINE_HEADS: [&str; 5] = ["claude", "claude-code", "codex", "aether", "internal"];
+/// The codes of Aether's error replies, as archon-aether's `From<ErrorReply>`
+/// puts them before the message; `aether` heads the variants it maps a code to.
+const WIRE_CODES: [&str; 9] = [
+    "aether",
+    "incompatible",
+    "unauthorized",
+    "not_found",
+    "invalid_transition",
+    "invalid_argument",
+    "unavailable",
+    "internal",
+    "history_expired",
+];
 
-/// `error` past the engine's own prefixes, as `claude-code: `, `aether: ` or
-/// `model error from claude-code/opus: `; any other head, such as a test's
-/// `postgres: `, is the stage's own words and is kept.
-fn engine_message(error: &str) -> &str {
-    let mut message = error;
-    for _ in 0..2 {
-        let Some((head, rest)) = message.split_once(": ") else {
-            break;
-        };
-        let engine = head.split('/').next().unwrap_or(head);
-        if !head.starts_with("model error from ") && !ENGINE_HEADS.contains(&engine) {
-            break;
-        }
-        message = rest.trim_start();
+/// Aether's native engines: a turn one fails ends `<engine> failed: <message>`.
+const NATIVE_ENGINES: [&str; 2] = ["claude-code", "codex"];
+
+/// Aether's model error classes, as a model error's text leads with one.
+const MODEL_ERROR_CLASSES: [&str; 14] = [
+    "Auth",
+    "Permission",
+    "RateLimit",
+    "QuotaExhausted",
+    "UsageLimit",
+    "Overloaded",
+    "ContextLimit",
+    "InvalidRequest",
+    "NotFound",
+    "Network",
+    "Timeout",
+    "Cancelled",
+    "Server",
+    "Unknown",
+];
+
+/// Phrases of Aether's own Auth list that, inside its wrapper, say the
+/// engine's login was refused; a bare `401` is not one.
+const LOGIN_PHRASES: [&str; 2] = ["oauth session expired", "please run /login"];
+
+/// Whether `text` is an older Aether's refused login, in Aether's exact
+/// wording and no other: an optional [`WIRE_CODES`] code, then the engine's
+/// wrapper (`model error from <provider>/<model>: ` with an optional model
+/// error class, or `<native engine> failed: `), then the class `Auth` or a
+/// login phrase (see [`says_login_refused`]). A stage's own text, as
+/// `tests: Failed to authenticate`, never has that wrapper.
+fn aether_login_text(text: &str) -> bool {
+    let body = WIRE_CODES
+        .iter()
+        .find_map(|code| text.strip_prefix(code)?.strip_prefix(": "))
+        .unwrap_or(text);
+    let Some((class, message)) = engine_detail(body) else {
+        return false;
+    };
+    assert!(message.len() < text.len(), "a wrapper is taken off");
+    class == Some("Auth") || says_login_refused(message)
+}
+
+/// Whether an engine's `message` says its login was refused: it leads with
+/// "Failed to authenticate", an OAuth token "could not be refreshed", or it
+/// has one of [`LOGIN_PHRASES`].
+fn says_login_refused(message: &str) -> bool {
+    if leads_with(message, AUTH_FALLBACK_TEXT) {
+        return true;
     }
-    assert!(message.len() <= error.len(), "a prefix is only taken off");
-    message
+    let lower = message.to_ascii_lowercase();
+    let refresh = lower
+        .find("oauth token")
+        .is_some_and(|at| lower[at..].contains("could not be refreshed"));
+    refresh || LOGIN_PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+/// The model error class and message of `body`, past its engine's wrapper;
+/// `None` when `body` has none of Aether's wrappers.
+fn engine_detail(body: &str) -> Option<(Option<&str>, &str)> {
+    if let Some(rest) = body.strip_prefix("model error from ") {
+        let (link, detail) = rest.split_once(": ")?;
+        if link.is_empty() || link.contains(char::is_whitespace) {
+            return None;
+        }
+        let classed = detail
+            .split_once(": ")
+            .filter(|(class, _)| MODEL_ERROR_CLASSES.contains(class));
+        return Some(classed.map_or((None, detail), |(class, message)| (Some(class), message)));
+    }
+    let message = NATIVE_ENGINES
+        .iter()
+        .find_map(|engine| body.strip_prefix(engine)?.strip_prefix(" failed: "))?;
+    Some((None, message))
 }
 
 /// Whether `message` starts with `word` as a whole phrase: what follows is
@@ -172,25 +232,19 @@ pub struct EngineRefusal {
     pub error: ArchonError,
     /// Whether it is the engine's refused login.
     pub login: bool,
-    /// The call that knew which engine Aether refused held it already.
-    pub held: bool,
+    /// The provider whose hold this refusal applied, set only by the call
+    /// that applied it ([`EngineRefusal::held_on`]); `None` when none did.
+    pub held: Option<String>,
 }
 
 impl EngineRefusal {
     /// Read `error`, Aether's answer to a wake, restart or create: the text
     /// inside its variant is classified, since the variant's own prefix
-    /// (`invalid argument: `) or Aether's code (`unavailable: `) would hide
-    /// the engine's words, and redacted.
+    /// (`invalid argument: `) would hide the reply's code and the engine's
+    /// words, and redacted.
     pub fn of(error: ArchonError) -> Self {
-        let coded = matches!(error, ArchonError::Aether(_));
         let (error, text) = redact_error(error);
-        let login = text.as_deref().is_some_and(|text| {
-            let message = if coded { past_code(text) } else { text };
-            refused_login(AuthSignal::Failure {
-                error: message,
-                structured: None,
-            })
-        });
+        let login = text.as_deref().is_some_and(aether_login_text);
         let shown = error.to_string();
         assert!(
             text.as_deref().is_none_or(|text| shown.contains(text)),
@@ -200,38 +254,34 @@ impl EngineRefusal {
         Self {
             error,
             login,
-            held: false,
+            held: None,
         }
+    }
+
+    /// This refused login, now that `provider`'s hold covers it.
+    pub fn held_on(self, provider: &str) -> Self {
+        assert!(self.login, "only a refused login is held");
+        assert!(!provider.is_empty(), "a hold names its provider");
+        Self {
+            held: Some(provider.to_owned()),
+            ..self
+        }
+    }
+
+    /// The redacted error, for a caller that makes no decision on the hold.
+    pub fn into_error(self) -> ArchonError {
+        self.error
     }
 }
 
 /// An error no engine answered (a store, a status read, a briefing): redacted
-/// all the same, and never a login, whatever its words.
+/// all the same, never a login whatever its words, and held on nothing.
 impl From<ArchonError> for EngineRefusal {
     fn from(error: ArchonError) -> Self {
         Self {
             login: false,
             ..Self::of(error)
         }
-    }
-}
-
-impl From<EngineRefusal> for ArchonError {
-    fn from(refusal: EngineRefusal) -> Self {
-        refusal.error
-    }
-}
-
-/// `text` of an `Aether` error past the reply code Archon's client puts
-/// first (`unavailable: `, `internal: `); `provider_auth` is the kind itself.
-fn past_code(text: &str) -> &str {
-    let Some((code, rest)) = text.split_once(": ") else {
-        return text;
-    };
-    let is_code = !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_');
-    match is_code && code != PROVIDER_AUTH {
-        true => rest.trim_start(),
-        false => text,
     }
 }
 
@@ -327,57 +377,13 @@ mod tests {
         // a blocked agent's reason line and its row's class.
         let aether = json!({"kind": "provider_auth", "provider": "claude-code", "class": "auth"});
         let refused = "provider_auth: claude-code refused the sign-in; next probe 10:05";
-        let table: [(AuthSignal<'_>, bool); 26] = [
-            (
-                failure("model error from claude-code: Auth: 401", Some(&aether)),
-                true,
-            ),
-            (AuthSignal::BlockedEvent(refused), true),
+        let table: Vec<(AuthSignal<'_>, bool)> = vec![
+            (failure("the turn ended", Some(&aether)), true),
             (failure("the turn ended", Some(&kinded)), true),
             (failure("x", Some(&nested)), true),
-            (failure("provider_auth: claude-code refused", None), true),
-            (
-                failure("claude: Failed to authenticate. API Error: 401", None),
-                true,
-            ),
-            (failure("BLOCKED: gh Failed to authenticate", None), false),
-            (failure("Failed to authenticate", None), true),
-            (failure("claude-code: Failed to authenticate", None), true),
-            (failure("Failed to authenticate to the db", None), false),
-            (
-                failure("tests failed: provider_auth parsing is broken", None),
-                false,
-            ),
-            (
-                failure("model error from claude-code/opus: provider_auth", None),
-                true,
-            ),
-            (
-                failure(
-                    "integration test failed: Failed to authenticate to the db",
-                    None,
-                ),
-                false,
-            ),
-            (failure("ESCALATE: provider_auth is broken", None), false),
-            (
-                failure(
-                    "tests: integration: postgres: Failed to authenticate. 401",
-                    None,
-                ),
-                false,
-            ),
-            (
-                failure("tests: postgres: Failed to authenticate. 401", None),
-                false,
-            ),
-            (failure("db: Failed to authenticate", None), false),
-            (
-                failure("aether: claude-code/opus: Failed to authenticate", None),
-                true,
-            ),
             (failure("tests failed", Some(&other)), false),
             (failure("tests failed", None), false),
+            (AuthSignal::BlockedEvent(refused), true),
             (
                 AuthSignal::BlockedEvent("exhausted: claude-code credentials; next probe 10:05"),
                 true,
@@ -390,6 +396,7 @@ mod tests {
                 AuthSignal::BlockedEvent("exhausted: codex usage_limit; next probe 10:05"),
                 false,
             ),
+            (AuthSignal::BlockedEvent("waiting for task tsk_1"), false),
             (AuthSignal::BlockReason(&credentials), true),
             (AuthSignal::BlockReason(&classed), true),
             (AuthSignal::BlockReason(&quota), false),
@@ -397,18 +404,132 @@ mod tests {
         for (signal, expected) in table {
             assert_eq!(refused_login(signal), expected, "{signal:?}");
         }
-        assert!(!refused_login(AuthSignal::BlockedEvent(
-            "waiting for task tsk_1"
-        )));
+    }
+
+    /// An older Aether's text is read in its exact wrapper only, so no
+    /// stage's own words (a test's `postgres: `) ever pause a provider.
+    #[test]
+    fn an_older_aethers_login_text_is_read_in_its_exact_wording_only() {
+        let table: [(&str, bool); 39] = [
+            (
+                "model error from claude-code/opus: Failed to authenticate. API Error: 401",
+                true,
+            ),
+            (
+                "model error from claude-code/opus: Failed to authenticate",
+                true,
+            ),
+            (
+                "model error from claude-code/opus: Unknown: Failed to authenticate. 401",
+                true,
+            ),
+            (
+                "model error from claude-code/opus: Auth: token expired",
+                true,
+            ),
+            ("model error from claude-code: Auth: 401", true),
+            (
+                "claude-code failed: Failed to authenticate. API Error: 401 Invalid bearer token",
+                true,
+            ),
+            ("codex failed: Failed to authenticate", true),
+            (
+                "unavailable: model error from claude-code/opus: Failed to authenticate",
+                true,
+            ),
+            ("internal: claude-code failed: Failed to authenticate", true),
+            (
+                "aether: claude-code failed: Failed to authenticate, 401",
+                true,
+            ),
+            ("invalid_argument: model error from codex/o4: Auth: x", true),
+            (
+                "claude-code failed: Failed to authenticate: OAuth session expired and could \
+                 not be refreshed",
+                true,
+            ),
+            (
+                "claude-code failed: Your OAuth session expired. Please run /login",
+                true,
+            ),
+            (
+                "claude-code failed: OAuth token for this account could not be refreshed: x",
+                true,
+            ),
+            (
+                "claude-code failed: Invalid API key · Please run /login",
+                true,
+            ),
+            (
+                "unavailable: model error from claude-code/opus: Unknown: OAuth session expired",
+                true,
+            ),
+            ("claude-code failed: API Error: 401", false),
+            ("model error from claude-code/opus: Server: 401", false),
+            ("OAuth session expired. Please run /login", false),
+            (
+                "tests: OAuth token for the db could not be refreshed",
+                false,
+            ),
+            (
+                "model error from claude-code/opus: RateLimit: slow down",
+                false,
+            ),
+            (
+                "model error from claude-code/opus: Fancy: Failed to authenticate",
+                false,
+            ),
+            (
+                "model error from claude code: Failed to authenticate",
+                false,
+            ),
+            ("model error from : Failed to authenticate", false),
+            (
+                "claude-code failed: Failed to authenticate to the db",
+                false,
+            ),
+            ("claude-code failed: rate limited", false),
+            ("Failed to authenticate", false),
+            ("Failed to authenticate. API Error: 401", false),
+            ("claude-code: Failed to authenticate", false),
+            ("claude: Failed to authenticate. API Error: 401", false),
+            ("aether: claude-code/opus: Failed to authenticate", false),
+            ("provider_auth: claude-code refused", false),
+            ("tests: postgres: Failed to authenticate. 401", false),
+            (
+                "tests: integration: postgres: Failed to authenticate. 401",
+                false,
+            ),
+            ("tests: claude-code failed: Failed to authenticate", false),
+            (
+                "postgres: model error from claude-code/opus: Failed to authenticate",
+                false,
+            ),
+            ("unavailable: tests: Failed to authenticate", false),
+            ("BLOCKED: claude-code failed: Failed to authenticate", false),
+            (
+                "ESCALATE: model error from claude-code/opus: Auth: x",
+                false,
+            ),
+        ];
+        for (text, expected) in table {
+            let signal = AuthSignal::Failure {
+                error: text,
+                structured: None,
+            };
+            assert_eq!(refused_login(signal), expected, "{text}");
+        }
     }
 
     /// Each way Aether's client words a refused wake, restart or creation:
     /// its codes map to these variants, each with its own display prefix.
     #[test]
     fn an_engine_refusal_is_read_from_the_text_inside_every_variant() {
-        let auth = "aether: provider_auth: claude-code refused; token=sk-ant-oat01-x9";
-        let legacy = "aether: model error from claude-code/opus: Failed to authenticate. 401";
+        let legacy = "aether: model error from claude-code/opus: Failed to authenticate. \
+                      token=sk-ant-oat01-x9";
+        let native = "unavailable: claude-code failed: Failed to authenticate. sk-ant-oat01-x9";
         let other = "aether: agent agt_1 is not failed";
+        let context = "aether: tests: postgres: Failed to authenticate. sk-ant-oat01-x9";
         type Wrap = fn(String) -> ArchonError;
         let variants: [Wrap; 9] = [
             ArchonError::Aether,
@@ -422,37 +543,48 @@ mod tests {
             ArchonError::Forbidden,
         ];
         for wrap in variants {
-            for (text, login) in [(auth, true), (legacy, true), (other, false)] {
+            for (text, login) in [
+                (legacy, true),
+                (native, true),
+                (other, false),
+                (context, false),
+            ] {
                 let read = EngineRefusal::of(wrap(text.to_owned()));
                 let shown = read.error.to_string();
-                assert_eq!(read.login, login, "{shown}");
+                assert_eq!((read.login, read.held.as_deref()), (login, None), "{shown}");
                 assert!(!shown.contains("sk-ant"), "redacted: {shown}");
             }
         }
-        let internal = EngineRefusal::of(ArchonError::Aether(
-            "internal: provider_auth: claude-code refused the sign-in".into(),
-        ));
-        assert!(internal.login, "an Aether code before the kind");
         let store = EngineRefusal::of(ArchonError::Store("Failed to authenticate".into()));
         assert!(!store.login, "a store error is never the engine's");
-        for coded in [
-            "unavailable: provider_auth: claude-code refused the sign-in",
-            "unavailable: model error from claude-code/opus: Failed to authenticate. 401",
-            "incompatible: claude-code: Failed to authenticate",
-        ] {
-            let read = EngineRefusal::of(ArchonError::Aether(coded.into()));
-            assert!(read.login, "past any Aether code: {coded}");
-        }
         let unanswered = EngineRefusal::from(ArchonError::Aether(
-            "internal: provider_auth: token=sk-ant-oat01-x9".into(),
+            "internal: claude-code failed: Failed to authenticate token=sk-ant-oat01-x9".into(),
         ));
         assert!(
-            !unanswered.login && !unanswered.held,
+            !unanswered.login && unanswered.held.is_none(),
             "no engine answered it"
         );
         assert!(
-            !unanswered.error.to_string().contains("sk-ant"),
+            !unanswered.into_error().to_string().contains("sk-ant"),
             "redacted too"
+        );
+    }
+
+    #[test]
+    fn a_hold_names_the_provider_it_was_applied_on() {
+        let refused = EngineRefusal::of(ArchonError::Aether(
+            "unavailable: claude-code failed: Failed to authenticate".into(),
+        ));
+        assert!(
+            refused.login && refused.held.is_none(),
+            "read, not yet held"
+        );
+        let held = refused.held_on("claude-code");
+        assert_eq!(held.held.as_deref(), Some("claude-code"));
+        assert!(
+            held.into_error()
+                .to_string()
+                .contains("Failed to authenticate")
         );
     }
 

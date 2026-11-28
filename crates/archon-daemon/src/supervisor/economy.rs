@@ -11,6 +11,7 @@ use archon_aether::wire::Agent;
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::config::{MAX_COMPACTION_TOKENS, OrchestratorConfig};
+use archon_core::engine_login::EngineRefusal;
 use archon_core::error::ArchonError;
 use archon_core::protocol::OrchestratorFreshness;
 use archon_queue::Store;
@@ -219,13 +220,16 @@ pub(super) fn unfinished_refresh(
     Ok(super::frozen_for_another(store, generation)?.then_some(generation))
 }
 
-/// Keep why finishing a refresh failed, for `status`; returns the error to
-/// raise. A store failure is raised as it is.
+/// Keep why finishing a refresh failed with `refusal`, for `status`; returns
+/// the error to raise. A store failure is raised as it is. A refusal that
+/// held a provider was announced with that hold, so it brings no `Blocker`.
 async fn keep_failure(
     ctx: &DaemonContext,
     attempt: RefreshTried,
-    error: ArchonError,
+    refusal: EngineRefusal,
 ) -> Result<ArchonError, ArchonError> {
+    let held = refusal.held.is_some();
+    let error = refusal.into_error();
     if error.is_store() {
         return Ok(error);
     }
@@ -234,7 +238,8 @@ async fn keep_failure(
         ..attempt
     };
     write_kv(ctx, REFRESH_TRIED_KEY, &failed).await?;
-    if failed.tries == REFRESH_TRIES {
+    assert!(failed.tries > 0, "a failed refresh was tried");
+    if failed.tries == REFRESH_TRIES && !held {
         announce_failures(ctx).await?;
     }
     Ok(error)

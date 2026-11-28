@@ -2,7 +2,7 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::protocol::Reply;
 use archon_core::run::StageOutcome;
-use archon_pipeline::review::{self as review_record, Claim};
+use archon_pipeline::review::Claim;
 
 use super::corrections::{self, Corrections, Refusal};
 use super::{RecordCheck, Submitted, check, contract, held_stage};
@@ -78,37 +78,15 @@ impl RecordCheck {
             return Ok(Some(malformed(why)));
         }
         let outcome = refresh::verify_unreviewed(ctx, &self.run, owed, outcome).await?;
-        let (outcome, _) = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
-        let why = match outcome {
+        let verified = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
+        let why = match verified.outcome {
             StageOutcome::Completed { structured, .. } => {
                 archon_pipeline::check_records(owed, structured.as_ref()).err()
             }
             StageOutcome::Failed { error, .. } => Some(error),
             other => unreachable!("record verification cannot produce {other:?}"),
         };
-        match why {
-            Some(why) => self.unheld(ctx, sent, why).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// The refusal of a record that did not hold: malformed when its reviewer
-    /// list is at fault itself, so only rewriting it answers.
-    async fn unheld(
-        &self,
-        ctx: &DaemonContext,
-        sent: &Submitted<'_>,
-        why: String,
-    ) -> Result<Refusal, ArchonError> {
-        assert!(!why.is_empty(), "a refusal says why");
-        let needed = self.contract.owed.review.map_or(0, |duty| duty.reviewers);
-        let named = sent.structured.and_then(review_record::claimed_reviewers);
-        let malformed = match named {
-            Some(named) if needed > 0 => {
-                review::list_at_fault(ctx, &self.run, &self.stage, &named, needed).await?
-            }
-            _ => false,
-        };
-        Ok(Refusal { why, malformed })
+        let malformed = verified.list_at_fault;
+        Ok(why.map(|why| Refusal { why, malformed }))
     }
 }

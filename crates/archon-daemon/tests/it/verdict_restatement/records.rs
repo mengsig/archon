@@ -292,6 +292,41 @@ async fn every_faulty_reviewer_list_counts_toward_the_cap() {
     }
 }
 
+/// The completed reviewers stand in for an unknown id, so their fail is what
+/// refuses: no rewrite answers that, however often it is sent.
+#[tokio::test]
+async fn an_unknown_id_whose_stand_ins_fail_is_never_counted() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reviewer))).await;
+    h.backend
+        .complete_delegated(&reviewer, verdict_on(&built, "fail"));
+    let mut unknown = record(built);
+    unknown["review"]["reviewers"] = json!(["agt_nobody"]);
+    for _ in 0..4 {
+        let told = refusal(precheck(&h, &lead, unknown.clone()).await);
+        assert!(told.contains(&format!("{reviewer} failed")), "{told}");
+        assert!(!told.contains("correction"), "{told}");
+    }
+}
+
+#[tokio::test]
+async fn an_unlistable_lead_is_refused_after_one_lookup() {
+    let h = Harness::new().await;
+    let (_, lead, proposed) = reviewed_lead(&h).await;
+    h.backend
+        .fail_next_descendants(ArchonError::Forbidden("no such agent".into()));
+    let before = h.backend.descendant_checks().len();
+    let told = refusal(precheck(&h, &lead, proposed).await);
+    assert!(told.contains("Aether could not list the agents"), "{told}");
+    assert!(told.contains("Expected:"), "{told}");
+    assert!(!told.contains("correction"), "{told}");
+    assert_eq!(h.backend.descendant_checks().len(), before + 1);
+}
+
 /// With an earlier run's reads carried, one named delta reviewer is enough: its
 /// refusal on the merits is never counted, while an oversized list still is.
 #[tokio::test]

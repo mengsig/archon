@@ -542,6 +542,15 @@ pub trait AgentBackend: Send + Sync {
         idempotency_key: &str,
     ) -> Result<(), ArchonError>;
 
+    /// [`Self::send_note`], saying what `to`'s inbox holds under the key: `true`
+    /// for this note, `false` for a message an earlier archond sent under it.
+    async fn send_note_unless_message(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<bool, ArchonError>;
+
     /// Tell `to` Archon's `note`, then lift the quota block Aether holds it
     /// under, which only a person's message or a resume lifts. Retry-safe per key.
     async fn release_quota_hold(

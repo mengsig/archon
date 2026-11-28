@@ -60,7 +60,8 @@ restart aetherd.
   Archon's note headed "(queued before upgrade; provenance unknown)", without
   its pictures, even when the operator wrote it: Archon never grants operator
   authority without a recorded provenance. One the earlier archond had sent
-  already counts as sent, and a resumed fix still settles on its answer to it.
+  already counts as sent, and a resumed fix settles on its answer to the
+  unmarked message its inbox holds.
 
 ## 1.6.6
 

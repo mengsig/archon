@@ -26,6 +26,15 @@ pub(crate) fn mark_text(fields: &mut Map<String, Value>, field: &str) -> Result<
     Ok(())
 }
 
+/// The text an earlier archond sent for a delivery [`mark_text`] marked: the
+/// same text unmarked. Text never marked is returned as it is.
+pub(crate) fn unmarked(said: &str) -> &str {
+    let unmarked = said
+        .strip_prefix(UNKNOWN_PROVENANCE)
+        .and_then(|rest| rest.strip_prefix(' '));
+    unmarked.unwrap_or(said)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,6 +53,9 @@ mod tests {
             format!("{UNKNOWN_PROVENANCE} Use the helper.")
         );
         assert_eq!(fields["helpers"], Value::Null);
+        let marked = fields["lead"].as_str().unwrap();
+        assert_eq!(unmarked(marked), "Use the helper.");
+        assert_eq!(unmarked("Use the helper."), "Use the helper.");
         assert!(!fields.contains_key("absent"));
         fields.insert("lead".into(), Value::Bool(true));
         assert!(matches!(

@@ -256,12 +256,13 @@ async fn make(
         if interrupt && !resumed {
             ctx.backend.interrupt(agent).await?;
         }
+        let mut held = None;
         if let Some(text) = lead {
-            tell(ctx, agent, text, &delivery.key, delivery.relay).await?;
+            held = Some(tell_lead(ctx, agent, text, &delivery.key, delivery.relay).await?);
         }
-        Ok((refused_model, lead))
+        Ok((refused_model, held))
     };
-    let (refused_model, lead) = match told.await {
+    let (refused_model, held) = match told.await {
         Ok(told) => told,
         Err(error) if resume::unanswered(&error) => {
             tracing::info!(stage = %stage.id, %agent, %error, "steer not delivered; the next sweep retries");
@@ -274,11 +275,11 @@ async fn make(
         refused_model.is_none() || delivery.choice.is_some(),
         "only a model step has its model refused"
     );
-    if let Some(text) = lead.filter(|_| resumed) {
+    if let Some(text) = held.filter(|_| resumed) {
         resume::told(&mut *ctx.store.lock().await, &stage.id, text)?;
     }
     if let Some(refusal) = refused_model {
-        let arrived = arrived(delivery, lead.is_some());
+        let arrived = arrived(delivery, held.is_some());
         refused(ctx, stage, &refusal, Some(&arrived)).await?;
     }
     Ok(true)
@@ -585,6 +586,30 @@ pub(in crate::executor) async fn tell(
         return ctx.backend.send_message(to, text, key).await;
     }
     ctx.backend.send_note(to, text, key).await
+}
+
+/// [`tell`] the lead `text`, returning what its inbox now holds under `key`: a
+/// legacy step an earlier archond sent as a message there holds it unmarked.
+async fn tell_lead<'a>(
+    ctx: &DaemonContext,
+    to: &AetherAgentId,
+    text: &'a str,
+    key: &str,
+    relay: bool,
+) -> Result<&'a str, ArchonError> {
+    if relay {
+        ctx.backend.send_message(to, text, key).await?;
+        return Ok(text);
+    }
+    if ctx.backend.send_note_unless_message(to, text, key).await? {
+        return Ok(text);
+    }
+    let unmarked = legacy_owed::unmarked(text);
+    assert!(
+        !unmarked.trim().is_empty(),
+        "the earlier message said something"
+    );
+    Ok(unmarked)
 }
 
 /// Tell every live agent beneath `lead`; one that ended needs no telling.

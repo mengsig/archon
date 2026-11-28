@@ -1064,6 +1064,12 @@ async fn a_legacy_steer_a_resumed_fix_took_before_the_upgrade_keeps_its_answer()
 
     h.dispatch().await;
     assert_eq!(h.kv(&owed).await, None, "the step counts as sent");
+    let spawn = h.kv(&format!("spawn_request:{}", fix.id)).await;
+    let spawn: serde_json::Value = serde_json::from_str(&spawn.expect("stored")).unwrap();
+    assert_eq!(
+        spawn["resume"]["message"], OLD,
+        "anchored on the unmarked message the inbox holds"
+    );
     let told: Vec<String> = h.backend.messages().into_iter().map(|m| m.1).collect();
     assert_eq!(
         told.iter().filter(|text| text.contains(OLD)).count(),
@@ -1086,6 +1092,101 @@ async fn a_legacy_steer_a_resumed_fix_took_before_the_upgrade_keeps_its_answer()
     );
     assert_eq!(fixed.summary.as_deref(), Some("moved to the v2 client"));
     assert_eq!(agent(fixed), implementer);
+}
+
+/// A legacy steer no earlier archond sent goes as Archon's marked note, and the
+/// resumed fix is anchored on that marked note, the text its inbox holds.
+#[tokio::test]
+async fn a_legacy_steer_never_sent_anchors_a_resumed_fix_on_its_marked_note() {
+    const OLD: &str = "Archon steer: the brief of your task was amended.\n\nUse the v2 client.";
+    let h = harness().await;
+    let (item, first) = implemented(&h, "legacy steer sent after the upgrade").await;
+    let implementer = agent(&first);
+    let fix = sent_back(&h).await;
+    let owed = format!("steer_owed:{}", fix.id);
+    let legacy = serde_json::json!([{"key": "legacy-steer", "lead": OLD}]);
+    let stored = h.ctx.store.lock().await.kv_set(&owed, &legacy.to_string());
+    stored.expect("kv");
+
+    h.dispatch().await;
+    assert_eq!(h.kv(&owed).await, None, "the step was sent");
+    let marked = format!("(queued before upgrade; provenance unknown) {OLD}");
+    assert!(
+        h.backend
+            .notes()
+            .contains(&(implementer.clone(), marked.clone()))
+    );
+    assert!(
+        h.backend
+            .relayed()
+            .iter()
+            .all(|(_, text)| !text.contains(OLD))
+    );
+    let spawn = h.kv(&format!("spawn_request:{}", fix.id)).await;
+    let spawn: serde_json::Value = serde_json::from_str(&spawn.expect("stored")).unwrap();
+    assert_eq!(spawn["resume"]["message"], marked.as_str());
+    answers(&h, &fix, "moved to the v2 client").await;
+    let stages = h.stages(&item.id).await;
+    let fixed = stages.iter().find(|s| s.id == fix.id).expect("the fix");
+    assert_eq!(fixed.state, StageState::Completed);
+    assert_eq!(agent(fixed), implementer);
+}
+
+/// A resumed fix's running state and the parked note it settles on commit
+/// together: a failed anchor write leaves it spawning with its notes parked.
+#[tokio::test]
+async fn a_refused_anchor_write_leaves_the_resumed_fix_spawning() {
+    const PARKED: &str = "Keep the greeting short.";
+    let h = harness().await;
+    let (item, first) = implemented(&h, "anchor written with running").await;
+    running(&h, "review").await;
+    let parked = Steer {
+        note: Some(PARKED.into()),
+        ..Steer::default()
+    };
+    steer(&h, &item, parked).await;
+    let db = rusqlite::Connection::open(&h.ctx.paths.store).expect("db");
+    let refuse = |event: &str| {
+        format!(
+            "CREATE TRIGGER refuse_anchor_{event} BEFORE {event} ON kv \
+             WHEN NEW.key LIKE 'spawn_request:%' AND NEW.value NOT LIKE '%\"notes\"%' \
+             AND NEW.value LIKE '%{PARKED}%' BEGIN SELECT RAISE(ABORT, 'anchor refused'); END;"
+        )
+    };
+    db.execute_batch(&(refuse("INSERT") + &refuse("UPDATE")))
+        .expect("triggers");
+
+    h.settle_running(|_| review(false)).await;
+    let pass = executor::coordination::reconcile(&h.ctx).await;
+    pass.expect("coordination pass");
+    let refused = archon_daemon::dispatcher::dispatch_once(&h.ctx).await;
+    let fix = h
+        .live_stages()
+        .await
+        .into_iter()
+        .find(|s| s.stage_id == "implement");
+    let fix = fix.expect("the fix attempt");
+    assert_eq!(fix.state, StageState::Spawning, "{refused:?}");
+    let spawn = h.kv(&format!("spawn_request:{}", fix.id)).await;
+    let spawn = spawn.expect("stored");
+    assert!(
+        spawn.contains("\"notes\"") && spawn.contains(PARKED),
+        "{spawn}"
+    );
+
+    db.execute_batch("DROP TRIGGER refuse_anchor_INSERT; DROP TRIGGER refuse_anchor_UPDATE;")
+        .expect("dropped");
+    h.dispatch().await;
+    let resumed = running(&h, "implement").await;
+    assert_eq!(
+        (resumed.id.clone(), agent(&resumed)),
+        (fix.id.clone(), agent(&first))
+    );
+    let spawn = h.kv(&format!("spawn_request:{}", fix.id)).await;
+    let spawn: serde_json::Value = serde_json::from_str(&spawn.expect("stored")).unwrap();
+    let message = spawn["resume"]["message"].as_str().expect("anchor");
+    assert!(message.contains(PARKED), "{spawn}");
+    assert!(spawn["resume"].get("notes").is_none(), "{spawn}");
 }
 
 /// A resumed attempt settles on its turn's last word, so a steer leaves the

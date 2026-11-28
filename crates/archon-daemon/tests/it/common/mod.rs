@@ -2117,6 +2117,17 @@ impl AgentBackend for FakeBackend {
         note: &str,
         idempotency_key: &str,
     ) -> Result<(), ArchonError> {
+        self.send_note_unless_message(to, note, idempotency_key)
+            .await
+            .map(drop)
+    }
+
+    async fn send_note_unless_message(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<bool, ArchonError> {
         let as_message = {
             let state = self.state();
             let mut delivered = state.delivered.iter();
@@ -2124,11 +2135,11 @@ impl AgentBackend for FakeBackend {
                 && delivered.any(|(key, at, _)| key == idempotency_key && at == to)
         };
         if as_message {
-            return Ok(());
+            return Ok(false);
         }
         self.send_message(to, note, idempotency_key).await?;
         self.state().note_keys.insert(idempotency_key.to_owned());
-        Ok(())
+        Ok(true)
     }
 
     async fn send_message_with_attachments(

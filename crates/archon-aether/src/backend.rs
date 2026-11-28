@@ -227,15 +227,28 @@ async fn trigger_note(
     note: &str,
     idempotency_key: &str,
 ) -> Result<(), ArchonError> {
+    trigger_note_unless_message(client, to, note, idempotency_key)
+        .await
+        .map(drop)
+}
+
+/// [`trigger_note`]; `false` when the key already created a message, which the
+/// inbox then holds in place of the note.
+async fn trigger_note_unless_message(
+    client: &AetherClient,
+    to: &AetherAgentId,
+    note: &str,
+    idempotency_key: &str,
+) -> Result<bool, ArchonError> {
     assert!(!note.trim().is_empty(), "a note says something");
     assert!(!idempotency_key.is_empty(), "notes are always keyed");
     let payload = serde_json::json!({ "note": note });
     match client.trigger(to, payload, idempotency_key).await {
         Err(ArchonError::Invalid(why)) if sent_as_message(&why, idempotency_key) => {
             tracing::info!(%to, key = idempotency_key, "note already delivered as a message");
-            Ok(())
+            Ok(false)
         }
-        result => result,
+        result => result.map(|()| true),
     }
 }
 
@@ -1041,6 +1054,15 @@ impl AgentBackend for AetherBackend {
         idempotency_key: &str,
     ) -> Result<(), ArchonError> {
         trigger_note(&*self.link.client()?, to, note, idempotency_key).await
+    }
+
+    async fn send_note_unless_message(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<bool, ArchonError> {
+        trigger_note_unless_message(&*self.link.client()?, to, note, idempotency_key).await
     }
 
     /// Told first, so the note is in its inbox when the probe turn starts.

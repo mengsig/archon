@@ -1974,8 +1974,9 @@ stage are created as before, a fresh agent per attempt.
   as Archon's note. The last of them becomes the message the attempt
   settles on, stored in the transaction that marks it `running`
   (`resume::resumed_ok`). A legacy steer marked "(queued before upgrade;
-  provenance unknown)" is matched by its marked or unmarked delivery
-  (`ports::is_told`), since an earlier archond may have sent it unmarked.
+  provenance unknown)" anchors the attempt on what its inbox holds: the
+  unmarked text when an earlier archond already sent it as a message under
+  its key (`AgentBackend::send_note_unless_message`), else the marked note.
 - **Settled.** The agent's task settled with its first attempt, so a
   resumed attempt settles on the turn in which the agent took the message.
   `AgentBackend::resumed_outcome` reads the agent's own events: the

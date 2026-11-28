@@ -1050,7 +1050,14 @@ async fn a_confirmed_session_owes_finish_to_its_replacement_agent() {
     let finish = finish_and_confirm(&f).await;
     let key = archon_queue::store::keys::design_owed(&f.session);
     assert!(f.h.ctx.store.lock().await.kv_get(&key).unwrap().is_none());
-    assert!(f.h.backend.messages().last().unwrap().1.contains("Finish:"));
+    // Finish is Archon's note, never relayed as the operator's words.
+    assert!(f.h.backend.notes().last().unwrap().1.contains("Finish:"));
+    assert!(
+        f.h.backend
+            .relayed()
+            .iter()
+            .all(|(_, t)| !t.contains("Finish:"))
+    );
     let replacement = replace_agent(&f).await;
     let store = f.h.ctx.store.lock().await;
     let row = store.design_session(&f.session).unwrap().unwrap();
@@ -1068,6 +1075,7 @@ async fn a_confirmed_session_owes_finish_to_its_replacement_agent() {
         owed[0]["key"],
         format!("design:{}:finish:agent:{replacement}", f.session)
     );
+    assert_eq!(owed[0]["archon"], true, "owed again as Archon's note");
     let text = owed[0]["text"].as_str().unwrap();
     assert!(text.contains("Stop the dev server without touching the worktree"));
     assert!(text.contains(&finish.capture));
@@ -2755,5 +2763,71 @@ async fn a_preview_unreachable_notice_is_archons_note() {
         f.h.backend.relayed().is_empty(),
         "{:?}",
         f.h.backend.relayed()
+    );
+}
+
+/// A failed page load marks the preview down; the notice Archon owes the
+/// agent holds no operator words, so it goes as Archon's note.
+#[tokio::test]
+async fn an_automatic_preview_down_notice_is_archons_note() {
+    let f = Fixture::new().await;
+    f.factory.browser(0).fail_navigation();
+    let notice = |(to, text): &(archon_core::aether_ids::AetherAgentId, String)| {
+        *to == f.agent && text.starts_with("The registered preview server is unreachable")
+    };
+    for _ in 0..150 {
+        if f.h.backend.notes().iter().any(notice) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        f.h.backend.notes().iter().any(notice),
+        "{:?}",
+        f.h.backend.notes()
+    );
+    let relayed = f.h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, t)| !t.contains("preview")),
+        "{relayed:?}"
+    );
+}
+
+/// Dropping a note sends Archon's own instruction to discard it, as its
+/// note; the operator's original note went relayed as theirs.
+#[tokio::test]
+async fn a_dropped_note_is_told_as_archons_note() {
+    let f = Fixture::new().await;
+    add(&f, "k1", "Make it green").await;
+    report(
+        &f,
+        "D1",
+        AgentNoteStatus::NeedsReply,
+        None,
+        Some("Which green?"),
+    )
+    .await
+    .unwrap();
+    f.operator(Request::DesignNoteDrop {
+        item: f.item.clone(),
+        id: "D1".into(),
+    })
+    .await
+    .expect("dropped");
+    let notes = f.h.backend.notes();
+    assert!(
+        notes
+            .iter()
+            .any(|(to, t)| *to == f.agent && t.starts_with("Drop D1:")),
+        "{notes:?}"
+    );
+    let relayed = f.h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, t)| !t.contains("Drop D1")),
+        "{relayed:?}"
+    );
+    assert!(
+        relayed.iter().any(|(_, t)| t.contains("Make it green")),
+        "{relayed:?}"
     );
 }

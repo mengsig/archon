@@ -495,7 +495,7 @@ impl DesignService {
             key,
             format!("Drop {id}: discard your edits and report cancelled"),
             None,
-            false,
+            true,
         )
         .await?;
         tracing::info!(note = id, %item, device = ?super::current_device_label(), "design: note dropped");

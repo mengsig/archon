@@ -47,8 +47,8 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// before every verdict section asked for `submit_verdict`, 157,000 before a
 /// strict stage's rule named what its `fail` needs to re-run setup, 157,500
 /// before the review holders' reviewer-count rule, 157,800 before record prechecks,
-/// 159,400 before the run-node rule.
-const TOTAL_BUDGET: usize = 162_100;
+/// 159,400 before the run-node rule, 162,100 before the record correction cap.
+const TOTAL_BUDGET: usize = 162_300;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {

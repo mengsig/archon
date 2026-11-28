@@ -598,7 +598,7 @@ async fn tell_lead<'a>(
     relay: bool,
 ) -> Result<&'a str, ArchonError> {
     if relay {
-        ctx.backend.send_message(to, text, key).await?;
+        tell(ctx, to, text, key, relay).await?;
         return Ok(text);
     }
     if ctx.backend.send_note_unless_message(to, text, key).await? {

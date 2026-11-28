@@ -104,6 +104,8 @@ mod v24_tests;
 mod v25_tests;
 #[cfg(test)]
 mod v26_tests;
+#[cfg(test)]
+mod v27_tests;
 
 use crate::design::{DesignAssetId, DesignSessionId, Rect, SessionState, ViewportPreset};
 pub use design::{

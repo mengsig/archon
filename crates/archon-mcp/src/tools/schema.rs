@@ -412,8 +412,7 @@ fn stage_timeouts() -> Value {
 }
 
 fn item_deadline() -> Value {
-    json!({"type": "string", "format": "date-time",
-        "description": "RFC 3339 wall limit for the whole item; no stage runs past it."})
+    json!({"type": "string", "description": "RFC 3339 wall limit for the item; no stage runs past it."})
 }
 
 pub(super) fn model_reasons() -> Value {

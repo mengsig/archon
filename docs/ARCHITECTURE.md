@@ -146,7 +146,7 @@ protocol 17 and later alone do not imply support.
 ### 4.2 Handshake
 
 ```json
-{"req":1,"cmd":"hello","protocol_version":27,"client_name":"archon",
+{"req":1,"cmd":"hello","protocol_version":26,"client_name":"archon",
  "client_version":"1.6.7","features":["history_expired"]}
 ```
 

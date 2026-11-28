@@ -77,14 +77,14 @@ pub(super) fn samples() -> Vec<(&'static str, Value)> {
             json!({
                 "repo": "web", "pipeline": "refactor", "title": "Fix login redirect",
                 "brief": "Users land on /404 after login.", "direction_open": true, "intent": {"id":"layout","version":1,"requirements":["R1"]}, "priority": "high", "depends_on": [qi()],
-                "tags": ["auth"], "model_plan": plan(), "model_reasons": {"implement": "Apply supplied fix"}, "budget_usd": 5.0, "stage_timeouts": {"implement": 90}, "idempotency_key": "fix-login-1",
+                "tags": ["auth"], "model_plan": plan(), "model_reasons": {"implement": "Apply supplied fix"}, "budget_usd": 5.0, "stage_timeouts": {"implement": 90}, "deadline": "2026-12-01T18:00:00Z", "idempotency_key": "fix-login-1",
                 "autonomy": {"review": "standard", "proposal": "lavish", "report": "with-pr", "merge": "manual", "tools": "guarded"},
                 "origin": {"repository": "acme/web", "number": 42}, "onto": {"pr": 100}
             }),
         ),
         (
             "update_item",
-            json!({"item": qi(), "title": "Renamed", "priority": "low", "model_plan": plan(), "model_reasons": {"implement": "Apply supplied fix"}, "tags": [], "add_depends_on": [qi()], "budget_usd": 2.5, "stage_timeouts": {"implement": 90}, "brief_append": "Do Y.", "autonomy": {"merge": "auto", "tools": "yolo"}, "idempotency_key": "lower-1"}),
+            json!({"item": qi(), "title": "Renamed", "priority": "low", "model_plan": plan(), "model_reasons": {"implement": "Apply supplied fix"}, "tags": [], "add_depends_on": [qi()], "budget_usd": 2.5, "stage_timeouts": {"implement": 90}, "deadline": "2026-12-01T18:00:00Z", "brief_append": "Do Y.", "autonomy": {"merge": "auto", "tools": "yolo"}, "idempotency_key": "lower-1"}),
         ),
         (
             "cancel_item",
@@ -1584,7 +1584,10 @@ fn the_tool_list_stays_within_its_budget() {
     const DESIGN_TOOLS_BYTES: usize = 3 * 1024;
     // `design_preview`'s `recipe` and `design_recipe`, the saved preview stack (1.6.7).
     const DESIGN_RECIPE_BYTES: usize = 1024;
+    // `deadline` on `enqueue` and `update_item`, the caller's wall limit (1.6.8).
+    const ITEM_DEADLINE_BYTES: usize = 256;
     const BUDGET_BYTES: usize = 33 * 1024
+        + ITEM_DEADLINE_BYTES
         + DESIGN_TOOLS_BYTES
         + DESIGN_RECIPE_BYTES
         + INTENT_BINDING_BYTES

@@ -9,7 +9,7 @@ const SESSION: &str = "ds_01M621D9ZBJPTMDTV26KKQNBE1";
 
 #[test]
 fn the_version_and_feature_are_26() {
-    assert_eq!(PROTOCOL_VERSION, 26);
+    const { assert!(PROTOCOL_VERSION >= 26, "27 added the item deadline on top") };
     assert_eq!(MIN_WEB_PROTOCOL_VERSION, 23);
     assert!(feature::ALL.contains(&feature::DESIGN_ITERATIONS));
     let both = [feature::DESIGN_SESSIONS, feature::DESIGN_ITERATIONS];

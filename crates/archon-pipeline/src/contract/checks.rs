@@ -32,15 +32,15 @@ pub fn check_rules(checks: &Checks, fast: FastCheck<'_>) -> String {
         rules.push(integration_rule(branch));
     }
     if rules.is_empty() {
-        rules.push("Run only the checks your change affects.".to_owned());
+        rules.push(
+            "Run the focused checks for what your change affects, including the crates or \
+         packages that depend on it."
+                .to_owned(),
+        );
     }
-    let full = match checks.full.as_deref() {
-        Some(full) => format!(" (`{full}`)"),
-        None => String::new(),
-    };
-    rules.push(format!(
-        "For this item, do not run the full suite{full} unless the brief asks for it: \
-         it runs on the integration branch after merges, off this item's path."
+    rules.push(full_suite_rule(
+        checks.full.as_deref(),
+        fast.integration.is_some(),
     ));
     if fast.integration.is_some() {
         rules.extend(INTEGRATION_LIMITS.iter().map(|rule| (*rule).to_owned()));
@@ -51,6 +51,24 @@ pub fn check_rules(checks: &Checks, fast: FastCheck<'_>) -> String {
     );
     let bullets: String = rules.iter().map(|rule| format!("- {rule}\n")).collect();
     format!("\n## Checks\n\n{bullets}")
+}
+
+/// Whether the agent runs the full suite: only a configured integration gate
+/// tests the final tree, so without one the agent runs it and reports a gap.
+fn full_suite_rule(full: Option<&str>, integration_gate: bool) -> String {
+    let named = full.map(|full| format!(" (`{full}`)")).unwrap_or_default();
+    if integration_gate {
+        return format!(
+            "For this item, do not run the full suite{named} unless the brief asks for it: \
+             it runs on the integration branch after merges, off this item's path."
+        );
+    }
+    format!(
+        "No integration gate tests this change's final tree, so nothing runs the full suite \
+         after you: run the repository's full checks{named} unless the brief or the \
+         repository's own policy limits them. Report any check you could not run, or were \
+         limited from running, as an unresolved gap, never as passed."
+    )
 }
 
 /// What a change for an integration branch adds: when the full suite still
@@ -144,20 +162,32 @@ mod tests {
     }
 
     #[test]
-    fn the_section_names_the_fast_check_and_forbids_the_full_one() {
+    fn the_section_names_the_fast_check_and_runs_the_full_one_without_a_gate() {
         let fast = FastCheck::default();
         let text = check_rules(&checks(Some("cargo test -p a"), Some("make ci")), fast);
         assert!(text.starts_with("\n## Checks\n"), "{text}");
         assert!(text.contains("fast check: `cargo test -p a`"), "{text}");
         assert!(
-            text.contains("do not run the full suite (`make ci`)"),
+            text.contains("run the repository's full checks (`make ci`)"),
             "{text}"
         );
+        assert!(text.contains("unresolved gap, never as passed"), "{text}");
+        assert!(!text.contains("do not run the full suite"), "{text}");
+        let gated = FastCheck {
+            integration: Some("next"),
+            ..fast
+        };
+        let deferred = check_rules(&checks(Some("cargo test -p a"), Some("make ci")), gated);
+        assert!(
+            deferred.contains("do not run the full suite (`make ci`)"),
+            "{deferred}"
+        );
+        assert!(!deferred.contains("unresolved gap"), "{deferred}");
         assert!(!text.contains("placeholders"), "{text}");
         assert!(!text.contains("Archon runs it again"), "{text}");
         let unnamed = check_rules(&checks(Some("make quick"), None), fast);
         assert!(
-            unnamed.contains("do not run the full suite unless the brief asks for it:"),
+            unnamed.contains("run the repository's full checks unless the brief"),
             "{unnamed}"
         );
     }

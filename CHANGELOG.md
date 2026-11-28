@@ -17,6 +17,11 @@
 
 ### Changed
 
+- The stage contract tells agents to defer the full test suite only when an
+  integration gate will test the final tree. Without one it says to run the
+  configured full checks (within any operator or repository limit) and report
+  any check not run as an unresolved gap, never as passed. Before, any
+  repository with checks was told the suite runs after integration.
 - The stage contract's deadline section reserves the window's last fifth (at
   least 10 minutes, never over half) for final verification, review and
   hand-off, and says time running out never makes unverified work pass. The

@@ -1034,6 +1034,7 @@ async fn every_revival_step_refused_on_its_login_holds_its_engine_under_any_code
         "invalid_transition",
         "not_found",
         "internal",
+        "unavailable",
     ];
     // (the step refused on the login, the dead agent's state, its code, text)
     let mut cases: Vec<(&str, &str, &str, &str)> = Vec::new();
@@ -1138,6 +1139,36 @@ async fn a_new_generation_refused_on_its_login_holds_its_own_engine_on_every_try
     assert_eq!(blockers.len(), 1, "one alert per outage: {blockers:?}");
     assert!(blockers[0].contains("`claude-code`"), "{blockers:?}");
     assert!(!blockers[0].contains("sk-ant"), "{blockers:?}");
+}
+
+/// An error no engine answered, though it reads like a refused login (here
+/// the status read before the create), holds no engine and posts no outage
+/// alert: only Aether's answer to a create names an engine.
+#[tokio::test]
+async fn a_new_generation_failing_before_its_create_holds_no_engine() {
+    const AUTH: &str = "provider_auth: claude-code refused; token=sk-ant-oat01-secret";
+    let harness = Harness::new().await;
+    harness.connect().await;
+    harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
+    agent_table(&harness, &[(ORCH, "failed")]);
+    harness
+        .fake
+        .script("wake", Scripted::refuse("invalid_transition", "no"));
+    harness.fake.script("cancel", Scripted::ok());
+    harness
+        .fake
+        .script("restart", Scripted::refuse("not_found", "no checkpoint"));
+    harness
+        .fake
+        .script("status", Scripted::refuse("internal", AUTH));
+
+    let revived = supervisor::ensure_orchestrator(&harness.ctx).await;
+    let error = revived.expect_err("the replacement fails").to_string();
+    assert!(!error.contains("sk-ant"), "redacted: {error}");
+    assert!(harness.fake.received_named("create_agent").is_empty());
+    assert!(!harness.ctx.engines.any_held(), "no engine answered");
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert!(blockers.is_empty(), "{blockers:?}");
 }
 
 /// An orchestrator Aether suspends on a refused login holds its engine

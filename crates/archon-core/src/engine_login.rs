@@ -163,9 +163,9 @@ pub fn redact(text: &str) -> String {
     out
 }
 
-/// An error Aether returned to an orchestrator wake, restart or revival,
-/// read once: every such error passes [`EngineRefusal::of`], so no caller
-/// matches or logs the provider's raw text itself.
+/// An error from making, waking or restarting the orchestrator, read once:
+/// [`EngineRefusal::of`] reads Aether's answer to the call that runs the
+/// engine, so no caller matches or logs the provider's raw text itself.
 #[derive(Debug)]
 pub struct EngineRefusal {
     /// The error with the text it carries redacted (see [`redact`]).
@@ -177,14 +177,17 @@ pub struct EngineRefusal {
 }
 
 impl EngineRefusal {
-    /// Read `error`: the text inside its variant is classified, since the
-    /// variant's own prefix (`invalid argument: `) would hide the engine's
-    /// words, and redacted.
+    /// Read `error`, Aether's answer to a wake, restart or create: the text
+    /// inside its variant is classified, since the variant's own prefix
+    /// (`invalid argument: `) or Aether's code (`unavailable: `) would hide
+    /// the engine's words, and redacted.
     pub fn of(error: ArchonError) -> Self {
+        let coded = matches!(error, ArchonError::Aether(_));
         let (error, text) = redact_error(error);
         let login = text.as_deref().is_some_and(|text| {
+            let message = if coded { past_code(text) } else { text };
             refused_login(AuthSignal::Failure {
-                error: text,
+                error: message,
                 structured: None,
             })
         });
@@ -202,9 +205,33 @@ impl EngineRefusal {
     }
 }
 
+/// An error no engine answered (a store, a status read, a briefing): redacted
+/// all the same, and never a login, whatever its words.
 impl From<ArchonError> for EngineRefusal {
     fn from(error: ArchonError) -> Self {
-        Self::of(error)
+        Self {
+            login: false,
+            ..Self::of(error)
+        }
+    }
+}
+
+impl From<EngineRefusal> for ArchonError {
+    fn from(refusal: EngineRefusal) -> Self {
+        refusal.error
+    }
+}
+
+/// `text` of an `Aether` error past the reply code Archon's client puts
+/// first (`unavailable: `, `internal: `); `provider_auth` is the kind itself.
+fn past_code(text: &str) -> &str {
+    let Some((code, rest)) = text.split_once(": ") else {
+        return text;
+    };
+    let is_code = !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    match is_code && code != PROVIDER_AUTH {
+        true => rest.trim_start(),
+        false => text,
     }
 }
 
@@ -408,6 +435,25 @@ mod tests {
         assert!(internal.login, "an Aether code before the kind");
         let store = EngineRefusal::of(ArchonError::Store("Failed to authenticate".into()));
         assert!(!store.login, "a store error is never the engine's");
+        for coded in [
+            "unavailable: provider_auth: claude-code refused the sign-in",
+            "unavailable: model error from claude-code/opus: Failed to authenticate. 401",
+            "incompatible: claude-code: Failed to authenticate",
+        ] {
+            let read = EngineRefusal::of(ArchonError::Aether(coded.into()));
+            assert!(read.login, "past any Aether code: {coded}");
+        }
+        let unanswered = EngineRefusal::from(ArchonError::Aether(
+            "internal: provider_auth: token=sk-ant-oat01-x9".into(),
+        ));
+        assert!(
+            !unanswered.login && !unanswered.held,
+            "no engine answered it"
+        );
+        assert!(
+            !unanswered.error.to_string().contains("sk-ant"),
+            "redacted too"
+        );
     }
 
     #[test]

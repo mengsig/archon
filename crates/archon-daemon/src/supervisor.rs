@@ -1023,17 +1023,6 @@ async fn held_on_refusal(
     Ok(refusal.error)
 }
 
-/// An error making a new generation, read and redacted. Its login refusal
-/// held the new generation's own provider already (see
-/// `create_orchestrator`), which may not be the dead agent's: none is held again.
-fn generation_refusal(error: ArchonError) -> EngineRefusal {
-    let read = EngineRefusal::of(error);
-    EngineRefusal {
-        held: read.login,
-        ..read
-    }
-}
-
 /// Hold the engine of `dead`, which failed on its engine's refused login
 /// (`provider_auth`, or an older Aether's wording), and tell the operator
 /// once per outage; any other end holds nothing.
@@ -1141,8 +1130,7 @@ async fn revive_now(
         "cancelled" => restart_or_replace(ctx, client, dead).await?,
         _ => {
             cancel_orphans(client, dead).await?;
-            let id = replace_generation(ctx, client).await;
-            (id.map_err(generation_refusal)?, Revival::Recreated)
+            (replace_generation(ctx, client).await?, Revival::Recreated)
         }
     };
     Ok(revived)
@@ -1158,8 +1146,7 @@ async fn restart_or_replace(
 ) -> Result<(AetherAgentId, Revival), EngineRefusal> {
     if economy::refresh_owed_by(ctx).await? {
         tracing::info!(%dead, "a refresh is unfinished; starting its fresh generation instead of a restart");
-        let id = replace_generation(ctx, client).await;
-        return Ok((id.map_err(generation_refusal)?, Revival::Recreated));
+        return Ok((replace_generation(ctx, client).await?, Revival::Recreated));
     }
     let refusal = match client.restart(dead).await.map_err(EngineRefusal::of) {
         Ok(successor) => {
@@ -1173,8 +1160,7 @@ async fn restart_or_replace(
         ArchonError::Invalid(_) | ArchonError::InvalidTransition(_) | ArchonError::NotFound(_) => {
             let error = &refusal.error;
             tracing::warn!(%dead, %error, "restart refused; creating a new orchestrator");
-            let id = replace_generation(ctx, client).await;
-            Ok((id.map_err(generation_refusal)?, Revival::Recreated))
+            Ok((replace_generation(ctx, client).await?, Revival::Recreated))
         }
         _ => Err(refusal),
     }
@@ -1274,7 +1260,7 @@ fn replace_if_changed(current: &mut Option<AetherAgentId>, id: &AetherAgentId) -
 async fn replace_generation(
     ctx: &DaemonContext,
     client: &AetherClient,
-) -> Result<AetherAgentId, ArchonError> {
+) -> Result<AetherAgentId, EngineRefusal> {
     advance_generation(ctx).await?;
     create_generation(ctx, client).await
 }
@@ -1317,7 +1303,7 @@ fn configured_settings(config: &Config) -> String {
 async fn create_generation(
     ctx: &DaemonContext,
     client: &AetherClient,
-) -> Result<AetherAgentId, ArchonError> {
+) -> Result<AetherAgentId, EngineRefusal> {
     let store = store_id(ctx).await?;
     let (model, landed) = match creation_model(ctx, client, &store).await? {
         Creating::On(model) => (model, None),
@@ -1645,7 +1631,7 @@ async fn create_orchestrator(
     client: &AetherClient,
     mut request: CreateAgent,
     frozen: FrozenSettings,
-) -> Result<archon_aether::wire::Agent, ArchonError> {
+) -> Result<archon_aether::wire::Agent, EngineRefusal> {
     assert_eq!(request.role, ORCHESTRATOR_ROLE);
     assert!(request.parent.is_none() && request.start);
     assert!(request.idempotency_key.is_some(), "a keyed creation");
@@ -1661,7 +1647,16 @@ async fn create_orchestrator(
     let provider = provider.expect("an orchestrator's request names its model");
     let agent = match client.create_agent(request).await {
         Ok(agent) => agent,
-        Err(error) => return Err(held_on_refusal(ctx, &provider, EngineRefusal::of(error)).await?),
+        Err(error) => {
+            let refusal = EngineRefusal::of(error);
+            let login = refusal.login;
+            let error = held_on_refusal(ctx, &provider, refusal).await?;
+            return Err(EngineRefusal {
+                error,
+                login,
+                held: login,
+            });
+        }
     };
     callers::record_delegation(ctx, &agent).await?;
     Ok(agent)

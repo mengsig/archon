@@ -26,6 +26,7 @@ pub(crate) async fn check(ctx: &DaemonContext) -> Result<(), ArchonError> {
         assert!(!engine.is_empty(), "a held engine has a name");
         match login_problem(ctx, &engine).await {
             Some(problem) => {
+                let problem = archon_core::engine_login::redact(&problem);
                 tracing::info!(%engine, %problem, "engine login still fails; probed again later");
                 ctx.engines.still_out(&engine, Instant::now());
             }
@@ -45,8 +46,8 @@ async fn login_problem(ctx: &DaemonContext, engine: &str) -> Option<String> {
 }
 
 /// Lift `engine`'s hold: its waiting spawns first get back the time they
-/// waited, then the hold ends and one `Outcome` tells the operator. A
-/// relapse's lift is silent: the outage's first lift said so already.
+/// waited, then the hold ends and one `Outcome` tells the operator how long
+/// the outage lasted; a relapse's counts from the outage's first failure.
 async fn lift(ctx: &DaemonContext, engine: &str) -> Result<(), ArchonError> {
     let Some(hold) = ctx.engines.holds().into_iter().find(|h| h.engine == engine) else {
         return Ok(());
@@ -57,10 +58,6 @@ async fn lift(ctx: &DaemonContext, engine: &str) -> Result<(), ArchonError> {
     ctx.engines.save(&mut *ctx.store.lock().await)?;
     assert!(!ctx.engines.is_held(engine), "the engine is free again");
     ctx.dispatch.notify_one();
-    if hold.relapse {
-        tracing::info!(%engine, waiting, "engine logs in again after a relapse");
-        return Ok(());
-    }
     let text = recovered_text(&hold, archon_core::now(), waiting);
     executor::notify(ctx, NotificationKind::Outcome, &text, None, None).await
 }

@@ -968,6 +968,32 @@ async fn an_orchestrator_failing_to_authenticate_alerts_once_and_holds_its_engin
     assert!(blockers[0].contains("claude /login"), "{blockers:?}");
 }
 
+/// A revival Aether refuses for the engine's refused login holds the engine
+/// with one alert, though the dead agent's own error named no login.
+#[tokio::test]
+async fn an_orchestrator_revival_refused_on_its_login_holds_its_engine() {
+    let harness = Harness::new().await;
+    harness.connect().await;
+    harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
+    agent_table(&harness, &[(ORCH, "failed")]);
+    let refused = "provider_auth: claude-code refused the sign-in; next probe 10:05";
+    harness.fake.script(
+        "wake",
+        Scripted::refuse("invalid_transition", "not wakeable"),
+    );
+    harness.fake.script("cancel", Scripted::ok());
+    harness
+        .fake
+        .script("restart", Scripted::refuse("internal", refused));
+
+    let revived = supervisor::ensure_orchestrator(&harness.ctx).await;
+    assert!(revived.is_err(), "the revival fails: {revived:?}");
+    assert!(harness.ctx.engines.is_held("claude-code"));
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert_eq!(blockers.len(), 1, "one alert per outage: {blockers:?}");
+    assert!(blockers[0].contains("claude /login"), "{blockers:?}");
+}
+
 /// An orchestrator Aether suspends on a refused login holds its engine
 /// with one alert; a suspension on a spent quota holds nothing.
 #[tokio::test]

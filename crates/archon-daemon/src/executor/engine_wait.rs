@@ -33,6 +33,7 @@ pub(super) async fn hold(
 /// was suspended on its login with `error`. The hold that starts an outage
 /// is announced with one `Blocker`; one already held, or a relapse right
 /// after the last hold lifted, is the same outage and is not announced again.
+/// `error` is redacted before it is kept, logged or shown.
 pub(crate) async fn report(
     ctx: &DaemonContext,
     engine: &str,
@@ -40,7 +41,8 @@ pub(crate) async fn report(
 ) -> Result<(), ArchonError> {
     assert!(!engine.is_empty(), "a model names its engine");
     assert!(!error.trim().is_empty(), "a login failure says what failed");
-    let Some(hold) = ctx.engines.report(engine, error, Instant::now()) else {
+    let error = archon_core::engine_login::redact(error);
+    let Some(hold) = ctx.engines.report(engine, &error, Instant::now()) else {
         return Ok(());
     };
     ctx.engines.save(&mut *ctx.store.lock().await)?;

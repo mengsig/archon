@@ -7,7 +7,6 @@ use archon_aether::AetherEvent;
 use archon_aether::events::{EventKind, UsageTotals};
 use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherQuestionRef, AetherRunId};
-use archon_core::engine_login::AuthSignal;
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::run::{StageOutcome, StageRun};
@@ -92,9 +91,6 @@ async fn auth_suspended(
     agent: &AetherAgentId,
     reason: &str,
 ) -> Result<(), ArchonError> {
-    if !archon_core::engine_login::refused_login(AuthSignal::BlockedEvent(reason)) {
-        return Ok(());
-    }
     let stage = ctx.store.lock().await.stage_run_by_agent(agent)?;
     let Some(stage) = stage.filter(|stage| !stage.state.is_terminal()) else {
         return Ok(());
@@ -104,9 +100,13 @@ async fn auth_suspended(
         Some(agent),
         "the stage's own agent"
     );
+    if !crate::supervisor::suspended_on_login(ctx, agent, reason).await? {
+        return Ok(());
+    }
     let engine = stage.current_choice().model.provider.clone();
-    tracing::warn!(stage = %stage.id, %engine, %reason, "stage agent suspended on its login");
-    executor::engine_wait::report(ctx, &engine, reason).await
+    tracing::warn!(stage = %stage.id, %engine, "stage agent suspended on its login");
+    let error = crate::supervisor::suspension_text(reason);
+    executor::engine_wait::report(ctx, &engine, error).await
 }
 
 /// Inbox items of agents that work for an item are watched until taken.

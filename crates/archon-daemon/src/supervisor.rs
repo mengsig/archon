@@ -976,6 +976,13 @@ async fn revive(
         Ok(revived) => revived,
         Err(error) => {
             let provider = &dead.model.provider;
+            let text = error.to_string();
+            if refused_login(AuthSignal::Failure {
+                error: &text,
+                structured: None,
+            }) {
+                crate::executor::engine_wait::report(ctx, provider, &text).await?;
+            }
             return Err(revival::failed(ctx, backoff, now, provider, error).await?);
         }
     };
@@ -1013,7 +1020,7 @@ async fn held_on_login(ctx: &DaemonContext, dead: &Agent) -> Result<(), ArchonEr
     }
     let provider = &dead.model.provider;
     assert!(!provider.is_empty(), "an agent's model names its provider");
-    tracing::warn!(agent = %dead.id, %provider, %error, "the orchestrator failed on its login");
+    tracing::warn!(agent = %dead.id, %provider, "the orchestrator failed on its login");
     crate::executor::engine_wait::report(ctx, provider, error).await
 }
 
@@ -1030,15 +1037,49 @@ pub(crate) async fn auth_suspended(
         &suspended.id, agent,
         "Aether answers for the agent asked about"
     );
-    let status_reason = suspended.status.get("reason");
-    let refused = refused_login(AuthSignal::BlockedEvent(reason))
-        || status_reason.is_some_and(|r| refused_login(AuthSignal::BlockReason(r)));
-    if !refused {
+    if !refused_login(AuthSignal::BlockedEvent(reason)) && !blocked_on_login(&suspended) {
         return Ok(());
     }
     let provider = &suspended.model.provider;
-    tracing::warn!(%agent, %provider, %reason, "the orchestrator is suspended on its login");
-    crate::executor::engine_wait::report(ctx, provider, reason).await
+    tracing::warn!(%agent, %provider, "the orchestrator is suspended on its login");
+    crate::executor::engine_wait::report(ctx, provider, suspension_text(reason)).await
+}
+
+/// Whether `agent`, blocked for `reason`, is suspended on its engine's
+/// refused login: by the event's reason line, else, for an exhaustion or no
+/// line at all, by its status's reason (one Aether read, not one per wait).
+pub(crate) async fn suspended_on_login(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    reason: &str,
+) -> Result<bool, ArchonError> {
+    if refused_login(AuthSignal::BlockedEvent(reason)) {
+        return Ok(true);
+    }
+    let line = reason.trim_start().to_ascii_lowercase();
+    if !line.is_empty() && !line.starts_with("exhausted") {
+        return Ok(false);
+    }
+    let blocked = ctx.aether.client()?.get_agent(agent).await?;
+    assert_eq!(
+        &blocked.id, agent,
+        "Aether answers for the agent asked about"
+    );
+    Ok(blocked_on_login(&blocked))
+}
+
+fn blocked_on_login(agent: &Agent) -> bool {
+    let reason = agent.status.get("reason");
+    reason.is_some_and(|r| refused_login(AuthSignal::BlockReason(r)))
+}
+
+/// What a login suspension blocked for `reason` reads as; an event with no
+/// reason line still says what it was.
+pub(crate) fn suspension_text(reason: &str) -> &str {
+    match reason.trim().is_empty() {
+        true => "provider_auth: Aether suspended the agent on its login",
+        false => reason,
+    }
 }
 
 /// Bring `dead` back the way its `state` allows.

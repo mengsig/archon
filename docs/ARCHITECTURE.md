@@ -2202,8 +2202,11 @@ once with Aether's `wake_agent`; one Aether refuses gets a fresh agent. A
 hold that starts again within 10 minutes of a lift (the probe found the
 login, yet the woken agents failed on it again, as in a provider-side
 outage) is a relapse: it keeps the longer wait and the outage's start and
-reminder clock, and posts no new `Blocker`, nor an `Outcome` when it lifts.
-A slot's agent is woken at most 144 times so. `archon status` and
+reminder clock, and posts no new `Blocker`; its lift posts an `Outcome`
+counted from the outage's start. A slot's agent is woken so without limit,
+paced by the probes, and also after a deadline wake: the item waits, never
+fails. The error shown and logged is redacted of token-like words.
+`archon status` and
 `queue_status` show each held engine. The holds are kept in
 `kv.engine_login_holds`, so a restart holds the same engines again, with no
 new `Blocker`, and probes them a minute later.

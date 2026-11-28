@@ -16,6 +16,7 @@ use archon_core::queue::QueueState;
 use archon_core::run::{StageOutcome, StageState};
 use archon_daemon::pump;
 use common::Harness;
+use serde_json::json;
 
 const ENGINE: &str = "claude-code";
 const LOGIN: &str = "model error from claude-code/claude-sonnet-5: Auth: OAuth token has expired";
@@ -316,11 +317,8 @@ async fn a_provider_auth_task_failure_fails_no_item_alerts_once_and_resumes_afte
         .iter()
         .filter(|o| o.contains("logs in again after"))
         .collect();
-    assert_eq!(
-        recovered.len(),
-        1,
-        "a relapse is no second outage: {outcomes:?}"
-    );
+    // The relapse's lift tells the outage's end again, counted from its start.
+    assert_eq!(recovered.len(), 2, "one per lift: {outcomes:?}");
 }
 
 #[tokio::test]
@@ -360,6 +358,17 @@ async fn a_stages_own_failure_naming_authentication_holds_no_engine() {
     assert!(h.backend.login_probes().is_empty());
 }
 
+/// Script Aether's next `get_agent` of `stage`'s agent as blocked for `reason`.
+fn blocked_as(h: &Harness, stage: &archon_core::run::StageRun, reason: serde_json::Value) {
+    let id = stage.aether_agent.as_ref().expect("an agent").to_string();
+    let mut agent = archon_aether::fake::agent(&id, None);
+    agent["status"] = json!({"state": "blocked", "reason": reason});
+    h.catalog_server.script(
+        "get_agent",
+        archon_aether::fake::Scripted::reply("agent", agent),
+    );
+}
+
 #[tokio::test]
 async fn a_stage_agent_suspended_on_its_login_keeps_its_stage_and_alerts_once() {
     let h = Harness::new().await;
@@ -370,21 +379,37 @@ async fn a_stage_agent_suspended_on_its_login_keeps_its_stage_and_alerts_once() 
     assert_eq!(running.len(), 2, "both items run");
     h.backend
         .log_out(ENGINE, "claude-code: Failed to authenticate");
-    let reason = "provider_auth: claude-code refused the sign-in; next probe 10:05";
-    for stage in &running {
-        let blocked = EventKind::AgentBlocked {
-            reason: reason.into(),
-        };
-        pump::handle_fleet_event(&h.ctx, &event_of(stage, blocked))
-            .await
-            .expect("handled");
-    }
     let quota = EventKind::AgentBlocked {
         reason: "exhausted: codex usage_limit; next probe 10:05".into(),
     };
+    blocked_as(
+        &h,
+        &running[0],
+        json!({"block": "exhausted", "class": "usage_limit"}),
+    );
     pump::handle_fleet_event(&h.ctx, &event_of(&running[0], quota))
         .await
         .unwrap();
+    assert!(!h.ctx.engines.any_held(), "a quota block holds no engine");
+    // Aether's reason line, then a bare event whose agent's status names it.
+    let reason = "provider_auth: claude-code refused the sign-in; next probe 10:05";
+    let blocked = EventKind::AgentBlocked {
+        reason: reason.into(),
+    };
+    pump::handle_fleet_event(&h.ctx, &event_of(&running[1], blocked))
+        .await
+        .expect("handled");
+    blocked_as(
+        &h,
+        &running[0],
+        json!({"block": "exhausted", "class": "credentials"}),
+    );
+    let bare = EventKind::AgentBlocked {
+        reason: String::new(),
+    };
+    pump::handle_fleet_event(&h.ctx, &event_of(&running[0], bare))
+        .await
+        .expect("handled");
     h.dispatch().await;
 
     assert!(h.ctx.engines.is_held(ENGINE) && !h.ctx.engines.is_held("codex"));

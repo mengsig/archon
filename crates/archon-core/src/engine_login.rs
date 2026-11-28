@@ -28,8 +28,14 @@ pub fn is_login_failure(error: &str) -> bool {
 /// task's `structured` field or an agent's suspension.
 pub const PROVIDER_AUTH: &str = "provider_auth";
 
-/// What an older Aether, which names no kind, says of Claude Code's refused login.
+/// What an older Aether, which names no kind, says of Claude Code's refused
+/// login: the text leads with it, or it comes with Claude's `. API Error`.
 const AUTH_FALLBACK_TEXT: &str = "Failed to authenticate";
+const AUTH_FALLBACK_API: &str = "Failed to authenticate. API Error";
+
+/// A word with a run of this many letters and digits, both, may be a secret:
+/// an OAuth or API token, or a `Bearer` value; a model id has short runs.
+const SECRET_RUN: usize = 16;
 
 /// What Aether reported that may name an engine's refused login.
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +67,9 @@ pub fn refused_login(signal: AuthSignal<'_>) -> bool {
             let lead = error.trim_start();
             let own = lead.starts_with(StageOutcome::BLOCKED_PREFIX)
                 || lead.starts_with(StageOutcome::ESCALATE_PREFIX);
-            !own && (error.contains(PROVIDER_AUTH) || error.contains(AUTH_FALLBACK_TEXT))
+            let fallback =
+                lead.starts_with(AUTH_FALLBACK_TEXT) || error.contains(AUTH_FALLBACK_API);
+            !own && (error.contains(PROVIDER_AUTH) || fallback)
         }
         AuthSignal::BlockedEvent(reason) => {
             let lower = reason.to_ascii_lowercase();
@@ -89,6 +97,40 @@ fn names_provider_auth(value: &serde_json::Value) -> bool {
             .iter()
             .filter_map(|key| value.get(key))
             .any(kind_of)
+}
+
+/// `text` with every word that may be a secret replaced by `[redacted]`, so
+/// an engine's error can be logged and shown to the operator.
+pub fn redact(text: &str) -> String {
+    let is_token_char = |c: char| c.is_ascii_alphanumeric() || "-_.=/+".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        let secret = word.starts_with("sk-") || has_secret_run(word);
+        out.push_str(if secret { "[redacted]" } else { word.as_str() });
+        word.clear();
+    };
+    for c in text.chars() {
+        if is_token_char(c) {
+            word.push(c);
+            continue;
+        }
+        flush(&mut word, &mut out);
+        out.push(c);
+    }
+    flush(&mut word, &mut out);
+    assert!(word.is_empty(), "every word is written out");
+    assert!(!out.contains("sk-ant-"), "no Anthropic key survives");
+    out
+}
+
+/// Whether `word` has a run of [`SECRET_RUN`] letters and digits mixing both.
+fn has_secret_run(word: &str) -> bool {
+    word.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+        run.len() >= SECRET_RUN
+            && run.chars().any(|c| c.is_ascii_digit())
+            && run.chars().any(|c| c.is_ascii_alphabetic())
+    })
 }
 
 /// The outcome of a stage task Aether reports failed with `error` and
@@ -127,7 +169,7 @@ mod tests {
         // a blocked agent's reason line and its row's class.
         let aether = json!({"kind": "provider_auth", "provider": "claude-code", "class": "auth"});
         let refused = "provider_auth: claude-code refused the sign-in; next probe 10:05";
-        let table: [(AuthSignal<'_>, bool); 16] = [
+        let table: [(AuthSignal<'_>, bool); 18] = [
             (
                 failure("model error from claude-code: Auth: 401", Some(&aether)),
                 true,
@@ -141,6 +183,14 @@ mod tests {
                 true,
             ),
             (failure("BLOCKED: gh Failed to authenticate", None), false),
+            (failure("Failed to authenticate", None), true),
+            (
+                failure(
+                    "integration test failed: Failed to authenticate to the db",
+                    None,
+                ),
+                false,
+            ),
             (failure("ESCALATE: provider_auth is broken", None), false),
             (failure("tests failed", Some(&other)), false),
             (failure("tests failed", None), false),
@@ -166,6 +216,23 @@ mod tests {
         assert!(!refused_login(AuthSignal::BlockedEvent(
             "waiting for task tsk_1"
         )));
+    }
+
+    #[test]
+    fn redact_hides_what_may_be_a_token_and_keeps_the_words() {
+        let error = "Failed to authenticate. API Error: 401 Bearer sk-ant-oat01-AbC9xYz \
+                     token=eyJhbGciOiJIUzI1NiJ9abc123 for claude-code/opus-5-5";
+        let shown = redact(error);
+        assert!(
+            !shown.contains("sk-ant") && !shown.contains("eyJhbG"),
+            "{shown}"
+        );
+        assert!(shown.starts_with("Failed to authenticate. API Error: 401 Bearer [redacted]"));
+        assert!(shown.ends_with("for claude-code/opus-5-5"), "{shown}");
+        assert_eq!(
+            redact("provider_auth: claude-code refused"),
+            "provider_auth: claude-code refused"
+        );
     }
 
     #[test]

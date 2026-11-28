@@ -80,9 +80,9 @@ pub struct RefreshTried {
     pub told: bool,
 }
 
-/// A [`RefreshTried`] as `kv` keeps it. A record without `told` was kept by
-/// a build that announced the [`REFRESH_TRIES`]-th failed try, or one that
-/// says nothing of it: such a record was told once that try failed.
+/// A [`RefreshTried`] as `kv` keeps it. A build before `told` announced only
+/// right after saving the [`REFRESH_TRIES`]-th failed try, and never again,
+/// even had that post failed: such a record reads as told once that try failed.
 #[derive(Deserialize)]
 struct StoredRefreshTried {
     generation: u64,

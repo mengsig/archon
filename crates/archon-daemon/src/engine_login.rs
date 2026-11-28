@@ -217,16 +217,24 @@ impl EngineLoginWatch {
         Ok(Some(serde_json::to_string(&stored)?))
     }
 
-    /// End `engine`'s claim: `told` when its `Blocker` and record were
+    /// End `engine`'s claim: `told_at` when its `Blocker` and record were
     /// written, else its outage is owed again. Call it holding the store, so
-    /// no save comes between that write and this.
-    pub fn end_claim(&self, engine: &str, told: bool) {
+    /// no save comes between that write and this. A hold lifted meanwhile is
+    /// marked told too, so a relapse goes on with its told outage.
+    pub fn end_claim(&self, engine: &str, told_at: Option<Instant>) {
         let mut state = self.lock();
         let claimed = state.announcing.remove(engine);
         assert!(claimed, "only a claimed outage ends its claim");
-        if let (true, Some(hold)) = (told, state.held.get_mut(engine)) {
-            hold.announced = true;
-        }
+        let Some(now) = told_at else {
+            return;
+        };
+        let WatchState { held, lifted, .. } = &mut *state;
+        let told = held
+            .get_mut(engine)
+            .or_else(|| lifted.get_mut(engine).map(|(_, hold)| hold));
+        let hold = told.expect("a claimed outage is held or lifted");
+        hold.announced = true;
+        hold.alerted_at = now;
     }
 
     /// Whether `engine` is held now.
@@ -396,7 +404,7 @@ mod tests {
         let restored = EngineLoginWatch::system();
         assert_eq!(restored.restore(&mut store, now).unwrap(), 1);
         assert!(restored.to_announce().is_some(), "owed after a restart");
-        watch.end_claim("claude-code", false);
+        watch.end_claim("claude-code", None);
         assert!(
             watch.remind(now + REMINDER).is_empty(),
             "no reminder of the untold"
@@ -404,7 +412,7 @@ mod tests {
         assert!(watch.to_announce().is_some(), "owed after a failed post");
         let record = watch.record_told("claude-code").unwrap().expect("held");
         store.kv_set(HOLDS_KEY, &record).unwrap();
-        watch.end_claim("claude-code", true);
+        watch.end_claim("claude-code", Some(now));
         assert!(watch.to_announce().is_none(), "told once");
         let restored = EngineLoginWatch::system();
         assert_eq!(restored.restore(&mut store, now).unwrap(), 1);
@@ -414,7 +422,7 @@ mod tests {
         watch.to_announce().expect("codex is owed");
         watch.lift("codex", now);
         assert!(watch.record_told("codex").unwrap().is_none(), "lifted");
-        watch.end_claim("codex", false);
+        watch.end_claim("codex", None);
         let older = r#"{"codex":{"error":"x","held_at":"2026-11-28T00:00:00Z"}}"#;
         store.kv_set(HOLDS_KEY, older).unwrap();
         let restored = EngineLoginWatch::system();
@@ -428,7 +436,7 @@ mod tests {
         let start = Instant::now();
         watch.report("claude-code", LOGIN, start);
         watch.to_announce().expect("its first alert is owed");
-        watch.end_claim("claude-code", true);
+        watch.end_claim("claude-code", Some(start));
         assert!(
             watch.remind(start + REMINDER / 2).is_empty(),
             "told at the start"
@@ -437,5 +445,33 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert!(watch.remind(start + REMINDER).is_empty(), "once per period");
         assert_eq!(watch.remind(start + 2 * REMINDER).len(), 1);
+    }
+
+    #[test]
+    fn a_first_alert_posted_late_restarts_the_reminder_clock() {
+        let watch = EngineLoginWatch::system();
+        let start = Instant::now();
+        watch.report("claude-code", LOGIN, start);
+        watch.to_announce().expect("its first alert is owed");
+        let posted = start + 3 * REMINDER;
+        watch.end_claim("claude-code", Some(posted));
+        assert!(watch.remind(posted).is_empty(), "just told");
+        assert!(watch.remind(posted + REMINDER / 2).is_empty());
+        assert_eq!(watch.remind(posted + REMINDER).len(), 1);
+    }
+
+    #[test]
+    fn an_outage_told_while_it_lifted_stays_told_through_a_relapse() {
+        let watch = EngineLoginWatch::system();
+        let now = Instant::now();
+        watch.report("claude-code", LOGIN, now);
+        watch.to_announce().expect("owed");
+        assert!(watch.record_told("claude-code").unwrap().is_some());
+        // The dispatcher lifts between the claimant's write and its end.
+        watch.lift("claude-code", now).expect("held");
+        watch.end_claim("claude-code", Some(now));
+        let relapse = watch.report("claude-code", LOGIN, now).expect("held");
+        assert!(relapse.relapse && relapse.announced, "{relapse:?}");
+        assert!(watch.to_announce().is_none(), "one alert per outage");
     }
 }

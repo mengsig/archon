@@ -80,8 +80,8 @@ async fn post_blocker(ctx: &DaemonContext, hold: &EngineHold) -> Result<(), Arch
         Ok(None) => Ok(None),
         Err(error) => Err(error),
     };
-    ctx.engines
-        .end_claim(&hold.engine, matches!(written, Ok(Some(_))));
+    let told_at = matches!(written, Ok(Some(_))).then(Instant::now);
+    ctx.engines.end_claim(&hold.engine, told_at);
     drop(store);
     if let Some(item) = written? {
         crate::feed::publish(ctx, vec![item]);

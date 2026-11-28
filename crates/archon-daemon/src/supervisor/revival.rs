@@ -48,8 +48,10 @@ pub struct Backoff {
     pub told: bool,
 }
 
-/// A [`Backoff`] as `kv` keeps it. A record from before `told` was kept by
-/// a build that told every streak reaching [`REVIVALS_BEFORE_BLOCKER`].
+/// A [`Backoff`] as `kv` keeps it. A build before `told` posted the streak's
+/// one `Blocker` right after saving the record that reached
+/// [`REVIVALS_BEFORE_BLOCKER`], and never again, even had that post failed;
+/// reading such a record as told keeps exactly what that build would do.
 #[derive(Deserialize)]
 struct StoredBackoff {
     revivals: u32,

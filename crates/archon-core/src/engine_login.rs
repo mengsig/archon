@@ -181,7 +181,7 @@ fn engine_detail(body: &str) -> Option<(Option<&str>, &str)> {
 fn is_class_word(head: &str) -> bool {
     let mut chars = head.chars();
     let capital = chars.next().is_some_and(|c| c.is_ascii_uppercase());
-    capital && chars.all(|c| c.is_ascii_alphanumeric())
+    capital && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Whether `message` starts with `word` as a whole phrase: what follows is
@@ -221,10 +221,13 @@ pub fn redact(text: &str) -> String {
             continue;
         }
         if !word.is_empty() {
-            let named = key == SecretKey::Named && (assigned || !is_prose_word(&word));
-            let after_key = key == SecretKey::Bearer || named;
+            let prose = key == SecretKey::Named && !assigned && is_prose_word(&word);
+            let after_key = key != SecretKey::None && !prose;
             let secret = after_key || word.starts_with("sk-") || has_secret_run(&word);
-            key = SecretKey::of(&word);
+            key = match SecretKey::of(&word) {
+                SecretKey::None if prose && !word.ends_with('.') => key,
+                next => next,
+            };
             assigned = false;
             out.push_str(if secret { "[redacted]" } else { word.as_str() });
             word.clear();
@@ -348,13 +351,56 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "-_./+".contains(c)
 }
 
-/// Words an engine's prose puts right after a key such as `token` ("token
-/// has expired", "API key · Please run /login"). Only these are kept there.
-const PROSE_AFTER_KEY: [&str; 38] = [
-    "a", "an", "and", "are", "be", "been", "can", "cannot", "could", "does", "expired", "expires",
-    "for", "from", "has", "have", "in", "invalid", "is", "may", "missing", "must", "needs", "not",
-    "of", "on", "or", "please", "provided", "refresh", "rejected", "required", "revoked", "the",
-    "to", "was", "were", "with",
+/// Words an engine's prose puts after a key such as `token` ("token has
+/// expired", "API key · Please run /login"). Only these are kept there, and
+/// the key's value may still follow them, up to a sentence's end.
+const PROSE_AFTER_KEY: [&str; 46] = [
+    "/login",
+    "a",
+    "account",
+    "an",
+    "and",
+    "are",
+    "be",
+    "been",
+    "can",
+    "cannot",
+    "could",
+    "does",
+    "existing",
+    "expired",
+    "expires",
+    "for",
+    "from",
+    "has",
+    "have",
+    "in",
+    "invalid",
+    "is",
+    "may",
+    "missing",
+    "must",
+    "needs",
+    "new",
+    "not",
+    "of",
+    "on",
+    "or",
+    "please",
+    "provided",
+    "refresh",
+    "refreshed",
+    "rejected",
+    "required",
+    "revoked",
+    "run",
+    "the",
+    "this",
+    "to",
+    "was",
+    "were",
+    "with",
+    "your",
 ];
 
 /// Whether `word`, after a key such as `token` with no `=` or `:`, is one of
@@ -523,6 +569,10 @@ mod tests {
             ),
             ("model error from p/m: Auth2: Failed to authenticate", false),
             (
+                "model error from p/m: New_Class: OAuth session expired",
+                false,
+            ),
+            (
                 "model error from claude code: Failed to authenticate",
                 false,
             ),
@@ -663,8 +713,13 @@ mod tests {
         assert_eq!(redact("OAuth token has expired"), "OAuth token has expired");
         let prose = "Invalid API key · Please run /login";
         assert_eq!(redact(prose), prose, "prose after a key is kept");
-        let kept_prose = "OAuth token for this account could not be refreshed";
-        assert_eq!(redact(kept_prose), kept_prose);
+        for kept_prose in [
+            "OAuth token for this account could not be refreshed",
+            "OAuth token has expired. Please obtain a new token or refresh your existing token.",
+            "OAuth token has expired. Hello there",
+        ] {
+            assert_eq!(redact(kept_prose), kept_prose);
+        }
         for value in [
             "the token abcdefghijklmnop was refused",
             "token 0123456789",
@@ -672,6 +727,9 @@ mod tests {
             "key AbCdEf.",
             "token hunter",
             "password swordfish",
+            "password is swordfish",
+            "the token is hunter",
+            "API key for this account is Zm9vYmFy",
         ] {
             let shown = redact(value);
             let kept = [

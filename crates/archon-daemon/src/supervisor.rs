@@ -1021,6 +1021,16 @@ async fn held_on_refusal(
     Ok(refusal.error)
 }
 
+/// An error making a new generation, read and redacted. Its login refusal
+/// held the new generation's own provider already (see
+/// `create_orchestrator`), which may not be the dead agent's: none is held again.
+fn generation_refusal(error: ArchonError) -> EngineRefusal {
+    EngineRefusal {
+        login: false,
+        ..EngineRefusal::of(error)
+    }
+}
+
 /// Hold the engine of `dead`, which failed on its engine's refused login
 /// (`provider_auth`, or an older Aether's wording), and tell the operator
 /// once per outage; any other end holds nothing.
@@ -1128,7 +1138,8 @@ async fn revive_now(
         "cancelled" => restart_or_replace(ctx, client, dead).await?,
         _ => {
             cancel_orphans(client, dead).await?;
-            (replace_generation(ctx, client).await?, Revival::Recreated)
+            let id = replace_generation(ctx, client).await;
+            (id.map_err(generation_refusal)?, Revival::Recreated)
         }
     };
     Ok(revived)
@@ -1144,7 +1155,8 @@ async fn restart_or_replace(
 ) -> Result<(AetherAgentId, Revival), EngineRefusal> {
     if economy::refresh_owed_by(ctx).await? {
         tracing::info!(%dead, "a refresh is unfinished; starting its fresh generation instead of a restart");
-        return Ok((replace_generation(ctx, client).await?, Revival::Recreated));
+        let id = replace_generation(ctx, client).await;
+        return Ok((id.map_err(generation_refusal)?, Revival::Recreated));
     }
     let refusal = match client.restart(dead).await.map_err(EngineRefusal::of) {
         Ok(successor) => {
@@ -1158,7 +1170,8 @@ async fn restart_or_replace(
         ArchonError::Invalid(_) | ArchonError::InvalidTransition(_) | ArchonError::NotFound(_) => {
             let error = &refusal.error;
             tracing::warn!(%dead, %error, "restart refused; creating a new orchestrator");
-            Ok((replace_generation(ctx, client).await?, Revival::Recreated))
+            let id = replace_generation(ctx, client).await;
+            Ok((id.map_err(generation_refusal)?, Revival::Recreated))
         }
         _ => Err(refusal),
     }
@@ -1641,7 +1654,12 @@ async fn create_orchestrator(
         let scope = request.scope.as_mut().expect("an orchestrator scope");
         scope.labels.insert(CREATION_LABEL.to_owned(), key);
     }
-    let agent = client.create_agent(request).await?;
+    let provider = request.model.as_ref().map(|m| m.provider.clone());
+    let provider = provider.expect("an orchestrator's request names its model");
+    let agent = match client.create_agent(request).await {
+        Ok(agent) => agent,
+        Err(error) => return Err(held_on_refusal(ctx, &provider, EngineRefusal::of(error)).await?),
+    };
     callers::record_delegation(ctx, &agent).await?;
     Ok(agent)
 }

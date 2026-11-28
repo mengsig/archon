@@ -1081,6 +1081,56 @@ async fn every_revival_step_refused_on_its_login_holds_its_engine_under_any_code
     }
 }
 
+/// A new generation is made on the configured model, not the dead agent's:
+/// its refused login holds that engine alone. Its next try, with no stored
+/// agent left, creates afresh and is read the same way: no second alert.
+#[tokio::test]
+async fn a_new_generation_refused_on_its_login_holds_its_own_engine_on_every_try() {
+    const AUTH: &str = "provider_auth: claude-code refused; token=sk-ant-oat01-secret";
+    let harness = Harness::new().await;
+    harness.connect().await;
+    harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
+    assert_eq!(
+        harness.ctx.config.orchestrator.model.provider,
+        "claude-code"
+    );
+    failing_orchestrator_with(&harness, "codex", "engine died");
+    harness
+        .fake
+        .script("wake", Scripted::refuse("invalid_transition", "no"));
+    harness.fake.script("cancel", Scripted::ok());
+    harness
+        .fake
+        .script("restart", Scripted::refuse("not_found", "no checkpoint"));
+    for _ in 0..2 {
+        harness
+            .fake
+            .script("create_agent", Scripted::refuse("internal", AUTH));
+    }
+
+    let first = supervisor::ensure_orchestrator(&harness.ctx).await;
+    let first = first.expect_err("the replacement is refused").to_string();
+    assert!(!first.contains("sk-ant"), "redacted: {first}");
+    assert!(
+        harness.ctx.engines.is_held("claude-code"),
+        "the creation's engine"
+    );
+    assert!(
+        !harness.ctx.engines.is_held("codex"),
+        "not the dead agent's"
+    );
+    assert_eq!(harness.kv(keys::ORCHESTRATOR_AGENT).await, None);
+    let again = supervisor::ensure_orchestrator(&harness.ctx).await;
+    let again = again.expect_err("refused again").to_string();
+    assert!(!again.contains("sk-ant"), "redacted: {again}");
+    assert_eq!(harness.fake.received_named("create_agent").len(), 2);
+    assert!(!harness.ctx.engines.is_held("codex"));
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert_eq!(blockers.len(), 1, "one alert per outage: {blockers:?}");
+    assert!(blockers[0].contains("`claude-code`"), "{blockers:?}");
+    assert!(!blockers[0].contains("sk-ant"), "{blockers:?}");
+}
+
 /// An orchestrator Aether suspends on a refused login holds its engine
 /// with one alert; a suspension on a spent quota holds nothing.
 #[tokio::test]

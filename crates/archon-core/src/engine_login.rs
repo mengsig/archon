@@ -29,6 +29,10 @@ pub fn is_login_failure(error: &str) -> bool {
 /// task's `structured` field or an agent's suspension.
 pub const PROVIDER_AUTH: &str = "provider_auth";
 
+/// What Archon's Aether client puts before the message of an error reply it
+/// maps to `Invalid`, `InvalidTransition` or `NotFound`.
+const AETHER_WRAPPER: &str = "aether: ";
+
 /// What an older Aether, which names no kind, says of Claude Code's refused login.
 const AUTH_FALLBACK_TEXT: &str = "Failed to authenticate";
 
@@ -86,12 +90,11 @@ pub fn refused_login(signal: AuthSignal<'_>) -> bool {
     }
 }
 
-/// `error` past the engine's and Aether's own prefixes, as `aether: `,
-/// `claude-code: ` or `model error from claude-code/opus: `; a sentence
-/// before a colon is kept.
+/// `error` past the engine's own prefixes, as `claude-code: ` or
+/// `model error from claude-code/opus: `; a sentence before a colon is kept.
 fn engine_message(error: &str) -> &str {
     let mut message = error;
-    for _ in 0..3 {
+    for _ in 0..2 {
         let Some((head, rest)) = message.split_once(": ") else {
             break;
         };
@@ -178,7 +181,7 @@ impl EngineRefusal {
         let (error, text) = redact_error(error);
         let login = text.as_deref().is_some_and(|text| {
             refused_login(AuthSignal::Failure {
-                error: text,
+                error: text.strip_prefix(AETHER_WRAPPER).unwrap_or(text),
                 structured: None,
             })
         });
@@ -290,7 +293,7 @@ mod tests {
         // a blocked agent's reason line and its row's class.
         let aether = json!({"kind": "provider_auth", "provider": "claude-code", "class": "auth"});
         let refused = "provider_auth: claude-code refused the sign-in; next probe 10:05";
-        let table: [(AuthSignal<'_>, bool); 22] = [
+        let table: [(AuthSignal<'_>, bool); 23] = [
             (
                 failure("model error from claude-code: Auth: 401", Some(&aether)),
                 true,
@@ -323,6 +326,13 @@ mod tests {
                 false,
             ),
             (failure("ESCALATE: provider_auth is broken", None), false),
+            (
+                failure(
+                    "tests: integration: postgres: Failed to authenticate. 401",
+                    None,
+                ),
+                false,
+            ),
             (failure("tests failed", Some(&other)), false),
             (failure("tests failed", None), false),
             (

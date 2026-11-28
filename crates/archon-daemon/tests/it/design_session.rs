@@ -2853,11 +2853,11 @@ async fn a_dropped_note_is_told_as_archons_note() {
     );
 }
 
-/// Deliveries an archond before `archon` was kept left owed keep their
-/// provenance after the upgrade: the operator's note is relayed as theirs,
-/// Archon's preview notice goes as its note.
+/// A delivery an archond before `archon` was kept left owed names no author:
+/// after the upgrade even the operator's note goes as Archon's note, marked as
+/// of unknown provenance, never relayed with the operator's authority.
 #[tokio::test]
-async fn deliveries_owed_before_the_upgrade_keep_who_wrote_them() {
+async fn a_delivery_owed_before_the_upgrade_goes_as_archons_note() {
     let f = Fixture::new().await;
     f.h.backend
         .fail_next_message(ArchonError::Unavailable("offline".into()));
@@ -2866,14 +2866,12 @@ async fn deliveries_owed_before_the_upgrade_keep_who_wrote_them() {
     let raw = f.h.kv(&key).await.expect("the note is owed");
     let mut owed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
     assert_eq!(owed.len(), 1, "{owed:?}");
-    let mut notice = owed[0].clone();
-    notice["key"] = format!("design:{}:preview:1700000000000", f.session).into();
-    notice["text"] = "The registered preview server is unreachable.".into();
-    owed.push(notice);
-    for entry in &mut owed {
-        let fields = entry.as_object_mut().unwrap();
-        assert!(fields.remove("archon").is_some(), "provenance is recorded");
-    }
+    let fields = owed[0].as_object_mut().unwrap();
+    assert_eq!(
+        fields.remove("archon"),
+        Some(false.into()),
+        "the operator's note"
+    );
     let legacy = serde_json::to_string(&owed).unwrap();
     f.h.ctx.store.lock().await.kv_set(&key, &legacy).unwrap();
 
@@ -2885,19 +2883,18 @@ async fn deliveries_owed_before_the_upgrade_keep_who_wrote_them() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     sweep.abort();
-    assert_eq!(f.h.kv(&key).await, None, "both were delivered");
+    assert_eq!(f.h.kv(&key).await, None, "it was delivered");
     let relayed = f.h.backend.relayed();
     assert!(
-        relayed.iter().any(|(_, t)| t.contains("Make it green")),
-        "{relayed:?}"
-    );
-    assert!(
-        relayed.iter().all(|(_, t)| !t.contains("preview server")),
+        relayed.iter().all(|(_, t)| !t.contains("Make it green")),
         "{relayed:?}"
     );
     let notes = f.h.backend.notes();
+    let marked = "(queued before upgrade; provenance unknown)";
     assert!(
-        notes.iter().any(|(_, t)| t.contains("preview server")),
+        notes
+            .iter()
+            .any(|(_, t)| t.starts_with(marked) && t.contains("Make it green")),
         "{notes:?}"
     );
 }

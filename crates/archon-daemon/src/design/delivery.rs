@@ -35,8 +35,8 @@ pub(crate) struct Owed {
     /// Referenced notes' after pictures, attached after `asset`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more: Vec<DesignAssetId>,
-    /// Archon's own words, with no picture: sent as its note. Otherwise the
-    /// operator's words relayed as theirs; told by key when owed before this.
+    /// Archon's own words, with no picture: sent as its note, as is a delivery
+    /// owed before this was kept. Otherwise the operator's words relayed as theirs.
     pub archon: bool,
 }
 
@@ -117,26 +117,23 @@ fn decode_owed(raw: Option<String>) -> Result<Vec<Owed>, ArchonError> {
     serde_json::from_value(serde_json::Value::Array(list)).map_err(corrupt)
 }
 
-/// A delivery owed by an archond before `archon` was recorded: its key tells
-/// Archon's notices (finish, undo, drop, preview) from the operator's notes.
+/// A delivery owed before `archon` was recorded names no author, so it never goes
+/// as the operator's words: it is Archon's note, marked so, and a note has no picture.
 fn mark_legacy_provenance(entry: &mut serde_json::Value) -> Result<(), ArchonError> {
-    let corrupt = || ArchonError::Corrupt("design_owed holds a delivery without a key".into());
+    let corrupt = || ArchonError::Corrupt("design_owed holds a delivery that is not one".into());
     let fields = entry.as_object_mut().ok_or_else(corrupt)?;
     if fields.contains_key("archon") {
         return Ok(());
     }
-    let key = fields.get("key").and_then(serde_json::Value::as_str);
-    let archon = is_archons_notice_key(key.ok_or_else(corrupt)?);
-    fields.insert("archon".into(), serde_json::Value::Bool(archon));
+    if !fields.get("text").is_some_and(serde_json::Value::is_string) {
+        return Err(corrupt());
+    }
+    crate::legacy_owed::mark_text(fields, "text")?;
+    fields.insert("asset".into(), serde_json::Value::Null);
+    fields.remove("more");
+    fields.insert("archon".into(), serde_json::Value::Bool(true));
+    assert!(!fields.contains_key("more"), "a note attaches nothing");
     Ok(())
-}
-
-/// Whether a delivery key is one only Archon's own notices are owed under.
-pub(super) fn is_archons_notice_key(key: &str) -> bool {
-    assert!(key.starts_with("design:"), "a design delivery key: {key}");
-    let key = key.split_once(":agent:").map_or(key, |(key, _)| key);
-    let suffixes = [":finish", ":told", ":drop"];
-    suffixes.iter().any(|end| key.ends_with(end)) || key.contains(":preview:")
 }
 
 fn save_owed(store: &mut Store, session: &DesignSession, list: &[Owed]) -> Result<(), ArchonError> {
@@ -720,39 +717,38 @@ mod owed_tests {
         ));
     }
 
-    /// A delivery owed before `archon` was kept is told by its key: Archon's
-    /// notices go as its note, the operator's notes and answers stay theirs.
+    /// A delivery owed before `archon` was kept names no author: whatever its key,
+    /// it goes as Archon's note without pictures, marked; a recorded one is kept.
     #[test]
-    fn a_legacy_delivery_keeps_its_provenance_by_key() {
+    fn a_legacy_delivery_is_always_archons_note() {
         let s = "design:ds_1";
         let item = QueueItemId::new();
-        let cases = [
-            (format!("{s}:finish"), true),
-            (format!("{s}:finish:agent:agt_2"), true),
-            (format!("{s}:D3:told"), true),
-            (format!("{s}:D1:2:drop:agent:agt_2"), true),
-            (format!("{s}:preview:1700000000000"), true),
-            (format!("{s}:preview:again:1700000000000"), true),
-            (format!("{s}:D1:1"), false),
-            (format!("{s}:D1:2:resume:agent:agt_2"), false),
-            (format!("{s}:D1:2:reply:3"), false),
-        ];
-        let legacy: Vec<_> = cases
-            .iter()
-            .map(|(key, _)| serde_json::json!({"key": key, "text": "t", "item": item}))
-            .collect();
-        let decoded = decode_owed(Some(serde_json::to_string(&legacy).unwrap())).unwrap();
-        assert_eq!(decoded.len(), cases.len());
-        for (owed, (key, archon)) in decoded.iter().zip(&cases) {
-            assert_eq!(&owed.key, key);
-            assert_eq!(owed.archon, *archon, "{key}");
+        let asset = DesignAssetId::new();
+        let legacy = serde_json::json!([
+            {"key": format!("{s}:D1:1"), "text": "Make it green", "item": item,
+             "asset": asset, "more": [asset]},
+            {"key": format!("{s}:D1:2:reply:3"), "text": "Yes", "item": item, "asset": null},
+            {"key": format!("{s}:finish"), "text": "Finish:", "item": item, "asset": null},
+        ]);
+        let decoded = decode_owed(Some(legacy.to_string())).unwrap();
+        assert_eq!(decoded.len(), 3);
+        for (owed, said) in decoded.iter().zip(["Make it green", "Yes", "Finish:"]) {
+            assert!(owed.archon, "{}", owed.key);
+            assert_eq!(
+                owed.text,
+                format!("{} {said}", crate::legacy_owed::UNKNOWN_PROVENANCE)
+            );
+            assert!(owed.asset.is_none() && owed.more.is_empty(), "{}", owed.key);
         }
-        let recorded = serde_json::json!([{"key": format!("{s}:finish"), "text": "t",
-            "item": item, "archon": false}]);
+        let again = decode_owed(Some(encode_owed(&decoded).unwrap())).unwrap();
+        assert_eq!(again[0].text, decoded[0].text, "marked once");
+        let recorded = serde_json::json!([{"key": format!("{s}:D1:1"), "text": "t",
+            "item": item, "asset": null, "archon": false}]);
         let kept = decode_owed(Some(recorded.to_string())).unwrap();
         assert!(
             !kept[0].archon,
             "a recorded provenance is never reclassified"
         );
+        assert_eq!(kept[0].text, "t");
     }
 }

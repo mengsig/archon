@@ -1858,7 +1858,7 @@ async fn an_orchestrator_note_and_a_bare_model_steer_go_as_archons_notes() {
 }
 
 /// What an archond before `relay` was kept left owed to `stage`: its steps
-/// without `relay`, each worded as it worded every steer then.
+/// without `relay`.
 async fn as_owed_before_relay(h: &Harness, stage: &archon_core::id::StageRunId) {
     let key = format!("steer_owed:{stage}");
     let raw = h.kv(&key).await.expect("a steer is owed");
@@ -1870,61 +1870,56 @@ async fn as_owed_before_relay(h: &Harness, stage: &archon_core::id::StageRunId) 
             fields.remove("relay").is_some(),
             "a step records its provenance"
         );
-        for text in ["lead", "helpers"] {
-            if let Some(serde_json::Value::String(said)) = fields.get_mut(text) {
-                *said = said
-                    .replace("Archon relays the operator's steer", "Archon steer")
-                    .replace("Archon steer from the orchestrator", "Archon steer");
-            }
-        }
     }
     let legacy = serde_json::to_string(&steps).unwrap();
     h.ctx.store.lock().await.kv_set(&key, &legacy).unwrap();
 }
 
-/// A steer owed across an upgrade keeps its provenance: the operator's note is
-/// still relayed as theirs, the orchestrator's goes as Archon's note.
+/// A steer owed across an upgrade names no author, so even the operator's note
+/// goes as Archon's note, marked; a steer recorded after it is relayed as theirs.
 #[tokio::test]
-async fn a_steer_owed_before_the_upgrade_keeps_who_wrote_it() {
+async fn a_steer_owed_before_the_upgrade_goes_as_archons_note() {
     let h = harness().await;
     let (item, working) = implementing(&h, "upgraded meanwhile").await;
     let lead = agent(&working);
-    let unavailable = || ArchonError::Unavailable("aetherd is restarting".into());
-    h.backend.fail_next_message(unavailable());
+    h.backend
+        .fail_next_message(ArchonError::Unavailable("aetherd is restarting".into()));
     steer(&h, &item.id, note(NOTE))
         .await
         .expect("stored anyway");
     as_owed_before_relay(&h, &working.id).await;
     h.dispatch().await;
+    assert_eq!(h.kv(&format!("steer_owed:{}", working.id)).await, None);
+    let relayed = h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, text)| !text.contains(NOTE)),
+        "no authority without provenance: {relayed:?}"
+    );
+    let notes = h.backend.notes();
+    let marked = "(queued before upgrade; provenance unknown)";
+    assert!(
+        notes
+            .iter()
+            .any(|(to, text)| *to == lead && text.starts_with(marked) && text.contains(NOTE)),
+        "{notes:?}"
+    );
+
+    let theirs = "Prefer the existing helper.";
+    steer(&h, &item.id, note(theirs)).await.expect("steered");
+    h.dispatch().await;
     let relayed = h.backend.relayed();
     assert!(
         relayed
             .iter()
-            .any(|(to, text)| *to == lead && text.contains(NOTE)),
-        "the operator's note is still theirs: {relayed:?}"
-    );
-    assert!(h.backend.notes().is_empty(), "{:?}", h.backend.notes());
-
-    let theirs = "Prefer the existing helper.";
-    h.backend.fail_next_message(unavailable());
-    let by_orchestrator = Request::SteerItem {
-        item: item.id.clone(),
-        steer: note(theirs),
-    };
-    h.orchestrator(by_orchestrator).await.expect("steered");
-    as_owed_before_relay(&h, &working.id).await;
-    h.dispatch().await;
-    let notes = h.backend.notes();
-    assert!(
-        notes
-            .iter()
             .any(|(to, text)| *to == lead && text.contains(theirs)),
-        "the orchestrator's note is Archon's: {notes:?}"
+        "a recorded operator steer is still theirs: {relayed:?}"
     );
-    let relayed = h.backend.relayed();
     assert!(
-        relayed.iter().all(|(_, text)| !text.contains(theirs)),
-        "{relayed:?}"
+        h.backend
+            .notes()
+            .iter()
+            .all(|(_, text)| !text.contains(theirs)),
+        "{:?}",
+        h.backend.notes()
     );
-    assert_eq!(h.kv(&format!("steer_owed:{}", working.id)).await, None);
 }

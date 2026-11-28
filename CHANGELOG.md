@@ -47,8 +47,11 @@ restart aetherd.
   operator's steer", a design note and chat to the orchestrator. Design
   notices Archon writes itself (preview unreachable, finish, undo) go as its
   note too, and a delivery an earlier archond already sent as a message
-  under the same key counts as sent after the upgrade. A delivery or steer
-  left owed across the upgrade keeps who wrote it.
+  under the same key counts as sent after the upgrade. A design delivery or
+  steer an earlier archond left owed records no author, so it goes as
+  Archon's note headed "(queued before upgrade; provenance unknown)", without
+  its pictures, even when the operator wrote it: Archon never grants operator
+  authority without a recorded provenance.
 
 ## 1.6.6
 

@@ -37,6 +37,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The orchestrator's current failure streak.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredBackoff")]
 pub struct Backoff {
     /// Revivals since the orchestrator last ended a turn well.
     pub revivals: u32,
@@ -44,8 +45,28 @@ pub struct Backoff {
     pub last: Option<Timestamp>,
     /// Whether the streak's one `Blocker` went out. A failure held on its
     /// engine's login posts none, so the next one past the threshold owes it.
-    #[serde(default)]
     pub told: bool,
+}
+
+/// A [`Backoff`] as `kv` keeps it. A record from before `told` was kept by
+/// a build that told every streak reaching [`REVIVALS_BEFORE_BLOCKER`].
+#[derive(Deserialize)]
+struct StoredBackoff {
+    revivals: u32,
+    last: Option<Timestamp>,
+    #[serde(default)]
+    told: Option<bool>,
+}
+
+impl From<StoredBackoff> for Backoff {
+    fn from(stored: StoredBackoff) -> Self {
+        let told_before = stored.revivals >= REVIVALS_BEFORE_BLOCKER;
+        Self {
+            revivals: stored.revivals,
+            last: stored.last,
+            told: stored.told.unwrap_or(told_before),
+        }
+    }
 }
 
 impl Backoff {
@@ -307,6 +328,23 @@ mod tests {
 
     fn at(secs: i64) -> Timestamp {
         chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+    }
+
+    #[test]
+    fn a_streak_kept_before_told_was_recorded_is_told_once_it_reached_the_threshold() {
+        let read = |raw: &str| serde_json::from_str::<Backoff>(raw).unwrap();
+        let last = r#""last":"2026-11-28T00:00:00Z""#;
+        let reached = read(&format!(r#"{{"revivals":3,{last}}}"#));
+        assert!(reached.told && !reached.owes_blocker(REVIVALS_BEFORE_BLOCKER));
+        let short = read(&format!(r#"{{"revivals":2,{last}}}"#));
+        assert!(!short.told, "a streak short of the threshold was not told");
+        let owed = read(&format!(r#"{{"revivals":4,{last},"told":false}}"#));
+        assert!(
+            owed.owes_blocker(REVIVALS_BEFORE_BLOCKER),
+            "a kept told stands"
+        );
+        let round = serde_json::to_string(&owed).unwrap();
+        assert_eq!(read(&round), owed, "a saved streak reads back as it was");
     }
 
     #[test]

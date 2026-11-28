@@ -3,7 +3,7 @@
 //! until a probe finds it logged in again. Other engines go on. The holds
 //! are kept in the store, so a restart keeps holding them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -60,8 +60,8 @@ pub struct EngineHold {
     pub next_probe: Instant,
     /// It started right after the engine's last hold lifted.
     pub relapse: bool,
-    /// Whether the operator was told of the outage: its `Blocker` was posted,
-    /// or claimed for posting (see [`EngineLoginWatch::to_announce`]).
+    /// Whether the operator was told of the outage: its `Blocker` and this
+    /// record were written together (see [`EngineLoginWatch::record_told`]).
     pub announced: bool,
 }
 
@@ -77,6 +77,9 @@ struct WatchState {
     held: BTreeMap<String, EngineHold>,
     /// When each engine's last hold lifted, and that hold.
     lifted: BTreeMap<String, (Instant, EngineHold)>,
+    /// Engines whose `Blocker` is being written now: kept in memory only, so
+    /// no save records an outage as told before its post is.
+    announcing: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for EngineLoginWatch {
@@ -140,19 +143,7 @@ impl EngineLoginWatch {
 
     /// Keep the holds as they are now in the store.
     pub fn save(&self, store: &mut Store) -> Result<(), ArchonError> {
-        let stored: BTreeMap<String, StoredHold> = self
-            .lock()
-            .held
-            .values()
-            .map(|hold| {
-                let kept = StoredHold {
-                    error: hold.error.clone(),
-                    held_at: hold.held_at,
-                    announced: hold.announced,
-                };
-                (hold.engine.clone(), kept)
-            })
-            .collect();
+        let stored = stored_holds(&self.lock().held, None);
         if stored.is_empty() {
             return store.kv_delete(HOLDS_KEY);
         }
@@ -193,25 +184,49 @@ impl EngineLoginWatch {
         Some(hold)
     }
 
-    /// One hold whose outage the operator was not told of, marked told now so
-    /// no other caller posts it too; the caller posts its `Blocker`, or calls
-    /// [`Self::untold`] when that fails. `None` when every hold was told.
+    /// One hold whose outage the operator was not told of and that no other
+    /// caller is posting, claimed for the caller; it writes the `Blocker` with
+    /// [`Self::record_told`], then [`Self::end_claim`]s. `None` when none is owed.
     pub fn to_announce(&self) -> Option<EngineHold> {
         let mut state = self.lock();
-        let hold = state.held.values_mut().find(|hold| !hold.announced)?;
-        hold.announced = true;
+        let WatchState {
+            held, announcing, ..
+        } = &mut *state;
+        let owed = held
+            .values()
+            .find(|h| !h.announced && !announcing.contains(&h.engine));
+        let hold = owed?.clone();
         assert!(!hold.engine.is_empty(), "a hold names its engine");
-        Some(hold.clone())
+        announcing.insert(hold.engine.clone());
+        Some(hold)
     }
 
-    /// `engine`'s `Blocker` could not be posted: its outage is owed again.
-    pub fn untold(&self, engine: &str) {
+    /// The store record of the holds with claimed `engine`'s outage told, to
+    /// write in one transaction with its `Blocker`; `None` once it lifted.
+    pub fn record_told(&self, engine: &str) -> Result<Option<String>, ArchonError> {
+        let state = self.lock();
+        assert!(
+            state.announcing.contains(engine),
+            "only a claimed outage is told"
+        );
+        if !state.held.contains_key(engine) {
+            return Ok(None);
+        }
+        let stored = stored_holds(&state.held, Some(engine));
+        assert!(stored[engine].announced, "the record tells the outage");
+        Ok(Some(serde_json::to_string(&stored)?))
+    }
+
+    /// End `engine`'s claim: `told` when its `Blocker` and record were
+    /// written, else its outage is owed again. Call it holding the store, so
+    /// no save comes between that write and this.
+    pub fn end_claim(&self, engine: &str, told: bool) {
         let mut state = self.lock();
-        let Some(hold) = state.held.get_mut(engine) else {
-            return;
-        };
-        assert!(hold.announced, "only a claimed announcement is undone");
-        hold.announced = false;
+        let claimed = state.announcing.remove(engine);
+        assert!(claimed, "only a claimed outage ends its claim");
+        if let (true, Some(hold)) = (told, state.held.get_mut(engine)) {
+            hold.announced = true;
+        }
     }
 
     /// Whether `engine` is held now.
@@ -280,6 +295,26 @@ impl EngineLoginWatch {
         assert!(!state.held.contains_key(engine), "the hold is lifted");
         Some(hold)
     }
+}
+
+/// The holds as the store keeps them, `told`'s outage marked told.
+fn stored_holds(
+    held: &BTreeMap<String, EngineHold>,
+    told: Option<&str>,
+) -> BTreeMap<String, StoredHold> {
+    let stored: BTreeMap<String, StoredHold> = held
+        .values()
+        .map(|hold| {
+            let kept = StoredHold {
+                error: hold.error.clone(),
+                held_at: hold.held_at,
+                announced: hold.announced || told == Some(hold.engine.as_str()),
+            };
+            (hold.engine.clone(), kept)
+        })
+        .collect();
+    assert_eq!(stored.len(), held.len(), "one record per hold");
+    stored
 }
 
 /// The next wait after `interval`: twice as long, at least a second and at
@@ -354,25 +389,32 @@ mod tests {
         let claimed = watch.to_announce().expect("owed");
         assert_eq!(claimed.engine, "claude-code");
         assert!(watch.to_announce().is_none(), "claimed once");
-        watch.untold("claude-code");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("archon.db")).unwrap();
+        // Another engine's save while the post is in flight keeps it owed.
+        watch.save(&mut store).unwrap();
+        let restored = EngineLoginWatch::system();
+        assert_eq!(restored.restore(&mut store, now).unwrap(), 1);
+        assert!(restored.to_announce().is_some(), "owed after a restart");
+        watch.end_claim("claude-code", false);
         assert!(
             watch.remind(now + REMINDER).is_empty(),
             "no reminder of the untold"
         );
-        assert!(
-            watch.to_announce().is_some(),
-            "owed again after a failed post"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&dir.path().join("archon.db")).unwrap();
-        watch.untold("claude-code");
-        watch.save(&mut store).unwrap();
+        assert!(watch.to_announce().is_some(), "owed after a failed post");
+        let record = watch.record_told("claude-code").unwrap().expect("held");
+        store.kv_set(HOLDS_KEY, &record).unwrap();
+        watch.end_claim("claude-code", true);
+        assert!(watch.to_announce().is_none(), "told once");
         let restored = EngineLoginWatch::system();
         assert_eq!(restored.restore(&mut store, now).unwrap(), 1);
-        assert!(
-            restored.to_announce().is_some(),
-            "still owed after a restart"
-        );
+        assert!(restored.to_announce().is_none(), "told after a restart");
+        watch.lift("claude-code", now);
+        watch.report("codex", LOGIN, now);
+        watch.to_announce().expect("codex is owed");
+        watch.lift("codex", now);
+        assert!(watch.record_told("codex").unwrap().is_none(), "lifted");
+        watch.end_claim("codex", false);
         let older = r#"{"codex":{"error":"x","held_at":"2026-11-28T00:00:00Z"}}"#;
         store.kv_set(HOLDS_KEY, older).unwrap();
         let restored = EngineLoginWatch::system();
@@ -386,6 +428,7 @@ mod tests {
         let start = Instant::now();
         watch.report("claude-code", LOGIN, start);
         watch.to_announce().expect("its first alert is owed");
+        watch.end_claim("claude-code", true);
         assert!(
             watch.remind(start + REMINDER / 2).is_empty(),
             "told at the start"

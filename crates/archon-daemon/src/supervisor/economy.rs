@@ -67,6 +67,7 @@ enum Refresh {
 /// The latest refresh attempt: its generation, how many tries it had, when
 /// the last one began, and why it failed (`None` while it runs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredRefreshTried")]
 pub struct RefreshTried {
     pub generation: u64,
     pub tries: u32,
@@ -75,8 +76,36 @@ pub struct RefreshTried {
     pub error: Option<String>,
     /// Whether its failed tries were announced. A refusal held on its
     /// engine's login announces none, so a later failed try still owes it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Always written: a record without it reads as one from before it.
     pub told: bool,
+}
+
+/// A [`RefreshTried`] as `kv` keeps it. A record without `told` was kept by
+/// a build that announced the [`REFRESH_TRIES`]-th failed try, or one that
+/// says nothing of it: such a record was told once that try failed.
+#[derive(Deserialize)]
+struct StoredRefreshTried {
+    generation: u64,
+    tries: u32,
+    at: Timestamp,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    told: Option<bool>,
+}
+
+impl From<StoredRefreshTried> for RefreshTried {
+    fn from(stored: StoredRefreshTried) -> Self {
+        let failed = stored.error.is_some();
+        let told_before = stored.tries > REFRESH_TRIES || (stored.tries == REFRESH_TRIES && failed);
+        Self {
+            generation: stored.generation,
+            tries: stored.tries,
+            at: stored.at,
+            error: stored.error,
+            told: stored.told.unwrap_or(told_before),
+        }
+    }
 }
 
 impl RefreshTried {
@@ -809,6 +838,26 @@ mod tests {
                 "a refresh that began is owed until a successor is adopted"
             );
         }
+    }
+
+    #[test]
+    fn a_refresh_kept_before_told_was_recorded_is_told_once_its_last_try_failed() {
+        let read = |raw: &str| serde_json::from_str::<RefreshTried>(raw).unwrap();
+        let at = r#""at":"2026-11-28T00:00:00Z""#;
+        let failed = read(&format!(r#"{{"generation":4,"tries":3,{at},"error":"x"}}"#));
+        assert!(failed.told, "its third failed try was announced");
+        let running = read(&format!(r#"{{"generation":4,"tries":3,{at}}}"#));
+        assert!(!running.told, "its third try still runs");
+        let past = read(&format!(r#"{{"generation":4,"tries":5,{at}}}"#));
+        assert!(
+            past.told && !read(&format!(r#"{{"generation":4,"tries":2,{at},"error":"x"}}"#)).told
+        );
+        let owed = RefreshTried {
+            told: false,
+            ..failed
+        };
+        let round = serde_json::to_string(&owed).unwrap();
+        assert_eq!(read(&round), owed, "a held failure stays owed: {round}");
     }
 
     #[test]

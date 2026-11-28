@@ -49,22 +49,42 @@ pub(crate) async fn report(
     announce(ctx).await
 }
 
-/// Post the `Blocker` of every outage not yet told. A hold counts as told
-/// only once its post went out, so one that failed is posted by the next
-/// report or probe round, also after a restart that restored it untold.
+/// Post the `Blocker` of every outage not yet told. Each is written in one
+/// transaction with its hold's record as told, so a failed post stays owed
+/// (posted by the next report or probe round, also after a restart) and a
+/// written one is never posted again.
 pub(crate) async fn announce(ctx: &DaemonContext) -> Result<(), ArchonError> {
     while let Some(hold) = ctx.engines.to_announce() {
         assert!(
             !hold.error.trim().is_empty(),
             "the blocker says what failed"
         );
-        let text = blocker_text(&hold, false);
-        let posted = super::notify(ctx, NotificationKind::Blocker, &text, None, None).await;
-        if let Err(error) = posted {
-            ctx.engines.untold(&hold.engine);
-            return Err(error);
+        post_blocker(ctx, &hold).await?;
+    }
+    Ok(())
+}
+
+/// Write claimed `hold`'s `Blocker` with its record as told, unless it
+/// lifted meanwhile, and end the claim while the store is still held.
+async fn post_blocker(ctx: &DaemonContext, hold: &EngineHold) -> Result<(), ArchonError> {
+    let text = blocker_text(hold, false);
+    let mut store = ctx.store.lock().await;
+    let written = match ctx.engines.record_told(&hold.engine) {
+        Ok(Some(record)) => {
+            let entry = super::notification(NotificationKind::Blocker, &text, None, None);
+            let updates = [(crate::engine_login::HOLDS_KEY, record.as_str())];
+            store
+                .append_feed_with_kv(entry, archon_core::now(), &updates)
+                .map(Some)
         }
-        ctx.engines.save(&mut *ctx.store.lock().await)?;
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    ctx.engines
+        .end_claim(&hold.engine, matches!(written, Ok(Some(_))));
+    drop(store);
+    if let Some(item) = written? {
+        crate::feed::publish(ctx, vec![item]);
     }
     Ok(())
 }

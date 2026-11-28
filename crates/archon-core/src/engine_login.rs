@@ -348,14 +348,20 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "-_./+".contains(c)
 }
 
-/// Whether `word`, after a key such as `token` with no `=` or `:`, reads as
-/// prose ("token has expired"): a short word of lowercase letters, capitalised
-/// at most. Anything else there may be the key's value.
+/// Words an engine's prose puts right after a key such as `token` ("token
+/// has expired", "API key · Please run /login"). Only these are kept there.
+const PROSE_AFTER_KEY: [&str; 38] = [
+    "a", "an", "and", "are", "be", "been", "can", "cannot", "could", "does", "expired", "expires",
+    "for", "from", "has", "have", "in", "invalid", "is", "may", "missing", "must", "needs", "not",
+    "of", "on", "or", "please", "provided", "refresh", "rejected", "required", "revoked", "the",
+    "to", "was", "were", "with",
+];
+
+/// Whether `word`, after a key such as `token` with no `=` or `:`, is one of
+/// [`PROSE_AFTER_KEY`]; any other word there may be the key's value.
 fn is_prose_word(word: &str) -> bool {
-    let letters = word.trim_end_matches('.');
-    let mut chars = letters.chars();
-    let lead = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
-    lead && letters.len() < SECRET_RUN && chars.all(|c| c.is_ascii_lowercase())
+    let lower = word.trim_end_matches('.').to_ascii_lowercase();
+    PROSE_AFTER_KEY.contains(&lower.as_str())
 }
 
 /// Whether `word` has a long run of letters and digits: [`SECRET_RUN`] of
@@ -657,14 +663,25 @@ mod tests {
         assert_eq!(redact("OAuth token has expired"), "OAuth token has expired");
         let prose = "Invalid API key · Please run /login";
         assert_eq!(redact(prose), prose, "prose after a key is kept");
+        let kept_prose = "OAuth token for this account could not be refreshed";
+        assert_eq!(redact(kept_prose), kept_prose);
         for value in [
             "the token abcdefghijklmnop was refused",
             "token 0123456789",
             "secret Zm9vYmFy here",
             "key AbCdEf.",
+            "token hunter",
+            "password swordfish",
         ] {
             let shown = redact(value);
-            let kept = ["abcdefghijklmnop", "0123456789", "Zm9vYmFy", "AbCdEf"];
+            let kept = [
+                "abcdefghijklmnop",
+                "0123456789",
+                "Zm9vYmFy",
+                "AbCdEf",
+                "hunter",
+                "swordfish",
+            ];
             assert!(kept.iter().all(|v| !shown.contains(v)), "{shown}");
             assert!(shown.contains("[redacted]"), "{shown}");
         }

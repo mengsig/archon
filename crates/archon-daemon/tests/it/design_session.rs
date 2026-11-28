@@ -2893,6 +2893,50 @@ async fn a_dropped_note_is_told_as_archons_note() {
     );
 }
 
+/// The context can wake the agent before its words arrive: a report then leaves
+/// the words owed, so the operator's request still reaches the agent.
+#[tokio::test]
+async fn words_owed_after_their_context_survive_the_agents_report() {
+    let f = Fixture::new().await;
+    f.h.backend
+        .fail_next_message(ArchonError::Unavailable("offline".into()));
+    add(&f, "k1", "Make it green").await;
+    let key = archon_queue::store::keys::design_owed(&f.session);
+    let raw = f.h.kv(&key).await.expect("the note is owed");
+    let mut owed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(owed.len(), 2, "the context, then the words: {owed:?}");
+    // As if the context was taken and acknowledged, and the words were not.
+    assert_eq!(owed.remove(0)["key"], context_key(&f, "D1", 1));
+    let words_only = serde_json::to_string(&owed).unwrap();
+    f.h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &words_only)
+        .unwrap();
+    report(&f, "D1", AgentNoteStatus::Working, None, None)
+        .await
+        .expect("working");
+    assert_eq!(note(&f, "D1").await.status, NoteStatus::Working);
+
+    let sweep = tokio::spawn(archon_daemon::design::sweep(f.h.ctx.clone()));
+    for _ in 0..150 {
+        if f.h.kv(&key).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sweep.abort();
+    assert_eq!(f.h.kv(&key).await, None, "it was delivered");
+    assert_eq!(
+        f.h.backend.relayed(),
+        [(
+            f.agent.clone(),
+            "Archon relays the operator's words for design note D1: \"Make it green\"".to_owned()
+        )]
+    );
+}
+
 /// A delivery an archond before `archon` was kept left owed names no author:
 /// after the upgrade even the operator's note goes as Archon's note, marked as
 /// of unknown provenance, never relayed with the operator's authority.

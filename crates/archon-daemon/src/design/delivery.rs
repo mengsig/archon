@@ -254,7 +254,10 @@ fn delivery_is_current(owed: &Owed, session: &DesignSession, notes: &[DesignNote
                         .is_some_and(|entry| entry.from == ReplyAuthor::Operator)
                 })
         }
-        None => !action.is_empty() || note.status == NoteStatus::Sent,
+        None => {
+            // A report shows the agent has a note's context, never the words after it.
+            !action.is_empty() || note.status == NoteStatus::Sent || !is_context_key(&owed.key)
+        }
     }
 }
 
@@ -1001,6 +1004,41 @@ mod owed_tests {
             note_delivery(&context.key, &session),
             Some(("D3", 1, "resume"))
         );
+    }
+
+    /// A report after the context arrived keeps the words owed until the note settles.
+    #[test]
+    fn a_report_leaves_the_words_owed_but_not_the_context() {
+        let session = session();
+        let (mut asked, _) = in_flight(&session);
+        let key = format!("design:{}:D3:1", session.id);
+        let message = note_message(&session, &asked, "b", std::slice::from_ref(&asked));
+        let owed = note_owed(&key, message, None, &session.item);
+        let (context, words) = split(&owed);
+        for status in [
+            NoteStatus::Sent,
+            NoteStatus::Working,
+            NoteStatus::NeedsReply,
+        ] {
+            asked.status = status;
+            let notes = std::slice::from_ref(&asked);
+            assert!(delivery_is_current(words, &session, notes), "{status:?}");
+            let sent = status == NoteStatus::Sent;
+            assert_eq!(delivery_is_current(context, &session, notes), sent);
+        }
+        asked.status = NoteStatus::Done;
+        assert!(!delivery_is_current(
+            words,
+            &session,
+            std::slice::from_ref(&asked)
+        ));
+        asked.status = NoteStatus::Working;
+        asked.delivery = 2;
+        assert!(!delivery_is_current(
+            words,
+            &session,
+            std::slice::from_ref(&asked)
+        ));
     }
 
     /// A replacement agent gets the note whole unless its context is still owed.

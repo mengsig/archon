@@ -247,11 +247,7 @@ async fn settle_verified(
         return Ok(FollowUp::default());
     };
     let outcome = super::refresh::verify_unreviewed(ctx, &run, owed, outcome).await?;
-    let super::review::Verification {
-        outcome,
-        review: verified,
-        ..
-    } = super::review::verify(ctx, &run, &stage, owed, outcome).await?;
+    let (outcome, verified) = super::review::verify(ctx, &run, &stage, owed, outcome).await?;
     let planned = planner.is_some();
     let was_completed = matches!(outcome, StageOutcome::Completed { .. });
     let (outcome, assigned) = swarm::verify(ctx, &run, &stage, planner, outcome).await?;

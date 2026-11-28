@@ -3208,10 +3208,11 @@ the review-round cap and before its own checks of the result, so no check
 rewrites what the gate must read; the gate passes neither. Every other
 reply, the repaired one included, is verified in full first.
 The `submit_verdict` precheck refuses with the gate's own words, each naming
-the field and a valid value (`RecordError`). It counts the malformed ones
-(`record_defect`, and a pass refused because of its
-reviewer list itself: what a rewrite alone answers) by stage attempt and branch
-head in the store's `record_corrections:` key: past two corrections the
+the field and a valid value (`RecordError`). The check that refuses says what
+answers it (`Remedy`); a refused reviewer list carries that in the record's
+`review.unverified_rewritable`. The precheck counts only `Rewrite` refusals,
+by stage attempt and branch head in the store's `record_corrections:` key, and
+infers nothing from a refusal's words: past two corrections the
 refusal is final, and settlement fails a completion still at that head with
 it, as it does one whose review claims more than a refused record of that
 head did. The key is dropped with the attempt. Settlement offers no

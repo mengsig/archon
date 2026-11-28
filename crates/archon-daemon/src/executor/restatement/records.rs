@@ -2,9 +2,10 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::protocol::Reply;
 use archon_core::run::StageOutcome;
+use archon_pipeline::Refusal;
 use archon_pipeline::review::Claim;
 
-use super::corrections::{self, Corrections, Refusal};
+use super::corrections::{self, Corrections};
 use super::{RecordCheck, Submitted, check, contract, held_stage};
 use crate::context::DaemonContext;
 use crate::executor::{refresh, review, ship};
@@ -57,12 +58,8 @@ impl RecordCheck {
         let owed = self.contract.owed;
         assert!(owed.requires_records(), "only owed records are verified");
         assert_eq!(self.stage.run, self.run.id, "verify in the stage's own run");
-        let malformed = |why| Refusal {
-            why,
-            malformed: true,
-        };
         if sent.structured.is_none() {
-            return Ok(archon_pipeline::record_defect(owed, None).map(malformed));
+            return Ok(archon_pipeline::check_records(owed, None).err());
         }
         let mut outcome = StageOutcome::Completed {
             summary: sent.summary.to_owned(),
@@ -71,22 +68,15 @@ impl RecordCheck {
         if owed.ship_record {
             outcome = ship::verify_record(ctx, &self.run, outcome).await?;
         }
-        // Read once abbreviated ids are resolved, as settlement reads the record.
-        if let StageOutcome::Completed { structured, .. } = &outcome
-            && let Some(why) = archon_pipeline::record_defect(owed, structured.as_ref())
-        {
-            return Ok(Some(malformed(why)));
-        }
         let outcome = refresh::verify_unreviewed(ctx, &self.run, owed, outcome).await?;
-        let verified = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
-        let why = match verified.outcome {
+        let (outcome, _) = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
+        Ok(match outcome {
             StageOutcome::Completed { structured, .. } => {
                 archon_pipeline::check_records(owed, structured.as_ref()).err()
             }
-            StageOutcome::Failed { error, .. } => Some(error),
+            // A claim the worktree or the branch contradicts is no matter of wording.
+            StageOutcome::Failed { error, .. } => Some(Refusal::work(error)),
             other => unreachable!("record verification cannot produce {other:?}"),
-        };
-        let malformed = verified.list_at_fault;
-        Ok(why.map(|why| Refusal { why, malformed }))
+        })
     }
 }

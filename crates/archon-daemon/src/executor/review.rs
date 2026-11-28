@@ -14,8 +14,6 @@ mod record;
 mod restate;
 mod rounds;
 
-use std::collections::BTreeSet;
-
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
@@ -23,9 +21,9 @@ use archon_core::ports::{Descendant, DescendantState};
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::repo::Repo;
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
-use archon_pipeline::ShipRecord;
 use archon_pipeline::review::{self, MAX_NAMED_REVIEWERS, Reviewer, Verdict};
 use archon_pipeline::spec::Owed;
+use archon_pipeline::{Refusal, Remedy, ShipRecord};
 use archon_queue::RunReview;
 
 use super::recover;
@@ -70,34 +68,7 @@ struct Chosen<'a> {
 }
 
 /// What Archon puts on the record: the review it found, or why not.
-type Finding = Result<Found, Refused>;
-
-/// Why a claimed pass is not taken.
-#[derive(Debug)]
-struct Refused {
-    why: String,
-    /// The reviewer list itself caused it, so rewriting the record answers it.
-    list_at_fault: bool,
-}
-
-impl Refused {
-    fn merits(why: String) -> Self {
-        assert!(!why.is_empty(), "a refusal says why");
-        Self {
-            why,
-            list_at_fault: false,
-        }
-    }
-}
-
-/// A completion as [`verify`] leaves it.
-pub(super) struct Verification {
-    pub outcome: StageOutcome,
-    /// The review verified, when the pass holds.
-    pub review: Option<RunReview>,
-    /// The reviewer list caused a refusal of the pass.
-    pub list_at_fault: bool,
-}
+type Finding = Result<Found, Refusal>;
 
 /// A reviewer's agent id and the verdict its task returned.
 type Read = (String, Verdict);
@@ -130,7 +101,7 @@ pub(super) async fn verify(
     stage: &StageRun,
     owed: Owed,
     outcome: StageOutcome,
-) -> Result<Verification, ArchonError> {
+) -> Result<(StageOutcome, Option<RunReview>), ArchonError> {
     assert_eq!(
         stage.run, run.id,
         "a stage's review is checked with its own run"
@@ -140,11 +111,7 @@ pub(super) async fn verify(
         structured: Some(mut structured),
     } = outcome
     else {
-        return Ok(Verification {
-            outcome,
-            review: None,
-            list_at_fault: false,
-        });
+        return Ok((outcome, None));
     };
     // A missing ship record binds nothing: the stage's gate refuses it.
     let record = owed
@@ -175,9 +142,7 @@ pub(super) async fn verify(
         Some(head) => Some(verified_review(run, head).await?),
         None => None,
     };
-    let list_at_fault = matches!(&found, Some(Err(refused)) if refused.list_at_fault);
-    let checked = found.map(|f| f.map(|f| f.reviewers).map_err(|refused| refused.why));
-    review::record_check(&mut structured, checked);
+    review::record_check(&mut structured, found.map(|f| f.map(|f| f.reviewers)));
     if let Some(head) = head {
         review::record_reviewed_head(&mut structured, &head);
     }
@@ -193,11 +158,7 @@ pub(super) async fn verify(
         summary,
         structured: Some(structured),
     };
-    Ok(Verification {
-        outcome,
-        review: verified,
-        list_at_fault,
-    })
+    Ok((outcome, verified))
 }
 
 /// The review a held pass verified: the branch `head` its passes were held to
@@ -233,7 +194,7 @@ async fn reviewers(
         // Left live: the pump's reconciliation settles and checks it again.
         Err(error) if transient(&error) => return Err(error),
         Err(error) => {
-            return Ok(Err(Refused::merits(format!(
+            return Ok(Err(Refusal::work(format!(
                 "Aether could not list the agents the lead delegated to: {error}"
             ))));
         }
@@ -275,11 +236,11 @@ async fn reviewers(
             .await?;
             Ok(Found { fork, ..found })
         }
-        Checked::Refused(why) if !corrections.is_empty() => Err(Refused::merits(format!(
+        Checked::Refused(why) if !corrections.is_empty() => Err(Refusal::work(format!(
             "{why} ({})",
             lead_children(&beneath, lead)
         ))),
-        Checked::Refused(why) => Err(Refused::merits(why)),
+        Checked::Refused(why) => Err(Refusal::work(why)),
         Checked::Unanchored(_) => unreachable!("the earlier reviewers were read"),
     })
 }
@@ -655,7 +616,7 @@ async fn choose<'a>(
     beneath: &'a [Descendant],
     named: &[String],
     owed: u32,
-) -> Result<Result<Chosen<'a>, Refused>, ArchonError> {
+) -> Result<Result<Chosen<'a>, Refusal>, ArchonError> {
     let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
     let (names, mut corrections) = correct_names(&children, named);
     let unknown = names
@@ -664,14 +625,9 @@ async fn choose<'a>(
     let Some(unknown) = unknown else {
         let picked = match pick_named(lead, beneath, &names, owed) {
             Ok(picked) => picked,
-            Err(why) => {
-                return Ok(Err(Refused {
-                    why,
-                    list_at_fault: miswritten(&names, owed).is_some(),
-                }));
-            }
+            Err(refused) => return Ok(Err(refused)),
         };
-        let read = verdicts_of(ctx, &picked).await?.map_err(Refused::merits);
+        let read = verdicts_of(ctx, &picked).await?.map_err(Refusal::work);
         return Ok(read.map(|verdicts| Chosen {
             picked,
             verdicts,
@@ -681,7 +637,9 @@ async fn choose<'a>(
     corrections.push(format!(
         "{unknown} is none of the lead's agents and matches none uniquely: used its completed reviewers with a verdict"
     ));
+    // The completed reviewers already stand in for the id: what refuses them is no rewrite's.
     let fallback = completed_readers(ctx, lead, beneath, owed, unknown).await?;
+    let fallback = fallback.map_err(Refusal::work);
     Ok(fallback.map(|(picked, verdicts)| Chosen {
         picked,
         verdicts,
@@ -697,15 +655,13 @@ async fn completed_readers<'a>(
     beneath: &'a [Descendant],
     owed: u32,
     unknown: &str,
-) -> Result<Result<(Vec<&'a Descendant>, Vec<Read>), Refused>, ArchonError> {
+) -> Result<Result<(Vec<&'a Descendant>, Vec<Read>), String>, ArchonError> {
     let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
-    // The unknown id is why nothing could be taken: correcting the list answers it.
-    let refuse = |why: &str| Refused {
-        why: format!(
+    let refuse = |why: &str| {
+        format!(
             "{}, and {why}: name the reviewers by the ids listed",
             missing(&children, unknown)
-        ),
-        list_at_fault: true,
+        )
     };
     if children.iter().any(|d| d.state == DescendantState::Live) {
         return Ok(Err(refuse(
@@ -719,8 +675,7 @@ async fn completed_readers<'a>(
         .collect();
     let reads = match earlier_verdicts(ctx, &done).await? {
         Ok(reads) => reads,
-        // A result Aether could not show is no fault of the list.
-        Err(why) => return Ok(Err(Refused::merits(why))),
+        Err(why) => return Ok(Err(why)),
     };
     let picked: Vec<&Descendant> = done
         .into_iter()
@@ -924,25 +879,6 @@ fn transient(error: &ArchonError) -> bool {
     )
 }
 
-/// Why the list of `named` is wrong whoever it holds: none, too few or too
-/// many for `owed`, or one twice.
-fn miswritten(named: &[String], owed: u32) -> Option<String> {
-    assert!(owed >= 1, "only an owed review is checked");
-    if named.is_empty() {
-        return Some("`review.reviewers` names no reviewer agent".into());
-    }
-    if named.len() < owed as usize || named.len() > MAX_NAMED_REVIEWERS {
-        return Some(format!(
-            "it names {} reviewer(s), and this item's review level needs {owed} \
-             (at most {MAX_NAMED_REVIEWERS}), each a different agent",
-            named.len()
-        ));
-    }
-    let mut seen = BTreeSet::new();
-    let twice = named.iter().find(|name| !seen.insert(name.as_str()))?;
-    Some(format!("it names reviewer {twice} twice"))
-}
-
 /// The `named` agents as distinct direct children of `lead` that completed
 /// a task, or why one is not.
 fn pick_named<'a>(
@@ -950,19 +886,42 @@ fn pick_named<'a>(
     beneath: &'a [Descendant],
     named: &[String],
     owed: u32,
-) -> Result<Vec<&'a Descendant>, String> {
+) -> Result<Vec<&'a Descendant>, Refusal> {
     assert!(owed >= 1, "only an owed review is checked");
-    if let Some(why) = miswritten(named, owed) {
-        return Err(why);
-    }
     let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
+    let finished = |d: &Descendant| d.state == DescendantState::Completed && d.task.is_some();
+    // A wrong list is a rewrite's to answer only with reviewers enough to name.
+    let enough = children.iter().filter(|d| finished(d)).count() >= owed as usize;
+    let wrong_list = |why: String| {
+        let remedy = if enough {
+            Remedy::Rewrite
+        } else {
+            Remedy::Work
+        };
+        Refusal::new(why, remedy)
+    };
+    if named.is_empty() {
+        return Err(wrong_list(
+            "`review.reviewers` names no reviewer agent".into(),
+        ));
+    }
+    if named.len() < owed as usize || named.len() > MAX_NAMED_REVIEWERS {
+        return Err(wrong_list(format!(
+            "it names {} reviewer(s), and this item's review level needs {owed} \
+             (at most {MAX_NAMED_REVIEWERS}), each a different agent",
+            named.len()
+        )));
+    }
     let mut picked: Vec<&Descendant> = Vec::with_capacity(named.len());
     for name in named {
+        if picked.iter().any(|p| p.agent.as_str() == name) {
+            return Err(wrong_list(format!("it names reviewer {name} twice")));
+        }
         let Some(child) = children.iter().find(|d| d.agent.as_str() == name) else {
-            return Err(missing(&children, name));
+            return Err(wrong_list(missing(&children, name)));
         };
-        if child.state != DescendantState::Completed || child.task.is_none() {
-            return Err(format!("it names {}", held(child)));
+        if !finished(child) {
+            return Err(Refusal::work(format!("it names {}", held(child))));
         }
         assert_ne!(child.agent, *lead, "a lead is not its own reviewer");
         picked.push(child);
@@ -1357,7 +1316,8 @@ mod tests {
 
     fn pick(beneath: &[Descendant], named: &[&str], owed: u32) -> Result<Vec<String>, String> {
         let named: Vec<String> = named.iter().map(|m| (*m).to_owned()).collect();
-        let picked = pick_named(&agent("agt_lead"), beneath, &named, owed)?;
+        let picked =
+            pick_named(&agent("agt_lead"), beneath, &named, owed).map_err(|refused| refused.why)?;
         Ok(picked.iter().map(|d| d.agent.to_string()).collect())
     }
 

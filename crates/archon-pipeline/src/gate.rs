@@ -6,7 +6,8 @@ use archon_core::run::{
     CLIP_MARKER, RecordRepair, StageOutcome, StageRun, StageState, Verdict, VerdictNote,
 };
 
-use crate::review::{self, Evidence};
+use crate::record::Refusal;
+use crate::review::Evidence;
 use crate::ship::ShipRecord;
 use crate::spec::{Owed, Scenarios, StageSpec};
 
@@ -246,7 +247,7 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
         Ok(Some(evidence)) => GroupResult::Pass {
             summary: format!("{summary}\n\n{}", evidence.line()),
         },
-        Err(headline) => {
+        Err(Refusal { why: headline, .. }) => {
             // A repair that still hands in no valid ship record has none to loop on.
             let spent = member.record_repair == Some(RecordRepair::Spent);
             let unrecorded = broken || (spent && refuses_ship_record(&headline));
@@ -256,39 +257,22 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
 }
 
 /// The gate's refusal of a result's records after the daemon verified them.
-pub fn check_records(owed: Owed, structured: Option<&serde_json::Value>) -> Result<(), String> {
+pub fn check_records(owed: Owed, structured: Option<&serde_json::Value>) -> Result<(), Refusal> {
     read_records(owed, structured).map(drop)
-}
-
-/// The gate's refusal when a record `owed` is malformed as its agent wrote it, so
-/// rewriting it alone can answer; `None` when what is left is for Archon to check.
-pub fn record_defect(owed: Owed, structured: Option<&serde_json::Value>) -> Option<String> {
-    if owed.ship_record {
-        if crate::ship::no_change_reason(structured).is_some() {
-            return None;
-        }
-        if let Err(why) = ShipRecord::read(structured) {
-            return Some(format!("{SHIP_REFUSAL}: {why}"));
-        }
-    }
-    let why = review::shape(structured, owed.review?).err()?;
-    Some(format!("{REVIEW_REFUSAL}: {why}"))
 }
 
 fn read_records(
     owed: Owed,
     structured: Option<&serde_json::Value>,
-) -> Result<Option<Evidence>, String> {
+) -> Result<Option<Evidence>, Refusal> {
     if owed.ship_record {
         if crate::ship::no_change_reason(structured).is_some() {
             return Ok(None);
         }
-        ShipRecord::read(structured).map_err(|why| format!("{SHIP_REFUSAL}: {why}"))?;
+        ShipRecord::read(structured).map_err(|why| why.under(SHIP_REFUSAL))?;
     }
     owed.review
-        .map(|duty| {
-            Evidence::read(structured, duty).map_err(|why| format!("{REVIEW_REFUSAL}: {why}"))
-        })
+        .map(|duty| Evidence::read(structured, duty).map_err(|why| why.under(REVIEW_REFUSAL)))
         .transpose()
 }
 
@@ -583,9 +567,10 @@ pub(crate) use archon_core::run::clip;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::Remedy;
 
     #[test]
-    fn only_a_record_that_a_rewrite_can_answer_is_a_defect() {
+    fn only_a_record_written_wrong_is_a_rewrite_to_answer() {
         let owed = Owed {
             ship_record: true,
             review: Some(crate::spec::ReviewDuty {
@@ -599,30 +584,65 @@ mod tests {
             serde_json::json!({"commit": id, "tree": id,
                 "pr": {"title": "t", "body": "b"}, "review": review})
         };
-        for (review, field) in [
-            (serde_json::Value::Null, "`review.verdict` is missing"),
-            (serde_json::json!({"verdict": "ok?"}), "`review.verdict` is"),
-            (serde_json::json!({"verdict": "skipped"}), "\"skipped\""),
-            (serde_json::json!({"verdict": "pass"}), "`review.reviewers`"),
+        let refused = |structured: Option<&serde_json::Value>| {
+            check_records(owed, structured).expect_err("not a record that holds")
+        };
+        let pass = |more: serde_json::Value| {
+            let mut review = serde_json::json!({"verdict": "pass"});
+            let more = more.as_object().expect("an object").clone();
+            review.as_object_mut().expect("an object").extend(more);
+            review
+        };
+        for (review, words, remedy) in [
             (
-                serde_json::json!({"verdict": "pass", "reviewers": "agt_a"}),
-                "`review.reviewers`",
+                serde_json::Value::Null,
+                "`review.verdict` is missing",
+                Remedy::Rewrite,
+            ),
+            (
+                serde_json::json!({"verdict": "ok?"}),
+                "`review.verdict` is",
+                Remedy::Rewrite,
+            ),
+            (
+                serde_json::json!({"verdict": "skipped"}),
+                "`review.reason`",
+                Remedy::Rewrite,
+            ),
+            (
+                serde_json::json!({"verdict": "skipped", "reason": "a typo"}),
+                "\"skipped\"",
+                Remedy::Work,
+            ),
+            (
+                serde_json::json!({"verdict": "fail"}),
+                "is `fail`",
+                Remedy::Work,
+            ),
+            (pass(serde_json::json!({})), "not checked", Remedy::Work),
+            (
+                pass(serde_json::json!({"unverified": "it names no one",
+                    "unverified_rewritable": true})),
+                "it names no one",
+                Remedy::Rewrite,
+            ),
+            (
+                pass(serde_json::json!({"unverified": "agt_a failed it"})),
+                "agt_a failed it",
+                Remedy::Work,
             ),
         ] {
-            let why = record_defect(owed, Some(&record(review))).expect(field);
+            let refusal = refused(Some(&record(review)));
+            let why = &refusal.why;
             assert!(why.starts_with(REVIEW_REFUSAL), "{why}");
-            assert!(why.contains(field) && why.contains(". Expected: "), "{why}");
+            assert!(why.contains(words) && why.contains(". Expected: "), "{why}");
+            assert_eq!(refusal.remedy, remedy, "{why}");
         }
-        let none = record_defect(owed, None).expect("no record at all");
-        assert!(none.starts_with(SHIP_REFUSAL), "{none}");
-        // What Archon must still check, and a fail, are no rewrite's to answer.
-        for held in [
-            record(serde_json::json!({"verdict": "pass", "reviewers": ["agt_a"]})),
-            record(serde_json::json!({"verdict": "fail"})),
-            serde_json::json!({"no_change": {"reason": "already done"}}),
-        ] {
-            assert_eq!(record_defect(owed, Some(&held)), None, "{held}");
-        }
+        let none = refused(None);
+        assert!(none.why.starts_with(SHIP_REFUSAL), "{}", none.why);
+        assert_eq!(none.remedy, Remedy::Rewrite);
+        let nothing = serde_json::json!({"no_change": {"reason": "already done"}});
+        assert_eq!(check_records(owed, Some(&nothing)), Ok(()));
     }
 
     #[test]

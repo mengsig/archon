@@ -5,7 +5,7 @@ use archon_core::run::{LineKind, Verdict as Said, markdown_lines, strip_label, s
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::record::RecordError;
+use crate::record::{RecordError, Refusal, Remedy};
 use crate::spec::ReviewDuty;
 
 /// Most reviewers one record may name: more is a lead listing its tree.
@@ -17,6 +17,8 @@ const REVIEWER_MODELS: &str = "reviewer_models";
 /// Earlier reviewers the lead did not name that Archon found anchoring named delta reads.
 const IMPLICIT_REVIEWER_AGENTS: &str = "implicit_reviewer_agents";
 const UNVERIFIED: &str = archon_core::run::REVIEW_REFUSED_KEY;
+/// Set beside [`UNVERIFIED`] when rewriting the record alone answers the refusal.
+const REWRITABLE: &str = "unverified_rewritable";
 /// What Archon wrote for the one reviewer before a review could need several,
 /// beside the model its lead named.
 const LEGACY_REVIEWER_AGENT: &str = "reviewer_agent";
@@ -29,7 +31,7 @@ const REVIEWER_CORRECTIONS: &str = "reviewer_id_corrections";
 const REVIEWED_HEAD: &str = "reviewed_head";
 /// Where the whole pull request a review item passed started, from GitHub's base.
 const REVIEWED_FORK: &str = "reviewed_fork";
-const ARCHON_KEYS: [&str; 10] = [
+const ARCHON_KEYS: [&str; 11] = [
     REVIEWED_HEAD,
     REVIEWED_FORK,
     REVIEWER_AGENTS,
@@ -38,6 +40,7 @@ const ARCHON_KEYS: [&str; 10] = [
     REVIEWER_CORRECTIONS,
     IMPLICIT_REVIEWER_AGENTS,
     UNVERIFIED,
+    REWRITABLE,
     LEGACY_REVIEWER_AGENT,
     LEGACY_REVIEWER_MODEL,
 ];
@@ -501,7 +504,8 @@ impl Evidence {
                     reviewers.len()
                 ),
                 REVIEW_SHAPE,
-            )),
+            )
+            .remedied_by(Remedy::Work)),
             Self::Passed { .. } | Self::Skipped { .. } | Self::NotAsked => Ok(evidence),
         }
     }
@@ -522,7 +526,8 @@ impl Evidence {
                 ),
                 "`\"pass\"` only once a reviewer passed the fixed change: rewording the \
                  record never changes a verdict",
-            )),
+            )
+            .remedied_by(Remedy::Work)),
         }
     }
 
@@ -618,51 +623,33 @@ fn skip_refused(needed: usize) -> RecordError {
         ),
         REVIEW_SHAPE,
     )
-}
-
-/// `Err` when the review `duty` asks for is malformed as its agent wrote it, before
-/// any of it is checked against Aether: rewriting the record alone can answer it.
-pub(crate) fn shape(structured: Option<&Value>, duty: ReviewDuty) -> Result<(), RecordError> {
-    if duty.reviewers == 0 {
-        return Ok(());
-    }
-    let (review, claim) = said(structured)?;
-    match claim {
-        Claim::Fail => Ok(()),
-        Claim::Skipped if !duty.may_skip => Err(skip_refused(duty.reviewers as usize)),
-        Claim::Skipped => reason(review).map(drop),
-        Claim::Pass => {
-            let named = structured.and_then(claimed_reviewers);
-            match named.is_some_and(|named| !named.is_empty()) {
-                true => Ok(()),
-                false => Err(RecordError::new(
-                    REVIEWERS_FIELD,
-                    "`review.reviewers` names no reviewer agent",
-                    REVIEW_SHAPE,
-                )),
-            }
-        }
-    }
+    .remedied_by(Remedy::Work)
 }
 
 /// A pass counts only with the reviewers Archon found and checked. A record
 /// stored before 1.1 names its lead's `reviewer_model` beside Archon's agent.
 fn passed(review: &Value, unverified: String) -> Result<Evidence, RecordError> {
-    let refused = |why: &str| {
+    let refused = |why: &str, remedy: Remedy| {
         let named = why.contains(REVIEWERS_FIELD);
         let problem = match named {
             true => why.to_owned(),
             false => format!("`{REVIEWERS_FIELD}`: {why}"),
         };
-        Err(RecordError::new(REVIEWERS_FIELD, problem, REVIEW_SHAPE))
+        Err(RecordError::new(REVIEWERS_FIELD, problem, REVIEW_SHAPE).remedied_by(remedy))
     };
     if !unverified.is_empty() {
-        return refused(&unverified);
+        let rewritable = review.get(REWRITABLE) == Some(&Value::Bool(true));
+        let remedy = match rewritable {
+            true => Remedy::Rewrite,
+            false => Remedy::Work,
+        };
+        return refused(&unverified, remedy);
     }
     let models = lines_of(review, REVIEWER_MODELS, LEGACY_REVIEWER_MODEL);
     let agents = lines_of(review, REVIEWER_AGENTS, LEGACY_REVIEWER_AGENT);
     if models.is_empty() || agents.len() != models.len() {
-        return refused("Archon has not checked its reviewers against Aether");
+        let unchecked = "Archon has not checked its reviewers against Aether";
+        return refused(unchecked, Remedy::Work);
     }
     let reviewers = models.into_iter().zip(agents);
     Ok(Evidence::Passed {
@@ -726,7 +713,7 @@ pub(crate) fn names_no_reviewer(structured: &Value) -> bool {
 
 /// Put Archon's finding on a result's review, replacing whatever its agent
 /// wrote there: the reviewers it found, or why they do not make the pass.
-pub fn record_check(structured: &mut Value, found: Option<Result<Vec<Reviewer>, String>>) {
+pub fn record_check(structured: &mut Value, found: Option<Result<Vec<Reviewer>, Refusal>>) {
     let Some(review) = structured.get_mut("review").and_then(Value::as_object_mut) else {
         assert!(found.is_none(), "a checked pass has a review object");
         return;
@@ -742,8 +729,11 @@ pub fn record_check(structured: &mut Value, found: Option<Result<Vec<Reviewer>, 
             review.insert(REVIEWER_MODELS.into(), models.into());
             review.insert(REVIEWER_AGENTS.into(), agents.into());
         }
-        Some(Err(why)) => {
-            review.insert(UNVERIFIED.into(), why.into());
+        Some(Err(refused)) => {
+            review.insert(UNVERIFIED.into(), refused.why.into());
+            if refused.remedy == Remedy::Rewrite {
+                review.insert(REWRITABLE.into(), true.into());
+            }
         }
         None => {}
     }
@@ -1538,7 +1528,7 @@ mod tests {
         let mut forged = pass(json!({"reviewer_agents": ["agt_forged"],
             "reviewer_models": ["a/forged"], "reviewer_agent": "x", "reviewer_model": "y"}));
         assert_eq!(claimed_reviewers(&forged).unwrap(), ["agt_r"]);
-        record_check(&mut forged, Some(Err("agt_r failed it".into())));
+        record_check(&mut forged, Some(Err(Refusal::work("agt_r failed it"))));
         let why = read(forged.clone()).unwrap_err();
         assert!(
             why.starts_with("`review.reviewers`: agt_r failed it. "),
@@ -1601,7 +1591,7 @@ mod tests {
         let fork = "e".repeat(40);
         record_reviewed_fork(&mut forged, &fork);
         assert_eq!(reviewed_fork(Some(&forged)), Some(fork));
-        record_check(&mut forged, Some(Err("agt_r failed it".into())));
+        record_check(&mut forged, Some(Err(Refusal::work("agt_r failed it"))));
         assert_eq!(reviewed_head(Some(&forged)), None, "a refused pass");
         assert_eq!(reviewed_fork(Some(&forged)), None, "a refused pass");
     }

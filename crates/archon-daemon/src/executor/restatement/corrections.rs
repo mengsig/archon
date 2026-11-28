@@ -8,6 +8,7 @@ use archon_core::error::ArchonError;
 use archon_core::run::{PipelineRun, REVIEW_NOT_ON_RECORD, StageOutcome, StageRun};
 use archon_pipeline::contract::RECORD_CORRECTIONS;
 use archon_pipeline::review::Claim;
+use archon_pipeline::{Refusal, Remedy};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 
@@ -18,13 +19,6 @@ use crate::worktree::daemon_git::DaemonGit;
 /// The store key prefix of a live stage attempt's record corrections.
 pub(super) const KEY_PREFIX: &str = "record_corrections:";
 
-/// Why the precheck refused a submitted record.
-pub(super) struct Refusal {
-    pub why: String,
-    /// Rewriting the record alone can answer it, so it counts against the cap.
-    pub malformed: bool,
-}
-
 /// What a stage attempt's refused records stand at, by branch head: a head left
 /// and returned to keeps its count and its claim.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +28,7 @@ pub(super) struct Corrections {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct AtHead {
-    /// Malformed records refused at this head.
+    /// Records refused at this head that a rewrite alone could answer.
     malformed: u32,
     /// The strictest review verdict a refused record of this head claimed.
     claim: Option<Claim>,
@@ -72,7 +66,8 @@ impl Corrections {
         let mut next = prior.cloned().unwrap_or_default();
         let at = next.heads.entry(head.to_owned()).or_default();
         assert!(at.spent.is_none(), "a spent head is never counted again");
-        at.malformed += u32::from(refusal.malformed);
+        let counted = refusal.remedy == Remedy::Rewrite;
+        at.malformed += u32::from(counted);
         at.claim = at.claim.into_iter().chain(claim).min();
         let why = refusal.why;
         at.spent = (at.malformed > RECORD_CORRECTIONS).then(|| {
@@ -84,7 +79,7 @@ impl Corrections {
         });
         let told = match &at.spent {
             Some(spent) => format!("{spent}. The stage fails with this: call `fail_task` with it"),
-            None if refusal.malformed => format!(
+            None if counted => format!(
                 "{why}. Correct the record and call `submit_verdict` again before you finish: \
                  {} correction(s) left at head {}",
                 RECORD_CORRECTIONS + 1 - at.malformed,
@@ -175,10 +170,7 @@ mod tests {
     const NEXT: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
     fn malformed() -> Refusal {
-        Refusal {
-            why: "`pr.body` is empty".into(),
-            malformed: true,
-        }
+        Refusal::new("`pr.body` is empty", Remedy::Rewrite)
     }
 
     fn refused(prior: Option<&Corrections>, claim: Claim) -> (Corrections, String) {
@@ -210,10 +202,7 @@ mod tests {
     fn a_refusal_that_needs_more_than_a_rewrite_is_not_counted() {
         let mut state = None;
         for _ in 0..4 {
-            let unread = Refusal {
-                why: "no reviewer passed the head".into(),
-                malformed: false,
-            };
+            let unread = Refusal::work("no reviewer passed the head");
             let (next, told) = Corrections::refuse(state.as_ref(), HEAD, None, unread);
             assert_eq!(told, "no reviewer passed the head");
             assert_eq!((next.heads[HEAD].malformed, next.any_spent()), (0, None));

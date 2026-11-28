@@ -268,10 +268,36 @@ async fn too_few_named_reviewers_are_corrected_within_the_cap() {
     }
 }
 
-/// Too many, one named twice and an id that is no child's are each the list's
-/// own fault, so they share the cap.
+/// None, too many and one named twice are each a rewrite's to answer while the
+/// lead has reviewers enough to name, so they share the cap.
 #[tokio::test]
 async fn every_faulty_reviewer_list_counts_toward_the_cap() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewers: Vec<_> = (0..3)
+        .map(|_| h.backend.delegate(parent, REVIEW_MODEL))
+        .collect();
+    let proposed = record(reviewed_by(&h, &lead, SUMMARY, &reviewers).await);
+    let one = reviewers[0].as_str();
+    let lists = [
+        (vec![], "2 correction(s) left"),
+        (vec![one; 13], "1 correction(s) left"),
+        (vec![one; 3], "cap reached"),
+    ];
+    for (named, told_then) in lists {
+        let mut faulty = proposed.clone();
+        faulty["review"]["reviewers"] = json!(named);
+        let told = refusal(precheck(&h, &lead, faulty).await);
+        assert!(told.contains(told_then), "{told}");
+    }
+}
+
+/// With fewer reviewers than the level needs, no list can be written right: the
+/// lead owes a review, not a rewrite, whether it names them short or mistyped.
+#[tokio::test]
+async fn a_list_the_lead_cannot_fill_is_never_counted() {
     let h = Harness::new().await;
     strict_item(&h).await;
     let lead = only_running(&h, "build").await;
@@ -279,15 +305,16 @@ async fn every_faulty_reviewer_list_counts_toward_the_cap() {
     let one = h.backend.delegate(parent, REVIEW_MODEL);
     let proposed = record(reviewed_by(&h, &lead, SUMMARY, std::slice::from_ref(&one)).await);
     let lists = [
-        (vec![one.as_str(); 13], "2 correction(s) left"),
-        (vec![one.as_str(); 3], "1 correction(s) left"),
-        (vec!["agt_nobody"], "cap reached"),
+        (vec![one.as_str()], "review level needs 3"),
+        (vec!["agt_nobody"], "only 1 completed reviewer(s)"),
+        (vec![], "names no reviewer"),
     ];
-    for (named, told_then) in lists {
-        let mut faulty = proposed.clone();
-        faulty["review"]["reviewers"] = json!(named);
-        let told = refusal(precheck(&h, &lead, faulty).await);
-        assert!(told.contains(told_then), "{told}");
+    for (named, why) in lists {
+        let mut short = proposed.clone();
+        short["review"]["reviewers"] = json!(named);
+        let told = refusal(precheck(&h, &lead, short).await);
+        assert!(told.contains(why), "{told}");
+        assert!(!told.contains("correction"), "{told}");
     }
 }
 

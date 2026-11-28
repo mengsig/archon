@@ -1081,15 +1081,15 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   rechecks the records against the branch and Aether.
   A *malformed* record, one that rewriting alone can answer (no `structured`,
   a missing or invalid `commit`, `tree`, `pr.title` or `pr.body`, a review
-  with no readable verdict, a skip without its `reason` or where none is
-  allowed, or a pass whose reviewer list is wrong in itself: too few or too
-  many, one named twice, or an unknown id where the
-  agent's completed reviewers cannot stand in), gets two
-  corrections at the same branch head. A third such refusal there is final:
-  later submissions are refused and the stage fails with that refusal. A new
-  commit starts over and needs its review as ever; a head the branch returns
-  to keeps its count. What needs more than a rewrite, such as a
-  reviewer that did not pass the head, is not counted. At one head, a
+  with no readable verdict or a skip without its `reason`, or a pass whose
+  reviewer list is wrong while the agent has completed reviewers enough to
+  name: too few or too many, or one named twice), gets two corrections at the
+  same branch head. A third such refusal there is final: later submissions are
+  refused and the stage fails with that refusal. A new commit starts over and
+  needs its review as ever; a head the branch returns to keeps its count. What
+  needs more than a rewrite is not counted, such as a reviewer that did not
+  pass the head or still runs, too few reviewers to name, a skip where review
+  is required, or a result Aether cannot show. At one head, a
   correction never turns a refused record's `fail` into a pass, or its pass
   into `skipped`. Only `submit_verdict` offers corrections: an agent that
   completes without it is settled as described under review records.

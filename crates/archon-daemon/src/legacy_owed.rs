@@ -4,8 +4,7 @@
 use archon_core::error::ArchonError;
 use serde_json::{Map, Value};
 
-/// Heads the text of a delivery owed before its author was recorded.
-pub(crate) const UNKNOWN_PROVENANCE: &str = "(queued before upgrade; provenance unknown)";
+pub(crate) use archon_core::ports::UNKNOWN_PROVENANCE;
 
 /// Mark the string `field` of a legacy delivery's `fields`, when it has one.
 pub(crate) fn mark_text(fields: &mut Map<String, Value>, field: &str) -> Result<(), ArchonError> {

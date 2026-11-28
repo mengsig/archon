@@ -798,6 +798,33 @@ async fn a_resumed_agents_answer_follows_archons_note() {
     assert_eq!(reads[1]["after"], 10, "read forward from Archon's note");
 }
 
+/// A steer an earlier archond sent as a message and left owed is marked after the
+/// upgrade, and Aether keeps the unmarked first delivery under its key: the
+/// attempt anchored on the marked text still reads its answer from that delivery.
+#[tokio::test]
+async fn a_marked_legacy_anchor_reads_the_answer_to_its_unmarked_delivery() {
+    const STEER: &str = "Archon steer: the brief of your task was amended.\n\nUse v2.";
+    let (_dir, fake) = fake_aether().await;
+    let backend = backend(&fake, any_model()).await;
+    let agent = AetherAgentId::parse(AGENT).unwrap();
+    let events = |events: Vec<Value>| Scripted::reply("events", json!(events));
+    fake.script("get_agent", Scripted::reply("agent", idle_agent()));
+    fake.script("get_events", events(vec![delivered(10, 4, STEER)]));
+    let turn = vec![
+        agent_event(
+            11,
+            json!({"type": "inbox.consumed", "up_to": 4, "items": []}),
+        ),
+        said(12, "Moved to v2."),
+    ];
+    fake.script("get_events", events(turn));
+    let marked = format!("{} {STEER}", archon_core::ports::UNKNOWN_PROVENANCE);
+    let outcome = backend.resumed_outcome(&agent, &marked).await.unwrap();
+    assert_eq!(outcome, Some(completed_outcome("Moved to v2.")), "not lost");
+    let reads = fake.received_named("get_events");
+    assert_eq!(reads[1]["after"], 10, "read forward from that delivery");
+}
+
 fn completed_outcome(summary: &str) -> StageOutcome {
     StageOutcome::Completed {
         summary: summary.into(),

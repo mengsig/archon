@@ -55,7 +55,8 @@ restart aetherd.
   steer an earlier archond left owed records no author, so it goes as
   Archon's note headed "(queued before upgrade; provenance unknown)", without
   its pictures, even when the operator wrote it: Archon never grants operator
-  authority without a recorded provenance.
+  authority without a recorded provenance. One the earlier archond had sent
+  already counts as sent, and a resumed fix still settles on its answer to it.
 
 ## 1.6.6
 

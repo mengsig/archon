@@ -5,7 +5,7 @@
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
-use archon_core::ports::resumed_reply_outcome;
+use archon_core::ports::{is_told, resumed_reply_outcome};
 use archon_core::run::StageOutcome;
 
 use crate::client::AetherClient;
@@ -151,7 +151,7 @@ async fn delivery(
             };
             // Archon resumes by note; a message is an attempt resumed before it did.
             let text = note.or_else(|| delivered.as_ref().map(|m| m.text.clone()));
-            if text.is_some_and(|text| text.trim() == message.trim()) {
+            if text.is_some_and(|text| is_told(&text, message)) {
                 found = Some((event.seq, *seq));
             }
         }

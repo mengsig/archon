@@ -115,6 +115,22 @@ pub struct SpawnRequest {
     pub delegation_policy: Option<crate::delegation::WorkerPolicy>,
 }
 
+/// Heads the text of a delivery an archond before 1.6.8 left owed: it recorded no
+/// author, so it goes as Archon's note, never as the operator's words.
+pub const UNKNOWN_PROVENANCE: &str = "(queued before upgrade; provenance unknown)";
+
+/// Whether `delivered` is the text a resumed attempt was `told`: the same, or, for a
+/// marked legacy delivery, the unmarked text an earlier archond sent under its key.
+pub fn is_told(delivered: &str, told: &str) -> bool {
+    let (delivered, told) = (delivered.trim(), told.trim());
+    assert!(!told.is_empty(), "an agent is told something");
+    if delivered == told {
+        return true;
+    }
+    let unmarked = told.strip_prefix(UNKNOWN_PROVENANCE).map(str::trim);
+    unmarked.is_some_and(|unmarked| !unmarked.is_empty() && unmarked == delivered)
+}
+
 /// A resumed attempt's outcome from its final message (§6.7): failed after
 /// `FAILED:`, `BLOCKED:` or `ESCALATE:`, else its summary and `structured`.
 pub fn resumed_reply_outcome(reply: &str) -> StageOutcome {
@@ -566,6 +582,31 @@ pub trait AgentBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::NetworkPolicy::{Allowed, Denied};
+
+    /// A marked legacy delivery is told whether Aether holds it marked, as sent
+    /// after the upgrade, or unmarked, as an earlier archond sent it; no other text.
+    #[test]
+    fn a_marked_legacy_delivery_is_told_by_either_text() {
+        use super::{UNKNOWN_PROVENANCE, is_told};
+        let marked = format!("{UNKNOWN_PROVENANCE} Use the v2 client.");
+        assert!(is_told(&marked, &marked));
+        assert!(
+            is_told(" Use the v2 client.\n", &marked),
+            "sent before the upgrade"
+        );
+        assert!(is_told("Use the v2 client.", "Use the v2 client."));
+        assert!(!is_told("Use the v1 client.", &marked));
+        assert!(!is_told(UNKNOWN_PROVENANCE, &marked));
+        assert!(
+            !is_told("", UNKNOWN_PROVENANCE),
+            "a bare mark tells nothing else"
+        );
+        let unmarked = "Use the v2 client.";
+        assert!(
+            !is_told(&marked, unmarked),
+            "only the told text is unmarked"
+        );
+    }
 
     #[test]
     fn a_resumed_reply_is_a_summary_unless_it_starts_with_a_failure_prefix() {

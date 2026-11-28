@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::model::{Effort, ModelPlan};
-use archon_core::ports::{DescendantState, resumed_reply_outcome};
+use archon_core::ports::{AgentBackend, DescendantState, resumed_reply_outcome};
 use archon_core::protocol::{Reply, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{PipelineRun, RecordRepair, StageOutcome, StageRun, StageState};
@@ -1039,6 +1039,53 @@ async fn notes_steered_while_the_agent_is_parked_follow_the_findings_by_author()
     let stages = h.stages(&item.id).await;
     let fixed = stages.iter().find(|s| s.id == fix.id).expect("the fix");
     assert_eq!(fixed.state, StageState::Completed);
+}
+
+/// A steer an earlier archond owed a resumed fix and sent as its message, but did
+/// not record as sent before the upgrade, is marked and counts as sent under its
+/// key: the fix still settles on the answer to that message, on its kept agent.
+#[tokio::test]
+async fn a_legacy_steer_a_resumed_fix_took_before_the_upgrade_keeps_its_answer() {
+    const OLD: &str = "Archon steer: the brief of your task was amended.\n\nUse the v2 client.";
+    let h = harness().await;
+    let (item, first) = implemented(&h, "steered across the upgrade").await;
+    let implementer = agent(&first);
+    let fix = sent_back(&h).await;
+    assert_eq!(agent(&fix), implementer, "the kept agent takes the fix");
+    let sent = h
+        .backend
+        .send_message(&implementer, OLD, "legacy-steer")
+        .await;
+    sent.expect("the earlier archond's message");
+    let owed = format!("steer_owed:{}", fix.id);
+    let legacy = serde_json::json!([{"key": "legacy-steer", "lead": OLD}]);
+    let stored = h.ctx.store.lock().await.kv_set(&owed, &legacy.to_string());
+    stored.expect("kv");
+
+    h.dispatch().await;
+    assert_eq!(h.kv(&owed).await, None, "the step counts as sent");
+    let told: Vec<String> = h.backend.messages().into_iter().map(|m| m.1).collect();
+    assert_eq!(
+        told.iter().filter(|text| text.contains(OLD)).count(),
+        1,
+        "{told:?}"
+    );
+    assert!(
+        h.backend
+            .notes()
+            .iter()
+            .all(|(_, text)| !text.contains(OLD))
+    );
+    answers(&h, &fix, "moved to the v2 client").await;
+    let stages = h.stages(&item.id).await;
+    let fixed = stages.iter().find(|s| s.id == fix.id).expect("the fix");
+    assert_eq!(
+        fixed.state,
+        StageState::Completed,
+        "not lost as infrastructure"
+    );
+    assert_eq!(fixed.summary.as_deref(), Some("moved to the v2 client"));
+    assert_eq!(agent(fixed), implementer);
 }
 
 /// A resumed attempt settles on its turn's last word, so a steer leaves the

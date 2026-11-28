@@ -1743,35 +1743,79 @@ async fn a_model_aether_refuses_still_sends_the_steps_note_and_extension() {
     assert_eq!(h.kv(&format!("steer_owed:{}", working.id)).await, None);
 }
 
+/// Marks the text of a steer owed before its author was recorded.
+const UNKNOWN_PROVENANCE: &str = "(queued before upgrade; provenance unknown)";
+
+/// Owe `steps`, as an archond before `relay` was kept wrote them, to `stage`,
+/// and have Aether refuse the model they ask for.
+async fn owe_legacy_refused(h: &Harness, stage: &StageRun, steps: serde_json::Value) -> String {
+    let owed = format!("steer_owed:{}", stage.id);
+    assert!(
+        steps
+            .as_array()
+            .is_some_and(|all| all.iter().all(|step| step.get("relay").is_none()))
+    );
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&owed, &steps.to_string())
+        .expect("kv");
+    h.backend.fail_next_update(ArchonError::Invalid(
+        "aether: model not allowed here".into(),
+    ));
+    owed
+}
+
 /// A model step owed before its note was split from the lead's message keeps
 /// the old delivery when refused: the lead's message is told and its turn ends.
+/// It names no author, so it goes as Archon's note, marked.
 #[tokio::test]
 async fn a_refused_model_step_owed_before_split_notes_tells_its_lead_message() {
     const LEAD: &str = "the lead message an older daemon owed";
     let h = harness().await;
     let (_item, working) = implementing(&h, "an owed legacy step").await;
-    let owed = format!("steer_owed:{}", working.id);
     let legacy = serde_json::json!([{
         "key": "legacy-step",
         "choice": choice(MODEL, Effort::Low),
         "interrupt": true,
         "lead": LEAD,
     }]);
-    h.ctx
-        .store
-        .lock()
-        .await
-        .kv_set(&owed, &legacy.to_string())
-        .expect("kv");
-    h.backend.fail_next_update(ArchonError::Invalid(
-        "aether: model not allowed here".into(),
-    ));
+    let owed = owe_legacy_refused(&h, &working, legacy).await;
 
     h.dispatch().await;
-    let messages = h.backend.messages();
-    assert_eq!(messages.len(), 1, "{messages:?}");
-    assert_eq!(messages[0], (agent(&working), LEAD.to_owned()));
+    let told = (agent(&working), format!("{UNKNOWN_PROVENANCE} {LEAD}"));
+    assert_eq!(h.backend.messages(), [told.clone()]);
+    assert_eq!(h.backend.notes(), [told], "never the operator's");
+    assert!(h.backend.relayed().is_empty(), "{:?}", h.backend.relayed());
     assert_eq!(h.backend.interrupts(), [agent(&working)]);
+    assert_eq!(h.kv(&owed).await, None, "nothing is left owed");
+}
+
+/// A refused model step owed with its note split out, before `relay` was kept:
+/// the lead keeps its turn and hears that note alone, marked, as Archon's note.
+#[tokio::test]
+async fn a_refused_model_steps_legacy_note_goes_as_archons_note() {
+    const NOTE: &str = "the note an older daemon owed beside its model";
+    let h = harness().await;
+    let (_item, working) = implementing(&h, "an owed legacy note").await;
+    let legacy = serde_json::json!([{
+        "key": "legacy-note-step",
+        "choice": choice(MODEL, Effort::Low),
+        "interrupt": true,
+        "lead": "you now run on another model",
+        "note": {"note": NOTE},
+    }]);
+    let owed = owe_legacy_refused(&h, &working, legacy).await;
+
+    h.dispatch().await;
+    let told = (agent(&working), format!("{UNKNOWN_PROVENANCE} {NOTE}"));
+    assert_eq!(h.backend.notes(), [told], "marked once, as Archon's");
+    assert!(h.backend.relayed().is_empty(), "{:?}", h.backend.relayed());
+    assert!(
+        h.backend.interrupts().is_empty(),
+        "a refused step keeps the turn"
+    );
     assert_eq!(h.kv(&owed).await, None, "nothing is left owed");
 }
 
@@ -1896,11 +1940,10 @@ async fn a_steer_owed_before_the_upgrade_goes_as_archons_note() {
         "no authority without provenance: {relayed:?}"
     );
     let notes = h.backend.notes();
-    let marked = "(queued before upgrade; provenance unknown)";
     assert!(
-        notes
-            .iter()
-            .any(|(to, text)| *to == lead && text.starts_with(marked) && text.contains(NOTE)),
+        notes.iter().any(|(to, text)| *to == lead
+            && text.starts_with(UNKNOWN_PROVENANCE)
+            && text.contains(NOTE)),
         "{notes:?}"
     );
 

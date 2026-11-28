@@ -606,3 +606,36 @@ async fn tell_helpers(
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::legacy_owed::UNKNOWN_PROVENANCE;
+
+    /// A step owed before `relay` was kept is Archon's note with every text it
+    /// can tell marked once, its refused-model note too; a recorded one is kept.
+    #[test]
+    fn a_legacy_step_is_archons_note_marked_once() {
+        let mut step = serde_json::json!({
+            "key": "k", "lead": "lead", "helpers": "helpers", "note": {"note": "note"},
+        });
+        mark_legacy(&mut step).unwrap();
+        let marked = step.clone();
+        mark_legacy(&mut step).unwrap();
+        assert_eq!(step, marked, "marked once");
+        let step: Delivery = serde_json::from_value(step).unwrap();
+        assert!(!step.relay, "no authority without provenance");
+        let mark = |said: &str| format!("{UNKNOWN_PROVENANCE} {said}");
+        assert_eq!(step.lead, Some(mark("lead")));
+        assert_eq!(step.helpers, Some(mark("helpers")));
+        assert_eq!(step.note, RefusedNote::Note(Some(mark("note"))));
+
+        let mut bare = serde_json::json!({"key": "k", "lead": "lead", "note": "lead"});
+        mark_legacy(&mut bare).unwrap();
+        assert_eq!(bare["note"], "lead", "a pre-split step tells its lead");
+        let mut recorded = serde_json::json!({"key": "k", "lead": "lead", "relay": true});
+        mark_legacy(&mut recorded).unwrap();
+        assert_eq!(recorded["lead"], "lead");
+        assert_eq!(recorded["relay"], true, "a recorded provenance is kept");
+    }
+}

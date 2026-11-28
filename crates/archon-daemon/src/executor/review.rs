@@ -682,18 +682,11 @@ async fn choose<'a>(
         "{unknown} is none of the lead's agents and matches none uniquely: used its completed reviewers with a verdict"
     ));
     let fallback = completed_readers(ctx, lead, beneath, owed, unknown).await?;
-    // The unknown id is why nothing could be taken: correcting the list answers it.
-    let unpicked = |why| Refused {
-        why,
-        list_at_fault: true,
-    };
-    Ok(fallback
-        .map(|(picked, verdicts)| Chosen {
-            picked,
-            verdicts,
-            corrections,
-        })
-        .map_err(unpicked))
+    Ok(fallback.map(|(picked, verdicts)| Chosen {
+        picked,
+        verdicts,
+        corrections,
+    }))
 }
 
 /// The lead's completed children whose results are verdicts, with those verdicts,
@@ -704,13 +697,15 @@ async fn completed_readers<'a>(
     beneath: &'a [Descendant],
     owed: u32,
     unknown: &str,
-) -> Result<Result<(Vec<&'a Descendant>, Vec<Read>), String>, ArchonError> {
+) -> Result<Result<(Vec<&'a Descendant>, Vec<Read>), Refused>, ArchonError> {
     let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
-    let refuse = |why: &str| {
-        format!(
+    // The unknown id is why nothing could be taken: correcting the list answers it.
+    let refuse = |why: &str| Refused {
+        why: format!(
             "{}, and {why}: name the reviewers by the ids listed",
             missing(&children, unknown)
-        )
+        ),
+        list_at_fault: true,
     };
     if children.iter().any(|d| d.state == DescendantState::Live) {
         return Ok(Err(refuse(
@@ -724,7 +719,8 @@ async fn completed_readers<'a>(
         .collect();
     let reads = match earlier_verdicts(ctx, &done).await? {
         Ok(reads) => reads,
-        Err(why) => return Ok(Err(why)),
+        // A result Aether could not show is no fault of the list.
+        Err(why) => return Ok(Err(Refused::merits(why))),
     };
     let picked: Vec<&Descendant> = done
         .into_iter()

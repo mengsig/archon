@@ -314,6 +314,20 @@ async fn an_unknown_id_whose_stand_ins_fail_is_never_counted() {
 }
 
 #[tokio::test]
+async fn an_unknown_id_whose_stand_in_cannot_be_read_is_never_counted() {
+    let h = Harness::new().await;
+    let (_, lead, mut proposed) = reviewed_lead(&h).await;
+    proposed["review"]["reviewers"] = json!(["agt_nobody"]);
+    for _ in 0..4 {
+        h.backend
+            .fail_next_outcome(ArchonError::Forbidden("no such task".into()));
+        let told = refusal(precheck(&h, &lead, proposed.clone()).await);
+        assert!(told.contains("Aether could not show"), "{told}");
+        assert!(!told.contains("correction"), "{told}");
+    }
+}
+
+#[tokio::test]
 async fn an_unlistable_lead_is_refused_after_one_lookup() {
     let h = Harness::new().await;
     let (_, lead, proposed) = reviewed_lead(&h).await;

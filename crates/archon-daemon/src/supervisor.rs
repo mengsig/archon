@@ -980,8 +980,10 @@ async fn revive(
         Ok(revived) => revived,
         Err(refusal) => {
             let provider = &dead.model.provider;
+            let on_login = refusal.login;
             let error = held_on_refusal(ctx, provider, refusal).await?;
-            return Err(revival::failed(ctx, backoff, now, provider, error).await?);
+            let error = revival::failed(ctx, backoff, now, provider, on_login, error).await?;
+            return Err(error);
         }
     };
     if id != dead.id {
@@ -1011,7 +1013,7 @@ async fn held_on_refusal(
     refusal: EngineRefusal,
 ) -> Result<ArchonError, ArchonError> {
     assert!(!provider.is_empty(), "an agent's model names its provider");
-    if !refusal.login {
+    if !refusal.login || refusal.held {
         return Ok(refusal.error);
     }
     let error = refusal.error.to_string();
@@ -1025,9 +1027,10 @@ async fn held_on_refusal(
 /// held the new generation's own provider already (see
 /// `create_orchestrator`), which may not be the dead agent's: none is held again.
 fn generation_refusal(error: ArchonError) -> EngineRefusal {
+    let read = EngineRefusal::of(error);
     EngineRefusal {
-        login: false,
-        ..EngineRefusal::of(error)
+        held: read.login,
+        ..read
     }
 }
 

@@ -217,6 +217,7 @@ pub(super) async fn failed(
     backoff: Backoff,
     now: Timestamp,
     provider: &str,
+    on_login: bool,
     error: ArchonError,
 ) -> Result<ArchonError, ArchonError> {
     if !matches!(error, ArchonError::Aether(_) | ArchonError::Protocol(_)) {
@@ -228,7 +229,8 @@ pub(super) async fn failed(
         .deferred_until(now)
         .expect("a revival that just ran is followed by a pause");
     schedule(ctx, due);
-    if backoff.revivals == REVIVALS_BEFORE_BLOCKER {
+    // A refused login was held and announced on the engine Aether refused.
+    if backoff.revivals == REVIVALS_BEFORE_BLOCKER && !on_login {
         keeps_failing(ctx, &backoff, provider, Some(&error.to_string())).await?;
     }
     Ok(error)

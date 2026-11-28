@@ -1082,8 +1082,9 @@ async fn every_revival_step_refused_on_its_login_holds_its_engine_under_any_code
 }
 
 /// A new generation is made on the configured model, not the dead agent's:
-/// its refused login holds that engine alone. Its next try, with no stored
-/// agent left, creates afresh and is read the same way: no second alert.
+/// its refused login holds that engine alone, and ends the revival streak
+/// with no streak blocker. Its next try, with no stored agent left, creates
+/// afresh and is read the same way: no second alert.
 #[tokio::test]
 async fn a_new_generation_refused_on_its_login_holds_its_own_engine_on_every_try() {
     const AUTH: &str = "provider_auth: claude-code refused; token=sk-ant-oat01-secret";
@@ -1095,6 +1096,14 @@ async fn a_new_generation_refused_on_its_login_holds_its_own_engine_on_every_try
         "claude-code"
     );
     failing_orchestrator_with(&harness, "codex", "engine died");
+    // This refusal ends a streak long enough for its own "keeps failing"
+    // blocker, which the outage's alert replaces.
+    let streak = supervisor::Backoff {
+        revivals: supervisor::REVIVALS_BEFORE_BLOCKER - 1,
+        last: Some(archon_core::now() - chrono::TimeDelta::hours(1)),
+    };
+    let streak = serde_json::to_string(&streak).unwrap();
+    harness.set_kv("orchestrator_backoff", &streak).await;
     harness
         .fake
         .script("wake", Scripted::refuse("invalid_transition", "no"));

@@ -29,10 +29,6 @@ pub fn is_login_failure(error: &str) -> bool {
 /// task's `structured` field or an agent's suspension.
 pub const PROVIDER_AUTH: &str = "provider_auth";
 
-/// What Archon's Aether client puts before the message of an error reply it
-/// maps to `Invalid`, `InvalidTransition` or `NotFound`.
-const AETHER_WRAPPER: &str = "aether: ";
-
 /// What an older Aether, which names no kind, says of Claude Code's refused login.
 const AUTH_FALLBACK_TEXT: &str = "Failed to authenticate";
 
@@ -90,16 +86,21 @@ pub fn refused_login(signal: AuthSignal<'_>) -> bool {
     }
 }
 
-/// `error` past the engine's own prefixes, as `claude-code: ` or
-/// `model error from claude-code/opus: `; a sentence before a colon is kept.
+/// The heads Aether and its engines put before an engine's message: an
+/// engine (`claude-code`, or `claude-code/opus`), Archon's client or an Aether code.
+const ENGINE_HEADS: [&str; 5] = ["claude", "claude-code", "codex", "aether", "internal"];
+
+/// `error` past the engine's own prefixes, as `claude-code: `, `aether: ` or
+/// `model error from claude-code/opus: `; any other head, such as a test's
+/// `postgres: `, is the stage's own words and is kept.
 fn engine_message(error: &str) -> &str {
     let mut message = error;
     for _ in 0..2 {
         let Some((head, rest)) = message.split_once(": ") else {
             break;
         };
-        let engine_like = !head.contains(' ') || head.starts_with("model error from ");
-        if !engine_like || head.starts_with(PROVIDER_AUTH) {
+        let engine = head.split('/').next().unwrap_or(head);
+        if !head.starts_with("model error from ") && !ENGINE_HEADS.contains(&engine) {
             break;
         }
         message = rest.trim_start();
@@ -171,6 +172,8 @@ pub struct EngineRefusal {
     pub error: ArchonError,
     /// Whether it is the engine's refused login.
     pub login: bool,
+    /// The call that knew which engine Aether refused held it already.
+    pub held: bool,
 }
 
 impl EngineRefusal {
@@ -181,7 +184,7 @@ impl EngineRefusal {
         let (error, text) = redact_error(error);
         let login = text.as_deref().is_some_and(|text| {
             refused_login(AuthSignal::Failure {
-                error: text.strip_prefix(AETHER_WRAPPER).unwrap_or(text),
+                error: text,
                 structured: None,
             })
         });
@@ -191,7 +194,11 @@ impl EngineRefusal {
             "the error carries the redacted text"
         );
         assert!(!login || text.is_some(), "a login is read from the text");
-        Self { error, login }
+        Self {
+            error,
+            login,
+            held: false,
+        }
     }
 }
 
@@ -293,7 +300,7 @@ mod tests {
         // a blocked agent's reason line and its row's class.
         let aether = json!({"kind": "provider_auth", "provider": "claude-code", "class": "auth"});
         let refused = "provider_auth: claude-code refused the sign-in; next probe 10:05";
-        let table: [(AuthSignal<'_>, bool); 23] = [
+        let table: [(AuthSignal<'_>, bool); 26] = [
             (
                 failure("model error from claude-code: Auth: 401", Some(&aether)),
                 true,
@@ -332,6 +339,15 @@ mod tests {
                     None,
                 ),
                 false,
+            ),
+            (
+                failure("tests: postgres: Failed to authenticate. 401", None),
+                false,
+            ),
+            (failure("db: Failed to authenticate", None), false),
+            (
+                failure("aether: claude-code/opus: Failed to authenticate", None),
+                true,
             ),
             (failure("tests failed", Some(&other)), false),
             (failure("tests failed", None), false),

@@ -1487,6 +1487,9 @@ mod tests {
             unreadable.is_empty(),
             "an unreadable branch settles nothing"
         );
+        git(&repo, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+        let headless = open_before(&repo, &past, &prior, "agt_r2");
+        assert!(headless.is_empty(), "a branch with no HEAD settles nothing");
     }
 
     /// [`record::Recorded`]'s answer for `reviewer` among four reviewers of one lead.

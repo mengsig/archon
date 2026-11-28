@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use super::blockers::open_blockers;
 use super::rounds::{load_from, same_commit};
+use crate::worktree;
 pub(super) use previous::prior_findings;
 pub(in crate::executor) use previous::prior_handoff;
 use previous::{previous, update_previous};
@@ -167,7 +168,12 @@ fn blockers_before(
     if earlier.is_empty() && !prior.iter().any(|f| f.blocking && f.is_open()) {
         return BTreeSet::new();
     }
-    match open_blockers(workspace, &earlier, prior) {
+    let judged = worktree::commit_id(workspace, "HEAD").and_then(|head| {
+        // `open_blockers` lists blockers even with no `HEAD` to judge their resolution by.
+        head.ok_or_else(|| ArchonError::Invalid("the branch has no readable HEAD".into()))?;
+        open_blockers(workspace, &earlier, prior)
+    });
+    match judged {
         Ok(open) => open.into_iter().map(|(id, _)| id).collect(),
         Err(error) => {
             tracing::warn!(%reviewer, %error, "open blockers unreadable: no blocker mention is settled");

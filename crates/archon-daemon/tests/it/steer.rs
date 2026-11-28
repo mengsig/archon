@@ -1856,3 +1856,75 @@ async fn an_orchestrator_note_and_a_bare_model_steer_go_as_archons_notes() {
         "{notes:?}"
     );
 }
+
+/// What an archond before `relay` was kept left owed to `stage`: its steps
+/// without `relay`, each worded as it worded every steer then.
+async fn as_owed_before_relay(h: &Harness, stage: &archon_core::id::StageRunId) {
+    let key = format!("steer_owed:{stage}");
+    let raw = h.kv(&key).await.expect("a steer is owed");
+    let mut steps: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    assert!(!steps.is_empty(), "something is owed");
+    for step in &mut steps {
+        let fields = step.as_object_mut().expect("a step");
+        assert!(
+            fields.remove("relay").is_some(),
+            "a step records its provenance"
+        );
+        for text in ["lead", "helpers"] {
+            if let Some(serde_json::Value::String(said)) = fields.get_mut(text) {
+                *said = said
+                    .replace("Archon relays the operator's steer", "Archon steer")
+                    .replace("Archon steer from the orchestrator", "Archon steer");
+            }
+        }
+    }
+    let legacy = serde_json::to_string(&steps).unwrap();
+    h.ctx.store.lock().await.kv_set(&key, &legacy).unwrap();
+}
+
+/// A steer owed across an upgrade keeps its provenance: the operator's note is
+/// still relayed as theirs, the orchestrator's goes as Archon's note.
+#[tokio::test]
+async fn a_steer_owed_before_the_upgrade_keeps_who_wrote_it() {
+    let h = harness().await;
+    let (item, working) = implementing(&h, "upgraded meanwhile").await;
+    let lead = agent(&working);
+    let unavailable = || ArchonError::Unavailable("aetherd is restarting".into());
+    h.backend.fail_next_message(unavailable());
+    steer(&h, &item.id, note(NOTE))
+        .await
+        .expect("stored anyway");
+    as_owed_before_relay(&h, &working.id).await;
+    h.dispatch().await;
+    let relayed = h.backend.relayed();
+    assert!(
+        relayed
+            .iter()
+            .any(|(to, text)| *to == lead && text.contains(NOTE)),
+        "the operator's note is still theirs: {relayed:?}"
+    );
+    assert!(h.backend.notes().is_empty(), "{:?}", h.backend.notes());
+
+    let theirs = "Prefer the existing helper.";
+    h.backend.fail_next_message(unavailable());
+    let by_orchestrator = Request::SteerItem {
+        item: item.id.clone(),
+        steer: note(theirs),
+    };
+    h.orchestrator(by_orchestrator).await.expect("steered");
+    as_owed_before_relay(&h, &working.id).await;
+    h.dispatch().await;
+    let notes = h.backend.notes();
+    assert!(
+        notes
+            .iter()
+            .any(|(to, text)| *to == lead && text.contains(theirs)),
+        "the orchestrator's note is Archon's: {notes:?}"
+    );
+    let relayed = h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, text)| !text.contains(theirs)),
+        "{relayed:?}"
+    );
+    assert_eq!(h.kv(&format!("steer_owed:{}", working.id)).await, None);
+}

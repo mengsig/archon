@@ -2852,3 +2852,52 @@ async fn a_dropped_note_is_told_as_archons_note() {
         "{relayed:?}"
     );
 }
+
+/// Deliveries an archond before `archon` was kept left owed keep their
+/// provenance after the upgrade: the operator's note is relayed as theirs,
+/// Archon's preview notice goes as its note.
+#[tokio::test]
+async fn deliveries_owed_before_the_upgrade_keep_who_wrote_them() {
+    let f = Fixture::new().await;
+    f.h.backend
+        .fail_next_message(ArchonError::Unavailable("offline".into()));
+    add(&f, "k1", "Make it green").await;
+    let key = archon_queue::store::keys::design_owed(&f.session);
+    let raw = f.h.kv(&key).await.expect("the note is owed");
+    let mut owed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    let mut notice = owed[0].clone();
+    notice["key"] = format!("design:{}:preview:1700000000000", f.session).into();
+    notice["text"] = "The registered preview server is unreachable.".into();
+    owed.push(notice);
+    for entry in &mut owed {
+        let fields = entry.as_object_mut().unwrap();
+        assert!(fields.remove("archon").is_some(), "provenance is recorded");
+    }
+    let legacy = serde_json::to_string(&owed).unwrap();
+    f.h.ctx.store.lock().await.kv_set(&key, &legacy).unwrap();
+
+    let sweep = tokio::spawn(archon_daemon::design::sweep(f.h.ctx.clone()));
+    for _ in 0..150 {
+        if f.h.kv(&key).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sweep.abort();
+    assert_eq!(f.h.kv(&key).await, None, "both were delivered");
+    let relayed = f.h.backend.relayed();
+    assert!(
+        relayed.iter().any(|(_, t)| t.contains("Make it green")),
+        "{relayed:?}"
+    );
+    assert!(
+        relayed.iter().all(|(_, t)| !t.contains("preview server")),
+        "{relayed:?}"
+    );
+    let notes = f.h.backend.notes();
+    assert!(
+        notes.iter().any(|(_, t)| t.contains("preview server")),
+        "{notes:?}"
+    );
+}

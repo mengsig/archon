@@ -15,6 +15,7 @@ use archon_core::model::ModelChoice;
 use archon_core::notify::NotificationKind;
 use archon_core::ports::{AgentUpdate, DescendantState};
 use archon_core::run::StageRun;
+use archon_core::steer::SteeredBy;
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -49,8 +50,7 @@ pub(super) struct Delivery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helpers: Option<String>,
     /// The text carries the operator's own note, so it goes as their relayed
-    /// message; otherwise, and for a step owed before this, as Archon's note.
-    #[serde(default)]
+    /// message; otherwise as Archon's note. Told from the steer history when absent.
     pub relay: bool,
 }
 
@@ -117,8 +117,55 @@ fn load(store: &Store, stage: &StageRunId) -> Result<Vec<Delivery>, ArchonError>
     let Some(raw) = store.kv_get(&key(stage))? else {
         return Ok(Vec::new());
     };
-    serde_json::from_str(&raw)
-        .map_err(|e| ArchonError::Corrupt(format!("steer owed to stage run {stage}: {e}")))
+    let corrupt = |e: serde_json::Error| {
+        ArchonError::Corrupt(format!("steer owed to stage run {stage}: {e}"))
+    };
+    let mut list: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(corrupt)?;
+    if list.iter().any(|step| step.get("relay").is_none()) {
+        let notes = operator_notes(store, stage)?;
+        for step in &mut list {
+            mark_legacy_relay(step, &notes)?;
+        }
+    }
+    serde_json::from_value(serde_json::Value::Array(list)).map_err(corrupt)
+}
+
+/// The notes the operator steered into `stage`'s item, which tell a step
+/// owed before `relay` was kept that it relays their words.
+fn operator_notes(store: &Store, stage: &StageRunId) -> Result<Vec<String>, ArchonError> {
+    let run = store.run(&store.stage_run(stage)?.run)?;
+    let records = super::audit::records(store, &run.item)?;
+    let notes: Vec<String> = records
+        .into_iter()
+        .filter(|record| record.by == SteeredBy::Operator)
+        .filter_map(|record| record.note)
+        .map(|note| note.trim().to_owned())
+        .collect();
+    assert!(
+        notes.iter().all(|note| !note.is_empty()),
+        "a note says something"
+    );
+    Ok(notes)
+}
+
+/// A step owed before `relay` was kept relays the operator's words when its
+/// text carries one of their `notes`; any other is Archon's note.
+fn mark_legacy_relay(step: &mut serde_json::Value, notes: &[String]) -> Result<(), ArchonError> {
+    let fields = step
+        .as_object_mut()
+        .ok_or_else(|| ArchonError::Corrupt("a steer step is not an object".into()))?;
+    if fields.contains_key("relay") {
+        return Ok(());
+    }
+    let texts: Vec<&str> = ["lead", "helpers"]
+        .iter()
+        .filter_map(|field| fields.get(*field).and_then(serde_json::Value::as_str))
+        .collect();
+    let relay = notes
+        .iter()
+        .any(|note| texts.iter().any(|text| text.contains(note.as_str())));
+    fields.insert("relay".into(), serde_json::Value::Bool(relay));
+    Ok(())
 }
 
 /// Owe `delivery` to live `stage`, after what it is owed already; store it

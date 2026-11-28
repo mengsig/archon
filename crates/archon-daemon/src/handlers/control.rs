@@ -93,12 +93,30 @@ pub(super) async fn status(ctx: &DaemonContext, query: StatusQuery) -> Result<Re
         message_caps,
         github_outbox,
         github_outbox_pending,
+        engine_holds: engine_holds(ctx),
     };
     assert!(
         status.spend_today_usd <= status.spend_total_usd + 1e-9,
         "today is part of the total"
     );
     Ok(Reply::Status(Box::new(status)))
+}
+
+/// The engines paused on a refused login, as `status` shows them.
+fn engine_holds(ctx: &DaemonContext) -> Vec<archon_core::protocol::EngineHoldStatus> {
+    let now = std::time::Instant::now();
+    let holds = ctx.engines.holds();
+    let shown: Vec<_> = holds
+        .iter()
+        .map(|hold| archon_core::protocol::EngineHoldStatus {
+            engine: hold.engine.clone(),
+            since: hold.held_at,
+            error: hold.cause.text().to_owned(),
+            next_probe_secs: hold.next_probe.saturating_duration_since(now).as_secs(),
+        })
+        .collect();
+    assert_eq!(shown.len(), holds.len(), "every hold is shown");
+    shown
 }
 
 /// What `status` counts in the store, under one lock.

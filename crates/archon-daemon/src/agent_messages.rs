@@ -487,7 +487,7 @@ async fn refuse_inbox(
         }
         match ctx
             .backend
-            .send_message(id, &text, &format!("message_refusal:{target}:{seq}"))
+            .send_note(id, &text, &format!("message_refusal:{target}:{seq}"))
             .await
         {
             Ok(()) => {}

@@ -74,6 +74,16 @@ Antigravity (`agy`) engine. Update Aether first with
 
 ### Changed
 
+- A Claude login that fails no longer fails work. A stage task that Aether
+  fails with `provider_auth` (or "Failed to authenticate" from an older
+  Aether), and a stage agent or orchestrator that Aether suspends on its
+  login, pause new stages on that engine while other engines go on. The
+  stage waits without spending a retry, and the operator gets one alert per
+  outage, with a reminder every 2 h. Archon probes the login at least every
+  5 minutes (before: up to 30), resumes the waiting stages once it works and
+  posts how long the outage lasted. A stage's login waits no longer run out
+  (before: 48 per slot). Alerts, logs, status and retry notes name only a
+  fixed cause, never the engine's error text. `archon status` and `queue_status` show the pause.
 - The required Aether release is 1.4.4 (`archon doctor`, `archon update` and
   the installer) (#508).
 - Review rounds again follow the 1.6.4 rule for delta reviews: a delta
@@ -108,6 +118,30 @@ Antigravity (`agy`) engine. Update Aether first with
   unreadable reviewer result no longer interrupts the lead, which left Codex
   leads parked on their inbox. The contract says a lead's Aether parent, a run
   node, never replies, so leads ask with `question` (#511).
+- No message from archond reaches a stage agent labelled an authenticated
+  operator instruction any more. The hung-call wake, deadline warning, quota
+  report and release, roster, resume and record request, inspection clear,
+  clarification assumption, refusal echo, initiative contract and
+  orchestrator steers go as Archon's own note. Only the operator's words keep
+  the label: an operator's steer note, now headed "Archon relays the
+  operator's steer", chat to the orchestrator, and a design note's words and
+  the operator's answers in its thread, now headed "Archon relays the
+  operator's words", with its pictures. The note's context (app details,
+  chain, references, instructions, and on a resume the agent's and Archon's
+  thread entries) goes just before them as Archon's note. A steer's
+  model notice goes as Archon's note apart from the note beside it, and the
+  notes steered in while a kept agent was parked follow its resume note each
+  under its own key, as its author's; a refused model is reported as such,
+  never as a steer that did not arrive. Design
+  notices Archon writes itself (preview unreachable, finish, undo) go as its
+  note too, and a delivery an earlier archond already sent as a message
+  under the same key counts as sent after the upgrade. A design delivery or
+  steer an earlier archond left owed records no author, so it goes as
+  Archon's note headed "(queued before upgrade; provenance unknown)", without
+  its pictures, even when the operator wrote it: Archon never grants operator
+  authority without a recorded provenance. One the earlier archond had sent
+  already counts as sent, and a resumed fix settles on its answer to the
+  unmarked message its inbox holds.
 
 ### Fixed
 

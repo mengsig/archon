@@ -1265,6 +1265,35 @@ async fn a_crash_before_the_deadline_heard_after_it_is_still_retried() {
     ));
 }
 
+/// A rate limit Aether reports as an agent's failure still waits before its
+/// retry: the fixed words it is shown with keep its class, none of its own.
+#[tokio::test]
+async fn a_rate_limited_agent_failure_waits_before_its_retry() {
+    let h = Harness::new().await;
+    h.enqueue("engine rate limited").await;
+    h.dispatch().await;
+    let first = h.running().await.remove(0);
+    let error = "model error from claude-code/opus: RateLimit: slow down hunter2";
+    let event = agent_failed(&first, archon_core::now(), error);
+    pump::handle_fleet_event(&h.ctx, &event)
+        .await
+        .expect("handled");
+    h.dispatch().await;
+
+    assert_eq!(h.backend.requests().len(), 1, "not retried yet");
+    let notices = h.notices(NotificationKind::Progress).await;
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("in 5 min, waiting for the rate limit to lift")),
+        "{notices:?}"
+    );
+    assert!(
+        notices.iter().all(|n| !n.contains("hunter2")),
+        "{notices:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_stage_aether_forgot_settles_at_its_deadline() {
     let h = Harness::new().await;

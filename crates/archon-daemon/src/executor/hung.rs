@@ -298,7 +298,7 @@ async fn interrupt(
          may hang a timeout or run it in the background."
     );
     let note_key = format!("archon:hung:{}:{}", stage.id, hung.call.id);
-    if let Err(error) = ctx.backend.send_message(lead, &note, &note_key).await {
+    if let Err(error) = ctx.backend.send_note(lead, &note, &note_key).await {
         if error.is_store() {
             return Err(error);
         }

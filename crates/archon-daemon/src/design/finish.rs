@@ -919,6 +919,7 @@ impl DesignService {
                     asset: None,
                     item: row.item.clone(),
                     more: Vec::new(),
+                    archon: true,
                 },
             )?;
             store.design_finish_confirm(

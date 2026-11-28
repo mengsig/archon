@@ -336,6 +336,13 @@ async fn sweep(h: &Harness) {
 
 fn warnings(h: &Harness, stage: &StageRun) -> Vec<String> {
     let key = format!("{}:deadline-warning", stage.id);
+    assert!(
+        h.backend
+            .relayed()
+            .iter()
+            .all(|(_, text)| !text.contains("deadline")),
+        "a warning is Archon's note, never labelled the operator's"
+    );
     let calls = h.backend.message_calls();
     calls.into_iter().filter(|k| *k == key).collect()
 }
@@ -637,4 +644,77 @@ async fn a_refused_deadline_wake_reports_the_effort_it_ran_at() {
     assert!(summary.contains("Failure class: structural"), "{summary}");
     let step = format!("one effort step up from {} on {}", ran.effort, ran.model);
     assert!(summary.contains(&step), "{summary}");
+}
+
+/// An agent that fails on its engine's login at its deadline waits on that
+/// engine like any refused login: no timeout, and none of the engine's words shown.
+#[tokio::test]
+async fn a_login_failure_at_the_deadline_holds_its_engine_instead_of_timing_out() {
+    let h = Harness::new().await;
+    h.enqueue("logged out at its deadline").await;
+    h.dispatch().await;
+    let first = h.running().await.remove(0);
+    let deadline = archon_core::now();
+    common::set_deadline(&h, &first, deadline).await;
+    let engine = first.current_choice().model.provider.clone();
+    h.backend.log_out(&engine, "not logged in");
+    let error = "model error from claude-code/opus: Failed to authenticate. token=sk-ant-x9";
+    let event = AetherEvent {
+        kind: EventKind::AgentFailed {
+            error: error.into(),
+        },
+        ..agent_failed(&first, deadline)
+    };
+    pump::handle_fleet_event(&h.ctx, &event)
+        .await
+        .expect("handled");
+    h.dispatch().await;
+
+    assert!(h.ctx.engines.is_held(&engine), "the engine is held");
+    let stages = h.ctx.store.lock().await.stage_runs(&first.run).unwrap();
+    let ended = stages.iter().find(|s| s.id == first.id).unwrap();
+    assert_ne!(ended.state, StageState::TimedOut, "no timeout");
+    let notices = h.notices(NotificationKind::Progress).await;
+    assert!(
+        notices.iter().any(|n| n.contains("no retry spent")),
+        "{notices:?}"
+    );
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    let shown = notices.iter().chain(&blockers);
+    assert!(
+        shown.into_iter().all(|n| !n.contains("sk-ant")),
+        "{notices:?}"
+    );
+}
+
+/// An agent's own words about a login, at its deadline, are no engine's
+/// refused login: the stage times out and no engine is held.
+#[tokio::test]
+async fn an_agents_own_login_words_at_the_deadline_still_time_it_out() {
+    for error in [
+        "tests: Failed to authenticate",
+        "credentials fixture missing",
+    ] {
+        let h = Harness::new().await;
+        h.enqueue("its tests fail to authenticate").await;
+        h.dispatch().await;
+        let first = h.running().await.remove(0);
+        let deadline = archon_core::now();
+        common::set_deadline(&h, &first, deadline).await;
+        let event = AetherEvent {
+            kind: EventKind::AgentFailed {
+                error: error.into(),
+            },
+            ..agent_failed(&first, deadline)
+        };
+        pump::handle_fleet_event(&h.ctx, &event)
+            .await
+            .expect("handled");
+        h.dispatch().await;
+
+        let engine = &first.current_choice().model.provider;
+        assert!(!h.ctx.engines.is_held(engine), "{error}: no engine held");
+        let ended = h.ctx.store.lock().await.stage_run(&first.id).unwrap();
+        assert_eq!(ended.state, StageState::TimedOut, "{error}");
+    }
 }

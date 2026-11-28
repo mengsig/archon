@@ -43,7 +43,7 @@ pub(crate) use self::assets::dimensions;
 pub use self::browser::{
     AdmittedInput, BrowserFactory, BrowserRegistration, FrameFeed, PreviewBrowser, RealFactory,
 };
-pub(crate) use self::delivery::sweep;
+pub use self::delivery::sweep;
 pub(crate) use self::recipe::{clear_for as clear_recipe, load as load_recipe};
 pub use self::recovery::recover;
 pub use self::relay::stream;
@@ -980,7 +980,7 @@ impl DesignService {
             let incident = archon_core::now().timestamp_millis();
             let key = format!("design:{session}:preview:{incident}");
             let text = "The registered preview server is unreachable. Check the server in this item’s worktree.".to_owned();
-            self.owe(ctx, &row, key, text, None).await?;
+            self.owe(ctx, &row, key, text, None, true).await?;
         }
         Ok(())
     }

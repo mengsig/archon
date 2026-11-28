@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use archon_core::Timestamp;
+use archon_core::engine_login::EngineRefusal;
 use archon_core::error::ArchonError;
 use archon_core::notify::NotificationKind;
 use archon_queue::store::Store;
@@ -41,6 +42,15 @@ pub struct Backoff {
     pub revivals: u32,
     /// When the latest of them ran.
     pub last: Option<Timestamp>,
+    /// Whether the streak's one `Blocker` went out. A failure held on its
+    /// engine's login posts none, so the next one past the threshold owes it.
+    /// A record from before it is owed: a second alert is safe, a missed one is not.
+    #[serde(default)]
+    pub told: bool,
+    /// Revivals of the streak held on a refused login: paced as the others,
+    /// but announced with their hold, so none counts toward the `Blocker`.
+    #[serde(default)]
+    pub held: u32,
 }
 
 impl Backoff {
@@ -60,7 +70,32 @@ impl Backoff {
         Self {
             revivals: self.revivals.saturating_add(1),
             last: Some(now),
+            ..self
         }
+    }
+
+    /// The streak after one more revival at `now`, held on a refused login
+    /// when `held`: paced as any, but not counted toward the `Blocker`.
+    pub fn revived_on(self, now: Timestamp, held: bool) -> Self {
+        let next = Self {
+            held: self.held.saturating_add(u32::from(held)),
+            ..self.revived(now)
+        };
+        assert!(next.held <= next.revivals, "held revivals are revivals");
+        next
+    }
+
+    /// Whether the streak, `threshold` revivals or more long not counting
+    /// those held on a login, still owes its `Blocker`: none went out yet.
+    pub fn owes_blocker(&self, threshold: u32) -> bool {
+        assert!(threshold > 0, "a streak is told after a failure");
+        self.revivals.saturating_sub(self.held) >= threshold && !self.told
+    }
+
+    /// The streak once its `Blocker` went out.
+    pub fn told(self) -> Self {
+        assert!(self.revivals > 0, "only a streak is told of");
+        Self { told: true, ..self }
     }
 }
 
@@ -73,7 +108,11 @@ pub fn pause_after(revivals: u32) -> Duration {
 }
 
 pub(super) async fn load(ctx: &DaemonContext) -> Result<Backoff, ArchonError> {
-    let raw = ctx.store.lock().await.kv_get(BACKOFF_KEY)?;
+    read(&*ctx.store.lock().await)
+}
+
+fn read(store: &Store) -> Result<Backoff, ArchonError> {
+    let raw = store.kv_get(BACKOFF_KEY)?;
     let Some(raw) = raw.filter(|v| !v.is_empty()) else {
         return Ok(Backoff::default());
     };
@@ -159,16 +198,17 @@ fn reviving_now(state: &str) -> ArchonError {
     ))
 }
 
-/// The one `Blocker` of a streak that keeps failing. When `provider`, the
-/// failed agent's, is not logged in, it names the login step, not a restart.
+/// The one `Blocker` of a streak that keeps failing, with `error` in fixed
+/// words only (see `engine_login::shown_class`). When `provider`, the failed
+/// agent's, is not logged in, it names the login step, not a restart.
 pub(super) async fn keeps_failing(
     ctx: &DaemonContext,
-    backoff: &Backoff,
+    backoff: Backoff,
     provider: &str,
     error: Option<&str>,
 ) -> Result<(), ArchonError> {
-    assert_eq!(
-        backoff.revivals, REVIVALS_BEFORE_BLOCKER,
+    assert!(
+        backoff.owes_blocker(REVIVALS_BEFORE_BLOCKER),
         "told once per streak"
     );
     assert!(!provider.is_empty(), "an agent's model names its provider");
@@ -184,17 +224,28 @@ pub(super) async fn keeps_failing(
         "The orchestrator stopped {} times in a row{cause}. Archon keeps reviving it, waiting longer each time and then every {most} minutes. Its news is held until it recovers; item outcomes still show here. {fix}",
         backoff.revivals
     );
-    feed::notify(ctx, NotificationKind::Blocker, text, None, None).await?;
+    // The streak may have moved on while Aether was asked: it is told only as it still stands.
+    let mut store = ctx.store.lock().await;
+    if read(&store)? != backoff {
+        tracing::info!("the streak changed before its blocker went out; not posted");
+        return Ok(());
+    }
+    let told = serde_json::to_string(&backoff.told())?;
+    let entry = crate::executor::notification(NotificationKind::Blocker, &text, None, None);
+    let item = store.append_feed_with_kv(entry, archon_core::now(), &[(BACKOFF_KEY, &told)])?;
+    drop(store);
+    feed::publish(ctx, vec![item]);
     Ok(())
 }
 
-/// Why `provider` is not logged in, as Aether's `auth_status` says; `None`
-/// when it is, or when Aether cannot say (logged, and the restart hint stays).
+/// Why `provider` is not logged in, as Aether's `auth_status` says, in
+/// Archon's words; `None` when it is, or when Aether cannot say (logged, and the restart hint stays).
 async fn login_problem(ctx: &DaemonContext, provider: &str) -> Option<String> {
     let lookup = async { ctx.aether.client()?.auth_status().await };
     let auth = match tokio::time::timeout(AUTH_TIMEOUT, lookup).await {
         Ok(Ok(auth)) => auth,
         Ok(Err(error)) => {
+            let error = EngineRefusal::of(error).into_error();
             tracing::warn!(%error, "auth_status failed; the blocker suggests a restart");
             return None;
         }
@@ -203,31 +254,60 @@ async fn login_problem(ctx: &DaemonContext, provider: &str) -> Option<String> {
             return None;
         }
     };
-    archon_aether::auth::login_problem(provider, &auth)
+    // Aether's `detail` may carry the engine's words, so the step is built without it.
+    let auth: Vec<_> = auth
+        .into_iter()
+        .map(|row| archon_aether::auth::AuthInfo {
+            detail: None,
+            ..row
+        })
+        .collect();
+    let problem = archon_aether::auth::login_problem(provider, &auth)?;
+    assert!(problem.starts_with(provider), "the step names the provider");
+    Some(problem)
 }
 
-/// A revival Aether answered with an error, returned for the caller to report.
-/// One that says Aether itself is in trouble counts in the paced streak.
+/// A revival of an agent on `provider` that Aether answered with `refusal`,
+/// returned for the caller to report. One that says Aether itself is in
+/// trouble counts in the paced streak; one that holds a provider was
+/// announced with that hold, so it brings no streak `Blocker`.
 pub(super) async fn failed(
     ctx: &DaemonContext,
     backoff: Backoff,
     now: Timestamp,
     provider: &str,
-    error: ArchonError,
-) -> Result<ArchonError, ArchonError> {
-    if !matches!(error, ArchonError::Aether(_) | ArchonError::Protocol(_)) {
-        return Ok(error);
+    refusal: EngineRefusal,
+) -> Result<EngineRefusal, ArchonError> {
+    assert!(!provider.is_empty(), "an agent's model names its provider");
+    if !matches!(
+        refusal.error,
+        ArchonError::Aether(_) | ArchonError::Protocol(_)
+    ) {
+        return Ok(refusal);
     }
-    let backoff = backoff.revived(now);
+    let backoff = backoff.revived_on(now, refusal.held.is_some());
     save(ctx, &backoff).await?;
     let due = backoff
         .deferred_until(now)
         .expect("a revival that just ran is followed by a pause");
     schedule(ctx, due);
-    if backoff.revivals == REVIVALS_BEFORE_BLOCKER {
-        keeps_failing(ctx, &backoff, provider, Some(&error.to_string())).await?;
+    if backoff.owes_blocker(REVIVALS_BEFORE_BLOCKER) && refusal.held.is_none() {
+        let error = refusal.error.to_string();
+        keeps_failing(ctx, backoff, provider, Some(&error)).await?;
     }
-    Ok(error)
+    Ok(refusal)
+}
+
+/// Post the streak alerts still owed when archond starts: a record kept by
+/// an older build has no `told`, so whether its alert went out is unknown.
+pub async fn announce_owed(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let backoff = load(ctx).await?;
+    if backoff.owes_blocker(REVIVALS_BEFORE_BLOCKER) {
+        let provider = ctx.config.orchestrator.model.provider.clone();
+        assert!(!provider.is_empty(), "a model names its provider");
+        keeps_failing(ctx, backoff, &provider, None).await?;
+    }
+    super::economy::announce_owed(ctx).await
 }
 
 /// An orchestrator turn ended with Aether status `next`. One that ended
@@ -250,6 +330,11 @@ pub async fn turn_ended(ctx: &DaemonContext, next: Option<&str>) -> Result<(), A
 /// Runs each revival `ensure_orchestrator` deferred, once it is due. Only a
 /// store failure ends it; any other failure is left to the next trigger.
 pub async fn revive_when_due(ctx: Arc<DaemonContext>) -> Result<(), ArchonError> {
+    match announce_owed(&ctx).await {
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => tracing::warn!(%error, "an owed streak alert failed; it stays owed"),
+        Ok(()) => {}
+    }
     let mut scheduled = ctx.supervisor.revive_at.subscribe();
     loop {
         let Some(due) = *scheduled.borrow_and_update() else {
@@ -281,6 +366,41 @@ mod tests {
 
     fn at(secs: i64) -> Timestamp {
         chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+    }
+
+    #[test]
+    fn a_streak_kept_before_told_was_recorded_still_owes_its_blocker() {
+        let read = |raw: &str| serde_json::from_str::<Backoff>(raw).unwrap();
+        let last = r#""last":"2026-11-28T00:00:00Z""#;
+        let reached = read(&format!(r#"{{"revivals":3,{last}}}"#));
+        assert!(!reached.told && reached.held == 0, "{reached:?}");
+        assert!(
+            reached.owes_blocker(REVIVALS_BEFORE_BLOCKER),
+            "told again once"
+        );
+        let short = read(&format!(r#"{{"revivals":2,{last}}}"#));
+        assert!(!short.owes_blocker(REVIVALS_BEFORE_BLOCKER));
+        let told = read(&format!(r#"{{"revivals":4,{last},"told":true}}"#));
+        assert!(
+            !told.owes_blocker(REVIVALS_BEFORE_BLOCKER),
+            "a kept told stands"
+        );
+        let round = serde_json::to_string(&reached).unwrap();
+        assert_eq!(read(&round), reached, "a saved streak reads back as it was");
+    }
+
+    #[test]
+    fn revivals_held_on_a_login_are_paced_but_bring_no_streak_blocker() {
+        let held = Backoff::default().revived(at(0)).revived_on(at(10), true);
+        assert_eq!((held.revivals, held.held), (2, 1));
+        assert_eq!(held.deferred_until(at(11)), Some(at(40)), "paced as any");
+        let unrelated = held.revived_on(at(40), false);
+        assert!(
+            !unrelated.owes_blocker(REVIVALS_BEFORE_BLOCKER),
+            "two failures of its own are short of the threshold"
+        );
+        let third = unrelated.revived_on(at(160), false);
+        assert!(third.owes_blocker(REVIVALS_BEFORE_BLOCKER));
     }
 
     #[test]

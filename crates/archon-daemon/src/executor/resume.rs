@@ -19,7 +19,7 @@ use archon_pipeline::contract::SHIP_RECORD_JSON;
 use archon_pipeline::{ShipRecord, SpawnPlan};
 use archon_queue::Store;
 
-use super::spawn::{self, KeptAgent};
+use super::spawn::{self, KeptAgent, ParkedNote};
 use super::{FollowUp, load_spawn, run_node, settle, ship, stall, steer, sweep};
 use crate::context::DaemonContext;
 
@@ -85,14 +85,18 @@ pub(super) fn takeover(
     }
     // Notes steered in while it was parked reached the reviewers, not it.
     let item = store.run(run)?.item;
-    let mut message = message.clone();
-    for note in steer::notes_since(store, &item, parked_at)? {
-        message.push_str(&format!("\n\n{}", steer::note_message(&note)));
-    }
+    let notes = steer::notes_since(store, &item, parked_at)?
+        .into_iter()
+        .map(|(by, note)| ParkedNote {
+            text: steer::note_message(&note, by),
+            by,
+        })
+        .collect();
     Ok(Takeover::Resume(KeptAgent {
         agent,
-        message,
+        message: message.clone(),
         asked_record: None,
+        notes,
     }))
 }
 
@@ -255,7 +259,29 @@ pub(super) fn told(store: &mut Store, stage: &StageRunId, text: &str) -> Result<
         return Ok(());
     };
     kept.message = text.to_owned();
+    kept.notes.clear();
     spawn::save_spawn(store, stage, &stored)
+}
+
+/// The stored spawn of `stage`, serialized, once its kept agent took its hand-over:
+/// it settles on the last parked note it was told. `None` when it was told none.
+fn told_parked_notes(store: &Store, stage: &StageRunId) -> Result<Option<String>, ArchonError> {
+    let mut stored = load_spawn(store, stage)?;
+    let Some(kept) = &mut stored.resume else {
+        return Ok(None);
+    };
+    let Some(last) = kept.notes.pop() else {
+        return Ok(None);
+    };
+    assert!(!last.text.trim().is_empty(), "a parked note says something");
+    kept.message = last.text;
+    kept.notes.clear();
+    assert_eq!(
+        stored.request.idempotency_key,
+        stage.as_str(),
+        "the stage's own spawn"
+    );
+    Ok(Some(serde_json::to_string(&stored)?))
 }
 
 /// What the woken agent of an infrastructure replacement is told, with the
@@ -296,6 +322,7 @@ async fn takes_over(
         Err(refusal) => {
             let live = asked_before && ctx.backend.is_live(agent).await?;
             if !live {
+                let refusal = archon_core::engine_login::EngineRefusal::of(refusal).into_error();
                 tracing::info!(stage = %stage.id, %agent, %refusal, "failed agent not woken");
             }
             Ok(live)
@@ -355,11 +382,10 @@ pub(super) async fn hand_over(
         deadline: request.deadline,
         cost_budget_usd,
     };
-    let key = stage.id.as_str();
     let handed = match ctx.backend.update_agent(agent, update).await {
         Ok(()) => {
             bind_spend_window(ctx, stage, agent).await?;
-            ctx.backend.send_message(agent, &kept.message, key).await
+            tell_kept(ctx, stage, kept).await
         }
         Err(error) => Err(error),
     };
@@ -371,6 +397,31 @@ pub(super) async fn hand_over(
     tracing::info!(stage = %stage.id, %agent, %refusal, "kept agent cannot be resumed; spawning a fresh one");
     replace(ctx, agent).await?;
     Ok(false)
+}
+
+/// Tell the kept agent its findings as Archon's note keyed by the stage run, then
+/// each note steered in while it was parked under its own key: the operator's as
+/// their relayed words, any other as Archon's note.
+async fn tell_kept(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    kept: &KeptAgent,
+) -> Result<(), ArchonError> {
+    assert_eq!(stage.state, StageState::Spawning, "a reserved attempt");
+    assert!(
+        kept.notes.iter().all(|note| !note.text.trim().is_empty()),
+        "a parked note says something"
+    );
+    let key = stage.id.as_str();
+    ctx.backend
+        .send_note(&kept.agent, &kept.message, key)
+        .await?;
+    for (at, note) in kept.notes.iter().enumerate() {
+        let key = format!("{key}:note:{at}");
+        let relay = steer::relays(note.by);
+        steer::tell(ctx, &kept.agent, &note.text, &key, relay).await?;
+    }
+    Ok(())
 }
 
 /// How [`with_deadline`] starts the deadline it tells.
@@ -475,7 +526,14 @@ pub(super) async fn resumed_ok(
     current.host_context = previous.host_context;
     current.aether_agent = Some(agent);
     current.state = StageState::Running;
-    store.upsert_stage_run(&current)?;
+    // Running and the note it settles on commit together, so a crash keeps both or neither.
+    let key = spawn::request_key(&current.id);
+    let anchored = told_parked_notes(&store, &current.id)?;
+    let updates: Vec<(&str, &str)> = anchored
+        .iter()
+        .map(|raw| (key.as_str(), raw.as_str()))
+        .collect();
+    store.upsert_stage_run_with_kv(&current, &updates)?;
     let run = store.run(&stage.run)?;
     if run.state.is_terminal() {
         return Ok(FollowUp {
@@ -622,7 +680,7 @@ async fn ask_for_record(
          If there is no commit to ship, start the message with `FAILED:` and say why.\n"
     );
     let key = format!("{}:record", stage.id);
-    match ctx.backend.send_message(agent, &text, &key).await {
+    match ctx.backend.send_note(agent, &text, &key).await {
         Ok(()) => {}
         Err(error) if unanswered(&error) => {
             tracing::info!(stage = %stage.id, %agent, %error, "record request unanswered; the next sweep asks again");
@@ -741,6 +799,7 @@ pub(super) fn wake_for(failed: &StageRun, error: &str) -> Option<KeptAgent> {
         agent,
         message: woken_note(error),
         asked_record: None,
+        notes: Vec::new(),
     })
 }
 
@@ -757,6 +816,7 @@ pub(super) fn wake_at_deadline(failed: &StageRun) -> Option<KeptAgent> {
         agent,
         message: deadline_note(),
         asked_record: None,
+        notes: Vec::new(),
     })
 }
 

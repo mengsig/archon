@@ -1080,6 +1080,27 @@ async fn a_confirmed_session_owes_finish_to_its_replacement_agent() {
     assert!(text.contains("Stop the dev server without touching the worktree"));
     assert!(text.contains(&finish.capture));
     assert!(text.contains(row.finish_head.as_deref().unwrap()));
+    drop(store);
+    // The delivery sweep's first pass hands the replacement its Finish.
+    let sweep = tokio::spawn(archon_daemon::design::sweep(f.h.ctx.clone()));
+    let finish_to = |agent: &archon_core::aether_ids::AetherAgentId| {
+        let told = f.h.backend.notes();
+        told.iter()
+            .any(|(to, t)| to == agent && t.contains("Finish:"))
+    };
+    for _ in 0..150 {
+        if finish_to(&replacement) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sweep.abort();
+    assert!(finish_to(&replacement), "{:?}", f.h.backend.notes());
+    let relayed = f.h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, t)| !t.contains("Finish:")),
+        "{relayed:?}"
+    );
 }
 
 /// GATE: after Approve the screen said "This design session ended", and a

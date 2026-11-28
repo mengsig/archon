@@ -42,7 +42,7 @@ pub(crate) use self::assets::dimensions;
 pub use self::browser::{
     AdmittedInput, BrowserFactory, BrowserRegistration, FrameFeed, PreviewBrowser, RealFactory,
 };
-pub(crate) use self::delivery::sweep;
+pub use self::delivery::sweep;
 pub use self::recovery::recover;
 pub use self::relay::stream;
 pub(crate) use self::requests::handle;

@@ -1076,8 +1076,20 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   repository's git identity, leave a clean tree, do not push, and return
   `commit`, `tree`, `checks` and `pr` in `structured` (see "Shipping").
 - **Stages that owe a review or ship record** submit their proposed result
-  through `submit_verdict`. Correct any refusal and submit again before
-  finishing. Settlement rechecks the records against the branch and Aether.
+  through `submit_verdict` before finishing. A refusal names the field and
+  what a valid value looks like; correct it and submit again. Settlement
+  rechecks the records against the branch and Aether.
+  A *malformed* record, one that rewriting alone can answer (no `structured`,
+  a missing or invalid `commit`, `tree`, `pr.title` or `pr.body`, a review
+  with no readable verdict, a skip without its `reason` or where none is
+  allowed, or a pass naming no reviewer), gets two corrections at the same
+  branch head. A third such refusal there is final: later submissions are
+  refused and the stage fails with that refusal. A new commit starts over and
+  needs its review as ever. What needs more than a rewrite, such as a
+  reviewer that did not pass the head, is not counted. At one head, a
+  correction never turns a refused record's `fail` into a pass, or its pass
+  into `skipped`. Only `submit_verdict` offers corrections: an agent that
+  completes without it is settled as described under review records.
 - **Ship stages**, in a pipeline of your own that has one. `structured`
   includes `{"pr_url": …}` or `{"commit": …}`. The commits a ship stage is
   given are delivered as they are: it does not amend, rebase, squash or

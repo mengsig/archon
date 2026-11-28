@@ -3170,7 +3170,15 @@ judged before the gate and scenarios. archond records a stated failure
 and a reply with no `structured` as sent (`settle::settle_as_sent`), after
 the review-round cap and before its own checks of the result, so no check
 rewrites what the gate must read; the gate passes neither. Every other
-reply, the repaired one included, is verified in full first. A resumed
+reply, the repaired one included, is verified in full first.
+The `submit_verdict` precheck refuses with the gate's own words, each naming
+the field and a valid value (`RecordError`). It counts the malformed ones
+(`record_defect`: what a rewrite alone answers) by stage attempt and branch
+head in the store's `record_corrections:` key: past two corrections the
+refusal is final, and settlement fails a completion still at that head with
+it, as it does one whose review claims more than a refused record of that
+head did. The key is dropped with the attempt. Settlement offers no
+correction of its own: the repair turn above is unchanged. A resumed
 agent's reply that goes on after its record block is its summary whole, so
 its lines are read where they stand in its Markdown. A stage that owes no record
 is judged as before. A run failed on a second broken record may still get

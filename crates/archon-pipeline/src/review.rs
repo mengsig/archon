@@ -5,6 +5,7 @@ use archon_core::run::{LineKind, Verdict as Said, markdown_lines, strip_label, s
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::record::RecordError;
 use crate::spec::ReviewDuty;
 
 /// Most reviewers one record may name: more is a lead listing its tree.
@@ -480,7 +481,7 @@ pub(crate) enum Evidence {
 impl Evidence {
     /// Read `structured.review` and hold it to `duty`. `Err` says what is
     /// missing or wrong, in words for the agent that wrote it and the operator.
-    pub(crate) fn read(structured: Option<&Value>, duty: ReviewDuty) -> Result<Self, String> {
+    pub(crate) fn read(structured: Option<&Value>, duty: ReviewDuty) -> Result<Self, RecordError> {
         assert!(
             !duty.may_skip || duty.reviewers == 1,
             "a skip stands in for one reviewer"
@@ -491,42 +492,36 @@ impl Evidence {
         let evidence = Self::parse(structured)?;
         let needed = duty.reviewers as usize;
         match &evidence {
-            Self::Skipped { .. } if !duty.may_skip => Err(format!(
-                "`review.verdict` is \"skipped\", but this run's review level needs {needed} \
-                 independent reviewer(s) to pass the change"
-            )),
-            Self::Passed { reviewers } if reviewers.len() < needed => Err(format!(
-                "this run's review level needs {needed} independent reviewers, and the record \
-                 names {}",
-                reviewers.len()
+            Self::Skipped { .. } if !duty.may_skip => Err(skip_refused(needed)),
+            Self::Passed { reviewers } if reviewers.len() < needed => Err(RecordError::new(
+                REVIEWERS_FIELD,
+                format!(
+                    "`review.reviewers`: this run's review level needs {needed} independent \
+                     reviewers, and the record names {}",
+                    reviewers.len()
+                ),
+                REVIEW_SHAPE,
             )),
             Self::Passed { .. } | Self::Skipped { .. } | Self::NotAsked => Ok(evidence),
         }
     }
 
     /// Read `structured.review` whatever the run's review level asked for.
-    fn parse(structured: Option<&Value>) -> Result<Self, String> {
-        let Some(review) = structured.and_then(|s| s.get("review")) else {
-            return Err("the result carries no `review` object".into());
-        };
-        let field = |key: &str| one_line(review.get(key).and_then(Value::as_str).unwrap_or(""));
-        let verdict = field("verdict");
-        if verdict.is_empty() {
-            return Err("`review.verdict` is missing".into());
-        }
-        if verdict.eq_ignore_ascii_case("skipped") {
-            return match field("reason") {
-                reason if reason.is_empty() => {
-                    Err("`review.reason` does not say why no review was needed".into())
-                }
-                reason => Ok(Self::Skipped { reason }),
-            };
-        }
-        match Said::of_phrase(&verdict) {
-            Some(Said::Pass) => passed(review, field(UNVERIFIED)),
-            Some(Said::Fail) => Err(format!("the reviewer's verdict is `fail` ({verdict:?})")),
-            Some(Said::Unknown) | None => Err(format!(
-                "`review.verdict` is {verdict:?}, not \"pass\" or \"skipped\""
+    fn parse(structured: Option<&Value>) -> Result<Self, RecordError> {
+        let (review, said) = said(structured)?;
+        match said {
+            Claim::Skipped => Ok(Self::Skipped {
+                reason: reason(review)?,
+            }),
+            Claim::Pass => passed(review, text(review, UNVERIFIED)),
+            Claim::Fail => Err(RecordError::new(
+                VERDICT_FIELD,
+                format!(
+                    "`review.verdict`: the reviewer's verdict is `fail` ({:?})",
+                    text(review, "verdict")
+                ),
+                "`\"pass\"` only once a reviewer passed the fixed change: rewording the \
+                 record never changes a verdict",
             )),
         }
     }
@@ -548,16 +543,126 @@ impl Evidence {
     }
 }
 
+const VERDICT_FIELD: &str = "review.verdict";
+const REVIEWERS_FIELD: &str = "review.reviewers";
+/// What a valid review record looks like.
+const REVIEW_SHAPE: &str = "`\"review\": {\"verdict\": \"pass\", \"reviewers\": [\"agt_…\"]}`, \
+    each the agent id `delegate` returned for a reviewer you delegated that passed the change \
+    at `git rev-parse HEAD`";
+
+/// What a review record says of the change, from the strictest to the most lenient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Claim {
+    Fail,
+    Pass,
+    Skipped,
+}
+
+impl Claim {
+    /// What `structured.review.verdict` says; `None` when it says none of these.
+    pub fn of(structured: Option<&Value>) -> Option<Self> {
+        said(structured).ok().map(|(_, claim)| claim)
+    }
+}
+
+/// `structured.review` and what its verdict says.
+fn said(structured: Option<&Value>) -> Result<(&Value, Claim), RecordError> {
+    let Some(review) = structured.and_then(|s| s.get("review")) else {
+        return Err(RecordError::new(
+            "review",
+            "the result carries no `review` object",
+            REVIEW_SHAPE,
+        ));
+    };
+    let verdict = text(review, "verdict");
+    let refused = |problem: String| Err(RecordError::new(VERDICT_FIELD, problem, REVIEW_SHAPE));
+    if verdict.is_empty() {
+        return refused("`review.verdict` is missing".into());
+    }
+    if verdict.eq_ignore_ascii_case("skipped") {
+        return Ok((review, Claim::Skipped));
+    }
+    match Said::of_phrase(&verdict) {
+        Some(Said::Pass) => Ok((review, Claim::Pass)),
+        Some(Said::Fail) => Ok((review, Claim::Fail)),
+        Some(Said::Unknown) | None => refused(format!(
+            "`review.verdict` is {verdict:?}, not \"pass\" or \"skipped\""
+        )),
+    }
+}
+
+fn text(review: &Value, key: &str) -> String {
+    one_line(review.get(key).and_then(Value::as_str).unwrap_or(""))
+}
+
+fn reason(review: &Value) -> Result<String, RecordError> {
+    let reason = text(review, "reason");
+    if reason.is_empty() {
+        return Err(RecordError::new(
+            "review.reason",
+            "`review.reason` does not say why no review was needed",
+            "one sentence, such as `\"reason\": \"only a comment changed\"`",
+        ));
+    }
+    Ok(reason)
+}
+
+fn skip_refused(needed: usize) -> RecordError {
+    assert!(needed > 0, "only an owed review is refused");
+    RecordError::new(
+        VERDICT_FIELD,
+        format!(
+            "`review.verdict` is \"skipped\", but this run's review level needs {needed} \
+             independent reviewer(s) to pass the change"
+        ),
+        REVIEW_SHAPE,
+    )
+}
+
+/// `Err` when the review `duty` asks for is malformed as its agent wrote it, before
+/// any of it is checked against Aether: rewriting the record alone can answer it.
+pub(crate) fn shape(structured: Option<&Value>, duty: ReviewDuty) -> Result<(), RecordError> {
+    if duty.reviewers == 0 {
+        return Ok(());
+    }
+    let (review, claim) = said(structured)?;
+    match claim {
+        Claim::Fail => Ok(()),
+        Claim::Skipped if !duty.may_skip => Err(skip_refused(duty.reviewers as usize)),
+        Claim::Skipped => reason(review).map(drop),
+        Claim::Pass => {
+            let named = structured.and_then(claimed_reviewers);
+            match named.is_some_and(|named| !named.is_empty()) {
+                true => Ok(()),
+                false => Err(RecordError::new(
+                    REVIEWERS_FIELD,
+                    "`review.reviewers` names no reviewer agent",
+                    REVIEW_SHAPE,
+                )),
+            }
+        }
+    }
+}
+
 /// A pass counts only with the reviewers Archon found and checked. A record
 /// stored before 1.1 names its lead's `reviewer_model` beside Archon's agent.
-fn passed(review: &Value, unverified: String) -> Result<Evidence, String> {
+fn passed(review: &Value, unverified: String) -> Result<Evidence, RecordError> {
+    let refused = |why: &str| {
+        let named = why.contains(REVIEWERS_FIELD);
+        let problem = match named {
+            true => why.to_owned(),
+            false => format!("`{REVIEWERS_FIELD}`: {why}"),
+        };
+        Err(RecordError::new(REVIEWERS_FIELD, problem, REVIEW_SHAPE))
+    };
     if !unverified.is_empty() {
-        return Err(unverified);
+        return refused(&unverified);
     }
     let models = lines_of(review, REVIEWER_MODELS, LEGACY_REVIEWER_MODEL);
     let agents = lines_of(review, REVIEWER_AGENTS, LEGACY_REVIEWER_AGENT);
     if models.is_empty() || agents.len() != models.len() {
-        return Err("Archon has not checked its reviewers against Aether".into());
+        return refused("Archon has not checked its reviewers against Aether");
     }
     let reviewers = models.into_iter().zip(agents);
     Ok(Evidence::Passed {
@@ -804,7 +909,11 @@ mod tests {
     };
 
     fn read(structured: Value) -> Result<Evidence, String> {
-        Evidence::read(Some(&structured), ONE_OR_SKIP)
+        read_with(Some(&structured), ONE_OR_SKIP)
+    }
+
+    fn read_with(structured: Option<&Value>, duty: ReviewDuty) -> Result<Evidence, String> {
+        Evidence::read(structured, duty).map_err(|refused| refused.to_string())
     }
 
     const HEAD: &str = "abcdef1234567";
@@ -1336,7 +1445,7 @@ mod tests {
 
     #[test]
     fn anything_short_of_a_pass_or_a_reasoned_skip_is_refused() {
-        let none = Evidence::read(None, ONE).unwrap_err();
+        let none = read_with(None, ONE).unwrap_err();
         assert!(none.contains("no `review`"), "{none}");
         for (structured, why) in [
             (json!({"verdict": "pass"}), "no `review` object"),
@@ -1371,7 +1480,11 @@ mod tests {
             json!({"reviewer_models": ["a/1"], "reviewer_agents": ["agt_r"],
             "unverified": "no such agent"}),
         );
-        assert_eq!(read(refuted).unwrap_err(), "no such agent");
+        let why = read(refuted).unwrap_err();
+        assert!(
+            why.starts_with("`review.reviewers`: no such agent. "),
+            "{why}"
+        );
         let stored_before = json!({"review": {"verdict": "pass", "reviewer_model": "a/1",
             "reviewer_agent": "agt_old"}});
         assert_eq!(
@@ -1395,12 +1508,12 @@ mod tests {
             "more than needed passes"
         );
         let one = pass(json!({"reviewer_models": ["a/1"], "reviewer_agents": ["agt_r"]}));
-        let short = Evidence::read(Some(&one), THREE).unwrap_err();
+        let short = read_with(Some(&one), THREE).unwrap_err();
         assert!(short.contains("needs 3 independent reviewers"), "{short}");
-        assert!(short.ends_with("names 1"), "{short}");
+        assert!(short.contains("names 1. Expected: "), "{short}");
         let half_checked = json!({"review": {"verdict": "pass",
             "reviewer_models": ["a/1", "b/2"], "reviewer_agents": ["agt_1"]}});
-        let unchecked = Evidence::read(Some(&half_checked), ONE).unwrap_err();
+        let unchecked = read_with(Some(&half_checked), ONE).unwrap_err();
         assert!(unchecked.contains("not checked"), "{unchecked}");
     }
 
@@ -1409,7 +1522,7 @@ mod tests {
         let skipped = json!({"review": {"verdict": "skipped", "reason": "a typo"}});
         assert!(Evidence::read(Some(&skipped), ONE_OR_SKIP).is_ok());
         for duty in [ONE, THREE] {
-            let refused = Evidence::read(Some(&skipped), duty).unwrap_err();
+            let refused = read_with(Some(&skipped), duty).unwrap_err();
             assert!(refused.contains("\"skipped\""), "{refused}");
             assert!(refused.contains(&duty.reviewers.to_string()), "{refused}");
         }
@@ -1426,7 +1539,11 @@ mod tests {
             "reviewer_models": ["a/forged"], "reviewer_agent": "x", "reviewer_model": "y"}));
         assert_eq!(claimed_reviewers(&forged).unwrap(), ["agt_r"]);
         record_check(&mut forged, Some(Err("agt_r failed it".into())));
-        assert_eq!(read(forged.clone()).unwrap_err(), "agt_r failed it");
+        let why = read(forged.clone()).unwrap_err();
+        assert!(
+            why.starts_with("`review.reviewers`: agt_r failed it. "),
+            "{why}"
+        );
         record_check(&mut forged, Some(Ok(vec![checked("a/1", "agt_r")])));
         for legacy in ["reviewer_agent", "reviewer_model"] {
             assert_eq!(forged["review"].get(legacy), None, "{legacy}");

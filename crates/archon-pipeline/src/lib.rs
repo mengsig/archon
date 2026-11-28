@@ -16,6 +16,7 @@ pub mod evidence;
 mod gate;
 pub mod layout;
 pub mod proposals;
+mod record;
 pub mod reshape;
 pub mod review;
 pub mod risk;
@@ -31,7 +32,10 @@ pub mod workers;
 
 pub use catalog::{Catalog, CatalogSources};
 pub use engine::{ApprovedProposal, EngineAction, OperatorWait, RunDriver, SpawnPlan};
-pub use gate::{check_records, record_refusal, refuses_ship_record, submission_text};
+pub use gate::{
+    check_records, record_defect, record_refusal, refuses_ship_record, submission_text,
+};
+pub use record::RecordError;
 pub use ship::{ShipOutcome, ShipPlan, ShipRecord, attribution_lines, pr_body};
 pub use spec::PipelineSpec;
 pub use template::RunVars;

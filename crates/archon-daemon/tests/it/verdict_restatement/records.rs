@@ -145,9 +145,127 @@ async fn an_empty_pr_body_has_the_settlement_refusal_in_stage() {
         .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
     let mut proposed = record(reviewed_by(&h, &lead, SUMMARY, &[reviewer]).await);
     proposed["pr"]["body"] = " \n ".into();
-    let why = refusal(precheck(&h, &lead, proposed.clone()).await);
-    assert!(why.contains("`pr.body` is empty"), "{why}");
+    let told = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(told.contains("`pr.body` is empty"), "{told}");
     assert_eq!(only_running(&h, "build").await.id, lead.id);
 
-    assert_settlement_refuses(&h, &item, proposed, &why).await;
+    assert_settlement_refuses(&h, &item, proposed, gate_headline(&told)).await;
+}
+
+/// What a malformed record's refusal says before the correction it offers.
+fn gate_headline(told: &str) -> &str {
+    let (headline, offered) = told
+        .split_once(". Correct the record")
+        .expect("a correction is offered");
+    assert!(offered.contains("correction(s) left at head"), "{told}");
+    headline
+}
+
+/// A running lead whose reviewer passed the change of the record returned.
+async fn reviewed_lead(h: &Harness) -> (QueueItem, StageRun, Value) {
+    let item = adaptive_item(h).await;
+    let lead = only_running(h, "build").await;
+    let reviewer = h
+        .backend
+        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    let proposed = record(reviewed_by(h, &lead, SUMMARY, &[reviewer]).await);
+    (item, lead, proposed)
+}
+
+/// `proposed` with its pull request title left out.
+fn untitled(proposed: &Value) -> Value {
+    let mut broken = proposed.clone();
+    let title = broken["pr"].as_object_mut().unwrap().remove("title");
+    assert!(title.is_some(), "the record had a title");
+    broken
+}
+
+#[tokio::test]
+async fn a_corrected_record_is_accepted_on_the_reviewed_head() {
+    let h = Harness::new().await;
+    let (item, lead, proposed) = reviewed_lead(&h).await;
+    let mut unnamed = proposed.clone();
+    unnamed["review"]["reviewers"] = json!([]);
+    let told = refusal(precheck(&h, &lead, unnamed).await);
+    assert!(
+        told.contains("`review.reviewers` names no reviewer agent. Expected: `\"review\""),
+        "{told}"
+    );
+    assert!(told.contains("2 correction(s) left"), "{told}");
+    let told = refusal(precheck(&h, &lead, untitled(&proposed)).await);
+    assert!(told.contains("`pr.title` must be one line"), "{told}");
+    assert!(told.contains("1 correction(s) left"), "{told}");
+
+    assert!(matches!(
+        precheck(&h, &lead, proposed.clone()).await,
+        Ok(Reply::Ok)
+    ));
+    settle(&h, SUMMARY, proposed).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+}
+
+#[tokio::test]
+async fn the_correction_cap_fails_the_stage_with_the_last_refusal() {
+    let h = Harness::new().await;
+    let (item, lead, proposed) = reviewed_lead(&h).await;
+    for left in ["2 correction(s) left", "1 correction(s) left"] {
+        let told = refusal(precheck(&h, &lead, untitled(&proposed)).await);
+        assert!(told.contains(left), "{told}");
+    }
+    let told = refusal(precheck(&h, &lead, untitled(&proposed)).await);
+    assert!(told.contains("call `fail_task`"), "{told}");
+    // A third correction is not read, however good, and does not settle either.
+    let late = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(late.contains("cap reached: 3 malformed records"), "{late}");
+    assert!(told.starts_with(&late), "{told}");
+
+    settle(&h, SUMMARY, proposed).await;
+    let RunState::Failed { stage_id, error } = h.run(&item.id).await.state else {
+        panic!("the cap fails the run");
+    };
+    assert_eq!(stage_id, "build");
+    let refused = archon_pipeline::record_refusal(&error).expect("a record refusal");
+    assert!(refused.contains("`pr.title` must be one line"), "{error}");
+    assert!(refused.contains(&late), "{error}");
+}
+
+#[tokio::test]
+async fn a_new_head_gets_its_own_corrections_and_still_owes_its_review() {
+    let h = Harness::new().await;
+    let (_, lead, proposed) = reviewed_lead(&h).await;
+    for _ in 0..3 {
+        refusal(precheck(&h, &lead, untitled(&proposed)).await);
+    }
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let mut moved = change(&workspace);
+    moved["review"] = proposed["review"].clone();
+    let why = refusal(precheck(&h, &lead, moved.clone()).await);
+    assert!(
+        why.starts_with("the review this pipeline declares is not on record"),
+        "{why}"
+    );
+    assert!(!why.contains("correction"), "not a malformed record: {why}");
+    let told = refusal(precheck(&h, &lead, untitled(&moved)).await);
+    assert!(told.contains("2 correction(s) left"), "{told}");
+}
+
+#[tokio::test]
+async fn a_correction_never_turns_a_failed_review_into_a_pass() {
+    let h = Harness::new().await;
+    let (item, lead, proposed) = reviewed_lead(&h).await;
+    let mut failed = proposed.clone();
+    failed["review"]["verdict"] = "fail".into();
+    let why = refusal(precheck(&h, &lead, failed).await);
+    assert!(why.contains("the reviewer's verdict is `fail`"), "{why}");
+    let why = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(why.contains("never changes the verdict"), "{why}");
+
+    settle(&h, SUMMARY, proposed).await;
+    let RunState::Failed { error, .. } = h.run(&item.id).await.state else {
+        panic!("a rewritten verdict fails the run");
+    };
+    assert!(error.contains("never changes the verdict"), "{error}");
 }

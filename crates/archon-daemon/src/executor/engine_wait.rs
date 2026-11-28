@@ -102,27 +102,29 @@ fn waiting_spawn(store: &Store, id: &StageRunId) -> Result<Option<StoredSpawn>, 
 }
 
 /// Tell `stored`'s fresh agent the deadline its hold moved it to, so its
-/// contract states when it is stopped, from `now`: `unbound` is before the item caps it.
+/// contract states when it is stopped, counted from when it starts: `now`, or
+/// a delayed retry's `not_before`. `unbound` is before the item caps it.
 fn restate_deadline(stored: &mut StoredSpawn, unbound: Timestamp, now: Timestamp) {
-    let Some(at) = stored.request.deadline.filter(|at| *at > now) else {
+    let start = stored.not_before.map_or(now, |until| until.max(now));
+    let Some(at) = stored.request.deadline.filter(|at| *at > start) else {
         return;
     };
     assert!(
         at <= unbound,
         "the item deadline only shortens a moved window"
     );
-    let seconds = (at - now).num_seconds().max(1);
+    let seconds = (at - start).num_seconds().max(1);
     let minutes = u32::try_from((seconds + 59) / 60).expect("a window fits in minutes");
     let binds = match at < unbound {
         true => archon_core::deadline::Binds::Item,
         false => archon_core::deadline::Binds::Stage,
     };
     let window = archon_core::deadline::Effective { at, minutes, binds };
-    // The warning is timed and worded from the window, so it shrinks with it.
-    if binds == archon_core::deadline::Binds::Item {
-        stored.timeout_minutes = stored.timeout_minutes.min(minutes);
+    // The warning is timed and worded from the same window, so both name one reserve.
+    if stored.timeout_minutes > 0 {
+        stored.timeout_minutes = minutes;
     }
-    assert!(stored.timeout_minutes >= 1, "a held window keeps a minute");
+    assert!(minutes >= 1, "a held window keeps a minute");
     if let Some(restated) = contract::restate_deadline(&stored.request.instructions, window) {
         stored.request.instructions = restated;
     }

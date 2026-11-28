@@ -367,3 +367,46 @@ async fn an_item_capped_release_shrinks_the_window_its_warning_counts() {
         "the warning counts the window left"
     );
 }
+
+/// A delayed retry released by its engine before it may start counts its
+/// window from that start, in both its contract and its warning.
+#[tokio::test]
+async fn a_delayed_retry_released_early_counts_its_window_from_its_start() {
+    let h = Harness::new().await;
+    h.ctx
+        .engines
+        .report(ENGINE, LOGIN, std::time::Instant::now());
+    h.backend.log_out(ENGINE, "claude-code is not logged in");
+    let deadline = archon_core::now() + chrono::Duration::minutes(30);
+    enqueued_by(&h, "delayed hold", deadline).await;
+    h.dispatch().await;
+    let not_before = archon_core::now() + chrono::Duration::minutes(5);
+    let key = {
+        let mut store = h.ctx.store.lock().await;
+        let stages = store.live_stage_runs().expect("live stages");
+        let key = format!("spawn_request:{}", stages[0].id);
+        let raw = store.kv_get(&key).expect("kv").expect("stored spawn");
+        let mut spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        // As if a retry delayed five minutes, its window counted from then.
+        spawn["not_before"] = serde_json::to_value(not_before).expect("timestamp");
+        spawn["timeout_minutes"] = serde_json::json!(25);
+        store.kv_set(&key, &spawn.to_string()).expect("kv set");
+        key
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    h.backend.log_in(ENGINE);
+    h.dispatch().await;
+
+    assert!(
+        h.backend.requests().is_empty(),
+        "not issued before its delay"
+    );
+    let raw = h.kv(&key).await.expect("stored spawn");
+    let spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let told = spawn["request"]["instructions"].as_str().expect("text");
+    assert!(told.contains("25 minutes after your start"), "{told}");
+    assert_eq!(
+        spawn["timeout_minutes"], 25,
+        "the warning counts the contract's window"
+    );
+}

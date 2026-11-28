@@ -383,8 +383,16 @@ fn extended(stored: &mut StoredSpawn, tune: &Tune, now: Timestamp) -> Option<Tim
     let minutes = tune.extend_minutes?;
     let deadline = stored.request.deadline?;
     // A deadline that just passed is extended from now, not into the past.
-    let later = deadline.max(now) + chrono::Duration::minutes(i64::from(minutes));
-    assert!(later > deadline, "an extension moves the deadline out");
+    let asked = deadline.max(now) + chrono::Duration::minutes(i64::from(minutes));
+    // Never past the item's deadline: a steer does not lift the caller's limit.
+    let later = archon_core::deadline::bounded(asked, stored.item_deadline);
+    if later <= deadline {
+        return None;
+    }
+    assert!(
+        later <= asked,
+        "an extension moves the deadline out, at most as asked"
+    );
     stored.request.deadline = Some(later);
     Some(later)
 }

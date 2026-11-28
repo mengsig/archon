@@ -56,6 +56,7 @@ mod integration_promote;
 mod integration_verify;
 mod item_agents;
 mod item_autonomy;
+mod item_deadline;
 mod item_views;
 mod lanes;
 mod learning;

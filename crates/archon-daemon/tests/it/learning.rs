@@ -483,6 +483,7 @@ async fn a_known_diff_size_never_pools_evidence_from_another_size() {
             intent: None,
             onto: None,
             stage_timeouts: Default::default(),
+            deadline: None,
             repo: Some(archon_core::protocol::RepoRef(common::REPO_NAME.into())),
             pipeline: Some(PIPELINE.into()),
             title: format!("size {size}"),

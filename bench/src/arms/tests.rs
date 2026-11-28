@@ -254,6 +254,7 @@ fn item(state: QueueState, repo: Option<RepoId>, minute: i64) -> QueueItem {
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         id: QueueItemId::new(),
         repo,
         pipeline: "direct".into(),

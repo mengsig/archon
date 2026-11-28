@@ -1,21 +1,20 @@
-//! The deadline warning: once a running stage has used about 80% of its time,
-//! the sweep tells its agent, once per stage run, to commit what works and
-//! report. A run woken at its deadline was told so already and is not warned.
+//! The deadline warning: once a running stage enters the reserve its contract
+//! names ([`deadline::reserve_minutes`] of its effective window, which ends at
+//! its item's deadline when that is earlier), the sweep tells its agent, once
+//! per stage run, to commit what works and report. A run woken at its
+//! deadline was told so already and is not warned.
 
 use archon_core::Timestamp;
+use archon_core::deadline;
 use archon_core::error::ArchonError;
 use archon_core::run::{StageRun, StageState};
 
 use super::{resume, spawn};
 use crate::context::DaemonContext;
 
-/// The share of a stage's time left when its agent is warned, in percent.
-const WARN_LEFT_PERCENT: u32 = 20;
-
-/// When `deadline`, of a stage given `timeout_minutes`, is near enough to warn.
+/// When `deadline`, ending a window of `timeout_minutes`, is near enough to warn.
 fn warn_at(deadline: Timestamp, timeout_minutes: u32) -> Timestamp {
-    assert!(timeout_minutes >= 1, "a stage has at least a minute");
-    let left = chrono::Duration::seconds(i64::from(timeout_minutes * 60 * WARN_LEFT_PERCENT / 100));
+    let left = chrono::Duration::minutes(i64::from(deadline::reserve_minutes(timeout_minutes)));
     assert!(
         left > chrono::Duration::zero(),
         "a warning comes before the deadline"
@@ -24,13 +23,18 @@ fn warn_at(deadline: Timestamp, timeout_minutes: u32) -> Timestamp {
 }
 
 /// What the agent is told; the same words each time, so a repeated send
-/// under the same key is one message.
-fn warning(deadline: Timestamp, timeout_minutes: u32) -> String {
-    let left = (timeout_minutes * WARN_LEFT_PERCENT).div_ceil(100);
+/// under the same key is one message. `item` says the item's deadline binds.
+fn warning(deadline: Timestamp, timeout_minutes: u32, item: bool) -> String {
+    let left = deadline::reserve_minutes(timeout_minutes);
+    let whose = match item {
+        true => "your item's deadline, which its caller set and Archon never extends,",
+        false => "your stage deadline",
+    };
     let text = format!(
-        "Archon: your stage deadline is {} (about {left} min from now), when Archon stops you \
-         and every agent you delegated to. Start nothing new: commit what works, run no check \
-         you cannot wait for in the foreground, and report as your instructions ask before then.",
+        "Archon: {whose} is {} (about {left} min from now), when Archon stops you \
+         and every agent you delegated to. Start nothing new: finish verifying, commit what \
+         works, run no check you cannot wait for in the foreground, and report as your \
+         instructions ask before then, naming what is unverified or unfinished.",
         deadline.format("%Y-%m-%d %H:%M UTC"),
     );
     assert!(
@@ -98,7 +102,8 @@ fn owed(
     if now < warn_at(deadline, stored.timeout_minutes) {
         return Ok(None);
     }
-    Ok(Some(warning(deadline, stored.timeout_minutes)))
+    let item = stored.item_deadline == Some(deadline);
+    Ok(Some(warning(deadline, stored.timeout_minutes, item)))
 }
 
 /// Record that `stage`'s agent was warned, so no later sweep warns it again.
@@ -114,28 +119,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_warning_comes_with_a_fifth_of_the_stage_time_left() {
+    fn the_warning_comes_as_the_contract_s_reserve_begins() {
         let deadline = archon_core::now();
-        assert_eq!(
-            deadline - warn_at(deadline, 60),
-            chrono::Duration::minutes(12)
-        );
-        assert_eq!(
-            deadline - warn_at(deadline, 150),
-            chrono::Duration::minutes(30)
-        );
-        assert_eq!(
-            deadline - warn_at(deadline, 1),
-            chrono::Duration::seconds(12)
-        );
+        let minutes = |window| (deadline - warn_at(deadline, window)).num_minutes();
+        assert_eq!(minutes(60), 12, "a fifth of a long window");
+        assert_eq!(minutes(150), 30);
+        assert_eq!(minutes(30), 10, "at least ten minutes");
+        assert_eq!(minutes(1), 1, "never more than the window");
     }
 
     #[test]
     fn the_warning_names_the_deadline_and_the_minutes_left() {
         let deadline = "2026-11-01T14:30:00Z".parse::<Timestamp>().unwrap();
-        let text = warning(deadline, 150);
-        assert!(text.contains("2026-11-01 14:30 UTC"), "{text}");
+        let text = warning(deadline, 150, false);
+        assert!(
+            text.contains("your stage deadline is 2026-11-01 14:30 UTC"),
+            "{text}"
+        );
         assert!(text.contains("about 30 min"), "{text}");
-        assert_eq!(text, warning(deadline, 150), "the same words each time");
+        assert_eq!(
+            text,
+            warning(deadline, 150, false),
+            "the same words each time"
+        );
+        let item = warning(deadline, 40, true);
+        assert!(item.contains("your item's deadline"), "{item}");
+        assert!(item.contains("about 10 min"), "{item}");
     }
 }

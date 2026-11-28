@@ -844,6 +844,7 @@ pub(super) fn item(state: QueueState) -> QueueItem {
         autonomy: Default::default(),
         origin: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         supersedes: None,
         fresh_retries: 0,
         routed_provider: None,

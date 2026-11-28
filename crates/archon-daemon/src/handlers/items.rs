@@ -140,6 +140,7 @@ fn unplanned_item(
         model_reasons: req.model_reasons.clone(),
         budget_usd: req.budget_usd,
         stage_timeouts: req.stage_timeouts.clone(),
+        deadline: req.deadline,
         autonomy: resolved.autonomy,
         origin: req.origin.clone(),
         supersedes: None,
@@ -169,6 +170,7 @@ async fn enqueue_plan(
     let spec = &resolved.spec;
     let given = resolve_draft(ctx, (env, route), spec, (draft, reasons), (by, legacy)).await?;
     check_stage_timeouts(ctx, &resolved.spec, &req.stage_timeouts)?;
+    check_item_deadline(req.deadline, archon_core::now())?;
     let plan = filled_plan(ctx, route, env, &resolved.base, spec, given, legacy).await?;
     check_plan(ctx, env, &resolved.spec, &plan)?;
     let budgeted = Budgeted {
@@ -696,6 +698,7 @@ pub(super) async fn update_steered(
 
 fn check_patch_values(patch: &ItemPatch) -> Result<(), ArchonError> {
     check_item_budget(patch.budget_usd)?;
+    check_item_deadline(patch.deadline, archon_core::now())?;
     if let Some(tags) = &patch.tags {
         check_tags(tags)?;
     }
@@ -1131,6 +1134,9 @@ fn apply_patch(
         item.budget_usd = Some(budget);
     }
     item.stage_timeouts.extend(patch.stage_timeouts);
+    if let Some(deadline) = patch.deadline {
+        item.deadline = Some(deadline);
+    }
     for dep in patch.add_depends_on {
         if !item.dependencies.contains(&dep) {
             item.dependencies.push(dep);
@@ -1685,6 +1691,21 @@ pub(crate) fn check_stage_timeouts(
         }
     }
     Ok(())
+}
+
+/// An item deadline, when given, lies ahead of `now`: one already passed
+/// could only fail the item at its first stage.
+pub(crate) fn check_item_deadline(
+    deadline: Option<archon_core::Timestamp>,
+    now: archon_core::Timestamp,
+) -> Result<(), ArchonError> {
+    match deadline {
+        Some(at) if at <= now => Err(ArchonError::Invalid(format!(
+            "deadline {} has already passed; give a time ahead (RFC 3339)",
+            at.to_rfc3339()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn check_reasons(

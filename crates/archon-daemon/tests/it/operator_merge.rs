@@ -71,6 +71,7 @@ async fn enqueue(h: &Harness, pipeline: &str, review: ReviewLevel) -> QueueItem 
         tags: Vec::new(),
         model_plan: Default::default(),
         stage_timeouts: Default::default(),
+        deadline: None,
         model_reasons: None,
         budget_usd: None,
         idempotency_key: None,

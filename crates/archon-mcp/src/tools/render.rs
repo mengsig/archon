@@ -388,6 +388,13 @@ fn item_detail(detail: &ItemDetail) -> String {
             .collect();
         let _ = write!(text, "\nStage timeouts: {}", timeouts.join(", "));
     }
+    if let Some(deadline) = item.deadline {
+        let _ = write!(
+            text,
+            "\nDeadline: {}",
+            deadline.format("%Y-%m-%d %H:%M UTC")
+        );
+    }
     for (stage, policy) in &detail.worker_policies {
         let _ = write!(text, "\nWorkers {stage}: {}", policy.describe());
     }

@@ -132,14 +132,14 @@ pub(crate) async fn release(ctx: &DaemonContext, hold: &EngineHold) -> Result<us
         else {
             continue;
         };
-        let moved = deadline + waited;
+        let moved = archon_core::deadline::bounded(deadline + waited, stored.item_deadline);
         stored.request.deadline = Some(moved);
         stored.resume = stored
             .resume
             .map(|kept| resume::with_moved_deadline(kept, moved));
         assert!(
-            moved > deadline,
-            "a waiting spawn's deadline only moves later"
+            moved >= deadline,
+            "a waiting spawn's deadline never moves earlier"
         );
         spawn::save_spawn(&mut store, &stage.id, &stored)?;
     }

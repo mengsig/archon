@@ -163,6 +163,7 @@ fn request(title: &str, onto: Option<OntoTarget>, depends_on: &[&QueueItem]) -> 
         intent: None,
         onto,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(PIPELINE.into()),
         title: title.into(),

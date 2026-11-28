@@ -1,0 +1,188 @@
+//! An item's `deadline`, its caller's wall limit: a stage agent's deadline,
+//! contract and warning use it when it is earlier than the stage's own
+//! window, and no stage starts once it passed.
+
+use crate::common;
+
+use archon_core::Timestamp;
+use archon_core::error::ArchonError;
+use archon_core::protocol::{ItemPatch, Reply, Request};
+use archon_core::queue::{QueueItem, QueueState};
+use archon_core::steer::Steer;
+use common::Harness;
+
+async fn enqueue_by(h: &Harness, title: &str, deadline: Timestamp) -> Result<Reply, ArchonError> {
+    let mut request =
+        common::enqueue_request(common::REPO_NAME, common::PIPELINE, title, common::plan());
+    request.deadline = Some(deadline);
+    h.cli(Request::Enqueue(request)).await
+}
+
+async fn enqueued_by(h: &Harness, title: &str, deadline: Timestamp) -> QueueItem {
+    match enqueue_by(h, title, deadline).await.expect("enqueue") {
+        Reply::Item(item) => item,
+        other => panic!("enqueue replied {other:?}"),
+    }
+}
+
+fn warnings(h: &Harness) -> Vec<String> {
+    let messages = h.backend.messages().into_iter().map(|(_, text)| text);
+    messages
+        .filter(|text| text.contains("min from now"))
+        .collect()
+}
+
+/// An item deadline 40 s off binds a stage whose own window is far longer:
+/// the agent's deadline is the item's, its contract says so, and the sweep
+/// warns it at once, as the whole window is the reserve.
+#[tokio::test]
+async fn a_stage_is_stopped_told_and_warned_by_an_earlier_item_deadline() {
+    let h = Harness::new().await;
+    let deadline = archon_core::now() + chrono::Duration::seconds(40);
+    let item = enqueued_by(&h, "short wall", deadline).await;
+    assert_eq!(item.deadline, Some(deadline), "stored as given");
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+
+    let request = h.backend.requests().pop().expect("a spawn");
+    assert_eq!(
+        request.deadline,
+        Some(deadline),
+        "never past the item's deadline"
+    );
+    assert_eq!(common::stored_deadline(&h, &stage).await, Some(deadline));
+    assert!(
+        request.instructions.contains("1 minutes after your start"),
+        "{}",
+        request.instructions
+    );
+    assert!(
+        request
+            .instructions
+            .contains("This is the item's own deadline")
+    );
+    assert!(request.instructions.contains("Keep the last 1 minutes"));
+
+    h.dispatch().await;
+    let warned = warnings(&h);
+    assert_eq!(warned.len(), 1, "warned once: {warned:?}");
+    assert!(warned[0].contains("your item's deadline"), "{}", warned[0]);
+}
+
+/// An item deadline later than the stage's window changes nothing.
+#[tokio::test]
+async fn a_later_item_deadline_leaves_the_stage_window_and_its_words() {
+    let h = Harness::new().await;
+    let deadline = archon_core::now() + chrono::Duration::days(2);
+    enqueued_by(&h, "long wall", deadline).await;
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+
+    let request = h.backend.requests().pop().expect("a spawn");
+    let stored = common::stored_deadline(&h, &stage)
+        .await
+        .expect("a deadline");
+    assert!(stored < deadline, "the stage's own window ends first");
+    assert_eq!(request.deadline, Some(stored));
+    assert!(!request.instructions.contains("item's own deadline"));
+    h.dispatch().await;
+    assert!(warnings(&h).is_empty(), "far from either deadline");
+}
+
+/// A stage that would start after its item's deadline is not spawned: the
+/// item fails, saying why.
+#[tokio::test]
+async fn no_stage_starts_after_its_item_deadline() {
+    let h = Harness::new().await;
+    let item = enqueued_by(
+        &h,
+        "too late",
+        archon_core::now() + chrono::Duration::hours(1),
+    )
+    .await;
+    {
+        let mut store = h.ctx.store.lock().await;
+        let mut stored = store.item(&item.id).expect("item");
+        stored.deadline = Some(archon_core::now() - chrono::Duration::seconds(1));
+        store.update_item(&stored).expect("update");
+    }
+    h.dispatch().await;
+    h.dispatch().await;
+
+    assert!(h.backend.requests().is_empty(), "no agent spawned");
+    match h.item(&item.id).await.state {
+        QueueState::Failed { error, .. } => {
+            assert!(error.contains("item deadline passed"), "{error}")
+        }
+        other => panic!("expected a failed item, got {other:?}"),
+    }
+}
+
+/// A deadline already passed is refused at enqueue and update alike.
+#[tokio::test]
+async fn a_passed_deadline_is_refused_at_enqueue_and_update() {
+    let h = Harness::new().await;
+    let past = archon_core::now() - chrono::Duration::minutes(1);
+    let refused = enqueue_by(&h, "already late", past).await;
+    assert!(
+        matches!(&refused, Err(ArchonError::Invalid(why)) if why.contains("already passed")),
+        "{refused:?}"
+    );
+
+    let item = h.enqueue("on time").await;
+    let patch = ItemPatch {
+        deadline: Some(past),
+        ..ItemPatch::default()
+    };
+    let update = h
+        .cli(Request::UpdateItem {
+            item: item.id.clone(),
+            patch,
+        })
+        .await;
+    assert!(matches!(update, Err(ArchonError::Invalid(_))), "{update:?}");
+    let later = archon_core::now() + chrono::Duration::hours(3);
+    let patch = ItemPatch {
+        deadline: Some(later),
+        ..ItemPatch::default()
+    };
+    h.cli(Request::UpdateItem {
+        item: item.id.clone(),
+        patch,
+    })
+    .await
+    .expect("a deadline ahead is taken");
+    assert_eq!(h.item(&item.id).await.deadline, Some(later));
+}
+
+/// A steer's extension stops at the item's deadline: the caller's limit is
+/// never lifted, so a stage the item binds keeps its deadline.
+#[tokio::test]
+async fn a_steer_never_extends_a_stage_past_its_item_deadline() {
+    let h = Harness::new().await;
+    let deadline = archon_core::now() + chrono::Duration::minutes(5);
+    let item = enqueued_by(&h, "steered late", deadline).await;
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    assert_eq!(common::stored_deadline(&h, &stage).await, Some(deadline));
+
+    let steer = Steer {
+        extend_minutes: Some(45),
+        ..Steer::default()
+    };
+    let request = Request::SteerItem {
+        item: item.id.clone(),
+        steer,
+    };
+    h.cli(request).await.expect("steered");
+    assert_eq!(common::stored_deadline(&h, &stage).await, Some(deadline));
+    let raised = h
+        .backend
+        .updates()
+        .into_iter()
+        .filter_map(|(_, u)| u.deadline);
+    assert!(
+        raised.into_iter().all(|at| at <= deadline),
+        "never past the item's"
+    );
+}

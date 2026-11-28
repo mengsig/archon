@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use archon_core::catalog::{Gate, StageKind, WorkspaceMode};
+use archon_core::deadline;
 use archon_core::model::{EFFORT_RUBRIC, Effort, EffortContract, ModelChoice, ModelRef};
 use archon_core::policy::ModelPolicy;
 use archon_core::run::StageOutcome;
@@ -110,30 +111,41 @@ pub fn instructions(
     out
 }
 
-/// The section naming when Archon stops a stage of `kind` in `mode`: `minutes`
-/// after its start, at `deadline`. Only a stage that may commit hears of
-/// committing, and only if its task has it commit: some work stages do not.
-pub fn deadline_rule(
-    kind: StageKind,
-    mode: WorkspaceMode,
-    minutes: u32,
-    deadline: archon_core::Timestamp,
-) -> String {
+/// The section naming when Archon stops a stage of `kind` in `mode`: its
+/// effective `window`, the earlier of its own and the item's deadline, and
+/// the reserve kept for verification and hand-off ([`deadline::reserve_minutes`]).
+/// Only a stage that may commit hears of committing, and only if its task has it commit.
+pub fn deadline_rule(kind: StageKind, mode: WorkspaceMode, window: deadline::Effective) -> String {
+    let minutes = window.minutes;
     assert!(minutes >= 1, "validated stages have a timeout");
     let commits =
         mode == WorkspaceMode::Worktree && matches!(kind, StageKind::Work | StageKind::Team);
-    let pace = match commits {
-        true => {
+    let (pace, hand_off) = match commits {
+        true => (
             "If your task has you commit, commit each working step as you go, so a \
-             retry builds on it. Finish"
-        }
-        false => "Finish",
+             retry builds on it. Finish",
+            "commit what works and report",
+        ),
+        false => ("Finish", "report"),
     };
+    let why = match window.binds {
+        deadline::Binds::Stage => "",
+        deadline::Binds::Item => {
+            " This is the item's own deadline, set by whoever queued it and earlier than \
+             your stage's window: it is never extended, so plan for it, not for the stage's."
+        }
+    };
+    let reserve = deadline::reserve_minutes(minutes);
     let rule = format!(
         "\n## Deadline\n\n\
          - Archon stops you and every agent you delegated to at {at}, {minutes} minutes \
-         after your start, and the stage fails. {pace} with time to spare.\n",
-        at = deadline.format("%Y-%m-%d %H:%M UTC"),
+         after your start, and the stage fails.{why} {pace} with time to spare.\n\
+         - Keep the last {reserve} minutes, from {from}, for final verification, review and \
+         hand-off: start no new work then, and give no child a task that cannot end before \
+         it. Finish verifying, {hand_off}. Time running out never makes unverified work \
+         pass: name what is unverified or unfinished.\n",
+        at = window.at.format("%Y-%m-%d %H:%M UTC"),
+        from = window.reserve_from().format("%H:%M UTC"),
     );
     debug_assert!(rule.ends_with('\n'), "sections end with a newline");
     rule
@@ -1369,10 +1381,15 @@ mod tests {
         }
     }
 
+    fn window(minutes: u32, binds: deadline::Binds) -> deadline::Effective {
+        let at = "2026-10-30T14:05:00Z".parse().unwrap();
+        deadline::Effective { at, minutes, binds }
+    }
+
     #[test]
     fn the_deadline_names_its_time_and_asks_only_committing_stages_to_commit() {
-        let at: archon_core::Timestamp = "2026-10-30T14:05:00Z".parse().unwrap();
-        let work = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, 180, at);
+        let stage = deadline::Binds::Stage;
+        let work = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, window(180, stage));
         assert!(work.starts_with("\n## Deadline\n\n"), "{work}");
         assert!(work.contains("at 2026-10-30 14:05 UTC, 180 minutes after your start"));
         assert!(work.contains("every agent you delegated to"), "{work}");
@@ -1380,7 +1397,7 @@ mod tests {
             work.contains("If your task has you commit, commit each working step as you go"),
             "{work}"
         );
-        let team = deadline_rule(StageKind::Team, WorkspaceMode::Worktree, 90, at);
+        let team = deadline_rule(StageKind::Team, WorkspaceMode::Worktree, window(90, stage));
         assert!(team.contains("If your task has you commit"), "{team}");
         for (kind, mode) in [
             (StageKind::Review, WorkspaceMode::Worktree),
@@ -1388,11 +1405,46 @@ mod tests {
             (StageKind::Work, WorkspaceMode::RepoReadonly),
             (StageKind::Work, WorkspaceMode::Scratch),
         ] {
-            let text = deadline_rule(kind, mode, 45, at);
+            let text = deadline_rule(kind, mode, window(45, stage));
             assert!(text.contains("45 minutes after your start"), "{text}");
             assert!(text.contains("Finish with time to spare."), "{text}");
             assert!(!text.contains("commit"), "{kind:?} in {mode:?}: {text}");
         }
+    }
+
+    #[test]
+    fn the_deadline_reserves_its_last_minutes_for_verification_and_hand_off() {
+        let work = deadline_rule(
+            StageKind::Work,
+            WorkspaceMode::Worktree,
+            window(180, deadline::Binds::Stage),
+        );
+        assert!(
+            work.contains("Keep the last 36 minutes, from 13:29 UTC, for final verification"),
+            "{work}"
+        );
+        assert!(work.contains("never makes unverified work pass"), "{work}");
+        assert!(!work.contains("item's own deadline"), "{work}");
+    }
+
+    #[test]
+    fn an_item_deadline_that_binds_is_named_as_the_item_s() {
+        let text = deadline_rule(
+            StageKind::Work,
+            WorkspaceMode::Worktree,
+            window(40, deadline::Binds::Item),
+        );
+        let expected = "\n## Deadline\n\n\
+            - Archon stops you and every agent you delegated to at 2026-10-30 14:05 UTC, 40 \
+            minutes after your start, and the stage fails. This is the item's own deadline, set \
+            by whoever queued it and earlier than your stage's window: it is never extended, so \
+            plan for it, not for the stage's. If your task has you commit, commit each working \
+            step as you go, so a retry builds on it. Finish with time to spare.\n\
+            - Keep the last 10 minutes, from 13:55 UTC, for final verification, review and \
+            hand-off: start no new work then, and give no child a task that cannot end before \
+            it. Finish verifying, commit what works and report. Time running out never makes \
+            unverified work pass: name what is unverified or unfinished.\n";
+        assert_eq!(text, expected);
     }
 
     #[test]

@@ -21,6 +21,7 @@ async fn strict_item(h: &Harness) -> QueueItem {
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(common::REPO_NAME.into())),
         pipeline: Some("adaptive".into()),
         title: "a strict change".into(),

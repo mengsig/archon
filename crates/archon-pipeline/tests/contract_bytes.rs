@@ -29,8 +29,9 @@ const RECORD_BUDGET: usize = 1_550;
 const RECORD_PRECHECK_BUDGET: usize = 275;
 /// What holding a review adds: the record, the verdict, summary line and risk
 /// call each reviewer returns, the blocking class and the round cap. 2,200
-/// before it capped the reviewers a lead delegates at those its review names.
-const REVIEW_HOLDER_BUDGET: usize = 2_300;
+/// before it capped the reviewers a lead delegates at those its review names,
+/// 2,300 before the cap's 30-minute end sat beside the delta-reviewer rule.
+const REVIEW_HOLDER_BUDGET: usize = 2_400;
 /// What a work stage of a team pipeline adds: committing where the roles fork.
 const RUN_TREE_BUDGET: usize = 550;
 /// What judging the change's risk adds: the rubric, to the record stage and
@@ -47,8 +48,9 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// before every verdict section asked for `submit_verdict`, 157,000 before a
 /// strict stage's rule named what its `fail` needs to re-run setup, 157,500
 /// before the review holders' reviewer-count rule, 157,800 before record prechecks,
-/// 159,400 before the run-node rule.
-const TOTAL_BUDGET: usize = 162_100;
+/// 159,400 before the run-node rule, 162,100 before the cap's 30-minute end sat
+/// beside the delta-reviewer rule.
+const TOTAL_BUDGET: usize = 162_500;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {

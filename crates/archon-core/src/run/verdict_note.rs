@@ -64,8 +64,8 @@ impl Verdict {
         let worded = structured
             .and_then(Self::as_worded)
             .or_else(|| Self::from_summary(summary));
-        let only_findings =
-            !Self::words_dispute(summary) && Self::findings_dispute(summary, structured);
+        let only_findings = !Self::words_dispute(summary)
+            && Self::findings_dispute(summary, structured, &|_| false);
         match worded == Some(Self::Pass) && only_findings {
             true => VerdictNote::DisputedPass,
             false => VerdictNote::HedgedVerdict,

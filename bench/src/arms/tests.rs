@@ -1210,6 +1210,29 @@ mod limit {
     }
 
     #[test]
+    fn update_races_are_tolerated_and_other_refusals_fail() {
+        use crate::arms::archon::{UpdateOutcome, update_outcome};
+        let invalid = || ArchonError::Invalid("deadline must lie ahead".into());
+        assert_eq!(
+            update_outcome(Ok(()), false).unwrap(),
+            UpdateOutcome::Bounded
+        );
+        let settled = ArchonError::InvalidTransition("done".into());
+        assert_eq!(
+            update_outcome(Err(settled), false).unwrap(),
+            UpdateOutcome::Settled
+        );
+        assert_eq!(
+            update_outcome(Err(invalid()), true).unwrap(),
+            UpdateOutcome::Late
+        );
+        let early = update_outcome(Err(invalid()), false).unwrap_err();
+        assert!(format!("{early:#}").contains("item deadline"));
+        let other = ArchonError::NotFound("item".into());
+        assert!(update_outcome(Err(other), true).is_err());
+    }
+
+    #[test]
     fn late_items_are_recorded_and_older_results_still_read() {
         let mut limit = ArchonLimit::for_daemon(DEADLINE_PROTOCOL, HOUR);
         assert!(

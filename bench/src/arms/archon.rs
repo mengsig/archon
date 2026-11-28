@@ -458,6 +458,29 @@ async fn wait_until_settled(
     }
 }
 
+/// What one deadline update came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    Bounded,
+    /// The item settled between the look and the update.
+    Settled,
+    /// The deadline passed while the call was in flight.
+    Late,
+}
+
+/// Only the two races of a live poll are tolerated; any other refusal is a failure.
+pub fn update_outcome(
+    reply: Result<(), ArchonError>,
+    expired: bool,
+) -> anyhow::Result<UpdateOutcome> {
+    match reply {
+        Ok(()) => Ok(UpdateOutcome::Bounded),
+        Err(ArchonError::InvalidTransition(_)) => Ok(UpdateOutcome::Settled),
+        Err(ArchonError::Invalid(_)) if expired => Ok(UpdateOutcome::Late),
+        Err(e) => Err(e).context("passing the trial limit as an item deadline"),
+    }
+}
+
 /// Tell the daemon the trial's limit for every item it does not bound yet;
 /// stages spawned from then on are stopped by it and told it. Items the
 /// deadline came too late for (it has passed, or passed during the call)
@@ -476,15 +499,12 @@ async fn bound_items(
             unbounded.insert(item.id.clone());
             continue;
         }
-        match client.request(request).await {
-            Ok(_) => {}
-            // The item settled between the look and the update.
-            Err(ArchonError::InvalidTransition(_)) => {}
-            // The daemon refuses a deadline that passed while the call was in flight.
-            Err(ArchonError::Invalid(_)) if deadline <= archon_core::now() => {
+        let reply = client.request(request).await;
+        match update_outcome(reply.map(drop), deadline <= archon_core::now())? {
+            UpdateOutcome::Late => {
                 unbounded.insert(item.id.clone());
             }
-            Err(e) => return Err(e).context("passing the trial limit as an item deadline"),
+            UpdateOutcome::Bounded | UpdateOutcome::Settled => {}
         }
     }
     Ok(())

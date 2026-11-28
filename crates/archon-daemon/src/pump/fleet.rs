@@ -7,6 +7,7 @@ use archon_aether::AetherEvent;
 use archon_aether::events::{EventKind, UsageTotals};
 use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherQuestionRef, AetherRunId};
+use archon_core::engine_login::{AuthSignal, is_login_failure, refused_login};
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::run::{StageOutcome, StageRun};
@@ -243,14 +244,13 @@ async fn agent_died(
         return Ok(());
     }
     let outcome = match &event.kind {
+        // A refused login waits on its engine, at the deadline too: it is no end of the agent's.
+        EventKind::AgentFailed { error } if is_login_failure(error) => agent_failed(error, None),
         EventKind::AgentFailed { .. } if failed_past_deadline(ctx, &stage, event.at).await? => {
             tracing::info!(stage = %stage.id, at = %event.at, "agent failed at its deadline; timed out");
             return executor::stage_deadline_stopped(ctx, agent).await;
         }
-        EventKind::AgentFailed { error } => StageOutcome::Failed {
-            error: error.clone(),
-            infra: true,
-        },
+        EventKind::AgentFailed { error } => agent_failed(error, None),
         EventKind::AgentCancelled { reason } => StageOutcome::Cancelled {
             reason: reason.clone(),
         },
@@ -299,15 +299,34 @@ async fn failed_past_deadline(
     Ok(deadline.is_some_and(|deadline| at >= deadline))
 }
 
+/// The outcome of a stage agent Aether failed with `error` (and `status`):
+/// read in memory, then an engine's words are kept only as fixed words that
+/// still say what retry it takes (a refused login, a full disk, a class).
+fn agent_failed(error: &str, status: Option<&Value>) -> StageOutcome {
+    let signal = AuthSignal::Failure {
+        error,
+        structured: status,
+    };
+    let error = if is_login_failure(error) || refused_login(signal) {
+        archon_core::engine_login::LOGIN_REFUSED.to_owned()
+    } else if crate::disk::is_disk_full(error) {
+        "the engine failed: no space left on device".to_owned()
+    } else {
+        archon_core::engine_login::engine_safe(error)
+    };
+    assert!(!error.is_empty(), "a failure says what failed");
+    StageOutcome::Failed { error, infra: true }
+}
+
 /// The outcome a dead stage agent's `status` implies; `None` while alive.
 pub(super) fn dead_agent_outcome(status: &Value) -> Option<StageOutcome> {
     let state = status.get("state").and_then(Value::as_str)?;
     let error = status.get("error").and_then(Value::as_str);
     match state {
-        "failed" => Some(StageOutcome::Failed {
-            error: error.unwrap_or("the stage agent failed").to_owned(),
-            infra: true,
-        }),
+        "failed" => Some(agent_failed(
+            error.unwrap_or("the stage agent failed"),
+            Some(status),
+        )),
         "cancelled" => Some(StageOutcome::Cancelled {
             reason: status
                 .get("reason")

@@ -2485,3 +2485,35 @@ async fn a_creation_failing_before_its_freeze_checks_the_model_again() {
     let second = json!({"provider":"claude-code","model":"second"});
     assert_eq!(creates[0]["model"], second, "the first send is checked");
 }
+
+/// Streak records kept by an older build say nothing of their alert, so
+/// archond posts each once at start, even with the orchestrator live again.
+#[tokio::test]
+async fn legacy_streak_records_are_announced_once_at_start() {
+    let harness = Harness::new().await;
+    let at = r#""2026-11-28T00:00:00Z""#;
+    let backoff = format!(r#"{{"revivals":3,"last":{at}}}"#);
+    harness.set_kv("orchestrator_backoff", &backoff).await;
+    let error =
+        "aether: model error from claude-code/opus: Failed to authenticate. password account";
+    let refresh =
+        json!({"generation": 1, "tries": 3, "at": "2026-11-28T00:00:00Z", "error": error});
+    harness
+        .set_kv("orchestrator_refresh_tried", &refresh.to_string())
+        .await;
+
+    for _ in 0..2 {
+        supervisor::announce_owed(&harness.ctx).await.unwrap();
+    }
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert_eq!(blockers.len(), 1, "the streak's, once: {blockers:?}");
+    assert!(blockers[0].contains("stopped 3 times"), "{blockers:?}");
+    let notes = harness.system_notes().await;
+    let refreshes = notes.iter().filter(|n| n.contains("failed 3 times"));
+    assert_eq!(refreshes.count(), 1, "the refresh's, once: {notes:?}");
+    let shown = blockers.iter().chain(&notes);
+    assert!(
+        shown.into_iter().all(|n| !n.contains("account")),
+        "{notes:?}"
+    );
+}

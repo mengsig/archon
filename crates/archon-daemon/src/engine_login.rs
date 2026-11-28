@@ -252,6 +252,17 @@ impl EngineLoginWatch {
         Ok(Some(serde_json::to_string(&stored)?))
     }
 
+    /// The store record of the holds once `engine`'s lifts, to write in one
+    /// transaction with its `Outcome`; the watch is unchanged until [`Self::lift`].
+    pub fn record_lifted(&self, engine: &str) -> Result<String, ArchonError> {
+        let state = self.lock();
+        assert!(state.held.contains_key(engine), "only a held engine lifts");
+        let mut stored = stored_holds(&state.held, None);
+        stored.remove(engine);
+        assert_eq!(stored.len() + 1, state.held.len(), "only it is dropped");
+        Ok(serde_json::to_string(&stored)?)
+    }
+
     /// End `engine`'s claim: `told_at` when its `Blocker` and record were
     /// written, else its outage is owed again. Call it holding the store, so
     /// no save comes between that write and this. A hold lifted meanwhile is
@@ -496,6 +507,18 @@ mod tests {
         assert!(watch.remind(posted).is_empty(), "just told");
         assert!(watch.remind(posted + REMINDER / 2).is_empty());
         assert_eq!(watch.remind(posted + REMINDER).len(), 1);
+    }
+
+    #[test]
+    fn a_lift_is_recorded_without_its_hold_before_it_happens() {
+        let watch = EngineLoginWatch::system();
+        let now = Instant::now();
+        watch.report("claude-code", LOGIN, now);
+        watch.report("codex", LOGIN, now);
+        let record = watch.record_lifted("claude-code").unwrap();
+        let stored: BTreeMap<String, StoredHold> = serde_json::from_str(&record).unwrap();
+        assert_eq!(stored.keys().collect::<Vec<_>>(), ["codex"], "{record}");
+        assert!(watch.is_held("claude-code"), "held until the write is done");
     }
 
     #[test]

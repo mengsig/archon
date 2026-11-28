@@ -224,13 +224,14 @@ pub(super) async fn keeps_failing(
     save(ctx, &backoff.told()).await
 }
 
-/// Why `provider` is not logged in, as Aether's `auth_status` says; `None`
-/// when it is, or when Aether cannot say (logged, and the restart hint stays).
+/// Why `provider` is not logged in, as Aether's `auth_status` says, in
+/// Archon's words; `None` when it is, or when Aether cannot say (logged, and the restart hint stays).
 async fn login_problem(ctx: &DaemonContext, provider: &str) -> Option<String> {
     let lookup = async { ctx.aether.client()?.auth_status().await };
     let auth = match tokio::time::timeout(AUTH_TIMEOUT, lookup).await {
         Ok(Ok(auth)) => auth,
         Ok(Err(error)) => {
+            let error = EngineRefusal::of(error).into_error();
             tracing::warn!(%error, "auth_status failed; the blocker suggests a restart");
             return None;
         }
@@ -239,7 +240,17 @@ async fn login_problem(ctx: &DaemonContext, provider: &str) -> Option<String> {
             return None;
         }
     };
-    archon_aether::auth::login_problem(provider, &auth)
+    // Aether's `detail` may carry the engine's words, so the step is built without it.
+    let auth: Vec<_> = auth
+        .into_iter()
+        .map(|row| archon_aether::auth::AuthInfo {
+            detail: None,
+            ..row
+        })
+        .collect();
+    let problem = archon_aether::auth::login_problem(provider, &auth)?;
+    assert!(problem.starts_with(provider), "the step names the provider");
+    Some(problem)
 }
 
 /// A revival of an agent on `provider` that Aether answered with `refusal`,
@@ -273,6 +284,18 @@ pub(super) async fn failed(
     Ok(refusal)
 }
 
+/// Post the streak alerts still owed when archond starts: a record kept by
+/// an older build has no `told`, so whether its alert went out is unknown.
+pub async fn announce_owed(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let backoff = load(ctx).await?;
+    if backoff.owes_blocker(REVIVALS_BEFORE_BLOCKER) {
+        let provider = ctx.config.orchestrator.model.provider.clone();
+        assert!(!provider.is_empty(), "a model names its provider");
+        keeps_failing(ctx, backoff, &provider, None).await?;
+    }
+    super::economy::announce_owed(ctx).await
+}
+
 /// An orchestrator turn ended with Aether status `next`. One that ended
 /// well closes the failure streak.
 pub async fn turn_ended(ctx: &DaemonContext, next: Option<&str>) -> Result<(), ArchonError> {
@@ -293,6 +316,11 @@ pub async fn turn_ended(ctx: &DaemonContext, next: Option<&str>) -> Result<(), A
 /// Runs each revival `ensure_orchestrator` deferred, once it is due. Only a
 /// store failure ends it; any other failure is left to the next trigger.
 pub async fn revive_when_due(ctx: Arc<DaemonContext>) -> Result<(), ArchonError> {
+    match announce_owed(&ctx).await {
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => tracing::warn!(%error, "an owed streak alert failed; it stays owed"),
+        Ok(()) => {}
+    }
     let mut scheduled = ctx.supervisor.revive_at.subscribe();
     loop {
         let Some(due) = *scheduled.borrow_and_update() else {

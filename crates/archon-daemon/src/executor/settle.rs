@@ -928,7 +928,7 @@ async fn respawn(
     assert!(!woken || wake.is_some(), "only a planned wake is kept");
     let shown = match kind {
         RetryKind::EngineLogin => archon_core::engine_login::LOGIN_REFUSED.to_owned(),
-        _ => error.to_owned(),
+        _ => archon_core::engine_login::engine_safe(error),
     };
     let text = retry_text(stage, run, &shown, kind, woken, waits, (retry, limit));
     progress(ctx, run, text).await?;

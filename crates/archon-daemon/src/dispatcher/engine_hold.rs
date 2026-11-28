@@ -9,7 +9,7 @@ use archon_core::error::ArchonError;
 use archon_core::notify::NotificationKind;
 
 use crate::context::DaemonContext;
-use crate::engine_login::EngineHold;
+use crate::engine_login::{EngineHold, HOLDS_KEY};
 use crate::executor::{self, engine_wait};
 
 /// The longest a probe of one engine's login takes before it counts as failed.
@@ -47,23 +47,28 @@ async fn login_problem(ctx: &DaemonContext, engine: &str) -> Option<&'static str
 }
 
 /// Lift `engine`'s hold: its waiting spawns first get back the time they
-/// waited, then the hold ends and one `Outcome` tells the operator how long
-/// the outage lasted; a relapse's counts from the outage's first failure.
+/// waited, then the hold's end and one `Outcome` saying how long the outage
+/// lasted are written together, so neither is kept without the other.
 async fn lift(ctx: &DaemonContext, engine: &str) -> Result<(), ArchonError> {
     let Some(hold) = ctx.engines.holds().into_iter().find(|h| h.engine == engine) else {
         return Ok(());
     };
     let waiting = engine_wait::release(ctx, &hold).await?;
-    // Under the store, as an alert's claim ends: none ends between a lift and its save.
+    let text = recovered_text(&hold, archon_core::now(), waiting);
+    let entry = executor::notification(NotificationKind::Outcome, &text, None, None);
+    // Under the store, as an alert's claim ends: no save comes between the write and the lift.
     let mut store = ctx.store.lock().await;
+    let record = ctx.engines.record_lifted(engine)?;
+    let updates = [(HOLDS_KEY, record.as_str())];
+    let item = store.append_feed_with_kv(entry, archon_core::now(), &updates)?;
     let lifted = ctx.engines.lift(engine, Instant::now());
     assert!(lifted.is_some(), "only the dispatcher lifts a hold");
     ctx.engines.save(&mut store)?;
     drop(store);
     assert!(!ctx.engines.is_held(engine), "the engine is free again");
+    crate::feed::publish(ctx, vec![item]);
     ctx.dispatch.notify_one();
-    let text = recovered_text(&hold, archon_core::now(), waiting);
-    executor::notify(ctx, NotificationKind::Outcome, &text, None, None).await
+    Ok(())
 }
 
 /// The `Outcome` of an outage that ended at `now`: how long, and what resumes.

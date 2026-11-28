@@ -408,7 +408,8 @@ async fn relink_failed(
         let mut state = ctx.supervisor.mcp.lock().await;
         // Another path may have replaced the orchestrator meanwhile.
         if state.relink_pending {
-            state.failed_relinks = state.failed_relinks.revived(now);
+            let held = refusal.held.is_some();
+            state.failed_relinks = state.failed_relinks.revived_on(now, held);
             state.assert_consistent();
             let failed = state.failed_relinks;
             Some((failed, failed.deferred_until(now)))

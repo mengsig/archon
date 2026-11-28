@@ -334,6 +334,8 @@ fn delay_reason(tried: Option<&RefreshTried>) -> String {
         return "it waits until the orchestrator is idle with no news due".to_owned();
     };
     let attempts = if tries == 1 { "attempt" } else { "attempts" };
+    // Kept by an older build too, which may have stored an engine's words.
+    let error = archon_core::engine_login::engine_safe(error);
     format!(
         "{tries} {attempts} failed, the last with: {error}; retried every {} minutes while it is idle",
         REFRESH_RETRY.num_minutes()
@@ -356,7 +358,8 @@ pub(super) async fn unrecorded_refresh_delay(
         let waits = ctx.config.orchestrator.refresh_on_upgrade;
         return Ok(waits.then(|| delay_reason(tried.as_ref())));
     }
-    let reason = match tried.and_then(|tried| tried.error) {
+    let error = tried.and_then(|tried| tried.error);
+    let reason = match error.as_deref().map(archon_core::engine_login::engine_safe) {
         Some(error) => format!(
             "the fresh generation has not started, the last attempt failed with: {error}; Archon keeps retrying"
         ),
@@ -436,6 +439,23 @@ async fn begin_refresh(
         store.kv_update(&set, &[])?;
     }
     Ok(Some(attempt))
+}
+
+/// Announce a failing refresh whose alert is still owed, as one an older
+/// build kept is (see [`RefreshTried::told`]); it is then recorded told.
+pub(super) async fn announce_owed(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let tried = parse_kv::<RefreshTried>(&*ctx.read_store().await?, REFRESH_TRIED_KEY)?;
+    let owed = tried.filter(|t| t.error.is_some() && t.tries >= REFRESH_TRIES && !t.told);
+    let Some(tried) = owed else {
+        return Ok(());
+    };
+    announce_failures(ctx, tried.tries).await?;
+    let told = RefreshTried {
+        told: true,
+        ..tried
+    };
+    assert!(told.error.is_some(), "only a failed refresh is announced");
+    write_kv(ctx, REFRESH_TRIED_KEY, &told).await
 }
 
 /// Tell the operator the refresh failed `tries` times, [`REFRESH_TRIES`] or more.

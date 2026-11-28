@@ -174,6 +174,12 @@ pub fn shown_class(text: &str) -> String {
         .describe()
 }
 
+/// `text` with an engine's words replaced by their class's fixed words; text
+/// with none (Archon's or an agent's own) is kept.
+pub fn engine_safe(text: &str) -> String {
+    classify(text).map_or_else(|| text.to_owned(), EngineErrorClass::describe)
+}
+
 /// Whether `text` is an older Aether's refused login, in Aether's exact
 /// wording and no other: an optional [`WIRE_CODES`] code, then the engine's
 /// wrapper (`model error from <provider>/<model>: ` with an optional model
@@ -358,7 +364,7 @@ fn split_error(error: ArchonError) -> Result<(String, Wrap), ArchonError> {
 pub fn task_failed(error: &str, structured: Option<&serde_json::Value>) -> StageOutcome {
     if !refused_login(AuthSignal::Failure { error, structured }) {
         return StageOutcome::Failed {
-            error: error.to_owned(),
+            error: engine_safe(error),
             infra: false,
         };
     }
@@ -647,6 +653,17 @@ mod tests {
             panic!("a failure stays one");
         };
         assert_eq!(error, LOGIN_REFUSED, "a refused login shows fixed words");
+        for text in engine_texts() {
+            let StageOutcome::Failed { error, .. } = task_failed(&text, None) else {
+                panic!("a failure stays one");
+            };
+            assert!(SECRETS.iter().all(|s| !error.contains(s)), "{error}");
+        }
+        assert_eq!(
+            engine_safe("tests failed"),
+            "tests failed",
+            "an agent's own words"
+        );
         assert_eq!(
             shown_class("turn ended"),
             "the engine failed (unclassified)"

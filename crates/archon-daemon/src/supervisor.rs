@@ -58,7 +58,8 @@ pub(crate) use retired::{
 pub use retired::{sweep_retired, sweep_soon, sweep_when_owed};
 pub(crate) use revival::prune_retired_keys;
 pub use revival::{
-    Backoff, REVIVAL_BACKOFF, REVIVALS_BEFORE_BLOCKER, pause_after, revive_when_due, turn_ended,
+    Backoff, REVIVAL_BACKOFF, REVIVALS_BEFORE_BLOCKER, announce_owed, pause_after, revive_when_due,
+    turn_ended,
 };
 pub use stall::{
     Due, FOREGROUND_CAP, INTERRUPT_SPACING, MAIL_SILENCE, Marks, NUDGE_GRACE, PAST_TIMEOUT,

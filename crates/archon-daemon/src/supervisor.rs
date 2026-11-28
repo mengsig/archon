@@ -1046,8 +1046,8 @@ pub(crate) async fn auth_suspended(
 }
 
 /// Whether `agent`, blocked for `reason`, is suspended on its engine's
-/// refused login: by the event's reason line, else, for an exhaustion or no
-/// line at all, by its status's reason (one Aether read, not one per wait).
+/// refused login: by the event's reason line, else by its status's reason.
+/// An agent Aether no longer knows is suspended on nothing.
 pub(crate) async fn suspended_on_login(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
@@ -1056,11 +1056,11 @@ pub(crate) async fn suspended_on_login(
     if refused_login(AuthSignal::BlockedEvent(reason)) {
         return Ok(true);
     }
-    let line = reason.trim_start().to_ascii_lowercase();
-    if !line.is_empty() && !line.starts_with("exhausted") {
-        return Ok(false);
-    }
-    let blocked = ctx.aether.client()?.get_agent(agent).await?;
+    let blocked = match ctx.aether.client()?.get_agent(agent).await {
+        Ok(blocked) => blocked,
+        Err(ArchonError::NotFound(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
     assert_eq!(
         &blocked.id, agent,
         "Aether answers for the agent asked about"

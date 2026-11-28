@@ -28,14 +28,16 @@ pub fn is_login_failure(error: &str) -> bool {
 /// task's `structured` field or an agent's suspension.
 pub const PROVIDER_AUTH: &str = "provider_auth";
 
-/// What an older Aether, which names no kind, says of Claude Code's refused
-/// login: the text leads with it, or it comes with Claude's `. API Error`.
+/// What an older Aether, which names no kind, says of Claude Code's refused login.
 const AUTH_FALLBACK_TEXT: &str = "Failed to authenticate";
-const AUTH_FALLBACK_API: &str = "Failed to authenticate. API Error";
 
-/// A word with a run of this many letters and digits, both, may be a secret:
-/// an OAuth or API token, or a `Bearer` value; a model id has short runs.
+/// A run of this many letters and digits, both, may be a secret (an OAuth or
+/// API token); a model id has short runs. Letters alone need [`SECRET_LETTERS`].
 const SECRET_RUN: usize = 16;
+const SECRET_LETTERS: usize = 32;
+
+/// A word assigned to one of these (lowercased, then `=` or `:`) is a secret.
+const SECRET_KEYS: [&str; 5] = ["token", "key", "secret", "password", "authorization"];
 
 /// What Aether reported that may name an engine's refused login.
 #[derive(Debug, Clone, Copy)]
@@ -67,9 +69,8 @@ pub fn refused_login(signal: AuthSignal<'_>) -> bool {
             let lead = error.trim_start();
             let own = lead.starts_with(StageOutcome::BLOCKED_PREFIX)
                 || lead.starts_with(StageOutcome::ESCALATE_PREFIX);
-            let fallback =
-                lead.starts_with(AUTH_FALLBACK_TEXT) || error.contains(AUTH_FALLBACK_API);
-            !own && (error.contains(PROVIDER_AUTH) || fallback)
+            let message = engine_message(lead);
+            !own && (leads_with(message, PROVIDER_AUTH) || leads_with(message, AUTH_FALLBACK_TEXT))
         }
         AuthSignal::BlockedEvent(reason) => {
             let lower = reason.to_ascii_lowercase();
@@ -82,6 +83,33 @@ pub fn refused_login(signal: AuthSignal<'_>) -> bool {
                 || (field("block") == Some("exhausted") && field("class") == Some("credentials"))
         }
     }
+}
+
+/// `error` past the engine's own prefixes, as `claude-code: ` or
+/// `model error from claude-code/opus: `; a sentence before a colon is kept.
+fn engine_message(error: &str) -> &str {
+    let mut message = error;
+    for _ in 0..2 {
+        let Some((head, rest)) = message.split_once(": ") else {
+            break;
+        };
+        let engine_like = !head.contains(' ') || head.starts_with("model error from ");
+        if !engine_like || head.starts_with(PROVIDER_AUTH) {
+            break;
+        }
+        message = rest.trim_start();
+    }
+    assert!(message.len() <= error.len(), "a prefix is only taken off");
+    message
+}
+
+/// Whether `message` starts with `word` as a whole phrase: what follows is
+/// its end or `.`, `:` or `,`, not more words, as in "Failed to authenticate to".
+fn leads_with(message: &str, word: &str) -> bool {
+    let Some(rest) = message.strip_prefix(word) else {
+        return false;
+    };
+    rest.chars().next().is_none_or(|c| ".:,".contains(c))
 }
 
 /// Whether `value`, or the `error`, `failure` or `reason` object in it,
@@ -102,34 +130,65 @@ fn names_provider_auth(value: &serde_json::Value) -> bool {
 /// `text` with every word that may be a secret replaced by `[redacted]`, so
 /// an engine's error can be logged and shown to the operator.
 pub fn redact(text: &str) -> String {
-    let is_token_char = |c: char| c.is_ascii_alphanumeric() || "-_.=/+".contains(c);
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        let secret = word.starts_with("sk-") || has_secret_run(word);
-        out.push_str(if secret { "[redacted]" } else { word.as_str() });
-        word.clear();
-    };
-    for c in text.chars() {
-        if is_token_char(c) {
+    let mut key = SecretKey::None;
+    let mut assigned = false;
+    for c in text.chars().chain(std::iter::once('\n')) {
+        if is_word_char(c) {
             word.push(c);
             continue;
         }
-        flush(&mut word, &mut out);
+        if !word.is_empty() {
+            let after_key = key == SecretKey::Bearer || (key == SecretKey::Named && assigned);
+            let secret = after_key || word.starts_with("sk-") || has_secret_run(&word);
+            key = SecretKey::of(&word);
+            assigned = false;
+            out.push_str(if secret { "[redacted]" } else { word.as_str() });
+            word.clear();
+        }
+        assigned |= c == '=' || c == ':';
         out.push(c);
     }
-    flush(&mut word, &mut out);
-    assert!(word.is_empty(), "every word is written out");
-    assert!(!out.contains("sk-ant-"), "no Anthropic key survives");
+    out.pop();
+    let mut words = out.split(|c: char| !is_word_char(c));
+    assert!(!words.any(|w| w.starts_with("sk-")), "no API key survives");
+    assert!(word.is_empty(), "the last word is written out too");
     out
 }
 
-/// Whether `word` has a run of [`SECRET_RUN`] letters and digits mixing both.
+/// What a word says of the word after it: `Bearer` gives a secret, a key
+/// such as `token` does once `=` or `:` assigns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretKey {
+    None,
+    Bearer,
+    Named,
+}
+
+impl SecretKey {
+    fn of(word: &str) -> Self {
+        let lower = word.to_ascii_lowercase();
+        if lower == "bearer" {
+            return Self::Bearer;
+        }
+        match SECRET_KEYS.iter().any(|key| lower.ends_with(key)) {
+            true => Self::Named,
+            false => Self::None,
+        }
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-_./+".contains(c)
+}
+
+/// Whether `word` has a long run of letters and digits: [`SECRET_RUN`] of
+/// both mixed, or [`SECRET_LETTERS`] of letters alone.
 fn has_secret_run(word: &str) -> bool {
     word.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
-        run.len() >= SECRET_RUN
-            && run.chars().any(|c| c.is_ascii_digit())
-            && run.chars().any(|c| c.is_ascii_alphabetic())
+        let mixed = run.chars().any(|c| c.is_ascii_digit()) && run.len() >= SECRET_RUN;
+        mixed || run.len() >= SECRET_LETTERS
     })
 }
 
@@ -143,8 +202,9 @@ pub fn task_failed(error: &str, structured: Option<&serde_json::Value>) -> Stage
             infra: false,
         };
     }
-    let error = match is_login_failure(error) {
-        true => error.to_owned(),
+    let error = redact(error);
+    let error = match is_login_failure(&error) {
+        true => error,
         false => format!("{PROVIDER_AUTH}: {error}"),
     };
     assert!(is_login_failure(&error), "a refused login reads as one");
@@ -169,7 +229,7 @@ mod tests {
         // a blocked agent's reason line and its row's class.
         let aether = json!({"kind": "provider_auth", "provider": "claude-code", "class": "auth"});
         let refused = "provider_auth: claude-code refused the sign-in; next probe 10:05";
-        let table: [(AuthSignal<'_>, bool); 18] = [
+        let table: [(AuthSignal<'_>, bool); 22] = [
             (
                 failure("model error from claude-code: Auth: 401", Some(&aether)),
                 true,
@@ -184,6 +244,16 @@ mod tests {
             ),
             (failure("BLOCKED: gh Failed to authenticate", None), false),
             (failure("Failed to authenticate", None), true),
+            (failure("claude-code: Failed to authenticate", None), true),
+            (failure("Failed to authenticate to the db", None), false),
+            (
+                failure("tests failed: provider_auth parsing is broken", None),
+                false,
+            ),
+            (
+                failure("model error from claude-code/opus: provider_auth", None),
+                true,
+            ),
             (
                 failure(
                     "integration test failed: Failed to authenticate to the db",
@@ -233,6 +303,19 @@ mod tests {
             redact("provider_auth: claude-code refused"),
             "provider_auth: claude-code refused"
         );
+        for leak in [
+            "token=sk-ant-abc-xyz",
+            "x token=sk-example",
+            "Authorization: Bearer abcdefgh",
+        ] {
+            let shown = redact(leak);
+            assert!(
+                !shown.contains("sk-") && !shown.contains("abcdefgh"),
+                "{shown}"
+            );
+        }
+        assert!(!redact("ask-ant-x sk-ant-y").contains("sk-ant-y"));
+        assert_eq!(redact("OAuth token has expired"), "OAuth token has expired");
     }
 
     #[test]

@@ -926,7 +926,11 @@ async fn respawn(
         return Ok(None);
     };
     assert!(!woken || wake.is_some(), "only a planned wake is kept");
-    let text = retry_text(stage, run, error, kind, woken, waits, (retry, limit));
+    let shown = match kind {
+        RetryKind::EngineLogin => archon_core::engine_login::redact(error),
+        _ => error.to_owned(),
+    };
+    let text = retry_text(stage, run, &shown, kind, woken, waits, (retry, limit));
     progress(ctx, run, text).await?;
     // Issued at once, or by the sweep once a disk hold ends; in either
     // case after what the failed agent delegated is stopped and reaped.

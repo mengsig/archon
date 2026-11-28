@@ -324,73 +324,103 @@ fn follows(rest: &[&str], verbs: &[&[&str]]) -> Option<usize> {
         .then_some(skipped + 1)
 }
 
-/// Where a sentence ends, for [`settled_blockers`]: a blocker's status is read in its sentence.
-const SENTENCE_ENDS: [char; 10] = ['.', ';', ':', '!', '?', '—', '–', '(', ')', '\n'];
+/// Where a clause ends, for [`settled_blockers`]: a blocker is closed in its own clause.
+const CLAUSE_ENDS: [char; 11] = ['.', ';', ':', '!', '?', '—', '–', '(', ')', '\n', ','];
 /// Words allowed between a blocker and the word that closes it (`findings are verified fixed`).
 const CLOSE_FILLERS: [&str; 17] = [
     "finding", "findings", "issue", "issues", "is", "are", "was", "were", "have", "has", "been",
     "now", "all", "each", "both", "also", "verified",
 ];
 const MAX_CLOSE_FILLERS: usize = 4;
-/// Words that say a blocker is not settled: any of them in its sentence keeps it open.
-const OPEN_STATUS: [&str; 11] = [
+/// Words that say something is not settled: any of them in a verdict keeps every blocker open.
+const OPEN_STATUS: [&str; 24] = [
     "remain",
     "remains",
+    "remaining",
     "persist",
     "persists",
     "still",
     "open",
+    "reopen",
+    "reopens",
+    "reopened",
+    "regress",
+    "regresses",
+    "regressed",
+    "regression",
+    "regressions",
     "present",
     "unfixed",
     "outstanding",
     "unresolved",
     "unaddressed",
+    "pending",
+    "partial",
+    "partially",
+    "unsettled",
 ];
-/// Words that negate a status after them in their clause (`nothing remains`, `not fixed`);
-/// unlike [`DENIES`], no `non`, so `non-blocking nits fixed` is no negation.
-const NEGATES: [&str; 9] = [
-    "no", "none", "nothing", "zero", "0", "without", "neither", "not", "never",
+/// Phrases that say something is not settled though none of their words is open status.
+const OPEN_PHRASES: [&[&str]; 3] = [&["not", "fixed"], &["never", "fixed"], &["not", "resolved"]];
+/// The only negations of an open status that count, as whole phrases, longest first.
+const NOTHING_OPEN: [&[&str]; 14] = [
+    &["nothing", "remains", "open"],
+    &["nothing", "remains"],
+    &["nothing", "is", "open"],
+    &["nothing", "open"],
+    &["nothing", "outstanding"],
+    &["no", "blockers", "remain"],
+    &["no", "blocker", "remains"],
+    &["none", "remain", "open"],
+    &["none", "remain"],
+    &["no", "open", "findings"],
+    &["no", "open", "issues"],
+    &["no", "remaining", "issues"],
+    &["no", "remaining", "findings"],
+    &["no", "remaining", "blockers"],
 ];
-/// Words by which a sentence refers back to the one before it (`It remains open`).
-const REFERS_BACK: [&str; 9] = [
-    "it", "its", "this", "that", "these", "those", "they", "blocker", "blockers",
-];
+
+/// Whether a verdict's whole `text` leaves anything open: a question, or an
+/// [`OPEN_STATUS`] word or [`OPEN_PHRASES`] phrase outside a [`NOTHING_OPEN`] phrase.
+/// Deliberately conservative: a false dispute costs a review round, a false pass ships a blocker.
+pub(crate) fn leaves_open(text: &str) -> bool {
+    let words = lowered_words(text);
+    let words = as_strs(&words);
+    let mut at = 0;
+    while at < words.len() {
+        let rest = &words[at..];
+        if let Some(phrase) = NOTHING_OPEN.iter().find(|phrase| rest.starts_with(phrase)) {
+            assert!(!phrase.is_empty(), "an exempt phrase moves the scan on");
+            at += phrase.len();
+            continue;
+        }
+        let open_phrase = OPEN_PHRASES.iter().any(|phrase| rest.starts_with(phrase));
+        if open_phrase || OPEN_STATUS.contains(&rest[0]) {
+            return true;
+        }
+        at += 1;
+    }
+    assert!(at == words.len(), "the scan reads every word");
+    text.contains('?')
+}
 
 /// For each word of `explanation`, split on non-alphanumerics as a pass's explanation
 /// is read, whether it names a blocker its own clause closes (`blockers were fixed`).
-/// Any open status in its sentence, or in a next sentence referring back, keeps it open.
-pub(crate) fn settled_blockers(explanation: &str) -> Vec<bool> {
-    let sentences: Vec<(Vec<Vec<String>>, bool)> = explanation
-        .split_inclusive(SENTENCE_ENDS)
-        .map(|sentence| {
-            let clauses = sentence.split_inclusive(',').map(lowered_words).collect();
-            (clauses, sentence.ends_with('?'))
-        })
-        .collect();
-    let spoken: Vec<&Vec<Vec<String>>> = sentences
-        .iter()
-        .map(|(clauses, _)| clauses)
-        .filter(|clauses| clauses.iter().any(|clause| !clause.is_empty()))
-        .collect();
+/// None is settled when the whole verdict it explains is `left_open` ([`leaves_open`]).
+pub(crate) fn settled_blockers(explanation: &str, left_open: bool) -> Vec<bool> {
+    debug_assert!(
+        left_open || !leaves_open(explanation),
+        "the whole verdict holds the explanation"
+    );
     let mut settled = Vec::new();
-    let mut said = 0;
-    for (clauses, asks) in &sentences {
-        let words = clauses.iter().map(Vec::len).sum::<usize>();
-        said += usize::from(words > 0);
-        let reopened = spoken.get(said).is_some_and(|next| {
-            let refers = next
-                .iter()
-                .flatten()
-                .any(|w| REFERS_BACK.contains(&w.as_str()));
-            refers && says_open(next)
-        });
-        let open = *asks || reopened || says_open(clauses);
-        for clause in clauses {
-            let clause = as_strs(clause);
-            settled.extend((0..clause.len()).map(|at| !open && closes(&clause[at + 1..])));
-        }
+    for clause in explanation.split(CLAUSE_ENDS) {
+        let words = lowered_words(clause);
+        let words = as_strs(&words);
+        settled.extend((0..words.len()).map(|at| !left_open && closes(&words[at + 1..])));
     }
-    assert!(said == spoken.len(), "every spoken sentence is read");
+    assert!(
+        !(left_open && settled.contains(&true)),
+        "nothing settles in an open verdict"
+    );
     settled
 }
 
@@ -413,31 +443,6 @@ fn closes(rest: &[&str]) -> bool {
         skipped <= MAX_CLOSE_FILLERS.min(rest.len()),
         "fillers lie within the clause"
     );
-    rest.get(skipped).is_some_and(|word| is_closing(word))
-}
-
-fn is_closing(word: &str) -> bool {
-    CLOSED.contains(&word) || word == "closed"
-}
-
-/// Whether a sentence's `clauses` say anything is open: an [`OPEN_STATUS`] word no
-/// [`NEGATES`] word before it in its clause negates, or a negated closing one (`not fixed`).
-/// A [`BREAKS`] word ends a negation: `nothing remains and it is open` is open.
-fn says_open(clauses: &[Vec<String>]) -> bool {
-    clauses.iter().any(|clause| {
-        let mut negated = false;
-        clause.iter().any(|word| {
-            let word = word.as_str();
-            if NEGATES.contains(&word) || BREAKS.contains(&word) {
-                negated = NEGATES.contains(&word);
-                return false;
-            }
-            let open = OPEN_STATUS.contains(&word);
-            assert!(
-                !(open && is_closing(word)),
-                "a status word is open or closed"
-            );
-            (open && !negated) || (is_closing(word) && negated)
-        })
-    })
+    rest.get(skipped)
+        .is_some_and(|word| CLOSED.contains(word) || *word == "closed")
 }

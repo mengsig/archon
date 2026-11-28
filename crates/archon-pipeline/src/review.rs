@@ -1793,6 +1793,12 @@ mod tests {
         for fixed in [
             "Verdict: PASS (risk high). All five blocking findings are verified fixed…",
             "Verdict: PASS. The blocker was fixed, nothing remains open.",
+            "Verdict: PASS. The blocker was fixed.",
+            "Verdict: PASS. The blocker was fixed and nothing remains.",
+            "Verdict: PASS. The blocker was fixed; no blockers remain.",
+            "Verdict: PASS. The blocker was fixed, none remain open.",
+            "Verdict: PASS. The blocker was fixed. No open findings.",
+            "Verdict: PASS. The blocker was fixed. No remaining issues.",
         ] {
             let read = Verdict::read_result(fixed, Some(&structured));
             assert!(
@@ -1809,6 +1815,12 @@ mod tests {
             "Verdict: PASS. It remains open, the blocker was fixed.",
             "Verdict: PASS. The blocker was fixed and remains open in code that was fixed.",
             "Verdict: PASS. The blocker was fixed. It remains open.",
+            "Verdict: PASS. The blocker was fixed but is still open.",
+            "Verdict: PASS. The blocker was never fixed.",
+            "Verdict: PASS.\nThe blocker was fixed.\nIt remains open.",
+            "Verdict: PASS. Two blockers were fixed; one remains open.",
+            "Verdict: PASS. The blocker was fixed. It reopened.",
+            "Verdict: PASS. The blocker was fixed. It regressed.",
         ] {
             let read = Verdict::read_result(disputed, Some(&structured));
             assert!(read.is_err(), "{disputed}: {read:?}");

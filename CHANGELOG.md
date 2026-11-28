@@ -7,7 +7,10 @@
 - A structured `pass` whose summary says its blocking findings are fixed,
   resolved, closed or verified fixed (`Verdict: PASS (risk high). All five
   blocking findings are verified fixed`) is read as a pass, not re-asked as a
-  disputed one. A blocker still open, or a `FAIL` line, still disputes it.
+  disputed one. A `FAIL` line still disputes it, and so does any open status
+  anywhere in the summary (`remains`, `still`, `reopened`, `regressed`,
+  `pending`, `not fixed`, …) outside a few phrases such as `nothing remains`
+  or `no open findings`: a mixed report is re-asked, never passed.
 
 ## 1.6.7
 

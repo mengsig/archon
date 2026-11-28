@@ -11,7 +11,7 @@ use crate::error::ArchonError;
 use crate::id::{PipelineRunId, QuestionId, QueueItemId, ReportId, StageRunId};
 use crate::model::ModelChoice;
 use crate::plan_origin::{PlanSource, SlotSizing};
-use crate::verdict_prose::{reports_problem, settled_blockers};
+use crate::verdict_prose::{leaves_open, reports_problem, settled_blockers};
 
 mod restatement;
 mod verdict_note;
@@ -124,7 +124,7 @@ impl Verdict {
             .filter(|line| Some(line.as_ptr()) != last)
             .collect();
         debug_assert!(said.len() + usize::from(last.is_some()) == rest.lines().count());
-        trails_back(&said.join("\n"))
+        trails_back(&said.join("\n"), leaves_open(rest))
     }
 
     /// Whether the summary's last `VERDICT:` line or its JSON's verdict,
@@ -210,9 +210,10 @@ impl Verdict {
         {
             return Some(Self::Pass);
         }
+        let left_open = leaves_open(text);
         match strip_label(text, "verdict") {
-            Some(value) => Some(Self::from_word(value)),
-            None => Self::leading(text),
+            Some(value) => Some(Self::from_word(value, left_open)),
+            None => Self::leading(text, left_open),
         }
     }
 
@@ -223,13 +224,14 @@ impl Verdict {
     /// a negation or condition, an undenied blocker).
     pub fn from_summary(text: &str) -> Option<Self> {
         let (line, value) = last_verdict_line(text)?;
-        let verdict = Self::from_word(value);
+        let left_open = leaves_open(text);
+        let verdict = Self::from_word(value, left_open);
         let end = line.as_ptr() as usize - text.as_ptr() as usize + line.len();
         assert!(
             text.get(..end).is_some_and(|head| head.ends_with(line)),
             "a summary line"
         );
-        let held = verdict == Self::Pass && trails_back(&text[end..]);
+        let held = verdict == Self::Pass && trails_back(&text[end..], left_open);
         Some(if held { Self::Unknown } else { verdict })
     }
 
@@ -262,9 +264,10 @@ impl Verdict {
         used.or_else(line).or_else(skipped).map(str::to_owned)
     }
 
-    /// What the first word of `text` says, markdown and letter case aside.
-    fn from_word(text: &str) -> Self {
-        Self::leading(text).unwrap_or(Self::Unknown)
+    /// What the first word of `text` says, markdown and letter case aside;
+    /// `left_open` when the whole verdict [leaves anything open](leaves_open).
+    fn from_word(text: &str, left_open: bool) -> Self {
+        Self::leading(text, left_open).unwrap_or(Self::Unknown)
     }
 
     /// `None` when `text` does not open with a verdict word. A verdict word
@@ -273,7 +276,7 @@ impl Verdict {
     /// (`PASS or FAIL`) or a condition (`PASS, pending fixes`, `PASS (if CI agrees)`).
     /// A pass whose explanation [takes it back](holds_back) is `Unknown` too.
     /// The risk level a contract asks for (`PASS (risk high).`) qualifies nothing.
-    fn leading(text: &str) -> Option<Self> {
+    fn leading(text: &str, left_open: bool) -> Option<Self> {
         let (verdict, after) = Self::opening(text)?;
         let after = without_risk_note(after);
         let head = after
@@ -282,7 +285,7 @@ impl Verdict {
             .and_then(|head| head.split(" - ").next())
             .unwrap_or_default();
         let qualified = head.chars().any(char::is_alphanumeric);
-        let held = verdict == Self::Pass && holds_back(after);
+        let held = verdict == Self::Pass && holds_back(after, left_open);
         Some(if qualified || held {
             Self::Unknown
         } else {
@@ -460,18 +463,19 @@ const DENIABLE: [&str; 15] = [
 /// [`BLOCKERS`] word nothing [denies](DENIES) or [settles](settled_blockers),
 /// a `no` before anything but a [`DENIABLE`] word, or [a reported
 /// problem](reports_problem). Any other text after a plain pass word is explanation.
-fn holds_back(explanation: &str) -> bool {
-    holds_back_before(explanation, "")
+/// No blocker settles when the whole verdict is `left_open` ([`leaves_open`]).
+fn holds_back(explanation: &str, left_open: bool) -> bool {
+    holds_back_before(explanation, "", left_open)
 }
 
 /// [`holds_back`] for a summary line, whose `next_line` may zero a problem it reports.
-fn holds_back_before(explanation: &str, next_line: &str) -> bool {
+fn holds_back_before(explanation: &str, next_line: &str, left_open: bool) -> bool {
     let words: Vec<String> = explanation
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect();
-    let settled = settled_blockers(explanation);
+    let settled = settled_blockers(explanation, left_open);
     assert_eq!(settled.len(), words.len(), "one mark per word");
     let among = |set: &[&str], word: &str| set.contains(&word);
     words.iter().enumerate().any(|(at, word)| {
@@ -504,8 +508,8 @@ fn without_risk_note(after: &str) -> &str {
 
 /// Whether the summary after a pass's verdict line takes it back: anything
 /// there but blank lines and the `head: <hex>`/`base: <hex>` lines a review
-/// names its commits in that [holds it back](holds_back).
-fn trails_back(rest: &str) -> bool {
+/// names its commits in that [holds it back](holds_back), `left_open` as there.
+fn trails_back(rest: &str, left_open: bool) -> bool {
     let is_commit = |value: &str| {
         let value = value.trim().trim_matches(['`', '*']);
         !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit())
@@ -514,7 +518,8 @@ fn trails_back(rest: &str) -> bool {
     lines.iter().enumerate().any(|(at, line)| {
         let commit = strip_label(line, "head").or_else(|| strip_label(line, "base"));
         let next = lines[at + 1..].iter().find(|l| !l.trim().is_empty());
-        !commit.is_some_and(is_commit) && holds_back_before(line, next.copied().unwrap_or(""))
+        !commit.is_some_and(is_commit)
+            && holds_back_before(line, next.copied().unwrap_or(""), left_open)
     })
 }
 
@@ -2090,6 +2095,12 @@ mod tests {
             "Verdict: pass. The blocker was fixed and nothing remains.",
             "Verdict: pass. The blocker was fixed, nothing remains open.",
             "Verdict: pass. The blocker was fixed. Tests pass.",
+            "Verdict: PASS. The blocker was fixed.",
+            "Verdict: PASS. The blocker was fixed; no blockers remain.",
+            "Verdict: PASS. The blocker was fixed, none remain open.",
+            "Verdict: PASS. The blocker was fixed. No open findings.",
+            "Verdict: PASS. The blocker was fixed. No remaining issues.",
+            "Verdict: PASS.\nThe blocker was fixed.\nNothing remains.",
         ] {
             assert!(!Verdict::pass_disputed(summary, Some(&pass)), "{summary}");
             assert_eq!(Verdict::extract(summary, Some(&pass)), Verdict::Pass);
@@ -2119,6 +2130,14 @@ mod tests {
             "Verdict: PASS. The blocker was fixed. It remains open.",
             "Verdict: PASS. The blocker was fixed. This is still open.",
             "Verdict: PASS. The blocker was never fixed.",
+            "Verdict: PASS.\nThe blocker was fixed.\nIt remains open.",
+            "Verdict: PASS. The blocker was fixed.\nIt remains open.",
+            "It remains open.\nVerdict: PASS. The blocker was fixed.",
+            "Verdict: PASS. Two blockers were fixed; one remains open.",
+            "Verdict: PASS. The blocker was fixed. It reopened.",
+            "Verdict: PASS. The blocker was fixed. It regressed.",
+            "Verdict: PASS. The blocker was fixed. Nothing remains, one is pending.",
+            "Verdict: PASS. The blocker was fixed. It is not resolved.",
         ] {
             assert!(Verdict::pass_disputed(summary, Some(&pass)), "{summary}");
             assert_ne!(Verdict::extract(summary, Some(&pass)), Verdict::Pass);

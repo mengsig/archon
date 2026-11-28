@@ -263,15 +263,25 @@ pub(super) fn told(store: &mut Store, stage: &StageRunId, text: &str) -> Result<
     spawn::save_spawn(store, stage, &stored)
 }
 
-/// The kept agent of `stage` took its hand-over, so its attempt settles on what
-/// it says once it took the last parked note it was told, if any.
-fn told_parked_notes(store: &mut Store, stage: &StageRunId) -> Result<(), ArchonError> {
-    let stored = load_spawn(store, stage)?;
-    let last = stored.resume.and_then(|mut kept| kept.notes.pop());
-    let Some(last) = last else {
-        return Ok(());
+/// The stored spawn of `stage`, serialized, once its kept agent took its hand-over:
+/// it settles on the last parked note it was told. `None` when it was told none.
+fn told_parked_notes(store: &Store, stage: &StageRunId) -> Result<Option<String>, ArchonError> {
+    let mut stored = load_spawn(store, stage)?;
+    let Some(kept) = &mut stored.resume else {
+        return Ok(None);
     };
-    told(store, stage, &last.text)
+    let Some(last) = kept.notes.pop() else {
+        return Ok(None);
+    };
+    assert!(!last.text.trim().is_empty(), "a parked note says something");
+    kept.message = last.text;
+    kept.notes.clear();
+    assert_eq!(
+        stored.request.idempotency_key,
+        stage.as_str(),
+        "the stage's own spawn"
+    );
+    Ok(Some(serde_json::to_string(&stored)?))
 }
 
 /// What the woken agent of an infrastructure replacement is told, with the
@@ -507,8 +517,14 @@ pub(super) async fn resumed_ok(
     current.host_context = previous.host_context;
     current.aether_agent = Some(agent);
     current.state = StageState::Running;
-    store.upsert_stage_run(&current)?;
-    told_parked_notes(&mut store, &current.id)?;
+    // Running and the note it settles on commit together, so a crash keeps both or neither.
+    let key = spawn::request_key(&current.id);
+    let anchored = told_parked_notes(&store, &current.id)?;
+    let updates: Vec<(&str, &str)> = anchored
+        .iter()
+        .map(|raw| (key.as_str(), raw.as_str()))
+        .collect();
+    store.upsert_stage_run_with_kv(&current, &updates)?;
     let run = store.run(&stage.run)?;
     if run.state.is_terminal() {
         return Ok(FollowUp {

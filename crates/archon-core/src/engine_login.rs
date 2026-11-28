@@ -51,7 +51,7 @@ pub enum AuthSignal<'a> {
 /// Whether `signal` reports its engine's refused login. Every name Archon
 /// matches lives here: the `provider_auth` kind (as `kind` or `class`, at the
 /// top or under `error`, `failure` or `reason`), an older Aether's
-/// "Failed to authenticate" in its own wording (see [`aether_login_text`]),
+/// "Failed to authenticate" in its own wording (see `aether_login_text`),
 /// and a suspension `exhausted` on `credentials`.
 pub fn refused_login(signal: AuthSignal<'_>) -> bool {
     match signal {
@@ -119,7 +119,7 @@ pub const LOGIN_REFUSED: &str = "provider_auth: the engine refused its login";
 pub enum EngineErrorClass {
     /// The engine refused its login (see [`LOGIN_REFUSED`]).
     Login,
-    /// The disk the engine wrote to is full (see [`DISK_FULL_WORDS`]).
+    /// The disk the engine wrote to is full (see `DISK_FULL_WORDS`).
     DiskFull,
     /// One of Aether's model error classes, as `RateLimit`.
     Model(&'static str),
@@ -160,7 +160,7 @@ const PROSE_CLASSES: [(&str, &str); 3] = [
 
 /// The class of `text` when it carries an engine's words; `None` for text
 /// with none, as Aether's own `agent agt_1 is not failed`. Only Aether's exact
-/// wrapper is read as a refused login (see [`aether_login_text`]); any text
+/// wrapper is read as a refused login (see `aether_login_text`); any text
 /// that mentions an engine's failure is classed, so it is never echoed.
 pub fn classify(text: &str) -> Option<EngineErrorClass> {
     let native = NATIVE_ENGINES

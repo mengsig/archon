@@ -56,6 +56,11 @@ pub enum EventKind {
     AgentCancelled {
         reason: Option<String>,
     },
+    /// Aether blocked the agent; `reason` is its one-line description, as
+    /// `exhausted: claude-code credentials; next probe 10:05`.
+    AgentBlocked {
+        reason: String,
+    },
     /// Aether recreated failed or cancelled agent `from` as `to` from its
     /// checkpoint. Recorded on both agents.
     AgentRestarted {
@@ -204,6 +209,9 @@ fn parse_kind(kind: Value) -> Result<EventKind, serde_json::Error> {
         },
         "agent.cancelled" => EventKind::AgentCancelled {
             reason: serde_json::from_value(field("reason"))?,
+        },
+        "agent.blocked" => EventKind::AgentBlocked {
+            reason: serde_json::from_value::<Option<String>>(field("reason"))?.unwrap_or_default(),
         },
         "agent.restarted" => EventKind::AgentRestarted {
             from: serde_json::from_value(field("from"))?,
@@ -393,10 +401,10 @@ impl EventKind {
                 summary: result.summary.clone(),
                 structured: result.structured.clone(),
             }),
-            Self::TaskFailed { error, .. } => Some(StageOutcome::Failed {
-                error: error.clone(),
-                infra: false,
-            }),
+            Self::TaskFailed { error, structured } => Some(archon_core::engine_login::task_failed(
+                error,
+                structured.as_ref(),
+            )),
             Self::TaskCancelled { reason } => Some(StageOutcome::Cancelled {
                 reason: reason.clone(),
             }),

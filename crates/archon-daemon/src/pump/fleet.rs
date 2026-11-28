@@ -7,6 +7,7 @@ use archon_aether::AetherEvent;
 use archon_aether::events::{EventKind, UsageTotals};
 use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherQuestionRef, AetherRunId};
+use archon_core::engine_login::AuthSignal;
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::run::{StageOutcome, StageRun};
@@ -76,10 +77,36 @@ pub(super) async fn handle(ctx: &DaemonContext, event: &AetherEvent) -> Result<(
             Ok(())
         }
         EventKind::AgentTurnCompleted { .. } => executor::turn_ended(ctx, agent).await,
+        EventKind::AgentBlocked { reason } => auth_suspended(ctx, agent, reason).await,
         EventKind::AgentUsageUpdated { usage } => record_usage(ctx, event, agent, usage).await,
         EventKind::QuestionAsked { question } => question_asked(ctx, event, agent, question).await,
         _ => Ok(()),
     }
+}
+
+/// A stage agent Aether suspended on its engine's refused login keeps its
+/// stage, which Aether resumes; its engine is held as for a failed login, so
+/// no new stage starts on it and the operator hears of the outage once.
+async fn auth_suspended(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    reason: &str,
+) -> Result<(), ArchonError> {
+    if !archon_core::engine_login::refused_login(AuthSignal::BlockedEvent(reason)) {
+        return Ok(());
+    }
+    let stage = ctx.store.lock().await.stage_run_by_agent(agent)?;
+    let Some(stage) = stage.filter(|stage| !stage.state.is_terminal()) else {
+        return Ok(());
+    };
+    assert_eq!(
+        stage.aether_agent.as_ref(),
+        Some(agent),
+        "the stage's own agent"
+    );
+    let engine = stage.current_choice().model.provider.clone();
+    tracing::warn!(stage = %stage.id, %engine, %reason, "stage agent suspended on its login");
+    executor::engine_wait::report(ctx, &engine, reason).await
 }
 
 /// Inbox items of agents that work for an item are watched until taken.

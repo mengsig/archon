@@ -532,10 +532,10 @@ pub fn task_outcome(task: &Task) -> Option<StageOutcome> {
             summary: result.summary.clone(),
             structured: result.structured.clone(),
         }),
-        TaskStatus::Failed { error, .. } => Some(StageOutcome::Failed {
-            error: error.clone(),
-            infra: false,
-        }),
+        TaskStatus::Failed { error, structured } => Some(archon_core::engine_login::task_failed(
+            error,
+            structured.as_ref(),
+        )),
         TaskStatus::Cancelled { reason } => Some(StageOutcome::Cancelled {
             reason: reason.clone(),
         }),

@@ -5280,6 +5280,13 @@
           "default": null,
           "description": "Free space where archond writes, and whether it holds dispatch.\n`None` from an archond that predates the check."
         },
+        "engine_holds": {
+          "description": "Engines paused because their login failed: no new stage starts on\none, and its stages wait until a probe finds it logged in again.",
+          "items": {
+            "$ref": "#/$defs/EngineHoldStatus"
+          },
+          "type": "array"
+        },
         "github": {
           "anyOf": [
             {
@@ -6912,6 +6919,36 @@
         "xhigh"
       ],
       "type": "string"
+    },
+    "EngineHoldStatus": {
+      "description": "`DaemonStatus::engine_holds`: one engine paused on its refused login.",
+      "properties": {
+        "engine": {
+          "type": "string"
+        },
+        "error": {
+          "description": "The login failure that started it.",
+          "type": "string"
+        },
+        "next_probe_secs": {
+          "description": "Seconds until the next login probe.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "since": {
+          "description": "When the outage started.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "engine",
+        "since",
+        "error",
+        "next_probe_secs"
+      ],
+      "type": "object"
     },
     "EnqueueInitiative": {
       "properties": {

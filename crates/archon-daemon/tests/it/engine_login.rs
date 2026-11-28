@@ -7,11 +7,14 @@ use crate::common;
 
 use std::time::Instant;
 
+use archon_aether::AetherEvent;
+use archon_aether::events::EventKind;
 use archon_core::model_evidence::ModelEvidenceQuery;
-use archon_core::notify::{FeedEntry, NotificationKind};
+use archon_core::notify::NotificationKind;
 use archon_core::protocol::{Reply, Request};
 use archon_core::queue::QueueState;
 use archon_core::run::{StageOutcome, StageState};
+use archon_daemon::pump;
 use common::Harness;
 
 const ENGINE: &str = "claude-code";
@@ -22,17 +25,6 @@ fn login_failed(_: &archon_core::run::StageRun) -> StageOutcome {
         error: LOGIN.into(),
         infra: true,
     }
-}
-
-/// System lines of the feed, oldest first.
-async fn system_lines(h: &Harness) -> Vec<String> {
-    let feed = h.ctx.store.lock().await.feed_after(0, 10_000).unwrap();
-    feed.into_iter()
-        .filter_map(|item| match item.entry {
-            FeedEntry::System { text, .. } => Some(text),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Two running items whose agents then fail on their engine's login, which
@@ -95,8 +87,8 @@ async fn a_login_failure_holds_its_engine_and_wakes_the_same_agents_once_it_work
         assert!(told.contains("Auth: OAuth token has expired"), "{told}");
         assert_eq!(told.matches("Archon now stops you").count(), 1, "{told}");
     }
-    let lifted = system_lines(&h).await;
-    let lines = lifted.iter().filter(|l| l.contains("logs in again"));
+    let lifted = h.notices(NotificationKind::Outcome).await;
+    let lines = lifted.iter().filter(|l| l.contains("logs in again after"));
     assert_eq!(lines.count(), 1, "{lifted:?}");
 
     h.dispatch().await;
@@ -231,4 +223,187 @@ async fn a_waiting_wake_gets_back_the_time_it_waited() {
     let at = moved.format("%Y-%m-%d %H:%M UTC").to_string();
     assert!(told.contains(&at), "told the moved deadline {at}: {told}");
     assert_eq!(told.matches("Archon now stops you").count(), 1, "{told}");
+}
+
+/// Aether's `kind` for `stage`'s agent, as its event stream carries it.
+fn event_of(stage: &archon_core::run::StageRun, kind: EventKind) -> AetherEvent {
+    AetherEvent {
+        seq: 1,
+        at: archon_core::now(),
+        agent: stage.aether_agent.clone(),
+        task: stage.aether_task.clone(),
+        parent: None,
+        run: None,
+        kind,
+    }
+}
+
+/// Aether fails each running stage's task with `error` and `structured`, as
+/// its `task.failed` event says, and holds the agent failed so a wake revives it.
+async fn tasks_fail(h: &Harness, error: &str, structured: Option<serde_json::Value>) {
+    let running = h.running().await;
+    assert!(!running.is_empty(), "a running stage fails");
+    for stage in &running {
+        h.backend.fail_agent(stage.aether_agent.as_ref().unwrap());
+        let failed = EventKind::TaskFailed {
+            error: error.into(),
+            structured: structured.clone(),
+        };
+        pump::handle_fleet_event(&h.ctx, &event_of(stage, failed))
+            .await
+            .expect("handled");
+    }
+}
+
+#[tokio::test]
+async fn a_provider_auth_task_failure_fails_no_item_alerts_once_and_resumes_after_recovery() {
+    let h = Harness::new().await;
+    let first = h.enqueue("first item").await;
+    let second = h.enqueue("second item").await;
+    h.dispatch().await;
+    assert_eq!(h.running().await.len(), 2, "both items run");
+    h.backend
+        .log_out(ENGINE, "claude-code: Failed to authenticate");
+    let kind = serde_json::json!({"kind": "provider_auth", "provider": ENGINE});
+
+    // The engine refuses N calls: each wake after a wrong recovery fails again.
+    tasks_fail(&h, "the turn ended", Some(kind.clone())).await;
+    h.dispatch().await;
+    assert!(
+        h.ctx.engines.is_held(ENGINE),
+        "dispatch pauses on the engine"
+    );
+    assert!(!h.ctx.engines.is_held("codex"), "other engines go on");
+    let reply = h.cli(Request::Status(Default::default())).await.unwrap();
+    let Reply::Status(status) = reply else {
+        panic!("a status reply");
+    };
+    assert_eq!(status.engine_holds.len(), 1, "status shows the pause");
+    assert!(
+        status.engine_holds[0]
+            .describe()
+            .contains("paused for auth")
+    );
+    h.backend.log_in(ENGINE);
+    h.dispatch().await;
+    assert_eq!(h.backend.woken().len(), 2, "woken once the probe passes");
+    // A woken agent's end settles through its resumed turn, not a task event.
+    for stage in h.running().await {
+        h.backend.fail_agent(stage.aether_agent.as_ref().unwrap());
+    }
+    h.settle_running(|_| archon_core::engine_login::task_failed("ended again", Some(&kind)))
+        .await;
+    h.backend
+        .log_out(ENGINE, "claude-code: Failed to authenticate");
+    h.dispatch().await;
+
+    for item in [&first, &second] {
+        let state = h.state(&item.id).await;
+        assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    }
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    assert_eq!(blockers.len(), 1, "one alert per outage: {blockers:?}");
+    assert!(blockers[0].contains("claude /login"), "{blockers:?}");
+    assert!(blockers[0].contains("claude setup-token"), "{blockers:?}");
+
+    h.backend.log_in(ENGINE);
+    h.dispatch().await;
+    assert_eq!(h.backend.woken().len(), 4, "the same agents resume again");
+    assert_eq!(h.backend.requests().len(), 2, "woken, never replaced");
+    assert!(!h.ctx.engines.any_held());
+    let outcomes = h.notices(NotificationKind::Outcome).await;
+    let recovered: Vec<_> = outcomes
+        .iter()
+        .filter(|o| o.contains("logs in again after"))
+        .collect();
+    assert_eq!(
+        recovered.len(),
+        1,
+        "a relapse is no second outage: {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_older_aethers_failed_to_authenticate_text_holds_the_engine_too() {
+    let h = Harness::new().await;
+    let item = h.enqueue("an older aether").await;
+    h.dispatch().await;
+    h.backend.log_out(ENGINE, "claude-code is not logged in");
+    tasks_fail(
+        &h,
+        "claude-code: Failed to authenticate. API Error: 401",
+        None,
+    )
+    .await;
+    h.dispatch().await;
+    assert!(h.ctx.engines.is_held(ENGINE));
+    assert_eq!(h.notices(NotificationKind::Blocker).await.len(), 1);
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+}
+
+#[tokio::test]
+async fn a_stages_own_failure_naming_authentication_holds_no_engine() {
+    let h = Harness::new().await;
+    h.enqueue("its own failure").await;
+    h.dispatch().await;
+    tasks_fail(
+        &h,
+        "BLOCKED: gh Failed to authenticate; run gh auth login",
+        None,
+    )
+    .await;
+    assert!(
+        !h.ctx.engines.any_held(),
+        "a stage's own report is not the engine's"
+    );
+    assert!(h.backend.login_probes().is_empty());
+}
+
+#[tokio::test]
+async fn a_stage_agent_suspended_on_its_login_keeps_its_stage_and_alerts_once() {
+    let h = Harness::new().await;
+    h.enqueue("first item").await;
+    h.enqueue("second item").await;
+    h.dispatch().await;
+    let running = h.running().await;
+    assert_eq!(running.len(), 2, "both items run");
+    h.backend
+        .log_out(ENGINE, "claude-code: Failed to authenticate");
+    let reason = "exhausted: claude-code provider_auth; next probe 10:05";
+    for stage in &running {
+        let blocked = EventKind::AgentBlocked {
+            reason: reason.into(),
+        };
+        pump::handle_fleet_event(&h.ctx, &event_of(stage, blocked))
+            .await
+            .expect("handled");
+    }
+    let quota = EventKind::AgentBlocked {
+        reason: "exhausted: codex usage_limit; next probe 10:05".into(),
+    };
+    pump::handle_fleet_event(&h.ctx, &event_of(&running[0], quota))
+        .await
+        .unwrap();
+    h.dispatch().await;
+
+    assert!(h.ctx.engines.is_held(ENGINE) && !h.ctx.engines.is_held("codex"));
+    assert_eq!(h.running().await.len(), 2, "suspended stages keep running");
+    assert_eq!(h.notices(NotificationKind::Blocker).await.len(), 1);
+    h.enqueue("third item").await;
+    h.dispatch().await;
+    assert_eq!(
+        h.backend.requests().len(),
+        2,
+        "no new stage on a held engine"
+    );
+
+    h.backend.log_in(ENGINE);
+    h.dispatch().await;
+    assert!(!h.ctx.engines.any_held(), "the pause lifts");
+    assert_eq!(h.backend.requests().len(), 3, "new stages start again");
+    assert!(
+        h.backend.woken().is_empty(),
+        "Aether resumes a suspended agent itself"
+    );
 }

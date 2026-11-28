@@ -172,6 +172,10 @@ pub(super) async fn keeps_failing(
         "told once per streak"
     );
     assert!(!provider.is_empty(), "an agent's model names its provider");
+    if ctx.engines.is_held(provider) {
+        tracing::info!(%provider, "orchestrator keeps failing on a held engine; its outage was announced");
+        return Ok(());
+    }
     let cause = error
         .map(|e| format!(" (last error: {e})"))
         .unwrap_or_default();

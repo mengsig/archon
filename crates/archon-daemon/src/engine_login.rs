@@ -25,8 +25,12 @@ struct StoredHold {
 /// The first probe of a held engine comes this long after the hold starts.
 pub const FIRST_PROBE: Duration = Duration::from_secs(60);
 
-/// The wait between probes doubles up to this.
-pub const MAX_PROBE: Duration = Duration::from_secs(30 * 60);
+/// The wait between probes doubles up to this, so a login that comes back
+/// is found within five minutes.
+pub const MAX_PROBE: Duration = Duration::from_secs(5 * 60);
+
+/// While a hold lasts, the operator is reminded of it this often.
+pub const REMINDER: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// A hold this soon after the engine's last one lifted is a relapse: the
 /// probe found it logged in, yet its woken agents failed on the login again.
@@ -39,8 +43,11 @@ pub struct EngineHold {
     pub engine: String,
     /// The login failure that started the hold.
     pub error: String,
-    /// When the hold started; held spawns get back the time since.
+    /// When the outage started, kept across a relapse; held spawns get back
+    /// the time since.
     pub held_at: Timestamp,
+    /// When the operator was last told of this outage.
+    pub alerted_at: Instant,
     /// The wait before the next probe.
     pub interval: Duration,
     pub next_probe: Instant,
@@ -58,8 +65,8 @@ pub struct EngineLoginWatch {
 #[derive(Debug, Default)]
 struct WatchState {
     held: BTreeMap<String, EngineHold>,
-    /// When each engine's last hold lifted, and the wait it had reached.
-    lifted: BTreeMap<String, (Instant, Duration)>,
+    /// When each engine's last hold lifted, and that hold.
+    lifted: BTreeMap<String, (Instant, EngineHold)>,
 }
 
 impl std::fmt::Debug for EngineLoginWatch {
@@ -110,6 +117,7 @@ impl EngineLoginWatch {
                 engine: engine.clone(),
                 error: hold.error,
                 held_at: hold.held_at,
+                alerted_at: now,
                 interval: self.first_probe,
                 next_probe: now + self.first_probe,
                 relapse: false,
@@ -140,7 +148,8 @@ impl EngineLoginWatch {
     }
 
     /// Hold `engine`, whose agent failed on its login with `error`. Returns
-    /// the hold this starts; `None` when the engine is held already.
+    /// the hold this starts; `None` when the engine is held already. A
+    /// relapse goes on with the outage it continues: its start and last alert.
     pub fn report(&self, engine: &str, error: &str, now: Instant) -> Option<EngineHold> {
         assert!(!engine.is_empty(), "a model names its engine");
         assert!(!error.trim().is_empty(), "a login failure says what failed");
@@ -152,12 +161,17 @@ impl EngineLoginWatch {
             .lifted
             .get(engine)
             .filter(|(at, _)| now.saturating_duration_since(*at) < RELAPSE_WINDOW)
-            .map(|(_, reached)| *reached);
-        let interval = relapsed.map_or(self.first_probe, longer);
+            .map(|(_, lifted)| lifted.clone());
+        let interval = relapsed
+            .as_ref()
+            .map_or(self.first_probe, |lifted| longer(lifted.interval));
         let hold = EngineHold {
             engine: engine.to_owned(),
             error: error.to_owned(),
-            held_at: archon_core::now(),
+            held_at: relapsed
+                .as_ref()
+                .map_or_else(archon_core::now, |l| l.held_at),
+            alerted_at: relapsed.as_ref().map_or(now, |l| l.alerted_at),
             interval,
             next_probe: now + interval,
             relapse: relapsed.is_some(),
@@ -194,6 +208,22 @@ impl EngineLoginWatch {
         due
     }
 
+    /// The holds whose operator was last told [`REMINDER`] or more before
+    /// `now`, each marked told at `now`: one reminder per period per outage.
+    pub fn remind(&self, now: Instant) -> Vec<EngineHold> {
+        let mut state = self.lock();
+        let mut due = Vec::new();
+        for hold in state.held.values_mut() {
+            if now.saturating_duration_since(hold.alerted_at) < REMINDER {
+                continue;
+            }
+            hold.alerted_at = now;
+            due.push(hold.clone());
+        }
+        assert!(due.len() <= state.held.len(), "each hold reminds once");
+        due
+    }
+
     /// A probe found `engine` still unable to run: wait twice as long, up to
     /// [`MAX_PROBE`], before the next.
     pub fn still_out(&self, engine: &str, now: Instant) {
@@ -211,7 +241,7 @@ impl EngineLoginWatch {
     pub fn lift(&self, engine: &str, now: Instant) -> Option<EngineHold> {
         let mut state = self.lock();
         let hold = state.held.remove(engine)?;
-        state.lifted.insert(engine.to_owned(), (now, hold.interval));
+        state.lifted.insert(engine.to_owned(), (now, hold.clone()));
         assert!(!state.held.contains_key(engine), "the hold is lifted");
         Some(hold)
     }
@@ -258,7 +288,7 @@ mod tests {
             watch.still_out("codex", now);
             waits.push(watch.holds()[0].interval.as_secs() / 60);
         }
-        assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30, 30]);
+        assert_eq!(waits, [2, 4, 5, 5, 5, 5, 5, 5]);
         assert!(watch.due(now).is_empty(), "the next probe lies ahead");
     }
 
@@ -273,9 +303,25 @@ mod tests {
         assert!(!watch.any_held() && watch.lift("claude-code", start).is_none());
         let again = watch.report("claude-code", LOGIN, start).unwrap();
         assert_eq!((again.interval, again.relapse), (4 * FIRST_PROBE, true));
+        assert_eq!(again.held_at, lifted.held_at, "the same outage goes on");
         watch.lift("claude-code", start);
         let later = start + RELAPSE_WINDOW;
         let fresh = watch.report("claude-code", LOGIN, later).unwrap();
         assert_eq!((fresh.interval, fresh.relapse), (FIRST_PROBE, false));
+    }
+
+    #[test]
+    fn a_hold_reminds_the_operator_once_per_period() {
+        let watch = EngineLoginWatch::system();
+        let start = Instant::now();
+        watch.report("claude-code", LOGIN, start);
+        assert!(
+            watch.remind(start + REMINDER / 2).is_empty(),
+            "told at the start"
+        );
+        let due = watch.remind(start + REMINDER);
+        assert_eq!(due.len(), 1);
+        assert!(watch.remind(start + REMINDER).is_empty(), "once per period");
+        assert_eq!(watch.remind(start + 2 * REMINDER).len(), 1);
     }
 }

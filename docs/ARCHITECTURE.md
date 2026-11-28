@@ -2177,23 +2177,36 @@ dispatcher, which that sweep pokes as it ends, and a later pass goes on.
 
 **Engine-login hold.** A stage agent that fails as infrastructure on its
 engine's login (§6.3) holds that engine, daemon-wide, and posts one
-`Blocker` naming the engine and the error. While it holds, no
+`Blocker` naming the engine, when the outage started, the error and the fix
+(for Claude Code, `claude /login` or Aether's long-lived token file). A
+stage task Aether fails with the kind `provider_auth` in its `structured`
+detail, or (from an older Aether) with "Failed to authenticate" in its error,
+is such a failure, unless the stage wrote it with `BLOCKED:` or `ESCALATE:`.
+So is a stage agent or the orchestrator that Aether suspends on its login
+(`agent.blocked` with `credentials` or `provider_auth`), whose stage keeps
+running while Aether waits, and an orchestrator whose turn failed so: its
+revivals go on, and the outage's `Blocker` replaces the one a failing streak
+posts. One outage posts one `Blocker`, however many agents hit it, and a
+reminder every two hours while it lasts. While it holds, no
 never-sent spawn on that engine is issued: the failed stage's replacement,
 which wakes the same agent, and every fresh stage on it stay `spawning`.
 Spawns that may already have reached Aether, those of finished runs, and
 every other engine's go on. Each dispatch pass probes a held engine whose
 probe is due through Aether's `auth_status`, first a minute after the hold
-starts, then waiting twice as long each time up to 30 minutes; a probe
+starts, then waiting twice as long each time up to 5 minutes; a probe
 Aether does not answer within 10 s counts as failed. Once one finds the
 engine logged in, the spawns that waited get their stored deadline moved by
 the time they waited (and the woken agent is told the new one), the hold
-lifts with one `System` line, and the sweep that follows wakes each agent
+lifts with one `Outcome` saying how long the engine was out, and the sweep that follows wakes each agent
 once with Aether's `wake_agent`; one Aether refuses gets a fresh agent. A
 hold that starts again within 10 minutes of a lift (the probe found the
 login, yet the woken agents failed on it again, as in a provider-side
-outage) is a relapse: it keeps the longer wait and posts no new `Blocker`.
-The holds are kept in `kv.engine_login_holds`, so a restart holds the same
-engines again, with no new `Blocker`, and probes them a minute later.
+outage) is a relapse: it keeps the longer wait and the outage's start and
+reminder clock, and posts no new `Blocker`, nor an `Outcome` when it lifts.
+A slot's agent is woken at most 144 times so. `archon status` and
+`queue_status` show each held engine. The holds are kept in
+`kv.engine_login_holds`, so a restart holds the same engines again, with no
+new `Blocker`, and probes them a minute later.
 
 The daemon re-plans on: enqueue, update, cancel and retry of an item, a
 stage settled, a gate answered, a run finished, an agent's turn or life

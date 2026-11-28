@@ -24,6 +24,7 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::attachment::ImageAttachment;
 use archon_core::autonomy::{AutonomyPolicy, ToolsMode};
 use archon_core::config::{AetherMode, Config, HostContext, OrchestratorConfig};
+use archon_core::engine_login::{AuthSignal, refused_login};
 use archon_core::error::ArchonError;
 use archon_core::id::{FeedItemId, StoreId};
 use archon_core::model::{ModelChoice, ModelRef};
@@ -963,6 +964,7 @@ async fn revive(
         "{} is live",
         dead.id
     );
+    held_on_login(ctx, dead).await?;
     let backoff = revival::load(ctx).await?;
     let now = archon_core::now();
     if let Some(due) = backoff.deferred_until(now) {
@@ -993,6 +995,50 @@ async fn revive(
     }
     tracing::info!(%id, revivals = backoff.revivals, "orchestrator {} again", how.verb());
     Ok(id)
+}
+
+/// Hold the engine of `dead`, which failed on its engine's refused login
+/// (`provider_auth`, or an older Aether's wording), and tell the operator
+/// once per outage; any other end holds nothing.
+async fn held_on_login(ctx: &DaemonContext, dead: &Agent) -> Result<(), ArchonError> {
+    let Some(error) = dead.status.get("error").and_then(serde_json::Value::as_str) else {
+        return Ok(());
+    };
+    let refused = refused_login(AuthSignal::Failure {
+        error,
+        structured: Some(&dead.status),
+    });
+    if state_of(dead) != "failed" || !refused {
+        return Ok(());
+    }
+    let provider = &dead.model.provider;
+    assert!(!provider.is_empty(), "an agent's model names its provider");
+    tracing::warn!(agent = %dead.id, %provider, %error, "the orchestrator failed on its login");
+    crate::executor::engine_wait::report(ctx, provider, error).await
+}
+
+/// The orchestrator, `agent`, was blocked for `reason`: a suspension on its
+/// engine's refused login holds that engine and tells the operator once per
+/// outage. Aether resumes the orchestrator itself when the login works.
+pub(crate) async fn auth_suspended(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    reason: &str,
+) -> Result<(), ArchonError> {
+    let suspended = ctx.aether.client()?.get_agent(agent).await?;
+    assert_eq!(
+        &suspended.id, agent,
+        "Aether answers for the agent asked about"
+    );
+    let status_reason = suspended.status.get("reason");
+    let refused = refused_login(AuthSignal::BlockedEvent(reason))
+        || status_reason.is_some_and(|r| refused_login(AuthSignal::BlockReason(r)));
+    if !refused {
+        return Ok(());
+    }
+    let provider = &suspended.model.provider;
+    tracing::warn!(%agent, %provider, %reason, "the orchestrator is suspended on its login");
+    crate::executor::engine_wait::report(ctx, provider, reason).await
 }
 
 /// Bring `dead` back the way its `state` allows.

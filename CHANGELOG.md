@@ -21,6 +21,15 @@ restart aetherd.
 
 ### Changed
 
+- A Claude login that fails no longer fails work. A stage task that Aether
+  fails with `provider_auth` (or "Failed to authenticate" from an older
+  Aether), and a stage agent or orchestrator that Aether suspends on its
+  login, pause new stages on that engine while other engines go on. The
+  stage waits without spending a retry, and the operator gets one alert per
+  outage, with a reminder every 2 h. Archon probes the login at least every
+  5 minutes (before: up to 30), resumes the waiting stages once it works and
+  posts how long the outage lasted. `archon status` and `queue_status` show
+  the pause.
 - The required Aether release is 1.4.4 (`archon doctor`, `archon update` and
   the installer).
 

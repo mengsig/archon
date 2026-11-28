@@ -701,8 +701,9 @@ const MAX_DISK_FULL_RETRIES: usize = 5;
 
 /// Wakes per slot of agents that failed on their engine's login. Each waits
 /// for a probe to find the engine logged in, so only probes that wrongly
-/// find it so spend them; none uses up `limits.infra_retries`.
-const MAX_LOGIN_WAKES: usize = 48;
+/// find it so spend them; none uses up `limits.infra_retries`. At the
+/// five-minute probe this outlasts a night of such relapses.
+const MAX_LOGIN_WAKES: usize = 144;
 
 /// How long an infrastructure retry waits out a cause that clears with time.
 const TRANSIENT_WAIT_MINUTES: i64 = 5;

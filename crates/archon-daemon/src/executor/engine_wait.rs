@@ -16,8 +16,7 @@ use crate::context::DaemonContext;
 use crate::engine_login::EngineHold;
 
 /// Hold the engine `stage`'s agent ran on, which failed on its login with
-/// `error`. The hold that starts is announced with one `Blocker`, unless it
-/// relapses right after the last one lifted.
+/// `error` (see [`report`]).
 pub(super) async fn hold(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -27,9 +26,21 @@ pub(super) async fn hold(
         !stage.state.is_terminal(),
         "a live stage run failed on its login"
     );
+    report(ctx, &stage.current_choice().model.provider, error).await
+}
+
+/// Hold `engine`, whose agent (a stage's or the orchestrator's) failed or
+/// was suspended on its login with `error`. The hold that starts an outage
+/// is announced with one `Blocker`; one already held, or a relapse right
+/// after the last hold lifted, is the same outage and is not announced again.
+pub(crate) async fn report(
+    ctx: &DaemonContext,
+    engine: &str,
+    error: &str,
+) -> Result<(), ArchonError> {
+    assert!(!engine.is_empty(), "a model names its engine");
     assert!(!error.trim().is_empty(), "a login failure says what failed");
-    let engine = stage.current_choice().model.provider.clone();
-    let Some(hold) = ctx.engines.report(&engine, error, Instant::now()) else {
+    let Some(hold) = ctx.engines.report(engine, error, Instant::now()) else {
         return Ok(());
     };
     ctx.engines.save(&mut *ctx.store.lock().await)?;
@@ -37,20 +48,33 @@ pub(super) async fn hold(
     if hold.relapse {
         return Ok(());
     }
-    let text = blocker_text(&hold);
+    let text = blocker_text(&hold, false);
     super::notify(ctx, NotificationKind::Blocker, &text, None, None).await
 }
 
-/// What the operator reads when an engine is held: what failed, what waits,
-/// and how to bring the engine back.
-fn blocker_text(hold: &EngineHold) -> String {
+/// What the operator reads when an engine is held, or reminded that it
+/// still is: the engine, since when, what waits, and how to bring it back.
+pub(crate) fn blocker_text(hold: &EngineHold, reminder: bool) -> String {
     let engine = &hold.engine;
+    let since = hold.held_at.format("%Y-%m-%d %H:%M UTC");
+    let fix = match engine.starts_with("claude") {
+        true => "log in again with `claude /login`, or set Aether's long-lived Claude token \
+                 file (made by `claude setup-token`, see Aether's docs) so its agents stop \
+                 refreshing the shared login"
+            .to_owned(),
+        false => {
+            format!("renew the login (`archon aether login {engine}`, or the engine's own CLI)")
+        }
+    };
+    let lead = match reminder {
+        true => "Still paused: engine",
+        false => "Engine",
+    };
     let text = format!(
-        "Engine `{engine}` cannot log in ({}). Its stages wait instead of failing, and no \
-         new agent starts on it; other engines go on. Archon checks its login again, waiting \
-         longer each time up to {} minutes, and wakes the waiting agents once it works. \
-         Renew the login (`archon aether login {engine}`, or the engine's own CLI) if it does \
-         not come back by itself.",
+        "{lead} `{engine}` cannot log in since {since} ({}). Its stages wait instead of \
+         failing, no retry is spent, and no new stage starts on it; other engines go on. \
+         Archon checks its login at least every {} minutes and resumes the waiting stages \
+         once it works. To fix: {fix}.",
         hold.error,
         crate::engine_login::MAX_PROBE.as_secs() / 60,
     );

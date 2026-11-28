@@ -789,6 +789,15 @@ fn failing_orchestrator_on(
     harness: &Harness,
     provider: &'static str,
 ) -> Arc<Mutex<HashMap<String, String>>> {
+    failing_orchestrator_with(harness, provider, "Failed to refresh OAuth token")
+}
+
+/// As [`failing_orchestrator_on`], each failure saying `error`.
+fn failing_orchestrator_with(
+    harness: &Harness,
+    provider: &'static str,
+    error: &'static str,
+) -> Arc<Mutex<HashMap<String, String>>> {
     let states = agent_table(harness, &[]);
     let table = states.clone();
     harness.fake.set_responder(
@@ -801,7 +810,7 @@ fn failing_orchestrator_on(
             let mut agent = agent_in(id, &state);
             agent["model"]["provider"] = json!(provider);
             if state == "failed" {
-                agent["status"]["error"] = json!("Failed to refresh OAuth token");
+                agent["status"]["error"] = json!(error);
             }
             Scripted::reply("agent", agent)
         }),
@@ -920,6 +929,73 @@ async fn a_streak_caused_by_a_logged_out_engine_names_the_login_step() {
         "{blockers:?}"
     );
     assert_eq!(harness.fake.received_named("auth_status").len(), 1);
+}
+
+/// An orchestrator whose engine refuses its login holds that engine, as a
+/// stage's would: one alert for the outage, not one per wake, and no
+/// separate "keeps failing" blocker.
+#[tokio::test]
+async fn an_orchestrator_failing_to_authenticate_alerts_once_and_holds_its_engine() {
+    let harness = Harness::new().await;
+    harness.connect().await;
+    harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
+    failing_orchestrator_with(
+        &harness,
+        "claude-code",
+        "Failed to authenticate. API Error: 401",
+    );
+
+    supervisor::ensure_orchestrator(&harness.ctx).await.unwrap();
+    for pause in supervisor::REVIVAL_BACKOFF.iter().take(3) {
+        harness.rewind_backoff(pause.as_secs_f64()).await;
+        supervisor::ensure_orchestrator(&harness.ctx).await.unwrap();
+    }
+    assert_eq!(
+        harness.fake.received_named("wake").len(),
+        4,
+        "revival goes on"
+    );
+    assert!(
+        harness.ctx.engines.is_held("claude-code"),
+        "stage dispatch pauses too"
+    );
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert_eq!(blockers.len(), 1, "one alert per outage: {blockers:?}");
+    assert!(
+        blockers[0].contains("Engine `claude-code` cannot log in"),
+        "{blockers:?}"
+    );
+    assert!(blockers[0].contains("claude /login"), "{blockers:?}");
+}
+
+/// An orchestrator Aether suspends on a refused login holds its engine
+/// with one alert; a suspension on a spent quota holds nothing.
+#[tokio::test]
+async fn an_orchestrator_suspended_on_its_login_alerts_once() {
+    let harness = Harness::new().await;
+    harness.connect().await;
+    harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
+    let states = failing_orchestrator_with(&harness, "claude-code", "unused");
+    states.lock().unwrap().insert(ORCH.into(), "blocked".into());
+    let blocked = |seq: u64, reason: &str| {
+        archon_aether::events::parse_event(json!({"seq": seq, "at": archon_core::now(),
+            "agent_id": ORCH, "kind": {"type": "agent.blocked", "reason": reason}}))
+        .unwrap()
+    };
+    let quota = blocked(1, "exhausted: claude-code usage_limit; next probe 10:05");
+    archon_daemon::pump::handle_orchestrator_event(&harness.ctx, &quota)
+        .await
+        .unwrap();
+    assert!(!harness.ctx.engines.any_held(), "a spent quota is no login");
+    for seq in [2, 3] {
+        let auth = blocked(seq, "exhausted: claude-code credentials; next probe 10:05");
+        archon_daemon::pump::handle_orchestrator_event(&harness.ctx, &auth)
+            .await
+            .unwrap();
+    }
+    assert!(harness.ctx.engines.is_held("claude-code"));
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert_eq!(blockers.len(), 1, "{blockers:?}");
 }
 
 #[tokio::test]

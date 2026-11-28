@@ -520,3 +520,29 @@ async fn a_wrong_tree_beside_a_held_review_is_a_counted_correction() {
         QueueState::Succeeded { .. }
     ));
 }
+
+#[tokio::test]
+async fn a_wrong_tree_beside_an_anchored_delta_review_is_counted_too() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let agent = lead.aether_agent.clone().expect("a running lead");
+    let first = h.backend.delegate(&agent, REVIEW_MODEL);
+    let earlier = record(shipped_by(&h, &lead, SUMMARY, json!({})).await);
+    let delta = h.backend.delegate(&agent, REVIEW_MODEL);
+    let named = pass_by(std::slice::from_ref(&delta));
+    let built = shipped_by(&h, &lead, SUMMARY, named).await;
+    let mut on_fix = verdict_on(&built, "pass");
+    on_fix["base"] = earlier["commit"].clone();
+    h.backend.complete_delegated(&delta, on_fix);
+    let whole = json!({"verdict": "pass", "head": earlier["commit"], "findings": []});
+    h.backend.complete_delegated(&first, whole);
+
+    let proposed = record(built);
+    let mut wrong = proposed.clone();
+    wrong["tree"] = earlier["tree"].clone();
+    let told = refusal(precheck(&h, &lead, wrong).await);
+    assert!(told.contains("the ship record names tree"), "{told}");
+    assert!(told.contains("2 correction(s) left"), "{told}");
+    assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
+}

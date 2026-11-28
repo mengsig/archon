@@ -1174,30 +1174,26 @@ fn on_branch(
         Ok(placed) => placed,
         Err(why) => return Ok(Checked::Refused(why)),
     };
-    if let Some(tree) = expect.shipped
-        && let Err(why) = coverage::holds_tree(workspace, &head, tree)?
-    {
-        // A rewrite of the record answers it only when the passes already hold the head.
-        let held = coverage::counted(&mut history, &placed, &head, expect.owed)?;
-        return Ok(match held {
-            Ok(_) => Checked::Misrecorded(why),
-            Err(_) => Checked::Refused(why),
-        });
-    }
+    // A record naming another tree is told so, whatever else refuses it.
+    let mistold = match expect.shipped {
+        Some(tree) => coverage::holds_tree(workspace, &head, tree)?.err(),
+        None => None,
+    };
     if let Some(why) = moved_off(expect.reviewed_pr, &head) {
-        return Ok(Checked::Refused(why));
+        return Ok(Checked::Refused(mistold.unwrap_or(why)));
     }
     if expect.anchors_named
         && let Some(stray) = coverage::unanchored_named(&mut history, &placed)?
     {
         return Ok(Checked::Unanchored(stray));
     }
-    Ok(
-        match coverage::counted(&mut history, &placed, &head, expect.owed)? {
-            Ok(held) => Checked::Held(held, head, None),
-            Err(why) => Checked::Refused(why),
-        },
-    )
+    let counted = coverage::counted(&mut history, &placed, &head, expect.owed)?;
+    Ok(match (counted, mistold) {
+        (Ok(held), None) => Checked::Held(held, head, None),
+        // A rewrite of the record answers it only beside passes that hold the head.
+        (Ok(_), Some(why)) => Checked::Misrecorded(why),
+        (Err(why), mistold) => Checked::Refused(mistold.unwrap_or(why)),
+    })
 }
 
 /// Where the change a run's reviewers read starts.

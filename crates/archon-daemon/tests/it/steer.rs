@@ -254,10 +254,24 @@ async fn a_note_and_a_new_model_reach_the_running_agent_without_a_cancel() {
         "the new model runs now"
     );
     let messages = h.backend.messages();
-    assert_eq!(messages.len(), 1, "{messages:?}");
-    assert_eq!(messages[0].0, lead);
-    assert!(messages[0].1.contains(NOTE), "{}", messages[0].1);
-    assert!(messages[0].1.contains(REVIEW_MODEL), "{}", messages[0].1);
+    assert_eq!(
+        messages.len(),
+        2,
+        "the model notice, then the note: {messages:?}"
+    );
+    assert!(messages.iter().all(|(to, _)| *to == lead), "{messages:?}");
+    let notice = messages[0].clone();
+    assert!(notice.1.contains(REVIEW_MODEL), "{}", notice.1);
+    assert!(!notice.1.contains(NOTE), "the note is apart: {}", notice.1);
+    assert_eq!(h.backend.notes(), [notice], "the model notice is Archon's");
+    let relayed = h.backend.relayed();
+    assert_eq!(relayed.len(), 1, "{relayed:?}");
+    assert!(relayed[0].1.contains(NOTE), "{}", relayed[0].1);
+    assert!(
+        !relayed[0].1.contains(REVIEW_MODEL),
+        "Archon's words never ride under the operator's label: {}",
+        relayed[0].1
+    );
 
     let still = running(&h, "implement").await.remove(0);
     assert_eq!(still.id, working.id, "the same attempt goes on");
@@ -1692,6 +1706,14 @@ async fn a_refused_deferred_model_still_tells_the_lead_its_note() {
         updates.iter().all(|(_, u)| u.choice.is_none()),
         "{updates:?}"
     );
+    let feed = h.notices(NotificationKind::Progress).await;
+    let told = feed.iter().find(|n| n.contains("model was refused"));
+    let told = told.expect("the refusal is reported");
+    assert!(!told.contains("did not reach"), "the note did: {told}");
+    assert!(
+        !told.contains("reached the agent"),
+        "nothing else of it: {told}"
+    );
     let owed = h.kv(&format!("steer_owed:{}", working.id)).await;
     assert_eq!(owed, None, "nothing is left owed");
 }
@@ -1731,13 +1753,14 @@ async fn a_model_aether_refuses_still_sends_the_steps_note_and_extension() {
         "{}",
         messages[0].1
     );
+    assert_eq!(h.backend.relayed(), messages, "the note is the operator's");
     assert!(h.backend.interrupts().is_empty(), "no turn ends");
     let feed = h.notices(NotificationKind::Progress).await;
     let told = feed.iter().find(|n| n.contains("model was refused"));
     let told = told.expect("the refusal is reported");
     assert!(
-        told.contains("note and deadline extension reached the agent"),
-        "{told}"
+        told.contains("Its deadline extension reached the agent"),
+        "the model step's own parts: {told}"
     );
     assert!(!told.contains("did not reach"), "{told}");
     assert_eq!(h.kv(&format!("steer_owed:{}", working.id)).await, None);

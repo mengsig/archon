@@ -1895,9 +1895,12 @@ reads the agent's model when it starts. A move within one engine keeps the
 session and its history; a move between engines starts the next turn from
 Aether's checkpoint of the context. So a model or effort steer is three
 steps for the stage's own agent, in this order: `update_agent`, `interrupt`
-to end the running turn, then a message that starts the next turn on the
-new model and says so. A note, a budget and a deadline need no
-interrupt. A delegated agent starts with a copy of its parent's absolute
+to end the running turn, then Archon's note that starts the next turn on
+the new model and says so. A note, a budget and a deadline need no
+interrupt. A steer's note is two steps of its own after these, one to the
+stage's agent and one to the agents beneath it, so Archon's notice never
+goes under the operator's label; a refused model drops its notice, and the
+note still goes. A delegated agent starts with a copy of its parent's absolute
 deadline and cap, so a deadline or budget patch on the stage's agent also
 raises every live agent beneath it whose own is lower, and never lowers
 one: in one `update_agent` with `subtree` when Aether lists the
@@ -1966,7 +1969,10 @@ stage are created as before, a fresh agent per attempt.
   Archon's note (`send_note`), keyed by the stage run, gives it
   `sections::resume_message`: the findings, and how to hand in. The stage
   run is `running` with the same agent and no task. Notes steered in while
-  the agent was parked are added to the message.
+  the agent was parked (`KeptAgent::notes`) follow, each keyed
+  `<stage run>:note:<n>`: an operator's as their relayed message, any other
+  as Archon's note. As the attempt turns `running` the last of them becomes
+  the message it settles on (`resume::told`).
 - **Settled.** The agent's task settled with its first attempt, so a
   resumed attempt settles on the turn in which the agent took the message.
   `AgentBackend::resumed_outcome` reads the agent's own events: the

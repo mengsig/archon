@@ -9,7 +9,7 @@ const RELAYS: &[(&str, &str)] = &[
     ("supervisor.rs", "the operator's chat to the orchestrator"),
     (
         "executor/steer/owed.rs",
-        "a steer note the operator wrote, labelled as relayed",
+        "a steer note the operator wrote, live or parked, labelled as relayed",
     ),
     (
         "design/delivery.rs",

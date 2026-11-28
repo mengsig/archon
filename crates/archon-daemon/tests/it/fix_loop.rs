@@ -973,23 +973,31 @@ async fn a_kept_agent_is_resumed_only_on_the_choice_it_runs_now() {
     }
 }
 
-/// A note steered in while the implementer waits parked is not sent to it
-/// then: it comes with the findings it is resumed with.
+/// Notes steered in while the implementer waits parked are not sent to it then:
+/// each follows the findings it is resumed with under its own key, the operator's
+/// as their relayed words and the orchestrator's as Archon's note, and the fix
+/// settles on what it says once it took the last of them.
 #[tokio::test]
-async fn a_note_steered_while_the_agent_is_parked_comes_with_the_findings() {
+async fn notes_steered_while_the_agent_is_parked_follow_the_findings_by_author() {
+    const THEIRS: &str = "Keep the greeting in English.";
     let h = harness().await;
     let (item, first) = implemented(&h, "noted mid-review").await;
     let implementer = agent(&first);
     let reviewer = agent(&running(&h, "review").await);
-    let note = Steer {
-        note: Some(NOTE.into()),
+    let note = |text: &str| Steer {
+        note: Some(text.into()),
         ..Steer::default()
     };
-    steer(&h, &item, note).await;
+    steer(&h, &item, note(NOTE)).await;
+    let by_orchestrator = Request::SteerItem {
+        item: item.id.clone(),
+        steer: note(THEIRS),
+    };
+    h.orchestrator(by_orchestrator).await.expect("steered");
     let told: Vec<AetherAgentId> = h.backend.messages().into_iter().map(|m| m.0).collect();
     assert_eq!(
         told,
-        [reviewer],
+        [reviewer.clone(), reviewer],
         "only the agent working now is told at once"
     );
 
@@ -997,7 +1005,40 @@ async fn a_note_steered_while_the_agent_is_parked_comes_with_the_findings() {
     assert_eq!(agent(&fix), implementer, "the kept agent takes the fix");
     let resumed = h.backend.resumed_with(&fix);
     assert!(resumed.contains(FINDINGS), "{resumed}");
-    assert!(resumed.contains(NOTE), "{resumed}");
+    assert!(
+        !resumed.contains(NOTE) && !resumed.contains(THEIRS),
+        "{resumed}"
+    );
+    let to_implementer = |sent: Vec<(AetherAgentId, String)>| -> Vec<String> {
+        let sent = sent.into_iter().filter(|(to, _)| *to == implementer);
+        sent.map(|(_, text)| text).collect()
+    };
+    let relayed = to_implementer(h.backend.relayed());
+    assert_eq!(relayed.len(), 1, "{relayed:?}");
+    assert!(
+        relayed[0].starts_with("Archon relays the operator's steer:") && relayed[0].contains(NOTE),
+        "{relayed:?}"
+    );
+    let notes = to_implementer(h.backend.notes());
+    let at = notes.iter().position(|text| *text == resumed);
+    let after = &notes[at.expect("the findings go as Archon's note") + 1..];
+    assert_eq!(after.len(), 1, "the orchestrator's note follows: {notes:?}");
+    assert!(
+        after[0].starts_with("Archon steer from the orchestrator:") && after[0].contains(THEIRS),
+        "{notes:?}"
+    );
+    let spawn = h.kv(&format!("spawn_request:{}", fix.id)).await;
+    let spawn: serde_json::Value = serde_json::from_str(&spawn.expect("stored")).unwrap();
+    assert_eq!(
+        spawn["resume"]["message"], after[0],
+        "it settles on the last note"
+    );
+    assert!(spawn["resume"].get("notes").is_none(), "{spawn}");
+
+    answers(&h, &fix, "kept the greeting in English").await;
+    let stages = h.stages(&item.id).await;
+    let fixed = stages.iter().find(|s| s.id == fix.id).expect("the fix");
+    assert_eq!(fixed.state, StageState::Completed);
 }
 
 /// A resumed attempt settles on its turn's last word, so a steer leaves the

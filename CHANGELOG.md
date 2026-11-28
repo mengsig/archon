@@ -44,7 +44,11 @@ restart aetherd.
   clarification assumption, refusal echo, initiative contract and
   orchestrator steers go as Archon's own note. Only the operator's words keep
   the label: an operator's steer note, now headed "Archon relays the
-  operator's steer", a design note and chat to the orchestrator. Design
+  operator's steer", a design note and chat to the orchestrator. A steer's
+  model notice goes as Archon's note apart from the note beside it, and the
+  notes steered in while a kept agent was parked follow its resume note each
+  under its own key, as its author's; a refused model is reported as such,
+  never as a steer that did not arrive. Design
   notices Archon writes itself (preview unreachable, finish, undo) go as its
   note too, and a delivery an earlier archond already sent as a message
   under the same key counts as sent after the upgrade. A design delivery or

@@ -49,7 +49,7 @@ pub(super) struct Delivery {
     pub note: RefusedNote,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helpers: Option<String>,
-    /// The text carries the operator's own note, so it goes as their relayed
+    /// The text is the operator's own note alone, so it goes as their relayed
     /// message; otherwise as Archon's note, as is a step owed before this was kept.
     pub relay: bool,
 }
@@ -61,7 +61,8 @@ pub(super) enum RefusedNote {
     /// A step owed before notes were split from `lead`: `lead` is told as before.
     #[default]
     Lead,
-    /// The operator's note alone, or nothing.
+    /// The steer's note alone, or nothing: a step owed since notes are steps of
+    /// their own tells nothing, its model notice being the only text it has.
     Note(Option<String>),
 }
 
@@ -267,7 +268,7 @@ async fn make(
             return Ok(false);
         }
         Err(error) if error.is_store() => return Err(error),
-        Err(refusal) => return refused(ctx, stage, &refusal, &[]).await.map(|()| true),
+        Err(refusal) => return refused(ctx, stage, &refusal, None).await.map(|()| true),
     };
     assert!(
         refused_model.is_none() || delivery.choice.is_some(),
@@ -278,7 +279,7 @@ async fn make(
     }
     if let Some(refusal) = refused_model {
         let arrived = arrived(delivery, lead.is_some());
-        refused(ctx, stage, &refusal, &arrived).await?;
+        refused(ctx, stage, &refusal, Some(&arrived)).await?;
     }
     Ok(true)
 }
@@ -532,24 +533,29 @@ fn arrived(delivery: &Delivery, told: bool) -> Vec<&'static str> {
         .collect()
 }
 
-/// Say on the item that Aether refused a steer for a running agent, naming what
-/// of it `arrived` all the same; what it stored applies to the stage's next agents.
+/// Say on the item that Aether refused a steer step for a running agent: the whole
+/// step, or with `arrived` its model alone, naming what of the step reached the
+/// agent all the same. What the steer stored applies to the stage's next agents.
 async fn refused(
     ctx: &DaemonContext,
     stage: &StageRun,
     refusal: &ArchonError,
-    arrived: &[&str],
+    arrived: Option<&[&str]>,
 ) -> Result<(), ArchonError> {
     tracing::warn!(stage = %stage.id, %refusal, "Aether refused a steer for a running agent");
     let run = ctx.store.lock().await.run(&stage.run)?;
     assert_eq!(run.id, stage.run, "the store returns the run asked for");
     let (stage_id, attempt) = (&stage.stage_id, stage.attempt);
     let text = match arrived {
-        [] => format!(
+        None => format!(
             "A steer did not reach the running agent of stage `{stage_id}` (attempt {attempt}): \
              {refusal}. What it stored applies to the stage's next agents."
         ),
-        parts => format!(
+        Some([]) => format!(
+            "A steer's model was refused for the running agent of stage `{stage_id}` (attempt \
+             {attempt}): {refusal}. The model it stored applies to the stage's next agents."
+        ),
+        Some(parts) => format!(
             "A steer's model was refused for the running agent of stage `{stage_id}` (attempt \
              {attempt}): {refusal}. Its {} reached the agent; the model it stored applies to \
              the stage's next agents.",
@@ -568,7 +574,7 @@ async fn refused(
 
 /// Only the operator's relayed words go as a message, which Aether labels an
 /// authenticated operator instruction; Archon's own text goes as its note.
-async fn tell(
+pub(in crate::executor) async fn tell(
     ctx: &DaemonContext,
     to: &AetherAgentId,
     text: &str,

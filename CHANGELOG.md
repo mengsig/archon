@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- A structured `pass` whose summary says its blocking findings are fixed,
+  resolved, closed or verified fixed (`Verdict: PASS (risk high). All five
+  blocking findings are verified fixed`) is read as a pass, not re-asked as a
+  disputed one. A blocker still open, or a `FAIL` line, still disputes it.
+
 ## 1.6.7
 
 Released 2026-11-28.
@@ -60,10 +67,6 @@ Antigravity (`agy`) engine. Update Aether first with
 
 ### Fixed
 
-- A structured `pass` whose summary says its blocking findings are fixed,
-  resolved, closed or verified fixed (`Verdict: PASS (risk high). All five
-  blocking findings are verified fixed`) is read as a pass, not re-asked as a
-  disputed one. A blocker still open, or a `FAIL` line, still disputes it.
 - Tearing down a design session's Compose stack removes only what belongs to
   the run. It takes the item's own project `archon-<item>` down with plain
   `docker compose down --remove-orphans` from the files it started from; when

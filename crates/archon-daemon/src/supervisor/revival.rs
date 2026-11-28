@@ -108,7 +108,11 @@ pub fn pause_after(revivals: u32) -> Duration {
 }
 
 pub(super) async fn load(ctx: &DaemonContext) -> Result<Backoff, ArchonError> {
-    let raw = ctx.store.lock().await.kv_get(BACKOFF_KEY)?;
+    read(&*ctx.store.lock().await)
+}
+
+fn read(store: &Store) -> Result<Backoff, ArchonError> {
+    let raw = store.kv_get(BACKOFF_KEY)?;
     let Some(raw) = raw.filter(|v| !v.is_empty()) else {
         return Ok(Backoff::default());
     };
@@ -220,8 +224,18 @@ pub(super) async fn keeps_failing(
         "The orchestrator stopped {} times in a row{cause}. Archon keeps reviving it, waiting longer each time and then every {most} minutes. Its news is held until it recovers; item outcomes still show here. {fix}",
         backoff.revivals
     );
-    feed::notify(ctx, NotificationKind::Blocker, text, None, None).await?;
-    save(ctx, &backoff.told()).await
+    // The streak may have moved on while Aether was asked: it is told only as it still stands.
+    let mut store = ctx.store.lock().await;
+    if read(&store)? != backoff {
+        tracing::info!("the streak changed before its blocker went out; not posted");
+        return Ok(());
+    }
+    let told = serde_json::to_string(&backoff.told())?;
+    let entry = crate::executor::notification(NotificationKind::Blocker, &text, None, None);
+    let item = store.append_feed_with_kv(entry, archon_core::now(), &[(BACKOFF_KEY, &told)])?;
+    drop(store);
+    feed::publish(ctx, vec![item]);
+    Ok(())
 }
 
 /// Why `provider` is not logged in, as Aether's `auth_status` says, in

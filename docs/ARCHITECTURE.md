@@ -2211,8 +2211,10 @@ counted from the outage's start. A slot's agent is woken so without limit,
 paced by the probes, and also after a deadline wake: the item waits, never
 fails. An engine's error text may hold a secret, so it is classified in
 memory and never shown or logged: alerts, logs, `status` and retry notes
-carry only fixed words (the cause, `provider_auth`, a model error class or
-`unclassified`).
+carry only fixed words (the cause, `provider_auth`, a model error class
+such as `RateLimit:`, a full disk or `unclassified`), which still say what
+retry the failure takes. A streak's or refresh's owed alert is written with
+its record as told, only while that record is still the latest.
 `archon status` and
 `queue_status` show each held engine. The holds are kept in
 `kv.engine_login_holds`, so a restart holds the same engines again, with no

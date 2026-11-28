@@ -244,8 +244,10 @@ async fn agent_died(
         return Ok(());
     }
     let outcome = match &event.kind {
-        // A refused login waits on its engine, at the deadline too: it is no end of the agent's.
-        EventKind::AgentFailed { error } if is_login_failure(error) => agent_failed(error, None),
+        // Aether's own refused login waits on its engine, at the deadline too; an agent's words do not.
+        EventKind::AgentFailed { error } if aether_refused_login(error) => {
+            agent_failed(error, None)
+        }
         EventKind::AgentFailed { .. } if failed_past_deadline(ctx, &stage, event.at).await? => {
             tracing::info!(stage = %stage.id, at = %event.at, "agent failed at its deadline; timed out");
             return executor::stage_deadline_stopped(ctx, agent).await;
@@ -299,6 +301,14 @@ async fn failed_past_deadline(
     Ok(deadline.is_some_and(|deadline| at >= deadline))
 }
 
+/// Whether `error` is Aether's exact wording of a refused login (see `refused_login`).
+fn aether_refused_login(error: &str) -> bool {
+    refused_login(AuthSignal::Failure {
+        error,
+        structured: None,
+    })
+}
+
 /// The outcome of a stage agent Aether failed with `error` (and `status`):
 /// read in memory, then an engine's words are kept only as fixed words that
 /// still say what retry it takes (a refused login, a full disk, a class).
@@ -307,12 +317,9 @@ fn agent_failed(error: &str, status: Option<&Value>) -> StageOutcome {
         error,
         structured: status,
     };
-    let error = if is_login_failure(error) || refused_login(signal) {
-        archon_core::engine_login::LOGIN_REFUSED.to_owned()
-    } else if crate::disk::is_disk_full(error) {
-        "the engine failed: no space left on device".to_owned()
-    } else {
-        archon_core::engine_login::engine_safe(error)
+    let error = match is_login_failure(error) || refused_login(signal) {
+        true => archon_core::engine_login::LOGIN_REFUSED.to_owned(),
+        false => archon_core::engine_login::engine_safe(error),
     };
     assert!(!error.is_empty(), "a failure says what failed");
     StageOutcome::Failed { error, infra: true }

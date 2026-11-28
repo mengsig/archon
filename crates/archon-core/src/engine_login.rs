@@ -119,6 +119,8 @@ pub const LOGIN_REFUSED: &str = "provider_auth: the engine refused its login";
 pub enum EngineErrorClass {
     /// The engine refused its login (see [`LOGIN_REFUSED`]).
     Login,
+    /// The disk the engine wrote to is full (see [`DISK_FULL_WORDS`]).
+    DiskFull,
     /// One of Aether's model error classes, as `RateLimit`.
     Model(&'static str),
     /// Any other engine failure.
@@ -126,15 +128,35 @@ pub enum EngineErrorClass {
 }
 
 impl EngineErrorClass {
-    /// The fixed words shown for this class.
+    /// The fixed words shown for this class. They keep what the retry reads:
+    /// a disk-full marker, or the class as Aether words it (`RateLimit:`).
     pub fn describe(self) -> String {
         match self {
             Self::Login => LOGIN_REFUSED.to_owned(),
-            Self::Model(class) => format!("the engine failed with model error class {class}"),
+            Self::DiskFull => "the engine failed: no space left on device".to_owned(),
+            Self::Model(class) => {
+                format!("the engine failed with {class}: (its words are not shown)")
+            }
             Self::Unclassified => "the engine failed (unclassified)".to_owned(),
         }
     }
 }
+
+/// What a full disk says (`ENOSPC`, `SQLITE_FULL`), as the daemon's disk check reads it.
+const DISK_FULL_WORDS: [&str; 4] = [
+    "no space left on device",
+    "enospc",
+    "database or disk is full",
+    "diskfull",
+];
+
+/// Model error classes a message without one names in prose, as a native
+/// engine's `API Error: 529 Overloaded` does.
+const PROSE_CLASSES: [(&str, &str); 3] = [
+    ("overloaded", "Overloaded"),
+    ("rate limit", "RateLimit"),
+    ("usage limit", "UsageLimit"),
+];
 
 /// The class of `text` when it carries an engine's words; `None` for text
 /// with none, as Aether's own `agent agt_1 is not failed`. Only Aether's exact
@@ -151,19 +173,33 @@ pub fn classify(text: &str) -> Option<EngineErrorClass> {
         .iter()
         .find_map(|code| text.strip_prefix(code)?.strip_prefix(": "))
         .unwrap_or(text);
-    let class = match engine_detail(body) {
-        Some((class, message)) if class == Some("Auth") || says_login_refused(message) => {
-            EngineErrorClass::Login
-        }
-        Some((Some(class), _)) => MODEL_ERROR_CLASSES
-            .iter()
-            .find(|known| **known == class)
-            .map_or(EngineErrorClass::Unclassified, |known| {
-                EngineErrorClass::Model(known)
-            }),
-        _ => EngineErrorClass::Unclassified,
+    let detail = engine_detail(body);
+    if let Some((class, message)) = detail
+        && (class == Some("Auth") || says_login_refused(message))
+    {
+        return Some(EngineErrorClass::Login);
+    }
+    let lower = body.to_ascii_lowercase();
+    if DISK_FULL_WORDS.iter().any(|word| lower.contains(word)) {
+        return Some(EngineErrorClass::DiskFull);
+    }
+    let named = match detail {
+        Some((Some(class), _)) => MODEL_ERROR_CLASSES.iter().find(|known| **known == class),
+        _ => None,
     };
-    Some(class)
+    let prose = || {
+        PROSE_CLASSES
+            .iter()
+            .find(|(word, _)| lower.contains(word))
+            .map(|(_, class)| class)
+    };
+    Some(
+        named
+            .or_else(prose)
+            .map_or(EngineErrorClass::Unclassified, |class| {
+                EngineErrorClass::Model(class)
+            }),
+    )
 }
 
 /// [`classify`]'s fixed words for `text`, which may carry an engine's: a
@@ -689,10 +725,38 @@ mod tests {
                 "tests: claude-code failed: x",
                 Some(EngineErrorClass::Unclassified),
             ),
+            (
+                "model error from p/m: Unknown: write: No space left on device",
+                Some(EngineErrorClass::DiskFull),
+            ),
+            (
+                "claude-code failed: API Error: 529 Overloaded",
+                Some(EngineErrorClass::Model("Overloaded")),
+            ),
             ("agent agt_1 is not failed", None),
         ];
         for (text, class) in table {
             assert_eq!(classify(text), class, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_fixed_words_keep_what_the_retry_reads() {
+        let table = [
+            ("model error from p/m: RateLimit: hunter2", "ratelimit:"),
+            ("model error from p/m: UsageLimit: hunter2", "usagelimit:"),
+            (
+                "model error from p/m: no space left on device hunter2",
+                "no space left on device",
+            ),
+        ];
+        for (text, marker) in table {
+            let StageOutcome::Failed { error, infra } = task_failed(text, None) else {
+                panic!("a failure stays one");
+            };
+            assert!(!infra && !error.contains("hunter2"), "{error}");
+            assert!(error.to_ascii_lowercase().contains(marker), "{error}");
+            assert!(!is_login_failure(&error), "{error}");
         }
     }
 

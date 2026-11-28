@@ -2517,3 +2517,57 @@ async fn legacy_streak_records_are_announced_once_at_start() {
         "{notes:?}"
     );
 }
+
+/// A streak that resets while its owed alert asks Aether about the login
+/// (a healthy turn ended meanwhile) is not told, nor brought back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streak_reset_while_its_owed_alert_is_written_is_not_brought_back() {
+    let harness = Harness::new().await;
+    harness.connect().await;
+    let backoff = r#"{"revivals":3,"last":"2026-11-28T00:00:00Z"}"#;
+    harness.set_kv("orchestrator_backoff", backoff).await;
+    let ctx = harness.ctx.clone();
+    let logins = json!([{"provider": "claude-code", "configured": true, "program": "claude"}]);
+    let responder: fake::Responder = Arc::new(move |_| {
+        // The ask holds no store lock, so the reset lands before its answer.
+        let mut store = ctx
+            .store
+            .try_lock()
+            .expect("the store is free during the ask");
+        store.kv_set("orchestrator_backoff", "").unwrap();
+        Scripted::reply("auth", logins.clone())
+    });
+    harness.fake.set_responder("auth_status", responder);
+
+    supervisor::announce_owed(&harness.ctx).await.unwrap();
+    assert_eq!(harness.fake.received_named("auth_status").len(), 1);
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert!(blockers.is_empty(), "{blockers:?}");
+    assert_eq!(harness.kv("orchestrator_backoff").await, None, "kept reset");
+}
+
+/// A refresh whose latest refusal was held on its engine's login owes no
+/// alert at a restart: its hold announced it.
+#[tokio::test]
+async fn a_held_refresh_failure_is_not_announced_at_start() {
+    let harness = Harness::new().await;
+    let refresh = json!({
+        "generation": 1, "tries": 3, "at": "2026-11-28T00:00:00Z",
+        "error": "provider_auth: the engine refused its login", "held": true,
+    });
+    let raw = refresh.to_string();
+    harness.set_kv("orchestrator_refresh_tried", &raw).await;
+
+    supervisor::announce_owed(&harness.ctx).await.unwrap();
+    let notes = harness.system_notes().await;
+    assert!(
+        notes.iter().all(|n| !n.contains("failed 3 times")),
+        "{notes:?}"
+    );
+    let kept = harness.kv("orchestrator_refresh_tried").await;
+    assert_eq!(
+        kept,
+        Some(raw),
+        "kept untold: a later unheld failure still owes it"
+    );
+}

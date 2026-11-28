@@ -492,12 +492,15 @@ async fn a_patch_aether_refuses_is_reported_and_kept_for_the_next_agents() {
         "no turn ends for a refused patch"
     );
     let feed = h.notices(NotificationKind::Progress).await;
-    let told = feed
-        .iter()
-        .find(|n| n.contains("did not reach the running agent"));
+    let told = feed.iter().find(|n| n.contains("model was refused"));
     assert!(
-        told.is_some_and(|n| n.contains("model not allowed here")),
+        told.is_some_and(|n| n.contains("model not allowed here")
+            && n.contains("applies to the stage's next agents")),
         "{feed:?}"
+    );
+    assert!(
+        !feed.iter().any(|n| n.contains("did not reach")),
+        "a refused model is not reported as a steer that did not arrive: {feed:?}"
     );
     assert_eq!(h.kv(&format!("steer_owed:{}", working.id)).await, None);
     assert_eq!(running(&h, "implement").await[0].id, working.id);

@@ -1152,3 +1152,83 @@ async fn archon_teardown_cancels_the_orchestrator_only_after_archond_exits() {
     assert_eq!(cancels.len(), 1);
     assert_eq!(cancels[0]["agent"], "agt_orch");
 }
+
+mod limit {
+    use super::*;
+    use crate::arms::archon::limit::{
+        ArchonLimit, DEADLINE_PROTOCOL, HANDOFF_MARGIN, deadline_at, deadline_offset,
+        handoff_margin, limit_request, supports_deadline,
+    };
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn the_deadline_falls_the_margin_before_the_kill() {
+        assert_eq!(handoff_margin(HOUR), HANDOFF_MARGIN);
+        assert_eq!(deadline_offset(HOUR), HOUR - HANDOFF_MARGIN);
+        let start = archon_core::now();
+        let at = deadline_at(start, HOUR);
+        assert_eq!((at - start).num_seconds(), 3600 - 120);
+    }
+
+    #[test]
+    fn a_short_limit_keeps_a_deadline_ahead_of_its_start() {
+        let short = Duration::from_secs(60);
+        assert_eq!(handoff_margin(short), Duration::from_secs(15));
+        assert_eq!(deadline_offset(short), Duration::from_secs(45));
+    }
+
+    #[test]
+    fn the_record_says_what_was_passed() {
+        let passed = ArchonLimit::for_daemon(DEADLINE_PROTOCOL, HOUR);
+        assert_eq!(
+            passed,
+            ArchonLimit {
+                passed: true,
+                deadline_secs: Some(3480),
+                protocol: DEADLINE_PROTOCOL,
+            }
+        );
+    }
+
+    #[test]
+    fn a_release_without_the_option_gets_nothing_and_says_so() {
+        assert!(!supports_deadline(DEADLINE_PROTOCOL - 1));
+        let old = ArchonLimit::for_daemon(DEADLINE_PROTOCOL - 1, HOUR);
+        assert_eq!(
+            old,
+            ArchonLimit {
+                passed: false,
+                deadline_secs: None,
+                protocol: DEADLINE_PROTOCOL - 1,
+            }
+        );
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(json.get("deadline_secs").is_none());
+    }
+
+    #[test]
+    fn an_unbounded_live_item_gets_the_deadline_as_an_update() {
+        let live = item(QueueState::Queued, None, 0);
+        let deadline = archon_core::now() + chrono::Duration::hours(1);
+        let Some(Request::UpdateItem { item, patch }) = limit_request(&live, deadline) else {
+            panic!("an unbounded item is updated");
+        };
+        assert_eq!(item, live.id);
+        assert_eq!(patch.deadline, Some(deadline));
+        assert!(patch.title.is_none() && patch.priority.is_none());
+    }
+
+    #[test]
+    fn items_already_bounded_or_finished_are_left_alone() {
+        let deadline = archon_core::now() + chrono::Duration::hours(1);
+        let mut earlier = item(QueueState::Queued, None, 0);
+        earlier.deadline = Some(deadline - chrono::Duration::minutes(5));
+        assert!(limit_request(&earlier, deadline).is_none());
+        let mut later = item(QueueState::Queued, None, 0);
+        later.deadline = Some(deadline + chrono::Duration::minutes(5));
+        assert!(limit_request(&later, deadline).is_some());
+        let done = item(QueueState::Cancelled { reason: None }, None, 0);
+        assert!(limit_request(&done, deadline).is_none());
+    }
+}

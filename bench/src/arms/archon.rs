@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub mod limit;
 mod replies;
 mod tracker;
 
@@ -30,6 +31,7 @@ use archon_core::protocol::{ClientKind, ItemDetail, ItemQuery, Reply, RepoAdd, R
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
 use archon_core::run::PipelineRun;
+use limit::{ArchonLimit, deadline_at, limit_request};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -287,6 +289,10 @@ async fn session(input: &TrialInput<'_>, client: &ArchonClient) -> anyhow::Resul
     let aether_socket = &input.settings.private_sockets()?.aether;
     let mut replies = ReplyLog::start(client, aether_socket).await?;
     let started = Instant::now();
+    let limit = ArchonLimit::for_daemon(client.welcome().protocol_version, input.timeout);
+    let deadline = limit
+        .passed
+        .then(|| deadline_at(archon_core::now(), input.timeout));
     client
         .request(Request::Say {
             command_id: None,
@@ -295,8 +301,15 @@ async fn session(input: &TrialInput<'_>, client: &ArchonClient) -> anyhow::Resul
         })
         .await
         .context("sending the prompt with Say")?;
-    let (timed_out, finished) =
-        wait_until_settled(client, baseline, &mut replies, aether_socket, input.timeout).await?;
+    let (timed_out, finished) = wait_until_settled(
+        client,
+        baseline,
+        &mut replies,
+        aether_socket,
+        input.timeout,
+        deadline,
+    )
+    .await?;
     let wall_secs = finished.duration_since(started).as_secs_f64();
     let feed = feed_after(client, baseline).await?;
     let current = orchestrator_agent(client).await?;
@@ -315,6 +328,7 @@ async fn session(input: &TrialInput<'_>, client: &ArchonClient) -> anyhow::Resul
         setup_secs: Some(setup_secs),
         timed_out,
         error: None,
+        archon_limit: Some(limit),
         source: ResultSource::Branches(result_branches(&details, &repos)),
         timeout_source: timed_out
             .then(|| {
@@ -411,11 +425,15 @@ async fn wait_until_settled(
     replies: &mut ReplyLog,
     aether_socket: &Path,
     timeout: Duration,
+    item_deadline: Option<Timestamp>,
 ) -> anyhow::Result<(bool, Instant)> {
     let deadline = Instant::now() + timeout;
     let mut settle = Settle::default();
     loop {
         let observed = observe(client, baseline, replies, aether_socket).await?;
+        if let Some(limit) = item_deadline {
+            bound_items(client, &observed.items, limit).await?;
+        }
         if settle.update(&observed, Instant::now()) {
             let quiet_since = settle.quiet_since().expect("settled means quiet");
             return Ok((false, quiet_since));
@@ -434,6 +452,28 @@ async fn wait_until_settled(
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+}
+
+/// Tell the daemon the trial's limit for every item it does not bound yet;
+/// stages spawned from then on are stopped by it and told it.
+async fn bound_items(
+    client: &ArchonClient,
+    items: &[QueueItem],
+    deadline: Timestamp,
+) -> anyhow::Result<()> {
+    // The daemon refuses a deadline that has passed; by then every item already holds it.
+    if deadline <= archon_core::now() {
+        return Ok(());
+    }
+    for request in items.iter().filter_map(|i| limit_request(i, deadline)) {
+        match client.request(request).await {
+            Ok(_) => {}
+            // The item settled between the look and the update.
+            Err(ArchonError::InvalidTransition(_)) => {}
+            Err(e) => return Err(e).context("passing the trial limit as an item deadline"),
+        }
+    }
+    Ok(())
 }
 
 /// One look at the fleet.

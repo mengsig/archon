@@ -46,6 +46,14 @@ Every arm gets the same prompt, effort and time limit (the task's
 with tool permission prompts bypassed. `archon`, `aether` and `claude` use the same model.
 `archon` and `aether` run on the same Aether daemon.
 
+What each arm is told about the limit: the prompt never states it. Only `archon`
+is also given it as an item `deadline` (daemon protocol 27), set on every item
+the orchestrator queues, two minutes (at most a quarter of the limit) before the
+bench's kill so hand-off can finish; its stage agents then see it in their
+contract. `aether`, `claude` and `codex` get no limit and are only killed at it.
+A daemon older than protocol 27 gets nothing; `archon_limit` in `results.jsonl`
+records `passed`, the deadline's offset and the protocol.
+
 Live test and benchmark runs use `claude-code/claude-haiku-5-5` or
 `codex/gpt-6-luna` under the operator's model rule. Plain `run` defaults to
 Haiku for `archon`, `aether` and `claude`, and Luna for `codex`; these defaults

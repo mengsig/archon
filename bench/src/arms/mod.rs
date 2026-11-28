@@ -116,6 +116,8 @@ pub struct ArmOutcome {
     /// Only when `timed_out`: `source` plus the last committed branch of each
     /// timed-out item, graded separately and never as the verdict.
     pub timeout_source: Option<ResultSource>,
+    /// Archon only: whether the trial limit reached the daemon as an item deadline.
+    pub archon_limit: Option<archon::limit::ArchonLimit>,
 }
 
 impl ArmOutcome {
@@ -131,6 +133,7 @@ impl ArmOutcome {
             error: Some(error),
             source,
             timeout_source: None,
+            archon_limit: None,
         }
     }
 }

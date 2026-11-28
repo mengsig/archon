@@ -1785,7 +1785,7 @@ async fn a_refused_model_step_owed_before_split_notes_tells_its_lead_message() {
 
     h.dispatch().await;
     let told = (agent(&working), format!("{UNKNOWN_PROVENANCE} {LEAD}"));
-    assert_eq!(h.backend.messages(), [told.clone()]);
+    assert_eq!(h.backend.messages(), std::slice::from_ref(&told));
     assert_eq!(h.backend.notes(), [told], "never the operator's");
     assert!(h.backend.relayed().is_empty(), "{:?}", h.backend.relayed());
     assert_eq!(h.backend.interrupts(), [agent(&working)]);

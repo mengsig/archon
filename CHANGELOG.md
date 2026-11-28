@@ -44,7 +44,10 @@ restart aetherd.
   clarification assumption, refusal echo, initiative contract and
   orchestrator steers go as Archon's own note. Only the operator's words keep
   the label: an operator's steer note, now headed "Archon relays the
-  operator's steer", a design note and chat to the orchestrator.
+  operator's steer", a design note and chat to the orchestrator. Design
+  notices Archon writes itself (preview unreachable, finish, undo) go as its
+  note too, and a delivery an earlier archond already sent as a message
+  under the same key counts as sent after the upgrade.
 
 ## 1.6.6
 

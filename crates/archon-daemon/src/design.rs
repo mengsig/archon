@@ -978,7 +978,7 @@ impl DesignService {
             let incident = archon_core::now().timestamp_millis();
             let key = format!("design:{session}:preview:{incident}");
             let text = "The registered preview server is unreachable. Check the server in this item’s worktree.".to_owned();
-            self.owe(ctx, &row, key, text, None).await?;
+            self.owe(ctx, &row, key, text, None, true).await?;
         }
         Ok(())
     }

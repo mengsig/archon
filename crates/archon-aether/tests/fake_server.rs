@@ -1141,6 +1141,50 @@ async fn the_backend_sends_a_note_as_archons_trigger_and_keeps_a_refusal() {
     );
 }
 
+/// An Archon before this one sent the same delivery as a message under the
+/// same key, and its acknowledgement was lost. Aether keeps the key and
+/// refuses the trigger: the message was this delivery, so nothing is resent
+/// and nothing is lost. Any other refusal still fails the note.
+#[tokio::test]
+async fn a_note_already_delivered_as_a_message_before_an_upgrade_counts_as_sent() {
+    use archon_core::ports::AgentBackend as _;
+    let (_dir, fake) = fake_aether().await;
+    let conflict = |key: &str, created: &str| {
+        Scripted::refuse(
+            "invalid_argument",
+            &format!(
+                "idempotency_key `{key}` already created a {created} on \
+                 2026-11-27T10:00:00Z; a different request needs a new key"
+            ),
+        )
+    };
+    fake.script("trigger", conflict("stg_1:deadline-warning", "message"));
+    fake.script("trigger", conflict("stg_1:record", "trigger"));
+    fake.script("trigger", conflict("another-key", "message"));
+    let backend = backend(&fake, any_model()).await;
+    let agent = AetherAgentId::parse(AGENT).unwrap();
+
+    backend
+        .send_note(&agent, "deadline soon", "stg_1:deadline-warning")
+        .await
+        .expect("the earlier message was this delivery");
+    let other_shape = backend.send_note(&agent, "record?", "stg_1:record").await;
+    assert!(
+        other_shape.is_err(),
+        "a trigger under the key is another note"
+    );
+    let other_key = backend.send_note(&agent, "record?", "stg_1:record").await;
+    assert!(
+        other_key.is_err(),
+        "a conflict on another key is not this one"
+    );
+    assert_eq!(fake.received_named("trigger").len(), 3);
+    assert!(
+        fake.received_named("send_message").is_empty(),
+        "never resent as a message"
+    );
+}
+
 #[tokio::test]
 async fn legacy_aether_receives_design_note_text_without_attachments() {
     let image = archon_core::attachment::ImageAttachment::encode(

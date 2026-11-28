@@ -35,6 +35,10 @@ pub(crate) struct Owed {
     /// Referenced notes' after pictures, attached after `asset`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more: Vec<DesignAssetId>,
+    /// Archon's own words, with no picture: sent as its note. Otherwise, and
+    /// for a delivery owed before this, the operator's words relayed as theirs.
+    #[serde(default)]
+    pub archon: bool,
 }
 
 /// The fence for untrusted text: longer than any run of backticks inside.
@@ -211,6 +215,24 @@ pub(super) fn rebind_owed(
     }
 }
 
+/// Only the operator's words go as a message, which Aether labels an
+/// authenticated operator instruction; Archon's notices go as its note.
+async fn deliver(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    owed: &Owed,
+    attachments: &[ImageAttachment],
+) -> Result<(), ArchonError> {
+    assert!(!owed.key.is_empty(), "a delivery is keyed");
+    if owed.archon {
+        assert!(attachments.is_empty(), "Archon's notice shows no picture");
+        return ctx.backend.send_note(agent, &owed.text, &owed.key).await;
+    }
+    ctx.backend
+        .send_message_with_attachments(agent, &owed.text, &owed.key, attachments)
+        .await
+}
+
 fn resume_finish(session: &DesignSession, key: String) -> Result<Owed, ArchonError> {
     assert_eq!(session.state, SessionState::Confirmed);
     assert!(!key.is_empty());
@@ -228,6 +250,7 @@ fn resume_finish(session: &DesignSession, key: String) -> Result<Owed, ArchonErr
         asset: None,
         item: session.item.clone(),
         more: Vec::new(),
+        archon: true,
     })
 }
 
@@ -273,6 +296,7 @@ fn resume_note(
             .flatten(),
         item: session.item.clone(),
         more,
+        archon: false,
     })
 }
 
@@ -322,6 +346,7 @@ impl DesignService {
         key: String,
         text: String,
         asset: Option<DesignAssetId>,
+        archon: bool,
     ) -> Result<(), ArchonError> {
         let lock = self.item_lock(&session.item);
         let _held = lock.lock().await;
@@ -330,7 +355,8 @@ impl DesignService {
             Ok(_) | Err(ArchonError::Design { .. }) => return Ok(()),
             Err(error) => return Err(error),
         };
-        self.owe_locked(ctx, &session, key, text, asset).await
+        self.owe_locked(ctx, &session, key, text, asset, archon)
+            .await
     }
 
     pub(super) async fn owe_locked(
@@ -340,7 +366,12 @@ impl DesignService {
         key: String,
         text: String,
         asset: Option<DesignAssetId>,
+        archon: bool,
     ) -> Result<(), ArchonError> {
+        assert!(
+            !archon || asset.is_none(),
+            "Archon's notice shows no picture"
+        );
         {
             let mut store = ctx.store.lock().await;
             let raw = queued_payload(
@@ -352,6 +383,7 @@ impl DesignService {
                     asset,
                     item: session.item.clone(),
                     more: Vec::new(),
+                    archon,
                 },
             )?;
             store.kv_set(&keys::design_owed(&session.id), &raw)?;
@@ -395,11 +427,7 @@ impl DesignService {
             if !self.delivery_agent_is_current(ctx, session, &agent).await? {
                 break;
             }
-            match ctx
-                .backend
-                .send_message_with_attachments(&agent, &owed.text, &owed.key, &attachments)
-                .await
-            {
+            match deliver(ctx, &agent, &owed, &attachments).await {
                 Ok(()) => {
                     let mut store = ctx.store.lock().await;
                     let mut left = load_owed(&store, session)?;
@@ -600,6 +628,7 @@ impl DesignService {
                     asset,
                     item: note.item.clone(),
                     more,
+                    archon: false,
                 },
             )?;
             store.design_note_transition(

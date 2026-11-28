@@ -120,8 +120,14 @@ async fn advance_until(limit: Duration, mut done: impl AsyncFnMut() -> bool) -> 
     started.elapsed()
 }
 
+/// The quota reports `lead` got, each Archon's note, never a relayed message.
 fn told(h: &Harness, lead: &AetherAgentId) -> Vec<String> {
-    let messages = h.backend.messages().into_iter();
+    let relayed = h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, text)| !text.contains("quota")),
+        "{relayed:?}"
+    );
+    let messages = h.backend.notes().into_iter();
     messages
         .filter(|(to, text)| to == lead && text.contains("quota is spent"))
         .map(|(_, text)| text)
@@ -247,6 +253,14 @@ async fn a_replacement_completes_the_same_task_and_passes_the_gate() {
         Some(false)
     );
     assert!(h.backend.cancelled().is_empty());
+    let released = h.backend.notes();
+    assert!(
+        released
+            .iter()
+            .any(|(to, text)| *to == reviewer && text.starts_with("Archon switched your review")),
+        "the release is Archon's note: {released:?}"
+    );
+    assert!(h.backend.relayed().iter().all(|(to, _)| *to != reviewer));
     assert_review_passes(&h, &stage, &reviewer, ALTERNATE_MODEL).await;
     assert!(
         h.backend

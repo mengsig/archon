@@ -546,6 +546,7 @@ async fn an_unanswered_resume_is_repeated_under_its_key() {
     let calls = h.backend.message_calls();
     assert_eq!(calls, [fix.id.to_string(), fix.id.to_string()]);
     assert_eq!(h.backend.messages().len(), 1, "delivered once");
+    assert_eq!(h.backend.notes().len(), 1, "the findings are Archon's note");
     assert_eq!(h.backend.requests().len(), 2, "no fresh implementer");
 }
 
@@ -590,13 +591,14 @@ async fn a_resumed_attempt_that_says_failed_fails_its_stage() {
 /// The kept implementer ends its fix with `summary` and no ship record; it is
 /// asked once for the record, and that message is returned.
 async fn ends_without_its_record(h: &Harness, fix: &StageRun, summary: &str) -> String {
-    let before = h.backend.messages().len();
+    let before = h.backend.notes().len();
     h.backend
         .answer(&agent(fix), resumed_reply_outcome(summary));
     let ended = executor::turn_ended(&h.ctx, &agent(fix)).await;
     ended.expect("turn end");
     h.dispatch().await;
-    let messages = h.backend.messages();
+    // The record request is Archon's note, never a relayed operator message.
+    let messages = h.backend.notes();
     assert_eq!(messages.len(), before + 1, "asked once: {messages:?}");
     let (to, asked) = messages.last().cloned().expect("the request");
     assert_eq!(to, agent(fix));

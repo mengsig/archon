@@ -442,6 +442,7 @@ impl DesignService {
                     asset: None,
                     item: item.clone(),
                     more: Vec::new(),
+                    archon: false,
                 },
             )?;
             store.design_note_transition(
@@ -494,6 +495,7 @@ impl DesignService {
             key,
             format!("Drop {id}: discard your edits and report cancelled"),
             None,
+            false,
         )
         .await?;
         tracing::info!(note = id, %item, device = ?super::current_device_label(), "design: note dropped");
@@ -614,6 +616,7 @@ impl DesignService {
                 key,
                 format!("preview unreachable at {url}"),
                 None,
+                true,
             )
             .await?;
             return Ok(Reply::DesignAgent {
@@ -653,6 +656,7 @@ impl DesignService {
                     .flatten(),
                 item: note.item.clone(),
                 more,
+                archon: false,
             },
         )?;
         store.design_note_transition(

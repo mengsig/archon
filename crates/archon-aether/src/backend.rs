@@ -218,14 +218,36 @@ fn block_reason(agent: &Agent) -> Option<&str> {
     reason.get("block").and_then(serde_json::Value::as_str)
 }
 
-/// Whether Aether blocked `agent` for inspection: a tool call it started has
-/// no known outcome. Waiting changes nothing, so it is no hold.
-/// Archon's own note as a trigger payload: Aether labels a trigger with its
-/// source, never as an authenticated operator instruction.
-fn note_payload(note: &str) -> serde_json::Value {
-    serde_json::json!({ "note": note })
+/// Send Archon's own `note` as a trigger, which Aether labels with its source,
+/// never as an authenticated operator instruction. A refusal because an older
+/// archond already sent this delivery as a message under the key counts as sent.
+async fn trigger_note(
+    client: &AetherClient,
+    to: &AetherAgentId,
+    note: &str,
+    idempotency_key: &str,
+) -> Result<(), ArchonError> {
+    assert!(!note.trim().is_empty(), "a note says something");
+    assert!(!idempotency_key.is_empty(), "notes are always keyed");
+    let payload = serde_json::json!({ "note": note });
+    match client.trigger(to, payload, idempotency_key).await {
+        Err(ArchonError::Invalid(why)) if sent_as_message(&why, idempotency_key) => {
+            tracing::info!(%to, key = idempotency_key, "note already delivered as a message");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
+/// Whether Aether refused a submission because `key` already created a message.
+fn sent_as_message(refusal: &str, key: &str) -> bool {
+    refusal.contains(&format!(
+        "idempotency_key `{key}` already created a message "
+    ))
+}
+
+/// Whether Aether blocked `agent` for inspection: a tool call it started has
+/// no known outcome. Waiting changes nothing, so it is no hold.
 fn is_blocked_for_inspection(agent: &Agent) -> bool {
     block_reason(agent) == Some("inspection")
 }
@@ -941,7 +963,7 @@ impl AgentBackend for AetherBackend {
         let mut resumed = Vec::with_capacity(blocked.len());
         for agent in blocked {
             let key = format!("{idempotency_key}:{agent}");
-            client.trigger(&agent, note_payload(note), &key).await?;
+            trigger_note(&client, &agent, note, &key).await?;
             match client.resume(&agent).await {
                 Ok(()) => resumed.push(agent),
                 // Someone else may have resumed it since the tree was read.
@@ -1018,12 +1040,7 @@ impl AgentBackend for AetherBackend {
         note: &str,
         idempotency_key: &str,
     ) -> Result<(), ArchonError> {
-        assert!(!note.trim().is_empty(), "a note says something");
-        assert!(!idempotency_key.is_empty(), "notes are always keyed");
-        self.link
-            .client()?
-            .trigger(to, note_payload(note), idempotency_key)
-            .await
+        trigger_note(&*self.link.client()?, to, note, idempotency_key).await
     }
 
     /// Told first, so the note is in its inbox when the probe turn starts.
@@ -1037,9 +1054,7 @@ impl AgentBackend for AetherBackend {
         assert!(!idempotency_key.is_empty(), "the note is sent once");
         let client = self.link.client()?;
         let exhausted = |agent: &Agent| block_reason(agent) == Some("exhausted");
-        client
-            .trigger(to, note_payload(note), idempotency_key)
-            .await?;
+        trigger_note(&client, to, note, idempotency_key).await?;
         if !exhausted(&client.get_agent(to).await?) {
             return Ok(());
         }

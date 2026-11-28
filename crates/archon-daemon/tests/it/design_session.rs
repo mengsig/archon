@@ -117,9 +117,14 @@ async fn a_note_reaches_the_agent_once_and_settles_with_its_commit() {
         1,
         "one keyed delivery"
     );
-    let messages = f.h.backend.messages();
+    // The operator's words go relayed as theirs, saying whose they are.
+    let messages = f.h.backend.relayed();
     let text = &messages.last().unwrap().1;
     assert!(text.contains("D1") && text.contains("Make the save button green"));
+    assert!(
+        text.contains("Operator's words: \"Make the save button green\""),
+        "{text}"
+    );
 
     report(&f, "D1", AgentNoteStatus::Working, None, None)
         .await
@@ -2715,4 +2720,40 @@ async fn a_refused_release_after_an_accepted_press_tells_the_browser_input_was_l
     let calls = browser.calls.lock().unwrap();
     assert_eq!(calls.inputs_lost, 1 + refused);
     assert!(calls.inputs >= 1, "the press went to the browser");
+}
+
+/// Archon's own notice that the preview is unreachable holds no operator
+/// words, so it reaches the agent as Archon's note, never relayed as theirs.
+#[tokio::test]
+async fn a_preview_unreachable_notice_is_archons_note() {
+    let f = Fixture::with_preview(design_config()).await;
+    let patch = archon_queue::store::SessionPatch {
+        degraded: Some(true),
+        ..Default::default()
+    };
+    f.h.ctx
+        .store
+        .lock()
+        .await
+        .design_session_patch(&f.session, patch)
+        .unwrap();
+    let told = f
+        .operator(Request::DesignTellAgent {
+            session: f.session.clone(),
+        })
+        .await
+        .expect("told");
+    assert!(matches!(told, Reply::DesignAgent { .. }), "{told:?}");
+    let notes = f.h.backend.notes();
+    assert!(
+        notes
+            .iter()
+            .any(|(to, text)| *to == f.agent && text.starts_with("preview unreachable at")),
+        "{notes:?}"
+    );
+    assert!(
+        f.h.backend.relayed().is_empty(),
+        "{:?}",
+        f.h.backend.relayed()
+    );
 }

@@ -1834,7 +1834,8 @@ async fn a_second_refusal_fails_the_item_with_both_reasons() {
         "{error}"
     );
     let first = format!(
-        "The first refusal was: the review this pipeline declares is not on record: {TOO_FEW}"
+        "The first refusal was: the review this pipeline declares is not on record: \
+         `review.reviewers`: {TOO_FEW}"
     );
     assert!(error.contains(&first), "both reasons: {error}");
     let second = format!("{reviewer} failed");

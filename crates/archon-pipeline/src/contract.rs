@@ -80,7 +80,7 @@ pub fn instructions(
     if holds_verdict(stage, owed) {
         out.push_str(SUBMIT_VERDICT_RULE);
         if owed.requires_records() {
-            out.push_str("- Check your records with it before you complete. Fix and resubmit any refused record: the refusal names the field and what it takes. A malformed record gets 2 corrections per head, then the stage fails; a correction never changes the verdict. If asked to restate, keep `restating: true` on the corrected submission.\n");
+            out.push_str("- Check your records with it too. Fix and resubmit any refused record (a malformed one gets 2 corrections per head). If asked to restate, keep `restating: true` on the corrected submission.\n");
         }
     } else if owed.requires_records() {
         out.push_str(SUBMIT_RECORDS_RULE);
@@ -1356,10 +1356,8 @@ pub const RECORD_CORRECTIONS: u32 = 2;
 const SUBMIT_RECORDS_RULE: &str = "\
 \n## Record precheck\n\n\
 - Before you finish, call `mcp__archon__submit_verdict` with the `summary` and `structured` \
-you will finish with (skip it if you have no such tool): check your records this way before you \
-complete. Fix and resubmit any refused record: the refusal names the field and what it takes. \
-A malformed record gets 2 corrections per head, then the stage fails; a correction never changes \
-the verdict. Archon checks the final result again at settlement.\n";
+you will finish with (skip it if you have no such tool). Fix and resubmit any refused record \
+(a malformed one gets 2 corrections per head). Archon checks the final result again at settlement.\n";
 
 /// Where a strict stage's own `fail` leads, which its `on_fail` decides.
 fn strict_fail_route(stage: &StageSpec) -> String {

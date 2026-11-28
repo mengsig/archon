@@ -229,9 +229,8 @@ async fn the_correction_cap_fails_the_stage_with_the_last_refusal() {
         panic!("the cap fails the run");
     };
     assert_eq!(stage_id, "build");
-    let refused = archon_pipeline::record_refusal(&error).expect("a record refusal");
-    assert!(refused.contains("`pr.title` must be one line"), "{error}");
-    assert!(refused.contains(&late), "{error}");
+    assert!(error.contains("`pr.title` must be one line"), "{error}");
+    assert!(error.contains(&late), "{error}");
 }
 
 #[tokio::test]

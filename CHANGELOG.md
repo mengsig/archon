@@ -24,8 +24,8 @@
   is final, and the stage fails with it. A new commit starts over and still
   needs its review, and a correction never turns a refused record's `fail`
   into a pass, or its pass into a skip. Before, a refusal often gave no valid
-  shape and nothing bounded the attempts. The stage contract now says to
-  check records with `submit_verdict` before completing.
+  shape and nothing bounded the attempts. The stage contract states the
+  cap.
 - The stage contract tells agents to defer the full test suite only when an
   integration gate will test the final tree. Without one it says to run the
   configured full checks (within any operator or repository limit) and report

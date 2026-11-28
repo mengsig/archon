@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(check_rules(&Checks::default(), FastCheck::default()), "");
         let full_only = check_rules(&checks(None, Some("make ci")), FastCheck::default());
         assert!(
-            full_only.contains("checks your change affects"),
+            full_only.contains("focused checks for what your change affects"),
             "{full_only}"
         );
         assert!(full_only.contains("(`make ci`)"), "{full_only}");

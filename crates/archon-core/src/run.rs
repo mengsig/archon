@@ -2088,6 +2088,8 @@ mod tests {
             "Verdict: pass. The two blockers were resolved.",
             "Verdict: pass. Blocking finding closed in abcdef1.",
             "Verdict: pass. The blocker was fixed and nothing remains.",
+            "Verdict: pass. The blocker was fixed, nothing remains open.",
+            "Verdict: pass. The blocker was fixed. Tests pass.",
         ] {
             assert!(!Verdict::pass_disputed(summary, Some(&pass)), "{summary}");
             assert_eq!(Verdict::extract(summary, Some(&pass)), Verdict::Pass);
@@ -2111,6 +2113,12 @@ mod tests {
             "Verdict: PASS. The blocker was fixed and then not fixed.",
             "Verdict: PASS. The blocker remains open and was fixed.",
             "Verdict: PASS. The blocker is unresolved and fixed.",
+            "Verdict: PASS. The blocker was fixed, it remains open.",
+            "Verdict: PASS. It remains open, the blocker was fixed.",
+            "Verdict: PASS. The blocker was fixed and remains open in code that was fixed.",
+            "Verdict: PASS. The blocker was fixed. It remains open.",
+            "Verdict: PASS. The blocker was fixed. This is still open.",
+            "Verdict: PASS. The blocker was never fixed.",
         ] {
             assert!(Verdict::pass_disputed(summary, Some(&pass)), "{summary}");
             assert_ne!(Verdict::extract(summary, Some(&pass)), Verdict::Pass);

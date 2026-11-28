@@ -1790,14 +1790,25 @@ mod tests {
     #[test]
     fn a_structured_pass_whose_prose_reports_blockers_fixed_passes_the_gate() {
         let structured = json!({"verdict": "pass", "head": HEAD, "findings": []});
-        let fixed = "Verdict: PASS (risk high). All five blocking findings are verified fixed…";
-        let read = Verdict::read_result(fixed, Some(&structured));
-        assert!(read.as_ref().is_ok_and(|read| read.pass), "{read:?}");
+        for fixed in [
+            "Verdict: PASS (risk high). All five blocking findings are verified fixed…",
+            "Verdict: PASS. The blocker was fixed, nothing remains open.",
+        ] {
+            let read = Verdict::read_result(fixed, Some(&structured));
+            assert!(
+                read.as_ref().is_ok_and(|read| read.pass),
+                "{fixed}: {read:?}"
+            );
+        }
         for disputed in [
             "Verdict: PASS (risk high). Four blocking findings are fixed; one blocker remains.",
             "Verdict: FAIL. All five blocking findings are verified fixed.",
             "Verdict: PASS. The blocker was fixed and remains open.",
             "Verdict: PASS. The blocker remains open and was fixed.",
+            "Verdict: PASS. The blocker was fixed, it remains open.",
+            "Verdict: PASS. It remains open, the blocker was fixed.",
+            "Verdict: PASS. The blocker was fixed and remains open in code that was fixed.",
+            "Verdict: PASS. The blocker was fixed. It remains open.",
         ] {
             let read = Verdict::read_result(disputed, Some(&structured));
             assert!(read.is_err(), "{disputed}: {read:?}");

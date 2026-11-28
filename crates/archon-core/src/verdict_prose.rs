@@ -324,36 +324,85 @@ fn follows(rest: &[&str], verbs: &[&[&str]]) -> Option<usize> {
         .then_some(skipped + 1)
 }
 
-/// Where a clause ends, for [`settled_blockers`]: a blocker is closed only in its own clause.
-const CLAUSE_ENDS: [char; 11] = ['.', ';', ':', '!', '?', '—', '–', '(', ')', ',', '\n'];
+/// Where a sentence ends, for [`settled_blockers`]: a blocker's status is read in its sentence.
+const SENTENCE_ENDS: [char; 10] = ['.', ';', ':', '!', '?', '—', '–', '(', ')', '\n'];
 /// Words allowed between a blocker and the word that closes it (`findings are verified fixed`).
 const CLOSE_FILLERS: [&str; 17] = [
     "finding", "findings", "issue", "issues", "is", "are", "was", "were", "have", "has", "been",
     "now", "all", "each", "both", "also", "verified",
 ];
 const MAX_CLOSE_FILLERS: usize = 4;
+/// Words that say a blocker is not settled: any of them in its sentence keeps it open.
+const OPEN_STATUS: [&str; 11] = [
+    "remain",
+    "remains",
+    "persist",
+    "persists",
+    "still",
+    "open",
+    "present",
+    "unfixed",
+    "outstanding",
+    "unresolved",
+    "unaddressed",
+];
+/// Words that negate a status after them in their clause (`nothing remains`, `not fixed`);
+/// unlike [`DENIES`], no `non`, so `non-blocking nits fixed` is no negation.
+const NEGATES: [&str; 9] = [
+    "no", "none", "nothing", "zero", "0", "without", "neither", "not", "never",
+];
+/// Words by which a sentence refers back to the one before it (`It remains open`).
+const REFERS_BACK: [&str; 9] = [
+    "it", "its", "this", "that", "these", "those", "they", "blocker", "blockers",
+];
 
 /// For each word of `explanation`, split on non-alphanumerics as a pass's explanation
 /// is read, whether it names a blocker its own clause closes (`blockers were fixed`).
-/// A question (`Blocker fixed?`) closes nothing.
+/// Any open status in its sentence, or in a next sentence referring back, keeps it open.
 pub(crate) fn settled_blockers(explanation: &str) -> Vec<bool> {
+    let sentences: Vec<(Vec<Vec<String>>, bool)> = explanation
+        .split_inclusive(SENTENCE_ENDS)
+        .map(|sentence| {
+            let clauses = sentence.split_inclusive(',').map(lowered_words).collect();
+            (clauses, sentence.ends_with('?'))
+        })
+        .collect();
+    let spoken: Vec<&Vec<Vec<String>>> = sentences
+        .iter()
+        .map(|(clauses, _)| clauses)
+        .filter(|clauses| clauses.iter().any(|clause| !clause.is_empty()))
+        .collect();
     let mut settled = Vec::new();
-    for clause in explanation.split_inclusive(CLAUSE_ENDS) {
-        let asks = clause.ends_with('?');
-        let words: Vec<String> = clause
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
-            .collect();
-        let words = as_strs(&words);
-        settled.extend((0..words.len()).map(|at| !asks && closes(&words[at + 1..])));
+    let mut said = 0;
+    for (clauses, asks) in &sentences {
+        let words = clauses.iter().map(Vec::len).sum::<usize>();
+        said += usize::from(words > 0);
+        let reopened = spoken.get(said).is_some_and(|next| {
+            let refers = next
+                .iter()
+                .flatten()
+                .any(|w| REFERS_BACK.contains(&w.as_str()));
+            refers && says_open(next)
+        });
+        let open = *asks || reopened || says_open(clauses);
+        for clause in clauses {
+            let clause = as_strs(clause);
+            settled.extend((0..clause.len()).map(|at| !open && closes(&clause[at + 1..])));
+        }
     }
+    assert!(said == spoken.len(), "every spoken sentence is read");
     settled
+}
+
+fn lowered_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// Whether the words after a blocker close it: a [`CLOSED`] word or `closed`
 /// after at most [`MAX_CLOSE_FILLERS`] fillers. A bare `verified` or `confirmed` closes nothing.
-/// The clause's last status word decides: `fixed and remains open` stays open.
 fn closes(rest: &[&str]) -> bool {
     let skipped = rest
         .iter()
@@ -364,34 +413,31 @@ fn closes(rest: &[&str]) -> bool {
         skipped <= MAX_CLOSE_FILLERS.min(rest.len()),
         "fillers lie within the clause"
     );
-    if !rest.get(skipped).is_some_and(|word| is_closing(word)) {
-        return false;
-    }
-    let last_open = (skipped + 1..rest.len())
-        .rev()
-        .find_map(|at| status_open(rest[at], rest[at - 1]));
-    last_open != Some(true)
+    rest.get(skipped).is_some_and(|word| is_closing(word))
 }
 
 fn is_closing(word: &str) -> bool {
     CLOSED.contains(&word) || word == "closed"
 }
 
-/// Whether `word`, after `before`, says a blocker is open (`remains open`, `not fixed`)
-/// or closed (`fixed`, `nothing remaining`); `None` for a word that says neither.
-fn status_open(word: &str, before: &str) -> Option<bool> {
-    let open = REMAIN.contains(&word)
-        || LINGER.contains(&word)
-        || STILL.contains(&word)
-        || LISTING.contains(&word)
-        || word == "unresolved";
-    if !open && !is_closing(word) {
-        return None;
-    }
-    let negated = denies(before) || ["not", "never"].contains(&before);
-    assert!(
-        !(open && is_closing(word)),
-        "a status word is open or closed"
-    );
-    Some(open != negated)
+/// Whether a sentence's `clauses` say anything is open: an [`OPEN_STATUS`] word no
+/// [`NEGATES`] word before it in its clause negates, or a negated closing one (`not fixed`).
+/// A [`BREAKS`] word ends a negation: `nothing remains and it is open` is open.
+fn says_open(clauses: &[Vec<String>]) -> bool {
+    clauses.iter().any(|clause| {
+        let mut negated = false;
+        clause.iter().any(|word| {
+            let word = word.as_str();
+            if NEGATES.contains(&word) || BREAKS.contains(&word) {
+                negated = NEGATES.contains(&word);
+                return false;
+            }
+            let open = OPEN_STATUS.contains(&word);
+            assert!(
+                !(open && is_closing(word)),
+                "a status word is open or closed"
+            );
+            (open && !negated) || (is_closing(word) && negated)
+        })
+    })
 }

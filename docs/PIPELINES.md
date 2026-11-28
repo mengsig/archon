@@ -1082,7 +1082,8 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   A *malformed* record, one that rewriting alone can answer (no `structured`,
   a missing or invalid `commit`, `tree`, `pr.title` or `pr.body`, a review
   with no readable verdict, a skip without its `reason` or where none is
-  allowed, or a pass naming too few or too many reviewers), gets two
+  allowed, or a pass whose reviewer list is wrong in itself: too few or too
+  many, one named twice, or an id that is none of the agent's), gets two
   corrections at the same branch head. A third such refusal there is final:
   later submissions are refused and the stage fails with that refusal. A new
   commit starts over and needs its review as ever; a head the branch returns

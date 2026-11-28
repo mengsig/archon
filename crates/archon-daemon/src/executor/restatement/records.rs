@@ -3,7 +3,6 @@ use archon_core::error::ArchonError;
 use archon_core::protocol::Reply;
 use archon_core::run::StageOutcome;
 use archon_pipeline::review::{self as review_record, Claim};
-use archon_pipeline::spec::Owed;
 
 use super::corrections::{self, Corrections, Refusal};
 use super::{RecordCheck, Submitted, check, contract, held_stage};
@@ -62,10 +61,6 @@ impl RecordCheck {
             why,
             malformed: true,
         };
-        let unheld = |why: String| Refusal {
-            malformed: miscounted(owed, sent, &why),
-            why,
-        };
         if sent.structured.is_none() {
             return Ok(archon_pipeline::record_defect(owed, None).map(malformed));
         }
@@ -84,22 +79,36 @@ impl RecordCheck {
         }
         let outcome = refresh::verify_unreviewed(ctx, &self.run, owed, outcome).await?;
         let (outcome, _) = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
-        Ok(match outcome {
+        let why = match outcome {
             StageOutcome::Completed { structured, .. } => {
-                archon_pipeline::check_records(owed, structured.as_ref())
-                    .err()
-                    .map(unheld)
+                archon_pipeline::check_records(owed, structured.as_ref()).err()
             }
-            StageOutcome::Failed { error, .. } => Some(unheld(error)),
+            StageOutcome::Failed { error, .. } => Some(error),
             other => unreachable!("record verification cannot produce {other:?}"),
-        })
+        };
+        match why {
+            Some(why) => self.unheld(ctx, sent, why).await.map(Some),
+            None => Ok(None),
+        }
     }
-}
 
-/// Whether `why` refuses the record for how many reviewers it names, which
-/// only rewriting `review.reviewers` answers.
-fn miscounted(owed: Owed, sent: &Submitted<'_>, why: &str) -> bool {
-    let needed = owed.review.map_or(0, |duty| duty.reviewers);
-    let named = sent.structured.and_then(review_record::claimed_reviewers);
-    needed > 0 && named.is_some_and(|named| why.contains(&review::wrong_count(named.len(), needed)))
+    /// The refusal of a record that did not hold: malformed when its reviewer
+    /// list is at fault itself, so only rewriting it answers.
+    async fn unheld(
+        &self,
+        ctx: &DaemonContext,
+        sent: &Submitted<'_>,
+        why: String,
+    ) -> Result<Refusal, ArchonError> {
+        assert!(!why.is_empty(), "a refusal says why");
+        let needed = self.contract.owed.review.map_or(0, |duty| duty.reviewers);
+        let named = sent.structured.and_then(review_record::claimed_reviewers);
+        let malformed = match named {
+            Some(named) if needed > 0 => {
+                review::list_at_fault(ctx, &self.run, &self.stage, &named, needed).await?
+            }
+            _ => false,
+        };
+        Ok(Refusal { why, malformed })
+    }
 }

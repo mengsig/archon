@@ -14,6 +14,8 @@ mod record;
 mod restate;
 mod rounds;
 
+use std::collections::BTreeSet;
+
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
@@ -200,8 +202,7 @@ async fn reviewers(
         }
     };
     let carried = carried_reads(ctx, run, stage, lead).await?;
-    // With earlier runs' reads on record, a delta reviewer may be all this run names.
-    let owed_named = if carried.reads.is_empty() { owed } else { 1 };
+    let owed_named = named_needed(&carried, owed);
     let chosen = match choose(ctx, lead, &beneath, named, owed_named).await? {
         Ok(chosen) => chosen,
         Err(why) => return Ok(Err(why)),
@@ -242,6 +243,50 @@ async fn reviewers(
         Checked::Refused(why) => Err(why),
         Checked::Unanchored(_) => unreachable!("the earlier reviewers were read"),
     })
+}
+
+/// How many reviewers this run must name itself: with earlier runs' reads on
+/// record, a delta reviewer may be all it names.
+fn named_needed(carried: &Carried, owed: u32) -> u32 {
+    assert!(owed >= 1, "only an owed review is checked");
+    if carried.reads.is_empty() { owed } else { 1 }
+}
+
+/// Whether the `named` list of a refused pass is at fault itself, which
+/// rewriting it answers. Ask only once verification refused the record.
+pub(super) async fn list_at_fault(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    named: &[String],
+    owed: u32,
+) -> Result<bool, ArchonError> {
+    assert_eq!(
+        stage.run, run.id,
+        "a stage's review is checked with its own run"
+    );
+    let lead = stage
+        .aether_agent
+        .as_ref()
+        .ok_or_else(|| ArchonError::Protocol(format!("running stage {} has no agent", stage.id)))?;
+    let beneath = ctx.backend.descendants(lead).await?;
+    let carried = carried_reads(ctx, run, stage, lead).await?;
+    let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
+    Ok(faulty_list(&children, named, named_needed(&carried, owed)))
+}
+
+/// Whether `named` is too few or too many ids, names one twice, or holds one
+/// that is none of the lead's `children`, mistypes resolved.
+fn faulty_list(children: &[&Descendant], named: &[String], needed: u32) -> bool {
+    assert!(needed >= 1, "only an owed review is checked");
+    let (names, _) = correct_names(children, named);
+    assert_eq!(names.len(), named.len(), "one id per name");
+    let distinct: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    !(needed as usize..=MAX_NAMED_REVIEWERS).contains(&names.len())
+        || distinct.len() < names.len()
+        || distinct
+            .iter()
+            .any(|name| !children.iter().any(|d| d.agent.as_str() == *name))
 }
 
 /// Whether the `chosen` verdicts hold beside the attempt's left-out fails, read with the
@@ -875,15 +920,6 @@ fn transient(error: &ArchonError) -> bool {
     )
 }
 
-/// Why a pass naming `named` reviewers names too few or too many for `owed`.
-pub(super) fn wrong_count(named: usize, owed: u32) -> String {
-    assert!(owed >= 1, "only an owed review is checked");
-    format!(
-        "it names {named} reviewer(s), and this item's review level needs {owed} \
-         (at most {MAX_NAMED_REVIEWERS}), each a different agent"
-    )
-}
-
 /// The `named` agents as distinct direct children of `lead` that completed
 /// a task, or why one is not.
 fn pick_named<'a>(
@@ -897,7 +933,11 @@ fn pick_named<'a>(
         return Err("`review.reviewers` names no reviewer agent".into());
     }
     if named.len() < owed as usize || named.len() > MAX_NAMED_REVIEWERS {
-        return Err(wrong_count(named.len(), owed));
+        return Err(format!(
+            "it names {} reviewer(s), and this item's review level needs {owed} \
+             (at most {MAX_NAMED_REVIEWERS}), each a different agent",
+            named.len()
+        ));
     }
     let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
     let mut picked: Vec<&Descendant> = Vec::with_capacity(named.len());
@@ -1349,6 +1389,29 @@ mod tests {
         assert!(unnamed.contains("`review.reviewers`"), "{unnamed}");
         let many = vec!["agt_c1"; MAX_NAMED_REVIEWERS + 1];
         assert!(pick(&beneath, &many, 1).unwrap_err().contains("at most"));
+    }
+
+    #[test]
+    fn only_a_list_at_fault_itself_is_answered_by_rewriting_it() {
+        use DescendantState::{Completed, Live};
+        let beneath = [
+            child("agt_c1", "agt_lead", Completed),
+            child("agt_c2", "agt_lead", Completed),
+            child("agt_c3", "agt_lead", Live),
+        ];
+        let children: Vec<&Descendant> = beneath.iter().collect();
+        let at_fault = |named: &[&str], needed| {
+            let named: Vec<String> = named.iter().map(|m| (*m).to_owned()).collect();
+            faulty_list(&children, &named, needed)
+        };
+        // A reviewer still running is waited for, not rewritten.
+        assert!(!at_fault(&["agt_c1", "agt_c2", "agt_c3"], 3));
+        // Carried reads leave one named delta reviewer enough.
+        assert!(!at_fault(&["agt_c1"], 1));
+        assert!(at_fault(&["agt_c1"], 3));
+        assert!(at_fault(&["agt_c1", "agt_c2", "agt_c1"], 3));
+        assert!(at_fault(&["agt_nobody"], 1));
+        assert!(at_fault(&["agt_c1"; MAX_NAMED_REVIEWERS + 1], 1));
     }
 
     /// Attempt `n` of `run`'s `build` stage, run by `agent_id`.

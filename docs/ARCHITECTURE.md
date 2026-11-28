@@ -3173,7 +3173,8 @@ rewrites what the gate must read; the gate passes neither. Every other
 reply, the repaired one included, is verified in full first.
 The `submit_verdict` precheck refuses with the gate's own words, each naming
 the field and a valid value (`RecordError`). It counts the malformed ones
-(`record_defect`: what a rewrite alone answers) by stage attempt and branch
+(`record_defect`, and a refused pass whose reviewer list
+is at fault: what a rewrite alone answers) by stage attempt and branch
 head in the store's `record_corrections:` key: past two corrections the
 refusal is final, and settlement fails a completion still at that head with
 it, as it does one whose review claims more than a refused record of that

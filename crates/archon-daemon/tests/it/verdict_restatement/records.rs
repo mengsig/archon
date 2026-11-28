@@ -1,13 +1,14 @@
-use archon_core::autonomy::ReviewLevel;
 use archon_core::error::ArchonError;
-use archon_core::protocol::{Reply, Request};
+use archon_core::protocol::Reply;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{RunState, StageOutcome, StageRun};
 use serde_json::{Value, json};
 
 use super::{call, failure, forwarded_reply, only_running, settle};
-use crate::common::delivery::{add_origin, change, pass_by, reviewed_by, shipped_by, verdict_on};
-use crate::common::{Harness, REPO_NAME, REVIEW_MODEL, enqueue_request, git};
+use crate::capped_retry::{first_run_escalates, lead_agent, retried, strict_item};
+use crate::common::delivery::record as unshipped;
+use crate::common::delivery::{change, pass_by, reviewed_by, shipped_by, verdict_on};
+use crate::common::{Harness, REVIEW_MODEL, git};
 use crate::executor::adaptive_item;
 
 const SUMMARY: &str = "Built and reviewed.";
@@ -233,18 +234,6 @@ async fn the_correction_cap_fails_the_stage_with_the_last_refusal() {
     assert!(refused.contains(&late), "{error}");
 }
 
-/// An `adaptive` item, dispatched, that owes three reviewers.
-async fn strict_item(h: &Harness) -> QueueItem {
-    add_origin(h);
-    let mut request = enqueue_request(REPO_NAME, "adaptive", "strict", Default::default());
-    request.autonomy.review = Some(ReviewLevel::Strict);
-    let Reply::Item(item) = h.cli(Request::Enqueue(request)).await.unwrap() else {
-        panic!("enqueue replies with the item");
-    };
-    h.dispatch().await;
-    *item
-}
-
 #[tokio::test]
 async fn too_few_named_reviewers_are_corrected_within_the_cap() {
     for correct in [true, false] {
@@ -278,6 +267,54 @@ async fn too_few_named_reviewers_are_corrected_within_the_cap() {
             assert!(told.contains("cap reached"), "{told}");
         }
     }
+}
+
+/// Too many, one named twice and an id that is no child's are each the list's
+/// own fault, so they share the cap.
+#[tokio::test]
+async fn every_faulty_reviewer_list_counts_toward_the_cap() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let one = h.backend.delegate(parent, REVIEW_MODEL);
+    let proposed = record(reviewed_by(&h, &lead, SUMMARY, std::slice::from_ref(&one)).await);
+    let lists = [
+        (vec![one.as_str(); 13], "2 correction(s) left"),
+        (vec![one.as_str(); 3], "1 correction(s) left"),
+        (vec!["agt_nobody"], "cap reached"),
+    ];
+    for (named, told_then) in lists {
+        let mut faulty = proposed.clone();
+        faulty["review"]["reviewers"] = json!(named);
+        let told = refusal(precheck(&h, &lead, faulty).await);
+        assert!(told.contains(told_then), "{told}");
+    }
+}
+
+/// With an earlier run's reads carried, one named delta reviewer is enough: its
+/// refusal on the merits is never counted, while an oversized list still is.
+#[tokio::test]
+async fn carried_reads_leave_one_named_reviewer_enough() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let first = first_run_escalates(&h, &item).await;
+    let lead = retried(&h, &item, false).await;
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let again = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
+    let verdict = json!({"verdict": "pass", "head": first.head, "findings": []});
+    h.backend.complete_delegated(&again, verdict);
+    let mut unchanged = unshipped(&workspace);
+    unchanged["review"] = pass_by(std::slice::from_ref(&again))["review"].clone();
+    let failed = first.reviewers[0].to_string();
+    for _ in 0..3 {
+        let told = refusal(precheck(&h, &lead, unchanged.clone()).await);
+        assert!(told.contains(&format!("{failed} failed")), "{told}");
+        assert!(!told.contains("correction"), "{told}");
+    }
+    unchanged["review"]["reviewers"] = json!(vec![again.as_str(); 13]);
+    let told = refusal(precheck(&h, &lead, unchanged).await);
+    assert!(told.contains("2 correction(s) left"), "{told}");
 }
 
 #[tokio::test]

@@ -48,6 +48,16 @@ Antigravity (`agy`) engine. Update Aether first with
 
 ### Changed
 
+- A Claude login that fails no longer fails work. A stage task that Aether
+  fails with `provider_auth` (or "Failed to authenticate" from an older
+  Aether), and a stage agent or orchestrator that Aether suspends on its
+  login, pause new stages on that engine while other engines go on. The
+  stage waits without spending a retry, and the operator gets one alert per
+  outage, with a reminder every 2 h. Archon probes the login at least every
+  5 minutes (before: up to 30), resumes the waiting stages once it works and
+  posts how long the outage lasted. A stage's login waits no longer run out
+  (before: 48 per slot). Alerts, logs, status and retry notes name only a
+  fixed cause, never the engine's error text. `archon status` and `queue_status` show the pause.
 - The required Aether release is 1.4.4 (`archon doctor`, `archon update` and
   the installer) (#508).
 - Review rounds again follow the 1.6.4 rule for delta reviews: a delta

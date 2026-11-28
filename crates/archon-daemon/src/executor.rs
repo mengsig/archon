@@ -86,7 +86,7 @@ use crate::context::DaemonContext;
 use crate::worktree::users::LiveWorkspaces;
 
 pub(crate) use discard::item_stopped;
-pub(crate) use finish::notify;
+pub(crate) use finish::{notification, notify};
 pub(crate) use late_child::lift_new_child;
 pub(crate) use recover::{prune_finished_run_vars, set_run_auto_merge};
 pub(crate) use revive::revived;

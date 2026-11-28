@@ -13,45 +13,99 @@ use archon_queue::Store;
 use super::resume;
 use super::spawn::{self, ParentBinding, StoredSpawn};
 use crate::context::DaemonContext;
-use crate::engine_login::EngineHold;
+use crate::engine_login::{EngineHold, LoginCause};
 
-/// Hold the engine `stage`'s agent ran on, which failed on its login with
-/// `error`. The hold that starts is announced with one `Blocker`, unless it
-/// relapses right after the last one lifted.
-pub(super) async fn hold(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    error: &str,
-) -> Result<(), ArchonError> {
+/// Hold the engine `stage`'s agent ran on, which failed on its login (see
+/// [`report`]).
+pub(super) async fn hold(ctx: &DaemonContext, stage: &StageRun) -> Result<(), ArchonError> {
     assert!(
         !stage.state.is_terminal(),
         "a live stage run failed on its login"
     );
-    assert!(!error.trim().is_empty(), "a login failure says what failed");
-    let engine = stage.current_choice().model.provider.clone();
-    let Some(hold) = ctx.engines.report(&engine, error, Instant::now()) else {
-        return Ok(());
-    };
-    ctx.engines.save(&mut *ctx.store.lock().await)?;
-    tracing::warn!(%engine, %error, relapse = hold.relapse, "engine login failed; holding the engine");
-    if hold.relapse {
-        return Ok(());
-    }
-    let text = blocker_text(&hold);
-    super::notify(ctx, NotificationKind::Blocker, &text, None, None).await
+    let engine = &stage.current_choice().model.provider;
+    report(ctx, engine, LoginCause::StageFailed).await
 }
 
-/// What the operator reads when an engine is held: what failed, what waits,
-/// and how to bring the engine back.
-fn blocker_text(hold: &EngineHold) -> String {
+/// Hold `engine`, whose agent (a stage's or the orchestrator's) failed or
+/// was suspended on its login, as `cause` says. The hold that starts an
+/// outage is announced with one `Blocker` (see [`announce`]); one already
+/// held, or a relapse right after the last hold lifted, is the same outage
+/// and is not. Only `cause`'s fixed words are kept, logged or shown.
+pub(crate) async fn report(
+    ctx: &DaemonContext,
+    engine: &str,
+    cause: LoginCause,
+) -> Result<(), ArchonError> {
+    assert!(!engine.is_empty(), "a model names its engine");
+    if let Some(hold) = ctx.engines.report(engine, cause, Instant::now()) {
+        ctx.engines.save(&mut *ctx.store.lock().await)?;
+        let cause = cause.text();
+        tracing::warn!(%engine, %cause, relapse = hold.relapse, "engine login failed; holding the engine");
+    }
+    announce(ctx).await
+}
+
+/// Post the `Blocker` of every outage not yet told. Each is written in one
+/// transaction with its hold's record as told, so a failed post stays owed
+/// (posted by the next report or probe round, also after a restart) and a
+/// written one is never posted again.
+pub(crate) async fn announce(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    while let Some(hold) = ctx.engines.to_announce() {
+        assert!(!hold.announced, "only an untold outage is announced");
+        post_blocker(ctx, &hold).await?;
+    }
+    Ok(())
+}
+
+/// Write claimed `hold`'s `Blocker` with its record as told, unless it
+/// lifted meanwhile, and end the claim while the store is still held.
+async fn post_blocker(ctx: &DaemonContext, hold: &EngineHold) -> Result<(), ArchonError> {
+    let text = blocker_text(hold, false);
+    let mut store = ctx.store.lock().await;
+    let written = match ctx.engines.record_told(&hold.engine) {
+        Ok(Some(record)) => {
+            let entry = super::notification(NotificationKind::Blocker, &text, None, None);
+            let updates = [(crate::engine_login::HOLDS_KEY, record.as_str())];
+            store
+                .append_feed_with_kv(entry, archon_core::now(), &updates)
+                .map(Some)
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    let told_at = matches!(written, Ok(Some(_))).then(Instant::now);
+    ctx.engines.end_claim(&hold.engine, told_at);
+    drop(store);
+    if let Some(item) = written? {
+        crate::feed::publish(ctx, vec![item]);
+    }
+    Ok(())
+}
+
+/// What the operator reads when an engine is held, or reminded that it
+/// still is: the engine, since when, what waits, and how to bring it back.
+pub(crate) fn blocker_text(hold: &EngineHold, reminder: bool) -> String {
     let engine = &hold.engine;
+    let since = hold.held_at.format("%Y-%m-%d %H:%M UTC");
+    let fix = match engine.starts_with("claude") {
+        true => "log in again with `claude /login`, or set Aether's long-lived Claude token \
+                 file (made by `claude setup-token`, see Aether's docs) so its agents stop \
+                 refreshing the shared login"
+            .to_owned(),
+        false => {
+            format!("renew the login (`archon aether login {engine}`, or the engine's own CLI)")
+        }
+    };
+    let lead = match reminder {
+        true => "Still paused: engine",
+        false => "Engine",
+    };
     let text = format!(
-        "Engine `{engine}` cannot log in ({}). Its stages wait instead of failing, and no \
-         new agent starts on it; other engines go on. Archon checks its login again, waiting \
-         longer each time up to {} minutes, and wakes the waiting agents once it works. \
-         Renew the login (`archon aether login {engine}`, or the engine's own CLI) if it does \
-         not come back by itself.",
-        hold.error,
+        "{lead} `{engine}` cannot log in since {since} ({}). Its stages wait instead of \
+         failing, no retry is spent, and no new stage starts on it; other engines go on. \
+         Archon checks its login at least every {} minutes and resumes the waiting stages \
+         once it works. To fix: {fix}.",
+        hold.cause.text(),
         crate::engine_login::MAX_PROBE.as_secs() / 60,
     );
     assert!(

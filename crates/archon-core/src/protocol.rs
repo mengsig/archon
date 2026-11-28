@@ -2106,6 +2106,36 @@ pub struct DaemonStatus {
     pub github_outbox: Vec<GithubOutboxPending>,
     #[serde(default)]
     pub github_outbox_pending: u64,
+    /// Engines paused because their login failed: no new stage starts on
+    /// one, and its stages wait until a probe finds it logged in again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_holds: Vec<EngineHoldStatus>,
+}
+
+/// `DaemonStatus::engine_holds`: one engine paused on its refused login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct EngineHoldStatus {
+    pub engine: String,
+    /// When the outage started.
+    pub since: Timestamp,
+    /// The login failure that started it.
+    pub error: String,
+    /// Seconds until the next login probe.
+    pub next_probe_secs: u64,
+}
+
+impl EngineHoldStatus {
+    /// One line, as `status` and `queue_status` show it.
+    pub fn describe(&self) -> String {
+        format!(
+            "engine `{}` paused for auth since {} ({}); its stages wait and no new stage \
+             starts on it; next login probe in {}s",
+            self.engine,
+            self.since.format("%Y-%m-%d %H:%M UTC"),
+            self.error,
+            self.next_probe_secs
+        )
+    }
 }
 
 /// Retained supersession components, active while any member is active.

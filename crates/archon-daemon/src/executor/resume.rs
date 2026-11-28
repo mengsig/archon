@@ -383,10 +383,18 @@ pub(super) fn with_deadline(mut kept: KeptAgent, until: Option<Timestamp>) -> Ke
     let Some(until) = until else {
         return kept;
     };
+    let left = (until - archon_core::now()).num_seconds().max(1);
+    let minutes = u32::try_from((left + 59) / 60).unwrap_or(u32::MAX);
+    let reserve = archon_core::deadline::reserve_minutes(minutes);
+    let from = until - chrono::Duration::minutes(i64::from(reserve));
+    assert!(from <= until, "the reserve ends at the deadline");
     kept.message.push_str(&format!(
         "{DEADLINE_TOLD}{}. If your task has you commit, commit each working step as you go. \
-         Finish with time to spare.",
-        until.format("%Y-%m-%d %H:%M UTC")
+         Finish with time to spare. Keep the last {reserve} minutes, from {}, for final \
+         verification, review and hand-off: start no new work then. Time running out never \
+         makes unverified work pass: name what is unverified or unfinished.",
+        until.format("%Y-%m-%d %H:%M UTC"),
+        from.format("%H:%M UTC")
     ));
     kept
 }

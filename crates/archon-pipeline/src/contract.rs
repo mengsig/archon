@@ -126,9 +126,12 @@ pub fn deadline_rule(kind: StageKind, mode: WorkspaceMode, window: deadline::Eff
 /// as when an engine hold moves an unissued stage's deadline; `None` without one.
 pub fn restate_deadline(instructions: &str, window: deadline::Effective) -> Option<String> {
     let start = instructions.find(DEADLINE_HEADING)?;
-    let section = &instructions[start..];
-    let reserve_line = section.find(RESERVE_RULE)?;
-    let end = start + reserve_line + section[reserve_line + 1..].find('\n')? + 2;
+    let stops = start + instructions[start..].find(STOPS_RULE)?;
+    let mut end = stops + 1 + instructions[stops + 1..].find('\n')? + 1;
+    // A contract stored before the reserve was stated has only the first line.
+    if instructions[end..].starts_with(&RESERVE_RULE[1..]) {
+        end += instructions[end..].find('\n')? + 1;
+    }
     let commits = instructions[start..end].contains(COMMIT_HAND_OFF);
     let restated = format!(
         "{}{}{}",
@@ -831,6 +834,7 @@ const PROFILE_REVIEWERS: &str = ", on ";
 const DEADLINE_HEADING: &str = "\n## Deadline\n";
 /// How the deadline section's last line opens, and a committing stage's hand-off.
 const RESERVE_RULE: &str = "\n- Keep the last ";
+const STOPS_RULE: &str = "\n- Archon stops you and every agent you delegated to at ";
 const COMMIT_HAND_OFF: &str = "commit what works and report";
 const DELEGATION_HEADING: &str = "\n## Delegation\n";
 
@@ -1485,6 +1489,12 @@ mod tests {
             "the hand-off is kept: {restated}"
         );
         assert_eq!(restate_deadline("no deadline", moved), None);
+        let legacy = "task\n\n## Deadline\n\n- Archon stops you and every agent you delegated \
+             to at 2026-10-30 14:05 UTC, 60 minutes after your start, and the stage fails. \
+             Finish with time to spare.\n\n## Delegation\n";
+        let restated = restate_deadline(legacy, moved).unwrap();
+        let fresh = deadline_rule(StageKind::Report, WorkspaceMode::Worktree, moved);
+        assert_eq!(restated, format!("task\n{fresh}\n## Delegation\n"));
     }
 
     #[test]

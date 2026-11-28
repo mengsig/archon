@@ -111,7 +111,7 @@ fn engine_holds(ctx: &DaemonContext) -> Vec<archon_core::protocol::EngineHoldSta
         .map(|hold| archon_core::protocol::EngineHoldStatus {
             engine: hold.engine.clone(),
             since: hold.held_at,
-            error: hold.error.clone(),
+            error: hold.cause.text().to_owned(),
             next_probe_secs: hold.next_probe.saturating_duration_since(now).as_secs(),
         })
         .collect();

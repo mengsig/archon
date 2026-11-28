@@ -24,7 +24,7 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::attachment::ImageAttachment;
 use archon_core::autonomy::{AutonomyPolicy, ToolsMode};
 use archon_core::config::{AetherMode, Config, HostContext, OrchestratorConfig};
-use archon_core::engine_login::{AuthSignal, EngineRefusal, refused_login};
+use archon_core::engine_login::{AuthSignal, EngineRefusal, LOGIN_REFUSED, refused_login};
 use archon_core::error::ArchonError;
 use archon_core::id::{FeedItemId, StoreId};
 use archon_core::model::{ModelChoice, ModelRef};
@@ -37,6 +37,7 @@ use archon_queue::store::keys;
 use tokio::sync::{Mutex, Notify, RwLock, RwLockReadGuard, RwLockWriteGuard, watch};
 
 use crate::context::DaemonContext;
+use crate::engine_login::LoginCause;
 use crate::feed;
 use crate::triggers::TriggerEvent;
 use lineage::newest_incarnation;
@@ -995,7 +996,7 @@ async fn revive(
         // `revive_now` had Aether cancel what it left running.
         retired::retire(ctx, std::slice::from_ref(&dead.id), Sweep::Done).await?;
     }
-    let backoff = backoff.revived(now);
+    let backoff = backoff.revived_on(now, died_held.is_some());
     revival::save(ctx, &backoff).await?;
     if backoff.revivals < REVIVALS_BEFORE_BLOCKER {
         announce_revival(ctx, &id, how, &state).await?;
@@ -1005,14 +1006,15 @@ async fn revive(
     // A death on a refused login was announced with its provider's hold.
     if backoff.owes_blocker(REVIVALS_BEFORE_BLOCKER) && died_held.is_none() {
         let error = dead.status.get("error").and_then(serde_json::Value::as_str);
-        revival::keeps_failing(ctx, backoff, &dead.model.provider, error).await?;
+        let error = error.map(archon_core::engine_login::shown_class);
+        revival::keeps_failing(ctx, backoff, &dead.model.provider, error.as_deref()).await?;
     }
     tracing::info!(%id, revivals = backoff.revivals, "orchestrator {} again", how.verb());
     Ok(id)
 }
 
 /// The one reading of Aether's answer to a wake, restart or creation run on
-/// `provider`: classified and redacted by [`EngineRefusal::of`]; a refused
+/// `provider`: classified, and shown in fixed words, by [`EngineRefusal::of`]; a refused
 /// login holds `provider`, told to the operator once per outage, and the
 /// refusal comes back naming that hold. No caller reads the raw text itself.
 async fn read_refusal(
@@ -1025,10 +1027,12 @@ async fn read_refusal(
     if !refusal.login {
         return Ok(refusal);
     }
-    let error = refusal.error.to_string();
-    assert!(!error.trim().is_empty(), "a refusal says what failed");
-    tracing::warn!(%provider, %error, "Aether refused the orchestrator on its login");
-    crate::executor::engine_wait::report(ctx, provider, &error).await?;
+    assert!(
+        refusal.error.to_string().contains(LOGIN_REFUSED),
+        "fixed words"
+    );
+    tracing::warn!(%provider, "Aether refused the orchestrator on its login");
+    crate::executor::engine_wait::report(ctx, provider, LoginCause::WakeRefused).await?;
     Ok(refusal.held_on(provider))
 }
 
@@ -1049,7 +1053,7 @@ async fn held_on_login(ctx: &DaemonContext, dead: &Agent) -> Result<Option<Strin
     let provider = &dead.model.provider;
     assert!(!provider.is_empty(), "an agent's model names its provider");
     tracing::warn!(agent = %dead.id, %provider, "the orchestrator failed on its login");
-    crate::executor::engine_wait::report(ctx, provider, error).await?;
+    crate::executor::engine_wait::report(ctx, provider, LoginCause::OrchestratorFailed).await?;
     Ok(Some(provider.clone()))
 }
 
@@ -1071,7 +1075,7 @@ pub(crate) async fn auth_suspended(
     }
     let provider = &suspended.model.provider;
     tracing::warn!(%agent, %provider, "the orchestrator is suspended on its login");
-    crate::executor::engine_wait::report(ctx, provider, suspension_text(reason)).await
+    crate::executor::engine_wait::report(ctx, provider, LoginCause::Suspended).await
 }
 
 /// Whether `agent`, blocked for `reason`, is suspended on its engine's
@@ -1100,15 +1104,6 @@ pub(crate) async fn suspended_on_login(
 fn blocked_on_login(agent: &Agent) -> bool {
     let reason = agent.status.get("reason");
     reason.is_some_and(|r| refused_login(AuthSignal::BlockReason(r)))
-}
-
-/// What a login suspension blocked for `reason` reads as; an event with no
-/// reason line still says what it was.
-pub(crate) fn suspension_text(reason: &str) -> &str {
-    match reason.trim().is_empty() {
-        true => "provider_auth: Aether suspended the agent on its login",
-        false => reason,
-    }
 }
 
 /// Bring `dead` back the way its state allows. Aether's answer to its wake

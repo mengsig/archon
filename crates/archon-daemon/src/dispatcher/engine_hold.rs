@@ -27,7 +27,6 @@ pub(crate) async fn check(ctx: &DaemonContext) -> Result<(), ArchonError> {
         assert!(!engine.is_empty(), "a held engine has a name");
         match login_problem(ctx, &engine).await {
             Some(problem) => {
-                let problem = archon_core::engine_login::redact(&problem);
                 tracing::info!(%engine, %problem, "engine login still fails; probed again later");
                 ctx.engines.still_out(&engine, Instant::now());
             }
@@ -37,12 +36,13 @@ pub(crate) async fn check(ctx: &DaemonContext) -> Result<(), ArchonError> {
     Ok(())
 }
 
-/// Why `engine` cannot log in now; `None` once it can.
-async fn login_problem(ctx: &DaemonContext, engine: &str) -> Option<String> {
+/// Why `engine` cannot log in now, in fixed words: what the probe said may
+/// hold the engine's own, so it is never logged. `None` once it can.
+async fn login_problem(ctx: &DaemonContext, engine: &str) -> Option<&'static str> {
     match tokio::time::timeout(PROBE_TIMEOUT, ctx.backend.engine_login(engine)).await {
-        Ok(Ok(problem)) => problem,
-        Ok(Err(error)) => Some(format!("the probe failed: {error}")),
-        Err(_) => Some(format!("the probe took over {}s", PROBE_TIMEOUT.as_secs())),
+        Ok(Ok(problem)) => problem.map(|_| "the login is still refused"),
+        Ok(Err(_)) => Some("the probe failed"),
+        Err(_) => Some("the probe timed out"),
     }
 }
 
@@ -54,9 +54,12 @@ async fn lift(ctx: &DaemonContext, engine: &str) -> Result<(), ArchonError> {
         return Ok(());
     };
     let waiting = engine_wait::release(ctx, &hold).await?;
+    // Under the store, as an alert's claim ends: none ends between a lift and its save.
+    let mut store = ctx.store.lock().await;
     let lifted = ctx.engines.lift(engine, Instant::now());
     assert!(lifted.is_some(), "only the dispatcher lifts a hold");
-    ctx.engines.save(&mut *ctx.store.lock().await)?;
+    ctx.engines.save(&mut store)?;
+    drop(store);
     assert!(!ctx.engines.is_held(engine), "the engine is free again");
     ctx.dispatch.notify_one();
     let text = recovered_text(&hold, archon_core::now(), waiting);
@@ -88,7 +91,7 @@ mod tests {
         let now = archon_core::now();
         let hold = EngineHold {
             engine: "claude-code".into(),
-            error: "Failed to authenticate".into(),
+            cause: crate::engine_login::LoginCause::StageFailed,
             held_at: now - chrono::Duration::minutes(9 * 60 + 47),
             alerted_at: Instant::now(),
             interval: Duration::from_secs(300),

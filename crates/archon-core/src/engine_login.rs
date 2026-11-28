@@ -32,15 +32,6 @@ pub const PROVIDER_AUTH: &str = "provider_auth";
 /// What an older Aether, which names no kind, says of Claude Code's refused login.
 const AUTH_FALLBACK_TEXT: &str = "Failed to authenticate";
 
-/// A run of this many letters and digits, both, may be a secret (an OAuth or
-/// API token); a model id has short runs. Letters alone need [`SECRET_LETTERS`].
-const SECRET_RUN: usize = 16;
-const SECRET_LETTERS: usize = 32;
-
-/// A word assigned to one of these (lowercased, then `=` or `:`) is a secret,
-/// as is one after it that is not plain prose (see [`is_prose_word`]).
-const SECRET_KEYS: [&str; 5] = ["token", "key", "secret", "password", "authorization"];
-
 /// What Aether reported that may name an engine's refused login.
 #[derive(Debug, Clone, Copy)]
 pub enum AuthSignal<'a> {
@@ -119,6 +110,70 @@ const MODEL_ERROR_CLASSES: [&str; 14] = [
 /// engine's login was refused; a bare `401` is not one.
 const LOGIN_PHRASES: [&str; 2] = ["oauth session expired", "please run /login"];
 
+/// What Archon says of an engine's refused login, in place of its words.
+pub const LOGIN_REFUSED: &str = "provider_auth: the engine refused its login";
+
+/// An engine's failure as Archon shows it: a fixed class, never the
+/// engine's own words, which may hold a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineErrorClass {
+    /// The engine refused its login (see [`LOGIN_REFUSED`]).
+    Login,
+    /// One of Aether's model error classes, as `RateLimit`.
+    Model(&'static str),
+    /// Any other engine failure.
+    Unclassified,
+}
+
+impl EngineErrorClass {
+    /// The fixed words shown for this class.
+    pub fn describe(self) -> String {
+        match self {
+            Self::Login => LOGIN_REFUSED.to_owned(),
+            Self::Model(class) => format!("the engine failed with model error class {class}"),
+            Self::Unclassified => "the engine failed (unclassified)".to_owned(),
+        }
+    }
+}
+
+/// The class of `text` when it carries an engine's words; `None` for text
+/// with none, as Aether's own `agent agt_1 is not failed`. Only Aether's exact
+/// wrapper is read as a refused login (see [`aether_login_text`]); any text
+/// that mentions an engine's failure is classed, so it is never echoed.
+pub fn classify(text: &str) -> Option<EngineErrorClass> {
+    let native = NATIVE_ENGINES
+        .iter()
+        .any(|engine| text.contains(&format!("{engine} failed")));
+    if !native && !text.contains("model error from ") {
+        return None;
+    }
+    let body = WIRE_CODES
+        .iter()
+        .find_map(|code| text.strip_prefix(code)?.strip_prefix(": "))
+        .unwrap_or(text);
+    let class = match engine_detail(body) {
+        Some((class, message)) if class == Some("Auth") || says_login_refused(message) => {
+            EngineErrorClass::Login
+        }
+        Some((Some(class), _)) => MODEL_ERROR_CLASSES
+            .iter()
+            .find(|known| **known == class)
+            .map_or(EngineErrorClass::Unclassified, |known| {
+                EngineErrorClass::Model(known)
+            }),
+        _ => EngineErrorClass::Unclassified,
+    };
+    Some(class)
+}
+
+/// [`classify`]'s fixed words for `text`, which may carry an engine's: a
+/// text with none is still not echoed, as it came from an engine's agent.
+pub fn shown_class(text: &str) -> String {
+    classify(text)
+        .unwrap_or(EngineErrorClass::Unclassified)
+        .describe()
+}
+
 /// Whether `text` is an older Aether's refused login, in Aether's exact
 /// wording and no other: an optional [`WIRE_CODES`] code, then the engine's
 /// wrapper (`model error from <provider>/<model>: ` with an optional model
@@ -126,15 +181,7 @@ const LOGIN_PHRASES: [&str; 2] = ["oauth session expired", "please run /login"];
 /// login phrase (see [`says_login_refused`]). A stage's own text, as
 /// `tests: Failed to authenticate`, never has that wrapper.
 fn aether_login_text(text: &str) -> bool {
-    let body = WIRE_CODES
-        .iter()
-        .find_map(|code| text.strip_prefix(code)?.strip_prefix(": "))
-        .unwrap_or(text);
-    let Some((class, message)) = engine_detail(body) else {
-        return false;
-    };
-    assert!(message.len() < text.len(), "a wrapper is taken off");
-    class == Some("Auth") || says_login_refused(message)
+    classify(text) == Some(EngineErrorClass::Login)
 }
 
 /// Whether an engine's `message` says its login was refused: it leads with
@@ -208,46 +255,12 @@ fn names_provider_auth(value: &serde_json::Value) -> bool {
             .any(kind_of)
 }
 
-/// `text` with every word that may be a secret replaced by `[redacted]`, so
-/// an engine's error can be logged and shown to the operator.
-pub fn redact(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut word = String::new();
-    let mut key = SecretKey::None;
-    let mut assigned = false;
-    for c in text.chars().chain(std::iter::once('\n')) {
-        if is_word_char(c) {
-            word.push(c);
-            continue;
-        }
-        if !word.is_empty() {
-            let prose = key == SecretKey::Named && !assigned && is_prose_word(&word);
-            let after_key = key != SecretKey::None && !prose;
-            let secret = after_key || word.starts_with("sk-") || has_secret_run(&word);
-            key = match SecretKey::of(&word) {
-                SecretKey::None if prose && !word.ends_with('.') => key,
-                next => next,
-            };
-            assigned = false;
-            out.push_str(if secret { "[redacted]" } else { word.as_str() });
-            word.clear();
-        }
-        assigned |= c == '=' || c == ':';
-        out.push(c);
-    }
-    out.pop();
-    let mut words = out.split(|c: char| !is_word_char(c));
-    assert!(!words.any(|w| w.starts_with("sk-")), "no API key survives");
-    assert!(word.is_empty(), "the last word is written out too");
-    out
-}
-
 /// An error from making, waking or restarting the orchestrator, read once:
 /// [`EngineRefusal::of`] reads Aether's answer to the call that runs the
 /// engine, so no caller matches or logs the provider's raw text itself.
 #[derive(Debug)]
 pub struct EngineRefusal {
-    /// The error with the text it carries redacted (see [`redact`]).
+    /// The error, an engine's words in it replaced (see [`classify`]).
     pub error: ArchonError,
     /// Whether it is the engine's refused login.
     pub login: bool,
@@ -257,24 +270,37 @@ pub struct EngineRefusal {
 }
 
 impl EngineRefusal {
-    /// Read `error`, Aether's answer to a wake, restart or create: the text
-    /// inside its variant is classified, since the variant's own prefix
-    /// (`invalid argument: `) would hide the reply's code and the engine's
-    /// words, and redacted.
+    /// Read `error`, Aether's answer to a wake, restart or create. The raw
+    /// text inside its variant is classified first, since the variant's own
+    /// prefix (`invalid argument: `) would hide the reply's code; text that
+    /// carries an engine's words is then replaced by its class's fixed words.
     pub fn of(error: ArchonError) -> Self {
-        let (error, raw) = redact_error(error);
-        // Read before redacting: a hidden word ("token: could") may be the signal.
-        let login = raw.as_deref().is_some_and(aether_login_text);
-        let shown = error.to_string();
+        let (raw, wrap) = match split_error(error) {
+            Ok(split) => split,
+            Err(no_text) => return Self::plain(no_text),
+        };
+        let class = classify(&raw);
+        let login = class == Some(EngineErrorClass::Login);
+        let shown = class.map_or(raw, EngineErrorClass::describe);
         assert!(
-            raw.as_deref()
-                .is_none_or(|raw| shown.contains(&redact(raw))),
-            "the error carries the redacted text"
+            !login || shown == LOGIN_REFUSED,
+            "a login shows fixed words"
         );
-        assert!(!login || raw.is_some(), "a login is read from the text");
+        assert!(
+            class.is_none() || !shown.contains("model error from"),
+            "no engine's words are kept"
+        );
+        Self {
+            error: wrap(shown),
+            login,
+            held: None,
+        }
+    }
+
+    fn plain(error: ArchonError) -> Self {
         Self {
             error,
-            login,
+            login: false,
             held: None,
         }
     }
@@ -289,14 +315,14 @@ impl EngineRefusal {
         }
     }
 
-    /// The redacted error, for a caller that makes no decision on the hold.
+    /// The error as shown, for a caller that makes no decision on the hold.
     pub fn into_error(self) -> ArchonError {
         self.error
     }
 }
 
-/// An error no engine answered (a store, a status read, a briefing): redacted
-/// all the same, never a login whatever its words, and held on nothing.
+/// An error no engine answered (a store, a status read, a briefing): shown
+/// as [`EngineRefusal::of`] shows it, never a login whatever its words, and held on nothing.
 impl From<ArchonError> for EngineRefusal {
     fn from(error: ArchonError) -> Self {
         Self {
@@ -306,11 +332,11 @@ impl From<ArchonError> for EngineRefusal {
     }
 }
 
-/// `error` with the text its variant carries redacted, and that text as it
-/// was, to classify only. A variant with no free text (`Io`, `Design`) is kept.
-fn redact_error(error: ArchonError) -> (ArchonError, Option<String>) {
-    type Wrap = fn(String) -> ArchonError;
-    let (text, wrap): (String, Wrap) = match error {
+/// The text `error`'s variant carries and the variant, to wrap the text
+/// shown; `Err` gives back a variant with no free text (`Io`, `Store`).
+type Wrap = fn(String) -> ArchonError;
+fn split_error(error: ArchonError) -> Result<(String, Wrap), ArchonError> {
+    let split: (String, Wrap) = match error {
         ArchonError::Aether(text) => (text, ArchonError::Aether),
         ArchonError::Protocol(text) => (text, ArchonError::Protocol),
         ArchonError::Unavailable(text) => (text, ArchonError::Unavailable),
@@ -320,108 +346,15 @@ fn redact_error(error: ArchonError) -> (ArchonError, Option<String>) {
         ArchonError::Pipeline(text) => (text, ArchonError::Pipeline),
         ArchonError::Policy(text) => (text, ArchonError::Policy),
         ArchonError::Forbidden(text) => (text, ArchonError::Forbidden),
-        other => return (other, None),
+        other => return Err(other),
     };
-    (wrap(redact(&text)), Some(text))
-}
-
-/// What a word says of the word after it: `Bearer` gives a secret, a key
-/// such as `token` does once `=` or `:` assigns it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SecretKey {
-    None,
-    Bearer,
-    Named,
-}
-
-impl SecretKey {
-    fn of(word: &str) -> Self {
-        let lower = word.to_ascii_lowercase();
-        if lower == "bearer" {
-            return Self::Bearer;
-        }
-        match SECRET_KEYS.iter().any(|key| lower.ends_with(key)) {
-            true => Self::Named,
-            false => Self::None,
-        }
-    }
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "-_./+".contains(c)
-}
-
-/// Words an engine's prose puts after a key such as `token` ("token has
-/// expired", "API key · Please run /login"). Only these are kept there, and
-/// the key's value may still follow them, up to a sentence's end.
-const PROSE_AFTER_KEY: [&str; 46] = [
-    "/login",
-    "a",
-    "account",
-    "an",
-    "and",
-    "are",
-    "be",
-    "been",
-    "can",
-    "cannot",
-    "could",
-    "does",
-    "existing",
-    "expired",
-    "expires",
-    "for",
-    "from",
-    "has",
-    "have",
-    "in",
-    "invalid",
-    "is",
-    "may",
-    "missing",
-    "must",
-    "needs",
-    "new",
-    "not",
-    "of",
-    "on",
-    "or",
-    "please",
-    "provided",
-    "refresh",
-    "refreshed",
-    "rejected",
-    "required",
-    "revoked",
-    "run",
-    "the",
-    "this",
-    "to",
-    "was",
-    "were",
-    "with",
-    "your",
-];
-
-/// Whether `word`, after a key such as `token` with no `=` or `:`, is one of
-/// [`PROSE_AFTER_KEY`]; any other word there may be the key's value.
-fn is_prose_word(word: &str) -> bool {
-    let lower = word.trim_end_matches('.').to_ascii_lowercase();
-    PROSE_AFTER_KEY.contains(&lower.as_str())
-}
-
-/// Whether `word` has a long run of letters and digits: [`SECRET_RUN`] of
-/// both mixed, or [`SECRET_LETTERS`] of letters alone.
-fn has_secret_run(word: &str) -> bool {
-    word.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
-        let mixed = run.chars().any(|c| c.is_ascii_digit()) && run.len() >= SECRET_RUN;
-        mixed || run.len() >= SECRET_LETTERS
-    })
+    Ok(split)
 }
 
 /// The outcome of a stage task Aether reports failed with `error` and
 /// `structured`. A refused login is the engine's failure, not the agent's:
-/// it is marked `infra` and worded so [`is_login_failure`] reads it.
+/// it is marked `infra` and shown as [`LOGIN_REFUSED`], never the engine's
+/// words, so [`is_login_failure`] reads it and no secret in them is kept.
 pub fn task_failed(error: &str, structured: Option<&serde_json::Value>) -> StageOutcome {
     if !refused_login(AuthSignal::Failure { error, structured }) {
         return StageOutcome::Failed {
@@ -429,11 +362,7 @@ pub fn task_failed(error: &str, structured: Option<&serde_json::Value>) -> Stage
             infra: false,
         };
     }
-    let error = redact(error);
-    let error = match is_login_failure(&error) {
-        true => error,
-        false => format!("{PROVIDER_AUTH}: {error}"),
-    };
+    let error = LOGIN_REFUSED.to_owned();
     assert!(is_login_failure(&error), "a refused login reads as one");
     StageOutcome::Failed { error, infra: true }
 }
@@ -489,7 +418,7 @@ mod tests {
     /// stage's own words (a test's `postgres: `) ever pause a provider.
     #[test]
     fn an_older_aethers_login_text_is_read_in_its_exact_wording_only() {
-        let table: [(&str, bool); 43] = [
+        let table: &[(&str, bool)] = &[
             (
                 "model error from claude-code/opus: Failed to authenticate. API Error: 401",
                 true,
@@ -605,7 +534,7 @@ mod tests {
                 false,
             ),
         ];
-        for (text, expected) in table {
+        for &(text, expected) in table {
             let signal = AuthSignal::Failure {
                 error: text,
                 structured: None,
@@ -623,8 +552,7 @@ mod tests {
         let native = "unavailable: claude-code failed: Failed to authenticate. sk-ant-oat01-x9";
         let hidden = "internal: claude-code failed: OAuth token: could not be refreshed";
         let other = "aether: agent agt_1 is not failed";
-        let context = "aether: tests: postgres: Failed to authenticate. sk-ant-oat01-x9";
-        type Wrap = fn(String) -> ArchonError;
+        let context = "aether: tests: postgres: Failed to authenticate. 401";
         let variants: [Wrap; 9] = [
             ArchonError::Aether,
             ArchonError::Invalid,
@@ -647,7 +575,8 @@ mod tests {
                 let read = EngineRefusal::of(wrap(text.to_owned()));
                 let shown = read.error.to_string();
                 assert_eq!((read.login, read.held.as_deref()), (login, None), "{shown}");
-                assert!(!shown.contains("sk-ant"), "redacted: {shown}");
+                assert!(!shown.contains("sk-ant"), "not echoed: {shown}");
+                assert_eq!(login, shown.contains(LOGIN_REFUSED), "{shown}");
             }
         }
         let store = EngineRefusal::of(ArchonError::Store("Failed to authenticate".into()));
@@ -661,7 +590,7 @@ mod tests {
         );
         assert!(
             !unanswered.into_error().to_string().contains("sk-ant"),
-            "redacted too"
+            "not echoed either"
         );
     }
 
@@ -676,72 +605,77 @@ mod tests {
         );
         let held = refused.held_on("claude-code");
         assert_eq!(held.held.as_deref(), Some("claude-code"));
-        assert!(
-            held.into_error()
-                .to_string()
-                .contains("Failed to authenticate")
+        assert!(held.into_error().to_string().contains(LOGIN_REFUSED));
+    }
+
+    /// Values a heuristic redactor let through: a token, a word that is
+    /// also prose, and a value after prose following a key.
+    const SECRETS: [&str; 4] = ["sk-ant-oat01-x9", "account", "please", "hunter2"];
+
+    fn engine_texts() -> [String; 4] {
+        let tail = "token=sk-ant-oat01-x9 password account, key please, token is hunter2";
+        [
+            format!("model error from claude-code/opus: Failed to authenticate. {tail}"),
+            format!("unavailable: claude-code failed: Failed to authenticate. {tail}"),
+            format!("model error from claude-code/opus: RateLimit: {tail}"),
+            format!("aether: turn ended: codex failed: {tail}"),
+        ]
+    }
+
+    #[test]
+    fn no_engine_words_reach_what_archon_shows() {
+        for text in engine_texts() {
+            let shown = [
+                EngineRefusal::of(ArchonError::Aether(text.clone()))
+                    .into_error()
+                    .to_string(),
+                EngineRefusal::from(ArchonError::Invalid(text.clone()))
+                    .into_error()
+                    .to_string(),
+                shown_class(&text),
+            ];
+            for shown in shown {
+                assert!(
+                    SECRETS.iter().all(|s| !shown.contains(s)),
+                    "{text} -> {shown}"
+                );
+            }
+        }
+        let kinded = json!({"kind": "provider_auth"});
+        let StageOutcome::Failed { error, .. } = task_failed(&engine_texts()[3], Some(&kinded))
+        else {
+            panic!("a failure stays one");
+        };
+        assert_eq!(error, LOGIN_REFUSED, "a refused login shows fixed words");
+        assert_eq!(
+            shown_class("turn ended"),
+            "the engine failed (unclassified)"
         );
     }
 
     #[test]
-    fn redact_hides_what_may_be_a_token_and_keeps_the_words() {
-        let error = "Failed to authenticate. API Error: 401 Bearer sk-ant-oat01-AbC9xYz \
-                     token=eyJhbGciOiJIUzI1NiJ9abc123 for claude-code/opus-5-5";
-        let shown = redact(error);
-        assert!(
-            !shown.contains("sk-ant") && !shown.contains("eyJhbG"),
-            "{shown}"
-        );
-        assert!(shown.starts_with("Failed to authenticate. API Error: 401 Bearer [redacted]"));
-        assert!(shown.ends_with("for claude-code/opus-5-5"), "{shown}");
-        assert_eq!(
-            redact("provider_auth: claude-code refused"),
-            "provider_auth: claude-code refused"
-        );
-        for leak in [
-            "token=sk-ant-abc-xyz",
-            "x token=sk-example",
-            "Authorization: Bearer abcdefgh",
-        ] {
-            let shown = redact(leak);
-            assert!(
-                !shown.contains("sk-") && !shown.contains("abcdefgh"),
-                "{shown}"
-            );
-        }
-        assert!(!redact("ask-ant-x sk-ant-y").contains("sk-ant-y"));
-        assert_eq!(redact("OAuth token has expired"), "OAuth token has expired");
-        let prose = "Invalid API key · Please run /login";
-        assert_eq!(redact(prose), prose, "prose after a key is kept");
-        for kept_prose in [
-            "OAuth token for this account could not be refreshed",
-            "OAuth token has expired. Please obtain a new token or refresh your existing token.",
-            "OAuth token has expired. Hello there",
-        ] {
-            assert_eq!(redact(kept_prose), kept_prose);
-        }
-        for value in [
-            "the token abcdefghijklmnop was refused",
-            "token 0123456789",
-            "secret Zm9vYmFy here",
-            "key AbCdEf.",
-            "token hunter",
-            "password swordfish",
-            "password is swordfish",
-            "the token is hunter",
-            "API key for this account is Zm9vYmFy",
-        ] {
-            let shown = redact(value);
-            let kept = [
-                "abcdefghijklmnop",
-                "0123456789",
-                "Zm9vYmFy",
-                "AbCdEf",
-                "hunter",
-                "swordfish",
-            ];
-            assert!(kept.iter().all(|v| !shown.contains(v)), "{shown}");
-            assert!(shown.contains("[redacted]"), "{shown}");
+    fn an_engine_failure_is_shown_by_its_class() {
+        let table = [
+            (
+                "claude-code failed: Failed to authenticate",
+                Some(EngineErrorClass::Login),
+            ),
+            (
+                "model error from p/m: RateLimit: slow down",
+                Some(EngineErrorClass::Model("RateLimit")),
+            ),
+            (
+                "model error from p/m: Fancy: x",
+                Some(EngineErrorClass::Unclassified),
+            ),
+            (
+                "tests: claude-code failed: x",
+                Some(EngineErrorClass::Unclassified),
+            ),
+            ("agent agt_1 is not failed", None),
+        ];
+        for (text, class) in table {
+            assert_eq!(classify(text), class, "{text}");
         }
     }
 

@@ -821,7 +821,7 @@ async fn infra_retry(
             .report_full(error, FullDisk::Aether, Instant::now());
     }
     if kind == RetryKind::EngineLogin {
-        engine_wait::hold(ctx, stage, error).await?;
+        engine_wait::hold(ctx, stage).await?;
     }
     respawn(ctx, table, (stage, run, all), outcome, error, kind).await
 }
@@ -927,7 +927,7 @@ async fn respawn(
     };
     assert!(!woken || wake.is_some(), "only a planned wake is kept");
     let shown = match kind {
-        RetryKind::EngineLogin => archon_core::engine_login::redact(error),
+        RetryKind::EngineLogin => archon_core::engine_login::LOGIN_REFUSED.to_owned(),
         _ => error.to_owned(),
     };
     let text = retry_text(stage, run, &shown, kind, woken, waits, (retry, limit));

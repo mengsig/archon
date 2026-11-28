@@ -2177,7 +2177,7 @@ dispatcher, which that sweep pokes as it ends, and a later pass goes on.
 
 **Engine-login hold.** A stage agent that fails as infrastructure on its
 engine's login (§6.3) holds that engine, daemon-wide, and posts one
-`Blocker` naming the engine, when the outage started, the error and the fix
+`Blocker` naming the engine, when the outage started, what reported it and the fix
 (for Claude Code, `claude /login` or Aether's long-lived token file). A
 stage task Aether fails with the kind `provider_auth` in its `structured`
 detail, or (from an older Aether) with "Failed to authenticate" in its error,
@@ -2209,7 +2209,10 @@ outage) is a relapse: it keeps the longer wait and the outage's start and
 reminder clock, and posts no new `Blocker`; its lift posts an `Outcome`
 counted from the outage's start. A slot's agent is woken so without limit,
 paced by the probes, and also after a deadline wake: the item waits, never
-fails. The error shown and logged is redacted of token-like words.
+fails. An engine's error text may hold a secret, so it is classified in
+memory and never shown or logged: alerts, logs, `status` and retry notes
+carry only fixed words (the cause, `provider_auth`, a model error class or
+`unclassified`).
 `archon status` and
 `queue_status` show each held engine. The holds are kept in
 `kv.engine_login_holds`, so a restart holds the same engines again, with no

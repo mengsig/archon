@@ -296,7 +296,7 @@ async fn takes_over(
         Err(refusal) => {
             let live = asked_before && ctx.backend.is_live(agent).await?;
             if !live {
-                let refusal = archon_core::engine_login::redact(&refusal.to_string());
+                let refusal = archon_core::engine_login::EngineRefusal::of(refusal).into_error();
                 tracing::info!(stage = %stage.id, %agent, %refusal, "failed agent not woken");
             }
             Ok(live)

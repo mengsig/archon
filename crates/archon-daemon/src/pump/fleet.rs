@@ -105,8 +105,8 @@ async fn auth_suspended(
     }
     let engine = stage.current_choice().model.provider.clone();
     tracing::warn!(stage = %stage.id, %engine, "stage agent suspended on its login");
-    let error = crate::supervisor::suspension_text(reason);
-    executor::engine_wait::report(ctx, &engine, error).await
+    let cause = crate::engine_login::LoginCause::Suspended;
+    executor::engine_wait::report(ctx, &engine, cause).await
 }
 
 /// Inbox items of agents that work for an item are watched until taken.

@@ -13,38 +13,34 @@ use archon_queue::Store;
 use super::resume;
 use super::spawn::{self, ParentBinding, StoredSpawn};
 use crate::context::DaemonContext;
-use crate::engine_login::EngineHold;
+use crate::engine_login::{EngineHold, LoginCause};
 
-/// Hold the engine `stage`'s agent ran on, which failed on its login with
-/// `error` (see [`report`]).
-pub(super) async fn hold(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    error: &str,
-) -> Result<(), ArchonError> {
+/// Hold the engine `stage`'s agent ran on, which failed on its login (see
+/// [`report`]).
+pub(super) async fn hold(ctx: &DaemonContext, stage: &StageRun) -> Result<(), ArchonError> {
     assert!(
         !stage.state.is_terminal(),
         "a live stage run failed on its login"
     );
-    report(ctx, &stage.current_choice().model.provider, error).await
+    let engine = &stage.current_choice().model.provider;
+    report(ctx, engine, LoginCause::StageFailed).await
 }
 
 /// Hold `engine`, whose agent (a stage's or the orchestrator's) failed or
-/// was suspended on its login with `error`. The hold that starts an outage
-/// is announced with one `Blocker` (see [`announce`]); one already held, or a
-/// relapse right after the last hold lifted, is the same outage and is not.
-/// `error` is redacted before it is kept, logged or shown.
+/// was suspended on its login, as `cause` says. The hold that starts an
+/// outage is announced with one `Blocker` (see [`announce`]); one already
+/// held, or a relapse right after the last hold lifted, is the same outage
+/// and is not. Only `cause`'s fixed words are kept, logged or shown.
 pub(crate) async fn report(
     ctx: &DaemonContext,
     engine: &str,
-    error: &str,
+    cause: LoginCause,
 ) -> Result<(), ArchonError> {
     assert!(!engine.is_empty(), "a model names its engine");
-    assert!(!error.trim().is_empty(), "a login failure says what failed");
-    let error = archon_core::engine_login::redact(error);
-    if let Some(hold) = ctx.engines.report(engine, &error, Instant::now()) {
+    if let Some(hold) = ctx.engines.report(engine, cause, Instant::now()) {
         ctx.engines.save(&mut *ctx.store.lock().await)?;
-        tracing::warn!(%engine, %error, relapse = hold.relapse, "engine login failed; holding the engine");
+        let cause = cause.text();
+        tracing::warn!(%engine, %cause, relapse = hold.relapse, "engine login failed; holding the engine");
     }
     announce(ctx).await
 }
@@ -55,10 +51,7 @@ pub(crate) async fn report(
 /// written one is never posted again.
 pub(crate) async fn announce(ctx: &DaemonContext) -> Result<(), ArchonError> {
     while let Some(hold) = ctx.engines.to_announce() {
-        assert!(
-            !hold.error.trim().is_empty(),
-            "the blocker says what failed"
-        );
+        assert!(!hold.announced, "only an untold outage is announced");
         post_blocker(ctx, &hold).await?;
     }
     Ok(())
@@ -112,7 +105,7 @@ pub(crate) fn blocker_text(hold: &EngineHold, reminder: bool) -> String {
          failing, no retry is spent, and no new stage starts on it; other engines go on. \
          Archon checks its login at least every {} minutes and resumes the waiting stages \
          once it works. To fix: {fix}.",
-        hold.error,
+        hold.cause.text(),
         crate::engine_login::MAX_PROBE.as_secs() / 60,
     );
     assert!(

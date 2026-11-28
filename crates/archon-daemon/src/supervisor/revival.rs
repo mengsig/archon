@@ -37,7 +37,6 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The orchestrator's current failure streak.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "StoredBackoff")]
 pub struct Backoff {
     /// Revivals since the orchestrator last ended a turn well.
     pub revivals: u32,
@@ -45,30 +44,13 @@ pub struct Backoff {
     pub last: Option<Timestamp>,
     /// Whether the streak's one `Blocker` went out. A failure held on its
     /// engine's login posts none, so the next one past the threshold owes it.
-    pub told: bool,
-}
-
-/// A [`Backoff`] as `kv` keeps it. A build before `told` posted the streak's
-/// one `Blocker` right after saving the record that reached
-/// [`REVIVALS_BEFORE_BLOCKER`], and never again, even had that post failed;
-/// reading such a record as told keeps exactly what that build would do.
-#[derive(Deserialize)]
-struct StoredBackoff {
-    revivals: u32,
-    last: Option<Timestamp>,
+    /// A record from before it is owed: a second alert is safe, a missed one is not.
     #[serde(default)]
-    told: Option<bool>,
-}
-
-impl From<StoredBackoff> for Backoff {
-    fn from(stored: StoredBackoff) -> Self {
-        let told_before = stored.revivals >= REVIVALS_BEFORE_BLOCKER;
-        Self {
-            revivals: stored.revivals,
-            last: stored.last,
-            told: stored.told.unwrap_or(told_before),
-        }
-    }
+    pub told: bool,
+    /// Revivals of the streak held on a refused login: paced as the others,
+    /// but announced with their hold, so none counts toward the `Blocker`.
+    #[serde(default)]
+    pub held: u32,
 }
 
 impl Backoff {
@@ -88,15 +70,26 @@ impl Backoff {
         Self {
             revivals: self.revivals.saturating_add(1),
             last: Some(now),
-            told: self.told,
+            ..self
         }
     }
 
-    /// Whether the streak, `threshold` revivals or more long, still owes its
-    /// `Blocker`: none went out, as for a threshold failure held on its login.
+    /// The streak after one more revival at `now`, held on a refused login
+    /// when `held`: paced as any, but not counted toward the `Blocker`.
+    pub fn revived_on(self, now: Timestamp, held: bool) -> Self {
+        let next = Self {
+            held: self.held.saturating_add(u32::from(held)),
+            ..self.revived(now)
+        };
+        assert!(next.held <= next.revivals, "held revivals are revivals");
+        next
+    }
+
+    /// Whether the streak, `threshold` revivals or more long not counting
+    /// those held on a login, still owes its `Blocker`: none went out yet.
     pub fn owes_blocker(&self, threshold: u32) -> bool {
         assert!(threshold > 0, "a streak is told after a failure");
-        self.revivals >= threshold && !self.told
+        self.revivals.saturating_sub(self.held) >= threshold && !self.told
     }
 
     /// The streak once its `Blocker` went out.
@@ -201,8 +194,9 @@ fn reviving_now(state: &str) -> ArchonError {
     ))
 }
 
-/// The one `Blocker` of a streak that keeps failing. When `provider`, the
-/// failed agent's, is not logged in, it names the login step, not a restart.
+/// The one `Blocker` of a streak that keeps failing, with `error` in fixed
+/// words only (see `engine_login::shown_class`). When `provider`, the failed
+/// agent's, is not logged in, it names the login step, not a restart.
 pub(super) async fn keeps_failing(
     ctx: &DaemonContext,
     backoff: Backoff,
@@ -215,7 +209,7 @@ pub(super) async fn keeps_failing(
     );
     assert!(!provider.is_empty(), "an agent's model names its provider");
     let cause = error
-        .map(|e| format!(" (last error: {})", archon_core::engine_login::redact(e)))
+        .map(|e| format!(" (last error: {e})"))
         .unwrap_or_default();
     let most = REVIVAL_BACKOFF[REVIVAL_BACKOFF.len() - 1].as_secs() / 60;
     let fix = match login_problem(ctx, provider).await {
@@ -266,7 +260,7 @@ pub(super) async fn failed(
     ) {
         return Ok(refusal);
     }
-    let backoff = backoff.revived(now);
+    let backoff = backoff.revived_on(now, refusal.held.is_some());
     save(ctx, &backoff).await?;
     let due = backoff
         .deferred_until(now)
@@ -333,20 +327,38 @@ mod tests {
     }
 
     #[test]
-    fn a_streak_kept_before_told_was_recorded_is_told_once_it_reached_the_threshold() {
+    fn a_streak_kept_before_told_was_recorded_still_owes_its_blocker() {
         let read = |raw: &str| serde_json::from_str::<Backoff>(raw).unwrap();
         let last = r#""last":"2026-11-28T00:00:00Z""#;
         let reached = read(&format!(r#"{{"revivals":3,{last}}}"#));
-        assert!(reached.told && !reached.owes_blocker(REVIVALS_BEFORE_BLOCKER));
-        let short = read(&format!(r#"{{"revivals":2,{last}}}"#));
-        assert!(!short.told, "a streak short of the threshold was not told");
-        let owed = read(&format!(r#"{{"revivals":4,{last},"told":false}}"#));
+        assert!(!reached.told && reached.held == 0, "{reached:?}");
         assert!(
-            owed.owes_blocker(REVIVALS_BEFORE_BLOCKER),
+            reached.owes_blocker(REVIVALS_BEFORE_BLOCKER),
+            "told again once"
+        );
+        let short = read(&format!(r#"{{"revivals":2,{last}}}"#));
+        assert!(!short.owes_blocker(REVIVALS_BEFORE_BLOCKER));
+        let told = read(&format!(r#"{{"revivals":4,{last},"told":true}}"#));
+        assert!(
+            !told.owes_blocker(REVIVALS_BEFORE_BLOCKER),
             "a kept told stands"
         );
-        let round = serde_json::to_string(&owed).unwrap();
-        assert_eq!(read(&round), owed, "a saved streak reads back as it was");
+        let round = serde_json::to_string(&reached).unwrap();
+        assert_eq!(read(&round), reached, "a saved streak reads back as it was");
+    }
+
+    #[test]
+    fn revivals_held_on_a_login_are_paced_but_bring_no_streak_blocker() {
+        let held = Backoff::default().revived(at(0)).revived_on(at(10), true);
+        assert_eq!((held.revivals, held.held), (2, 1));
+        assert_eq!(held.deferred_until(at(11)), Some(at(40)), "paced as any");
+        let unrelated = held.revived_on(at(40), false);
+        assert!(
+            !unrelated.owes_blocker(REVIVALS_BEFORE_BLOCKER),
+            "two failures of its own are short of the threshold"
+        );
+        let third = unrelated.revived_on(at(160), false);
+        assert!(third.owes_blocker(REVIVALS_BEFORE_BLOCKER));
     }
 
     #[test]

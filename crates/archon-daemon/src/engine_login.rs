@@ -15,18 +15,53 @@ use serde::{Deserialize, Serialize};
 /// The store key of the holds: each held engine's failure and start.
 pub const HOLDS_KEY: &str = "engine_login_holds";
 
+/// What reported an engine's refused login: the only words a hold keeps,
+/// logs or shows, so no engine's own text (which may hold a secret) is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginCause {
+    StageFailed,
+    OrchestratorFailed,
+    WakeRefused,
+    Suspended,
+    /// A stored record from before these words, or with others.
+    Unclassified,
+}
+
+impl LoginCause {
+    const ALL: [Self; 5] = [
+        Self::StageFailed,
+        Self::OrchestratorFailed,
+        Self::WakeRefused,
+        Self::Suspended,
+        Self::Unclassified,
+    ];
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::StageFailed => "provider_auth: a stage agent failed on its login",
+            Self::OrchestratorFailed => "provider_auth: the orchestrator failed on its login",
+            Self::WakeRefused => "provider_auth: Aether refused to run the orchestrator",
+            Self::Suspended => "provider_auth: Aether suspended an agent on its login",
+            Self::Unclassified => "provider_auth: unclassified",
+        }
+    }
+
+    /// The cause a stored record names; any other words are unclassified.
+    fn of_text(text: &str) -> Self {
+        let known = Self::ALL.into_iter().find(|cause| cause.text() == text);
+        known.unwrap_or(Self::Unclassified)
+    }
+}
+
 /// One hold as the store keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredHold {
     error: String,
     held_at: Timestamp,
-    /// A record without it was kept once its outage was announced.
-    #[serde(default = "announced_before")]
+    /// A record without it may have been kept before its `Blocker` was
+    /// written, so its outage is told again: a second alert is safe, a missed one is not.
+    #[serde(default)]
     announced: bool,
-}
-
-fn announced_before() -> bool {
-    true
 }
 
 /// The first probe of a held engine comes this long after the hold starts.
@@ -48,8 +83,8 @@ pub const RELAPSE_WINDOW: Duration = Duration::from_secs(10 * 60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineHold {
     pub engine: String,
-    /// The login failure that started the hold.
-    pub error: String,
+    /// What reported the login failure that started the hold.
+    pub cause: LoginCause,
     /// When the outage started, kept across a relapse; held spawns get back
     /// the time since.
     pub held_at: Timestamp,
@@ -128,7 +163,7 @@ impl EngineLoginWatch {
             assert!(!engine.is_empty(), "a stored hold names its engine");
             let restored = EngineHold {
                 engine: engine.clone(),
-                error: hold.error,
+                cause: LoginCause::of_text(&hold.error),
                 held_at: hold.held_at,
                 alerted_at: now,
                 interval: self.first_probe,
@@ -150,12 +185,12 @@ impl EngineLoginWatch {
         store.kv_set(HOLDS_KEY, &serde_json::to_string(&stored)?)
     }
 
-    /// Hold `engine`, whose agent failed on its login with `error`. Returns
+    /// Hold `engine`, whose agent failed on its login as `cause` says. Returns
     /// the hold this starts; `None` when the engine is held already. A
     /// relapse goes on with the outage it continues: its start and last alert.
-    pub fn report(&self, engine: &str, error: &str, now: Instant) -> Option<EngineHold> {
+    pub fn report(&self, engine: &str, cause: LoginCause, now: Instant) -> Option<EngineHold> {
         assert!(!engine.is_empty(), "a model names its engine");
-        assert!(!error.trim().is_empty(), "a login failure says what failed");
+        assert_ne!(cause, LoginCause::Unclassified, "a report knows its cause");
         let mut state = self.lock();
         if state.held.contains_key(engine) {
             return None;
@@ -170,7 +205,7 @@ impl EngineLoginWatch {
             .map_or(self.first_probe, |lifted| longer(lifted.interval));
         let hold = EngineHold {
             engine: engine.to_owned(),
-            error: error.to_owned(),
+            cause,
             held_at: relapsed
                 .as_ref()
                 .map_or_else(archon_core::now, |l| l.held_at),
@@ -314,7 +349,7 @@ fn stored_holds(
         .values()
         .map(|hold| {
             let kept = StoredHold {
-                error: hold.error.clone(),
+                error: hold.cause.text().to_owned(),
                 held_at: hold.held_at,
                 announced: hold.announced || told == Some(hold.engine.as_str()),
             };
@@ -340,7 +375,7 @@ fn longer(interval: Duration) -> Duration {
 mod tests {
     use super::*;
 
-    const LOGIN: &str = "model error from claude-code/opus: Auth: token expired";
+    const LOGIN: LoginCause = LoginCause::StageFailed;
 
     #[test]
     fn a_login_failure_holds_its_engine_once_and_no_other() {
@@ -427,7 +462,10 @@ mod tests {
         store.kv_set(HOLDS_KEY, older).unwrap();
         let restored = EngineLoginWatch::system();
         assert_eq!(restored.restore(&mut store, now).unwrap(), 1);
-        assert!(restored.to_announce().is_none(), "an older record was told");
+        assert!(
+            restored.to_announce().is_some(),
+            "an older record is told again"
+        );
     }
 
     #[test]

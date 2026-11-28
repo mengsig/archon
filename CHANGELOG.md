@@ -29,8 +29,8 @@ restart aetherd.
   outage, with a reminder every 2 h. Archon probes the login at least every
   5 minutes (before: up to 30), resumes the waiting stages once it works and
   posts how long the outage lasted. A stage's login waits no longer run out
-  (before: 48 per slot), and token-like words in the alert's error are
-  redacted. `archon status` and `queue_status` show the pause.
+  (before: 48 per slot). Alerts, logs, status and retry notes name only a
+  fixed cause, never the engine's error text. `archon status` and `queue_status` show the pause.
 - The required Aether release is 1.4.4 (`archon doctor`, `archon update` and
   the installer).
 

@@ -18,6 +18,7 @@ use archon_core::id::{FeedItemId, QuestionId};
 use archon_core::lesson::{LessonDraft, LessonKind, LessonPatch};
 use archon_core::notify::{AnswerVia, FeedEntry, NotificationKind, Question};
 use archon_core::protocol::{ClientKind, Reply, Request};
+use archon_daemon::engine_login::LoginCause;
 use archon_daemon::triggers::{self, TriggerEvent};
 use archon_daemon::{handlers, mirror, supervisor};
 use archon_queue::store::keys;
@@ -864,7 +865,9 @@ async fn a_failing_orchestrator_is_revived_with_growing_pauses_and_never_given_u
     }
     let blockers = harness.notifications(NotificationKind::Blocker).await;
     assert_eq!(blockers.len(), 1, "told once per streak: {blockers:?}");
-    assert!(blockers[0].contains("OAuth token"), "{blockers:?}");
+    // The engine's words are never echoed; only their class is.
+    assert!(blockers[0].contains("(unclassified)"), "{blockers:?}");
+    assert!(!blockers[0].contains("OAuth token"), "{blockers:?}");
     assert!(
         blockers[0].contains("Run `archon orchestrator restart`"),
         "Aether could not say the engine is logged out: {blockers:?}"
@@ -1105,6 +1108,7 @@ async fn a_new_generation_refused_on_its_login_holds_its_own_engine_on_every_try
         revivals: supervisor::REVIVALS_BEFORE_BLOCKER - 1,
         last: Some(archon_core::now() - chrono::TimeDelta::hours(1)),
         told: false,
+        held: 0,
     };
     let streak = serde_json::to_string(&streak).unwrap();
     harness.set_kv("orchestrator_backoff", &streak).await;
@@ -1187,7 +1191,8 @@ async fn every_new_generation_path_refused_on_its_login_holds_its_engine_once() 
             };
             let error = refused.expect_err(path).to_string();
             assert!(!error.contains("sk-ant"), "{path} #{attempt}: {error}");
-            assert!(error.contains("Failed to authenticate"), "{path}: {error}");
+            let fixed = archon_core::engine_login::LOGIN_REFUSED;
+            assert!(error.contains(fixed), "{path}: {error}");
         }
         assert_eq!(
             harness.fake.received_named("create_agent").len(),
@@ -1217,6 +1222,7 @@ async fn a_revival_failing_on_no_login_carries_no_hold_though_its_engine_is_held
         revivals: supervisor::REVIVALS_BEFORE_BLOCKER - 1,
         last: Some(archon_core::now() - chrono::TimeDelta::hours(1)),
         told: false,
+        held: 0,
     };
     let streak = serde_json::to_string(&streak).unwrap();
     harness.set_kv("orchestrator_backoff", &streak).await;
@@ -1224,7 +1230,7 @@ async fn a_revival_failing_on_no_login_carries_no_hold_though_its_engine_is_held
     harness
         .ctx
         .engines
-        .report("claude-code", "held earlier", now);
+        .report("claude-code", LoginCause::WakeRefused, now);
     let locked = Scripted::refuse("internal", "the store is locked");
     harness.fake.script("wake", locked.clone());
     harness.fake.set_default("cancel", locked);
@@ -1252,6 +1258,7 @@ async fn a_held_revival_at_the_threshold_leaves_the_streak_blocker_owed() {
         revivals: supervisor::REVIVALS_BEFORE_BLOCKER - 1,
         last: an_hour_ago,
         told: false,
+        held: 0,
     };
     let streak = serde_json::to_string(&streak).unwrap();
     harness.set_kv("orchestrator_backoff", &streak).await;
@@ -1264,6 +1271,7 @@ async fn a_held_revival_at_the_threshold_leaves_the_streak_blocker_owed() {
     let raw = harness.kv("orchestrator_backoff").await.expect("kept");
     let streak: supervisor::Backoff = serde_json::from_str(&raw).unwrap();
     assert_eq!(streak.revivals, supervisor::REVIVALS_BEFORE_BLOCKER);
+    assert_eq!(streak.held, 1, "the held revival counts toward no blocker");
     assert!(!streak.told, "the outage's alert is not the streak's");
     let blockers = harness.notifications(NotificationKind::Blocker).await;
     assert_eq!(blockers.len(), 1, "only the outage's: {blockers:?}");

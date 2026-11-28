@@ -14,12 +14,17 @@ use archon_core::notify::NotificationKind;
 use archon_core::protocol::{Reply, Request};
 use archon_core::queue::QueueState;
 use archon_core::run::{StageOutcome, StageState};
+use archon_daemon::engine_login::LoginCause;
 use archon_daemon::pump;
 use common::Harness;
 use serde_json::json;
 
 const ENGINE: &str = "claude-code";
-const LOGIN: &str = "model error from claude-code/claude-sonnet-5: Auth: OAuth token has expired";
+const LOGIN: &str = "model error from claude-code/claude-sonnet-5: Auth: OAuth token has expired \
+                     token=sk-ant-oat01-secret password account";
+/// What [`LOGIN`] carries that may be a secret: no alert, log or status shows it.
+const SECRETS: [&str; 2] = ["sk-ant", "account"];
+const CAUSE: LoginCause = LoginCause::StageFailed;
 
 fn login_failed(_: &archon_core::run::StageRun) -> StageOutcome {
     StageOutcome::Failed {
@@ -62,7 +67,14 @@ async fn a_login_failure_holds_its_engine_and_wakes_the_same_agents_once_it_work
     let blockers = h.notices(NotificationKind::Blocker).await;
     assert_eq!(blockers.len(), 1, "one for the engine: {blockers:?}");
     assert!(blockers[0].contains("Engine `claude-code` cannot log in"));
-    assert!(blockers[0].contains("OAuth token has expired"));
+    assert!(blockers[0].contains(CAUSE.text()), "{blockers:?}");
+    let progress = h.notices(NotificationKind::Progress).await;
+    let shown = blockers.iter().chain(&progress);
+    assert!(
+        shown
+            .into_iter()
+            .all(|t| SECRETS.iter().all(|s| !t.contains(s)))
+    );
     let waiting = h.live_stages().await;
     assert_eq!(waiting.len(), 2, "each stage waits: {waiting:?}");
     assert!(waiting.iter().all(|s| s.state == StageState::Spawning));
@@ -149,13 +161,13 @@ async fn a_failure_that_is_not_a_login_holds_no_engine() {
 #[tokio::test]
 async fn a_held_engine_takes_no_new_agent_while_another_engine_goes_on() {
     let h = Harness::new().await;
-    h.ctx.engines.report("codex", LOGIN, Instant::now());
+    h.ctx.engines.report("codex", CAUSE, Instant::now());
     h.backend.log_out("codex", "codex is not logged in");
     h.enqueue("runs on claude-code").await;
     h.dispatch().await;
     assert_eq!(h.running().await.len(), 1, "another engine is held");
 
-    h.ctx.engines.report(ENGINE, LOGIN, Instant::now());
+    h.ctx.engines.report(ENGINE, CAUSE, Instant::now());
     h.backend.log_out(ENGINE, "claude-code is not logged in");
     h.enqueue("waits for claude-code").await;
     h.dispatch().await;

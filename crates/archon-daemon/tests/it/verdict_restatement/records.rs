@@ -304,6 +304,11 @@ async fn a_list_the_lead_cannot_fill_is_never_counted() {
     let parent = lead.aether_agent.as_ref().unwrap();
     let one = h.backend.delegate(parent, REVIEW_MODEL);
     let proposed = record(reviewed_by(&h, &lead, SUMMARY, std::slice::from_ref(&one)).await);
+    // Workers that completed are no reviewers to name.
+    for _ in 0..2 {
+        let worker = h.backend.delegate_as(parent, REVIEW_MODEL, "worker");
+        h.backend.complete_delegated(&worker, json!({}));
+    }
     let lists = [
         (vec![one.as_str()], "review level needs 3"),
         (vec!["agt_nobody"], "only 1 completed reviewer(s)"),
@@ -315,6 +320,24 @@ async fn a_list_the_lead_cannot_fill_is_never_counted() {
         let told = refusal(precheck(&h, &lead, short).await);
         assert!(told.contains(why), "{told}");
         assert!(!told.contains("correction"), "{told}");
+    }
+}
+
+/// Where review is required no reason makes a skip acceptable, given or not.
+#[tokio::test]
+async fn a_required_review_skipped_is_never_counted() {
+    let h = Harness::new().await;
+    let (_, lead, mut proposed) = reviewed_lead(&h).await;
+    for review in [
+        json!({"verdict": "skipped"}),
+        json!({"verdict": "skipped", "reason": "a typo"}),
+    ] {
+        proposed["review"] = review;
+        for _ in 0..3 {
+            let told = refusal(precheck(&h, &lead, proposed.clone()).await);
+            assert!(told.contains("`review.verdict` is \"skipped\""), "{told}");
+            assert!(!told.contains("correction"), "{told}");
+        }
     }
 }
 

@@ -1081,18 +1081,18 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   rechecks the records against the branch and Aether.
   A *malformed* record, one that rewriting alone can answer (no `structured`,
   a missing or invalid `commit`, `tree`, `pr.title` or `pr.body`, a review
-  with no readable verdict or a skip without its `reason`, or a pass whose
-  reviewer list is wrong while the agent has completed reviewers enough to
-  name: too few or too many, or one named twice), gets two corrections at the
-  same branch head. A third such refusal there is final: later submissions are
-  refused and the stage fails with that refusal. A new commit starts over and
-  needs its review as ever; a head the branch returns to keeps its count. What
-  needs more than a rewrite is not counted, such as a reviewer that did not
-  pass the head or still runs, too few reviewers to name, a skip where review
-  is required, or a result Aether cannot show. At one head, a
-  correction never turns a refused record's `fail` into a pass, or its pass
-  into `skipped`. Only `submit_verdict` offers corrections: an agent that
-  completes without it is settled as described under review records.
+  with no readable verdict, an allowed skip without its `reason`, or a pass
+  whose reviewer list is wrong while the agent has completed `reviewer`
+  children enough to name: too few or too many, or one named twice), gets two
+  corrections at the same branch head. A third such refusal there is final:
+  later submissions are refused and the stage fails with that refusal. A new
+  commit starts over and needs its review as ever; a head the branch returns
+  to keeps its count. What needs more than a rewrite is not counted, such as a
+  reviewer that did not pass the head or still runs, too few reviewers to
+  name, a skip where review is required, or a result Aether cannot show. At
+  one head, a correction never turns a refused record's `fail` into a pass, or
+  its pass into `skipped`. Only `submit_verdict` offers corrections: an agent
+  that completes without it is settled as described under review records.
 - **Ship stages**, in a pipeline of your own that has one. `structured`
   includes `{"pr_url": …}` or `{"commit": …}`. The commits a ship stage is
   given are delivered as they are: it does not amend, rebase, squash or

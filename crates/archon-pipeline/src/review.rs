@@ -492,10 +492,13 @@ impl Evidence {
         if duty.reviewers == 0 {
             return Ok(Self::NotAsked);
         }
-        let evidence = Self::parse(structured)?;
         let needed = duty.reviewers as usize;
+        // Refused before its reason is asked for, which no reason would answer.
+        if !duty.may_skip && Claim::of(structured) == Some(Claim::Skipped) {
+            return Err(skip_refused(needed));
+        }
+        let evidence = Self::parse(structured)?;
         match &evidence {
-            Self::Skipped { .. } if !duty.may_skip => Err(skip_refused(needed)),
             Self::Passed { reviewers } if reviewers.len() < needed => Err(RecordError::new(
                 REVIEWERS_FIELD,
                 format!(

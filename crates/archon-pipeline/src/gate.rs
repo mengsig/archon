@@ -606,8 +606,8 @@ mod tests {
             ),
             (
                 serde_json::json!({"verdict": "skipped"}),
-                "`review.reason`",
-                Remedy::Rewrite,
+                "\"skipped\"",
+                Remedy::Work,
             ),
             (
                 serde_json::json!({"verdict": "skipped", "reason": "a typo"}),
@@ -641,6 +641,17 @@ mod tests {
         let none = refused(None);
         assert!(none.why.starts_with(SHIP_REFUSAL), "{}", none.why);
         assert_eq!(none.remedy, Remedy::Rewrite);
+        let skippable = Owed {
+            review: owed.review.map(|duty| crate::spec::ReviewDuty {
+                may_skip: true,
+                ..duty
+            }),
+            ..owed
+        };
+        let unsaid = record(serde_json::json!({"verdict": "skipped"}));
+        let unsaid = check_records(skippable, Some(&unsaid)).expect_err("no reason");
+        assert!(unsaid.why.contains("`review.reason`"), "{}", unsaid.why);
+        assert_eq!(unsaid.remedy, Remedy::Rewrite);
         let nothing = serde_json::json!({"no_change": {"reason": "already done"}});
         assert_eq!(check_records(owed, Some(&nothing)), Ok(()));
     }

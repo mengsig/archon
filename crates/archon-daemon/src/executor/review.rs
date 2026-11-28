@@ -891,7 +891,8 @@ fn pick_named<'a>(
     let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
     let finished = |d: &Descendant| d.state == DescendantState::Completed && d.task.is_some();
     // A wrong list is a rewrite's to answer only with reviewers enough to name.
-    let enough = children.iter().filter(|d| finished(d)).count() >= owed as usize;
+    let reviewer = |d: &&&Descendant| finished(d) && d.role.eq_ignore_ascii_case(REVIEWER_ROLE);
+    let enough = children.iter().filter(reviewer).count() >= owed as usize;
     let wrong_list = |why: String| {
         let remedy = if enough {
             Remedy::Rewrite

@@ -24,7 +24,7 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::attachment::ImageAttachment;
 use archon_core::autonomy::{AutonomyPolicy, ToolsMode};
 use archon_core::config::{AetherMode, Config, HostContext, OrchestratorConfig};
-use archon_core::engine_login::{AuthSignal, refused_login};
+use archon_core::engine_login::{AuthSignal, EngineRefusal, refused_login};
 use archon_core::error::ArchonError;
 use archon_core::id::{FeedItemId, StoreId};
 use archon_core::model::{ModelChoice, ModelRef};
@@ -703,9 +703,12 @@ pub(crate) async fn relink_orchestrator(
         announce_revival(ctx, &id, Revival::Recreated, why).await?;
         return Ok(Some(id));
     };
-    wait_until_stopped(&client, &old).await?;
+    let stopped = wait_until_stopped(&client, &old).await?;
     let _switch = switching(ctx).await;
-    let (id, how) = restart_or_replace(ctx, &client, &old).await?;
+    let (id, how) = match restart_or_replace(ctx, &client, &old).await {
+        Ok(restarted) => restarted,
+        Err(refusal) => return Err(held_on_refusal(ctx, &stopped.model.provider, refusal).await?),
+    };
     assert_ne!(id, old, "a restarted orchestrator is a new agent");
     announce_revival(ctx, &id, how, why).await?;
     Ok(Some(id))
@@ -750,12 +753,13 @@ async fn cancel_newest(
 async fn wait_until_stopped(
     client: &AetherClient,
     agent: &AetherAgentId,
-) -> Result<(), ArchonError> {
+) -> Result<Agent, ArchonError> {
     let deadline = tokio::time::Instant::now() + STOP_WAIT;
     loop {
-        let state = state_of(&client.get_agent(agent).await?);
+        let stopped = client.get_agent(agent).await?;
+        let state = state_of(&stopped);
         if !LIVE_STATES.contains(&state.as_str()) {
-            return Ok(());
+            return Ok(stopped);
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(ArchonError::Unavailable(format!(
@@ -974,12 +978,9 @@ async fn revive(
     let _switch = switching(ctx).await;
     let (id, how) = match revive_now(ctx, client, &dead.id, &state).await {
         Ok(revived) => revived,
-        Err(error) => {
+        Err(refusal) => {
             let provider = &dead.model.provider;
-            let error = redacted(error);
-            if refused_on_login(&error) {
-                crate::executor::engine_wait::report(ctx, provider, &error.to_string()).await?;
-            }
+            let error = held_on_refusal(ctx, provider, refusal).await?;
             return Err(revival::failed(ctx, backoff, now, provider, error).await?);
         }
     };
@@ -1001,36 +1002,23 @@ async fn revive(
     Ok(id)
 }
 
-/// `error` from Aether with its text redacted (see
-/// `engine_login::redact`): a revival refused on a login may quote a token,
-/// and every caller logs what `revive` returns.
-fn redacted(error: ArchonError) -> ArchonError {
-    use archon_core::engine_login::redact;
-    let error = match error {
-        ArchonError::Aether(text) => ArchonError::Aether(redact(&text)),
-        ArchonError::Protocol(text) => ArchonError::Protocol(redact(&text)),
-        ArchonError::Unavailable(text) => ArchonError::Unavailable(redact(&text)),
-        ArchonError::Invalid(text) => ArchonError::Invalid(redact(&text)),
-        ArchonError::InvalidTransition(text) => ArchonError::InvalidTransition(redact(&text)),
-        ArchonError::NotFound(text) => ArchonError::NotFound(redact(&text)),
-        other => other,
-    };
-    let text = error.to_string();
-    assert!(
-        !text.contains(" sk-") && !text.contains("=sk-"),
-        "no API key in a revival error"
-    );
-    error
-}
-
-/// Whether Aether refused a revival of the orchestrator on its engine's login.
-fn refused_on_login(error: &ArchonError) -> bool {
-    let text = error.to_string();
-    assert!(!text.is_empty(), "an error says what failed");
-    refused_login(AuthSignal::Failure {
-        error: &text,
-        structured: None,
-    })
+/// Hold `provider` when Aether refused the orchestrator's wake, restart or
+/// new generation on its login, and tell the operator once per outage.
+/// Returns the refusal's redacted error.
+async fn held_on_refusal(
+    ctx: &DaemonContext,
+    provider: &str,
+    refusal: EngineRefusal,
+) -> Result<ArchonError, ArchonError> {
+    assert!(!provider.is_empty(), "an agent's model names its provider");
+    if !refusal.login {
+        return Ok(refusal.error);
+    }
+    let error = refusal.error.to_string();
+    assert!(!error.trim().is_empty(), "a refusal says what failed");
+    tracing::warn!(%provider, %error, "Aether refused the orchestrator on its login");
+    crate::executor::engine_wait::report(ctx, provider, &error).await?;
+    Ok(refusal.error)
 }
 
 /// Hold the engine of `dead`, which failed on its engine's refused login
@@ -1111,22 +1099,26 @@ pub(crate) fn suspension_text(reason: &str) -> &str {
     }
 }
 
-/// Bring `dead` back the way its `state` allows. A wake refused on the
-/// engine's login is returned, for `revive` to hold the engine: a restart
+/// Bring `dead` back the way its `state` allows. Every error comes back
+/// read by [`EngineRefusal::of`]; one refused on the engine's login ends the
+/// revival, for `revive` to hold the engine: a restart or a new generation
 /// on the same login would be refused too.
 async fn revive_now(
     ctx: &DaemonContext,
     client: &AetherClient,
     dead: &AetherAgentId,
     state: &str,
-) -> Result<(AetherAgentId, Revival), ArchonError> {
+) -> Result<(AetherAgentId, Revival), EngineRefusal> {
     let revived = match state {
-        "failed" => match client.wake(dead).await {
+        "failed" => match client.wake(dead).await.map_err(EngineRefusal::of) {
             Ok(agent) => (agent.id, Revival::Woken),
-            Err(ArchonError::Unavailable(reason)) => return Err(ArchonError::Unavailable(reason)),
-            Err(refused) if refused_on_login(&refused) => return Err(refused),
-            Err(refused) => {
-                let error = archon_core::engine_login::redact(&refused.to_string());
+            // No answer arrived, or a restart would be refused on the login too.
+            Err(refusal)
+                if refusal.login || matches!(refusal.error, ArchonError::Unavailable(_)) =>
+            {
+                return Err(refusal);
+            }
+            Err(EngineRefusal { error, .. }) => {
                 tracing::warn!(%dead, %error, "wake refused; restarting instead");
                 cancel_orphans(client, dead).await?;
                 restart_or_replace(ctx, client, dead).await?
@@ -1149,26 +1141,26 @@ async fn restart_or_replace(
     ctx: &DaemonContext,
     client: &AetherClient,
     dead: &AetherAgentId,
-) -> Result<(AetherAgentId, Revival), ArchonError> {
+) -> Result<(AetherAgentId, Revival), EngineRefusal> {
     if economy::refresh_owed_by(ctx).await? {
         tracing::info!(%dead, "a refresh is unfinished; starting its fresh generation instead of a restart");
         return Ok((replace_generation(ctx, client).await?, Revival::Recreated));
     }
-    match client.restart(dead).await {
+    let refusal = match client.restart(dead).await.map_err(EngineRefusal::of) {
         Ok(successor) => {
             callers::record_delegation(ctx, &successor).await?;
-            Ok((successor.id, Revival::Restarted))
+            return Ok((successor.id, Revival::Restarted));
         }
-        Err(
-            refused @ (ArchonError::Invalid(_)
-            | ArchonError::InvalidTransition(_)
-            | ArchonError::NotFound(_)),
-        ) => {
-            let error = archon_core::engine_login::redact(&refused.to_string());
+        Err(refusal) if refusal.login => return Err(refusal),
+        Err(refusal) => refusal,
+    };
+    match &refusal.error {
+        ArchonError::Invalid(_) | ArchonError::InvalidTransition(_) | ArchonError::NotFound(_) => {
+            let error = &refusal.error;
             tracing::warn!(%dead, %error, "restart refused; creating a new orchestrator");
             Ok((replace_generation(ctx, client).await?, Revival::Recreated))
         }
-        Err(error) => Err(error),
+        _ => Err(refusal),
     }
 }
 

@@ -2186,7 +2186,9 @@ So is a stage agent or the orchestrator that Aether suspends on its login
 (`agent.blocked` with `credentials` or `provider_auth`), whose stage keeps
 running while Aether waits, and an orchestrator whose turn failed so: its
 revivals go on, and the outage's `Blocker` replaces the one a failing streak
-posts. One outage posts one `Blocker`, however many agents hit it, and a
+posts. So is an orchestrator wake, restart or new generation that Aether
+refuses on the login, under any error code: the revival stops there, never
+restarting or replacing the orchestrator on the same refused login. One outage posts one `Blocker`, however many agents hit it, and a
 reminder every two hours while it lasts. While it holds, no
 never-sent spawn on that engine is issued: the failed stage's replacement,
 which wakes the same agent, and every fresh stage on it stay `spawning`.

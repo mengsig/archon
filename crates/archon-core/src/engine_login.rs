@@ -1,6 +1,7 @@
 //! An engine whose login failed or expired, as its agent's failure words it.
 //! Archon holds such an engine instead of failing its stages (ARCHITECTURE §7.3).
 
+use crate::error::ArchonError;
 use crate::run::StageOutcome;
 
 /// What an agent failure says when its engine's login failed. Aether words a
@@ -85,11 +86,12 @@ pub fn refused_login(signal: AuthSignal<'_>) -> bool {
     }
 }
 
-/// `error` past the engine's own prefixes, as `claude-code: ` or
-/// `model error from claude-code/opus: `; a sentence before a colon is kept.
+/// `error` past the engine's and Aether's own prefixes, as `aether: `,
+/// `claude-code: ` or `model error from claude-code/opus: `; a sentence
+/// before a colon is kept.
 fn engine_message(error: &str) -> &str {
     let mut message = error;
-    for _ in 0..2 {
+    for _ in 0..3 {
         let Some((head, rest)) = message.split_once(": ") else {
             break;
         };
@@ -155,6 +157,65 @@ pub fn redact(text: &str) -> String {
     assert!(!words.any(|w| w.starts_with("sk-")), "no API key survives");
     assert!(word.is_empty(), "the last word is written out too");
     out
+}
+
+/// An error Aether returned to an orchestrator wake, restart or revival,
+/// read once: every such error passes [`EngineRefusal::of`], so no caller
+/// matches or logs the provider's raw text itself.
+#[derive(Debug)]
+pub struct EngineRefusal {
+    /// The error with the text it carries redacted (see [`redact`]).
+    pub error: ArchonError,
+    /// Whether it is the engine's refused login.
+    pub login: bool,
+}
+
+impl EngineRefusal {
+    /// Read `error`: the text inside its variant is classified, since the
+    /// variant's own prefix (`invalid argument: `) would hide the engine's
+    /// words, and redacted.
+    pub fn of(error: ArchonError) -> Self {
+        let (error, text) = redact_error(error);
+        let login = text.as_deref().is_some_and(|text| {
+            refused_login(AuthSignal::Failure {
+                error: text,
+                structured: None,
+            })
+        });
+        let shown = error.to_string();
+        assert!(
+            text.as_deref().is_none_or(|text| shown.contains(text)),
+            "the error carries the redacted text"
+        );
+        assert!(!login || text.is_some(), "a login is read from the text");
+        Self { error, login }
+    }
+}
+
+impl From<ArchonError> for EngineRefusal {
+    fn from(error: ArchonError) -> Self {
+        Self::of(error)
+    }
+}
+
+/// `error` with the text its variant carries redacted, and that text.
+/// A variant with no free text (`Io`, `Design`) is kept as it is.
+fn redact_error(error: ArchonError) -> (ArchonError, Option<String>) {
+    type Wrap = fn(String) -> ArchonError;
+    let (text, wrap): (String, Wrap) = match error {
+        ArchonError::Aether(text) => (text, ArchonError::Aether),
+        ArchonError::Protocol(text) => (text, ArchonError::Protocol),
+        ArchonError::Unavailable(text) => (text, ArchonError::Unavailable),
+        ArchonError::Invalid(text) => (text, ArchonError::Invalid),
+        ArchonError::InvalidTransition(text) => (text, ArchonError::InvalidTransition),
+        ArchonError::NotFound(text) => (text, ArchonError::NotFound),
+        ArchonError::Pipeline(text) => (text, ArchonError::Pipeline),
+        ArchonError::Policy(text) => (text, ArchonError::Policy),
+        ArchonError::Forbidden(text) => (text, ArchonError::Forbidden),
+        other => return (other, None),
+    };
+    let text = redact(&text);
+    (wrap(text.clone()), Some(text))
 }
 
 /// What a word says of the word after it: `Bearer` gives a secret, a key
@@ -286,6 +347,41 @@ mod tests {
         assert!(!refused_login(AuthSignal::BlockedEvent(
             "waiting for task tsk_1"
         )));
+    }
+
+    /// Each way Aether's client words a refused wake, restart or creation:
+    /// its codes map to these variants, each with its own display prefix.
+    #[test]
+    fn an_engine_refusal_is_read_from_the_text_inside_every_variant() {
+        let auth = "aether: provider_auth: claude-code refused; token=sk-ant-oat01-x9";
+        let legacy = "aether: model error from claude-code/opus: Failed to authenticate. 401";
+        let other = "aether: agent agt_1 is not failed";
+        type Wrap = fn(String) -> ArchonError;
+        let variants: [Wrap; 9] = [
+            ArchonError::Aether,
+            ArchonError::Invalid,
+            ArchonError::InvalidTransition,
+            ArchonError::NotFound,
+            ArchonError::Protocol,
+            ArchonError::Unavailable,
+            ArchonError::Pipeline,
+            ArchonError::Policy,
+            ArchonError::Forbidden,
+        ];
+        for wrap in variants {
+            for (text, login) in [(auth, true), (legacy, true), (other, false)] {
+                let read = EngineRefusal::of(wrap(text.to_owned()));
+                let shown = read.error.to_string();
+                assert_eq!(read.login, login, "{shown}");
+                assert!(!shown.contains("sk-ant"), "redacted: {shown}");
+            }
+        }
+        let internal = EngineRefusal::of(ArchonError::Aether(
+            "internal: provider_auth: claude-code refused the sign-in".into(),
+        ));
+        assert!(internal.login, "an Aether code before the kind");
+        let store = EngineRefusal::of(ArchonError::Store("Failed to authenticate".into()));
+        assert!(!store.login, "a store error is never the engine's");
     }
 
     #[test]

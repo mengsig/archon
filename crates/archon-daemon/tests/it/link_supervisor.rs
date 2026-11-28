@@ -1020,6 +1020,67 @@ async fn an_orchestrator_wake_refused_on_its_login_holds_its_engine_and_restarts
     assert!(!blockers[0].contains("sk-ant"), "{blockers:?}");
 }
 
+/// Every orchestrator wake, restart and new generation Aether refuses on the
+/// engine's login, under each code its client maps to its own error variant,
+/// holds the engine: one redacted alert, no replacement, no failed item.
+#[tokio::test]
+async fn every_revival_step_refused_on_its_login_holds_its_engine_under_any_code() {
+    const AUTH: &str = "provider_auth: claude-code refused; token=sk-ant-oat01-secret";
+    const LEGACY: &str = "model error from claude-code/opus: Failed to authenticate. 401";
+    let not_wakeable = || Scripted::refuse("invalid_transition", "not wakeable");
+    let gone = || Scripted::refuse("not_found", "no checkpoint");
+    let codes = [
+        "invalid_argument",
+        "invalid_transition",
+        "not_found",
+        "internal",
+    ];
+    // (the step refused on the login, the dead agent's state, its code, text)
+    let mut cases: Vec<(&str, &str, &str, &str)> = Vec::new();
+    for code in codes {
+        cases.push(("wake", "failed", code, AUTH));
+        cases.push(("restart", "failed", code, AUTH));
+        cases.push(("restart", "cancelled", code, LEGACY));
+        cases.push(("create_agent", "failed", code, AUTH));
+    }
+    for (step, state, code, text) in cases {
+        let harness = Harness::new().await;
+        harness.connect().await;
+        harness.set_kv(keys::ORCHESTRATOR_AGENT, ORCH).await;
+        agent_table(&harness, &[(ORCH, state)]);
+        harness.fake.script("cancel", Scripted::ok());
+        let refused = || Scripted::refuse(code, text);
+        let wake = if step == "wake" {
+            refused()
+        } else {
+            not_wakeable()
+        };
+        harness.fake.script("wake", wake);
+        let restart = if step == "restart" { refused() } else { gone() };
+        harness.fake.script("restart", restart);
+        harness.fake.script("create_agent", refused());
+        let case = format!("{step} refused {code} on a {state} orchestrator");
+
+        let revived = supervisor::ensure_orchestrator(&harness.ctx).await;
+        let error = revived.expect_err(&case).to_string();
+        assert!(!error.contains("sk-ant"), "{case}: redacted: {error}");
+        assert!(harness.ctx.engines.is_held("claude-code"), "{case}: held");
+        let after = |cmd: &str| harness.fake.received_named(cmd).len();
+        match step {
+            "wake" => assert_eq!((after("restart"), after("create_agent")), (0, 0), "{case}"),
+            "restart" => assert_eq!(after("create_agent"), 0, "{case}: not replaced"),
+            _ => assert_eq!(after("create_agent"), 1, "{case}: tried once"),
+        }
+        let blockers = harness.notifications(NotificationKind::Blocker).await;
+        assert_eq!(blockers.len(), 1, "{case}: one alert: {blockers:?}");
+        assert!(
+            blockers[0].contains("claude /login"),
+            "{case}: {blockers:?}"
+        );
+        assert!(!blockers[0].contains("sk-ant"), "{case}: {blockers:?}");
+    }
+}
+
 /// An orchestrator Aether suspends on a refused login holds its engine
 /// with one alert; a suspension on a spent quota holds nothing.
 #[tokio::test]

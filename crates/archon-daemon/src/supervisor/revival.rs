@@ -177,7 +177,7 @@ pub(super) async fn keeps_failing(
         return Ok(());
     }
     let cause = error
-        .map(|e| format!(" (last error: {e})"))
+        .map(|e| format!(" (last error: {})", archon_core::engine_login::redact(e)))
         .unwrap_or_default();
     let most = REVIVAL_BACKOFF[REVIVAL_BACKOFF.len() - 1].as_secs() / 60;
     let fix = match login_problem(ctx, provider).await {

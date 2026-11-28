@@ -482,7 +482,10 @@ fn holds_back_before(explanation: &str, next_line: &str, left_open: bool) -> boo
         let before = at.checked_sub(1).map_or("", |prev| words[prev].as_str());
         let after = words.get(at + 1).map_or("", String::as_str);
         let blocker = among(&BLOCKERS, word) && !among(&DENIES, before) && !settled[at];
-        let lacks = word == "no" && !among(&DENIABLE, after);
+        // `no open findings`, `no remaining issues`: the noun after the status is denied.
+        let skip = usize::from(["open", "remaining"].contains(&after));
+        let denied = words.get(at + 1 + skip).map_or("", String::as_str);
+        let lacks = word == "no" && !among(&DENIABLE, denied);
         among(&HOLDS_PASS, word) || blocker || lacks
     }) || reports_problem(explanation, next_line)
 }

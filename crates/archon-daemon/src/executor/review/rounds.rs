@@ -356,6 +356,9 @@ async fn capped(
     if waiting.is_some() || tally.stopped.is_some() {
         return Ok(waiting);
     }
+    if tally.confirm.is_some() {
+        restart_on_new_commit(ctx, stage, tally).await?;
+    }
     let Some(why) = lead_wait_over(tally, beneath, lead, archon_core::now()) else {
         return Ok(None);
     };
@@ -397,6 +400,39 @@ fn lead_wait_over(
         "{awaited} within {REVIEW_CAP_WAIT_MINUTES} minutes, and nothing the lead \
          delegated still runs, so Archon ends the stage rather than leave it waiting"
     ))
+}
+
+/// While the confirmation is awaited, a new commit on the branch is the lead's
+/// progress, as it is while fixes are: the bound starts again.
+async fn restart_on_new_commit(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    tally: &mut Tally,
+) -> Result<(), ArchonError> {
+    assert!(tally.confirm.is_some(), "the fix wait tracks its own heads");
+    assert!(
+        tally.stopped.is_none(),
+        "a stopped review waits for nothing"
+    );
+    if tally.lead_wait.is_none() {
+        return Ok(());
+    }
+    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+    if !workspace.join(".git").exists() {
+        return Ok(());
+    }
+    let head = tokio::task::spawn_blocking(move || crate::worktree::commit_id(&workspace, "HEAD"))
+        .await
+        .map_err(|e| ArchonError::io("read the capped branch head", std::io::Error::other(e)))??;
+    let Some(head) = head else {
+        return Ok(());
+    };
+    if tally.lead_wait_head.as_deref() == Some(head.as_str()) {
+        return Ok(());
+    }
+    tally.lead_wait = Some(archon_core::now());
+    tally.lead_wait_head = Some(head);
+    save(ctx, &stage.id, tally).await
 }
 
 /// [`capped`] before the wait bound: the stop the review reached, or `None`
@@ -617,8 +653,8 @@ async fn confirmation_refusal(
         Status::WaitingForPeers => return Ok(None),
         Status::Ready => {
             confirm.prepare_delivery(lead, beneath, &findings);
-            // The lead now owes the confirmation reviewer: its bound starts again.
-            tally.lead_wait = Some(archon_core::now());
+            // The bound starts again once the instructions reach the lead.
+            tally.lead_wait = None;
             save(ctx, &stage.id, tally).await?;
         }
         // Delivered once the fix wait closed: the sweep only checks the bound.
@@ -632,7 +668,11 @@ async fn confirmation_refusal(
         .as_ref()
         .expect("a confirmation owes its note");
     let refusal = confirm.tell(ctx, stage, lead).await?;
+    let delivered_at = confirm.head.clone();
+    // Delivered now, or again after a restart: the lead owes the confirmation reviewer from here.
     if refusal.is_none() && tally.fix_wait.take().is_some() {
+        tally.lead_wait = Some(archon_core::now());
+        tally.lead_wait_head = Some(delivered_at);
         save(ctx, &stage.id, tally).await?;
     }
     Ok(refusal
@@ -993,7 +1033,7 @@ pub(super) struct Tally {
     /// then again for its confirmation reviewer. Cleared by a pass or a stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lead_wait: Option<archon_core::Timestamp>,
-    /// The branch head the fix wait last saw; a new one restarts `lead_wait`.
+    /// The branch head the wait on the lead last saw; a new one restarts `lead_wait`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lead_wait_head: Option<String>,
     /// The confirmation reviewer passed: the capped review waits for nothing more.

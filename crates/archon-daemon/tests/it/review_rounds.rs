@@ -41,7 +41,7 @@ impl Loop {
         review
     }
 
-    async fn pending_cap(fixes: Fixes) -> (Self, AetherEvent) {
+    pub(crate) async fn pending_cap(fixes: Fixes) -> (Self, AetherEvent) {
         let h = Harness::new().await;
         let item = adaptive_item(&h).await;
         let lead = h.running().await.remove(0);

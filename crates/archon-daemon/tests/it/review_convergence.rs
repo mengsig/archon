@@ -1,7 +1,10 @@
 //! Review rounds end: a re-review's new test gaps are follow-ups, a defect
 //! still blocks, and a capped lead is never left waiting on Archon.
 
+use archon_core::error::ArchonError;
 use archon_core::run::{StageRun, StageState, review_tally_key};
+use archon_daemon::pump;
+use archon_pipeline::contract::REVIEW_CAP_WAIT_MINUTES;
 use serde_json::{Value, json};
 
 use crate::common::Harness;
@@ -250,6 +253,89 @@ async fn a_confirmation_delivered_before_the_upgrade_is_still_ended() {
         error.contains("no confirmation reviewer passed or failed"),
         "{error}"
     );
+}
+
+/// The lead keeps committing while the confirmation is awaited: a commit just
+/// before the deadline is progress, so the next sweep starts the bound again.
+#[tokio::test]
+async fn a_commit_during_the_confirmation_wait_restarts_the_bound() {
+    let review = Loop::at_cap(Fixes::All).await;
+    review.h.dispatch().await;
+    assert!(read_tally(&review.h, &review.lead).await["fix_wait"].is_null());
+    age_lead_wait(&review.h, &review.lead).await;
+    let workspace = review
+        .h
+        .ctx
+        .store
+        .lock()
+        .await
+        .run(&review.lead.run)
+        .unwrap()
+        .workspace;
+    let latest = change(&workspace);
+
+    review.h.dispatch().await;
+    assert_eq!(
+        review.stage().await.state,
+        StageState::Running,
+        "a new commit is progress"
+    );
+    let tally = read_tally(&review.h, &review.lead).await;
+    assert_eq!(tally["lead_wait_head"], latest["commit"], "{tally}");
+    age_lead_wait(&review.h, &review.lead).await;
+    review.h.dispatch().await;
+    let StageState::Failed { error } = review.stage().await.state else {
+        panic!("with no further commit the bound still ends the stage");
+    };
+    assert!(
+        error.contains("no confirmation reviewer passed or failed"),
+        "{error}"
+    );
+}
+
+/// The confirmation instructions fail to arrive at first and reach the lead
+/// on a later sweep: the bound starts at that delivery, not before it.
+#[tokio::test]
+async fn a_retried_confirmation_delivery_starts_the_bound_when_it_arrives() {
+    let (review, third) = Loop::pending_cap(Fixes::All).await;
+    let h = &review.h;
+    h.backend
+        .fail_next_message(ArchonError::Unavailable("no delivery receipt".into()));
+    let failed = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        pump::handle_fleet_event(&h.ctx, &third),
+    )
+    .await
+    .expect("the review event responds");
+    assert!(matches!(failed, Err(ArchonError::Unavailable(_))));
+    let mut tally = read_tally(h, &review.lead).await;
+    assert!(
+        tally["fix_wait"].is_object() && tally["lead_wait"].is_null(),
+        "no bound runs before the instructions arrive: {tally}"
+    );
+    // The delivery stayed refused for longer than the bound.
+    let stale = archon_core::now() - chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES + 1);
+    tally["lead_wait"] = json!(stale);
+    write_tally(h, &review.lead, &tally).await;
+
+    h.dispatch().await;
+    assert_eq!(review.stage().await.state, StageState::Running);
+    let tally = read_tally(h, &review.lead).await;
+    assert!(tally["fix_wait"].is_null(), "delivered on retry: {tally}");
+    let started = tally["lead_wait"].clone();
+    let since: archon_core::Timestamp = serde_json::from_value(started.clone()).unwrap();
+    assert!(since > stale, "the bound starts at delivery: {tally}");
+    h.dispatch().await;
+    assert_eq!(
+        read_tally(h, &review.lead).await["lead_wait"],
+        started,
+        "a later sweep does not start it again"
+    );
+    let confirmations = h.backend.messages();
+    let confirmations = confirmations
+        .iter()
+        .filter(|(_, note)| note.contains("exactly one reviewer"));
+    assert_eq!(confirmations.count(), 1, "the lead is told once");
 }
 
 async fn stage_of(h: &Harness, lead: &StageRun) -> StageRun {

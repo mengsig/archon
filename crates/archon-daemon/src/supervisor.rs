@@ -976,12 +976,9 @@ async fn revive(
         Ok(revived) => revived,
         Err(error) => {
             let provider = &dead.model.provider;
-            let text = error.to_string();
-            if refused_login(AuthSignal::Failure {
-                error: &text,
-                structured: None,
-            }) {
-                crate::executor::engine_wait::report(ctx, provider, &text).await?;
+            let error = redacted(error);
+            if refused_on_login(&error) {
+                crate::executor::engine_wait::report(ctx, provider, &error.to_string()).await?;
             }
             return Err(revival::failed(ctx, backoff, now, provider, error).await?);
         }
@@ -1002,6 +999,38 @@ async fn revive(
     }
     tracing::info!(%id, revivals = backoff.revivals, "orchestrator {} again", how.verb());
     Ok(id)
+}
+
+/// `error` from Aether with its text redacted (see
+/// `engine_login::redact`): a revival refused on a login may quote a token,
+/// and every caller logs what `revive` returns.
+fn redacted(error: ArchonError) -> ArchonError {
+    use archon_core::engine_login::redact;
+    let error = match error {
+        ArchonError::Aether(text) => ArchonError::Aether(redact(&text)),
+        ArchonError::Protocol(text) => ArchonError::Protocol(redact(&text)),
+        ArchonError::Unavailable(text) => ArchonError::Unavailable(redact(&text)),
+        ArchonError::Invalid(text) => ArchonError::Invalid(redact(&text)),
+        ArchonError::InvalidTransition(text) => ArchonError::InvalidTransition(redact(&text)),
+        ArchonError::NotFound(text) => ArchonError::NotFound(redact(&text)),
+        other => other,
+    };
+    let text = error.to_string();
+    assert!(
+        !text.contains(" sk-") && !text.contains("=sk-"),
+        "no API key in a revival error"
+    );
+    error
+}
+
+/// Whether Aether refused a revival of the orchestrator on its engine's login.
+fn refused_on_login(error: &ArchonError) -> bool {
+    let text = error.to_string();
+    assert!(!text.is_empty(), "an error says what failed");
+    refused_login(AuthSignal::Failure {
+        error: &text,
+        structured: None,
+    })
 }
 
 /// Hold the engine of `dead`, which failed on its engine's refused login
@@ -1082,7 +1111,9 @@ pub(crate) fn suspension_text(reason: &str) -> &str {
     }
 }
 
-/// Bring `dead` back the way its `state` allows.
+/// Bring `dead` back the way its `state` allows. A wake refused on the
+/// engine's login is returned, for `revive` to hold the engine: a restart
+/// on the same login would be refused too.
 async fn revive_now(
     ctx: &DaemonContext,
     client: &AetherClient,
@@ -1093,8 +1124,10 @@ async fn revive_now(
         "failed" => match client.wake(dead).await {
             Ok(agent) => (agent.id, Revival::Woken),
             Err(ArchonError::Unavailable(reason)) => return Err(ArchonError::Unavailable(reason)),
+            Err(refused) if refused_on_login(&refused) => return Err(refused),
             Err(refused) => {
-                tracing::warn!(%dead, error = %refused, "wake refused; restarting instead");
+                let error = archon_core::engine_login::redact(&refused.to_string());
+                tracing::warn!(%dead, %error, "wake refused; restarting instead");
                 cancel_orphans(client, dead).await?;
                 restart_or_replace(ctx, client, dead).await?
             }
@@ -1131,7 +1164,8 @@ async fn restart_or_replace(
             | ArchonError::InvalidTransition(_)
             | ArchonError::NotFound(_)),
         ) => {
-            tracing::warn!(%dead, error = %refused, "restart refused; creating a new orchestrator");
+            let error = archon_core::engine_login::redact(&refused.to_string());
+            tracing::warn!(%dead, %error, "restart refused; creating a new orchestrator");
             Ok((replace_generation(ctx, client).await?, Revival::Recreated))
         }
         Err(error) => Err(error),

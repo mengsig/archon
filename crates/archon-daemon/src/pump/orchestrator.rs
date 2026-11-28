@@ -152,8 +152,6 @@ async fn stopped(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), Archo
             Err(ArchonError::Unavailable(reason))
         }
         Err(error) => {
-            // A revival refused on the engine's login may quote its credentials.
-            let error = archon_core::engine_login::redact(&error.to_string());
             tracing::warn!(%agent, %error, "orchestrator could not be revived");
             Ok(())
         }

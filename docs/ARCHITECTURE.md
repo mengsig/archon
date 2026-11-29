@@ -6244,15 +6244,16 @@ GC and nested requests are outside it.
 applied | declined`) before inserting an ordinary numbered `Question`, so
 the question is answered only through `authority::decide`. `yes` is refused
 if the snapshot differs from the current state, and `executing` is persisted
-before effects so a crash cannot replay. A bare yes (`bare_reply`) binds
+before effects so a crash cannot replay. A bare reply to a live confirmation (`bare_reply`) binds
 to the first operator message since the question, only while exactly one
 confirmation waits, from the same channel (same GitHub thread and login).
 `request_authority` refuses to answer a confirmation. A `no` is taken in any
 state, without checking whether the action could still apply (the sender is still
-checked), and applies or undoes nothing. In the same channel, a bare `no`
-reaches the only waiting confirmation even after an earlier reply. When none
-waits, it reaches the only matching confirmation still left open. A settled
-confirmation closes by itself (§5.2) and its state then forbids applying it.
+checked), and applies or undoes nothing. In the same channel, a later bare
+`no` can dismiss the sole waiting confirmation once Archon can establish that
+it is stale. When none waits, it reaches the only matching ended confirmation
+still left open. A settled confirmation closes by itself (§5.2) and its state
+then forbids applying it.
 
 **Audit and undo.** Each step appends a typed `FeedEntry::Authority
 {evidence, action, result, before, after}`: requested, awaiting operator,

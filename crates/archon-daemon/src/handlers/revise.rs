@@ -141,6 +141,29 @@ pub(super) async fn prepare(
     patch: &AutonomyPatch,
     ceiling: Ceiling,
 ) -> Result<Revision, ArchonError> {
+    let (env, base, mut revision) = resolve(ctx, item, patch, ceiling).await?;
+    if restages(revision.before, revision.after) {
+        revision.restaged = Some(restage(ctx, &env, &base, item, revision.after).await?);
+    }
+    Ok(revision)
+}
+
+pub(super) async fn unchanged(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    patch: &AutonomyPatch,
+) -> Result<bool, ArchonError> {
+    let (_, _, revision) = resolve(ctx, item, patch, Ceiling::Waived).await?;
+    Ok(!revision.changes())
+}
+
+/// Resolve the knobs without planning or persisting routing evidence.
+async fn resolve(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    patch: &AutonomyPatch,
+    ceiling: Ceiling,
+) -> Result<(RepoEnv, PipelineSpec, Revision), ArchonError> {
     if patch.is_empty() {
         return Err(ArchonError::Invalid("autonomy names no knob".into()));
     }
@@ -164,19 +187,16 @@ pub(super) async fn prepare(
     }
     let ran = !ctx.store.lock().await.runs_for_item(&item.id)?.is_empty();
     check_state(&item.state, &item.id, before, after, ran)?;
-    let restaged = match restages(before, after) {
-        true => Some(restage(ctx, &env, &base, item, after).await?),
-        false => None,
-    };
-    Ok(Revision {
+    let revision = Revision {
         before,
         after,
-        restaged,
+        restaged: None,
         approved: match ceiling {
             Ceiling::Waived => item_grants::approved(*patch, after, policy.ceiling),
             Ceiling::Enforced => AutonomyPatch::default(),
         },
-    })
+    };
+    Ok((env, base, revision))
 }
 
 /// The plan and reasons of `item` for the stages its `after` knobs give it.

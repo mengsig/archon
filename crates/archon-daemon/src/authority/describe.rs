@@ -19,7 +19,7 @@ pub(super) fn question(
     }
     text.push_str(&format!("\n{}", display_line(&origin(channel))));
     text.push_str(
-        "\nReply yes or no (or /answer N yes). A bare yes works only as your next message while one confirmation waits.",
+        "\nReply yes or no (or /answer N yes). A bare reply to a live confirmation works only as your next message while one confirmation waits.",
     );
     Ok(text)
 }
@@ -426,7 +426,7 @@ mod tests {
         let text = question(&action, &repo_before(), &chat());
         assert_eq!(
             text,
-            "Change repository \"archon\"?\n- Ship: pull request -> local branch only\n- Base branch: main -> next\nRequested in chat.\nReply yes or no (or /answer N yes). A bare yes works only as your next message while one confirmation waits."
+            "Change repository \"archon\"?\n- Ship: pull request -> local branch only\n- Base branch: main -> next\nRequested in chat.\nReply yes or no (or /answer N yes). A bare reply to a live confirmation works only as your next message while one confirmation waits."
         );
         for leaked in [
             "{",

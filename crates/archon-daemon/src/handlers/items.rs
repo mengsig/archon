@@ -1025,9 +1025,9 @@ pub(crate) async fn autonomy_in_force(
     patch: &archon_core::autonomy::AutonomyPatch,
 ) -> Result<bool, ArchonError> {
     let item = ctx.store.lock().await.item(id)?;
-    let revision = revise::prepare(ctx, &item, patch, Ceiling::Waived).await?;
+    let unchanged = revise::unchanged(ctx, &item, patch).await?;
     // Other items can record a new grant even with identical autonomy.
-    Ok(matches!(item.state, QueueState::Succeeded { .. }) && !revision.changes())
+    Ok(matches!(item.state, QueueState::Succeeded { .. }) && unchanged)
 }
 
 /// A succeeded item takes an autonomy-only patch. `merge = auto` turns on

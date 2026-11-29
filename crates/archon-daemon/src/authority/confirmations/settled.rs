@@ -73,6 +73,25 @@ async fn verdict(
     })
 }
 
+pub(super) async fn proved_stale(
+    ctx: &DaemonContext,
+    pending: &Confirmation,
+) -> Result<bool, ArchonError> {
+    assert_eq!(
+        pending.state,
+        State::Waiting,
+        "ended confirmations have their own route"
+    );
+    match waiting(ctx, pending).await {
+        Ok(settled) => Ok(settled.is_some()),
+        Err(error) if error.is_store() => Err(error),
+        Err(error) => {
+            tracing::warn!(%error, "late bare rejection could not be matched to a stale confirmation");
+            Ok(false)
+        }
+    }
+}
+
 async fn waiting(
     ctx: &DaemonContext,
     pending: &Confirmation,

@@ -318,9 +318,10 @@ pub(super) async fn bare_reply(
             pending.first_reply = Some(evidence.seq);
             save(ctx, &question.id, &pending).await?;
         }
-        if only_one
-            && (first || reply == Some(false))
-            && pending.evidence.channel == evidence.channel
+        if !only_one || pending.evidence.channel != evidence.channel {
+            continue;
+        }
+        if first || (reply == Some(false) && Box::pin(settled::proved_stale(ctx, &pending)).await?)
         {
             target = Some(question);
         }

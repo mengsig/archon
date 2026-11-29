@@ -348,9 +348,24 @@ fn gh_user_note(repo: &Repo) -> String {
 /// The canonical top level of `path` and its repository config. A path
 /// inside a repository is refused so each repository has one registration.
 fn inspect_repo(path: &Path) -> Result<(PathBuf, RepoConfig), ArchonError> {
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|error| ArchonError::io(format!("repository path {}", path.display()), error))?;
-    let top = worktree::toplevel(&canonical)?;
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        let context = format!("repository path {}", path.display());
+        match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                ArchonError::Invalid(format!("{context}: {error}"))
+            }
+            _ => ArchonError::io(context, error),
+        }
+    })?;
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|error| ArchonError::io(format!("checking {}", canonical.display()), error))?;
+    if !metadata.is_dir() {
+        return Err(ArchonError::Invalid(format!(
+            "repository path {} is not a directory",
+            canonical.display()
+        )));
+    }
+    let top = worktree::registration_toplevel(&canonical)?;
     if top != canonical {
         return Err(ArchonError::Invalid(format!(
             "{} is inside the git repository {}; register its top level",

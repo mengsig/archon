@@ -9,13 +9,16 @@ use crate::operator_merge::{
 };
 
 use archon_core::aether_ids::{AetherAgentId, AetherQuestionRef};
+use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
 use archon_core::config::{AetherMode, Config};
 use archon_core::github::WatcherChange;
 use archon_core::id::{LessonId, QuestionId, QueueItemId};
 use archon_core::lesson::{LessonDraft, LessonKind, LessonPatch};
 use archon_core::merge::{MergeAuthority, MergeState};
 use archon_core::notify::{FeedEntry, Question};
-use archon_core::protocol::{Clearable, PauseTarget, Reply, RepoPatch, RepoRef, Request};
+use archon_core::protocol::{
+    Clearable, ItemPatch, PauseTarget, Reply, RepoPatch, RepoRef, Request,
+};
 use archon_daemon::executor::coordination;
 use common::delivery::FakeGh;
 use common::{Harness, ORCHESTRATOR, REPO_NAME, git};
@@ -196,6 +199,20 @@ async fn a_bare_no_still_closes_after_a_stale_yes_was_refused() {
 }
 
 #[tokio::test]
+async fn a_later_bare_no_leaves_an_applicable_confirmation_open() {
+    let h = harness(AetherMode::Dedicated).await;
+    let question = asked_confirmation(&h).await;
+    deliver(&h, 2, user("let me think")).await;
+
+    deliver(&h, 3, user("no")).await;
+
+    assert!(stored(&h, &question.id).await.is_open());
+    deliver(&h, 4, user(&format!("/answer {} no", question.number))).await;
+    assert_eq!(closed_with(&h, &question.id).await, "no");
+    assert!(!granted(&h).await);
+}
+
+#[tokio::test]
 async fn a_github_no_closes_a_confirmation_whose_repository_was_removed() {
     let h = harness(AetherMode::Shared).await;
     let _fake = watched(&h, None).await;
@@ -329,6 +346,53 @@ async fn a_hard_pause_marker_keeps_the_resume_confirmation_open() {
         .expect("release hard pause");
     assert_eq!(closed_with(&h, &question.id).await, "yes");
     assert!(h.ctx.store.lock().await.kv_get(marker).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn checking_a_queued_autonomy_change_preserves_the_learned_plan() {
+    let h = harness(AetherMode::Dedicated).await;
+    let repo = RepoRef(REPO_NAME.into());
+    h.cli(Request::RepoUpdate {
+        repo,
+        patch: RepoPatch {
+            autonomy_max: Some(AutonomyPatch::parse_list("review=standard").unwrap()),
+            ..Default::default()
+        },
+    })
+    .await
+    .unwrap();
+    let item = h
+        .enqueue_in("adaptive", "test review", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(item.autonomy.review, ReviewLevel::Standard);
+    let action = Request::UpdateItem {
+        item: item.id.clone(),
+        patch: ItemPatch {
+            autonomy: Some(AutonomyPatch::parse_list("review=strict").unwrap()),
+            ..Default::default()
+        },
+    };
+    let question = asked_at(&h, 1, action).await;
+    let before = h.ctx.store.lock().await.kv_prefix("learning/").unwrap();
+    assert!(
+        before
+            .iter()
+            .any(|(key, _)| key.starts_with("learning/static/"))
+    );
+
+    reconcile(&h).await;
+
+    assert!(stored(&h, &question.id).await.is_open());
+    assert_eq!(
+        h.item(&item.id).await.autonomy.review,
+        ReviewLevel::Standard
+    );
+    let after = h.ctx.store.lock().await.kv_prefix("learning/").unwrap();
+    assert_eq!(
+        after, before,
+        "reconciliation must not plan unapproved stages"
+    );
 }
 
 async fn recorded_lesson(h: &Harness) -> LessonId {

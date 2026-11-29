@@ -1,3 +1,0 @@
-Implemented the thread-safe bounded ledger and added boundary and concurrency tests. All 7 tests pass, and the working tree is clean.
-
-Commit: `538851d` — `Implement atomic bounded ledger`

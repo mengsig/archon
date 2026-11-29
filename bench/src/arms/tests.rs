@@ -21,7 +21,7 @@ use super::archon::{
     answer_text, lacks_conversation, operator_messages, result_branches, timeout_branches,
 };
 use super::*;
-use crate::task::BenchTask;
+use crate::task::tests::sample_task;
 use crate::workspace::TrialLayout;
 use crate::workspace::tests::scratch;
 
@@ -42,10 +42,6 @@ pub(crate) fn settings() -> ArmSettings {
         prices: vec!["gpt-5.6-sol=1,0.1,10".parse().unwrap()],
         env: EnvScrub::default(),
     }
-}
-
-fn bundled(id: &str) -> BenchTask {
-    BenchTask::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tasks").join(id)).unwrap()
 }
 
 fn args(spec: &CommandSpec) -> Vec<&str> {
@@ -179,7 +175,7 @@ fn model_labels_and_price_estimates() {
 
 #[test]
 fn aether_request_is_one_leaf_agent_without_archon_tools() {
-    let task = bundled("fix-off-by-one");
+    let task = sample_task("sample-note");
     let layout = TrialLayout::new("/w/ws".into(), "/w/g".into(), "/r/logs".into());
     let s = settings();
     let input = TrialInput {
@@ -994,7 +990,7 @@ async fn aether_arm_reads_usage_and_answer_from_the_daemon() {
     daemon.script("get_events", Scripted::reply("events", events));
 
     let tmp = scratch();
-    let task = bundled("fix-off-by-one");
+    let task = sample_task("sample-note");
     let layout = TrialLayout::under(&tmp.path().join("t"));
     crate::workspace::prepare(&task, &layout).unwrap();
     let mut s = settings();
@@ -1056,7 +1052,7 @@ async fn aether_arm_reads_events_after_the_final_turn_ends() {
     );
 
     let tmp = scratch();
-    let task = bundled("fix-off-by-one");
+    let task = sample_task("sample-note");
     let layout = TrialLayout::under(&tmp.path().join("t"));
     crate::workspace::prepare(&task, &layout).unwrap();
     let mut s = settings();
@@ -1084,7 +1080,7 @@ async fn aether_arm_reads_events_after_the_final_turn_ends() {
 #[tokio::test]
 async fn daemon_arms_refuse_to_run_without_a_private_sandbox() {
     let tmp = scratch();
-    let task = bundled("fix-off-by-one");
+    let task = sample_task("sample-note");
     let layout = TrialLayout::under(&tmp.path().join("t"));
     let mut s = settings();
     s.sockets = None;

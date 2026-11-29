@@ -1,4 +1,4 @@
-//! `bench/tasks/<id>/task.toml` (ARCHITECTURE §15).
+//! Task suite layout (ARCHITECTURE §15).
 //!
 //! A task directory holds `task.toml`, one fixture directory per repository,
 //! `grade.sh`, and grader-only material the agent never sees (`hidden/`,
@@ -112,6 +112,11 @@ impl BenchTask {
                 tasks.push(Self::load(&path)?);
             }
         }
+        ensure!(
+            !tasks.is_empty(),
+            "no task.toml files in child directories of {}; set --tasks to a populated suite",
+            root.display()
+        );
         tasks.sort_by(|a, b| a.file.id.cmp(&b.file.id));
         Ok(tasks)
     }
@@ -124,7 +129,7 @@ impl BenchTask {
         for id in only {
             ensure!(
                 tasks.iter().any(|t| &t.file.id == id),
-                "unknown task {id:?}; `archon-bench list` shows the suite"
+                "unknown task {id:?}; `archon-bench --tasks <directory> list` shows the suite"
             );
         }
         Ok(tasks
@@ -193,8 +198,16 @@ fn validate(file: &TaskFile) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn fixture_suite() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/suite")
+    }
+
+    pub(crate) fn sample_task(id: &str) -> BenchTask {
+        BenchTask::load(&fixture_suite().join(id)).unwrap()
+    }
 
     fn write_task(root: &Path, id: &str, toml: &str, repos: &[&str]) -> PathBuf {
         let dir = root.join(id);
@@ -217,13 +230,13 @@ mod tests {
     }
 
     #[test]
-    fn bundled_tasks_load() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tasks");
+    fn sample_tasks_load() {
+        let root = fixture_suite();
         let tasks = BenchTask::load_all(&root).unwrap();
-        assert!(tasks.len() >= 8, "the suite ships at least 8 tasks");
+        assert_eq!(tasks.len(), 2);
         assert!(tasks.iter().all(|t| t.file.timeout_minutes > 0));
         let multi = tasks.iter().filter(|t| t.is_multi_repo()).count();
-        assert!(multi >= 2, "at least two multi-repo tasks, found {multi}");
+        assert_eq!(multi, 1);
         let ids: Vec<&str> = tasks.iter().map(|t| t.file.id.as_str()).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
@@ -306,7 +319,7 @@ mod tests {
 
     #[test]
     fn select_filters_and_rejects_unknown_ids() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tasks");
+        let root = fixture_suite();
         let all = BenchTask::load_all(&root).unwrap();
         let first = all[0].file.id.clone();
         let picked = BenchTask::select(all.clone(), std::slice::from_ref(&first)).unwrap();

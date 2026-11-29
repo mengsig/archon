@@ -1,0 +1,105 @@
+{
+  "reviewers": [
+    {
+      "agent": "reviewer-1",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"abcdef1\",\"base\":\"1234567\",\"findings\":[]}\n\nChanges needed before merge."
+      },
+      "now": "refused"
+    },
+    {
+      "agent": "reviewer-2",
+      "result": {
+        "summary": "complete_task\n\nverdict: PASS\nhead: HEAD"
+      },
+      "now": "refused"
+    },
+    {
+      "agent": "reviewer-3",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"abcdef1\",\"base\":\"1234567\",\"findings\":[]}\n\nChecks: 2 tests passed."
+      },
+      "now": "pass"
+    },
+    {
+      "agent": "reviewer-4",
+      "result": {
+        "summary": "**Findings:** None. The heading is present."
+      },
+      "now": "refused"
+    },
+    {
+      "agent": "reviewer-5",
+      "result": {
+        "summary": "VERDICT: PASS\nhead: abcdef1\nOne blocker remains open.",
+        "structured": {
+          "verdict": "pass",
+          "head": "abcdef1",
+          "base": "1234567",
+          "findings": []
+        }
+      },
+      "now": "refused"
+    },
+    {
+      "agent": "reviewer-6",
+      "result": {
+        "summary": "{\"verdict\":\"PASS\",\"head\":\"abcdef1\",\"base\":\"1234567\",\"findings\":[{\"title\":\"Wrap long label\",\"blocking\":false}]}\nVERDICT: PASS"
+      },
+      "now": "pass"
+    },
+    {
+      "agent": "reviewer-7",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"abcdef1\",\"base\":\"1234567\"}\nDo not merge yet."
+      },
+      "now": "refused"
+    },
+    {
+      "agent": "reviewer-8",
+      "result": {
+        "summary": "Reviewed the heading.",
+        "structured": {
+          "verdict": "fail",
+          "head": "abcdef1",
+          "base": "1234567",
+          "findings": [
+            {
+              "title": "Wrong heading",
+              "blocking": true
+            }
+          ]
+        }
+      },
+      "now": "fail"
+    },
+    {
+      "agent": "reviewer-9",
+      "result": {
+        "summary": "{\n  \"verdict\": \"PASS\",\n  \"head\": \"abcdef1\",\n  \"base\": \"1234567\",\n  \"findings\": []\n}\n\nChecks: formatting passed."
+      },
+      "now": "pass"
+    },
+    {
+      "agent": "reviewer-10",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"abcdef1\",\"base\":\"1234567\",\"findings\":[],\"risk\":{\"level\":\"medium\",\"why\":\"Updates formatting.\"}}\nVERDICT: PASS"
+      },
+      "now": "pass"
+    },
+    {
+      "agent": "reviewer-11",
+      "result": {
+        "summary": "**Verdict: APPROVE, pending fixes**\n\n- **Head:** `abcdef1`"
+      },
+      "now": "refused"
+    },
+    {
+      "agent": "reviewer-12",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"abcd123\",\"base\":\"1234567\",\"findings\":[]}\n\nChecks: links resolved."
+      },
+      "now": "pass"
+    }
+  ]
+}

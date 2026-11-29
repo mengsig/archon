@@ -1,0 +1,4 @@
+id = "sample-note"
+title = "Sample note"
+prompt = "Replace the draft message with the word ready."
+timeout_minutes = 20

@@ -289,6 +289,7 @@ pub fn remove_workspace(dir: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::task::tests::sample_task;
 
     #[test]
     fn a_workspace_with_read_only_mirrors_is_removed() {
@@ -317,19 +318,14 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    fn bundled(id: &str) -> BenchTask {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tasks");
-        BenchTask::load(&root.join(id)).unwrap()
-    }
-
     #[test]
     fn prepare_commits_and_tags_every_fixture() {
         let tmp = scratch();
-        let task = bundled("fix-off-by-one");
+        let task = sample_task("sample-note");
         let layout = TrialLayout::under(&tmp.path().join("t1"));
         prepare(&task, &layout).unwrap();
         let repo = layout.agent_cwd(&task);
-        assert!(repo.join("window.py").is_file());
+        assert!(repo.join("message.txt").is_file());
         assert_eq!(git(&repo, &["status", "--porcelain"]).unwrap(), "");
         let tagged = git(&repo, &["rev-parse", BASE_TAG]).unwrap();
         let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
@@ -342,9 +338,7 @@ pub(crate) mod tests {
     #[test]
     fn the_workspace_holds_only_the_fixture_and_one_commit() {
         let tmp = scratch();
-        for task in
-            BenchTask::load_all(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tasks")).unwrap()
-        {
+        for task in BenchTask::load_all(&crate::task::tests::fixture_suite()).unwrap() {
             let layout = TrialLayout::under(&tmp.path().join(&task.file.id));
             prepare(&task, &layout).unwrap();
             let mut names: Vec<String> = std::fs::read_dir(&layout.workspace)
@@ -374,7 +368,7 @@ pub(crate) mod tests {
     #[test]
     fn multi_repo_tasks_get_one_repository_each() {
         let tmp = scratch();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tasks");
+        let root = crate::task::tests::fixture_suite();
         let task = BenchTask::load_all(&root)
             .unwrap()
             .into_iter()

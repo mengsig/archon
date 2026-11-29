@@ -1,0 +1,22 @@
+{
+  "stamp": "sample-run",
+  "started_at": "2020-01-01T00:00:00Z",
+  "finished_at": "2020-01-01T00:01:00Z",
+  "archon_commit": null,
+  "versions": {},
+  "models": {},
+  "effort": "medium",
+  "arms": ["archon", "aether"],
+  "tasks": ["sample-note"],
+  "trials": 1,
+  "parallel": 1,
+  "timeout_factor": 1.0,
+  "max_usd": 7.0,
+  "max_trials": 8,
+  "planned": 2,
+  "completed": 2,
+  "skipped": 0,
+  "spent_usd": 1.0,
+  "unpriced_trials": 0,
+  "stopped_reason": null
+}

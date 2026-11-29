@@ -17,8 +17,8 @@ Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 You need `git`, `make` and [rustup](https://rustup.rs/). `rust-toolchain.toml`
 pins the toolchain, and rustup installs it on first use. The benchmark's
-tests also run its Python and Node fixtures, so `python3` and `node` must be
-on `PATH`. The tests need no Aether daemon, no model and no account.
+tests use synthetic fixtures and the shared Python grader helpers, so
+`python3` must be on `PATH`. The tests need no Aether daemon, no model and no account.
 
 ```sh
 git clone https://github.com/mengsig/archon
@@ -124,16 +124,9 @@ Point them at a sandbox Aether, never the daemon you work with.
 
 ## Benchmark
 
-`bench/` compares Archon with plain Aether and other arms on hidden-graded
-tasks. A dry run costs nothing:
-
-```sh
-cargo run -p archon-bench -- verify
-cargo run -p archon-bench -- run --dry-run
-```
-
-See [`bench/README.md`](bench/README.md) for the method, isolation rules and
-how to reproduce the published results.
+`bench/` contains the runner and synthetic CI fixtures. Bench runners and
+bench authors supply an external suite directory to verify graders or run
+trials. See [the benchmark guide](bench/README.md) for setup and commands.
 
 ## Code rules
 

@@ -416,7 +416,7 @@ fn a_cost_gap_marks_the_cost_as_a_floor_only_where_it_occurs() {
 #[test]
 fn the_manifest_spend_is_marked_by_its_bound_and_old_manifests_load_exact() {
     let mut manifest: RunManifest =
-        serde_json::from_str(include_str!("../../results-v3/run.json")).unwrap();
+        serde_json::from_str(include_str!("../../tests/fixtures/legacy-run.json")).unwrap();
     assert_eq!(manifest.spent_bound, CostBound::Exact);
     let mut out = String::new();
     render_manifest(&mut out, &manifest).unwrap();

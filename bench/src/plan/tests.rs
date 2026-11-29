@@ -19,8 +19,8 @@ fn options(arms: Vec<Arm>, trials: u32) -> RunOptions {
     }
 }
 
-fn bundled() -> Vec<BenchTask> {
-    BenchTask::load_all(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tasks")).unwrap()
+fn sample() -> Vec<BenchTask> {
+    BenchTask::load_all(&crate::task::tests::fixture_suite()).unwrap()
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn trial_logs_nest_by_stamp_task_arm_and_trial_away_from_workspaces() {
 
 #[test]
 fn dry_run_prints_every_arm_command_without_touching_disk() {
-    let tasks = bundled();
+    let tasks = sample();
     let opts = options(Arm::ALL.to_vec(), 2);
     let specs = plan(tasks.len(), &opts.arms, opts.trials);
     let versions = vec![(Arm::Claude, "2.1.280 (Claude Code)".to_owned())];
@@ -145,16 +145,16 @@ fn dry_run_prints_every_arm_command_without_touching_disk() {
     for task in &tasks {
         assert!(text.contains(&format!("== {} (", task.file.id)));
     }
-    assert!(text.contains("/data/work/20260926T101500Z/<random>/fix-off-by-one"));
+    assert!(text.contains("/data/work/20260926T101500Z/<random>/sample-note"));
     assert!(!Path::new("/data/work").exists());
 }
 
 /// Archon and plain Aether run under one `timeout_for` value per task.
 #[test]
-fn ledger_transfer_has_one_twenty_minute_deadline_for_both_arms() {
-    let task = bundled()
+fn both_arms_share_one_twenty_minute_deadline() {
+    let task = sample()
         .into_iter()
-        .find(|t| t.file.id == "quality-ledger-transfer")
+        .find(|t| t.file.id == "sample-note")
         .unwrap();
     let mut opts = options(vec![Arm::Archon, Arm::Aether], 1);
     assert_eq!(opts.timeout_for(&task), Duration::from_secs(20 * 60));
@@ -183,7 +183,7 @@ fn task_deadlines(text: &str) -> usize {
 #[test]
 fn the_default_work_dir_is_outside_the_checkout() {
     let dir = |xdg: Option<&str>, home: Option<&str>| {
-        work_dir_from(xdg.map(Into::into), home.map(Into::into))
+        bench_dir_from("work", xdg.map(Into::into), home.map(Into::into))
     };
     assert_eq!(
         dir(Some("/x/data"), Some("/users/u")).unwrap(),
@@ -194,8 +194,10 @@ fn the_default_work_dir_is_outside_the_checkout() {
         Path::new("/users/u/.local/share/archon-bench/work")
     );
     assert!(dir(None, None).is_err());
-    let tasks = Path::new(env!("CARGO_MANIFEST_DIR")).join("tasks");
-    let protected = crate::isolation::Protected::for_run(&tasks, &default_results_dir()).unwrap();
+    let results = bench_dir_from("results", Some("/x/data".into()), None).unwrap();
+    assert_eq!(results, Path::new("/x/data/archon-bench/results"));
+    let tasks = crate::task::tests::fixture_suite();
+    let protected = crate::isolation::Protected::for_run(&tasks, &results).unwrap();
     let old_default = Path::new(env!("CARGO_MANIFEST_DIR")).join(".work");
     assert!(protected.check_work_dir(&old_default).is_err());
 }

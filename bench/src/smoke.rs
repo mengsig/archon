@@ -4,17 +4,13 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, ensure};
+use archon_core::repo::Repo;
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{Arm, CostBound, RunManifest, TrialResult};
 use crate::summary;
 
-pub const TASKS: [&str; 4] = [
-    "fix-off-by-one",
-    "quality-ledger-transfer",
-    "quality-retry-budget",
-    "review-seeded-bug",
-];
+const TASK_COUNT: usize = 4;
 pub const DEFAULT_MAX_USD: f64 = 7.0;
 pub const ARMS: [Arm; 2] = [Arm::Archon, Arm::Aether];
 
@@ -48,14 +44,11 @@ impl Baseline {
             "candidate baseline requires review before use"
         );
         ensure!(self.suite_version == 1, "unsupported smoke suite version");
+        validate_tasks(&self.tasks)?;
         ensure!(
-            self.tasks == TASKS,
-            "baseline does not describe the fixed smoke tasks"
-        );
-        ensure!(
-            self.archon_trials == TASKS.len() as u32,
+            self.archon_trials as usize == self.tasks.len(),
             "baseline needs {} Archon trials",
-            TASKS.len()
+            self.tasks.len()
         );
         ensure!(
             (1..=self.archon_trials).contains(&self.archon_successes),
@@ -77,12 +70,37 @@ impl Baseline {
     }
 }
 
-pub fn write_candidate(dir: &Path) -> anyhow::Result<()> {
+pub fn load_tasks(root: &Path) -> anyhow::Result<Vec<String>> {
+    let path = root.join("smoke-tasks.json");
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading smoke roster {}; check --tasks", path.display()))?;
+    let tasks = serde_json::from_str::<Vec<String>>(&text)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    validate_tasks(&tasks).with_context(|| format!("invalid {}", path.display()))?;
+    Ok(tasks)
+}
+
+fn validate_tasks(tasks: &[String]) -> anyhow::Result<()> {
+    ensure!(
+        tasks.len() == TASK_COUNT,
+        "smoke requires {TASK_COUNT} tasks"
+    );
+    ensure!(
+        tasks.iter().all(|id| Repo::valid_name(id)),
+        "invalid smoke task id"
+    );
+    let unique: BTreeSet<_> = tasks.iter().collect();
+    ensure!(unique.len() == tasks.len(), "duplicate smoke task id");
+    ensure!(tasks.is_sorted(), "smoke task ids must be sorted");
+    Ok(())
+}
+
+pub fn write_candidate(dir: &Path, tasks: &[String]) -> anyhow::Result<()> {
     let results = summary::read_results(&dir.join("results.jsonl"))?;
     let manifest = summary::read_manifest(dir)?.context("bootstrap needs run.json")?;
     let mut baseline = Baseline {
         suite_version: 1,
-        tasks: TASKS.map(str::to_owned).to_vec(),
+        tasks: tasks.to_vec(),
         model: manifest
             .models
             .get("archon")
@@ -92,7 +110,7 @@ pub fn write_candidate(dir: &Path) -> anyhow::Result<()> {
         max_usd: manifest.max_usd,
         candidate: false,
         archon_successes: 1,
-        archon_trials: TASKS.len() as u32,
+        archon_trials: TASK_COUNT as u32,
         source_run: manifest.stamp.clone(),
     };
     let gate = evaluate(&results, &manifest, &baseline, baseline.max_usd)?;
@@ -159,9 +177,9 @@ pub fn evaluate(
     );
     validate_manifest(manifest, baseline)?;
     ensure!(
-        results.len() == TASKS.len() * ARMS.len(),
+        results.len() == baseline.tasks.len() * ARMS.len(),
         "smoke requires all {} results",
-        TASKS.len() * ARMS.len()
+        baseline.tasks.len() * ARMS.len()
     );
     let mut cells = BTreeSet::new();
     let mut total_cost_usd = 0.0;
@@ -187,7 +205,7 @@ pub fn evaluate(
         (manifest.spent_usd - total_cost_usd).abs() < 0.000001,
         "run.json spend disagrees with results.jsonl"
     );
-    assert_eq!(cells.len(), TASKS.len() * ARMS.len());
+    assert_eq!(cells.len(), baseline.tasks.len() * ARMS.len());
     assert!(archon_successes <= baseline.archon_trials);
     Ok(Gate {
         passed: archon_successes >= baseline.archon_successes,
@@ -210,7 +228,7 @@ fn validate_manifest(manifest: &RunManifest, baseline: &Baseline) -> anyhow::Res
     );
     ensure!(manifest.timeout_factor == 1.0, "smoke time limits changed");
     ensure!(
-        manifest.planned == TASKS.len() * ARMS.len()
+        manifest.planned == baseline.tasks.len() * ARMS.len()
             && manifest.completed == manifest.planned
             && manifest.skipped == 0,
         "incomplete smoke run; budget stops cannot pass"
@@ -246,7 +264,7 @@ fn validate_manifest(manifest: &RunManifest, baseline: &Baseline) -> anyhow::Res
 
 fn validate_result(result: &TrialResult, baseline: &Baseline) -> anyhow::Result<()> {
     ensure!(
-        TASKS.contains(&result.task.as_str()),
+        baseline.tasks.contains(&result.task),
         "unexpected smoke task {}",
         result.task
     );

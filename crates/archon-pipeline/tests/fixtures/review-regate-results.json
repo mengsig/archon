@@ -1,0 +1,36 @@
+{
+  "reviewers": [
+    {
+      "agent": "reviewer-1",
+      "result": {
+        "summary": "complete_task:\n  verdict: approve\n  head: abcdef1"
+      },
+      "now": "refused"
+    },
+    {
+      "agent": "reviewer-2",
+      "result": {
+        "summary": "Checked the heading. The label could wrap sooner.",
+        "structured": {
+          "verdict": "approve_with_nonblocking_finding",
+          "head": "abcdef1",
+          "base": "1234567",
+          "findings": [
+            {
+              "title": "Wrap long label",
+              "blocking": false
+            }
+          ]
+        }
+      },
+      "now": "pass"
+    },
+    {
+      "agent": "reviewer-3",
+      "result": {
+        "summary": "complete_task {\n  \"verdict\": \"pass\",\n  \"head\": \"abcdef1\",\n  \"base\": \"1234567\",\n  \"findings\": []\n}"
+      },
+      "now": "refused"
+    }
+  ]
+}

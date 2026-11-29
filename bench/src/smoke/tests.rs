@@ -1,6 +1,8 @@
 use super::*;
 use crate::metrics::tests::result;
 
+const TASKS: [&str; 4] = ["alpha", "bravo", "charlie", "delta"];
+
 fn evidence() -> (Baseline, RunManifest, Vec<TrialResult>) {
     let baseline = Baseline {
         suite_version: 1,
@@ -14,7 +16,7 @@ fn evidence() -> (Baseline, RunManifest, Vec<TrialResult>) {
         source_run: "unit-test-fixture".into(),
     };
     let mut manifest: RunManifest =
-        serde_json::from_str(include_str!("../../results-v3/run.json")).unwrap();
+        serde_json::from_str(include_str!("../../tests/fixtures/legacy-run.json")).unwrap();
     manifest.tasks = TASKS.map(str::to_owned).to_vec();
     manifest.models = ["archon", "aether"]
         .map(|arm| (arm.to_owned(), baseline.model.clone()))
@@ -200,7 +202,7 @@ fn bootstrap_writes_a_candidate_that_requires_explicit_review() {
     let (baseline, manifest, results) = evidence();
     let dir = tempfile::tempdir().unwrap();
     write_evidence(dir.path(), &manifest, &results);
-    write_candidate(dir.path()).unwrap();
+    write_candidate(dir.path(), &baseline.tasks).unwrap();
     let path = dir.path().join("candidate-baseline.json");
     assert!(
         Baseline::load(&path)
@@ -225,20 +227,20 @@ fn bootstrap_writes_a_candidate_that_requires_explicit_review() {
 
 #[test]
 fn bootstrap_rejects_partial_unpriced_and_zero_pass_evidence() {
-    let (_, mut manifest, mut results) = evidence();
+    let (baseline, mut manifest, mut results) = evidence();
     let dir = tempfile::tempdir().unwrap();
     manifest.finished_at = None;
     write_evidence(dir.path(), &manifest, &results);
-    assert!(write_candidate(dir.path()).is_err());
+    assert!(write_candidate(dir.path(), &baseline.tasks).is_err());
     manifest.finished_at = Some(archon_core::now());
     results[0].cost_usd = None;
     write_evidence(dir.path(), &manifest, &results);
-    assert!(write_candidate(dir.path()).is_err());
+    assert!(write_candidate(dir.path(), &baseline.tasks).is_err());
     results[0].cost_usd = Some(0.5);
     for result in &mut results {
         result.success = false;
     }
     write_evidence(dir.path(), &manifest, &results);
-    assert!(write_candidate(dir.path()).is_err());
+    assert!(write_candidate(dir.path(), &baseline.tasks).is_err());
     assert!(!dir.path().join("candidate-baseline.json").exists());
 }

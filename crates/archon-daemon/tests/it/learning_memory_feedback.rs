@@ -2,6 +2,8 @@
 
 use crate::common;
 use crate::feedback_common;
+use crate::operator_authority::harness;
+use crate::stale_questions::{asked_at, closed_with, reconcile, stored};
 mod recovery;
 mod terminal;
 
@@ -11,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use archon_aether::AetherClient;
 use archon_aether::fake::{self, FakeAether, Scripted};
 use archon_core::aether_ids::{AetherMemoryId, AetherTaskId};
-use archon_core::feedback::{FeedbackReceipt, MemoryFeedback};
+use archon_core::config::AetherMode;
+use archon_core::feedback::{CurationState, FeedbackReceipt, MemoryFeedback};
 use archon_core::outcome::CorrectionCause::Quality;
 use archon_core::protocol::Request;
 use archon_core::run::PipelineRun;
@@ -27,7 +30,14 @@ const TASK: &str = "tsk_01ARZ3NDEKTSV4RRFFQ69G5FAV";
 type Receipts = Arc<Mutex<BTreeMap<String, Value>>>;
 
 async fn setup(features: bool, truncated: bool) -> (Harness, FakeAether, PipelineRun, Receipts) {
-    let h = Harness::new().await;
+    setup_on(Harness::new().await, features, truncated).await
+}
+
+async fn setup_on(
+    h: Harness,
+    features: bool,
+    truncated: bool,
+) -> (Harness, FakeAether, PipelineRun, Receipts) {
     let fake = FakeAether::start(&h.dir.path().join("aether.sock"))
         .await
         .unwrap();
@@ -491,4 +501,43 @@ async fn concurrent_replays_share_one_delivery_and_do_not_hold_the_store_lock() 
     assert_eq!(first.view.feedback.id, again.view.feedback.id);
     assert_eq!(fake.received_named("record_memory_feedback").len(), 2);
     assert_eq!(fake.received_named("memories_in_context").len(), 1);
+}
+
+/// A retry still delivers what is pending, even once the memory is restored.
+#[tokio::test]
+async fn a_retry_confirmation_closes_only_when_nothing_is_left_to_retry() {
+    let (h, fake, run, _) = setup_on(harness(AetherMode::Dedicated).await, true, false).await;
+    serve_forget(&fake);
+    fake.script(
+        "record_memory_feedback",
+        Scripted::refuse("internal", "temporary write failure"),
+    );
+    let wrong = archon_core::feedback::CorrectionRequest {
+        forget_memory: Some(AetherMemoryId::parse(MEMORY).unwrap()),
+        ..request(&run, "implement", Quality)
+    };
+    let first = correct(&h, wrong).await.unwrap();
+    assert_eq!(first.view.memory_feedback.pending, 1);
+    let id = first.view.feedback.id.clone();
+    let mut restored = first.view.feedback.curation.clone().expect("forgotten");
+    restored.state = CurationState::Restored;
+    restored.restored_at = Some(archon_core::now());
+    h.ctx
+        .store
+        .lock()
+        .await
+        .update_curation(&id, &restored)
+        .unwrap();
+    let retry = Request::LearningRetryMemory { feedback: id };
+    let question = asked_at(&h, 1, retry).await;
+
+    reconcile(&h).await;
+    assert!(stored(&h, &question.id).await.is_open(), "work is pending");
+
+    let delivered = settled(&h, first).await;
+    assert_eq!(delivered.view.memory_feedback.pending, 0);
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("was restored"), "{reason}");
 }

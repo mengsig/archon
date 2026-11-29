@@ -174,8 +174,13 @@ async fn a_github_no_closes_a_confirmation_whose_repository_was_removed() {
 
 /// Ask the operator to confirm `action`, which changes nothing.
 pub(crate) async fn asked_no_op(h: &Harness, action: Request) -> Question {
-    deliver(h, 1, user("grant requested merges")).await;
-    let request = cited(action, 1, "grant requested merges");
+    asked_at(h, 1, action).await
+}
+
+/// `asked_no_op`, citing the operator's message delivered as `seq`.
+pub(crate) async fn asked_at(h: &Harness, seq: u64, action: Request) -> Question {
+    deliver(h, seq, user("grant requested merges")).await;
+    let request = cited(action, seq, "grant requested merges");
     match h.orchestrator(request).await {
         Ok(Reply::Question(question)) => question,
         other => panic!("a confirmation: {other:?}"),

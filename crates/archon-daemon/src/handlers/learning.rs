@@ -117,14 +117,30 @@ pub(super) async fn retry_memory(
     );
     let feedback = match feedback.curation.as_ref().map(|c| c.state) {
         Some(CurationState::Pending | CurationState::Failed) => forget(ctx, feedback).await?,
-        Some(CurationState::Restored) => {
-            return Err(ArchonError::Invalid(format!(
-                "memory was restored through {id}; forget it again in Aether's /memory"
-            )));
-        }
+        Some(CurationState::Restored) => return Err(restored_refusal(id)),
         _ => feedback,
     };
     receipt(ctx, feedback, false).await
+}
+
+fn restored_refusal(id: &FeedbackId) -> ArchonError {
+    ArchonError::Invalid(format!(
+        "memory was restored through {id}; forget it again in Aether's /memory"
+    ))
+}
+
+/// Refused when a retry could only report that the memory was restored.
+pub(crate) async fn check_retry(ctx: &DaemonContext, id: &FeedbackId) -> Result<(), ArchonError> {
+    let feedback = ctx.store.lock().await.operator_feedback(id)?;
+    assert_eq!(&feedback.id, id, "read by its id");
+    let restored = feedback
+        .curation
+        .as_ref()
+        .is_some_and(|c| c.state == CurationState::Restored);
+    match restored && !memory_feedback::pending(&feedback) {
+        true => Err(restored_refusal(id)),
+        false => Ok(()),
+    }
 }
 
 /// Restores the memory this correction forgot, unless something else

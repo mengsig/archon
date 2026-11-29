@@ -21,26 +21,42 @@ pub(super) async fn in_force(ctx: &DaemonContext, action: &Request) -> Result<bo
     }
 }
 
-/// Why applying `action` would fail although its snapshot still matches.
-pub(super) async fn refused(
-    ctx: &DaemonContext,
-    action: &Request,
-) -> Result<Option<String>, ArchonError> {
-    let checked = match action {
+/// The read-only checks applying `action` makes before it writes.
+async fn preconditions(ctx: &DaemonContext, action: &Request) -> Result<(), ArchonError> {
+    assert!(action.changes_authority_state(), "only confirmable actions");
+    match action {
         Request::ConfigureGithubWatcher { change } => watcher_after(ctx, change).await.map(drop),
         Request::RepoAdd(add) => unregistered(ctx, add).await,
-        Request::UpdateLesson { lesson, .. } => ctx.store.lock().await.lesson(lesson).map(drop),
-        Request::LearningCorrect(correction) => correction.check(),
-        Request::LearningUndo { feedback } => revoked(ctx, feedback).await.map(drop),
-        Request::LearningRetryMemory { feedback } => retryable(ctx, feedback).await,
+        Request::UpdateLesson { lesson, .. } => {
+            learning_enabled(ctx).await?;
+            ctx.store.lock().await.lesson(lesson).map(drop)
+        }
+        Request::LearningCorrect(correction) => {
+            learning_enabled(ctx).await?;
+            correction.check()
+        }
+        Request::LearningUndo { feedback } => {
+            learning_enabled(ctx).await?;
+            revoked(ctx, feedback).await.map(drop)
+        }
+        Request::LearningRetryMemory { feedback } => {
+            crate::handlers::check_retry(ctx, feedback).await
+        }
         Request::LearningRestoreMemory { feedback } => {
             crate::handlers::restore_target(ctx, feedback)
                 .await
                 .map(drop)
         }
         _ => Ok(()),
-    };
-    match checked {
+    }
+}
+
+/// Why applying `action` would fail although its snapshot still matches.
+pub(super) async fn refused(
+    ctx: &DaemonContext,
+    action: &Request,
+) -> Result<Option<String>, ArchonError> {
+    match preconditions(ctx, action).await {
         Ok(()) => Ok(None),
         Err(error @ (ArchonError::NotFound(_) | ArchonError::Invalid(_))) => {
             Ok(Some(error.to_string()))
@@ -163,14 +179,10 @@ async fn revoked(ctx: &DaemonContext, id: &FeedbackId) -> Result<bool, ArchonErr
     Ok(feedback.revoked_at.is_some())
 }
 
-async fn retryable(ctx: &DaemonContext, id: &FeedbackId) -> Result<(), ArchonError> {
-    let feedback = ctx.store.lock().await.operator_feedback(id)?;
-    assert_eq!(&feedback.id, id, "read by its id");
-    match feedback.curation.map(|c| c.state) {
-        Some(CurationState::Restored) => Err(ArchonError::Invalid(format!(
-            "memory was restored through {id}"
-        ))),
-        _ => Ok(()),
+async fn learning_enabled(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    match ctx.store.lock().await.learning_config()?.enabled {
+        true => Ok(()),
+        false => Err(ArchonError::Invalid("learning is disabled".into())),
     }
 }
 

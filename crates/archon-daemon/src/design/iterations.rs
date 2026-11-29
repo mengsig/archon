@@ -637,8 +637,10 @@ fn group_of(client_key: &str) -> String {
     format!("{CONTINUE_PREFIX}{client_key}|")
 }
 
-/// A follow-up on `parent`: its target, viewport and kind, and its latest
-/// picture (the after picture, else the before) as what the operator saw.
+/// A follow-up on `parent`: its target, viewport and kind, and the picture of
+/// the version it builds on: the checked after picture, or the before picture
+/// when `parent` changed nothing. A parent with neither gives none: its before
+/// picture shows another version.
 pub(crate) fn follow_up(
     item: &QueueItemId,
     session: &archon_core::design::DesignSessionId,
@@ -648,10 +650,12 @@ pub(crate) fn follow_up(
     refs: Vec<String>,
     device: Option<String>,
 ) -> NewDesignNote {
-    let picture = parent
-        .after_asset
-        .clone()
-        .or_else(|| parent.before_asset.clone());
+    let picture = parent.after_asset.clone().or_else(|| {
+        parent
+            .no_change
+            .then(|| parent.before_asset.clone())
+            .flatten()
+    });
     NewDesignNote {
         item: item.clone(),
         session: session.clone(),

@@ -62,6 +62,8 @@ pub(crate) struct Card {
     pub outcome: Outcome,
     /// Archon's notice that the note's pictures matched, so none is shown.
     pub unchanged: Option<String>,
+    /// Why the note has no after picture, in Archon's words.
+    pub no_picture: Option<String>,
     /// The element or area the operator pointed at.
     pub target: Option<String>,
     /// The agent's last reply on the note.
@@ -196,21 +198,31 @@ fn pictures(card: &Card, budget: &mut Budget, with_before: bool) -> String {
                 "<div class=\"pair\">{}</div>",
                 side(&card.after, "After", budget)
             ),
-            None => "<p class=\"missing\">No picture was captured for this note.</p>".into(),
+            None => format!("<p class=\"missing\">{}</p>", no_picture(card)),
         };
     }
     if card.before.is_none() && card.after.is_none() && !card.withheld {
-        return "<p class=\"missing\">No picture was captured for this note.</p>".into();
+        return format!("<p class=\"missing\">{}</p>", no_picture(card));
     }
     let before = side(&card.before, "Before", budget);
     // The operator withheld only the final picture; the before one stays.
     let after = if card.withheld {
         "<div class=\"missing\">After picture withheld by the operator in the finish step.</div>"
             .to_owned()
+    } else if card.after.is_none() && card.no_picture.is_some() {
+        format!("<div class=\"missing\">{}</div>", no_picture(card))
     } else {
         side(&card.after, "After", budget)
     };
     format!("<div class=\"pair\">{before}{after}</div>")
+}
+
+/// What stands where a note's after picture would.
+fn no_picture(card: &Card) -> String {
+    card.no_picture.as_deref().map_or_else(
+        || "No picture was captured for this note.".to_owned(),
+        escape,
+    )
 }
 
 fn commit_block(card: &Card) -> String {
@@ -405,6 +417,7 @@ mod tests {
             status: ("Done".into(), "ok"),
             outcome: Outcome::Changed,
             unchanged: None,
+            no_picture: None,
             target: Some("\"Save\" on /home".into()),
             reply: None,
             commit: Some(CommitFacts {

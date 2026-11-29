@@ -304,3 +304,46 @@ fn the_newest_active_version_supersedes_its_chain() {
     assert_eq!(map.get("D1").map(String::as_str), Some("D3"));
     assert_eq!(map.get("D2").map(String::as_str), Some("D3"));
 }
+
+#[test]
+fn a_key_step_names_a_key_or_a_chord() {
+    let enter = key_stroke("Enter").unwrap();
+    assert_eq!(enter.text.as_deref(), Some("\r"));
+    let chord = key_stroke("Control+Shift+k").unwrap();
+    assert_eq!((chord.modifiers, chord.code.as_str()), (2 | 8, "KeyK"));
+    assert_eq!(chord.text, None, "a chord types nothing");
+    assert_eq!(key_stroke("+").unwrap().key, "+");
+    for not_a_key in ["", "Hyper+k", "Enterr", "ab", "é"] {
+        assert_eq!(key_stroke(not_a_key), None, "{not_a_key}");
+    }
+    let press = |key: &str| check_steps(&[UiStep::Press { key: key.into() }]);
+    assert!(press("ArrowRight").is_ok());
+    assert!(press("ArrowSideways").unwrap_err().contains("not a key"));
+    let typed = |text: String| check_steps(&[UiStep::Type { text }]);
+    assert!(typed("garden".into()).is_ok());
+    assert!(typed(String::new()).is_err());
+    assert!(typed("a\nb".into()).is_err());
+    assert!(typed("a".repeat(MAX_STEP_TEXT_CHARS + 1)).is_err());
+}
+
+#[test]
+fn a_note_says_why_it_has_no_picture_until_one_is_kept() {
+    let mut done = note(1, NoteKind::Page, Done, None);
+    assert_eq!((no_picture(&done), no_final(&done)), (None, None));
+    let said = |text: String| ThreadEntry {
+        at: done.created_at,
+        from: ReplyAuthor::Archon,
+        text,
+    };
+    let why = format!("{NO_PICTURE}: the page was blank");
+    done.thread = vec![said(why.clone())];
+    assert_eq!(no_picture(&done), Some(why.as_str()));
+    // A newer "nothing visibly changed" answers it, and the reverse.
+    done.thread.push(said(NO_VISIBLE_CHANGE.into()));
+    assert_eq!(no_picture(&done), None);
+    assert_eq!(no_visible_change(&done), Some(NO_VISIBLE_CHANGE));
+    done.thread.push(said(why.clone()));
+    assert_eq!(no_visible_change(&done), None);
+    done.after_asset = Some(DesignAssetId::new());
+    assert_eq!(no_picture(&done), None);
+}

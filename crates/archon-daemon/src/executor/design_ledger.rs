@@ -42,6 +42,8 @@ pub(crate) struct LedgerNote {
     pub picture: Option<LedgerPicture>,
     /// The operator chose, in the finish step, to leave the picture out.
     pub withheld: bool,
+    /// The note's own commit, when it made one.
+    pub commit: Option<String>,
 }
 
 pub(crate) struct LedgerPicture {
@@ -156,7 +158,15 @@ pub(crate) fn build_draft(
                 requirement.images = vec![image_id];
             }
             None if note.withheld => requirement.text.push_str(&format!(" {WITHHELD}")),
-            None => {}
+            None => {
+                if let Some(commit) = &note.commit {
+                    let short = &commit[..commit.len().min(7)];
+                    requirement.text.push_str(&format!(
+                        " (no reliable picture; the operator's words and commit {short} are the \
+                         reference)"
+                    ));
+                }
+            }
         }
         draft.requirements.push(requirement);
         words.push(text.to_owned());
@@ -192,17 +202,17 @@ fn preset_viewport(preset: archon_core::design::ViewportPreset) -> ImageViewport
 }
 
 /// The picture a note takes into the ledger, and whether the operator left
-/// it out. The final picture counts, else the newest after capture, so a
-/// captured picture is never lost for want of a final one. Only a note with a
+/// it out. The final picture counts, else the checked after capture, unless
+/// Finish found the page no longer showing it. Only a note with a
 /// final picture can be withheld: that is what the review's switch is for.
 fn chosen_picture(
     note: &DesignNote,
     choices: Option<&FinishChoices>,
 ) -> (Option<DesignAssetId>, bool) {
-    let asset = note
-        .final_asset
-        .clone()
-        .or_else(|| note.after_asset.clone());
+    let asset = note.final_asset.clone().or_else(|| {
+        let outdated = archon_core::design::no_final(note).is_some();
+        note.after_asset.clone().filter(|_| !outdated)
+    });
     let chose = choices.and_then(|c| c.include.get(&note.id).copied());
     let left_out = note.final_asset.is_some()
         && chose.map_or(note.final_included == Some(false), |include| !include);
@@ -314,6 +324,7 @@ fn ledger_notes(
                 .collect(),
             picture,
             withheld,
+            commit: note.commit.clone(),
         });
     }
     Ok(out)
@@ -510,6 +521,7 @@ fn card_of(
         status: state.0,
         outcome: state.1,
         unchanged: archon_core::design::no_visible_change(note).map(str::to_owned),
+        no_picture: archon_core::design::no_picture(note).map(str::to_owned),
         target: describe_target(note.target.as_ref(), note.kind),
         reply: note
             .thread
@@ -853,6 +865,7 @@ mod tests {
             earlier: Vec::new(),
             picture,
             withheld: false,
+            commit: None,
         }
     }
 
@@ -970,6 +983,18 @@ mod tests {
         assert_eq!(requirement.kind, RequirementKind::Behaviour);
         assert!(requirement.images.is_empty() && draft.images.is_empty());
         assert!(requirement.text.contains(WITHHELD));
+        draft.validate().unwrap();
+    }
+
+    #[test]
+    fn a_change_without_a_picture_points_to_the_words_and_commit() {
+        let mut committed = note("D1", "tighten the header", None);
+        committed.commit = Some("3f9c2a1b4d".into());
+        let draft = build_draft(None, "Polish", &[committed], None).unwrap();
+        let text = &draft.requirements[0].text;
+        assert!(text.contains("no reliable picture"), "{text}");
+        assert!(text.contains("commit 3f9c2a1 are the reference"), "{text}");
+        assert!(draft.images.is_empty());
         draft.validate().unwrap();
     }
 

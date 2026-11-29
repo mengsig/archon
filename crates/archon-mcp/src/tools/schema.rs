@@ -136,26 +136,27 @@ fn design_note() -> ToolDefinition {
     define(
         "design_note",
         "Design note status",
-        "Stage agent of a live design stage: report the status of the operator's note `id` \
-         (D<n>) that was sent to you. For `done`, commit the change first with the trailer \
-         `Archon-Note: <id>` and pass `commit`; pass `no_change: true` when nothing needed \
-         changing. `needs_reply` asks the operator a question in `reply`; `failed` and \
-         `cancelled` leave the tree at the commit the note started from. For a page note whose \
-         change shows on its own page (a new screen), pass that page's `path` with `done`. \
-         For a change seen only in a state (a dialog, a hovered menu), pass `steps` to reach \
-         it: with `working` they retake the before picture there, with `done` the after one. If \
-         the pictures match, say in `reply` what changed and report `done` again with better \
-         `steps`.",
+        "Live design stage agent: report on the operator's note `id` (D<n>). \
+         For `done`, commit with the trailer `Archon-Note: <id>` and pass `commit`, or \
+         `no_change: true` if nothing needed changing. `needs_reply` asks the operator in \
+         `reply`; `failed`, `cancelled` leave the tree at its starting commit. For a \
+         new screen's page note, pass its `path` with `done`. For a change seen only in a state \
+         (a dialog, search results), pass `steps`: with `working` they retake the before \
+         picture, with `done` the after one. When the answer names a picture file, read it and \
+         report \
+         `picture_ok` with it as `path` if it shows the note's state, else `picture_wrong` \
+         with why in `reply` (on a done note this drops its after picture). If before and after \
+         match, say in `reply` what changed and report `done` again with better `steps`.",
         object(
             json!({
                 "id": {"type": "string", "description": "The note's id, e.g. D3."},
-                "status": {"enum": ["working", "done", "needs_reply", "failed", "cancelled"]},
-                "reply": {"type": "string", "minLength": 1, "description": "A question for the operator, or a short explanation."},
+                "status": {"enum": ["working", "done", "needs_reply", "failed", "cancelled", "picture_ok", "picture_wrong"]},
+                "reply": {"type": "string", "minLength": 1, "description": "A question, or a short explanation."},
                 "commit": {"type": "string", "description": "The full commit id, for `done`."},
                 "no_change": {"type": "boolean"},
-                "path": {"type": "string", "minLength": 1, "description": "For `done` on a page note (one with no element, such as a New screen sketch): the app path that shows the change, e.g. /settings. The operator's preview goes there and the pictures are taken there."},
-                "steps": {"type": "array", "description": "From a fresh load to the state that shows the change: {\"do\":\"open\",\"path\"}, {\"do\":\"click\" or \"hover\",\"selector\"}, {\"do\":\"wait\",\"ms\"}.",
-                    "items": {"type": "object", "properties": {"do": {"enum": ["open", "click", "hover", "wait"]}}, "required": ["do"]}}
+                "path": {"type": "string", "minLength": 1, "description": "`done` on an element-less note (New screen sketch): app path showing it, e.g. /settings. `picture_ok`: the file."},
+                "steps": {"type": "array", "description": "From a fresh load to that state: {\"do\":\"open\",\"path\"}, {\"do\":\"click\" or \"hover\",\"selector\"}, {\"do\":\"type\",\"text\"} into the focus, {\"do\":\"press\",\"key\"} (Enter, Escape, ArrowRight, Control+k, ...), {\"do\":\"wait\",\"ms\"}.",
+                    "items": {"type": "object", "properties": {"do": {"enum": ["open", "click", "hover", "press", "type", "wait"]}}, "required": ["do"]}}
             }),
             &["id", "status"],
         ),

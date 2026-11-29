@@ -17,7 +17,7 @@ pub(crate) async fn done_note(f: &Fixture, key: &str, file: &str, body: &str) ->
     report(f, &added.id, AgentNoteStatus::Working, None, None)
         .await
         .unwrap();
-    report(
+    let told = report(
         f,
         &added.id,
         AgentNoteStatus::Done,
@@ -26,6 +26,10 @@ pub(crate) async fn done_note(f: &Fixture, key: &str, file: &str, body: &str) ->
     )
     .await
     .unwrap();
+    // A picture to check comes back only when one could be taken.
+    if matches!(told, archon_core::protocol::Reply::DesignAgent { .. }) {
+        crate::design_pictures::looked(f, &added.id).await;
+    }
     (added.id, commit)
 }
 

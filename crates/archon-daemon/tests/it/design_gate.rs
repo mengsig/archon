@@ -689,6 +689,47 @@ async fn the_gate_page_shows_before_and_after_and_withholds_only_what_the_operat
     assert!(!kept.contains("before the change") && !kept.contains("<strong>Before</strong>"));
 }
 
+/// Finish found the page no longer showing the checked after picture: the
+/// review showed none, so none reaches the requirement.
+#[tokio::test]
+async fn an_after_picture_finish_rejected_is_not_a_requirement() {
+    let h = Harness::with_config(live_config()).await;
+    let item = enqueue(&h, live(), None).await.unwrap();
+    let (run, session) = designing(&h, &item).await;
+    let after = Pictures {
+        after: Some(AFTER_PNG),
+        ..Pictures::default()
+    };
+    let (_, head) = note_with(&h, &session, &run, "use purple", after).await;
+    let rejected = archon_core::design::ThreadEntry {
+        at: archon_core::now(),
+        from: archon_core::design::ReplyAuthor::Archon,
+        text: format!("{}: the page was blank", archon_core::design::NO_FINAL),
+    };
+    h.ctx
+        .store
+        .lock()
+        .await
+        .design_note_change(
+            &item.id,
+            "D1",
+            archon_queue::store::NoteChange::Thread(rejected),
+        )
+        .unwrap();
+    confirm_with(&h, &session, &head, &[], &[]).await;
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "One change made".into(),
+        structured: None,
+    })
+    .await;
+    h.dispatch().await;
+    let gate = open_proposal(&h, &item.id).await;
+    approve(&h, &gate).await;
+    let intent = intent_of(&h, &item.id).await;
+    assert!(intent.images.is_empty(), "{:?}", intent.images);
+    assert!(intent.requirements[0].images.is_empty());
+}
+
 /// The second guard: without the model-plan entry a live item still takes the intent path.
 #[tokio::test]
 async fn a_live_item_requires_the_intent_path_without_the_model_plan_entry() {

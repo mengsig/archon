@@ -6291,7 +6291,10 @@ pid and start time.
 approved intent from its own rows, never from the agent's `structured` output:
 it starts from the item's current intent and adds one requirement `D<n>` per
 active note. If the operator includes a picture, the ledger uses the final
-capture or falls back to the note’s after picture. The executor's
+capture or falls back to the note’s after picture (not one Finish rejected). A note's picture is stored
+only after the reporting agent has read it and reported `picture_ok`, and the
+requirement of a note without one says the operator's words and the commit are
+the reference. The executor's
 `verify` and open-gate paths use it for a `Design` gate stage, so the rest of
 the gate flow is unchanged.
 

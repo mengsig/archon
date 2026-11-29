@@ -12,6 +12,7 @@ mod files;
 mod finish;
 mod iterations;
 mod notes;
+mod pending;
 mod recipe;
 mod recovery;
 mod relay;
@@ -293,6 +294,7 @@ pub struct DesignService {
     pub(crate) rt: std::sync::Mutex<HashMap<DesignSessionId, Arc<browser::Runtime>>>,
     wts: std::sync::Mutex<HashMap<DesignSessionId, WorktreeRef>>,
     item_locks: std::sync::Mutex<HashMap<QueueItemId, Arc<tokio::sync::Mutex<()>>>>,
+    pending: pending::Pending,
     stopping: std::sync::atomic::AtomicBool,
 }
 
@@ -314,6 +316,7 @@ impl DesignService {
             rt: Default::default(),
             wts: Default::default(),
             item_locks: Default::default(),
+            pending: Default::default(),
             stopping: Default::default(),
         }
     }
@@ -552,6 +555,7 @@ impl DesignService {
             });
         }
         self.close_session_browser(&session.id, &reason).await;
+        self.pending.forget(&session.id);
         // A slot is free: start a queued session's browser, off this path,
         // which may hold the run table.
         self.spawn_start_queued();

@@ -133,14 +133,7 @@ pub(super) async fn restore_memory(
     ctx: &DaemonContext,
     id: &FeedbackId,
 ) -> Result<Reply, ArchonError> {
-    let feedback = ctx.store.lock().await.operator_feedback(id)?;
-    let curation = restorable(&feedback)?.clone();
-    let client = bound_client(ctx, &curation)?;
-    let record = client
-        .memory(&curation.memory)
-        .await?
-        .ok_or_else(|| missing(&client, &curation))?;
-    still_ours(id, &curation, &record)?;
+    let (curation, client) = restore_target(ctx, id).await?;
     let restored = client.restore_memory(&curation.memory).await?;
     assert!(restored.forgotten_at.is_none(), "checked by the adapter");
     let now = archon_core::now();
@@ -152,6 +145,22 @@ pub(super) async fn restore_memory(
     };
     let feedback = ctx.store.lock().await.update_curation(id, &next)?;
     receipt(ctx, feedback, false).await
+}
+
+/// What a restore needs before it writes; refused when it could restore nothing.
+pub(crate) async fn restore_target(
+    ctx: &DaemonContext,
+    id: &FeedbackId,
+) -> Result<(MemoryCuration, Arc<AetherClient>), ArchonError> {
+    let feedback = ctx.store.lock().await.operator_feedback(id)?;
+    let curation = restorable(&feedback)?.clone();
+    let client = bound_client(ctx, &curation)?;
+    let record = client
+        .memory(&curation.memory)
+        .await?
+        .ok_or_else(|| missing(&client, &curation))?;
+    still_ours(id, &curation, &record)?;
+    Ok((curation, client))
 }
 
 fn restorable(feedback: &OperatorFeedback) -> Result<&MemoryCuration, ArchonError> {

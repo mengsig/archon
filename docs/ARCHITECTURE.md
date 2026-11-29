@@ -996,7 +996,10 @@ and history keeps why. Closing never applies, merges or grants anything.
 | Other question about an item | the item was cancelled after it was asked (requeued or not), or no longer exists. A finished item's stays: the orchestrator can still act on the answer |
 
 A hard global resume, a correction (`LearningCorrect`) and a memory forget retry
-cannot be read back, so their confirmations are never found in force. A source
+cannot be read back, so their confirmations are never found in force; nor is a
+lesson edit, which also confirms its lesson and may reset its record. Not every
+refusal can be foreseen: an action that fails when a "yes" applies it closes on
+the next pass as interrupted. A source
 that cannot be read (GitHub, Aether, a broken repository file) leaves its
 question open until it can. `withdraw_question` (MCP, the orchestrator
 only) closes a question asked with `ask_operator` by this orchestrator, or one

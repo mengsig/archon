@@ -87,7 +87,10 @@ async fn refusal(
     }
     match actions::check_channel(ctx, &pending.evidence, &pending.action).await {
         Ok(()) => {}
-        Err(error @ (ArchonError::Forbidden(_) | ArchonError::NotFound(_))) => {
+        Err(
+            error
+            @ (ArchonError::Forbidden(_) | ArchonError::NotFound(_) | ArchonError::Invalid(_)),
+        ) => {
             return Ok(Some(error.to_string()));
         }
         Err(error) => return Err(error),

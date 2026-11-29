@@ -11,7 +11,8 @@ use crate::operator_merge::{
 use archon_core::aether_ids::{AetherAgentId, AetherQuestionRef};
 use archon_core::config::{AetherMode, Config};
 use archon_core::github::WatcherChange;
-use archon_core::id::{QuestionId, QueueItemId};
+use archon_core::id::{LessonId, QuestionId, QueueItemId};
+use archon_core::lesson::{LessonDraft, LessonKind, LessonPatch};
 use archon_core::merge::{MergeAuthority, MergeState};
 use archon_core::notify::{FeedEntry, Question};
 use archon_core::protocol::{Reply, RepoPatch, RepoRef, Request};
@@ -19,16 +20,16 @@ use archon_daemon::executor::coordination;
 use common::delivery::FakeGh;
 use common::{Harness, ORCHESTRATOR, REPO_NAME, git};
 
-async fn reconcile(h: &Harness) {
+pub(crate) async fn reconcile(h: &Harness) {
     coordination::reconcile(&h.ctx).await.expect("a pass");
 }
 
-async fn stored(h: &Harness, id: &QuestionId) -> Question {
+pub(crate) async fn stored(h: &Harness, id: &QuestionId) -> Question {
     h.ctx.store.lock().await.question(id).expect("question")
 }
 
 /// The answer `id` closed with, which every surface and history shows.
-async fn closed_with(h: &Harness, id: &QuestionId) -> String {
+pub(crate) async fn closed_with(h: &Harness, id: &QuestionId) -> String {
     let question = stored(h, id).await;
     assert!(!question.is_open(), "still open: {}", question.text);
     let open = h.ctx.store.lock().await.questions(true).unwrap();
@@ -172,7 +173,7 @@ async fn a_github_no_closes_a_confirmation_whose_repository_was_removed() {
 }
 
 /// Ask the operator to confirm `action`, which changes nothing.
-async fn asked_no_op(h: &Harness, action: Request) -> Question {
+pub(crate) async fn asked_no_op(h: &Harness, action: Request) -> Question {
     deliver(h, 1, user("grant requested merges")).await;
     let request = cited(action, 1, "grant requested merges");
     match h.orchestrator(request).await {
@@ -225,6 +226,66 @@ async fn a_registration_of_a_registered_path_closes_as_unappliable() {
 
     let reason = closed_with(&h, &question.id).await;
     assert!(reason.contains("already registered"), "{reason}");
+}
+
+async fn recorded_lesson(h: &Harness) -> LessonId {
+    let draft = LessonDraft {
+        kind: LessonKind::Practice,
+        text: "Use the repo check command.".into(),
+        repo: Some(RepoRef(REPO_NAME.into())),
+        pipeline: None,
+        item: None,
+    };
+    match h.cli(Request::RecordLesson(draft)).await {
+        Ok(Reply::Lesson(lesson)) => lesson.id,
+        other => panic!("a lesson: {other:?}"),
+    }
+}
+
+fn edit(lesson: &LessonId, pinned: Option<bool>) -> Request {
+    Request::UpdateLesson {
+        lesson: lesson.clone(),
+        patch: LessonPatch {
+            pinned,
+            ..Default::default()
+        },
+    }
+}
+
+/// An edit also confirms its lesson, so matching fields do not settle it.
+#[tokio::test]
+async fn a_lesson_edit_that_matches_the_lesson_stays() {
+    let h = harness(AetherMode::Dedicated).await;
+    let lesson = recorded_lesson(&h).await;
+    let question = asked_no_op(&h, edit(&lesson, Some(false))).await;
+
+    reconcile(&h).await;
+
+    assert!(stored(&h, &question.id).await.is_open());
+}
+
+#[tokio::test]
+async fn an_empty_lesson_edit_is_refused_and_a_stored_one_closes() {
+    let h = harness(AetherMode::Dedicated).await;
+    let lesson = recorded_lesson(&h).await;
+    deliver(&h, 1, user("grant requested merges")).await;
+    let empty = cited(edit(&lesson, None), 1, "grant requested merges");
+    assert!(h.orchestrator(empty).await.is_err());
+    assert!(h.ctx.store.lock().await.questions(true).unwrap().is_empty());
+
+    let question = asked_no_op(&h, edit(&lesson, Some(true))).await;
+    let key = format!("authority_confirmation:{}", question.id);
+    {
+        let mut store = h.ctx.store.lock().await;
+        let saved = store.kv_get(&key).unwrap().unwrap();
+        assert!(saved.contains(r#""pinned":true"#), "{saved}");
+        let saved = saved.replace(r#""pinned":true"#, "");
+        store.kv_set(&key, &saved).unwrap();
+    }
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("can no longer be applied"), "{reason}");
 }
 
 #[tokio::test]

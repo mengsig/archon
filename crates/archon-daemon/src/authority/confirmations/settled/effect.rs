@@ -5,8 +5,7 @@ use archon_aether::github::WatcherConfig;
 use archon_core::error::ArchonError;
 use archon_core::feedback::CurationState;
 use archon_core::github::WatcherChange;
-use archon_core::id::{FeedbackId, LessonId};
-use archon_core::lesson::{Lesson, LessonPatch, LessonSource};
+use archon_core::id::FeedbackId;
 use archon_core::protocol::{PauseTarget, RepoAdd, Request};
 use serde_json::Value;
 
@@ -30,8 +29,15 @@ pub(super) async fn refused(
     let checked = match action {
         Request::ConfigureGithubWatcher { change } => watcher_after(ctx, change).await.map(drop),
         Request::RepoAdd(add) => unregistered(ctx, add).await,
-        Request::UpdateLesson { lesson, .. } => stored_lesson(ctx, lesson).await.map(drop),
+        Request::UpdateLesson { lesson, .. } => ctx.store.lock().await.lesson(lesson).map(drop),
+        Request::LearningCorrect(correction) => correction.check(),
         Request::LearningUndo { feedback } => revoked(ctx, feedback).await.map(drop),
+        Request::LearningRetryMemory { feedback } => retryable(ctx, feedback).await,
+        Request::LearningRestoreMemory { feedback } => {
+            crate::handlers::restore_target(ctx, feedback)
+                .await
+                .map(drop)
+        }
         _ => Ok(()),
     };
     match checked {
@@ -117,9 +123,6 @@ async fn read_other_in_force(ctx: &DaemonContext, action: &Request) -> Result<bo
             })
         }
         Request::ConfigureGithubWatcher { change } => watcher_in_force(ctx, change).await,
-        Request::UpdateLesson { lesson, patch } => {
-            Ok(holds(&stored_lesson(ctx, lesson).await?, patch))
-        }
         Request::LearningUndo { feedback } => revoked(ctx, feedback).await,
         Request::LearningRestoreMemory { feedback } => {
             let stored = ctx.store.lock().await.operator_feedback(feedback)?;
@@ -155,23 +158,20 @@ async fn watcher_in_force(
     }
 }
 
-async fn stored_lesson(ctx: &DaemonContext, id: &LessonId) -> Result<Lesson, ArchonError> {
-    ctx.store.lock().await.lesson(id)
-}
-
-/// Whether an operator edit already left `lesson` as `patch` asks.
-fn holds(lesson: &Lesson, patch: &LessonPatch) -> bool {
-    assert!(!patch.is_empty(), "an empty patch is never asked");
-    lesson.source == LessonSource::Operator
-        && patch.text.as_ref().is_none_or(|text| text == &lesson.text)
-        && patch.kind.is_none_or(|kind| kind == lesson.kind)
-        && patch.pinned.is_none_or(|pinned| pinned == lesson.pinned)
-        && patch.state.is_none_or(|state| state == lesson.state)
-}
-
 async fn revoked(ctx: &DaemonContext, id: &FeedbackId) -> Result<bool, ArchonError> {
     let feedback = ctx.store.lock().await.operator_feedback(id)?;
     Ok(feedback.revoked_at.is_some())
+}
+
+async fn retryable(ctx: &DaemonContext, id: &FeedbackId) -> Result<(), ArchonError> {
+    let feedback = ctx.store.lock().await.operator_feedback(id)?;
+    assert_eq!(&feedback.id, id, "read by its id");
+    match feedback.curation.map(|c| c.state) {
+        Some(CurationState::Restored) => Err(ArchonError::Invalid(format!(
+            "memory was restored through {id}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// A registered path cannot be registered again.

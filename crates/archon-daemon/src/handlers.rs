@@ -25,6 +25,7 @@ mod model_evidence;
 mod operator;
 mod repo_watch;
 mod repos;
+pub(crate) use learning::restore_target;
 pub(crate) use repos::patched_repo;
 mod revise;
 mod settings;

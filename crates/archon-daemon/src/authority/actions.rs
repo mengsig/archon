@@ -52,6 +52,9 @@ pub(super) async fn check_channel(
         ));
     }
     super::scope::check_action(ctx, message, action).await?;
+    if matches!(action, Request::UpdateLesson { patch, .. } if patch.is_empty()) {
+        return Err(ArchonError::Invalid("lesson patch is empty".into()));
+    }
     let allowed = match action {
         // Only an item's autonomy, which `apply` raises above its ceiling.
         Request::UpdateItem { patch, .. } => {

@@ -716,7 +716,12 @@ async fn assert_human_risk_label_stays(label: &str) {
         "a person's auto-merge stays"
     );
     assert_eq!(pr["labels"], labels);
-    let body = pr["body"].as_str().unwrap();
+    assert_low_report_kept_at_high(pr["body"].as_str().unwrap());
+    assert_eq!(h.item(&item.id).await.risk, Some(RiskLevel::High));
+}
+
+/// The owner's body after a low follow-up raised to high: both reports, their text.
+fn assert_low_report_kept_at_high(body: &str) {
     let summary = "<!-- archon-summary -->\nRisk level: high\n\n## What changed\n\n\
                    fixed the flaky test. before: 1 in 20 runs failed; now: none.";
     assert!(body.starts_with(summary), "{body}");
@@ -738,7 +743,6 @@ async fn assert_human_risk_label_stays(label: &str) {
     for marker in [SUMMARY_START, EVIDENCE_START, RISK_START] {
         assert_eq!(body.matches(marker).count(), 1, "{marker} once: {body}");
     }
-    assert_eq!(h.item(&item.id).await.risk, Some(RiskLevel::High));
 }
 
 const HIGH_SUMMARY: &str = "Changed delivery and authorization.";

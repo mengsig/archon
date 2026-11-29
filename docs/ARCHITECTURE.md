@@ -3563,6 +3563,9 @@ which its contract asks for; no diff is read for it. The level is stored on the 
 `SHIPPED:`. An unreadable
 body or unreadable labels fail delivery. Description compaction preserves
 the highest risk statement and leaves the full report in the run summary.
+It cuts only Archon's text: the body of a pull request this delivery just
+opened, then older delivery detail inside its sections; with no room beside
+text outside them, the delivery fails before writing the description.
 
 **Risk and auto-merge** (`ship::merge_risk`): the level gates only
 auto-merge, and only above what the asking delivery judged, kept in `kv`
@@ -3571,8 +3574,7 @@ attempt, owed, retried or `update_item merge=auto`, reads the pull request
 under its lock and refuses when the effective level is higher, or unknown;
 only `low` needs no judged level. Before GitHub is asked, `ship_armed:<url>`
 keeps the asker's level; a delivery that raises the pull request above it
-runs `gh pr merge --disable-auto`, before its push where the pull request
-exists. An auto-merge with no record (turned on by hand, or before Archon kept
+runs `gh pr merge --disable-auto`, before an `onto` delivery's push. An auto-merge with no record (turned on by hand, or before Archon kept
 one) is left alone.
 
 **A ship stage.** A pipeline may instead end in one `kind = "ship"` stage,

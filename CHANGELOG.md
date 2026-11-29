@@ -45,7 +45,9 @@
   evidence, text outside Archon's sections stays, and the risk is the highest
   of those reports and of any `risk:` label, however it is spelled. A delivery
   fails if it cannot read the description and labels, and overlapping
-  deliveries take turns.
+  deliveries take turns. To fit GitHub's limit Archon shortens only its own
+  text, never a person's; a delivery with no room beside a person's text
+  fails and leaves it as it was.
 - Auto-merge (`merge: auto`) is withheld, or turned off, when the pull request's
   risk is above what the delivery asking for it judged, because another
   delivery or a label raised it. A single delivery merges by itself at any

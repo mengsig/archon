@@ -1323,7 +1323,10 @@ Every delivered pull request reads top to bottom:
 Archon adds a report for each delivery to its own sections. A retry keeps
 one copy of the report. Text you add outside those sections stays in place.
 When the description needs shortening, the overall risk statement stays
-and run summaries hold the omitted delivery text. Agents save screenshots
+and run summaries hold the omitted delivery text. Archon shortens only its
+own text: the technical detail of a pull request it has just opened, then
+older delivery detail in its sections. Text a person wrote is never cut; a
+delivery with no room beside it fails and leaves the description as it was. Agents save screenshots
 under `.archon/evidence/` in their worktree, never committed. Archon uploads
 them to `refs/archon/evidence/<item>/<commit>` in the same repository, never
 to the pull request's branch, so they work for a private repository with no

@@ -90,7 +90,7 @@
     {
       "agent": "reviewer-11",
       "result": {
-        "summary": "**Verdict: APPROVE**\n\n- **Head:** `abcdef1`"
+        "summary": "**Verdict: APPROVE, pending fixes**\n\n- **Head:** `abcdef1`"
       },
       "now": "refused"
     },

@@ -213,6 +213,40 @@ async fn retry_due(h: &mut Harness, item: &QueueItem) {
 async fn a_ship_agent_s_pull_request_github_cannot_show_holds_only_its_stage() {
     let h = Harness::new().await;
     let gh = FakeGh::install(&h);
+    let item = ship_agent_reaches_ship(&h, &gh).await;
+    gh.fail_next("pr view", "HTTP 502: Bad Gateway");
+    settle_ship_agent(&h).await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    assert_eq!(gh.pr_labels(7).0, Vec::<String>::new(), "none set blind");
+}
+
+/// A body write GitHub refuses for the moment also holds only that stage.
+#[tokio::test]
+async fn a_ship_agent_s_body_github_cannot_write_holds_only_its_stage() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = ship_agent_reaches_ship(&h, &gh).await;
+    gh.fail_next_body_write("HTTP 502: Bad Gateway");
+    settle_ship_agent(&h).await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    let (labels, body) = gh.pr_labels(7);
+    assert_eq!(
+        labels,
+        vec!["risk: medium".to_string()],
+        "the labels landed"
+    );
+    assert!(
+        !body.contains("archon-risk"),
+        "the body was not written: {body}"
+    );
+}
+
+/// Run an item to its ship stage with pull request 7 open on its branch.
+async fn ship_agent_reaches_ship(h: &Harness, gh: &FakeGh) -> QueueItem {
     let item = h.enqueue("an agent ships").await;
     h.dispatch().await;
     gh.open(&h.run(&item.id).await.branch, "main");
@@ -222,7 +256,11 @@ async fn a_ship_agent_s_pull_request_github_cannot_show_holds_only_its_stage() {
     h.dispatch().await;
     let ship = h.running().await;
     assert_eq!(ship[0].stage_id, "ship", "{ship:?}");
-    gh.fail_next("pr view", "HTTP 502: Bad Gateway");
+    item
+}
+
+/// The ship agent reports pull request 7 at medium risk.
+async fn settle_ship_agent(h: &Harness) {
     let outcome = StageOutcome::Completed {
         summary: "opened a pull request".into(),
         structured: Some(json!({
@@ -231,10 +269,6 @@ async fn a_ship_agent_s_pull_request_github_cannot_show_holds_only_its_stage() {
         })),
     };
     h.settle_running(|_| outcome.clone()).await;
-
-    let state = h.state(&item.id).await;
-    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
-    assert_eq!(gh.pr_labels(7).0, Vec::<String>::new(), "none set blind");
 }
 
 async fn git_head(h: &Harness, item: &QueueItem) -> String {

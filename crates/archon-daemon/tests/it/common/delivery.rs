@@ -21,7 +21,8 @@ pub const FAKE_LOGIN: &str = "devfake";
 /// `checks` and `annotations` are what `pr checks` and the annotations API say.
 /// `pr view` shows the `view-*` files; a merge at that head marks it merged.
 /// Labels: `labels` lists the repository's, `labels-<n>` and `body-<n>` hold
-/// pull request n's, and `refuse-labels` makes every `label create` fail.
+/// pull request n's, `refuse-labels` makes every `label create` fail and
+/// `fail-body-file` fails the next body write once.
 const STATEFUL_GH: &str = r#"#!/bin/sh
 state="$(dirname "$0")/gh-state"
 printf '%s\n' "$*" >> "$state/calls"
@@ -39,7 +40,13 @@ if [ "$1 $2" = "pr edit" ] && [ "$4" != "--base" ]; then
     shift 3
     while [ $# -gt 0 ]; do
         case "$1" in
-        --body-file) cat > "$state/body-$n" ;;
+        --body-file)
+            if [ -f "$state/fail-body-file" ]; then
+                cat "$state/fail-body-file" >&2
+                rm "$state/fail-body-file"
+                exit 1
+            fi
+            cat > "$state/body-$n" ;;
         --add-label)
             grep -qxF "$2" "$state/labels" 2>/dev/null || { echo "'$2' not found" >&2; exit 1; }
             printf '%s\n' "$2" >> "$state/labels-$n" ;;
@@ -251,6 +258,11 @@ impl FakeGh {
     pub fn fail_next(&self, command: &str, stderr: &str) {
         let file = format!("fail-{}", command.replace(' ', "-"));
         std::fs::write(self.state.join(file), stderr).expect("failure");
+    }
+
+    /// Make the next `pr edit --body-file` fail, saying `stderr`, while its labels still apply.
+    pub fn fail_next_body_write(&self, stderr: &str) {
+        std::fs::write(self.state.join("fail-body-file"), stderr).expect("failure");
     }
 
     pub fn refuse_after_create(&self, stderr: &str) {

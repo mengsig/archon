@@ -265,9 +265,9 @@ async fn publish(
         require_fit(url, &text)?;
     }
     if text != shown {
-        write_body(binary, repo, url, &text)
-            .await
-            .map_err(ArchonError::Unavailable)?;
+        write_body(binary, repo, url, &text).await.map_err(|why| {
+            ArchonError::Unavailable(format!("gh pr edit {url} could not write the body: {why}"))
+        })?;
     }
     Ok(Published { labelled, full })
 }
@@ -458,7 +458,7 @@ async fn write_body(binary: &Path, repo: &Repo, url: &str, body: &str) -> Result
         .map_err(|e| e.to_string())?;
     match ran.ok {
         true => Ok(()),
-        false => Err(format!("`gh pr edit` failed: {}", ran.detail())),
+        false => Err(ran.detail()),
     }
 }
 

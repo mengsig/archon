@@ -3578,8 +3578,10 @@ runs `gh pr merge --disable-auto`, before an `onto` delivery's push. That
 delivery also keeps the level it will label in `ship_raised:<url>` before
 pushing, which every later read of the pull request's risk includes, so a
 labelling that fails after the push leaves nothing to merge under the old
-label; a transient `gh` failure reading it is retried, not a failed delivery. An auto-merge with no record (turned on by hand, or before Archon kept
-one) is left alone.
+label; a transient `gh` failure reading it is retried, not a failed
+delivery. The record stays when that push is then refused, erring safe:
+the pull request reads at that level from then on. An auto-merge with no
+record (turned on by hand, or before Archon kept one) is left alone.
 
 **A ship stage.** A pipeline may instead end in one `kind = "ship"` stage,
 as every built-in did before archond shipped. Its agent delivers with git

@@ -91,19 +91,17 @@ pub(super) async fn read(
 }
 
 /// What a pull request carried, and lost, before its branch was advanced.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(super) struct Prior {
     level: Option<RiskLevel>,
     auto_merge_withdrawn: bool,
     /// This delivery opened it, so its text may be cut to fit.
     opened: bool,
-    /// Its labels and body as read under the lock before the push, so
-    /// nothing is read again once the commits are on it.
-    shown: Option<Shown>,
 }
 
 /// Check the existing report under the pull request lock, before an onto
-/// delivery advances its branch or any delivery changes its metadata.
+/// delivery advances its branch or any delivery changes its metadata. A
+/// lower risk label is replaced now, so no pushed commit sits under it.
 pub(super) async fn check_existing(
     ctx: &DaemonContext,
     repo: &Repo,
@@ -121,11 +119,14 @@ pub(super) async fn check_existing(
     require_fit(url, &fitted)?;
     merge_risk::record_raised(&mut *ctx.store.lock().await, url, effective)?;
     let auto_merge_withdrawn = merge_risk::withdraw_outranked(ctx, repo, url, effective).await?;
+    let labels = LabelEdit::new(&shown.labels, effective);
+    if !labels.lower.is_empty() {
+        labels.apply(&ctx.config.github.binary, repo, url).await?;
+    }
     Ok(Prior {
         level: before,
         auto_merge_withdrawn,
         opened: false,
-        shown: Some(shown),
     })
 }
 
@@ -163,14 +164,14 @@ pub(super) async fn label_locked(
     item: Option<&QueueItemId>,
     url: &str,
     mut labelling: Labelling<'_>,
-    mut prior: Prior,
+    prior: Prior,
 ) -> Result<String, ArchonError> {
     assert!(url.starts_with("https://"), "a pull request GitHub listed");
     assert!(!labelling.against.is_empty(), "the diff's base is named");
-    let shown = match prior.shown.take() {
-        Some(shown) => shown,
-        None => read(ctx, repo, url).await?,
-    };
+    let outcome = labelling.outcome;
+    // Uploaded first, so the body is written soon after it is read.
+    let hosted = evidence::host(ctx, repo, outcome.source, url, outcome.evidence).await;
+    let shown = read(ctx, repo, url).await?;
     let body = with_readiness(ctx, item, &shown.body).await?;
     let history = History::read(&body).map_err(ArchonError::Invalid)?;
     let kept = merge_risk::raised(&*ctx.store.lock().await, url)?;
@@ -185,8 +186,6 @@ pub(super) async fn label_locked(
     let assessment = labelling.assessment.clone().onto(before);
     let level = assessment.level;
     let withdrawn = merge_risk::withdraw_outranked(ctx, repo, url, level).await?;
-    let outcome = labelling.outcome;
-    let hosted = evidence::host(ctx, repo, outcome.source, url, outcome.evidence).await;
     let render = |note: &str| {
         let report = report(&labelling, &assessment, note, &hosted);
         let report = report.each_ref().map(String::as_str);

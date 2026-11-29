@@ -1350,10 +1350,12 @@ reach an auto-merge GitHub already holds, and one turned on by hand stays.
 
 A delivery fails when it cannot read the pull request's description and
 labels, or write them; a failure GitHub may recover from is retried a few
-times first. A delivery into an existing pull request reads them before it
-pushes, so its commits never wait under the old label for a read. When
-GitHub refuses to set a label and no lower one is left behind, the delivery
-succeeds, and the summary and the section say what to set by hand.
+times first. A delivery into an existing pull request replaces a lower
+risk label before it pushes, so its commits never sit under it, and reads
+the description again just before writing it, so an edit made meanwhile
+stays. When GitHub refuses to set a label and no lower one is left behind,
+the delivery succeeds, and the summary and the section say what to set by
+hand.
 
 ### Coordinated changes across repositories
 

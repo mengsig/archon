@@ -3575,11 +3575,11 @@ under its lock and refuses when the effective level is higher, or unknown;
 only `low` needs no judged level. Before GitHub is asked, `ship_armed:<url>`
 keeps the asker's level; a delivery that raises the pull request above it
 runs `gh pr merge --disable-auto`, before an `onto` delivery's push. That
-delivery reads the labels and body once, before pushing, and writes them
-from that read after it; it also keeps the level it will label in
-`ship_raised:<url>` before pushing, which every later read of the pull
-request's risk includes, so a write that fails after the push leaves
-nothing to merge under the old label. A failed `gh` keeps the kind `gh`
+delivery also replaces a lower `risk:` label and keeps the level it will
+label in `ship_raised:<url>` before pushing, which every later read of the
+pull request's risk includes, so a read or write that fails after the push
+leaves nothing to merge under the old label. The body is read again after
+the push, just before it is written, so an edit made meanwhile is kept. A failed `gh` keeps the kind `gh`
 gave it: a transient one retries the delivery, or holds a ship agent's
 stage, and a `BLOCKED:` one fails it. The record stays when that push is
 then refused, erring safe: the pull request reads at that level from then

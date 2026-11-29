@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 /// `pr list --head <branch>` lists `branch-<branch>.json`, else none;
 /// `repo view <owner/name>` grants the permission in
 /// `permission-<owner>_<name>`, else WRITE. Edits persist in the PR's JSON;
-/// `fail-next-body-edit` refuses the next body edit before applying it.
+/// `fail-next-body-edit` refuses the next body edit before applying it, and
+/// `edit-after-read` is appended to the body once, just after a metadata read.
 const GH: &str = r#"#!/bin/sh
 state="$(dirname "$0")/gh-onto"
 printf '%s\n' "$*" >> "$state/calls"
@@ -54,6 +55,15 @@ case "$1 $2" in
         sed "s/\"headRefOid\":\"[0-9a-f]*\"/\"headRefOid\":\"$live\"/" "$shown"
     else
         cat "$shown"
+    fi
+    if [ "$5" = "labels,body" ] && [ -f "$state/edit-after-read" ]; then
+        python3 -c '
+import json, sys
+pr = json.load(open(sys.argv[1]))
+pr["body"] += open(sys.argv[2]).read()
+json.dump(pr, open(sys.argv[1], "w"))
+' "$shown" "$state/edit-after-read"
+        rm "$state/edit-after-read"
     fi
     ;;
 "pr list")
@@ -998,17 +1008,18 @@ async fn an_onto_delivery_retry_after_an_applied_body_edit_keeps_one_report() {
     );
 }
 
-/// The labels and body are read once, before the push: a read GitHub would
-/// fail after it never leaves the new commits under the old, lower label.
+/// GitHub failing to show the metadata just after the push is retried, and
+/// the lower label was replaced before the push, so nothing sits under it.
 #[tokio::test]
-async fn the_metadata_is_read_once_before_the_push() {
-    let (h, gh, head) = setup().await;
+async fn a_transient_read_after_the_push_is_retried_under_the_raised_label() {
+    let (mut h, gh, head) = setup().await;
     gh.show(
         100,
         &head,
         json!({"labels": [{"name": "risk: low"}], "body": LOW_BODY}),
     );
-    gh.follow_origin(&origin_of(&h));
+    let origin = origin_of(&h);
+    gh.follow_origin(&origin);
     std::fs::write(gh.state.join("fail-metadata-read"), "2").unwrap();
     let item = enqueue_direct_onto(&h, "change authorization").await;
     h.dispatch().await;
@@ -1017,10 +1028,45 @@ async fn the_metadata_is_read_once_before_the_push() {
     })
     .await;
 
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    assert_ne!(pushed(&origin, "feature"), Some(head), "the push happened");
+    let raised = h.kv("ship_raised:https://github.com/o/r/pull/100").await;
+    assert_eq!(raised.as_deref(), Some("high"));
+    let pr = gh.pull_request(100);
+    assert_eq!(pr["labels"], json!([{"name": "risk: high"}]), "{pr}");
+
+    retry_due(&mut h, &item).await;
+
     assert_shipped_high(&h, &item).await;
-    let reads = std::fs::read_to_string(gh.state.join("metadata-reads")).unwrap();
-    assert_eq!(reads, "x", "one read, before the push");
     assert_raised_from_low(&gh.pull_request(100));
+}
+
+/// A person's edit of the description made after the delivery first read it,
+/// while it pushes, is kept: the body is read again just before it is written.
+#[tokio::test]
+async fn a_description_edit_made_during_the_push_is_kept() {
+    let (h, gh, head) = setup().await;
+    gh.show(
+        100,
+        &head,
+        json!({"labels": [{"name": "risk: low"}], "body": LOW_BODY}),
+    );
+    gh.follow_origin(&origin_of(&h));
+    let edit = "\n\nThe owner's note, written during the push.";
+    std::fs::write(gh.state.join("edit-after-read"), edit).unwrap();
+    let item = enqueue_direct_onto(&h, "change authorization").await;
+    h.dispatch().await;
+    settle_item(&h, &item, |tree| {
+        with_report(change(tree), RiskLevel::High, HIGH_SUMMARY, HIGH_EVIDENCE)
+    })
+    .await;
+
+    assert_shipped_high(&h, &item).await;
+    let pr = gh.pull_request(100);
+    assert_raised_from_low(&pr);
+    let body = pr["body"].as_str().unwrap();
+    assert_eq!(body.matches(edit.trim()).count(), 1, "{body}");
 }
 
 /// A body edit GitHub refuses for the moment after the push is retried: the

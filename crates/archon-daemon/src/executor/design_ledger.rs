@@ -987,6 +987,18 @@ mod tests {
     }
 
     #[test]
+    fn a_change_without_a_picture_points_to_the_words_and_commit() {
+        let mut committed = note("D1", "tighten the header", None);
+        committed.commit = Some("3f9c2a1b4d".into());
+        let draft = build_draft(None, "Polish", &[committed], None).unwrap();
+        let text = &draft.requirements[0].text;
+        assert!(text.contains("no reliable picture"), "{text}");
+        assert!(text.contains("commit 3f9c2a1 are the reference"), "{text}");
+        assert!(draft.images.is_empty());
+        draft.validate().unwrap();
+    }
+
+    #[test]
     fn earlier_notes_of_any_session_are_cited() {
         let dir = tempfile::tempdir().unwrap();
         let mut d2 = note("D2", "make it red", Some(picture(dir.path(), "d2.png")));

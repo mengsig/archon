@@ -121,8 +121,10 @@ pub(super) fn check_request(note: &DesignNote, kind: ShotKind, file: &str) -> Re
     let id = &note.id;
     let words = archon_core::design::clean_text(&note.text, 200);
     let again = match kind {
-        ShotKind::Before => "report working again with `steps` that reach it, before you change \
-                             the code",
+        ShotKind::Before => {
+            "report working again with `steps` that reach it, before you change \
+                             the code"
+        }
         ShotKind::After => "report done again with the same commit and `steps` that reach it",
     };
     Reply::DesignAgent {

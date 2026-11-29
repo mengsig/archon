@@ -589,7 +589,10 @@ async fn add_follow_up(f: &Fixture, parent: &str) -> DesignNote {
 fn assert_never_committed(f: &Fixture, file: &str, bytes: &[u8]) {
     let worktree = &f.worktree.worktree;
     assert_eq!(std::fs::read(worktree.join(file)).unwrap(), bytes);
-    let status = git(worktree, &["status", "--porcelain", "--untracked-files=all"]);
+    let status = git(
+        worktree,
+        &["status", "--porcelain", "--untracked-files=all"],
+    );
     assert_eq!(status.trim(), "", "the held picture is ignored");
 }
 
@@ -633,7 +636,12 @@ async fn an_after_picture_is_not_evidence_until_the_agent_has_looked() {
     let file = f.worktree.worktree.join(".archon/design/D1-after.jpg");
     assert!(!file.exists(), "the wrong picture is not left behind");
     let nothing = judge(&f, "D1", AgentNoteStatus::PictureOk, None).await;
-    assert!(nothing.unwrap_err().to_string().contains("no picture waiting"));
+    assert!(
+        nothing
+            .unwrap_err()
+            .to_string()
+            .contains("no picture waiting")
+    );
 
     let shots = browser.calls(|c| c.captures.len());
     let Reply::DesignFinish(review) = finish(&f, false).await.expect("review") else {
@@ -713,15 +721,14 @@ async fn pictures_are_taken_at_the_notes_viewport() {
     done_and_looked(&f, "D1", &commit, Vec::new()).await;
 
     let after = note(&f, "D1").await.after_asset.unwrap();
-    let asset = f
-        .h
-        .ctx
-        .store
-        .lock()
-        .await
-        .design_asset(&f.item, &after)
-        .unwrap()
-        .unwrap();
+    let asset =
+        f.h.ctx
+            .store
+            .lock()
+            .await
+            .design_asset(&f.item, &after)
+            .unwrap()
+            .unwrap();
     assert_eq!(asset.capture.unwrap().viewport.width, 1440);
     let preview = browser.calls(|c| c.viewports.last().map(|v| v.width));
     assert_eq!(preview, Some(834), "the operator's viewport is put back");

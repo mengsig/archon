@@ -365,6 +365,21 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_picture_of_one_shade_is_blank_and_an_unreadable_one_is_an_error() {
+        let share = |value: Value| {
+            fake_browser(move |m, _| {
+                (m == "Runtime.evaluate").then(|| json!({"result": {"value": value.clone()}}))
+            })
+        };
+        let (one_shade, _) = share(json!(0.0)).await;
+        assert!(one_shade.is_blank(("image/png", &[1])).await.unwrap());
+        let (drawn, _) = share(json!(0.4)).await;
+        assert!(!drawn.is_blank(("image/png", &[1])).await.unwrap());
+        let (no_share, _) = share(json!("x")).await;
+        assert!(no_share.is_blank(("image/png", &[1])).await.is_err());
+    }
+
     /// A shade of blue a button darkens by (blue-500 to blue-600) moves each
     /// channel by more than the tolerance, so it is a change, not noise.
     #[test]

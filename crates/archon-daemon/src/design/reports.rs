@@ -574,8 +574,9 @@ impl DesignService {
                 Ok(check_request(note, ShotKind::After, &file))
             }
             AfterOutcome::Skipped => {
-                let why =
-                    format!("{NO_PICTURE}: no preview browser was running to take an after picture");
+                let why = format!(
+                    "{NO_PICTURE}: no preview browser was running to take an after picture"
+                );
                 self.say_unpictured(ctx, note, why).await?;
                 self.note_reply(ctx, &note.item, id).await
             }
@@ -610,7 +611,10 @@ impl DesignService {
         note: &DesignNote,
         why: String,
     ) -> Result<(), ArchonError> {
-        assert!(why.starts_with(NO_PICTURE), "the screens look for the prefix");
+        assert!(
+            why.starts_with(NO_PICTURE),
+            "the screens look for the prefix"
+        );
         if note.after_asset.is_some() {
             return Ok(());
         }

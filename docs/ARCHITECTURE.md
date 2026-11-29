@@ -3087,6 +3087,29 @@ A field that is exactly `approve_with_nonblocking_finding(s)` or
 `pass_disputed` and the head checks still hold it; a `VERDICT:` line or
 prose with those words is not read as one.
 
+One exception, for a reviewer's result only (§8.2): its prose's `blocker`,
+`blockers` and `blocking` take nothing back when its `structured` result has
+`verdict` `"pass"`, lists no finding but `"blocking": false` ones, and names in
+`resolved_findings` every blocking finding ID open before that reviewer. Every
+other check of the prose holds, and a stage's own verdict is read as above.
+
+The open IDs are one set (`executor/review.rs`, `open_ids`): the gate's own
+open list (`coverage::note_blockers`, which defines what is open) over the
+reports of reviewers created before this one and the reads carried from
+earlier runs, plus the blockers the attempt was handed by earlier attempts of
+its own run that are still open in their `review_rounds`. A reviewer whose
+place in Aether's listing is unknown counts every other report as earlier.
+
+A result carried from an earlier run is read again the same way: the walk
+goes lead by lead, oldest first, and judges each result against the set
+built from the reads carried before it, as of the attempt that tallied it.
+Reading a reviewer result never asks for the list that includes it.
+
+With no open ID, the result is read as above. The same holds when the set
+cannot be told: a record, report or branch archond cannot read, a fail
+naming a commit the workspace does not hold, a lost earlier fail, and, for a
+carried result, one no attempt tallied or leads whose attempts interleave.
+
 **Restatement before completion.** Aether cannot ask a finished agent
 again, and archond reads the verdict when the task settles
 (`executor/settle.rs`), so the one question comes before that. A contract

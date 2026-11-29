@@ -1043,19 +1043,21 @@ async fn a_permanent_report_write_failure_refuses_the_replacement_before_spawn()
 }
 
 async fn retry_on_branch(first: &Loop) {
-    first
-        .h
-        .cli(Request::RetryItem {
-            item: first.item.id.clone(),
-            model_plan: None,
-            model_reasons: None,
-            fresh: false,
-            brief_append: None,
-            stage_timeouts: Default::default(),
-        })
-        .await
-        .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(12), first.h.dispatch())
+    retry_on_branch_of(&first.h, &first.item).await;
+}
+
+pub(crate) async fn retry_on_branch_of(h: &Harness, item: &QueueItem) {
+    h.cli(Request::RetryItem {
+        item: item.id.clone(),
+        model_plan: None,
+        model_reasons: None,
+        fresh: false,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(12), h.dispatch())
         .await
         .expect("retry issues or refuses its lead");
 }

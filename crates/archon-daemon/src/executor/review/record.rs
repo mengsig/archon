@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::rounds::{load_from, same_commit};
-pub(super) use previous::prior_findings;
 pub(in crate::executor) use previous::prior_handoff;
 use previous::{previous, update_previous};
+pub(super) use previous::{prior_findings, same_run_blockers};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Report {

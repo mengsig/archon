@@ -119,7 +119,8 @@ sessions are already in the code.
    the code (the before picture), and pass them again with `done` (the after
    one). A picture is not kept until you have looked: the answer names its
    file under `.archon/design/`. Read the file. Report `status:
-   "picture_ok"` only if it shows the state the note is about. Otherwise
+   "picture_ok"`, with the file as `path`, only if it shows the state the note is
+   about. Otherwise
    (another page or item, a popup that is not open, a blank, loading or error
    screen) report `status: "picture_wrong"` with what is wrong in `reply`,
    and try again with better steps. `picture_wrong` on a done note with no

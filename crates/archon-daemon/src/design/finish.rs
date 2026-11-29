@@ -90,6 +90,28 @@ fn capture_version(capture: &str) -> Option<u64> {
     capture.rsplit_once('.').and_then(|(_, v)| v.parse().ok())
 }
 
+/// Bring the preview to the state `shown` records, at the note's viewport.
+async fn reach_final(
+    browser: &(dyn PreviewBrowser + 'static),
+    (origin, start): (&str, &str),
+    note: &DesignNote,
+    shown: Option<&Target>,
+    moved: &mut bool,
+) -> Result<(), String> {
+    assert!(start.starts_with('/'), "a location in the app");
+    use_viewport(browser, note_preset(note)).await?;
+    let steps = shown.map_or(&[][..], |target| &target.steps[..]);
+    let page = shown.map_or(start, |target| target.path.as_str());
+    if *moved || page != start {
+        *moved = true;
+        navigate_fresh(browser, origin, page).await?;
+    } else {
+        reload_fresh(browser).await?;
+    }
+    *moved |= !steps.is_empty();
+    replay_steps(browser, origin, steps).await
+}
+
 impl DesignService {
     /// Why Finish is not possible now, in plain words.
     pub(crate) fn blocker(
@@ -426,24 +448,12 @@ impl DesignService {
             .await
             .design_asset(&note.item, after)?
             .ok_or_else(|| ArchonError::Corrupt(format!("missing after picture {after}")))?;
-        let (origin, start) = page_at_finish;
-        let failed = |why: String| capture_error(format!("{}: {why}", note.id));
-        use_viewport(browser, note_preset(note))
-            .await
-            .map_err(failed)?;
         let shown = after.target.as_ref().or(note.target.as_ref());
         let steps = shown.map_or(&[][..], |target| &target.steps[..]);
-        let page = shown.map_or(start, |target| target.path.as_str());
-        if *moved || page != start {
-            *moved = true;
-            navigate_fresh(browser, origin, page)
-                .await
-                .map_err(failed)?;
-        } else {
-            reload_fresh(browser).await.map_err(failed)?;
+        // A state the page no longer reaches costs this note its picture only.
+        if let Err(why) = reach_final(browser, page_at_finish, note, shown, moved).await {
+            return self.say_no_final(ctx, note, why).await;
         }
-        *moved |= !steps.is_empty();
-        replay_steps(browser, origin, steps).await.map_err(failed)?;
         match self.final_frame(browser, note, steps, &after).await? {
             Ok(picture) => {
                 self.keep_final(ctx, note, shown.cloned(), &picture, head)

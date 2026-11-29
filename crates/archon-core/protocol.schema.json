@@ -4787,7 +4787,7 @@
               "type": "boolean"
             },
             "path": {
-              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere.",
+              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere. For `picture_ok`: the held picture file that was read.",
               "type": [
                 "string",
                 "null"
@@ -19764,7 +19764,7 @@
               "type": "boolean"
             },
             "path": {
-              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere.",
+              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere. For `picture_ok`: the held picture file that was read.",
               "type": [
                 "string",
                 "null"

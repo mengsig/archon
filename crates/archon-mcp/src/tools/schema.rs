@@ -136,15 +136,16 @@ fn design_note() -> ToolDefinition {
     define(
         "design_note",
         "Design note status",
-        "Live design stage agent: report on the operator's note `id` (D<n>) sent \
-         to you. For `done`, commit with the trailer `Archon-Note: <id>` and pass `commit`, or \
+        "Live design stage agent: report on the operator's note `id` (D<n>). \
+         For `done`, commit with the trailer `Archon-Note: <id>` and pass `commit`, or \
          `no_change: true` if nothing needed changing. `needs_reply` asks the operator in \
          `reply`; `failed`, `cancelled` leave the tree at its starting commit. For a \
          new screen's page note, pass its `path` with `done`. For a change seen only in a state \
          (a dialog, search results), pass `steps`: with `working` they retake the before \
          picture, with `done` the after one. When the answer names a picture file, read it and \
-         report `picture_ok` if it shows the note's state, else `picture_wrong` with why in \
-         `reply` (on a done note this also drops its after picture). If before and after \
+         report \
+         `picture_ok` with it as `path` if it shows the note's state, else `picture_wrong` \
+         with why in `reply` (on a done note this drops its after picture). If before and after \
          match, say in `reply` what changed and report `done` again with better `steps`.",
         object(
             json!({
@@ -153,7 +154,7 @@ fn design_note() -> ToolDefinition {
                 "reply": {"type": "string", "minLength": 1, "description": "A question, or a short explanation."},
                 "commit": {"type": "string", "description": "The full commit id, for `done`."},
                 "no_change": {"type": "boolean"},
-                "path": {"type": "string", "minLength": 1, "description": "For `done` on a note with no element (a New screen sketch): the app path showing the change, e.g. /settings."},
+                "path": {"type": "string", "minLength": 1, "description": "`done` on an element-less note (New screen sketch): app path showing it, e.g. /settings. `picture_ok`: the file."},
                 "steps": {"type": "array", "description": "From a fresh load to that state: {\"do\":\"open\",\"path\"}, {\"do\":\"click\" or \"hover\",\"selector\"}, {\"do\":\"type\",\"text\"} into the focus, {\"do\":\"press\",\"key\"} (Enter, Escape, ArrowRight, Control+k, ...), {\"do\":\"wait\",\"ms\"}.",
                     "items": {"type": "object", "properties": {"do": {"enum": ["open", "click", "hover", "press", "type", "wait"]}}, "required": ["do"]}}
             }),

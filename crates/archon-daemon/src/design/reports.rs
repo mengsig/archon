@@ -311,7 +311,10 @@ impl DesignService {
                 .picture_check(ctx, session, &note, &report, reply_text)
                 .await;
         }
-        match standing(&note, session, &all, &report)? {
+        let standing = standing(&note, session, &all, &report)?;
+        // A newer report outdates whatever picture still waited for its check.
+        self.pending.take(&session.id, id);
+        match standing {
             Standing::Retake => self.retake(ctx, session, &note, &report, reply_text).await,
             Standing::InFlight if report.status == AgentNoteStatus::Working => {
                 self.report_working(ctx, session, &note, &report, reply_text)
@@ -755,11 +758,13 @@ fn check_report(report: &NoteReport) -> Result<(), ArchonError> {
     ) && (report.commit.is_some() || report.no_change)
     {
         return Err(ArchonError::Invalid(
-            "picture_ok and picture_wrong take only id and reply".into(),
+            "picture_ok and picture_wrong take no commit or no_change".into(),
         ));
     }
     let done_with_change = report.status == AgentNoteStatus::Done && !report.no_change;
-    if let Some(path) = &report.path {
+    // `picture_ok` names the held file it read, which is no app path.
+    let read = report.status == AgentNoteStatus::PictureOk;
+    if let Some(path) = report.path.as_ref().filter(|_| !read) {
         archon_core::design::check_app_path(path)
             .map_err(|why| ArchonError::Invalid(format!("path {why}")))?;
         if !done_with_change {

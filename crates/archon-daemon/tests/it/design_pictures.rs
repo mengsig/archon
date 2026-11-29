@@ -6,9 +6,7 @@
 use crate::common::design::{Fixture, jpeg};
 use crate::common::git;
 use crate::design_session::{note, refused, report, state};
-use archon_core::design::{
-    DesignNote, NoteStatus, SessionState, UiStep, ViewportPreset, no_final, no_picture,
-};
+use archon_core::design::{DesignNote, NoteStatus, UiStep, ViewportPreset, no_final, no_picture};
 use archon_core::error::{ArchonError, DesignRefusal};
 use archon_core::protocol::{AgentNoteStatus, DesignNoteView, Reply, Request};
 
@@ -84,6 +82,44 @@ async fn done(
     .await
 }
 
+/// The file of the picture waiting for `id`, if one is.
+fn held(f: &Fixture, id: &str) -> Option<String> {
+    let root = std::fs::read_dir(f.worktree.worktree.join(".archon/design")).ok()?;
+    root.flatten()
+        .filter_map(|entry| std::fs::read_dir(entry.path()).ok())
+        .flat_map(|files| files.flatten())
+        .find(|file| {
+            let name = file.file_name().to_string_lossy().into_owned();
+            name.starts_with(&format!("{id}-"))
+        })
+        .map(|file| {
+            let path = file.path();
+            let relative = path.strip_prefix(&f.worktree.worktree).unwrap();
+            relative.to_str().unwrap().to_owned()
+        })
+}
+
+/// The agent's word on the picture of `id`, naming the file it read.
+async fn judge_file(
+    f: &Fixture,
+    id: &str,
+    status: AgentNoteStatus,
+    file: Option<String>,
+    said: Option<&str>,
+) -> Result<Reply, ArchonError> {
+    f.as_agent(Request::DesignNoteReport {
+        id: id.into(),
+        status,
+        reply: said.map(str::to_owned),
+        commit: None,
+        no_change: false,
+        path: file,
+        steps: Vec::new(),
+        caller: Some(f.agent.clone()),
+    })
+    .await
+}
+
 /// The agent's word on a picture of `id`.
 async fn judge(
     f: &Fixture,
@@ -91,7 +127,8 @@ async fn judge(
     status: AgentNoteStatus,
     said: Option<&str>,
 ) -> Result<Reply, ArchonError> {
-    report(f, id, status, None, said).await
+    let file = held(f, id).filter(|_| status == AgentNoteStatus::PictureOk);
+    judge_file(f, id, status, file, said).await
 }
 
 /// Report `picture_ok` on the picture waiting for `id`.
@@ -105,10 +142,9 @@ pub(crate) async fn looked(f: &Fixture, id: &str) {
 /// `done`, then the agent looks at the after picture it is given.
 async fn done_and_looked(f: &Fixture, id: &str, commit: &str, steps: Vec<UiStep>) {
     let told = message(done(f, id, commit, steps, None).await);
-    assert!(
-        told.contains(&format!(".archon/design/{id}-after.jpg")),
-        "{told}"
-    );
+    let file = held(f, id).expect("a held picture");
+    assert!(file.ends_with(&format!("/{id}-after.jpg")), "{file}");
+    assert!(told.contains(&file), "{told}");
     looked(f, id).await;
 }
 
@@ -200,12 +236,18 @@ async fn finish_does_not_keep_a_picture_after_a_step_fails() {
     browser.finds_no_elements();
     let shots = browser.calls(|c| c.captures.len());
 
-    let error = finish(&f, false).await.unwrap_err().to_string();
-    assert!(error.contains("D1") && error.contains("step 1"), "{error}");
-    assert!(error.contains("button.dialog"), "{error}");
+    let Ok(Reply::DesignFinish(view)) = finish(&f, false).await else {
+        panic!("expected a Finish review");
+    };
+    assert!(view.cards[0].data_url.is_none());
     assert_eq!(browser.calls(|c| c.captures.len()), shots);
-    assert!(note(&f, "D1").await.final_asset.is_none());
-    assert_eq!(state(&f).await.session.unwrap().state, SessionState::Live);
+    let done = note(&f, "D1").await;
+    assert!(done.final_asset.is_none());
+    let why = archon_core::design::no_final(&done).expect("a reason");
+    assert!(
+        why.contains("step 1") && why.contains("button.dialog"),
+        "{why}"
+    );
 }
 
 #[tokio::test]
@@ -800,4 +842,89 @@ async fn a_follow_up_takes_only_a_checked_picture() {
     let follow = add_follow_up(&f, "D1").await;
     assert_eq!(follow.before_asset, None, "{follow:?}");
     assert!(!follow.send_picture);
+}
+
+#[tokio::test]
+async fn only_the_latest_held_picture_of_an_open_note_can_be_kept() {
+    let f = Fixture::new().await;
+    pick(&f, "k1", "Restyle the dialog").await;
+    let commit = commit_for(&f, "D1");
+    f.factory.browser(0).captures_return([jpeg(24, 24)]);
+    message(done(&f, "D1", &commit, vec![click("button.a")], None).await);
+    let first = held(&f, "D1").unwrap();
+    message(done(&f, "D1", &commit, vec![click("button.b")], None).await);
+    let second = held(&f, "D1").unwrap();
+    assert_ne!(first, second);
+    for read in [None, Some(first)] {
+        let refused = judge_file(&f, "D1", AgentNoteStatus::PictureOk, read, None).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(note(&f, "D1").await.after_asset.is_none());
+    }
+    looked(&f, "D1").await;
+    assert!(note(&f, "D1").await.after_asset.is_some());
+}
+
+#[tokio::test]
+async fn a_held_before_picture_dies_with_the_report_that_closes_its_note() {
+    let f = Fixture::new().await;
+    pick(&f, "k1", "Restyle the dialog").await;
+    f.factory.browser(0).captures_return([jpeg(24, 24)]);
+    let steps = vec![click("button.dialog")];
+    report_working(&f, "D1", steps).await;
+    let file = held(&f, "D1").expect("a before picture to check");
+    let before = note(&f, "D1").await.before_asset;
+    report(
+        &f,
+        "D1",
+        AgentNoteStatus::Failed,
+        None,
+        Some("not possible"),
+    )
+    .await
+    .expect("failed");
+    let late = judge_file(&f, "D1", AgentNoteStatus::PictureOk, Some(file), None).await;
+    assert!(late.is_err(), "{late:?}");
+    assert_eq!(note(&f, "D1").await.before_asset, before);
+}
+
+#[tokio::test]
+async fn holding_a_picture_leaves_files_already_there_alone() {
+    let f = Fixture::new().await;
+    let directory = f.worktree.worktree.join(".archon/design");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join(".gitignore"), "mine\n").unwrap();
+    std::fs::write(directory.join("D1-after.jpg"), "mine too").unwrap();
+    pick(&f, "k1", "Restyle the button").await;
+    let commit = commit_for(&f, "D1");
+    f.factory.browser(0).captures_return([jpeg(24, 24)]);
+    done_and_looked(&f, "D1", &commit, vec![click("button.a")]).await;
+    let read = |name: &str| std::fs::read_to_string(directory.join(name)).unwrap();
+    assert_eq!(read(".gitignore"), "mine\n");
+    assert_eq!(read("D1-after.jpg"), "mine too");
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn finish_reloads_the_query_and_fragment_the_checked_picture_showed() {
+    let f = Fixture::new().await;
+    let browser = f.factory.browser(0);
+    pick(&f, "k1", "Simplify the results").await;
+    let commit = commit_for(&f, "D1");
+    browser.is_at("/?q=books#results");
+    browser.captures_return([jpeg(24, 24)]);
+    done_and_looked(&f, "D1", &commit, Vec::new()).await;
+    let after = note(&f, "D1").await.after_asset.expect("an after picture");
+    let shown = f.h.ctx.store.lock().await.design_asset(&f.item, &after);
+    let target = shown.unwrap().unwrap().target.expect("where it was taken");
+    assert_eq!(target.path, "/?q=books#results");
+
+    browser.is_at("/");
+    let from = browser.calls(|c| c.navigated.len());
+    browser.captures_return([jpeg(24, 24)]);
+    finish(&f, false).await.expect("review");
+    let visited = browser.calls(|c| c.navigated[from..].to_vec());
+    assert!(
+        visited.iter().any(|url| url.ends_with("/?q=books#results")),
+        "{visited:?}"
+    );
 }

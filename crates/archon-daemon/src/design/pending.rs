@@ -2,12 +2,12 @@
 //! at it: until then it is held here and written into the worktree to be read.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use archon_core::design::{
-    DesignNote, DesignSession, DesignSessionId, NO_PICTURE, NoteStatus, ReplyAuthor, SessionState,
-    Target,
+    DesignAssetId, DesignNote, DesignSession, DesignSessionId, NO_PICTURE, NoteStatus, ReplyAuthor,
+    SessionState, Target,
 };
 use archon_core::error::{ArchonError, DesignRefusal};
 use archon_core::protocol::{AgentNoteStatus, Reply};
@@ -19,8 +19,8 @@ use super::{DesignService, WorktreeRef, refuse};
 use crate::context::DaemonContext;
 use crate::executor::acceptance::pages;
 
-/// Where held pictures are written, relative to the worktree. It ignores
-/// itself, so a picture is never committed.
+/// Where held pictures are written, relative to the worktree: each in a new
+/// directory that ignores itself, so no file is overwritten or committed.
 const PICTURE_DIR: &str = ".archon/design";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,9 @@ pub(crate) struct Shot {
 
 struct Held {
     shot: Shot,
-    file: PathBuf,
+    worktree: std::path::PathBuf,
+    /// The picture, relative to the worktree; no two shots share one.
+    file: String,
 }
 
 /// The unchecked picture of each note, at most one, for as long as its
@@ -78,36 +80,58 @@ impl Pending {
             "image/png" => "png",
             _ => "jpg",
         };
-        let relative = format!("{PICTURE_DIR}/{note}-{}.{extension}", shot.kind.word());
-        let directory = worktree.join(PICTURE_DIR);
+        let own = format!("{PICTURE_DIR}/{}", DesignAssetId::new());
+        let directory = worktree.join(&own);
+        assert!(!directory.exists(), "a new directory for each shot");
         pages::directory_in_workspace(worktree, &directory)?;
         pages::save(&directory.join(".gitignore"), b"*\n")?;
-        let file = worktree.join(&relative);
-        pages::save(&file, &shot.picture.bytes)?;
-        self.all()
-            .insert((session.clone(), note.to_owned()), Held { shot, file });
-        Ok(relative)
+        let file = format!("{own}/{note}-{}.{extension}", shot.kind.word());
+        pages::save(&worktree.join(&file), &shot.picture.bytes)?;
+        let held = Held {
+            shot,
+            worktree: worktree.to_owned(),
+            file: file.clone(),
+        };
+        if let Some(old) = self.all().insert((session.clone(), note.to_owned()), held) {
+            delete(&old);
+        }
+        Ok(file)
+    }
+
+    /// The file of `note`'s unchecked picture.
+    fn file_of(&self, session: &DesignSessionId, note: &str) -> Option<String> {
+        let held = self.all();
+        let held = held.get(&(session.clone(), note.to_owned()))?;
+        Some(held.file.clone())
     }
 
     /// Take `note`'s unchecked picture, if any, and delete its file.
     pub(crate) fn take(&self, session: &DesignSessionId, note: &str) -> Option<Shot> {
         let held = self.all().remove(&(session.clone(), note.to_owned()))?;
-        delete(&held.file);
+        delete(&held);
         Some(held.shot)
     }
 
     pub(crate) fn forget(&self, session: &DesignSessionId) {
         self.all().retain(|(of, _), held| {
             if of == session {
-                delete(&held.file);
+                delete(held);
             }
             of != session
         });
     }
 }
 
-fn delete(file: &Path) {
-    match std::fs::remove_file(file) {
+/// Remove a held picture's file, its ignore file and its directory.
+fn delete(held: &Held) {
+    let file = held.worktree.join(&held.file);
+    let Some(directory) = file.parent() else {
+        return;
+    };
+    let removed = std::fs::remove_file(&file)
+        .and_then(|()| std::fs::remove_file(directory.join(".gitignore")))
+        .and_then(|()| std::fs::remove_dir(directory));
+    match removed {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -131,7 +155,7 @@ pub(super) fn check_request(note: &DesignNote, kind: ShotKind, file: &str) -> Re
         message: format!(
             "{id}: the {} picture is not kept yet. Read {file} in your worktree and check that it \
              shows the state the note is about (\"{words}\"). If it does, report status \
-             \"picture_ok\" for {id}. If it shows another state, another page, a blank or an \
+             \"picture_ok\" for {id} with `path` \"{file}\". If it shows another state, another page, a blank or an \
              error screen, report \"picture_wrong\" with what is wrong in `reply`, then {again}.",
             kind.word()
         ),
@@ -184,7 +208,9 @@ impl DesignService {
             ));
         }
         if report.status == AgentNoteStatus::PictureOk {
-            self.keep_checked(ctx, session, note, reply_text).await?;
+            let read = report.path.as_deref();
+            self.keep_checked(ctx, session, note, read, reply_text)
+                .await?;
         } else {
             let why = reply_text.ok_or_else(|| {
                 ArchonError::Invalid("picture_wrong needs `reply`: what is wrong".into())
@@ -200,9 +226,20 @@ impl DesignService {
         ctx: &DaemonContext,
         session: &DesignSession,
         note: &DesignNote,
+        read: Option<&str>,
         reply_text: Option<String>,
     ) -> Result<(), ArchonError> {
         let id = note.id.as_str();
+        if self
+            .pending
+            .file_of(&session.id, id)
+            .is_some_and(|file| read != Some(file.as_str()))
+        {
+            return Err(ArchonError::Invalid(format!(
+                "{id}: that is not the picture waiting; read the file the latest answer names and \
+                 pass it as `path`"
+            )));
+        }
         let all = ctx.store.lock().await.design_notes(&note.item)?;
         let Some(shot) = self.pending.take(&session.id, id) else {
             return Err(ArchonError::Invalid(format!(
@@ -215,6 +252,12 @@ impl DesignService {
         }
         match shot.kind {
             ShotKind::Before => {
+                if note.status != NoteStatus::Working {
+                    return Err(refuse(
+                        DesignRefusal::NotYours,
+                        format!("{id} is no longer being worked on; its before picture is frozen"),
+                    ));
+                }
                 self.keep_before(ctx, note, shot.target, &shot.picture)
                     .await
             }

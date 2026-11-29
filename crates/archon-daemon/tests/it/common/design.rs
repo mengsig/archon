@@ -54,6 +54,8 @@ pub struct FakeBrowser {
     load_error: Mutex<Option<adb::BrowserError>>,
     /// Every picture shows nothing.
     blank: Mutex<bool>,
+    /// The query and fragment the page is at, kept until it navigates away.
+    location: Mutex<Option<String>>,
     /// The `accept` of the file input under any drop point, if one is there.
     drop_accept: Mutex<Option<String>>,
     /// The dialog the page has open, until it is answered.
@@ -62,6 +64,12 @@ pub struct FakeBrowser {
 }
 
 impl FakeBrowser {
+    /// The page is at `/` with this query or fragment.
+    pub fn is_at(&self, location: &str) {
+        assert!(location.starts_with('/'), "a location in the app");
+        *self.location.lock().unwrap() = Some(location.into());
+    }
+
     fn new(pid: u32) -> Self {
         Self {
             calls: Mutex::default(),
@@ -73,6 +81,7 @@ impl FakeBrowser {
             pictures: Mutex::default(),
             no_elements: Mutex::default(),
             load_error: Mutex::default(),
+            location: Mutex::default(),
             blank: Mutex::default(),
             drop_accept: Mutex::default(),
             dialog: Mutex::default(),
@@ -353,6 +362,9 @@ impl PreviewBrowser for FakeBrowser {
     }
     async fn current_path(&self) -> Result<String, adb::BrowserError> {
         Ok("/".into())
+    }
+    async fn current_location(&self) -> Result<String, adb::BrowserError> {
+        Ok(self.location.lock().unwrap().clone().unwrap_or("/".into()))
     }
     async fn wait_network_idle(&self, _: Duration, _: Duration) -> Result<bool, adb::BrowserError> {
         self.op("settle");

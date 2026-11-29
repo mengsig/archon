@@ -202,17 +202,17 @@ fn preset_viewport(preset: archon_core::design::ViewportPreset) -> ImageViewport
 }
 
 /// The picture a note takes into the ledger, and whether the operator left
-/// it out. The final picture counts, else the newest after capture, so a
-/// captured picture is never lost for want of a final one. Only a note with a
+/// it out. The final picture counts, else the checked after capture, unless
+/// Finish found the page no longer showing it. Only a note with a
 /// final picture can be withheld: that is what the review's switch is for.
 fn chosen_picture(
     note: &DesignNote,
     choices: Option<&FinishChoices>,
 ) -> (Option<DesignAssetId>, bool) {
-    let asset = note
-        .final_asset
-        .clone()
-        .or_else(|| note.after_asset.clone());
+    let asset = note.final_asset.clone().or_else(|| {
+        let outdated = archon_core::design::no_final(note).is_some();
+        note.after_asset.clone().filter(|_| !outdated)
+    });
     let chose = choices.and_then(|c| c.include.get(&note.id).copied());
     let left_out = note.final_asset.is_some()
         && chose.map_or(note.final_included == Some(false), |include| !include);

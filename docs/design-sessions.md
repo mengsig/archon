@@ -454,8 +454,10 @@ Archon refuses a picture that is one blank colour, was taken at another
 viewport, follows a step that failed, or is an element note's page without that
 element. It cannot tell an error screen or the wrong item from the right one,
 so every picture it takes is held until the agent has looked: it is written
-under `.archon/design/` in the worktree (which git ignores), the agent reads it
-and reports `picture_ok` or `picture_wrong` with the reason. Only `picture_ok`
+into its own new directory under `.archon/design/` in the worktree (which git
+ignores), the agent reads it and reports `picture_ok` with that file as `path`,
+or `picture_wrong` with the reason. A held picture is discarded by the agent's
+next report on the note. Only `picture_ok`
 makes it the note's before or after picture. `picture_wrong` with no picture
 waiting drops the stored after picture of a done note. Until then the note says
 "No reliable picture yet". Archon applies an Undo itself, so an undo note has
@@ -483,7 +485,8 @@ gate page.
    **Back to editing**. Interact still works. For each note with a checked
    after picture, Archon replays the same page and steps at the final commit,
    and keeps a final picture only when it still matches the after picture. A
-   note with no checked after picture gets no final one. The card then says why
+   note with no checked after picture gets no final one, nor does one whose page
+   no longer loads or whose steps fail. The card then says why
    ("No final picture: ..."); to add one yourself, open that state in the
    preview and press **Capture**.
 3. Review the cards. Each shows your words and the final picture with an
@@ -499,8 +502,8 @@ gate page.
 
 The ledger is built by Archon from its own records, never from what the agent
 reports. It has one requirement `D<n>` per active note, bound to one picture:
-the final picture, or the after picture captured when the note was done if
-there is no final one. A note that changed the code and has no picture makes a
+the final picture, or the checked after picture if Finish took none and did not
+reject it with "No final picture". A note that changed the code and has no picture makes a
 requirement saying so, with your words and its commit as the reference. A
 picture you switched off in the review makes a text
 requirement marked "(visual; picture withheld by the operator)"; only a switch

@@ -168,7 +168,7 @@ fn pointer(x: f64, y: f64, click: bool) -> Vec<adb::Input> {
 }
 
 /// A fresh load of `page` (a reload when the preview is already there, so the
-/// query and fragment stay), settled. Returns the path the page is at.
+/// query and fragment stay), settled. Returns the location loaded.
 pub(super) async fn load_fresh(
     browser: &(dyn PreviewBrowser + 'static),
     origin: &str,
@@ -179,12 +179,15 @@ pub(super) async fn load_fresh(
         .await
         .map_err(|error| format!("the preview page could not be read: {error}"))?;
     let page = page.unwrap_or(&current);
-    if page == current {
-        reload_fresh(browser).await?;
-    } else {
+    if page != current {
         navigate_fresh(browser, origin, page).await?;
+        return Ok(page.to_owned());
     }
-    Ok(page.to_owned())
+    reload_fresh(browser).await?;
+    browser
+        .current_location()
+        .await
+        .map_err(|error| format!("the preview page could not be read: {error}"))
 }
 
 pub(super) async fn reload_fresh(browser: &(dyn PreviewBrowser + 'static)) -> Result<(), String> {
@@ -328,7 +331,7 @@ impl DesignService {
         let held = Shot {
             kind: ShotKind::After,
             picture,
-            target: recorded_state(note, shot, &base),
+            target: Some(recorded_state(note, shot, &base)),
             commit: Some(head),
         };
         match self.hold_picture(wt, session, note, held) {
@@ -408,7 +411,7 @@ impl DesignService {
         let held = Shot {
             kind: ShotKind::Before,
             picture,
-            target: recorded_state(note, shot, &base),
+            target: Some(recorded_state(note, shot, &base)),
             commit: None,
         };
         self.hold_picture(wt, session, note, held).map(Some)
@@ -532,19 +535,20 @@ async fn shoot_before(
     Ok((picture, base))
 }
 
-/// What a picture records of where it was taken: the page note's own page, or
-/// the note's target, with the steps that reached the state. A note with no
-/// target is recorded only for a page (its `path`) or for steps (the page they
-/// started from).
-fn recorded_state(note: &DesignNote, shot: AfterShot<'_>, base: &str) -> Option<Target> {
+/// What a picture records of where it was taken: the page note's own page or
+/// the location loaded (`base`), with the steps that reached the state.
+fn recorded_state(note: &DesignNote, shot: AfterShot<'_>, base: &str) -> Target {
+    assert!(base.starts_with('/'), "a location in the app");
     let mut target = match (shot.path, note.target.as_ref()) {
         (Some(path), _) => page_target(path, note),
-        (None, Some(target)) => target.clone(),
-        (None, None) if !shot.steps.is_empty() => page_target(base, note),
-        (None, None) => return None,
+        (None, Some(target)) => Target {
+            path: base.to_owned(),
+            ..target.clone()
+        },
+        (None, None) => page_target(base, note),
     };
     target.steps = shot.steps.into();
-    Some(target)
+    target
 }
 
 #[cfg(test)]

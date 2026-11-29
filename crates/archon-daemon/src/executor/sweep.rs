@@ -4,6 +4,7 @@
 //! here is derived from persisted state, so it also repairs a crash.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
@@ -20,6 +21,8 @@ use crate::context::DaemonContext;
 
 /// Aether settles a timed-out agent itself; the daemon steps in after this.
 const DEADLINE_GRACE_SECS: i64 = 60;
+/// How often the review of a stage that waits on nothing is counted again.
+const REVIEW_RECOUNT_EVERY: Duration = Duration::from_secs(60);
 
 /// One pass over every live stage run (ARCHITECTURE §6.3, §16).
 pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonError> {
@@ -27,8 +30,8 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
     let now = archon_core::now();
     let (in_flight, merge, ship, retry) = {
         let table = ctx.runs.lock().await;
-        let due = ship::stalled(&table, std::time::Instant::now());
-        let at = std::time::Instant::now();
+        let due = ship::stalled(&table, Instant::now());
+        let at = Instant::now();
         let retry: Vec<StageRunId> = (table.settle_retries.iter())
             .filter(|(_, r)| r.not_before <= at)
             .map(|(id, _)| id.clone())
@@ -58,22 +61,57 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
     forewarn::sweep(ctx, &stages.running, now).await?;
     let stalled = settle_stalled(ctx, &stages.running, now, &mut follow).await;
     run_follow_up(ctx, follow).await?;
-    let fixes = sweep_review_fixes(ctx, &stages.waiting_for_fixes).await;
-    stalled.and(fixes)
+    let due = reviews_due(
+        &mut *ctx.runs.lock().await,
+        &stages.running,
+        &stages.waiting_on_review,
+        Instant::now(),
+    );
+    let reviews = sweep_reviews(ctx, &due).await;
+    stalled.and(reviews)
 }
 
-async fn sweep_review_fixes(ctx: &DaemonContext, stages: &[StageRun]) -> Result<(), ArchonError> {
+/// The running stages whose review this pass counts: each `waiting` on its
+/// lead, and every other one not counted for [`REVIEW_RECOUNT_EVERY`].
+fn reviews_due(
+    table: &mut super::RunTable,
+    running: &[StageRun],
+    waiting: &BTreeSet<StageRunId>,
+    now: Instant,
+) -> Vec<StageRun> {
+    assert!(
+        waiting.len() <= running.len(),
+        "only a running stage waits on its review"
+    );
+    table
+        .review_counts
+        .retain(|id, _| running.iter().any(|s| s.id == *id));
+    let mut due = Vec::new();
+    for stage in running.iter().filter(|s| s.aether_agent.is_some()) {
+        let counted = table.review_counts.get(&stage.id);
+        let recent = counted.is_some_and(|at| now.duration_since(*at) < REVIEW_RECOUNT_EVERY);
+        if recent && !waiting.contains(&stage.id) {
+            continue;
+        }
+        table.review_counts.insert(stage.id.clone(), now);
+        due.push(stage.clone());
+    }
+    due
+}
+
+/// Read any settled reviewer no event counted, and move each capped wait on.
+async fn sweep_reviews(ctx: &DaemonContext, stages: &[StageRun]) -> Result<(), ArchonError> {
     let mut first_error = None;
     for stage in stages {
         assert_eq!(stage.state, StageState::Running);
         assert!(stage.aether_agent.is_some(), "a review has a running lead");
-        let result = match review::revisit_fix_wait(ctx, stage).await {
+        let result = match review::recount(ctx, stage).await {
             Ok(Some(capped)) => super::stop_capped_review(ctx, capped).await,
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
         if let Err(error) = result {
-            tracing::warn!(stage = %stage.id, %error, "checking for committed review fixes failed");
+            tracing::warn!(stage = %stage.id, %error, "checking a stage's review failed");
             first_error.get_or_insert(error);
         }
     }
@@ -85,7 +123,7 @@ struct LiveStages {
     running: Vec<StageRun>,
     expired: Vec<StageRun>,
     nearing: Vec<StageRun>,
-    waiting_for_fixes: Vec<StageRun>,
+    waiting_on_review: BTreeSet<StageRunId>,
 }
 
 fn scan_stages(
@@ -149,7 +187,7 @@ fn scan_stages(
                 stages.nearing.push(stage.clone());
             }
             if review::review_fix_waiting(store, &stage.id)? {
-                stages.waiting_for_fixes.push(stage.clone());
+                stages.waiting_on_review.insert(stage.id.clone());
             }
             stages.running.push(stage);
         }
@@ -189,7 +227,7 @@ async fn clear_settled_blockers(ctx: &DaemonContext) -> Result<(), ArchonError> 
         if table
             .settle_retries
             .get(&id)
-            .is_some_and(|r| r.not_before > std::time::Instant::now())
+            .is_some_and(|r| r.not_before > Instant::now())
         {
             continue;
         }

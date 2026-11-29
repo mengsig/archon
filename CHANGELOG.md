@@ -40,6 +40,15 @@
 
 ### Fixed
 
+- A review could reach its cap and tell the lead nothing: the third failed
+  reviewer was missed by the event that should have counted it, so the lead
+  got only the ordinary list of the round before, waited, and failed. The
+  sweep now counts every running stage's review (once a minute, each pass once
+  the lead waits), so a lead at the cap gets the instructions or its stage
+  stops with `ESCALATE:`. A stop saved but never issued is now issued, and a
+  capped handoff that keeps failing for 30 minutes ends the stage with the
+  error. While `Review-Fix` trailers are missing the lead is told which IDs
+  still lack one and after which head, and told again whenever that changes.
 - Strict review no longer runs a stage out of time with successive fix
   rounds. A re-review reads a missing or weak test it finds anew
   (`"category": "test-gap"`) as a follow-up, and a re-review fail with no

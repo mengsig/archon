@@ -1382,6 +1382,8 @@ struct StoredTally {
     confirm_sent: Option<crate::Timestamp>,
     #[serde(default)]
     confirmed: bool,
+    #[serde(default)]
+    failing_since: Option<crate::Timestamp>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1390,6 +1392,8 @@ struct StoredTally {
 struct StoredFixWait {
     reviewers: Vec<TalliedAgent>,
     delivered: Option<String>,
+    #[serde(default)]
+    sent: u32,
 }
 
 /// One failing verdict as archond keeps it, in either shape it has written:

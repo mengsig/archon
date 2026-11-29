@@ -36,7 +36,7 @@ pub(super) use record::{attach as attach_rounds, prior_handoff};
 pub(super) use restate::reviewer_unreadable;
 pub(super) use rounds::{
     Capped, attempt_resumed, capped_at_completion, capped_on_failure,
-    confirmation_reviewer_stopped, review_fix_waiting, reviewer_settled, revisit_fix_wait,
+    confirmation_reviewer_stopped, recount, review_fix_waiting, reviewer_settled,
 };
 
 /// Agents named in a refusal: enough to see what the lead delegated to.

@@ -2785,10 +2785,17 @@ requires another confirmation. At `REVIEW_ROUND_CAP` (three), the lead stays
 live while it commits fixes for all open blockers. The live-stage sweep checks for a descendant
 commit on the run branch and a `Review-Fix: <id>` trailer for every blocker.
 Once those commits exist, the lead delegates one final review of that exact
-delta. The cap never leaves the lead waiting on a message that does not come:
-the sweep revisits a capped stage while it waits on the lead, and when commits
-follow the capped head without a trailer for every capped ID it tells the
-lead which IDs it still owes. After `REVIEW_CAP_WAIT_MINUTES` (30) with no
+delta. The cap never leaves the lead waiting on a message that does not come.
+Events start the count, but a reviewer's `task.completed` arrives while Aether
+still lists it live and the event after it can be lost, so the sweep counts
+too: each pass for a stage waiting on its lead, and once a minute for every
+other running stage. So a capping fail no event counted still starts the cap,
+and a stop saved but never issued is issued. While trailers are missing,
+archond tells the lead which capped IDs have none after which head, and tells
+it again each time that changes, back to an earlier list included. A capped
+stage whose count or handoff fails (git, Aether) for `REVIEW_CAP_WAIT_MINUTES`
+without one success is ended too, the error in its reason.
+After `REVIEW_CAP_WAIT_MINUTES` (30) with no
 child of the lead running, counted for the trailers from the cap or the
 lead's last commit, and for the confirmation reviewer from its instructions,
 archond ends the stage itself with the `ESCALATE:` error below, naming what

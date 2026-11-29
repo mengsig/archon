@@ -131,7 +131,9 @@ pub(in crate::executor) fn review_fix_waiting(
     Ok(tally.fix_wait.is_some() || tally.lead_wait.is_some() || confirming)
 }
 
-pub(in crate::executor) async fn revisit_fix_wait(
+/// Count `stage`'s review again from the sweep: events alone can miss a
+/// settled reviewer, and a wait on the lead must end.
+pub(in crate::executor) async fn recount(
     ctx: &DaemonContext,
     stage: &StageRun,
 ) -> Result<Option<Capped>, ArchonError> {
@@ -237,9 +239,7 @@ pub(super) async fn attempt_children(
     })
 }
 
-/// Add the blocking fails of the attempt's settled children not read before
-/// to its tally, in the order Aether created them; the cap, once reached.
-/// A sweep rechecks a pending fix without waiting for another reviewer event.
+/// [`tally_children`] under the stage's hold, its failures bounded once capped.
 async fn count(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -258,6 +258,63 @@ async fn count(
     {
         return Ok(None);
     }
+    let counted = tally_children(ctx, stage, lead, trigger).await;
+    // A completing stage's failure retries its settle, which the lead does not wait on.
+    if !trigger.live() {
+        return counted;
+    }
+    bound_failures(ctx, stage, counted).await
+}
+
+/// A capped review that cannot be counted or handed to its lead leaves it
+/// waiting for nothing: one that keeps failing for the whole bound is stopped.
+async fn bound_failures(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    counted: Result<Option<Capped>, ArchonError>,
+) -> Result<Option<Capped>, ArchonError> {
+    let error = match counted {
+        Ok(capped) => {
+            let mut tally = load(ctx, &stage.id).await?;
+            if tally.failing_since.take().is_some() {
+                save(ctx, &stage.id, &tally).await?;
+            }
+            return Ok(capped);
+        }
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => error,
+    };
+    let mut tally = load(ctx, &stage.id).await?;
+    let capped = rounds_of(&tally.fails) >= REVIEW_ROUND_CAP;
+    if !capped || tally.confirmed || tally.stopped.is_some() {
+        return Err(error);
+    }
+    let now = archon_core::now();
+    let Some(since) = tally.failing_since else {
+        tally.failing_since = Some(now);
+        save(ctx, &stage.id, &tally).await?;
+        return Err(error);
+    };
+    if now.signed_duration_since(since) < chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES) {
+        return Err(error);
+    }
+    let why = format!(
+        "Archon could not hand the capped review to its lead for \
+         {REVIEW_CAP_WAIT_MINUTES} minutes: {error}"
+    );
+    let reason = latest_capped_reason(stage, &tally, Some(&why));
+    stop(ctx, stage, &mut tally, reason).await.map(Some)
+}
+
+/// Add the blocking fails of the attempt's settled children not read before
+/// to its tally, in the order Aether created them; the cap, once reached.
+async fn tally_children(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    trigger: Trigger<'_>,
+) -> Result<Option<Capped>, ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
     let fresh = lead_is_fresh(ctx, stage, lead).await?;
     let beneath = ctx.backend.descendants(lead).await?;
     let mut tally = load(ctx, &stage.id).await?;
@@ -363,13 +420,7 @@ async fn capped(
     let Some(why) = lead_wait_over(tally, beneath, lead, archon_core::now()) else {
         return Ok(None);
     };
-    let last = tally
-        .fails
-        .last()
-        .expect("a capped review has a failed head");
-    let records = Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1);
-    let reported = records.reported_blockers(&last.head);
-    let reason = capped_reason(stage, &tally.fails, &reported, Some(&why));
+    let reason = latest_capped_reason(stage, tally, Some(&why));
     stop(ctx, stage, tally, reason).await.map(Some)
 }
 
@@ -452,13 +503,7 @@ async fn capped_waiting(
             Prepare::Waiting => return Ok(None),
             Prepare::Ready => {}
             Prepare::Refused(why) => {
-                let last = tally
-                    .fails
-                    .last()
-                    .expect("a capped review has a failed head");
-                let records = Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1);
-                let latest = records.reported_blockers(&last.head);
-                let reason = capped_reason(stage, &tally.fails, &latest, why.as_deref());
+                let reason = latest_capped_reason(stage, tally, why.as_deref());
                 return stop(ctx, stage, tally, reason).await.map(Some);
             }
         }
@@ -472,13 +517,7 @@ async fn capped_waiting(
     } else {
         None
     };
-    let last = tally
-        .fails
-        .last()
-        .expect("the stage still has capped findings");
-    let records = Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1);
-    let reported = records.reported_blockers(&last.head);
-    let reason = capped_reason(stage, &tally.fails, &reported, refusal.as_deref());
+    let reason = latest_capped_reason(stage, tally, refusal.as_deref());
     stop(ctx, stage, tally, reason).await.map(Some)
 }
 
@@ -499,9 +538,9 @@ async fn prepare_confirmation(
         "an authorization is frozen once made"
     );
     assert_eq!(rounds_of(&tally.fails), REVIEW_ROUND_CAP);
-    let last = tally.fails.last().expect("the capped failure");
+    let head = tally.fails.last().expect("the capped failure").head.clone();
     let records = Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1);
-    let latest = records.blocking_at(&last.head);
+    let latest = records.blocking_at(&head);
     if latest.is_empty() || stage.only_reviews == Some(true) || !all_blockers_recorded(tally) {
         return Ok(Prepare::Refused(None));
     }
@@ -509,57 +548,70 @@ async fn prepare_confirmation(
     let reviewers: BTreeSet<_> = confirm::reviewers(lead, beneath)
         .map(|r| r.agent.to_string())
         .collect();
-    if tally
-        .fix_wait
-        .as_ref()
-        .is_some_and(|wait| !reviewers.is_subset(&wait.reviewers))
-    {
-        return Ok(Prepare::Refused(Some(
-            "another review started before confirmation was authorized".into(),
-        )));
-    }
-    if tally.fix_wait.is_none() {
-        tally.fix_wait = Some(FixWait {
-            reviewers,
-            delivered: None,
-        });
-        tally.lead_wait.get_or_insert_with(archon_core::now);
-        save(ctx, &stage.id, tally).await?;
+    match &tally.fix_wait {
+        Some(wait) if !reviewers.is_subset(&wait.reviewers) => {
+            return Ok(Prepare::Refused(Some(
+                "another review started before confirmation was authorized".into(),
+            )));
+        }
+        Some(_) => {}
+        None => {
+            tally.fix_wait = Some(FixWait::new(reviewers));
+            tally.lead_wait.get_or_insert_with(archon_core::now);
+            save(ctx, &stage.id, tally).await?;
+        }
     }
     let workspace = run.workspace.clone();
-    let missing = match Confirmation::eligible(run, &last.head, &latest).await? {
-        Eligibility::NoBranch => return Ok(Prepare::Refused(None)),
+    match Confirmation::eligible(run, &head, &latest).await? {
+        Eligibility::NoBranch => Ok(Prepare::Refused(None)),
         Eligibility::Ready(confirmation) => {
             tally.confirm = Some(confirmation);
             save(ctx, &stage.id, tally).await?;
-            return Ok(Prepare::Ready);
+            Ok(Prepare::Ready)
         }
-        Eligibility::AwaitingFixes { missing, head } => {
+        Eligibility::AwaitingFixes {
+            missing,
+            base,
+            head,
+        } => {
             // A new commit is the lead's progress: its bound starts again.
             if tally.lead_wait_head.as_deref() != Some(head.as_str()) {
                 tally.lead_wait = Some(archon_core::now());
                 tally.lead_wait_head = Some(head);
                 save(ctx, &stage.id, tally).await?;
             }
-            missing
+            await_fixes(ctx, stage, lead, &workspace, (&missing, &base, tally)).await
         }
+    }
+}
+
+/// Tell `lead` which capped blockers still lack a trailer after `base`.
+async fn await_fixes(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    workspace: &std::path::Path,
+    (missing, base, tally): (&[String], &str, &mut Tally),
+) -> Result<Prepare, ArchonError> {
+    let last = tally.fails.last().expect("the capped failure");
+    let records = Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1);
+    let latest = records.blocking_at(&last.head);
+    let owed = Owed {
+        findings: &latest,
+        missing,
+        after: base,
     };
-    let wait = tally.fix_wait.as_mut().expect("joined the cap fix wait");
-    let outcome = ask_for_fixes(
-        ctx,
-        stage,
-        lead,
-        (&workspace, &latest, &missing),
-        wait.delivered.as_deref(),
-    )
-    .await?;
-    let tag = match outcome {
-        FixOffer::Sent(tag) => tag,
-        FixOffer::Unchanged => return Ok(Prepare::Waiting),
+    let wait = tally.fix_wait.as_ref().expect("joined the cap fix wait");
+    match ask_for_fixes(ctx, stage, lead, workspace, (&owed, wait)).await? {
+        FixOffer::Unchanged => {}
+        FixOffer::Sent(tag) => {
+            let wait = tally.fix_wait.as_mut().expect("joined the cap fix wait");
+            wait.delivered = Some(tag);
+            wait.sent += 1;
+            save(ctx, &stage.id, tally).await?;
+        }
         FixOffer::Refused(why) => return Ok(Prepare::Refused(Some(why))),
-    };
-    wait.delivered = Some(tag);
-    save(ctx, &stage.id, tally).await?;
+    }
     Ok(Prepare::Waiting)
 }
 
@@ -569,34 +621,44 @@ enum FixOffer {
     Refused(String),
 }
 
+/// What a capped lead still owes: `missing`, the IDs of `findings` that no
+/// commit after `after`, the capped head, counts a `Review-Fix` trailer for.
+struct Owed<'a> {
+    findings: &'a [(&'a str, &'a str)],
+    missing: &'a [String],
+    after: &'a str,
+}
+
+/// Tell `lead` what it still owes, unless the note sent last says the same.
 async fn ask_for_fixes(
     ctx: &DaemonContext,
     stage: &StageRun,
     lead: &AetherAgentId,
-    (workspace, findings, missing): (&std::path::Path, &[(&str, &str)], &[String]),
-    delivered: Option<&str>,
+    workspace: &std::path::Path,
+    (owed, wait): (&Owed<'_>, &FixWait),
 ) -> Result<FixOffer, ArchonError> {
-    assert!(!findings.is_empty());
-    assert!(workspace.is_absolute());
+    assert!(workspace.is_absolute() && !owed.after.is_empty());
+    assert!(!owed.missing.is_empty(), "nothing owed asks for nothing");
     assert!(
-        missing
+        owed.missing
             .iter()
-            .all(|id| findings.iter().any(|(f, _)| f == id)),
+            .all(|id| owed.findings.iter().any(|(f, _)| f == id)),
         "only a capped blocker's trailer is owed"
     );
-    let (list, file) = handoff::prepare(findings);
-    let owed = match missing {
-        [] => String::new(),
-        ids => format!(
-            " Your commits so far carry no `Review-Fix` trailer for {}: add one per ID, an empty commit will do.",
-            ids.join(", ")
-        ),
+    let (list, file) = handoff::prepare(owed.findings);
+    // A list too long to inline would be too long as IDs too: its file names them.
+    let named = match &file {
+        Some(_) if owed.missing.len() == owed.findings.len() => {
+            format!("any of those {} IDs", owed.missing.len())
+        }
+        _ => owed.missing.join(", "),
     };
     let note = format!(
-        "The review reached the cap. Wait for existing reviewers and commit fixes for every open blocker below with `Review-Fix: <id>` trailers.{owed} Archon then sends the confirmation instructions by itself. If {REVIEW_CAP_WAIT_MINUTES} minutes pass with no new commit, no child of yours running and a trailer still missing, Archon ends the stage. If a fix cannot be committed, fail the stage.\n\n{list}"
+        "The review reached the cap. Wait for existing reviewers and commit fixes for every open blocker below with `Review-Fix: <id>` trailers. No commit after `{}` counts a `Review-Fix` trailer for {} yet: add one per ID; an empty commit will do once a commit after that head changes the code. Archon then sends the confirmation instructions by itself. If {REVIEW_CAP_WAIT_MINUTES} minutes pass with no new commit, no child of yours running and a trailer still missing, Archon ends the stage. If a fix cannot be committed, fail the stage.\n\n{list}",
+        owed.after, named
     );
     let tag = handoff::digest(&note);
-    if delivered == Some(tag.as_str()) {
+    if wait.delivered.as_deref() == Some(tag.as_str()) {
         return Ok(FixOffer::Unchanged);
     }
     if let Some(file) = file
@@ -604,7 +666,8 @@ async fn ask_for_fixes(
     {
         return Ok(FixOffer::Refused(error.to_string()));
     }
-    let key = format!("archon:review-fix:{}:{tag}", stage.id);
+    // Numbered, so a list that returns to an earlier one is no replay of its note.
+    let key = format!("archon:review-fix:{}:{}:{tag}", stage.id, wait.sent);
     if let Some(refusal) = tell(ctx, lead, &note, &key).await? {
         return Ok(FixOffer::Refused(format!(
             "the lead could not receive the capped finding list: {refusal}"
@@ -740,12 +803,24 @@ async fn stop(
     tally.lead_wait = None;
     tally.lead_wait_head = None;
     tally.confirm_sent = None;
+    tally.failing_since = None;
     tally.stopped = Some(reason.clone());
     save(ctx, &stage.id, tally).await?;
     Ok(Capped {
         stage: stage.id.clone(),
         reason,
     })
+}
+
+/// [`capped_reason`] with the blockers the last round reported.
+fn latest_capped_reason(stage: &StageRun, tally: &Tally, why: Option<&str>) -> String {
+    let last = tally
+        .fails
+        .last()
+        .expect("a capped review has a failed head");
+    let records = Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1);
+    let reported = records.reported_blockers(&last.head);
+    capped_reason(stage, &tally.fails, &reported, why)
 }
 
 fn capped_reason(
@@ -1092,12 +1167,28 @@ pub(super) struct Tally {
     /// The confirmation reviewer passed: the capped review waits for nothing more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     confirmed: bool,
+    /// Since when every count of the capped review has failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failing_since: Option<archon_core::Timestamp>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct FixWait {
     reviewers: BTreeSet<String>,
     delivered: Option<String>,
+    /// Missing-trailer notes delivered, which numbers the next one's key.
+    #[serde(default)]
+    sent: u32,
+}
+
+impl FixWait {
+    fn new(reviewers: BTreeSet<String>) -> Self {
+        Self {
+            reviewers,
+            delivered: None,
+            sent: 0,
+        }
+    }
 }
 
 impl Tally {
@@ -1450,6 +1541,12 @@ mod tests {
             lead_wait_head: Some("c".repeat(40)),
             confirm_sent: Some(archon_core::now()),
             confirmed: true,
+            failing_since: Some(archon_core::now()),
+            fix_wait: Some(FixWait {
+                reviewers: BTreeSet::from([agent(1)]),
+                delivered: None,
+                sent: 1,
+            }),
             ..Tally::default()
         };
         let stored = serde_json::to_string(&tally).unwrap();
@@ -1459,6 +1556,8 @@ mod tests {
             "lead_wait_head",
             "confirm_sent",
             "confirmed",
+            "failing_since",
+            "sent",
         ];
         for field in fields {
             assert!(stored.contains(field), "{field}: {stored}");

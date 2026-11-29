@@ -929,19 +929,19 @@ async fn finish_reloads_the_query_and_fragment_the_checked_picture_showed() {
     );
 }
 
-/// A supplied path that is already open keeps its query; a page that redirects
-/// is recorded where it ended up.
-#[tokio::test]
-async fn a_done_path_records_where_the_load_ended_up() {
+/// `done` with `path` on a new page note, the browser ending up at `location`.
+/// Returns what the kept picture records and the URLs navigated to meanwhile.
+async fn done_with_path(path: &str, location: &str) -> (String, Vec<String>) {
     let f = Fixture::new().await;
     let browser = f.factory.browser(0);
-    crate::design_session::add(&f, "k1", "A new settings screen").await;
+    crate::design_session::add(&f, "k1", "A new screen").await;
     report(&f, "D1", AgentNoteStatus::Working, None, None)
         .await
         .expect("working");
     let commit = commit_for(&f, "D1");
-    browser.is_at("/settings?tab=2#keys");
+    browser.is_at(location);
     browser.captures_return([jpeg(24, 24)]);
+    let from = browser.calls(|c| c.navigated.len());
     let told = f
         .as_agent(Request::DesignNoteReport {
             id: "D1".into(),
@@ -949,15 +949,34 @@ async fn a_done_path_records_where_the_load_ended_up() {
             reply: None,
             commit: Some(commit),
             no_change: false,
-            path: Some("/settings".into()),
+            path: Some(path.into()),
             steps: Vec::new(),
             caller: Some(f.agent.clone()),
         })
         .await;
     message(told);
+    let navigated = browser.calls(|c| c.navigated[from..].to_vec());
     looked(&f, "D1").await;
     let after = note(&f, "D1").await.after_asset.expect("an after picture");
     let shown = f.h.ctx.store.lock().await.design_asset(&f.item, &after);
     let target = shown.unwrap().unwrap().target.expect("where it was taken");
-    assert_eq!(target.path, "/settings?tab=2#keys");
+    (target.path, navigated)
+}
+
+#[tokio::test]
+async fn a_done_path_already_open_records_its_query_and_fragment() {
+    // The stand-in browser is on `/`, so this path is reloaded, not navigated to.
+    let (recorded, navigated) = done_with_path("/", "/?tab=2#keys").await;
+    assert!(navigated.is_empty(), "{navigated:?}");
+    assert_eq!(recorded, "/?tab=2#keys");
+}
+
+#[tokio::test]
+async fn a_done_path_that_redirects_records_where_it_ended_up() {
+    let (recorded, navigated) = done_with_path("/settings", "/login?next=settings").await;
+    assert!(
+        navigated.iter().any(|url| url.ends_with("/settings")),
+        "{navigated:?}"
+    );
+    assert_eq!(recorded, "/login?next=settings");
 }

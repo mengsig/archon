@@ -1508,6 +1508,17 @@ impl FakeBackend {
         state.outcomes.insert(task, outcome);
     }
 
+    /// Aether lists the delegated `agent` completed with no settled task.
+    pub fn unsettle_delegated(&self, agent: &AetherAgentId) {
+        let mut state = self.state();
+        let delegated = state.delegated.iter_mut().find(|d| d.agent == *agent);
+        let delegated = delegated.expect("a delegated agent");
+        delegated.state = DescendantState::Completed;
+        let task = delegated.task.clone();
+        let task = task.expect("only a task can stay unsettled");
+        state.outcomes.remove(&task);
+    }
+
     /// Aether answers every read of the delegated `agent`'s result with `error`.
     pub fn unreadable_delegated(&self, agent: &AetherAgentId, error: &str) {
         let mut state = self.state();

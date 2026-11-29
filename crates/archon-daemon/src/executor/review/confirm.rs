@@ -29,11 +29,11 @@ pub(super) enum Status {
 
 pub(super) enum Eligibility {
     NoBranch,
-    /// The capped IDs no `Review-Fix` trailer names yet, listed only once a
-    /// commit follows the capped head (the lead is told which it still owes),
-    /// and the branch head they were looked for at.
+    /// The capped IDs no `Review-Fix` trailer after `base`, the capped head,
+    /// counts for yet, and the branch head they were looked for at.
     AwaitingFixes {
         missing: Vec<String>,
+        base: String,
         head: String,
     },
     Ready(Confirmation),
@@ -62,9 +62,9 @@ impl Confirmation {
             .map(|(id, _)| (*id).to_owned())
             .collect();
         if !missing.is_empty() {
-            let committed = base != head;
             return Ok(Eligibility::AwaitingFixes {
-                missing: missing.into_iter().filter(|_| committed).collect(),
+                missing,
+                base,
                 head,
             });
         }

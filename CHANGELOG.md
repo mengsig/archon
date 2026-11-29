@@ -40,6 +40,17 @@
 
 ### Fixed
 
+- A review could reach its cap and tell the lead nothing: the third failed
+  reviewer was missed by the event that should have counted it, so the lead
+  got only the ordinary list of the round before, waited, and failed. The
+  sweep now counts every running stage's review (once a minute, each pass once
+  the lead waits), so a lead at the cap gets the instructions or its stage
+  stops with `ESCALATE:`, and a failed review only the sweep reads still sends
+  the lead its finding IDs. A stop saved but never issued is now issued, and a
+  stage at the cap, or possibly at it, whose review cannot be counted or
+  handed over for 30 minutes ends with the error. While `Review-Fix` trailers
+  are missing the lead is told which IDs still lack one and after which head,
+  and told again whenever that changes.
 - A re-review whose structured result settles every open blocker is read as
   a pass even when its prose names them (`Verdict: PASS. The blocker was
   fixed.`), not refused as a disputed pass. It settles them when its

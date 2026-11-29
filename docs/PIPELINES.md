@@ -1442,7 +1442,9 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   as a follow-up, so fix rounds converge; defects still block. At three failed rounds, finish committing fixes for every
   open blocker with `Review-Fix: <id>` trailers and wait for Archon to request
   one final confirmation; Archon sends it, or ends the stage after 30 minutes
-  with no new commit and nothing the lead delegated running. Large finding lists are linked from the handoff.
+  with no new commit and nothing the lead delegated running. While trailers are
+  missing it names the IDs and the head they must follow, and says so again when
+  either changes. Large finding lists are linked from the handoff.
   Missing fixes, a failed confirmation, or early completion escalates. A
   retry on the same branch keeps the earlier runs' reviews while the branch
   holds their heads, so its new lead owes only the whole reads they lack and

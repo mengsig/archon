@@ -943,6 +943,23 @@ fn full_handoff(workspace: &Path, prompt: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_partly_fixed_oversized_cap_links_the_findings_still_owed() {
+    let review = Loop::at_cap(Fixes::Large).await;
+    let workspace = review.workspace().await;
+    commit_fixes(&workspace, &[review.first_id.as_str()]);
+    review.h.dispatch().await;
+    let notes = review.h.backend.messages();
+    let note = &notes.last().unwrap().1;
+    assert!(note.contains("(21 in all)"), "{note}");
+    let owed = full_handoff(&workspace, note);
+    assert!(!owed.contains(&format!("{}: ", review.first_id)), "fixed");
+    for n in 2..=22 {
+        let id = format!("{}:{n}: ", review.reports[2]);
+        assert!(owed.contains(&id), "still owed: {n}");
+    }
+}
+
+#[tokio::test]
 async fn oversized_caps_link_to_the_complete_confirmation_list() {
     let review = Loop::at_cap(Fixes::Large).await;
     let workspace = review.workspace().await;

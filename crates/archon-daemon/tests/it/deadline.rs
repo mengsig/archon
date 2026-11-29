@@ -30,7 +30,7 @@ fn agent_failed(stage: &StageRun, at: Timestamp) -> AetherEvent {
 
 /// Aether stops `stage`'s agent at its deadline, holding it as failed so a
 /// wake revives it when `wakeable`.
-async fn stop_at_deadline(h: &Harness, stage: &StageRun, wakeable: bool) {
+pub(crate) async fn stop_at_deadline(h: &Harness, stage: &StageRun, wakeable: bool) {
     let deadline = archon_core::now();
     assert!(
         deadline > stage.started_at,

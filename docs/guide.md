@@ -1368,7 +1368,10 @@ earlier or later delivery, or a label, raised it. The same holds when
 auto-merge is retried and for `merge=auto` set on a delivered item; when the
 level cannot be read, nothing is merged and you are told. Archon looks when it
 asks for auto-merge and when it delivers: a label added in between does not
-reach an auto-merge GitHub already holds, and one turned on by hand stays.
+reach an auto-merge GitHub already holds, and one turned on by hand stays,
+even after you turned Archon's off and on again. A follow-up into the same
+pull request turns off Archon's outranked auto-merge before it pushes, and a
+ship agent's own auto-merge is judged by the same rule.
 
 A delivery fails when it cannot read the pull request's description and
 labels, or write them; a failure GitHub may recover from is retried a few

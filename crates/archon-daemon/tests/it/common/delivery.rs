@@ -20,6 +20,8 @@ pub const FAKE_LOGIN: &str = "devfake";
 /// `fail-<command>` fails it once, `lose-create-reply` loses a create's reply,
 /// `checks` and `annotations` are what `pr checks` and the annotations API say.
 /// `pr view` shows the `view-*` files; a merge at that head marks it merged.
+/// `auto-<n>` holds when pull request n's auto-merge was turned on, while it is;
+/// with `watch`, a `--disable-auto` notes the watched ref's head.
 /// Labels: `labels` lists the repository's, `labels-<n>` and `body-<n>` hold
 /// pull request n's, `refuse-labels` makes every `label create` fail and
 /// `fail-body-file` fails the next body write once.
@@ -161,7 +163,7 @@ case "$1 $2" in
 "pr view")
     if [ "$4 $5" = "--json autoMergeRequest" ]; then
         auto=null
-        [ -f "$state/auto-${3##*/}" ] && auto='{}'
+        [ -f "$state/auto-${3##*/}" ] && auto="{\"enabledAt\":\"$(cat "$state/auto-${3##*/}")\"}"
         printf '{"autoMergeRequest":%s}' "$auto"
         exit 0
     fi
@@ -181,12 +183,17 @@ case "$1 $2" in
     ;;
 "pr merge")
     if [ "$4" = "--disable-auto" ]; then
+        if [ -f "$state/watch" ]; then
+            { read -r dir; read -r ref; } < "$state/watch"
+            git --git-dir="$dir" rev-parse -q --verify "$ref" >> "$state/head-at-disable" ||
+                echo none >> "$state/head-at-disable"
+        fi
         rm -f "$state/auto-${3##*/}"
         exit 0
     fi
     if [ "$4" = "--auto" ]; then
         [ "$4 $5" = "--auto --squash" ] || exit 2
-        touch "$state/auto-${3##*/}"
+        date -u +%Y-%m-%dT%H:%M:%SZ > "$state/auto-${3##*/}"
         exit 0
     fi
     [ "$# $4 $6" = "6 --match-head-commit --squash" ] || exit 2
@@ -370,6 +377,35 @@ impl FakeGh {
         let text: String = labels.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(self.state.join(format!("labels-{number}")), text).expect("labels");
         std::fs::write(self.state.join(format!("body-{number}")), body).expect("body");
+    }
+
+    /// GitHub shows pull request `number`'s auto-merge as turned on at `enabled_at`.
+    pub fn auto_merge_on(&self, number: u64, enabled_at: &str) {
+        assert!(
+            enabled_at.ends_with('Z'),
+            "a UTC timestamp as GitHub gives it"
+        );
+        let file = self.state.join(format!("auto-{number}"));
+        std::fs::write(file, enabled_at).expect("auto-merge");
+    }
+
+    /// When pull request `number`'s auto-merge was turned on, while it is on.
+    pub fn auto_merge_enabled_at(&self, number: u64) -> Option<String> {
+        let file = self.state.join(format!("auto-{number}"));
+        let text = std::fs::read_to_string(file).ok()?;
+        Some(text.trim().to_owned())
+    }
+
+    /// Note, at each `--disable-auto`, what `origin` holds for `branch` then
+    /// (`none` before its first push); [`Self::heads_at_disable`] reads them.
+    pub fn note_head_at_disable(&self, origin: &Path, branch: &str) {
+        let watched = format!("{}\nrefs/heads/{branch}\n", origin.to_str().expect("UTF-8"));
+        std::fs::write(self.state.join("watch"), watched).expect("watch");
+    }
+
+    pub fn heads_at_disable(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.state.join("head-at-disable")).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
     }
 
     /// The labels and the current body of pull request `number`.

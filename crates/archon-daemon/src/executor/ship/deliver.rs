@@ -631,8 +631,9 @@ fn gate_step(
     }))
 }
 
-/// Push and report the checked commit, holding an existing pull request's
-/// lock through its metadata changes.
+/// Push and report the checked commit. An existing pull request is locked, its
+/// risk raised and an auto-merge that risk outranks withdrawn before the push,
+/// so GitHub never merges the new commits under an earlier, lower request.
 async fn deliver_pr<'a>(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -647,11 +648,10 @@ async fn deliver_pr<'a>(
         "the checked commit"
     );
     initiative_ship::verify_stack(ctx, run, commit).await?;
-    let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
-    // Pushed first, as GitHub is not asked anything for a branch that cannot be.
-    remote::push(gh, data_dir, repo, &run.branch, commit)
+    remote::require_origin(repo)
         .await?
         .map_err(ArchonError::Invalid)?;
+    let gh = &ctx.config.github.binary;
     let found = remote::find_open(gh, repo, request.branch)
         .await?
         .map_err(ArchonError::Invalid)?;
@@ -659,12 +659,15 @@ async fn deliver_pr<'a>(
     let (pr, risk) = if let Some(pr) = found {
         let held = risk::hold(ctx, &pr.url).await?;
         let prior = risk::check_existing(ctx, repo, &pr.url, &labelling).await?;
+        push(ctx, run, repo, commit).await?;
         let pr = remote::reuse(gh, repo, pr, request.base).await?;
         let risk = risk::label_locked(ctx, repo, item, &pr.url, labelling, prior).await;
         // Initiative coordination takes the global lock, whose merge pass waits on PR locks.
         drop(held);
         (pr, risk)
     } else {
+        // Pushed first, as GitHub is not asked to open a branch that cannot be.
+        push(ctx, run, repo, commit).await?;
         let pr = remote::create(gh, repo, request)
             .await?
             .map_err(ArchonError::Invalid)?;
@@ -673,6 +676,20 @@ async fn deliver_pr<'a>(
     };
     initiative_ship::record(ctx, run, &pr.url).await?;
     Ok((pr, risk?))
+}
+
+/// Push `commit` to the run branch on `origin`; a refusal fails the delivery.
+async fn push(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    repo: &Repo,
+    commit: &str,
+) -> Result<(), ArchonError> {
+    assert!(!run.branch.is_empty(), "a run has a branch");
+    let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
+    remote::push(gh, data_dir, repo, &run.branch, commit)
+        .await?
+        .map_err(ArchonError::Invalid)
 }
 
 /// Whether the run's ship mode pushes and opens a pull request (`pr`) or

@@ -99,6 +99,21 @@ pub(super) struct Prior {
     opened: bool,
 }
 
+impl Prior {
+    /// The pull request's risk before this delivery, if it had one.
+    pub(super) fn level(&self) -> Option<RiskLevel> {
+        self.level
+    }
+
+    /// This, with an auto-merge also withdrawn when `withdrawn`.
+    pub(super) fn with_withdrawn(self, withdrawn: bool) -> Self {
+        Self {
+            auto_merge_withdrawn: self.auto_merge_withdrawn || withdrawn,
+            ..self
+        }
+    }
+}
+
 /// Check the existing report under the pull request lock, before an onto
 /// delivery advances its branch or any delivery changes its metadata. A
 /// lower risk label is replaced now, so no pushed commit sits under it.

@@ -797,6 +797,9 @@ const HUMAN_TEXT: [&str; 4] = [
     "\r\n\r\nLast line without a final newline. \t",
 ];
 
+/// When GitHub enabled the auto-merge request Archon asked for.
+const ARCHON_ENABLED_AT: &str = "2026-11-01T10:00:00Z";
+
 #[tokio::test]
 async fn an_onto_high_then_low_delivery_keeps_both_reports_and_blocks_auto_merge() {
     let (h, gh, head) = setup().await;
@@ -811,12 +814,18 @@ async fn an_onto_high_then_low_delivery_keeps_both_reports_and_blocks_auto_merge
         &head,
         json!({"body": body, "labels": [
         {"name": "bug"}, {"name": "risk: low"}, {"name": "Risk:Medium"}],
-        "autoMergeRequest": {"mergeMethod": "SQUASH"}}),
+        "autoMergeRequest": {"mergeMethod": "SQUASH", "enabledAt": ARCHON_ENABLED_AT}}),
     );
     let origin = origin_of(&h);
     gh.follow_origin(&origin);
     let armed = "ship_armed:https://github.com/o/r/pull/100";
-    h.ctx.store.lock().await.kv_set(armed, "medium").unwrap();
+    let record = json!({"level": "medium", "enabled_at": ARCHON_ENABLED_AT, "asked_at": null});
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(armed, &record.to_string())
+        .unwrap();
 
     let high = enqueue_direct_onto(&h, "change authorization").await;
     h.dispatch().await;

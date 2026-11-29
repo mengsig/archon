@@ -114,24 +114,6 @@ async fn report_agent_delivery(
     })
 }
 
-/// Keep what a ship agent's delivery judged. One whose run merges by itself
-/// has asked GitHub for that already, under this level.
-fn record_agent_risk(
-    store: &mut archon_queue::Store,
-    run: &PipelineRun,
-    url: &str,
-    level: archon_core::risk::RiskLevel,
-) -> Result<(), ArchonError> {
-    assert!(url.starts_with("https://"), "a pull request GitHub listed");
-    assert!(!run.branch.is_empty(), "a delivered branch");
-    merge_risk::record_judged(store, &run.id, level)?;
-    let vars = recover::load_run_vars(store, &run.id)?;
-    if vars.get("ship.auto_merge").map(String::as_str) == Some("true") {
-        merge_risk::record_armed(store, url, level)?;
-    }
-    Ok(())
-}
-
 /// `outcome` with the abbreviated `commit` and `tree` of its ship record
 /// replaced by the full ids git resolves in the run worktree, so a short hash
 /// as `git commit` prints it ships like the full one.
@@ -279,7 +261,8 @@ async fn label_agent_pr(
     };
     let assessment =
         archon_pipeline::risk::Assessment::settle(stage.stage_id.as_str(), &proposal, None);
-    record_agent_risk(&mut *ctx.store.lock().await, run, url, assessment.level)?;
+    let judged = assessment.level;
+    merge_risk::record_judged(&mut *ctx.store.lock().await, &run.id, judged)?;
     let labelling = risk::Labelling {
         assessment,
         id: run.id.as_str(),
@@ -295,7 +278,33 @@ async fn label_agent_pr(
             source: Some(source),
         },
     };
-    risk::label(ctx, repo, Some(&run.item), url, labelling).await
+    let _held = risk::hold(ctx, url).await?;
+    let prior = risk::check_existing(ctx, repo, url, &labelling).await?;
+    let prior = judge_agent_merge(ctx, run, stage, repo, url, prior, judged).await?;
+    risk::label_locked(ctx, repo, Some(&run.item), url, labelling, prior).await
+}
+
+/// `prior` once the auto-merge a ship agent allowed to merge turned on is judged
+/// as Archon's own ask would be, under the pull request lock `prior` was read in.
+async fn judge_agent_merge(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    repo: &Repo,
+    url: &str,
+    prior: risk::Prior,
+    judged: archon_core::risk::RiskLevel,
+) -> Result<risk::Prior, ArchonError> {
+    assert_eq!(stage.run, run.id, "the run's own ship stage");
+    let vars = recover::load_run_vars(&*ctx.store.lock().await, &run.id)?;
+    if vars.get("ship.auto_merge").map(String::as_str) != Some("true") {
+        return Ok(prior);
+    }
+    let effective = prior.level().map_or(judged, |level| level.max(judged));
+    let levels = (effective, judged);
+    let since = stage.started_at;
+    let withdrawn = merge_risk::judge_agent_request(ctx, repo, url, since, levels).await?;
+    Ok(prior.with_withdrawn(withdrawn))
 }
 
 /// The repository and open pull request a ship agent's `stage` must have

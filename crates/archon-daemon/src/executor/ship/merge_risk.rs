@@ -1,18 +1,20 @@
 //! Auto-merge against delivered risk (ARCHITECTURE §8.7): it is withheld only when the pull
 //! request's effective risk is above what the delivery asking for it judged.
 
+use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId};
 use archon_core::pull_request::PullRequestRef;
 use archon_core::repo::Repo;
 use archon_core::risk::RiskLevel;
 use archon_queue::Store;
+use serde::{Deserialize, Serialize};
 
 use crate::context::DaemonContext;
 
 /// `kv`: `ship_judged:<run>` → the level the run's own delivery judged.
 const JUDGED_PREFIX: &str = "ship_judged:";
-/// `kv`: `ship_armed:<url>` → the level judged by the delivery Archon last asked auto-merge for.
+/// `kv`: `ship_armed:<url>` → the JSON [`Armed`] auto-merge request Archon holds for it.
 const ARMED_PREFIX: &str = "ship_armed:";
 /// `kv`: `ship_raised:<url>` → the least the pull request's risk is, kept before a push.
 const RAISED_PREFIX: &str = "ship_raised:";
@@ -67,13 +69,118 @@ pub(super) fn permit(
     Ok(judged)
 }
 
-/// Remember, before GitHub is asked, the level an auto-merge of `url` rests on.
-pub(super) fn record_armed(
+/// The auto-merge request Archon asked GitHub for, told apart from a person's by
+/// when GitHub says it was enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Armed {
+    /// The level judged by the delivery the request rests on.
+    pub level: RiskLevel,
+    /// When GitHub enabled it, once Archon read that back.
+    pub enabled_at: Option<Timestamp>,
+    /// When Archon asked, while GitHub's answer is unread (a crash, a lost reply).
+    pub asked_at: Option<Timestamp>,
+}
+
+/// How far GitHub's clock may run behind this one for a request still unread.
+fn clock_slack() -> chrono::TimeDelta {
+    chrono::TimeDelta::minutes(2)
+}
+
+impl Armed {
+    fn confirmed(level: RiskLevel, enabled_at: Timestamp) -> Self {
+        Self {
+            level,
+            enabled_at: Some(enabled_at),
+            asked_at: None,
+        }
+    }
+
+    /// Whether GitHub's request, enabled at `enabled_at`, is this one.
+    pub(super) fn owns(&self, enabled_at: Timestamp) -> bool {
+        let asked = self.asked_at.map(|at| at - clock_slack());
+        self.enabled_at == Some(enabled_at) || asked.is_some_and(|at| enabled_at >= at)
+    }
+
+    /// The record kept while Archon asks at `level` at `now`: until GitHub's answer is
+    /// read, it holds any earlier request too, at the lower level of the two.
+    fn asking(previous: Option<Self>, level: RiskLevel, now: Timestamp) -> Self {
+        let Some(previous) = previous else {
+            return Self {
+                level,
+                enabled_at: None,
+                asked_at: Some(now),
+            };
+        };
+        let asking = Self {
+            level: previous.level.min(level),
+            enabled_at: previous.enabled_at,
+            asked_at: Some(previous.asked_at.map_or(now, |at| at.min(now))),
+        };
+        assert!(asking.level <= level && asking.asked_at <= Some(now));
+        asking
+    }
+
+    /// What Archon holds once GitHub shows `active` after the ask at `level`
+    /// that `took` or failed: nothing when no request of its own is on.
+    fn settled(self, level: RiskLevel, took: bool, active: Option<Timestamp>) -> Option<Self> {
+        assert!(self.asked_at.is_some(), "settled after an ask");
+        let active = active?;
+        if took {
+            return Some(Self::confirmed(level, active));
+        }
+        self.owns(active)
+            .then(|| Self::confirmed(self.level, active))
+    }
+}
+
+/// The auto-merge request Archon holds for `url`, if any.
+pub(super) fn armed(store: &Store, url: &str) -> Result<Option<Armed>, ArchonError> {
+    let key = key(ARMED_PREFIX, url)?;
+    let Some(raw) = store.kv_get(&key)? else {
+        return Ok(None);
+    };
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|e| ArchonError::Corrupt(format!("{key} holds no auto-merge request: {e}")))
+}
+
+fn keep_armed(store: &mut Store, url: &str, armed: Option<Armed>) -> Result<(), ArchonError> {
+    let key = key(ARMED_PREFIX, url)?;
+    match armed {
+        Some(armed) => store.kv_set(&key, &serde_json::to_string(&armed)?),
+        None => store.kv_delete(&key),
+    }
+}
+
+/// Remember, before GitHub is asked, that Archon asks for an auto-merge of `url`
+/// at `level`; returns the record [`settle_ask`] settles.
+pub(super) fn begin_ask(
     store: &mut Store,
     url: &str,
     level: RiskLevel,
+) -> Result<Armed, ArchonError> {
+    let asking = Armed::asking(armed(store, url)?, level, archon_core::now());
+    keep_armed(store, url, Some(asking))?;
+    Ok(asking)
+}
+
+/// Settle the ask `asking` at `level` by the request GitHub shows now, enabled at
+/// `active`: one that failed and left no request of Archon's on is forgotten.
+pub(super) fn settle_ask(
+    store: &mut Store,
+    url: &str,
+    asking: Armed,
+    level: RiskLevel,
+    (took, active): (bool, Option<Timestamp>),
 ) -> Result<(), ArchonError> {
-    store.kv_set(&key(ARMED_PREFIX, url)?, level.as_str())
+    assert!(asking.asked_at.is_some(), "an ask is settled");
+    let current = armed(store, url)?;
+    assert_eq!(
+        current,
+        Some(asking),
+        "the pull request lock held the record"
+    );
+    keep_armed(store, url, asking.settled(level, took, active))
 }
 
 /// Keep `level` as the least `url`'s risk is, before a push can land commits
@@ -95,7 +202,8 @@ pub(super) fn raised(store: &Store, url: &str) -> Result<Option<RiskLevel>, Arch
 }
 
 /// Turn off an auto-merge Archon asked for when `effective` is above what its
-/// asker judged; `true` when GitHub had it on. One a person turned on stays.
+/// asker judged; `true` when GitHub had it on. One a person turned on, even
+/// after turning Archon's off, stays; Archon's record of a request gone is dropped.
 pub(super) async fn withdraw_outranked(
     ctx: &DaemonContext,
     repo: &Repo,
@@ -103,14 +211,58 @@ pub(super) async fn withdraw_outranked(
     effective: RiskLevel,
 ) -> Result<bool, ArchonError> {
     assert!(url.starts_with("https://"), "a pull request GitHub listed");
-    let key = key(ARMED_PREFIX, url)?;
-    let asked = stored(&*ctx.store.lock().await, &key)?;
-    if asked.is_none_or(|asked| effective <= asked) {
+    let Some(asked) = armed(&*ctx.store.lock().await, url)? else {
+        return Ok(false);
+    };
+    if effective <= asked.level {
         return Ok(false);
     }
-    let active = super::remote::disable_active_auto_merge(ctx, repo, url).await?;
-    ctx.store.lock().await.kv_delete(&key)?;
-    Ok(active)
+    let active = super::remote::active_auto_merge(ctx, repo, url).await?;
+    let ours = active.is_some_and(|enabled_at| asked.owns(enabled_at));
+    if ours {
+        super::remote::disable_auto_merge(ctx, repo, url).await?;
+    }
+    keep_armed(&mut *ctx.store.lock().await, url, None)?;
+    Ok(ours)
+}
+
+/// Judge the auto-merge a ship agent of a run that allows it turned on itself, under
+/// the pull request lock and after [`withdraw_outranked`]: a request GitHub enabled
+/// since `since`, the agent's start, that is not Archon's earlier one is the agent's.
+/// It stays, recorded at `judged`, unless `effective` is above that; `true` when withdrawn.
+pub(super) async fn judge_agent_request(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    url: &str,
+    since: Timestamp,
+    (effective, judged): (RiskLevel, RiskLevel),
+) -> Result<bool, ArchonError> {
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    assert!(
+        effective >= judged,
+        "the effective risk includes the delivery's"
+    );
+    let Some(enabled_at) = super::remote::active_auto_merge(ctx, repo, url).await? else {
+        return Ok(false);
+    };
+    let held = armed(&*ctx.store.lock().await, url)?;
+    let earlier = enabled_at < since - clock_slack();
+    if earlier || held.is_some_and(|held| held.owns(enabled_at)) {
+        return Ok(false);
+    }
+    match permit(Some(effective), Some(judged)) {
+        Ok(level) => {
+            let armed = Armed::confirmed(level, enabled_at);
+            keep_armed(&mut *ctx.store.lock().await, url, Some(armed))?;
+            Ok(false)
+        }
+        Err(why) => {
+            tracing::warn!(%url, %why, "withdrawing a ship agent's auto-merge");
+            super::remote::disable_auto_merge(ctx, repo, url).await?;
+            keep_armed(&mut *ctx.store.lock().await, url, None)?;
+            Ok(true)
+        }
+    }
 }
 
 fn key(prefix: &str, url: &str) -> Result<String, ArchonError> {
@@ -150,5 +302,55 @@ mod tests {
                 .contains("cannot be determined")
         );
         assert!(permit(Some(Medium), None).is_err());
+    }
+
+    fn at(minute: u32) -> Timestamp {
+        use chrono::TimeZone;
+        chrono::Utc
+            .with_ymd_and_hms(2026, 11, 30, 10, minute, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn only_the_request_archon_enabled_is_its_own() {
+        let ours = Armed::confirmed(Low, at(10));
+        assert!(ours.owns(at(10)));
+        assert!(!ours.owns(at(30)), "a person turned it off and on again");
+        let unread = Armed::asking(None, Medium, at(20));
+        assert!(unread.owns(at(20)) && unread.owns(at(30)));
+        assert!(!unread.owns(at(10)), "enabled before Archon asked");
+    }
+
+    #[test]
+    fn an_ask_is_settled_by_the_request_github_shows() {
+        let asking = Armed::asking(None, Medium, at(20));
+        assert_eq!(
+            asking.settled(Medium, true, Some(at(20))),
+            Some(Armed::confirmed(Medium, at(20)))
+        );
+        assert_eq!(asking.settled(Medium, false, None), None, "it failed");
+        assert_eq!(asking.settled(Medium, true, None), None, "turned off since");
+        assert_eq!(
+            asking.settled(Medium, false, Some(at(5))),
+            None,
+            "a person's earlier request stays theirs"
+        );
+        assert_eq!(
+            asking.settled(Medium, false, Some(at(21))),
+            Some(Armed::confirmed(Medium, at(21))),
+            "a lost reply GitHub took"
+        );
+    }
+
+    #[test]
+    fn an_unread_ask_keeps_an_earlier_request_at_the_lower_level() {
+        let earlier = Armed::confirmed(Low, at(10));
+        let asking = Armed::asking(Some(earlier), High, at(20));
+        assert_eq!(asking.level, Low);
+        assert!(asking.owns(at(10)) && asking.owns(at(20)));
+        let failed = asking.settled(High, false, Some(at(10)));
+        assert_eq!(failed, Some(Armed::confirmed(Low, at(10))));
+        let again = Armed::asking(Some(asking), High, at(40));
+        assert_eq!(again.asked_at, Some(at(20)), "the first unread ask counts");
     }
 }

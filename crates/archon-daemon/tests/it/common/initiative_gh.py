@@ -5,6 +5,7 @@ Without `gh-explicit` a pull request exists as soon as its branch is asked
 about, as if a ship agent had opened it; with it, only `pr create` opens one.
 Every call in a repository named in `gh-down` fails.
 """
+import datetime
 import json
 import pathlib
 import sys
@@ -87,7 +88,8 @@ elif args[1] == 'merge':
         assert '--auto' in args, args
         assert not pr['isDraft'], 'GitHub refuses auto-merge on a draft'
         pr['autoMerge'] = True
-        pr['autoMergeRequest'] = {}
+        pr['autoMergeRequest'] = dict(enabledAt=datetime.datetime.now(datetime.timezone.utc)
+            .strftime('%Y-%m-%dT%H:%M:%SZ'))
 else:
     raise AssertionError(args)
 state_file.write_text(json.dumps(state))

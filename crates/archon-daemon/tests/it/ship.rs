@@ -1612,7 +1612,9 @@ async fn a_single_medium_or_high_delivery_still_arms_auto_merge() {
         let run = h.run(&item.id).await;
         assert_eq!(h.kv(&format!("ship_automerge:{}", run.id)).await, None);
         let armed = h.kv("ship_armed:https://github.com/o/r/pull/1").await;
-        assert_eq!(armed.as_deref(), Some(level));
+        let armed: Value = serde_json::from_str(&armed.expect("armed")).unwrap();
+        assert_eq!(armed["level"], level, "{armed}");
+        assert!(armed["enabled_at"].is_string() && armed["asked_at"].is_null());
         let blockers = h.notices(NotificationKind::Blocker).await;
         assert!(blockers.is_empty(), "{level}: {blockers:?}");
     }
@@ -1746,9 +1748,10 @@ async fn a_remote_branch_holding_other_commits_is_never_forced() {
         Some(theirs),
         "left as it was"
     );
+    let calls = gh.calls();
     assert!(
-        gh.calls().is_empty(),
-        "no pull request for an unpushed branch"
+        calls.iter().all(|call| call.starts_with("pr list --head")),
+        "only the lookup of its pull request, none opened: {calls:?}"
     );
 }
 

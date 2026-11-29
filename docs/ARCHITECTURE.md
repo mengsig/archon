@@ -6102,7 +6102,10 @@ succeeded item of a pipeline that pushes nothing (the built-in `review`)
 queued `onto` it. At enqueue such an item freezes the pull request with
 `review_only` set, which alone admits a fork or a repository `gh` cannot
 push to; its branch starts at the frozen head (a fork's fetched from
-`refs/pull/<n>/head`) and its review covers the whole pull request from its
+`refs/pull/<n>/head`). Every start of an `onto` item, review or delivery,
+fetches the base branch from `origin` (§13.4, `origin/<base>` alone moves) and
+records the head's merge base with it as `base_commit`; a failed fetch fails
+the start. Its review covers the whole pull request from its
 merge base, the fork point with the base commit GitHub shows for that
 pull request (`baseRefOid`), fetched by id: no local ref, tracking ref or
 remote URL moves it. A pull request retargeted since enqueue, so that

@@ -40,6 +40,12 @@
 
 ### Fixed
 
+- Work queued `onto` a pull request could judge the wrong diff: its base was
+  read from the registered checkout's `main` and `origin/main`, which nothing
+  fetched, so a stale checkout widened a one-line pull request to every commit
+  since. Each start now fetches the pull request's base branch from `origin`
+  (updating only `origin/<base>`) and starts the change where the head left
+  it. A base that cannot be fetched fails the item with the reason.
 - A review could reach its cap and tell the lead nothing: the third failed
   reviewer was missed by the event that should have counted it, so the lead
   got only the ordinary list of the round before, waited, and failed. The

@@ -263,14 +263,15 @@ async fn count(
     if !trigger.live() {
         return counted;
     }
-    bound_failures(ctx, stage, counted).await
+    bound_failures(ctx, stage, lead, counted).await
 }
 
-/// A capped review that cannot be counted or handed to its lead leaves it
-/// waiting for nothing: one that keeps failing for the whole bound is stopped.
+/// A review that is or may be capped, and cannot be counted or handed to its
+/// lead, leaves it waiting for nothing: failing for the whole bound stops it.
 async fn bound_failures(
     ctx: &DaemonContext,
     stage: &StageRun,
+    lead: &AetherAgentId,
     counted: Result<Option<Capped>, ArchonError>,
 ) -> Result<Option<Capped>, ArchonError> {
     let error = match counted {
@@ -292,8 +293,16 @@ async fn bound_failures(
             reason,
         }));
     }
-    if rounds_of(&tally.fails) < REVIEW_ROUND_CAP || tally.confirmed {
+    if tally.confirmed {
         return Err(error);
+    }
+    match may_be_capped(ctx, stage, lead, &tally).await {
+        Ok(true) => {}
+        Ok(false) => return Err(error),
+        Err(also) => {
+            tracing::warn!(stage = %stage.id, error = %also, "cannot tell whether the review is capped");
+            return Err(error);
+        }
     }
     let now = archon_core::now();
     let Some(since) = tally.failing_since else {
@@ -304,12 +313,69 @@ async fn bound_failures(
     if now.signed_duration_since(since) < chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES) {
         return Err(error);
     }
-    let why = format!(
-        "Archon could not hand the capped review to its lead for \
-         {REVIEW_CAP_WAIT_MINUTES} minutes: {error}"
-    );
-    let reason = latest_capped_reason(stage, &tally, Some(&why));
+    let reason = if rounds_of(&tally.fails) >= REVIEW_ROUND_CAP {
+        let why = format!(
+            "Archon could not hand the capped review to its lead for \
+             {REVIEW_CAP_WAIT_MINUTES} minutes: {error}"
+        );
+        latest_capped_reason(stage, &tally, Some(&why))
+    } else {
+        uncounted_reason(stage, &error)
+    };
     stop(ctx, stage, &mut tally, reason).await.map(Some)
+}
+
+/// Whether the cap is reached, or could be by the settled reviewers not read yet.
+async fn may_be_capped(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    tally: &Tally,
+) -> Result<bool, ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    let rounds = rounds_of(&tally.fails);
+    if rounds >= REVIEW_ROUND_CAP {
+        return Ok(true);
+    }
+    let fresh = lead_is_fresh(ctx, stage, lead).await?;
+    let beneath = ctx.backend.descendants(lead).await?;
+    let unread = unread_children(tally, &beneath, lead, (fresh, None))
+        .into_iter()
+        .filter(|c| c.role.eq_ignore_ascii_case(REVIEWER_ROLE))
+        .count();
+    Ok(rounds + unread >= REVIEW_ROUND_CAP)
+}
+
+/// Why a review that may be capped, and cannot be counted, stops `stage`.
+fn uncounted_reason(stage: &StageRun, error: &ArchonError) -> String {
+    let reason = format!(
+        "{} Archon could not count the review of stage `{}` (attempt {}) for \
+         {REVIEW_CAP_WAIT_MINUTES} minutes, and it may be at the cap of {REVIEW_ROUND_CAP} \
+         rounds: {error}. Once Aether shows the reviewers' results, continue with \
+         `retry_item` (not `fresh`), or stop by leaving the item failed.",
+        StageOutcome::ESCALATE_PREFIX,
+        stage.stage_id,
+        stage.attempt
+    );
+    assert!(
+        StageOutcome::ends_run(&reason),
+        "an uncounted cap escalates"
+    );
+    reason
+}
+
+/// The settled children of this attempt `tally` still owes a read, oldest first.
+fn unread_children<'a>(
+    tally: &Tally,
+    beneath: &'a [Descendant],
+    lead: &AetherAgentId,
+    (fresh, reviewer): (bool, Option<&AetherAgentId>),
+) -> Vec<&'a Descendant> {
+    settled_children(beneath, lead)
+        .into_iter()
+        .filter(|c| tally.attempt_holds(&c.agent, fresh, reviewer))
+        .filter(|c| !tally.has_read(&c.agent) || tally.owes_reread(&c.agent))
+        .collect()
 }
 
 /// Add the blocking fails of the attempt's settled children not read before
@@ -360,30 +426,23 @@ async fn update_reports(
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
     assert!(!stage.state.is_terminal());
     let recovered = backfill_reports(ctx, stage, beneath, tally).await?;
-    let unread: Vec<&Descendant> = settled_children(beneath, lead)
-        .into_iter()
-        .filter(|c| tally.attempt_holds(&c.agent, fresh, trigger.reviewer()))
-        .filter(|c| !tally.has_read(&c.agent) || tally.owes_reread(&c.agent))
-        .collect();
     let mut changed = recovered;
-    let mut unreadable = None;
-    for child in unread {
-        // Read the rest too: one unreadable child must not hide a capping fail.
-        match read_child(ctx, stage, (child, beneath), tally).await {
-            Ok(()) => changed = true,
-            Err(error) if error.is_store() => return Err(error),
-            Err(error) => {
-                unreadable.get_or_insert(error);
-            }
+    let mut read = Ok(());
+    for child in unread_children(tally, beneath, lead, (fresh, trigger.reviewer())) {
+        // Stop here: a later verdict must not be read without this one's finding IDs.
+        read = read_child(ctx, stage, (child, beneath), tally).await;
+        if read.is_err() {
+            break;
         }
+        changed = true;
     }
     if changed {
         in_creation_order(&mut tally.fails, beneath, lead);
         reports_in_creation_order(&mut tally.reports, beneath);
         save(ctx, &stage.id, tally).await?;
     }
-    // Still owed: the event or settle is retried.
-    unreadable.map_or(Ok(()), Err)
+    // An unread child is still owed: the event or settle is retried.
+    read
 }
 
 /// Add settled child `child`'s verdict to `tally`.

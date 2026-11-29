@@ -6,7 +6,7 @@ use archon_aether::wire::TaskResult;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::run::{StageRun, StageState, review_tally_key};
-use archon_daemon::pump;
+use archon_daemon::{dispatcher, pump};
 use archon_pipeline::contract::REVIEW_CAP_WAIT_MINUTES;
 use serde_json::{Value, json};
 
@@ -557,10 +557,74 @@ async fn a_saved_stop_that_never_reached_the_stage_is_issued_by_the_sweep() {
     }
 }
 
-/// A child whose result never comes must not hide the capping fail of a later
-/// reviewer: the cap is counted, and the handoff it blocks ends with the bound.
+/// A child whose result never comes, read before or after the capping fail:
+/// no later verdict is read past it, and the stage ends with the bound.
 #[tokio::test]
-async fn an_unreadable_child_does_not_hide_the_capping_fail() {
+async fn an_unreadable_child_never_leaves_a_capped_lead_waiting() {
+    for (before, counted) in [(true, 2), (false, 3)] {
+        let (h, lead, base) = two_failed_rounds().await;
+        if before {
+            never_settling_child(&h, &lead);
+        }
+        let third = third_fail(&h, &lead, &base).await;
+        if !before {
+            never_settling_child(&h, &lead);
+        }
+
+        let blocked = pump::handle_fleet_event(&h.ctx, &third).await;
+
+        assert!(
+            matches!(blocked, Err(ArchonError::Unavailable(_))),
+            "{blocked:?}"
+        );
+        assert_eq!(rounds(&read_tally(&h, &lead).await), counted);
+        assert_ends_after_the_bound(&h, &lead).await;
+    }
+}
+
+/// A tally an earlier archond saved without reports reads them again first:
+/// one that never comes back ends the stage too.
+#[tokio::test]
+async fn an_unreadable_backfill_never_leaves_a_capped_lead_waiting() {
+    let (h, lead, base) = two_failed_rounds().await;
+    let mut tally = read_tally(&h, &lead).await;
+    let first = tally["fails"][0]["agent"].as_str().unwrap();
+    h.backend
+        .unsettle_delegated(&AetherAgentId::parse(first).unwrap());
+    tally.as_object_mut().unwrap().remove("reports");
+    write_tally(&h, &lead, &tally).await;
+    let third = third_fail(&h, &lead, &base).await;
+
+    assert!(pump::handle_fleet_event(&h.ctx, &third).await.is_err());
+
+    assert_eq!(rounds(&read_tally(&h, &lead).await), 2);
+    assert_ends_after_the_bound(&h, &lead).await;
+}
+
+/// Short of the cap an unreadable child starts no bound.
+#[tokio::test]
+async fn an_unreadable_child_far_from_the_cap_ends_nothing() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    never_settling_child(&h, &lead);
+
+    let swept = dispatcher::dispatch_once(&h.ctx).await;
+
+    assert!(
+        matches!(swept, Err(ArchonError::Unavailable(_))),
+        "{swept:?}"
+    );
+    let tally = h.kv(&review_tally_key(&lead.id)).await;
+    assert!(
+        tally.is_none_or(|t| !t.contains("failing_since")),
+        "no bound runs"
+    );
+    assert_eq!(stage_of(&h, &lead).await.state, StageState::Running);
+}
+
+/// A lead whose two rounds were counted, and the head the second one failed.
+async fn two_failed_rounds() -> (Harness, StageRun, Value) {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
@@ -573,26 +637,28 @@ async fn an_unreadable_child_does_not_hide_the_capping_fail() {
         handle(&h, &fail(&h, &lead, &head, earlier, blocker)).await;
         base = head;
     }
-    never_settling_child(&h, &lead);
+    assert_eq!(rounds(&read_tally(&h, &lead).await), 2);
+    (h, lead, base)
+}
+
+/// The capping review of a new commit after `base`, its event not handled.
+async fn third_fail(h: &Harness, lead: &StageRun, base: &Value) -> AetherEvent {
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let head = change(&workspace)["commit"].clone();
     let blocker = json!([{"title": "third defect", "blocking": true}]);
-    let third = fail(&h, &lead, &head, Some(&base), blocker);
+    fail(h, lead, &head, Some(base), blocker)
+}
 
-    let blocked = pump::handle_fleet_event(&h.ctx, &third).await;
-
-    assert!(
-        matches!(blocked, Err(ArchonError::Unavailable(_))),
-        "{blocked:?}"
-    );
-    let mut tally = read_tally(&h, &lead).await;
-    assert_eq!(rounds(&tally), 3, "{tally}");
+/// Age the failing count past the bound: the next sweep ends the stage.
+async fn assert_ends_after_the_bound(h: &Harness, lead: &StageRun) {
+    let mut tally = read_tally(h, lead).await;
     assert!(tally["failing_since"].is_string(), "{tally}");
     let minutes = REVIEW_CAP_WAIT_MINUTES + 1;
     tally["failing_since"] = json!(archon_core::now() - chrono::Duration::minutes(minutes));
-    write_tally(&h, &lead, &tally).await;
+    write_tally(h, lead, &tally).await;
     h.dispatch().await;
-    let StageState::Failed { error } = stage_of(&h, &lead).await.state else {
-        panic!("a cap that cannot be handed over past the bound ends the stage");
+    let StageState::Failed { error } = stage_of(h, lead).await.state else {
+        panic!("a count failing past the bound ends the stage");
     };
     assert!(error.starts_with("ESCALATE:"), "{error}");
     assert!(error.contains("has not settled"), "{error}");
@@ -602,7 +668,7 @@ async fn an_unreadable_child_does_not_hide_the_capping_fail() {
 fn never_settling_child(h: &Harness, lead: &StageRun) {
     let parent = lead.aether_agent.as_ref().unwrap();
     let child = h.backend.delegate_as(parent, REVIEW_MODEL, "worker");
-    h.backend.complete_delegated_unsettled(&child);
+    h.backend.unsettle_delegated(&child);
 }
 
 fn task_completed(lead: &StageRun, reviewer: &AetherAgentId, verdict: &Value) -> AetherEvent {

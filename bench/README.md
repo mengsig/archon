@@ -7,14 +7,14 @@ for the trial lifecycle.
 ## Use the external suite
 
 Bench runners and bench authors use a local suite checkout outside every
-Archon product worktree. Pass its task directory with `--tasks` before the
-subcommand. The directory must contain one subdirectory per task, each
+Archon product worktree. Replace `/path/to/bench-tasks` in the examples with
+the local task directory. Pass it with `--tasks` before the subcommand. The directory must contain one subdirectory per task, each
 with a `task.toml`, fixtures and a grader. `list`, `verify`, `run` and
 `smoke` require this path. `report` works from saved results, and
 [`swe`](SWE.md) uses Aether's own suite.
 
 ```sh
-suite="$HOME/.local/share/archon-bench-suites/bench/tasks"
+suite="/path/to/bench-tasks"
 cargo run --locked -p archon-bench -- --tasks "$suite" verify
 cargo run --locked -p archon-bench -- --tasks "$suite" run --dry-run --trials 1
 ```
@@ -28,8 +28,8 @@ The Makefile passes `ARCHON_BENCH_TASKS` as `--tasks`.
 `BENCH_ARGS` supplies options for the selected subcommand.
 
 ```sh
-ARCHON_BENCH_TASKS="$HOME/.local/share/archon-bench-suites/bench/tasks" make bench-verify
-ARCHON_BENCH_TASKS="$HOME/.local/share/archon-bench-suites/bench/tasks" make bench BENCH_ARGS='--dry-run --trials 1'
+ARCHON_BENCH_TASKS="/path/to/bench-tasks" make bench-verify
+ARCHON_BENCH_TASKS="/path/to/bench-tasks" make bench BENCH_ARGS='--dry-run --trials 1'
 ```
 
 For a live suite run, supply the arms, trial count and budget. The daemon arms
@@ -37,7 +37,7 @@ need the private setup described below. This command runs one trial per task
 on the Claude CLI arm with a $10 admission budget.
 
 ```sh
-ARCHON_BENCH_TASKS="$HOME/.local/share/archon-bench-suites/bench/tasks" make bench BENCH_ARGS='--arms claude --trials 1 --max-usd 10'
+ARCHON_BENCH_TASKS="/path/to/bench-tasks" make bench BENCH_ARGS='--arms claude --trials 1 --max-usd 10'
 ```
 
 New output defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/archon-bench/results`.

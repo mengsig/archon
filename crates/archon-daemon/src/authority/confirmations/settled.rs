@@ -3,11 +3,12 @@
 
 use archon_core::error::ArchonError;
 use archon_core::notify::Question;
-use archon_core::protocol::{PauseTarget, Request};
 use serde_json::Value;
 
 use super::{Confirmation, State, actions, load, save};
-use crate::{context::DaemonContext, feed, knobs, resolve::RepoEnv};
+use crate::{context::DaemonContext, feed};
+
+mod effect;
 
 /// Why a confirmation's question closes without an answer.
 #[derive(Debug)]
@@ -68,7 +69,7 @@ async fn verdict(
     Ok(match pending.state {
         State::Applied | State::Declined => Some(Settled::AlreadyEnded),
         State::Executing => Some(Settled::Interrupted),
-        State::Waiting if in_force(ctx, &pending.action).await? => Some(Settled::InForce),
+        State::Waiting if effect::in_force(ctx, &pending.action).await? => Some(Settled::InForce),
         State::Waiting => refusal(ctx, pending).await?.map(Settled::Unappliable),
     })
 }
@@ -92,84 +93,12 @@ async fn refusal(
         Err(error) => return Err(error),
     }
     match actions::snapshot(ctx, &pending.action).await {
-        Ok(current) if current == pending.before => Ok(None),
-        Ok(_) => Ok(Some("the settings changed since it was asked".into())),
-        Err(error @ ArchonError::NotFound(_)) => Ok(Some(error.to_string())),
-        Err(error) => Err(error),
+        Ok(current) if current == pending.before => {}
+        Ok(_) => return Ok(Some("the settings changed since it was asked".into())),
+        Err(error @ ArchonError::NotFound(_)) => return Ok(Some(error.to_string())),
+        Err(error) => return Err(error),
     }
-}
-
-/// Whether applying `action` now would change nothing. Actions whose effect
-/// cannot be read back are never reported as in force.
-async fn in_force(ctx: &DaemonContext, action: &Request) -> Result<bool, ArchonError> {
-    match read_in_force(ctx, action).await {
-        // A subject that is gone is reported by `refusal`.
-        Err(ArchonError::NotFound(_) | ArchonError::Invalid(_)) => Ok(false),
-        result => result,
-    }
-}
-
-async fn read_in_force(ctx: &DaemonContext, action: &Request) -> Result<bool, ArchonError> {
-    match action {
-        Request::SetSettings { repo, settings, .. } => {
-            Ok(scoped_settings(ctx, repo).await? == serde_json::to_value(settings)?)
-        }
-        Request::ResetSettings { repo } => {
-            let default = archon_core::settings::OperatorSettings::default();
-            Ok(scoped_settings(ctx, repo).await? == serde_json::to_value(default)?)
-        }
-        Request::SetCaps { caps } => {
-            let global = crate::settings::read(ctx, None).await?;
-            let mut after = global.clone();
-            after.set_caps(caps);
-            Ok(after == global)
-        }
-        Request::UpdateItem { item, patch } => {
-            let Some(autonomy) = &patch.autonomy else {
-                return Ok(false);
-            };
-            let item = ctx.store.lock().await.item(item)?;
-            let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
-            let (base, _) = knobs::item_specs(&env, &item)?;
-            let after = knobs::revise(&base, item.autonomy, autonomy, &env.autonomy(ctx))?;
-            Ok(after == item.autonomy)
-        }
-        Request::RepoUpdate { repo, patch } => {
-            let current = ctx.store.lock().await.repo(repo)?;
-            let after = crate::handlers::patched_repo(current.clone(), patch.clone())?;
-            Ok(after == current)
-        }
-        Request::RepoRemove { repo } => match ctx.store.lock().await.repo(repo) {
-            Ok(_) => Ok(false),
-            Err(ArchonError::NotFound(_)) => Ok(true),
-            Err(error) => Err(error),
-        },
-        Request::Resume(target) => resumed(ctx, target).await,
-        _ => Ok(false),
-    }
-}
-
-async fn scoped_settings(
-    ctx: &DaemonContext,
-    repo: &Option<archon_core::protocol::RepoRef>,
-) -> Result<Value, ArchonError> {
-    let id = match repo {
-        Some(repo) => Some(ctx.store.lock().await.repo(repo)?.id),
-        None => None,
-    };
-    let scoped = crate::settings::read(ctx, id.as_ref()).await?;
-    Ok(serde_json::to_value(scoped)?)
-}
-
-async fn resumed(ctx: &DaemonContext, target: &PauseTarget) -> Result<bool, ArchonError> {
-    let store = ctx.store.lock().await;
-    let paused = store.pause_state()?;
-    Ok(match target {
-        // A hard resume also wakes paused agents, which no state here shows.
-        PauseTarget::Global { hard } => !hard && !paused.global,
-        PauseTarget::Repo { name } => !paused.repos.contains(&store.repo(name)?.id),
-        PauseTarget::Pipeline { name } => !paused.pipelines.contains(name),
-    })
+    effect::refused(ctx, &pending.action).await
 }
 
 async fn withdraw(

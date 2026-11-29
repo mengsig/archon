@@ -314,12 +314,16 @@ pub(super) async fn withdraw_question(
     if !asked.is_open() {
         return Err(reports::already_closed(&asked));
     }
+    let own = match &asked.asked_by {
+        Some(asker) => supervisor::is_own_orchestrator(ctx, asker).await?,
+        None => false,
+    };
     // Confirmations record no asker; checked by kind too, so one never passes.
     let confirmation = crate::authority::is_confirmation(ctx, id).await?;
     let (question, closed) = {
         let mut store = ctx.store.lock().await;
         let other = other_asker(&mut store, &asked)?;
-        if confirmation || other.is_some() || asked.asked_by.is_none() {
+        if confirmation || other.is_some() || !own {
             return Err(ArchonError::Forbidden(format!(
                 "Q{} is not a question you asked with ask_operator: a confirmation, a gate and another's question are not yours to withdraw",
                 asked.number

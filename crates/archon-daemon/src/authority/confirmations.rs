@@ -120,7 +120,10 @@ pub(super) async fn check_answer(
     let Some(pending) = load(ctx, id).await? else {
         return Ok(());
     };
-    actions::check_channel(ctx, evidence, &pending.action).await?;
+    match yes_no(answer) {
+        Some(false) => actions::check_answerer(ctx, evidence).await?,
+        _ => actions::check_channel(ctx, evidence, &pending.action).await?,
+    }
     use archon_core::authority::OperatorChannel;
     if !matches!(
         evidence.channel,
@@ -240,14 +243,14 @@ fn yes_no(text: &str) -> Option<bool> {
     }
 }
 
-pub(super) async fn bare_reply(
-    ctx: &DaemonContext,
-    evidence: &OperatorMessage,
-) -> Result<bool, ArchonError> {
-    let changes = ctx.authority_changes.lock().await;
+type Open = Vec<(Question, Confirmation)>;
+
+/// The open authority confirmations still waiting, those no longer waiting,
+/// and how many merge confirmations are open beside them.
+async fn open_confirmations(ctx: &DaemonContext) -> Result<(Open, Open, usize), ArchonError> {
     let open = ctx.store.lock().await.questions(true)?;
-    let mut confirmations = Vec::new();
-    let mut other_confirmations = 0;
+    debug_assert!(open.iter().all(Question::is_open), "asked for open ones");
+    let (mut waiting, mut stale, mut merges) = (Vec::new(), Vec::new(), 0);
     for question in open {
         if ctx
             .store
@@ -256,18 +259,48 @@ pub(super) async fn bare_reply(
             .merge_by_question(&question.id)?
             .is_some()
         {
-            other_confirmations += 1;
+            merges += 1;
         }
-        if let Some(pending) = load(ctx, &question.id).await?
-            && pending.state == State::Waiting
-        {
-            confirmations.push((question, pending));
+        match load(ctx, &question.id).await? {
+            Some(pending) if pending.state == State::Waiting => waiting.push((question, pending)),
+            Some(pending) => stale.push((question, pending)),
+            None => {}
         }
     }
+    Ok((waiting, stale, merges))
+}
+
+fn may_reply(pending: &Confirmation, evidence: &OperatorMessage) -> bool {
+    pending.evidence.agent == evidence.agent && evidence.at >= pending.asked_at
+}
+
+fn lone_stale(stale: Open, evidence: &OperatorMessage) -> Option<Question> {
+    assert!(
+        stale.iter().all(|(_, p)| p.state != State::Waiting),
+        "a waiting confirmation takes only its first reply"
+    );
+    let mut theirs = stale.into_iter().filter(|(_, pending)| {
+        may_reply(pending, evidence) && pending.evidence.channel == evidence.channel
+    });
+    let first = theirs.next();
+    first.filter(|_| theirs.next().is_none()).map(|(q, _)| q)
+}
+
+pub(super) async fn bare_reply(
+    ctx: &DaemonContext,
+    evidence: &OperatorMessage,
+) -> Result<bool, ArchonError> {
+    let changes = ctx.authority_changes.lock().await;
+    let (confirmations, stale, other_confirmations) = open_confirmations(ctx).await?;
+    let nothing_waits = confirmations.is_empty() && other_confirmations == 0;
     let only_one = confirmations.len() + other_confirmations == 1;
+    let reply = yes_no(crate::operator_commands::command_text(
+        &evidence.text,
+        evidence.channel.is_github(),
+    ));
     let mut target = None;
     for (question, mut pending) in confirmations {
-        if pending.evidence.agent != evidence.agent || evidence.at < pending.asked_at {
+        if !may_reply(&pending, evidence) {
             continue;
         }
         if pending.first_reply.is_none() {
@@ -278,13 +311,14 @@ pub(super) async fn bare_reply(
             }
         }
     }
+    // A "no" grants nothing, so it also closes one that no longer waits.
+    if nothing_waits && reply == Some(false) {
+        target = lone_stale(stale, evidence);
+    }
     let Some(question) = target else {
         return Ok(false);
     };
-    let Some(yes) = yes_no(crate::operator_commands::command_text(
-        &evidence.text,
-        evidence.channel.is_github(),
-    )) else {
+    let Some(yes) = reply else {
         return Ok(false);
     };
     drop(changes);

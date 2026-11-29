@@ -1,13 +1,16 @@
 //! Open questions close by themselves once no answer could still do anything,
 //! and closing never applies what was asked.
 use crate::common;
-use crate::operator_authority::{confirmation, deliver, grant, granted, harness, user};
+use crate::operator_authority::{
+    cited, confirmation, deliver, github, grant, granted, harness, user, watched,
+};
 use crate::operator_merge::{
     PR_ONE, delivering, green, merge_calls, merge_of, request_merge, shipped,
 };
 
 use archon_core::aether_ids::{AetherAgentId, AetherQuestionRef};
 use archon_core::config::{AetherMode, Config};
+use archon_core::github::WatcherChange;
 use archon_core::id::{QuestionId, QueueItemId};
 use archon_core::merge::{MergeAuthority, MergeState};
 use archon_core::notify::{FeedEntry, Question};
@@ -110,23 +113,118 @@ async fn rejecting_a_stale_confirmation_by_alias_closes_it() {
     assert!(!granted(&h).await);
 }
 
+/// As an interrupted daemon leaves it: no longer waiting, its question open.
+async fn left_open_as(h: &Harness, question: &Question, state: &str) {
+    let key = format!("authority_confirmation:{}", question.id);
+    let mut store = h.ctx.store.lock().await;
+    let saved = store.kv_get(&key).unwrap().unwrap();
+    assert!(saved.contains(r#""state":"waiting""#), "{saved}");
+    let saved = saved.replace(r#""state":"waiting""#, &format!(r#""state":"{state}""#));
+    store.kv_set(&key, &saved).unwrap();
+}
+
 #[tokio::test]
 async fn no_closes_a_confirmation_that_was_applied_but_left_open() {
     let h = harness(AetherMode::Dedicated).await;
     let question = asked_confirmation(&h).await;
-    let key = format!("authority_confirmation:{}", question.id);
-    {
-        let mut store = h.ctx.store.lock().await;
-        let saved = store.kv_get(&key).unwrap().unwrap();
-        let saved = saved.replace(r#""state":"waiting""#, r#""state":"applied""#);
-        store.kv_set(&key, &saved).unwrap();
-    }
+    left_open_as(&h, &question, "applied").await;
 
     h.cli(answer(&question.id, "decline"))
         .await
         .expect("a no closes");
 
     assert_eq!(closed_with(&h, &question.id).await, "decline");
+}
+
+#[tokio::test]
+async fn a_bare_no_closes_a_confirmation_that_no_longer_waits() {
+    for state in ["executing", "applied", "declined"] {
+        let h = harness(AetherMode::Dedicated).await;
+        let question = asked_confirmation(&h).await;
+        left_open_as(&h, &question, state).await;
+
+        deliver(&h, 2, user("yes")).await;
+        assert!(stored(&h, &question.id).await.is_open(), "{state}: a yes");
+        deliver(&h, 3, user("no")).await;
+
+        assert_eq!(closed_with(&h, &question.id).await, "no", "{state}");
+        assert!(!granted(&h).await);
+    }
+}
+
+#[tokio::test]
+async fn a_github_no_closes_a_confirmation_whose_repository_was_removed() {
+    let h = harness(AetherMode::Shared).await;
+    let _fake = watched(&h, None).await;
+    deliver(&h, 1, github("grant requested merges", 1)).await;
+    let question = confirmation(&h, 1).await;
+    let remove = Request::RepoRemove {
+        repo: RepoRef(REPO_NAME.into()),
+    };
+    h.cli(remove).await.expect("removed");
+
+    let reject = format!("@archon /answer {} no", question.number);
+    deliver(&h, 2, github(&reject, 2)).await;
+    assert!(stored(&h, &question.id).await.is_open(), "another thread");
+    deliver(&h, 3, github(&reject, 1)).await;
+
+    assert_eq!(closed_with(&h, &question.id).await, "no");
+}
+
+/// Ask the operator to confirm `action`, which changes nothing.
+async fn asked_no_op(h: &Harness, action: Request) -> Question {
+    deliver(h, 1, user("grant requested merges")).await;
+    let request = cited(action, 1, "grant requested merges");
+    match h.orchestrator(request).await {
+        Ok(Reply::Question(question)) => question,
+        other => panic!("a confirmation: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_confirmation_to_clear_directives_that_are_not_there_closes() {
+    let h = harness(AetherMode::Dedicated).await;
+    let question = asked_no_op(&h, Request::ClearDirective { directive: None }).await;
+
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("already in force"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_watcher_confirmation_already_in_force_closes() {
+    let h = harness(AetherMode::Dedicated).await;
+    let _fake = watched(&h, None).await;
+    let enable = Request::ConfigureGithubWatcher {
+        change: WatcherChange::Enable { repository: None },
+    };
+    let question = asked_no_op(&h, enable).await;
+
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("already in force"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_registration_of_a_registered_path_closes_as_unappliable() {
+    let h = harness(AetherMode::Dedicated).await;
+    let add = Request::RepoAdd(archon_core::protocol::RepoAdd {
+        path: h.repo.clone(),
+        name: Some("again".into()),
+        ship: None,
+        base_branch: None,
+        default_pipeline: None,
+        auto_merge: false,
+        github_watch: false,
+    });
+    let question = asked_no_op(&h, add).await;
+
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("already registered"), "{reason}");
 }
 
 #[tokio::test]
@@ -340,4 +438,24 @@ async fn the_orchestrator_cannot_withdraw_an_authority_confirmation() {
 
     assert!(refused.is_err(), "{refused:?}");
     assert!(stored(&h, &question.id).await.is_open());
+}
+
+#[tokio::test]
+async fn the_orchestrator_cannot_withdraw_another_agents_question() {
+    let h = Harness::new().await;
+    let request = Request::AskOperator {
+        text: "Mine?".into(),
+        item: None,
+        options: Vec::new(),
+        caller: Some(AetherAgentId::parse("agt_other").unwrap()),
+    };
+    let theirs = match h.cli(request).await {
+        Ok(Reply::Question(question)) => question,
+        other => panic!("a question: {other:?}"),
+    };
+
+    let refused = h.orchestrator(withdraw(&theirs.id, ORCHESTRATOR)).await;
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(stored(&h, &theirs.id).await.is_open());
 }

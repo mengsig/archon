@@ -990,17 +990,19 @@ and history keeps why. Closing never applies, merges or grants anything.
 | Operator gate | its gate is decided or withdrawn |
 | Report's "Reopen it?" | no gate waits on the report |
 | Merge confirmation (§18.6) | the pull request is merged or closed, on GitHub or anywhere else; its head moved; the item is no longer `succeeded` with that delivery; a local branch is gone, moved or already in its base |
-| Authority confirmation (§18.7) | the change is already in force; a "yes" would be refused (the state, channel or subject changed); it was applied, declined or interrupted but left open. The operator is told about the last two kinds |
+| Authority confirmation (§18.7) | the change is already in force; a "yes" would be refused (the state, channel or subject changed, or the action no longer fits it); it was applied, declined or interrupted but left open. The operator is told when it was interrupted or can no longer be applied |
 | Aether `ask_user` | the asking agent has ended. The current orchestrator's stay, as it is revived when it fails |
 | Deviation approval | its stage has ended |
 | Other question about an item | the item was cancelled after it was asked (requeued or not), or no longer exists. A finished item's stays: the orchestrator can still act on the answer |
 
-A source that cannot be read (GitHub, Aether, a broken repository file) leaves
-its question open until it can. `withdraw_question` (MCP, the orchestrator
-only) closes a question asked with `ask_operator`, by this or an earlier
-orchestrator generation, with the orchestrator's reason. It refuses
-confirmations, gates, `ask_user` and "Reopen it?" questions and questions with
-no recorded asker, so it answers nothing. A "no" (or `/reject <n>`) closes a
+A hard global resume, a correction (`LearningCorrect`) and a memory forget retry
+cannot be read back, so their confirmations are never found in force. A source
+that cannot be read (GitHub, Aether, a broken repository file) leaves its
+question open until it can. `withdraw_question` (MCP, the orchestrator
+only) closes a question asked with `ask_operator` by this orchestrator, or one
+it replaced that Archon still records, with the orchestrator's reason. It refuses
+confirmations, gates, `ask_user` and "Reopen it?" questions and other agents'
+or unrecorded askers', so it answers nothing. A "no" (or `/reject <n>`) closes a
 confirmation however stale it is.
 
 ### 5.3 Spend
@@ -6240,8 +6242,10 @@ before effects so a crash cannot replay. A bare yes/no (`bare_reply`) binds
 to the first operator message since the question, only while exactly one
 confirmation waits, from the same channel (same GitHub thread and login).
 `request_authority` refuses to answer a confirmation. A `no` is taken in any
-state and applies or undoes nothing; a confirmation that is settled closes by
-itself (§5.2) and its state then forbids applying it.
+state, without checking whether the action could still apply (the sender is still
+checked), and applies or undoes nothing; a bare `no` also reaches the only
+confirmation left open that no longer waits. A confirmation that is settled
+closes by itself (§5.2) and its state then forbids applying it.
 
 **Audit and undo.** Each step appends a typed `FeedEntry::Authority
 {evidence, action, result, before, after}`: requested, awaiting operator,

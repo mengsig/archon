@@ -345,6 +345,37 @@ async fn an_appeared_pull_request_s_earlier_request_is_withdrawn_when_it_cannot_
     );
 }
 
+/// A pull request that appeared while this delivery pushed has Archon's earlier
+/// auto-merge on it turned off when even its kept risk cannot be written.
+#[tokio::test]
+async fn an_appeared_pull_request_s_earlier_request_is_withdrawn_when_its_risk_cannot_be_kept() {
+    let (h, gh) = delivering().await;
+    let item = enqueue(&h, "direct", false).await;
+    h.dispatch().await;
+    gh.appear_on_create("Someone else's description of this branch.");
+    gh.auto_merge_on(1, ARCHON_ENABLED_AT);
+    let armed = json!({"level": "low", "enabled_at": ARCHON_ENABLED_AT, "asked_at": null});
+    keep_armed(&h, ARMED_ONE, armed).await;
+    let raised = "ship_raised:https://github.com/o/r/pull/1";
+    h.ctx.store.lock().await.kv_set(raised, "bogus").unwrap();
+    let stage = h.running().await.remove(0);
+    let risk = json!({"risk": {"level": "high", "why": "Changes delivery."}});
+    let outcome = shipped_by(&h, &stage, "Changed it; cargo test passes", risk).await;
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+
+    assert_eq!(gh.auto_merge_enabled_at(1), None);
+    assert_eq!(h.kv(ARMED_ONE).await, None);
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    assert_eq!(
+        gh.count("pr merge"),
+        1,
+        "only the withdrawal: {:?}",
+        gh.calls()
+    );
+}
+
 /// A ship agent's auto-merge, kept at its level, is turned off when its pull
 /// request's risk then cannot be written.
 #[tokio::test]
@@ -386,4 +417,31 @@ async fn a_person_s_request_from_just_before_a_refused_ask_stays_theirs() {
     assert_eq!(gh.count("pr merge"), 1, "{:?}", gh.calls());
     assert_eq!(gh.auto_merge_enabled_at(1), Some(person));
     assert_eq!(h.kv(ARMED_ONE).await, None, "not recorded as Archon's");
+}
+
+/// An ask GitHub refused claims no request even when what GitHub shows after
+/// it cannot be read: a person's later request is never taken for Archon's.
+#[tokio::test]
+async fn a_refused_ask_whose_answer_cannot_be_read_back_leaves_no_claim() {
+    let (h, gh) = delivering().await;
+    let item = enqueue(&h, "direct", true).await;
+    h.dispatch().await;
+    gh.fail_next("pr merge", "Auto merge is not allowed for this repository");
+    gh.fail_view_after_failed_merge("HTTP 502: Bad Gateway");
+    let stage = h.running().await.remove(0);
+    let risk = json!({"risk": {"level": "low", "why": "One docs line."}});
+    let outcome = shipped_by(&h, &stage, "Changed it", risk).await;
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+    succeeded(&h, &item).await;
+    executor::coordination::reconcile(&h.ctx).await.unwrap();
+
+    let calls = gh.calls();
+    assert_eq!(gh.count("pr merge"), 1, "{calls:?}");
+    let readbacks = calls
+        .iter()
+        .filter(|c| c.contains("autoMergeRequest"))
+        .count();
+    assert_eq!(readbacks, 2, "read before the ask and after it: {calls:?}");
+    assert_eq!(h.kv(ARMED_ONE).await, None, "no unread claim stays");
 }

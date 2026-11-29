@@ -3405,7 +3405,7 @@ table and delivers it off every lock:
    so GitHub never merges the new commits under an earlier, lower request.
    One that appears only while the branch is pushed (opened or reopened by
    someone else then) is labelled as an existing pull request: under its
-   lock its risk is kept, an outranked request of Archon's is withdrawn just
+   lock its risk is kept (a failure there counts as one to label it), an outranked request of Archon's is withdrawn just
    after the push, and one Archon holds is withdrawn whatever its level when
    that risk cannot be read or written. Only a description that is exactly
    the text this delivery sent is taken for Archon's, which alone may be cut
@@ -3623,8 +3623,8 @@ keeps the asker's level, when it asked and the `enabledAt` of the request
 GitHub showed just before; GitHub's `autoMergeRequest` is read back right
 after and its `enabledAt` kept, which tells Archon's request from one a
 person turned on, even after turning Archon's off. A request shown before
-the ask is never Archon's unless its record already held it, nor one GitHub
-showed after refusing the ask. An ask that left no request of Archon's on
+the ask is never Archon's unless its record already held it, nor one enabled
+around an ask GitHub refused, even when GitHub cannot be read back after it. An ask that left no request of Archon's on
 (refused, failed, turned off since) drops the record; one whose answer was
 never read (a crash, a lost or ambiguous reply) owns only a request enabled
 since it asked, and while unread it also keeps an earlier
@@ -3638,7 +3638,7 @@ is judged as Archon's ask would be: turned off when the effective level is
 above the agent's own, else recorded at it. When the pull request's risk
 cannot be read or written there, before or after that judgement, that
 request, or one Archon holds, is turned off before the stage fails or waits
-to try again. As `gh` acts as the operator for both, a request is told apart
+to try again, its error saying whether it was turned off. As `gh` acts as the operator for both, a request is told apart
 only by when GitHub enabled it: one a person turns on during the agent's
 stage, or in the seconds Archon's own ask takes, is taken for Archon's. That
 delivery also replaces a lower `risk:` label and keeps the level it will

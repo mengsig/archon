@@ -456,14 +456,22 @@ async fn ask_auto_merge(
         Err(MergeRefusal::Never(_)) => merge_risk::Answer::Refused,
         Err(MergeRefusal::Retry(_)) => merge_risk::Answer::Unknown,
     };
-    match active_auto_merge(ctx, repo, url).await {
-        Ok(active) => {
-            let mut store = ctx.store.lock().await;
+    let shown = active_auto_merge(ctx, repo, url).await;
+    if let Err(error) = &shown {
+        tracing::warn!(%url, %error, "the auto-merge request could not be read back");
+    }
+    let mut store = ctx.store.lock().await;
+    match (answer, shown) {
+        (_, Ok(active)) => {
             merge_risk::settle_ask(&mut store, url, asking, level, (answer, active))
                 .map_err(retry)?;
         }
+        // A refused ask turned nothing on, whatever GitHub shows.
+        (merge_risk::Answer::Refused, Err(_)) => {
+            merge_risk::settle_refused(&mut store, url, asking).map_err(retry)?;
+        }
         // The record stays an unread ask, which Archon still withdraws as its own.
-        Err(error) => tracing::warn!(%url, %error, "the auto-merge request could not be read back"),
+        (_, Err(_)) => {}
     }
     asked
 }

@@ -170,13 +170,16 @@ pub(super) async fn label_opened(
 ) -> Result<String, ArchonError> {
     assert!(!opening.is_empty(), "a pull request is opened with a body");
     let _held = hold(ctx, url).await?;
-    let delivered = labelling.assessment.level;
-    merge_risk::record_raised(&mut *ctx.store.lock().await, url, delivered)?;
-    let prior = Prior {
-        opening: Some(opening.to_owned()),
-        ..Prior::default()
-    };
-    let labelled = label_locked(ctx, repo, item, url, labelling, prior).await;
+    let labelled = async {
+        let delivered = labelling.assessment.level;
+        merge_risk::record_raised(&mut *ctx.store.lock().await, url, delivered)?;
+        let prior = Prior {
+            opening: Some(opening.to_owned()),
+            ..Prior::default()
+        };
+        label_locked(ctx, repo, item, url, labelling, prior).await
+    }
+    .await;
     let Err(error) = labelled else {
         return labelled;
     };
@@ -203,10 +206,7 @@ pub(super) fn with_withdrawal(
         }
     };
     tracing::warn!(%url, %error, %note, "the pull request's risk was not judged");
-    match error {
-        ArchonError::Invalid(why) => ArchonError::Invalid(format!("{why}. For {url}, {note}")),
-        other => other,
-    }
+    error.with_detail(&format!("for {url}, {note}"))
 }
 
 pub(super) async fn label_locked(
@@ -542,6 +542,20 @@ pub(super) fn acceptance_body(body: &str, readiness: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unjudged_error_keeps_its_kind_and_says_what_was_withdrawn() {
+        let url = "https://github.com/o/r/pull/7";
+        let busy = || ArchonError::Unavailable("HTTP 502: Bad Gateway".into());
+        let off = with_withdrawal(url, busy(), Ok(true));
+        assert!(matches!(&off, ArchonError::Unavailable(m) if m.contains("was turned off")));
+        let stuck = with_withdrawal(url, busy(), Err(busy()));
+        assert!(
+            matches!(&stuck, ArchonError::Unavailable(m) if m.contains("could not be turned off"))
+        );
+        let none = with_withdrawal(url, busy(), Ok(false));
+        assert_eq!(none.to_string(), busy().to_string(), "nothing was on");
+    }
 
     #[test]
     fn only_the_exact_opening_text_is_archon_s_to_cut() {

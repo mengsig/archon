@@ -22,6 +22,7 @@ pub const FAKE_LOGIN: &str = "devfake";
 /// `pr view` shows the `view-*` files; a merge at that head marks it merged.
 /// `auto-<n>` holds when pull request n's auto-merge was turned on, while it is;
 /// with `watch`, a `--disable-auto` notes the watched ref's head.
+/// `fail-view-after-merge` fails the `pr view` after a failed `pr merge`.
 /// `appear-on-create` makes the next create find a pull request someone else
 /// opened just before, with that file as its body.
 /// Labels: `labels` lists the repository's, `labels-<n>` and `body-<n>` hold
@@ -35,6 +36,9 @@ failing="$state/fail-$1-$2"
 if [ -f "$failing" ]; then
     cat "$failing" >&2
     rm "$failing"
+    if [ "$1 $2" = "pr merge" ] && [ -f "$state/fail-view-after-merge" ]; then
+        mv "$state/fail-view-after-merge" "$state/fail-pr-view"
+    fi
     exit 1
 fi
 slot() { printf '%s/pr-%s' "$state" "$(printf '%s' "$1" | tr '/' '_')"; }
@@ -272,6 +276,11 @@ impl FakeGh {
     pub fn fail_next(&self, command: &str, stderr: &str) {
         let file = format!("fail-{}", command.replace(' ', "-"));
         std::fs::write(self.state.join(file), stderr).expect("failure");
+    }
+
+    /// Make the `pr view` just after a failed `pr merge` fail, saying `stderr`.
+    pub fn fail_view_after_failed_merge(&self, stderr: &str) {
+        std::fs::write(self.state.join("fail-view-after-merge"), stderr).expect("failure");
     }
 
     /// Make the next `pr edit --body-file` fail, saying `stderr`, while its labels still apply.

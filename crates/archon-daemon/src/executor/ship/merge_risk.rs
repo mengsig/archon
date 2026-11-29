@@ -149,6 +149,15 @@ impl Armed {
         asking
     }
 
+    /// What Archon holds after GitHub refused the ask: the request it confirmed
+    /// before, if any, and no claim on one enabled since.
+    fn refused(self) -> Option<Self> {
+        assert!(self.asked_at.is_some(), "refused after an ask");
+        let held = self.enabled_at.map(|at| Self::confirmed(self.level, at));
+        assert!(held.is_none_or(|held| held.asked_at.is_none() && held.level == self.level));
+        held
+    }
+
     /// What Archon holds once GitHub shows `active` after the ask at `level`
     /// and its `answer`: nothing when no request of its own is on. One GitHub
     /// showed before the ask is never Archon's, nor one it refused to turn on.
@@ -220,6 +229,23 @@ pub(super) fn settle_ask(
         "the pull request lock held the record"
     );
     keep_armed(store, url, asking.settled(level, answer, active))
+}
+
+/// Settle the ask `asking` GitHub refused, unread what it shows now: only a
+/// request Archon's record confirmed before the ask stays Archon's.
+pub(super) fn settle_refused(
+    store: &mut Store,
+    url: &str,
+    asking: Armed,
+) -> Result<(), ArchonError> {
+    assert!(asking.asked_at.is_some(), "an ask is settled");
+    let current = armed(store, url)?;
+    assert_eq!(
+        current,
+        Some(asking),
+        "the pull request lock held the record"
+    );
+    keep_armed(store, url, asking.refused())
 }
 
 /// Keep `level` as the least `url`'s risk is, before a push can land commits
@@ -439,6 +465,8 @@ mod tests {
         assert_eq!(failed, Some(Armed::confirmed(Low, at(10))));
         let again = Armed::asking(Some(asking), High, at(40), None);
         assert_eq!(again.asked_at, Some(at(20)), "the first unread ask counts");
+        assert_eq!(again.refused(), Some(Armed::confirmed(Low, at(10))));
+        assert_eq!(Armed::asking(None, Low, at(20), None).refused(), None);
     }
 
     #[test]

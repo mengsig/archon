@@ -2790,7 +2790,9 @@ Events start the count, but a reviewer's `task.completed` arrives while Aether
 still lists it live and the event after it can be lost, so the sweep counts
 too: each pass for a stage waiting on its lead, and once a minute for every
 other running stage. So a capping fail no event counted still starts the cap,
-and a stop saved but never issued is issued. While trailers are missing,
+and a stop saved but never issued is issued, whether or not the count
+succeeds. A child whose result cannot be read hides no other child's verdict:
+the rest are read and saved, and it is retried. While trailers are missing,
 archond tells the lead which capped IDs have none after which head, and tells
 it again each time that changes, back to an earlier list included. A capped
 stage whose count or handoff fails (git, Aether) for `REVIEW_CAP_WAIT_MINUTES`

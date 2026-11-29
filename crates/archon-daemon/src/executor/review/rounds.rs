@@ -285,8 +285,14 @@ async fn bound_failures(
         Err(error) => error,
     };
     let mut tally = load(ctx, &stage.id).await?;
-    let capped = rounds_of(&tally.fails) >= REVIEW_ROUND_CAP;
-    if !capped || tally.confirmed || tally.stopped.is_some() {
+    if let Some(reason) = tally.stopped {
+        tracing::warn!(stage = %stage.id, %error, "issuing a saved review stop despite a failed count");
+        return Ok(Some(Capped {
+            stage: stage.id.clone(),
+            reason,
+        }));
+    }
+    if rounds_of(&tally.fails) < REVIEW_ROUND_CAP || tally.confirmed {
         return Err(error);
     }
     let now = archon_core::now();
@@ -359,26 +365,47 @@ async fn update_reports(
         .filter(|c| tally.attempt_holds(&c.agent, fresh, trigger.reviewer()))
         .filter(|c| !tally.has_read(&c.agent) || tally.owes_reread(&c.agent))
         .collect();
-    let changed = recovered || !unread.is_empty();
+    let mut changed = recovered;
+    let mut unreadable = None;
     for child in unread {
-        // Unreadable yet: no child is skipped, so the event or settle is retried.
-        let recorded = recorded_in(ctx, stage, tally, beneath).await?;
-        let verdict = verdict_of(ctx, child, &recorded).await?;
-        if let Some(verdict) = &verdict
-            && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
-        {
-            if tally.reports.is_empty() {
-                tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
+        // Read the rest too: one unreadable child must not hide a capping fail.
+        match read_child(ctx, stage, (child, beneath), tally).await {
+            Ok(()) => changed = true,
+            Err(error) if error.is_store() => return Err(error),
+            Err(error) => {
+                unreadable.get_or_insert(error);
             }
-            tally.reports.push(Report::new(child, verdict));
         }
-        tally.record(&child.agent, verdict);
     }
     if changed {
         in_creation_order(&mut tally.fails, beneath, lead);
         reports_in_creation_order(&mut tally.reports, beneath);
         save(ctx, &stage.id, tally).await?;
     }
+    // Still owed: the event or settle is retried.
+    unreadable.map_or(Ok(()), Err)
+}
+
+/// Add settled child `child`'s verdict to `tally`.
+async fn read_child(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (child, beneath): (&Descendant, &[Descendant]),
+    tally: &mut Tally,
+) -> Result<(), ArchonError> {
+    assert_eq!(child.state, DescendantState::Completed);
+    assert!(child.task.is_some(), "a settled child has a result");
+    let recorded = recorded_in(ctx, stage, tally, beneath).await?;
+    let verdict = verdict_of(ctx, child, &recorded).await?;
+    if let Some(verdict) = &verdict
+        && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
+    {
+        if tally.reports.is_empty() {
+            tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
+        }
+        tally.reports.push(Report::new(child, verdict));
+    }
+    tally.record(&child.agent, verdict);
     Ok(())
 }
 
@@ -595,14 +622,11 @@ async fn await_fixes(
 ) -> Result<Prepare, ArchonError> {
     let last = tally.fails.last().expect("the capped failure");
     let records = Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1);
-    let latest = records.blocking_at(&last.head);
-    let owed = Owed {
-        findings: &latest,
-        missing,
-        after: base,
-    };
+    let mut owed = records.blocking_at(&last.head);
+    owed.retain(|(id, _)| missing.iter().any(|m| m == id));
+    assert_eq!(owed.len(), missing.len(), "only a capped blocker is owed");
     let wait = tally.fix_wait.as_ref().expect("joined the cap fix wait");
-    match ask_for_fixes(ctx, stage, lead, workspace, (&owed, wait)).await? {
+    match ask_for_fixes(ctx, stage, lead, workspace, (&owed, base, wait)).await? {
         FixOffer::Unchanged => {}
         FixOffer::Sent(tag) => {
             let wait = tally.fix_wait.as_mut().expect("joined the cap fix wait");
@@ -621,41 +645,21 @@ enum FixOffer {
     Refused(String),
 }
 
-/// What a capped lead still owes: `missing`, the IDs of `findings` that no
-/// commit after `after`, the capped head, counts a `Review-Fix` trailer for.
-struct Owed<'a> {
-    findings: &'a [(&'a str, &'a str)],
-    missing: &'a [String],
-    after: &'a str,
-}
-
-/// Tell `lead` what it still owes, unless the note sent last says the same.
+/// Tell `lead` the blockers in `owed`, which no commit after `after`, the
+/// capped head, counts a trailer for, unless the last note said the same.
 async fn ask_for_fixes(
     ctx: &DaemonContext,
     stage: &StageRun,
     lead: &AetherAgentId,
     workspace: &std::path::Path,
-    (owed, wait): (&Owed<'_>, &FixWait),
+    (owed, after, wait): (&[(&str, &str)], &str, &FixWait),
 ) -> Result<FixOffer, ArchonError> {
-    assert!(workspace.is_absolute() && !owed.after.is_empty());
-    assert!(!owed.missing.is_empty(), "nothing owed asks for nothing");
-    assert!(
-        owed.missing
-            .iter()
-            .all(|id| owed.findings.iter().any(|(f, _)| f == id)),
-        "only a capped blocker's trailer is owed"
-    );
-    let (list, file) = handoff::prepare(owed.findings);
-    // A list too long to inline would be too long as IDs too: its file names them.
-    let named = match &file {
-        Some(_) if owed.missing.len() == owed.findings.len() => {
-            format!("any of those {} IDs", owed.missing.len())
-        }
-        _ => owed.missing.join(", "),
-    };
+    assert!(workspace.is_absolute() && !after.is_empty());
+    assert!(!owed.is_empty(), "nothing owed asks for nothing");
+    let (list, file) = handoff::prepare(owed);
     let note = format!(
-        "The review reached the cap. Wait for existing reviewers and commit fixes for every open blocker below with `Review-Fix: <id>` trailers. No commit after `{}` counts a `Review-Fix` trailer for {} yet: add one per ID; an empty commit will do once a commit after that head changes the code. Archon then sends the confirmation instructions by itself. If {REVIEW_CAP_WAIT_MINUTES} minutes pass with no new commit, no child of yours running and a trailer still missing, Archon ends the stage. If a fix cannot be committed, fail the stage.\n\n{list}",
-        owed.after, named
+        "The review reached the cap. Wait for existing reviewers and commit fixes for every open blocker below with `Review-Fix: <id>` trailers. No commit after `{after}` counts a `Review-Fix` trailer yet for any finding listed below ({} in all): add one per ID; an empty commit will do once a commit after that head changes the code. Archon then sends the confirmation instructions by itself. If {REVIEW_CAP_WAIT_MINUTES} minutes pass with no new commit, no child of yours running and a trailer still missing, Archon ends the stage. If a fix cannot be committed, fail the stage.\n\n{list}",
+        owed.len()
     );
     let tag = handoff::digest(&note);
     if wait.delivered.as_deref() == Some(tag.as_str()) {

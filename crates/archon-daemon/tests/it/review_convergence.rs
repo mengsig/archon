@@ -167,15 +167,14 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
 #[tokio::test]
 async fn a_capped_lead_missing_trailers_is_told_and_then_ended() {
     let review = Loop::at_cap(Fixes::OnlyOne).await;
-    let owed = format!("trailer for {}", review.new_id);
+    let told = review.h.backend.messages().pop().unwrap().1;
     assert!(
-        review
-            .h
-            .backend
-            .messages()
-            .iter()
-            .any(|(_, note)| note.contains(&owed)),
-        "the lead is told which trailer it owes"
+        told.contains("(1 in all)") && told.contains(&format!("- {}: ", review.new_id)),
+        "the lead is told which trailer it owes: {told}"
+    );
+    assert!(
+        !told.contains(&format!("- {}: ", review.first_id)),
+        "{told}"
     );
     review.h.dispatch().await;
     assert_eq!(
@@ -448,12 +447,12 @@ async fn the_lead_is_told_each_time_the_missing_trailers_change() {
         .unwrap()
         .workspace;
     let both = [review.first_id.as_str(), review.new_id.as_str()];
-    let missing = |ids: &[&str]| {
-        format!(
-            "No commit after `{}` counts a `Review-Fix` trailer for {} yet",
-            review.capped_head,
-            ids.join(", ")
-        )
+    let names = |note: &str, owed: &[&str]| {
+        let head = format!("No commit after `{}` counts", review.capped_head);
+        let listed = |id: &&str| note.contains(&format!("- {id}: "));
+        note.contains(&head)
+            && note.contains(&format!("({} in all)", owed.len()))
+            && both.iter().all(|id| listed(id) == owed.contains(id))
     };
     let cap_notes = || {
         let told = review.h.backend.messages().into_iter();
@@ -462,11 +461,7 @@ async fn the_lead_is_told_each_time_the_missing_trailers_change() {
             .collect::<Vec<_>>()
     };
     assert_eq!(cap_notes().len(), 1);
-    assert!(
-        cap_notes()[0].contains(&missing(&both)),
-        "{:?}",
-        cap_notes()
-    );
+    assert!(names(&cap_notes()[0], &both), "{:?}", cap_notes());
 
     let trailer = format!("Review-Fix: {}", review.first_id);
     for round in 0..2 {
@@ -477,7 +472,7 @@ async fn the_lead_is_told_each_time_the_missing_trailers_change() {
         review.h.dispatch().await;
         assert_eq!(cap_notes().len(), 2 + 2 * round, "told once per change");
         let last = cap_notes().pop().unwrap();
-        assert!(last.contains(&missing(&both[1..])), "{last}");
+        assert!(names(&last, &both[1..]), "{last}");
 
         git(&workspace, &["reset", "-q", "--hard", "HEAD~1"]);
         review.h.dispatch().await;
@@ -486,7 +481,7 @@ async fn the_lead_is_told_each_time_the_missing_trailers_change() {
             3 + 2 * round,
             "an earlier set is told again"
         );
-        assert!(cap_notes().pop().unwrap().contains(&missing(&both)));
+        assert!(names(&cap_notes().pop().unwrap(), &both));
     }
 }
 
@@ -537,24 +532,77 @@ async fn a_cap_handoff_that_recovers_forgets_its_failure() {
 }
 
 /// archond died after saving the cap's stop and before stopping the agent:
-/// the sweep stops it rather than leave a lead no note will ever reach.
+/// the sweep stops it, even while a child's result cannot be read.
 #[tokio::test]
 async fn a_saved_stop_that_never_reached_the_stage_is_issued_by_the_sweep() {
-    let review = Loop::at_cap(Fixes::None).await;
-    let mut tally = read_tally(&review.h, &review.lead).await;
-    let kept = tally.as_object_mut().unwrap();
-    for wait in ["fix_wait", "lead_wait", "lead_wait_head"] {
-        kept.remove(wait);
+    for unreadable in [false, true] {
+        let review = Loop::at_cap(Fixes::None).await;
+        if unreadable {
+            never_settling_child(&review.h, &review.lead);
+        }
+        let mut tally = read_tally(&review.h, &review.lead).await;
+        let kept = tally.as_object_mut().unwrap();
+        for wait in ["fix_wait", "lead_wait", "lead_wait_head"] {
+            kept.remove(wait);
+        }
+        tally["stopped"] = json!("ESCALATE: the review reached the cap");
+        write_tally(&review.h, &review.lead, &tally).await;
+
+        review.h.dispatch().await;
+
+        let StageState::Failed { error } = review.stage().await.state else {
+            panic!("the saved stop is issued (unreadable child: {unreadable})");
+        };
+        assert!(error.starts_with("ESCALATE:"), "{error}");
     }
-    tally["stopped"] = json!("ESCALATE: the review reached the cap");
-    write_tally(&review.h, &review.lead, &tally).await;
+}
 
-    review.h.dispatch().await;
+/// A child whose result never comes must not hide the capping fail of a later
+/// reviewer: the cap is counted, and the handoff it blocks ends with the bound.
+#[tokio::test]
+async fn an_unreadable_child_does_not_hide_the_capping_fail() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let mut base = Value::Null;
+    for title in ["first defect", "second defect"] {
+        let head = change(&workspace)["commit"].clone();
+        let blocker = json!([{"title": title, "blocking": true}]);
+        let earlier = (!base.is_null()).then_some(&base);
+        handle(&h, &fail(&h, &lead, &head, earlier, blocker)).await;
+        base = head;
+    }
+    never_settling_child(&h, &lead);
+    let head = change(&workspace)["commit"].clone();
+    let blocker = json!([{"title": "third defect", "blocking": true}]);
+    let third = fail(&h, &lead, &head, Some(&base), blocker);
 
-    let StageState::Failed { error } = review.stage().await.state else {
-        panic!("the saved stop is issued");
+    let blocked = pump::handle_fleet_event(&h.ctx, &third).await;
+
+    assert!(
+        matches!(blocked, Err(ArchonError::Unavailable(_))),
+        "{blocked:?}"
+    );
+    let mut tally = read_tally(&h, &lead).await;
+    assert_eq!(rounds(&tally), 3, "{tally}");
+    assert!(tally["failing_since"].is_string(), "{tally}");
+    let minutes = REVIEW_CAP_WAIT_MINUTES + 1;
+    tally["failing_since"] = json!(archon_core::now() - chrono::Duration::minutes(minutes));
+    write_tally(&h, &lead, &tally).await;
+    h.dispatch().await;
+    let StageState::Failed { error } = stage_of(&h, &lead).await.state else {
+        panic!("a cap that cannot be handed over past the bound ends the stage");
     };
     assert!(error.starts_with("ESCALATE:"), "{error}");
+    assert!(error.contains("has not settled"), "{error}");
+}
+
+/// A child Aether lists as completed whose task never settles.
+fn never_settling_child(h: &Harness, lead: &StageRun) {
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let child = h.backend.delegate_as(parent, REVIEW_MODEL, "worker");
+    h.backend.complete_delegated_unsettled(&child);
 }
 
 fn task_completed(lead: &StageRun, reviewer: &AetherAgentId, verdict: &Value) -> AetherEvent {

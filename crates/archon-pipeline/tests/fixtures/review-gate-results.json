@@ -10,7 +10,7 @@
     {
       "agent": "reviewer-2",
       "result": {
-        "summary": "complete_task\n\nverdict: PASS\nhead: abcdef1"
+        "summary": "complete_task\n\nverdict: PASS\nhead: HEAD"
       },
       "now": "refused"
     },
@@ -31,7 +31,7 @@
     {
       "agent": "reviewer-5",
       "result": {
-        "summary": "VERDICT: PASS\nhead: abcdef1\nThe missing heading remains open.",
+        "summary": "VERDICT: PASS\nhead: abcdef1\nOne blocker remains open.",
         "structured": {
           "verdict": "pass",
           "head": "abcdef1",

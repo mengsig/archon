@@ -3,14 +3,16 @@
 
 use std::path::{Path, PathBuf};
 
+use archon_aether::events::AetherEvent;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::run::{StageOutcome, StageRun, StageState};
+use archon_daemon::pump;
 use serde_json::{Value, json};
 
 use crate::common::Harness;
 use crate::common::delivery::{change, record};
 use crate::executor::adaptive_item;
-use crate::review_rounds::{fail, finish, handle, reporter, retry_on_branch_of};
+use crate::review_rounds::{fail, finish, handle, read_tally, reporter, retry_on_branch_of};
 
 const FIXED: &str = "Verdict: PASS. The blocker was fixed.";
 
@@ -170,4 +172,70 @@ async fn a_same_run_retry_must_resolve_every_handed_on_blocker() {
             _ => assert!(refused.is_some_and(|why| why.contains("it passes but"))),
         }
     }
+}
+
+/// An earlier fail whose result is unreadable holds back the later re-review; once it
+/// settles, one scan reads both, and the later one is judged by the recovered IDs.
+#[tokio::test]
+async fn a_re_review_held_behind_an_unreadable_one_is_read_by_its_recovered_ids() {
+    for passes in [true, false] {
+        let (h, _, lead, workspace) = led().await;
+        let first = change(&workspace);
+        let blocker = json!([{"title": "missing null check", "blocking": true}]);
+        let earlier = fail(&h, &lead, &first["commit"], None, blocker);
+        let earlier_agent = earlier.agent.clone().unwrap();
+        h.backend.unsettle_delegated(&earlier_agent);
+        let second = change(&workspace);
+        let (later, outcome) = re_review(&h, &lead, (&second, &first), &earlier_agent, passes);
+        let blocked = pump::handle_fleet_event(&h.ctx, &later).await;
+        assert!(blocked.is_err(), "{blocked:?}");
+
+        h.backend
+            .complete_delegated_with(&earlier_agent, failed_read(&first));
+        h.backend
+            .complete_delegated_with(later.agent.as_ref().unwrap(), outcome);
+        handle(&h, &later).await;
+
+        let tally = read_tally(&h, &lead).await;
+        assert_eq!(tally["fails"].as_array().unwrap().len(), 1, "{tally}");
+        assert_eq!(tally["reports"][1]["pass"], true, "{tally}");
+        let reviewers = [later.agent.unwrap()];
+        assert_eq!(refusal(&h, &lead, &workspace, &reviewers).await, None);
+    }
+}
+
+/// The earlier reviewer's fail of `first`, as its result reads once it settles.
+fn failed_read(first: &Value) -> StageOutcome {
+    StageOutcome::Completed {
+        summary: "reviewed".into(),
+        structured: Some(json!({"verdict": "fail", "head": first["commit"],
+            "findings": [{"title": "missing null check", "blocking": true}]})),
+    }
+}
+
+/// A re-review resolving `earlier`'s blocker: a pass whose prose names it, or a
+/// fail asking only for a new test, which the gate reads as a pass.
+fn re_review(
+    h: &Harness,
+    lead: &StageRun,
+    (head, base): (&Value, &Value),
+    earlier: &AetherAgentId,
+    passes: bool,
+) -> (AetherEvent, StageOutcome) {
+    let gap = json!({"title": "no test for it", "blocking": true, "category": "test-gap"});
+    let verdict = json!({
+        "verdict": if passes { "pass" } else { "fail" },
+        "head": head["commit"], "base": base["commit"],
+        "findings": if passes { json!([]) } else { json!([gap]) },
+        "resolved_findings": [format!("{earlier}:1")]
+    });
+    let summary = if passes { FIXED } else { "reviewed" };
+    let outcome = StageOutcome::Completed {
+        summary: summary.into(),
+        structured: Some(verdict.clone()),
+    };
+    let event = reporter(h, lead, verdict);
+    let agent = event.agent.as_ref().unwrap();
+    h.backend.complete_delegated_with(agent, outcome.clone());
+    (event, outcome)
 }

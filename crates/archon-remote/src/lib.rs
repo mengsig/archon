@@ -207,7 +207,7 @@ impl Remote {
             listener: None,
             error: None,
         };
-        let sessions = Arc::new(Sessions::new(config.max_connections as usize));
+        let sessions = Arc::new(Sessions::new(config.device_session_limit() as usize));
         let shared = Shared {
             config,
             path,

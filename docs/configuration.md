@@ -770,6 +770,7 @@ landed: that call finishes the promotion, realigning and running the hook.
 address = "127.0.0.1:8378"
 allow_remote = false
 max_connections = 16
+max_http_connections = 128
 ```
 
 The mobile web app's listener ([remote.md](remote.md)). It is off until
@@ -777,13 +778,19 @@ The mobile web app's listener ([remote.md](remote.md)). It is off until
 only say where it binds once on. `address` is `host:port`; a non-loopback
 host is refused unless `allow_remote = true`, and the listener speaks plain
 HTTP either way, so publish it with `tailscale serve` or a TLS proxy.
-`max_connections` (1 to 1024) caps the HTTP connections and WebSocket
-sessions served at once. An idle keep-alive connection gives its slot back
-after 3 seconds, so a tab holds only its WebSocket once loaded. A connection
-beyond the cap is answered `503`: under `/api` and `/ws` with
-`Retry-After: 2`, and the app shows "Can't connect" while it retries; a page
-load with a busy page whose `Retry-After` grows from 2 to at most 30 seconds,
-jittered, before it reloads itself. A change takes effect when archond restarts.
+`max_connections` caps upgraded WebSocket sessions (default 16).
+`max_http_connections` caps HTTP connections, including static files,
+API requests and WebSocket handshakes (default 128 when both keys are
+omitted). An explicit `max_connections` also sets the HTTP cap unless
+`max_http_connections` is set, preserving existing configurations.
+Both keys accept 1 to 1024. Use at least 128 HTTP slots to give a proxied
+page load of about 100 files room for API requests and handshakes.
+
+An idle HTTP keep-alive connection releases its slot after 3 seconds.
+When the HTTP cap is reached, archond answers `503` with `Retry-After: 2`
+for `/api` and `/ws`. A refused page navigation gets a busy page that
+reloads itself after a jittered delay of 2 to 30 seconds. A change takes
+effect when archond restarts.
 
 ## Push notifications
 

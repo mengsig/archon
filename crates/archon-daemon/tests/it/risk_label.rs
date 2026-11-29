@@ -1,8 +1,8 @@
 //! The risk label of every pull request archond delivers (ARCHITECTURE
 //! §8.7): the repository gets the three labels it lacks, the pull request
 //! the level its stages settled on and a "Risk" section at the top of its
-//! body, and the item records the level. Strictly advisory: a label GitHub
-//! refuses is told, and the delivery still succeeds.
+//! body, and the item records the level. It gates only an outranked
+//! auto-merge: a label GitHub refuses is told, and the delivery still succeeds.
 
 use crate::common;
 

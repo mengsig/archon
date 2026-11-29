@@ -77,33 +77,29 @@ pub(super) async fn hold(
     Ok(ctx.coordination.pull_requests.hold(&pr).await)
 }
 
-/// Read both fields before calling any operation that can change them.
+/// Read both fields before calling any operation that can change them. A
+/// failed `gh` keeps the kind `gh` gave it, so a transient one is retried.
 pub(super) async fn read(
     ctx: &DaemonContext,
     repo: &Repo,
     url: &str,
 ) -> Result<Shown, ArchonError> {
     let binary = &ctx.config.github.binary;
-    let unreadable = |why: &str| format!("the pull request {url} could not be read: {why}");
-    let shown = gh::text(binary, repo, &["pr", "view", url, "--json", "labels,body"])
-        .await
-        .map_err(|e| match e {
-            // Kept a `gh` failure, which is retried, so the delivery's labelling still lands.
-            ArchonError::Unavailable(why) => {
-                ArchonError::Unavailable(format!("{why}; {}", unreadable("see above")))
-            }
-            other => ArchonError::Invalid(unreadable(&other.to_string())),
-        })?;
-    serde_json::from_str(&shown).map_err(|e| ArchonError::Invalid(unreadable(&e.to_string())))
+    let shown = gh::text(binary, repo, &["pr", "view", url, "--json", "labels,body"]).await?;
+    serde_json::from_str(&shown)
+        .map_err(|e| ArchonError::Invalid(format!("the pull request {url} could not be read: {e}")))
 }
 
 /// What a pull request carried, and lost, before its branch was advanced.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 pub(super) struct Prior {
     level: Option<RiskLevel>,
     auto_merge_withdrawn: bool,
     /// This delivery opened it, so its text may be cut to fit.
     opened: bool,
+    /// Its labels and body as read under the lock before the push, so
+    /// nothing is read again once the commits are on it.
+    shown: Option<Shown>,
 }
 
 /// Check the existing report under the pull request lock, before an onto
@@ -129,6 +125,7 @@ pub(super) async fn check_existing(
         level: before,
         auto_merge_withdrawn,
         opened: false,
+        shown: Some(shown),
     })
 }
 
@@ -166,11 +163,14 @@ pub(super) async fn label_locked(
     item: Option<&QueueItemId>,
     url: &str,
     mut labelling: Labelling<'_>,
-    prior: Prior,
+    mut prior: Prior,
 ) -> Result<String, ArchonError> {
     assert!(url.starts_with("https://"), "a pull request GitHub listed");
     assert!(!labelling.against.is_empty(), "the diff's base is named");
-    let shown = read(ctx, repo, url).await?;
+    let shown = match prior.shown.take() {
+        Some(shown) => shown,
+        None => read(ctx, repo, url).await?,
+    };
     let body = with_readiness(ctx, item, &shown.body).await?;
     let history = History::read(&body).map_err(ArchonError::Invalid)?;
     let kept = merge_risk::raised(&*ctx.store.lock().await, url)?;
@@ -250,13 +250,13 @@ async fn publish(
     let (mut text, mut full) = render(&format!("`{}` is set.", labels.wanted));
     require_fit(url, &text)?;
     let binary = &ctx.config.github.binary;
-    let labelled = labels.apply(binary, repo, url).await;
+    let labelled = match labels.apply(binary, repo, url).await {
+        Ok(()) => Ok(()),
+        // A lower label left beside the effective one would contradict it.
+        Err(error) if !labels.lower.is_empty() => return Err(error),
+        Err(error) => Err(error.to_string()),
+    };
     if let Err(why) = &labelled {
-        if !labels.lower.is_empty() {
-            return Err(ArchonError::Unavailable(format!(
-                "gh pr edit {url} could not remove lower risk labels: {why}"
-            )));
-        }
         let notice = format!(
             "`{}` could not be set, so set it by hand: {why}",
             labels.wanted
@@ -265,9 +265,7 @@ async fn publish(
         require_fit(url, &text)?;
     }
     if text != shown {
-        write_body(binary, repo, url, &text).await.map_err(|why| {
-            ArchonError::Unavailable(format!("gh pr edit {url} could not write the body: {why}"))
-        })?;
+        write_body(binary, repo, url, &text).await?;
     }
     Ok(Published { labelled, full })
 }
@@ -386,7 +384,8 @@ impl<'a> LabelEdit<'a> {
         }
     }
 
-    async fn apply(&self, binary: &Path, repo: &Repo, url: &str) -> Result<(), String> {
+    /// Set the wanted label and remove the lower ones; a failure keeps the kind `gh` gave it.
+    async fn apply(&self, binary: &Path, repo: &Repo, url: &str) -> Result<(), ArchonError> {
         if self.already_set && self.lower.is_empty() {
             return Ok(());
         }
@@ -398,24 +397,20 @@ impl<'a> LabelEdit<'a> {
         for name in &self.lower {
             args.extend(["--remove-label", name]);
         }
-        gh::text(binary, repo, &args)
-            .await
-            .map(drop)
-            .map_err(|e| e.to_string())
+        gh::text(binary, repo, &args).await.map(drop)
     }
 }
 
 /// Create whichever of the three risk labels the repository lacks.
-async fn ensure_labels(binary: &Path, repo: &Repo) -> Result<(), String> {
+async fn ensure_labels(binary: &Path, repo: &Repo) -> Result<(), ArchonError> {
     let listed = gh::text(
         binary,
         repo,
         &["label", "list", "--json", "name", "--limit", "1000"],
     )
-    .await
-    .map_err(|e| format!("the repository's labels could not be listed: {e}"))?;
+    .await?;
     let names: Vec<Named> = serde_json::from_str(&listed)
-        .map_err(|e| format!("invalid `gh label list` response: {e}"))?;
+        .map_err(|e| ArchonError::Invalid(format!("invalid `gh label list` response: {e}")))?;
     for level in RiskLevel::ALL {
         let label = level.label();
         if names.iter().any(|n| n.name == label) {
@@ -430,36 +425,23 @@ async fn ensure_labels(binary: &Path, repo: &Repo) -> Result<(), String> {
             "--description",
             level.meaning(),
         ];
-        let created = gh::run(binary, repo, &args, None)
-            .await
-            .map_err(|e| e.to_string())?;
+        let created = gh::run(binary, repo, &args, None).await?;
         // Another delivery may have created it meanwhile.
         if !created.ok && !created.detail().to_lowercase().contains("already exists") {
-            return Err(format!(
-                "the label `{label}` could not be created: {}",
-                created.detail()
-            ));
+            return Err(gh::failed(&created, &format!("gh label create {label}")));
         }
     }
     Ok(())
 }
 
-async fn write_body(binary: &Path, repo: &Repo, url: &str, body: &str) -> Result<(), String> {
+/// Write `body` over the pull request's; a failure keeps the kind `gh` gave it.
+async fn write_body(binary: &Path, repo: &Repo, url: &str, body: &str) -> Result<(), ArchonError> {
     assert!(!body.trim().is_empty(), "a body with Archon's sections");
     assert!(url.starts_with("https://"), "a pull request GitHub listed");
-    if body.chars().count() > MAX_BODY_CHARS {
-        return Err(format!(
-            "with it the body would pass GitHub's {MAX_BODY_CHARS} characters"
-        ));
-    }
+    require_fit(url, body)?;
     let args = ["pr", "edit", url, "--body-file", "-"];
-    let ran = gh::run(binary, repo, &args, Some(body))
-        .await
-        .map_err(|e| e.to_string())?;
-    match ran.ok {
-        true => Ok(()),
-        false => Err(ran.detail()),
-    }
+    let ran = gh::run(binary, repo, &args, Some(body)).await?;
+    gh::succeeded(ran, &format!("gh pr edit {url} --body-file -")).map(drop)
 }
 
 /// Keep `level` on the item, for `get_item` and `list_queue` to show.

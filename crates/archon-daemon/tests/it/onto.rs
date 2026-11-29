@@ -28,7 +28,8 @@ use serde_json::{Value, json};
 /// `origin` holds for `feature` once `origin` names that repository;
 /// `pr list --head <branch>` lists `branch-<branch>.json`, else none;
 /// `repo view <owner/name>` grants the permission in
-/// `permission-<owner>_<name>`, else WRITE. Edits persist in the PR's JSON.
+/// `permission-<owner>_<name>`, else WRITE. Edits persist in the PR's JSON;
+/// `fail-next-body-edit` refuses the next body edit before applying it.
 const GH: &str = r#"#!/bin/sh
 state="$(dirname "$0")/gh-onto"
 printf '%s\n' "$*" >> "$state/calls"
@@ -88,6 +89,11 @@ if body_edit and pause.exists():
         if time.monotonic() >= deadline:
             sys.exit("timed out waiting to resume the body edit")
         time.sleep(0.01)
+
+refused = state / "fail-next-body-edit"
+if body_edit and refused.exists():
+    refused.unlink()
+    sys.exit("HTTP 502: Bad Gateway")
 
 pr = json.loads(shown.read_bytes())
 if command == "merge" and args == ["--disable-auto"]:
@@ -992,20 +998,44 @@ async fn an_onto_delivery_retry_after_an_applied_body_edit_keeps_one_report() {
     );
 }
 
-/// GitHub failing to show the metadata just after the push is retried, and
-/// the raised level is kept meanwhile, so nothing merges under the old label.
+/// The labels and body are read once, before the push: a read GitHub would
+/// fail after it never leaves the new commits under the old, lower label.
 #[tokio::test]
-async fn a_transient_read_after_the_push_is_retried_and_the_raised_risk_holds() {
-    let (mut h, gh, head) = setup().await;
-    let low = "<!-- archon-risk -->\n## Risk: low\n\nEarlier.\n<!-- /archon-risk -->";
+async fn the_metadata_is_read_once_before_the_push() {
+    let (h, gh, head) = setup().await;
     gh.show(
         100,
         &head,
-        json!({"labels": [{"name": "risk: low"}], "body": low}),
+        json!({"labels": [{"name": "risk: low"}], "body": LOW_BODY}),
+    );
+    gh.follow_origin(&origin_of(&h));
+    std::fs::write(gh.state.join("fail-metadata-read"), "2").unwrap();
+    let item = enqueue_direct_onto(&h, "change authorization").await;
+    h.dispatch().await;
+    settle_item(&h, &item, |tree| {
+        with_report(change(tree), RiskLevel::High, HIGH_SUMMARY, HIGH_EVIDENCE)
+    })
+    .await;
+
+    assert_shipped_high(&h, &item).await;
+    let reads = std::fs::read_to_string(gh.state.join("metadata-reads")).unwrap();
+    assert_eq!(reads, "x", "one read, before the push");
+    assert_raised_from_low(&gh.pull_request(100));
+}
+
+/// A body edit GitHub refuses for the moment after the push is retried: the
+/// raised label is already set and the raised level kept meanwhile.
+#[tokio::test]
+async fn a_transient_body_edit_after_the_push_is_retried_and_the_raised_risk_holds() {
+    let (mut h, gh, head) = setup().await;
+    gh.show(
+        100,
+        &head,
+        json!({"labels": [{"name": "risk: low"}], "body": LOW_BODY}),
     );
     let origin = origin_of(&h);
     gh.follow_origin(&origin);
-    std::fs::write(gh.state.join("fail-metadata-read"), "2").unwrap();
+    std::fs::write(gh.state.join("fail-next-body-edit"), "").unwrap();
     let item = enqueue_direct_onto(&h, "change authorization").await;
     h.dispatch().await;
     settle_item(&h, &item, |tree| {
@@ -1018,15 +1048,20 @@ async fn a_transient_read_after_the_push_is_retried_and_the_raised_risk_holds() 
     assert_ne!(pushed(&origin, "feature"), Some(head), "the push happened");
     let raised = h.kv("ship_raised:https://github.com/o/r/pull/100").await;
     assert_eq!(raised.as_deref(), Some("high"));
-    assert_eq!(
-        gh.pull_request(100)["labels"],
-        json!([{"name": "risk: low"}])
-    );
+    let pr = gh.pull_request(100);
+    assert_eq!(pr["labels"], json!([{"name": "risk: high"}]), "{pr}");
+    assert_eq!(pr["body"], LOW_BODY, "the refused edit wrote nothing");
 
     retry_due(&mut h, &item).await;
 
     assert_shipped_high(&h, &item).await;
-    let pr = gh.pull_request(100);
+    assert_raised_from_low(&gh.pull_request(100));
+}
+
+const LOW_BODY: &str = "<!-- archon-risk -->\n## Risk: low\n\nEarlier.\n<!-- /archon-risk -->";
+
+/// The pull request that read low reads high, keeping what it said before.
+fn assert_raised_from_low(pr: &Value) {
     assert_eq!(pr["labels"], json!([{"name": "risk: high"}]), "{pr}");
     let body = pr["body"].as_str().unwrap();
     assert!(

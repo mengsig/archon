@@ -1,0 +1,16 @@
+{
+  "reviewers": [
+    {
+      "agent": "reviewer-1",
+      "result": {
+        "summary": "{\"summary\":\"Checked the heading.\",\"structured\":{\"verdict\":\"pass\",\"head\":\"abcdef1\",\"base\":\"1234567\",\"findings\":[]}}"
+      }
+    },
+    {
+      "agent": "reviewer-2",
+      "result": {
+        "summary": "{\n  \"summary\": \"Checked the heading.\",\n  \"structured\": {\n    \"verdict\": \"pass\",\n    \"head\": \"abcd123\",\n    \"base\": \"1234567\",\n    \"findings\": []\n  }\n}"
+      }
+    }
+  ]
+}

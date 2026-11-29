@@ -18,8 +18,9 @@ pub struct SmokeArgs {
     /// Admission stop and final cost check; an in-flight trial may overshoot.
     #[arg(long, default_value_t = smoke::DEFAULT_MAX_USD)]
     max_usd: f64,
-    #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/results-smoke/baseline.json"))]
-    baseline: PathBuf,
+    /// Baseline JSON (defaults to smoke-baseline.json in the suite).
+    #[arg(long)]
+    baseline: Option<PathBuf>,
     /// Run without a baseline and write candidate-baseline.json for review.
     #[arg(long, conflicts_with = "check_results")]
     bootstrap: bool,
@@ -28,8 +29,9 @@ pub struct SmokeArgs {
     check_results: Option<PathBuf>,
     #[arg(long)]
     dry_run: bool,
-    #[arg(long, default_value_os_t = plan::default_results_dir())]
-    results_dir: PathBuf,
+    /// Report output directory (defaults to the local benchmark data directory).
+    #[arg(long)]
+    results_dir: Option<PathBuf>,
     #[arg(long, default_value = "archon")]
     archon_bin: PathBuf,
     /// Required for a live run; must point to a private benchmark daemon.
@@ -38,18 +40,24 @@ pub struct SmokeArgs {
 }
 
 pub async fn run(tasks_root: &Path, args: SmokeArgs) -> anyhow::Result<()> {
+    let tasks = smoke::load_tasks(tasks_root)?;
     if args.dry_run {
-        super::run(tasks_root, into_run_args(args)).await?;
+        super::run(tasks_root, into_run_args(args, tasks)).await?;
         return Ok(());
     }
     if args.bootstrap {
-        let dir = super::run(tasks_root, into_run_args(args))
+        let dir = super::run(tasks_root, into_run_args(args, tasks.clone()))
             .await?
             .context("bootstrap did not produce a results directory")?;
-        smoke::write_candidate(&dir)?;
+        smoke::write_candidate(&dir, &tasks)?;
         return Ok(());
     }
-    let baseline = smoke::Baseline::load(&args.baseline)?;
+    let default_baseline = tasks_root.join("smoke-baseline.json");
+    let baseline = smoke::Baseline::load(args.baseline.as_deref().unwrap_or(&default_baseline))?;
+    ensure!(
+        baseline.tasks == tasks,
+        "baseline differs from the smoke roster"
+    );
     if let Some(dir) = &args.check_results {
         super::render(dir, false)?;
         smoke::check_directory(dir, &baseline, args.max_usd)?;
@@ -68,7 +76,7 @@ pub async fn run(tasks_root: &Path, args: SmokeArgs) -> anyhow::Result<()> {
         "smoke cost cap exceeds baseline cap"
     );
     let max_usd = args.max_usd;
-    let dir = super::run(tasks_root, into_run_args(args))
+    let dir = super::run(tasks_root, into_run_args(args, tasks))
         .await?
         .context("smoke did not produce a results directory")?;
     smoke::check_directory(&dir, &baseline, max_usd)?;
@@ -145,10 +153,11 @@ fn validate_socket_paths(aether: &Path, archon: &Path, sandbox: &Path) -> anyhow
     Ok(())
 }
 
-fn into_run_args(args: SmokeArgs) -> RunArgs {
+fn into_run_args(args: SmokeArgs, tasks: Vec<String>) -> RunArgs {
+    let max_trials = tasks.len() * smoke::ARMS.len();
     RunArgs {
         arms: smoke::ARMS.to_vec(),
-        only: smoke::TASKS.iter().map(|s| (*s).to_owned()).collect(),
+        only: tasks,
         trials: 1,
         parallel: 1,
         model: args.model,
@@ -158,7 +167,7 @@ fn into_run_args(args: SmokeArgs) -> RunArgs {
         codex_model: None,
         effort: args.effort,
         max_usd: args.max_usd,
-        max_trials: smoke::TASKS.len() * smoke::ARMS.len(),
+        max_trials,
         timeout_factor: 1.0,
         price: Vec::new(),
         dry_run: args.dry_run,
@@ -185,17 +194,15 @@ mod tests {
         let crate::BenchCommand::Smoke(args) = cli.command else {
             panic!("parsed another command");
         };
-        let run = into_run_args(*args);
-        assert_eq!(run.only, smoke::TASKS);
+        let tasks = ["alpha", "bravo", "charlie", "delta"].map(str::to_owned);
+        let run = into_run_args(*args, tasks.to_vec());
+        assert_eq!(run.only, tasks);
         assert_eq!(run.arms, [Arm::Archon, Arm::Aether]);
         assert_eq!((run.trials, run.parallel, run.max_trials), (1, 1, 8));
         assert_eq!(run.max_usd, 7.0);
         assert_eq!(run.model.to_string(), "claude-code/claude-haiku-5-5");
         assert_eq!(run.effort, Effort::Medium);
-        assert!(
-            crate::Cli::try_parse_from(["archon-bench", "smoke", "--only", "fix-off-by-one"])
-                .is_err()
-        );
+        assert!(crate::Cli::try_parse_from(["archon-bench", "smoke", "--only", "alpha"]).is_err());
     }
 
     #[test]
@@ -212,8 +219,11 @@ mod tests {
         let crate::BenchCommand::Smoke(args) = cli.command else {
             panic!("parsed another command");
         };
-        assert_eq!(args.baseline, Path::new("luna.json"));
-        assert_eq!(into_run_args(*args).model.to_string(), "codex/gpt-6-luna");
+        assert_eq!(args.baseline.as_deref(), Some(Path::new("luna.json")));
+        assert_eq!(
+            into_run_args(*args, Vec::new()).model.to_string(),
+            "codex/gpt-6-luna"
+        );
     }
 
     #[test]

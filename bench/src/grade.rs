@@ -214,12 +214,8 @@ pub fn parse_score(stdout: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task::tests::sample_task;
     use crate::workspace::tests::scratch;
-
-    fn bundled(id: &str) -> BenchTask {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tasks");
-        BenchTask::load(&root.join(id)).unwrap()
-    }
 
     #[test]
     fn scores_come_from_the_last_json_line_only() {
@@ -231,22 +227,22 @@ mod tests {
 
     #[test]
     fn grader_command_exports_every_result_path() {
-        let task = bundled("fix-off-by-one");
+        let task = sample_task("sample-note");
         let layout = TrialLayout::new("/w/ws".into(), "/w/g".into(), "/r/logs".into());
         let spec = grader_command(&task, &layout, "codex");
-        assert_eq!(spec.cwd, Path::new("/w/g/fix-off-by-one"));
+        assert_eq!(spec.cwd, Path::new("/w/g/sample-note"));
         let env: BTreeMap<_, _> = spec.env.iter().cloned().collect();
-        assert_eq!(env["BENCH_RESULT_FIX_OFF_BY_ONE"], "/w/g/fix-off-by-one");
+        assert_eq!(env["BENCH_RESULT_SAMPLE_NOTE"], "/w/g/sample-note");
         assert_eq!(env["BENCH_ANSWER"], "/r/logs/answer.txt");
         assert_eq!(env["GIT_CEILING_DIRECTORIES"], "/w/g");
         assert_eq!(env["BENCH_ARM"], "codex");
-        assert!(spec.args[0].ends_with("fix-off-by-one/grade.sh"));
+        assert!(spec.args[0].ends_with("sample-note/grade.sh"));
     }
 
     #[tokio::test]
     async fn grading_uses_a_throwaway_copy_and_keeps_the_patch() {
         let tmp = scratch();
-        let task = bundled("fix-off-by-one");
+        let task = sample_task("sample-note");
         let layout = TrialLayout::under(&tmp.path().join("t"));
         workspace::prepare(&task, &layout).unwrap();
         let repo = layout.agent_cwd(&task);
@@ -255,7 +251,7 @@ mod tests {
         let graded = grade(&task, &layout, "claude", &ResultSource::Workspace)
             .await
             .unwrap();
-        assert!(!graded.success, "the untouched bug still fails");
+        assert!(!graded.success, "the unedited fixture still fails");
         assert!(
             !layout.grade.exists(),
             "hidden tests are gone with the copy"
@@ -268,7 +264,7 @@ mod tests {
                 "{name:?} leaked into the workspace"
             );
         }
-        let patch = layout.logs.join("fix-off-by-one.result.patch");
+        let patch = layout.logs.join("sample-note.result.patch");
         let patch = std::fs::read_to_string(patch).unwrap();
         assert!(patch.contains("+agent work"), "{patch}");
     }
@@ -276,7 +272,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_grading_keeps_its_own_logs_beside_the_verdicts() {
         let tmp = scratch();
-        let task = bundled("fix-off-by-one");
+        let task = sample_task("sample-note");
         let layout = TrialLayout::under(&tmp.path().join("t"));
         workspace::prepare(&task, &layout).unwrap();
         let repo = layout.agent_cwd(&task);
@@ -302,34 +298,33 @@ mod tests {
                 dir.display()
             );
         }
-        let first = std::fs::read_to_string(logs.join("fix-off-by-one.result.patch")).unwrap();
-        let second =
-            std::fs::read_to_string(late_logs.join("fix-off-by-one.result.patch")).unwrap();
+        let first = std::fs::read_to_string(logs.join("sample-note.result.patch")).unwrap();
+        let second = std::fs::read_to_string(late_logs.join("sample-note.result.patch")).unwrap();
         assert!(!first.contains("late.txt") && second.contains("+committed late"));
     }
 
     #[test]
     fn archon_branches_are_merged_onto_the_base() {
         let tmp = scratch();
-        let task = bundled("fix-off-by-one");
+        let task = sample_task("sample-note");
         let layout = TrialLayout::under(&tmp.path().join("t"));
         workspace::prepare(&task, &layout).unwrap();
         let repo = layout.agent_cwd(&task);
         for (branch, file) in [("archon/a", "a.txt"), ("archon/b", "b.txt")] {
             workspace::git(&repo, &["checkout", "-q", "-b", branch, BASE_TAG]).unwrap();
             std::fs::write(repo.join(file), branch).unwrap();
-            std::fs::write(repo.join("window.py"), branch).unwrap();
+            std::fs::write(repo.join("message.txt"), branch).unwrap();
             workspace::git(&repo, &["add", "-A"]).unwrap();
             workspace::git(&repo, &["commit", "-q", "-m", branch]).unwrap();
         }
         // Uncommitted work never reaches the archon result.
         std::fs::write(repo.join("stray.txt"), "x").unwrap();
         let branches = BTreeMap::from([(
-            "fix-off-by-one".to_owned(),
+            "sample-note".to_owned(),
             vec!["archon/a".to_owned(), "archon/b".to_owned()],
         )]);
         let note = assemble(&task, &layout, &ResultSource::Branches(branches)).unwrap();
-        let graded = layout.grade.join("fix-off-by-one");
+        let graded = layout.grade.join("sample-note");
         assert!(graded.join("a.txt").is_file());
         assert!(
             !graded.join("b.txt").exists(),
@@ -343,7 +338,7 @@ mod tests {
     #[tokio::test]
     async fn branches_can_be_graded_twice_in_one_trial() {
         let tmp = scratch();
-        let task = bundled("fix-off-by-one");
+        let task = sample_task("sample-note");
         let layout = TrialLayout::under(&tmp.path().join("t"));
         workspace::prepare(&task, &layout).unwrap();
         let repo = layout.agent_cwd(&task);
@@ -353,7 +348,7 @@ mod tests {
         workspace::git(&repo, &["commit", "-q", "-m", "a"]).unwrap();
         std::fs::write(layout.answer_file(), "").unwrap();
         let source = ResultSource::Branches(BTreeMap::from([(
-            "fix-off-by-one".to_owned(),
+            "sample-note".to_owned(),
             vec!["archon/a".to_owned()],
         )]));
         let verdict = grade(&task, &layout, "archon", &source).await.unwrap();

@@ -157,7 +157,7 @@ mod tests {
     fn work_dirs_inside_protected_roots_or_temp_are_refused() {
         let tmp = scratch();
         let checkout = tmp.path().join("archon");
-        std::fs::create_dir_all(checkout.join("bench/tasks")).unwrap();
+        std::fs::create_dir_all(checkout.join("bench")).unwrap();
         let protected = Protected::new(&[&checkout]).unwrap();
         let inside = checkout.join("bench/.work");
         let error = protected.check_work_dir(&inside).unwrap_err().to_string();

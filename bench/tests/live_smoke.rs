@@ -1,4 +1,4 @@
-//! One paid trial end to end: `fix-off-by-one` on the claude arm, graded.
+//! One paid trial end to end: the neutral fixture on the claude arm, graded.
 //! Run with `ARCHON_LIVE=1 cargo test -p archon-bench --test live_smoke -- --ignored`.
 
 use std::path::Path;
@@ -14,13 +14,14 @@ use archon_core::model::{Effort, ModelRef};
 
 #[tokio::test]
 #[ignore = "spends real money; set ARCHON_LIVE=1 and pass --ignored"]
-async fn claude_arm_solves_and_is_graded_on_fix_off_by_one() {
+async fn claude_arm_runs_and_is_graded_on_the_neutral_fixture() {
     if std::env::var_os("ARCHON_LIVE").is_none_or(|v| v != "1") {
         eprintln!("ARCHON_LIVE != 1: skipping the paid smoke test");
         return;
     }
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let task = BenchTask::load(&manifest.join("tasks/fix-off-by-one")).unwrap();
+    let suite = manifest.join("tests/fixtures/suite");
+    let task = BenchTask::load(&suite.join("sample-note")).unwrap();
     let logs_root = manifest.join(".work");
     std::fs::create_dir_all(&logs_root).unwrap();
     let root = tempfile::Builder::new()
@@ -28,7 +29,7 @@ async fn claude_arm_solves_and_is_graded_on_fix_off_by_one() {
         .tempdir_in(&logs_root)
         .unwrap()
         .keep();
-    let protected = Protected::for_run(&manifest.join("tasks"), &root).unwrap();
+    let protected = Protected::for_run(&suite, &root).unwrap();
     let run_dir = plan::default_work_dir()
         .unwrap()
         .join(workspace::unguessable_name().unwrap());

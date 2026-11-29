@@ -5373,23 +5373,24 @@ pub enum LavishFeedback { Prompts { raw: String, prompts: Vec<String> }, Ended {
 
 ## 15. Benchmarks
 
-`bench/` is the `archon-bench` crate plus task data.
+`bench/` is the `archon-bench` crate, including the runner, shared grader
+helpers and synthetic fixtures. Bench runners pass the external task
+directory with `--tasks`. It has the following layout:
 
 ```
-bench/
-  Cargo.toml                   # archon-bench (bin)
-  src/                         # runner, arms, graders, report
-  tasks/<task-id>/
+<external tasks directory>/
+  <task-id>/
     task.toml                  # id, title, prompt, timeout_minutes, pipeline, tags
     fixture/                   # initial repository contents (git init'd per trial)
-    hidden/                    # hidden tests, copied into the grading copy only
-    reference.patch|.answer    # the reference solution (`archon-bench verify`)
+    hidden/                    # hidden tests for the grading copy
+    reference.patch|.answer    # reference input for verify
     rubric.json                # answer tasks: proximity keyword groups
-    grade.sh                   # run on the grading copy; exit 0 = pass; optional JSON on stdout
-  graders/                     # expect_tests.py (runner summaries), rubric.py
-  results/                     # gitignored: <stamp>/results.jsonl, summary.md, report.html, trials/*/logs
-  .work/                       # gitignored: scratch for the crate's own tests only
+    grade.sh                   # exit 0 = pass; optional JSON on stdout
 ```
+
+Saved results default to `$XDG_DATA_HOME/archon-bench/results` or
+`~/.local/share/archon-bench/results`. See the
+[benchmark guide](../bench/README.md) for usage.
 
 Arms. The model is fixed per run with `--model`, and effort with `--effort`:
 
@@ -5447,11 +5448,6 @@ wall time excludes daemon start-up and the quiet window that detects the
 end. With `--lavish`, the HTML report is published.
 Trials run sequentially by default. `--parallel N` is capped by the machine.
 
-The v1 suite has at least 6 tasks: bug fix with failing test, feature with
-spec tests, multi-file refactor keeping tests green, multi-repo change (two
-fixtures, API and client), a question-only task (`ask` arm grading by keyword
-rubric), and a review task (seeded bug must be reported).
-
 The SWE family (`archon-bench swe`, `bench/src/swe/`) adds no task of its
 own. It runs Aether's shared `swe-v1` set through Aether's runner, which
 owns the instances, the sealed holdout, the labelled image cache and the
@@ -5464,7 +5460,7 @@ prints the estimate and the noise bound, drives Aether's
 aggregate and gates the release with an exact one-sided paired test per
 model and split. On the holdout it discards the runner's output and Aether's
 own gate reasons, and keeps only the validated totals. See
-`bench/results-swe/README.md`.
+`bench/SWE.md`.
 
 ## 16. Failure modes and recovery
 

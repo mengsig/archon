@@ -20,7 +20,7 @@ pub enum SweCommand {
     Gate(GateArgs),
     /// Rank the release-check records and name the best recent release for the old arm.
     BestRelease {
-        #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/results-swe/release-records.json"))]
+        #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/swe-release-records.json"))]
         records: PathBuf,
     },
     /// Check downloaded release assets against the release's SHA256SUMS.
@@ -100,8 +100,9 @@ pub struct RunArgs {
     estimate_from: Option<PathBuf>,
     #[arg(long)]
     work_dir: Option<PathBuf>,
-    #[arg(long, default_value_os_t = plan::default_results_dir())]
-    results_dir: PathBuf,
+    /// Report output directory (defaults to the local benchmark data directory).
+    #[arg(long)]
+    results_dir: Option<PathBuf>,
     /// Print the plan only.
     #[arg(long)]
     dry_run: bool,
@@ -150,7 +151,11 @@ fn run_split(args: &RunArgs) -> anyhow::Result<()> {
         Some(dir) => dir.clone(),
         None => plan::default_work_dir()?,
     };
-    for path in [&args.aether_checkout, &work_dir, &args.results_dir] {
+    let results_dir = match &args.results_dir {
+        Some(dir) => dir.clone(),
+        None => plan::default_results_dir()?,
+    };
+    for path in [&args.aether_checkout, &work_dir, &results_dir] {
         sealed::refuse_inside_store(path)?;
     }
     let arms = arm_set(args)?;
@@ -171,7 +176,7 @@ fn run_split(args: &RunArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     // Made before the run, so an unwritable results directory costs no trials.
-    let dir = args.results_dir.join(format!(
+    let dir = results_dir.join(format!(
         "swe-{split}-{}",
         archon_core::now().format("%Y%m%dT%H%M%SZ")
     ));

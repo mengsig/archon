@@ -4,7 +4,7 @@
 //!
 //! Aether's runner owns the set, its sealed holdout, the instance images and
 //! the grading; archon-bench chooses the arms, prints the estimate, reads the
-//! runner's aggregates and renders the gate (see `bench/results-swe/README.md`).
+//! runner's aggregates and renders the gate (see `bench/SWE.md`).
 
 pub mod aggregate;
 pub mod arms;

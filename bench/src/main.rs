@@ -1,11 +1,11 @@
 //! `archon-bench`: compare Archon, plain Aether, `claude -p` and
 //! `codex exec` on a fixed task suite (ARCHITECTURE §15). Trial workspaces
 //! live outside the checkout (`~/.local/share/archon-bench/work/` by
-//! default), results under `bench/results/<stamp>/`.
+//! default), alongside the saved results.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 use archon_bench::arms::{ArmSettings, PrivateSockets};
 use archon_bench::isolation::Protected;
 use archon_bench::metrics::Arm;
@@ -28,9 +28,9 @@ mod swe_cli;
     about = "Archon vs plain Aether vs claude -p vs codex exec"
 )]
 struct Cli {
-    /// Task suite root.
-    #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/tasks"))]
-    tasks: PathBuf,
+    /// External task suite directory (required for list, run, smoke and verify).
+    #[arg(long)]
+    tasks: Option<PathBuf>,
     #[command(subcommand)]
     command: BenchCommand,
 }
@@ -120,8 +120,9 @@ struct RunArgs {
     /// Keep trial workspaces after grading instead of deleting them.
     #[arg(long)]
     keep_workspaces: bool,
-    #[arg(long, default_value_os_t = plan::default_results_dir())]
-    results_dir: PathBuf,
+    /// Report output directory (defaults to the local benchmark data directory).
+    #[arg(long)]
+    results_dir: Option<PathBuf>,
     #[arg(long, default_value = "claude")]
     claude_bin: PathBuf,
     #[arg(long, default_value = "codex")]
@@ -136,9 +137,10 @@ struct RunArgs {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let tasks = || suite_path(cli.tasks.as_deref());
     match cli.command {
         BenchCommand::List => {
-            for task in BenchTask::load_all(&cli.tasks)? {
+            for task in BenchTask::load_all(&tasks()?)? {
                 let kind = if task.is_multi_repo() {
                     "multi-repo"
                 } else {
@@ -151,18 +153,35 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        BenchCommand::Run(args) => run(&cli.tasks, *args).await.map(|_| ()),
-        BenchCommand::Smoke(args) => smoke_cli::run(&cli.tasks, *args).await,
+        BenchCommand::Run(args) => run(&tasks()?, *args).await.map(|_| ()),
+        BenchCommand::Smoke(args) => smoke_cli::run(&tasks()?, *args).await,
         BenchCommand::Swe(command) => swe_cli::run(command),
         BenchCommand::Report { results, lavish } => render(&results, lavish),
-        BenchCommand::Verify { only } => verify_all(&cli.tasks, &only).await,
+        BenchCommand::Verify { only } => verify_all(&tasks()?, &only).await,
     }
 }
 
+fn suite_path(path: Option<&Path>) -> anyhow::Result<PathBuf> {
+    let path = path.context("set --tasks <directory> to the external benchmark suite")?;
+    let resolved = path
+        .canonicalize()
+        .with_context(|| format!("cannot open --tasks directory {}", path.display()))?;
+    ensure!(
+        resolved.is_dir(),
+        "--tasks must point to a suite directory, got {}",
+        path.display()
+    );
+    Ok(resolved)
+}
+
 async fn run(tasks_root: &Path, args: RunArgs) -> anyhow::Result<Option<PathBuf>> {
-    let sockets = private_sockets(&args)?;
     let tasks = BenchTask::select(BenchTask::load_all(tasks_root)?, &args.only)?;
-    let protected = Protected::for_run(tasks_root, &args.results_dir)?;
+    let sockets = private_sockets(&args)?;
+    let results_dir = match args.results_dir {
+        Some(ref dir) => dir.clone(),
+        None => plan::default_results_dir()?,
+    };
+    let protected = Protected::for_run(tasks_root, &results_dir)?;
     let work_dir = match &args.work_dir {
         Some(dir) => dir.clone(),
         None => plan::default_work_dir()?,
@@ -179,7 +198,7 @@ async fn run(tasks_root: &Path, args: RunArgs) -> anyhow::Result<Option<PathBuf>
         max_trials: args.max_trials,
         timeout_factor: args.timeout_factor,
         work_dir,
-        results_dir: args.results_dir.clone(),
+        results_dir,
         stamp: archon_core::now().format("%Y%m%dT%H%M%SZ").to_string(),
         keep_workspaces: args.keep_workspaces,
     };

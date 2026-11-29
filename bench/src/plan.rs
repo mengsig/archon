@@ -310,10 +310,24 @@ fn describe_archon(input: &TrialInput<'_>) -> anyhow::Result<Vec<String>> {
 /// outside the checkout, so agents cannot walk up to the task suite, and
 /// off the small shared /tmp.
 pub fn default_work_dir() -> anyhow::Result<PathBuf> {
-    work_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+    bench_dir("work")
 }
 
-fn work_dir_from(
+/// Saved trial reports and logs also live outside the checkout by default.
+pub fn default_results_dir() -> anyhow::Result<PathBuf> {
+    bench_dir("results")
+}
+
+fn bench_dir(name: &str) -> anyhow::Result<PathBuf> {
+    bench_dir_from(
+        name,
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn bench_dir_from(
+    name: &str,
     xdg_data_home: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
 ) -> anyhow::Result<PathBuf> {
@@ -324,14 +338,12 @@ fn work_dir_from(
     let data_home = xdg_data_home
         .and_then(absolute)
         .or_else(|| home.and_then(absolute).map(|h| h.join(".local/share")))
-        .context("neither XDG_DATA_HOME nor HOME is an absolute path; pass --work-dir")?;
-    let dir = data_home.join("archon-bench").join("work");
+        .with_context(|| {
+            format!("neither XDG_DATA_HOME nor HOME is an absolute path; pass --{name}-dir")
+        })?;
+    let dir = data_home.join("archon-bench").join(name);
     assert!(dir.is_absolute(), "only absolute candidates are accepted");
     Ok(dir)
-}
-
-pub fn default_results_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("results")
 }
 
 #[cfg(test)]

@@ -1,0 +1,28 @@
+{
+  "reviewers": [
+    {
+      "agent": "reviewer-1",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"abcdef1\",\"base\":\"1234567\",\"findings\":[]}"
+      }
+    },
+    {
+      "agent": "reviewer-2",
+      "result": {
+        "summary": "{\"verdict\":\"fail\",\"head\":\"abcdef1\",\"base\":\"1234567\",\"findings\":[{\"title\":\"Wrong heading\",\"blocking\":true}]}"
+      }
+    },
+    {
+      "agent": "reviewer-3",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"abcd123\",\"base\":\"1234567\",\"findings\":[]}"
+      }
+    },
+    {
+      "agent": "reviewer-4",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"abcdef1\",\"base\":\"abcd123\",\"findings\":[]}"
+      }
+    }
+  ]
+}

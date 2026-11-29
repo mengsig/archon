@@ -456,7 +456,7 @@ version when the installed Aether is older.
   and turns) among the orchestrator's, and the harness now skips every event
   of an agent the orchestrator created. Any other agent's event still stops
   the trial. Stage turns and time on the smoke tasks are back within 10% of
-  v1.6.3 (`bench/results-trim-1.6.5`).
+  v1.6.3.
 
 ## 1.6.4
 
@@ -1402,10 +1402,9 @@ optional, so a record without them is still read; 1.4.11 ignores them.
 
 - The 1.4.11 release bench record's sentence on Luna's cost is corrected
   (#373).
-- The 1.4.12 release smoke gate is recorded in
-  `bench/results-release-1.4.12/`. It fails on a confirmed Luna cost
-  increase: $0.0597 per run on the release head against $0.0493 on v1.4.11
-  (+21%), with Haiku within noise (+4%) and no fall in pass rate.
+- The 1.4.12 release smoke gate recorded a Luna cost increase ($0.0597 per
+  run on the release head against $0.0493 on v1.4.11, up 21%). Haiku costs
+  stayed within noise (up 4%), and pass rates held.
 
 ## 1.4.11
 
@@ -3285,8 +3284,6 @@ Daemon protocol 13.
   was requested.
 - Update checks probe both programs' installed and latest versions concurrently,
   with a 15-second limit per probe within the client's 60-second timeout.
-- The multi-repository currency benchmark runs its ledger through Cargo,
-  honoring worktree configuration and `CARGO_TARGET_DIR`.
 - Reviewers' experiment copies now go in a directory Archon owns on its data
   disk, `<data>/experiments/<item>`, instead of wherever `mktemp -d` puts
   them, which is often a small `/tmp` the whole machine shares. Archon creates
@@ -3344,8 +3341,7 @@ once you have run it. Daemon protocol 9.
   limit per repeat. Their scratch copies hold tracked files only (no build
   outputs), come from `mktemp -d` instead of a literal `/tmp` path, and are
   deleted afterwards. The contract now says outright that the project's own
-  build and tests run uncapped. In a benchmark, one reviewer's 40 capped runs
-  outlasted the whole task, and agents kept filling the shared `/tmp`.
+  build and tests run uncapped.
 
 ## 1.2.2
 
@@ -3382,8 +3378,7 @@ honestly. No store migration: update in place.
   keys are stage ids of the chosen pipeline and lists them.
 - A benchmark trial that hits its deadline keeps its verdict. For Archon, its
   last committed branches are now graded as well and reported apart as
-  "graded on timeout", never as a pass. `quality-ledger-transfer` now has 20
-  minutes for every arm.
+  "graded on timeout", never as a pass.
 - The bench's grading on timeout failed every time: the verdict's grading left
   its git worktree registered, so the second checkout at the same path was
   refused. Grading now prunes it.

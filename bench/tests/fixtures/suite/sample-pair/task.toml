@@ -1,0 +1,5 @@
+id = "sample-pair"
+title = "Sample pair"
+prompt = "Report the two colors, left then right."
+timeout_minutes = 1
+repos = ["left", "right"]

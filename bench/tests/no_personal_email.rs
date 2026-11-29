@@ -129,7 +129,7 @@ fn committed_bench_files_contain_no_personal_email_address() {
     let mut files = Vec::new();
     collect_files(root, &mut files);
     assert!(
-        files.len() > 100,
+        files.contains(&root.join("Cargo.toml")) && files.contains(&root.join("src/main.rs")),
         "bench tree not found under {}",
         root.display()
     );

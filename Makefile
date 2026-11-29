@@ -1,4 +1,5 @@
 .PHONY: fmt fmt-check lint shell doc test test-nextest build install ci ci-checks e2e
+.PHONY: bench bench-verify bench-release
 export CARGO_BUILD_JOBS ?= 4
 
 fmt:       ; cargo fmt --all
@@ -25,3 +26,11 @@ ci-checks: fmt-check lint doc test
 e2e:
 	cargo build -p archon --locked
 	ARCHON_BIN="$${CARGO_TARGET_DIR:-$(CURDIR)/target}/debug/archon" node crates/archon-remote/web/scripts/e2e.js
+
+bench: bench_command = run
+bench-verify: bench_command = verify
+bench-release: bench_command = smoke
+bench bench-verify bench-release:
+	suite=$${ARCHON_BENCH_TASKS:?set ARCHON_BENCH_TASKS to the external benchmark suite} && \
+		unset ARCHON_BENCH_TASKS BENCH_ARGS MAKEFLAGS && \
+		cargo run --locked -p archon-bench -- --tasks "$$suite" $(bench_command) $(BENCH_ARGS)

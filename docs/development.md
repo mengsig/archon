@@ -31,13 +31,10 @@ before committing.
 ## Benchmarks
 
 `bench/` runs the same hidden-graded tasks through four arms: Archon, plain
-Aether, `claude -p` and `codex exec`. Agents never see the graders, and each
-trial runs in its own isolated workspace outside the checkout.
-
-```sh
-cargo run -p archon-bench -- run --dry-run
-cargo run -p archon-bench -- run --arms archon,aether,claude --trials 3 --max-usd 20
-```
+Aether, `claude -p` and `codex exec`. Each trial runs from a fixture
+copy outside the product checkout. Bench runners and authors supply the
+suite explicitly. See [the benchmark guide](../bench/README.md) for the
+one-command run, verification and private sandbox setup.
 
 ### Results
 
@@ -53,8 +50,7 @@ graded trials; the budget guard stopped the run at n=1–2 per cell.
 | codex | 13/13 | 215 | 0.38 (est.) | 1.0 |
 
 Every arm solved every graded trial. Archon costs about 5× a single agent
-because each item goes through its full review pipeline. The method, per-task
-results and caveats are in [`bench/README.md`](../bench/README.md).
+because each item goes through its full review pipeline.
 
 ## Layout
 

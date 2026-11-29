@@ -27,7 +27,7 @@ pub struct Record {
     pub luna: Option<Measured>,
 }
 
-/// `bench/results-swe/release-records.json`.
+/// `bench/swe-release-records.json`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Records {
@@ -166,10 +166,8 @@ mod tests {
     use super::*;
 
     fn committed() -> Records {
-        Records::load(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("results-swe/release-records.json"),
-        )
-        .unwrap()
+        Records::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("swe-release-records.json"))
+            .unwrap()
     }
 
     #[test]

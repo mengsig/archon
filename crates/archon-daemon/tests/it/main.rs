@@ -4,6 +4,7 @@ mod adaptive_surface;
 mod agent_messages;
 mod archive;
 mod autonomy;
+mod blocker_mentions;
 mod capped_retry;
 mod carried_review;
 mod changes;

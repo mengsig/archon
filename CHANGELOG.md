@@ -30,6 +30,18 @@
 
 ### Fixed
 
+- A re-review whose structured result settles every open blocker is read as
+  a pass even when its prose names them (`Verdict: PASS. The blocker was
+  fixed.`), not refused as a disputed pass. It settles them when its
+  `verdict` is `pass`, it lists no finding but `"blocking": false` ones, and
+  its `resolved_findings` names every blocking finding ID open before it on
+  the gate's own list or handed on by an earlier attempt of the same run;
+  unknown IDs count for nothing. A review carried from an earlier run is read
+  the same way, in order. Only the words `blocker`,
+  `blockers` and `blocking` stop disputing it: every other check of the prose
+  reads as before (`(risk high)`, `No open issues were investigated`, a
+  `FAIL` line). With no open blocker, or a record or branch that cannot be
+  read, the prose is read as before.
 - Strict review no longer runs a stage out of time with successive fix
   rounds. A re-review reads a missing or weak test it finds anew
   (`"category": "test-gap"`) as a follow-up, and a re-review fail with no

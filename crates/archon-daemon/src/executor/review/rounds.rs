@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::confirm::{self, Confirmation, Eligibility, Status};
 use super::handoff;
 use super::record::{self, Finding, RecordedIds, Report, Rounds};
-use super::{result_of, verdict_in};
+use super::result_of;
 use crate::context::DaemonContext;
 
 /// Finding lines an escalation lists before it points to the reviewers' results.
@@ -306,7 +306,10 @@ async fn update_reports(
     for child in unread {
         // Unreadable yet: no child is skipped, so the event or settle is retried.
         let recorded = recorded_in(ctx, stage, tally, beneath).await?;
-        let verdict = verdict_of(ctx, child, &recorded).await?;
+        // The tally in hand, not the stored one: it holds the reports read just now.
+        let reports = Some(tally.reports.as_slice());
+        let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, reports);
+        let verdict = verdict_of(ctx, child, &recorded, open).await?;
         if let Some(verdict) = &verdict
             && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
         {
@@ -955,6 +958,7 @@ async fn verdict_of(
     ctx: &DaemonContext,
     child: &Descendant,
     recorded: &RecordedIds,
+    open: impl Future<Output = Result<BTreeSet<String>, ArchonError>>,
 ) -> Result<Option<Verdict>, ArchonError> {
     let outcome = match result_of(ctx, child).await? {
         Ok(outcome) => outcome,
@@ -963,7 +967,8 @@ async fn verdict_of(
             return Ok(None);
         }
     };
-    Ok(verdict_in(outcome, &child.agent, recorded).ok())
+    let read = super::read_settling(outcome, (&child.agent, recorded), open).await?;
+    Ok(read.ok())
 }
 
 async fn backfill_reports(
@@ -984,7 +989,9 @@ async fn backfill_reports(
         }
         let report = match child {
             Some(child) if child.state == DescendantState::Completed && child.task.is_some() => {
-                match verdict_of(ctx, child, &recorded)
+                // Read for its fail alone, which no settled blocker changes.
+                let unsettled = std::future::ready(Ok(BTreeSet::new()));
+                match verdict_of(ctx, child, &recorded, unsettled)
                     .await?
                     .filter(|v| blocks(v) && same_commit(&v.head, &fail.head))
                 {

@@ -315,6 +315,54 @@ async fn a_ship_agent_s_auto_merge_is_withdrawn_when_its_risk_cannot_be_judged()
     assert_eq!(h.kv(ARMED_SEVEN).await, None);
 }
 
+/// A pull request that appeared while this delivery pushed, and whose risk then
+/// cannot be read, has Archon's earlier auto-merge on it turned off.
+#[tokio::test]
+async fn an_appeared_pull_request_s_earlier_request_is_withdrawn_when_it_cannot_be_labelled() {
+    let (h, gh) = delivering().await;
+    let item = enqueue(&h, "direct", false).await;
+    h.dispatch().await;
+    gh.appear_on_create("Someone else's description of this branch.");
+    gh.auto_merge_on(1, ARCHON_ENABLED_AT);
+    let armed = json!({"level": "low", "enabled_at": ARCHON_ENABLED_AT, "asked_at": null});
+    keep_armed(&h, ARMED_ONE, armed).await;
+    gh.fail_next("pr view", "HTTP 502: Bad Gateway");
+    let stage = h.running().await.remove(0);
+    let risk = json!({"risk": {"level": "high", "why": "Changes delivery."}});
+    let outcome = shipped_by(&h, &stage, "Changed it; cargo test passes", risk).await;
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    assert_eq!(gh.auto_merge_enabled_at(1), None);
+    assert_eq!(h.kv(ARMED_ONE).await, None);
+    let raised = h.kv("ship_raised:https://github.com/o/r/pull/1").await;
+    assert_eq!(
+        raised.as_deref(),
+        Some("high"),
+        "kept for the next delivery"
+    );
+}
+
+/// A ship agent's auto-merge, kept at its level, is turned off when its pull
+/// request's risk then cannot be written.
+#[tokio::test]
+async fn a_ship_agent_s_auto_merge_is_withdrawn_when_its_pull_request_cannot_be_labelled() {
+    let (h, gh) = delivering().await;
+    let item = ship_agent_reaches_ship(&h, &gh).await;
+    gh.auto_merge_on(7, &github_now());
+    gh.fail_next_body_write("HTTP 502: Bad Gateway");
+    settle_ship_agent(&h, "medium").await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    assert_eq!(gh.auto_merge_enabled_at(7), None);
+    let calls = gh.calls();
+    assert!(calls.iter().any(|c| c == DISABLE_SEVEN), "{calls:?}");
+    assert_eq!(h.kv(ARMED_SEVEN).await, None);
+}
+
 /// A person's auto-merge turned on just before Archon's ask that GitHub
 /// refused, or that changed nothing, stays theirs.
 #[tokio::test]

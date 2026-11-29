@@ -450,16 +450,22 @@ async fn ask_auto_merge(
     let asking = merge_risk::begin_ask(&mut store, url, level, before).map_err(retry)?;
     drop(store);
     let asked = gh::text(&ctx.config.github.binary, repo, merge).await;
+    let asked = asked.map(drop).map_err(refusal);
+    let answer = match &asked {
+        Ok(()) => merge_risk::Answer::Took,
+        Err(MergeRefusal::Never(_)) => merge_risk::Answer::Refused,
+        Err(MergeRefusal::Retry(_)) => merge_risk::Answer::Unknown,
+    };
     match active_auto_merge(ctx, repo, url).await {
         Ok(active) => {
-            let shown = (asked.is_ok(), active);
             let mut store = ctx.store.lock().await;
-            merge_risk::settle_ask(&mut store, url, asking, level, shown).map_err(retry)?;
+            merge_risk::settle_ask(&mut store, url, asking, level, (answer, active))
+                .map_err(retry)?;
         }
         // The record stays an unread ask, which Archon still withdraws as its own.
         Err(error) => tracing::warn!(%url, %error, "the auto-merge request could not be read back"),
     }
-    asked.map(drop).map_err(refusal)
+    asked
 }
 
 /// When GitHub enabled the auto-merge request of `url`; `None` when it has none.

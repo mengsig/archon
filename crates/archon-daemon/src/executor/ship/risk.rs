@@ -158,7 +158,9 @@ pub(crate) async fn label(
     label_locked(ctx, repo, item, url, labelling, Prior::default()).await
 }
 
-/// [`label`] for the pull request this delivery just opened with `opening`.
+/// [`label`] for the pull request this delivery just pushed and opened with
+/// `opening`, or found opened by someone meanwhile. Its risk is kept first; when
+/// it cannot be labelled, an auto-merge Archon held for it before is turned off.
 pub(super) async fn label_opened(
     ctx: &DaemonContext,
     repo: &Repo,
@@ -168,11 +170,43 @@ pub(super) async fn label_opened(
 ) -> Result<String, ArchonError> {
     assert!(!opening.is_empty(), "a pull request is opened with a body");
     let _held = hold(ctx, url).await?;
+    let delivered = labelling.assessment.level;
+    merge_risk::record_raised(&mut *ctx.store.lock().await, url, delivered)?;
     let prior = Prior {
         opening: Some(opening.to_owned()),
         ..Prior::default()
     };
-    label_locked(ctx, repo, item, url, labelling, prior).await
+    let labelled = label_locked(ctx, repo, item, url, labelling, prior).await;
+    let Err(error) = labelled else {
+        return labelled;
+    };
+    let withdrawn = merge_risk::withdraw_held(ctx, repo, url).await;
+    Err(with_withdrawal(url, error, withdrawn))
+}
+
+/// `error`, which left `url`'s risk unjudged, noting whether the auto-merge
+/// that risk had to allow was then turned off (`withdrawn`).
+pub(super) fn with_withdrawal(
+    url: &str,
+    error: ArchonError,
+    withdrawn: Result<bool, ArchonError>,
+) -> ArchonError {
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    let note = match withdrawn {
+        Ok(false) => return error,
+        Ok(true) => "its auto-merge was turned off, as its risk could not be judged".to_owned(),
+        Err(failed) => {
+            tracing::error!(%url, %failed, "an unjudged auto-merge could not be turned off");
+            format!(
+                "its auto-merge, which could not be judged, could not be turned off either: {failed}"
+            )
+        }
+    };
+    tracing::warn!(%url, %error, %note, "the pull request's risk was not judged");
+    match error {
+        ArchonError::Invalid(why) => ArchonError::Invalid(format!("{why}. For {url}, {note}")),
+        other => other,
+    }
 }
 
 pub(super) async fn label_locked(

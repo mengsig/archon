@@ -85,6 +85,16 @@ pub(super) struct Armed {
     pub shown_before: Option<Timestamp>,
 }
 
+/// What `gh pr merge --auto` answered an ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Answer {
+    Took,
+    /// GitHub refused it: the ask turned nothing on.
+    Refused,
+    /// The reply was lost or ambiguous, so the ask may have turned one on.
+    Unknown,
+}
+
 /// How far GitHub's clock may run behind this one for a request still unread.
 fn clock_slack() -> chrono::TimeDelta {
     chrono::TimeDelta::minutes(2)
@@ -140,16 +150,23 @@ impl Armed {
     }
 
     /// What Archon holds once GitHub shows `active` after the ask at `level`
-    /// that `took` or failed: nothing when no request of its own is on. One
-    /// GitHub showed before the ask is never taken for Archon's, even when it took it.
-    fn settled(self, level: RiskLevel, took: bool, active: Option<Timestamp>) -> Option<Self> {
+    /// and its `answer`: nothing when no request of its own is on. One GitHub
+    /// showed before the ask is never Archon's, nor one it refused to turn on.
+    fn settled(self, level: RiskLevel, answer: Answer, active: Option<Timestamp>) -> Option<Self> {
         assert!(self.asked_at.is_some(), "settled after an ask");
         let active = active?;
-        if took && self.shown_before != Some(active) {
-            return Some(Self::confirmed(level, active));
-        }
-        self.owns(active)
-            .then(|| Self::confirmed(self.level, active))
+        let held = match answer {
+            Answer::Took if self.shown_before != Some(active) => Self::confirmed(level, active),
+            Answer::Refused if self.enabled_at == Some(active) => {
+                Self::confirmed(self.level, active)
+            }
+            Answer::Took | Answer::Unknown if self.owns(active) => {
+                Self::confirmed(self.level, active)
+            }
+            _ => return None,
+        };
+        assert!(held.level <= level.max(self.level) && held.asked_at.is_none());
+        Some(held)
     }
 }
 
@@ -193,7 +210,7 @@ pub(super) fn settle_ask(
     url: &str,
     asking: Armed,
     level: RiskLevel,
-    (took, active): (bool, Option<Timestamp>),
+    (answer, active): (Answer, Option<Timestamp>),
 ) -> Result<(), ArchonError> {
     assert!(asking.asked_at.is_some(), "an ask is settled");
     let current = armed(store, url)?;
@@ -202,7 +219,7 @@ pub(super) fn settle_ask(
         Some(asking),
         "the pull request lock held the record"
     );
-    keep_armed(store, url, asking.settled(level, took, active))
+    keep_armed(store, url, asking.settled(level, answer, active))
 }
 
 /// Keep `level` as the least `url`'s risk is, before a push can land commits
@@ -233,12 +250,24 @@ pub(super) async fn withdraw_outranked(
     effective: RiskLevel,
 ) -> Result<bool, ArchonError> {
     assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    let asked = armed(&*ctx.store.lock().await, url)?;
+    if asked.is_none_or(|asked| effective <= asked.level) {
+        return Ok(false);
+    }
+    withdraw_held(ctx, repo, url).await
+}
+
+/// Turn off the auto-merge Archon holds for `url`, whatever its level, and drop
+/// its record; `true` when GitHub had it on. One a person turned on stays.
+pub(super) async fn withdraw_held(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    url: &str,
+) -> Result<bool, ArchonError> {
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
     let Some(asked) = armed(&*ctx.store.lock().await, url)? else {
         return Ok(false);
     };
-    if effective <= asked.level {
-        return Ok(false);
-    }
     let active = super::remote::active_auto_merge(ctx, repo, url).await?;
     let ours = active.is_some_and(|enabled_at| asked.owns(enabled_at));
     if ours {
@@ -370,20 +399,33 @@ mod tests {
     fn an_ask_is_settled_by_the_request_github_shows() {
         let asking = Armed::asking(None, Medium, at(20), None);
         assert_eq!(
-            asking.settled(Medium, true, Some(at(20))),
+            asking.settled(Medium, Answer::Took, Some(at(20))),
             Some(Armed::confirmed(Medium, at(20)))
         );
-        assert_eq!(asking.settled(Medium, false, None), None, "it failed");
-        assert_eq!(asking.settled(Medium, true, None), None, "turned off since");
         assert_eq!(
-            asking.settled(Medium, false, Some(at(5))),
+            asking.settled(Medium, Answer::Refused, None),
+            None,
+            "it failed"
+        );
+        assert_eq!(
+            asking.settled(Medium, Answer::Took, None),
+            None,
+            "turned off since"
+        );
+        assert_eq!(
+            asking.settled(Medium, Answer::Unknown, Some(at(5))),
             None,
             "a person's earlier request stays theirs"
         );
         assert_eq!(
-            asking.settled(Medium, false, Some(at(21))),
+            asking.settled(Medium, Answer::Unknown, Some(at(21))),
             Some(Armed::confirmed(Medium, at(21))),
             "a lost reply GitHub took"
+        );
+        assert_eq!(
+            asking.settled(Medium, Answer::Refused, Some(at(21))),
+            None,
+            "a person's request turned on while GitHub refused Archon's"
         );
     }
 
@@ -393,7 +435,7 @@ mod tests {
         let asking = Armed::asking(Some(earlier), High, at(20), Some(at(10)));
         assert_eq!(asking.level, Low);
         assert!(asking.owns(at(10)) && asking.owns(at(20)));
-        let failed = asking.settled(High, false, Some(at(10)));
+        let failed = asking.settled(High, Answer::Refused, Some(at(10)));
         assert_eq!(failed, Some(Armed::confirmed(Low, at(10))));
         let again = Armed::asking(Some(asking), High, at(40), None);
         assert_eq!(again.asked_at, Some(at(20)), "the first unread ask counts");
@@ -405,11 +447,22 @@ mod tests {
         let person = at(20) - chrono::TimeDelta::seconds(30);
         let asking = Armed::asking(None, Low, at(20), Some(person));
         assert!(!asking.owns(person) && asking.owns(at(21)));
-        assert_eq!(asking.settled(Low, false, Some(person)), None, "refused");
-        assert_eq!(asking.settled(Low, true, Some(person)), None, "already on");
+        assert_eq!(
+            asking.settled(Low, Answer::Refused, Some(person)),
+            None,
+            "refused"
+        );
+        assert_eq!(
+            asking.settled(Low, Answer::Took, Some(person)),
+            None,
+            "already on"
+        );
         let ours = Armed::confirmed(Low, person);
         let again = Armed::asking(Some(ours), Medium, at(20), Some(person));
         assert_eq!(again.shown_before, None, "Archon's own earlier request");
-        assert_eq!(again.settled(Medium, false, Some(person)), Some(ours));
+        assert_eq!(
+            again.settled(Medium, Answer::Refused, Some(person)),
+            Some(ours)
+        );
     }
 }

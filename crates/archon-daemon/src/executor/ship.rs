@@ -281,13 +281,23 @@ async fn label_agent_pr(
     let _held = risk::hold(ctx, url).await?;
     let vars = recover::load_run_vars(&*ctx.store.lock().await, &run.id)?;
     let merges = vars.get("ship.auto_merge").map(String::as_str) == Some("true");
-    let prior = match risk::check_existing(ctx, repo, url, &labelling).await {
-        Ok(prior) if merges => judge_agent_merge(ctx, stage, repo, url, prior, judged).await?,
-        Ok(prior) => prior,
-        Err(error) if merges => return Err(withdraw_unjudged(ctx, stage, repo, url, error).await),
-        Err(error) => return Err(error),
-    };
-    risk::label_locked(ctx, repo, Some(&run.item), url, labelling, prior).await
+    let labelled = async {
+        let prior = risk::check_existing(ctx, repo, url, &labelling).await?;
+        let prior = match merges {
+            true => judge_agent_merge(ctx, stage, repo, url, prior, judged).await?,
+            false => prior,
+        };
+        risk::label_locked(ctx, repo, Some(&run.item), url, labelling, prior).await
+    }
+    .await;
+    match labelled {
+        // The agent's request may be on, and is not left to merge an unjudged risk.
+        Err(error) if merges => {
+            let withdrawn = merge_risk::withdraw_unjudged(ctx, repo, url, stage.started_at).await;
+            Err(risk::with_withdrawal(url, error, withdrawn))
+        }
+        labelled => labelled,
+    }
 }
 
 /// `prior` once the auto-merge a ship agent allowed to merge turned on is judged
@@ -310,34 +320,6 @@ async fn judge_agent_merge(
     let since = stage.started_at;
     let withdrawn = merge_risk::judge_agent_request(ctx, repo, url, since, levels).await?;
     Ok(prior.with_withdrawn(withdrawn))
-}
-
-/// `error`, which left the pull request's risk unjudged, once the auto-merge a ship
-/// agent (or Archon) turned on is withdrawn: nothing merges on an unknown risk.
-async fn withdraw_unjudged(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    repo: &Repo,
-    url: &str,
-    error: ArchonError,
-) -> ArchonError {
-    assert!(url.starts_with("https://"), "a pull request GitHub listed");
-    let withdrawn = merge_risk::withdraw_unjudged(ctx, repo, url, stage.started_at).await;
-    let note = match withdrawn {
-        Ok(false) => return error,
-        Ok(true) => "its auto-merge was turned off, as its risk could not be judged".to_owned(),
-        Err(failed) => {
-            tracing::error!(%url, %failed, "an unjudged auto-merge could not be turned off");
-            format!(
-                "its auto-merge, which could not be judged, could not be turned off either: {failed}"
-            )
-        }
-    };
-    tracing::warn!(%url, %error, %note, "the ship agent's pull request was not judged");
-    match error {
-        ArchonError::Invalid(why) => ArchonError::Invalid(format!("{why}. For {url}, {note}")),
-        other => other,
-    }
 }
 
 /// The repository and open pull request a ship agent's `stage` must have

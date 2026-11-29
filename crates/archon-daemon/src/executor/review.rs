@@ -23,9 +23,9 @@ use archon_core::ports::{Descendant, DescendantState};
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::repo::Repo;
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
-use archon_pipeline::ShipRecord;
 use archon_pipeline::review::{self, MAX_NAMED_REVIEWERS, Reviewer, Verdict};
 use archon_pipeline::spec::Owed;
+use archon_pipeline::{Refusal, Remedy, ShipRecord};
 use archon_queue::RunReview;
 
 use super::recover;
@@ -72,7 +72,7 @@ struct Chosen<'a> {
 }
 
 /// What Archon puts on the record: the review it found, or why not.
-type Finding = Result<Found, String>;
+type Finding = Result<Found, Refusal>;
 
 /// A reviewer's agent id and the verdict its task returned.
 type Read = (String, Verdict);
@@ -93,6 +93,9 @@ enum Checked {
     /// read from this fork.
     Held(Held, String, Option<String>),
     Refused(String),
+    /// The passes hold, but the ship record names another tree than the head's:
+    /// rewriting the record answers that.
+    Misrecorded(String),
     /// A named delta read needs an anchor, and the earlier reviewers were not
     /// read: why it is refused if none anchors it.
     Unanchored(String),
@@ -200,9 +203,9 @@ async fn reviewers(
         // Left live: the pump's reconciliation settles and checks it again.
         Err(error) if transient(&error) => return Err(error),
         Err(error) => {
-            return Ok(Err(format!(
+            return Ok(Err(Refusal::work(format!(
                 "Aether could not list the agents the lead delegated to: {error}"
-            )));
+            ))));
         }
     };
     let carried = carried_reads(ctx, run, stage, lead).await?;
@@ -212,7 +215,7 @@ async fn reviewers(
     let attempt = (stage, beneath.as_slice(), &recorded);
     let chosen = match choose(ctx, (lead, attempt), &beneath, named, owed_named).await? {
         Ok(chosen) => chosen,
-        Err(why) => return Ok(Err(why)),
+        Err(refused) => return Ok(Err(refused)),
     };
     assert!(
         chosen.picked.len() >= owed_named as usize,
@@ -224,30 +227,38 @@ async fn reviewers(
         &beneath,
         &chosen,
         (owed, &carried),
-        shipped,
     );
-    let checked = checked.await?;
+    let checked = beside_tree(&run.workspace, checked.await?, shipped).await?;
+    let lead = (lead, beneath.as_slice());
+    conclude(ctx, lead, &carried, chosen, checked).await
+}
+
+/// The finding the check of `lead`'s `chosen` reviewers comes to.
+async fn conclude(
+    ctx: &DaemonContext,
+    (lead, beneath): (&AetherAgentId, &[Descendant]),
+    carried: &Carried,
+    chosen: Chosen<'_>,
+    checked: Checked,
+) -> Result<Finding, ArchonError> {
     let Chosen {
         picked,
         verdicts,
         corrections,
     } = chosen;
+    assert_eq!(picked.len(), verdicts.len(), "one verdict per reviewer");
     Ok(match checked {
         Checked::Held(held, head, fork) => {
-            let found = found(
-                ctx,
-                (&picked, &carried),
-                (held, head),
-                verdicts,
-                corrections,
-            )
-            .await?;
+            assert!(is_commit_id(&head), "the passes are held to a commit");
+            let found = found(ctx, (&picked, carried), (held, head), verdicts, corrections).await?;
             Ok(Found { fork, ..found })
         }
-        Checked::Refused(why) if !corrections.is_empty() => {
-            Err(format!("{why} ({})", lead_children(&beneath, lead)))
-        }
-        Checked::Refused(why) => Err(why),
+        Checked::Refused(why) if !corrections.is_empty() => Err(Refusal::work(format!(
+            "{why} ({})",
+            lead_children(beneath, lead)
+        ))),
+        Checked::Refused(why) => Err(Refusal::work(why)),
+        Checked::Misrecorded(why) => Err(Refusal::new(why, Remedy::Rewrite)),
         Checked::Unanchored(_) => unreachable!("the earlier reviewers were read"),
     })
 }
@@ -260,7 +271,6 @@ async fn check_chosen(
     beneath: &[Descendant],
     chosen: &Chosen<'_>,
     (owed, carried): (u32, &Carried),
-    shipped: Option<String>,
 ) -> Result<Checked, ArchonError> {
     let lead = stage
         .aether_agent
@@ -281,7 +291,7 @@ async fn check_chosen(
     let check_with = |earlier: Option<Vec<Read>>, carrying: bool| {
         let read = (verdicts.clone(), left_out.clone(), earlier);
         let carried: &[Read] = if carrying { &carried.reads } else { &[] };
-        holding(ctx, run, read, carried, owed, shipped.clone())
+        holding(ctx, run, read, carried, owed)
     };
     // A run whose own whole reviews read the final head judges it afresh.
     if !carried.reads.is_empty() && picked.len() >= owed as usize {
@@ -740,7 +750,7 @@ async fn choose<'a>(
     beneath: &'a [Descendant],
     named: &[String],
     owed: u32,
-) -> Result<Result<Chosen<'a>, String>, ArchonError> {
+) -> Result<Result<Chosen<'a>, Refusal>, ArchonError> {
     let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
     let (names, mut corrections) = correct_names(&children, named);
     let unknown = names
@@ -749,20 +759,21 @@ async fn choose<'a>(
     let Some(unknown) = unknown else {
         let picked = match pick_named(lead, beneath, &names, owed) {
             Ok(picked) => picked,
-            Err(why) => return Ok(Err(why)),
+            Err(refused) => return Ok(Err(refused)),
         };
-        return Ok(verdicts_of(ctx, &picked, attempt)
-            .await?
-            .map(|verdicts| Chosen {
-                picked,
-                verdicts,
-                corrections,
-            }));
+        let read = verdicts_of(ctx, &picked, attempt).await?;
+        return Ok(read.map_err(Refusal::work).map(|verdicts| Chosen {
+            picked,
+            verdicts,
+            corrections,
+        }));
     };
     corrections.push(format!(
         "{unknown} is none of the lead's agents and matches none uniquely: used its completed reviewers with a verdict"
     ));
+    // The completed reviewers already stand in for the id: what refuses them is no rewrite's.
     let fallback = completed_readers(ctx, (lead, attempt), beneath, owed, unknown).await?;
+    let fallback = fallback.map_err(Refusal::work);
     Ok(fallback.map(|(picked, verdicts)| Chosen {
         picked,
         verdicts,
@@ -1023,29 +1034,43 @@ fn pick_named<'a>(
     beneath: &'a [Descendant],
     named: &[String],
     owed: u32,
-) -> Result<Vec<&'a Descendant>, String> {
+) -> Result<Vec<&'a Descendant>, Refusal> {
     assert!(owed >= 1, "only an owed review is checked");
+    let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
+    let finished = |d: &Descendant| d.state == DescendantState::Completed && d.task.is_some();
+    // A wrong list is a rewrite's to answer only with reviewers enough to name.
+    let reviewer = |d: &&&Descendant| finished(d) && d.role.eq_ignore_ascii_case(REVIEWER_ROLE);
+    let enough = children.iter().filter(reviewer).count() >= owed as usize;
+    let wrong_list = |why: String| {
+        let remedy = if enough {
+            Remedy::Rewrite
+        } else {
+            Remedy::Work
+        };
+        Refusal::new(why, remedy)
+    };
     if named.is_empty() {
-        return Err("`review.reviewers` names no reviewer agent".into());
+        return Err(wrong_list(
+            "`review.reviewers` names no reviewer agent".into(),
+        ));
     }
     if named.len() < owed as usize || named.len() > MAX_NAMED_REVIEWERS {
-        return Err(format!(
+        return Err(wrong_list(format!(
             "it names {} reviewer(s), and this item's review level needs {owed} \
              (at most {MAX_NAMED_REVIEWERS}), each a different agent",
             named.len()
-        ));
+        )));
     }
-    let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
     let mut picked: Vec<&Descendant> = Vec::with_capacity(named.len());
     for name in named {
         if picked.iter().any(|p| p.agent.as_str() == name) {
-            return Err(format!("it names reviewer {name} twice"));
+            return Err(wrong_list(format!("it names reviewer {name} twice")));
         }
         let Some(child) = children.iter().find(|d| d.agent.as_str() == name) else {
-            return Err(missing(&children, name));
+            return Err(wrong_list(missing(&children, name)));
         };
-        if child.state != DescendantState::Completed || child.task.is_none() {
-            return Err(format!("it names {}", held(child)));
+        if !finished(child) {
+            return Err(Refusal::work(format!("it names {}", held(child))));
         }
         assert_ne!(child.agent, *lead, "a lead is not its own reviewer");
         picked.push(child);
@@ -1241,7 +1266,6 @@ async fn holding(
     (verdicts, left_out, earlier): (Vec<Read>, Vec<Read>, Option<Vec<Read>>),
     carried: &[Read],
     owed: u32,
-    shipped: Option<String>,
 ) -> Result<Checked, ArchonError> {
     assert!(!verdicts.is_empty(), "a named reviewer was read");
     assert!(
@@ -1279,7 +1303,6 @@ async fn holding(
             carried: &carried,
         };
         let expect = Expected {
-            shipped: shipped.as_deref(),
             reviewed_pr: resolved.reviewed_pr.as_ref(),
             owed,
             anchors_named: earlier.is_none(),
@@ -1388,8 +1411,6 @@ async fn resolved_base(
 
 /// What [`on_branch`] holds the placed verdicts to.
 struct Expected<'a> {
-    /// The tree the ship record names, which the head must hold.
-    shipped: Option<&'a str>,
     reviewed_pr: Option<&'a OntoPullRequest>,
     owed: u32,
     /// Whether a named delta nothing named anchors is refused as unanchored, to be
@@ -1411,11 +1432,6 @@ fn on_branch(
         Ok(placed) => placed,
         Err(why) => return Ok(Checked::Refused(why)),
     };
-    if let Some(tree) = expect.shipped
-        && let Err(why) = coverage::holds_tree(workspace, &head, tree)?
-    {
-        return Ok(Checked::Refused(why));
-    }
     if let Some(why) = moved_off(expect.reviewed_pr, &head) {
         return Ok(Checked::Refused(why));
     }
@@ -1430,6 +1446,47 @@ fn on_branch(
             Err(why) => Checked::Refused(why),
         },
     )
+}
+
+/// `checked`, beside the tree the ship record names. A rewrite of the record answers
+/// another tree only beside passes that hold the head; a refusal keeps its own reason.
+async fn beside_tree(
+    workspace: &std::path::Path,
+    checked: Checked,
+    shipped: Option<String>,
+) -> Result<Checked, ArchonError> {
+    let Some(shipped) = shipped else {
+        return Ok(checked);
+    };
+    let held_at = match &checked {
+        Checked::Held(_, head, _) => Some(head.clone()),
+        Checked::Refused(_) => None,
+        Checked::Misrecorded(_) | Checked::Unanchored(_) => {
+            unreachable!("the reviews alone are judged before the tree")
+        }
+    };
+    let workspace = workspace.to_owned();
+    let mistold = tokio::task::spawn_blocking(move || {
+        let head = match held_at {
+            Some(head) => Some(head),
+            None => crate::worktree::commit_id(&workspace, "HEAD")?,
+        };
+        // A workspace with no commit is refused already: no tree to compare.
+        head.map_or(Ok(Ok(())), |head| {
+            coverage::holds_tree(&workspace, &head, &shipped)
+        })
+    })
+    .await
+    .map_err(|e| ArchonError::io("recorded tree task", std::io::Error::other(e)))??;
+    Ok(match (checked, mistold) {
+        (checked, Ok(())) => checked,
+        (Checked::Held(..), Err(why)) => Checked::Misrecorded(why),
+        // Said first and briefly: the record keeps one line of a bounded length.
+        (Checked::Refused(why), Err(_)) => Checked::Refused(format!(
+            "the ship record names another tree than the branch head's, and {why}"
+        )),
+        _ => unreachable!("matched above"),
+    })
 }
 
 /// Where the change a run's reviewers read starts.
@@ -1636,7 +1693,8 @@ mod tests {
 
     fn pick(beneath: &[Descendant], named: &[&str], owed: u32) -> Result<Vec<String>, String> {
         let named: Vec<String> = named.iter().map(|m| (*m).to_owned()).collect();
-        let picked = pick_named(&agent("agt_lead"), beneath, &named, owed)?;
+        let picked =
+            pick_named(&agent("agt_lead"), beneath, &named, owed).map_err(|refused| refused.why)?;
         Ok(picked.iter().map(|d| d.agent.to_string()).collect())
     }
 

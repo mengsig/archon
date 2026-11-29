@@ -223,6 +223,7 @@ async fn settle_verified(
     }
     // Leave the stage live until verification is persisted. If interrupted,
     // reconnect reconciliation reads the task outcome and verifies it again.
+    let outcome = restatement::corrections::bound(ctx, &run, &stage, outcome).await?;
     let outcome = super::intent::verify(ctx, &run, &stage, outcome).await?;
     let proposal_refused = matches!(&outcome, StageOutcome::Failed { error, .. }
         if super::intent::is_refusal(error));

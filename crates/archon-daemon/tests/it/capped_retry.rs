@@ -15,7 +15,7 @@ use common::{Harness, REVIEW_MODEL, git};
 use serde_json::{Value, json};
 
 /// A strict `adaptive` item, dispatched, in a repository with an `origin`.
-async fn strict_item(h: &Harness) -> QueueItem {
+pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
     add_origin(h);
     let request = EnqueueRequest {
         intent: None,
@@ -46,21 +46,21 @@ async fn strict_item(h: &Harness) -> QueueItem {
     item
 }
 
-fn lead_agent(lead: &StageRun) -> AetherAgentId {
+pub(crate) fn lead_agent(lead: &StageRun) -> AetherAgentId {
     lead.aether_agent.clone().expect("a lead agent")
 }
 
 /// What the first run left: its lead, its three whole-change reviewers and the head.
-struct FirstRun {
+pub(crate) struct FirstRun {
     lead: AetherAgentId,
-    reviewers: Vec<AetherAgentId>,
-    head: Value,
+    pub(crate) reviewers: Vec<AetherAgentId>,
+    pub(crate) head: Value,
 }
 
 /// The first run: three whole-change reviewers of the lead's commit, one failing
 /// it with a blocking finding, and a worker whose own check passed it; then the
 /// lead escalates. Any failure ends a run alike; the cap's own is in `executor`.
-async fn first_run_escalates(h: &Harness, item: &QueueItem) -> FirstRun {
+pub(crate) async fn first_run_escalates(h: &Harness, item: &QueueItem) -> FirstRun {
     let first = first_run_reviews(h).await;
     escalate(h, item).await;
     first
@@ -103,7 +103,7 @@ async fn first_run_reviews(h: &Harness) -> FirstRun {
 }
 
 /// Retry `item`, `fresh` or not, and return the new run's lead.
-async fn retried(h: &Harness, item: &QueueItem, fresh: bool) -> StageRun {
+pub(crate) async fn retried(h: &Harness, item: &QueueItem, fresh: bool) -> StageRun {
     let retry = Request::RetryItem {
         item: item.id.clone(),
         model_plan: None,

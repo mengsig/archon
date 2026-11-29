@@ -26,7 +26,7 @@ You are stage `build` (kind `work`) of an Archon pipeline, running unattended. A
 
 ## Record precheck
 
-- Before you finish, call `mcp__archon__submit_verdict` with the `summary` and `structured` you will finish with (skip it if you have no such tool). Fix and resubmit any refused record. Archon checks the final result again at settlement.
+- Before you finish, call `mcp__archon__submit_verdict` with the `summary` and `structured` you will finish with (skip it if you have no such tool). Fix and resubmit any refused record (a malformed one gets 2 corrections per head). Archon checks the final result again at settlement.
 
 ## Review on record
 

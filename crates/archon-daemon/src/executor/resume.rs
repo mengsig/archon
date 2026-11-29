@@ -648,7 +648,7 @@ async fn recorded(
     let why = if structured.is_none() {
         "it has no fenced `json` block".to_owned()
     } else {
-        why
+        why.to_string()
     };
     let asked = ask_for_record(ctx, stage, &kept.agent, &why, summary).await?;
     Ok((!asked).then_some(outcome))

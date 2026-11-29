@@ -7,6 +7,8 @@ use archon_core::repo::Attribution;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::record::RecordError;
+
 pub use archon_core::run::SHIP_STEP;
 /// GitHub refuses a longer pull request title.
 pub const MAX_TITLE_CHARS: usize = 256;
@@ -35,37 +37,25 @@ pub struct ShipRecord {
 impl ShipRecord {
     /// Read the record from a stage's `structured` result. `Err` says what is
     /// missing or wrong, in words for the agent that wrote it.
-    pub fn read(structured: Option<&Value>) -> Result<Self, String> {
+    pub fn read(structured: Option<&Value>) -> Result<Self, RecordError> {
         let Some(data) = structured.filter(|data| data.is_object()) else {
-            return Err("the result carries no `structured` object".into());
+            return Err(RecordError::new(
+                "structured",
+                "the result carries no `structured` object",
+                "the object of your contract's Ship record section: `commit`, `tree` and \
+                 `pr` with `title` and `body`",
+            ));
         };
         let commit = object_id(data, "commit")?;
         let tree = object_id(data, "tree")?;
-        let Some(pr) = data.get("pr").filter(|pr| pr.is_object()) else {
-            return Err("`pr` is missing: it holds the pull request's `title` and `body`".into());
-        };
-        let text = |key: &str| pr.get(key).and_then(Value::as_str).unwrap_or("").trim();
-        let title = text("title")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
-            return Err(format!(
-                "`pr.title` must be one line of 1 to {MAX_TITLE_CHARS} characters"
-            ));
-        }
-        if text("body").is_empty() {
-            return Err(
-                "`pr.body` is empty: it describes the change and how it was verified".into(),
-            );
-        }
+        let (title, body) = pr_text_of(data)?;
         let checks = data.get("checks").and_then(Value::as_array);
         let checks = checks.into_iter().flatten().filter_map(Value::as_str);
         Ok(Self {
             commit,
             tree,
             title,
-            body: text("body").to_owned(),
+            body,
             summary: pr_summary(Some(data)),
             checks: checks.map(str::to_owned).collect(),
         })
@@ -115,18 +105,60 @@ pub fn may_abbreviate(id: &str) -> bool {
     hex && (7..64).contains(&id.len())
 }
 
+/// The record's `pr.title`, its whitespace folded to one line, and `pr.body`.
+fn pr_text_of(data: &Value) -> Result<(String, String), RecordError> {
+    let Some(pr) = data.get("pr").filter(|pr| pr.is_object()) else {
+        return Err(RecordError::new(
+            "pr",
+            "`pr` is missing: it holds the pull request's `title` and `body`",
+            "`\"pr\": {\"title\": \"fix(parser): handle empty input\", \"body\": \"…\"}`",
+        ));
+    };
+    let text = |key: &str| pr.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    let title = text("title")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
+        return Err(RecordError::new(
+            "pr.title",
+            format!("`pr.title` must be one line of 1 to {MAX_TITLE_CHARS} characters"),
+            "a title in the repository's convention, such as \
+             `\"fix(parser): handle empty input\"`",
+        ));
+    }
+    if text("body").is_empty() {
+        return Err(RecordError::new(
+            "pr.body",
+            "`pr.body` is empty: it describes the change and how it was verified",
+            "a string with the approach, key files and the checks run with their results",
+        ));
+    }
+    assert!(!title.contains('\n'), "a folded title is one line");
+    Ok((title, text("body").to_owned()))
+}
+
 /// `data[key]` as a full git object id: 40 (SHA-1) or 64 (SHA-256) hex digits.
-fn object_id(data: &Value, key: &str) -> Result<String, String> {
+fn object_id(data: &Value, key: &'static str) -> Result<String, RecordError> {
     let id = data.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    let rev = match key {
+        "commit" => "HEAD",
+        "tree" => "HEAD^{tree}",
+        other => panic!("a record has no object id {other:?}"),
+    };
+    let refused = |problem: String| {
+        let expected = format!("`\"{key}\": \"<the 40 or 64 hex digits of git rev-parse {rev}>\"`");
+        Err(RecordError::new(key, problem, expected))
+    };
     if is_abbreviated_id(id) {
-        return Err(format!(
+        return refused(format!(
             "`{key}` {id:?} names no single {key} in the run worktree (unknown or ambiguous): \
              give the full hash `git rev-parse` prints"
         ));
     }
     let full = matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit());
     if !full {
-        return Err(format!(
+        return refused(format!(
             "`{key}` must be the full hash `git rev-parse` prints, got {id:?}"
         ));
     }
@@ -349,13 +381,17 @@ mod tests {
         assert_eq!(ShipRecord::read(Some(&upper)).unwrap().commit, COMMIT);
     }
 
+    fn refusal(structured: Option<&Value>) -> String {
+        ShipRecord::read(structured).unwrap_err().to_string()
+    }
+
     #[test]
     fn a_record_that_cannot_be_shipped_says_what_is_wrong() {
-        assert!(ShipRecord::read(None).unwrap_err().contains("structured"));
+        assert!(refusal(None).contains("structured"));
         let without = |key: &str| {
             let mut data = record();
             data.as_object_mut().unwrap().remove(key);
-            ShipRecord::read(Some(&data)).unwrap_err()
+            refusal(Some(&data))
         };
         assert!(without("commit").contains("`commit`"));
         assert!(without("tree").contains("`tree`"));
@@ -367,18 +403,18 @@ mod tests {
         ] {
             let mut data = record();
             data["pr"] = pr;
-            let refused = ShipRecord::read(Some(&data)).unwrap_err();
+            let refused = refusal(Some(&data));
             assert!(refused.contains(why), "{refused}");
         }
         let mut short = record();
         short["tree"] = json!("89abcde");
-        let refused = ShipRecord::read(Some(&short)).unwrap_err();
+        let refused = refusal(Some(&short));
         assert!(
             refused.contains("names no single tree") && refused.contains("full hash"),
             "an abbreviation left unresolved: {refused}"
         );
         short["tree"] = json!("89abcd");
-        let refused = ShipRecord::read(Some(&short)).unwrap_err();
+        let refused = refusal(Some(&short));
         assert!(refused.contains("must be the full hash"), "{refused}");
     }
 

@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 
 use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
 use archon_core::error::ArchonError;
+use archon_core::id::RequestId;
 use archon_core::notify::NotificationKind;
 use archon_core::plan_origin::{Authority, PlanSource};
-use archon_core::protocol::{EnqueueRequest, Reply, RepoRef, Request};
+use archon_core::protocol::{ClientKind, EnqueueRequest, Reply, RepoRef, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::PipelineRun;
-use archon_daemon::executor;
 use archon_daemon::triggers::{self, TriggerEvent};
+use archon_daemon::{executor, handlers};
 use common::delivery::{FakeGh, add_origin, origin_of, pass_by, pushed, record, shipped_by};
 use common::{Harness, REPO_NAME, REVIEW_MODEL, git};
 use serde_json::{Value, json};
@@ -1605,6 +1606,55 @@ async fn a_refresh_owing_no_reviewer_fails_when_it_changes_code_beyond_the_merge
         delivered,
         "nothing pushed"
     );
+}
+
+/// What `submit_verdict` answers the running lead about to finish with `structured`.
+async fn precheck(h: &Harness, structured: &Value) -> Result<Reply, ArchonError> {
+    let lead = h.running().await.remove(0);
+    let agent = lead.aether_agent.expect("a running lead has an agent");
+    let submit = Request::SubmitVerdict {
+        summary: "Merged the base".into(),
+        structured: Some(structured.clone()),
+        restating: false,
+        caller: Some(agent.clone()),
+    };
+    let tracked = Request::Tracked {
+        request_id: RequestId::new(),
+        idempotency_key: None,
+        request: Box::new(submit),
+    };
+    let request = Request::ForAgent {
+        caller: agent,
+        request: Box::new(tracked),
+    };
+    Box::pin(handlers::handle(&h.ctx, ClientKind::ArchonMcp, request)).await
+}
+
+#[tokio::test]
+async fn a_refresh_record_naming_another_tree_is_a_counted_correction() {
+    let (h, _gh) = delivering().await;
+    let (owner, _) = shipped(&h, "the change").await;
+    let upstream = advance_origin(&h, "upstream.txt", "elsewhere\n");
+    let fix = refresh(&h, &owner).await.expect("queued");
+    h.dispatch().await;
+    let fixing = h.run(&fix.id).await;
+    let merging = ["merge", "--quiet", "--no-edit", upstream.as_str()];
+    git(&fixing.workspace, &merging);
+    let right = record(&fixing.workspace);
+    let mut wrong = right.clone();
+    wrong["tree"] = git(&fixing.workspace, &["rev-parse", "HEAD~1^{tree}"]).into();
+
+    for left in ["2 correction(s) left", "1 correction(s) left"] {
+        let told = precheck(&h, &wrong).await;
+        let Err(ArchonError::Invalid(told)) = told else {
+            panic!("a record of another tree is refused: {told:?}");
+        };
+        assert!(told.contains("`commit` and `tree` are wrong"), "{told}");
+        let tree = right["tree"].as_str().expect("a recorded tree");
+        assert!(told.contains(tree) && told.contains(left), "{told}");
+    }
+    let accepted = precheck(&h, &right).await;
+    assert!(accepted.is_ok(), "{accepted:?}");
 }
 
 /// A merge conflicting only in the changelog owes no reviewer either.

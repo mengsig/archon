@@ -6,6 +6,7 @@ use archon_core::run::{
     CLIP_MARKER, RecordRepair, StageOutcome, StageRun, StageState, Verdict, VerdictNote,
 };
 
+use crate::record::Refusal;
 use crate::review::Evidence;
 use crate::ship::ShipRecord;
 use crate::spec::{Owed, Scenarios, StageSpec};
@@ -246,7 +247,7 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
         Ok(Some(evidence)) => GroupResult::Pass {
             summary: format!("{summary}\n\n{}", evidence.line()),
         },
-        Err(headline) => {
+        Err(Refusal { why: headline, .. }) => {
             // A repair that still hands in no valid ship record has none to loop on.
             let spent = member.record_repair == Some(RecordRepair::Spent);
             let unrecorded = broken || (spent && refuses_ship_record(&headline));
@@ -256,24 +257,22 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
 }
 
 /// The gate's refusal of a result's records after the daemon verified them.
-pub fn check_records(owed: Owed, structured: Option<&serde_json::Value>) -> Result<(), String> {
+pub fn check_records(owed: Owed, structured: Option<&serde_json::Value>) -> Result<(), Refusal> {
     read_records(owed, structured).map(drop)
 }
 
 fn read_records(
     owed: Owed,
     structured: Option<&serde_json::Value>,
-) -> Result<Option<Evidence>, String> {
+) -> Result<Option<Evidence>, Refusal> {
     if owed.ship_record {
         if crate::ship::no_change_reason(structured).is_some() {
             return Ok(None);
         }
-        ShipRecord::read(structured).map_err(|why| format!("{SHIP_REFUSAL}: {why}"))?;
+        ShipRecord::read(structured).map_err(|why| why.under(SHIP_REFUSAL))?;
     }
     owed.review
-        .map(|duty| {
-            Evidence::read(structured, duty).map_err(|why| format!("{REVIEW_REFUSAL}: {why}"))
-        })
+        .map(|duty| Evidence::read(structured, duty).map_err(|why| why.under(REVIEW_REFUSAL)))
         .transpose()
 }
 
@@ -568,6 +567,94 @@ pub(crate) use archon_core::run::clip;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::Remedy;
+
+    #[test]
+    fn only_a_record_written_wrong_is_a_rewrite_to_answer() {
+        let owed = Owed {
+            ship_record: true,
+            review: Some(crate::spec::ReviewDuty {
+                reviewers: 1,
+                may_skip: false,
+                records_verdict: false,
+            }),
+        };
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let record = |review: serde_json::Value| {
+            serde_json::json!({"commit": id, "tree": id,
+                "pr": {"title": "t", "body": "b"}, "review": review})
+        };
+        let refused = |structured: Option<&serde_json::Value>| {
+            check_records(owed, structured).expect_err("not a record that holds")
+        };
+        let pass = |more: serde_json::Value| {
+            let mut review = serde_json::json!({"verdict": "pass"});
+            let more = more.as_object().expect("an object").clone();
+            review.as_object_mut().expect("an object").extend(more);
+            review
+        };
+        for (review, words, remedy) in [
+            (
+                serde_json::Value::Null,
+                "`review.verdict` is missing",
+                Remedy::Rewrite,
+            ),
+            (
+                serde_json::json!({"verdict": "ok?"}),
+                "`review.verdict` is",
+                Remedy::Rewrite,
+            ),
+            (
+                serde_json::json!({"verdict": "skipped"}),
+                "\"skipped\"",
+                Remedy::Work,
+            ),
+            (
+                serde_json::json!({"verdict": "skipped", "reason": "a typo"}),
+                "\"skipped\"",
+                Remedy::Work,
+            ),
+            (
+                serde_json::json!({"verdict": "fail"}),
+                "is `fail`",
+                Remedy::Work,
+            ),
+            (pass(serde_json::json!({})), "not checked", Remedy::Work),
+            (
+                pass(serde_json::json!({"unverified": "it names no one",
+                    "unverified_rewritable": true})),
+                "it names no one",
+                Remedy::Rewrite,
+            ),
+            (
+                pass(serde_json::json!({"unverified": "agt_a failed it"})),
+                "agt_a failed it",
+                Remedy::Work,
+            ),
+        ] {
+            let refusal = refused(Some(&record(review)));
+            let why = &refusal.why;
+            assert!(why.starts_with(REVIEW_REFUSAL), "{why}");
+            assert!(why.contains(words) && why.contains(". Expected: "), "{why}");
+            assert_eq!(refusal.remedy, remedy, "{why}");
+        }
+        let none = refused(None);
+        assert!(none.why.starts_with(SHIP_REFUSAL), "{}", none.why);
+        assert_eq!(none.remedy, Remedy::Rewrite);
+        let skippable = Owed {
+            review: owed.review.map(|duty| crate::spec::ReviewDuty {
+                may_skip: true,
+                ..duty
+            }),
+            ..owed
+        };
+        let unsaid = record(serde_json::json!({"verdict": "skipped"}));
+        let unsaid = check_records(skippable, Some(&unsaid)).expect_err("no reason");
+        assert!(unsaid.why.contains("`review.reason`"), "{}", unsaid.why);
+        assert_eq!(unsaid.remedy, Remedy::Rewrite);
+        let nothing = serde_json::json!({"no_change": {"reason": "already done"}});
+        assert_eq!(check_records(owed, Some(&nothing)), Ok(()));
+    }
 
     #[test]
     fn record_refusal_names_only_record_refusals() {

@@ -80,7 +80,7 @@ pub fn instructions(
     if holds_verdict(stage, owed) {
         out.push_str(SUBMIT_VERDICT_RULE);
         if owed.requires_records() {
-            out.push_str("- Fix and resubmit any refused record. If asked to restate, keep `restating: true` on the corrected submission.\n");
+            out.push_str("- Check your records with it too. Fix and resubmit any refused record (a malformed one gets 2 corrections per head). If asked to restate, keep `restating: true` on the corrected submission.\n");
         }
     } else if owed.requires_records() {
         out.push_str(SUBMIT_RECORDS_RULE);
@@ -1355,11 +1355,15 @@ const SUBMIT_VERDICT_RULE: &str = "\
 `structured` (skip it if you have no such tool). If it asks, restate once as it says; \
 that submission is final. Then finish with what you last submitted.\n";
 
+/// Corrections a malformed record gets at one head before its stage fails, as
+/// `SUBMIT_RECORDS_RULE` tells it.
+pub const RECORD_CORRECTIONS: u32 = 2;
+
 const SUBMIT_RECORDS_RULE: &str = "\
 \n## Record precheck\n\n\
 - Before you finish, call `mcp__archon__submit_verdict` with the `summary` and `structured` \
-you will finish with (skip it if you have no such tool). Fix and resubmit any refused record. \
-Archon checks the final result again at settlement.\n";
+you will finish with (skip it if you have no such tool). Fix and resubmit any refused record \
+(a malformed one gets 2 corrections per head). Archon checks the final result again at settlement.\n";
 
 /// Where a strict stage's own `fail` leads, which its `on_fail` decides.
 fn strict_fail_route(stage: &StageSpec) -> String {
@@ -2279,6 +2283,8 @@ mod tests {
             assert!(verdict.contains("that submission is final"), "{kind:?}");
             if owed.requires_records() {
                 assert!(verdict.contains("Fix and resubmit any refused record"));
+                let cap = format!("gets {RECORD_CORRECTIONS} corrections per head");
+                assert!(verdict.contains(&cap), "{verdict}");
             }
             assert!(
                 verdict.contains("(skip it if you have no such tool)"),

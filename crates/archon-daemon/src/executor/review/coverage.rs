@@ -292,8 +292,9 @@ pub(super) fn holds_tree(
         return Ok(Ok(()));
     }
     Ok(Err(format!(
-        "the ship record names tree {}, but the reviewers are held to the branch head {}, \
-         which holds tree {}: record the commit the reviewers passed",
+        "the ship record names tree {}, but the reviewers `review.reviewers` names are held to \
+         the branch head {}, which holds tree {}: record the commit the reviewers passed, \
+         `\"commit\": \"{head}\", \"tree\": \"{held}\"`",
         short(tree),
         short(head),
         short(&held)

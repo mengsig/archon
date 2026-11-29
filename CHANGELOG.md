@@ -17,6 +17,16 @@
 
 ### Changed
 
+- A refused ship or review record names the field and what a valid value
+  looks like, such as ``Expected: `"review": {"verdict": "pass",
+  "reviewers": ["agt_…"]}` ``. A record that `submit_verdict` finds malformed
+  can be corrected twice at the same branch head; a third such refusal there
+  is final, and the stage fails with it. A new commit starts over and still
+  needs its review, and a correction never turns a refused record's `fail`
+  into a pass or a `no_change` claim, or its pass into a skip. The cap does not
+  change how a reply with no `structured` or a failure is settled. Before, a refusal often gave no valid
+  shape and nothing bounded the attempts. The stage contract states the
+  cap.
 - The stage contract tells agents to defer the full test suite only when an
   integration gate will test the final tree. Without one it says to run the
   configured full checks (within any operator or repository limit) and report

@@ -18,6 +18,7 @@ use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
 use archon_core::repo::Repo;
 use archon_core::run::{PipelineRun, StageOutcome, StageRun, StageState};
+use archon_pipeline::Refusal;
 use serde_json::Value;
 
 use super::{frozen, recover};
@@ -118,29 +119,49 @@ pub(super) async fn with_full_ids(
     })
 }
 
-/// `outcome`, failed when the record stage claims "no change needed" but the
-/// run worktree holds one: a claim never bypasses the review of a change.
-async fn verify_no_change(
+/// Why the record stage's "no change needed" claim is refused: the run worktree
+/// holds one, and a claim never bypasses the review of a change.
+async fn refused_no_change(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    outcome: &StageOutcome,
+) -> Result<Option<Refusal>, ArchonError> {
+    let StageOutcome::Completed { structured, .. } = outcome else {
+        return Ok(None);
+    };
+    let Some(reason) = archon_pipeline::ship::no_change_reason(structured.as_ref()) else {
+        return Ok(None);
+    };
+    let unproven = deliver::prove_unchanged(ctx, run).await?.err();
+    Ok(unproven.map(|why| {
+        Refusal::work(format!(
+            "the stage reported no change needed ({reason}), but that is not so: {why}. \
+             Either drop the claim and write the ship record with its review, or undo the change."
+        ))
+    }))
+}
+
+/// `outcome`, failed with what `refusal` says of it.
+pub(super) fn failed_if(refusal: Option<Refusal>, outcome: StageOutcome) -> StageOutcome {
+    match refusal {
+        Some(refusal) => StageOutcome::Failed {
+            error: refusal.why,
+            infra: false,
+        },
+        None => outcome,
+    }
+}
+
+/// `outcome` with the record's git ids normalized, and why a claim that nothing
+/// ships is refused.
+pub(super) async fn check_record(
     ctx: &DaemonContext,
     run: &PipelineRun,
     outcome: StageOutcome,
-) -> Result<StageOutcome, ArchonError> {
-    let StageOutcome::Completed { structured, .. } = &outcome else {
-        return Ok(outcome);
-    };
-    let Some(reason) = archon_pipeline::ship::no_change_reason(structured.as_ref()) else {
-        return Ok(outcome);
-    };
-    match deliver::prove_unchanged(ctx, run).await? {
-        Ok(()) => Ok(outcome),
-        Err(why) => Ok(StageOutcome::Failed {
-            error: format!(
-                "the stage reported no change needed ({reason}), but that is not so: {why}. \
-                 Either drop the claim and write the ship record with its review, or undo the change."
-            ),
-            infra: false,
-        }),
-    }
+) -> Result<(StageOutcome, Option<Refusal>), ArchonError> {
+    let outcome = with_full_ids(run, outcome).await?;
+    let refusal = refused_no_change(ctx, run, &outcome).await?;
+    Ok((outcome, refusal))
 }
 
 /// Normalize the record's git ids and verify any claim that nothing ships.
@@ -149,8 +170,8 @@ pub(super) async fn verify_record(
     run: &PipelineRun,
     outcome: StageOutcome,
 ) -> Result<StageOutcome, ArchonError> {
-    let outcome = with_full_ids(run, outcome).await?;
-    verify_no_change(ctx, run, outcome).await
+    let (outcome, refusal) = check_record(ctx, run, outcome).await?;
+    Ok(failed_if(refusal, outcome))
 }
 
 /// `outcome`, failed when a stage after the record stage ends with the record

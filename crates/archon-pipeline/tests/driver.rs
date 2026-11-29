@@ -1824,7 +1824,7 @@ fn adaptive_fails_a_build_that_completed_without_a_review_on_record() {
                 "Done.",
                 serde_json::json!({"review": {"verdict": "skipped"}}),
             ),
-            "`review.reason`",
+            "`review.verdict` is \"skipped\"",
             false,
         ),
         (

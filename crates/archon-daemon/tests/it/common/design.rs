@@ -52,6 +52,8 @@ pub struct FakeBrowser {
     /// No selector matches anything on the page.
     no_elements: Mutex<bool>,
     load_error: Mutex<Option<adb::BrowserError>>,
+    /// Every picture shows nothing.
+    blank: Mutex<bool>,
     /// The `accept` of the file input under any drop point, if one is there.
     drop_accept: Mutex<Option<String>>,
     /// The dialog the page has open, until it is answered.
@@ -71,6 +73,7 @@ impl FakeBrowser {
             pictures: Mutex::default(),
             no_elements: Mutex::default(),
             load_error: Mutex::default(),
+            blank: Mutex::default(),
             drop_accept: Mutex::default(),
             dialog: Mutex::default(),
             pid,
@@ -162,6 +165,11 @@ impl FakeBrowser {
     /// From now on no selector matches an element.
     pub fn finds_no_elements(&self) {
         *self.no_elements.lock().unwrap() = true;
+    }
+
+    /// From now on the page renders as one colour.
+    pub fn renders_blank(&self) {
+        *self.blank.lock().unwrap() = true;
     }
 
     pub fn fail_next_load(&self) {
@@ -267,6 +275,9 @@ impl PreviewBrowser for FakeBrowser {
         self.feed.lock().unwrap().take();
         self.calls.lock().unwrap().screencasts_stopped += 1;
         Ok(())
+    }
+    async fn is_blank(&self, _: (&str, &[u8])) -> Result<bool, adb::BrowserError> {
+        Ok(*self.blank.lock().unwrap())
     }
     async fn capture(
         &self,

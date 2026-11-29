@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use archon_core::design::{
-    AssetSource, DesignNote, DesignSession, DesignSessionId, FinishChoices,
-    MAX_SERIALIZED_FRAME_BYTES, NoteKind, NoteStatus, SessionState, Target, ViewportPreset,
-    is_in_flight, undone_by,
+    AssetSource, DesignAsset, DesignNote, DesignSession, DesignSessionId, FinishChoices,
+    MAX_SERIALIZED_FRAME_BYTES, NO_FINAL, NoteKind, NoteStatus, ReplyAuthor, SessionState, Target,
+    UiStep, ViewportPreset, is_in_flight, undone_by,
 };
 use archon_core::error::{ArchonError, DesignRefusal};
 use archon_core::protocol::{
@@ -20,7 +20,10 @@ use archon_queue::store::{FinishRecord, NoteChange};
 use super::assets::{NewAsset, caption_of};
 use super::browser::{PreviewBrowser, to_adb_viewport};
 use super::delivery::{Owed, queued_payload};
-use super::state::{navigate_fresh, reload_fresh, replay_steps};
+use super::state::{
+    after_clip, check_reliable, navigate_fresh, note_preset, reload_fresh, replay_steps,
+    use_viewport,
+};
 use super::{Approval, DesignService, WorktreeRef, note_view, refuse};
 use crate::context::DaemonContext;
 
@@ -402,6 +405,9 @@ impl DesignService {
         .map_err(|error| capture_error(format!("the preview could not be restored: {error}")))
     }
 
+    /// The final picture of a note: the state its checked after picture
+    /// shows, at HEAD, kept only when it still shows the same thing. A note
+    /// without a checked after picture gets none.
     async fn capture_final(
         &self,
         ctx: &DaemonContext,
@@ -411,23 +417,23 @@ impl DesignService {
         head: &str,
         moved: &mut bool,
     ) -> Result<(), ArchonError> {
+        let Some(after) = &note.after_asset else {
+            return Ok(());
+        };
+        let after = ctx
+            .store
+            .lock()
+            .await
+            .design_asset(&note.item, after)?
+            .ok_or_else(|| ArchonError::Corrupt(format!("missing after picture {after}")))?;
         let (origin, start) = page_at_finish;
         let failed = |why: String| capture_error(format!("{}: {why}", note.id));
-        let preset = note
-            .target
-            .as_ref()
-            .map_or(note.viewport.preset, |t| t.viewport.preset);
-        let (_, viewport) = to_adb_viewport(preset);
-        browser
-            .set_viewport(viewport)
+        use_viewport(browser, note_preset(note))
             .await
-            .map_err(|error| failed(format!("could not set the picture's viewport: {error}")))?;
-        let shown = self.after_target(ctx, note).await?;
-        let steps = shown.as_ref().map_or(&[][..], |target| &target.steps[..]);
-        let page = shown
-            .as_ref()
-            .or(note.target.as_ref())
-            .map_or(start, |target| target.path.as_str());
+            .map_err(failed)?;
+        let shown = after.target.as_ref().or(note.target.as_ref());
+        let steps = shown.map_or(&[][..], |target| &target.steps[..]);
+        let page = shown.map_or(start, |target| target.path.as_str());
         if *moved || page != start {
             *moved = true;
             navigate_fresh(browser, origin, page)
@@ -438,73 +444,59 @@ impl DesignService {
         }
         *moved |= !steps.is_empty();
         replay_steps(browser, origin, steps).await.map_err(failed)?;
-        let Some(clip) = final_clip(browser, note, !steps.is_empty())
-            .await
-            .map_err(|error| failed(format!("could not locate the element: {error}")))?
-        else {
-            return Ok(());
+        match self.final_frame(browser, note, steps, &after).await? {
+            Ok(picture) => {
+                self.keep_final(ctx, note, shown.cloned(), &picture, head)
+                    .await
+            }
+            Err(why) => self.say_no_final(ctx, note, why).await,
+        }
+    }
+
+    /// The frame of the loaded state, or why it is no picture of the note.
+    async fn final_frame(
+        &self,
+        browser: &(dyn PreviewBrowser + 'static),
+        note: &DesignNote,
+        steps: &[UiStep],
+        after: &DesignAsset,
+    ) -> Result<Result<adb::Picture, String>, ArchonError> {
+        assert_eq!(after.source, AssetSource::After, "the checked picture");
+        let failed = |why: String| capture_error(format!("{}: {why}", note.id));
+        let clip = match after_clip(browser, note, steps).await {
+            Ok(clip) => clip,
+            Err(why) => return Ok(Err(why)),
         };
         let picture = browser
             .capture(clip, 2.0)
             .await
             .map_err(|error| failed(format!("the screenshot failed: {error}")))?;
-        self.note_unchanged_final(ctx, browser, note, &picture)
-            .await?;
-        self.keep_final(ctx, note, &picture, head).await
-    }
-
-    async fn after_target(
-        &self,
-        ctx: &DaemonContext,
-        note: &DesignNote,
-    ) -> Result<Option<Target>, ArchonError> {
-        let Some(after) = &note.after_asset else {
-            return Ok(None);
-        };
-        let asset = ctx
-            .store
-            .lock()
+        if let Err(why) = check_reliable(browser, note_preset(note), &picture).await {
+            return Ok(Err(why));
+        }
+        let bytes = self.asset_bytes(after)?;
+        let same = browser
+            .pictures_match((&after.mime, &bytes), (picture.mime, &picture.bytes))
             .await
-            .design_asset(&note.item, after)?
-            .ok_or_else(|| ArchonError::Corrupt(format!("missing after picture {after}")))?;
-        Ok(asset.target)
+            .map_err(|error| failed(format!("the picture could not be compared: {error}")))?;
+        Ok(match same {
+            true => Ok(picture),
+            false => Err("the page no longer shows what the checked after picture shows".into()),
+        })
     }
 
-    /// A done note with no after picture whose final picture matches its
-    /// before picture shows no change: say so on the note, once, so no screen
-    /// offers the two as a comparison.
-    async fn note_unchanged_final(
+    /// Say on the note why it has no final picture, once.
+    async fn say_no_final(
         &self,
         ctx: &DaemonContext,
-        browser: &(dyn PreviewBrowser + 'static),
         note: &DesignNote,
-        picture: &adb::Picture,
+        why: String,
     ) -> Result<(), ArchonError> {
-        let changed_code =
-            note.kind != NoteKind::Revert && note.commit.is_some() && !note.no_change;
-        if !changed_code
-            || note.after_asset.is_some()
-            || archon_core::design::no_visible_change(note).is_some()
-            || !self.matches_before(ctx, browser, note, picture).await
-        {
+        let text = format!("{NO_FINAL}: {why}");
+        if archon_core::design::no_final(note) == Some(text.as_str()) {
             return Ok(());
         }
-        let said = note
-            .thread
-            .iter()
-            .rev()
-            .find(|e| e.from == archon_core::design::ReplyAuthor::Agent)
-            .map_or("the agent gave no explanation", |e| e.text.as_str());
-        let entry = archon_core::design::ThreadEntry {
-            at: archon_core::now(),
-            from: archon_core::design::ReplyAuthor::Archon,
-            text: format!("{}: {said}", archon_core::design::NO_VISIBLE_CHANGE),
-        };
-        ctx.store.lock().await.design_note_change(
-            &note.item,
-            &note.id,
-            NoteChange::Thread(entry),
-        )?;
+        self.say(ctx, note, ReplyAuthor::Archon, text).await?;
         self.emit_note(ctx, &note.item, &note.id).await;
         Ok(())
     }
@@ -513,10 +505,11 @@ impl DesignService {
         &self,
         ctx: &DaemonContext,
         note: &DesignNote,
+        target: Option<Target>,
         picture: &adb::Picture,
         head: &str,
     ) -> Result<(), ArchonError> {
-        let asset = self.store_final(ctx, note, picture, head).await?;
+        let asset = self.store_final(ctx, note, target, picture, head).await?;
         ctx.store.lock().await.design_note_change(
             &note.item,
             &note.id,
@@ -533,6 +526,7 @@ impl DesignService {
         &self,
         ctx: &DaemonContext,
         note: &DesignNote,
+        target: Option<Target>,
         picture: &adb::Picture,
         head: &str,
     ) -> Result<archon_core::design::DesignAssetId, ArchonError> {
@@ -543,7 +537,7 @@ impl DesignService {
             &note.item,
             NewAsset {
                 source: AssetSource::Final,
-                target: note.target.clone(),
+                target,
                 note: Some(note.id.clone()),
                 commit: Some(head.to_owned()),
                 mime: picture.mime,
@@ -645,14 +639,9 @@ impl DesignService {
                     None => None,
                 };
                 let earlier = note.session != row.id;
-                let not_found = !earlier
-                    && browser_available
-                    && asset.is_none()
-                    && note
-                        .target
-                        .as_ref()
-                        .is_some_and(|target| target.selector.is_some())
-                    && superseded_by.is_none();
+                // The operator can take it themselves with Capture.
+                let not_found =
+                    !earlier && browser_available && asset.is_none() && superseded_by.is_none();
                 let caption = match (earlier, asset.as_ref()) {
                     (true, Some(_)) => {
                         Some("Reviewed in an earlier session; kept as it was".into())
@@ -661,6 +650,7 @@ impl DesignService {
                     (false, None) if !browser_available && superseded_by.is_none() => {
                         Some("No preview browser was available for a final picture".into())
                     }
+                    (false, None) if superseded_by.is_none() => Some(missing_final(note)),
                     (false, asset) => asset.and_then(caption_of),
                 };
                 Ok(FinishCard {
@@ -804,7 +794,9 @@ impl DesignService {
         };
         let picture = self.capture_operator_frame(ctx, &row, &note).await?;
         self.check_review(&row, &wt, capture)?;
-        let asset = self.store_final(ctx, &note, &picture, head).await?;
+        let asset = self
+            .store_final(ctx, &note, note.target.clone(), &picture, head)
+            .await?;
         let row = ctx.store.lock().await.design_finish_restamp(
             &row,
             &capture_id(row.note_version + 1),
@@ -828,15 +820,13 @@ impl DesignService {
             .await
             .map_err(|_| capture_timeout(MANUAL_BUDGET))??
             .ok_or_else(|| capture_error("there is no preview browser available"))?;
-        let preset = note
-            .target
-            .as_ref()
-            .map_or(note.viewport.preset, |t| t.viewport.preset);
+        let preset = note_preset(note);
         let switched = row.viewport_preset != preset;
         let result = tokio::time::timeout_at(deadline, async {
             if switched {
                 let (_, viewport) = to_adb_viewport(preset);
                 browser.set_viewport(viewport).await?;
+                browser.wait_settled(RESTORE_BUDGET).await?;
             }
             let clip = match note
                 .target
@@ -854,6 +844,13 @@ impl DesignService {
         .await
         .map_err(|_| capture_timeout(MANUAL_BUDGET))
         .and_then(|res| res.map_err(|error| capture_error(error.to_string())));
+        let result = match result {
+            Ok(picture) => check_reliable(&*browser, preset, &picture)
+                .await
+                .map(|()| picture)
+                .map_err(capture_error),
+            Err(error) => Err(error),
+        };
         let restore = if switched {
             Self::restore_preview(&*browser, row.viewport_preset, None).await
         } else {
@@ -1198,46 +1195,26 @@ pub(crate) fn origin_of(url: &str) -> String {
     format!("http://{authority}")
 }
 
-/// What the final picture covers: nothing is `None` (the note's element is
-/// gone), `Some(None)` the whole view (a state reached by steps, or no target).
-async fn final_clip(
-    browser: &(dyn PreviewBrowser + 'static),
-    note: &DesignNote,
-    stepped: bool,
-) -> Result<Option<Option<adb::ClipRect>>, adb::BrowserError> {
-    let target = match note.target.as_ref() {
-        _ if stepped => return Ok(Some(None)),
-        None => return Ok(Some(None)),
-        Some(target) => target,
-    };
-    if target.region {
-        return Ok(Some(Some(clip_of(target, 0.0))));
-    }
-    let Some(selector) = target.selector.as_deref() else {
-        return Ok(None);
-    };
-    let rect = browser
-        .resolve_selector(selector, Some(recorded_box(target)))
-        .await?;
-    Ok(rect.map(|rect| Some(grow(rect, MARGIN))))
+/// What a card with no final picture says: why Finish kept none, else why
+/// the note has no picture.
+fn missing_final(note: &DesignNote) -> String {
+    archon_core::design::no_final(note)
+        .or_else(|| archon_core::design::no_picture(note))
+        .map_or_else(
+            || format!("{NO_FINAL}: the note has no checked after picture to compare one with"),
+            str::to_owned,
+        )
 }
 
 /// The element's box as the note recorded it, in page CSS pixels at the
 /// note's preset: how a selector matching several elements finds the one meant.
 pub(crate) fn recorded_box(target: &Target) -> adb::ClipRect {
-    clip_of(target, 0.0)
-}
-
-fn clip_of(target: &Target, margin: f64) -> adb::ClipRect {
-    grow(
-        adb::ClipRect {
-            x: target.rect.x,
-            y: target.rect.y,
-            w: target.rect.w,
-            h: target.rect.h,
-        },
-        margin,
-    )
+    adb::ClipRect {
+        x: target.rect.x.max(0.0),
+        y: target.rect.y.max(0.0),
+        w: target.rect.w,
+        h: target.rect.h,
+    }
 }
 
 fn grow(rect: adb::ClipRect, margin: f64) -> adb::ClipRect {

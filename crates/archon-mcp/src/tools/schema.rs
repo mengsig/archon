@@ -142,20 +142,23 @@ fn design_note() -> ToolDefinition {
          changing. `needs_reply` asks the operator a question in `reply`; `failed` and \
          `cancelled` leave the tree at the commit the note started from. For a page note whose \
          change shows on its own page (a new screen), pass that page's `path` with `done`. \
-         For a change seen only in a state (a dialog, a hovered menu), pass `steps` to reach \
-         it: with `working` they retake the before picture there, with `done` the after one. If \
-         the pictures match, say in `reply` what changed and report `done` again with better \
-         `steps`.",
+         For a change seen only in a state (a dialog, a hovered menu, search results), pass \
+         `steps` to reach it from a fresh load: with `working` they retake the before picture \
+         there, with `done` the after one. A picture taken is held, not kept: the answer names \
+         its file. Read the file, then report `picture_ok` if it shows the note's state, or \
+         `picture_wrong` with the reason in `reply`. `picture_wrong` on a done note also drops \
+         its stored after picture. If the pictures match, say in `reply` what changed and \
+         report `done` again with better `steps`.",
         object(
             json!({
                 "id": {"type": "string", "description": "The note's id, e.g. D3."},
-                "status": {"enum": ["working", "done", "needs_reply", "failed", "cancelled"]},
+                "status": {"enum": ["working", "done", "needs_reply", "failed", "cancelled", "picture_ok", "picture_wrong"]},
                 "reply": {"type": "string", "minLength": 1, "description": "A question for the operator, or a short explanation."},
                 "commit": {"type": "string", "description": "The full commit id, for `done`."},
                 "no_change": {"type": "boolean"},
                 "path": {"type": "string", "minLength": 1, "description": "For `done` on a page note (one with no element, such as a New screen sketch): the app path that shows the change, e.g. /settings. The operator's preview goes there and the pictures are taken there."},
-                "steps": {"type": "array", "description": "From a fresh load to the state that shows the change: {\"do\":\"open\",\"path\"}, {\"do\":\"click\" or \"hover\",\"selector\"}, {\"do\":\"wait\",\"ms\"}.",
-                    "items": {"type": "object", "properties": {"do": {"enum": ["open", "click", "hover", "wait"]}}, "required": ["do"]}}
+                "steps": {"type": "array", "description": "From a fresh load to the state that shows the change: {\"do\":\"open\",\"path\"}, {\"do\":\"click\" or \"hover\",\"selector\"}, {\"do\":\"type\",\"text\"} into the focused element, {\"do\":\"press\",\"key\"} (Enter, Escape, ArrowRight, Control+k, ...), {\"do\":\"wait\",\"ms\"}.",
+                    "items": {"type": "object", "properties": {"do": {"enum": ["open", "click", "hover", "press", "type", "wait"]}}, "required": ["do"]}}
             }),
             &["id", "status"],
         ),

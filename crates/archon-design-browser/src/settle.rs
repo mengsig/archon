@@ -54,6 +54,23 @@ const COMPARE_JS: &str = r#"(async (a, b, side, tol) => {
   return n / (w * h);
 })"#;
 
+/// The share of a picture's pixels that differ visibly from its first one.
+const VARIED_JS: &str = r#"(async (a, side, tol) => {
+  const bin = atob(a.d); const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  const img = await createImageBitmap(new Blob([u8], {type: a.t}));
+  const scale = Math.min(1, side / Math.max(img.width, img.height));
+  const w = Math.max(1, Math.round(img.width * scale)), h = Math.max(1, Math.round(img.height * scale));
+  const c = new OffscreenCanvas(w, h); const g = c.getContext('2d');
+  g.drawImage(img, 0, 0, w, h);
+  const p = g.getImageData(0, 0, w, h).data;
+  let n = 0;
+  for (let i = 4; i < p.length; i += 4) {
+    if (Math.max(Math.abs(p[i] - p[0]), Math.abs(p[i + 1] - p[1]), Math.abs(p[i + 2] - p[2])) > tol) n++;
+  }
+  return n / (w * h);
+})"#;
+
 impl Browser {
     /// Reload and wait until the page has loaded, then settle. `false` when
     /// `max` passed first.
@@ -155,6 +172,21 @@ impl Browser {
             pic(a),
             pic(b)
         );
+        Ok(self.evaluate_share(expression).await? <= MATCH_SHARE)
+    }
+
+    /// Whether a picture shows nothing: one colour, but for no more pixels
+    /// than two matching pictures may differ by.
+    pub async fn is_blank(&self, picture: (&str, &[u8])) -> Result<bool, BrowserError> {
+        let (mime, bytes) = picture;
+        let picture = json!({"t": mime, "d": B64.encode(bytes)});
+        let expression = format!("{VARIED_JS}({picture}, {COMPARE_SIDE}, {CHANNEL_TOLERANCE})");
+        let share = self.sh.disclose(self.evaluate_share(expression)).await?;
+        Ok(share <= MATCH_SHARE)
+    }
+
+    /// Run a picture script in the page and read the share it returns.
+    async fn evaluate_share(&self, expression: String) -> Result<f64, BrowserError> {
         let r = self
             .sh
             .call(
@@ -167,14 +199,14 @@ impl Browser {
             .or_else(|| r["exceptionDetails"]["text"].as_str())
         {
             return Err(BrowserError::Protocol(format!(
-                "comparing pictures failed: {}",
+                "reading pictures failed: {}",
                 crate::sanitize::clean(why)
             )));
         }
-        let share = r["result"]["value"]
+        r["result"]["value"]
             .as_f64()
-            .ok_or_else(|| BrowserError::Protocol("comparing pictures gave no number".into()))?;
-        Ok(share <= MATCH_SHARE)
+            .filter(|share| (0.0..=1.0).contains(share))
+            .ok_or_else(|| BrowserError::Protocol("reading pictures gave no share".into()))
     }
 }
 

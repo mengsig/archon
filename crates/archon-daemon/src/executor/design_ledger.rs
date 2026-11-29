@@ -42,6 +42,8 @@ pub(crate) struct LedgerNote {
     pub picture: Option<LedgerPicture>,
     /// The operator chose, in the finish step, to leave the picture out.
     pub withheld: bool,
+    /// The note's own commit, when it made one.
+    pub commit: Option<String>,
 }
 
 pub(crate) struct LedgerPicture {
@@ -156,7 +158,15 @@ pub(crate) fn build_draft(
                 requirement.images = vec![image_id];
             }
             None if note.withheld => requirement.text.push_str(&format!(" {WITHHELD}")),
-            None => {}
+            None => {
+                if let Some(commit) = &note.commit {
+                    let short = &commit[..commit.len().min(7)];
+                    requirement.text.push_str(&format!(
+                        " (no reliable picture; the operator's words and commit {short} are the \
+                         reference)"
+                    ));
+                }
+            }
         }
         draft.requirements.push(requirement);
         words.push(text.to_owned());
@@ -314,6 +324,7 @@ fn ledger_notes(
                 .collect(),
             picture,
             withheld,
+            commit: note.commit.clone(),
         });
     }
     Ok(out)
@@ -510,6 +521,7 @@ fn card_of(
         status: state.0,
         outcome: state.1,
         unchanged: archon_core::design::no_visible_change(note).map(str::to_owned),
+        no_picture: archon_core::design::no_picture(note).map(str::to_owned),
         target: describe_target(note.target.as_ref(), note.kind),
         reply: note
             .thread
@@ -853,6 +865,7 @@ mod tests {
             earlier: Vec::new(),
             picture,
             withheld: false,
+            commit: None,
         }
     }
 

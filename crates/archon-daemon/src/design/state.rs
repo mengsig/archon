@@ -1,20 +1,21 @@
-//! The pictures of a note's change: taken on a page that has finished
-//! reloading, in the UI state the agent named (a dialog a button opens, a
-//! hovered menu), and compared with the before picture so two identical
-//! pictures are never offered as a comparison.
+//! The pictures of a note's change: taken at the note's viewport on a page
+//! that has finished reloading, in the UI state the agent named (a dialog a
+//! button opens, a hovered menu), refused when blank, compared with the before
+//! picture, and held until the agent has looked (see `pending`).
 
 use std::time::Duration;
 
 use archon_core::design::{
-    AssetSource, DesignNote, DesignSession, MAX_STEP_WAIT_MS, Target, UiStep,
+    AssetSource, DesignNote, DesignSession, MAX_STEP_WAIT_MS, Target, UiStep, ViewportPreset,
 };
 use archon_core::error::ArchonError;
 use archon_design_browser as adb;
 use archon_queue::store::NoteChange;
 
 use super::assets::NewAsset;
-use super::browser::PreviewBrowser;
+use super::browser::{PreviewBrowser, to_adb_viewport};
 use super::finish::{origin_of, recorded_box};
+use super::pending::{Shot, ShotKind};
 use super::reports::page_target;
 use super::{DesignService, WorktreeRef};
 use crate::context::DaemonContext;
@@ -55,13 +56,14 @@ pub(crate) struct AfterShot<'a> {
 /// What taking the after picture came to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AfterOutcome {
-    /// A picture that differs from the before one is kept.
-    Kept,
+    /// A picture that differs from the before one waits, in this file, for
+    /// the agent to check it.
+    Held(String),
     /// The picture matched the before picture: nothing was kept.
     Matched,
-    /// No picture could be taken (no browser, a failed capture).
+    /// No preview browser is running.
     Skipped,
-    /// A step could not be replayed; why, in plain words.
+    /// No reliable picture could be taken; why, in plain words.
     StepFailed(String),
 }
 
@@ -95,10 +97,15 @@ pub(crate) async fn replay_steps(
                     ));
                 };
                 let click = matches!(step, UiStep::Click { .. });
-                browser.input(&pointer(x, y, click)).await.map_err(failed)?;
-                if !browser.wait_settled(STEP_SETTLE).await.map_err(failed)? {
-                    return Err(format!("step {at}: the page did not settle"));
-                }
+                act(browser, at, &pointer(x, y, click)).await?;
+            }
+            UiStep::Press { key } => {
+                let stroke = archon_core::design::key_stroke(key)
+                    .ok_or_else(|| format!("step {at}: `{key}` is not a key"))?;
+                act(browser, at, &press(stroke)).await?;
+            }
+            UiStep::Type { text } => {
+                act(browser, at, &[adb::Input::Text { text: text.clone() }]).await?;
             }
             UiStep::Wait { ms } => {
                 tokio::time::sleep(Duration::from_millis(u64::from(
@@ -109,6 +116,37 @@ pub(crate) async fn replay_steps(
         }
     }
     Ok(())
+}
+
+/// Send step `at`'s input and wait for the page to answer it.
+async fn act(
+    browser: &(dyn PreviewBrowser + 'static),
+    at: usize,
+    events: &[adb::Input],
+) -> Result<(), String> {
+    assert!(at >= 1, "steps are counted from one");
+    assert!(!events.is_empty(), "a step sends input");
+    let failed = |why: adb::BrowserError| format!("step {at}: {why}");
+    browser.input(events).await.map_err(failed)?;
+    if !browser.wait_settled(STEP_SETTLE).await.map_err(failed)? {
+        return Err(format!("step {at}: the page did not settle"));
+    }
+    Ok(())
+}
+
+/// A key going down and up.
+fn press(stroke: archon_core::design::KeyStroke) -> [adb::Input; 2] {
+    let key = |action, text| adb::Input::Key {
+        action,
+        key: stroke.key.clone(),
+        code: stroke.code.clone(),
+        text,
+        modifiers: stroke.modifiers,
+    };
+    [
+        key(adb::KeyAction::Down, stroke.text.clone()),
+        key(adb::KeyAction::Up, None),
+    ]
 }
 
 /// A move over a point, then, for a click, the press and release.
@@ -172,13 +210,77 @@ fn check_loaded(page: &str, loaded: Result<bool, adb::BrowserError>) -> Result<(
     }
 }
 
+/// The viewport a note was written at: every picture of it is taken there.
+pub(super) fn note_preset(note: &DesignNote) -> ViewportPreset {
+    note.target
+        .as_ref()
+        .map_or(note.viewport.preset, |t| t.viewport.preset)
+}
+
+/// Emulate the note's viewport, whatever the operator's preview is set to.
+pub(super) async fn use_viewport(
+    browser: &(dyn PreviewBrowser + 'static),
+    preset: ViewportPreset,
+) -> Result<(), String> {
+    let (_, viewport) = to_adb_viewport(preset);
+    browser
+        .set_viewport(viewport)
+        .await
+        .map_err(|error| format!("could not set the picture's viewport: {error}"))
+}
+
+/// Refuse a picture taken at another viewport, or one that shows nothing.
+pub(super) async fn check_reliable(
+    browser: &(dyn PreviewBrowser + 'static),
+    preset: ViewportPreset,
+    picture: &adb::Picture,
+) -> Result<(), String> {
+    let (width, height) = preset.size();
+    let taken = picture.capture;
+    if (taken.viewport_w, taken.viewport_h) != (width, height) {
+        return Err(format!(
+            "the picture was taken at {}x{}, not the note's {width}x{height} viewport",
+            taken.viewport_w, taken.viewport_h
+        ));
+    }
+    match browser.is_blank((picture.mime, &picture.bytes)).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("the page was blank".into()),
+        Err(error) => Err(format!("the picture could not be checked: {error}")),
+    }
+}
+
+/// The part of the loaded page an after picture shows: an element's own box,
+/// and the whole view for a region, a page, or a state reached by steps.
+pub(super) async fn after_clip(
+    browser: &(dyn PreviewBrowser + 'static),
+    note: &DesignNote,
+    steps: &[UiStep],
+) -> Result<Option<adb::ClipRect>, String> {
+    let Some(target) = note.target.as_ref().filter(|_| steps.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(selector) = target.selector.as_deref() else {
+        return Ok(None);
+    };
+    let found = browser
+        .resolve_selector(selector, Some(recorded_box(target)))
+        .await
+        .map_err(|error| format!("the element could not be resolved: {error}"))?;
+    found.map(Some).ok_or_else(|| {
+        format!(
+            "the noted element `{selector}` is not on a fresh load of {}; pass `steps` that \
+             show it (a single wait takes the whole view)",
+            target.path
+        )
+    })
+}
+
 impl DesignService {
-    /// The operator-only picture after a change: the page freshly loaded and
-    /// settled, the agent's steps replayed, the same clip at the element's new
-    /// box (the whole view when steps open a state). A page note done with a
-    /// `path` is pictured whole at that path, and its after picture records
-    /// it for the final picture. A picture that matches the before picture is
-    /// not kept.
+    /// The picture after a change: the note's page freshly loaded at the
+    /// note's viewport, the agent's steps replayed, the element's new box or
+    /// the whole view. It is held for the agent to check; one that matches
+    /// the before picture is not.
     pub(crate) async fn after_picture(
         &self,
         ctx: &DaemonContext,
@@ -187,85 +289,57 @@ impl DesignService {
         wt: &WorktreeRef,
         shot: AfterShot<'_>,
     ) -> AfterOutcome {
-        let budget = capture_budget(shot.steps);
-        match tokio::time::timeout(budget, self.take_after(ctx, session, note, wt, shot)).await {
-            Ok(outcome) => outcome,
-            Err(_) => AfterOutcome::StepFailed(out_of_time(budget)),
-        }
-    }
-
-    async fn take_after(
-        &self,
-        ctx: &DaemonContext,
-        session: &DesignSession,
-        note: &DesignNote,
-        wt: &WorktreeRef,
-        shot: AfterShot<'_>,
-    ) -> AfterOutcome {
+        self.pending.take(&session.id, &note.id);
         let Some(browser) = self
             .existing_runtime(&session.id)
             .and_then(|rt| rt.browser())
         else {
             return AfterOutcome::Skipped;
         };
-        let page = shot
-            .path
-            .or_else(|| note.target.as_ref().map(|t| t.path.as_str()));
-        let Some(url) = session.preview_url.as_deref() else {
-            return AfterOutcome::StepFailed("the preview URL is missing".into());
-        };
-        let origin = origin_of(url);
-        let base = match load_fresh(&*browser, &origin, page).await {
-            Ok(base) => base,
+        let budget = capture_budget(shot.steps);
+        let taking = self.take_after(ctx, &*browser, session, note, wt, shot);
+        let outcome = tokio::time::timeout(budget, taking)
+            .await
+            .unwrap_or_else(|_| AfterOutcome::StepFailed(out_of_time(budget)));
+        restore_viewport(&*browser, session, note).await;
+        outcome
+    }
+
+    async fn take_after(
+        &self,
+        ctx: &DaemonContext,
+        browser: &(dyn PreviewBrowser + 'static),
+        session: &DesignSession,
+        note: &DesignNote,
+        wt: &WorktreeRef,
+        shot: AfterShot<'_>,
+    ) -> AfterOutcome {
+        let (picture, base) = match shoot_after(browser, session, note, shot).await {
+            Ok(taken) => taken,
             Err(why) => return AfterOutcome::StepFailed(why),
         };
-        if let Err(why) = replay_steps(&*browser, &origin, shot.steps).await {
-            return AfterOutcome::StepFailed(why);
+        if self.matches_before(ctx, browser, note, &picture).await {
+            return AfterOutcome::Matched;
         }
-        let clip = match (shot.steps.is_empty(), note.target.as_ref()) {
-            (true, Some(target)) => match target.selector.as_deref() {
-                Some(selector) => match browser
-                    .resolve_selector(selector, Some(recorded_box(target)))
-                    .await
-                {
-                    Ok(clip) => clip,
-                    Err(error) => {
-                        return AfterOutcome::StepFailed(format!(
-                            "the element could not be resolved: {error}"
-                        ));
-                    }
-                },
-                None => None,
-            },
-            _ => None,
-        };
         let head = match self.head_of(wt) {
             Ok(head) => head,
             Err(error) => return AfterOutcome::StepFailed(format!("could not read HEAD: {error}")),
         };
-        let picture = match browser.capture(clip, 2.0).await {
-            Ok(picture) => picture,
-            Err(error) => {
-                return AfterOutcome::StepFailed(format!(
-                    "the after picture could not be taken: {error}"
-                ));
-            }
+        let held = Shot {
+            kind: ShotKind::After,
+            picture,
+            target: recorded_state(note, shot, &base),
+            commit: Some(head),
         };
-        if self.matches_before(ctx, &*browser, note, &picture).await {
-            return AfterOutcome::Matched;
-        }
-        let target = recorded_state(note, shot, Some(&base));
-        match self.keep_after(ctx, note, target, &picture, &head).await {
-            Ok(()) => AfterOutcome::Kept,
-            Err(error) => {
-                AfterOutcome::StepFailed(format!("the after picture was not kept: {error}"))
-            }
+        match self.hold_picture(wt, session, note, held) {
+            Ok(file) => AfterOutcome::Held(file),
+            Err(why) => AfterOutcome::StepFailed(why),
         }
     }
 
     /// Whether `picture` shows what the note's before picture shows. Only a
     /// page capture is a baseline: a drawing or an upload is not the page.
-    pub(crate) async fn matches_before(
+    async fn matches_before(
         &self,
         ctx: &DaemonContext,
         browser: &(dyn PreviewBrowser + 'static),
@@ -303,54 +377,41 @@ impl DesignService {
     }
 
     /// Retake the note's before picture in the state `steps` reach, on the
-    /// code as it is now (the agent has not changed it yet). `Err` says why
-    /// it could not, in words for the agent.
+    /// code as it is now (the agent has not changed it yet). Returns the file
+    /// holding it for the agent's check, or `None` when the operator's own
+    /// picture stays. `Err` says why it could not, in words for the agent.
     pub(crate) async fn before_in_state(
         &self,
         ctx: &DaemonContext,
         session: &DesignSession,
         note: &DesignNote,
+        wt: &WorktreeRef,
         steps: &[UiStep],
-    ) -> Result<(), String> {
-        let budget = capture_budget(steps);
-        tokio::time::timeout(budget, self.take_before(ctx, session, note, steps))
-            .await
-            .unwrap_or_else(|_| Err(out_of_time(budget)))
-    }
-
-    async fn take_before(
-        &self,
-        ctx: &DaemonContext,
-        session: &DesignSession,
-        note: &DesignNote,
-        steps: &[UiStep],
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
+        self.pending.take(&session.id, &note.id);
         if !self.before_is_replaceable(ctx, note).await {
             tracing::info!(note = %note.id, "design: the operator's own picture stays the before picture");
-            return Ok(());
+            return Ok(None);
         }
         let browser = match self.ensure_browser(ctx, &session.id).await {
             Ok(Some(browser)) => browser,
             Ok(None) => return Err("the preview browser is not running".into()),
             Err(error) => return Err(format!("the preview browser is unavailable: {error}")),
         };
-        let page = note.target.as_ref().map(|t| t.path.as_str());
-        let url = session
-            .preview_url
-            .as_deref()
-            .ok_or("the preview URL is missing")?;
-        let origin = origin_of(url);
-        let base = load_fresh(&*browser, &origin, page).await?;
-        replay_steps(&*browser, &origin, steps).await?;
-        let picture = browser
-            .capture(None, 2.0)
-            .await
-            .map_err(|e| format!("the before picture was not taken: {e}"))?;
+        let budget = capture_budget(steps);
         let shot = AfterShot { path: None, steps };
-        let target = recorded_state(note, shot, Some(&base));
-        self.keep_before(ctx, note, target, &picture)
+        let taken = tokio::time::timeout(budget, shoot_before(&*browser, session, note, shot))
             .await
-            .map_err(|e| format!("the before picture was not kept: {e}"))
+            .unwrap_or_else(|_| Err(out_of_time(budget)));
+        restore_viewport(&*browser, session, note).await;
+        let (picture, base) = taken?;
+        let held = Shot {
+            kind: ShotKind::Before,
+            picture,
+            target: recorded_state(note, shot, &base),
+            commit: None,
+        };
+        self.hold_picture(wt, session, note, held).map(Some)
     }
 
     /// Whether the note's before picture may be retaken: a page capture, or
@@ -369,7 +430,7 @@ impl DesignService {
         }
     }
 
-    async fn keep_before(
+    pub(super) async fn keep_before(
         &self,
         ctx: &DaemonContext,
         note: &DesignNote,
@@ -404,21 +465,86 @@ impl DesignService {
     }
 }
 
+/// Put the operator's preview back at their own viewport.
+async fn restore_viewport(
+    browser: &(dyn PreviewBrowser + 'static),
+    session: &DesignSession,
+    note: &DesignNote,
+) {
+    if session.viewport_preset == note_preset(note) {
+        return;
+    }
+    if let Err(error) = use_viewport(browser, session.viewport_preset).await {
+        tracing::warn!(error, session = %session.id, "design: the preview's viewport was not restored");
+    }
+}
+
+/// Load the note's page (or the shot's) at the note's viewport and replay
+/// the steps. Returns the path loaded.
+async fn reach_state(
+    browser: &(dyn PreviewBrowser + 'static),
+    session: &DesignSession,
+    note: &DesignNote,
+    shot: AfterShot<'_>,
+) -> Result<String, String> {
+    let page = shot
+        .path
+        .or_else(|| note.target.as_ref().map(|t| t.path.as_str()));
+    let url = session
+        .preview_url
+        .as_deref()
+        .ok_or("the preview URL is missing")?;
+    let origin = origin_of(url);
+    use_viewport(browser, note_preset(note)).await?;
+    let base = load_fresh(browser, &origin, page).await?;
+    replay_steps(browser, &origin, shot.steps).await?;
+    Ok(base)
+}
+
+async fn shoot_after(
+    browser: &(dyn PreviewBrowser + 'static),
+    session: &DesignSession,
+    note: &DesignNote,
+    shot: AfterShot<'_>,
+) -> Result<(adb::Picture, String), String> {
+    let base = reach_state(browser, session, note, shot).await?;
+    let clip = after_clip(browser, note, shot.steps).await?;
+    let picture = browser
+        .capture(clip, 2.0)
+        .await
+        .map_err(|error| format!("the after picture could not be taken: {error}"))?;
+    check_reliable(browser, note_preset(note), &picture).await?;
+    Ok((picture, base))
+}
+
+async fn shoot_before(
+    browser: &(dyn PreviewBrowser + 'static),
+    session: &DesignSession,
+    note: &DesignNote,
+    shot: AfterShot<'_>,
+) -> Result<(adb::Picture, String), String> {
+    let base = reach_state(browser, session, note, shot).await?;
+    let picture = browser
+        .capture(None, 2.0)
+        .await
+        .map_err(|e| format!("the before picture was not taken: {e}"))?;
+    check_reliable(browser, note_preset(note), &picture).await?;
+    Ok((picture, base))
+}
+
 /// What a picture records of where it was taken: the page note's own page, or
 /// the note's target, with the steps that reached the state. A note with no
 /// target is recorded only for a page (its `path`) or for steps (the page they
 /// started from).
-fn recorded_state(note: &DesignNote, shot: AfterShot<'_>, base: Option<&str>) -> Option<Target> {
-    let mut target = match (shot.path, note.target.as_ref(), base) {
-        (Some(path), _, _) => Some(page_target(path, note)),
-        (None, Some(target), _) => Some(target.clone()),
-        (None, None, Some(base)) if !shot.steps.is_empty() => Some(page_target(base, note)),
-        _ => None,
+fn recorded_state(note: &DesignNote, shot: AfterShot<'_>, base: &str) -> Option<Target> {
+    let mut target = match (shot.path, note.target.as_ref()) {
+        (Some(path), _) => page_target(path, note),
+        (None, Some(target)) => target.clone(),
+        (None, None) if !shot.steps.is_empty() => page_target(base, note),
+        (None, None) => return None,
     };
-    if let Some(target) = target.as_mut() {
-        target.steps = shot.steps.into();
-    }
-    target
+    target.steps = shot.steps.into();
+    Some(target)
 }
 
 #[cfg(test)]

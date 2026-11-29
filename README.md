@@ -148,7 +148,9 @@ standing directives, Lavish, GitHub, questions and lessons.
   at the top of its body that says why, with the evidence. Low may be
   merged with no human review; medium needs one human reviewer and no
   agent merges it; high needs two who read the functional code. The label
-  is advisory: Archon merges, gates and reviews nothing by it. See
+  is advisory, with one exception: Archon withholds or turns off its own
+  auto-merge when a pull request's risk is above what the delivery that
+  asked for it judged, because another delivery or a label raised it. See
   [risk labels](docs/guide.md#risk-labels).
 - **Initiative:** a member item per repository, one shared contract, and
   pull requests linked to each other. An atomic initiative keeps them

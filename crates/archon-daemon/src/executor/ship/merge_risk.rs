@@ -14,6 +14,8 @@ use crate::context::DaemonContext;
 const JUDGED_PREFIX: &str = "ship_judged:";
 /// `kv`: `ship_armed:<url>` → the level judged by the delivery Archon last asked auto-merge for.
 const ARMED_PREFIX: &str = "ship_armed:";
+/// `kv`: `ship_raised:<url>` → the least the pull request's risk is, kept before a push.
+const RAISED_PREFIX: &str = "ship_raised:";
 
 pub(super) fn record_judged(
     store: &mut Store,
@@ -62,6 +64,10 @@ pub(super) fn permit(
             effective.meaning()
         ));
     }
+    assert!(
+        effective <= judged,
+        "auto-merge never rests on a lower level"
+    );
     Ok(judged)
 }
 
@@ -71,7 +77,25 @@ pub(super) fn record_armed(
     url: &str,
     level: RiskLevel,
 ) -> Result<(), ArchonError> {
-    store.kv_set(&armed_key(url)?, level.as_str())
+    store.kv_set(&key(ARMED_PREFIX, url)?, level.as_str())
+}
+
+/// Keep `level` as the least `url`'s risk is, before a push can land commits
+/// that a failed labelling would leave under a lower label.
+pub(super) fn record_raised(
+    store: &mut Store,
+    url: &str,
+    level: RiskLevel,
+) -> Result<(), ArchonError> {
+    let key = key(RAISED_PREFIX, url)?;
+    let kept = stored(store, &key)?.map_or(level, |was| was.max(level));
+    assert!(kept >= level, "the kept level never drops");
+    store.kv_set(&key, kept.as_str())
+}
+
+/// The least `url`'s risk is by what a delivery kept before pushing, if any did.
+pub(super) fn raised(store: &Store, url: &str) -> Result<Option<RiskLevel>, ArchonError> {
+    stored(store, &key(RAISED_PREFIX, url)?)
 }
 
 /// Turn off an auto-merge Archon asked for when `effective` is above what its
@@ -82,20 +106,25 @@ pub(super) async fn withdraw_outranked(
     url: &str,
     effective: RiskLevel,
 ) -> Result<bool, ArchonError> {
-    let key = armed_key(url)?;
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    let key = key(ARMED_PREFIX, url)?;
     let asked = stored(&*ctx.store.lock().await, &key)?;
     if asked.is_none_or(|asked| effective <= asked) {
         return Ok(false);
     }
     let active = super::remote::disable_active_auto_merge(ctx, repo, url).await?;
     ctx.store.lock().await.kv_delete(&key)?;
+    assert!(
+        asked.is_some_and(|asked| asked < effective),
+        "only an outranked one"
+    );
     Ok(active)
 }
 
-fn armed_key(url: &str) -> Result<String, ArchonError> {
+fn key(prefix: &str, url: &str) -> Result<String, ArchonError> {
     let pr = PullRequestRef::from_url(url)
         .ok_or_else(|| ArchonError::Invalid(format!("invalid pull request URL {url:?}")))?;
-    Ok(format!("{ARMED_PREFIX}{}", pr.url()))
+    Ok(format!("{prefix}{}", pr.url()))
 }
 
 fn stored(store: &Store, key: &str) -> Result<Option<RiskLevel>, ArchonError> {

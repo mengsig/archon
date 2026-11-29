@@ -84,13 +84,15 @@ pub(super) async fn read(
     url: &str,
 ) -> Result<Shown, ArchonError> {
     let binary = &ctx.config.github.binary;
-    let unreadable = |why: &str| {
-        ArchonError::Invalid(format!("the pull request {url} could not be read: {why}"))
-    };
+    let unreadable = |why: &str| format!("the pull request {url} could not be read: {why}");
     let shown = gh::text(binary, repo, &["pr", "view", url, "--json", "labels,body"])
         .await
-        .map_err(|e| unreadable(&e.to_string()))?;
-    serde_json::from_str(&shown).map_err(|e| unreadable(&e.to_string()))
+        .map_err(|e| match e {
+            // A transient failure is retried, so the delivery's labelling still lands.
+            ArchonError::Unavailable(why) => ArchonError::Unavailable(unreadable(&why)),
+            other => ArchonError::Invalid(unreadable(&other.to_string())),
+        })?;
+    serde_json::from_str(&shown).map_err(|e| ArchonError::Invalid(unreadable(&e.to_string())))
 }
 
 /// What a pull request carried, and lost, before its branch was advanced.
@@ -112,11 +114,14 @@ pub(super) async fn check_existing(
 ) -> Result<Prior, ArchonError> {
     let shown = read(ctx, repo, url).await?;
     let history = History::read(&shown.body).map_err(ArchonError::Invalid)?;
-    let before = history.level().max(highest_label(&shown.labels));
+    let kept = merge_risk::raised(&*ctx.store.lock().await, url)?;
+    let before = history.level().max(highest_label(&shown.labels)).max(kept);
     let delivered = labelling.assessment.level;
     let effective = before.unwrap_or(delivered).max(delivered);
+    assert!(effective >= delivered && before.is_none_or(|was| effective >= was));
     let (fitted, _) = history.append(labelling.id, effective, ["", "", ""]);
     require_fit(url, &fitted)?;
+    merge_risk::record_raised(&mut *ctx.store.lock().await, url, effective)?;
     let auto_merge_withdrawn = merge_risk::withdraw_outranked(ctx, repo, url, effective).await?;
     Ok(Prior {
         level: before,
@@ -166,10 +171,12 @@ pub(super) async fn label_locked(
     let shown = read(ctx, repo, url).await?;
     let body = with_readiness(ctx, item, &shown.body).await?;
     let history = History::read(&body).map_err(ArchonError::Invalid)?;
+    let kept = merge_risk::raised(&*ctx.store.lock().await, url)?;
     let before = history
         .level()
         .max(highest_label(&shown.labels))
-        .max(prior.level);
+        .max(prior.level)
+        .max(kept);
     labelling.detail = labelling
         .detail
         .filter(|detail| !shown.body.contains(detail.trim()));

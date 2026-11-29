@@ -3574,7 +3574,11 @@ attempt, owed, retried or `update_item merge=auto`, reads the pull request
 under its lock and refuses when the effective level is higher, or unknown;
 only `low` needs no judged level. Before GitHub is asked, `ship_armed:<url>`
 keeps the asker's level; a delivery that raises the pull request above it
-runs `gh pr merge --disable-auto`, before an `onto` delivery's push. An auto-merge with no record (turned on by hand, or before Archon kept
+runs `gh pr merge --disable-auto`, before an `onto` delivery's push. That
+delivery also keeps the level it will label in `ship_raised:<url>` before
+pushing, which every later read of the pull request's risk includes, so a
+labelling that fails after the push leaves nothing to merge under the old
+label; a transient `gh` failure reading it is retried, not a failed delivery. An auto-merge with no record (turned on by hand, or before Archon kept
 one) is left alone.
 
 **A ship stage.** A pipeline may instead end in one `kind = "ship"` stage,

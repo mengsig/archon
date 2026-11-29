@@ -37,6 +37,13 @@ case "$1 $2" in
     [ "$4" = "--json" ] || exit 2
     shown="$state/pr-${3##*/}.json"
     [ -f "$shown" ] || { echo "GraphQL: Could not resolve to a PullRequest" >&2; exit 1; }
+    if [ "$5" = "labels,body" ] && [ -f "$state/fail-metadata-read" ]; then
+        printf 'x' >> "$state/metadata-reads"
+        if [ "$(wc -c < "$state/metadata-reads")" -eq "$(cat "$state/fail-metadata-read")" ]; then
+            echo "HTTP 502: Bad Gateway" >&2
+            exit 1
+        fi
+    fi
     if [ "$5" = "labels,body" ] && [ -f "$state/metadata-response" ]; then
         cat "$state/metadata-response"
         exit
@@ -983,6 +990,50 @@ async fn an_onto_delivery_retry_after_an_applied_body_edit_keeps_one_report() {
         applied,
         "the applied report is replayed once"
     );
+}
+
+/// GitHub failing to show the metadata just after the push is retried, and
+/// the raised level is kept meanwhile, so nothing merges under the old label.
+#[tokio::test]
+async fn a_transient_read_after_the_push_is_retried_and_the_raised_risk_holds() {
+    let (mut h, gh, head) = setup().await;
+    let low = "<!-- archon-risk -->\n## Risk: low\n\nEarlier.\n<!-- /archon-risk -->";
+    gh.show(
+        100,
+        &head,
+        json!({"labels": [{"name": "risk: low"}], "body": low}),
+    );
+    let origin = origin_of(&h);
+    gh.follow_origin(&origin);
+    std::fs::write(gh.state.join("fail-metadata-read"), "2").unwrap();
+    let item = enqueue_direct_onto(&h, "change authorization").await;
+    h.dispatch().await;
+    settle_item(&h, &item, |tree| {
+        with_report(change(tree), RiskLevel::High, HIGH_SUMMARY, HIGH_EVIDENCE)
+    })
+    .await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    assert_ne!(pushed(&origin, "feature"), Some(head), "the push happened");
+    let raised = h.kv("ship_raised:https://github.com/o/r/pull/100").await;
+    assert_eq!(raised.as_deref(), Some("high"));
+    assert_eq!(
+        gh.pull_request(100)["labels"],
+        json!([{"name": "risk: low"}])
+    );
+
+    retry_due(&mut h, &item).await;
+
+    assert_shipped_high(&h, &item).await;
+    let pr = gh.pull_request(100);
+    assert_eq!(pr["labels"], json!([{"name": "risk: high"}]), "{pr}");
+    let body = pr["body"].as_str().unwrap();
+    assert!(
+        body.contains("Earlier.") && body.contains(HIGH_SUMMARY),
+        "{body}"
+    );
+    assert!(!body.contains(RiskLevel::Low.meaning()), "{body}");
 }
 
 #[tokio::test]

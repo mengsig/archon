@@ -409,8 +409,9 @@ pub(in crate::executor) async fn auto_merge(
     let shown = super::risk::read(ctx, repo, url)
         .await
         .map_err(|e| MergeRefusal::Retry(e.to_string()))?;
-    let level = shown.level().map_err(MergeRefusal::Retry)?;
     let retry = |e: ArchonError| MergeRefusal::Retry(e.to_string());
+    let kept = merge_risk::raised(&*ctx.store.lock().await, url).map_err(retry)?;
+    let level = shown.level().map_err(MergeRefusal::Retry)?.max(kept);
     let judged = merge_risk::judged(&*ctx.store.lock().await, asker.0, asker.1).map_err(retry)?;
     let asked = merge_risk::permit(level, judged).map_err(MergeRefusal::Never)?;
     let binary = &ctx.config.github.binary;

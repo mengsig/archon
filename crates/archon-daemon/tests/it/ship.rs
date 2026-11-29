@@ -1618,6 +1618,34 @@ async fn a_single_medium_or_high_delivery_still_arms_auto_merge() {
     }
 }
 
+/// A level an `onto` delivery kept before its push outranks a label it then
+/// failed to raise: a later low delivery labels it and owes no auto-merge.
+#[tokio::test]
+async fn a_level_kept_before_a_push_holds_for_a_later_low_delivery() {
+    let (h, gh) = delivering().await;
+    let auto = allow_auto_merge(&h).await;
+    let item = enqueue(&h, "direct", auto).await.unwrap();
+    h.dispatch().await;
+    let raised = "ship_raised:https://github.com/o/r/pull/1";
+    h.ctx.store.lock().await.kv_set(raised, "high").unwrap();
+    settle_changed(
+        &h,
+        json!({"risk": {"level": "low", "why": "One docs line."}}),
+    )
+    .await;
+    succeeded(&h, &item).await;
+    assert_eq!(
+        gh.pr_labels(1).0,
+        ["risk: high"],
+        "the kept level is labelled"
+    );
+    executor::coordination::reconcile(&h.ctx).await.unwrap();
+    assert_eq!(gh.count("pr merge"), 0, "{:?}", gh.calls());
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    let told = |notice: &&String| notice.contains("risk is high");
+    assert!(blockers.iter().any(|n| told(&n)), "{blockers:?}");
+}
+
 /// A low follow-up into a pull request that a label, or an earlier report,
 /// holds at high does not merge by itself.
 #[tokio::test]

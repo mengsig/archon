@@ -369,17 +369,20 @@ async fn checking_a_queued_autonomy_change_preserves_the_learned_plan() {
     let action = Request::UpdateItem {
         item: item.id.clone(),
         patch: ItemPatch {
-            autonomy: Some(AutonomyPatch::parse_list("review=strict").unwrap()),
+            autonomy: Some(AutonomyPatch::parse_list("review=none").unwrap()),
             ..Default::default()
         },
     };
     let question = asked_at(&h, 1, action).await;
-    let before = h.ctx.store.lock().await.kv_prefix("learning/").unwrap();
-    assert!(
-        before
-            .iter()
-            .any(|(key, _)| key.starts_with("learning/static/"))
-    );
+    let baseline = format!("learning/static/{}/adaptive", item.repo.as_ref().unwrap());
+    let before = {
+        let mut store = h.ctx.store.lock().await;
+        let original = store.kv_get(&baseline).unwrap().expect("recorded baseline");
+        assert_ne!(original, "{}", "the baseline has a stage plan");
+        // Rewriting an otherwise identical plan would overwrite this sentinel.
+        store.kv_set(&baseline, "{}").unwrap();
+        store.kv_prefix("learning/").unwrap()
+    };
 
     reconcile(&h).await;
 

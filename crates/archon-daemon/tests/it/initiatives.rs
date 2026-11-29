@@ -124,6 +124,7 @@ async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
     let first = &detail.members[0];
     let mut onto = h.item(&first.id).await;
     let head = common::git(&h.repo, &["rev-parse", "main"]);
+    common::delivery::add_origin(&h);
     onto.onto = Some(Box::new(OntoPullRequest {
         target: OntoTarget::Pr(100),
         pr: PullRequestRef::from_url("https://github.com/o/r/pull/100").unwrap(),

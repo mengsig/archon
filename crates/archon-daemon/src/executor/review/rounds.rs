@@ -325,7 +325,7 @@ async fn bound_failures(
     stop(ctx, stage, &mut tally, reason).await.map(Some)
 }
 
-/// Whether the cap is reached, or could be by the settled children not read yet.
+/// Whether the cap is reached, or could be by the children not read yet.
 async fn may_be_capped(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -340,8 +340,14 @@ async fn may_be_capped(
     let fresh = lead_is_fresh(ctx, stage, lead).await?;
     let beneath = ctx.backend.descendants(lead).await?;
     // A child of any role is read, and a fail of its own is a round.
-    let unread = unread_children(tally, &beneath, lead, (fresh, None)).len();
-    Ok(rounds + unread >= REVIEW_ROUND_CAP)
+    let unread = unread_children(tally, &beneath, lead, (fresh, None));
+    // A reviewer still listed live is a round too once a later one waits on it.
+    let awaited = unread.last().map_or(0, |last| {
+        uncounted_before(tally, &beneath, last, fresh)
+            .filter(|d| d.state == DescendantState::Live)
+            .count()
+    });
+    Ok(rounds + unread.len() + awaited >= REVIEW_ROUND_CAP)
 }
 
 /// Why a review that may be capped, and cannot be counted, stops `stage`.
@@ -463,6 +469,24 @@ async fn remember_named(
     save(ctx, &stage.id, tally).await
 }
 
+/// The reviewers of this attempt Aether lists before `child`, not read yet.
+fn uncounted_before<'a: 'b, 'b>(
+    tally: &'b Tally,
+    beneath: &'a [Descendant],
+    child: &'b Descendant,
+    fresh: bool,
+) -> impl Iterator<Item = &'a Descendant> + 'b {
+    assert!(beneath.iter().any(|d| d.agent == child.agent));
+    let earlier = tally.earlier.as_deref().unwrap_or_default();
+    beneath
+        .iter()
+        .take_while(move |d| d.agent != child.agent)
+        .filter(move |d| d.parent == child.parent && d.task.is_some())
+        .filter(|d| matches!(d.state, DescendantState::Live | DescendantState::Completed))
+        .filter(|d| d.role.eq_ignore_ascii_case(REVIEWER_ROLE) && !tally.has_read(&d.agent))
+        .filter(move |d| fresh || !earlier.iter().any(|a| a == d.agent.as_str()))
+}
+
 /// Refuse to read `child` while it cites a finding ID of an earlier reviewer not read
 /// yet: Aether may still list that one live, and `child` is judged by its IDs.
 async fn await_cited(
@@ -474,17 +498,7 @@ async fn await_cited(
 ) -> Result<(), ArchonError> {
     assert!(beneath.iter().any(|d| d.agent == child.agent));
     assert!(!tally.has_read(&child.agent) || tally.owes_reread(&child.agent));
-    let unread: Vec<&Descendant> = beneath
-        .iter()
-        .take_while(|d| d.agent != child.agent)
-        .filter(|d| d.parent == child.parent && d.task.is_some())
-        .filter(|d| matches!(d.state, DescendantState::Live | DescendantState::Completed))
-        .filter(|d| d.role.eq_ignore_ascii_case(REVIEWER_ROLE) && !tally.has_read(&d.agent))
-        .filter(|d| {
-            let earlier = tally.earlier.as_deref().unwrap_or_default();
-            fresh || !earlier.iter().any(|a| a == d.agent.as_str())
-        })
-        .collect();
+    let unread: Vec<&Descendant> = uncounted_before(tally, beneath, child, fresh).collect();
     if unread.is_empty() {
         return Ok(());
     }

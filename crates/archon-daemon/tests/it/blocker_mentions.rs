@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::common::delivery::{change, record};
 use crate::common::{Harness, REVIEW_MODEL};
 use crate::executor::adaptive_item;
+use crate::review_convergence::assert_ends_after_the_bound;
 use crate::review_rounds::{fail, finish, handle, read_tally, reporter, retry_on_branch_of};
 
 const FIXED: &str = "Verdict: PASS. The blocker was fixed.";
@@ -271,4 +272,26 @@ async fn a_re_review_waits_for_the_live_reviewer_it_cites() {
         let reviewers = [later.agent.unwrap()];
         assert_eq!(refusal(&h, &lead, &workspace, &reviewers).await, None);
     }
+}
+
+/// The cited reviewer could add a round too: one that never settles must not hold
+/// a review one round short of the cap open for good.
+#[tokio::test]
+async fn a_cited_reviewer_that_stays_live_never_leaves_a_capped_lead_waiting() {
+    let (mut h, _, lead, workspace) = led().await;
+    let first = change(&workspace);
+    two_blockers(&h, &lead, &first["commit"]).await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let earlier = h.backend.delegate(parent, REVIEW_MODEL);
+    let StageOutcome::Completed { structured, .. } = failed_read(&first) else {
+        unreachable!("a completed read");
+    };
+    h.backend
+        .settle_delegated_task(&earlier, structured.unwrap());
+    let second = change(&workspace);
+    let (later, _) = re_review(&h, &lead, (&second, &first), &earlier, false);
+    assert!(pump::handle_fleet_event(&h.ctx, &later).await.is_err());
+
+    h.restart();
+    assert_ends_after_the_bound(&h, &lead, "is not read yet").await;
 }

@@ -583,7 +583,7 @@ async fn an_unreadable_child_never_leaves_a_capped_lead_waiting() {
             "{blocked:?}"
         );
         assert_eq!(rounds(&read_tally(&h, &lead).await), counted);
-        assert_ends_after_the_bound(&h, &lead).await;
+        assert_ends_after_the_bound(&h, &lead, "has not settled").await;
     }
 }
 
@@ -603,7 +603,7 @@ async fn an_unreadable_backfill_never_leaves_a_capped_lead_waiting() {
     assert!(pump::handle_fleet_event(&h.ctx, &third).await.is_err());
 
     assert_eq!(rounds(&read_tally(&h, &lead).await), 2);
-    assert_ends_after_the_bound(&h, &lead).await;
+    assert_ends_after_the_bound(&h, &lead, "has not settled").await;
 }
 
 /// Short of the cap an unreadable child starts no bound.
@@ -736,7 +736,7 @@ async fn an_unrecorded_resume_with_an_unreadable_reviewer_is_ended() {
 
     assert_eq!(rounds(&read_tally(&h, &lead).await), 2, "none read past it");
     h.restart();
-    assert_ends_after_the_bound(&h, &lead).await;
+    assert_ends_after_the_bound(&h, &lead, "has not settled").await;
 }
 
 /// The capping fail of a new commit after `base`, its event not handled.
@@ -754,7 +754,7 @@ async fn third_fail(h: &Harness, lead: &StageRun, base: &Value, role: &str) -> A
 }
 
 /// Age the failing count past the bound: the next sweep ends the stage.
-async fn assert_ends_after_the_bound(h: &Harness, lead: &StageRun) {
+pub(crate) async fn assert_ends_after_the_bound(h: &Harness, lead: &StageRun, why: &str) {
     let mut tally = read_tally(h, lead).await;
     assert!(tally["failing_since"].is_string(), "{tally}");
     let minutes = REVIEW_CAP_WAIT_MINUTES + 1;
@@ -765,7 +765,7 @@ async fn assert_ends_after_the_bound(h: &Harness, lead: &StageRun) {
         panic!("a count failing past the bound ends the stage");
     };
     assert!(error.starts_with("ESCALATE:"), "{error}");
-    assert!(error.contains("has not settled"), "{error}");
+    assert!(error.contains(why), "{error}");
 }
 
 /// A child Aether lists as completed whose task never settles.

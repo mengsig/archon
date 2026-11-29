@@ -19,8 +19,8 @@ use crate::context::DaemonContext;
 pub struct Coordination {
     pub changed: Notify,
     pub(super) serial: Mutex<()>,
-    /// Held while a delivery pushes into an existing pull request.
-    pub(super) onto: super::ship::OntoLocks,
+    /// Serializes delivery and auto-merge decisions for each pull request.
+    pub(super) pull_requests: super::ship::PullRequestLocks,
     /// Held while a stage run is delivered what its steers owe it.
     pub(super) steering: super::steer::Locks,
     /// Serializes updates from reviewer events and the lead's completion.

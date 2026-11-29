@@ -1,6 +1,6 @@
 //! The risk level every pull request Archon opens or updates is labelled
-//! with (ARCHITECTURE §8.7). Strictly advisory: it says what a merge should
-//! take, and nothing in Archon merges, gates or reviews by it.
+//! with (ARCHITECTURE §8.7). It says what a merge should take. Archon withholds
+//! auto-merge only above the level the asking delivery judged.
 
 use std::fmt;
 
@@ -54,7 +54,11 @@ impl RiskLevel {
 
     /// The level a GitHub label names, when it is one of the three.
     pub fn of_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|level| level.label() == label)
+        let (prefix, level) = label.split_once(':')?;
+        if !prefix.trim().eq_ignore_ascii_case("risk") {
+            return None;
+        }
+        Self::parse(level)
     }
 
     /// The label's colour, as `gh label create --color` takes it.
@@ -121,6 +125,8 @@ mod tests {
         assert_eq!(RiskLevel::parse("risky"), None);
         assert_eq!(RiskLevel::Medium.label(), "risk: medium");
         assert_eq!(RiskLevel::of_label("risk: urgent"), None);
+        assert_eq!(RiskLevel::of_label("risk:high"), Some(RiskLevel::High));
+        assert_eq!(RiskLevel::of_label("Risk: HIGH"), Some(RiskLevel::High));
         let json = serde_json::to_string(&RiskLevel::Medium).unwrap();
         assert_eq!(json, "\"medium\"");
     }

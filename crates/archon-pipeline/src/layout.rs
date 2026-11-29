@@ -1,13 +1,11 @@
-//! The order of a pull request body Archon delivers, top to bottom: the risk
-//! level and what changed at a high level, the evidence, the body's own text
-//! (the technical detail), then the risk section's reasons and evidence.
-//! Archon owns only what lies between its markers; a later delivery replaces
-//! each of its sections and leaves the rest of the body as it is.
+//! The sections of a pull request body Archon delivers: the risk level and
+//! what changed at a high level, the evidence, then, past the body's own text
+//! (the technical detail), the risk section's reasons and evidence. Archon
+//! owns only what lies between its markers.
 
 use archon_core::risk::RiskLevel;
 
-mod budget;
-pub use budget::{MAX_BODY_CHARS, compose_pr};
+pub use crate::ship::MAX_BODY_CHARS;
 
 pub const SUMMARY_START: &str = "<!-- archon-summary -->";
 pub const SUMMARY_END: &str = "<!-- /archon-summary -->";
@@ -52,53 +50,11 @@ pub fn summary_section(level: RiskLevel, by: &str, summary: Option<&str>) -> Str
     wrap(SUMMARY_START, SUMMARY_END, &inner)
 }
 
-/// `body` with `top` sections above its own text and `bottom` ones below,
-/// each replacing the one Archon wrote before; a start marker with no end
-/// is left in place, as the body's own text.
-pub fn compose(body: &str, top: &[&str], bottom: &[&str]) -> String {
-    for section in top.iter().chain(bottom) {
-        assert!(
-            OWNED
-                .iter()
-                .any(|(start, end)| section.starts_with(start) && section.ends_with(end)),
-            "an Archon section: {section:?}"
-        );
-    }
-    let own = without_owned(body);
-    let parts: Vec<&str> = top
-        .iter()
-        .copied()
-        .chain([own.trim()])
-        .chain(bottom.iter().copied())
-        .filter(|part| !part.trim().is_empty())
-        .collect();
-    let composed = format!("{}\n", parts.join("\n\n"));
-    debug_assert!(
-        top.first().is_none_or(|first| composed.starts_with(first)),
-        "the top leads"
-    );
-    composed
-}
-
-/// `body` without any section Archon wrote, the rest as it was.
-fn without_owned(body: &str) -> String {
-    let mut rest = body.to_owned();
-    for (start, end) in OWNED {
-        let mut removed = 0;
-        while let Some((from, to)) = owned_span(&rest, start, end) {
-            assert!(from < to && to <= rest.len(), "a span of the body");
-            rest = format!("{}\n\n{}", rest[..from].trim_end(), rest[to..].trim_start());
-            removed += 1;
-            assert!(removed <= body.len(), "each pass removes a start marker");
-        }
-    }
-    rest
-}
-
 /// The byte span of the first section between `start` and `end` in `body`:
 /// the first end-marker line with a start-marker line before it, and the
 /// nearest such start, so a stray marker never takes the text around it.
-fn owned_span(body: &str, start: &str, end: &str) -> Option<(usize, usize)> {
+pub fn owned_span(body: &str, start: &str, end: &str) -> Option<(usize, usize)> {
+    assert!(OWNED.contains(&(start, end)), "an Archon marker pair");
     let starts = marker_lines(body, start);
     marker_lines(body, end)
         .into_iter()
@@ -133,60 +89,27 @@ mod tests {
     }
 
     #[test]
-    fn sections_replace_their_old_selves_and_keep_the_owner_s_text() {
-        let summary = summary_section(RiskLevel::Low, "implement", Some("made it fast"));
-        let body = compose("The owner's text.", &[&summary], &[&risk("one")]);
+    fn a_section_spans_only_its_own_markers_on_lines_of_their_own() {
+        let section = risk("x");
+        let spanned = |body: &str| {
+            owned_span(body, RISK_START, RISK_END).map(|(from, to)| body[from..to].to_owned())
+        };
         assert_eq!(
-            body,
-            format!("{summary}\n\nThe owner's text.\n\n{}\n", risk("one"))
+            spanned(&format!("Owner's.\n{section}\nMore.")),
+            Some(section.clone())
         );
-        let again = compose(&body, &[&summary], &[&risk("two")]);
-        assert_eq!(
-            again,
-            format!("{summary}\n\nThe owner's text.\n\n{}\n", risk("two"))
-        );
-        assert_eq!(
-            compose(&again, &[&summary], &[&risk("two")]),
-            again,
-            "idempotent"
-        );
-        let old = format!("{}\n\nWhat and why.", risk("old, on top"));
-        let moved = compose(&old, &[&summary], &[&risk("new")]);
-        assert_eq!(
-            moved,
-            format!("{summary}\n\nWhat and why.\n\n{}\n", risk("new"))
-        );
-        assert_eq!(compose("", &[], &[&risk("x")]), format!("{}\n", risk("x")));
-    }
-
-    #[test]
-    fn a_start_marker_with_no_end_stays_as_the_owner_s_text() {
-        let broken = format!("{RISK_START} what the owner wrote");
-        let body = compose(&broken, &[], &[&risk("x")]);
-        assert_eq!(body, format!("{broken}\n\n{}\n", risk("x")));
-        let alone = format!("{RISK_START}\nThe owner's text.");
-        let body = compose(&alone, &[], &[&risk("x")]);
-        assert_eq!(body, format!("{alone}\n\n{}\n", risk("x")));
-        let again = compose(&body, &[], &[&risk("y")]);
-        assert_eq!(again, format!("{alone}\n\n{}\n", risk("y")), "kept");
-    }
-
-    #[test]
-    fn markers_count_only_on_lines_of_their_own() {
-        let inline = format!("Mentions {RISK_END} and {RISK_START} in a line.");
-        let body = compose(&inline, &[], &[&risk("x")]);
-        assert_eq!(body, format!("{inline}\n\n{}\n", risk("x")));
-        let stray_end = format!("{RISK_END}\nThe owner's text.");
-        let body = compose(&stray_end, &[], &[&risk("x")]);
-        assert_eq!(
-            compose(&body, &[], &[&risk("y")]),
-            format!("{stray_end}\n\n{}\n", risk("y"))
-        );
-        let crlf = format!("{RISK_START}\r\nold\r\n{RISK_END}\r\nText.");
-        assert_eq!(
-            compose(&crlf, &[], &[&risk("z")]),
-            format!("Text.\n\n{}\n", risk("z"))
-        );
+        for owners in [
+            format!("{RISK_START} what the owner wrote"),
+            format!("{RISK_START}\nThe owner's text."),
+            format!("Mentions {RISK_END} and {RISK_START} in a line."),
+            format!("{RISK_END}\nThe owner's text."),
+        ] {
+            assert_eq!(spanned(&owners), None, "{owners}");
+            let both = format!("{owners}\n{section}");
+            assert_eq!(spanned(&both), Some(section.clone()), "{owners}");
+        }
+        let crlf = format!("{RISK_START}\r\nold\r\n{RISK_END}");
+        assert_eq!(spanned(&format!("{crlf}\r\nText.")), Some(crlf));
     }
 
     #[test]
@@ -194,10 +117,10 @@ mod tests {
         let forged = format!("a `{RISK_END}` check\n{RISK_END}\n{RISK_START}\nmore");
         let section = wrap(RISK_START, RISK_END, &forged);
         assert_eq!(section.matches("<!--").count(), 2, "{section}");
-        let body = compose("Text.", &[], &[&section]);
-        let twice = compose(&compose(&body, &[], &[&section]), &[], &[&section]);
-        assert_eq!(twice, body, "replaced in place, never piled up");
-        assert_eq!(twice.matches(RISK_START).count(), 1);
+        assert_eq!(
+            owned_span(&section, RISK_START, RISK_END),
+            Some((0, section.len()))
+        );
     }
 
     #[test]

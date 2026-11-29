@@ -239,6 +239,14 @@ impl Harness {
                 &config.github.binary,
                 r#"#!/bin/sh
 if [ "$1 $2" = "pr edit" ]; then exit 0; fi
+if [ "$1 $2 $4 $5" = "pr view --json labels,body" ]; then
+  printf '{"labels":[],"body":""}'
+  exit 0
+fi
+if [ "$1 $2 $4 $5" = "pr view --json autoMergeRequest" ]; then
+  printf '{"autoMergeRequest":null}'
+  exit 0
+fi
 # GitHub shows the pull request a URL names as open.
 if [ "$1 $2 $4" = "pr view --json" ]; then
   printf '{"url":"%s","number":%s,"headRefName":"shown","state":"OPEN","baseRefName":"main"}' "$3" "${3##*/}"

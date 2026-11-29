@@ -241,7 +241,11 @@ async fn an_atomic_initiative_opens_drafts_and_readies_them_together() {
         let body = all[branch]["body"].as_str().unwrap();
         assert!(body.contains("Part of Rename the account field"), "{body}");
         assert!(
-            body.starts_with("## Technical detail\n\nWhy, and how it was verified."),
+            body.starts_with("<!-- archon-summary -->\nRisk level: "),
+            "{body}"
+        );
+        assert!(
+            body.contains("\n## Technical detail\n\nWhy, and how it was verified."),
             "{body}"
         );
     }

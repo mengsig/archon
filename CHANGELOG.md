@@ -45,6 +45,20 @@
 
 ### Fixed
 
+- A follow-up delivered into a pull request no longer replaces its description
+  or lowers its risk. The description keeps every delivery's summary and
+  evidence, text outside Archon's sections stays, and the risk is the highest
+  of those reports and of any `risk:` label, however it is spelled. A delivery
+  fails if it cannot read or write the description and labels, after a few
+  tries when GitHub may recover; one into an existing pull request replaces a
+  lower risk label before it pushes. Overlapping deliveries take turns. To fit GitHub's limit Archon shortens only its own
+  text, never a person's; a delivery with no room beside a person's text
+  fails and leaves it as it was.
+- Auto-merge (`merge: auto`) is withheld, or turned off, when the pull request's
+  risk is above what the delivery asking for it judged, because another
+  delivery or a label raised it. A single delivery merges by itself at any
+  level, as before.
+
 - The open question list only holds questions that still need the operator. A
   settings confirmation whose change is already in force, or that can no longer
   be applied (you are told), a merge confirmation whose pull request was

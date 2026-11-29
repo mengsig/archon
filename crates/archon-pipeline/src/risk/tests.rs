@@ -85,7 +85,7 @@ fn commits_onto_a_pull_request_never_lower_its_label() {
     let kept = low.clone().onto(Some(RiskLevel::High));
     assert_eq!(kept.level, RiskLevel::High);
     assert!(
-        kept.decided.contains("already labelled `high`"),
+        kept.decided.contains("risk was already `high`"),
         "{}",
         kept.decided
     );

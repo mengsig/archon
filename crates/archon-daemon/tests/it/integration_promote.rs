@@ -52,6 +52,12 @@ case "$1 $2" in
     printf '%s\n' "$url"
     ;;
 "pr view")
+    if [ "$5" = "labels,body" ]; then
+        body="$state/body"
+        [ -f "$state/edited-body" ] && body="$state/edited-body"
+        python3 -c 'import json,sys; print(json.dumps({"labels": [], "body": open(sys.argv[1]).read()}))' "$body"
+        exit 0
+    fi
     read -r base head < "$state/pr"
     shown=OPEN
     [ -f "$state/merged" ] && shown=MERGED

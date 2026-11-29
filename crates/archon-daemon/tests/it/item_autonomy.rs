@@ -221,7 +221,8 @@ async fn updated(h: &Harness, item: &QueueItem, list: &str) -> QueueItem {
 /// Deliver the running item as [`PR_ONE`] and return the commit shown.
 async fn deliver(h: &Harness, item: &QueueItem) -> String {
     let stage = h.running().await.remove(0);
-    let outcome = shipped_by(h, &stage, "Changed it", json!({})).await;
+    let medium = json!({"risk": {"level": "medium", "why": "A contained change."}});
+    let outcome = shipped_by(h, &stage, "Changed it", medium).await;
     h.settle_running(|_| outcome.clone()).await;
     h.dispatch().await;
     let state = h.state(&item.id).await;
@@ -368,6 +369,16 @@ async fn a_succeeded_item_turns_on_auto_merge_only_at_the_reviewed_head() {
     assert_eq!(h.item(&item.id).await.autonomy.merge, MergeMode::Manual);
 
     gh.show(&head, "MERGEABLE", green());
+    let (_, body) = gh.pr_labels(1);
+    gh.label_pr(1, &["risk: low", "risk:high"], &body);
+    let refused = h.orchestrator(update(&item, "merge=auto")).await;
+    assert!(
+        matches!(&refused, Err(ArchonError::InvalidTransition(why)) if why.contains("risk is high")),
+        "{refused:?}"
+    );
+    assert!(merge_calls(&gh).is_empty(), "high risk blocks auto-merge");
+
+    gh.label_pr(1, &["risk: medium"], &body);
     let auto = updated(&h, &item, "merge=auto").await;
     assert_eq!(auto.autonomy.merge, MergeMode::Auto);
     let pinned = format!("pr merge {PR_ONE} --auto --squash --match-head-commit {head}");

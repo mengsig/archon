@@ -70,7 +70,7 @@ Use `"fail"` with findings for failures. The `verdict` is exactly `"pass"` or `"
 
 ## Risk level
 
-- `risk` sets the pull request's advisory `risk:` label and the "Risk" section atop its body; nothing merges or gates by it, so never merge on its account. Low may merge with no human review, medium needs one human reviewer, high two who read the code.
+- `risk` sets the pull request's advisory `risk:` label and the "Risk" section atop its body; it only holds back Archon's auto-merge, so never merge on its account. Low may merge with no human review, medium needs one human reviewer, high two who read the code.
 - Rubric:
   - `low`: docs, comments, tests only, typo or formatting, and small isolated changes with no behaviour change, or a trivial one fully covered by tests.
   - `medium`: contained behaviour changes and new features behind existing interfaces, plus minor dependency bumps.

@@ -267,11 +267,12 @@ async fn open_pull_request(
     );
     let labelling = risk::Labelling {
         assessment: promotion_risk(watch, promoted.merges),
-        onto: false,
+        id: &heads.branch.commit,
         diff: promoted.diff.as_ref(),
         against: format!("`{}`", watch.release),
         checks: &checks,
         review: None,
+        detail: Some(&promoted.body),
         outcome: risk::Outcome {
             by: "Archon",
             summary: Some(&summary),

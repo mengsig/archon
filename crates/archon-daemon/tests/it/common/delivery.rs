@@ -20,8 +20,14 @@ pub const FAKE_LOGIN: &str = "devfake";
 /// `fail-<command>` fails it once, `lose-create-reply` loses a create's reply,
 /// `checks` and `annotations` are what `pr checks` and the annotations API say.
 /// `pr view` shows the `view-*` files; a merge at that head marks it merged.
+/// `auto-<n>` holds when pull request n's auto-merge was turned on, while it is;
+/// with `watch`, a `--disable-auto` notes the watched ref's head.
+/// `fail-view-after-merge` fails the `pr view` after a failed `pr merge`.
+/// `appear-on-create` makes the next create find a pull request someone else
+/// opened just before, with that file as its body.
 /// Labels: `labels` lists the repository's, `labels-<n>` and `body-<n>` hold
-/// pull request n's, and `refuse-labels` makes every `label create` fail.
+/// pull request n's, `refuse-labels` makes every `label create` fail and
+/// `fail-body-file` fails the next body write once.
 const STATEFUL_GH: &str = r#"#!/bin/sh
 state="$(dirname "$0")/gh-state"
 printf '%s\n' "$*" >> "$state/calls"
@@ -30,6 +36,9 @@ failing="$state/fail-$1-$2"
 if [ -f "$failing" ]; then
     cat "$failing" >&2
     rm "$failing"
+    if [ "$1 $2" = "pr merge" ] && [ -f "$state/fail-view-after-merge" ]; then
+        mv "$state/fail-view-after-merge" "$state/fail-pr-view"
+    fi
     exit 1
 fi
 slot() { printf '%s/pr-%s' "$state" "$(printf '%s' "$1" | tr '/' '_')"; }
@@ -39,7 +48,13 @@ if [ "$1 $2" = "pr edit" ] && [ "$4" != "--base" ]; then
     shift 3
     while [ $# -gt 0 ]; do
         case "$1" in
-        --body-file) cat > "$state/body-$n" ;;
+        --body-file)
+            if [ -f "$state/fail-body-file" ]; then
+                cat "$state/fail-body-file" >&2
+                rm "$state/fail-body-file"
+                exit 1
+            fi
+            cat > "$state/body-$n" ;;
         --add-label)
             grep -qxF "$2" "$state/labels" 2>/dev/null || { echo "'$2' not found" >&2; exit 1; }
             printf '%s\n' "$2" >> "$state/labels-$n" ;;
@@ -125,6 +140,11 @@ case "$1 $2" in
     [ -f "$pr" ] && { echo "a pull request for branch \"$6\" already exists" >&2; exit 1; }
     number=$(($(ls "$state" | grep -c '^pr-') + 1))
     printf '%s %s %s\n' "$number" "$4" "$6" > "$pr"
+    if [ -f "$state/appear-on-create" ]; then
+        mv "$state/appear-on-create" "$state/body-$number"
+        echo "a pull request for branch \"$6\" already exists" >&2
+        exit 1
+    fi
     printf '%s' "$8" > "$state/title"
     cat > "$state/body"
     cp "$state/body" "$state/body-$number"
@@ -152,6 +172,12 @@ case "$1 $2" in
     printf '{"squashMergeAllowed":true,"mergeCommitAllowed":true,"rebaseMergeAllowed":false}'
     ;;
 "pr view")
+    if [ "$4 $5" = "--json autoMergeRequest" ]; then
+        auto=null
+        [ -f "$state/auto-${3##*/}" ] && auto="{\"enabledAt\":\"$(cat "$state/auto-${3##*/}")\"}"
+        printf '{"autoMergeRequest":%s}' "$auto"
+        exit 0
+    fi
     [ "$4 $5" = "--json state,isDraft,headRefOid,baseRefName,mergeable,statusCheckRollup,mergedBy,autoMergeRequest,createdAt,mergedAt" ] || exit 2
     [ -f "$state/view-head" ] || { echo "no pull request at $3" >&2; exit 1; }
     shown=OPEN
@@ -167,8 +193,18 @@ case "$1 $2" in
         "$shown" "$(cat "$state/view-head")" "$(cat "$state/view-mergeable")" "$(cat "$state/view-checks")" "$actor" "$auto" "$merged_at"
     ;;
 "pr merge")
+    if [ "$4" = "--disable-auto" ]; then
+        if [ -f "$state/watch" ]; then
+            { read -r dir; read -r ref; } < "$state/watch"
+            git --git-dir="$dir" rev-parse -q --verify "$ref" >> "$state/head-at-disable" ||
+                echo none >> "$state/head-at-disable"
+        fi
+        rm -f "$state/auto-${3##*/}"
+        exit 0
+    fi
     if [ "$4" = "--auto" ]; then
         [ "$4 $5" = "--auto --squash" ] || exit 2
+        date -u +%Y-%m-%dT%H:%M:%SZ > "$state/auto-${3##*/}"
         exit 0
     fi
     [ "$# $4 $6" = "6 --match-head-commit --squash" ] || exit 2
@@ -240,6 +276,16 @@ impl FakeGh {
     pub fn fail_next(&self, command: &str, stderr: &str) {
         let file = format!("fail-{}", command.replace(' ', "-"));
         std::fs::write(self.state.join(file), stderr).expect("failure");
+    }
+
+    /// Make the `pr view` just after a failed `pr merge` fail, saying `stderr`.
+    pub fn fail_view_after_failed_merge(&self, stderr: &str) {
+        std::fs::write(self.state.join("fail-view-after-merge"), stderr).expect("failure");
+    }
+
+    /// Make the next `pr edit --body-file` fail, saying `stderr`, while its labels still apply.
+    pub fn fail_next_body_write(&self, stderr: &str) {
+        std::fs::write(self.state.join("fail-body-file"), stderr).expect("failure");
     }
 
     pub fn refuse_after_create(&self, stderr: &str) {
@@ -347,6 +393,42 @@ impl FakeGh {
         let text: String = labels.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(self.state.join(format!("labels-{number}")), text).expect("labels");
         std::fs::write(self.state.join(format!("body-{number}")), body).expect("body");
+    }
+
+    /// GitHub shows pull request `number`'s auto-merge as turned on at `enabled_at`.
+    pub fn auto_merge_on(&self, number: u64, enabled_at: &str) {
+        assert!(
+            enabled_at.ends_with('Z'),
+            "a UTC timestamp as GitHub gives it"
+        );
+        let file = self.state.join(format!("auto-{number}"));
+        std::fs::write(file, enabled_at).expect("auto-merge");
+    }
+
+    /// When pull request `number`'s auto-merge was turned on, while it is on.
+    pub fn auto_merge_enabled_at(&self, number: u64) -> Option<String> {
+        let file = self.state.join(format!("auto-{number}"));
+        let text = std::fs::read_to_string(file).ok()?;
+        Some(text.trim().to_owned())
+    }
+
+    /// Note, at each `--disable-auto`, what `origin` holds for `branch` then
+    /// (`none` before its first push); [`Self::heads_at_disable`] reads them.
+    pub fn note_head_at_disable(&self, origin: &Path, branch: &str) {
+        let watched = format!("{}\nrefs/heads/{branch}\n", origin.to_str().expect("UTF-8"));
+        std::fs::write(self.state.join("watch"), watched).expect("watch");
+    }
+
+    pub fn heads_at_disable(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.state.join("head-at-disable")).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// Someone else opens the branch's pull request, with `body`, just before
+    /// the next `pr create`, which then fails as GitHub's would.
+    pub fn appear_on_create(&self, body: &str) {
+        assert!(!body.is_empty(), "a description of their own");
+        std::fs::write(self.state.join("appear-on-create"), body).expect("appear");
     }
 
     /// The labels and the current body of pull request `number`.

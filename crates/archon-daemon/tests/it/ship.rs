@@ -1597,6 +1597,134 @@ async fn auto_merge_is_owed_until_github_takes_it_and_its_refusal_fails_nothing(
     );
 }
 
+/// One delivery merges by itself at whatever level it judged: nothing raised it.
+#[tokio::test]
+async fn a_single_medium_or_high_delivery_still_arms_auto_merge() {
+    for level in ["medium", "high"] {
+        let (h, gh) = delivering().await;
+        let auto = allow_auto_merge(&h).await;
+        let item = enqueue(&h, "direct", auto).await.unwrap();
+        h.dispatch().await;
+        settle_changed(&h, json!({"risk": {"level": level, "why": "Delivery."}})).await;
+        succeeded(&h, &item).await;
+        executor::coordination::reconcile(&h.ctx).await.unwrap();
+        assert_eq!(gh.count("pr merge"), 1, "{level}: {:?}", gh.calls());
+        let run = h.run(&item.id).await;
+        assert_eq!(h.kv(&format!("ship_automerge:{}", run.id)).await, None);
+        let armed = h.kv("ship_armed:https://github.com/o/r/pull/1").await;
+        let armed: Value = serde_json::from_str(&armed.expect("armed")).unwrap();
+        assert_eq!(armed["level"], level, "{armed}");
+        assert!(armed["enabled_at"].is_string() && armed["asked_at"].is_null());
+        let blockers = h.notices(NotificationKind::Blocker).await;
+        assert!(blockers.is_empty(), "{level}: {blockers:?}");
+    }
+}
+
+/// A level an `onto` delivery kept before its push outranks a label it then
+/// failed to raise: a later low delivery labels it and owes no auto-merge.
+#[tokio::test]
+async fn a_level_kept_before_a_push_holds_for_a_later_low_delivery() {
+    let (h, gh) = delivering().await;
+    let auto = allow_auto_merge(&h).await;
+    let item = enqueue(&h, "direct", auto).await.unwrap();
+    h.dispatch().await;
+    let raised = "ship_raised:https://github.com/o/r/pull/1";
+    h.ctx.store.lock().await.kv_set(raised, "high").unwrap();
+    settle_changed(
+        &h,
+        json!({"risk": {"level": "low", "why": "One docs line."}}),
+    )
+    .await;
+    succeeded(&h, &item).await;
+    assert_eq!(
+        gh.pr_labels(1).0,
+        ["risk: high"],
+        "the kept level is labelled"
+    );
+    executor::coordination::reconcile(&h.ctx).await.unwrap();
+    assert_eq!(gh.count("pr merge"), 0, "{:?}", gh.calls());
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    let told = |notice: &&String| notice.contains("risk is high");
+    assert!(blockers.iter().any(|n| told(&n)), "{blockers:?}");
+}
+
+/// A low follow-up into a pull request that a label, or an earlier report,
+/// holds at high does not merge by itself.
+#[tokio::test]
+async fn a_low_follow_up_onto_a_high_pull_request_does_not_arm_auto_merge() {
+    let report = "Owner's notes.\n\n<!-- archon-risk -->\n## Risk: high\n\nEarlier.\n\
+                  <!-- /archon-risk -->";
+    for (labels, before) in [
+        (&["risk:high", "risk: low"][..], "Owner's notes."),
+        (&[][..], report),
+    ] {
+        let (h, gh) = delivering().await;
+        let auto = allow_auto_merge(&h).await;
+        let item = enqueue(&h, "direct", auto).await.unwrap();
+        h.dispatch().await;
+        let run = h.run(&item.id).await;
+        gh.open(&run.branch, "main");
+        gh.label_pr(7, labels, before);
+        let low = json!({"risk": {"level": "low", "why": "One docs line."}});
+        settle_changed(&h, low).await;
+        succeeded(&h, &item).await;
+        executor::coordination::reconcile(&h.ctx).await.unwrap();
+        assert_eq!(gh.count("pr merge"), 0, "{:?}", gh.calls());
+        assert_eq!(h.kv(&format!("ship_automerge:{}", run.id)).await, None);
+        let blockers = h.notices(NotificationKind::Blocker).await;
+        assert!(
+            blockers
+                .iter()
+                .any(|notice| notice.contains("risk is high")),
+            "{blockers:?}"
+        );
+        let (labels, body) = gh.pr_labels(7);
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        assert!(body.contains("Risk level: high") && body.contains("Owner's notes."));
+        assert!(!body.contains("May be merged automatically"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn an_auto_merge_retry_rereads_the_pull_request_s_risk() {
+    let (h, gh) = delivering().await;
+    let auto = allow_auto_merge(&h).await;
+    let item = enqueue(&h, "direct", auto).await.unwrap();
+    h.dispatch().await;
+    gh.fail_next("pr merge", "HTTP 502: Bad Gateway");
+    settle_changed(
+        &h,
+        json!({"risk": {"level": "low", "why": "One docs line."}}),
+    )
+    .await;
+    succeeded(&h, &item).await;
+    executor::coordination::reconcile(&h.ctx).await.unwrap();
+    let run = h.run(&item.id).await;
+    let owed_key = format!("ship_automerge:{}", run.id);
+    let mut owed: Value = serde_json::from_str(&h.kv(&owed_key).await.unwrap()).unwrap();
+    assert_eq!(owed["tries"], 1);
+    assert_eq!(gh.count("pr merge"), 1);
+
+    let (_, body) = gh.pr_labels(1);
+    gh.label_pr(1, &["risk: low", "risk:high"], &body);
+    owed["next_at"] = json!("2000-01-01T00:00:00Z");
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&owed_key, &owed.to_string())
+        .unwrap();
+    executor::coordination::reconcile(&h.ctx).await.unwrap();
+    assert_eq!(gh.count("pr merge"), 1, "higher risk stopped the retry");
+    assert_eq!(h.kv(&owed_key).await, None);
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    assert!(
+        blockers
+            .iter()
+            .any(|notice| notice.contains("risk is high"))
+    );
+}
+
 /// A commit `origin` holds on the run branch and the run does not is never
 /// overwritten: the push is refused as it stands.
 #[tokio::test]
@@ -1620,9 +1748,10 @@ async fn a_remote_branch_holding_other_commits_is_never_forced() {
         Some(theirs),
         "left as it was"
     );
+    let calls = gh.calls();
     assert!(
-        gh.calls().is_empty(),
-        "no pull request for an unpushed branch"
+        calls.iter().all(|call| call.starts_with("pr list --head")),
+        "only the lookup of its pull request, none opened: {calls:?}"
     );
 }
 

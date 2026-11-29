@@ -9,11 +9,13 @@
 use std::path::Path;
 
 use archon_core::error::ArchonError;
+use archon_core::id::{PipelineRunId, QueueItemId};
 use serde::Deserialize;
 
 use archon_core::repo::Repo;
 
 use super::super::gh::{self, needs_operator};
+use super::merge_risk;
 use crate::gh_account::{self, Token};
 use crate::worktree::shadow::Shadow;
 use crate::worktree::stack;
@@ -140,6 +142,17 @@ pub(super) async fn push_evidence(
         .map_err(|e| ArchonError::io("the evidence push task", std::io::Error::other(e)))?
 }
 
+/// Why `repo` has no `origin` a push could go to, if it has none: asked before
+/// GitHub is, which knows nothing of a repository without one.
+pub(super) async fn require_origin(repo: &Repo) -> Result<Result<(), String>, ArchonError> {
+    let path = repo.path.clone();
+    assert!(path.is_absolute(), "a registered repository's path");
+    let found = tokio::task::spawn_blocking(move || origin(&path))
+        .await
+        .map_err(|e| ArchonError::io("the origin lookup task", std::io::Error::other(e)))??;
+    Ok(found.map(drop))
+}
+
 /// Where `repo`'s `origin` takes a push with the operator's credentials.
 fn origin(repo: &Path) -> Result<Result<String, String>, ArchonError> {
     match stack::origin_url(repo) {
@@ -224,29 +237,51 @@ pub(super) async fn pull_request_with_times(
         request.branch, request.base,
         "a change is for another branch"
     );
-    let found = match open_prs(binary, repo, request.branch).await? {
+    let found = match find_open(binary, repo, request.branch).await? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    match found {
+        None => create(binary, repo, request).await,
+        Some(pr) => reuse(binary, repo, pr, request.base).await.map(Ok),
+    }
+}
+
+pub(super) async fn find_open(
+    binary: &Path,
+    repo: &Repo,
+    branch: &str,
+) -> Result<Result<Option<gh::PullRequest>, String>, ArchonError> {
+    let found = match open_prs(binary, repo, branch).await? {
         Ok(found) => found,
         Err(refusal) => return Ok(Err(refusal)),
     };
     match found.as_slice() {
-        [] => create(binary, repo, request).await,
-        [pr] => {
-            if pr.base_ref_name != request.base {
-                retarget(binary, repo, &pr.url, request.base).await?;
-            }
-            Ok(Ok(pr.clone()))
-        }
+        [] => Ok(Ok(None)),
+        [pr] => Ok(Ok(Some(pr.clone()))),
         several => Ok(Err(format!(
-            "GitHub lists {} open pull requests for `{}`; close all but one, then retry the item",
+            "GitHub lists {} open pull requests for `{branch}`; close all but one, then retry the item",
             several.len(),
-            request.branch
         ))),
     }
 }
 
+pub(super) async fn reuse(
+    binary: &Path,
+    repo: &Repo,
+    mut pr: gh::PullRequest,
+    base: &str,
+) -> Result<gh::PullRequest, ArchonError> {
+    if pr.base_ref_name != base {
+        retarget(binary, repo, &pr.url, base).await?;
+        pr.base_ref_name = base.to_owned();
+    }
+    Ok(pr)
+}
+
 /// Open `request` and return its URL as GitHub then lists it. A refused
 /// creation is no failure when the pull request is there all the same.
-async fn create(
+pub(super) async fn create(
     binary: &Path,
     repo: &Repo,
     request: Request<'_>,
@@ -369,24 +404,114 @@ pub(in crate::executor) enum MergeRefusal {
 
 /// Ask GitHub to merge the pull request at `url` once its checks and reviews
 /// allow, by the first method the repository permits. With `head`, only
-/// that commit: GitHub refuses when the branch moved on.
+/// that commit: GitHub refuses when the branch moved on. Refused when the
+/// pull request's risk is above what `asker`'s delivery judged.
 pub(in crate::executor) async fn auto_merge(
-    binary: &Path,
+    ctx: &crate::context::DaemonContext,
     repo: &Repo,
     url: &str,
     head: Option<&str>,
+    asker: (&PipelineRunId, &QueueItemId),
 ) -> Result<(), MergeRefusal> {
     assert!(url.starts_with("https://"), "a verified pull request URL");
-    let method = merge_method(binary, repo).await?;
+    let _held = super::risk::hold(ctx, url)
+        .await
+        .map_err(|e| MergeRefusal::Never(e.to_string()))?;
+    let shown = super::risk::read(ctx, repo, url)
+        .await
+        .map_err(|e| MergeRefusal::Retry(e.to_string()))?;
+    let retry = |e: ArchonError| MergeRefusal::Retry(e.to_string());
+    let kept = merge_risk::raised(&*ctx.store.lock().await, url).map_err(retry)?;
+    let level = shown.level().map_err(MergeRefusal::Retry)?.max(kept);
+    let judged = merge_risk::judged(&*ctx.store.lock().await, asker.0, asker.1).map_err(retry)?;
+    let asked = merge_risk::permit(level, judged).map_err(MergeRefusal::Never)?;
+    let method = merge_method(&ctx.config.github.binary, repo).await?;
     let mut merge = vec!["pr", "merge", url, "--auto", method];
     if let Some(head) = head {
         assert!(!head.is_empty(), "a pinned commit is named");
         merge.extend(["--match-head-commit", head]);
     }
-    gh::text(binary, repo, &merge)
+    ask_auto_merge(ctx, repo, url, &merge, asked).await
+}
+
+/// Run `merge`, Archon's auto-merge request of `url` at `level`, recorded before
+/// GitHub is asked and settled by the request GitHub then shows.
+async fn ask_auto_merge(
+    ctx: &crate::context::DaemonContext,
+    repo: &Repo,
+    url: &str,
+    merge: &[&str],
+    level: archon_core::risk::RiskLevel,
+) -> Result<(), MergeRefusal> {
+    assert_eq!(merge.get(..4), Some(&["pr", "merge", url, "--auto"][..]));
+    let retry = |e: ArchonError| MergeRefusal::Retry(e.to_string());
+    let before = active_auto_merge(ctx, repo, url).await.map_err(retry)?;
+    let mut store = ctx.store.lock().await;
+    let asking = merge_risk::begin_ask(&mut store, url, level, before).map_err(retry)?;
+    drop(store);
+    let asked = gh::text(&ctx.config.github.binary, repo, merge).await;
+    let asked = asked.map(drop).map_err(refusal);
+    let answer = match &asked {
+        Ok(()) => merge_risk::Answer::Took,
+        Err(MergeRefusal::Never(_)) => merge_risk::Answer::Refused,
+        Err(MergeRefusal::Retry(_)) => merge_risk::Answer::Unknown,
+    };
+    let shown = active_auto_merge(ctx, repo, url).await;
+    if let Err(error) = &shown {
+        tracing::warn!(%url, %error, "the auto-merge request could not be read back");
+    }
+    let mut store = ctx.store.lock().await;
+    match (answer, shown) {
+        (_, Ok(active)) => {
+            merge_risk::settle_ask(&mut store, url, asking, level, (answer, active))
+                .map_err(retry)?;
+        }
+        // A refused ask turned nothing on, whatever GitHub shows.
+        (merge_risk::Answer::Refused, Err(_)) => {
+            merge_risk::settle_refused(&mut store, url, asking).map_err(retry)?;
+        }
+        // The record stays an unread ask, which Archon still withdraws as its own.
+        (_, Err(_)) => {}
+    }
+    asked
+}
+
+/// When GitHub enabled the auto-merge request of `url`; `None` when it has none.
+pub(super) async fn active_auto_merge(
+    ctx: &crate::context::DaemonContext,
+    repo: &Repo,
+    url: &str,
+) -> Result<Option<archon_core::Timestamp>, ArchonError> {
+    assert!(url.starts_with("https://"), "a verified pull request URL");
+    let binary = &ctx.config.github.binary;
+    let args = ["pr", "view", url, "--json", "autoMergeRequest"];
+    let raw = gh::text(binary, repo, &args).await?;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Shown {
+        auto_merge_request: Option<Request>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        enabled_at: archon_core::Timestamp,
+    }
+    let shown: Shown = serde_json::from_str(&raw)
+        .map_err(|e| ArchonError::Protocol(format!("invalid `gh pr view` response: {e}")))?;
+    Ok(shown.auto_merge_request.map(|request| request.enabled_at))
+}
+
+/// Turn off GitHub's auto-merge of `url`.
+pub(super) async fn disable_auto_merge(
+    ctx: &crate::context::DaemonContext,
+    repo: &Repo,
+    url: &str,
+) -> Result<(), ArchonError> {
+    assert!(url.starts_with("https://"), "a verified pull request URL");
+    let binary = &ctx.config.github.binary;
+    gh::text(binary, repo, &["pr", "merge", url, "--disable-auto"])
         .await
         .map(drop)
-        .map_err(refusal)
 }
 
 /// The `gh pr merge` flag of the first method the repository allows:

@@ -145,8 +145,9 @@ async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
     let branch = h.run(&first.id).await.branch;
     let all = prs(&h);
     let delivered_into = &all[&branch];
-    assert_eq!(
-        delivered_into["body"], "Change details.",
+    let body = delivered_into["body"].as_str().unwrap();
+    assert!(
+        body.contains("\nChange details.\n") && body.contains("## Risk: high"),
         "{delivered_into}"
     );
     assert_eq!(delivered_into["isDraft"], true, "{delivered_into}");
@@ -161,7 +162,7 @@ async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
         assert!(body.contains(url), "{other}: {body}");
     }
     let calls = common::initiative::gh_calls(&h);
-    // Only its risk label and section change, never its title, base or draft state.
+    // Only its risk label and Archon's sections change, never its title, base or draft state.
     let risk = |call: &Vec<String>| {
         call[3..] == ["--body-file", "-"] || call.contains(&"--add-label".into())
     };

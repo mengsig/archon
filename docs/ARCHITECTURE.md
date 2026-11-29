@@ -3397,7 +3397,20 @@ table and delivers it off every lock:
    command a run configured runs as the daemon. It is never forced. A
    branch `origin` holds with other commits is a refusal that says so; a
    rule or missing access on the remote is `BLOCKED:`. Pushing what
-   `origin` has already succeeds.
+   `origin` has already succeeds. A repository with no `origin` is
+   `BLOCKED:` before GitHub is asked anything. When `gh pr list` (step 4)
+   already shows an open pull request for the branch, it is looked up
+   first, and the push runs under that pull request's lock after its risk
+   is raised and an auto-merge that risk outranks is turned off (step 6),
+   so GitHub never merges the new commits under an earlier, lower request.
+   One that appears only while the branch is pushed (opened or reopened by
+   someone else then) is labelled as an existing pull request: under its
+   lock its risk is kept (a failure there counts as one to label it), an outranked request of Archon's is withdrawn just
+   after the push, and one Archon holds is withdrawn whatever its level when
+   that risk cannot be read or written. Only a description that is exactly
+   the text this delivery sent is taken for Archon's, which alone may be cut
+   to fit. GitHub offers no lock over discovery and push, so a request on
+   such a pull request can still merge in the seconds between them.
 4. **Find or open the pull request**: `gh pr list --head <branch> --state
    open --limit 20`. One open pull request is reused, and moved onto the base with
    `gh pr edit --base` when it is for another branch; none makes
@@ -3408,7 +3421,9 @@ table and delivers it off every lock:
    **Onto an existing pull request** (`ship::existing`): an item queued
    `onto` one (frozen at enqueue) replaces steps 3 and 4. Its own commits
    are those past the frozen head, which the run branch must hold. Under
-   a lock per pull request, `git ls-remote` reads the head branch's tip
+   a lock per pull request, archond reads the description and risk labels
+   and turns off an auto-merge the effective risk now outranks (step 6).
+   Then `git ls-remote` reads the head branch's tip
    on `origin`: the frozen head is pushed onto by fast-forward as in
    step 3, with `--force-with-lease=refs/heads/<head>:<frozen>` so that
    `origin` refuses the update when its tip moved after that read; the
@@ -3419,9 +3434,8 @@ table and delivers it off every lock:
    `gh pr view` must then show the checked commit as the head of that open
    pull request; GitHub still showing a head the checked commit holds, as
    the frozen head or that tip, lags behind the push and is retried. Its
-   title, body and base are left alone (an initiative links to it from
-   its other members but never edits it or its draft state), and nothing
-   is merged or owed auto-merge. The run ends with
+   title and base are left alone. The same lock covers the report and
+   label update after the push. Onto delivery owes no auto-merge. The run ends with
    `SHIPPED: updated #<n> to <sha> (<url>)`.
 5. **Persist, then finish.** The `ShipOutcome` is written to `kv`
    `ship:<run>`, a pull request's URL to the record stage run's
@@ -3581,22 +3595,62 @@ one with `git push origin :refs/archon/evidence/<item>/<commit>`.
 At delivery, `executor::ship::risk::label` reads the pull request's labels
 and body (`gh pr view --json labels,body`), creates whichever of the three
 labels the repository lacks (`gh label create` with a colour and the
-level's meaning), sets the one label and removes other `risk:` labels,
-hosts the evidence's screenshots, and rewrites only its own sections of the
-body. The diff evidence is
+level's meaning), applies the highest risk and removes lower risk labels.
+It hosts screenshots and adds each delivery's report to its own sections
+of the body. The diff evidence is
 `git diff --numstat` of the run's commits against the base it shipped to.
-An `onto` delivery judged only the commits it added, so the label it applies
-is never lower than the one the pull request had (`Assessment::onto`);
-every other delivery, refreshes included, replaces it. A promotion of the
+The highest risk from past reports and existing labels carries forward.
+A promotion of the
 integration branch is labelled `high`, and `Promotion::risk` carries how
 that went. A pull request a `kind = "ship"` agent opened is labelled once
 `ship::verify` finds it, by the `risk` call in that agent's own result,
 which its contract asks for; no diff is read for it. The level is stored on the item
 (`QueueItem::risk`), and the run's summary gets a `RISK:` line before
-`SHIPPED:`. Nothing reads the label back: merge, auto-merge, gates and
-review counts are as without it. A pull request that cannot be read is not
-labelled, and a refused step is told in the summary and the section; only
-a failing store fails the delivery.
+`SHIPPED:`. An unreadable
+body or unreadable labels fail delivery. Description compaction preserves
+the highest risk statement and leaves the full report in the run summary.
+It cuts only Archon's text: the body of a pull request this delivery just
+opened, then older delivery detail inside its sections; with no room beside
+text outside them, the delivery fails before writing the description.
+
+**Risk and auto-merge** (`ship::merge_risk`): the level gates only
+auto-merge, and only above what the asking delivery judged, kept in `kv`
+`ship_judged:<run>` (older deliveries fall back to the item's level). Every
+attempt, owed, retried or `update_item merge=auto`, reads the pull request
+under its lock and refuses when the effective level is higher, or unknown;
+only `low` needs no judged level. Before GitHub is asked, `ship_armed:<url>`
+keeps the asker's level, when it asked and the `enabledAt` of the request
+GitHub showed just before; GitHub's `autoMergeRequest` is read back right
+after and its `enabledAt` kept, which tells Archon's request from one a
+person turned on, even after turning Archon's off. A request shown before
+the ask is never Archon's unless its record already held it, nor one enabled
+around an ask GitHub refused, even when GitHub cannot be read back after it. An ask that left no request of Archon's on
+(refused, failed, turned off since) drops the record; one whose answer was
+never read (a crash, a lost or ambiguous reply) owns only a request enabled
+since it asked, and while unread it also keeps an earlier
+request of Archon's at the lower of the two levels. A delivery that raises
+the pull request above the recorded level runs `gh pr merge --disable-auto`
+when GitHub's request is Archon's, before its push into an existing pull
+request, and drops the record either way. A ship agent of a `merge=auto` run
+turns auto-merge on itself; under the pull request lock, after that check of
+the existing record, a request GitHub enabled since the agent's stage began
+is judged as Archon's ask would be: turned off when the effective level is
+above the agent's own, else recorded at it. When the pull request's risk
+cannot be read or written there, before or after that judgement, that
+request, or one Archon holds, is turned off before the stage fails or waits
+to try again, its error saying whether it was turned off. As `gh` acts as the operator for both, a request is told apart
+only by when GitHub enabled it: one a person turns on during the agent's
+stage, or in the seconds Archon's own ask takes, is taken for Archon's. That
+delivery also replaces a lower `risk:` label and keeps the level it will
+label in `ship_raised:<url>` before pushing, which every later read of the
+pull request's risk includes, so a read or write that fails after the push
+leaves nothing to merge under the old label. The body is read again after
+the push, just before it is written, so an edit made meanwhile is kept. A failed `gh` keeps the kind `gh`
+gave it: a transient one retries the delivery, or holds a ship agent's
+stage, and a `BLOCKED:` one fails it. The record stays when that push is
+then refused, erring safe: the pull request reads at that level from then
+on. An auto-merge with no record, or one whose `enabledAt` is not the
+recorded one (turned on by hand), is left alone.
 
 **A ship stage.** A pipeline may instead end in one `kind = "ship"` stage,
 as every built-in did before archond shipped. Its agent delivers with git

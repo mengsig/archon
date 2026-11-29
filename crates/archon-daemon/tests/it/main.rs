@@ -87,6 +87,7 @@ mod link_supervisor;
 mod link_triggers;
 mod link_workers;
 mod local_merge;
+mod merge_ownership;
 mod message_caps;
 mod mirrors;
 mod model_dispatch;

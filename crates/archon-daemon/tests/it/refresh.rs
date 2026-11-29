@@ -642,8 +642,7 @@ async fn a_refresh_reviews_from_the_base_it_merges_not_the_old_fork() {
     assert!(!prompt.contains(&old_fork), "{prompt}");
 }
 
-/// A refresh judges the whole change again: its level replaces the label
-/// the pull request had, lower or higher.
+/// A higher risk refresh raises the pull request's risk and adds its report.
 #[tokio::test]
 async fn a_refresh_relabels_the_pull_request_by_its_own_call() {
     let (h, gh) = delivering().await;
@@ -690,7 +689,12 @@ async fn a_refresh_relabels_the_pull_request_by_its_own_call() {
         assert_eq!(body.matches(marker).count(), 1, "{marker} replaced: {body}");
     }
     let none = "No before/after evidence: `implement` gave no `evidence`.";
-    assert_eq!(body.matches(none).count(), 1, "{body}");
+    assert_eq!(
+        body.matches(none).count(),
+        2,
+        "one record per delivery: {body}"
+    );
+    assert!(!body.contains("May be merged automatically"), "{body}");
     let stored = h.ctx.store.lock().await.item(&fix.id).unwrap().risk;
     assert_eq!(stored, Some(archon_core::risk::RiskLevel::Medium));
 }

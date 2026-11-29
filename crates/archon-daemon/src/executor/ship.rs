@@ -10,9 +10,11 @@ mod deliver;
 pub(crate) mod evidence;
 mod existing;
 mod gate;
+mod merge_risk;
 mod pr_checks;
 pub(crate) mod remote;
 pub(crate) mod risk;
+mod risk_history;
 
 use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
@@ -29,7 +31,7 @@ pub(crate) use auto_merge::withdraw as withdraw_owed_merge;
 pub(super) use checks::repairable as repairable_refusal;
 pub(super) use deliver::{LOCAL_COMMIT_KEY, base_of, deliver, delivering, queue, replay, stalled};
 pub(crate) use deliver::{prune_finished_ships, shipped_commit};
-pub(super) use existing::Locks as OntoLocks;
+pub(super) use existing::Locks as PullRequestLocks;
 pub use gate::Gates;
 pub(crate) use pr_checks::look as look_at_checks;
 pub(super) use remote::{MergeRefusal, auto_merge as pin_auto_merge, merge_method};
@@ -64,22 +66,7 @@ pub(super) async fn verify(
         }),
         Err(error) if error.is_store() => Err(error),
         Ok(Some((repo, url))) => {
-            let pushed = format!("refs/heads/{}", run.branch);
-            super::initiative_ship::verify_stack(ctx, run, &pushed).await?;
-            super::initiative_ship::record(ctx, run, &url).await?;
-            {
-                let store = &mut *ctx.store.lock().await;
-                super::pull_requests::record_delivery(store, &run.id, &url, None)?;
-            }
-            let risk = label_agent_pr(ctx, run, stage, &repo, &url, structured.as_ref()).await?;
-            let mut data = structured
-                .and_then(|s| s.as_object().cloned())
-                .unwrap_or_default();
-            data.insert("pr_url".into(), url.into());
-            Ok(StageOutcome::Completed {
-                summary: format!("{}\n\n{risk}", summary.trim_end()),
-                structured: Some(data.into()),
-            })
+            report_agent_delivery(ctx, run, stage, &repo, &url, summary, structured).await
         }
         Err(error) => Ok(StageOutcome::Failed {
             error: format!(
@@ -90,6 +77,41 @@ pub(super) async fn verify(
             infra: false,
         }),
     }
+}
+
+async fn report_agent_delivery(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    repo: &Repo,
+    url: &str,
+    summary: String,
+    structured: Option<Value>,
+) -> Result<StageOutcome, ArchonError> {
+    assert_eq!(stage.run, run.id, "a stage delivers its own run");
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    let pushed = format!("refs/heads/{}", run.branch);
+    super::initiative_ship::verify_stack(ctx, run, &pushed).await?;
+    super::initiative_ship::record(ctx, run, url).await?;
+    super::pull_requests::record_delivery(&mut *ctx.store.lock().await, &run.id, url, None)?;
+    let risk = match label_agent_pr(ctx, run, stage, repo, url, structured.as_ref()).await {
+        Ok(risk) => risk,
+        Err(ArchonError::Invalid(error)) => {
+            return Ok(StageOutcome::Failed {
+                error,
+                infra: false,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let mut data = structured
+        .and_then(|s| s.as_object().cloned())
+        .unwrap_or_default();
+    data.insert("pr_url".into(), url.into());
+    Ok(StageOutcome::Completed {
+        summary: format!("{}\n\n{risk}", summary.trim_end()),
+        structured: Some(data.into()),
+    })
 }
 
 /// `outcome` with the abbreviated `commit` and `tree` of its ship record
@@ -221,7 +243,6 @@ fn without_pr_url(mut structured: Option<Value>) -> Option<Value> {
 
 /// Label the pull request a ship agent delivered by the `risk` call in its
 /// own `structured` result: no reviewer judged it, and without one it is high.
-/// Into another item's pull request, its label never goes lower.
 async fn label_agent_pr(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -231,7 +252,6 @@ async fn label_agent_pr(
     structured: Option<&Value>,
 ) -> Result<String, ArchonError> {
     assert_eq!(stage.run, run.id, "the run's own ship stage");
-    let onto = ctx.store.lock().await.item(&run.item)?.onto.is_some();
     let proposal = archon_pipeline::risk::Proposal::read(structured);
     let evidence = archon_pipeline::evidence::Evidence::read(structured);
     let summary = archon_pipeline::ship::pr_summary(structured);
@@ -239,17 +259,18 @@ async fn label_agent_pr(
         workspace: &run.workspace,
         item: &run.item,
     };
+    let assessment =
+        archon_pipeline::risk::Assessment::settle(stage.stage_id.as_str(), &proposal, None);
+    let judged = assessment.level;
+    merge_risk::record_judged(&mut *ctx.store.lock().await, &run.id, judged)?;
     let labelling = risk::Labelling {
-        assessment: archon_pipeline::risk::Assessment::settle(
-            stage.stage_id.as_str(),
-            &proposal,
-            None,
-        ),
-        onto,
+        assessment,
+        id: run.id.as_str(),
         diff: None,
         against: "the base the ship agent chose; see the pull request's files".into(),
         checks: &[],
         review: None,
+        detail: None,
         outcome: risk::Outcome {
             by: stage.stage_id.as_str(),
             summary: summary.as_deref(),
@@ -257,7 +278,48 @@ async fn label_agent_pr(
             source: Some(source),
         },
     };
-    risk::label(ctx, repo, Some(&run.item), url, labelling).await
+    let _held = risk::hold(ctx, url).await?;
+    let vars = recover::load_run_vars(&*ctx.store.lock().await, &run.id)?;
+    let merges = vars.get("ship.auto_merge").map(String::as_str) == Some("true");
+    let labelled = async {
+        let prior = risk::check_existing(ctx, repo, url, &labelling).await?;
+        let prior = match merges {
+            true => judge_agent_merge(ctx, stage, repo, url, prior, judged).await?,
+            false => prior,
+        };
+        risk::label_locked(ctx, repo, Some(&run.item), url, labelling, prior).await
+    }
+    .await;
+    match labelled {
+        // The agent's request may be on, and is not left to merge an unjudged risk.
+        Err(error) if merges => {
+            let withdrawn = merge_risk::withdraw_unjudged(ctx, repo, url, stage.started_at).await;
+            Err(risk::with_withdrawal(url, error, withdrawn))
+        }
+        labelled => labelled,
+    }
+}
+
+/// `prior` once the auto-merge a ship agent allowed to merge turned on is judged
+/// as Archon's own ask would be, under the pull request lock `prior` was read in.
+async fn judge_agent_merge(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    repo: &Repo,
+    url: &str,
+    prior: risk::Prior,
+    judged: archon_core::risk::RiskLevel,
+) -> Result<risk::Prior, ArchonError> {
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    let effective = prior.level().map_or(judged, |level| level.max(judged));
+    assert!(
+        effective >= judged,
+        "the effective risk includes the agent's"
+    );
+    let levels = (effective, judged);
+    let since = stage.started_at;
+    let withdrawn = merge_risk::judge_agent_request(ctx, repo, url, since, levels).await?;
+    Ok(prior.with_withdrawn(withdrawn))
 }
 
 /// The repository and open pull request a ship agent's `stage` must have

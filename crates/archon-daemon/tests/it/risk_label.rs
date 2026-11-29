@@ -1,8 +1,8 @@
 //! The risk label of every pull request archond delivers (ARCHITECTURE
 //! §8.7): the repository gets the three labels it lacks, the pull request
 //! the level its stages settled on and a "Risk" section at the top of its
-//! body, and the item records the level. Strictly advisory: a label GitHub
-//! refuses is told, and the delivery still succeeds.
+//! body, and the item records the level. It gates only an outranked
+//! auto-merge: a label GitHub refuses is told, and the delivery still succeeds.
 
 use crate::common;
 
@@ -169,23 +169,16 @@ async fn a_label_github_refuses_to_create_is_told_and_the_delivery_still_succeed
     assert_eq!(recorded(&h, &item).await, Some(RiskLevel::Low));
 }
 
-/// Labels it cannot see could be lowered or doubled: none is set blind.
+/// Labels it cannot see could be lowered or doubled: none is set blind, and
+/// a read GitHub failed for the moment is retried.
 #[tokio::test]
 async fn a_pull_request_that_cannot_be_read_is_not_labelled_blind() {
-    let (h, gh) = delivering().await;
+    let (mut h, gh) = delivering().await;
     gh.fail_next("pr view", "HTTP 502: Bad Gateway");
     let item = delivered(&h, json!({"risk": {"level": "low", "why": "Only docs."}})).await;
 
-    let summary = summary(&h, &item).await;
-    assert!(
-        summary
-            .contains("RISK: low; the label could not be set: the pull request could not be read"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("risk and evidence sections could not be written"),
-        "{summary}"
-    );
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
     let calls = gh.calls();
     assert!(
         !calls
@@ -194,6 +187,88 @@ async fn a_pull_request_that_cannot_be_read_is_not_labelled_blind() {
         "{calls:?}"
     );
     assert_eq!(gh.pr_labels(1).0, Vec::<String>::new());
+
+    retry_due(&mut h, &item).await;
+    assert!(summary(&h, &item).await.contains("RISK: low"));
+    assert_eq!(gh.pr_labels(1).0, ["risk: low"]);
+}
+
+/// Make the ship retry of `item`'s last run due now, as after its wait.
+async fn retry_due(h: &mut Harness, item: &QueueItem) {
+    let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
+    let key = format!("ship_retry:{}", runs.last().expect("a run").id);
+    let retry: Value = serde_json::from_str(&h.kv(&key).await.expect("a retry")).unwrap();
+    let due = json!({"failures": retry["failures"], "next_at": "2000-01-01T00:00:00Z"});
+    let mut store = h.ctx.store.lock().await;
+    store.kv_set(&key, &due.to_string()).unwrap();
+    drop(store);
+    h.restart();
+    executor::recover(&h.ctx).await.unwrap();
+    h.dispatch().await;
+}
+
+/// A ship agent's pull request GitHub cannot show for the moment holds the
+/// stage for a retry, never the event stream of every item.
+#[tokio::test]
+async fn a_ship_agent_s_pull_request_github_cannot_show_holds_only_its_stage() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = ship_agent_reaches_ship(&h, &gh).await;
+    gh.fail_next("pr view", "HTTP 502: Bad Gateway");
+    settle_ship_agent(&h).await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    assert_eq!(gh.pr_labels(7).0, Vec::<String>::new(), "none set blind");
+}
+
+/// A body write GitHub refuses for the moment also holds only that stage.
+#[tokio::test]
+async fn a_ship_agent_s_body_github_cannot_write_holds_only_its_stage() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = ship_agent_reaches_ship(&h, &gh).await;
+    gh.fail_next_body_write("HTTP 502: Bad Gateway");
+    settle_ship_agent(&h).await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    let (labels, body) = gh.pr_labels(7);
+    assert_eq!(
+        labels,
+        vec!["risk: medium".to_string()],
+        "the labels landed"
+    );
+    assert!(
+        !body.contains("archon-risk"),
+        "the body was not written: {body}"
+    );
+}
+
+/// Run an item to its ship stage with pull request 7 open on its branch.
+async fn ship_agent_reaches_ship(h: &Harness, gh: &FakeGh) -> QueueItem {
+    let item = h.enqueue("an agent ships").await;
+    h.dispatch().await;
+    gh.open(&h.run(&item.id).await.branch, "main");
+    h.settle_running(|_| completed("implemented")).await;
+    h.dispatch().await;
+    h.settle_running(|_| verdict(true)).await;
+    h.dispatch().await;
+    let ship = h.running().await;
+    assert_eq!(ship[0].stage_id, "ship", "{ship:?}");
+    item
+}
+
+/// The ship agent reports pull request 7 at medium risk.
+async fn settle_ship_agent(h: &Harness) {
+    let outcome = StageOutcome::Completed {
+        summary: "opened a pull request".into(),
+        structured: Some(json!({
+            "pr_url": "https://github.com/o/r/pull/7",
+            "risk": {"level": "medium", "why": "A new flag behind the CLI."},
+        })),
+    };
+    h.settle_running(|_| outcome.clone()).await;
 }
 
 async fn git_head(h: &Harness, item: &QueueItem) -> String {

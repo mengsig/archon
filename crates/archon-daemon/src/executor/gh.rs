@@ -473,15 +473,22 @@ pub(crate) async fn text(binary: &Path, repo: &Repo, args: &[&str]) -> Result<St
 }
 
 /// The stdout of `ran`, which was `doing`, or why it failed.
-fn succeeded(ran: Ran, doing: &str) -> Result<String, ArchonError> {
-    if ran.ok {
-        return Ok(ran.stdout);
+pub(crate) fn succeeded(ran: Ran, doing: &str) -> Result<String, ArchonError> {
+    match ran.ok {
+        true => Ok(ran.stdout),
+        false => Err(failed(&ran, doing)),
     }
-    let said = ran.detail();
+}
+
+/// The error of `ran`, which failed `doing`: `BLOCKED:` when only the
+/// operator can help, else a [`is_failure`] worth another try.
+pub(crate) fn failed(ran: &Ran, doing: &str) -> ArchonError {
+    assert!(!ran.ok, "only a failed `gh` is an error");
     assert!(!doing.is_empty(), "a failure says what failed");
+    let said = ran.detail();
     match needs_operator(doing, &said) {
-        Some(blocked) => Err(ArchonError::Invalid(blocked)),
-        None => Err(ArchonError::Unavailable(format!("{doing} failed: {said}"))),
+        Some(blocked) => ArchonError::Invalid(blocked),
+        None => ArchonError::Unavailable(format!("{doing} failed: {said}")),
     }
 }
 
@@ -835,6 +842,29 @@ pub(crate) fn settle(store: &mut archon_queue::Store, pr: &PullRequest) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_gh_is_a_retried_failure_unless_only_the_operator_can_help() {
+        let ran = |stderr: &str| Ran {
+            ok: false,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        };
+        let doing = "gh pr edit https://github.com/o/r/pull/7 --body-file -";
+        let transient = failed(&ran("HTTP 502: Bad Gateway"), doing);
+        assert!(is_failure(&transient), "{transient}");
+        let refused = failed(&ran("HTTP 403: permission denied"), doing);
+        assert!(
+            matches!(&refused, ArchonError::Invalid(why) if why.starts_with("BLOCKED: ")),
+            "{refused}"
+        );
+        let shown = Ran {
+            ok: true,
+            stdout: "{}".into(),
+            stderr: String::new(),
+        };
+        assert_eq!(succeeded(shown, doing).unwrap(), "{}");
+    }
 
     fn pr(state: &str, head: &str) -> PullRequest {
         PullRequest {

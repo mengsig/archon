@@ -88,8 +88,11 @@ pub(super) async fn read(
     let shown = gh::text(binary, repo, &["pr", "view", url, "--json", "labels,body"])
         .await
         .map_err(|e| match e {
-            // A transient failure is retried, so the delivery's labelling still lands.
-            ArchonError::Unavailable(why) => ArchonError::Unavailable(unreadable(&why)),
+            // Kept a `gh` failure, which is retried, so the delivery's labelling still lands.
+            ArchonError::Unavailable(why) => {
+                assert!(why.starts_with("gh "), "a gh failure: {why}");
+                ArchonError::Unavailable(format!("{why}; {}", unreadable("see above")))
+            }
             other => ArchonError::Invalid(unreadable(&other.to_string())),
         })?;
     serde_json::from_str(&shown).map_err(|e| ArchonError::Invalid(unreadable(&e.to_string())))
@@ -252,7 +255,7 @@ async fn publish(
     if let Err(why) = &labelled {
         if !labels.lower.is_empty() {
             return Err(ArchonError::Unavailable(format!(
-                "could not remove lower risk labels from {url}: {why}"
+                "gh pr edit {url} could not remove lower risk labels: {why}"
             )));
         }
         let notice = format!(

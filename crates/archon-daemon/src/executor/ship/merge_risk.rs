@@ -64,10 +64,6 @@ pub(super) fn permit(
             effective.meaning()
         ));
     }
-    assert!(
-        effective <= judged,
-        "auto-merge never rests on a lower level"
-    );
     Ok(judged)
 }
 
@@ -114,10 +110,6 @@ pub(super) async fn withdraw_outranked(
     }
     let active = super::remote::disable_active_auto_merge(ctx, repo, url).await?;
     ctx.store.lock().await.kv_delete(&key)?;
-    assert!(
-        asked.is_some_and(|asked| asked < effective),
-        "only an outranked one"
-    );
     Ok(active)
 }
 

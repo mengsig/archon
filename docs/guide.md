@@ -1349,7 +1349,7 @@ asks for auto-merge and when it delivers: a label added in between does not
 reach an auto-merge GitHub already holds, and one turned on by hand stays.
 
 A delivery fails when it cannot read the pull request's description and
-labels. When GitHub refuses to set a label and no lower one is left behind,
+labels; a failure GitHub may recover from is retried a few times first. When GitHub refuses to set a label and no lower one is left behind,
 the delivery succeeds, and the summary and the section say what to set by
 hand.
 

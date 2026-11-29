@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::common::delivery::{change, record};
 use crate::common::{Harness, REVIEW_MODEL, git};
+use crate::deadline::stop_at_deadline;
 use crate::executor::adaptive_item;
 use crate::review_rounds::{
     Fixes, Loop, fail, findings_notes, finish, handle, read_tally, reporter,
@@ -632,17 +633,79 @@ async fn two_failed_rounds() -> (Harness, StageRun, Value) {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
+    let base = fail_two_rounds(&h, &lead).await;
+    (h, lead, base)
+}
+
+/// Count two failed rounds of `lead`, returning the head the second one failed.
+async fn fail_two_rounds(h: &Harness, lead: &StageRun) -> Value {
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let mut base = Value::Null;
     for title in ["first defect", "second defect"] {
         let head = change(&workspace)["commit"].clone();
         let blocker = json!([{"title": title, "blocking": true}]);
         let earlier = (!base.is_null()).then_some(&base);
-        handle(&h, &fail(&h, &lead, &head, earlier, blocker)).await;
+        handle(h, &fail(h, lead, &head, earlier, blocker)).await;
         base = head;
     }
-    assert_eq!(rounds(&read_tally(&h, &lead).await), 2);
+    assert_eq!(rounds(&read_tally(h, lead).await), 2);
+    base
+}
+
+/// A lead resumed by an archond that did not record its earlier children, two rounds in.
+async fn two_failed_rounds_on_an_unrecorded_resume() -> (Harness, StageRun, Value) {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let first = h.running().await.remove(0);
+    stop_at_deadline(&h, &first, true).await;
+    let lead = h.running().await.remove(0);
+    assert_ne!(first.id, lead.id);
+    assert_eq!(first.aether_agent, lead.aether_agent, "the same lead");
+    let mut tally = read_tally(&h, &lead).await;
+    let recorded = tally.as_object_mut().unwrap().remove("earlier");
+    assert!(recorded.is_some(), "this archond records them");
+    write_tally(&h, &lead, &tally).await;
+    let base = fail_two_rounds(&h, &lead).await;
     (h, lead, base)
+}
+
+/// Only its event names such a lead's capping reviewer, still listed live then:
+/// the sweep reads it once it settles.
+#[tokio::test]
+async fn an_unrecorded_resume_counts_a_reviewer_its_event_found_live() {
+    let (mut h, lead, base) = two_failed_rounds_on_an_unrecorded_resume().await;
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let head = change(&workspace)["commit"].clone();
+    let verdict = json!({"verdict": "fail", "head": head, "base": base,
+        "findings": [{"title": "third defect", "blocking": true}]});
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let child = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend.settle_delegated_task(&child, verdict.clone());
+    handle(&h, &task_completed(&lead, &child, &verdict)).await;
+    assert_eq!(rounds(&read_tally(&h, &lead).await), 2);
+
+    h.backend.complete_delegated(&child, verdict);
+    // A fresh run table: this pass counts the stage again at once.
+    h.restart();
+    h.dispatch().await;
+
+    assert_eq!(rounds(&read_tally(&h, &lead).await), 3);
+}
+
+/// Its unreadable capping reviewer holds back a later one, and the bound ends the stage.
+#[tokio::test]
+async fn an_unrecorded_resume_with_an_unreadable_reviewer_is_ended() {
+    let (mut h, lead, base) = two_failed_rounds_on_an_unrecorded_resume().await;
+    let third = third_fail(&h, &lead, &base, "reviewer").await;
+    h.backend.unsettle_delegated(third.agent.as_ref().unwrap());
+    assert!(pump::handle_fleet_event(&h.ctx, &third).await.is_err());
+    let later = third_fail(&h, &lead, &base, "reviewer").await;
+
+    assert!(pump::handle_fleet_event(&h.ctx, &later).await.is_err());
+
+    assert_eq!(rounds(&read_tally(&h, &lead).await), 2, "none read past it");
+    h.restart();
+    assert_ends_after_the_bound(&h, &lead).await;
 }
 
 /// The capping fail of a new commit after `base`, its event not handled.

@@ -423,6 +423,7 @@ async fn update_reports(
 ) -> Result<(), ArchonError> {
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
     assert!(!stage.state.is_terminal());
+    remember_named(ctx, stage, (fresh, trigger), tally).await?;
     let recovered = backfill_reports(ctx, stage, beneath, tally).await?;
     let mut changed = recovered;
     let mut read = Ok(());
@@ -441,6 +442,25 @@ async fn update_reports(
     }
     // An unread child is still owed: the event or settle is retried.
     read
+}
+
+/// A lead resumed before its children were recorded: keep each child an event names, so a
+/// sweep reads it once it settles and no later verdict is read past it.
+async fn remember_named(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (fresh, trigger): (bool, Trigger<'_>),
+    tally: &mut Tally,
+) -> Result<(), ArchonError> {
+    assert!(!stage.state.is_terminal());
+    let Some(reviewer) = trigger.reviewer() else {
+        return Ok(());
+    };
+    if fresh || tally.earlier.is_some() || !tally.named.insert(reviewer.to_string()) {
+        return Ok(());
+    }
+    assert!(!tally.named.is_empty(), "the named child is kept");
+    save(ctx, &stage.id, tally).await
 }
 
 /// Add settled child `child`'s verdict to `tally`.
@@ -1238,6 +1258,9 @@ pub(super) struct Tally {
     /// Since when every count of the capped review has failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failing_since: Option<archon_core::Timestamp>,
+    /// Children events named while `earlier` was unknown: this attempt's.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    named: BTreeSet<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1316,7 +1339,7 @@ impl Tally {
     }
 
     /// Whether child `agent` belongs to this attempt. A lead resumed before
-    /// its children were recorded counts only the reviewer an event names.
+    /// its children were recorded counts only the reviewers events name.
     fn attempt_holds(
         &self,
         agent: &AetherAgentId,
@@ -1328,7 +1351,7 @@ impl Tally {
             (false, Some(earlier)) => !earlier.iter().any(|a| a == agent.as_str()),
             // Known limit: an earlier-read reviewer no event names again is never read again;
             // its fail adds no round here, and the ship-time coverage check still refuses it.
-            (false, None) => reviewer == Some(agent),
+            (false, None) => reviewer == Some(agent) || self.named.contains(agent.as_str()),
         }
     }
 }

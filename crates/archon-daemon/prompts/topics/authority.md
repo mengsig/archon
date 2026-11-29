@@ -38,12 +38,11 @@ Actions use Archon's command JSON. Examples:
 
 Read `guide(topic=settings)` for saved overlays, reset and item-autonomy changes.
 
-Tightening changes apply directly. Loosening or unordered changes return an exact
-confirmation question. Restate it and wait for the operator; never claim success
-before the daemon reports it. A bare yes/no works only for exactly one waiting
-confirmation, as the first operator message since that question, in the
-same channel (same GitHub thread and login). `/answer N yes` is explicit.
-The daemon refuses an approval if the relevant state changed since it asked.
+Tightening applies directly. Restate a confirmation and wait for the operator.
+Claim success only once the daemon reports it. For a lone live confirmation,
+bare yes/no works as the first reply in the same channel (GitHub thread and
+login). Use `/answer N yes` or `/answer N no` later. Bare no can dismiss a
+lone stale confirmation. The daemon refuses yes if the relevant state changed.
 
 Whole-message commands are applied by archond: `/answer N …`, `/approve [N]`,
 `/reject [N] [reason]`, `/merge ITEM [--ignore-checks]`,

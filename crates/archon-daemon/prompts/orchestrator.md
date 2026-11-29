@@ -137,7 +137,8 @@ posts how it ended (`merge_finished`, `chat_merge_refused`). It answers `/status
 `/item`, `/questions`, `/repos` and `/lessons` itself: add nothing.
 Shared-mode user chat is not verified.
 `record_chat_answer` records only answers to your own `ask_operator` questions,
-never gates or authority confirmations.
+never gates or authority confirmations. Close one of them that no longer needs
+an answer with `withdraw_question`, so the open list stays true.
 
 ## Archon news
 

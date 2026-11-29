@@ -788,6 +788,7 @@ resume = "mutation"
 notify = "mutation"
 ask_operator = "mutation"
 record_chat_answer = "mutation"
+withdraw_question = "mutation"
 publish_report = "mutation"
 set_directive = "mutation"
 clear_directive = "mutation"
@@ -977,6 +978,38 @@ anyone else waits on: an Aether `ask_user` question, an operator gate's
 question, a report's "Reopen it?" question, and a merge confirmation, the
 cases the answer path routes elsewhere. The orchestrator therefore has no way to answer a
 gate, and the operator's `/answer` or `archon answer` closes what it cannot.
+
+**Questions that close without an answer.** An open question is one that still
+needs the operator. Startup and every coordination pass (at most five minutes
+apart) close the others with `withdrawn: <reason>`, `AnswerVia::Archon` and a
+feed entry, so every surface that lists or counts open questions drops them
+and history keeps why. Closing never applies, merges or grants anything.
+
+| Question | Closes when |
+|---|---|
+| Operator gate | its gate is decided or withdrawn |
+| Report's "Reopen it?" | no gate waits on the report |
+| Merge confirmation (§18.6) | the pull request is merged or closed, on GitHub or anywhere else; its head moved; the item is no longer `succeeded` with that delivery; a local branch is gone, moved or already in its base |
+| Authority confirmation (§18.7) | the change is already in force; a "yes" would be refused (the state, channel or subject changed, or the action no longer fits it); it was applied, declined or interrupted but left open. The operator is told when it was interrupted or can no longer be applied |
+| Aether `ask_user` | the asking agent has ended. The current orchestrator's stay, as it is revived when it fails |
+| Deviation approval | its stage has ended |
+| Other question about an item | the item was cancelled after it was asked (requeued or not), or no longer exists. A finished item's stays: the orchestrator can still act on the answer |
+
+Reconciliation uses the apply paths' read-only checks. It can read back settings
+and caps, repository settings and commit identity, repository removal, resumes
+with no agents to release, directive clearing, watcher configuration, completed
+correction undos and unchanged autonomy on a succeeded item. Other autonomy
+edits can record a grant, a lesson edit still confirms its lesson, and a
+correction or memory retry may record or deliver feedback. These actions stay open while their effects
+are uncertain and the checked preconditions still hold. A source that cannot be
+read (GitHub, Aether, a broken repository file) leaves its question open when
+the available checks cannot settle it. An action that fails after answering
+"yes" closes on the next pass as interrupted. `withdraw_question` (MCP, the
+orchestrator only) closes a question asked with `ask_operator` by this orchestrator, or one
+it replaced that Archon still records, with the orchestrator's reason. It refuses
+confirmations, gates, `ask_user` and "Reopen it?" questions and other agents'
+or unrecorded askers', so it answers nothing. A "no" (or `/reject <n>`) closes a
+confirmation however stale it is.
 
 ### 5.3 Spend
 
@@ -4168,6 +4201,7 @@ can reach the socket (§5.5).
 | `clear_notifications` | `{item?, all?}` | `ClearNotifications` (resolves the blockers archond posted for the item in Aether's notification center, or every open blocker and outcome with `all`; archond also does so itself when the item is steered, answered or finished) |
 | `ask_operator` | `{text, item?, options?}` | `AskOperator` (Aether's caller identity, when sent, is stored as the question's asker; §5.2) |
 | `record_chat_answer` | `{question, answer}` | `RecordChatAnswer` (the orchestrator only, and only `ask_operator` questions it asked itself; §5.2) |
+| `withdraw_question` | `{question, reason}` | `WithdrawQuestion` (the orchestrator only, and only `ask_operator` questions; §5.2) |
 | `publish_report` | `{title, path (.html or .htm), item?}` | `PublishReport` |
 | `autonomy_policy` | `{repo?}` | `Autonomy` |
 | `set_directive` | `{text, expires_in_hours?}` | `SetDirective` |
@@ -6213,10 +6247,16 @@ GC and nested requests are outside it.
 applied | declined`) before inserting an ordinary numbered `Question`, so
 the question is answered only through `authority::decide`. `yes` is refused
 if the snapshot differs from the current state, and `executing` is persisted
-before effects so a crash cannot replay. A bare yes/no (`bare_reply`) binds
+before effects so a crash cannot replay. A bare reply to a live confirmation (`bare_reply`) binds
 to the first operator message since the question, only while exactly one
 confirmation waits, from the same channel (same GitHub thread and login).
-`request_authority` refuses to answer a confirmation.
+`request_authority` refuses to answer a confirmation. A `no` is taken in any
+state, without checking whether the action could still apply (the sender is still
+checked), and applies or undoes nothing. In the same channel, a later bare
+`no` can dismiss the sole waiting confirmation once Archon can establish that
+it is stale. When none waits, it reaches the only matching ended confirmation
+still left open. A settled confirmation closes by itself (§5.2) and its state
+then forbids applying it.
 
 **Audit and undo.** Each step appends a typed `FeedEntry::Authority
 {evidence, action, result, before, after}`: requested, awaiting operator,

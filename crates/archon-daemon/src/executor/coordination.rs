@@ -121,6 +121,8 @@ async fn isolated_pass(ctx: &Arc<DaemonContext>) -> Result<(), ArchonError> {
 pub async fn reconcile(ctx: &DaemonContext) -> Result<(), ArchonError> {
     // Before the serial lock: an answer holds `answering` while its shipping waits for `serial`.
     Box::pin(super::gates::close_settled_questions(ctx)).await?;
+    Box::pin(super::stale_questions::close(ctx)).await?;
+    Box::pin(crate::authority::close_settled_confirmations(ctx)).await?;
     let _serial = ctx.coordination.serial.lock().await;
     assert!(ctx.paths.data_dir.is_absolute());
     assert!(ctx.paths.worktrees.is_absolute());

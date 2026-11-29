@@ -157,6 +157,11 @@ fn action_request(tool: &str, args: &mut Args) -> Result<Request, ToolError> {
             answer: args.required_text("answer")?,
             caller: None,
         },
+        "withdraw_question" => Request::WithdrawQuestion {
+            question: args.required("question")?,
+            reason: args.required_text("reason")?,
+            caller: None,
+        },
         "publish_report" => publish_report(args)?,
         "autonomy_policy" => Request::Autonomy {
             repo: args.optional("repo")?,

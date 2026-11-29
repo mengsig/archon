@@ -9,8 +9,8 @@ use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_daemon::pump;
 use serde_json::{Value, json};
 
-use crate::common::Harness;
 use crate::common::delivery::{change, record};
+use crate::common::{Harness, REVIEW_MODEL};
 use crate::executor::adaptive_item;
 use crate::review_rounds::{fail, finish, handle, read_tally, reporter, retry_on_branch_of};
 
@@ -238,4 +238,37 @@ fn re_review(
     let agent = event.agent.as_ref().unwrap();
     h.backend.complete_delegated_with(agent, outcome.clone());
     (event, outcome)
+}
+
+/// Aether still lists the earlier reviewer live after its task completed: the
+/// re-review citing its finding waits for it rather than being judged without it.
+#[tokio::test]
+async fn a_re_review_waits_for_the_live_reviewer_it_cites() {
+    for passes in [true, false] {
+        let (mut h, _, lead, workspace) = led().await;
+        let first = change(&workspace);
+        let parent = lead.aether_agent.as_ref().unwrap();
+        let earlier = h.backend.delegate(parent, REVIEW_MODEL);
+        let StageOutcome::Completed { structured, .. } = failed_read(&first) else {
+            unreachable!("a completed read");
+        };
+        h.backend
+            .settle_delegated_task(&earlier, structured.unwrap());
+        let second = change(&workspace);
+        let (later, _) = re_review(&h, &lead, (&second, &first), &earlier, passes);
+        let blocked = pump::handle_fleet_event(&h.ctx, &later).await;
+        assert!(blocked.is_err(), "{blocked:?}");
+
+        h.backend
+            .complete_delegated_with(&earlier, failed_read(&first));
+        // A fresh run table: this pass counts the stage again at once.
+        h.restart();
+        h.dispatch().await;
+
+        let tally = read_tally(&h, &lead).await;
+        assert_eq!(tally["fails"].as_array().unwrap().len(), 1, "{tally}");
+        assert_eq!(tally["reports"][1]["pass"], true, "{tally}");
+        let reviewers = [later.agent.unwrap()];
+        assert_eq!(refusal(&h, &lead, &workspace, &reviewers).await, None);
+    }
 }

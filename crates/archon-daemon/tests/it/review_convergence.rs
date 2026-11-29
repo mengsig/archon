@@ -654,6 +654,12 @@ async fn fail_two_rounds(h: &Harness, lead: &StageRun) -> Value {
 
 /// A lead resumed by an archond that did not record its earlier children, two rounds in.
 async fn two_failed_rounds_on_an_unrecorded_resume() -> (Harness, StageRun, Value) {
+    let (h, lead) = unrecorded_resume().await;
+    let base = fail_two_rounds(&h, &lead).await;
+    (h, lead, base)
+}
+
+async fn unrecorded_resume() -> (Harness, StageRun) {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let first = h.running().await.remove(0);
@@ -665,8 +671,33 @@ async fn two_failed_rounds_on_an_unrecorded_resume() -> (Harness, StageRun, Valu
     let recorded = tally.as_object_mut().unwrap().remove("earlier");
     assert!(recorded.is_some(), "this archond records them");
     write_tally(&h, &lead, &tally).await;
-    let base = fail_two_rounds(&h, &lead).await;
-    (h, lead, base)
+    (h, lead)
+}
+
+/// Its re-review's event arrives before that of the reviewer it cites.
+#[tokio::test]
+async fn an_unrecorded_resume_reads_a_cited_reviewer_first_whatever_the_event_order() {
+    let (h, lead) = unrecorded_resume().await;
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let first = change(&workspace)["commit"].clone();
+    let blocker = json!([{"title": "first defect", "blocking": true}]);
+    let earlier = fail(&h, &lead, &first, None, blocker);
+    let earlier_id = format!("{}:1", earlier.agent.as_ref().unwrap());
+    let second = change(&workspace)["commit"].clone();
+    let later = reporter(
+        &h,
+        &lead,
+        json!({"verdict": "fail", "head": second, "base": first,
+            "resolved_findings": [earlier_id],
+            "findings": [{"title": "no test", "blocking": true, "category": "test-gap"}]}),
+    );
+
+    assert!(pump::handle_fleet_event(&h.ctx, &later).await.is_err());
+    handle(&h, &later).await;
+
+    let tally = read_tally(&h, &lead).await;
+    assert_eq!(rounds(&tally), 1, "{tally}");
+    assert_eq!(tally["reports"][1]["pass"], true, "{tally}");
 }
 
 /// Only its event names such a lead's capping reviewer, still listed live then:

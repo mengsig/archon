@@ -429,7 +429,7 @@ async fn update_reports(
     let mut read = Ok(());
     for child in unread_children(tally, beneath, lead, (fresh, trigger.reviewer())) {
         // Stop here: a later verdict must not be read without this one's finding IDs.
-        read = read_child(ctx, stage, (child, beneath), tally).await;
+        read = read_child(ctx, stage, (child, beneath), fresh, tally).await;
         if read.is_err() {
             break;
         }
@@ -463,15 +463,68 @@ async fn remember_named(
     save(ctx, &stage.id, tally).await
 }
 
+/// Refuse to read `child` while it cites a finding ID of an earlier reviewer not read
+/// yet: Aether may still list that one live, and `child` is judged by its IDs.
+async fn await_cited(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (child, beneath): (&Descendant, &[Descendant]),
+    fresh: bool,
+    tally: &mut Tally,
+) -> Result<(), ArchonError> {
+    assert!(beneath.iter().any(|d| d.agent == child.agent));
+    assert!(!tally.has_read(&child.agent) || tally.owes_reread(&child.agent));
+    let unread: Vec<&Descendant> = beneath
+        .iter()
+        .take_while(|d| d.agent != child.agent)
+        .filter(|d| d.parent == child.parent && d.task.is_some())
+        .filter(|d| matches!(d.state, DescendantState::Live | DescendantState::Completed))
+        .filter(|d| d.role.eq_ignore_ascii_case(REVIEWER_ROLE) && !tally.has_read(&d.agent))
+        .filter(|d| {
+            let earlier = tally.earlier.as_deref().unwrap_or_default();
+            fresh || !earlier.iter().any(|a| a == d.agent.as_str())
+        })
+        .collect();
+    if unread.is_empty() {
+        return Ok(());
+    }
+    let Ok(StageOutcome::Completed {
+        summary,
+        structured,
+    }) = result_of(ctx, child).await?
+    else {
+        return Ok(());
+    };
+    let said = format!("{summary}\n{}", structured.unwrap_or_default());
+    let handed_on = record::prior_findings(&*ctx.store.lock().await, stage)?;
+    let cited = unread.into_iter().find(|d| {
+        let id = format!("{}:", d.agent);
+        said.contains(&id) && !handed_on.iter().any(|f| f.id.starts_with(&id))
+    });
+    let Some(cited) = cited else {
+        return Ok(());
+    };
+    // An unrecorded resume admits it only once named.
+    if !fresh && tally.earlier.is_none() && tally.named.insert(cited.agent.to_string()) {
+        save(ctx, &stage.id, tally).await?;
+    }
+    Err(ArchonError::Unavailable(format!(
+        "reviewer {} is read after {}, whose finding IDs it cites and whose result is not read yet",
+        child.agent, cited.agent
+    )))
+}
+
 /// Add settled child `child`'s verdict to `tally`.
 async fn read_child(
     ctx: &DaemonContext,
     stage: &StageRun,
     (child, beneath): (&Descendant, &[Descendant]),
+    fresh: bool,
     tally: &mut Tally,
 ) -> Result<(), ArchonError> {
     assert_eq!(child.state, DescendantState::Completed);
     assert!(child.task.is_some(), "a settled child has a result");
+    await_cited(ctx, stage, (child, beneath), fresh, tally).await?;
     let recorded = recorded_in(ctx, stage, tally, beneath).await?;
     // The tally in hand, not the stored one: it holds the reports read just now.
     let reports = Some(tally.reports.as_slice());

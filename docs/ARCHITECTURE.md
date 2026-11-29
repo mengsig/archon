@@ -2793,7 +2793,9 @@ other running stage. So a capping fail no event counted still starts the cap,
 and a stop saved but never issued is issued, whether or not the count
 succeeds. A child whose result cannot be read keeps every later child unread,
 so no verdict is read without the finding IDs before it; what was read up to
-it is saved. While trailers are missing,
+it is saved. One that cites a finding ID of an earlier reviewer not read yet,
+still listed live or with its event still to come, waits for it the same way.
+While trailers are missing,
 archond tells the lead which capped IDs have none after which head, and tells
 it again each time that changes, back to an earlier list included. A stage
 whose count or handoff fails (git, Aether) for `REVIEW_CAP_WAIT_MINUTES`

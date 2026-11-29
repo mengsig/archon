@@ -78,7 +78,9 @@ use crate::timing_report::{TimingQuery, TimingReport};
 /// may carry `follows` and `refs`, `design_note_continue_from` and
 /// `design_history`; note views and finish cards gain defaulted fields, so
 /// a client at 25 reads follow-ups as plain notes.
-pub const PROTOCOL_VERSION: u32 = 26;
+/// 27: `enqueue` and `update_item` may carry an item `deadline`, which an
+/// older archond would drop, silently lifting the caller's wall limit.
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// The oldest protocol archond accepts from `archon-web`; every other client
 /// ships in archond's own binary and must match exactly.
@@ -102,6 +104,8 @@ mod v24_tests;
 mod v25_tests;
 #[cfg(test)]
 mod v26_tests;
+#[cfg(test)]
+mod v27_tests;
 
 use crate::design::{DesignAssetId, DesignSessionId, Rect, SessionState, ViewportPreset};
 pub use design::{
@@ -1516,6 +1520,10 @@ pub struct EnqueueRequest {
     /// Stage id to minutes, within `[limits] max_stage_timeout_minutes`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stage_timeouts: BTreeMap<String, u32>,
+    /// The caller's wall limit for the whole item; it must lie ahead. Stage
+    /// agents are stopped by it and told it when it is earlier than theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Timestamp>,
     /// Retrying an enqueue with the same key returns the first item.
     pub idempotency_key: Option<String>,
     /// Knobs chosen for this item; the rest come from the defaults. The
@@ -1574,6 +1582,10 @@ pub struct ItemPatch {
     /// Stage id to minutes, merged into the item's; within the configured maximum.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stage_timeouts: BTreeMap<String, u32>,
+    /// A new wall limit for the whole item, which must lie ahead; stage
+    /// agents spawned from then on are bounded by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Timestamp>,
     /// Appended to the brief under a dated "Amendment" heading; a running
     /// item's live agents are sent it (ARCHITECTURE §6.6).
     #[serde(default)]
@@ -2106,6 +2118,36 @@ pub struct DaemonStatus {
     pub github_outbox: Vec<GithubOutboxPending>,
     #[serde(default)]
     pub github_outbox_pending: u64,
+    /// Engines paused because their login failed: no new stage starts on
+    /// one, and its stages wait until a probe finds it logged in again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_holds: Vec<EngineHoldStatus>,
+}
+
+/// `DaemonStatus::engine_holds`: one engine paused on its refused login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct EngineHoldStatus {
+    pub engine: String,
+    /// When the outage started.
+    pub since: Timestamp,
+    /// The login failure that started it.
+    pub error: String,
+    /// Seconds until the next login probe.
+    pub next_probe_secs: u64,
+}
+
+impl EngineHoldStatus {
+    /// One line, as `status` and `queue_status` show it.
+    pub fn describe(&self) -> String {
+        format!(
+            "engine `{}` paused for auth since {} ({}); its stages wait and no new stage \
+             starts on it; next login probe in {}s",
+            self.engine,
+            self.since.format("%Y-%m-%d %H:%M UTC"),
+            self.error,
+            self.next_probe_secs
+        )
+    }
 }
 
 /// Retained supersession components, active while any member is active.
@@ -3162,6 +3204,7 @@ mod tests {
             model_reasons: None,
             budget_usd: None,
             stage_timeouts: BTreeMap::new(),
+            deadline: None,
             autonomy: Default::default(),
             origin: None,
             supersedes: None,

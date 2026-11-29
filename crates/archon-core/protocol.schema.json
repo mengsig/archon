@@ -5332,6 +5332,13 @@
           "default": null,
           "description": "Free space where archond writes, and whether it holds dispatch.\n`None` from an archond that predates the check."
         },
+        "engine_holds": {
+          "description": "Engines paused because their login failed: no new stage starts on\none, and its stages wait until a probe finds it logged in again.",
+          "items": {
+            "$ref": "#/$defs/EngineHoldStatus"
+          },
+          "type": "array"
+        },
         "github": {
           "anyOf": [
             {
@@ -6965,6 +6972,36 @@
       ],
       "type": "string"
     },
+    "EngineHoldStatus": {
+      "description": "`DaemonStatus::engine_holds`: one engine paused on its refused login.",
+      "properties": {
+        "engine": {
+          "type": "string"
+        },
+        "error": {
+          "description": "The login failure that started it.",
+          "type": "string"
+        },
+        "next_probe_secs": {
+          "description": "Seconds until the next login probe.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "since": {
+          "description": "When the outage started.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "engine",
+        "since",
+        "error",
+        "next_probe_secs"
+      ],
+      "type": "object"
+    },
     "EnqueueInitiative": {
       "properties": {
         "atomic": {
@@ -7019,6 +7056,14 @@
           "format": "double",
           "type": [
             "number",
+            "null"
+          ]
+        },
+        "deadline": {
+          "description": "The caller's wall limit for the whole item; it must lie ahead. Stage\nagents are stopped by it and told it when it is earlier than theirs.",
+          "format": "date-time",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -9418,6 +9463,14 @@
             "null"
           ]
         },
+        "deadline": {
+          "description": "A new wall limit for the whole item, which must lie ahead; stage\nagents spawned from then on are bounded by it.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "model_plan": {
           "anyOf": [
             {
@@ -9584,6 +9637,14 @@
         "created_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "deadline": {
+          "description": "The caller's wall limit for the whole item: no stage agent's deadline\nlies past it, and no stage starts once it passed.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "dependencies": {
           "description": "Items that must have succeeded before this one dispatches.",
@@ -13600,6 +13661,14 @@
           "format": "date-time",
           "type": "string"
         },
+        "deadline": {
+          "description": "The caller's wall limit for the whole item: no stage agent's deadline\nlies past it, and no stage starts once it passed.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "dependencies": {
           "description": "Items that must have succeeded before this one dispatches.",
           "items": {
@@ -14537,6 +14606,14 @@
                 "created_at": {
                   "format": "date-time",
                   "type": "string"
+                },
+                "deadline": {
+                  "description": "The caller's wall limit for the whole item: no stage agent's deadline\nlies past it, and no stage starts once it passed.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "dependencies": {
                   "description": "Items that must have succeeded before this one dispatches.",
@@ -23373,7 +23450,7 @@
     "design_unsubscribe"
   ],
   "min_web_protocol_version": 23,
-  "protocol_version": 26,
+  "protocol_version": 27,
   "server_frame": {
     "$ref": "#/$defs/ServerFrame"
   },

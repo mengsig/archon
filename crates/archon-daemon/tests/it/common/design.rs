@@ -77,6 +77,14 @@ impl FakeBrowser {
         }
     }
 
+    /// The page failed to load: the preview is down.
+    pub fn fail_navigation(&self) {
+        let _ = self.events.send(adb::BrowserEvent::NavigationFailed {
+            url: "http://127.0.0.1/".into(),
+            error: "connection refused".into(),
+        });
+    }
+
     /// The page crashed.
     pub fn crash(&self) {
         let _ = self.events.send(adb::BrowserEvent::Crashed);

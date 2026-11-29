@@ -75,10 +75,15 @@ async fn undo_reverts_the_commit_and_marks_the_note_undone() {
     assert_eq!(original.undone_by.as_deref(), Some(revert.note.id.as_str()));
     assert!(
         f.h.backend
-            .messages()
+            .notes()
             .iter()
             .any(|(_, t)| t.contains("undid") && t.contains("no action needed")),
-        "the agent is told, keyed, that nothing is asked of it"
+        "the agent is told, keyed and as Archon's note, that nothing is asked of it"
+    );
+    let relayed = f.h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, t)| !t.contains("undid")),
+        "{relayed:?}"
     );
 }
 

@@ -204,6 +204,7 @@ fn linked_status() -> archon_core::protocol::DaemonStatus {
         clarifications: Vec::new(),
         github_outbox: Vec::new(),
         github_outbox_pending: 0,
+        engine_holds: Vec::new(),
     }
 }
 
@@ -237,6 +238,7 @@ impl Canned {
             autonomy: archon_core::autonomy::Autonomy::default(),
             origin: None,
             stage_timeouts: Default::default(),
+            deadline: None,
             supersedes: None,
             fresh_retries: 0,
             routed_provider: None,

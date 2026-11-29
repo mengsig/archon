@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use archon_core::catalog::{Gate, StageKind, WorkspaceMode};
+use archon_core::deadline;
 use archon_core::model::{EFFORT_RUBRIC, Effort, EffortContract, ModelChoice, ModelRef};
 use archon_core::policy::ModelPolicy;
 use archon_core::run::StageOutcome;
@@ -110,30 +111,71 @@ pub fn instructions(
     out
 }
 
-/// The section naming when Archon stops a stage of `kind` in `mode`: `minutes`
-/// after its start, at `deadline`. Only a stage that may commit hears of
-/// committing, and only if its task has it commit: some work stages do not.
-pub fn deadline_rule(
-    kind: StageKind,
-    mode: WorkspaceMode,
-    minutes: u32,
-    deadline: archon_core::Timestamp,
-) -> String {
-    assert!(minutes >= 1, "validated stages have a timeout");
+/// The section naming when Archon stops a stage of `kind` in `mode`: its
+/// effective `window`, the earlier of its own and the item's deadline, and
+/// the reserve kept for verification and hand-off ([`deadline::reserve_minutes`]).
+/// Only a stage that may commit hears of committing, and only if its task has it commit.
+pub fn deadline_rule(kind: StageKind, mode: WorkspaceMode, window: deadline::Effective) -> String {
+    assert!(window.minutes >= 1, "validated stages have a timeout");
     let commits =
         mode == WorkspaceMode::Worktree && matches!(kind, StageKind::Work | StageKind::Team);
-    let pace = match commits {
-        true => {
+    render_deadline(commits, window)
+}
+
+/// Contract `instructions` with its deadline section restated for `window`,
+/// as when an engine hold moves an unissued stage's deadline; `None` without one.
+pub fn restate_deadline(instructions: &str, window: deadline::Effective) -> Option<String> {
+    let start = instructions.find(DEADLINE_HEADING)?;
+    let stops = start + instructions[start..].find(STOPS_RULE)?;
+    let mut end = stops + 1 + instructions[stops + 1..].find('\n')? + 1;
+    // A contract stored before the reserve was stated has only the first line.
+    if instructions[end..].starts_with(&RESERVE_RULE[1..]) {
+        end += instructions[end..].find('\n')? + 1;
+    }
+    let commits = instructions[start..end].contains(COMMIT_HAND_OFF);
+    let restated = format!(
+        "{}{}{}",
+        &instructions[..start],
+        render_deadline(commits, window),
+        &instructions[end..]
+    );
+    assert_eq!(
+        restated.matches(DEADLINE_HEADING).count(),
+        instructions.matches(DEADLINE_HEADING).count(),
+        "one deadline section replaced by one"
+    );
+    Some(restated)
+}
+
+fn render_deadline(commits: bool, window: deadline::Effective) -> String {
+    let minutes = window.minutes;
+    assert!(minutes >= 1, "a window has at least a minute");
+    let (pace, hand_off) = match commits {
+        true => (
             "If your task has you commit, commit each working step as you go, so a \
-             retry builds on it. Finish"
-        }
-        false => "Finish",
+             retry builds on it. Finish",
+            COMMIT_HAND_OFF,
+        ),
+        false => ("Finish", "report"),
     };
+    let why = match window.binds {
+        deadline::Binds::Stage => "",
+        deadline::Binds::Item => {
+            " This is the item's own deadline, set by whoever queued it and earlier than \
+             your stage's window: it is never extended, so plan for it, not for the stage's."
+        }
+    };
+    let reserve = deadline::reserve_minutes(minutes);
     let rule = format!(
         "\n## Deadline\n\n\
          - Archon stops you and every agent you delegated to at {at}, {minutes} minutes \
-         after your start, and the stage fails. {pace} with time to spare.\n",
-        at = deadline.format("%Y-%m-%d %H:%M UTC"),
+         after your start, and the stage fails.{why} {pace} with time to spare.\
+         {RESERVE_RULE}{reserve} minutes, from {from}, for final verification, review and \
+         hand-off: start no new work then, and give no child a task that cannot end before \
+         it. Finish verifying, {hand_off}. Time running out never makes unverified work \
+         pass: name what is unverified or unfinished.\n",
+        at = window.at.format("%Y-%m-%d %H:%M UTC"),
+        from = window.reserve_from().format("%H:%M UTC"),
     );
     debug_assert!(rule.ends_with('\n'), "sections end with a newline");
     rule
@@ -790,6 +832,10 @@ const REVIEWER_RULE: &str = "- Delegate every reviewer with role `reviewer`";
 const NAMED_REVIEWERS: &str = ", each on one of these models, taken in turn: ";
 const PROFILE_REVIEWERS: &str = ", on ";
 const DEADLINE_HEADING: &str = "\n## Deadline\n";
+/// How the deadline section's last line opens, and a committing stage's hand-off.
+const RESERVE_RULE: &str = "\n- Keep the last ";
+const STOPS_RULE: &str = "\n- Archon stops you and every agent you delegated to at ";
+const COMMIT_HAND_OFF: &str = "commit what works and report";
 const DELEGATION_HEADING: &str = "\n## Delegation\n";
 
 /// The effort rule contract `instructions` states, as rendered here: `None`
@@ -952,11 +998,16 @@ before or after it.\n\n\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
 tests for changed behaviour, and broken documented behaviour, as the brief narrows or \
 extends them. Tell reviewers so, and to mark every finding `\"blocking\": true` or \
-`false`: only blocking ones fail. List the rest as follow-ups in your summary";
+`false`: only blocking ones fail. A re-reviewer marks a missing or weak test it finds \
+anew `\"category\": \"test-gap\"`: a follow-up. List the rest as follow-ups in your summary";
 
 /// Distinct heads failed with blockers before escalation or one confirmation.
 /// Parallel reviewers of one head count as one round in the stage attempt.
 pub const REVIEW_ROUND_CAP: usize = 3;
+
+/// Minutes archond waits on a capped lead with no reviewer reading, for its
+/// fix trailers and then for its confirmation reviewer, before it ends the stage.
+pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
 
 const REVIEW_ROUNDS_RULE: &str = "\
 - Delegate with `wait: false`, then use `wait_for`. Wait for all readers before editing. \
@@ -968,8 +1019,9 @@ or rebase needs whole-change reads. List all open findings and their IDs \
 Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward. \
 Tell every delta reviewer to fail only on a defect in its commits or an open finding \
 unfixed: a new finding in code a pass already read is `\"blocking\": false`. At 3 failed \
-rounds, commit all fixes, then wait for Archon to request one final confirmation. If you \
-cannot commit every fix, fail.\n";
+rounds, commit all fixes, then wait for Archon to request one final confirmation, or end \
+the stage after 30 minutes with no new commit or running child. If you cannot commit \
+every fix, fail.\n";
 
 /// A review-only lead's rounds: one, whose findings it records rather than fixes.
 const REVIEW_ONLY_ROUNDS_RULE: &str = "\
@@ -1369,10 +1421,15 @@ mod tests {
         }
     }
 
+    fn window(minutes: u32, binds: deadline::Binds) -> deadline::Effective {
+        let at = "2026-10-30T14:05:00Z".parse().unwrap();
+        deadline::Effective { at, minutes, binds }
+    }
+
     #[test]
     fn the_deadline_names_its_time_and_asks_only_committing_stages_to_commit() {
-        let at: archon_core::Timestamp = "2026-10-30T14:05:00Z".parse().unwrap();
-        let work = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, 180, at);
+        let stage = deadline::Binds::Stage;
+        let work = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, window(180, stage));
         assert!(work.starts_with("\n## Deadline\n\n"), "{work}");
         assert!(work.contains("at 2026-10-30 14:05 UTC, 180 minutes after your start"));
         assert!(work.contains("every agent you delegated to"), "{work}");
@@ -1380,7 +1437,7 @@ mod tests {
             work.contains("If your task has you commit, commit each working step as you go"),
             "{work}"
         );
-        let team = deadline_rule(StageKind::Team, WorkspaceMode::Worktree, 90, at);
+        let team = deadline_rule(StageKind::Team, WorkspaceMode::Worktree, window(90, stage));
         assert!(team.contains("If your task has you commit"), "{team}");
         for (kind, mode) in [
             (StageKind::Review, WorkspaceMode::Worktree),
@@ -1388,11 +1445,82 @@ mod tests {
             (StageKind::Work, WorkspaceMode::RepoReadonly),
             (StageKind::Work, WorkspaceMode::Scratch),
         ] {
-            let text = deadline_rule(kind, mode, 45, at);
+            let text = deadline_rule(kind, mode, window(45, stage));
             assert!(text.contains("45 minutes after your start"), "{text}");
             assert!(text.contains("Finish with time to spare."), "{text}");
             assert!(!text.contains("commit"), "{kind:?} in {mode:?}: {text}");
         }
+    }
+
+    #[test]
+    fn the_deadline_reserves_its_last_minutes_for_verification_and_hand_off() {
+        let work = deadline_rule(
+            StageKind::Work,
+            WorkspaceMode::Worktree,
+            window(180, deadline::Binds::Stage),
+        );
+        assert!(
+            work.contains("Keep the last 36 minutes, from 13:29 UTC, for final verification"),
+            "{work}"
+        );
+        assert!(work.contains("never makes unverified work pass"), "{work}");
+        assert!(!work.contains("item's own deadline"), "{work}");
+    }
+
+    #[test]
+    fn a_restated_deadline_replaces_only_the_deadline_section() {
+        let stage = deadline::Binds::Stage;
+        let told = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, window(60, stage));
+        let contract = format!("task\n{told}\n## Delegation\n\n- rules\n");
+        let moved = deadline::Effective {
+            at: "2026-10-30T15:35:00Z".parse().unwrap(),
+            minutes: 60,
+            binds: stage,
+        };
+        let restated = restate_deadline(&contract, moved).unwrap();
+        let fresh = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, moved);
+        assert_eq!(
+            restated,
+            format!("task\n{fresh}\n## Delegation\n\n- rules\n")
+        );
+        assert!(restated.contains("from 15:23 UTC"), "{restated}");
+        let report = deadline_rule(
+            StageKind::Report,
+            WorkspaceMode::Worktree,
+            window(60, stage),
+        );
+        let restated = restate_deadline(&report, moved).unwrap();
+        assert!(
+            !restated.contains("commit"),
+            "the hand-off is kept: {restated}"
+        );
+        assert_eq!(restate_deadline("no deadline", moved), None);
+        let legacy = "task\n\n## Deadline\n\n- Archon stops you and every agent you delegated \
+             to at 2026-10-30 14:05 UTC, 60 minutes after your start, and the stage fails. \
+             Finish with time to spare.\n\n## Delegation\n";
+        let restated = restate_deadline(legacy, moved).unwrap();
+        let fresh = deadline_rule(StageKind::Report, WorkspaceMode::Worktree, moved);
+        assert_eq!(restated, format!("task\n{fresh}\n## Delegation\n"));
+    }
+
+    #[test]
+    fn an_item_deadline_that_binds_is_named_as_the_item_s() {
+        let text = deadline_rule(
+            StageKind::Work,
+            WorkspaceMode::Worktree,
+            window(40, deadline::Binds::Item),
+        );
+        let expected = "\n## Deadline\n\n\
+            - Archon stops you and every agent you delegated to at 2026-10-30 14:05 UTC, 40 \
+            minutes after your start, and the stage fails. This is the item's own deadline, set \
+            by whoever queued it and earlier than your stage's window: it is never extended, so \
+            plan for it, not for the stage's. If your task has you commit, commit each working \
+            step as you go, so a retry builds on it. Finish with time to spare.\n\
+            - Keep the last 10 minutes, from 13:55 UTC, for final verification, review and \
+            hand-off: start no new work then, and give no child a task that cannot end before \
+            it. Finish verifying, commit what works and report. Time running out never makes \
+            unverified work pass: name what is unverified or unfinished.\n";
+        assert_eq!(text, expected);
     }
 
     #[test]
@@ -1587,6 +1715,10 @@ mod tests {
                 &format!(
                     "At {REVIEW_ROUND_CAP} failed rounds, commit all fixes, then wait for Archon to request one final confirmation"
                 ),
+                &format!(
+                    "or end the stage after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
+                ),
+                "marks a missing or weak test it finds anew `\"category\": \"test-gap\"`: a follow-up",
             ] {
                 assert!(text.contains(said), "missing {said:?} in {text}");
             }

@@ -72,6 +72,7 @@ async fn apply(
         EventKind::AgentFailed { .. }
         | EventKind::AgentCancelled { .. }
         | EventKind::AgentCompleted => stopped(ctx, agent).await,
+        EventKind::AgentBlocked { reason } => supervisor::auth_suspended(ctx, agent, reason).await,
         EventKind::AgentRestarted { from, to } if from == agent => {
             supervisor::adopt_restart(ctx, from, to).await
         }

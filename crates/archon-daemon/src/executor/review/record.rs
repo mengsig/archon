@@ -1,7 +1,6 @@
 mod previous;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 
 use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
@@ -13,14 +12,12 @@ use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::blockers::open_blockers_at;
 use super::rounds::{load_from, same_commit};
-use crate::worktree;
-pub(super) use previous::prior_findings;
 pub(in crate::executor) use previous::prior_handoff;
 use previous::{previous, update_previous};
+pub(super) use previous::{prior_findings, same_run_blockers};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Report {
     pub agent: String,
     pub model: String,
@@ -46,6 +43,34 @@ impl Report {
             findings: verdict.listed_findings.clone(),
             resolved_findings: verdict.resolved_findings.clone(),
         }
+    }
+
+    /// The verdict this report keeps, as the gate reads one; `None` for a
+    /// report with no verdict or head.
+    pub fn verdict(&self) -> Option<Verdict> {
+        let (pass, head) = (self.pass?, self.head.clone()?);
+        assert!(!head.is_empty(), "a kept head names a commit");
+        let blocking_findings: Vec<String> = self
+            .findings
+            .iter()
+            .filter(|f| f.blocking)
+            .map(|f| f.description.clone())
+            .collect();
+        assert!(
+            self.finding_count
+                .is_none_or(|n| n >= blocking_findings.len()),
+            "blocking findings are among those counted"
+        );
+        Some(Verdict {
+            pass,
+            head,
+            base: self.base.clone(),
+            findings: self.finding_count,
+            blocking: self.finding_count.map(|_| blocking_findings.len()),
+            blocking_findings,
+            listed_findings: self.findings.clone(),
+            resolved_findings: self.resolved_findings.clone(),
+        })
     }
 
     fn standalone(stage: &StageRun) -> Option<Self> {
@@ -90,96 +115,104 @@ impl Report {
     }
 }
 
-/// What a stage's review has on record: its workspace, its attempt's tally of reports and
-/// its earlier attempts' findings, read to name the blockers open before each reviewer.
-/// `None` when that record cannot be read: then no blocker is settled.
-pub(super) struct Recorded(Option<(PathBuf, Vec<Report>, Vec<Finding>)>);
-
-impl Recorded {
-    /// The record of `stage`'s review; one that cannot be read settles nothing,
-    /// so every reviewer's pass is read as it was before any blocker settled.
-    pub fn load(store: &Store, stage: &StageRun) -> Self {
-        let read = load_from(store, &stage.id).and_then(|tally| {
-            let workspace = store.run(&stage.run)?.workspace;
-            Ok((workspace, tally.reports, prior_findings(store, stage)?))
-        });
-        match read {
-            Ok(record) => Self(Some(record)),
-            Err(error) => {
-                tracing::warn!(stage = %stage.id, %error, "review record unreadable: no blocker mention is settled");
-                Self(None)
-            }
-        }
-    }
-
-    /// A record as a test states it.
-    #[cfg(test)]
-    pub fn of(workspace: &Path, reports: &[Report], prior: &[Finding]) -> Self {
-        Self(Some((workspace.into(), reports.to_vec(), prior.to_vec())))
-    }
-
-    /// [`blockers_before`] `reviewer`, among the lead's children `beneath`.
-    pub fn blockers_before(&self, beneath: &[Descendant], reviewer: &str) -> BTreeSet<String> {
-        let reports = self.0.as_ref().map_or(&[][..], |(_, reports, _)| reports);
-        self.blockers_among(reports, beneath, reviewer)
-    }
-
-    /// [`Self::blockers_before`], from a tally's `reports` in hand rather than as stored.
-    pub fn blockers_among(
-        &self,
-        reports: &[Report],
-        beneath: &[Descendant],
-        reviewer: &str,
-    ) -> BTreeSet<String> {
-        let Some((workspace, _, prior)) = &self.0 else {
-            return BTreeSet::new();
-        };
-        blockers_before(workspace, (reports, prior), beneath, reviewer)
-    }
+/// The finding IDs Archon recorded for a stage's reviews: those an earlier
+/// attempt handed on, and each report's, beside when its reviewer was created.
+#[derive(Debug, Default)]
+pub(super) struct RecordedIds {
+    handed_on: BTreeSet<String>,
+    reported: Vec<(String, Vec<String>)>,
+    created: BTreeMap<String, usize>,
 }
 
-/// The blocking finding IDs open before `reviewer`, judged by [`open_blockers_at`] as
-/// the list the lead is handed is: its earlier attempts' `prior` findings and the `reports` of
-/// each reviewer Aether created before it, or no longer lists, resolved by commit ancestry.
-/// None, settling nothing, when the branch cannot be read.
-fn blockers_before(
-    workspace: &Path,
-    (reports, prior): (&[Report], &[Finding]),
-    beneath: &[Descendant],
-    reviewer: &str,
-) -> BTreeSet<String> {
-    assert!(!reviewer.is_empty(), "a reviewer names its agent");
-    let place = |agent: &str| beneath.iter().position(|d| d.agent.as_str() == agent);
-    let own = place(reviewer);
-    let earlier: Vec<Report> = reports
-        .iter()
-        .filter(|report| report.agent != reviewer)
-        .filter(|report| match (place(&report.agent), own) {
-            (Some(at), Some(own)) => at < own,
-            // Order unknown: counting it asks more of the reviewer, never less.
-            _ => true,
-        })
-        .cloned()
-        .collect();
-    assert!(
-        earlier.iter().all(|report| report.agent != reviewer),
-        "a reviewer's own report is never earlier"
-    );
-    if earlier.is_empty() && !prior.iter().any(|f| f.blocking && f.is_open()) {
-        return BTreeSet::new();
+impl RecordedIds {
+    /// The IDs `stage`'s saved tally records; `beneath` lists its lead's
+    /// descendants in creation order.
+    pub fn of(
+        store: &Store,
+        stage: &StageRun,
+        beneath: &[Descendant],
+    ) -> Result<Self, ArchonError> {
+        let tally = load_from(store, &stage.id)?;
+        Self::in_tally(
+            store,
+            stage,
+            (&tally.reports, &tally.prior_findings),
+            beneath,
+        )
     }
-    let judged = worktree::commit_id(workspace, "HEAD").and_then(|head| {
-        // One read of `HEAD` decides both: with none, blockers are still listed, unjudged.
-        let head =
-            head.ok_or_else(|| ArchonError::Invalid("the branch has no readable HEAD".into()))?;
-        open_blockers_at(workspace, Some(&head), &earlier, prior)
-    });
-    match judged {
-        Ok(open) => open.into_iter().map(|(id, _)| id).collect(),
-        Err(error) => {
-            tracing::warn!(%reviewer, %error, "open blockers unreadable: no blocker mention is settled");
-            BTreeSet::new()
+
+    /// The IDs Archon gives `reports` and the `prior` findings they follow;
+    /// before the first report, those an earlier attempt handed on.
+    pub fn in_tally(
+        store: &Store,
+        stage: &StageRun,
+        (reports, prior): (&[Report], &[Finding]),
+        beneath: &[Descendant],
+    ) -> Result<Self, ArchonError> {
+        let created = beneath
+            .iter()
+            .enumerate()
+            .map(|(at, d)| (d.agent.to_string(), at))
+            .collect();
+        if reports.is_empty() {
+            assert!(
+                prior.is_empty(),
+                "prior findings are kept with a first report"
+            );
+            let handed_on = prior_findings(store, stage)?.into_iter().map(|f| f.id);
+            return Ok(Self {
+                handed_on: handed_on.collect(),
+                reported: Vec::new(),
+                created,
+            });
         }
+        let rounds = Rounds::new(stage, reports, prior.to_vec(), 1);
+        let reported: Vec<(String, Vec<String>)> = rounds
+            .reviews()
+            .map(|review| (review.agent.to_owned(), review.finding_ids.clone()))
+            .collect();
+        assert_eq!(reported.len(), reports.len(), "one review per report");
+        Ok(Self {
+            handed_on: prior.iter().map(|f| f.id.clone()).collect(),
+            reported,
+            created,
+        })
+    }
+
+    /// The attempt among one lead's `attempts`, oldest first, that read `agent`:
+    /// only the IDs it held can that review have answered.
+    pub fn reading<'a>(attempts: &'a [Self], agent: &str) -> Option<&'a Self> {
+        assert!(!agent.is_empty(), "a reviewer's agent id");
+        attempts
+            .iter()
+            .find(|ids| ids.reported.iter().any(|(by, _)| by == agent))
+    }
+
+    /// The IDs a re-review by `agent` answers: those handed on, and those of
+    /// reports by reviewers created before it, which it may have been given.
+    /// No ID of its own findings, or of a reviewer created after it, counts.
+    pub fn for_reviewer(&self, agent: &str) -> BTreeSet<String> {
+        assert!(!agent.is_empty(), "a reviewer's agent id");
+        let own = self.created.get(agent);
+        // `None` for a reviewer another lead delegated, which `created` does not list.
+        let precedes = |by: &str| match self.created.get(by) {
+            _ if by == agent => Some(false),
+            at => at.map(|at| own.is_some_and(|own| at < own)),
+        };
+        let reported = self
+            .reported
+            .iter()
+            .filter(|(by, _)| precedes(by) == Some(true))
+            .flat_map(|(_, found)| found);
+        self.handed_on
+            .iter()
+            .chain(reported)
+            .filter(|id| {
+                id.split_once(':')
+                    .is_some_and(|(by, _)| precedes(by) != Some(false))
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -190,12 +223,6 @@ pub(super) struct Finding {
     pub blocking: bool,
     found_in: RoundId,
     resolved_in: Option<RoundId>,
-}
-
-impl Finding {
-    pub fn is_open(&self) -> bool {
-        self.resolved_in.is_none()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +335,10 @@ impl<'a> Rounds<'a> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    fn reviews(&self) -> impl Iterator<Item = &Review<'a>> {
+        self.rounds.iter().flat_map(|round| &round.reviews)
     }
 
     fn at_head(&self, head: &str) -> Option<&Round<'_>> {
@@ -488,4 +519,70 @@ pub(in crate::executor) fn attach(
     structured.insert("review_rounds".into(), serde_json::to_value(rounds)?);
     stage.structured = Some(Value::Object(structured));
     Ok(previous)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorded(handed_on: &[&str], reported: &[(&str, usize)], created: &[&str]) -> RecordedIds {
+        let ids = |by: &str, n: usize| (1..=n).map(|i| format!("{by}:{i}")).collect();
+        RecordedIds {
+            handed_on: handed_on.iter().map(|id| id.to_string()).collect(),
+            reported: reported
+                .iter()
+                .map(|&(by, n)| (by.to_owned(), ids(by, n)))
+                .collect(),
+            created: created
+                .iter()
+                .enumerate()
+                .map(|(at, a)| (a.to_string(), at))
+                .collect(),
+        }
+    }
+
+    fn answerable(ids: &RecordedIds, agent: &str) -> Vec<String> {
+        ids.for_reviewer(agent).into_iter().collect()
+    }
+
+    /// A reviewer answers the IDs handed on and those of reviewers created
+    /// before it, never its own nor a later reviewer's it could only guess.
+    #[test]
+    fn a_reviewer_answers_only_the_ids_of_earlier_reviewers() {
+        let ids = recorded(
+            &["agt_prior:1"],
+            &[("agt_first", 2), ("agt_second", 1)],
+            &["agt_first", "agt_second", "agt_third"],
+        );
+        let for_second = answerable(&ids, "agt_second");
+        assert_eq!(for_second, ["agt_first:1", "agt_first:2", "agt_prior:1"]);
+        assert_eq!(answerable(&ids, "agt_first"), ["agt_prior:1"]);
+        assert_eq!(answerable(&ids, "agt_third").len(), 4);
+        assert_eq!(answerable(&ids, "agt_unlisted"), ["agt_prior:1"]);
+        assert!(RecordedIds::default().for_reviewer("agt_first").is_empty());
+    }
+
+    /// A resumed lead's later attempt is handed IDs of reviewers created after
+    /// an earlier attempt's: a carried read of that attempt answers none.
+    #[test]
+    fn a_carried_read_answers_only_what_its_own_attempt_held() {
+        let created = ["agt_first", "agt_later"];
+        let attempts = [
+            recorded(&[], &[("agt_first", 1)], &created),
+            recorded(
+                &["agt_first:1", "agt_later:1"],
+                &[("agt_later", 1)],
+                &created,
+            ),
+        ];
+        let first = RecordedIds::reading(&attempts, "agt_first").expect("read once");
+        assert!(answerable(first, "agt_first").is_empty());
+        assert!(
+            answerable(&attempts[1], "agt_first").is_empty(),
+            "not even handed on"
+        );
+        let later = RecordedIds::reading(&attempts, "agt_later").expect("read once");
+        assert_eq!(answerable(later, "agt_later"), ["agt_first:1"]);
+        assert!(RecordedIds::reading(&attempts, "agt_never").is_none());
+    }
 }

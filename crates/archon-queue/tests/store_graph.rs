@@ -77,6 +77,38 @@ fn the_same_key_and_request_returns_the_first_item() {
     assert_eq!(count(&store), 1);
 }
 
+#[test]
+fn the_same_key_with_another_deadline_is_another_request() {
+    let (mut store, repo, _items) = seeded(0);
+    let first = item(Some(&repo), "fix");
+    store.insert_item(&first, Some("enq-1")).unwrap();
+    let capped = QueueItem {
+        id: QueueItemId::new(),
+        deadline: Some(t(50)),
+        ..first.clone()
+    };
+    let err = store.insert_item(&capped, Some("enq-1"));
+    assert!(matches!(err, Err(ArchonError::Invalid(_))), "{err:?}");
+
+    store.insert_item(&capped, Some("enq-2")).unwrap();
+    let same = QueueItem {
+        id: QueueItemId::new(),
+        ..capped.clone()
+    };
+    assert_eq!(
+        store.insert_item(&same, Some("enq-2")).unwrap().id,
+        capped.id
+    );
+    let moved = QueueItem {
+        id: QueueItemId::new(),
+        deadline: Some(t(60)),
+        ..capped.clone()
+    };
+    let err = store.insert_item(&moved, Some("enq-2"));
+    assert!(matches!(err, Err(ArchonError::Invalid(_))), "{err:?}");
+    assert_eq!(count(&store), 2);
+}
+
 /// `first` retried under a new id, with routing now filling its implement
 /// stage with another model.
 fn rerouted(first: &QueueItem) -> QueueItem {

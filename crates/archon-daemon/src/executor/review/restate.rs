@@ -16,8 +16,8 @@ use archon_core::id::StageRunId;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::StageRun;
 
-use super::record::Recorded;
-use super::{result_of, verdict_in};
+use super::record::RecordedIds;
+use super::{open_before_reviewer, read_settling, result_of};
 use crate::context::DaemonContext;
 use crate::executor::resume;
 
@@ -48,13 +48,15 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Some(child) = settled_reviewer(&beneath, lead, reviewer) else {
         return Ok(());
     };
-    let recorded = Recorded::load(&*ctx.store.lock().await, &stage);
-    let earlier = recorded.blockers_before(&beneath, reviewer.as_str());
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage, &beneath)?;
     let why = match result_of(ctx, child).await? {
-        Ok(outcome) => match verdict_in(outcome, &earlier) {
-            Ok(_) => return Ok(()),
-            Err(why) => why,
-        },
+        Ok(outcome) => {
+            let open = open_before_reviewer(ctx, (&stage, &beneath), &child.agent, None);
+            match read_settling(outcome, (&child.agent, &recorded), open).await? {
+                Ok(_) => return Ok(()),
+                Err(why) => why,
+            }
+        }
         // Aether could not show the result: that is no shape a reviewer can fix.
         Err(_) => return Ok(()),
     };

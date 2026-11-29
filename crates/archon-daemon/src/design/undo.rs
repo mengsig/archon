@@ -219,6 +219,7 @@ impl DesignService {
             asset: None,
             item: session.item.clone(),
             more: Vec::new(),
+            archon: true,
         };
         let mut store = ctx.store.lock().await;
         let owed = queued_payload(&store, session, message)?;

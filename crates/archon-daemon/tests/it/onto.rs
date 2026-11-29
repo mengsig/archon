@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 /// `pr list --head <branch>` lists `branch-<branch>.json`, else none;
 /// `repo view <owner/name>` grants the permission in
 /// `permission-<owner>_<name>`, else WRITE. Edits persist in the PR's JSON;
-/// `fail-next-body-edit` refuses the next body edit before applying it, and
+/// `fail-next-body-edit` refuses the next body edit before applying it,
+/// `fail-next-label-edit` the next label edit, saying what it holds, and
 /// `edit-after-read` is appended to the body once, just after a metadata read.
 const GH: &str = r#"#!/bin/sh
 state="$(dirname "$0")/gh-onto"
@@ -104,6 +105,12 @@ refused = state / "fail-next-body-edit"
 if body_edit and refused.exists():
     refused.unlink()
     sys.exit("HTTP 502: Bad Gateway")
+label_edit = command == "edit" and "--add-label" in args
+refused = state / "fail-next-label-edit"
+if label_edit and refused.exists():
+    said = refused.read_text()
+    refused.unlink()
+    sys.exit(said)
 
 pr = json.loads(shown.read_bytes())
 if command == "merge" and args == ["--disable-auto"]:
@@ -1040,6 +1047,74 @@ async fn a_transient_read_after_the_push_is_retried_under_the_raised_label() {
 
     assert_shipped_high(&h, &item).await;
     assert_raised_from_low(&gh.pull_request(100));
+}
+
+/// A lower label GitHub will not replace for the moment holds the push back
+/// until a retry replaces it: no commit is pushed under it.
+#[tokio::test]
+async fn a_transient_refusal_to_replace_a_lower_label_holds_the_push() {
+    let (mut h, gh, head) = setup().await;
+    let origin = refuse_label_edit(&gh, &h, &head, "HTTP 502: Bad Gateway");
+    let item = deliver_high_onto(&h).await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    let run = h.run(&item.id).await;
+    assert!(h.kv(&format!("ship_retry:{}", run.id)).await.is_some());
+    assert_eq!(pushed(&origin, "feature"), Some(head), "nothing pushed");
+    let pr = gh.pull_request(100);
+    assert_eq!(pr["labels"], json!([{"name": "risk: low"}]), "{pr}");
+    assert_eq!(pr["body"], LOW_BODY, "{pr}");
+
+    retry_due(&mut h, &item).await;
+
+    assert_shipped_high(&h, &item).await;
+    assert_raised_from_low(&gh.pull_request(100));
+}
+
+/// A lower label only a person can replace fails the delivery, visibly and
+/// before anything is pushed.
+#[tokio::test]
+async fn a_refusal_to_replace_a_lower_label_fails_before_the_push() {
+    let (h, gh, head) = setup().await;
+    let origin = refuse_label_edit(&gh, &h, &head, "HTTP 403: permission denied");
+    let item = deliver_high_onto(&h).await;
+
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the delivery fails: {:?}", h.state(&item.id).await);
+    };
+    assert!(
+        error.contains("BLOCKED") && error.contains("permission denied"),
+        "{error}"
+    );
+    assert_eq!(pushed(&origin, "feature"), Some(head), "nothing pushed");
+    let pr = gh.pull_request(100);
+    assert_eq!(pr["labels"], json!([{"name": "risk: low"}]), "{pr}");
+    assert_eq!(pr["body"], LOW_BODY, "{pr}");
+}
+
+/// Pull request 100 reads low, and GitHub refuses its next label edit with `said`.
+fn refuse_label_edit(gh: &Gh, h: &Harness, head: &str, said: &str) -> PathBuf {
+    gh.show(
+        100,
+        head,
+        json!({"labels": [{"name": "risk: low"}], "body": LOW_BODY}),
+    );
+    let origin = origin_of(h);
+    gh.follow_origin(&origin);
+    std::fs::write(gh.state.join("fail-next-label-edit"), said).unwrap();
+    origin
+}
+
+/// An item that delivers a high-risk change onto pull request 100.
+async fn deliver_high_onto(h: &Harness) -> QueueItem {
+    let item = enqueue_direct_onto(h, "change authorization").await;
+    h.dispatch().await;
+    settle_item(h, &item, |tree| {
+        with_report(change(tree), RiskLevel::High, HIGH_SUMMARY, HIGH_EVIDENCE)
+    })
+    .await;
+    item
 }
 
 /// A person's edit of the description made after the delivery first read it,

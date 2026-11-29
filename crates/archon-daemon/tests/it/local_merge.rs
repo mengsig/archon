@@ -13,7 +13,7 @@ use archon_core::repo::ShipMode;
 use common::delivery::{record, shipped_by};
 use common::{Harness, REPO_NAME, git};
 
-async fn delivered_locally(h: &Harness) -> (QueueItem, String, String) {
+pub(crate) async fn delivered_locally(h: &Harness) -> (QueueItem, String, String) {
     set_local(h).await;
     deliver_local(h, "a local change", Vec::new()).await
 }

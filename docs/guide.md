@@ -403,7 +403,9 @@ A registration written before `record_chat_answer` existed does not list
 that tool, and Aether then classes it as `external`. Run
 `archon setup --resync` in dedicated mode, or add
 `record_chat_answer = "mutation"` to the shared registration's `classes`
-table. The `/answer` chat command does not depend on it.
+table. The `/answer` chat command does not depend on it. The same applies to
+`withdraw_question = "mutation"`, the orchestrator's tool for closing its own
+stale questions.
 
 ## Pipelines
 
@@ -709,8 +711,28 @@ number picks that option, and a number outside `1..N` is refused with "options a
   same `user` actor as you, so a chat command would widen who can pass a
   gate. `/answer` is then refused with that reason; use `archon answer`.
 
+### Questions that close by themselves
+
+Every open question still needs you. One whose subject is settled closes on
+its own within about five minutes (and right after `archond` starts, so an
+upgrade clears old ones), and history keeps the reason:
+
+- a merge confirmation, once the pull request is merged or closed (also by
+  hand), its head moved, or the item has a different delivery;
+- a settings or authority confirmation, once the change is already in force or
+  can no longer be applied (you are told, and can ask for it again);
+- a question from an agent that ended, or about an item cancelled after it was
+  asked.
+
+Closing never applies, merges or grants anything. `no`, `/answer <n> no` and
+`/reject <n>` close a confirmation however old it is. The orchestrator can
+withdraw its own outdated questions, never a confirmation or a gate. See
+[ARCHITECTURE §5.2](ARCHITECTURE.md#52-questions).
+
 Known limitations:
 
+- A question you answered directly in Aether stays listed until the agent
+  that asked ends.
 - A command is applied at most once. If archond stops in the instant between
   reading the message and applying it, nothing is answered and nothing is
   reported; the question stays in `archon questions`, so send it again.

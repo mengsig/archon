@@ -8,6 +8,7 @@ use archon_core::notify::{FeedEntry, Question};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 const PREFIX: &str = "intent_deviation_wait:";
 
@@ -28,6 +29,23 @@ fn pending_key(stage: &StageRunId) -> String {
 
 pub(in crate::executor) fn pending(store: &Store, stage: &StageRunId) -> Result<bool, ArchonError> {
     Ok(store.kv_get(&pending_key(stage))?.is_some())
+}
+
+/// The questions of deviation approvals whose stage ended, so no answer to
+/// them can be used.
+pub(in crate::executor) fn stranded_questions(
+    store: &Store,
+) -> Result<HashSet<QuestionId>, ArchonError> {
+    let mut stranded = HashSet::new();
+    for (key, raw) in store.kv_prefix(PREFIX)? {
+        let waiting: Pending = serde_json::from_str(&raw)
+            .map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
+        assert_eq!(key, pending_key(&waiting.stage), "keyed by its stage");
+        if store.stage_run(&waiting.stage)?.state.is_terminal() {
+            stranded.insert(waiting.question);
+        }
+    }
+    Ok(stranded)
 }
 
 pub(super) async fn authorize(

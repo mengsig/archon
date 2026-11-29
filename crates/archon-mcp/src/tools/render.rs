@@ -133,6 +133,12 @@ fn item_summaries(rows: &[archon_core::protocol::ItemSummary]) -> String {
 }
 
 fn question_text(tool: &str, question: &Question) -> String {
+    if tool == "withdraw_question" {
+        return format!(
+            "Withdrew Q{} ({}); it is no longer an open question.",
+            question.number, question.id
+        );
+    }
     if tool == "record_chat_answer" {
         return format!(
             "Recorded the operator's chat answer to Q{} ({}); it is no longer an open question.",

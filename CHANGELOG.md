@@ -4,6 +4,11 @@
 
 ### Added
 
+- `withdraw_question` (MCP, the orchestrator only) closes a question it asked
+  with `ask_operator` that no longer needs an answer, with its reason. It
+  cannot close a confirmation, a gate or another agent's question. It is part
+  of protocol 27; a shared-mode Aether registration needs
+  `withdraw_question = "mutation"` in its `classes`.
 - An item may carry a `deadline`, its caller's wall limit for the whole item:
   `enqueue` and `update_item` take it (RFC 3339), and `archon queue add` has
   `--deadline` and `--timeout <age>`, resolved once at enqueue. Each stage
@@ -40,6 +45,15 @@
 
 ### Fixed
 
+- The open question list only holds questions that still need the operator. A
+  settings confirmation whose change is already in force, or that can no longer
+  be applied (you are told), a merge confirmation whose pull request was
+  merged, closed or moved on, and a question from an ended agent or about an
+  item cancelled since now close by themselves with the reason, including the
+  ones already stale at upgrade. Closing applies nothing. Before, they stayed
+  listed for good, and some could not even be rejected: `/reject <n>` now
+  declines a confirmation, and `no` closes one that was left open after it was
+  applied.
 - The remote web app can load all its assets concurrently behind
   `tailscale serve`. Archon now defaults to 128 HTTP connections and 16
   upgraded WebSocket sessions. An explicit `[remote] max_connections` still

@@ -1,0 +1,343 @@
+//! Open questions close by themselves once no answer could still do anything,
+//! and closing never applies what was asked.
+use crate::common;
+use crate::operator_authority::{confirmation, deliver, grant, granted, harness, user};
+use crate::operator_merge::{
+    PR_ONE, delivering, green, merge_calls, merge_of, request_merge, shipped,
+};
+
+use archon_core::aether_ids::{AetherAgentId, AetherQuestionRef};
+use archon_core::config::{AetherMode, Config};
+use archon_core::id::{QuestionId, QueueItemId};
+use archon_core::merge::{MergeAuthority, MergeState};
+use archon_core::notify::{FeedEntry, Question};
+use archon_core::protocol::{Reply, RepoPatch, RepoRef, Request};
+use archon_daemon::executor::coordination;
+use common::delivery::FakeGh;
+use common::{Harness, ORCHESTRATOR, REPO_NAME, git};
+
+async fn reconcile(h: &Harness) {
+    coordination::reconcile(&h.ctx).await.expect("a pass");
+}
+
+async fn stored(h: &Harness, id: &QuestionId) -> Question {
+    h.ctx.store.lock().await.question(id).expect("question")
+}
+
+/// The answer `id` closed with, which every surface and history shows.
+async fn closed_with(h: &Harness, id: &QuestionId) -> String {
+    let question = stored(h, id).await;
+    assert!(!question.is_open(), "still open: {}", question.text);
+    let open = h.ctx.store.lock().await.questions(true).unwrap();
+    assert!(open.iter().all(|q| &q.id != id), "still listed as open");
+    question.answer.expect("a reason")
+}
+
+async fn system_lines(h: &Harness) -> Vec<String> {
+    let feed = h.ctx.store.lock().await.feed_after(0, 500).unwrap();
+    feed.into_iter()
+        .filter_map(|item| match item.entry {
+            FeedEntry::System { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn asked_confirmation(h: &Harness) -> Question {
+    deliver(h, 1, user("grant requested merges")).await;
+    confirmation(h, 1).await
+}
+
+fn answer(question: &QuestionId, text: &str) -> Request {
+    Request::Answer {
+        chat: false,
+        question: question.clone(),
+        text: text.into(),
+    }
+}
+
+fn ship_locally() -> Request {
+    Request::RepoUpdate {
+        repo: RepoRef(REPO_NAME.into()),
+        patch: RepoPatch {
+            ship: Some(archon_core::repo::ShipMode::Local),
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_confirmation_whose_change_is_in_force_closes() {
+    let h = harness(AetherMode::Dedicated).await;
+    let question = asked_confirmation(&h).await;
+    reconcile(&h).await;
+    assert!(stored(&h, &question.id).await.is_open(), "still applicable");
+
+    h.cli(grant(true)).await.expect("the operator sets it");
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("already in force"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_confirmation_that_can_no_longer_apply_closes_and_says_so() {
+    let h = harness(AetherMode::Dedicated).await;
+    let question = asked_confirmation(&h).await;
+    h.cli(ship_locally()).await.expect("another change");
+
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("can no longer be applied"), "{reason}");
+    assert!(!granted(&h).await, "closing applies nothing");
+    let lines = system_lines(&h).await;
+    let told = format!("Q{} is closed", question.number);
+    assert!(lines.iter().any(|l| l.starts_with(&told)), "{lines:?}");
+    assert!(h.cli(answer(&question.id, "yes")).await.is_err());
+    assert!(!granted(&h).await);
+}
+
+#[tokio::test]
+async fn rejecting_a_stale_confirmation_by_alias_closes_it() {
+    let h = harness(AetherMode::Dedicated).await;
+    let question = asked_confirmation(&h).await;
+    h.cli(ship_locally()).await.expect("another change");
+
+    deliver(&h, 2, user(&format!("/reject {}", question.number))).await;
+
+    assert_eq!(closed_with(&h, &question.id).await, "no");
+    assert!(!granted(&h).await);
+}
+
+#[tokio::test]
+async fn no_closes_a_confirmation_that_was_applied_but_left_open() {
+    let h = harness(AetherMode::Dedicated).await;
+    let question = asked_confirmation(&h).await;
+    let key = format!("authority_confirmation:{}", question.id);
+    {
+        let mut store = h.ctx.store.lock().await;
+        let saved = store.kv_get(&key).unwrap().unwrap();
+        let saved = saved.replace(r#""state":"waiting""#, r#""state":"applied""#);
+        store.kv_set(&key, &saved).unwrap();
+    }
+
+    h.cli(answer(&question.id, "decline"))
+        .await
+        .expect("a no closes");
+
+    assert_eq!(closed_with(&h, &question.id).await, "decline");
+}
+
+#[tokio::test]
+async fn the_orchestrators_own_ask_user_question_stays() {
+    let h = harness(AetherMode::Dedicated).await;
+    let orchestrator = AetherAgentId::parse(ORCHESTRATOR).unwrap();
+    let question = aether_ask(&h, &orchestrator, 3).await;
+
+    reconcile(&h).await;
+
+    assert!(stored(&h, &question.id).await.is_open(), "it is revived");
+}
+
+/// A delivered item whose merge waits on the operator's confirmation.
+async fn awaiting_merge(h: &Harness, gh: &FakeGh) -> (QueueItemId, QuestionId, String) {
+    let (item, head) = shipped(h).await;
+    gh.show(&head, "MERGEABLE", green());
+    let asked = merge_of(h.orchestrator(request_merge(&item)).await);
+    let MergeAuthority::Confirmed { question, .. } = asked.authority else {
+        panic!("asked: {asked:?}")
+    };
+    reconcile(h).await;
+    assert!(stored(h, &question).await.is_open(), "it still needs them");
+    (item.id, question, head)
+}
+
+/// The confirmation of `item` closed without merging or claiming a yes.
+async fn withdrawn_merge(h: &Harness, gh: &FakeGh, item: &QueueItemId, q: &QuestionId) -> String {
+    let reason = closed_with(h, q).await;
+    let merge = h.ctx.store.lock().await.merges_for_item(item).unwrap();
+    assert!(
+        matches!(merge[0].state, MergeState::Refused { .. }),
+        "{merge:?}"
+    );
+    assert!(merge_calls(gh).is_empty(), "closing merges nothing");
+    reason
+}
+
+#[tokio::test]
+async fn a_merge_made_outside_archon_closes_its_confirmation() {
+    for (actor, said) in [
+        (Some("someone"), "merged outside"),
+        (None, "closed unmerged"),
+    ] {
+        let (h, gh) = delivering(Config::default()).await;
+        let (item, question, _) = awaiting_merge(&h, &gh).await;
+
+        gh.finish_queued(actor);
+        reconcile(&h).await;
+
+        let reason = withdrawn_merge(&h, &gh, &item, &question).await;
+        assert!(reason.contains(said), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn a_moved_head_closes_a_merge_confirmation() {
+    let (h, gh) = delivering(Config::default()).await;
+    let (item, question, _) = awaiting_merge(&h, &gh).await;
+
+    gh.show(&"0".repeat(40), "MERGEABLE", green());
+    reconcile(&h).await;
+
+    let reason = withdrawn_merge(&h, &gh, &item, &question).await;
+    assert!(reason.contains("head moved"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_requeued_item_closes_its_merge_confirmation() {
+    let (h, gh) = delivering(Config::default()).await;
+    let (item, question, _) = awaiting_merge(&h, &gh).await;
+
+    h.cli(retry(&item)).await.expect("retry");
+    reconcile(&h).await;
+
+    let reason = withdrawn_merge(&h, &gh, &item, &question).await;
+    assert!(reason.starts_with("withdrawn: "), "{reason}");
+}
+
+#[tokio::test]
+async fn a_local_branch_merged_by_hand_closes_its_confirmation() {
+    let h = Harness::new().await;
+    let (item, _, head) = crate::local_merge::delivered_locally(&h).await;
+    let asked = merge_of(h.orchestrator(request_merge(&item)).await);
+    let MergeAuthority::Confirmed { question, .. } = asked.authority else {
+        panic!("asked: {asked:?}")
+    };
+    reconcile(&h).await;
+    assert!(stored(&h, &question).await.is_open());
+
+    git(&h.repo, &["merge", "--quiet", "--ff-only", &head]);
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question).await;
+    assert!(reason.contains("already holds"), "{reason}");
+}
+
+fn retry(item: &QueueItemId) -> Request {
+    Request::RetryItem {
+        item: item.clone(),
+        model_plan: None,
+        model_reasons: None,
+        fresh: false,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    }
+}
+
+async fn ask(h: &Harness, item: Option<&QueueItemId>) -> Question {
+    let request = Request::AskOperator {
+        text: "Which way?".into(),
+        item: item.cloned(),
+        options: Vec::new(),
+        caller: Some(AetherAgentId::parse(ORCHESTRATOR).unwrap()),
+    };
+    match h.orchestrator(request).await {
+        Ok(Reply::Question(question)) => question,
+        other => panic!("a question: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_question_about_a_cancelled_and_requeued_item_closes() {
+    let h = Harness::new().await;
+    let item = h.enqueue("asked about").await;
+    let other = h.enqueue("left alone").await;
+    let stale = ask(&h, Some(&item.id)).await;
+    let current = ask(&h, Some(&other.id)).await;
+    let general = ask(&h, None).await;
+    let cancel = Request::CancelItem {
+        item: item.id.clone(),
+        reason: None,
+    };
+    h.cli(cancel).await.expect("cancel");
+    h.cli(retry(&item.id)).await.expect("requeue");
+    let after = ask(&h, Some(&item.id)).await;
+
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &stale.id).await;
+    assert!(reason.contains("cancelled"), "{reason}");
+    for kept in [current, general, after] {
+        assert!(stored(&h, &kept.id).await.is_open(), "{kept:?}");
+    }
+}
+
+async fn aether_ask(h: &Harness, agent: &AetherAgentId, seq: u64) -> Question {
+    let asked = AetherQuestionRef {
+        agent: agent.clone(),
+        seq,
+    };
+    archon_daemon::feed::aether_question(&h.ctx, asked, "Which?", None)
+        .await
+        .unwrap()
+        .expect("recorded")
+}
+
+#[tokio::test]
+async fn an_ask_user_question_closes_once_its_agent_ends() {
+    let h = Harness::new().await;
+    h.enqueue("work").await;
+    h.dispatch().await;
+    let lead = h.running().await[0].aether_agent.clone().expect("agent");
+    let question = aether_ask(&h, &lead, 7).await;
+    reconcile(&h).await;
+    assert!(stored(&h, &question.id).await.is_open(), "it still waits");
+
+    h.backend.kill(&lead);
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("has ended"), "{reason}");
+}
+
+fn withdraw(question: &QuestionId, caller: &str) -> Request {
+    Request::WithdrawQuestion {
+        question: question.clone(),
+        reason: "the item was requeued".into(),
+        caller: Some(AetherAgentId::parse(caller).unwrap()),
+    }
+}
+
+#[tokio::test]
+async fn the_orchestrator_withdraws_its_own_question_and_no_confirmation() {
+    let (h, gh) = delivering(Config::default()).await;
+    let (_, merge, _) = awaiting_merge(&h, &gh).await;
+    let own = ask(&h, None).await;
+
+    assert!(
+        h.orchestrator(withdraw(&merge, ORCHESTRATOR))
+            .await
+            .is_err()
+    );
+    assert!(h.cli(withdraw(&own.id, "agt_other")).await.is_err());
+    h.orchestrator(withdraw(&own.id, ORCHESTRATOR))
+        .await
+        .expect("its own question");
+
+    let reason = closed_with(&h, &own.id).await;
+    assert!(reason.contains("the item was requeued"), "{reason}");
+    assert!(stored(&h, &merge).await.is_open());
+    assert!(merge_calls(&gh).is_empty(), "{PR_ONE} stays unmerged");
+}
+
+#[tokio::test]
+async fn the_orchestrator_cannot_withdraw_an_authority_confirmation() {
+    let h = harness(AetherMode::Dedicated).await;
+    let question = asked_confirmation(&h).await;
+
+    let refused = h.orchestrator(withdraw(&question.id, ORCHESTRATOR)).await;
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(stored(&h, &question.id).await.is_open());
+}

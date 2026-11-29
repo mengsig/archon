@@ -189,15 +189,9 @@ pub(super) async fn remove(ctx: &DaemonContext, reference: &RepoRef) -> Result<R
     Ok(Reply::Ok)
 }
 
-/// The one path to a repository's autonomy ceiling (CLI only). A lowered
-/// ceiling applies to enqueues and to runs started later.
-pub(super) async fn update(
-    ctx: &DaemonContext,
-    reference: &RepoRef,
-    patch: RepoPatch,
-) -> Result<Reply, ArchonError> {
-    let mut repo = ctx.store.lock().await.repo(reference)?;
-    let before = repo.clone();
+/// `repo` with `patch` over it, before anything about the result is checked.
+pub(crate) fn patched_repo(mut repo: Repo, patch: RepoPatch) -> Result<Repo, ArchonError> {
+    let (id, path) = (repo.id.clone(), repo.path.clone());
     if let Some(ship) = patch.ship {
         repo.ship = ship;
     }
@@ -223,12 +217,24 @@ pub(super) async fn update(
     let confirmed = patch.tiers.confirmed_release_check.clone();
     repo.confirmed_release_check = confirmed.apply(repo.confirmed_release_check);
     repo.tiers = patch.tiers.apply(repo.tiers);
+    assert_eq!(repo.id, id, "a patch never changes identity");
+    assert_eq!(repo.path, path, "a patch never moves a repository");
+    Ok(repo)
+}
+
+/// The one path to a repository's autonomy ceiling (CLI only). A lowered
+/// ceiling applies to enqueues and to runs started later.
+pub(super) async fn update(
+    ctx: &DaemonContext,
+    reference: &RepoRef,
+    patch: RepoPatch,
+) -> Result<Reply, ArchonError> {
+    let before = ctx.store.lock().await.repo(reference)?;
+    let repo = patched_repo(before.clone(), patch)?;
     check_repo(&repo).await?;
     if repo.ship == ShipMode::Pr && before.ship != ShipMode::Pr {
         require_origin_for_pr(&repo).await?;
     }
-    assert_eq!(repo.id, before.id, "a patch never changes identity");
-    assert_eq!(repo.path, before.path, "a patch never moves a repository");
     ctx.store.lock().await.update_repo(&repo)?;
     if repo.grant_merge != before.grant_merge {
         crate::feed::system(ctx, grant_note(&repo)).await?;

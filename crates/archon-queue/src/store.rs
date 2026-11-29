@@ -790,6 +790,23 @@ impl Store {
     ) -> Result<Vec<FeedItem>, ArchonError> {
         gates::close_withdrawn_questions(&mut self.conn, at)
     }
+
+    /// Close a question nobody needs answered, recording why. `None` when it
+    /// is closed already; the caller broadcasts the returned item.
+    pub fn withdraw_question(
+        &mut self,
+        id: &QuestionId,
+        reason: &str,
+        at: Timestamp,
+    ) -> Result<Option<FeedItem>, ArchonError> {
+        use codec::SqlContext;
+        assert!(!reason.trim().is_empty(), "a withdrawal gives its reason");
+        let tx = codec::write_tx(&mut self.conn)?;
+        let closed = feed::close_withdrawn(&tx, id, reason, at)?;
+        tx.commit().ctx("commit question withdrawal")?;
+        debug_assert!(!self.question(id)?.is_open());
+        Ok(closed)
+    }
     /// Close the questions still open about a cancelled live design item, each with a
     /// feed answer, which is returned for broadcasting: nobody acts on
     /// their answers any more. Gate questions close with their gates.

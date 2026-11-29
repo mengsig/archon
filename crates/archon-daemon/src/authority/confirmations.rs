@@ -11,6 +11,9 @@ use serde_json::Value;
 use super::{actions, apply_audited};
 use crate::{context::DaemonContext, feed, handlers};
 
+mod settled;
+pub(crate) use settled::close as close_settled;
+
 const PREFIX: &str = "authority_confirmation:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,27 +162,12 @@ pub(super) async fn decide(
             "answer this authority confirmation with yes or no".into(),
         ));
     };
-    if pending.state != State::Waiting && (yes || pending.state != State::Executing) {
-        return Err(ArchonError::InvalidTransition("this authority confirmation already ended or began execution; inspect settings before requesting another".into()));
-    }
     if !yes {
-        let outcome = if pending.state == State::Executing {
-            "closed after an interrupted operation; inspect settings, no effects were undone"
-        } else {
-            "declined"
-        };
-        pending.state = State::Declined;
-        save(ctx, &question.id, &pending).await?;
-        super::audit(
-            ctx,
-            &pending.evidence,
-            "confirmation",
-            outcome,
-            pending.before,
-            Value::Null,
-        )
-        .await?;
+        decline(ctx, &question.id, pending).await?;
         return Ok(true);
+    }
+    if pending.state != State::Waiting {
+        return Err(ArchonError::InvalidTransition("this authority confirmation already ended or began execution; inspect settings before requesting another".into()));
     }
     actions::check_channel(ctx, &pending.evidence, &pending.action).await?;
     if pending.evidence.channel.is_github() && !ctx.config.authority.github_may_loosen {
@@ -210,6 +198,35 @@ pub(super) async fn decide(
     Ok(true)
 }
 
+/// A "no" closes a confirmation however stale it is; it applies nothing.
+async fn decline(
+    ctx: &DaemonContext,
+    id: &QuestionId,
+    mut pending: Confirmation,
+) -> Result<(), ArchonError> {
+    let outcome = match pending.state {
+        State::Waiting => "declined",
+        State::Executing => {
+            "closed after an interrupted operation; inspect settings, no effects were undone"
+        }
+        State::Applied => "closed after it was applied; no effects were undone",
+        State::Declined => "closed; it was already declined",
+    };
+    if pending.state != State::Applied {
+        pending.state = State::Declined;
+    }
+    save(ctx, id, &pending).await?;
+    super::audit(
+        ctx,
+        &pending.evidence,
+        "confirmation",
+        outcome,
+        pending.before,
+        Value::Null,
+    )
+    .await
+}
+
 fn yes_no(text: &str) -> Option<bool> {
     match text
         .trim()
@@ -218,7 +235,7 @@ fn yes_no(text: &str) -> Option<bool> {
         .as_str()
     {
         "yes" | "y" | "approve" | "approved" | "go ahead" | "please go ahead" => Some(true),
-        "no" | "n" | "reject" | "cancel" => Some(false),
+        "no" | "n" | "reject" | "cancel" | "decline" => Some(false),
         _ => None,
     }
 }

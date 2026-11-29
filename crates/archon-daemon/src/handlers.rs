@@ -25,6 +25,7 @@ mod model_evidence;
 mod operator;
 mod repo_watch;
 mod repos;
+pub(crate) use repos::patched_repo;
 mod revise;
 mod settings;
 mod stages;
@@ -414,6 +415,7 @@ fn check_named_caller(
         | Request::SubmitVerdict { caller, .. }
         | Request::AskOperator { caller, .. }
         | Request::RecordChatAnswer { caller, .. }
+        | Request::WithdrawQuestion { caller, .. }
         | Request::RequestAuthority { caller, .. } => caller.as_ref(),
         _ => None,
     };
@@ -839,6 +841,11 @@ async fn handle_operator(ctx: &DaemonContext, request: Request) -> Result<Reply,
             answer,
             caller,
         } => operator::record_chat_answer(ctx, &question, &answer, caller.as_ref()).await,
+        Request::WithdrawQuestion {
+            question,
+            reason,
+            caller,
+        } => operator::withdraw_question(ctx, &question, &reason, caller.as_ref()).await,
         Request::ListQuestions { open_only } => operator::questions(ctx, open_only).await,
         Request::FeedHistory {
             before,

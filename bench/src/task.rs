@@ -129,7 +129,7 @@ impl BenchTask {
         for id in only {
             ensure!(
                 tasks.iter().any(|t| &t.file.id == id),
-                "unknown task {id:?}; `archon-bench list` shows the suite"
+                "unknown task {id:?}; `archon-bench --tasks <directory> list` shows the suite"
             );
         }
         Ok(tasks

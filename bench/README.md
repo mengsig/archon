@@ -158,7 +158,7 @@ sandbox. They probe daemon sockets only when the sandbox preflight passes.
 `smoke` reads the fixed roster from `smoke-tasks.json` in the suite directory.
 The file contains four unique task IDs in sorted order. The gate runs one
 serial trial per task and arm (Archon and Aether), on Haiku at medium effort
-by default. It checks Archon's pass count against the measured baseline and
+by default with a $7 admission budget. It checks Archon's pass count against the measured baseline and
 requires complete, priced evidence within budget. Missing, duplicate,
 timed-out and infrastructure-error trials fail the gate.
 

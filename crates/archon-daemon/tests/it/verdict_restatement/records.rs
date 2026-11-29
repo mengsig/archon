@@ -546,3 +546,53 @@ async fn a_wrong_tree_beside_an_anchored_delta_review_is_counted_too() {
     assert!(told.contains("2 correction(s) left"), "{told}");
     assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
 }
+
+#[tokio::test]
+async fn a_wrong_tree_never_hides_why_the_review_is_refused() {
+    let h = Harness::new().await;
+    let (item, lead, proposed) = reviewed_lead(&h).await;
+    let workspace = h.run(&item.id).await.workspace;
+    let mut moved = change(&workspace);
+    moved["review"] = proposed["review"].clone();
+    let alone = refusal(precheck(&h, &lead, moved.clone()).await);
+    moved["tree"] = proposed["tree"].clone();
+    let told = refusal(precheck(&h, &lead, moved).await);
+    let (_, reason) = alone
+        .split_once("`review.reviewers`: ")
+        .expect("a review refusal");
+    let reason = &reason[..reason.find(" (agt_").expect("who passed what")];
+    assert!(told.contains(reason), "{told}");
+    assert!(told.contains("names another tree"), "{told}");
+    assert!(
+        !told.contains("record the commit the reviewers passed"),
+        "{told}"
+    );
+    assert!(!told.contains("correction"), "{told}");
+}
+
+/// The carried fail of the same head would refuse these reads; the run's own whole
+/// reviews judge it afresh, whatever tree the record names.
+#[tokio::test]
+async fn a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let first = first_run_escalates(&h, &item).await;
+    let lead = retried(&h, &item, false).await;
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let mut proposed = unshipped(&workspace);
+    assert_eq!(proposed["commit"], first.head, "the head the fail read");
+    let fresh: Vec<_> = (0..3)
+        .map(|_| h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL))
+        .collect();
+    for reviewer in &fresh {
+        let verdict = json!({"verdict": "pass", "head": first.head, "findings": []});
+        h.backend.complete_delegated(reviewer, verdict);
+    }
+    proposed["review"] = pass_by(&fresh)["review"].clone();
+    let mut wrong = proposed.clone();
+    wrong["tree"] = git(&workspace, &["rev-parse", "HEAD~1^{tree}"]).into();
+    let told = refusal(precheck(&h, &lead, wrong).await);
+    assert!(told.contains("the ship record names tree"), "{told}");
+    assert!(told.contains("2 correction(s) left"), "{told}");
+    assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
+}

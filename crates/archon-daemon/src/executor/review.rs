@@ -220,10 +220,9 @@ async fn reviewers(
         &beneath,
         &chosen,
         (owed, &carried),
-        shipped,
     );
+    let checked = beside_tree(&run.workspace, checked.await?, shipped).await?;
     let lead = (lead, beneath.as_slice());
-    let checked = checked.await?;
     conclude(ctx, lead, &carried, chosen, checked).await
 }
 
@@ -265,7 +264,6 @@ async fn check_chosen(
     beneath: &[Descendant],
     chosen: &Chosen<'_>,
     (owed, carried): (u32, &Carried),
-    shipped: Option<String>,
 ) -> Result<Checked, ArchonError> {
     let lead = stage
         .aether_agent
@@ -286,7 +284,7 @@ async fn check_chosen(
     let check_with = |earlier: Option<Vec<Read>>, carrying: bool| {
         let read = (verdicts.clone(), left_out.clone(), earlier);
         let carried: &[Read] = if carrying { &carried.reads } else { &[] };
-        holding(ctx, run, read, carried, owed, shipped.clone())
+        holding(ctx, run, read, carried, owed)
     };
     // A run whose own whole reviews read the final head judges it afresh.
     if !carried.reads.is_empty() && picked.len() >= owed as usize {
@@ -1015,7 +1013,6 @@ async fn holding(
     (verdicts, left_out, earlier): (Vec<Read>, Vec<Read>, Option<Vec<Read>>),
     carried: &[Read],
     owed: u32,
-    shipped: Option<String>,
 ) -> Result<Checked, ArchonError> {
     assert!(!verdicts.is_empty(), "a named reviewer was read");
     assert!(
@@ -1053,7 +1050,6 @@ async fn holding(
             carried: &carried,
         };
         let expect = Expected {
-            shipped: shipped.as_deref(),
             reviewed_pr: resolved.reviewed_pr.as_ref(),
             owed,
             anchors_named: earlier.is_none(),
@@ -1151,8 +1147,6 @@ async fn resolved_base(
 
 /// What [`on_branch`] holds the placed verdicts to.
 struct Expected<'a> {
-    /// The tree the ship record names, which the head must hold.
-    shipped: Option<&'a str>,
     reviewed_pr: Option<&'a OntoPullRequest>,
     owed: u32,
     /// Whether a named delta nothing named anchors is refused as unanchored, to be
@@ -1174,25 +1168,60 @@ fn on_branch(
         Ok(placed) => placed,
         Err(why) => return Ok(Checked::Refused(why)),
     };
-    // A record naming another tree is told so, whatever else refuses it.
-    let mistold = match expect.shipped {
-        Some(tree) => coverage::holds_tree(workspace, &head, tree)?.err(),
-        None => None,
-    };
     if let Some(why) = moved_off(expect.reviewed_pr, &head) {
-        return Ok(Checked::Refused(mistold.unwrap_or(why)));
+        return Ok(Checked::Refused(why));
     }
     if expect.anchors_named
         && let Some(stray) = coverage::unanchored_named(&mut history, &placed)?
     {
         return Ok(Checked::Unanchored(stray));
     }
-    let counted = coverage::counted(&mut history, &placed, &head, expect.owed)?;
-    Ok(match (counted, mistold) {
-        (Ok(held), None) => Checked::Held(held, head, None),
-        // A rewrite of the record answers it only beside passes that hold the head.
-        (Ok(_), Some(why)) => Checked::Misrecorded(why),
-        (Err(why), mistold) => Checked::Refused(mistold.unwrap_or(why)),
+    Ok(
+        match coverage::counted(&mut history, &placed, &head, expect.owed)? {
+            Ok(held) => Checked::Held(held, head, None),
+            Err(why) => Checked::Refused(why),
+        },
+    )
+}
+
+/// `checked`, beside the tree the ship record names. A rewrite of the record answers
+/// another tree only beside passes that hold the head; a refusal keeps its own reason.
+async fn beside_tree(
+    workspace: &std::path::Path,
+    checked: Checked,
+    shipped: Option<String>,
+) -> Result<Checked, ArchonError> {
+    let Some(shipped) = shipped else {
+        return Ok(checked);
+    };
+    let held_at = match &checked {
+        Checked::Held(_, head, _) => Some(head.clone()),
+        Checked::Refused(_) => None,
+        Checked::Misrecorded(_) | Checked::Unanchored(_) => {
+            unreachable!("the reviews alone are judged before the tree")
+        }
+    };
+    let workspace = workspace.to_owned();
+    let mistold = tokio::task::spawn_blocking(move || {
+        let head = match held_at {
+            Some(head) => Some(head),
+            None => crate::worktree::commit_id(&workspace, "HEAD")?,
+        };
+        // A workspace with no commit is refused already: no tree to compare.
+        head.map_or(Ok(Ok(())), |head| {
+            coverage::holds_tree(&workspace, &head, &shipped)
+        })
+    })
+    .await
+    .map_err(|e| ArchonError::io("recorded tree task", std::io::Error::other(e)))??;
+    Ok(match (checked, mistold) {
+        (checked, Ok(())) => checked,
+        (Checked::Held(..), Err(why)) => Checked::Misrecorded(why),
+        // Said first and briefly: the record keeps one line of a bounded length.
+        (Checked::Refused(why), Err(_)) => Checked::Refused(format!(
+            "the ship record names another tree than the branch head's, and {why}"
+        )),
+        _ => unreachable!("matched above"),
     })
 }
 

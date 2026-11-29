@@ -53,18 +53,20 @@ impl Store {
         Ok(recorded)
     }
 
-    pub fn update_lesson(&self, id: &LessonId, patch: LessonPatch) -> Result<Lesson, ArchonError> {
+    /// Read the target and validate the operator's edit before any writes.
+    pub fn prepare_lesson_edit(
+        &self,
+        id: &LessonId,
+        patch: &LessonPatch,
+    ) -> Result<Lesson, ArchonError> {
         require_enabled(self)?;
         if patch.is_empty() {
             return Err(ArchonError::Invalid("lesson patch is empty".into()));
         }
-        let tx = self.conn.unchecked_transaction().ctx("begin lesson edit")?;
-        let reset = patch.text.is_some()
-            || patch.kind.is_some()
-            || patch.state == Some(LessonState::Active);
-        let mut lesson = load(&tx, id)?;
-        if let Some(text) = patch.text {
-            lesson.text = archon_core::lesson::sanitized_text(&text)?;
+        let mut lesson = self.lesson(id)?;
+        assert_eq!(&lesson.id, id, "read by its id");
+        if let Some(text) = &patch.text {
+            lesson.text = archon_core::lesson::sanitized_text(text)?;
         }
         if let Some(kind) = patch.kind {
             lesson.kind = kind;
@@ -76,6 +78,15 @@ impl Store {
             lesson.state = state;
             lesson.retirement = None;
         }
+        Ok(lesson)
+    }
+
+    pub fn update_lesson(&self, id: &LessonId, patch: LessonPatch) -> Result<Lesson, ArchonError> {
+        let tx = self.conn.unchecked_transaction().ctx("begin lesson edit")?;
+        let reset = patch.text.is_some()
+            || patch.kind.is_some()
+            || patch.state == Some(LessonState::Active);
+        let mut lesson = self.prepare_lesson_edit(id, &patch)?;
         lesson.source = LessonSource::Operator;
         lesson.updated_at = archon_core::now();
         lesson.confirmed_at = Some(lesson.updated_at);

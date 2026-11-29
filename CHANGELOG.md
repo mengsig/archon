@@ -52,8 +52,10 @@
   item cancelled since now close by themselves with the reason, including the
   ones already stale at upgrade. Closing applies nothing. Before, they stayed
   listed for good, and some could not even be rejected: `/reject <n>` now
-  declines a confirmation, and `no` closes one that was left open after it was
-  applied.
+  declines a confirmation, and `no` closes one whose earlier answer was refused
+  or whose execution left the question open. Authority checks use the apply
+  paths' own validation, so disabled learning closes unapplicable corrections
+  and undos while a memory retry with feedback still to deliver stays open.
 - The remote web app can load all its assets concurrently behind
   `tailscale serve`. Archon now defaults to 128 HTTP connections and 16
   upgraded WebSocket sessions. An explicit `[remote] max_connections` still

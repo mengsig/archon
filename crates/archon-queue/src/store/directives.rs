@@ -126,6 +126,12 @@ pub(super) fn active(conn: &Connection, now: &Timestamp) -> Result<Vec<Directive
 /// Returns how many were deleted.
 pub(super) fn clear(conn: &mut Connection, id: Option<&DirectiveId>) -> Result<u32, ArchonError> {
     let tx = write_tx(conn)?;
+    if !clear_needed(&tx, id)? {
+        return match id {
+            Some(id) => Err(ArchonError::NotFound(format!("directive {id}"))),
+            None => Ok(0),
+        };
+    }
     let deleted = match id {
         Some(id) => tx
             .execute("DELETE FROM directives WHERE id = ?1", [id.as_str()])
@@ -134,13 +140,26 @@ pub(super) fn clear(conn: &mut Connection, id: Option<&DirectiveId>) -> Result<u
             .execute("DELETE FROM directives", [])
             .ctx("clear directives")?,
     };
-    if let Some(id) = id
-        && deleted == 0
-    {
-        return Err(ArchonError::NotFound(format!("directive {id}")));
-    }
+    assert!(deleted > 0, "the transaction found a matching directive");
     assert!(id.is_none() || deleted == 1, "directive ids are unique");
     debug_assert!(id.is_some() || count(&tx)? == 0, "clearing all leaves none");
     tx.commit().ctx("commit cleared directives")?;
     u32::try_from(deleted).map_err(|_| ArchonError::Store(format!("{deleted} directives cleared")))
+}
+
+pub(super) fn clear_needed(
+    conn: &Connection,
+    id: Option<&DirectiveId>,
+) -> Result<bool, ArchonError> {
+    let check = match id {
+        Some(id) => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM directives WHERE id = ?1)",
+            [id.as_str()],
+            |row| row.get(0),
+        ),
+        None => conn.query_row("SELECT EXISTS(SELECT 1 FROM directives)", [], |row| {
+            row.get(0)
+        }),
+    };
+    check.ctx("check for directives to clear")
 }

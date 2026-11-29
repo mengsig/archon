@@ -37,15 +37,7 @@ async fn add_with_watch(
     add: RepoAdd,
     ensure_root: bool,
 ) -> Result<Reply, ArchonError> {
-    if !add.path.is_absolute() {
-        return Err(ArchonError::Invalid(format!(
-            "repository path {} must be absolute",
-            add.path.display()
-        )));
-    }
-    let path = add.path.clone();
-    let (root, config) = blocking(move || inspect_repo(&path)).await?;
-    refuse_registered(ctx, &root).await?;
+    let (root, config) = check_registration(ctx, &add).await?;
     let name = match &add.name {
         Some(name) => name.clone(),
         None => dir_name(&root)?,
@@ -95,6 +87,22 @@ async fn add_with_watch(
         watch_origin(ctx, &repo, repository, ensure_root).await?;
     }
     Ok(Reply::Repo(repo))
+}
+
+pub(crate) async fn check_registration(
+    ctx: &DaemonContext,
+    add: &RepoAdd,
+) -> Result<(PathBuf, RepoConfig), ArchonError> {
+    if !add.path.is_absolute() {
+        return Err(ArchonError::Invalid(format!(
+            "repository path {} must be absolute",
+            add.path.display()
+        )));
+    }
+    let path = add.path.clone();
+    let (root, config) = blocking(move || inspect_repo(&path)).await?;
+    refuse_registered(ctx, &root).await?;
+    Ok((root, config))
 }
 
 /// Watch a registered repository's GitHub origin: the `/watch` chat command.
@@ -190,7 +198,7 @@ pub(super) async fn remove(ctx: &DaemonContext, reference: &RepoRef) -> Result<R
 }
 
 /// `repo` with `patch` over it, before anything about the result is checked.
-pub(crate) fn patched_repo(mut repo: Repo, patch: RepoPatch) -> Result<Repo, ArchonError> {
+fn patched_repo(mut repo: Repo, patch: RepoPatch) -> Result<Repo, ArchonError> {
     let (id, path) = (repo.id.clone(), repo.path.clone());
     if let Some(ship) = patch.ship {
         repo.ship = ship;
@@ -229,12 +237,7 @@ pub(super) async fn update(
     reference: &RepoRef,
     patch: RepoPatch,
 ) -> Result<Reply, ArchonError> {
-    let before = ctx.store.lock().await.repo(reference)?;
-    let repo = patched_repo(before.clone(), patch)?;
-    check_repo(&repo).await?;
-    if repo.ship == ShipMode::Pr && before.ship != ShipMode::Pr {
-        require_origin_for_pr(&repo).await?;
-    }
+    let (before, repo) = prepare_update(ctx, reference, patch).await?;
     ctx.store.lock().await.update_repo(&repo)?;
     if repo.grant_merge != before.grant_merge {
         crate::feed::system(ctx, grant_note(&repo)).await?;
@@ -250,6 +253,29 @@ pub(super) async fn update(
     // Its base branch may have changed.
     ctx.mirrors.request_repo(&repo.id);
     Ok(Reply::Repo(repo))
+}
+
+async fn prepare_update(
+    ctx: &DaemonContext,
+    reference: &RepoRef,
+    patch: RepoPatch,
+) -> Result<(Repo, Repo), ArchonError> {
+    let before = ctx.store.lock().await.repo(reference)?;
+    let repo = patched_repo(before.clone(), patch)?;
+    check_repo(&repo).await?;
+    if repo.ship == ShipMode::Pr && before.ship != ShipMode::Pr {
+        require_origin_for_pr(&repo).await?;
+    }
+    Ok((before, repo))
+}
+
+pub(crate) async fn repo_update_in_force(
+    ctx: &DaemonContext,
+    reference: &RepoRef,
+    patch: RepoPatch,
+) -> Result<bool, ArchonError> {
+    let (before, after) = prepare_update(ctx, reference, patch).await?;
+    Ok(before == after && !repo_identity::needs_recording(ctx, &after).await?)
 }
 
 /// The feed's record of the operator changing `grant_merge` (§18.6).
@@ -323,13 +349,8 @@ fn gh_user_note(repo: &Repo) -> String {
 /// inside a repository is refused so each repository has one registration.
 fn inspect_repo(path: &Path) -> Result<(PathBuf, RepoConfig), ArchonError> {
     let canonical = std::fs::canonicalize(path)
-        .map_err(|e| ArchonError::Invalid(format!("repository path {}: {e}", path.display())))?;
-    let top = worktree::toplevel(&canonical).map_err(|e| {
-        ArchonError::Invalid(format!(
-            "{} is not a git repository: {e}",
-            canonical.display()
-        ))
-    })?;
+        .map_err(|error| ArchonError::io(format!("repository path {}", path.display()), error))?;
+    let top = worktree::toplevel(&canonical)?;
     if top != canonical {
         return Err(ArchonError::Invalid(format!(
             "{} is inside the git repository {}; register its top level",
@@ -359,8 +380,7 @@ async fn check_repo(repo: &Repo) -> Result<(), ArchonError> {
     if let Some(base) = repo.base_branch.clone() {
         let root = repo.path.clone();
         blocking(move || {
-            let spec = format!("{base}^{{commit}}");
-            worktree::git(&root, &["rev-parse", "--verify", "--quiet", &spec]).map_err(|_| {
+            worktree::commit_id(&root, &base)?.ok_or_else(|| {
                 ArchonError::Invalid(format!(
                     "base branch {base:?} does not exist in {}",
                     root.display()

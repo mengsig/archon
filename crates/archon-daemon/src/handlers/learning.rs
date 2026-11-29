@@ -19,7 +19,7 @@ use archon_core::id::{FeedbackId, QueueItemId, RepoId};
 use archon_core::model_tier::Tier;
 use archon_core::policy::ModelPolicy;
 use archon_core::protocol::Reply;
-use archon_queue::store::{CorrectionFacts, RouteQuery, keys};
+use archon_queue::store::{CorrectionFacts, RouteQuery, Store, keys};
 
 use crate::context::DaemonContext;
 use crate::resolve::RepoEnv;
@@ -28,17 +28,12 @@ pub(super) async fn correct(
     ctx: &DaemonContext,
     request: CorrectionRequest,
 ) -> Result<Reply, ArchonError> {
-    request.check()?;
     let _curation = if request.forget_memory.is_some() {
         Some(ctx.memory_curation.lock().await)
     } else {
         None
     };
-    let aether_instance = match &request.forget_memory {
-        Some(memory) => Some(memory_instance(ctx, memory).await?),
-        None => None,
-    };
-    let facts = correction_facts(ctx, &request, aether_instance).await?;
+    let facts = correction_facts(ctx, &request).await?;
     let (feedback, replayed) = ctx
         .store
         .lock()
@@ -56,6 +51,18 @@ pub(super) async fn correct(
         _ => feedback,
     };
     receipt(ctx, feedback, replayed).await
+}
+
+pub(crate) async fn check_correction(
+    ctx: &DaemonContext,
+    request: &CorrectionRequest,
+) -> Result<(), ArchonError> {
+    let facts = correction_facts(ctx, request).await?;
+    ctx.store
+        .lock()
+        .await
+        .prepare_operator_correction(request, &facts)
+        .map(drop)
 }
 
 pub(super) async fn why(ctx: &DaemonContext, item: &QueueItemId) -> Result<Reply, ArchonError> {
@@ -79,12 +86,7 @@ pub(super) async fn why(ctx: &DaemonContext, item: &QueueItemId) -> Result<Reply
 pub(super) async fn undo(ctx: &DaemonContext, id: &FeedbackId) -> Result<Reply, ArchonError> {
     let (feedback, replayed) = {
         let store = ctx.store.lock().await;
-        if !store.learning_config()?.enabled {
-            return Err(ArchonError::Invalid(
-                "learning is disabled, so no correction is undone; enable [learning] first".into(),
-            ));
-        }
-        let before = store.operator_feedback(id)?;
+        let before = undo_target(&store, id)?;
         let after = store.revoke_feedback(id, archon_core::now())?;
         assert!(
             after.revoked_at.is_some(),
@@ -100,6 +102,23 @@ pub(super) async fn undo(ctx: &DaemonContext, id: &FeedbackId) -> Result<Reply, 
     receipt(ctx, feedback, replayed).await
 }
 
+fn undo_target(store: &Store, id: &FeedbackId) -> Result<OperatorFeedback, ArchonError> {
+    if !store.learning_config()?.enabled {
+        return Err(ArchonError::Invalid(
+            "learning is disabled, so no correction is undone; enable [learning] first".into(),
+        ));
+    }
+    store.operator_feedback(id)
+}
+
+pub(crate) async fn undo_in_force(
+    ctx: &DaemonContext,
+    id: &FeedbackId,
+) -> Result<bool, ArchonError> {
+    let feedback = undo_target(&*ctx.store.lock().await, id)?;
+    Ok(feedback.revoked_at.is_some() && !memory_feedback::pending(&feedback))
+}
+
 /// Resumes pending memory evidence, retractions, and requested forgets.
 pub(super) async fn retry_memory(
     ctx: &DaemonContext,
@@ -107,7 +126,7 @@ pub(super) async fn retry_memory(
 ) -> Result<Reply, ArchonError> {
     let _curation = ctx.memory_curation.lock().await;
     let _delivery = ctx.learning_memory.lock().await;
-    let feedback = ctx.store.lock().await.operator_feedback(id)?;
+    let feedback = retry_target(&*ctx.store.lock().await, id)?;
     assert_eq!(&feedback.id, id, "retry the requested correction");
     let revoked = feedback.revoked_at;
     let feedback = memory_feedback::deliver(ctx, feedback).await?;
@@ -115,7 +134,7 @@ pub(super) async fn retry_memory(
         feedback.revoked_at, revoked,
         "delivery never changes the model penalty"
     );
-    let feedback = match feedback.curation.as_ref().map(|c| c.state) {
+    let feedback = match curation_state(&feedback) {
         Some(CurationState::Pending | CurationState::Failed) => forget(ctx, feedback).await?,
         Some(CurationState::Restored) => return Err(restored_refusal(id)),
         _ => feedback,
@@ -129,18 +148,24 @@ fn restored_refusal(id: &FeedbackId) -> ArchonError {
     ))
 }
 
+fn curation_state(feedback: &OperatorFeedback) -> Option<CurationState> {
+    feedback.curation.as_ref().map(|c| c.state)
+}
+
 /// Refused when a retry could only report that the memory was restored.
 pub(crate) async fn check_retry(ctx: &DaemonContext, id: &FeedbackId) -> Result<(), ArchonError> {
-    let feedback = ctx.store.lock().await.operator_feedback(id)?;
+    retry_target(&*ctx.store.lock().await, id).map(drop)
+}
+
+fn retry_target(store: &Store, id: &FeedbackId) -> Result<OperatorFeedback, ArchonError> {
+    let feedback = store.operator_feedback(id)?;
     assert_eq!(&feedback.id, id, "read by its id");
-    let restored = feedback
-        .curation
-        .as_ref()
-        .is_some_and(|c| c.state == CurationState::Restored);
-    match restored && !memory_feedback::pending(&feedback) {
-        true => Err(restored_refusal(id)),
-        false => Ok(()),
+    if curation_state(&feedback) == Some(CurationState::Restored)
+        && !memory_feedback::pending(&feedback)
+    {
+        return Err(restored_refusal(id));
     }
+    Ok(feedback)
 }
 
 /// Restores the memory this correction forgot, unless something else
@@ -351,8 +376,12 @@ async fn memory_instance(
 async fn correction_facts(
     ctx: &DaemonContext,
     request: &CorrectionRequest,
-    aether_instance: Option<String>,
 ) -> Result<CorrectionFacts, ArchonError> {
+    ctx.store.lock().await.check_correction_request(request)?;
+    let aether_instance = match &request.forget_memory {
+        Some(memory) => Some(memory_instance(ctx, memory).await?),
+        None => None,
+    };
     let (delivery_commit, memory_feedback) = {
         let store = ctx.store.lock().await;
         (

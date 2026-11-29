@@ -15,6 +15,7 @@ use archon_aether::fake::{self, FakeAether, Scripted};
 use archon_core::aether_ids::{AetherMemoryId, AetherTaskId};
 use archon_core::config::AetherMode;
 use archon_core::feedback::{CurationState, FeedbackReceipt, MemoryFeedback};
+use archon_core::notify::Question;
 use archon_core::outcome::CorrectionCause::Quality;
 use archon_core::protocol::Request;
 use archon_core::run::PipelineRun;
@@ -518,6 +519,51 @@ async fn a_retry_confirmation_closes_only_when_nothing_is_left_to_retry() {
     };
     let first = correct(&h, wrong).await.unwrap();
     assert_eq!(first.view.memory_feedback.pending, 1);
+    let question = restored_retry(&h, &first).await;
+
+    reconcile(&h).await;
+    assert!(stored(&h, &question.id).await.is_open(), "work is pending");
+
+    let delivered = settled(&h, first).await;
+    assert_eq!(delivered.view.memory_feedback.pending, 0);
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("was restored"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_restored_memory_retry_can_still_retract_feedback() {
+    let (h, fake, run, _) = setup_on(harness(AetherMode::Dedicated).await, true, false).await;
+    serve_forget(&fake);
+    let wrong = archon_core::feedback::CorrectionRequest {
+        forget_memory: Some(AetherMemoryId::parse(MEMORY).unwrap()),
+        ..request(&run, "implement", Quality)
+    };
+    let first = correct(&h, wrong).await.unwrap();
+    assert_eq!(first.view.memory_feedback.sent, 1);
+    fake.script(
+        "retract_memory_feedback",
+        Scripted::refuse("internal", "temporary retraction failure"),
+    );
+    let undone = undo(&h, &first).await;
+    assert_eq!(undone.view.memory_feedback.retracted, 0);
+    let question = restored_retry(&h, &undone).await;
+
+    reconcile(&h).await;
+    assert!(stored(&h, &question.id).await.is_open());
+
+    let retry = Request::LearningRetryMemory {
+        feedback: undone.view.feedback.id.clone(),
+    };
+    let refused = h.cli(retry).await.expect_err("the memory was restored");
+    assert!(refused.to_string().contains("was restored"), "{refused}");
+    assert_eq!(fake.received_named("retract_memory_feedback").len(), 2);
+    reconcile(&h).await;
+    assert!(closed_with(&h, &question.id).await.contains("was restored"));
+}
+
+async fn restored_retry(h: &Harness, first: &FeedbackReceipt) -> Question {
     let id = first.view.feedback.id.clone();
     let mut restored = first.view.feedback.curation.clone().expect("forgotten");
     restored.state = CurationState::Restored;
@@ -529,15 +575,5 @@ async fn a_retry_confirmation_closes_only_when_nothing_is_left_to_retry() {
         .update_curation(&id, &restored)
         .unwrap();
     let retry = Request::LearningRetryMemory { feedback: id };
-    let question = asked_at(&h, 1, retry).await;
-
-    reconcile(&h).await;
-    assert!(stored(&h, &question.id).await.is_open(), "work is pending");
-
-    let delivered = settled(&h, first).await;
-    assert_eq!(delivered.view.memory_feedback.pending, 0);
-    reconcile(&h).await;
-
-    let reason = closed_with(&h, &question.id).await;
-    assert!(reason.contains("was restored"), "{reason}");
+    asked_at(h, 1, retry).await
 }

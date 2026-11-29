@@ -873,6 +873,9 @@ impl Store {
     pub fn clear_directives(&mut self, id: Option<&DirectiveId>) -> Result<u32, ArchonError> {
         directives::clear(&mut self.conn, id)
     }
+    pub fn clear_directives_needed(&self, id: Option<&DirectiveId>) -> Result<bool, ArchonError> {
+        directives::clear_needed(&self.conn, id)
+    }
 
     // ----- merge requests --------------------------------------------------------
     /// Refused while another request for the item is open.

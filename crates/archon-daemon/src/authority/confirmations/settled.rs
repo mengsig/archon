@@ -5,7 +5,7 @@ use archon_core::error::ArchonError;
 use archon_core::notify::Question;
 use serde_json::Value;
 
-use super::{Confirmation, State, actions, load, save};
+use super::{Confirmation, State, load, save};
 use crate::{context::DaemonContext, feed};
 
 mod effect;
@@ -69,9 +69,26 @@ async fn verdict(
     Ok(match pending.state {
         State::Applied | State::Declined => Some(Settled::AlreadyEnded),
         State::Executing => Some(Settled::Interrupted),
-        State::Waiting if effect::in_force(ctx, &pending.action).await? => Some(Settled::InForce),
-        State::Waiting => refusal(ctx, pending).await?.map(Settled::Unappliable),
+        State::Waiting => waiting(ctx, pending).await?,
     })
+}
+
+async fn waiting(
+    ctx: &DaemonContext,
+    pending: &Confirmation,
+) -> Result<Option<Settled>, ArchonError> {
+    let checked = match effect::check(ctx, &pending.action).await {
+        Ok(true) => return Ok(Some(Settled::InForce)),
+        Err(error @ (ArchonError::Invalid(_) | ArchonError::NotFound(_))) => {
+            return Ok(Some(Settled::Unappliable(error.to_string())));
+        }
+        Err(error) if error.is_store() => return Err(error),
+        checked => checked,
+    };
+    match refusal(ctx, pending).await? {
+        Some(reason) => Ok(Some(Settled::Unappliable(reason))),
+        None => checked.map(|_| None),
+    }
 }
 
 /// Why a "yes" would be refused from now on; `None` while it would be taken.
@@ -80,12 +97,7 @@ async fn refusal(
     pending: &Confirmation,
 ) -> Result<Option<String>, ArchonError> {
     assert_eq!(pending.state, State::Waiting, "only a waiting one applies");
-    if pending.evidence.channel.is_github() && !ctx.config.authority.github_may_loosen {
-        return Ok(Some(
-            "GitHub loosening is disabled by authority.github_may_loosen".into(),
-        ));
-    }
-    match actions::check_channel(ctx, &pending.evidence, &pending.action).await {
+    match pending.check_channel(ctx).await {
         Ok(()) => {}
         Err(
             error
@@ -95,13 +107,12 @@ async fn refusal(
         }
         Err(error) => return Err(error),
     }
-    match actions::snapshot(ctx, &pending.action).await {
-        Ok(current) if current == pending.before => {}
-        Ok(_) => return Ok(Some("the settings changed since it was asked".into())),
-        Err(error @ ArchonError::NotFound(_)) => return Ok(Some(error.to_string())),
-        Err(error) => return Err(error),
+    match pending.snapshot_matches(ctx).await {
+        Ok(true) => Ok(None),
+        Ok(false) => Ok(Some("the settings changed since it was asked".into())),
+        Err(error @ ArchonError::NotFound(_)) => Ok(Some(error.to_string())),
+        Err(error) => Err(error),
     }
-    effect::refused(ctx, &pending.action).await
 }
 
 async fn withdraw(

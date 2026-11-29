@@ -15,13 +15,19 @@ use archon_core::id::{LessonId, QuestionId, QueueItemId};
 use archon_core::lesson::{LessonDraft, LessonKind, LessonPatch};
 use archon_core::merge::{MergeAuthority, MergeState};
 use archon_core::notify::{FeedEntry, Question};
-use archon_core::protocol::{Reply, RepoPatch, RepoRef, Request};
+use archon_core::protocol::{Clearable, PauseTarget, Reply, RepoPatch, RepoRef, Request};
 use archon_daemon::executor::coordination;
 use common::delivery::FakeGh;
 use common::{Harness, ORCHESTRATOR, REPO_NAME, git};
 
 pub(crate) async fn reconcile(h: &Harness) {
-    coordination::reconcile(&h.ctx).await.expect("a pass");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        coordination::reconcile(&h.ctx),
+    )
+    .await
+    .expect("reconciliation must not deadlock")
+    .expect("a pass");
 }
 
 pub(crate) async fn stored(h: &Harness, id: &QuestionId) -> Question {
@@ -78,6 +84,28 @@ async fn a_confirmation_whose_change_is_in_force_closes() {
     assert!(stored(&h, &question.id).await.is_open(), "still applicable");
 
     h.cli(grant(true)).await.expect("the operator sets it");
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("already in force"), "{reason}");
+}
+
+#[tokio::test]
+async fn repository_settings_close_the_confirmation_once_applied_elsewhere() {
+    let h = harness(AetherMode::Dedicated).await;
+    let settings = Request::SetSettings {
+        legacy_proposals: false,
+        repo: Some(RepoRef(REPO_NAME.into())),
+        settings: archon_core::settings::OperatorSettings {
+            budgets_enabled: Some(false),
+            ..Default::default()
+        },
+    };
+    let question = asked_at(&h, 1, settings.clone()).await;
+    reconcile(&h).await;
+    assert!(stored(&h, &question.id).await.is_open());
+
+    h.cli(settings).await.expect("set the repository overlay");
     reconcile(&h).await;
 
     let reason = closed_with(&h, &question.id).await;
@@ -151,6 +179,20 @@ async fn a_bare_no_closes_a_confirmation_that_no_longer_waits() {
         assert_eq!(closed_with(&h, &question.id).await, "no", "{state}");
         assert!(!granted(&h).await);
     }
+}
+
+#[tokio::test]
+async fn a_bare_no_still_closes_after_a_stale_yes_was_refused() {
+    let h = harness(AetherMode::Dedicated).await;
+    let question = asked_confirmation(&h).await;
+    h.cli(ship_locally()).await.expect("another change");
+    deliver(&h, 2, user(&format!("/answer {} yes", question.number))).await;
+    assert!(stored(&h, &question.id).await.is_open());
+
+    deliver(&h, 3, user("no")).await;
+
+    assert_eq!(closed_with(&h, &question.id).await, "no");
+    assert!(!granted(&h).await);
 }
 
 #[tokio::test]
@@ -231,6 +273,62 @@ async fn a_registration_of_a_registered_path_closes_as_unappliable() {
 
     let reason = closed_with(&h, &question.id).await;
     assert!(reason.contains("already registered"), "{reason}");
+}
+
+#[tokio::test]
+async fn matching_repo_settings_can_still_refresh_commit_authority() {
+    let h = harness(AetherMode::Dedicated).await;
+    let update = Request::RepoUpdate {
+        repo: RepoRef(REPO_NAME.into()),
+        patch: RepoPatch {
+            base_branch: Clearable::Set("main".into()),
+            ..Default::default()
+        },
+    };
+    let question = asked_no_op(&h, update).await;
+    git(
+        &h.repo,
+        &["config", "user.email", "new-author@example.invalid"],
+    );
+
+    reconcile(&h).await;
+
+    assert!(stored(&h, &question.id).await.is_open());
+    assert!(
+        !system_lines(&h)
+            .await
+            .iter()
+            .any(|line| line.contains("new-author"))
+    );
+    h.cli(answer(&question.id, "yes"))
+        .await
+        .expect("refresh the identity");
+    assert_eq!(closed_with(&h, &question.id).await, "yes");
+    assert!(
+        system_lines(&h)
+            .await
+            .iter()
+            .any(|line| line.contains("new-author"))
+    );
+}
+
+#[tokio::test]
+async fn a_hard_pause_marker_keeps_the_resume_confirmation_open() {
+    let h = harness(AetherMode::Dedicated).await;
+    let marker = "global_pause_hard";
+    h.ctx.store.lock().await.kv_set(marker, "1").unwrap();
+    let resume = Request::Resume(PauseTarget::Global { hard: false });
+    let question = asked_no_op(&h, resume).await;
+
+    reconcile(&h).await;
+
+    assert!(stored(&h, &question.id).await.is_open());
+    assert!(h.ctx.store.lock().await.kv_get(marker).unwrap().is_some());
+    h.cli(answer(&question.id, "yes"))
+        .await
+        .expect("release hard pause");
+    assert_eq!(closed_with(&h, &question.id).await, "yes");
+    assert!(h.ctx.store.lock().await.kv_get(marker).unwrap().is_none());
 }
 
 async fn recorded_lesson(h: &Harness) -> LessonId {

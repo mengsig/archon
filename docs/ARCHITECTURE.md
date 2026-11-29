@@ -995,14 +995,17 @@ and history keeps why. Closing never applies, merges or grants anything.
 | Deviation approval | its stage has ended |
 | Other question about an item | the item was cancelled after it was asked (requeued or not), or no longer exists. A finished item's stays: the orchestrator can still act on the answer |
 
-A hard global resume, a correction (`LearningCorrect`) and a memory forget retry
-cannot be read back, so their confirmations are never found in force; nor is a
-lesson edit, which also confirms its lesson and may reset its record. Not every
-refusal can be foreseen: an action that fails when a "yes" applies it closes on
-the next pass as interrupted. A source
-that cannot be read (GitHub, Aether, a broken repository file) leaves its
-question open until it can. `withdraw_question` (MCP, the orchestrator
-only) closes a question asked with `ask_operator` by this orchestrator, or one
+Reconciliation uses the apply paths' read-only checks. It can read back settings
+and caps, repository settings and commit identity, repository removal, resumes
+with no agents to release, directive clearing, watcher configuration, completed
+correction undos and unchanged autonomy on a succeeded item. Other autonomy
+edits can record a grant, a lesson edit still confirms its lesson, and a
+correction or memory retry may record or deliver feedback. These actions stay open while their effects
+are uncertain and the checked preconditions still hold. A source that cannot be
+read (GitHub, Aether, a broken repository file) leaves its question open when
+the available checks cannot settle it. An action that fails after answering
+"yes" closes on the next pass as interrupted. `withdraw_question` (MCP, the
+orchestrator only) closes a question asked with `ask_operator` by this orchestrator, or one
 it replaced that Archon still records, with the orchestrator's reason. It refuses
 confirmations, gates, `ask_user` and "Reopen it?" questions and other agents'
 or unrecorded askers', so it answers nothing. A "no" (or `/reject <n>`) closes a
@@ -6241,14 +6244,15 @@ GC and nested requests are outside it.
 applied | declined`) before inserting an ordinary numbered `Question`, so
 the question is answered only through `authority::decide`. `yes` is refused
 if the snapshot differs from the current state, and `executing` is persisted
-before effects so a crash cannot replay. A bare yes/no (`bare_reply`) binds
+before effects so a crash cannot replay. A bare yes (`bare_reply`) binds
 to the first operator message since the question, only while exactly one
 confirmation waits, from the same channel (same GitHub thread and login).
 `request_authority` refuses to answer a confirmation. A `no` is taken in any
 state, without checking whether the action could still apply (the sender is still
-checked), and applies or undoes nothing; a bare `no` also reaches the only
-confirmation left open that no longer waits. A confirmation that is settled
-closes by itself (§5.2) and its state then forbids applying it.
+checked), and applies or undoes nothing. In the same channel, a bare `no`
+reaches the only waiting confirmation even after an earlier reply. When none
+waits, it reaches the only matching confirmation still left open. A settled
+confirmation closes by itself (§5.2) and its state then forbids applying it.
 
 **Audit and undo.** Each step appends a typed `FeedEntry::Authority
 {evidence, action, result, before, after}`: requested, awaiting operator,

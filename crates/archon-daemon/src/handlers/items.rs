@@ -1018,6 +1018,18 @@ fn check_sized_while_starting(
     )))
 }
 
+/// Whether the update would take the succeeded item's no-change path.
+pub(crate) async fn autonomy_in_force(
+    ctx: &DaemonContext,
+    id: &QueueItemId,
+    patch: &archon_core::autonomy::AutonomyPatch,
+) -> Result<bool, ArchonError> {
+    let item = ctx.store.lock().await.item(id)?;
+    let revision = revise::prepare(ctx, &item, patch, Ceiling::Waived).await?;
+    // Other items can record a new grant even with identical autonomy.
+    Ok(matches!(item.state, QueueState::Succeeded { .. }) && !revision.changes())
+}
+
 /// A succeeded item takes an autonomy-only patch. `merge = auto` turns on
 /// GitHub's auto-merge of its open pull request, at the reviewed commit
 /// only; `merge = manual` withdraws one still owed.

@@ -26,6 +26,22 @@ struct Confirmation {
     state: State,
 }
 
+impl Confirmation {
+    async fn check_channel(&self, ctx: &DaemonContext) -> Result<(), ArchonError> {
+        actions::check_channel(ctx, &self.evidence, &self.action).await?;
+        if self.evidence.channel.is_github() && !ctx.config.authority.github_may_loosen {
+            return Err(ArchonError::Forbidden(
+                "GitHub loosening is disabled by authority.github_may_loosen".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn snapshot_matches(&self, ctx: &DaemonContext) -> Result<bool, ArchonError> {
+        Ok(actions::snapshot(ctx, &self.action).await? == self.before)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
@@ -172,14 +188,8 @@ pub(super) async fn decide(
     if pending.state != State::Waiting {
         return Err(ArchonError::InvalidTransition("this authority confirmation already ended or began execution; inspect settings before requesting another".into()));
     }
-    actions::check_channel(ctx, &pending.evidence, &pending.action).await?;
-    if pending.evidence.channel.is_github() && !ctx.config.authority.github_may_loosen {
-        return Err(ArchonError::Forbidden(
-            "GitHub loosening is disabled by authority.github_may_loosen".into(),
-        ));
-    }
-    let current = actions::snapshot(ctx, &pending.action).await?;
-    if current != pending.before {
+    pending.check_channel(ctx).await?;
+    if !pending.snapshot_matches(ctx).await? {
         return Err(ArchonError::InvalidTransition(
             "settings changed since this question; reject it and request a fresh confirmation"
                 .into(),
@@ -303,12 +313,16 @@ pub(super) async fn bare_reply(
         if !may_reply(&pending, evidence) {
             continue;
         }
-        if pending.first_reply.is_none() {
+        let first = pending.first_reply.is_none();
+        if first {
             pending.first_reply = Some(evidence.seq);
             save(ctx, &question.id, &pending).await?;
-            if only_one && pending.evidence.channel == evidence.channel {
-                target = Some(question);
-            }
+        }
+        if only_one
+            && (first || reply == Some(false))
+            && pending.evidence.channel == evidence.channel
+        {
+            target = Some(question);
         }
     }
     // A "no" grants nothing, so it also closes one that no longer waits.

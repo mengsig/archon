@@ -671,7 +671,10 @@ async fn deliver_pr<'a>(
         let pr = remote::create(gh, repo, request)
             .await?
             .map_err(ArchonError::Invalid)?;
-        let risk = risk::label_opened(ctx, repo, item, &pr.url, labelling).await;
+        // One that appeared meanwhile is labelled as an existing one: under its lock
+        // an outranked auto-merge is withdrawn and its text is never cut.
+        let opened = (labelling, request.body);
+        let risk = risk::label_opened(ctx, repo, item, &pr.url, opened).await;
         (pr, risk)
     };
     initiative_ship::record(ctx, run, &pr.url).await?;

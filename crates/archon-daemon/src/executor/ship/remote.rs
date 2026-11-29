@@ -445,7 +445,10 @@ async fn ask_auto_merge(
 ) -> Result<(), MergeRefusal> {
     assert_eq!(merge.get(..4), Some(&["pr", "merge", url, "--auto"][..]));
     let retry = |e: ArchonError| MergeRefusal::Retry(e.to_string());
-    let asking = merge_risk::begin_ask(&mut *ctx.store.lock().await, url, level).map_err(retry)?;
+    let before = active_auto_merge(ctx, repo, url).await.map_err(retry)?;
+    let mut store = ctx.store.lock().await;
+    let asking = merge_risk::begin_ask(&mut store, url, level, before).map_err(retry)?;
+    drop(store);
     let asked = gh::text(&ctx.config.github.binary, repo, merge).await;
     match active_auto_merge(ctx, repo, url).await {
         Ok(active) => {

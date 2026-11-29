@@ -91,12 +91,13 @@ pub(super) async fn read(
 }
 
 /// What a pull request carried, and lost, before its branch was advanced.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Prior {
     level: Option<RiskLevel>,
     auto_merge_withdrawn: bool,
-    /// This delivery opened it, so its text may be cut to fit.
-    opened: bool,
+    /// The body this delivery opened it with: while GitHub still shows exactly
+    /// that, it is Archon's own text, which may be cut to fit.
+    opening: Option<String>,
 }
 
 impl Prior {
@@ -141,7 +142,7 @@ pub(super) async fn check_existing(
     Ok(Prior {
         level: before,
         auto_merge_withdrawn,
-        opened: false,
+        opening: None,
     })
 }
 
@@ -157,17 +158,18 @@ pub(crate) async fn label(
     label_locked(ctx, repo, item, url, labelling, Prior::default()).await
 }
 
-/// [`label`] for the pull request this delivery just opened.
+/// [`label`] for the pull request this delivery just opened with `opening`.
 pub(super) async fn label_opened(
     ctx: &DaemonContext,
     repo: &Repo,
     item: Option<&QueueItemId>,
     url: &str,
-    labelling: Labelling<'_>,
+    (labelling, opening): (Labelling<'_>, &str),
 ) -> Result<String, ArchonError> {
+    assert!(!opening.is_empty(), "a pull request is opened with a body");
     let _held = hold(ctx, url).await?;
     let prior = Prior {
-        opened: true,
+        opening: Some(opening.to_owned()),
         ..Prior::default()
     };
     label_locked(ctx, repo, item, url, labelling, prior).await
@@ -201,10 +203,14 @@ pub(super) async fn label_locked(
     let assessment = labelling.assessment.clone().onto(before);
     let level = assessment.level;
     let withdrawn = merge_risk::withdraw_outranked(ctx, repo, url, level).await?;
+    let opened = prior
+        .opening
+        .as_deref()
+        .is_some_and(|sent| same_text(sent, &shown.body));
     let render = |note: &str| {
         let report = report(&labelling, &assessment, note, &hosted);
         let report = report.each_ref().map(String::as_str);
-        if prior.opened {
+        if opened {
             history.append_opening(labelling.id, level, report)
         } else {
             history.append(labelling.id, level, report)
@@ -225,6 +231,13 @@ pub(super) async fn label_locked(
     );
     tracing::info!(%url, %level, %note, "risk labelled");
     Ok(note)
+}
+
+/// Whether GitHub shows `shown` as the text `sent` was, line endings and
+/// trailing space aside; anything a person added makes it theirs too.
+fn same_text(sent: &str, shown: &str) -> bool {
+    let plain = |text: &str| text.replace("\r\n", "\n").trim_end().to_owned();
+    plain(sent) == plain(shown)
 }
 
 /// `body` with the item's acceptance readiness as it stands now, if it has intent.
@@ -495,6 +508,17 @@ pub(super) fn acceptance_body(body: &str, readiness: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_exact_opening_text_is_archon_s_to_cut() {
+        let sent = "## What changed\n\nA fix.\n";
+        assert!(same_text(sent, "## What changed\r\n\r\nA fix."));
+        assert!(!same_text(
+            sent,
+            "## What changed\n\nA fix.\n\nA reviewer's note."
+        ));
+        assert!(!same_text(sent, "A person's own description."));
+    }
 
     fn named(names: &[&str]) -> Vec<Named> {
         names.iter().map(|n| Named { name: (*n).into() }).collect()

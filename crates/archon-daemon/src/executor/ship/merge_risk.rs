@@ -79,6 +79,10 @@ pub(super) struct Armed {
     pub enabled_at: Option<Timestamp>,
     /// When Archon asked, while GitHub's answer is unread (a crash, a lost reply).
     pub asked_at: Option<Timestamp>,
+    /// When GitHub enabled the request it showed just before that ask, which is
+    /// not Archon's unless an earlier request of its own was it.
+    #[serde(default)]
+    pub shown_before: Option<Timestamp>,
 }
 
 /// How far GitHub's clock may run behind this one for a request still unread.
@@ -92,40 +96,56 @@ impl Armed {
             level,
             enabled_at: Some(enabled_at),
             asked_at: None,
+            shown_before: None,
         }
     }
 
-    /// Whether GitHub's request, enabled at `enabled_at`, is this one.
+    /// Whether GitHub's request, enabled at `enabled_at`, is this one: the one
+    /// read back, or one enabled since an unread ask that was not there before it.
     pub(super) fn owns(&self, enabled_at: Timestamp) -> bool {
+        if self.enabled_at == Some(enabled_at) {
+            return true;
+        }
         let asked = self.asked_at.map(|at| at - clock_slack());
-        self.enabled_at == Some(enabled_at) || asked.is_some_and(|at| enabled_at >= at)
+        asked.is_some_and(|at| enabled_at >= at) && self.shown_before != Some(enabled_at)
     }
 
-    /// The record kept while Archon asks at `level` at `now`: until GitHub's answer is
-    /// read, it holds any earlier request too, at the lower level of the two.
-    fn asking(previous: Option<Self>, level: RiskLevel, now: Timestamp) -> Self {
+    /// The record kept while Archon asks at `level` at `now`, GitHub showing a request
+    /// enabled at `before`: until GitHub's answer is read, it holds any earlier
+    /// request of Archon's too, at the lower level of the two.
+    fn asking(
+        previous: Option<Self>,
+        level: RiskLevel,
+        now: Timestamp,
+        before: Option<Timestamp>,
+    ) -> Self {
+        let earlier_own = |at: &Timestamp| previous.is_some_and(|p| p.owns(*at));
+        let shown_before = before.filter(|at| !earlier_own(at));
         let Some(previous) = previous else {
             return Self {
                 level,
                 enabled_at: None,
                 asked_at: Some(now),
+                shown_before,
             };
         };
         let asking = Self {
             level: previous.level.min(level),
-            enabled_at: previous.enabled_at,
+            enabled_at: before.filter(earlier_own).or(previous.enabled_at),
             asked_at: Some(previous.asked_at.map_or(now, |at| at.min(now))),
+            shown_before,
         };
         assert!(asking.level <= level && asking.asked_at <= Some(now));
         asking
     }
 
     /// What Archon holds once GitHub shows `active` after the ask at `level`
-    /// that `took` or failed: nothing when no request of its own is on.
+    /// that `took` or failed: nothing when no request of its own is on. One
+    /// GitHub showed before the ask is never taken for Archon's, even when it took it.
     fn settled(self, level: RiskLevel, took: bool, active: Option<Timestamp>) -> Option<Self> {
         assert!(self.asked_at.is_some(), "settled after an ask");
         let active = active?;
-        if took {
+        if took && self.shown_before != Some(active) {
             return Some(Self::confirmed(level, active));
         }
         self.owns(active)
@@ -153,13 +173,15 @@ fn keep_armed(store: &mut Store, url: &str, armed: Option<Armed>) -> Result<(), 
 }
 
 /// Remember, before GitHub is asked, that Archon asks for an auto-merge of `url`
-/// at `level`; returns the record [`settle_ask`] settles.
+/// at `level`, GitHub showing a request enabled at `before`; returns the record
+/// [`settle_ask`] settles.
 pub(super) fn begin_ask(
     store: &mut Store,
     url: &str,
     level: RiskLevel,
+    before: Option<Timestamp>,
 ) -> Result<Armed, ArchonError> {
-    let asking = Armed::asking(armed(store, url)?, level, archon_core::now());
+    let asking = Armed::asking(armed(store, url)?, level, archon_core::now(), before);
     keep_armed(store, url, Some(asking))?;
     Ok(asking)
 }
@@ -265,6 +287,29 @@ pub(super) async fn judge_agent_request(
     }
 }
 
+/// Turn off, when its risk could not be judged, a request a ship agent may have
+/// turned on since `since` or one Archon holds; one a person turned on before stays.
+/// `true` when GitHub had one on.
+pub(super) async fn withdraw_unjudged(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    url: &str,
+    since: Timestamp,
+) -> Result<bool, ArchonError> {
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    let Some(enabled_at) = super::remote::active_auto_merge(ctx, repo, url).await? else {
+        return Ok(false);
+    };
+    let held = armed(&*ctx.store.lock().await, url)?;
+    let recent = enabled_at >= since - clock_slack();
+    if !recent && !held.is_some_and(|held| held.owns(enabled_at)) {
+        return Ok(false);
+    }
+    super::remote::disable_auto_merge(ctx, repo, url).await?;
+    keep_armed(&mut *ctx.store.lock().await, url, None)?;
+    Ok(true)
+}
+
 fn key(prefix: &str, url: &str) -> Result<String, ArchonError> {
     let pr = PullRequestRef::from_url(url)
         .ok_or_else(|| ArchonError::Invalid(format!("invalid pull request URL {url:?}")))?;
@@ -316,14 +361,14 @@ mod tests {
         let ours = Armed::confirmed(Low, at(10));
         assert!(ours.owns(at(10)));
         assert!(!ours.owns(at(30)), "a person turned it off and on again");
-        let unread = Armed::asking(None, Medium, at(20));
+        let unread = Armed::asking(None, Medium, at(20), None);
         assert!(unread.owns(at(20)) && unread.owns(at(30)));
         assert!(!unread.owns(at(10)), "enabled before Archon asked");
     }
 
     #[test]
     fn an_ask_is_settled_by_the_request_github_shows() {
-        let asking = Armed::asking(None, Medium, at(20));
+        let asking = Armed::asking(None, Medium, at(20), None);
         assert_eq!(
             asking.settled(Medium, true, Some(at(20))),
             Some(Armed::confirmed(Medium, at(20)))
@@ -345,12 +390,26 @@ mod tests {
     #[test]
     fn an_unread_ask_keeps_an_earlier_request_at_the_lower_level() {
         let earlier = Armed::confirmed(Low, at(10));
-        let asking = Armed::asking(Some(earlier), High, at(20));
+        let asking = Armed::asking(Some(earlier), High, at(20), Some(at(10)));
         assert_eq!(asking.level, Low);
         assert!(asking.owns(at(10)) && asking.owns(at(20)));
         let failed = asking.settled(High, false, Some(at(10)));
         assert_eq!(failed, Some(Armed::confirmed(Low, at(10))));
-        let again = Armed::asking(Some(asking), High, at(40));
+        let again = Armed::asking(Some(asking), High, at(40), None);
         assert_eq!(again.asked_at, Some(at(20)), "the first unread ask counts");
+    }
+
+    #[test]
+    fn a_request_github_showed_before_the_ask_is_never_archon_s() {
+        // A person turned it on 30 seconds before Archon asked.
+        let person = at(20) - chrono::TimeDelta::seconds(30);
+        let asking = Armed::asking(None, Low, at(20), Some(person));
+        assert!(!asking.owns(person) && asking.owns(at(21)));
+        assert_eq!(asking.settled(Low, false, Some(person)), None, "refused");
+        assert_eq!(asking.settled(Low, true, Some(person)), None, "already on");
+        let ours = Armed::confirmed(Low, person);
+        let again = Armed::asking(Some(ours), Medium, at(20), Some(person));
+        assert_eq!(again.shown_before, None, "Archon's own earlier request");
+        assert_eq!(again.settled(Medium, false, Some(person)), Some(ours));
     }
 }

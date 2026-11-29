@@ -22,6 +22,8 @@ pub const FAKE_LOGIN: &str = "devfake";
 /// `pr view` shows the `view-*` files; a merge at that head marks it merged.
 /// `auto-<n>` holds when pull request n's auto-merge was turned on, while it is;
 /// with `watch`, a `--disable-auto` notes the watched ref's head.
+/// `appear-on-create` makes the next create find a pull request someone else
+/// opened just before, with that file as its body.
 /// Labels: `labels` lists the repository's, `labels-<n>` and `body-<n>` hold
 /// pull request n's, `refuse-labels` makes every `label create` fail and
 /// `fail-body-file` fails the next body write once.
@@ -134,6 +136,11 @@ case "$1 $2" in
     [ -f "$pr" ] && { echo "a pull request for branch \"$6\" already exists" >&2; exit 1; }
     number=$(($(ls "$state" | grep -c '^pr-') + 1))
     printf '%s %s %s\n' "$number" "$4" "$6" > "$pr"
+    if [ -f "$state/appear-on-create" ]; then
+        mv "$state/appear-on-create" "$state/body-$number"
+        echo "a pull request for branch \"$6\" already exists" >&2
+        exit 1
+    fi
     printf '%s' "$8" > "$state/title"
     cat > "$state/body"
     cp "$state/body" "$state/body-$number"
@@ -406,6 +413,13 @@ impl FakeGh {
     pub fn heads_at_disable(&self) -> Vec<String> {
         let text = std::fs::read_to_string(self.state.join("head-at-disable")).unwrap_or_default();
         text.lines().map(str::to_owned).collect()
+    }
+
+    /// Someone else opens the branch's pull request, with `body`, just before
+    /// the next `pr create`, which then fails as GitHub's would.
+    pub fn appear_on_create(&self, body: &str) {
+        assert!(!body.is_empty(), "a description of their own");
+        std::fs::write(self.state.join("appear-on-create"), body).expect("appear");
     }
 
     /// The labels and the current body of pull request `number`.

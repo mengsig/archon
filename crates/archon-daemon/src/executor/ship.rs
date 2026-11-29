@@ -279,8 +279,14 @@ async fn label_agent_pr(
         },
     };
     let _held = risk::hold(ctx, url).await?;
-    let prior = risk::check_existing(ctx, repo, url, &labelling).await?;
-    let prior = judge_agent_merge(ctx, run, stage, repo, url, prior, judged).await?;
+    let vars = recover::load_run_vars(&*ctx.store.lock().await, &run.id)?;
+    let merges = vars.get("ship.auto_merge").map(String::as_str) == Some("true");
+    let prior = match risk::check_existing(ctx, repo, url, &labelling).await {
+        Ok(prior) if merges => judge_agent_merge(ctx, stage, repo, url, prior, judged).await?,
+        Ok(prior) => prior,
+        Err(error) if merges => return Err(withdraw_unjudged(ctx, stage, repo, url, error).await),
+        Err(error) => return Err(error),
+    };
     risk::label_locked(ctx, repo, Some(&run.item), url, labelling, prior).await
 }
 
@@ -288,23 +294,50 @@ async fn label_agent_pr(
 /// as Archon's own ask would be, under the pull request lock `prior` was read in.
 async fn judge_agent_merge(
     ctx: &DaemonContext,
-    run: &PipelineRun,
     stage: &StageRun,
     repo: &Repo,
     url: &str,
     prior: risk::Prior,
     judged: archon_core::risk::RiskLevel,
 ) -> Result<risk::Prior, ArchonError> {
-    assert_eq!(stage.run, run.id, "the run's own ship stage");
-    let vars = recover::load_run_vars(&*ctx.store.lock().await, &run.id)?;
-    if vars.get("ship.auto_merge").map(String::as_str) != Some("true") {
-        return Ok(prior);
-    }
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
     let effective = prior.level().map_or(judged, |level| level.max(judged));
+    assert!(
+        effective >= judged,
+        "the effective risk includes the agent's"
+    );
     let levels = (effective, judged);
     let since = stage.started_at;
     let withdrawn = merge_risk::judge_agent_request(ctx, repo, url, since, levels).await?;
     Ok(prior.with_withdrawn(withdrawn))
+}
+
+/// `error`, which left the pull request's risk unjudged, once the auto-merge a ship
+/// agent (or Archon) turned on is withdrawn: nothing merges on an unknown risk.
+async fn withdraw_unjudged(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    repo: &Repo,
+    url: &str,
+    error: ArchonError,
+) -> ArchonError {
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    let withdrawn = merge_risk::withdraw_unjudged(ctx, repo, url, stage.started_at).await;
+    let note = match withdrawn {
+        Ok(false) => return error,
+        Ok(true) => "its auto-merge was turned off, as its risk could not be judged".to_owned(),
+        Err(failed) => {
+            tracing::error!(%url, %failed, "an unjudged auto-merge could not be turned off");
+            format!(
+                "its auto-merge, which could not be judged, could not be turned off either: {failed}"
+            )
+        }
+    };
+    tracing::warn!(%url, %error, %note, "the ship agent's pull request was not judged");
+    match error {
+        ArchonError::Invalid(why) => ArchonError::Invalid(format!("{why}. For {url}, {note}")),
+        other => other,
+    }
 }
 
 /// The repository and open pull request a ship agent's `stage` must have

@@ -3403,6 +3403,11 @@ table and delivers it off every lock:
    first, and the push runs under that pull request's lock after its risk
    is raised and an auto-merge that risk outranks is turned off (step 6),
    so GitHub never merges the new commits under an earlier, lower request.
+   One that appears only while the branch is pushed (opened or reopened by
+   someone else then) is labelled as an existing pull request: under its
+   lock an outranked request of Archon's is withdrawn, just after the push,
+   and its description is never taken for the text this delivery opened it
+   with, which alone may be cut to fit.
 4. **Find or open the pull request**: `gh pr list --head <branch> --state
    open --limit 20`. One open pull request is reused, and moved onto the base with
    `gh pr edit --base` when it is for another branch; none makes
@@ -3611,9 +3616,11 @@ auto-merge, and only above what the asking delivery judged, kept in `kv`
 attempt, owed, retried or `update_item merge=auto`, reads the pull request
 under its lock and refuses when the effective level is higher, or unknown;
 only `low` needs no judged level. Before GitHub is asked, `ship_armed:<url>`
-keeps the asker's level and when it asked; GitHub's `autoMergeRequest` is
-read back right after and its `enabledAt` kept, which tells Archon's request
-from one a person turned on, even after turning Archon's off. An ask that
+keeps the asker's level, when it asked and the `enabledAt` of the request
+GitHub showed just before; GitHub's `autoMergeRequest` is read back right
+after and its `enabledAt` kept, which tells Archon's request from one a
+person turned on, even after turning Archon's off. A request shown before
+the ask is never Archon's unless its record already held it. An ask that
 left no request of Archon's on (refused, failed, turned off since) drops the
 record; one whose answer was never read (a crash, a lost reply) owns only a
 request enabled since it asked, and while unread it also keeps an earlier
@@ -3624,7 +3631,9 @@ request, and drops the record either way. A ship agent of a `merge=auto` run
 turns auto-merge on itself; under the pull request lock, after that check of
 the existing record, a request GitHub enabled since the agent's stage began
 is judged as Archon's ask would be: turned off when the effective level is
-above the agent's own, else recorded at it. That
+above the agent's own, else recorded at it. When the pull request's risk
+cannot be read or written there, that request, or one Archon holds, is
+turned off before the stage fails or waits to try again. That
 delivery also replaces a lower `risk:` label and keeps the level it will
 label in `ship_raised:<url>` before pushing, which every later read of the
 pull request's risk includes, so a read or write that fails after the push

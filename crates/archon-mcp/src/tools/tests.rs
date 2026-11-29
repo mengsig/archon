@@ -1802,6 +1802,8 @@ fn design_note_checks_its_status_and_commit() {
         ("needs_reply", AgentNoteStatus::NeedsReply),
         ("failed", AgentNoteStatus::Failed),
         ("cancelled", AgentNoteStatus::Cancelled),
+        ("picture_ok", AgentNoteStatus::PictureOk),
+        ("picture_wrong", AgentNoteStatus::PictureWrong),
     ] {
         let request = to_request("design_note", json!({"id": "D12", "status": status})).unwrap();
         assert_eq!(

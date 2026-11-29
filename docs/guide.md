@@ -1193,7 +1193,12 @@ merged pull request, or one whose head is in a fork or in a repository your
 pipeline pushes nothing, as [`review`](#reviewing-a-contributors-pull-request)
 does), as is `onto` together with `depends_on` or with a pipeline that does
 not work in a worktree. The item's branch starts from the frozen head commit,
-and its agents are told to review against it. A replay with the same
+and the agents of an item that delivers into it are told to review their change
+against it. Each start also fetches the pull request's base branch from
+`origin`, so the pull request's own diff is measured from where its head left
+that base as it is now, however far behind your checkout is; only
+`origin/<base>` moves. A base that cannot be fetched fails the item with the
+reason. A replay with the same
 idempotency key returns the item as first frozen, without asking GitHub again.
 
 At ship, `archond` pushes the reviewed commit onto the pull request's head

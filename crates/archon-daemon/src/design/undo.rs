@@ -2,7 +2,7 @@
 //! shadow and sealed git, when the agent is idle. The agent never does.
 
 use archon_core::design::{
-    DesignNote, DesignSession, FailReason, NoteStatus, ReplyAuthor, ThreadEntry,
+    DesignNote, DesignSession, FailReason, NO_PICTURE, NoteStatus, ReplyAuthor, ThreadEntry,
 };
 use archon_core::error::ArchonError;
 use archon_queue::store::NoteChange;
@@ -130,7 +130,7 @@ impl DesignService {
         let new = revert.commit.as_deref().expect("stored before applying");
         match design_git::apply_revert(git, pre, new) {
             Ok(RevertApplied::Applied) => {
-                self.settle_revert_done(ctx, session, revert, original, new, wt)
+                self.settle_revert_done(ctx, session, revert, original, new)
                     .await
             }
             Ok(RevertApplied::HistoryChanged(why)) => {
@@ -178,25 +178,14 @@ impl DesignService {
         revert: &DesignNote,
         original_id: &str,
         new: &str,
-        wt: &WorktreeRef,
     ) -> Result<(), ArchonError> {
         self.record_revert_done(ctx, session, revert, original_id, new)
             .await?;
         tracing::info!(note = original_id, undo = %revert.id, commit = new, device = ?super::current_device_label(), "design: undone");
         self.emit_note(ctx, &revert.item, &revert.id).await;
-        let mut for_picture = revert.clone();
-        for_picture.target = ctx
-            .store
-            .lock()
-            .await
-            .design_note(&revert.item, original_id)?
-            .and_then(|n| n.target);
-        if let super::state::AfterOutcome::StepFailed(why) = self
-            .after_picture(ctx, session, &for_picture, wt, Default::default())
-            .await
-        {
-            tracing::warn!(note = %revert.id, why, "design: the undo picture could not be taken");
-        }
+        // Nobody looks at an undo's picture, so none is taken.
+        let why = format!("{NO_PICTURE}: Archon applied this undo itself and nobody checked one");
+        self.say(ctx, revert, ReplyAuthor::Archon, why).await?;
         self.emit_note(ctx, &revert.item, &revert.id).await;
         Ok(())
     }

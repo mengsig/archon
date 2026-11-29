@@ -286,7 +286,7 @@ async fn prepare(
     let approved =
         super::proposal::approved_before(&*ctx.store.lock().await, item, &workspace.branch);
     let in_git = env.repo.is_some() && header.workspace != WorkspaceMode::Scratch;
-    let fork = change_base(ctx, item, &workspace, in_git).await;
+    let fork = change_base(ctx, item, env.repo.as_ref(), &workspace, in_git).await;
     let assembled = approved.and_then(|approved| {
         let fork = fork?;
         let workspace = (workspace, fork.as_str());
@@ -542,10 +542,12 @@ fn assemble(
 /// Where the run's change starts. A refresh's starts at the base commit it
 /// merges, so once merged its diff holds the change and the resolutions, not
 /// the upstream commits between the old fork and that base. One stacked on a
-/// reviewed pull request starts at its reviewed head.
+/// reviewed pull request starts at its reviewed head; an `onto` item's, where
+/// its head left the pull request's base as `origin` holds it now.
 async fn change_base(
     ctx: &DaemonContext,
     item: &QueueItem,
+    repo: Option<&Repo>,
     workspace: &Workspace,
     in_git: bool,
 ) -> Result<String, ArchonError> {
@@ -555,6 +557,10 @@ async fn change_base(
         (store.stack_fix(&item.id)?, reviewed)
     };
     let Some(refresh) = fix.and_then(|fix| fix.refresh) else {
+        if let Some(onto) = item.onto.as_deref().filter(|_| in_git) {
+            let repo = repo.expect("an onto item has a repository");
+            return onto_change_base(ctx, repo, onto, &workspace.path).await;
+        }
         // Stacked on a reviewed pull request, the change starts at its head.
         return match reviewed.filter(|_| in_git) {
             Some(reviewed) => Ok(reviewed.head_sha),
@@ -567,6 +573,43 @@ async fn change_base(
         "a refresh records the full commit it merges"
     );
     Ok(refresh.sha)
+}
+
+/// Where the head of `workspace` left `onto`'s base, as `origin` holds it,
+/// fetched now: GitHub's diff. No local or stale ref stands in when it fails.
+async fn onto_change_base(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    onto: &OntoPullRequest,
+    workspace: &std::path::Path,
+) -> Result<String, ArchonError> {
+    assert!(workspace.is_absolute(), "run workspaces are absolute");
+    assert!(!onto.base_ref.is_empty(), "frozen at enqueue");
+    let (data_dir, path) = (ctx.paths.data_dir.clone(), repo.path.clone());
+    let (dir, branch) = (workspace.to_owned(), onto.base_ref.clone());
+    let fork = tokio::task::spawn_blocking(move || -> Result<_, ArchonError> {
+        let shadow = Shadow::of(&data_dir, &path)?;
+        let base = stack::fetch_head(&shadow, &path, &branch)?.ok_or_else(|| {
+            ArchonError::Invalid("the repository has no `origin` to fetch the base from".into())
+        })?;
+        crate::worktree::merge_base(&dir, "HEAD", std::slice::from_ref(&base))?.ok_or_else(|| {
+            ArchonError::Invalid(format!("its head shares no history with the base {base}"))
+        })
+    })
+    .await
+    .map_err(|e| ArchonError::io("onto base fetch task", std::io::Error::other(e)))?
+    .map_err(|error| {
+        error.with_detail(&format!(
+            "the base `{}` of {} could not be read from `origin`",
+            onto.base_ref,
+            onto.pr.url()
+        ))
+    })?;
+    assert!(
+        stack::is_commit_id(&fork),
+        "merge-base prints a full commit id"
+    );
+    Ok(fork)
 }
 
 /// Where the run's change starts: the newest commit of its base, local or

@@ -56,6 +56,12 @@
   or whose execution left the question open. Authority checks use the apply
   paths' own validation, so disabled learning closes unapplicable corrections
   and undos while a memory retry with feedback still to deliver stays open.
+- Work queued `onto` a pull request could judge the wrong diff: its base was
+  read from the registered checkout's `main` and `origin/main`, which nothing
+  fetched, so a stale checkout widened a one-line pull request to every commit
+  since. Each start now fetches the pull request's base branch from `origin`
+  (updating only `origin/<base>`) and starts the change where the head left
+  it. A base that cannot be fetched fails the item with the reason.
 - The remote web app can load all its assets concurrently behind
   `tailscale serve`. Archon now defaults to 128 HTTP connections and 16
   upgraded WebSocket sessions. An explicit `[remote] max_connections` still

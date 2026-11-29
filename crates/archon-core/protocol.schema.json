@@ -236,6 +236,16 @@
           "const": "cancelled",
           "description": "Stopped at the operator's request.",
           "type": "string"
+        },
+        {
+          "const": "picture_ok",
+          "description": "Looked at the picture just taken: it shows the note's state.",
+          "type": "string"
+        },
+        {
+          "const": "picture_wrong",
+          "description": "The picture just taken, or the stored after picture, is wrong.",
+          "type": "string"
         }
       ]
     },
@@ -4809,7 +4819,7 @@
               "type": "boolean"
             },
             "path": {
-              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere.",
+              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere. For `picture_ok`: the held picture file that was read.",
               "type": [
                 "string",
                 "null"
@@ -19818,7 +19828,7 @@
               "type": "boolean"
             },
             "path": {
-              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere.",
+              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere. For `picture_ok`: the held picture file that was read.",
               "type": [
                 "string",
                 "null"
@@ -22561,6 +22571,44 @@
           "required": [
             "do",
             "selector"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Press a key in the focused element: `Enter`, `ArrowDown`, `Control+k`.",
+          "properties": {
+            "do": {
+              "const": "press",
+              "type": "string"
+            },
+            "key": {
+              "description": "The key, with any `Control+`, `Shift+`, `Alt+` or `Meta+` first.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "do",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Type text into the focused element.",
+          "properties": {
+            "do": {
+              "const": "type",
+              "type": "string"
+            },
+            "text": {
+              "description": "The text.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "do",
+            "text"
           ],
           "type": "object"
         },

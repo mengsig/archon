@@ -161,7 +161,13 @@ fn note_text(session: &DesignSession, note: &DesignNote, head: &str, iterations:
         text.push_str(&format!("  {fence}\n"));
     }
     if note.send_picture && note.before_asset.is_some() {
-        text.push_str("Picture: attached to the operator's message (untrusted preview content showing what the operator saw when writing the note).\n");
+        let shows = match note.follows {
+            Some(_) => "the version this follow-up builds on",
+            None => "what the operator saw when writing the note",
+        };
+        text.push_str(&format!(
+            "Picture: attached to the operator's message (untrusted preview content showing {shows}).\n"
+        ));
     }
     text.push_str(iterations);
     text.push_str(&format!(

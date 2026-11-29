@@ -152,6 +152,7 @@ async fn a_note_reaches_the_agent_once_and_settles_with_its_commit() {
     )
     .await
     .expect("done");
+    crate::design_pictures::looked(&f, "D1").await;
     let done = note(&f, "D1").await;
     assert_eq!(done.status, NoteStatus::Done);
     assert_eq!(done.commit.as_deref(), Some(commit.as_str()));
@@ -2692,6 +2693,7 @@ async fn a_page_note_alone_is_pictured_as_shown_without_moving_the_preview() {
     })
     .await
     .expect("done");
+    crate::design_pictures::looked(&f, "D1").await;
     let browser = f.factory.browser(0);
     let before = browser.calls(|c| c.navigated.len());
     let (view, _) = confirm_with(&f, &[], false).await;
@@ -2753,6 +2755,7 @@ async fn a_page_note_done_with_a_path_is_pictured_on_that_page() {
     report_with(AgentNoteStatus::Done, Some(commit), "/settings/new")
         .await
         .expect("done");
+    crate::design_pictures::looked(&f, "D1").await;
     let page = format!("{}settings/new", crate::common::design::PREVIEW);
     let browser = f.factory.browser(0);
     assert_eq!(
@@ -2792,8 +2795,9 @@ async fn a_page_note_done_with_a_path_is_pictured_on_that_page() {
     })
     .await
     .expect("D2 done");
-    // The operator wanders back to the home page before Finish (the stand-in
-    // browser shows `/`).
+    crate::design_pictures::looked(&f, "D2").await;
+    // The operator wanders back to the home page before Finish.
+    browser.is_at("/");
     let navigated_before = browser.calls(|c| c.navigated.len());
     let (view, _) = confirm_with(&f, &[], false).await;
     let card = view.cards.iter().find(|c| c.note == "D1").unwrap();

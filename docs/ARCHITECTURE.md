@@ -6136,7 +6136,10 @@ succeeded item of a pipeline that pushes nothing (the built-in `review`)
 queued `onto` it. At enqueue such an item freezes the pull request with
 `review_only` set, which alone admits a fork or a repository `gh` cannot
 push to; its branch starts at the frozen head (a fork's fetched from
-`refs/pull/<n>/head`) and its review covers the whole pull request from its
+`refs/pull/<n>/head`). Every start of an `onto` item, review or delivery,
+fetches the base branch from `origin` (§13.4, `origin/<base>` alone moves) and
+records the head's merge base with it as `base_commit`; a failed fetch fails
+the start. Its review covers the whole pull request from its
 merge base, the fork point with the base commit GitHub shows for that
 pull request (`baseRefOid`), fetched by id: no local ref, tracking ref or
 remote URL moves it. A pull request retargeted since enqueue, so that
@@ -6328,7 +6331,10 @@ pid and start time.
 approved intent from its own rows, never from the agent's `structured` output:
 it starts from the item's current intent and adds one requirement `D<n>` per
 active note. If the operator includes a picture, the ledger uses the final
-capture or falls back to the note’s after picture. The executor's
+capture or falls back to the note’s after picture (not one Finish rejected). A note's picture is stored
+only after the reporting agent has read it and reported `picture_ok`, and the
+requirement of a note without one says the operator's words and the commit are
+the reference. The executor's
 `verify` and open-gate paths use it for a `Design` gate stage, so the rest of
 the gate flow is unchanged.
 

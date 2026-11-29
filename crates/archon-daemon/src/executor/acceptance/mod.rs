@@ -1,7 +1,7 @@
 //! Runtime enforcement of approved intent, independent of review and CI.
 mod deviations;
 pub(super) mod images;
-mod pages;
+pub(crate) mod pages;
 mod records;
 mod spawn;
 

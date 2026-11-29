@@ -1083,7 +1083,7 @@ pub enum Request {
         /// For a done page note (no element picked, such as a New screen
         /// sketch): the app path that shows the change, e.g. `/settings`.
         /// The preview goes there and the after and final pictures are taken
-        /// there.
+        /// there. For `picture_ok`: the held picture file that was read.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
         /// The steps that put the preview in the state that shows the change

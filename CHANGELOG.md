@@ -46,7 +46,6 @@
   since. Each start now fetches the pull request's base branch from `origin`
   (updating only `origin/<base>`) and starts the change where the head left
   it. A base that cannot be fetched fails the item with the reason.
-
 - The remote web app can load all its assets concurrently behind
   `tailscale serve`. Archon now defaults to 128 HTTP connections and 16
   upgraded WebSocket sessions. An explicit `[remote] max_connections` still

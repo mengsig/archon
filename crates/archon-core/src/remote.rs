@@ -11,6 +11,9 @@ use crate::protocol::DeviceRole;
 
 /// Where the listener binds when the operator enables it.
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8378";
+const DEFAULT_DEVICE_SESSIONS: u32 = 16;
+// A proxied page can request about 100 assets on separate HTTP connections.
+const DEFAULT_HTTP_CONNECTIONS: u32 = 128;
 /// Most public origins the allowlist holds.
 pub const MAX_PUBLIC_ORIGINS: usize = 16;
 /// Most origins `[remote] trusted_origins` holds.
@@ -26,8 +29,12 @@ pub struct RemoteConfig {
     pub address: String,
     /// Required to bind anything but a loopback address.
     pub allow_remote: bool,
-    /// HTTP connections served at once, and device sessions open at once.
-    pub max_connections: u32,
+    /// Device sessions open at once. Also caps HTTP unless overridden.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
+    /// HTTP connections served at once, including WebSocket handshakes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_http_connections: Option<u32>,
     /// The path prefix an Aether listener serves archond under, such as
     /// `/archon`. The device cookie is scoped to it.
     pub mounted_at: Option<String>,
@@ -40,7 +47,8 @@ impl Default for RemoteConfig {
         Self {
             address: DEFAULT_ADDRESS.to_owned(),
             allow_remote: false,
-            max_connections: 16,
+            max_connections: None,
+            max_http_connections: None,
             mounted_at: None,
             trusted_origins: Vec::new(),
         }
@@ -48,6 +56,16 @@ impl Default for RemoteConfig {
 }
 
 impl RemoteConfig {
+    pub fn device_session_limit(&self) -> u32 {
+        self.max_connections.unwrap_or(DEFAULT_DEVICE_SESSIONS)
+    }
+
+    pub fn http_connection_limit(&self) -> u32 {
+        self.max_http_connections
+            .or(self.max_connections)
+            .unwrap_or(DEFAULT_HTTP_CONNECTIONS)
+    }
+
     /// The parsed bind address; a non-loopback one needs `allow_remote`.
     pub fn socket_address(&self) -> Result<SocketAddr, ArchonError> {
         let address: SocketAddr = self.address.parse().map_err(|_| {
@@ -67,10 +85,15 @@ impl RemoteConfig {
 
     pub fn validate(&self) -> Result<(), ArchonError> {
         self.socket_address()?;
-        if !(1..=1024).contains(&self.max_connections) {
-            return Err(ArchonError::Config(
-                "[remote] max_connections must be 1 to 1024".into(),
-            ));
+        for (key, limit) in [
+            ("max_connections", self.device_session_limit()),
+            ("max_http_connections", self.http_connection_limit()),
+        ] {
+            if !(1..=1024).contains(&limit) {
+                return Err(ArchonError::Config(format!(
+                    "[remote] {key} must be 1 to 1024"
+                )));
+            }
         }
         self.trusted().map(|_| ())
     }
@@ -478,6 +501,36 @@ mod tests {
             ..mounted
         };
         assert!(crowded.validate().is_err());
+    }
+
+    #[test]
+    fn http_and_device_limits_have_separate_defaults_and_preserve_explicit_legacy_limits() {
+        for (settings, http, sessions) in [
+            ("", 128, 16),
+            ("max_connections = 2", 2, 2),
+            ("max_http_connections = 200", 200, 16),
+            ("max_connections = 2\nmax_http_connections = 128", 128, 2),
+        ] {
+            let config: RemoteConfig = toml::from_str(settings).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.http_connection_limit(), http, "{settings}");
+            assert_eq!(config.device_session_limit(), sessions, "{settings}");
+        }
+    }
+
+    #[test]
+    fn both_remote_connection_limits_must_be_in_range() {
+        for key in ["max_connections", "max_http_connections"] {
+            for limit in [1, 1024] {
+                let config: RemoteConfig = toml::from_str(&format!("{key} = {limit}")).unwrap();
+                assert!(config.validate().is_ok(), "{key} = {limit}");
+            }
+            for limit in [0, 1025] {
+                let config: RemoteConfig = toml::from_str(&format!("{key} = {limit}")).unwrap();
+                let message = config.validate().unwrap_err().to_string();
+                assert!(message.contains(key), "{message}");
+            }
+        }
     }
 
     #[test]

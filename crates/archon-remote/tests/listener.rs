@@ -1016,9 +1016,55 @@ async fn a_session_sends_later_variants_only_to_a_hello_that_declares_them() {
 }
 
 #[tokio::test]
+async fn mounted_all_embedded_files_load_on_concurrent_connections() {
+    let listener = Listener::mounted().await;
+    let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/assets.rs"));
+    assert!(files.iter().any(|(route, _)| *route == "/index.html"));
+    let host = listener.host();
+    let statuses = tokio::time::timeout(Duration::from_secs(5), async {
+        let sockets = futures_util::future::join_all(
+            files
+                .iter()
+                .map(|_| TcpStream::connect(("127.0.0.1", listener.port))),
+        )
+        .await;
+        let mut sockets: Vec<_> = sockets.into_iter().collect::<std::io::Result<_>>().unwrap();
+        futures_util::future::join_all(sockets.iter_mut().zip(files).map(|(socket, (path, _))| {
+            // Use the path and Host Aether forwards after stripping /archon.
+            let head = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            async move {
+                socket.write_all(head.as_bytes()).await?;
+                let mut status = [0; 12];
+                socket.read_exact(&mut status).await?;
+                Ok::<_, std::io::Error>(status)
+            }
+        }))
+        .await
+    })
+    .await
+    .expect("the asset burst completes");
+    listener.remote.shutdown().await;
+
+    let ok = statuses
+        .iter()
+        .filter(|status| matches!(status, Ok(line) if line == b"HTTP/1.1 200"))
+        .count();
+    let busy = statuses
+        .iter()
+        .filter(|status| matches!(status, Ok(line) if line == b"HTTP/1.1 503"))
+        .count();
+    assert_eq!(
+        ok,
+        files.len(),
+        "{ok} HTTP 200, {busy} HTTP 503, {} other",
+        files.len() - ok - busy
+    );
+}
+
+#[tokio::test]
 async fn a_connection_beyond_the_cap_is_answered_503_and_a_freed_slot_serves_again() {
     let config = RemoteConfig {
-        max_connections: 2,
+        max_connections: Some(2),
         ..RemoteConfig::default()
     };
     let listener = Listener::start_with(config, None).await;
@@ -1070,7 +1116,7 @@ async fn a_connection_beyond_the_cap_is_answered_503_and_a_freed_slot_serves_aga
 #[tokio::test]
 async fn an_idle_keep_alive_connection_gives_its_slot_back() {
     let config = RemoteConfig {
-        max_connections: 1,
+        max_connections: Some(1),
         ..RemoteConfig::default()
     };
     let listener = Listener::start_with(config, None).await;
@@ -1131,7 +1177,7 @@ async fn hold_slot(port: u16, host: String) -> Held {
 /// A one-slot listener whose only slot is held.
 async fn saturated() -> (Listener, Held) {
     let config = RemoteConfig {
-        max_connections: 1,
+        max_connections: Some(1),
         ..RemoteConfig::default()
     };
     let listener = Listener::start_with(config, None).await;

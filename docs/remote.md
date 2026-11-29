@@ -97,7 +97,8 @@ Static settings live in `config.toml`; a change needs an archond restart.
 [remote]
 address = "127.0.0.1:8378"   # where the listener binds
 allow_remote = false         # true to bind a non-loopback address
-max_connections = 16         # HTTP connections served at once (1 to 1024)
+max_connections = 16        # upgraded WebSocket sessions (1 to 1024)
+max_http_connections = 128  # HTTP connections served at once (1 to 1024)
 mounted_at = "/archon"       # set by `archon remote setup`: served behind Aether's mount
 trusted_origins = ["https://box.tail1234.ts.net"]  # Aether's public origins, at most 16
 ```
@@ -187,14 +188,24 @@ answered by a `reply` frame with the same id, and `subscribe_feed` streams
 `feed` frames, as on the Unix socket.
 
 Limits: messages of at most 1 MiB, 16 requests in flight and 4 feed
-subscriptions per connection, and as many sessions in total as
-`max_connections`. archond pings every 25 seconds and closes a session
-silent for 75. A browser loads the app over up to six HTTP connections,
-which close after 3 idle seconds; beyond the cap archond answers `503`. Under
-`/api` and `/ws` that is JSON `busy` with `Retry-After: 2`; any other path
-gets a page that reloads itself after a jittered wait, named in its
-`Retry-After`, that grows from 2 to at most 30 seconds and stops after 6
-reloads. Either way the app retries instead of failing silently.
+subscriptions per connection, and `max_connections` upgraded sessions in
+total (default 16). archond pings every 25 seconds and closes a session
+silent for 75 seconds.
+
+The separate HTTP cap covers static files, API requests and WebSocket
+handshakes. When both keys are omitted, the HTTP cap is 128. If
+`max_connections` is set explicitly, it also sets the HTTP cap unless
+`max_http_connections` is set. Use at least 128 HTTP slots for a proxied
+page load. An HTTP/2 client can request about 100 app files in parallel,
+and the proxy and mount can open a backend connection for each request.
+Aether has its own HTTP cap. Aether 1.4.4 defaults to 32 and queues excess
+connections while recently admitted requests finish. Under sustained
+load it can drop a connection held for at least 500 ms to admit a new one.
+
+Idle HTTP connections close after 3 seconds. At the HTTP cap, archond
+answers `503` as JSON `busy` with `Retry-After: 2` for `/api` and `/ws`.
+Other paths get a busy page whose jittered `Retry-After` grows from 2
+to at most 30 seconds and whose automatic reload stops after 6 attempts.
 
 | Close code | Meaning |
 | --- | --- |

@@ -2796,8 +2796,8 @@ async fn a_page_note_done_with_a_path_is_pictured_on_that_page() {
     .await
     .expect("D2 done");
     crate::design_pictures::looked(&f, "D2").await;
-    // The operator wanders back to the home page before Finish (the stand-in
-    // browser shows `/`).
+    // The operator wanders back to the home page before Finish.
+    browser.is_at("/");
     let navigated_before = browser.calls(|c| c.navigated.len());
     let (view, _) = confirm_with(&f, &[], false).await;
     let card = view.cards.iter().find(|c| c.note == "D1").unwrap();

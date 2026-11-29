@@ -655,9 +655,9 @@ async fn an_after_picture_is_not_evidence_until_the_agent_has_looked() {
     );
     let shown = held(&f, "D1").expect("a picture to check");
     assert_never_committed(&f, &shown, &jpeg(24, 24));
-    let held = note(&f, "D1").await;
-    assert!(held.after_asset.is_none(), "not kept unchecked");
-    assert!(no_picture(&held).unwrap().starts_with(UNCHECKED));
+    let unchecked = note(&f, "D1").await;
+    assert!(unchecked.after_asset.is_none(), "not kept unchecked");
+    assert!(no_picture(&unchecked).unwrap().starts_with(UNCHECKED));
 
     let silent = judge(&f, "D1", AgentNoteStatus::PictureWrong, None).await;
     assert!(silent.unwrap_err().to_string().contains("reply"));
@@ -927,4 +927,37 @@ async fn finish_reloads_the_query_and_fragment_the_checked_picture_showed() {
         visited.iter().any(|url| url.ends_with("/?q=books#results")),
         "{visited:?}"
     );
+}
+
+/// A supplied path that is already open keeps its query; a page that redirects
+/// is recorded where it ended up.
+#[tokio::test]
+async fn a_done_path_records_where_the_load_ended_up() {
+    let f = Fixture::new().await;
+    let browser = f.factory.browser(0);
+    crate::design_session::add(&f, "k1", "A new settings screen").await;
+    report(&f, "D1", AgentNoteStatus::Working, None, None)
+        .await
+        .expect("working");
+    let commit = commit_for(&f, "D1");
+    browser.is_at("/settings?tab=2#keys");
+    browser.captures_return([jpeg(24, 24)]);
+    let told = f
+        .as_agent(Request::DesignNoteReport {
+            id: "D1".into(),
+            status: AgentNoteStatus::Done,
+            reply: None,
+            commit: Some(commit),
+            no_change: false,
+            path: Some("/settings".into()),
+            steps: Vec::new(),
+            caller: Some(f.agent.clone()),
+        })
+        .await;
+    message(told);
+    looked(&f, "D1").await;
+    let after = note(&f, "D1").await.after_asset.expect("an after picture");
+    let shown = f.h.ctx.store.lock().await.design_asset(&f.item, &after);
+    let target = shown.unwrap().unwrap().target.expect("where it was taken");
+    assert_eq!(target.path, "/settings?tab=2#keys");
 }

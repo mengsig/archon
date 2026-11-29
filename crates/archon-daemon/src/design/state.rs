@@ -179,11 +179,12 @@ pub(super) async fn load_fresh(
         .await
         .map_err(|error| format!("the preview page could not be read: {error}"))?;
     let page = page.unwrap_or(&current);
-    if page != current {
+    if page == current {
+        reload_fresh(browser).await?;
+    } else {
         navigate_fresh(browser, origin, page).await?;
-        return Ok(page.to_owned());
     }
-    reload_fresh(browser).await?;
+    // Where the load ended up: a reload keeps the query, a page may redirect.
     browser
         .current_location()
         .await
@@ -535,17 +536,16 @@ async fn shoot_before(
     Ok((picture, base))
 }
 
-/// What a picture records of where it was taken: the page note's own page or
-/// the location loaded (`base`), with the steps that reached the state.
+/// What a picture records of where it was taken: the note's target or the
+/// page note's page, at the location loaded (`base`), with the steps.
 fn recorded_state(note: &DesignNote, shot: AfterShot<'_>, base: &str) -> Target {
     assert!(base.starts_with('/'), "a location in the app");
-    let mut target = match (shot.path, note.target.as_ref()) {
-        (Some(path), _) => page_target(path, note),
-        (None, Some(target)) => Target {
+    let mut target = match note.target.as_ref().filter(|_| shot.path.is_none()) {
+        Some(target) => Target {
             path: base.to_owned(),
             ..target.clone()
         },
-        (None, None) => page_target(base, note),
+        None => page_target(base, note),
     };
     target.steps = shot.steps.into();
     target

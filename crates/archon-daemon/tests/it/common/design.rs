@@ -364,7 +364,13 @@ impl PreviewBrowser for FakeBrowser {
         Ok("/".into())
     }
     async fn current_location(&self) -> Result<String, adb::BrowserError> {
-        Ok(self.location.lock().unwrap().clone().unwrap_or("/".into()))
+        // Scripted (a query, a redirect), else the path last navigated to.
+        if let Some(location) = self.location.lock().unwrap().clone() {
+            return Ok(location);
+        }
+        let last = self.calls.lock().unwrap().navigated.last().cloned();
+        let path = last.and_then(|url| url.splitn(4, '/').nth(3).map(|p| format!("/{p}")));
+        Ok(path.unwrap_or("/".into()))
     }
     async fn wait_network_idle(&self, _: Duration, _: Duration) -> Result<bool, adb::BrowserError> {
         self.op("settle");

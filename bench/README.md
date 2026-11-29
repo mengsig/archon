@@ -33,8 +33,8 @@ ARCHON_BENCH_TASKS="$HOME/.local/share/archon-bench-suites/bench/tasks" make ben
 ```
 
 For a live suite run, supply the arms, trial count and budget. The daemon arms
-need the private setup described below. For example, run one trial per task
-on the Claude CLI arm with:
+need the private setup described below. This command runs one trial per task
+on the Claude CLI arm with a $10 admission budget.
 
 ```sh
 ARCHON_BENCH_TASKS="$HOME/.local/share/archon-bench-suites/bench/tasks" make bench BENCH_ARGS='--arms claude --trials 1 --max-usd 10'
@@ -134,8 +134,8 @@ are independent of local daemon configuration.
 Build `archon` and `archon-bench` from the checkout being measured. Choose a
 fresh sandbox under `${XDG_DATA_HOME:-$HOME/.local/share}/archon-bench`. Start
 its Aether daemon with its own configuration and data and the benchmark's
-Archon MCP registration (`archon setup --print`). Set the following for the
-daemon and the runner:
+Archon MCP registration (`archon setup --print`). Configure the daemon and
+the runner with the private paths below.
 
 - `AETHER_CONFIG_DIR`, `AETHER_DATA_DIR`, `ARCHON_CONFIG_DIR` and
   `ARCHON_DATA_DIR` to four existing, distinct directories in the sandbox.

@@ -5375,7 +5375,7 @@ pub enum LavishFeedback { Prompts { raw: String, prompts: Vec<String> }, Ended {
 
 `bench/` is the `archon-bench` crate, including the runner, shared grader
 helpers and synthetic fixtures. Bench runners pass the external task
-directory with `--tasks`. It has the following layout:
+directory with `--tasks`. The runner expects the layout shown below.
 
 ```
 <external tasks directory>/

@@ -557,16 +557,20 @@ async fn a_saved_stop_that_never_reached_the_stage_is_issued_by_the_sweep() {
     }
 }
 
-/// A child whose result never comes, read before or after the capping fail:
-/// no later verdict is read past it, and the stage ends with the bound.
+/// A child whose result never comes, read before or after the capping fail of
+/// any role: no later verdict is read past it, and the stage ends with the bound.
 #[tokio::test]
 async fn an_unreadable_child_never_leaves_a_capped_lead_waiting() {
-    for (before, counted) in [(true, 2), (false, 3)] {
+    for (before, role, counted) in [
+        (true, "reviewer", 2),
+        (true, "worker", 2),
+        (false, "reviewer", 3),
+    ] {
         let (h, lead, base) = two_failed_rounds().await;
         if before {
             never_settling_child(&h, &lead);
         }
-        let third = third_fail(&h, &lead, &base).await;
+        let third = third_fail(&h, &lead, &base, role).await;
         if !before {
             never_settling_child(&h, &lead);
         }
@@ -593,7 +597,7 @@ async fn an_unreadable_backfill_never_leaves_a_capped_lead_waiting() {
         .unsettle_delegated(&AetherAgentId::parse(first).unwrap());
     tally.as_object_mut().unwrap().remove("reports");
     write_tally(&h, &lead, &tally).await;
-    let third = third_fail(&h, &lead, &base).await;
+    let third = third_fail(&h, &lead, &base, "reviewer").await;
 
     assert!(pump::handle_fleet_event(&h.ctx, &third).await.is_err());
 
@@ -641,12 +645,18 @@ async fn two_failed_rounds() -> (Harness, StageRun, Value) {
     (h, lead, base)
 }
 
-/// The capping review of a new commit after `base`, its event not handled.
-async fn third_fail(h: &Harness, lead: &StageRun, base: &Value) -> AetherEvent {
+/// The capping fail of a new commit after `base`, its event not handled.
+async fn third_fail(h: &Harness, lead: &StageRun, base: &Value, role: &str) -> AetherEvent {
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let head = change(&workspace)["commit"].clone();
-    let blocker = json!([{"title": "third defect", "blocking": true}]);
-    fail(h, lead, &head, Some(base), blocker)
+    let verdict = json!({
+        "verdict": "fail", "head": head, "base": base,
+        "findings": [{"title": "third defect", "blocking": true}]
+    });
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let child = h.backend.delegate_as(parent, REVIEW_MODEL, role);
+    h.backend.complete_delegated(&child, verdict.clone());
+    task_completed(lead, &child, &verdict)
 }
 
 /// Age the failing count past the bound: the next sweep ends the stage.

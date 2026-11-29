@@ -2797,7 +2797,7 @@ it is saved. While trailers are missing,
 archond tells the lead which capped IDs have none after which head, and tells
 it again each time that changes, back to an earlier list included. A stage
 whose count or handoff fails (git, Aether) for `REVIEW_CAP_WAIT_MINUTES`
-without one success, while its review is capped or its unread reviewers could
+without one success, while its review is capped or its unread children could
 cap it, is ended too, the error in its reason.
 After `REVIEW_CAP_WAIT_MINUTES` (30) with no
 child of the lead running, counted for the trailers from the cap or the

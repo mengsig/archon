@@ -325,7 +325,7 @@ async fn bound_failures(
     stop(ctx, stage, &mut tally, reason).await.map(Some)
 }
 
-/// Whether the cap is reached, or could be by the settled reviewers not read yet.
+/// Whether the cap is reached, or could be by the settled children not read yet.
 async fn may_be_capped(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -339,10 +339,8 @@ async fn may_be_capped(
     }
     let fresh = lead_is_fresh(ctx, stage, lead).await?;
     let beneath = ctx.backend.descendants(lead).await?;
-    let unread = unread_children(tally, &beneath, lead, (fresh, None))
-        .into_iter()
-        .filter(|c| c.role.eq_ignore_ascii_case(REVIEWER_ROLE))
-        .count();
+    // A child of any role is read, and a fail of its own is a round.
+    let unread = unread_children(tally, &beneath, lead, (fresh, None)).len();
     Ok(rounds + unread >= REVIEW_ROUND_CAP)
 }
 
@@ -351,7 +349,7 @@ fn uncounted_reason(stage: &StageRun, error: &ArchonError) -> String {
     let reason = format!(
         "{} Archon could not count the review of stage `{}` (attempt {}) for \
          {REVIEW_CAP_WAIT_MINUTES} minutes, and it may be at the cap of {REVIEW_ROUND_CAP} \
-         rounds: {error}. Once Aether shows the reviewers' results, continue with \
+         rounds: {error}. Once Aether shows the children's results, continue with \
          `retry_item` (not `fresh`), or stop by leaving the item failed.",
         StageOutcome::ESCALATE_PREFIX,
         stage.stage_id,

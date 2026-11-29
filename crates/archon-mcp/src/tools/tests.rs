@@ -119,6 +119,10 @@ pub(super) fn samples() -> Vec<(&'static str, Value)> {
             json!({"question": QuestionId::new().to_string(), "answer": "Yes, ship it."}),
         ),
         (
+            "withdraw_question",
+            json!({"question": QuestionId::new().to_string(), "reason": "The item was requeued."}),
+        ),
+        (
             "publish_report",
             json!({"title": "E2E run", "path": "/srv/web/.archon/reports/e2e.html", "item": qi()}),
         ),
@@ -1584,10 +1588,13 @@ fn the_tool_list_stays_within_its_budget() {
     const DESIGN_TOOLS_BYTES: usize = 3 * 1024;
     // `design_preview`'s `recipe` and `design_recipe`, the saved preview stack (1.6.7).
     const DESIGN_RECIPE_BYTES: usize = 1024;
+    // `withdraw_question`, the orchestrator's close of its own stale question (1.6.8).
+    const WITHDRAW_QUESTION_BYTES: usize = 768;
     // `deadline` on `enqueue` and `update_item`, the caller's wall limit (1.6.8).
     const ITEM_DEADLINE_BYTES: usize = 256;
     const BUDGET_BYTES: usize = 33 * 1024
         + ITEM_DEADLINE_BYTES
+        + WITHDRAW_QUESTION_BYTES
         + DESIGN_TOOLS_BYTES
         + DESIGN_RECIPE_BYTES
         + INTENT_BINDING_BYTES
@@ -1702,6 +1709,7 @@ const DESCRIBED_RULES: &[(&str, &str)] = &[
     ),
     ("record_lesson", "never grants permissions"),
     ("record_chat_answer", "Only your own question"),
+    ("withdraw_question", "Never a confirmation"),
     ("request_merge", "only because the operator asked you to"),
     ("promote", "only because the operator asked you to"),
     (

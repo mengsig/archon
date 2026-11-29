@@ -79,7 +79,8 @@ use crate::timing_report::{TimingQuery, TimingReport};
 /// `design_history`; note views and finish cards gain defaulted fields, so
 /// a client at 25 reads follow-ups as plain notes.
 /// 27: `enqueue` and `update_item` may carry an item `deadline`, which an
-/// older archond would drop, silently lifting the caller's wall limit.
+/// older archond would drop, silently lifting the caller's wall limit; and
+/// `withdraw_question`, which an older archond does not know.
 pub const PROTOCOL_VERSION: u32 = 27;
 
 /// The oldest protocol archond accepts from `archon-web`; every other client
@@ -531,6 +532,14 @@ pub enum Request {
         question: QuestionId,
         /// The operator's words.
         answer: String,
+        /// Aether's out-of-band MCP caller identity, never a tool argument.
+        caller: Option<AetherAgentId>,
+    },
+    /// The orchestrator closes a question it asked that nobody needs to
+    /// answer any more. Never a confirmation or a gate's question.
+    WithdrawQuestion {
+        question: QuestionId,
+        reason: String,
         /// Aether's out-of-band MCP caller identity, never a tool argument.
         caller: Option<AetherAgentId>,
     },
@@ -1315,6 +1324,7 @@ impl Request {
             | Self::ClearNotifications { .. }
             | Self::AskOperator { .. }
             | Self::RecordChatAnswer { .. }
+            | Self::WithdrawQuestion { .. }
             | Self::PublishReport { .. }
             | Self::ReopenReport { .. }
             | Self::SetDirective { .. }

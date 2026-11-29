@@ -68,6 +68,7 @@ pub(super) fn all() -> Vec<ToolDefinition> {
         design_note(),
         design_history(),
         design_recipe(),
+        withdraw_question(),
     ]
 }
 
@@ -952,6 +953,23 @@ fn record_chat_answer() -> ToolDefinition {
                 "answer": {"type": "string", "description": "In the operator's words."},
             }),
             &["question", "answer"],
+        ),
+        false,
+    )
+}
+
+fn withdraw_question() -> ToolDefinition {
+    define(
+        "withdraw_question",
+        "Withdraw question",
+        "Close a question you asked with ask_operator that no longer needs an answer, with why. \
+         Never a confirmation, a gate or another agent's question.",
+        object(
+            json!({
+                "question": {"type": "string", "description": "`q_…` id from ask_operator."},
+                "reason": {"type": "string", "description": "Shown to the operator."},
+            }),
+            &["question", "reason"],
         ),
         false,
     )

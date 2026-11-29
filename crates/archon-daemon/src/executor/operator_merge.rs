@@ -32,6 +32,7 @@ use crate::worktree;
 use crate::worktree::stack::is_commit_id;
 
 mod carry;
+mod stale;
 
 /// The orchestrator's reason is kept to this.
 const MAX_REASON_CHARS: usize = 500;
@@ -1560,6 +1561,16 @@ pub(crate) async fn settle_stale(ctx: &DaemonContext) -> Result<usize, ArchonErr
     let mut ended = 0;
     for merge in open {
         let stale = merge.updated_at < ctx.started_at || merge.updated_at < cutoff;
+        if merge.state == MergeState::AwaitingOperator {
+            let (subject, item) = (format!("merge:{}", merge.id), merge.item.clone());
+            let result = stale::close_if_settled(ctx, merge).await;
+            if let Ok(closed) = &result {
+                ended += usize::from(*closed);
+            }
+            let what = format!("Checking the merge confirmation of {item}");
+            coordination::isolate(ctx, &subject, Some(&item), &what, result.map(drop)).await?;
+            continue;
+        }
         if merge.local_branch().is_some() {
             if merge.state == MergeState::Merging && stale {
                 let (subject, item) = (format!("merge:{}", merge.id), merge.item.clone());

@@ -2536,6 +2536,38 @@
           "type": "object"
         },
         {
+          "description": "The orchestrator closes a question it asked that nobody needs to\nanswer any more. Never a confirmation or a gate's question.",
+          "properties": {
+            "caller": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AetherAgentId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Aether's out-of-band MCP caller identity, never a tool argument."
+            },
+            "cmd": {
+              "const": "withdraw_question",
+              "type": "string"
+            },
+            "question": {
+              "$ref": "#/$defs/QuestionId"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "question",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "cmd": {
               "const": "list_questions",
@@ -17508,6 +17540,38 @@
             "cmd",
             "question",
             "answer"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The orchestrator closes a question it asked that nobody needs to\nanswer any more. Never a confirmation or a gate's question.",
+          "properties": {
+            "caller": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AetherAgentId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Aether's out-of-band MCP caller identity, never a tool argument."
+            },
+            "cmd": {
+              "const": "withdraw_question",
+              "type": "string"
+            },
+            "question": {
+              "$ref": "#/$defs/QuestionId"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "question",
+            "reason"
           ],
           "type": "object"
         },

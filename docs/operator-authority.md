@@ -203,8 +203,9 @@ the state it was asked against. You answer it yourself:
 - A bare `yes`/`no` works only when exactly one confirmation is
   waiting (an open merge confirmation also makes a bare reply ambiguous), it is the **first** operator message you send in that channel after
   the question, and on GitHub it is in the same thread and from the same
-  login. Any other first message uses up the bare reply; use the numbered form
-  then.
+  login. Any other first message uses up the bare reply on a live confirmation.
+  Use the numbered form then. A later bare `no` in the same channel can dismiss
+  the only matching confirmation once Archon can establish that it is stale.
 - Yes is accepted only if the affected settings are unchanged since the
   question was asked. Otherwise archond refuses and you request again.
 - The record moves waiting → executing → applied (or declined) before and

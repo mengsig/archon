@@ -436,7 +436,7 @@ fn watch_o_r(fake: &archon_aether::fake::FakeAether, allowed: Option<Value>) {
     );
 }
 
-fn github(text: &str, number: u64) -> Value {
+pub(crate) fn github(text: &str, number: u64) -> Value {
     json!({"kind":"external_trigger", "source":"github", "operator":true,
         "payload":{"repository":"o/r", "number":number,"requester":"octocat","operator":true,"text":text}})
 }

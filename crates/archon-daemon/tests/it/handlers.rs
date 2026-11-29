@@ -684,8 +684,19 @@ async fn repositories_are_checked_when_added() {
     );
     let plain = h.dir.path().canonicalize().expect("dir").join("plain");
     std::fs::create_dir_all(&plain).expect("plain dir");
-    let not_git = h.cli(Request::RepoAdd(add(plain, "main"))).await;
-    assert!(not_git.is_err(), "a plain directory is not a repository");
+    let file = plain.join("file");
+    std::fs::write(&file, "").unwrap();
+    for (path, why) in [
+        (plain.clone(), "is not a git repository"),
+        (plain.join("missing"), "repository path"),
+        (file, "is not a directory"),
+    ] {
+        let refused = h.cli(Request::RepoAdd(add(path, "main"))).await;
+        assert!(
+            matches!(&refused, Err(ArchonError::Invalid(message)) if message.contains(why)),
+            "{refused:?}"
+        );
+    }
     let no_base = h
         .cli(Request::RepoAdd(add(h.repo.clone(), "develop")))
         .await;

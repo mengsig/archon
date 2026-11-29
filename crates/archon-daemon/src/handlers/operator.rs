@@ -294,6 +294,50 @@ pub(super) async fn record_chat_answer(
     Ok(Reply::Question(question))
 }
 
+/// The orchestrator's `withdraw_question`: close, unanswered, a question an
+/// orchestrator asked with `ask_operator`. A confirmation or gate is refused.
+pub(super) async fn withdraw_question(
+    ctx: &DaemonContext,
+    id: &QuestionId,
+    reason: &str,
+    caller: Option<&AetherAgentId>,
+) -> Result<Reply, ArchonError> {
+    let reason = checked_text(reason, "a withdrawal reason")?;
+    let orchestrator = supervisor::current_orchestrator(ctx).await?;
+    if caller.is_none_or(|caller| Some(caller) != orchestrator.as_ref()) {
+        return Err(ArchonError::Forbidden(
+            "withdraw_question is the orchestrator's own tool and needs Aether caller metadata (send_caller_meta = true)".into(),
+        ));
+    }
+    let _answering = ctx.answering.lock().await;
+    let asked = ctx.store.lock().await.question(id)?;
+    if !asked.is_open() {
+        return Err(reports::already_closed(&asked));
+    }
+    let own = match &asked.asked_by {
+        Some(asker) => supervisor::is_own_orchestrator(ctx, asker).await?,
+        None => false,
+    };
+    // Confirmations record no asker; checked by kind too, so one never passes.
+    let confirmation = crate::authority::is_confirmation(ctx, id).await?;
+    let (question, closed) = {
+        let mut store = ctx.store.lock().await;
+        let other = other_asker(&mut store, &asked)?;
+        if confirmation || other.is_some() || !own {
+            return Err(ArchonError::Forbidden(format!(
+                "Q{} is not a question you asked with ask_operator: a confirmation, a gate and another's question are not yours to withdraw",
+                asked.number
+            )));
+        }
+        let why = format!("by the orchestrator: {reason}");
+        let closed = store.withdraw_question(id, &why, archon_core::now())?;
+        (store.question(id)?, closed)
+    };
+    assert!(!question.is_open(), "a withdrawn question is closed");
+    feed::publish(ctx, closed.into_iter().collect());
+    Ok(Reply::Question(question))
+}
+
 /// The refusal of a question the caller did not ask; `whose` completes "Q3 …".
 fn only_the_operator_answers(question: &Question, whose: &str) -> ArchonError {
     let number = question.number;

@@ -25,6 +25,11 @@ mod model_evidence;
 mod operator;
 mod repo_watch;
 mod repos;
+pub(crate) use control::{caps_change, resume_in_force};
+pub(crate) use items::autonomy_in_force;
+pub(crate) use learning::{check_correction, check_retry, restore_target, undo_in_force};
+pub(crate) use repos::{check_registration, repo_update_in_force};
+pub(crate) use settings::{overlay, settings_change};
 mod revise;
 mod settings;
 mod stages;
@@ -414,6 +419,7 @@ fn check_named_caller(
         | Request::SubmitVerdict { caller, .. }
         | Request::AskOperator { caller, .. }
         | Request::RecordChatAnswer { caller, .. }
+        | Request::WithdrawQuestion { caller, .. }
         | Request::RequestAuthority { caller, .. } => caller.as_ref(),
         _ => None,
     };
@@ -839,6 +845,11 @@ async fn handle_operator(ctx: &DaemonContext, request: Request) -> Result<Reply,
             answer,
             caller,
         } => operator::record_chat_answer(ctx, &question, &answer, caller.as_ref()).await,
+        Request::WithdrawQuestion {
+            question,
+            reason,
+            caller,
+        } => operator::withdraw_question(ctx, &question, &reason, caller.as_ref()).await,
         Request::ListQuestions { open_only } => operator::questions(ctx, open_only).await,
         Request::FeedHistory {
             before,

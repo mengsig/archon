@@ -16,7 +16,8 @@ use archon_core::protocol::{
 };
 use archon_core::queue::{Caps, PauseState};
 use archon_core::run::StageState;
-use archon_queue::store::keys;
+use archon_core::settings::OperatorSettings;
+use archon_queue::{Store, store::keys};
 
 use crate::context::DaemonContext;
 use crate::resolve::{self, RepoEnv};
@@ -430,6 +431,15 @@ pub(super) async fn orchestrator_restart(ctx: &DaemonContext) -> Result<Reply, A
 /// `SetCaps`: persisted in the global settings overlay, so it outlives a
 /// restart; `archon settings reset` returns to `[limits]`.
 pub(super) async fn set_caps(ctx: &DaemonContext, caps: Caps) -> Result<Reply, ArchonError> {
+    let (_, after) = caps_change(ctx, &caps).await?;
+    crate::settings::write(ctx, None, after).await?;
+    Ok(Reply::Ok)
+}
+
+pub(crate) async fn caps_change(
+    ctx: &DaemonContext,
+    caps: &Caps,
+) -> Result<(OperatorSettings, OperatorSettings), ArchonError> {
     let budgets = [
         ("budget_usd_total", caps.budget_usd_total),
         ("budget_usd_daily", caps.budget_usd_daily),
@@ -447,10 +457,10 @@ pub(super) async fn set_caps(ctx: &DaemonContext, caps: Caps) -> Result<Reply, A
             "max_per_pipeline has an empty name {name:?}"
         )));
     }
-    let mut global = crate::settings::read(ctx, None).await?;
-    global.set_caps(&caps);
-    crate::settings::write(ctx, None, global).await?;
-    Ok(Reply::Ok)
+    let before = crate::settings::read(ctx, None).await?;
+    let mut after = before.clone();
+    after.set_caps(caps);
+    Ok((before, after))
 }
 
 /// The catalog, or only `pipeline` in it when one is named.
@@ -506,31 +516,15 @@ pub(super) async fn pause(
     paused: bool,
 ) -> Result<Reply, ArchonError> {
     let hard_pause = matches!(target, PauseTarget::Global { hard: true }) && paused;
-    if let PauseTarget::Pipeline { name } = &target {
-        // A pipeline removed since it was paused must still be resumable.
-        let paused_now = ctx
-            .store
-            .lock()
-            .await
-            .pause_state()?
-            .pipelines
-            .contains(name);
-        if paused || !paused_now {
-            check_pipeline_known(ctx, name).await?;
-        }
-    }
+    check_pause_target(ctx, &target, paused).await?;
     let release = {
         let mut store = ctx.store.lock().await;
-        let was_hard = store.kv_get(HARD_PAUSE_KEY)?.is_some_and(|v| v == "1");
-        let global = matches!(target, PauseTarget::Global { .. });
-        let release = global && !paused && was_hard;
+        let (_, state, release) = pause_change(&store, &target, paused)?;
         if release && matches!(client, ClientKind::ArchonMcp | ClientKind::ArchonWeb) {
             return Err(ArchonError::Forbidden(
                 "the operator's hard pause is lifted only from the archon CLI".into(),
             ));
         }
-        let mut state = store.pause_state()?;
-        apply_pause(&store, &mut state, &target, paused)?;
         store.set_pause_state(&state)?;
         if hard_pause && paused {
             store.kv_set(HARD_PAUSE_KEY, "1")?;
@@ -546,6 +540,50 @@ pub(super) async fn pause(
         pause_stage_agents(ctx, paused).await?;
     }
     Ok(Reply::Ok)
+}
+
+pub(crate) async fn resume_in_force(
+    ctx: &DaemonContext,
+    target: &PauseTarget,
+) -> Result<bool, ArchonError> {
+    check_pause_target(ctx, target, false).await?;
+    let (before, after, releases_agents) = pause_change(&*ctx.store.lock().await, target, false)?;
+    Ok(before == after && !releases_agents)
+}
+
+async fn check_pause_target(
+    ctx: &DaemonContext,
+    target: &PauseTarget,
+    paused: bool,
+) -> Result<(), ArchonError> {
+    if let PauseTarget::Pipeline { name } = target {
+        // A pipeline removed since it was paused must still be resumable.
+        let paused_now = ctx
+            .store
+            .lock()
+            .await
+            .pause_state()?
+            .pipelines
+            .contains(name);
+        if paused || !paused_now {
+            check_pipeline_known(ctx, name).await?;
+        }
+    }
+    Ok(())
+}
+
+fn pause_change(
+    store: &Store,
+    target: &PauseTarget,
+    paused: bool,
+) -> Result<(PauseState, PauseState, bool), ArchonError> {
+    let release = matches!(target, PauseTarget::Global { .. })
+        && !paused
+        && store.kv_get(HARD_PAUSE_KEY)?.is_some_and(|v| v == "1");
+    let before = store.pause_state()?;
+    let mut after = before.clone();
+    apply_pause(store, &mut after, target, paused)?;
+    Ok((before, after, release))
 }
 
 /// Built-in, user and every registered repository's pipelines count,

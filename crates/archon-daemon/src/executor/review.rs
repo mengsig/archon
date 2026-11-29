@@ -13,6 +13,9 @@ mod record;
 mod restate;
 mod rounds;
 
+use std::collections::BTreeSet;
+use std::future::Future;
+
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
@@ -27,11 +30,12 @@ use archon_queue::RunReview;
 
 use super::recover;
 use crate::context::DaemonContext;
+use crate::worktree;
 use crate::worktree::shadow::Shadow;
 use crate::worktree::stack::{self, is_commit_id};
 use coverage::{Base, Held, History, Verdicts};
 pub(super) use handoff::FindingsFile;
-use record::RecordedIds;
+use record::{RecordedIds, Report, same_run_blockers};
 pub(super) use record::{attach as attach_rounds, prior_handoff};
 pub(super) use restate::reviewer_unreadable;
 pub(super) use rounds::{
@@ -79,6 +83,8 @@ type Read = (String, Verdict);
 struct Carried {
     reads: Vec<Read>,
     reviewers: Vec<Reviewer>,
+    /// An earlier recorded fail could not be read, so nothing is carried.
+    lost: bool,
 }
 
 /// What checking the verdicts against the branch came to.
@@ -206,7 +212,8 @@ async fn reviewers(
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
     // With earlier runs' reads on record, a delta reviewer may be all this run names.
     let owed_named = if carried.reads.is_empty() { owed } else { 1 };
-    let chosen = match choose(ctx, (lead, &recorded), &beneath, named, owed_named).await? {
+    let attempt = (stage, beneath.as_slice(), &recorded);
+    let chosen = match choose(ctx, (lead, attempt), &beneath, named, owed_named).await? {
         Ok(chosen) => chosen,
         Err(refused) => return Ok(Err(refused)),
     };
@@ -330,7 +337,7 @@ async fn earlier_reads(
         Ok(earlier) => earlier,
         Err(why) => return Ok(Err(why)),
     };
-    earlier_verdicts(ctx, &earlier, recorded).await
+    earlier_verdicts(ctx, &earlier, (stage, beneath, recorded)).await
 }
 
 /// The verdicts of the `reviewer` children of this stage's leads in the item's earlier runs on
@@ -361,31 +368,9 @@ async fn carried_reads(
                 continue;
             }
         };
-        let attempts = recorded_by(ctx, &stages, (earlier, &beneath)).await?;
-        let unread = RecordedIds::default();
-        let children = beneath.iter().filter(|d| d.parent == *earlier);
-        let (reviewers, others): (Vec<&Descendant>, Vec<&Descendant>) =
-            children.partition(|d| d.role.eq_ignore_ascii_case(REVIEWER_ROLE));
-        not_reviewers.extend(others.iter().map(|d| d.agent.to_string()));
-        let done = reviewers
-            .into_iter()
-            .filter(|d| d.state == DescendantState::Completed && d.task.is_some());
-        for child in done {
-            // What cannot be read carries nothing: the run needs its own review instead.
-            let recorded = RecordedIds::reading(&attempts, child.agent.as_str()).unwrap_or(&unread);
-            let read = result_of(ctx, child).await?;
-            let verdict = match read.and_then(|o| verdict_in(o, &child.agent, recorded)) {
-                Ok(verdict) => verdict,
-                Err(why) => {
-                    tracing::warn!(agent = %child.agent, %why, "an earlier run's review is not carried");
-                    continue;
-                }
-            };
-            carried.reads.push((child.agent.to_string(), verdict));
-            carried
-                .reviewers
-                .push(attributed_reviewer(ctx, child).await?);
-        }
+        let lead = (earlier, beneath.as_slice());
+        let others = carry_lead(ctx, (run, &stages), lead, &mut carried).await?;
+        not_reviewers.extend(others);
     }
     assert_eq!(
         carried.reads.len(),
@@ -394,12 +379,126 @@ async fn carried_reads(
     );
     if let Some(lost) = lost_fail(ctx, &stages, &carried.reads, &not_reviewers).await? {
         tracing::warn!(stage = %stage.id, reviewer = %lost, "an earlier run's recorded fail is no longer readable, so nothing is carried");
-        return Ok(Carried::default());
+        return Ok(Carried {
+            lost: true,
+            ..Carried::default()
+        });
     }
     if !carried.reads.is_empty() {
         tracing::info!(stage = %stage.id, reads = carried.reads.len(), "carrying earlier runs' reviews");
     }
     Ok(carried)
+}
+
+/// Adds the completed reviews of the `earlier` lead's reviewers to `carried`, oldest first,
+/// and returns its listed children of other roles.
+async fn carry_lead(
+    ctx: &DaemonContext,
+    (run, stages): (&PipelineRun, &[StageRun]),
+    (earlier, beneath): (&AetherAgentId, &[Descendant]),
+    carried: &mut Carried,
+) -> Result<Vec<String>, ArchonError> {
+    assert!(
+        stages
+            .iter()
+            .any(|s| s.aether_agent.as_ref() == Some(earlier)),
+        "an earlier lead ran an earlier attempt"
+    );
+    let attempts = recorded_by(ctx, stages, (earlier, beneath)).await?;
+    let led = stages
+        .iter()
+        .filter(|s| s.aether_agent.as_ref() == Some(earlier));
+    let records = CarriedRecords {
+        led: led.collect(),
+        attempts,
+        in_order: led_in_order(stages),
+    };
+    let children = beneath.iter().filter(|d| d.parent == *earlier);
+    let (reviewers, others): (Vec<&Descendant>, Vec<&Descendant>) =
+        children.partition(|d| d.role.eq_ignore_ascii_case(REVIEWER_ROLE));
+    let done = reviewers
+        .into_iter()
+        .filter(|d| d.state == DescendantState::Completed && d.task.is_some());
+    for child in done {
+        // What cannot be read carries nothing: the run needs its own review instead.
+        // Boxed: unboxed, the daemon's future overflows the compiler's query depth.
+        let read = Box::pin(carried_read(ctx, run, child, &records, &carried.reads)).await?;
+        let verdict = match read {
+            Ok(verdict) => verdict,
+            Err(why) => {
+                tracing::warn!(agent = %child.agent, %why, "an earlier run's review is not carried");
+                continue;
+            }
+        };
+        carried.reads.push((child.agent.to_string(), verdict));
+        carried
+            .reviewers
+            .push(attributed_reviewer(ctx, child).await?);
+    }
+    Ok(others.iter().map(|d| d.agent.to_string()).collect())
+}
+
+/// What an earlier lead's results are read beside: the attempts it ran, oldest
+/// first, the finding IDs recorded for each, and whether leads ran [in order](led_in_order).
+struct CarriedRecords<'a> {
+    led: Vec<&'a StageRun>,
+    attempts: Vec<RecordedIds>,
+    in_order: bool,
+}
+
+/// An earlier run's reviewer `child`, read as the attempt that read it did, its blockers
+/// judged against the reads carried `before` it alone, so no reading re-enters this one.
+async fn carried_read(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    child: &Descendant,
+    records: &CarriedRecords<'_>,
+    before: &[Read],
+) -> Result<Result<Verdict, String>, ArchonError> {
+    let CarriedRecords {
+        led,
+        attempts,
+        in_order,
+    } = records;
+    assert_eq!(led.len(), attempts.len(), "one record per attempt led");
+    assert!(
+        before
+            .iter()
+            .all(|(agent, _)| agent != child.agent.as_str()),
+        "a carried reviewer is read once"
+    );
+    let outcome = match result_of(ctx, child).await? {
+        Ok(outcome) => outcome,
+        Err(why) => return Ok(Err(why)),
+    };
+    let unread = RecordedIds::default();
+    let recorded = RecordedIds::reading(attempts, child.agent.as_str());
+    // A result no tallied attempt read, or of leads out of order, settles nothing.
+    let read_in = recorded.filter(|_| *in_order).and_then(|recorded| {
+        let mut ran = led.iter().zip(attempts);
+        ran.find_map(|(stage, ids)| std::ptr::eq(ids, recorded).then_some(*stage))
+    });
+    let open = async {
+        Ok(match read_in {
+            Some(stage) => open_ids(ctx, (run, stage), Vec::new(), before).await,
+            None => BTreeSet::new(),
+        })
+    };
+    read_settling(outcome, (&child.agent, recorded.unwrap_or(&unread)), open).await
+}
+
+/// Whether each lead's attempts in `stages` run unbroken, so that walking lead by lead walks
+/// their reviews oldest first. If not, no carried result settles a blocker.
+fn led_in_order(stages: &[StageRun]) -> bool {
+    let mut leads: Vec<&AetherAgentId> = stages
+        .iter()
+        .filter_map(|s| s.aether_agent.as_ref())
+        .collect();
+    leads.dedup();
+    leads
+        .iter()
+        .enumerate()
+        .all(|(at, lead)| !leads[..at].contains(lead))
 }
 
 /// The finding IDs recorded for each of the attempts in `stages` that `lead`,
@@ -534,7 +633,8 @@ async fn left_out_fails(
                 )));
             }
         };
-        match verdict_in(outcome, &child.agent, recorded) {
+        // Read for its fail alone, which no settled blocker changes.
+        match verdict_in(&outcome, &child.agent, recorded, &BTreeSet::new()) {
             Ok(verdict) if !verdict.pass => reads.push((agent, verdict)),
             Ok(_) => {}
             Err(why) => tracing::debug!(%agent, %why, "a child with no verdict reviewed nothing"),
@@ -646,7 +746,7 @@ async fn attributed_reviewer(
 /// children with a readable verdict, or why none can be taken.
 async fn choose<'a>(
     ctx: &DaemonContext,
-    (lead, recorded): (&AetherAgentId, &RecordedIds),
+    (lead, attempt): (&AetherAgentId, Attempt<'_>),
     beneath: &'a [Descendant],
     named: &[String],
     owed: u32,
@@ -661,7 +761,7 @@ async fn choose<'a>(
             Ok(picked) => picked,
             Err(refused) => return Ok(Err(refused)),
         };
-        let read = verdicts_of(ctx, &picked, recorded).await?;
+        let read = verdicts_of(ctx, &picked, attempt).await?;
         return Ok(read.map_err(Refusal::work).map(|verdicts| Chosen {
             picked,
             verdicts,
@@ -672,7 +772,7 @@ async fn choose<'a>(
         "{unknown} is none of the lead's agents and matches none uniquely: used its completed reviewers with a verdict"
     ));
     // The completed reviewers already stand in for the id: what refuses them is no rewrite's.
-    let fallback = completed_readers(ctx, (lead, recorded), beneath, owed, unknown).await?;
+    let fallback = completed_readers(ctx, (lead, attempt), beneath, owed, unknown).await?;
     let fallback = fallback.map_err(Refusal::work);
     Ok(fallback.map(|(picked, verdicts)| Chosen {
         picked,
@@ -685,7 +785,7 @@ async fn choose<'a>(
 /// or why they cannot stand for the review: one still running may yet fail the head.
 async fn completed_readers<'a>(
     ctx: &DaemonContext,
-    (lead, recorded): (&AetherAgentId, &RecordedIds),
+    (lead, attempt): (&AetherAgentId, Attempt<'_>),
     beneath: &'a [Descendant],
     owed: u32,
     unknown: &str,
@@ -707,7 +807,7 @@ async fn completed_readers<'a>(
         .copied()
         .filter(|d| d.state == DescendantState::Completed && d.task.is_some())
         .collect();
-    let reads = match earlier_verdicts(ctx, &done, recorded).await? {
+    let reads = match earlier_verdicts(ctx, &done, attempt).await? {
         Ok(reads) => reads,
         Err(why) => return Ok(Err(why)),
     };
@@ -805,16 +905,26 @@ fn edit_distance(a: &str, b: &str, max: usize) -> Option<usize> {
     (distance <= max).then_some(distance)
 }
 
+/// What one live attempt's reviewer results are read beside: its stage,
+/// its lead's descendants and the finding IDs recorded for them.
+type Attempt<'a> = (&'a StageRun, &'a [Descendant], &'a RecordedIds);
+
 /// The verdict of each `picked` reviewer, in order, or why one is none.
 async fn verdicts_of(
     ctx: &DaemonContext,
     picked: &[&Descendant],
-    recorded: &RecordedIds,
+    (stage, beneath, recorded): Attempt<'_>,
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(picked.len());
     for child in picked {
-        let read = result_of(ctx, child).await?;
-        match read.and_then(|o| verdict_in(o, &child.agent, recorded)) {
+        let read = match result_of(ctx, child).await? {
+            Ok(outcome) => {
+                let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
+                read_settling(outcome, (&child.agent, recorded), open).await?
+            }
+            Err(why) => Err(why),
+        };
+        match read {
             Ok(verdict) => verdicts.push((child.agent.to_string(), verdict)),
             Err(why) => return Ok(Err(format!("reviewer {} {why}", child.agent))),
         }
@@ -833,7 +943,7 @@ async fn verdicts_of(
 async fn earlier_verdicts(
     ctx: &DaemonContext,
     earlier: &[&Descendant],
-    recorded: &RecordedIds,
+    (stage, beneath, recorded): Attempt<'_>,
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
@@ -842,7 +952,8 @@ async fn earlier_verdicts(
             Ok(outcome) => outcome,
             Err(why) => return Ok(Err(format!("earlier reviewer {} {why}", child.agent))),
         };
-        match verdict_in(outcome, &child.agent, recorded) {
+        let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
+        match read_settling(outcome, (&child.agent, recorded), open).await? {
             Ok(verdict) => verdicts.push((child.agent.to_string(), verdict)),
             Err(why) => {
                 tracing::debug!(agent = %child.agent, %why, "an earlier reviewer anchors nothing")
@@ -987,11 +1098,13 @@ async fn result_of(
 }
 
 /// The verdict `reviewer`'s task `outcome` returned, or what keeps it from
-/// being one; it re-reviews only by answering IDs `recorded` for others.
+/// being one; it re-reviews only by answering IDs `recorded` for others, and
+/// settles its prose's blocker mentions only by resolving every ID in `open`.
 fn verdict_in(
-    outcome: StageOutcome,
+    outcome: &StageOutcome,
     reviewer: &AetherAgentId,
     recorded: &RecordedIds,
+    open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
     match outcome {
         StageOutcome::Completed {
@@ -999,10 +1112,150 @@ fn verdict_in(
             structured,
         } => {
             let earlier = recorded.for_reviewer(reviewer.as_str());
-            Verdict::read_result(&summary, structured.as_ref(), &earlier)
+            Verdict::read_result_settling(summary, structured.as_ref(), &earlier, open)
         }
         _ => Err("did not complete its task".into()),
     }
+}
+
+/// The verdict `reviewer`'s `outcome` returned. Only a pass that could settle blockers and is
+/// refused without them awaits `open`, the IDs it must resolve, and is read beside them.
+async fn read_settling(
+    outcome: StageOutcome,
+    (reviewer, recorded): (&AetherAgentId, &RecordedIds),
+    open: impl Future<Output = Result<BTreeSet<String>, ArchonError>>,
+) -> Result<Result<Verdict, String>, ArchonError> {
+    let unsettled = verdict_in(&outcome, reviewer, recorded, &BTreeSet::new());
+    let could = matches!(
+        &outcome,
+        StageOutcome::Completed { structured: Some(data), .. } if review::could_settle(data)
+    );
+    if unsettled.is_ok() || !could {
+        return Ok(unsettled);
+    }
+    Ok(verdict_in(
+        &outcome,
+        reviewer,
+        recorded,
+        &Box::pin(open).await?,
+    ))
+}
+
+/// The IDs `reviewer` of the live attempt `stage` must resolve, from the attempt's `reports`
+/// (the stored tally's when not in hand) of reviewers before it and the carried reads.
+async fn open_before_reviewer(
+    ctx: &DaemonContext,
+    (stage, beneath): (&StageRun, &[Descendant]),
+    reviewer: &AetherAgentId,
+    reports: Option<&[Report]>,
+) -> Result<BTreeSet<String>, ArchonError> {
+    let lead = stage
+        .aether_agent
+        .as_ref()
+        .expect("a reviewed stage has its lead");
+    assert_ne!(reviewer, lead, "a lead is not its own reviewer");
+    let read = async {
+        let run = ctx.store.lock().await.run(&stage.run)?;
+        let stored = match reports {
+            Some(_) => None,
+            None => Some(rounds::load_from(&*ctx.store.lock().await, &stage.id)?),
+        };
+        // Boxed: inline, a debug build's review futures overflow a thread's stack.
+        let carried = Box::pin(carried_reads(ctx, &run, stage, lead)).await?;
+        Ok::<_, ArchonError>((run, stored, carried))
+    };
+    let (run, stored, carried) = match read.await {
+        Ok(read) => read,
+        Err(error) if transient(&error) => return Err(error),
+        Err(error) => {
+            tracing::warn!(%reviewer, %error, "review record unreadable: no blocker mention is settled");
+            return Ok(BTreeSet::new());
+        }
+    };
+    let reports = reports.or(stored.as_ref().map(|tally| tally.reports.as_slice()));
+    let reports = reports.expect("reports in hand or stored");
+    let Some(attempt) = reads_before(reports, beneath, reviewer.as_str()) else {
+        tracing::warn!(%reviewer, "a report keeps no verdict: no blocker mention is settled");
+        return Ok(BTreeSet::new());
+    };
+    if carried.lost {
+        return Ok(BTreeSet::new());
+    }
+    Ok(Box::pin(open_ids(ctx, (&run, stage), attempt, &carried.reads)).await)
+}
+
+/// The reads of the `reports` by reviewers created before `reviewer`, or whose order Aether
+/// no longer tells, which asks more of it; `None` when one keeps no verdict.
+fn reads_before(reports: &[Report], beneath: &[Descendant], reviewer: &str) -> Option<Vec<Read>> {
+    assert!(!reviewer.is_empty(), "a reviewer names its agent");
+    let place = |agent: &str| beneath.iter().position(|d| d.agent.as_str() == agent);
+    let own = place(reviewer);
+    let before = reports.iter().filter(|report| {
+        report.agent != reviewer
+            && match (place(&report.agent), own) {
+                (Some(at), Some(own)) => at < own,
+                _ => true,
+            }
+    });
+    let reads: Option<Vec<Read>> = before
+        .map(|report| Some((report.agent.clone(), report.verdict()?)))
+        .collect();
+    assert!(
+        reads.iter().flatten().all(|(agent, _)| agent != reviewer),
+        "a reviewer's own report is never earlier"
+    );
+    reads
+}
+
+/// The one set a result read in `stage` must resolve: the gate's open list over the `attempt`
+/// and `carried` reads, and the blockers `stage` was handed by its run's earlier attempts.
+/// Empty, settling nothing, when either is unreadable or its open state cannot be told.
+async fn open_ids(
+    ctx: &DaemonContext,
+    (run, stage): (&PipelineRun, &StageRun),
+    attempt: Vec<Read>,
+    carried: &[Read],
+) -> BTreeSet<String> {
+    assert!(
+        attempt.is_empty() || stage.run == run.id,
+        "only the live run's attempt has reads of its own"
+    );
+    let union = async {
+        let handed_on = same_run_blockers(&*ctx.store.lock().await, stage)?;
+        if !holds_fail_commits(run, attempt.iter().chain(carried))? {
+            return Ok(Err("a failed read names a commit not held".to_owned()));
+        }
+        let open = open_list(ctx, run, attempt, carried.to_vec()).await?;
+        Ok::<_, ArchonError>(open.map(|open| {
+            let gate = open.into_iter().map(|blocker| blocker.id);
+            gate.chain(handed_on).collect::<BTreeSet<String>>()
+        }))
+    };
+    let why = match union.await {
+        Ok(Ok(ids)) => return ids,
+        Ok(Err(why)) => why,
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(stage = %stage.id, %why, "open blockers unknown: no blocker mention is settled");
+    BTreeSet::new()
+}
+
+/// Whether the workspace holds every commit a blocking fail among `reads` names: the gate's
+/// list drops a read it cannot place, whose blockers would then go unasked.
+fn holds_fail_commits<'a>(
+    run: &PipelineRun,
+    reads: impl Iterator<Item = &'a Read>,
+) -> Result<bool, ArchonError> {
+    let blocking = reads.filter(|(_, v)| !v.pass && !v.blocking_findings.is_empty());
+    for (agent, verdict) in blocking {
+        assert!(!verdict.head.is_empty(), "{agent}'s verdict names a head");
+        for commit in std::iter::once(&verdict.head).chain(&verdict.base) {
+            if worktree::commit_id(&run.workspace, commit)?.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the named `verdicts`, beside the `left_out` fails, hold for the branch holding any
@@ -1079,14 +1332,25 @@ async fn note_blockers(
     assert!(!reports.is_empty(), "a note follows a read verdict");
     let run = ctx.store.lock().await.run(&stage.run)?;
     let carried = carried_reads(ctx, &run, stage, lead).await?.reads;
-    let resolved = match resolved_base(ctx, &run).await? {
-        Ok(resolved) => resolved,
-        Err(why) => return Ok(Err(why)),
-    };
     let attempt: Vec<Read> = reports
         .iter()
         .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
         .collect();
+    open_list(ctx, &run, attempt, carried).await
+}
+
+/// The gate's open blockers over `attempt` and `carried` reads of `run`; it reads no
+/// reviewer result, so reading one may ask it. `Err` says why they cannot be told.
+async fn open_list(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    attempt: Vec<Read>,
+    carried: Vec<Read>,
+) -> Result<Result<Vec<coverage::OpenBlocker>, String>, ArchonError> {
+    let resolved = match resolved_base(ctx, run).await? {
+        Ok(resolved) => resolved,
+        Err(why) => return Ok(Err(why)),
+    };
     let workspace = run.workspace.clone();
     let open = tokio::task::spawn_blocking(move || {
         let base = Base {
@@ -1557,5 +1821,33 @@ mod tests {
             "{running}"
         );
         assert!(running.contains("or cancel it"), "{running}");
+    }
+
+    /// A reviewer's blockers are asked of the reads before it, never its own or a later one's.
+    #[test]
+    fn a_reviewer_is_judged_after_the_reviewers_created_before_it() {
+        let beneath = ["agt_r1", "agt_r2", "agt_r3"]
+            .map(|id| child(id, "agt_lead", DescendantState::Completed));
+        let report = |agent: &str, pass| record::Report {
+            agent: agent.into(),
+            model: "a/review".into(),
+            pass,
+            head: Some("abcdef1234567".into()),
+            base: None,
+            finding_count: Some(0),
+            findings: Vec::new(),
+            resolved_findings: Vec::new(),
+        };
+        let reports = ["agt_r1", "agt_r2", "agt_r3", "agt_gone"].map(|a| report(a, Some(true)));
+        let before = |reviewer: &str| -> Vec<String> {
+            let reads = reads_before(&reports, &beneath, reviewer).unwrap();
+            reads.into_iter().map(|(agent, _)| agent).collect()
+        };
+        assert_eq!(before("agt_r1"), ["agt_gone"]);
+        assert_eq!(before("agt_r3"), ["agt_r1", "agt_r2", "agt_gone"]);
+        // One Aether no longer lists may follow any of them: every other report counts.
+        assert_eq!(before("agt_gone"), ["agt_r1", "agt_r2", "agt_r3"]);
+        let unread = [report("agt_r1", None)];
+        assert!(reads_before(&unread, &beneath, "agt_r2").is_none());
     }
 }

@@ -47,8 +47,21 @@
   the lead waits), so a lead at the cap gets the instructions or its stage
   stops with `ESCALATE:`. A stop saved but never issued is now issued, and a
   stage at the cap, or possibly at it, whose review cannot be counted or
-  handed over for 30 minutes ends with the error. While `Review-Fix` trailers are missing the lead is told which IDs
-  still lack one and after which head, and told again whenever that changes.
+  handed over for 30 minutes ends with the error. While `Review-Fix` trailers
+  are missing the lead is told which IDs still lack one and after which head,
+  and told again whenever that changes.
+- A re-review whose structured result settles every open blocker is read as
+  a pass even when its prose names them (`Verdict: PASS. The blocker was
+  fixed.`), not refused as a disputed pass. It settles them when its
+  `verdict` is `pass`, it lists no finding but `"blocking": false` ones, and
+  its `resolved_findings` names every blocking finding ID open before it on
+  the gate's own list or handed on by an earlier attempt of the same run;
+  unknown IDs count for nothing. A review carried from an earlier run is read
+  the same way, in order. Only the words `blocker`,
+  `blockers` and `blocking` stop disputing it: every other check of the prose
+  reads as before (`(risk high)`, `No open issues were investigated`, a
+  `FAIL` line). With no open blocker, or a record or branch that cannot be
+  read, the prose is read as before.
 - Strict review no longer runs a stage out of time with successive fix
   rounds. A re-review reads a missing or weak test it finds anew
   (`"category": "test-gap"`) as a follow-up, and a re-review fail with no

@@ -1356,7 +1356,7 @@ const SUBMIT_VERDICT_RULE: &str = "\
 that submission is final. Then finish with what you last submitted.\n";
 
 /// Corrections a malformed record gets at one head before its stage fails, as
-/// [`SUBMIT_RECORDS_RULE`] tells it.
+/// `SUBMIT_RECORDS_RULE` tells it.
 pub const RECORD_CORRECTIONS: u32 = 2;
 
 const SUBMIT_RECORDS_RULE: &str = "\

@@ -8,9 +8,10 @@ for the trial lifecycle.
 
 Bench runners and bench authors use a local suite checkout outside every
 Archon product worktree. Replace `/path/to/bench-tasks` in the examples with
-the local task directory. Pass it with `--tasks` before the subcommand. The directory must contain one subdirectory per task, each
-with a `task.toml`, fixtures and a grader. `list`, `verify`, `run` and
-`smoke` require this path. `report` works from saved results, and
+the local task directory. Pass it with `--tasks` before the subcommand.
+The directory must contain one subdirectory per task, each with a
+`task.toml`, fixtures and a grader. `list`, `verify`, `run` and `smoke`
+require this path. `report` works from saved results, and
 [`swe`](SWE.md) uses Aether's own suite.
 
 ```sh

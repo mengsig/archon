@@ -227,7 +227,7 @@ async fn no_evidence_and_a_missing_summary_are_said() {
 }
 
 #[tokio::test]
-async fn an_oversized_existing_body_keeps_evidence_and_saves_the_full_text_in_the_summary() {
+async fn a_body_someone_else_filled_fails_delivery_and_stays_as_written() {
     let (h, gh, _) = delivering().await;
     let item = h
         .enqueue_in("direct", "fit the body", ModelPlan::default())
@@ -235,26 +235,17 @@ async fn an_oversized_existing_body_keeps_evidence_and_saves_the_full_text_in_th
         .unwrap();
     h.dispatch().await;
     let stage = h.running().await.remove(0);
-    let evidence = json!([{"kind": "table", "caption": "Behaviour", "columns": ["before", "after"],
-        "rows": [["missing sections", "visible evidence"]]}]);
-    let outcome = shipped_by(&h, &stage, "Changed it", record_extra(evidence)).await;
+    let outcome = shipped_by(&h, &stage, "Changed it", json!({})).await;
     let branch = h.run(&item.id).await.branch;
     gh.open(&branch, "main");
-    let detail = format!(
-        "## Technical detail\n\n{}\nFull text ends here.",
-        "x".repeat(60_000)
-    );
-    gh.label_pr(7, &[], &detail);
+    let written = format!("## Technical detail\n\n{}", "x".repeat(60_000));
+    gh.label_pr(7, &[], &written);
     h.settle_running(|_| outcome.clone()).await;
     h.dispatch().await;
 
-    let said = summary(&h, &item).await;
-    let (_, body) = gh.pr_labels(7);
-    assert!(body.chars().count() <= 60_000);
-    assert!(body.starts_with("<!-- archon-summary -->\nRisk level: medium"));
-    assert!(body.contains("| missing sections | visible evidence |"));
-    assert!(body.contains("(truncated:") && body.contains("full text in the run summary)"));
-    assert!(!body.contains("Full text ends here."));
-    assert!(said.contains(&detail), "the omitted text is recoverable");
-    assert!(!said.contains("sections could not be written"));
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the delivery fails");
+    };
+    assert!(error.contains("leaves no room"), "{error}");
+    assert_eq!(gh.pr_labels(7).1, written, "their text is not cut");
 }

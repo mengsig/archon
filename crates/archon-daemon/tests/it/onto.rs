@@ -681,7 +681,8 @@ async fn assert_human_risk_label_stays(label: &str) {
     let before =
         "<!-- archon-risk -->\n## Risk: medium\nold\n<!-- /archon-risk -->\n\nThe owner's text.";
     let labels = json!([{"name": "bug"}, {"name": label}]);
-    let shown = json!({"labels": labels, "body": before});
+    let shown = json!({"labels": labels, "body": before,
+        "autoMergeRequest": {"mergeMethod": "SQUASH"}});
     gh.show(100, &head, shown);
     gh.follow_origin(&origin_of(&h));
     let item = enqueue_direct_onto(&h, "a small fix onto 100").await;
@@ -710,6 +711,10 @@ async fn assert_human_risk_label_stays(label: &str) {
         "{calls}"
     );
     let pr = gh.pull_request(100);
+    assert!(
+        !pr["autoMergeRequest"].is_null(),
+        "a person's auto-merge stays"
+    );
     assert_eq!(pr["labels"], labels);
     let body = pr["body"].as_str().unwrap();
     let summary = "<!-- archon-summary -->\nRisk level: high\n\n## What changed\n\n\
@@ -776,6 +781,8 @@ async fn an_onto_high_then_low_delivery_keeps_both_reports_and_blocks_auto_merge
     );
     let origin = origin_of(&h);
     gh.follow_origin(&origin);
+    let armed = "ship_armed:https://github.com/o/r/pull/100";
+    h.ctx.store.lock().await.kv_set(armed, "medium").unwrap();
 
     let high = enqueue_direct_onto(&h, "change authorization").await;
     h.dispatch().await;
@@ -785,6 +792,11 @@ async fn an_onto_high_then_low_delivery_keeps_both_reports_and_blocks_auto_merge
     .await;
     assert_shipped_high(&h, &high).await;
     assert_high_metadata(&gh);
+    let QueueState::Succeeded { summary, .. } = h.state(&high.id).await else {
+        panic!("the item ships");
+    };
+    assert!(summary.contains("auto-merge was turned off"), "{summary}");
+    assert_eq!(h.kv(armed).await, None);
     let first_head = pushed(&origin, "feature").expect("the PR head");
     assert_ne!(first_head, head);
 
@@ -1035,8 +1047,7 @@ async fn deliver_while_body_edit_is_paused(
     let second_head = report["commit"].as_str().unwrap().to_owned();
     assert_ne!(second_head, first_head);
     let metadata_reads = gh.calls().matches("--json labels,body").count();
-    let finishing = settle_item(h, &second, |_| report);
-    tokio::pin!(finishing);
+    let mut finishing = Box::pin(settle_item(h, &second, |_| report));
     tokio::select! {
         () = &mut finishing => panic!("the second delivery finished while the first edit was paused"),
         () = async {
@@ -1255,10 +1266,11 @@ async fn enqueue_direct_onto(h: &Harness, title: &str) -> QueueItem {
     let mut asked = request(title, Some(OntoTarget::Pr(100)), &[]);
     asked.pipeline = Some("direct".into());
     asked.model_plan = archon_core::model::ModelPlan::default().into();
-    let Reply::Item(item) = h.cli(Request::Enqueue(asked)).await.unwrap() else {
-        panic!("enqueue replied no item");
-    };
-    item
+    match h.cli(Request::Enqueue(asked)).await.unwrap() {
+        Reply::Item(item) => item,
+        Reply::EnqueueAdvised { item, .. } => *item,
+        other => panic!("enqueue replied {other:?}"),
+    }
 }
 
 /// The running stage of `item`'s last run completes with the record of

@@ -14,6 +14,7 @@ use serde::Deserialize;
 
 use super::super::gh;
 use super::evidence::{self, Source};
+use super::merge_risk;
 use super::risk_history::History;
 use crate::context::DaemonContext;
 
@@ -92,13 +93,23 @@ pub(super) async fn read(
     serde_json::from_str(&shown).map_err(|e| unreadable(&e.to_string()))
 }
 
-/// Check the existing report before advancing its branch under the pull request lock.
-pub(super) async fn before_push(
+/// What a pull request carried, and lost, before its branch was advanced.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Prior {
+    level: Option<RiskLevel>,
+    auto_merge_withdrawn: bool,
+    /// This delivery opened it, so its text may be cut to fit.
+    opened: bool,
+}
+
+/// Check the existing report under the pull request lock, before an onto
+/// delivery advances its branch or any delivery changes its metadata.
+pub(super) async fn check_existing(
     ctx: &DaemonContext,
     repo: &Repo,
     url: &str,
     labelling: &Labelling<'_>,
-) -> Result<Option<RiskLevel>, ArchonError> {
+) -> Result<Prior, ArchonError> {
     let shown = read(ctx, repo, url).await?;
     let history = History::read(&shown.body).map_err(ArchonError::Invalid)?;
     let before = history.level().max(highest_label(&shown.labels));
@@ -106,10 +117,12 @@ pub(super) async fn before_push(
     let effective = before.unwrap_or(delivered).max(delivered);
     let (fitted, _) = history.append(labelling.id, effective, ["", "", ""]);
     require_fit(url, &fitted)?;
-    if effective > RiskLevel::Low {
-        super::remote::disable_active_auto_merge(ctx, repo, url).await?;
-    }
-    Ok(before)
+    let auto_merge_withdrawn = merge_risk::withdraw_outranked(ctx, repo, url, effective).await?;
+    Ok(Prior {
+        level: before,
+        auto_merge_withdrawn,
+        opened: false,
+    })
 }
 
 /// Label a pull request and update its delivery history under its lock.
@@ -121,7 +134,23 @@ pub(crate) async fn label(
     labelling: Labelling<'_>,
 ) -> Result<String, ArchonError> {
     let _held = hold(ctx, url).await?;
-    label_locked(ctx, repo, item, url, labelling, None).await
+    label_locked(ctx, repo, item, url, labelling, Prior::default()).await
+}
+
+/// [`label`] for the pull request this delivery just opened.
+pub(super) async fn label_opened(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    item: Option<&QueueItemId>,
+    url: &str,
+    labelling: Labelling<'_>,
+) -> Result<String, ArchonError> {
+    let _held = hold(ctx, url).await?;
+    let prior = Prior {
+        opened: true,
+        ..Prior::default()
+    };
+    label_locked(ctx, repo, item, url, labelling, prior).await
 }
 
 pub(super) async fn label_locked(
@@ -130,29 +159,85 @@ pub(super) async fn label_locked(
     item: Option<&QueueItemId>,
     url: &str,
     mut labelling: Labelling<'_>,
-    before_push: Option<RiskLevel>,
+    prior: Prior,
 ) -> Result<String, ArchonError> {
     assert!(url.starts_with("https://"), "a pull request GitHub listed");
     assert!(!labelling.against.is_empty(), "the diff's base is named");
     let shown = read(ctx, repo, url).await?;
-    let history = History::read(&shown.body).map_err(ArchonError::Invalid)?;
+    let body = with_readiness(ctx, item, &shown.body).await?;
+    let history = History::read(&body).map_err(ArchonError::Invalid)?;
     let before = history
         .level()
         .max(highest_label(&shown.labels))
-        .max(before_push);
+        .max(prior.level);
     labelling.detail = labelling
         .detail
         .filter(|detail| !shown.body.contains(detail.trim()));
     let assessment = labelling.assessment.clone().onto(before);
     let level = assessment.level;
+    let withdrawn = merge_risk::withdraw_outranked(ctx, repo, url, level).await?;
     let outcome = labelling.outcome;
     let hosted = evidence::host(ctx, repo, outcome.source, url, outcome.evidence).await;
-    let unattached = hosted.values().filter(|link| link.is_err()).count();
-    let labels = LabelEdit::new(&shown.labels, level);
     let render = |note: &str| {
         let report = report(&labelling, &assessment, note, &hosted);
-        history.append(labelling.id, level, report.each_ref().map(String::as_str))
+        let report = report.each_ref().map(String::as_str);
+        if prior.opened {
+            history.append_opening(labelling.id, level, report)
+        } else {
+            history.append(labelling.id, level, report)
+        }
     };
+    let labels = LabelEdit::new(&shown.labels, level);
+    let published = publish(ctx, repo, url, &shown.body, &labels, render).await?;
+    if let Some(item) = item {
+        record(ctx, item, level).await?;
+    }
+    let note = summary_line(
+        level,
+        &published.labelled,
+        &labels.wanted,
+        withdrawn || prior.auto_merge_withdrawn,
+        hosted.values().filter(|link| link.is_err()).count(),
+        published.full.as_deref(),
+    );
+    tracing::info!(%url, %level, %note, "risk labelled");
+    Ok(note)
+}
+
+/// `body` with the item's acceptance readiness as it stands now, if it has intent.
+async fn with_readiness(
+    ctx: &DaemonContext,
+    item: Option<&QueueItemId>,
+    body: &str,
+) -> Result<String, ArchonError> {
+    let Some(id) = item else {
+        return Ok(body.to_owned());
+    };
+    let item = ctx.store.lock().await.item(id)?;
+    assert_eq!(&item.id, id, "the delivering item's own record");
+    if item.intent.is_none() {
+        return Ok(body.to_owned());
+    }
+    let readiness = super::super::acceptance::readiness(ctx, &item).await?;
+    let text = super::super::acceptance::readiness_text(&readiness, item.autonomy.proposal);
+    Ok(acceptance_body(body, &text))
+}
+
+/// How the label went, and the whole body when the one written was shortened.
+struct Published {
+    labelled: Result<(), String>,
+    full: Option<String>,
+}
+
+/// Set the labels, then write the body `render` makes of how that went, over `shown`.
+async fn publish(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    url: &str,
+    shown: &str,
+    labels: &LabelEdit<'_>,
+    render: impl Fn(&str) -> (String, Option<String>),
+) -> Result<Published, ArchonError> {
     let (mut text, mut full) = render(&format!("`{}` is set.", labels.wanted));
     require_fit(url, &text)?;
     let binary = &ctx.config.github.binary;
@@ -170,23 +255,12 @@ pub(super) async fn label_locked(
         (text, full) = render(&notice);
         require_fit(url, &text)?;
     }
-    if text != shown.body {
+    if text != shown {
         write_body(binary, repo, url, &text)
             .await
             .map_err(ArchonError::Unavailable)?;
     }
-    if let Some(item) = item {
-        record(ctx, item, level).await?;
-    }
-    let note = summary_line(
-        level,
-        &labelled,
-        &labels.wanted,
-        unattached,
-        full.as_deref(),
-    );
-    tracing::info!(%url, %level, %note, "risk labelled");
-    Ok(note)
+    Ok(Published { labelled, full })
 }
 
 fn require_fit(url: &str, body: &str) -> Result<(), ArchonError> {
@@ -230,6 +304,7 @@ fn summary_line(
     level: RiskLevel,
     labelled: &Result<(), String>,
     wanted: &str,
+    auto_merge_withdrawn: bool,
     unattached: usize,
     full: Option<&str>,
 ) -> String {
@@ -237,6 +312,12 @@ fn summary_line(
     match labelled {
         Ok(()) => line.push_str(&format!(", labelled `{wanted}`")),
         Err(why) => line.push_str(&format!("; the label could not be set: {why}")),
+    }
+    if auto_merge_withdrawn {
+        line.push_str(
+            "; auto-merge was turned off, as the risk is now above what was judged when it was \
+             turned on",
+        );
     }
     if unattached > 0 {
         line.push_str(&format!(
@@ -425,10 +506,10 @@ mod tests {
 
     #[test]
     fn the_summary_line_says_what_failed_in_one_line() {
-        let set = summary_line(RiskLevel::Medium, &Ok(()), "risk: medium", 0, None);
+        let set = summary_line(RiskLevel::Medium, &Ok(()), "risk: medium", false, 0, None);
         assert_eq!(set, "RISK: medium, labelled `risk: medium`");
         let refused = Err("HTTP 403:\nResource not accessible".to_owned());
-        let line = summary_line(RiskLevel::High, &refused, "risk: high", 2, None);
+        let line = summary_line(RiskLevel::High, &refused, "risk: high", false, 2, None);
         assert!(
             line.starts_with("RISK: high; the label could not be set: HTTP 403:"),
             "{line}"

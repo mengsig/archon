@@ -40,12 +40,16 @@
 
 ### Fixed
 
-- Deliveries into an existing pull request keep earlier summaries and evidence
-  alongside the new report, preserve the owner's text, and keep the highest
-  risk from its deliveries and labels. Overlapping onto deliveries update the
-  description and labels in push order. Only low-risk pull requests can use
-  Archon's auto-merge, and a delivery fails visibly if it cannot read the
-  pull request's description and labels.
+- A follow-up delivered into a pull request no longer replaces its description
+  or lowers its risk. The description keeps every delivery's summary and
+  evidence, text outside Archon's sections stays, and the risk is the highest
+  of those reports and of any `risk:` label, however it is spelled. A delivery
+  fails if it cannot read the description and labels, and overlapping
+  deliveries take turns.
+- Auto-merge (`merge: auto`) is withheld, or turned off, when the pull request's
+  risk is above what the delivery asking for it judged, because another
+  delivery or a label raised it. A single delivery merges by itself at any
+  level, as before.
 
 - Work queued `onto` a pull request could judge the wrong diff: its base was
   read from the registered checkout's `main` and `origin/main`, which nothing

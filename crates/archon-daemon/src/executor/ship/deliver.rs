@@ -15,7 +15,6 @@ use archon_core::error::ArchonError;
 use archon_core::id::PipelineRunId;
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::repo::Repo;
-use archon_core::risk::RiskLevel;
 use archon_core::run::{PipelineRun, StageState};
 use archon_pipeline::{RunDriver, ShipOutcome, ShipPlan};
 use archon_queue::Store;
@@ -26,7 +25,7 @@ use super::super::{
     FollowUp, RunTable, ShipRetry, descendants, fast_check, gh, initiative_ship, recover,
     repo_identity, restack, settle,
 };
-use super::{auto_merge, checks, evidence, existing, gate, pr_checks, remote, risk};
+use super::{auto_merge, checks, evidence, existing, gate, merge_risk, pr_checks, remote, risk};
 use crate::context::DaemonContext;
 use crate::resolve;
 
@@ -248,7 +247,8 @@ async fn fresh(
             ))
         })?;
         pr_checks::owe(&mut store, &run.id, &run.item, &repo.id, url)?;
-        if owes_merge && store.item(&run.item)?.risk == Some(RiskLevel::Low) {
+        merge_risk::record_judged(&mut store, &run.id, claimed.plan.risk.level)?;
+        if owes_merge {
             auto_merge::owe(&mut store, &run.id, &run.item, &repo.id, url, commit)?;
             ctx.coordination.changed.notify_one();
         }
@@ -298,7 +298,7 @@ async fn carry_out(
         return deliver_local(ctx, run, checked.commit).await;
     }
     let delivered = if let Some(onto) = &claimed.onto {
-        into_existing(ctx, claimed, &repo, onto, &checked, &acceptance).await
+        into_existing(ctx, claimed, &repo, onto, &checked).await
     } else {
         open_for_delivery(ctx, claimed, &repo, &checked, &base, draft, &acceptance).await
     };
@@ -358,7 +358,7 @@ async fn open_for_delivery(
         draft,
     };
     let against = format!("`{base}`");
-    let labelling = report(claimed, checked, against, None);
+    let labelling = report(claimed, checked, against);
     let (pr, risk) = deliver_pr(ctx, run, repo, &commit, request, labelling).await?;
     let outcome = ShipOutcome::Shipped {
         commit,
@@ -377,7 +377,6 @@ async fn into_existing(
     repo: &Repo,
     onto: &OntoPullRequest,
     checked: &checks::Checked,
-    acceptance: &str,
 ) -> Result<Carried, ArchonError> {
     let commit = checked.commit.clone();
     assert!(
@@ -388,14 +387,12 @@ async fn into_existing(
     let url = onto.pr.url();
     let head = onto.head_sha.get(..12).unwrap_or(&onto.head_sha);
     let against = format!("`{head}`, the head of {url} when this change was queued");
-    let detail = format!("{}\n\n{acceptance}", claimed.plan.body);
-    let labelling = report(claimed, checked, against, Some(&detail));
-    let before = risk::before_push(ctx, repo, &url, &labelling).await?;
+    let labelling = report(claimed, checked, against);
+    let prior = risk::check_existing(ctx, repo, &url, &labelling).await?;
     let (outcome, observed) = match existing::deliver_locked(ctx, repo, onto, &commit).await? {
         Ok(pr) => {
-            let risk =
-                risk::label_locked(ctx, repo, Some(&claimed.run.item), &url, labelling, before)
-                    .await?;
+            let item = Some(&claimed.run.item);
+            let risk = risk::label_locked(ctx, repo, item, &url, labelling, prior).await?;
             let outcome = ShipOutcome::Shipped {
                 commit,
                 pr_url: Some(url),
@@ -418,7 +415,6 @@ fn report<'a>(
     claimed: &'a Claimed,
     checked: &'a checks::Checked,
     against: String,
-    detail: Option<&'a str>,
 ) -> risk::Labelling<'a> {
     let plan = &claimed.plan;
     assert!(!against.is_empty(), "the checked base is named");
@@ -430,7 +426,7 @@ fn report<'a>(
         against,
         checks: &plan.record.checks,
         review: plan.review.as_deref(),
-        detail,
+        detail: Some(&plan.body),
         outcome: risk::Outcome {
             by: &plan.record_stage,
             summary: plan.record.summary.as_deref(),
@@ -636,14 +632,14 @@ fn gate_step(
 }
 
 /// Push and report the checked commit, holding an existing pull request's
-/// lock through the push and metadata changes.
+/// lock through its metadata changes.
 async fn deliver_pr<'a>(
     ctx: &DaemonContext,
     run: &PipelineRun,
     repo: &Repo,
     commit: &str,
     request: remote::Request<'a>,
-    mut labelling: risk::Labelling<'a>,
+    labelling: risk::Labelling<'a>,
 ) -> Result<(gh::PullRequest, String), ArchonError> {
     assert_eq!(request.branch, run.branch, "the run branch is delivered");
     assert!(
@@ -652,36 +648,31 @@ async fn deliver_pr<'a>(
     );
     initiative_ship::verify_stack(ctx, run, commit).await?;
     let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
-    let found = remote::find_open(gh, repo, request.branch)
-        .await?
-        .map_err(ArchonError::Invalid)?;
-    let (held, before) = if let Some(pr) = &found {
-        let held = risk::hold(ctx, &pr.url).await?;
-        let before = risk::before_push(ctx, repo, &pr.url, &labelling).await?;
-        (Some(held), before)
-    } else {
-        (None, None)
-    };
+    // Pushed first, as GitHub is not asked anything for a branch that cannot be.
     remote::push(gh, data_dir, repo, &run.branch, commit)
         .await?
         .map_err(ArchonError::Invalid)?;
+    let found = remote::find_open(gh, repo, request.branch)
+        .await?
+        .map_err(ArchonError::Invalid)?;
+    let item = Some(&run.item);
     let (pr, risk) = if let Some(pr) = found {
+        let held = risk::hold(ctx, &pr.url).await?;
+        let prior = risk::check_existing(ctx, repo, &pr.url, &labelling).await?;
         let pr = remote::reuse(gh, repo, pr, request.base).await?;
-        labelling.detail = Some(request.body);
-        let risk =
-            risk::label_locked(ctx, repo, Some(&run.item), &pr.url, labelling, before).await?;
+        let risk = risk::label_locked(ctx, repo, item, &pr.url, labelling, prior).await;
+        // Initiative coordination takes the global lock, whose merge pass waits on PR locks.
+        drop(held);
         (pr, risk)
     } else {
         let pr = remote::create(gh, repo, request)
             .await?
             .map_err(ArchonError::Invalid)?;
-        let risk = risk::label(ctx, repo, Some(&run.item), &pr.url, labelling).await?;
+        let risk = risk::label_opened(ctx, repo, item, &pr.url, labelling).await;
         (pr, risk)
     };
-    // Initiative coordination takes the global lock, whose merge pass waits on PR locks.
-    drop(held);
     initiative_ship::record(ctx, run, &pr.url).await?;
-    Ok((pr, risk))
+    Ok((pr, risk?))
 }
 
 /// Whether the run's ship mode pushes and opens a pull request (`pr`) or

@@ -61,7 +61,7 @@ impl<'a> History<'a> {
         let [summary, evidence, risk] = std::array::from_fn(|index| self.inner(index));
         let mut keys = String::new();
         let mut summaries = String::new();
-        for line in summary_text(summary).split_inclusive('\n') {
+        for line in summary_text(&summary).split_inclusive('\n') {
             if line.trim_end().starts_with(DELIVERY) {
                 keys.push_str(line.trim_end());
                 keys.push('\n');
@@ -72,8 +72,8 @@ impl<'a> History<'a> {
         let marker = format!("{DELIVERY}{id} -->");
         let mut details = [
             summaries.trim_end().to_owned(),
-            after_heading(evidence, "## Evidence").to_owned(),
-            risk_text(risk).to_owned(),
+            after_heading(&evidence, "## Evidence").to_owned(),
+            risk_text(&risk).to_owned(),
         ];
         if !keys.lines().any(|line| line == marker) {
             keys.push_str(&marker);
@@ -88,9 +88,36 @@ impl<'a> History<'a> {
         self.fit(level, &keys, details)
     }
 
-    fn inner(&self, index: usize) -> &'a str {
+    /// [`Self::append`] for a pull request this delivery opened: the text it
+    /// opened it with is cut before any section is.
+    pub(super) fn append_opening(
+        &self,
+        id: &str,
+        level: RiskLevel,
+        report: [&str; 3],
+    ) -> (String, Option<String>) {
+        let (text, full) = self.append(id, level, report);
+        // Sections already there mean another delivery wrote since it opened.
+        let Some(full) = full.as_ref().filter(|_| self.spans == [None; 3]) else {
+            return (text, full);
+        };
+        let excess = full.chars().count().saturating_sub(MAX_BODY_CHARS);
+        assert!(excess > 0, "only an oversized body is shortened");
+        let own = truncated(self.body, self.body.chars().count().saturating_sub(excess));
+        let shorter = History {
+            body: &own,
+            spans: self.spans,
+        };
+        let (text, _) = shorter.append(id, level, report);
+        assert!(text.contains(level.meaning()), "the risk statement stays");
+        (text, Some(full.clone()))
+    }
+
+    /// What section `index` holds. GitHub's web editor saves CRLF, which the
+    /// separators between deliveries would not match.
+    fn inner(&self, index: usize) -> String {
         let Some((start, end)) = self.spans[index] else {
-            return "";
+            return String::new();
         };
         let (open, close) = SECTION_MARKERS[index];
         self.body[start..end]
@@ -99,6 +126,7 @@ impl<'a> History<'a> {
             .and_then(|text| text.strip_suffix(close))
             .expect("the span starts and ends at its markers")
             .trim()
+            .replace("\r\n", "\n")
     }
 
     fn fit(
@@ -250,6 +278,22 @@ fn shorten(text: &str, budget: usize) -> String {
     format!("{OMITTED}\n\n{recent}")
 }
 
+/// The start of `text` within `budget` characters, saying how much was cut.
+fn truncated(text: &str, budget: usize) -> String {
+    let total = text.chars().count();
+    assert!(budget <= total, "shortening never adds room");
+    let note =
+        |cut: usize| format!("\n\n(truncated: {cut} chars omitted; full text in the run summary)");
+    // The note naming every character is the longest it can be.
+    let kept = budget.saturating_sub(note(total).chars().count());
+    if kept == total {
+        return text.to_owned();
+    }
+    let prefix: String = text.chars().take(kept).collect();
+    debug_assert!(kept < total, "the note counts omitted characters");
+    format!("{prefix}{}", note(total - kept))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +320,49 @@ mod tests {
         let (again, _) = History::read(&body)
             .unwrap()
             .append("prun_example", high, report);
+        assert_eq!(again, body);
+    }
+
+    #[test]
+    fn a_body_saved_with_crlf_still_compacts_delivery_by_delivery() {
+        let empty = History::read("").unwrap();
+        let long = "x".repeat(MAX_BODY_CHARS / 2);
+        let first = ["First summary.", "First proof.", long.as_str()];
+        let (body, _) = empty.append("prun_first", RiskLevel::High, first);
+        let second = ["Second summary.", "Second proof.", "Second facts."];
+        let (body, _) =
+            History::read(&body)
+                .unwrap()
+                .append("prun_second", RiskLevel::High, second);
+        let edited = body.replace('\n', "\r\n");
+        let third = ["Third summary.", "Third proof.", long.as_str()];
+        let saved = History::read(&edited).unwrap();
+        assert_eq!(saved.level(), Some(RiskLevel::High));
+        let (body, full) = saved.append("prun_third", RiskLevel::High, third);
+        assert!(full.is_some() && body.chars().count() <= MAX_BODY_CHARS);
+        for kept in ["First summary.", "Second facts.", "Third proof."] {
+            assert!(body.contains(kept), "{kept}");
+        }
+    }
+
+    #[test]
+    fn an_opened_body_too_long_is_cut_before_its_evidence() {
+        let own = format!(
+            "## Technical detail\n\n{}",
+            "🦀".repeat(MAX_BODY_CHARS - 2_000)
+        );
+        let proof = "证".repeat(4_000);
+        let report = ["Summary.", proof.as_str(), "Facts."];
+        let opened = History::read(&own).unwrap();
+        let (body, full) = opened.append_opening("prun_first", RiskLevel::High, report);
+        assert!(body.chars().count() <= MAX_BODY_CHARS);
+        assert!(body.contains(&proof) && body.contains("Summary.") && body.contains("Facts."));
+        assert!(body.contains("chars omitted; full text in the run summary)"));
+        assert!(full.unwrap().contains(&own));
+        let (again, _) =
+            History::read(&body)
+                .unwrap()
+                .append("prun_first", RiskLevel::High, report);
         assert_eq!(again, body);
     }
 

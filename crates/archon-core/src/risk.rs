@@ -1,6 +1,6 @@
 //! The risk level every pull request Archon opens or updates is labelled
-//! with (ARCHITECTURE §8.7). It says what a merge should take. Only low
-//! risk is eligible for Archon's automatic merge.
+//! with (ARCHITECTURE §8.7). It says what a merge should take. Archon withholds
+//! auto-merge only above the level the asking delivery judged.
 
 use std::fmt;
 

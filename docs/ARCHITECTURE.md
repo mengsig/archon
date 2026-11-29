@@ -3376,7 +3376,7 @@ table and delivers it off every lock:
    `onto` one (frozen at enqueue) replaces steps 3 and 4. Its own commits
    are those past the frozen head, which the run branch must hold. Under
    a lock per pull request, archond reads the description and risk labels
-   and disables active auto-merge if the effective risk requires review.
+   and turns off an auto-merge the effective risk now outranks (step 6).
    Then `git ls-remote` reads the head branch's tip
    on `origin`: the frozen head is pushed onto by fast-forward as in
    step 3, with `--force-with-lease=refs/heads/<head>:<frozen>` so that
@@ -3399,11 +3399,10 @@ table and delivers it off every lock:
    run: `succeeded` with a last summary line `SHIPPED: <url> (commit <sha>)`
    or `SHIPPED: commit <sha> on the run branch`, or
    `failed{stage_id: "ship", error}`.
-6. **Auto-merge**, when asked for a low-risk pull request: it is owed, in `kv`
+6. **Auto-merge**, when asked: it is owed, in `kv`
    `ship_automerge:<run>` (item, repository, pull request, tries, next
    try), written before the outcome. The coordination pass pays it with
-   `gh pr merge --auto` after checking effective risk under the pull
-   request lock again, using the first method `gh repo view` says the
+   `gh pr merge --auto` and the first method `gh repo view` says the
    repository allows. A failure another try may pass waits 60 s, doubling
    up to an hour, eight tries in all; a refusal, or the last failure, is
    one blocker saying the pull request is delivered but will not merge by
@@ -3561,10 +3560,20 @@ that went. A pull request a `kind = "ship"` agent opened is labelled once
 `ship::verify` finds it, by the `risk` call in that agent's own result,
 which its contract asks for; no diff is read for it. The level is stored on the item
 (`QueueItem::risk`), and the run's summary gets a `RISK:` line before
-`SHIPPED:`. Auto-merge uses the effective level at delivery and checks the
-pull request again each time it attempts to enable auto-merge. An unreadable
+`SHIPPED:`. An unreadable
 body or unreadable labels fail delivery. Description compaction preserves
 the highest risk statement and leaves the full report in the run summary.
+
+**Risk and auto-merge** (`ship::merge_risk`): the level gates only
+auto-merge, and only above what the asking delivery judged, kept in `kv`
+`ship_judged:<run>` (older deliveries fall back to the item's level). Every
+attempt, owed, retried or `update_item merge=auto`, reads the pull request
+under its lock and refuses when the effective level is higher, or unknown;
+only `low` needs no judged level. Before GitHub is asked, `ship_armed:<url>`
+keeps the asker's level; a delivery that raises the pull request above it
+runs `gh pr merge --disable-auto`, before its push where the pull request
+exists. An auto-merge with no record (turned on by hand, or before Archon kept
+one) is left alone.
 
 **A ship stage.** A pipeline may instead end in one `kind = "ship"` stage,
 as every built-in did before archond shipped. Its agent delivers with git

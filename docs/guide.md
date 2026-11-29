@@ -1336,11 +1336,19 @@ The level is kept on the item: `get_item`, `list_queue`, `queue list` and
 `queue show` show it, and the run's summary has a `RISK:` line before
 `SHIPPED:`.
 
-Archon only enables auto-merge for low-risk pull requests. An onto delivery
-that requires human review withdraws any active auto-merge before advancing
-the head. An unreadable description or unreadable labels fail delivery.
-When GitHub refuses to create a label, the summary and the section say
-what to set by hand.
+The level gates one thing. A delivery under `merge: auto` merges by itself at
+whatever level it judged, but Archon does not turn auto-merge on, and turns
+off the one it asked for, when the pull request's level is above that: an
+earlier or later delivery, or a label, raised it. The same holds when
+auto-merge is retried and for `merge=auto` set on a delivered item; when the
+level cannot be read, nothing is merged and you are told. Archon looks when it
+asks for auto-merge and when it delivers: a label added in between does not
+reach an auto-merge GitHub already holds, and one turned on by hand stays.
+
+A delivery fails when it cannot read the pull request's description and
+labels. When GitHub refuses to set a label and no lower one is left behind,
+the delivery succeeds, and the summary and the section say what to set by
+hand.
 
 ### Coordinated changes across repositories
 

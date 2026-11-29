@@ -1,7 +1,8 @@
 //! The risk level a delivery labels its pull request with (ARCHITECTURE
 //! §8.7): the record stage proposes one with its evidence, a reviewer
 //! confirms or changes it, and the delivery applies what they settled on.
-//! Only low risk is eligible for Archon's automatic merge.
+//! It gates one thing: Archon withholds auto-merge from a pull request whose
+//! level is above what the delivery asking for it judged.
 
 mod section;
 

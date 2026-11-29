@@ -1118,7 +1118,7 @@ fn risk_rules(relays: bool) -> String {
     let rules = format!(
         "\n## Risk level\n\n\
          - `risk` sets the pull request's advisory `risk:` label and the \"Risk\" section \
-         atop its body; Archon permits auto-merge only at low risk. Low may merge \
+         atop its body; nothing merges or gates by it, so never merge on its account. Low may merge \
          with no human review, medium needs one human reviewer, high two who read the code.\n\
          - Rubric:\n{rubric}\
          - `why`: areas and files touched, whether behaviour changes or only tests, docs or \
@@ -2776,7 +2776,7 @@ mod tests {
         for said in [
             "## Risk level",
             "\"risk\": {\"level\": \"<low, medium or high>\"",
-            "Archon permits auto-merge only at low risk",
+            "nothing merges or gates by it, so never merge on its account",
             "high two who read the code",
             "  - `high`: security, auth, permissions",
             "  - When in doubt, pick the higher level.",

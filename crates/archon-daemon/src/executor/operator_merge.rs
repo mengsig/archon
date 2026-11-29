@@ -852,7 +852,9 @@ pub(crate) async fn enable_auto_merge(
         ignore_checks: true,
     };
     merge::evaluate(&facts, expected).map_err(|why| refused(&why))?;
-    let pinned = pin_auto_merge(ctx, &shipped.repo, &shipped.pr_url, Some(&shipped.head));
+    let asker = (&shipped.run, &shipped.item.id);
+    let head = Some(shipped.head.as_str());
+    let pinned = pin_auto_merge(ctx, &shipped.repo, &shipped.pr_url, head, asker);
     pinned.await.map_err(|why| match why {
         MergeRefusal::Retry(why) => ArchonError::Unavailable(format!(
             "GitHub did not take auto-merge of {}: {why}; try again",

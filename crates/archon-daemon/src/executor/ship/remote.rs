@@ -9,11 +9,13 @@
 use std::path::Path;
 
 use archon_core::error::ArchonError;
+use archon_core::id::{PipelineRunId, QueueItemId};
 use serde::Deserialize;
 
 use archon_core::repo::Repo;
 
 use super::super::gh::{self, needs_operator};
+use super::merge_risk;
 use crate::gh_account::{self, Token};
 use crate::worktree::shadow::Shadow;
 use crate::worktree::stack;
@@ -391,12 +393,14 @@ pub(in crate::executor) enum MergeRefusal {
 
 /// Ask GitHub to merge the pull request at `url` once its checks and reviews
 /// allow, by the first method the repository permits. With `head`, only
-/// that commit: GitHub refuses when the branch moved on.
+/// that commit: GitHub refuses when the branch moved on. Refused when the
+/// pull request's risk is above what `asker`'s delivery judged.
 pub(in crate::executor) async fn auto_merge(
     ctx: &crate::context::DaemonContext,
     repo: &Repo,
     url: &str,
     head: Option<&str>,
+    asker: (&PipelineRunId, &QueueItemId),
 ) -> Result<(), MergeRefusal> {
     assert!(url.starts_with("https://"), "a verified pull request URL");
     let _held = super::risk::hold(ctx, url)
@@ -405,22 +409,13 @@ pub(in crate::executor) async fn auto_merge(
     let shown = super::risk::read(ctx, repo, url)
         .await
         .map_err(|e| MergeRefusal::Retry(e.to_string()))?;
-    match shown.level().map_err(MergeRefusal::Retry)? {
-        Some(archon_core::risk::RiskLevel::Low) => {}
-        Some(level) => {
-            return Err(MergeRefusal::Never(format!(
-                "risk is {level}. {}",
-                level.meaning()
-            )));
-        }
-        None => {
-            return Err(MergeRefusal::Never(
-                "the pull request has no recorded risk level".into(),
-            ));
-        }
-    }
+    let level = shown.level().map_err(MergeRefusal::Retry)?;
+    let retry = |e: ArchonError| MergeRefusal::Retry(e.to_string());
+    let judged = merge_risk::judged(&*ctx.store.lock().await, asker.0, asker.1).map_err(retry)?;
+    let asked = merge_risk::permit(level, judged).map_err(MergeRefusal::Never)?;
     let binary = &ctx.config.github.binary;
     let method = merge_method(binary, repo).await?;
+    merge_risk::record_armed(&mut *ctx.store.lock().await, url, asked).map_err(retry)?;
     let mut merge = vec!["pr", "merge", url, "--auto", method];
     if let Some(head) = head {
         assert!(!head.is_empty(), "a pinned commit is named");
@@ -432,13 +427,13 @@ pub(in crate::executor) async fn auto_merge(
         .map_err(refusal)
 }
 
-/// Before advancing a pull request to a head that requires human review,
-/// withdraw any GitHub auto-merge that was enabled for its earlier head.
+/// Turn off GitHub's auto-merge of `url` when it is on; `true` when it was.
 pub(super) async fn disable_active_auto_merge(
     ctx: &crate::context::DaemonContext,
     repo: &Repo,
     url: &str,
-) -> Result<(), ArchonError> {
+) -> Result<bool, ArchonError> {
+    assert!(url.starts_with("https://"), "a verified pull request URL");
     let binary = &ctx.config.github.binary;
     let args = ["pr", "view", url, "--json", "autoMergeRequest"];
     let raw = gh::text(binary, repo, &args).await?;
@@ -449,10 +444,11 @@ pub(super) async fn disable_active_auto_merge(
     }
     let shown: AutoMerge = serde_json::from_str(&raw)
         .map_err(|e| ArchonError::Protocol(format!("invalid `gh pr view` response: {e}")))?;
-    if !shown.auto_merge_request.is_null() {
-        gh::text(binary, repo, &["pr", "merge", url, "--disable-auto"]).await?;
+    if shown.auto_merge_request.is_null() {
+        return Ok(false);
     }
-    Ok(())
+    gh::text(binary, repo, &["pr", "merge", url, "--disable-auto"]).await?;
+    Ok(true)
 }
 
 /// The `gh pr merge` flag of the first method the repository allows:

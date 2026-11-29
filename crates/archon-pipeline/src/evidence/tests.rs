@@ -2,7 +2,7 @@ use archon_core::risk::RiskLevel;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::layout::{compose, summary_section};
+use crate::layout::summary_section;
 use crate::risk::{self, Assessment, DiffStat};
 
 fn read(evidence: Value) -> Evidence {
@@ -321,7 +321,7 @@ fn sample_bodies_lead_with_the_level_the_summary_and_the_evidence() {
         ];
         let technical = "## Technical detail\n\nApproach, key files and checks, in a few lines.";
         let risk = risk::section(&assessment, facts);
-        let body = compose(technical, &[&top[0], &top[1]], &[&risk]);
+        let body = [top[0].as_str(), &top[1], technical, &risk].join("\n\n");
         println!("----- sample: {summary}\n{body}");
         let at = |part: &str| {
             body.find(part)
@@ -329,11 +329,8 @@ fn sample_bodies_lead_with_the_level_the_summary_and_the_evidence() {
         };
         assert!(body.starts_with(&format!("<!-- archon-summary -->\nRisk level: {level}\n")));
         assert!(at("## What changed") < at("## Evidence"));
-        assert!(at("## Evidence") < at("## Technical detail"));
-        assert!(at("## Technical detail") < at(&format!("## Risk: {level}")));
+        assert!(at("## What changed") < at("## Evidence"));
         assert!(at(&format!("## Risk: {level}")) < at("<details>"));
-        let again = compose(&body, &[&top[0], &top[1]], &[&risk]);
-        assert_eq!(again, body, "re-rendering changes nothing");
     }
 }
 

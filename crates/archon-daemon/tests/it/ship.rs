@@ -1543,11 +1543,10 @@ async fn an_open_pull_request_is_reused_and_moved_onto_the_base() {
 async fn auto_merge_is_owed_until_github_takes_it_and_its_refusal_fails_nothing() {
     let (h, gh) = delivering().await;
     let auto = allow_auto_merge(&h).await;
-    let low = json!({"risk": {"level": "low", "why": "One docs line."}});
     let first = enqueue(&h, "direct", auto).await.unwrap();
     h.dispatch().await;
     gh.fail_next("pr merge", "HTTP 502: Bad Gateway");
-    settle_changed(&h, low.clone()).await;
+    settle_changed(&h, json!({})).await;
     succeeded(&h, &first).await;
     let run = h.run(&first.id).await;
     let owed_key = format!("ship_automerge:{}", run.id);
@@ -1583,7 +1582,7 @@ async fn auto_merge_is_owed_until_github_takes_it_and_its_refusal_fails_nothing(
     let second = enqueue(&h, "direct", auto).await.unwrap();
     h.dispatch().await;
     gh.fail_next("pr merge", "Pull request is in clean status");
-    settle_changed(&h, low).await;
+    settle_changed(&h, json!({})).await;
     succeeded(&h, &second).await;
     executor::coordination::reconcile(&h.ctx).await.unwrap();
     let blockers = h.notices(NotificationKind::Blocker).await;
@@ -1598,27 +1597,62 @@ async fn auto_merge_is_owed_until_github_takes_it_and_its_refusal_fails_nothing(
     );
 }
 
+/// One delivery merges by itself at whatever level it judged: nothing raised it.
 #[tokio::test]
-async fn a_human_risk_label_blocks_auto_merge_at_delivery() {
-    let (h, gh) = delivering().await;
-    let auto = allow_auto_merge(&h).await;
-    let item = enqueue(&h, "direct", auto).await.unwrap();
-    h.dispatch().await;
-    let run = h.run(&item.id).await;
-    gh.open(&run.branch, "main");
-    gh.label_pr(7, &["risk:high", "risk: low"], "Owner's notes.");
-    settle_changed(
-        &h,
-        json!({"risk": {"level": "low", "why": "One docs line."}}),
-    )
-    .await;
-    succeeded(&h, &item).await;
-    assert_eq!(h.kv(&format!("ship_automerge:{}", run.id)).await, None);
-    let (labels, body) = gh.pr_labels(7);
-    assert_eq!(labels, ["risk:high"]);
-    assert!(body.contains("Risk level: high") && body.contains("Owner's notes."));
-    assert!(!body.contains("May be merged automatically"));
-    assert_eq!(gh.count("pr merge"), 0);
+async fn a_single_medium_or_high_delivery_still_arms_auto_merge() {
+    for level in ["medium", "high"] {
+        let (h, gh) = delivering().await;
+        let auto = allow_auto_merge(&h).await;
+        let item = enqueue(&h, "direct", auto).await.unwrap();
+        h.dispatch().await;
+        settle_changed(&h, json!({"risk": {"level": level, "why": "Delivery."}})).await;
+        succeeded(&h, &item).await;
+        executor::coordination::reconcile(&h.ctx).await.unwrap();
+        assert_eq!(gh.count("pr merge"), 1, "{level}: {:?}", gh.calls());
+        let run = h.run(&item.id).await;
+        assert_eq!(h.kv(&format!("ship_automerge:{}", run.id)).await, None);
+        let armed = h.kv("ship_armed:https://github.com/o/r/pull/1").await;
+        assert_eq!(armed.as_deref(), Some(level));
+        let blockers = h.notices(NotificationKind::Blocker).await;
+        assert!(blockers.is_empty(), "{level}: {blockers:?}");
+    }
+}
+
+/// A low follow-up into a pull request that a label, or an earlier report,
+/// holds at high does not merge by itself.
+#[tokio::test]
+async fn a_low_follow_up_onto_a_high_pull_request_does_not_arm_auto_merge() {
+    let report = "Owner's notes.\n\n<!-- archon-risk -->\n## Risk: high\n\nEarlier.\n\
+                  <!-- /archon-risk -->";
+    for (labels, before) in [
+        (&["risk:high", "risk: low"][..], "Owner's notes."),
+        (&[][..], report),
+    ] {
+        let (h, gh) = delivering().await;
+        let auto = allow_auto_merge(&h).await;
+        let item = enqueue(&h, "direct", auto).await.unwrap();
+        h.dispatch().await;
+        let run = h.run(&item.id).await;
+        gh.open(&run.branch, "main");
+        gh.label_pr(7, labels, before);
+        let low = json!({"risk": {"level": "low", "why": "One docs line."}});
+        settle_changed(&h, low).await;
+        succeeded(&h, &item).await;
+        executor::coordination::reconcile(&h.ctx).await.unwrap();
+        assert_eq!(gh.count("pr merge"), 0, "{:?}", gh.calls());
+        assert_eq!(h.kv(&format!("ship_automerge:{}", run.id)).await, None);
+        let blockers = h.notices(NotificationKind::Blocker).await;
+        assert!(
+            blockers
+                .iter()
+                .any(|notice| notice.contains("risk is high")),
+            "{blockers:?}"
+        );
+        let (labels, body) = gh.pr_labels(7);
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        assert!(body.contains("Risk level: high") && body.contains("Owner's notes."));
+        assert!(!body.contains("May be merged automatically"), "{body}");
+    }
 }
 
 #[tokio::test]

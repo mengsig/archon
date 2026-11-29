@@ -10,6 +10,7 @@ mod deliver;
 pub(crate) mod evidence;
 mod existing;
 mod gate;
+mod merge_risk;
 mod pr_checks;
 pub(crate) mod remote;
 pub(crate) mod risk;
@@ -21,7 +22,6 @@ use archon_core::repo::Repo;
 use archon_core::run::{PipelineRun, StageOutcome, StageRun, StageState};
 use archon_pipeline::Refusal;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use super::{frozen, recover};
 use crate::context::DaemonContext;
@@ -92,6 +92,8 @@ async fn report_agent_delivery(
     assert!(url.starts_with("https://"), "a pull request GitHub listed");
     let pushed = format!("refs/heads/{}", run.branch);
     super::initiative_ship::verify_stack(ctx, run, &pushed).await?;
+    super::initiative_ship::record(ctx, run, url).await?;
+    super::pull_requests::record_delivery(&mut *ctx.store.lock().await, &run.id, url, None)?;
     let risk = match label_agent_pr(ctx, run, stage, repo, url, structured.as_ref()).await {
         Ok(risk) => risk,
         Err(ArchonError::Invalid(error)) => {
@@ -102,8 +104,6 @@ async fn report_agent_delivery(
         }
         Err(error) => return Err(error),
     };
-    super::initiative_ship::record(ctx, run, url).await?;
-    super::pull_requests::record_delivery(&mut *ctx.store.lock().await, &run.id, url, None)?;
     let mut data = structured
         .and_then(|s| s.as_object().cloned())
         .unwrap_or_default();
@@ -112,6 +112,24 @@ async fn report_agent_delivery(
         summary: format!("{}\n\n{risk}", summary.trim_end()),
         structured: Some(data.into()),
     })
+}
+
+/// Keep what a ship agent's delivery judged. One whose run merges by itself
+/// has asked GitHub for that already, under this level.
+fn record_agent_risk(
+    store: &mut archon_queue::Store,
+    run: &PipelineRun,
+    url: &str,
+    level: archon_core::risk::RiskLevel,
+) -> Result<(), ArchonError> {
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    assert!(!run.branch.is_empty(), "a delivered branch");
+    merge_risk::record_judged(store, &run.id, level)?;
+    let vars = recover::load_run_vars(store, &run.id)?;
+    if vars.get("ship.auto_merge").map(String::as_str) == Some("true") {
+        merge_risk::record_armed(store, url, level)?;
+    }
+    Ok(())
 }
 
 /// `outcome` with the abbreviated `commit` and `tree` of its ship record
@@ -259,29 +277,17 @@ async fn label_agent_pr(
         workspace: &run.workspace,
         item: &run.item,
     };
-    let item = ctx.store.lock().await.item(&run.item)?;
-    let acceptance = if item.intent.is_some() {
-        let readiness = super::acceptance::readiness(ctx, &item).await?;
-        Some(super::acceptance::readiness_text(
-            &readiness,
-            item.autonomy.proposal,
-        ))
-    } else {
-        None
-    };
-    let id = format!("{:x}", Sha256::digest(run.id.as_str()));
+    let assessment =
+        archon_pipeline::risk::Assessment::settle(stage.stage_id.as_str(), &proposal, None);
+    record_agent_risk(&mut *ctx.store.lock().await, run, url, assessment.level)?;
     let labelling = risk::Labelling {
-        assessment: archon_pipeline::risk::Assessment::settle(
-            stage.stage_id.as_str(),
-            &proposal,
-            None,
-        ),
-        id: &id,
+        assessment,
+        id: run.id.as_str(),
         diff: None,
         against: "the base the ship agent chose; see the pull request's files".into(),
         checks: &[],
         review: None,
-        detail: acceptance.as_deref(),
+        detail: None,
         outcome: risk::Outcome {
             by: stage.stage_id.as_str(),
             summary: summary.as_deref(),

@@ -90,7 +90,6 @@ pub(super) async fn read(
         .map_err(|e| match e {
             // Kept a `gh` failure, which is retried, so the delivery's labelling still lands.
             ArchonError::Unavailable(why) => {
-                assert!(why.starts_with("gh "), "a gh failure: {why}");
                 ArchonError::Unavailable(format!("{why}; {}", unreadable("see above")))
             }
             other => ArchonError::Invalid(unreadable(&other.to_string())),

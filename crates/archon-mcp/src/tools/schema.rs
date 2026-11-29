@@ -39,7 +39,6 @@ pub(super) fn all() -> Vec<ToolDefinition> {
         notify(),
         ask_operator(),
         record_chat_answer(),
-        withdraw_question(),
         publish_report(),
         autonomy_policy(),
         set_directive(),
@@ -69,6 +68,7 @@ pub(super) fn all() -> Vec<ToolDefinition> {
         design_note(),
         design_history(),
         design_recipe(),
+        withdraw_question(),
     ]
 }
 

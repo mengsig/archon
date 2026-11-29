@@ -57,7 +57,6 @@ pub const TOOLS: &[ToolName] = &[
     tool("notify", ToolClass::Mutation),
     tool("ask_operator", ToolClass::Mutation),
     tool("record_chat_answer", ToolClass::Mutation),
-    tool("withdraw_question", ToolClass::Mutation),
     tool("publish_report", ToolClass::Mutation),
     tool("autonomy_policy", ToolClass::ReadOnly),
     tool("set_directive", ToolClass::Mutation),
@@ -88,6 +87,7 @@ pub const TOOLS: &[ToolName] = &[
     // A read, but it names its caller like the other design tools.
     tool("design_history", ToolClass::Mutation),
     tool("design_recipe", ToolClass::Mutation),
+    tool("withdraw_question", ToolClass::Mutation),
 ];
 
 /// The tools a stage agent keeps whatever its item's `tools` mode: its

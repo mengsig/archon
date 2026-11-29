@@ -1,17 +1,12 @@
-//! The risk label of a delivered pull request (ARCHITECTURE §8.7): the
-//! repository gets the three `risk:` labels where it lacks them, the pull
-//! request exactly the one its delivery settled on, and its body Archon's
-//! sections: the level and what changed on top, then the evidence, the
-//! body's own text, and the "Risk" section at the foot. Strictly advisory:
-//! nothing merges or gates by it, and a step GitHub refuses is told in the
-//! body and the run's summary, never a reason the delivery fails.
+//! Read, preserve and publish the effective risk and delivery history of a pull request.
 
 use std::path::Path;
 
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
+use archon_core::pull_request::PullRequestRef;
 use archon_core::repo::Repo;
-use archon_core::risk::{LABEL_PREFIX, RiskLevel};
+use archon_core::risk::RiskLevel;
 use archon_pipeline::evidence::{self as shown, Hosted};
 use archon_pipeline::layout;
 use archon_pipeline::risk::{self, Assessment, DiffStat, Evidence};
@@ -19,6 +14,7 @@ use serde::Deserialize;
 
 use super::super::gh;
 use super::evidence::{self, Source};
+use super::risk_history::History;
 use crate::context::DaemonContext;
 
 /// GitHub refuses a longer pull request body.
@@ -27,14 +23,15 @@ const MAX_BODY_CHARS: usize = layout::MAX_BODY_CHARS;
 /// What a delivery labels its pull request by.
 pub(crate) struct Labelling<'a> {
     pub assessment: Assessment,
-    /// Whether the commits were added to a pull request that had others:
-    /// its label then never goes lower than it was.
-    pub onto: bool,
+    /// A stable identifier for retries of this delivery.
+    pub id: &'a str,
     pub diff: Option<&'a DiffStat>,
     /// What `diff` is measured against, in words.
     pub against: String,
     pub checks: &'a [String],
     pub review: Option<&'a str>,
+    /// Technical notes for a delivery into a body that already exists.
+    pub detail: Option<&'a str>,
     pub outcome: Outcome<'a>,
 }
 
@@ -52,11 +49,17 @@ pub(crate) struct Outcome<'a> {
 
 /// What `gh pr view` shows of a pull request's labels and body.
 #[derive(Debug, Deserialize)]
-struct Shown {
-    #[serde(default)]
+pub(super) struct Shown {
     labels: Vec<Named>,
-    #[serde(default)]
     body: String,
+}
+
+impl Shown {
+    pub(super) fn level(&self) -> Result<Option<RiskLevel>, String> {
+        Ok(History::read(&self.body)?
+            .level()
+            .max(highest_label(&self.labels)))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,9 +67,52 @@ struct Named {
     name: String,
 }
 
-/// Label the pull request at `url` and write its risk section, then record
-/// the level on the `item` that delivered it, if one did. The line it returns
-/// says how that went, for the run's summary; only a failing store is an `Err`.
+pub(super) async fn hold(
+    ctx: &DaemonContext,
+    url: &str,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ArchonError> {
+    let pr = PullRequestRef::from_url(url)
+        .ok_or_else(|| ArchonError::Invalid(format!("invalid pull request URL {url:?}")))?;
+    Ok(ctx.coordination.pull_requests.hold(&pr).await)
+}
+
+/// Read both fields before calling any operation that can change them.
+pub(super) async fn read(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    url: &str,
+) -> Result<Shown, ArchonError> {
+    let binary = &ctx.config.github.binary;
+    let unreadable = |why: &str| {
+        ArchonError::Invalid(format!("the pull request {url} could not be read: {why}"))
+    };
+    let shown = gh::text(binary, repo, &["pr", "view", url, "--json", "labels,body"])
+        .await
+        .map_err(|e| unreadable(&e.to_string()))?;
+    serde_json::from_str(&shown).map_err(|e| unreadable(&e.to_string()))
+}
+
+/// Check the existing report before advancing its branch under the pull request lock.
+pub(super) async fn before_push(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    url: &str,
+    labelling: &Labelling<'_>,
+) -> Result<Option<RiskLevel>, ArchonError> {
+    let shown = read(ctx, repo, url).await?;
+    let history = History::read(&shown.body).map_err(ArchonError::Invalid)?;
+    let before = history.level().max(highest_label(&shown.labels));
+    let delivered = labelling.assessment.level;
+    let effective = before.unwrap_or(delivered).max(delivered);
+    let (fitted, _) = history.append(labelling.id, effective, ["", "", ""]);
+    require_fit(url, &fitted)?;
+    if effective > RiskLevel::Low {
+        super::remote::disable_active_auto_merge(ctx, repo, url).await?;
+    }
+    Ok(before)
+}
+
+/// Label a pull request and update its delivery history under its lock.
 pub(crate) async fn label(
     ctx: &DaemonContext,
     repo: &Repo,
@@ -74,132 +120,123 @@ pub(crate) async fn label(
     url: &str,
     labelling: Labelling<'_>,
 ) -> Result<String, ArchonError> {
+    let _held = hold(ctx, url).await?;
+    label_locked(ctx, repo, item, url, labelling, None).await
+}
+
+pub(super) async fn label_locked(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    item: Option<&QueueItemId>,
+    url: &str,
+    mut labelling: Labelling<'_>,
+    before_push: Option<RiskLevel>,
+) -> Result<String, ArchonError> {
     assert!(url.starts_with("https://"), "a pull request GitHub listed");
     assert!(!labelling.against.is_empty(), "the diff's base is named");
-    let binary = &ctx.config.github.binary;
-    let mut shown = view(binary, repo, url).await;
-    if let (Some(item), Ok(shown)) = (item, &mut shown) {
-        let item = ctx.store.lock().await.item(item)?;
-        if item.intent.is_some() {
-            let readiness = super::super::acceptance::readiness(ctx, &item).await?;
-            shown.body = acceptance_body(
-                &shown.body,
-                &super::super::acceptance::readiness_text(&readiness, item.autonomy.proposal),
-            );
-        }
-    }
-    let mut assessment = labelling.assessment.clone();
-    if labelling.onto {
-        let before = shown
-            .as_ref()
-            .ok()
-            .and_then(|shown| highest_label(&shown.labels));
-        assessment = assessment.onto(before);
-    }
+    let shown = read(ctx, repo, url).await?;
+    let history = History::read(&shown.body).map_err(ArchonError::Invalid)?;
+    let before = history
+        .level()
+        .max(highest_label(&shown.labels))
+        .max(before_push);
+    labelling.detail = labelling
+        .detail
+        .filter(|detail| !shown.body.contains(detail.trim()));
+    let assessment = labelling.assessment.clone().onto(before);
     let level = assessment.level;
-    // Without the labels it has, a new one could lower it or sit beside another.
-    let labelled = match &shown {
-        Ok(shown) => set_label(binary, repo, url, level, &shown.labels).await,
-        Err(why) => Err(format!("the pull request could not be read: {why}")),
+    let outcome = labelling.outcome;
+    let hosted = evidence::host(ctx, repo, outcome.source, url, outcome.evidence).await;
+    let unattached = hosted.values().filter(|link| link.is_err()).count();
+    let labels = LabelEdit::new(&shown.labels, level);
+    let render = |note: &str| {
+        let report = report(&labelling, &assessment, note, &hosted);
+        history.append(labelling.id, level, report.each_ref().map(String::as_str))
     };
-    let label_note = match &labelled {
-        Ok(()) => format!("`{}` is set.", level.label()),
-        Err(why) => format!(
-            "`{}` could not be set, so set it by hand: {why}",
-            level.label()
-        ),
-    };
-    let (written, unattached, full) = match &shown {
-        Ok(shown) => {
-            let sections = Sections {
-                assessment: &assessment,
-                labelling: &labelling,
-                label: &label_note,
-            };
-            write_sections(ctx, repo, url, &shown.body, sections).await
+    let (mut text, mut full) = render(&format!("`{}` is set.", labels.wanted));
+    require_fit(url, &text)?;
+    let binary = &ctx.config.github.binary;
+    let labelled = labels.apply(binary, repo, url).await;
+    if let Err(why) = &labelled {
+        if !labels.lower.is_empty() {
+            return Err(ArchonError::Unavailable(format!(
+                "could not remove lower risk labels from {url}: {why}"
+            )));
         }
-        Err(why) => (
-            Err(format!("the pull request could not be read: {why}")),
-            0,
-            None,
-        ),
-    };
+        let notice = format!(
+            "`{}` could not be set, so set it by hand: {why}",
+            labels.wanted
+        );
+        (text, full) = render(&notice);
+        require_fit(url, &text)?;
+    }
+    if text != shown.body {
+        write_body(binary, repo, url, &text)
+            .await
+            .map_err(ArchonError::Unavailable)?;
+    }
     if let Some(item) = item {
         record(ctx, item, level).await?;
     }
-    let note = summary_line(level, &labelled, &written, unattached, full.as_deref());
+    let note = summary_line(
+        level,
+        &labelled,
+        &labels.wanted,
+        unattached,
+        full.as_deref(),
+    );
     tracing::info!(%url, %level, %note, "risk labelled");
     Ok(note)
 }
 
-/// What Archon writes into a pull request body besides the label.
-struct Sections<'a> {
-    assessment: &'a Assessment,
-    labelling: &'a Labelling<'a>,
-    /// How setting the label went, in one sentence.
-    label: &'a str,
+fn require_fit(url: &str, body: &str) -> Result<(), ArchonError> {
+    if body.chars().count() > MAX_BODY_CHARS {
+        return Err(ArchonError::Invalid(format!(
+            "the body of {url} leaves no room for its delivery report within GitHub's {MAX_BODY_CHARS} character limit"
+        )));
+    }
+    Ok(())
 }
 
-/// Upload the evidence's screenshots, then write `body` with Archon's
-/// sections, each replacing its old self; how the write went, and how many
-/// screenshots could not be attached.
-async fn write_sections(
-    ctx: &DaemonContext,
-    repo: &Repo,
-    url: &str,
-    body: &str,
-    sections: Sections<'_>,
-) -> (Result<(), String>, usize, Option<String>) {
-    let outcome = sections.labelling.outcome;
-    assert!(!outcome.by.is_empty(), "someone wrote the change");
-    let hosted = evidence::host(ctx, repo, outcome.source, url, outcome.evidence).await;
-    let unattached = hosted.values().filter(|link| link.is_err()).count();
-    let (text, full) = composed(body, &sections, &hosted);
-    let written = write_body(&ctx.config.github.binary, repo, url, &text).await;
-    assert!(unattached <= hosted.len(), "counted among the uploads");
-    (written, unattached, full)
-}
-
-/// `body` with the summary and evidence sections atop its own text and the
-/// risk section at its foot.
-fn composed(body: &str, sections: &Sections<'_>, hosted: &Hosted) -> (String, Option<String>) {
-    let (labelling, outcome) = (sections.labelling, sections.labelling.outcome);
-    let level = sections.assessment.level;
-    let summary = layout::summary_section(level, outcome.by, outcome.summary);
+fn report(
+    labelling: &Labelling<'_>,
+    assessment: &Assessment,
+    label: &str,
+    hosted: &Hosted,
+) -> [String; 3] {
+    let outcome = labelling.outcome;
+    let summary = layout::summary_section(assessment.level, outcome.by, outcome.summary);
     let evidence = shown::section(outcome.evidence, outcome.by, hosted);
     let facts = Evidence {
         diff: labelling.diff,
         against: &labelling.against,
         checks: labelling.checks,
         review: labelling.review,
-        label: sections.label,
+        label,
     };
-    let risk = risk::section(sections.assessment, facts);
-    let full = layout::compose(body, &[&summary, &evidence], &[&risk]);
-    let text = layout::compose_pr(body, &[&summary, &evidence], &risk);
-    debug_assert!(text.starts_with(&summary), "the level leads");
-    debug_assert!(text.contains(&evidence), "the evidence stays intact");
-    let omitted = (text != full).then_some(full);
-    (text, omitted)
+    let risk = risk::section(assessment, facts);
+    let mut report = super::risk_history::report([&summary, &evidence, &risk]).map(str::to_owned);
+    if let Some(detail) = labelling.detail.filter(|text| !text.trim().is_empty()) {
+        report[2].push_str(&format!(
+            "\n\n<details>\n<summary>Delivery notes</summary>\n\n{}\n\n</details>",
+            layout::defused(detail.trim())
+        ));
+    }
+    report
 }
 
 /// How labelling went, followed by the full body when it was shortened.
 fn summary_line(
     level: RiskLevel,
     labelled: &Result<(), String>,
-    written: &Result<(), String>,
+    wanted: &str,
     unattached: usize,
     full: Option<&str>,
 ) -> String {
     let mut line = format!("RISK: {level}");
     match labelled {
-        Ok(()) => line.push_str(&format!(", labelled `{}`", level.label())),
+        Ok(()) => line.push_str(&format!(", labelled `{wanted}`")),
         Err(why) => line.push_str(&format!("; the label could not be set: {why}")),
-    }
-    if let Err(why) = written {
-        line.push_str(&format!(
-            "; the body's risk and evidence sections could not be written: {why}"
-        ));
     }
     if unattached > 0 {
         line.push_str(&format!(
@@ -228,40 +265,54 @@ fn highest_label(labels: &[Named]) -> Option<RiskLevel> {
         .max()
 }
 
-async fn view(binary: &Path, repo: &Repo, url: &str) -> Result<Shown, String> {
-    let shown = gh::text(binary, repo, &["pr", "view", url, "--json", "labels,body"])
-        .await
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&shown).map_err(|e| format!("invalid `gh pr view` response: {e}"))
+/// Keep an existing spelling of the effective label and remove every lower one.
+struct LabelEdit<'a> {
+    wanted: String,
+    already_set: bool,
+    lower: Vec<&'a str>,
 }
 
-/// Give the pull request `level`'s label and take every other risk label
-/// off it, once the repository has the labels.
-async fn set_label(
-    binary: &Path,
-    repo: &Repo,
-    url: &str,
-    level: RiskLevel,
-    present: &[Named],
-) -> Result<(), String> {
-    ensure_labels(binary, repo).await?;
-    let wanted = level.label();
-    let stale: Vec<&str> = present
-        .iter()
-        .map(|l| l.name.as_str())
-        .filter(|name| name.starts_with(LABEL_PREFIX) && *name != wanted)
-        .collect();
-    if stale.is_empty() && present.iter().any(|l| l.name == wanted) {
-        return Ok(());
+impl<'a> LabelEdit<'a> {
+    fn new(present: &'a [Named], level: RiskLevel) -> Self {
+        let mut existing = None;
+        let mut lower = Vec::new();
+        for label in present {
+            let name = label.name.as_str();
+            match RiskLevel::of_label(name) {
+                Some(found) if found == level => {
+                    existing.get_or_insert(name);
+                }
+                Some(found) => {
+                    assert!(found < level, "the effective risk includes all labels");
+                    lower.push(name);
+                }
+                None => {}
+            }
+        }
+        Self {
+            wanted: existing.map_or_else(|| level.label(), str::to_owned),
+            already_set: existing.is_some(),
+            lower,
+        }
     }
-    let mut args = vec!["pr", "edit", url, "--add-label", wanted.as_str()];
-    for name in &stale {
-        args.extend(["--remove-label", name]);
+
+    async fn apply(&self, binary: &Path, repo: &Repo, url: &str) -> Result<(), String> {
+        if self.already_set && self.lower.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["pr", "edit", url];
+        if !self.already_set {
+            ensure_labels(binary, repo).await?;
+            args.extend(["--add-label", &self.wanted]);
+        }
+        for name in &self.lower {
+            args.extend(["--remove-label", name]);
+        }
+        gh::text(binary, repo, &args)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
-    gh::text(binary, repo, &args)
-        .await
-        .map(drop)
-        .map_err(|e| e.to_string())
 }
 
 /// Create whichever of the three risk labels the repository lacks.
@@ -374,18 +425,15 @@ mod tests {
 
     #[test]
     fn the_summary_line_says_what_failed_in_one_line() {
-        let set = summary_line(RiskLevel::Medium, &Ok(()), &Ok(()), 0, None);
+        let set = summary_line(RiskLevel::Medium, &Ok(()), "risk: medium", 0, None);
         assert_eq!(set, "RISK: medium, labelled `risk: medium`");
         let refused = Err("HTTP 403:\nResource not accessible".to_owned());
-        let line = summary_line(RiskLevel::High, &refused, &Err("too long".into()), 2, None);
+        let line = summary_line(RiskLevel::High, &refused, "risk: high", 2, None);
         assert!(
             line.starts_with("RISK: high; the label could not be set: HTTP 403:"),
             "{line}"
         );
-        assert!(
-            line.contains("evidence sections could not be written: too long")
-                && !line.contains('\n')
-        );
+        assert!(!line.contains('\n'));
         assert!(
             line.ends_with("2 screenshot(s) could not be attached, as the evidence section says")
         );

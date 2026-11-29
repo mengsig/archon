@@ -1,8 +1,8 @@
 //! Delivery into an existing pull request, the one an `onto` item froze at
 //! enqueue: the checked commit goes onto its head branch by fast-forward
 //! only, one delivery per pull request at a time, and counts once GitHub
-//! shows it as that pull request's head. Its title and body stay its
-//! owner's, and nothing is merged.
+//! shows it as that pull request's head. The caller holds the lock through
+//! the delivery report. Nothing is merged.
 //!
 //! As in `super::remote`, an inner `Err(String)` is a refusal no retry
 //! changes; the outer error is a failure worth trying again.
@@ -48,7 +48,7 @@ impl Locks {
 /// still be at its frozen head or one `commit` holds, as the repository's
 /// GitHub login when it has one, and return the pull request once
 /// GitHub shows `commit` as its head.
-pub(super) async fn deliver(
+pub(super) async fn deliver_locked(
     ctx: &DaemonContext,
     repo: &Repo,
     onto: &OntoPullRequest,
@@ -73,7 +73,6 @@ pub(super) async fn deliver(
         Err(ArchonError::Invalid(blocked)) => return Ok(Err(blocked)),
         Err(error) => return Err(error),
     };
-    let _held = ctx.coordination.onto.hold(&onto.pr).await;
     let data_dir = &ctx.paths.data_dir;
     if let Err(refusal) = fast_forward(data_dir, &repo.path, onto, commit, token).await? {
         return Ok(Err(refusal));

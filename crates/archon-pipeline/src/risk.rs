@@ -1,7 +1,7 @@
 //! The risk level a delivery labels its pull request with (ARCHITECTURE
 //! §8.7): the record stage proposes one with its evidence, a reviewer
 //! confirms or changes it, and the delivery applies what they settled on.
-//! Strictly advisory; nothing merges, gates or reviews by it.
+//! Only low risk is eligible for Archon's automatic merge.
 
 mod section;
 
@@ -145,14 +145,14 @@ impl Assessment {
         }
     }
 
-    /// The level applied to a pull request whose risk label was `before`:
+    /// The level applied to a pull request whose effective risk was `before`:
     /// `self` judged only the commits it added, so the higher one stands.
     pub fn onto(mut self, before: Option<RiskLevel>) -> Self {
         let Some(before) = before.filter(|before| *before > self.level) else {
             return self;
         };
         self.decided = format!(
-            "{} The pull request was already labelled `{before}`, and these commits add to it, \
+            "{} The pull request's risk was already `{before}`, and these commits add to it, \
              so `{before}` stays.",
             self.decided
         );

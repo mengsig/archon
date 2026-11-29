@@ -173,15 +173,7 @@ async fn pay_one(
         Err(error) => return Err(error),
     };
     let tried = match &repo {
-        Some(repo) => {
-            remote::auto_merge(
-                &ctx.config.github.binary,
-                repo,
-                &owed.url,
-                owed.commit.as_deref(),
-            )
-            .await
-        }
+        Some(repo) => remote::auto_merge(ctx, repo, &owed.url, owed.commit.as_deref()).await,
         None => Err(MergeRefusal::Never(
             "its repository is no longer registered".into(),
         )),

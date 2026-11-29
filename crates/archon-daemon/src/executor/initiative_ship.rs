@@ -431,7 +431,12 @@ async fn sync_member(
         return Ok(());
     }
     let binary = &ctx.config.github.binary;
-    let pr = pass.by_number(binary, &member.repo, &identity).await?;
+    let _held = ctx.coordination.pull_requests.hold(&identity).await;
+    let pr = if member.onto {
+        pass.by_number(binary, &member.repo, &identity).await?
+    } else {
+        gh::view_number(binary, &member.repo, &identity).await?
+    };
     if !pr.is_open() {
         return gh::settle(&mut *ctx.store.lock().await, &pr);
     }
@@ -474,7 +479,7 @@ fn linked_body(body: &str, title: &str, id: &InitiativeId, links: &str) -> Strin
     {
         return format!("{before}{section}{after}");
     }
-    format!("{}\n\n{section}", body.trim_end())
+    format!("{body}\n\n{section}")
 }
 
 async fn edit_body(ctx: &DaemonContext, member: &MemberPr, body: &str) -> Result<(), ArchonError> {

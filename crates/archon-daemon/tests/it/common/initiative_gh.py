@@ -28,8 +28,8 @@ def flag(name):
 def opened(branch, base='main', draft=True, body='Change details.', title=''):
     number = len(state) + 1
     state[branch] = dict(url=f'https://github.com/o/r/pull/{number}', number=number,
-        headRefName=branch, baseRefName=base, state='OPEN', body=body, title=title,
-        isDraft=draft, autoMerge=False, createdAt='2026-10-15T09:01:00Z')
+        headRefName=branch, baseRefName=base, state='OPEN', body=body, labels=[], title=title,
+        isDraft=draft, autoMerge=False, autoMergeRequest=None, createdAt='2026-10-15T09:01:00Z')
     return state[branch]
 
 
@@ -45,6 +45,9 @@ def named(ref):
 
 if args[:2] == ['repo', 'view']:
     print(json.dumps(dict(squashMergeAllowed=True, mergeCommitAllowed=True)))
+    sys.exit(0)
+if args[:2] == ['label', 'list']:
+    print(json.dumps([dict(name=f'risk: {level}') for level in ('low', 'medium', 'high')]))
     sys.exit(0)
 assert args[0] == 'pr', args
 if args[1] == 'create':
@@ -67,14 +70,24 @@ elif args[1] == 'edit':
     if '--base' in args:
         pr['baseRefName'] = flag('--base')
     if '--body-file' in args:
-        pr['body'] = pathlib.Path(flag('--body-file')).read_text()
+        file = flag('--body-file')
+        pr['body'] = sys.stdin.read() if file == '-' else pathlib.Path(file).read_text()
+    if '--add-label' in args:
+        pr['labels'].append(dict(name=flag('--add-label')))
+    removed = {args[i + 1] for i, arg in enumerate(args) if arg == '--remove-label'}
+    pr['labels'] = [label for label in pr['labels'] if label['name'] not in removed]
 elif args[1] == 'ready':
     named(args[2])['isDraft'] = '--undo' in args
 elif args[1] == 'merge':
-    assert '--auto' in args, args
     pr = named(args[2])
-    assert not pr['isDraft'], 'GitHub refuses auto-merge on a draft'
-    pr['autoMerge'] = True
+    if '--disable-auto' in args:
+        pr['autoMerge'] = False
+        pr['autoMergeRequest'] = None
+    else:
+        assert '--auto' in args, args
+        assert not pr['isDraft'], 'GitHub refuses auto-merge on a draft'
+        pr['autoMerge'] = True
+        pr['autoMergeRequest'] = {}
 else:
     raise AssertionError(args)
 state_file.write_text(json.dumps(state))

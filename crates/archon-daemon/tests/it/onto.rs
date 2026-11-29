@@ -7,12 +7,17 @@ use crate::common;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use archon_core::error::ArchonError;
 use archon_core::model::{Effort, ModelPlan};
 use archon_core::protocol::{EnqueueRequest, ItemPatch, Reply, RepoRef, Request};
 use archon_core::pull_request::{OntoPullRequest, OntoTarget, PullRequestRef};
 use archon_core::queue::{QueueItem, QueueState};
+use archon_core::risk::RiskLevel;
+use archon_pipeline::layout::{
+    EVIDENCE_END, EVIDENCE_START, RISK_END, RISK_START, SUMMARY_END, SUMMARY_START,
+};
 use common::delivery::{
     add_origin, change, origin_of, pass_by, pushed, record, shipped_by, verdict_on,
 };
@@ -23,8 +28,7 @@ use serde_json::{Value, json};
 /// `origin` holds for `feature` once `origin` names that repository;
 /// `pr list --head <branch>` lists `branch-<branch>.json`, else none;
 /// `repo view <owner/name>` grants the permission in
-/// `permission-<owner>_<name>`, else WRITE; the three risk labels exist, and
-/// `pr edit --body-file` keeps the body as `body-<number>`.
+/// `permission-<owner>_<name>`, else WRITE. Edits persist in the PR's JSON.
 const GH: &str = r#"#!/bin/sh
 state="$(dirname "$0")/gh-onto"
 printf '%s\n' "$*" >> "$state/calls"
@@ -33,8 +37,12 @@ case "$1 $2" in
     [ "$4" = "--json" ] || exit 2
     shown="$state/pr-${3##*/}.json"
     [ -f "$shown" ] || { echo "GraphQL: Could not resolve to a PullRequest" >&2; exit 1; }
+    if [ "$5" = "labels,body" ] && [ -f "$state/metadata-response" ]; then
+        cat "$state/metadata-response"
+        exit
+    fi
     if [ -f "$state/origin" ]; then
-        live=$(git --git-dir="$(cat "$state/origin")" rev-parse --verify -q refs/heads/feature)
+        live=$(git --git-dir="$(cat "$state/origin")" rev-parse --verify -q refs/heads/feature) || exit
         sed "s/\"headRefOid\":\"[0-9a-f]*\"/\"headRefOid\":\"$live\"/" "$shown"
     else
         cat "$shown"
@@ -53,8 +61,52 @@ case "$1 $2" in
     printf '{"viewerPermission":"%s"}' "$permission"
     ;;
 "label list") printf '[{"name":"risk: low"},{"name":"risk: medium"},{"name":"risk: high"}]' ;;
-"pr edit")
-    if [ "$4" = "--body-file" ]; then cat > "$state/body-${3##*/}"; fi
+"pr edit" | "pr merge")
+    shown="$state/pr-${3##*/}.json"
+    command="$2"
+    shift 3
+    exec python3 -c '
+import json, os, sys, time
+from pathlib import Path
+
+shown = Path(sys.argv[1])
+state = shown.parent
+command, *args = sys.argv[2:]
+body_edit = args[:2] == ["--body-file", "-"]
+pause = state / "pause-next-body-edit"
+if body_edit and pause.exists():
+    pause.rename(state / "body-edit-paused")
+    deadline = time.monotonic() + 30
+    while not (state / "resume-body-edit").exists():
+        if time.monotonic() >= deadline:
+            sys.exit("timed out waiting to resume the body edit")
+        time.sleep(0.01)
+
+pr = json.loads(shown.read_bytes())
+if command == "merge" and args == ["--disable-auto"]:
+    pr["autoMergeRequest"] = None
+elif command == "edit" and args and len(args) % 2 == 0:
+    for flag, value in zip(args[::2], args[1::2]):
+        if flag == "--body-file" and value == "-":
+            pr["body"] = sys.stdin.buffer.read().decode("utf-8")
+        elif flag == "--add-label":
+            if not any(label["name"] == value for label in pr["labels"]):
+                pr["labels"].append({"name": value})
+        elif flag == "--remove-label":
+            pr["labels"] = [label for label in pr["labels"] if label["name"] != value]
+        else:
+            sys.exit(f"unsupported pr edit option: {flag} {value}")
+else:
+    sys.exit(f"unsupported pr {command} arguments: {args}")
+
+updated = shown.with_suffix(f".{os.getpid()}.tmp")
+updated.write_text(json.dumps(pr, separators=(",", ":")), encoding="utf-8")
+updated.replace(shown)
+lost = state / "lose-body-edit-reply"
+if body_edit and lost.exists():
+    lost.unlink()
+    sys.exit("HTTP 502 after applying the edit")
+' "$shown" "$command" "$@"
     ;;
 *) exit 2 ;;
 esac
@@ -88,6 +140,15 @@ impl Gh {
             "isCrossRepository": false,
             "headRepository": {"name": "r"},
             "headRepositoryOwner": {"login": "o"},
+            "labels": [],
+            "body": "",
+            "isDraft": false,
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [],
+            "mergedBy": null,
+            "autoMergeRequest": null,
+            "createdAt": null,
+            "mergedAt": null,
         });
         let fields = shown.as_object_mut().expect("an object");
         fields.extend(pr.as_object().expect("an object").clone());
@@ -101,9 +162,13 @@ impl Gh {
         std::fs::write(self.state.join("origin"), origin.to_str().unwrap()).expect("origin");
     }
 
-    /// The body `pr edit` last gave pull request `number`.
-    fn edited_body(&self, number: u64) -> String {
-        std::fs::read_to_string(self.state.join(format!("body-{number}"))).expect("an edited body")
+    fn pull_request(&self, number: u64) -> Value {
+        let file = self.state.join(format!("pr-{number}.json"));
+        let pr: Value = serde_json::from_slice(&std::fs::read(file).expect("pull request"))
+            .expect("valid pull request JSON");
+        assert_eq!(pr["number"], number);
+        assert!(pr["body"].is_string(), "pull request body");
+        pr
     }
 
     fn calls(&self) -> String {
@@ -590,7 +655,8 @@ async fn an_onto_item_fast_forwards_the_pull_request_and_only_adds_its_risk_sect
     for untouched in ["pr create", "pr merge", "pr ready", "--title", "--base"] {
         assert!(!calls.contains(untouched), "{untouched}: {calls}");
     }
-    let body = gh.edited_body(100);
+    let pr = gh.pull_request(100);
+    let body = pr["body"].as_str().unwrap();
     assert!(
         body.starts_with("<!-- archon-summary -->\nRisk level: high\n"),
         "{body}"
@@ -603,24 +669,26 @@ async fn an_onto_item_fast_forwards_the_pull_request_and_only_adds_its_risk_sect
     assert_eq!(archon_core::run::pr_url(stages.iter()), Some(url));
 }
 
-/// Commits added to a pull request judged only themselves: a label the pull
-/// request had stays when theirs is lower. Archon's sections are replaced
-/// where the body had them, its owner's text stays, and the new commits'
-/// summary and evidence lead.
 #[tokio::test]
 async fn an_onto_delivery_never_lowers_the_pull_request_s_risk_label() {
+    for label in ["risk: high", "Risk:High"] {
+        assert_human_risk_label_stays(label).await;
+    }
+}
+
+async fn assert_human_risk_label_stays(label: &str) {
     let (h, gh, head) = setup().await;
     let before =
-        "<!-- archon-risk -->\n## Risk: high\nold\n<!-- /archon-risk -->\n\nThe owner's text.";
-    let shown = json!({"labels": [{"name": "bug"}, {"name": "risk: high"}], "body": before});
+        "<!-- archon-risk -->\n## Risk: medium\nold\n<!-- /archon-risk -->\n\nThe owner's text.";
+    let labels = json!([{"name": "bug"}, {"name": label}]);
+    let shown = json!({"labels": labels, "body": before});
     gh.show(100, &head, shown);
     gh.follow_origin(&origin_of(&h));
     let item = enqueue_direct_onto(&h, "a small fix onto 100").await;
     h.dispatch().await;
-    let low = json!({"level": "low", "why": "One line in a test."});
     settle_item(&h, &item, |workspace| {
         let mut record = change_elsewhere(workspace);
-        record["risk"] = low;
+        record["risk"] = json!({"level": "low", "why": "One line in a test."});
         record["pr"]["summary"] =
             json!("fixed the flaky test. before: 1 in 20 runs failed; now: none.");
         record["evidence"] = json!([{"kind": "table", "caption": "200 runs",
@@ -633,7 +701,7 @@ async fn an_onto_delivery_never_lowers_the_pull_request_s_risk_label() {
         panic!("the item ships: {:?}", h.state(&item.id).await);
     };
     assert!(
-        summary.contains("RISK: high, labelled `risk: high`"),
+        summary.contains(&format!("RISK: high, labelled `{label}`")),
         "{summary}"
     );
     let calls = gh.calls();
@@ -641,37 +709,361 @@ async fn an_onto_delivery_never_lowers_the_pull_request_s_risk_label() {
         !calls.contains("--add-label") && !calls.contains("--remove-label"),
         "{calls}"
     );
-    let body = gh.edited_body(100);
+    let pr = gh.pull_request(100);
+    assert_eq!(pr["labels"], labels);
+    let body = pr["body"].as_str().unwrap();
     let summary = "<!-- archon-summary -->\nRisk level: high\n\n## What changed\n\n\
                    fixed the flaky test. before: 1 in 20 runs failed; now: none.";
     assert!(body.starts_with(summary), "{body}");
     assert!(
-        body.contains("already labelled `high`, and these commits add to it"),
+        body.contains("The pull request's risk was already `high`"),
         "{body}"
     );
     assert!(body.contains("One line in a test."), "{body}");
-    let at = |part: &str| {
-        body.find(part)
-            .unwrap_or_else(|| panic!("{part} in {body}"))
-    };
+    assert!(body.contains("| failures | 11 | 0 |"), "{body}");
     assert!(
-        at("| failures | 11 | 0 |") < at("The owner's text."),
+        body.contains("<!-- archon-risk -->\n## Risk: high\n"),
         "{body}"
     );
-    assert!(
-        at("The owner's text.") < at("<!-- archon-risk -->\n## Risk: high\n"),
-        "{body}"
+    assert_eq!(
+        body.split_once(RISK_END).unwrap().1,
+        "\n\nThe owner's text."
     );
-    assert!(!body.contains("\nold\n"), "{body}");
-    for marker in [
-        "<!-- archon-summary -->",
-        "<!-- archon-evidence -->",
-        "<!-- archon-risk -->",
-    ] {
+    assert!(body.contains("\nold\n"), "{body}");
+    for marker in [SUMMARY_START, EVIDENCE_START, RISK_START] {
         assert_eq!(body.matches(marker).count(), 1, "{marker} once: {body}");
     }
-    let stored = h.ctx.store.lock().await.item(&item.id).unwrap().risk;
-    assert_eq!(stored, Some(archon_core::risk::RiskLevel::High));
+    assert_eq!(h.item(&item.id).await.risk, Some(RiskLevel::High));
+}
+
+const HIGH_SUMMARY: &str = "Changed delivery and authorization.";
+const LOW_SUMMARY: &str = "Corrected a typo in the instructions.";
+const HIGH_EVIDENCE: &str = "Authorization cases";
+const LOW_EVIDENCE: &str = "Documentation checks";
+
+fn with_report(mut record: Value, level: RiskLevel, summary: &str, evidence: &str) -> Value {
+    assert!(record["commit"].is_string(), "a committed change");
+    assert!(record["pr"].is_object(), "a pull request report");
+    record["risk"] = json!({"level": level, "why": summary});
+    record["pr"]["summary"] = json!(summary);
+    record["evidence"] = json!([{"kind": "table", "caption": evidence,
+        "columns": ["Check", "Result"], "rows": [[evidence, "passed"]]}]);
+    record
+}
+
+const HUMAN_TEXT: [&str; 4] = [
+    " \tOwner’s introduction.\r\n\r\n",
+    "\r\n\r\n  Keep two trailing spaces here.  \r\n\r\n",
+    "\n\nOwner's notes between sections.\n\n",
+    "\r\n\r\nLast line without a final newline. \t",
+];
+
+#[tokio::test]
+async fn an_onto_high_then_low_delivery_keeps_both_reports_and_blocks_auto_merge() {
+    let (h, gh, head) = setup().await;
+    let [intro, middle, notes, end] = HUMAN_TEXT;
+    let body = format!(
+        "{intro}{SUMMARY_START}\nRisk level: medium\n\n## What changed\n\nOriginal change.\n{SUMMARY_END}\
+         {middle}{EVIDENCE_START}\n## Evidence\n\nOriginal evidence.\n{EVIDENCE_END}\
+         {notes}{RISK_START}\n## Risk: medium\n\nOriginal reason.\n{RISK_END}{end}"
+    );
+    gh.show(
+        100,
+        &head,
+        json!({"body": body, "labels": [
+        {"name": "bug"}, {"name": "risk: low"}, {"name": "Risk:Medium"}],
+        "autoMergeRequest": {"mergeMethod": "SQUASH"}}),
+    );
+    let origin = origin_of(&h);
+    gh.follow_origin(&origin);
+
+    let high = enqueue_direct_onto(&h, "change authorization").await;
+    h.dispatch().await;
+    settle_item(&h, &high, |tree| {
+        with_report(change(tree), RiskLevel::High, HIGH_SUMMARY, HIGH_EVIDENCE)
+    })
+    .await;
+    assert_shipped_high(&h, &high).await;
+    assert_high_metadata(&gh);
+    let first_head = pushed(&origin, "feature").expect("the PR head");
+    assert_ne!(first_head, head);
+
+    let low = enqueue_direct_onto(&h, "correct instructions").await;
+    assert_eq!(low.onto.as_ref().unwrap().head_sha, first_head);
+    h.dispatch().await;
+    settle_item(&h, &low, |tree| {
+        with_report(
+            change_elsewhere(tree),
+            RiskLevel::Low,
+            LOW_SUMMARY,
+            LOW_EVIDENCE,
+        )
+    })
+    .await;
+    assert_shipped_high(&h, &low).await;
+    assert_high_metadata(&gh);
+    let last_head = pushed(&origin, "feature").expect("the PR head");
+    assert_ne!(last_head, first_head);
+    git(
+        &origin,
+        &["merge-base", "--is-ancestor", &first_head, &last_head],
+    );
+
+    assert_accumulated_reports(&gh.pull_request(100));
+}
+
+fn assert_accumulated_reports(pr: &Value) {
+    let body = pr["body"].as_str().unwrap();
+    let [summary, evidence, risk] = sections(body, HUMAN_TEXT);
+    assert!(summary.starts_with("\nRisk level: high\n"), "{body}");
+    assert!(risk.starts_with("\n## Risk: high\n"), "{body}");
+    assert!(
+        risk.contains("The pull request's risk was already `high`"),
+        "{body}"
+    );
+    assert_in_order(summary, ["Original change.", HIGH_SUMMARY, LOW_SUMMARY]);
+    assert_in_order(
+        evidence,
+        [
+            "Original evidence.",
+            "| Authorization cases | passed |",
+            "| Documentation checks | passed |",
+        ],
+    );
+    assert_in_order(risk, ["Original reason.", HIGH_SUMMARY, LOW_SUMMARY]);
+}
+
+fn sections<'a>(body: &'a str, human: [&str; 4]) -> [&'a str; 3] {
+    let markers = [
+        (SUMMARY_START, SUMMARY_END),
+        (EVIDENCE_START, EVIDENCE_END),
+        (RISK_START, RISK_END),
+    ];
+    let mut remaining = body;
+    let sections = std::array::from_fn(|index| {
+        let (open, close) = markers[index];
+        let (outside, inside) = remaining.split_once(open).expect(open);
+        assert_eq!(outside, human[index], "human text before {open}");
+        let (detail, rest) = inside.split_once(close).expect(close);
+        assert!(!rest.contains(open), "{open} occurs once");
+        remaining = rest;
+        detail
+    });
+    assert_eq!(remaining, human[3], "human text after all sections");
+    sections
+}
+
+fn assert_in_order(mut section: &str, entries: [&str; 3]) {
+    for entry in entries {
+        let (_, after) = section
+            .split_once(entry)
+            .unwrap_or_else(|| panic!("{entry:?} in {section:?}"));
+        assert!(
+            !after.contains(entry),
+            "{entry:?} occurs once in {section:?}"
+        );
+        section = after;
+    }
+}
+
+async fn assert_shipped_high(h: &Harness, item: &QueueItem) {
+    let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
+        panic!("the item ships: {:?}", h.state(&item.id).await);
+    };
+    assert!(summary.contains("RISK: high"), "{summary}");
+    assert_eq!(h.item(&item.id).await.risk, Some(RiskLevel::High));
+}
+
+fn assert_high_metadata(gh: &Gh) {
+    let pr = gh.pull_request(100);
+    assert_eq!(
+        pr["labels"],
+        json!([{"name": "bug"}, {"name": "risk: high"}])
+    );
+    assert!(pr["autoMergeRequest"].is_null(), "{pr}");
+    let calls = gh.calls();
+    let merges = calls.lines().filter(|line| line.starts_with("pr merge "));
+    assert!(
+        merges.eq(["pr merge https://github.com/o/r/pull/100 --disable-auto"]),
+        "{calls}"
+    );
+}
+
+#[tokio::test]
+async fn an_onto_delivery_with_unreadable_metadata_fails_before_pushing() {
+    let (h, gh, head) = setup().await;
+    let before = gh.show(100, &head, json!({"body": "The owner's text."}));
+    let origin = origin_of(&h);
+    gh.follow_origin(&origin);
+    std::fs::write(gh.state.join("metadata-response"), r#"{"labels":[]}"#).unwrap();
+
+    let (item, commit) = delivered_onto(&h, || {}).await;
+
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the delivery fails: {:?}", h.state(&item.id).await);
+    };
+    assert!(
+        error.contains("https://github.com/o/r/pull/100") && error.contains("could not be read"),
+        "{error}"
+    );
+    assert!(error.contains("missing field `body`"), "{error}");
+    assert!(
+        h.kv(&format!("ship_retry:{}", h.run(&item.id).await.id))
+            .await
+            .is_none()
+    );
+    assert_ne!(commit, head, "the item had a change to push");
+    assert_eq!(pushed(&origin, "feature"), Some(head));
+    assert_eq!(gh.pull_request(100), before);
+    let calls = gh.calls();
+    assert!(calls.contains("--json labels,body"), "{calls}");
+    assert!(
+        !calls.contains("pr edit") && !calls.contains("pr merge"),
+        "{calls}"
+    );
+}
+
+#[tokio::test]
+async fn an_onto_delivery_retry_after_an_applied_body_edit_keeps_one_report() {
+    let (mut h, gh, head) = setup().await;
+    gh.show(100, &head, json!({"body": "The owner's text."}));
+    let origin = origin_of(&h);
+    gh.follow_origin(&origin);
+    std::fs::write(gh.state.join("lose-body-edit-reply"), "").unwrap();
+    let item = enqueue_direct_onto(&h, "change authorization").await;
+    h.dispatch().await;
+    settle_item(&h, &item, |tree| {
+        with_report(change(tree), RiskLevel::High, HIGH_SUMMARY, HIGH_EVIDENCE)
+    })
+    .await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    let run = h.run(&item.id).await;
+    let retry = format!("ship_retry:{}", run.id);
+    assert!(
+        h.kv(&retry).await.is_some(),
+        "a missing edit reply causes a retry"
+    );
+    let delivered_head = pushed(&origin, "feature").unwrap();
+    assert_ne!(delivered_head, head);
+    let applied = gh.pull_request(100);
+    let body = applied["body"].as_str().unwrap();
+    let identity = format!("<!-- archon-delivery {delivered_head} -->");
+    assert_eq!(body.matches(&identity).count(), 1, "{body}");
+    assert_eq!(
+        body.matches("| Authorization cases | passed |").count(),
+        1,
+        "{body}"
+    );
+
+    retry_due(&mut h, &item).await;
+
+    assert_shipped_high(&h, &item).await;
+    assert!(h.kv(&retry).await.is_none());
+    assert_eq!(pushed(&origin, "feature"), Some(delivered_head));
+    assert_eq!(
+        gh.pull_request(100),
+        applied,
+        "the applied report is replayed once"
+    );
+}
+
+#[tokio::test]
+async fn overlapping_onto_deliveries_wait_to_fast_forward_and_keep_both_reports() {
+    let (h, gh, head) = setup().await;
+    gh.show(100, &head, json!({}));
+    gh.follow_origin(&origin_of(&h));
+    std::fs::write(gh.state.join("pause-next-body-edit"), "").unwrap();
+    let first = enqueue_direct_onto(&h, "change authorization").await;
+    h.dispatch().await;
+
+    let (second, second_head) = tokio::time::timeout(Duration::from_secs(25), async {
+        let first_delivery = settle_item(&h, &first, |tree| {
+            with_report(change(tree), RiskLevel::High, HIGH_SUMMARY, HIGH_EVIDENCE)
+        });
+        let (_, second) = tokio::join!(
+            first_delivery,
+            deliver_while_body_edit_is_paused(&h, &gh, &head)
+        );
+        second
+    })
+    .await
+    .expect("both deliveries finish after the first edit is released");
+
+    assert_shipped_high(&h, &first).await;
+    assert_shipped_high(&h, &second).await;
+    assert_eq!(pushed(&origin_of(&h), "feature"), Some(second_head));
+    let pr = gh.pull_request(100);
+    let body = pr["body"].as_str().unwrap();
+    let (_, summary) = body.split_once(SUMMARY_START).unwrap();
+    let (summary, _) = summary.split_once(SUMMARY_END).unwrap();
+    assert!(
+        summary.find(HIGH_SUMMARY).unwrap() < summary.find(LOW_SUMMARY).unwrap(),
+        "{body}"
+    );
+    for row in [
+        "| Authorization cases | passed |",
+        "| Documentation checks | passed |",
+    ] {
+        assert_eq!(body.matches(row).count(), 1, "{body}");
+    }
+}
+
+async fn deliver_while_body_edit_is_paused(
+    h: &Harness,
+    gh: &Gh,
+    original_head: &str,
+) -> (QueueItem, String) {
+    let paused = gh.state.join("body-edit-paused");
+    while !paused.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let origin = origin_of(h);
+    let first_head = pushed(&origin, "feature").expect("the first delivery pushed before editing");
+    assert_ne!(first_head, original_head);
+    let second = enqueue_direct_onto(h, "correct instructions").await;
+    assert_eq!(second.onto.as_ref().unwrap().head_sha, first_head);
+    h.dispatch().await;
+    let run = h.run(&second.id).await;
+    let report = with_report(
+        change_elsewhere(&run.workspace),
+        RiskLevel::Low,
+        LOW_SUMMARY,
+        LOW_EVIDENCE,
+    );
+    let second_head = report["commit"].as_str().unwrap().to_owned();
+    assert_ne!(second_head, first_head);
+    let metadata_reads = gh.calls().matches("--json labels,body").count();
+    let finishing = settle_item(h, &second, |_| report);
+    tokio::pin!(finishing);
+    tokio::select! {
+        () = &mut finishing => panic!("the second delivery finished while the first edit was paused"),
+        () = async {
+            while !h.ctx.runs.lock().await.shipping.contains(&run.id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut finishing)
+            .await
+            .is_err(),
+        "the second delivery waits for the first edit"
+    );
+    assert_eq!(
+        gh.calls().matches("--json labels,body").count(),
+        metadata_reads,
+        "the second delivery waits to read metadata"
+    );
+    assert_eq!(
+        pushed(&origin, "feature"),
+        Some(first_head),
+        "the second delivery waits to push"
+    );
+    std::fs::write(gh.state.join("resume-body-edit"), "").unwrap();
+    finishing.await;
+    (second, second_head)
 }
 
 /// An `adaptive` item onto #100 whose lead is running, and the frozen head.

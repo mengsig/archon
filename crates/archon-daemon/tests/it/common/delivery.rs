@@ -152,6 +152,12 @@ case "$1 $2" in
     printf '{"squashMergeAllowed":true,"mergeCommitAllowed":true,"rebaseMergeAllowed":false}'
     ;;
 "pr view")
+    if [ "$4 $5" = "--json autoMergeRequest" ]; then
+        auto=null
+        [ -f "$state/auto-${3##*/}" ] && auto='{}'
+        printf '{"autoMergeRequest":%s}' "$auto"
+        exit 0
+    fi
     [ "$4 $5" = "--json state,isDraft,headRefOid,baseRefName,mergeable,statusCheckRollup,mergedBy,autoMergeRequest,createdAt,mergedAt" ] || exit 2
     [ -f "$state/view-head" ] || { echo "no pull request at $3" >&2; exit 1; }
     shown=OPEN
@@ -167,8 +173,13 @@ case "$1 $2" in
         "$shown" "$(cat "$state/view-head")" "$(cat "$state/view-mergeable")" "$(cat "$state/view-checks")" "$actor" "$auto" "$merged_at"
     ;;
 "pr merge")
+    if [ "$4" = "--disable-auto" ]; then
+        rm -f "$state/auto-${3##*/}"
+        exit 0
+    fi
     if [ "$4" = "--auto" ]; then
         [ "$4 $5" = "--auto --squash" ] || exit 2
+        touch "$state/auto-${3##*/}"
         exit 0
     fi
     [ "$# $4 $6" = "6 --match-head-commit --squash" ] || exit 2

@@ -224,29 +224,51 @@ pub(super) async fn pull_request_with_times(
         request.branch, request.base,
         "a change is for another branch"
     );
-    let found = match open_prs(binary, repo, request.branch).await? {
+    let found = match find_open(binary, repo, request.branch).await? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    match found {
+        None => create(binary, repo, request).await,
+        Some(pr) => reuse(binary, repo, pr, request.base).await.map(Ok),
+    }
+}
+
+pub(super) async fn find_open(
+    binary: &Path,
+    repo: &Repo,
+    branch: &str,
+) -> Result<Result<Option<gh::PullRequest>, String>, ArchonError> {
+    let found = match open_prs(binary, repo, branch).await? {
         Ok(found) => found,
         Err(refusal) => return Ok(Err(refusal)),
     };
     match found.as_slice() {
-        [] => create(binary, repo, request).await,
-        [pr] => {
-            if pr.base_ref_name != request.base {
-                retarget(binary, repo, &pr.url, request.base).await?;
-            }
-            Ok(Ok(pr.clone()))
-        }
+        [] => Ok(Ok(None)),
+        [pr] => Ok(Ok(Some(pr.clone()))),
         several => Ok(Err(format!(
-            "GitHub lists {} open pull requests for `{}`; close all but one, then retry the item",
+            "GitHub lists {} open pull requests for `{branch}`; close all but one, then retry the item",
             several.len(),
-            request.branch
         ))),
     }
 }
 
+pub(super) async fn reuse(
+    binary: &Path,
+    repo: &Repo,
+    mut pr: gh::PullRequest,
+    base: &str,
+) -> Result<gh::PullRequest, ArchonError> {
+    if pr.base_ref_name != base {
+        retarget(binary, repo, &pr.url, base).await?;
+        pr.base_ref_name = base.to_owned();
+    }
+    Ok(pr)
+}
+
 /// Open `request` and return its URL as GitHub then lists it. A refused
 /// creation is no failure when the pull request is there all the same.
-async fn create(
+pub(super) async fn create(
     binary: &Path,
     repo: &Repo,
     request: Request<'_>,
@@ -371,12 +393,33 @@ pub(in crate::executor) enum MergeRefusal {
 /// allow, by the first method the repository permits. With `head`, only
 /// that commit: GitHub refuses when the branch moved on.
 pub(in crate::executor) async fn auto_merge(
-    binary: &Path,
+    ctx: &crate::context::DaemonContext,
     repo: &Repo,
     url: &str,
     head: Option<&str>,
 ) -> Result<(), MergeRefusal> {
     assert!(url.starts_with("https://"), "a verified pull request URL");
+    let _held = super::risk::hold(ctx, url)
+        .await
+        .map_err(|e| MergeRefusal::Never(e.to_string()))?;
+    let shown = super::risk::read(ctx, repo, url)
+        .await
+        .map_err(|e| MergeRefusal::Retry(e.to_string()))?;
+    match shown.level().map_err(MergeRefusal::Retry)? {
+        Some(archon_core::risk::RiskLevel::Low) => {}
+        Some(level) => {
+            return Err(MergeRefusal::Never(format!(
+                "risk is {level}. {}",
+                level.meaning()
+            )));
+        }
+        None => {
+            return Err(MergeRefusal::Never(
+                "the pull request has no recorded risk level".into(),
+            ));
+        }
+    }
+    let binary = &ctx.config.github.binary;
     let method = merge_method(binary, repo).await?;
     let mut merge = vec!["pr", "merge", url, "--auto", method];
     if let Some(head) = head {
@@ -387,6 +430,29 @@ pub(in crate::executor) async fn auto_merge(
         .await
         .map(drop)
         .map_err(refusal)
+}
+
+/// Before advancing a pull request to a head that requires human review,
+/// withdraw any GitHub auto-merge that was enabled for its earlier head.
+pub(super) async fn disable_active_auto_merge(
+    ctx: &crate::context::DaemonContext,
+    repo: &Repo,
+    url: &str,
+) -> Result<(), ArchonError> {
+    let binary = &ctx.config.github.binary;
+    let args = ["pr", "view", url, "--json", "autoMergeRequest"];
+    let raw = gh::text(binary, repo, &args).await?;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AutoMerge {
+        auto_merge_request: serde_json::Value,
+    }
+    let shown: AutoMerge = serde_json::from_str(&raw)
+        .map_err(|e| ArchonError::Protocol(format!("invalid `gh pr view` response: {e}")))?;
+    if !shown.auto_merge_request.is_null() {
+        gh::text(binary, repo, &["pr", "merge", url, "--disable-auto"]).await?;
+    }
+    Ok(())
 }
 
 /// The `gh pr merge` flag of the first method the repository allows:

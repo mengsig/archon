@@ -566,9 +566,9 @@ record beside anything else it returns:
 A pass without a readable record fails the run at that stage, after one
 repair turn when its record is broken. Stages after
 it (reviews, tests) verify that tree and commit nothing more. The `risk` key
-is the level archond labels the pull request with (see
-[risk labels](guide.md#risk-labels)); a missing or invalid one never fails
-the stage, and the label is then `high`. A review stage after the record
+proposes a level for this delivery (see [risk labels](guide.md#risk-labels)).
+A missing or invalid proposal counts as `high`, and Archon keeps the highest
+level from earlier reports and existing labels. A review stage after the record
 stage is asked for a `risk` call of its own, which stands when it passes.
 
 The pull request body opens with `Risk level: <level>` and `pr.summary`

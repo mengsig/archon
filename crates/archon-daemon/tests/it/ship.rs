@@ -1543,10 +1543,11 @@ async fn an_open_pull_request_is_reused_and_moved_onto_the_base() {
 async fn auto_merge_is_owed_until_github_takes_it_and_its_refusal_fails_nothing() {
     let (h, gh) = delivering().await;
     let auto = allow_auto_merge(&h).await;
+    let low = json!({"risk": {"level": "low", "why": "One docs line."}});
     let first = enqueue(&h, "direct", auto).await.unwrap();
     h.dispatch().await;
     gh.fail_next("pr merge", "HTTP 502: Bad Gateway");
-    settle_changed(&h, json!({})).await;
+    settle_changed(&h, low.clone()).await;
     succeeded(&h, &first).await;
     let run = h.run(&first.id).await;
     let owed_key = format!("ship_automerge:{}", run.id);
@@ -1582,7 +1583,7 @@ async fn auto_merge_is_owed_until_github_takes_it_and_its_refusal_fails_nothing(
     let second = enqueue(&h, "direct", auto).await.unwrap();
     h.dispatch().await;
     gh.fail_next("pr merge", "Pull request is in clean status");
-    settle_changed(&h, json!({})).await;
+    settle_changed(&h, low).await;
     succeeded(&h, &second).await;
     executor::coordination::reconcile(&h.ctx).await.unwrap();
     let blockers = h.notices(NotificationKind::Blocker).await;
@@ -1594,6 +1595,69 @@ async fn auto_merge_is_owed_until_github_takes_it_and_its_refusal_fails_nothing(
         h.notices(NotificationKind::Blocker).await.len(),
         blockers.len(),
         "told once"
+    );
+}
+
+#[tokio::test]
+async fn a_human_risk_label_blocks_auto_merge_at_delivery() {
+    let (h, gh) = delivering().await;
+    let auto = allow_auto_merge(&h).await;
+    let item = enqueue(&h, "direct", auto).await.unwrap();
+    h.dispatch().await;
+    let run = h.run(&item.id).await;
+    gh.open(&run.branch, "main");
+    gh.label_pr(7, &["risk:high", "risk: low"], "Owner's notes.");
+    settle_changed(
+        &h,
+        json!({"risk": {"level": "low", "why": "One docs line."}}),
+    )
+    .await;
+    succeeded(&h, &item).await;
+    assert_eq!(h.kv(&format!("ship_automerge:{}", run.id)).await, None);
+    let (labels, body) = gh.pr_labels(7);
+    assert_eq!(labels, ["risk:high"]);
+    assert!(body.contains("Risk level: high") && body.contains("Owner's notes."));
+    assert!(!body.contains("May be merged automatically"));
+    assert_eq!(gh.count("pr merge"), 0);
+}
+
+#[tokio::test]
+async fn an_auto_merge_retry_rereads_the_pull_request_s_risk() {
+    let (h, gh) = delivering().await;
+    let auto = allow_auto_merge(&h).await;
+    let item = enqueue(&h, "direct", auto).await.unwrap();
+    h.dispatch().await;
+    gh.fail_next("pr merge", "HTTP 502: Bad Gateway");
+    settle_changed(
+        &h,
+        json!({"risk": {"level": "low", "why": "One docs line."}}),
+    )
+    .await;
+    succeeded(&h, &item).await;
+    executor::coordination::reconcile(&h.ctx).await.unwrap();
+    let run = h.run(&item.id).await;
+    let owed_key = format!("ship_automerge:{}", run.id);
+    let mut owed: Value = serde_json::from_str(&h.kv(&owed_key).await.unwrap()).unwrap();
+    assert_eq!(owed["tries"], 1);
+    assert_eq!(gh.count("pr merge"), 1);
+
+    let (_, body) = gh.pr_labels(1);
+    gh.label_pr(1, &["risk: low", "risk:high"], &body);
+    owed["next_at"] = json!("2000-01-01T00:00:00Z");
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&owed_key, &owed.to_string())
+        .unwrap();
+    executor::coordination::reconcile(&h.ctx).await.unwrap();
+    assert_eq!(gh.count("pr merge"), 1, "higher risk stopped the retry");
+    assert_eq!(h.kv(&owed_key).await, None);
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    assert!(
+        blockers
+            .iter()
+            .any(|notice| notice.contains("risk is high"))
     );
 }
 

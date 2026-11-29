@@ -176,15 +176,11 @@ async fn a_pull_request_that_cannot_be_read_is_not_labelled_blind() {
     gh.fail_next("pr view", "HTTP 502: Bad Gateway");
     let item = delivered(&h, json!({"risk": {"level": "low", "why": "Only docs."}})).await;
 
-    let summary = summary(&h, &item).await;
+    let state = h.state(&item.id).await;
     assert!(
-        summary
-            .contains("RISK: low; the label could not be set: the pull request could not be read"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("risk and evidence sections could not be written"),
-        "{summary}"
+        matches!(&state, QueueState::Failed { error, .. }
+        if error.contains("could not be read") && error.contains("HTTP 502")),
+        "{state:?}"
     );
     let calls = gh.calls();
     assert!(

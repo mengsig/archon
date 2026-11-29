@@ -40,6 +40,13 @@
 
 ### Fixed
 
+- Deliveries into an existing pull request keep earlier summaries and evidence
+  alongside the new report, preserve the owner's text, and keep the highest
+  risk from its deliveries and labels. Overlapping onto deliveries update the
+  description and labels in push order. Only low-risk pull requests can use
+  Archon's auto-merge, and a delivery fails visibly if it cannot read the
+  pull request's description and labels.
+
 - Work queued `onto` a pull request could judge the wrong diff: its base was
   read from the registered checkout's `main` and `origin/main`, which nothing
   fetched, so a stale checkout widened a one-line pull request to every commit

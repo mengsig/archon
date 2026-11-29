@@ -844,7 +844,6 @@ pub(crate) async fn enable_auto_merge(
         )));
     }
     let base = base.map_err(|why| refused(&why))?;
-    let binary = &ctx.config.github.binary;
     let facts = observe_merge(ctx, &shipped.repo, &shipped.pr_url).await?;
     // Checks may be pending: auto-merge waits for them.
     let expected = Expected {
@@ -853,7 +852,7 @@ pub(crate) async fn enable_auto_merge(
         ignore_checks: true,
     };
     merge::evaluate(&facts, expected).map_err(|why| refused(&why))?;
-    let pinned = pin_auto_merge(binary, &shipped.repo, &shipped.pr_url, Some(&shipped.head));
+    let pinned = pin_auto_merge(ctx, &shipped.repo, &shipped.pr_url, Some(&shipped.head));
     pinned.await.map_err(|why| match why {
         MergeRefusal::Retry(why) => ArchonError::Unavailable(format!(
             "GitHub did not take auto-merge of {}: {why}; try again",

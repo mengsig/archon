@@ -13,6 +13,7 @@ mod gate;
 mod pr_checks;
 pub(crate) mod remote;
 pub(crate) mod risk;
+mod risk_history;
 
 use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
@@ -20,6 +21,7 @@ use archon_core::repo::Repo;
 use archon_core::run::{PipelineRun, StageOutcome, StageRun, StageState};
 use archon_pipeline::Refusal;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{frozen, recover};
 use crate::context::DaemonContext;
@@ -29,7 +31,7 @@ pub(crate) use auto_merge::withdraw as withdraw_owed_merge;
 pub(super) use checks::repairable as repairable_refusal;
 pub(super) use deliver::{LOCAL_COMMIT_KEY, base_of, deliver, delivering, queue, replay, stalled};
 pub(crate) use deliver::{prune_finished_ships, shipped_commit};
-pub(super) use existing::Locks as OntoLocks;
+pub(super) use existing::Locks as PullRequestLocks;
 pub use gate::Gates;
 pub(crate) use pr_checks::look as look_at_checks;
 pub(super) use remote::{MergeRefusal, auto_merge as pin_auto_merge, merge_method};
@@ -64,22 +66,7 @@ pub(super) async fn verify(
         }),
         Err(error) if error.is_store() => Err(error),
         Ok(Some((repo, url))) => {
-            let pushed = format!("refs/heads/{}", run.branch);
-            super::initiative_ship::verify_stack(ctx, run, &pushed).await?;
-            super::initiative_ship::record(ctx, run, &url).await?;
-            {
-                let store = &mut *ctx.store.lock().await;
-                super::pull_requests::record_delivery(store, &run.id, &url, None)?;
-            }
-            let risk = label_agent_pr(ctx, run, stage, &repo, &url, structured.as_ref()).await?;
-            let mut data = structured
-                .and_then(|s| s.as_object().cloned())
-                .unwrap_or_default();
-            data.insert("pr_url".into(), url.into());
-            Ok(StageOutcome::Completed {
-                summary: format!("{}\n\n{risk}", summary.trim_end()),
-                structured: Some(data.into()),
-            })
+            report_agent_delivery(ctx, run, stage, &repo, &url, summary, structured).await
         }
         Err(error) => Ok(StageOutcome::Failed {
             error: format!(
@@ -90,6 +77,41 @@ pub(super) async fn verify(
             infra: false,
         }),
     }
+}
+
+async fn report_agent_delivery(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    repo: &Repo,
+    url: &str,
+    summary: String,
+    structured: Option<Value>,
+) -> Result<StageOutcome, ArchonError> {
+    assert_eq!(stage.run, run.id, "a stage delivers its own run");
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    let pushed = format!("refs/heads/{}", run.branch);
+    super::initiative_ship::verify_stack(ctx, run, &pushed).await?;
+    let risk = match label_agent_pr(ctx, run, stage, repo, url, structured.as_ref()).await {
+        Ok(risk) => risk,
+        Err(ArchonError::Invalid(error)) => {
+            return Ok(StageOutcome::Failed {
+                error,
+                infra: false,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    super::initiative_ship::record(ctx, run, url).await?;
+    super::pull_requests::record_delivery(&mut *ctx.store.lock().await, &run.id, url, None)?;
+    let mut data = structured
+        .and_then(|s| s.as_object().cloned())
+        .unwrap_or_default();
+    data.insert("pr_url".into(), url.into());
+    Ok(StageOutcome::Completed {
+        summary: format!("{}\n\n{risk}", summary.trim_end()),
+        structured: Some(data.into()),
+    })
 }
 
 /// `outcome` with the abbreviated `commit` and `tree` of its ship record
@@ -221,7 +243,6 @@ fn without_pr_url(mut structured: Option<Value>) -> Option<Value> {
 
 /// Label the pull request a ship agent delivered by the `risk` call in its
 /// own `structured` result: no reviewer judged it, and without one it is high.
-/// Into another item's pull request, its label never goes lower.
 async fn label_agent_pr(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -231,7 +252,6 @@ async fn label_agent_pr(
     structured: Option<&Value>,
 ) -> Result<String, ArchonError> {
     assert_eq!(stage.run, run.id, "the run's own ship stage");
-    let onto = ctx.store.lock().await.item(&run.item)?.onto.is_some();
     let proposal = archon_pipeline::risk::Proposal::read(structured);
     let evidence = archon_pipeline::evidence::Evidence::read(structured);
     let summary = archon_pipeline::ship::pr_summary(structured);
@@ -239,17 +259,29 @@ async fn label_agent_pr(
         workspace: &run.workspace,
         item: &run.item,
     };
+    let item = ctx.store.lock().await.item(&run.item)?;
+    let acceptance = if item.intent.is_some() {
+        let readiness = super::acceptance::readiness(ctx, &item).await?;
+        Some(super::acceptance::readiness_text(
+            &readiness,
+            item.autonomy.proposal,
+        ))
+    } else {
+        None
+    };
+    let id = format!("{:x}", Sha256::digest(run.id.as_str()));
     let labelling = risk::Labelling {
         assessment: archon_pipeline::risk::Assessment::settle(
             stage.stage_id.as_str(),
             &proposal,
             None,
         ),
-        onto,
+        id: &id,
         diff: None,
         against: "the base the ship agent chose; see the pull request's files".into(),
         checks: &[],
         review: None,
+        detail: acceptance.as_deref(),
         outcome: risk::Outcome {
             by: stage.stage_id.as_str(),
             summary: summary.as_deref(),

@@ -1,8 +1,8 @@
 //! The order of a pull request body Archon delivers, top to bottom: the risk
 //! level and what changed at a high level, the evidence, the body's own text
 //! (the technical detail), then the risk section's reasons and evidence.
-//! Archon owns only what lies between its markers; a later delivery replaces
-//! each of its sections and leaves the rest of the body as it is.
+//! The marker helpers distinguish Archon's report sections from the rest of
+//! the body.
 
 use archon_core::risk::RiskLevel;
 
@@ -98,7 +98,8 @@ fn without_owned(body: &str) -> String {
 /// The byte span of the first section between `start` and `end` in `body`:
 /// the first end-marker line with a start-marker line before it, and the
 /// nearest such start, so a stray marker never takes the text around it.
-fn owned_span(body: &str, start: &str, end: &str) -> Option<(usize, usize)> {
+pub fn owned_span(body: &str, start: &str, end: &str) -> Option<(usize, usize)> {
+    assert!(OWNED.contains(&(start, end)), "an Archon marker pair");
     let starts = marker_lines(body, start);
     marker_lines(body, end)
         .into_iter()

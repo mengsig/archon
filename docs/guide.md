@@ -1298,10 +1298,9 @@ The stage that writes the ship record proposes the level with its evidence
 in a `risk` key of its result; a reviewer it delegated, or a later review
 stage that passes, confirms it or changes it with a reason, and the
 reviewer's call stands. With no valid proposal the level is `high`, whatever
-a reviewer calls it. Archon applies the result at delivery and judges it
-again whenever new commits land: a refresh or a fix replaces the label,
-while commits delivered `onto` someone else's pull request never lower the
-label it already has. A pipeline that ends in a ship agent has Archon label
+a reviewer calls it. At delivery Archon keeps the highest level from its
+reports and the pull request's labels, including spellings like `risk:high`.
+A pipeline that ends in a ship agent has Archon label
 the pull request that agent opened by the agent's own `risk` call. An
 integration-branch promotion is always `high`, and `archon promote` says
 how labelling it went.
@@ -1321,8 +1320,10 @@ Every delivered pull request reads top to bottom:
    and whether they are only tests and docs, the checks the agent ran, the
    review on record and the label.
 
-Archon rewrites only its own sections, in place, on every refresh, retry or
-`onto` delivery; text you add between them stays. Agents save screenshots
+Archon adds a report for each delivery to its own sections. A retry keeps
+one copy of the report. Text you add outside those sections stays in place.
+When the description needs shortening, the overall risk statement stays
+and run summaries hold the omitted delivery text. Agents save screenshots
 under `.archon/evidence/` in their worktree, never committed. Archon uploads
 them to `refs/archon/evidence/<item>/<commit>` in the same repository, never
 to the pull request's branch, so they work for a private repository with no
@@ -1335,11 +1336,11 @@ The level is kept on the item: `get_item`, `list_queue`, `queue list` and
 `queue show` show it, and the run's summary has a `RISK:` line before
 `SHIPPED:`.
 
-The label is strictly advisory. Archon changes no merge, auto-merge, gate,
-review count or approval by it, and no agent merges a pull request because
-of it. When GitHub refuses a step (no permission to create labels, say),
-the delivery still succeeds, and the summary and the section say what to
-set by hand.
+Archon only enables auto-merge for low-risk pull requests. An onto delivery
+that requires human review withdraws any active auto-merge before advancing
+the head. An unreadable description or unreadable labels fail delivery.
+When GitHub refuses to create a label, the summary and the section say
+what to set by hand.
 
 ### Coordinated changes across repositories
 

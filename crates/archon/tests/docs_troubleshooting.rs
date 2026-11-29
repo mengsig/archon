@@ -37,6 +37,10 @@ const BLOCKERS: &[(&str, &str)] = &[
         "Its stages wait instead of failing",
     ),
     (
+        "crates/archon-daemon/src/dispatcher/engine_hold.rs",
+        "stage(s) that waited on it resume",
+    ),
+    (
         "crates/archon-core/src/host_load.rs",
         "is above [limits] max_load_per_cpu",
     ),

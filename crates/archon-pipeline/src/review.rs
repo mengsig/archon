@@ -151,7 +151,7 @@ impl Verdict {
 
     /// [`Self::read_result`] for a reviewer before whom the blocking findings `open` were
     /// open. Its prose's blocker mentions (`The blocker was fixed`) dispute no pass when
-    /// its `structured` verdict [settles every one](settles_every).
+    /// its `structured` verdict settles every one.
     pub fn read_result_settling(
         summary: &str,
         structured: Option<&Value>,

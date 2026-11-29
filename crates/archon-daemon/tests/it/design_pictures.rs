@@ -298,7 +298,7 @@ async fn the_steps_are_replayed_for_the_before_and_the_after_picture() {
     let from = browser.calls(|c| c.ops.len());
     browser.captures_return([jpeg(30, 30)]);
     let told = report_working(&f, "D1", steps.clone()).await;
-    assert!(told.contains(".archon/design/D1-before.jpg"), "{told}");
+    assert!(told.contains(&held(&f, "D1").unwrap()), "{told}");
     assert_eq!(
         browser.calls(|c| c.ops[from..].to_vec()),
         ["reload", "settle", "input 3", "settle", "capture"],
@@ -653,7 +653,8 @@ async fn an_after_picture_is_not_evidence_until_the_agent_has_looked() {
         told.contains("picture_ok") && told.contains("picture_wrong"),
         "{told}"
     );
-    assert_never_committed(&f, ".archon/design/D1-after.jpg", &jpeg(24, 24));
+    let shown = held(&f, "D1").expect("a picture to check");
+    assert_never_committed(&f, &shown, &jpeg(24, 24));
     let held = note(&f, "D1").await;
     assert!(held.after_asset.is_none(), "not kept unchecked");
     assert!(no_picture(&held).unwrap().starts_with(UNCHECKED));
@@ -675,8 +676,7 @@ async fn an_after_picture_is_not_evidence_until_the_agent_has_looked() {
             .unwrap()
             .contains("The popup is not open")
     );
-    let file = f.worktree.worktree.join(".archon/design/D1-after.jpg");
-    assert!(!file.exists(), "the wrong picture is not left behind");
+    assert_eq!(held(&f, "D1"), None, "the wrong picture is not left behind");
     let nothing = judge(&f, "D1", AgentNoteStatus::PictureOk, None).await;
     assert!(
         nothing

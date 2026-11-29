@@ -1420,6 +1420,8 @@ struct StoredTally {
     confirmed: bool,
     #[serde(default)]
     failing_since: Option<crate::Timestamp>,
+    #[serde(default)]
+    untold: Vec<TalliedAgent>,
 }
 
 #[derive(Debug, Deserialize)]

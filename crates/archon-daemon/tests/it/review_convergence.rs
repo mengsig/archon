@@ -815,3 +815,51 @@ async fn write_tally(h: &Harness, lead: &StageRun, tally: &Value) {
     let mut store = h.ctx.store.lock().await;
     store.kv_set(&key, &tally.to_string()).unwrap();
 }
+
+/// Aether still listed the reviewer live when its event came, so only the sweep
+/// reads it: the lead is still owed its finding IDs, until a send is taken.
+#[tokio::test]
+async fn a_sub_cap_fail_only_the_sweep_reads_still_tells_the_lead() {
+    let mut h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let head = change(&workspace)["commit"].clone();
+    let blocker = json!([{"title": "first defect", "blocking": true}]);
+    let missed = fail(&h, &lead, &head, None, blocker);
+    let id = format!("{}:1", missed.agent.unwrap());
+    h.backend
+        .fail_next_message(ArchonError::Unavailable("no delivery receipt".into()));
+
+    assert!(dispatcher::dispatch_once(&h.ctx).await.is_err());
+    assert!(findings_notes(&h).is_empty(), "the send was not taken");
+    for pass in ["retried", "not repeated"] {
+        h.restart();
+        h.dispatch().await;
+        let notes = findings_notes(&h);
+        assert_eq!(notes.len(), 1, "{pass}: {notes:?}");
+        assert!(notes[0].contains(&id), "{notes:?}");
+    }
+}
+
+/// With Aether unable to list children, nothing shows whether the reviewer of
+/// an event was the capping one: one round short, that is bounded too.
+#[tokio::test]
+async fn an_unlistable_capping_review_never_leaves_the_lead_waiting() {
+    let (mut h, lead, base) = two_failed_rounds().await;
+    let third = third_fail(&h, &lead, &base, "reviewer").await;
+    let unlisted = || {
+        h.backend
+            .fail_next_descendants(ArchonError::Unavailable("no child list".into()));
+    };
+    unlisted();
+    unlisted();
+    assert!(pump::handle_fleet_event(&h.ctx, &third).await.is_err());
+
+    h.restart();
+    for _ in 0..2 {
+        h.backend
+            .fail_next_descendants(ArchonError::Unavailable("no child list".into()));
+    }
+    assert_ends_after_the_bound(&h, &lead, "no child list").await;
+}

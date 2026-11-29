@@ -45,7 +45,8 @@
   got only the ordinary list of the round before, waited, and failed. The
   sweep now counts every running stage's review (once a minute, each pass once
   the lead waits), so a lead at the cap gets the instructions or its stage
-  stops with `ESCALATE:`. A stop saved but never issued is now issued, and a
+  stops with `ESCALATE:`, and a failed review only the sweep reads still sends
+  the lead its finding IDs. A stop saved but never issued is now issued, and a
   stage at the cap, or possibly at it, whose review cannot be counted or
   handed over for 30 minutes ends with the error. While `Review-Fix` trailers
   are missing the lead is told which IDs still lack one and after which head,

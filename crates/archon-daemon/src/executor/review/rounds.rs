@@ -299,9 +299,12 @@ async fn bound_failures(
     match may_be_capped(ctx, stage, lead, &tally).await {
         Ok(true) => {}
         Ok(false) => return Err(error),
+        // How many children are unread is unknown: one round short, a fail may cap it.
         Err(also) => {
             tracing::warn!(stage = %stage.id, error = %also, "cannot tell whether the review is capped");
-            return Err(error);
+            if rounds_of(&tally.fails) + 1 < REVIEW_ROUND_CAP {
+                return Err(error);
+            }
         }
     }
     let now = archon_core::now();
@@ -404,11 +407,10 @@ async fn tally_children(
     if rounds_of(&tally.fails) >= REVIEW_ROUND_CAP {
         return capped(ctx, stage, lead, (trigger, &beneath), &mut tally).await;
     }
-    // Only a reviewer whose verdict was read is told: any other child settling
-    // would resend the open list under its own key.
-    if let Some(reviewer) = trigger.reviewer()
-        && tally.reports.iter().any(|r| r.agent == reviewer.as_str())
-        && let Some(refusal) = tell_findings(ctx, stage, (lead, reviewer), &mut tally).await?
+    let Some(reviewer) = owed_note(&tally, trigger)? else {
+        return Ok(None);
+    };
+    if let Some(refusal) = tell_findings(ctx, stage, (lead, &reviewer), &mut tally).await?
         && !lead_finished(ctx, stage, lead).await?
     {
         let reason = format!(
@@ -417,7 +419,26 @@ async fn tally_children(
         );
         return stop(ctx, stage, &mut tally, reason).await.map(Some);
     }
+    if tally.untold.remove(reviewer.as_str()) {
+        save(ctx, &stage.id, &tally).await?;
+    }
     Ok(None)
+}
+
+/// The reviewer whose findings note is owed now: the event's, or on a sweep one
+/// read without its note taken. Only a reviewer whose verdict was read is told,
+/// as any other child settling would resend the open list under its own key.
+fn owed_note(tally: &Tally, trigger: Trigger<'_>) -> Result<Option<AetherAgentId>, ArchonError> {
+    let read = |agent: &str| tally.reports.iter().any(|r| r.agent == agent);
+    match trigger {
+        Trigger::Child(reviewer) => Ok(read(reviewer.as_str()).then(|| reviewer.clone())),
+        Trigger::Sweep => {
+            let owed = tally.reports.iter().rev();
+            let owed = owed.map(|r| &r.agent).find(|a| tally.untold.contains(*a));
+            owed.map(|a| AetherAgentId::parse(a)).transpose()
+        }
+        Trigger::Finished => Ok(None),
+    }
 }
 
 async fn update_reports(
@@ -551,6 +572,7 @@ async fn read_child(
             tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
         }
         tally.reports.push(Report::new(child, verdict));
+        tally.untold.insert(child.agent.to_string());
     }
     tally.record(&child.agent, verdict);
     Ok(())
@@ -1302,6 +1324,9 @@ pub(super) struct Tally {
     /// the lead, `None` for none: a replay resends exactly that note.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     findings_notes: BTreeMap<String, Option<String>>,
+    /// Reviewers read whose findings note no send has been taken for yet.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    untold: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fix_wait: Option<FixWait>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1700,6 +1725,7 @@ mod tests {
             confirm_sent: Some(archon_core::now()),
             confirmed: true,
             failing_since: Some(archon_core::now()),
+            untold: BTreeSet::from([agent(1)]),
             fix_wait: Some(FixWait {
                 reviewers: BTreeSet::from([agent(1)]),
                 delivered: None,
@@ -1716,6 +1742,7 @@ mod tests {
             "confirmed",
             "failing_since",
             "sent",
+            "untold",
         ];
         for field in fields {
             assert!(stored.contains(field), "{field}: {stored}");

@@ -2801,7 +2801,8 @@ it again each time that changes, back to an earlier list included. A stage
 whose count or handoff fails (git, Aether) for `REVIEW_CAP_WAIT_MINUTES`
 without one success, while its review is capped or its unread children could
 cap it, is ended too, the error in its reason. A reviewer still listed live
-that one of them waits on counts as unread here.
+that one of them waits on counts as unread here. If the children cannot even
+be listed, a review one round short of the cap is bounded the same way.
 After `REVIEW_CAP_WAIT_MINUTES` (30) with no
 child of the lead running, counted for the trailers from the cap or the
 lead's last commit, and for the confirmation reviewer from its instructions,

@@ -2812,7 +2812,12 @@ whatever its `blocking` mark (`Verdict::read_result`). A re-review fail whose
 only blockers were such gaps reads as a pass with them as follow-ups, so a fix
 round no longer starts another because each reviewer finds one more test to
 ask for. A defect, in the change or in the fix, blocks as before, and so does
-an earlier ID still open or a gap the first whole reads listed. A delta re-review must confirm each blocking ID before
+an earlier ID still open or a gap the first whole reads listed. A re-review
+fail whose new blocker (one that answers no earlier ID) states no
+`failure_scenario`, the input and the wrong result or crash, is refused as
+no verdict and counts for no round, so a later round fails only on an open
+finding or a concrete new failure. Nothing passes by that refusal: the lead
+must replace the reviewer, and the gate reads the replacement as before. A delta re-review must confirm each blocking ID before
 the change ships. An explicit still-open disposition after a resolution
 requires another confirmation. At `REVIEW_ROUND_CAP` (three), the lead stays
 live while it commits fixes for all open blockers. The live-stage sweep checks for a descendant
@@ -2937,7 +2942,17 @@ with the note read and the lead parked for mail that never came, until the
 item's deadline. A lead that completes first meets the record precheck, which
 refuses the same reviewer. A replayed event resends only the keyed note; a
 stage attempt gets at most `MAX_NOTES` (two) and a resumed one (§6.7) none.
-The note reads nothing as a verdict: the gate judges the record unchanged. When
+The note reads nothing as a verdict: the gate judges the record unchanged.
+
+A reviewer whose tools could not run (a sandbox or mount failure) completes
+with `"verdict": "unable"` and a `reason`, never a fail: it read nothing, so
+`Verdict::read_result` refuses it as no verdict and it counts for no round.
+Its lead gets a distinct note, recorded under `review_unable:<stage run>`:
+replace that reviewer once, on another model where its policy allows. When
+a second model, or `MAX_UNABLE` (three) reviewers, could not run, the note
+asks the lead to `fail_task` with `REVIEWER INFRASTRUCTURE:`. That prefix
+ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a
+sandbox. The run is classed `infrastructure`, never `review`. When
 the same result is the ship record (§8.7), the branch head must hold the
 record's `tree`, the tree delivery later checks: what ships is what was read.
 

@@ -996,7 +996,8 @@ starts the diff read:\n\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
 ```\n\n\
 Use `\"fail\"` with findings for failures. The `verdict` is exactly `\"pass\"` or \
-`\"fail\"`. A pass lists only follow-ups. Ask each reviewer to check its verdict with \
+`\"fail\"`, or `\"unable\"` with a `reason` when the reviewer's tools could not run (never \
+a fail): it counts for no round. A pass lists only follow-ups. Ask each reviewer to check its verdict with \
 `mcp__archon__submit_verdict` if available before completing. If it cannot set `structured`, \
 its last message is the JSON alone.\n\n\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
@@ -1024,7 +1025,8 @@ Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions
 unless a pass covered the committed fix. \
 Tell every delta reviewer to fail only on a defect in its commits or an open finding \
 unfixed: a new finding in code a pass already read is `\"blocking\": false`. Later \
-rounds judge the fixes and delta; a new blocker names a concrete failure. The last \
+rounds judge the fixes and delta; a new blocker states `failure_scenario` (the input and \
+the wrong result or crash), else Archon refuses it. The last \
 pass is of the final head; if no reviewer named read the whole change, it reads the \
 whole change from the merge base. At 3 failed rounds, commit all fixes, then wait for Archon to request one final confirmation, or end \
 the stage after 30 minutes with no new commit or running child. If you cannot commit \
@@ -1370,7 +1372,8 @@ const SUBMIT_RECORDS_RULE: &str = "\
 \n## Record precheck\n\n\
 - Before you finish, call `mcp__archon__submit_verdict` with the `summary` and `structured` \
 you will finish with (skip it if you have no such tool). Run any missing review before \
-resubmitting. Malformed records get 2 corrections per head. Archon checks again at settlement.\n";
+resubmitting. Malformed records get 2 corrections per head. Archon checks again at settlement. \
+Never fail finished work over a refused record: complete with it, and the gate gives one repair turn.\n";
 
 /// Where a strict stage's own `fail` leads, which its `on_fail` decides.
 fn strict_fail_route(stage: &StageSpec) -> String {

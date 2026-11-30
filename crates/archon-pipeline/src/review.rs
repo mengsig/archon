@@ -178,6 +178,9 @@ impl Verdict {
         earlier: &BTreeSet<String>,
         open: &BTreeSet<String>,
     ) -> Result<Self, String> {
+        if let Some(reason) = unable_to_run(summary, structured) {
+            return Err(format!("{UNABLE_REFUSAL}: {reason}"));
+        }
         let json = summary_json(summary);
         let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
         let re_review = [structured, json.as_ref(), inner.as_ref()]
@@ -191,7 +194,7 @@ impl Verdict {
                 data.into_iter().for_each(demote_new_test_gaps);
             }
         }
-        let read = Self::read_stated(summary, reclassified.as_ref(), reclassified_json)?;
+        let read = Self::read_stated(summary, reclassified.as_ref(), reclassified_json.clone())?;
         if read.pass {
             let mentions = match structured.is_some_and(|data| settles_every(data, open)) {
                 true => BlockerMentions::Settled,
@@ -203,6 +206,12 @@ impl Verdict {
                 return Err(disputed_pass(summary));
             }
             return Ok(read);
+        }
+        // A later round's fail blocks on an open finding or a concrete new failure only.
+        let stated = [reclassified.as_ref(), reclassified_json.as_ref()];
+        let mut vague = stated.into_iter().flatten().filter(|_| re_review);
+        if let Some(finding) = vague.find_map(|data| vague_new_blocker(data, earlier)) {
+            return Err(format!("{VAGUE_BLOCKER_REFUSAL}: {finding}"));
         }
         let blocked = Said::findings_dispute(summary, reclassified.as_ref(), &follow_up);
         if !re_review || blocked || read.blocking != Some(0) {
@@ -480,6 +489,59 @@ fn answers_earlier(data: &Value, earlier: &BTreeSet<String>) -> bool {
         .filter_map(|f| f.get("id").and_then(finding_id));
     let mut ids = resolved.iter().map(String::as_str).chain(listed_ids);
     ids.any(|id| earlier.contains(id))
+}
+
+/// The `verdict` of a reviewer whose tools could not run, so it read nothing.
+pub const UNABLE: &str = "unable";
+
+/// Opens the refusal of a reviewer that could not run: no verdict, and so no round.
+pub const UNABLE_REFUSAL: &str =
+    "it could not run (`\"verdict\": \"unable\"`), so it read nothing and gave no verdict";
+
+/// Opens the refusal of a later round's new blocker that names no failure.
+pub const VAGUE_BLOCKER_REFUSAL: &str = "its new blocking finding in a later round names no \
+concrete failure: a later round's new blocker gives `failure_scenario` (the input and the \
+wrong result or crash), else it is `\"blocking\": false`";
+
+/// The field a later round's new blocking finding states its failure in.
+pub const FAILURE_SCENARIO: &str = "failure_scenario";
+
+/// Why a reviewer could not run, when its result says `"verdict": "unable"` in
+/// `structured` or else its summary's JSON: an infrastructure failure, not a verdict.
+pub fn unable_to_run(summary: &str, structured: Option<&Value>) -> Option<String> {
+    let json = summary_json(summary);
+    let stated = [structured, json.as_ref()].into_iter().flatten();
+    let data = stated
+        .into_iter()
+        .find(|data| data.get("verdict").is_some())?;
+    let word = data.get("verdict")?.as_str()?.trim();
+    if !word.eq_ignore_ascii_case(UNABLE) {
+        return None;
+    }
+    let reason = data.get("reason").and_then(Value::as_str).map(one_line);
+    let reason = reason.filter(|r| !r.is_empty());
+    let reason = reason.unwrap_or_else(|| "it gave no reason".to_owned());
+    assert!(!reason.contains('\n'), "a reason is one line");
+    Some(reason)
+}
+
+/// The first blocking finding of a re-review `data` that answers no `earlier`
+/// ID and states no [`FAILURE_SCENARIO`], described; `None` when there is none.
+fn vague_new_blocker(data: &Value, earlier: &BTreeSet<String>) -> Option<String> {
+    let findings = data.get("findings")?.as_array()?;
+    let answers = |f: &Value| {
+        let id = f.get("id").and_then(finding_id);
+        id.is_some_and(|id| earlier.contains(id))
+    };
+    let names_failure = |f: &Value| {
+        let scenario = f.get(FAILURE_SCENARIO).and_then(Value::as_str);
+        scenario.is_some_and(|text| !text.trim().is_empty())
+    };
+    let vague = findings
+        .iter()
+        .find(|f| !Said::is_advisory(f) && !answers(f) && !names_failure(f))?;
+    assert!(!answers(vague), "an open earlier finding always blocks");
+    Some(describe(vague).unwrap_or_else(|| one_line(&vague.to_string())))
 }
 
 /// Whether `finding` is a blocking test gap that names no earlier ID.
@@ -1683,7 +1745,10 @@ mod tests {
         let gap =
             json!({"title": "No test for the retry", "blocking": true, "category": "test-gap"});
         let follow_up = json!({"title": "Rename the helper", "blocking": false});
-        let defect = json!({"title": "Retry never stops", "blocking": true});
+        let defect = json!({
+            "title": "Retry never stops", "blocking": true,
+            "failure_scenario": "a server that always answers 503 is retried forever"
+        });
         let fail = |findings: Value| {
             json!({
                 "verdict": "fail", "head": HEAD,
@@ -1744,8 +1809,10 @@ mod tests {
         assert!(!read.pass, "the whole read judges the tests");
         assert_eq!(read.blocking, Some(1));
 
-        let defect =
-            json!({"title": "Lock released twice", "blocking": true, "category": "defect"});
+        let defect = json!({
+            "title": "Lock released twice", "blocking": true, "category": "defect",
+            "failure_scenario": "two concurrent writers panic on the second unlock"
+        });
         let data = json!({
             "verdict": "fail", "head": HEAD,
             "resolved_findings": ["agt_prior:1"], "findings": [gap, defect]
@@ -1759,6 +1826,57 @@ mod tests {
         let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
         assert!(!read.pass, "an open earlier ID blocks");
         assert_eq!(read.blocking, Some(1));
+    }
+
+    /// A later round's new blocker without a `failure_scenario` is refused, so
+    /// it counts for no round; an open earlier ID or a first read still blocks.
+    #[test]
+    fn a_re_reviews_vague_new_blocker_is_refused_but_an_open_finding_blocks() {
+        let vague = json!({"title": "Consider the error path", "blocking": true});
+        let data = json!({
+            "verdict": "fail", "head": HEAD,
+            "resolved_findings": ["agt_prior:1"], "findings": [vague]
+        });
+        let refused = Verdict::read_result("", Some(&data), &earlier()).unwrap_err();
+        assert!(refused.starts_with(VAGUE_BLOCKER_REFUSAL), "{refused}");
+        assert!(refused.contains("Consider the error path"), "{refused}");
+
+        let first = json!({"verdict": "fail", "head": HEAD, "findings": [vague]});
+        let read = first_read("", Some(&first)).unwrap();
+        assert_eq!(read.blocking, Some(1), "a first read needs no scenario");
+
+        let open = json!({"title": "Still racy", "blocking": true, "id": "agt_prior:1"});
+        let data = json!({"verdict": "fail", "head": HEAD, "findings": [open, {
+            "title": "Nit", "blocking": false
+        }]});
+        let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
+        assert_eq!(
+            read.blocking,
+            Some(1),
+            "an open earlier finding blocks unchanged"
+        );
+    }
+
+    /// A reviewer that says it could not run gives no verdict, pass or fail,
+    /// and says why; any other word in `verdict` is read as before.
+    #[test]
+    fn a_reviewer_that_could_not_run_gives_no_verdict() {
+        let unable = json!({
+            "verdict": "Unable", "head": HEAD,
+            "reason": "bwrap: Can't mount proc\non /newroot/proc"
+        });
+        let refused = Verdict::read_result("", Some(&unable), &earlier()).unwrap_err();
+        assert!(refused.starts_with(UNABLE_REFUSAL), "{refused}");
+        assert!(
+            refused.contains("bwrap: Can't mount proc on /newroot/proc"),
+            "{refused}"
+        );
+        let fenced = format!("```json\n{}\n```", json!({"verdict": "unable"}));
+        let refused = first_read(&fenced, None).unwrap_err();
+        assert!(refused.ends_with("it gave no reason"), "{refused}");
+        let pass = json!({"verdict": "pass", "head": HEAD, "findings": []});
+        assert!(unable_to_run("", Some(&pass)).is_none());
+        assert!(first_read("", Some(&pass)).unwrap().pass);
     }
 
     /// Only IDs Archon recorded make a re-review: a first read that gives

@@ -1,4 +1,5 @@
 use crate::context::DaemonContext;
+use crate::readers::ReadOn;
 use archon_core::acceptance::{AcceptanceReadiness, AcceptanceRecord, AcceptanceStatus};
 use archon_core::autonomy::ProposalMode;
 use archon_core::error::ArchonError;
@@ -51,15 +52,18 @@ pub(super) async fn head(workspace: &Path) -> Result<(String, String), ArchonErr
     .map_err(|e| ArchonError::Unavailable(format!("reading acceptance head: {e}")))?
 }
 
+/// `item`'s acceptance at its current head. A view reads `on` a reader, so a
+/// busy writer never stalls it; delivery reads on the writer.
 pub(crate) async fn readiness(
     ctx: &DaemonContext,
     item: &QueueItem,
+    on: ReadOn,
 ) -> Result<AcceptanceReadiness, ArchonError> {
     if item.intent.is_none() {
         return Ok(AcceptanceReadiness::default());
     }
     let (record, latest) = {
-        let store = ctx.store.lock().await;
+        let store = ctx.read_on(on).await?;
         (
             load(&store, &item.id)?,
             store.runs_for_item(&item.id)?.pop(),
@@ -67,7 +71,7 @@ pub(crate) async fn readiness(
     };
     let current = match latest {
         Some(run) if run.workspace.exists() => Some(head(&run.workspace).await?),
-        Some(run) => branch_head(ctx, item, &run.branch).await?,
+        Some(run) => branch_head(ctx, item, &run.branch, on).await?,
         None => None,
     };
     let (head, tree) = current.unwrap_or_default();
@@ -84,7 +88,7 @@ pub(crate) async fn require_current(
     run: &PipelineRun,
 ) -> Result<String, ArchonError> {
     let item = ctx.store.lock().await.item(&run.item)?;
-    let view = readiness(ctx, &item).await?;
+    let view = readiness(ctx, &item, ReadOn::Writer).await?;
     if !matches!(
         view.status,
         AcceptanceStatus::Passed | AcceptanceStatus::NotRequired
@@ -185,11 +189,12 @@ async fn branch_head(
     ctx: &DaemonContext,
     item: &QueueItem,
     branch: &str,
+    on: ReadOn,
 ) -> Result<Option<(String, String)>, ArchonError> {
     let Some(id) = &item.repo else {
         return Ok(None);
     };
-    let repo = ctx.store.lock().await.repo(&crate::resolve::repo_ref(id))?;
+    let repo = ctx.read_on(on).await?.repo(&crate::resolve::repo_ref(id))?;
     let branch = branch.to_owned();
     tokio::task::spawn_blocking(move || {
         if !crate::worktree::branch_exists(&repo.path, &branch)? {

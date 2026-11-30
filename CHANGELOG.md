@@ -66,6 +66,14 @@
 
 ### Fixed
 
+- `archon queue wait` no longer exits 1 while its items still run when archond
+  is slow to answer. `get_item` of an item with an approved intent read its
+  acceptance under archond's writer lock, so it queued behind busy stage
+  writers and could pass the 60s request timeout; it now reads on a reader
+  connection. `queue wait` also retries a poll archond did not answer (1s,
+  doubling to 16s, at most 8 in a row, noted on stderr) and reconnects a
+  dropped connection or feed, failing only when archond is gone or the limit
+  is reached.
 - Archon waits for its own aetherd to answer while the process is alive,
   reports migration and backup progress when Aether provides it, and
   reports a failed child with its startup diagnostics.

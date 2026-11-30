@@ -12,7 +12,7 @@ use anyhow::Context as _;
 use archon_client::ArchonClient;
 use archon_core::config::{AetherMode, Config};
 use archon_core::error::ArchonError;
-use archon_core::ops::{UpgradeRequest, UpgradeTarget};
+use archon_core::ops::{RestartControl, UpgradeRequest, UpgradeTarget};
 use archon_core::protocol::{ClientKind, Reply, Request};
 use archon_daemon::DaemonOptions;
 
@@ -48,9 +48,25 @@ pub async fn run(command: DaemonCommand, json: bool) -> anyhow::Result<ExitCode>
             stop(json, aether, keep_aether, force).await
         }
         DaemonCommand::Status => status(json).await,
-        DaemonCommand::Restart { drain, keep_aether } => {
+        DaemonCommand::Restart {
+            drain,
+            keep_aether,
+            now,
+            cancel,
+        } => {
             refuse_mixed_locations("daemon restart")?;
-            restart(upgrade_request(None, None, drain, keep_aether)?, json).await
+            match (now, cancel) {
+                (true, false) => {
+                    let control = RestartControl::Now { keep_aether };
+                    restart(Request::SteerRestart { control }, keep_aether, json).await
+                }
+                (false, true) => cancel_restart(json).await,
+                (false, false) => {
+                    let request = upgrade_request(None, None, drain, keep_aether)?;
+                    restart(Request::Upgrade(request), keep_aether, json).await
+                }
+                (true, true) => unreachable!("clap refuses conflicting restart commands"),
+            }
         }
         DaemonCommand::Upgrade {
             archon,
@@ -458,20 +474,20 @@ async fn upgrade(request: UpgradeRequest, json: bool) -> anyhow::Result<ExitCode
     Ok(ExitCode::SUCCESS)
 }
 
-async fn restart(request: UpgradeRequest, json: bool) -> anyhow::Result<ExitCode> {
+async fn restart(request: Request, keep_aether: bool, json: bool) -> anyhow::Result<ExitCode> {
     let config =
         Config::load_default().context("not restarting archond: the config does not load")?;
     let text = match transition::connect().await? {
-        transition::Connection::Ready(client) => request_upgrade(&client, request).await?,
+        transition::Connection::Ready(client) => upgrade_reply(&client, request).await?,
         transition::Connection::Down => {
             return Err(ArchonError::Unavailable(crate::connect::not_running_text()).into());
         }
         transition::Connection::Mismatch(mismatch) => {
             transition::restart(mismatch, &archon_bin()?).await?;
             let mut text = "Restarted archond.".to_owned();
-            if !request.keep_aether && config.aether.mode == AetherMode::Dedicated {
+            if !keep_aether && config.aether.mode == AetherMode::Dedicated {
                 let client = connect_running().await?;
-                let started = request_upgrade(&client, request).await.context(
+                let started = upgrade_reply(&client, request).await.context(
                     "archond restarted, but could not schedule the restart of its aetherd",
                 )?;
                 text.push_str(&format!("\n{started}"));
@@ -483,12 +499,29 @@ async fn restart(request: UpgradeRequest, json: bool) -> anyhow::Result<ExitCode
     Ok(ExitCode::SUCCESS)
 }
 
+async fn cancel_restart(json: bool) -> anyhow::Result<ExitCode> {
+    let client = connect_running().await?;
+    let text = upgrade_reply(
+        &client,
+        Request::SteerRestart {
+            control: RestartControl::Cancel,
+        },
+    )
+    .await?;
+    emit(json, || Ok(serde_json::json!({"restart": text})), &text)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(super) async fn request_upgrade(
     client: &ArchonClient,
     request: UpgradeRequest,
 ) -> anyhow::Result<String> {
     request.check()?;
-    match client.call(Request::Upgrade(request)).await? {
+    upgrade_reply(client, Request::Upgrade(request)).await
+}
+
+async fn upgrade_reply(client: &ArchonClient, request: Request) -> anyhow::Result<String> {
+    match client.call(request).await? {
         Ok(Reply::UpgradeStarted { text }) => Ok(text),
         Ok(other) => Err(unexpected(&other, "upgrade_started")),
         Err(refusal) => Err(archon_client::refusal_error(refusal).into()),

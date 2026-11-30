@@ -8,6 +8,7 @@ struct Fake {
     /// The drain and requeue of each restart archond was asked for.
     asked: RefCell<Vec<(u64, bool)>>,
     aether: anyhow::Result<AetherUpdate>,
+    running_aether_old: bool,
     running: Option<Running>,
     seen: RefCell<VecDeque<Seen>>,
     orchestrator_fails: bool,
@@ -28,6 +29,7 @@ impl Fake {
                 changed: false,
                 line: "aether same".into(),
             }),
+            running_aether_old: false,
             running: Some(Running {
                 pid: 7,
                 version: Some("archon 1.4.1".into()),
@@ -56,6 +58,9 @@ impl Steps for Fake {
             Ok(update) => Ok(update.clone()),
             Err(error) => Err(anyhow::anyhow!("{error:#}")),
         }
+    }
+    async fn aether_needs_restart(&self, _: bool) -> anyhow::Result<bool> {
+        Ok(self.running_aether_old)
     }
     async fn running_archond(&self) -> anyhow::Result<Option<Running>> {
         self.log("running").await;
@@ -246,6 +251,32 @@ fn newer_aether(fake: &mut Fake) {
 }
 
 #[tokio::test]
+async fn an_unchanged_install_reconciles_an_older_running_aether() {
+    for dedicated in [true, false] {
+        let (mut fake, mut plan) = current_archond();
+        plan.dedicated = dedicated;
+        fake.running_aether_old = true;
+        let outcome = apply(&fake, &plan, &Progress::new()).await.unwrap();
+        assert_eq!(fake.calls.borrow().contains(&"aether restart"), dedicated);
+        assert!(outcome.lines.join("\n").contains(if dedicated {
+            "restarts on the new Aether"
+        } else {
+            "shared"
+        }));
+    }
+}
+
+#[tokio::test]
+async fn an_update_failure_can_still_reconcile_an_older_running_aether() {
+    let (mut fake, plan) = current_archond();
+    fake.aether = Err(anyhow::anyhow!("release server offline"));
+    fake.running_aether_old = true;
+    let outcome = apply(&fake, &plan, &Progress::new()).await.unwrap();
+    assert!(fake.calls.borrow().contains(&"aether restart"));
+    assert!(outcome.warnings[0].contains("release server offline"));
+}
+
+#[tokio::test]
 async fn a_newer_aether_restarts_archons_own_aetherd_in_the_background() {
     let (mut fake, current) = current_archond();
     newer_aether(&mut fake);
@@ -278,7 +309,7 @@ async fn a_newer_aether_restarts_archons_own_aetherd_in_the_background() {
     assert!(!fake.calls.borrow().contains(&"aether restart"));
     let said = outcome.lines.join("\n");
     assert!(
-        said.contains("once you restart it"),
+        said.contains("shared aetherd may need an update and restart"),
         "the operator's: {said}"
     );
 }

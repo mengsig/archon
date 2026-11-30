@@ -593,6 +593,10 @@ pub enum Request {
     /// Operator only: install, drain, then restart archond and Archon's own
     /// aetherd. Accepted at once; each step is reported in the feed.
     Upgrade(UpgradeRequest),
+    /// Operator only: cancel or advance a pending restart.
+    SteerRestart {
+        control: crate::ops::RestartControl,
+    },
     /// Operator only, as it asks the network: the latest releases of archon
     /// and aether, kept for `status` and `queue_status`.
     CheckUpdates,
@@ -1257,6 +1261,7 @@ impl Request {
             | Self::OrchestratorRestart
             | Self::OrchestratorAttach
             | Self::Upgrade(_)
+            | Self::SteerRestart { .. }
             | Self::Gc { .. }
             | Self::ConfigureGithubWatcher { .. }
             | Self::UpdateLesson { .. }
@@ -3373,6 +3378,26 @@ mod tests {
             let change = WatcherChange::Operators { operator_users };
             let request = Request::ConfigureGithubWatcher { change };
             assert!(request.is_operator_only(), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn restart_control_round_trips_as_an_operator_request() {
+        use crate::ops::RestartControl;
+
+        for (control, wire_control) in [
+            (RestartControl::Cancel, serde_json::json!("cancel")),
+            (
+                RestartControl::Now { keep_aether: true },
+                serde_json::json!({"now": {"keep_aether": true}}),
+            ),
+        ] {
+            let request = Request::SteerRestart { control };
+            let wire = serde_json::json!({"cmd": "steer_restart", "control": wire_control});
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+            let decoded: Request = serde_json::from_value(wire).unwrap();
+            assert!(decoded.is_operator_only());
+            assert!(matches!(decoded, Request::SteerRestart { control: got } if got == control));
         }
     }
 

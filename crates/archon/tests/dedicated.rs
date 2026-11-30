@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use common::Daemon;
 
+const DAEMON_START_ARGS: &str = "daemon --foreground --detached";
 const OPERATOR_CONFIG: &str =
     "[network]\ndefault = \"allowed\"\n\n[listen]\naddress = \"127.0.0.1:7777\"\n";
 
@@ -34,12 +35,26 @@ impl Env {
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         // `tui --help` lists `--host-commands`, as an Aether that takes it does.
+        let calls = home.join("aether-calls.log");
         let script = format!(
-            "#!/bin/sh\n[ \"$*\" = 'tui --help' ] && echo '      --host-commands <PATH>' && exit 0\n\
-             printf '%s|%s|%s|%s|%s|%s|%s\\n' \"$*\" \"$AETHER_CONFIG_DIR\" \
-             \"$AETHER_DATA_DIR\" \"$AETHER_SOCKET\" \"$ARCHON_CONFIG_DIR\" \"$ARCHON_DATA_DIR\" \
-             \"$ARCHON_SOCKET\" >> '{}'\n",
-            home.join("aether-calls.log").display()
+            r#"#!/bin/sh
+[ "$*" = 'tui --help' ] && echo '      --host-commands <PATH>' && exit 0
+printf '%s|%s|%s|%s|%s|%s|%s\n' "$*" "$AETHER_CONFIG_DIR" "$AETHER_DATA_DIR" \
+    "$AETHER_SOCKET" "$ARCHON_CONFIG_DIR" "$ARCHON_DATA_DIR" "$ARCHON_SOCKET" >> '{calls}'
+if [ "$*" = '{DAEMON_START_ARGS}' ]; then
+    started=$(grep -c '^{DAEMON_START_ARGS}|' '{calls}')
+    attempts=0
+    while [ -f '{calls}' ] && [ "$(grep -c '^stop|' '{calls}')" -lt "$started" ]; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -gt 150 ]; then
+            echo 'fake aetherd never received a stop' >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+fi
+"#,
+            calls = calls.display()
         );
         archon_core::testing::write_script(&bin.join("aether"), &script);
         Self { _root: root, home }
@@ -147,8 +162,13 @@ fn fake_aetherd(log: PathBuf, socket: PathBuf, lives: usize) -> JoinHandle<()> {
         let mut listener = None;
         while Instant::now() < deadline {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
-            let count = |verb: &str| text.lines().filter(|l| l.starts_with(verb)).count();
-            let (starts, stops) = (count("daemon|"), count("stop|"));
+            let count = |command: &str| {
+                text.lines()
+                    .filter_map(|line| line.split_once('|'))
+                    .filter(|(args, _)| *args == command)
+                    .count()
+            };
+            let (starts, stops) = (count(DAEMON_START_ARGS), count("stop"));
             if listener.is_none() && starts > stops {
                 listener = Some(UnixListener::bind(&socket).unwrap());
             }
@@ -225,7 +245,7 @@ fn setup_seeds_and_the_lifecycle_drives_archons_own_aether() {
 
     let calls = env.calls();
     let verbs: Vec<_> = calls.iter().map(|c| c[0].as_str()).collect();
-    assert_eq!(verbs, ["daemon", "agents --json", "stop"]);
+    assert_eq!(verbs, [DAEMON_START_ARGS, "agents --json", "stop"]);
     for call in &calls {
         let expected = [
             instance_dir.clone(),
@@ -404,7 +424,16 @@ fn an_upgrade_repairs_the_old_registration_and_restarts_archons_aetherd() {
     assert!(setup.contains("up to date"), "{setup}");
     assert!(setup.contains("aetherd was restarted"), "{setup}");
     let verbs: Vec<_> = env.calls().into_iter().map(|c| c[0].clone()).collect();
-    assert_eq!(verbs, ["daemon", "stop", "daemon", "stop", "daemon"]);
+    assert_eq!(
+        verbs,
+        [
+            DAEMON_START_ARGS,
+            "stop",
+            DAEMON_START_ARGS,
+            "stop",
+            DAEMON_START_ARGS
+        ]
+    );
 
     env.run(&["daemon", "stop", "--aether"]);
     daemon.join().unwrap();

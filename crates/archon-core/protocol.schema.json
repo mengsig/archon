@@ -2795,6 +2795,23 @@
           "type": "object"
         },
         {
+          "description": "Operator only: cancel or advance a pending restart.",
+          "properties": {
+            "cmd": {
+              "const": "steer_restart",
+              "type": "string"
+            },
+            "control": {
+              "$ref": "#/$defs/RestartControl"
+            }
+          },
+          "required": [
+            "cmd",
+            "control"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Operator only, as it asks the network: the latest releases of archon\nand aether, kept for `status` and `queue_status`.",
           "properties": {
             "cmd": {
@@ -17803,6 +17820,23 @@
           "type": "object"
         },
         {
+          "description": "Operator only: cancel or advance a pending restart.",
+          "properties": {
+            "cmd": {
+              "const": "steer_restart",
+              "type": "string"
+            },
+            "control": {
+              "$ref": "#/$defs/RestartControl"
+            }
+          },
+          "required": [
+            "cmd",
+            "control"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Operator only, as it asks the network: the latest releases of archon\nand aether, kept for `status` and `queue_status`.",
           "properties": {
             "cmd": {
@@ -20058,6 +20092,38 @@
         "behavior"
       ],
       "type": "string"
+    },
+    "RestartControl": {
+      "description": "Operator control of a pending restart.",
+      "oneOf": [
+        {
+          "enum": [
+            "cancel"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "now": {
+              "properties": {
+                "keep_aether": {
+                  "description": "Preserve Aether when starting a new restart, or require it of the pending restart.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "keep_aether"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "now"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Restatement": {
       "description": "What a stage attempt's one restatement stands at.",
@@ -22636,7 +22702,7 @@
       ]
     },
     "UpgradeRequest": {
-      "description": "An operator's upgrade: drain, install what is named, restart archond\nand, in dedicated mode, Archon's own aetherd. With neither program\nnamed it is a drained restart.",
+      "description": "An operator's upgrade: install what is named, drain, restart archond\nand, in dedicated mode, Archon's own aetherd. With neither program\nnamed it is a drained restart.",
       "properties": {
         "aether": {
           "anyOf": [
@@ -22661,7 +22727,7 @@
           "default": null
         },
         "drain_secs": {
-          "description": "Longest wait for running stage agents to finish.",
+          "description": "Longest wait for archond's spawns, merges and deliveries to finish.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -22673,7 +22739,7 @@
         },
         "requeue": {
           "default": false,
-          "description": "When the wait runs out, restart anyway and let the interrupted stages\nbe retried, instead of giving the restart up.",
+          "description": "When the wait runs out, restart anyway.",
           "type": "boolean"
         }
       },

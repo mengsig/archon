@@ -1,7 +1,7 @@
 //! What follows an install, so that the update takes effect now: update
 //! Aether, restart archond at once while Aether and its stage agents keep
 //! running, then give the orchestrator its new tools. A new Aether in
-//! Archon's own aetherd waits for its stage agents, so archond does that
+//! Archon's own aetherd waits for archond's own work, so archond does that
 //! restart in the background. The sequence runs against [`Steps`], so tests
 //! drive it with a fake. Every step is said on stderr and bounded, and a
 //! signal ends any of them.
@@ -17,6 +17,7 @@ use archon_core::error::ArchonError;
 use archon_core::ops::{UpgradeRequest, bare_version};
 use archon_core::protocol::{ErrorCode, OrchestratorInfo, Reply, Request};
 
+use super::aether::{self, release_from_version_line as aether_release};
 use super::interrupt::Interrupt;
 use super::tools;
 use super::version::Version;
@@ -36,6 +37,7 @@ const AGENTS_OUT_OF_DRAIN_SINCE: &str = "1.4.9";
 /// it restarts anyway: they keep running in Aether all the same.
 const OLDER_ARCHOND_DRAIN: Duration = Duration::from_secs(10);
 const AETHER_UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
+const AETHER_VERSION_TIMEOUT: Duration = Duration::from_secs(20);
 const MCP_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Asking archond to restart Archon's own aetherd later; it answers at once.
 const AETHER_RESTART_DEADLINE: Duration = Duration::from_secs(30);
@@ -78,9 +80,7 @@ impl Phase {
             Self::CheckingOrchestrator => "asking which archon created the orchestrator",
             Self::RefreshingTools => "refreshing Archon's tools in your aetherd",
             Self::RestartingOrchestrator => "restarting the orchestrator",
-            Self::RestartingAether => {
-                "asking archond to restart Archon's own aetherd once its stage agents finish"
-            }
+            Self::RestartingAether => "asking archond to restart Archon's own aetherd",
         }
     }
 
@@ -109,7 +109,7 @@ impl Phase {
             Self::RestartingOrchestrator => "run `archon orchestrator restart`",
             Self::RestartingAether => {
                 "archond runs the installed archon; `archon daemon restart` gives Archon's own \
-                 aetherd the new Aether once its stage agents finish"
+                 aetherd the new Aether once archond's own work finishes"
             }
         }
     }
@@ -222,6 +222,7 @@ pub(super) struct AetherUpdate {
 /// Every effect of the restart, so tests can stand in for the machine.
 pub(super) trait Steps {
     async fn update_aether(&self) -> anyhow::Result<AetherUpdate>;
+    async fn aether_needs_restart(&self, dedicated: bool) -> anyhow::Result<bool>;
     async fn running_archond(&self) -> anyhow::Result<Option<Running>>;
     async fn request_restart(&self, plan: &Plan, old: &Running) -> anyhow::Result<Restart>;
     async fn observe(&self, old_pid: u32) -> Seen;
@@ -231,8 +232,7 @@ pub(super) trait Steps {
     async fn orchestrator_creator(&self) -> anyhow::Result<Option<String>>;
     /// The Archon version that created the generation now running.
     async fn restart_orchestrator(&self) -> anyhow::Result<String>;
-    /// Ask archond to restart Archon's own aetherd once its stage agents
-    /// finish; what archond answered.
+    /// Ask archond to restart Archon's own aetherd once its own work finishes.
     async fn restart_aether_later(&self, plan: &Plan) -> anyhow::Result<String>;
     async fn pause(&self);
 }
@@ -270,7 +270,7 @@ pub(super) fn announce(plan: &Plan, running: Option<&Running>) -> String {
     lines.push(match plan.dedicated {
         true => format!(
             "A new Aether runs once Archon's own aetherd restarts, which archond does in the \
-             background after its stage agents finish (at most {}s). Your own aetherd is not \
+             background after archond's own work finishes (at most {}s). Your own aetherd is not \
              touched.",
             plan.drain_secs
         ),
@@ -300,6 +300,7 @@ pub(super) async fn apply(
             .push("archond is not running; nothing to restart.".to_owned());
         return Ok(outcome);
     };
+    let aether_needs_restart = aether_changed || aether_drift(steps, plan.dedicated).await;
     let current = old.is_version(&plan.installed);
     let switched = match plan.archon_changed || !current {
         true => switch_archond(steps, plan, &old, &mut outcome, progress).await?,
@@ -310,7 +311,7 @@ pub(super) async fn apply(
             true
         }
     };
-    if aether_changed {
+    if aether_needs_restart {
         aether_later(steps, plan, switched, &mut outcome, progress).await;
     }
     Ok(outcome)
@@ -328,6 +329,16 @@ async fn update_aether(steps: &impl Steps, outcome: &mut Outcome, progress: &Pro
         Err(error) => {
             let warning = format!("aether was not updated: {error:#}");
             outcome.warnings.push(warning);
+            false
+        }
+    }
+}
+
+async fn aether_drift(steps: &impl Steps, dedicated: bool) -> bool {
+    match steps.aether_needs_restart(dedicated).await {
+        Ok(needed) => needed,
+        Err(error) => {
+            tracing::warn!(%error, "could not compare the running and installed Aether versions");
             false
         }
     }
@@ -416,7 +427,7 @@ fn restarts_later(plan: &Plan, old: &Running) -> String {
 }
 
 /// A new Aether runs once its aetherd restarts. archond restarts its own in
-/// the background, after the stage agents in it finish; the operator's is
+/// the background, after archond's own work finishes; the operator's is
 /// theirs. A failure is a warning: archond already runs the installed archon.
 async fn aether_later(
     steps: &impl Steps,
@@ -426,11 +437,11 @@ async fn aether_later(
     progress: &Progress,
 ) {
     let line = match (plan.dedicated, switched) {
-        (false, _) => "Your aetherd runs the new Aether once you restart it: [aether] mode is \
-                       \"shared\", so the update leaves it running."
+        (false, _) => "The configured shared aetherd may need an update and restart by its \
+                       operator; Archon leaves it running."
             .to_owned(),
         (true, false) => "Archon's own aetherd keeps the old Aether: once archond is back, \
-                          `archon daemon restart` restarts it after its stage agents finish."
+                          `archon daemon restart` restarts it after archond's own work finishes."
             .to_owned(),
         (true, true) => {
             progress.enter(Phase::RestartingAether, "");
@@ -443,8 +454,8 @@ async fn aether_later(
                     });
             match asked {
                 Ok(said) => format!(
-                    "Archon's own aetherd restarts on the new Aether in the background, once its \
-                     stage agents finish (at most {}s): {said}",
+                    "Archon's own aetherd restarts on the new Aether in the background, once archond's \
+                     own work finishes (at most {}s): {said}",
                     plan.drain_secs
                 ),
                 Err(error) => {
@@ -642,18 +653,16 @@ impl Steps for Live {
     async fn update_aether(&self) -> anyhow::Result<AetherUpdate> {
         let aether = find_program(Path::new(AETHER_PROGRAM))
             .context("no `aether` was found on PATH to update")?;
-        let before = aether_version(&aether).await?;
+        let before = aether::version_line(&aether, AETHER_VERSION_TIMEOUT).await?;
         let installed = aether_release(&before)?;
-        let minimum: Version = crate::cmd::REQUIRED_AETHER_VERSION
-            .parse()
-            .expect("the required Aether version is a release version");
+        let minimum = aether::minimum_version();
         let tag = minimum.tag();
         let mut args = vec![OsStr::new("update"), OsStr::new("--yes")];
         if installed < minimum {
             args.extend([OsStr::new("--version"), OsStr::new(&tag)]);
         }
         let ran = tools::run(&aether, &args, AETHER_UPDATE_TIMEOUT).await?;
-        let after = aether_version(&aether).await?;
+        let after = aether::version_line(&aether, AETHER_VERSION_TIMEOUT).await?;
         let said = String::from_utf8_lossy(&ran.stdout);
         let line = match before == after {
             true => format!("Aether is {after}; `aether update` changed nothing."),
@@ -664,6 +673,22 @@ impl Steps for Live {
             changed: before != after,
             line,
         })
+    }
+
+    async fn aether_needs_restart(&self, dedicated: bool) -> anyhow::Result<bool> {
+        let minimum = aether::minimum_version();
+        let target = if dedicated {
+            let Some(installed) = aether::installed_version().await? else {
+                return Ok(false);
+            };
+            if installed < minimum {
+                return Ok(false);
+            }
+            installed
+        } else {
+            minimum
+        };
+        running_aether_older(&target, dedicated).await
     }
 
     async fn running_archond(&self) -> anyhow::Result<Option<Running>> {
@@ -793,6 +818,30 @@ impl Steps for Live {
     }
 }
 
+async fn running_aether_older(target: &Version, dedicated: bool) -> anyhow::Result<bool> {
+    use archon_core::config::{AetherMode, Config};
+
+    let config = Config::load_default().context("loading Aether configuration")?;
+    anyhow::ensure!(
+        dedicated == (config.aether.mode == AetherMode::Dedicated),
+        "Aether mode changed while updating"
+    );
+    let instance = crate::instance::Instance::resolve()?;
+    if dedicated && !crate::instance::lifecycle::is_listening(&instance.socket) {
+        return Ok(false);
+    }
+    let effective = crate::instance::effective_aether(&config.aether, &instance);
+    let client = crate::cmd::doctor::connect_aether(&effective)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let running: Version = client
+        .welcome()
+        .daemon_version
+        .parse()
+        .context("reading running Aether version")?;
+    Ok(running < *target)
+}
+
 impl Live {
     /// Ask once for an orchestrator restart. `Ok(Err)` is a refusal worth
     /// asking again; an archond on another protocol is asked by `archon`.
@@ -856,31 +905,6 @@ fn created_by(info: &OrchestratorInfo) -> anyhow::Result<String> {
         "a recorded creator has a version"
     );
     Ok(fresh.created_by.clone())
-}
-
-fn aether_release(output: &str) -> anyhow::Result<Version> {
-    let mut words = output.split_whitespace();
-    anyhow::ensure!(
-        words.next() == Some("aether"),
-        "unexpected Aether version: {output}"
-    );
-    words
-        .next()
-        .context("Aether did not report a release version")?
-        .parse()
-        .with_context(|| format!("invalid Aether release version: {output}"))
-}
-
-async fn aether_version(aether: &Path) -> anyhow::Result<String> {
-    let args = [OsStr::new("--version")];
-    let output = tools::run(aether, &args, Duration::from_secs(20)).await?;
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    anyhow::ensure!(
-        !version.is_empty(),
-        "`{} --version` printed nothing",
-        aether.display()
-    );
-    Ok(version)
 }
 
 /// Whether a typed answer to `[Y/n]` is a yes: empty is, as in `install.sh`.

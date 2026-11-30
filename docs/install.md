@@ -193,13 +193,11 @@ restarts by itself once they end, or gives up at `--wait` unless
 restarts anyway; they keep running all the same. On Linux, if archond
 speaks another protocol, the updater verifies the exclusive data-lock owner
 and stops it with SIGTERM. The installed binary relaunches it, keeping
-Aether running. When
-`aether update` installed a new Aether and archond runs the new archon
-before the update returns, archond is then asked to restart Archon's own
-aetherd in the background, once its stage agents finish (at most `--wait`,
-`--requeue` to restart anyway). An archond that restarts only later is not
-asked: run `archon daemon restart` once it is back, and Archon's own aetherd
-restarts on the new Aether after its stage agents finish. In shared mode your own
+Aether running. When Aether has been updated and Archon's own aetherd
+still runs the older binary, archond is asked to restart Archon's own
+aetherd in the background. It waits for its own spawns, merges and deliveries
+for up to `--wait`. Aether recovers the stage agents on startup. If archond
+restarts only later, run `archon daemon restart` once it is back. In shared mode your own
 aetherd is never restarted; Archon's tools in it are refreshed with `aether
 mcp refresh archon`. Nothing is restarted when `archond` is not running: the next
 command that needs it starts the new version. When `archond` already runs
@@ -272,21 +270,29 @@ Or let archond do all of it without interrupting work:
 ```sh
 archon daemon upgrade --archon latest              # --aether too, in dedicated mode
 archon daemon upgrade --archon main --wait 600 --requeue
-archon daemon restart                              # the same drained restart, installing nothing
+archon daemon restart
+archon daemon restart --cancel
+archon daemon restart --now
 ```
 
-archond holds dispatch until running stage agents finish or `--wait`
-seconds pass (with `--keep-aether`, only its own spawns, merges and
-deliveries: stage agents keep running in Aether), then installs (`<program> update` for an installer's binary,
-`cargo install --locked --git` for one in cargo's bin directory) and
-restarts itself and Archon's own aetherd through a detached helper and
-reports the old and new versions in `archon log`. When the wait runs out it
-gives the upgrade up without installing anything, unless `--requeue` says to restart anyway and retry
-the stages it stopped. The orchestrator's chat takes the same as `/upgrade`
+Installation keeps dispatch open. Archond runs `<program> update` for an
+installer's binary or `cargo install --locked --git` for one in cargo's bin
+directory. It then holds dispatch while its own spawns, merges and deliveries
+finish, for 30 seconds by default and at most 15 minutes with `--wait`.
+A detached helper restarts archond and Archon's own aetherd. Use
+`--keep-aether` to restart archond alone. Aether recovers stage agents on
+startup, and the next archond reports the old and new versions in the feed.
+
+Use `--cancel` before handoff to cancel the pending restart. An install
+already in progress can finish. Use `--now` to skip the rest of the drain
+or start an immediate restart, or set `--requeue` with the initial request
+to restart when its wait expires. A drain that expires without `--requeue`
+releases dispatch and posts a blocker with the command to restart now.
+The orchestrator's chat takes the same upgrade targets as `/upgrade`
 ([guide](guide.md#upgrading-and-watching-from-the-orchestrators-chat)).
 
-Installation keeps dispatch held until the restart, so a source build can
-extend the pause beyond `--wait`. Between installation and restart, a new
+The startup log beside the archond socket shows Aether startup progress.
+Between installation and restart, a new
 CLI may be unable to talk to the old archond after a protocol change;
 wait for the detached restart to finish. In shared mode, or when keeping
 Aether running, existing agents retain their old `archon mcp` processes.

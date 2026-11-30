@@ -746,7 +746,7 @@ async fn handle_queue(
         Request::Upgrade(request) => Ok(Reply::UpgradeStarted {
             text: ops::start(ctx, request).await?,
         }),
-        Request::SteerRestart(control) => Ok(Reply::UpgradeStarted {
+        Request::SteerRestart { control } => Ok(Reply::UpgradeStarted {
             text: ops::steer(ctx, control).await?,
         }),
         Request::CheckUpdates => Ok(Reply::Versions(Box::new(ops::check_updates(ctx).await?))),

@@ -248,6 +248,10 @@ const BLOCKERS: &[(&str, &str)] = &[
         "see its startup log with",
     ),
     (
+        "crates/archon-daemon/src/ops.rs",
+        "Dispatch resumed. To restart now",
+    ),
+    (
         "crates/archon-daemon/src/design/reports.rs",
         "Open it to show the agent what to change",
     ),

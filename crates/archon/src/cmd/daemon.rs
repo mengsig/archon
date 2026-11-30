@@ -57,12 +57,8 @@ pub async fn run(command: DaemonCommand, json: bool) -> anyhow::Result<ExitCode>
             refuse_mixed_locations("daemon restart")?;
             match (now, cancel) {
                 (true, false) => {
-                    restart(
-                        Request::SteerRestart(RestartControl::Now { keep_aether }),
-                        keep_aether,
-                        json,
-                    )
-                    .await
+                    let control = RestartControl::Now { keep_aether };
+                    restart(Request::SteerRestart { control }, keep_aether, json).await
                 }
                 (false, true) => cancel_restart(json).await,
                 (false, false) => {
@@ -505,7 +501,13 @@ async fn restart(request: Request, keep_aether: bool, json: bool) -> anyhow::Res
 
 async fn cancel_restart(json: bool) -> anyhow::Result<ExitCode> {
     let client = connect_running().await?;
-    let text = upgrade_reply(&client, Request::SteerRestart(RestartControl::Cancel)).await?;
+    let text = upgrade_reply(
+        &client,
+        Request::SteerRestart {
+            control: RestartControl::Cancel,
+        },
+    )
+    .await?;
     emit(json, || Ok(serde_json::json!({"restart": text})), &text)?;
     Ok(ExitCode::SUCCESS)
 }

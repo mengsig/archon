@@ -83,7 +83,7 @@ async fn begin_spawn(h: &Harness) -> StageRunId {
 }
 
 async fn steer(h: &Harness, control: RestartControl) -> String {
-    match h.cli(Request::SteerRestart(control)).await {
+    match h.cli(Request::SteerRestart { control }).await {
         Ok(Reply::UpgradeStarted { text }) => text,
         other => panic!("restart control replied {other:?}"),
     }
@@ -429,7 +429,9 @@ async fn only_the_operator_upgrades_checks_releases_or_watches_github() {
     };
     for request in [
         Request::Upgrade(restart(60, false)),
-        Request::SteerRestart(RestartControl::Cancel),
+        Request::SteerRestart {
+            control: RestartControl::Cancel,
+        },
         Request::CheckUpdates,
         Request::RepoAdd(watch.clone()),
     ] {

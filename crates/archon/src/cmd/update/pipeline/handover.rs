@@ -212,8 +212,9 @@ async fn grace(
     let deadline = started + Duration::from_secs(wait);
     loop {
         // A failed probe is retried within the grace: it says nothing about the work.
+        let left = deadline.saturating_duration_since(Instant::now());
         let busy = match client
-            .request_within(Request::Status(Default::default()), RPC)
+            .request_within(Request::Status(Default::default()), RPC.min(left))
             .await
         {
             Ok(Reply::Status(status)) => busy_with(&status),
@@ -229,8 +230,9 @@ async fn grace(
                 "archond {version} predates update handover; stopping it with no work in hand after {waited}s."
             );
         };
+        // The next probe gets at least one poll's time and still ends by the deadline.
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left < POLL * 2 {
             return format!(
                 "archond {version} predates update handover; stopping it after its {wait}s grace with {busy}."
             );
@@ -239,7 +241,7 @@ async fn grace(
             "archond {version} predates update handover; waiting up to {}s for {busy}.",
             left.as_secs().max(1)
         )));
-        tokio::time::sleep(POLL.min(left)).await;
+        tokio::time::sleep(POLL).await;
     }
 }
 

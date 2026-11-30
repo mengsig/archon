@@ -166,9 +166,10 @@ spawns, merges and deliveries. Use `--wait` to set another deadline or
 `--requeue` to proceed if it expires. The daemon restart controls work
 during that drain. An earlier archond on the same protocol cannot drain for
 the updater: it gets the same `--wait` as a grace period and stops once
-every run it reports has a running agent, or when the grace runs out. This
-is best effort: its status has no per-run phase, so a spawn, merge or
-delivery in a run that also has a running agent can still be cut short. An archond on another protocol stops
+it reports no more active runs than running agents, or when the grace runs
+out. This is best effort: its status counts runs and agents but not which
+run each agent belongs to, so a spawn, merge or delivery can still be cut
+short while another run has more than one agent. An archond on another protocol stops
 on its signal. Running stage agents recover in Aether. The updater retries
 an orchestrator replacement that archond refuses while its Aether link is
 down for up to two minutes before it stops at that step. In shared mode the

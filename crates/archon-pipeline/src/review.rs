@@ -584,10 +584,7 @@ fn vague_new_blocker(data: &Value, earlier: &BTreeSet<String>) -> Option<String>
         id.is_some_and(|id| earlier.contains(id))
     };
     // A test gap's failure is the missing test, which its category names.
-    let names_failure = |f: &Value| {
-        let scenario = f.get(FAILURE_SCENARIO).and_then(Value::as_str);
-        scenario.is_some_and(|text| !text.trim().is_empty()) || is_new_test_gap(f)
-    };
+    let names_failure = |f: &Value| states_failure(f) || is_new_test_gap(f);
     let mut blockers = findings.iter().filter(|f| !Said::is_advisory(f));
     if blockers.clone().any(|f| answers(f) || names_failure(f)) {
         return None;
@@ -598,11 +595,19 @@ fn vague_new_blocker(data: &Value, earlier: &BTreeSet<String>) -> Option<String>
     Some(describe(vague).unwrap_or_else(|| one_line(&vague.to_string())))
 }
 
-/// Whether `finding` is a blocking test gap that names no earlier ID.
+/// Whether `finding` states a concrete [`FAILURE_SCENARIO`].
+fn states_failure(finding: &Value) -> bool {
+    let scenario = finding.get(FAILURE_SCENARIO).and_then(Value::as_str);
+    scenario.is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Whether `finding` is a blocking test gap that names no earlier ID and no
+/// concrete failure: one that states a failure is a defect, whatever its category.
 fn is_new_test_gap(finding: &Value) -> bool {
     let category = finding.get("category").and_then(Value::as_str);
     let test_gap = category.is_some_and(|c| c.trim().eq_ignore_ascii_case(TEST_GAP));
-    test_gap && Said::blocks(finding) && finding.get("id").and_then(finding_id).is_none()
+    let new = finding.get("id").and_then(finding_id).is_none();
+    test_gap && new && Said::blocks(finding) && !states_failure(finding)
 }
 
 /// Mark each new test gap `data` lists `"blocking": false`.
@@ -1974,6 +1979,24 @@ mod tests {
             !first.pass && first.blocking == Some(1),
             "a first read's gap blocks"
         );
+    }
+
+    /// A later test gap that states a concrete failure is a defect: it blocks.
+    #[test]
+    fn a_later_test_gap_with_a_failure_scenario_still_blocks() {
+        let data = json!({"verdict": "fail", "head": HEAD, "findings": [{
+            "title": "No test for the timeout", "blocking": true, "category": "test-gap",
+            "failure_scenario": "a server that never answers hangs the client forever",
+        }]});
+        let after_a_fail = PriorRounds {
+            after_a_fail: true,
+            failed_heads: BTreeSet::new(),
+        };
+        let open = BTreeSet::new();
+        let read =
+            Verdict::read_result_settling("", Some(&data), (&earlier(), &after_a_fail), &open);
+        let read = read.unwrap();
+        assert!(!read.pass && read.blocking == Some(1), "{read:?}");
     }
 
     /// Parallel reads of one head are one round: a fail recorded on that head

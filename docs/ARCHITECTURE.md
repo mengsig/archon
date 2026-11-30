@@ -2822,9 +2822,11 @@ blockers are all new, none a test gap, and none states a `failure_scenario`
 (the input and the wrong result or crash) is refused as no verdict and
 counts for no round. A later round thus fails only on an open finding or a
 concrete new failure. Each report keeps `seen`, how many children the lead
-had when it was read, so a reviewer created at or past it was delegated after
-that fail; parallel reads, delegated before it was read, are one round
-(`PriorRounds`). A fail an older archond kept without `seen` falls back to the head. One blocker that stands keeps the whole fail, vague
+had when its task settled by Aether's event order (`created_before_settled`),
+however late Archon reads it, so a reviewer created at or past it was delegated
+after that fail; parallel reads, delegated before it settled, are one round
+(`PriorRounds`). A backend whose events cannot say counts the children at the
+read. A fail an older archond kept without `seen` falls back to the head. One blocker that stands keeps the whole fail, vague
 blockers with it, so no stated defect is lost. Nothing passes by that
 refusal: the lead must replace the reviewer, and the gate reads the
 replacement as before. A delta re-review must confirm each blocking ID before
@@ -2962,11 +2964,14 @@ either and is read the same way. Its lead gets a distinct note, recorded
 under `review_unable:<stage run>`: replace that reviewer on one of the other
 reviewer models its contract names (the issuing spawn's `exempt_models`), or
 on the same one when it names no other. Aether does not say which reviewer
-replaces which, so a reviewer delegated after a failure was read (each record
-keeps how many children the lead had then) stands for its replacement: if it
-cannot run either, the note asks the lead to `fail_task` with `REVIEWER
-INFRASTRUCTURE:`, and later ones are left to the gate; a readable one closes
-that failure alone. A parallel reviewer delegated before gets its own replacement. That prefix
+replaces which, so a reviewer delegated after a failure settled (each record
+keeps how many children the lead had then, as reports do) stands for its
+replacement: if it cannot run either, the note asks the lead to `fail_task`
+with `REVIEWER INFRASTRUCTURE:`, and later ones are left to the gate; a
+readable one closes that failure alone, and after a stop closes nothing. A
+parallel reviewer delegated before gets its own replacement. The record holds
+eight failures; each one past it gets the stop note too. An earlier archond's
+record (agents alone) reads as failures any later one replaces. That prefix
 ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a
 sandbox. The run is classed `infrastructure`, never `review`. When
 the same result is the ship record (§8.7), the branch head must hold the

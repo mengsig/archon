@@ -568,12 +568,11 @@ async fn read_child(
     if let Some(verdict) = &verdict
         && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
     {
+        let seen = super::seen_when_settled(ctx, child, beneath).await?;
         if tally.reports.is_empty() {
             tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
         }
-        tally
-            .reports
-            .push(Report::new(child, verdict, beneath.len()));
+        tally.reports.push(Report::new(child, verdict, seen));
         tally.untold.insert(child.agent.to_string());
     }
     tally.record(&child.agent, verdict);
@@ -1254,7 +1253,10 @@ async fn backfill_reports(
                     .await?
                     .filter(|v| blocks(v) && same_commit(&v.head, &fail.head))
                 {
-                    Some(verdict) => Report::new(child, &verdict, beneath.len()),
+                    Some(verdict) => {
+                        let seen = super::seen_when_settled(ctx, child, beneath).await?;
+                        Report::new(child, &verdict, seen)
+                    }
                     None => fail.report(Some(child)),
                 }
             }

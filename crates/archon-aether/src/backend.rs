@@ -53,6 +53,56 @@ fn review_event_seq(
     }
 }
 
+/// The seq of the event that settled `agent`'s `task`; `None` before it settles.
+async fn settled_seq(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+    task: &AetherTaskId,
+) -> Result<Option<u64>, ArchonError> {
+    const SETTLED: [&str; 2] = ["task.completed", "task.failed"];
+    let query = EventQuery {
+        agent: Some(agent.clone()),
+        task: Some(task.clone()),
+        types: SETTLED.map(str::to_owned).to_vec(),
+        ..EventQuery::default()
+    };
+    let events = client.latest_events_raw(query, 1).await?;
+    let Some(event) = events.first() else {
+        return Ok(None);
+    };
+    let kind = SETTLED
+        .into_iter()
+        .find(|kind| event["kind"]["type"] == *kind);
+    let kind = kind.ok_or_else(|| {
+        ArchonError::Protocol(format!("unexpected event settling {agent} task {task}"))
+    })?;
+    review_event_seq(event, agent, task, kind).map(Some)
+}
+
+/// The seq of the event that created `agent`; `None` when Aether keeps none.
+async fn created_seq(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+) -> Result<Option<u64>, ArchonError> {
+    let query = EventQuery {
+        agent: Some(agent.clone()),
+        types: vec!["agent.created".into()],
+        ..EventQuery::default()
+    };
+    let events = client.latest_events_raw(query, 1).await?;
+    let Some(event) = events.first() else {
+        return Ok(None);
+    };
+    let seq = event["seq"].as_u64().filter(|seq| *seq > 0);
+    let created = event["agent_id"] == agent.as_str() && event["kind"]["type"] == "agent.created";
+    match seq {
+        Some(seq) if created => Ok(Some(seq)),
+        _ => Err(ArchonError::Protocol(format!(
+            "unexpected agent.created event when reading {agent}"
+        ))),
+    }
+}
+
 #[derive(Debug)]
 pub struct AetherBackend {
     link: Arc<AetherLink>,
@@ -1033,6 +1083,31 @@ impl AgentBackend for AetherBackend {
             .map_err(|error| {
                 ArchonError::Protocol(format!("reviewer {agent} execution model: {error}"))
             })
+    }
+
+    async fn created_before_settled(
+        &self,
+        agent: &AetherAgentId,
+        task: &AetherTaskId,
+        children: &[AetherAgentId],
+    ) -> Result<Option<usize>, ArchonError> {
+        let own = children.iter().position(|child| child == agent);
+        let own = own.expect("the settled agent is among the children asked about");
+        let client = self.link.client()?;
+        let Some(settled_at) = settled_seq(&client, agent, task).await? else {
+            return Ok(None);
+        };
+        // The children created after it settled are the newest: walk back past them.
+        for (at, child) in children.iter().enumerate().skip(own + 1).rev() {
+            let Some(created_at) = created_seq(&client, child).await? else {
+                return Ok(None);
+            };
+            if created_at < settled_at {
+                return Ok(Some(at + 1));
+            }
+        }
+        assert!(own < children.len(), "it counts among the children");
+        Ok(Some(own + 1))
     }
 
     async fn send_message(

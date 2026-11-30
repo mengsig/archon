@@ -1470,7 +1470,8 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   A later read (a re-review, which answers an ID Archon recorded for an
   earlier review, or any reviewer delegated after a fail was read) reads a
   missing or weak test it finds anew, marked `"category": "test-gap"`,
-  as a follow-up, so fix rounds converge; defects still block. In a later
+  as a follow-up, so fix rounds converge; defects still block, and a test gap
+  that states a `failure_scenario` is a defect. In a later
   read (parallel reads delegated before a fail was read are one round), a
   fail whose blockers are all new, none a test gap and
   none with a `failure_scenario` (the input and the wrong result or
@@ -1478,9 +1479,10 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   keeps the whole fail. A reviewer whose tools cannot run returns
   `"verdict": "unable"` with a `reason`: no verdict and no round, as is a
   reviewer whose task failed. Its lead replaces it once, on another reviewer
-  model its contract names. If that fails too, the lead ends the
-  stage with `REVIEWER INFRASTRUCTURE:`, an infrastructure failure that is
-  not a review failure. At three failed rounds, finish committing fixes for every
+  model its contract names. If that fails too, or more than eight
+  reviewers of the attempt could not run, the lead ends the stage with
+  `REVIEWER INFRASTRUCTURE:`, an infrastructure failure that is not a
+  review failure. At three failed rounds, finish committing fixes for every
   open blocker with `Review-Fix: <id>` trailers and wait for Archon to request
   one final confirmation; Archon sends it, or ends the stage after 30 minutes
   with no new commit and nothing the lead delegated running. While trailers are

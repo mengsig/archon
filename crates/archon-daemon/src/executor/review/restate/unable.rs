@@ -1,19 +1,20 @@
 //! Which reviewer replaces which one that could not run. Aether does not say
 //! what a new reviewer replaces, so a reviewer the lead delegated after a
-//! failure was read stands for its replacement: one that could not run either
+//! failure settled stands for its replacement: one that could not run either
 //! ends the stage, and one with a readable verdict closes it. A reviewer
 //! delegated before that read is a parallel one, with its own replacement.
 
 use serde::{Deserialize, Serialize};
 
-/// The reviewers that could not run one stage attempt records; later ones are left to the gate.
+/// The reviewers that could not run one stage attempt records; any more stop the stage.
 pub(super) const MAX_UNABLE: usize = 8;
 
 /// A reviewer of one stage attempt that could not run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Stored")]
 pub(super) struct Unable {
     agent: String,
-    /// How many children its lead had when it was read; one created later replaces it.
+    /// How many children its lead had when it settled; one created later replaces it.
     seen: usize,
     /// Whether it was itself a replacement, so the stage ends.
     ends: bool,
@@ -21,31 +22,70 @@ pub(super) struct Unable {
     replaced_by: Option<String>,
 }
 
+/// An entry as stored: this record, or an earlier archond's agent, or agent and model.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Chain {
+        agent: String,
+        seen: usize,
+        ends: bool,
+        replaced_by: Option<String>,
+    },
+    Agent(String),
+    AgentOnModel(String, serde::de::IgnoredAny),
+}
+
+impl From<Stored> for Unable {
+    /// An earlier archond kept no `seen`: any later failure replaces its entry and stops the stage.
+    fn from(stored: Stored) -> Self {
+        let (agent, seen, ends, replaced_by) = match stored {
+            Stored::Chain {
+                agent,
+                seen,
+                ends,
+                replaced_by,
+            } => (agent, seen, ends, replaced_by),
+            Stored::Agent(agent) | Stored::AgentOnModel(agent, _) => (agent, 0, false, None),
+        };
+        Self {
+            agent,
+            seen,
+            ends,
+            replaced_by,
+        }
+    }
+}
+
 /// What a lead is told about a reviewer that could not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Told {
     /// Replace it once.
     Retry,
-    /// Its replacement could not run either: stop as reviewer infrastructure.
+    /// Its replacement, or one past [`MAX_UNABLE`], could not run either: stop as reviewer infrastructure.
     Stop,
-    /// The lead was told to stop already, or too many could not run: nothing more.
+    /// The lead was told to stop already: nothing more.
     Gate,
 }
 
-/// Record `agent`, created `at`-th among the `seen` children its lead has
-/// now, as unable to run in `list`; what its lead is told. A replay reads as first told.
+/// Record `agent`, created `at`-th among the `seen` children its lead had when
+/// it settled, as unable to run in `list`; what its lead is told. A replay reads as first told.
 pub(super) fn record_unable(
     list: &mut Vec<Unable>,
     agent: &str,
     (at, seen): (usize, usize),
 ) -> Told {
     assert!(at < seen, "the reviewer is among its lead's children");
-    assert!(list.len() <= MAX_UNABLE, "the record is bounded");
+    assert!(!agent.is_empty(), "a reviewer's agent id");
     if let Some(told) = list.iter().find(|u| u.agent == agent) {
         return if told.ends { Told::Stop } else { Told::Retry };
     }
-    if list.len() == MAX_UNABLE || list.iter().any(|u| u.ends) {
+    if list.iter().any(|u| u.ends) {
         return Told::Gate;
+    }
+    // A full record keeps no more: each later failure stops the stage, a replay alike.
+    if list.len() >= MAX_UNABLE {
+        return Told::Stop;
     }
     let replaced = list
         .iter_mut()
@@ -60,16 +100,18 @@ pub(super) fn record_unable(
         ends,
         replaced_by: None,
     });
+    assert!(list.len() <= MAX_UNABLE, "the record is bounded");
     if ends { Told::Stop } else { Told::Retry }
 }
 
 /// Record that `agent`, created `at`-th, gave a readable verdict: it replaced
 /// the earliest failure read before it was created. Whether `list` changed.
 pub(super) fn record_readable(list: &mut [Unable], agent: &str, at: usize) -> bool {
-    assert!(list.len() <= MAX_UNABLE, "the record is bounded");
+    assert!(!agent.is_empty(), "a reviewer's agent id");
     let by = Some(agent.to_owned());
-    // A replayed verdict closes nothing more.
-    if list.iter().any(|u| u.replaced_by == by || u.agent == agent) {
+    // A replayed verdict closes nothing more, and after a stop nothing is replaced.
+    let replay = list.iter().any(|u| u.replaced_by == by || u.agent == agent);
+    if replay || list.iter().any(|u| u.ends) {
         return false;
     }
     let Some(earlier) = list
@@ -80,8 +122,11 @@ pub(super) fn record_readable(list: &mut [Unable], agent: &str, at: usize) -> bo
     };
     earlier.replaced_by = by;
     assert!(
-        !earlier.ends,
-        "the lead was told to stop, not to replace it"
+        list.iter()
+            .filter(|u| u.replaced_by.as_deref() == Some(agent))
+            .count()
+            == 1,
+        "a readable verdict closes one failure"
     );
     true
 }
@@ -126,6 +171,47 @@ mod tests {
             "a replay closes no other"
         );
         assert_eq!(record_unable(&mut list, "agt_a2", (2, 4)), Told::Stop);
+    }
+
+    /// A full record lets no failure escape: each one past it stops the stage.
+    #[test]
+    fn a_failure_past_a_full_record_stops_the_stage() {
+        let mut list = Vec::new();
+        for at in 0..MAX_UNABLE {
+            let agent = format!("agt_{at}");
+            let told = record_unable(&mut list, &agent, (at, MAX_UNABLE));
+            assert_eq!(told, Told::Retry, "parallel reads");
+        }
+        let told = record_unable(&mut list, "agt_r", (MAX_UNABLE, MAX_UNABLE + 1));
+        assert_eq!(told, Told::Stop, "a replacement that failed");
+        assert_eq!(list.len(), MAX_UNABLE, "the record stays bounded");
+    }
+
+    /// A reviewer read after the lead was told to stop closes nothing.
+    #[test]
+    fn a_readable_verdict_after_a_stop_changes_nothing() {
+        let mut list = Vec::new();
+        assert_eq!(record_unable(&mut list, "agt_a", (0, 1)), Told::Retry);
+        assert_eq!(record_unable(&mut list, "agt_a2", (1, 2)), Told::Stop);
+        assert!(!record_readable(&mut list, "agt_c", 2));
+        assert_eq!(record_unable(&mut list, "agt_d", (3, 4)), Told::Gate);
+    }
+
+    /// An earlier archond's record reads as failures any later one replaces.
+    #[test]
+    fn an_earlier_record_reads_as_failures_a_later_one_replaces() {
+        for raw in [r#"["agt_a"]"#, r#"[["agt_a","codex/gpt-5"]]"#] {
+            let mut list: Vec<Unable> = serde_json::from_str(raw).unwrap();
+            assert_eq!(list.len(), 1, "{raw}");
+            assert_eq!(
+                record_unable(&mut list, "agt_b", (1, 2)),
+                Told::Stop,
+                "{raw}"
+            );
+        }
+        let kept = serde_json::to_string(&[Unable::from(Stored::Agent("agt_a".into()))]).unwrap();
+        let read: Vec<Unable> = serde_json::from_str(&kept).unwrap();
+        assert_eq!(read[0].agent, "agt_a", "the new form reads back");
     }
 
     /// A readable verdict closes one failure, never the record: a later

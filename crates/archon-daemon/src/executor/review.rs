@@ -1360,6 +1360,31 @@ async fn result_of(
     }
 }
 
+/// How many of `beneath`, its lead's descendants in creation order, existed when
+/// `child`'s task settled: a later one was delegated after its result. All of
+/// them when Aether's events cannot say, as when the result is read at once.
+async fn seen_when_settled(
+    ctx: &DaemonContext,
+    child: &Descendant,
+    beneath: &[Descendant],
+) -> Result<usize, ArchonError> {
+    let task = child.task.as_ref().expect("a settled child has a task");
+    let own = beneath.iter().position(|d| d.agent == child.agent);
+    let own = own.expect("the child is among its lead's descendants");
+    let agents: Vec<AetherAgentId> = beneath.iter().map(|d| d.agent.clone()).collect();
+    let told = ctx
+        .backend
+        .created_before_settled(&child.agent, task, &agents)
+        .await?;
+    let seen = told.unwrap_or(beneath.len());
+    assert!(
+        own < seen && seen <= beneath.len(),
+        "it existed, among those listed: {seen} of {} for the {own}-th",
+        beneath.len()
+    );
+    Ok(seen)
+}
+
 /// The verdict `reviewer`'s task `outcome` returned, or what keeps it from
 /// being one; it re-reviews only by answering IDs `recorded` for others, and
 /// settles its prose's blocker mentions only by resolving every ID in `open`.

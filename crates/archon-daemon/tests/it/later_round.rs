@@ -61,3 +61,36 @@ async fn a_reviewer_delegated_after_a_fail_of_the_same_head_needs_a_scenario() {
     let note = refused(&h, &lead, &next).expect("a later read's vague blocker is refused");
     assert!(note.contains("names no concrete failure"), "{note}");
 }
+
+/// A fail Archon reads only after the lead delegated the next reviewer still
+/// came first: Aether's events say which reviewers existed when it settled.
+#[tokio::test]
+async fn a_fail_read_late_still_precedes_the_reviewer_delegated_after_it() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let lead = lead.aether_agent.clone().expect("a lead agent");
+    let first = h.backend.delegate(&lead, REVIEW_MODEL);
+    let peer = h.backend.delegate(&lead, REVIEW_MODEL);
+    let concrete = json!({
+        "title": "an invalid input panics", "blocking": true,
+        "failure_scenario": "a crafted input reaches it",
+    });
+    let verdict = json!({"verdict": "fail", "head": HEAD, "findings": [concrete]});
+    h.backend.complete_delegated(&first, verdict);
+    let next = h.backend.delegate(&lead, REVIEW_MODEL);
+    executor::reviewer_settled(&h.ctx, &lead, &first)
+        .await
+        .unwrap();
+    assert_eq!(refused(&h, &lead, &first), None, "a concrete fail counts");
+
+    failed(&h, &lead, &peer, vague()).await;
+    assert_eq!(
+        refused(&h, &lead, &peer),
+        None,
+        "delegated before it settled"
+    );
+    failed(&h, &lead, &next, vague()).await;
+    let note = refused(&h, &lead, &next).expect("delegated after it settled");
+    assert!(note.contains("names no concrete failure"), "{note}");
+}

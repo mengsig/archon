@@ -28,7 +28,7 @@ use archon_pipeline::review::UNABLE_REFUSAL;
 
 use self::unable::{Told, Unable, record_readable, record_unable};
 use super::record::RecordedIds;
-use super::{open_before_reviewer, read_settling, result_of};
+use super::{open_before_reviewer, read_settling, result_of, seen_when_settled};
 use crate::context::DaemonContext;
 use crate::executor::resume;
 
@@ -173,13 +173,18 @@ async fn tell_unable(
 ) -> Result<(), ArchonError> {
     let key = unable_key(&stage.id);
     let mut list: Vec<Unable> = load(ctx, &key).await?;
+    let recorded = list.len();
     let at = created_at(beneath, reviewer);
-    let told = record_unable(&mut list, reviewer.agent.as_str(), (at, beneath.len()));
+    let seen = seen_when_settled(ctx, reviewer, beneath).await?;
+    let told = record_unable(&mut list, reviewer.agent.as_str(), (at, seen));
     if told == Told::Gate {
         tracing::info!(stage = %stage.id, reviewer = %reviewer.agent, "reviewer that could not run left to the gate");
         return Ok(());
     }
-    save(ctx, &key, &list, unable::MAX_UNABLE).await?;
+    // A replay, or a stop past a full record, records nothing new.
+    if list.len() > recorded {
+        save(ctx, &key, &list, unable::MAX_UNABLE).await?;
+    }
     let retry = retry_models(ctx, stage, &reviewer.model).await?;
     let model = reviewer.model.to_string();
     let text = unable_note(&reviewer.agent, (&model, &retry), why, told == Told::Stop);

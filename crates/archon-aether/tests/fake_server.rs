@@ -1957,3 +1957,58 @@ async fn a_review_is_attributed_to_the_model_running_when_the_task_completed() {
     assert_eq!(reads[1]["query"]["before"], 53);
     assert_eq!(reads[1]["query"]["types"], json!(["snapshot.created"]));
 }
+
+/// Aether's event order says which children existed when a reviewer's task
+/// settled, whenever Archon reads it: the ones created after are not counted.
+#[tokio::test]
+async fn the_children_before_a_settled_task_are_those_created_before_its_event() {
+    const PEER: &str = "agt_01BX5ZZKBKACTAV9WEVGEMMVS5";
+    const NEXT: &str = "agt_01BX5ZZKBKACTAV9WEVGEMMVS6";
+    let (_dir, fake) = fake_aether().await;
+    let backend = backend(&fake, any_model()).await;
+    let event = |seq: u64, agent: &str, kind: &str| {
+        let mut event = agent_event(seq, json!({"type": kind}));
+        event["agent_id"] = json!(agent);
+        event["task_id"] = json!(TASK);
+        event
+    };
+    let history = [
+        event(60, NEXT, "agent.created"),
+        event(53, AGENT, "task.completed"),
+        event(49, PEER, "agent.created"),
+    ];
+    fake.set_responder(
+        "get_events",
+        Arc::new(move |frame| {
+            let query = &frame["query"];
+            let found = history.iter().find(|event| {
+                let task = query["task"].is_null() || event["task_id"] == query["task"];
+                task && event["agent_id"] == query["agent"]
+                    && query["types"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&event["kind"]["type"])
+            });
+            Scripted::reply("events", json!(found.into_iter().collect::<Vec<_>>()))
+        }),
+    );
+    let ids = [AGENT, PEER, NEXT].map(|id| AetherAgentId::parse(id).unwrap());
+    let task = AetherTaskId::parse(TASK).unwrap();
+
+    let seen = backend.created_before_settled(&ids[0], &task, &ids).await;
+    assert_eq!(
+        seen.unwrap(),
+        Some(2),
+        "the peer, not the reviewer created after"
+    );
+    let reads = fake.received_named("get_events");
+    assert_eq!(
+        reads[0]["query"]["types"],
+        json!(["task.completed", "task.failed"])
+    );
+    let unsettled = AetherTaskId::parse("tsk_01BX5ZZKBKACTAV9WEVGEMMVS9").unwrap();
+    let unknown = backend
+        .created_before_settled(&ids[0], &unsettled, &ids)
+        .await;
+    assert_eq!(unknown.unwrap(), None, "no event settled it");
+}

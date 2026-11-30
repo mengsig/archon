@@ -28,14 +28,14 @@ pub(super) struct Report {
     pub finding_count: Option<usize>,
     pub findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
-    /// How many children the lead had when it was read: a reviewer created
+    /// How many children the lead had when its task settled: a reviewer created
     /// later was delegated after it. `None` in a tally an earlier archond kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<usize>,
 }
 
 impl Report {
-    /// `child`'s `verdict`, read when its lead had `seen` children.
+    /// `child`'s `verdict`, settled when its lead had `seen` children.
     pub fn new(child: &Descendant, verdict: &Verdict, seen: usize) -> Self {
         assert!(!verdict.head.is_empty(), "a verdict identifies its head");
         assert!(seen > 0, "the child is among those its lead had");
@@ -137,7 +137,7 @@ pub(super) struct RecordedIds {
 }
 
 /// A recorded fail: its reviewer, the head it read, and how many children its
-/// lead had when it was read.
+/// lead had when its task settled.
 #[derive(Debug, Clone)]
 struct ReadFail {
     agent: String,

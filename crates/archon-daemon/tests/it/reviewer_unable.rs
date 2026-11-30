@@ -117,12 +117,39 @@ async fn a_reviewer_whose_task_failed_is_replaced_then_stops_the_stage() {
     assert!(stop.contains("Delegate no other reviewer"), "{stop}");
 
     failed_reviewer(&h, &lead, &named).await;
+    let read = h.backend.delegate(&lead, &named);
+    let verdict = json!({"verdict": "pass", "head": "0000003abcdef", "findings": []});
+    h.backend.complete_delegated(&read, verdict);
+    executor::reviewer_settled(&h.ctx, &lead, &read)
+        .await
+        .expect("a readable reviewer after the stop is read");
     assert_eq!(
         h.backend.messages().len(),
         2,
         "a later one is left to the gate"
     );
     assert!(h.backend.interrupts().is_empty(), "no note interrupts");
+}
+
+/// A record an earlier archond kept, of agents alone, still reads: the next
+/// reviewer that cannot run is that one's replacement, so the stage stops.
+#[tokio::test]
+async fn an_earlier_archonds_record_still_stops_a_failed_replacement() {
+    let h = Harness::new().await;
+    let (stage, lead) = lead(&h).await;
+    let named = named_model(&h);
+    let key = format!("review_unable:{}", stage.id);
+    let earlier = r#"["agt_01M8Q8N2MHSMY9EMGYGA4T90XA"]"#;
+    h.ctx.store.lock().await.kv_set(&key, earlier).unwrap();
+
+    let replacement = failed_reviewer(&h, &lead, &named).await;
+    let stop = note_on(&h, &lead, &replacement);
+    assert!(stop.contains("Delegate no other reviewer"), "{stop}");
+    let kept = h.ctx.store.lock().await.kv_get(&key).unwrap();
+    assert!(
+        kept.is_some_and(|raw| raw.contains("\"ends\":true")),
+        "kept in the new form"
+    );
 }
 
 /// A readable verdict shows reviews run, so a later reviewer that cannot run

@@ -85,8 +85,9 @@ The deadline covers connection, subscription and daemon requests as well as
 waiting for state changes. It subscribes before reading state and reconciles
 state periodically. A poll archond does not answer (`unavailable`, such as
 a request timeout on a busy daemon, or `recovering`) is retried after 1s,
-doubling to at most 16s, with a note on stderr; a dropped connection or feed
-reconnects. The wait fails with `unavailable` only when archond is gone, so
+doubling to at most 16s, with a note on stderr; so is a connection,
+handshake or subscription that fails that way, and a dropped connection or
+feed reconnects. The wait fails with `unavailable` only when archond is gone, so
 it cannot reconnect, or after 8 failed polls in a row. Any other error ends
 the wait at once. A retry never reports a running item as failed.
 

@@ -22,8 +22,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use archon_core::protocol::{
-    ClientFrame, ErrorCode, ErrorReply, PROTOCOL_VERSION, Reply, Request, ServerFrame, Welcome,
-    feature,
+    ClientFrame, DaemonStatus, ErrorCode, ErrorReply, PROTOCOL_VERSION, Reply, Request,
+    ServerFrame, Welcome, feature,
 };
 use archon_core::testing::write_script;
 use archon_core::update_progress::{self, Phase, Snapshot};
@@ -597,8 +597,15 @@ fn assert_status_during_update(installed: &Installed) {
 }
 
 fn shared_handover_fixture() -> Installed {
+    shared_handover_fixture_with(|_| String::new())
+}
+
+/// The shared-mode handover fixture, its release's archon running `prelude`
+/// (given the install's paths) before it answers.
+fn shared_handover_fixture_with(prelude: impl Fn(&Installed) -> String) -> Installed {
     let installed = Installed::new();
-    let switching = archon_script("9.9.9").replace(
+    let first = format!("#!/bin/sh\n{}", prelude(&installed));
+    let switching = archon_script("9.9.9").replacen("#!/bin/sh\n", &first, 1).replace(
         "*) echo",
         r#"'--json daemon start') echo '{"welcome":{"protocol_version":27,"min_protocol_version":27,"daemon_version":"9.9.9","pid":4242}}' ;;
 '--json orchestrator status') echo null ;;
@@ -638,7 +645,160 @@ fn update_stops_compatible_archonds_with_and_without_the_handover_feature() {
         daemon.join().unwrap();
         let progress = text(&output.stderr);
         assert!(progress.contains("Restarted archond 9.9.9"), "{progress}");
+        assert_eq!(
+            progress.contains(
+                "archond 1.4.12 predates update handover; stopping it with no work in hand"
+            ),
+            !supports_handover,
+            "{progress}"
+        );
     }
+}
+
+/// A status with nothing under way, for the fake archonds below.
+fn quiet_status() -> DaemonStatus {
+    use archon_core::autonomy::{AutonomyConfig, AutonomyPolicy};
+    use archon_core::protocol::AetherLinkStatus;
+    use archon_core::queue::{Caps, PauseState};
+    DaemonStatus {
+        work_units: None,
+        waiting_items: vec![],
+        waiting_total: 0,
+        waiting_next_offset: None,
+        daemon_version: "1.4.12".into(),
+        pid: 4243,
+        started_at: archon_core::now(),
+        aether: AetherLinkStatus::Connected {
+            daemon_version: "fake".into(),
+            protocol_version: 17,
+            instance_id: "01FAKE".into(),
+        },
+        orchestrator: None,
+        orchestrator_refresh_delayed: None,
+        caps: Caps::default(),
+        pause: PauseState::default(),
+        running_agents: 0,
+        active_runs: 0,
+        queued_items: 0,
+        blocked_items: 0,
+        open_questions: 0,
+        spend_today_usd: 0.0,
+        spend_total_usd: 0.0,
+        lavish_available: false,
+        autonomy: AutonomyPolicy::resolve(&AutonomyConfig::default(), None, None),
+        directives: vec![],
+        open_gates: 0,
+        merges_waiting: vec![],
+        merge_granted: vec![],
+        held_news: 0,
+        held_news_due: false,
+        mcp: None,
+        github: None,
+        disk: None,
+        host_load: None,
+        versions: None,
+        upgrade: None,
+        health: None,
+        unattributed_plan_fields: 0,
+        legacy_plan_fields: 0,
+        unreadable_plan_items: 0,
+        quota: None,
+        recovery: None,
+        integration: vec![],
+        stage_warnings: vec![],
+        message_caps: Vec::new(),
+        clarifications: Vec::new(),
+        github_outbox: Vec::new(),
+        github_outbox_pending: 0,
+        engine_holds: Vec::new(),
+    }
+}
+
+#[test]
+fn a_refused_orchestrator_replacement_is_retried_until_archond_accepts_it() {
+    // The first replacement is refused while archond's Aether link is still down.
+    let installed = shared_handover_fixture_with(|installed| {
+        format!(
+            r#"if [ "$*" = "--json orchestrator restart" ] && [ ! -e "{marker}" ]; then
+  : > "{marker}"
+  echo '{{"error":{{"code":"unavailable","message":"unavailable: not connected to aetherd"}}}}'
+  exit 1
+fi
+"#,
+            marker = installed.path("refused-once").display()
+        )
+    });
+    let daemon = old_compatible_archond(&installed, true);
+    let update = installed
+        .command(
+            &installed.archon(),
+            &["update", "--yes", "--wait", "1", "--requeue"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = exit_within(update, Duration::from_secs(20));
+    daemon.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        installed.path("refused-once").exists(),
+        "the first replacement was refused"
+    );
+    let record = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, Phase::Done, "{record:?}");
+    assert!(
+        record
+            .lines
+            .iter()
+            .any(|line| line == "Restarted and briefed orchestrator generation 2 on archon 9.9.9."),
+        "{record:?}"
+    );
+}
+
+#[test]
+fn a_lasting_refusal_stops_the_update_resumably_at_the_orchestrator() {
+    let installed = shared_handover_fixture_with(|_| {
+        r#"if [ "$*" = "--json orchestrator restart" ]; then
+  echo '{"error":{"code":"forbidden","message":"forbidden: not the operator"}}'
+  exit 1
+fi
+"#
+        .to_owned()
+    });
+    let daemon = old_compatible_archond(&installed, true);
+    let update = installed
+        .command(
+            &installed.archon(),
+            &["update", "--yes", "--wait", "1", "--requeue"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = exit_within(update, Duration::from_secs(12));
+    daemon.join().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let record = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, Phase::Orchestrator, "{record:?}");
+    let error = record.error.unwrap();
+    assert!(error.contains("not the operator"), "{error}");
+    assert!(
+        !error.contains("kept refusing"),
+        "a lasting refusal is not retried: {error}"
+    );
+    // The release's archon is a stand-in; this build reads the record as it would.
+    let status = installed
+        .command(Path::new(BUILT), &["--json", "status"])
+        .output()
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["update"]["phase"], "orchestrator", "{status}");
+    assert_eq!(status["update"]["running"], false, "{status}");
 }
 
 fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> JoinHandle<()> {
@@ -647,7 +807,7 @@ fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> Joi
     let data = installed.path("data");
     std::thread::spawn(move || {
         let (mut reader, mut writer) = welcome_update_client(&listener, supports_handover);
-        let frame = read_frame(&mut reader);
+        let mut frame = read_frame(&mut reader);
         if supports_handover {
             let Request::PrepareUpdate {
                 id,
@@ -686,6 +846,17 @@ fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> Joi
                 }),
             );
         } else {
+            // The grace period asks for its work until it reports none.
+            for (active_runs, running_agents) in [(2, 1), (1, 1)] {
+                assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
+                let status = DaemonStatus {
+                    active_runs,
+                    running_agents,
+                    ..quiet_status()
+                };
+                reply(&mut writer, frame.id, Ok(Reply::Status(Box::new(status))));
+                frame = read_frame(&mut reader);
+            }
             assert!(matches!(frame.request, Request::Shutdown), "{frame:?}");
             drop(listener);
             reply(&mut writer, frame.id, Ok(Reply::Ok));

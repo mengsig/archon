@@ -217,13 +217,14 @@ async fn start_job(
             "an upgrade is already under way: {phase}"
         )));
     }
-    let kept = kept_aether(ctx, request.keep_aether);
+    // The local updater decides about aetherd itself.
+    let kept = kept_aether(ctx, request.keep_aether && handover.is_none());
     job.queue(request, DrainAction::Wait);
     job.handover = handover;
     drop(job);
     ctx.ops.wake.notify_one();
     Ok(format!(
-        "Accepted {what}{kept}; each step is reported in the feed, and `archon status` shows how far it is."
+        "Accepted {what}; each step is reported in the feed, and `archon status` shows how far it is.{kept}"
     ))
 }
 
@@ -256,7 +257,7 @@ pub async fn steer(ctx: &DaemonContext, control: RestartControl) -> Result<Strin
     drop(job);
     ctx.ops.wake.notify_one();
     Ok(format!(
-        "Accepted an immediate restart{kept}. Follow it in the feed and `archon status`."
+        "Accepted an immediate restart. Follow it in the feed and `archon status`.{kept}"
     ))
 }
 
@@ -264,7 +265,7 @@ pub async fn steer(ctx: &DaemonContext, control: RestartControl) -> Result<Strin
 /// restarts or when archond does not manage one.
 fn kept_aether(ctx: &DaemonContext, keep_aether: bool) -> &'static str {
     match keep_aether && ctx.config.aether.mode == AetherMode::Dedicated {
-        true => " of archond alone; Archon's aetherd and its stage agents keep running",
+        true => " Archon's aetherd and its stage agents keep running.",
         false => "",
     }
 }
@@ -308,7 +309,7 @@ fn steer_pending(
         }
         RestartControl::Now { .. } => (
             DrainAction::Now,
-            format!("Advancing the pending restart{kept} without waiting for the drain."),
+            format!("Advancing the pending restart without waiting for the drain.{kept}"),
         ),
     };
     pending.action = action;
@@ -908,6 +909,39 @@ mod tests {
             restart_aether: false,
         };
         assert_eq!(kept.helper_args(), ["daemon", "relaunch", "--keep-aether"]);
+    }
+
+    #[test]
+    fn an_expired_drain_names_the_restart_or_update_command_that_finishes_it() {
+        let request = |keep_aether| UpgradeRequest {
+            archon: None,
+            aether: None,
+            drain_secs: DEFAULT_DRAIN_SECS,
+            requeue: false,
+            keep_aether,
+        };
+        let restart = drain_expired("a drained restart", 2, &request(false), false);
+        assert!(
+            restart.contains("run `archon daemon restart --now`"),
+            "{restart}"
+        );
+        assert!(
+            restart.contains("2 archond spawns") && restart.contains("after 30s"),
+            "{restart}"
+        );
+        let kept = drain_expired("a drained restart", 1, &request(true), false);
+        assert!(
+            kept.contains("run `archon daemon restart --keep-aether --now`"),
+            "{kept}"
+        );
+        for keep_aether in [false, true] {
+            let update = drain_expired("a drained restart", 1, &request(keep_aether), true);
+            assert!(
+                update.contains("run `archon update --yes --requeue`"),
+                "{update}"
+            );
+            assert!(!update.contains("daemon restart"), "{update}");
+        }
     }
 
     #[test]

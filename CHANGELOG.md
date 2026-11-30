@@ -22,6 +22,20 @@
 
 ### Changed
 
+- Update handover follow-ups. The updater no longer mistakes a status probe
+  for another updater when it takes its lock. It retries an orchestrator
+  replacement refused while archond's Aether link is down, for up to two
+  minutes, before it stops resumably at that step. An earlier archond on the
+  same protocol gets the `--wait` grace period instead of an immediate stop.
+  A failed update no longer blocks every launch: it resumes only when the
+  operator answers, and `archon update --yes --version <release>` switches a
+  pending update to another release until archond is stopped. `archon daemon
+  restart --now` and `--cancel` negotiate the new `restart_control` feature,
+  so an earlier protocol-27 archond gets a clear answer. Restart replies say
+  when Archon's aetherd keeps running, MCP refresh hints name the command for
+  the Aether in use, and aetherd's stderr (`aetherd-stderr.log`) and the
+  updater's output (`update.log`) are kept in the data directory.
+
 - An accepted `archon update` runs as one detached, resumable job. It
   verifies the release, updates Aether, hands over archond and Archon's
   aetherd, briefs a new orchestrator generation and reapplies remote access.

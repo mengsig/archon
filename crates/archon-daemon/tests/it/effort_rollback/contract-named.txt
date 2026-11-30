@@ -116,8 +116,7 @@ Active operator directives (proceed requires clarifications=proceed; cite the ap
 
 - Aether's `delegate` hands a scoped part of this stage to a child agent. A child may delegate once more when its part splits further: tell it to pass `leaf: true` for its own children. Pass `leaf: true` yourself for a child that should not. Archon cancels an agent a third level down.
 - A child that edits files gets its own copy: pass `workspace_mode: "isolated"`, then bring only the changes you accept into your workspace with `integrate_workspace`; nothing integrates by itself. A child that only reads (a reviewer, a researcher) shares your workspace and sees the change as it stands.
-- Choose each child's model and effort within Archon's policy for this item: any model Aether lists; effort at most x_high. Archon cancels a child outside it. Aether's `list_models` lists what is connected, not what is allowed.
-- Delegate to a stronger model when the work needs it and the applicable policies allow it. Some older Aether versions also impose a ceiling at your own tier when no policy permits the stronger model explicitly.
+- Child policy for this item: any model Aether lists; effort at most x_high. Archon cancels violations. Use stronger models within policy when needed. Older Aether may cap at your tier. `list_models` shows connected models.
 - Wait for every child (`wait_for`) or cancel it (`cancel_agent`) before you finish: Archon cancels whatever still runs when your stage ends, and that work is lost. A child that finished cannot be asked again: for a second look, delegate a new one.
 - A child starts cold and pays to read whatever you do not tell it. Hand it what you hold, in a few lines: what done means, the paths that matter and what you found there. Never your conversation or the project's history. Read a bounded local question yourself instead of delegating it.
 - Aether refuses a delegation with over 16 `references`: name others by path in the objective.

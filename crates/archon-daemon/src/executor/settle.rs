@@ -282,7 +282,7 @@ async fn settle_verified(
                 was_completed,
                 "only a completed stage holds a verified review"
             );
-            store.record_run_review(&current_run.id, verified)?;
+            store.record_run_review(&current_run.id, &verified.review)?;
         }
         assert!(
             all.iter().any(|s| s.id == current_stage.id),
@@ -301,7 +301,16 @@ async fn settle_verified(
     }
     // Other verification failures are final stage outcomes, not infrastructure
     // failures from Aether: they must not enter the stage's retry path.
-    Box::pin(persist(ctx, &mut table, stage, run, &all, outcome)).await
+    let inferred = verified.as_ref().map(|verified| &verified.inferred);
+    Box::pin(persist(
+        ctx,
+        &mut table,
+        stage,
+        run,
+        &all,
+        (outcome, inferred),
+    ))
+    .await
 }
 
 /// Settle a completion of a stage whose review already failed the round
@@ -393,7 +402,7 @@ async fn settle_as_sent(
         let all = store.stage_runs(&run.id)?;
         (stage, run, all)
     };
-    Box::pin(persist(ctx, &mut table, stage, run, &all, outcome)).await
+    Box::pin(persist(ctx, &mut table, stage, run, &all, (outcome, None))).await
 }
 
 /// Settle one stage run while the caller holds the run table. A stage run
@@ -428,7 +437,7 @@ pub(super) async fn settle_locked(
     }
     let outcome = recorded(outcome, flagged);
     // Cancellation also polls settlement deep inside a request's follow-up chain.
-    Box::pin(persist(ctx, table, stage, run, &all, outcome)).await
+    Box::pin(persist(ctx, table, stage, run, &all, (outcome, None))).await
 }
 
 /// A stage that failed with its workspace gone failed for that, whatever
@@ -537,7 +546,7 @@ async fn persist(
     stage: StageRun,
     run: PipelineRun,
     all: &[StageRun],
-    outcome: StageOutcome,
+    (outcome, inferred): (StageOutcome, Option<&super::review::InferredResolutions>),
 ) -> Result<FollowUp, ArchonError> {
     let design_end =
         (stage.kind == Some(archon_core::catalog::StageKind::Design)).then_some(match &outcome {
@@ -555,7 +564,7 @@ async fn persist(
         let mut store = ctx.store.lock().await;
         // A final restated verdict that is no pass stands over the result.
         let mut settled = restatement::bound(&store, settled)?;
-        let previous_review = super::review::attach_rounds(&store, &mut settled)?;
+        let previous_review = super::review::attach_rounds(&store, &mut settled, inferred)?;
         let kept = resume::after_settle(&store, &settled)?;
         let owes_stop = descendants::owe(&mut store, &settled, false)?;
         if let Some((stage, rounds)) = previous_review {
@@ -1129,7 +1138,7 @@ async fn replace(
     let woken = retry.wake.is_some();
     descendants::owe(&mut store, failed, woken)?;
     let mut failed = restatement::bound(&store, failed.clone())?;
-    let previous_review = super::review::attach_rounds(&store, &mut failed)?;
+    let previous_review = super::review::attach_rounds(&store, &mut failed, None)?;
     let Some(id) = spawn::reserve_replacement(ctx, &mut store, &failed, &plan, retry)? else {
         return Ok(None);
     };

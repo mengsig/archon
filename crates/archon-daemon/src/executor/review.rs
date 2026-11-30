@@ -13,7 +13,7 @@ mod record;
 mod restate;
 mod rounds;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use archon_core::aether_ids::AetherAgentId;
@@ -61,6 +61,15 @@ struct Found {
     reads: Vec<Read>,
     /// The reviewer ids Archon resolved other than as the lead named them.
     corrections: Vec<String>,
+    inferred: InferredResolutions,
+}
+
+/// Finding ID to the reviewer whose passing read contained its committed fix.
+pub(super) type InferredResolutions = BTreeMap<String, String>;
+
+pub(super) struct Verified {
+    pub review: RunReview,
+    pub inferred: InferredResolutions,
 }
 
 /// The reviewers a review rests on, the verdicts they returned and how their
@@ -110,7 +119,7 @@ pub(super) async fn verify(
     stage: &StageRun,
     owed: Owed,
     outcome: StageOutcome,
-) -> Result<(StageOutcome, Option<RunReview>), ArchonError> {
+) -> Result<(StageOutcome, Option<Verified>), ArchonError> {
     assert_eq!(
         stage.run, run.id,
         "a stage's review is checked with its own run"
@@ -147,11 +156,19 @@ pub(super) async fn verify(
         Some(Ok(found)) => (Some(found.head.clone()), found.fork.clone()),
         _ => (None, None),
     };
-    let verified = match &head {
-        Some(head) => Some(verified_review(run, head).await?),
-        None => None,
+    let (verified, checked) = match found {
+        Some(Ok(found)) => {
+            let review = verified_review(run, &found.head).await?;
+            let verified = Verified {
+                review,
+                inferred: found.inferred,
+            };
+            (Some(verified), Some(Ok(found.reviewers)))
+        }
+        Some(Err(why)) => (None, Some(Err(why))),
+        None => (None, None),
     };
-    review::record_check(&mut structured, found.map(|f| f.map(|f| f.reviewers)));
+    review::record_check(&mut structured, checked);
     if let Some(head) = head {
         review::record_reviewed_head(&mut structured, &head);
     }
@@ -720,6 +737,7 @@ async fn found(
         head,
         fork: None,
         implicit: held.implicit,
+        inferred: held.inferred,
         reads,
         corrections,
     })

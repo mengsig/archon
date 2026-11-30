@@ -22,6 +22,60 @@ fn rounds(tally: &Value) -> usize {
     tally["fails"].as_array().map_or(0, Vec::len)
 }
 
+#[tokio::test]
+async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    let failed = fail(
+        &h,
+        &lead,
+        &first["commit"],
+        None,
+        json!([{"title": "an invalid input panics", "blocking": true}]),
+    );
+    handle(&h, &failed).await;
+    let id = format!("{}:1", failed.agent.as_ref().unwrap());
+    std::fs::write(workspace.join("change.txt"), "validated input\n").unwrap();
+    git(&workspace, &["add", "change.txt"]);
+    git(
+        &workspace,
+        &[
+            "commit",
+            "-qm",
+            "Validate input",
+            "-m",
+            &format!("Review-Fix: {id}"),
+        ],
+    );
+    let fixed = record(&workspace);
+    let passed = reporter(
+        &h,
+        &lead,
+        json!({
+            "verdict": "pass", "head": fixed["commit"], "base": first["commit"], "findings": []
+        }),
+    );
+    handle(&h, &passed).await;
+    assert_eq!(findings_notes(&h).len(), 1, "the fix leaves nothing open");
+
+    let reviewers = [failed, passed].map(|event| event.agent.unwrap());
+    finish(&h, &fixed, &reviewers).await;
+    assert!(matches!(
+        h.run(&item.id).await.state,
+        archon_core::run::RunState::Succeeded { .. }
+    ));
+    let stage = stage_of(&h, &lead).await;
+    let review = &stage.structured.unwrap()["review_rounds"];
+    assert_eq!(review["findings"][&id]["resolved_in"]["number"], 2);
+    assert_eq!(
+        review["rounds"][1]["reviews"][0]["inferred_resolutions"],
+        json!([id])
+    );
+}
+
 /// Each fix round's re-review finds one more test to ask for, as small models
 /// did until the stage timed out. The gaps become follow-ups: the defect the
 /// second round found is fixed, the third round passes and the change ships.

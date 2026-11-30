@@ -12,6 +12,7 @@ use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::InferredResolutions;
 use super::rounds::{load_from, same_commit};
 pub(in crate::executor) use previous::prior_handoff;
 use previous::{previous, update_previous};
@@ -257,12 +258,24 @@ struct Review<'a> {
     finding_count: Option<usize>,
     finding_ids: Vec<String>,
     next_round_resolved: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inferred_resolutions: Vec<String>,
     #[serde(skip)]
     reported: &'a [ReviewFinding],
 }
 
 impl<'a> Rounds<'a> {
     pub fn new(stage: &StageRun, reports: &'a [Report], prior: Vec<Finding>, first: usize) -> Self {
+        Self::build(stage, reports, prior, first, None)
+    }
+
+    fn build(
+        stage: &StageRun,
+        reports: &'a [Report],
+        prior: Vec<Finding>,
+        first: usize,
+        inferred: Option<&InferredResolutions>,
+    ) -> Self {
         let mut result = Self {
             rounds: Vec::new(),
             findings: prior.into_iter().map(|f| (f.id.clone(), f)).collect(),
@@ -280,7 +293,8 @@ impl<'a> Rounds<'a> {
                 stage: stage.clone(),
                 number: round.number,
             };
-            let (open, resolved) = round.record(&mut result.findings, reads.into_iter(), &at);
+            let (open, resolved) =
+                round.record(&mut result.findings, reads.into_iter(), &at, inferred);
             for id in resolved.difference(&open) {
                 let finding = result
                     .findings
@@ -407,6 +421,7 @@ impl<'a> Round<'a> {
         findings: &mut BTreeMap<String, Finding>,
         reports: impl Iterator<Item = &'a Report>,
         at: &RoundId,
+        inferred: Option<&InferredResolutions>,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut open = BTreeSet::new();
         let mut resolved = BTreeSet::new();
@@ -418,13 +433,25 @@ impl<'a> Round<'a> {
                     .zip(self.head)
                     .is_none_or(|(a, b)| same_commit(a, b))
             );
-            let known_open = |f: &&Finding| f.resolved_in.is_none() && f.found_in != *at;
+            let known_open = |id: &String| {
+                findings
+                    .get(id)
+                    .is_some_and(|f| f.resolved_in.is_none() && f.found_in != *at)
+            };
+            let implicit: Vec<String> = inferred
+                .into_iter()
+                .flat_map(|verified| verified.iter())
+                .filter(|(id, by)| *by == &report.agent && known_open(id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            assert!(implicit.is_empty() || report.pass == Some(true));
+            resolved.extend(implicit.iter().cloned());
             resolved.extend(
                 report
                     .pass
                     .into_iter()
                     .flat_map(|_| &report.resolved_findings)
-                    .filter(|id| findings.get(*id).filter(known_open).is_some())
+                    .filter(|id| known_open(id))
                     .cloned(),
             );
             let mut finding_ids = Vec::with_capacity(report.findings.len());
@@ -445,6 +472,7 @@ impl<'a> Round<'a> {
                 finding_count: report.finding_count,
                 finding_ids,
                 next_round_resolved: None,
+                inferred_resolutions: implicit,
                 reported: &report.findings,
             });
         }
@@ -488,6 +516,7 @@ fn record_finding(
 pub(in crate::executor) fn attach(
     store: &Store,
     stage: &mut StageRun,
+    inferred: Option<&InferredResolutions>,
 ) -> Result<Option<(StageRunId, Value)>, ArchonError> {
     assert!(stage.state.is_terminal(), "the stage has a settled outcome");
     if let Some(object) = stage.structured.as_mut().and_then(Value::as_object_mut) {
@@ -509,7 +538,7 @@ pub(in crate::executor) fn attach(
     };
     let prior = previous(store, stage)?;
     let findings = prior.as_ref().map_or_else(Vec::new, |p| p.findings.clone());
-    let rounds = Rounds::new(stage, reports, findings, first);
+    let rounds = Rounds::build(stage, reports, findings, first, inferred);
     let previous = prior.and_then(|p| update_previous(p, stage, &rounds));
     let mut structured = match stage.structured.take() {
         Some(Value::Object(object)) => object,

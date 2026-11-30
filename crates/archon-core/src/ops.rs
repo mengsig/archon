@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ArchonError;
 
-/// How long an upgrade waits for running stage agents unless told otherwise.
-pub const DEFAULT_DRAIN_SECS: u64 = 30 * 60;
+/// How long a restart waits for archond's in-flight work by default.
+pub const DEFAULT_DRAIN_SECS: u64 = 30;
 /// The longest wait an upgrade accepts.
-pub const MAX_DRAIN_SECS: u64 = 24 * 60 * 60;
+pub const MAX_DRAIN_SECS: u64 = 15 * 60;
 /// The daemon a detached relaunch helper is waiting to replace.
 pub const RELAUNCH_PREVIOUS_PID: &str = "ARCHON_RELAUNCH_PREVIOUS_PID";
 /// Longest version an upgrade accepts, e.g. `v1.2.3-rc.1`.
@@ -64,7 +64,7 @@ impl fmt::Display for UpgradeTarget {
     }
 }
 
-/// An operator's upgrade: drain, install what is named, restart archond
+/// An operator's upgrade: install what is named, drain, restart archond
 /// and, in dedicated mode, Archon's own aetherd. With neither program
 /// named it is a drained restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -73,10 +73,9 @@ pub struct UpgradeRequest {
     pub archon: Option<UpgradeTarget>,
     #[serde(default)]
     pub aether: Option<UpgradeTarget>,
-    /// Longest wait for running stage agents to finish.
+    /// Longest wait for archond's spawns, merges and deliveries to finish.
     pub drain_secs: u64,
-    /// When the wait runs out, restart anyway and let the interrupted stages
-    /// be retried, instead of giving the restart up.
+    /// When the wait runs out, restart anyway.
     #[serde(default)]
     pub requeue: bool,
     /// Restart archond alone; Archon's own aetherd and the stage agents in
@@ -112,6 +111,17 @@ impl UpgradeRequest {
             false => format!("upgrade {}", named.join(" and ")),
         }
     }
+}
+
+/// Operator control of a pending restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartControl {
+    Cancel,
+    Now {
+        /// Preserve Aether when starting a new restart, or require it of the pending restart.
+        keep_aether: bool,
+    },
 }
 
 /// One program's versions as archond last saw them; `None` is unknown.

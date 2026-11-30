@@ -130,4 +130,6 @@ archond restarts at once and never waits for stage agents, which keep running in
 
 - **"still drains its own spawns, merges or deliveries"** archond is finishing work it had under way, and restarts by itself once it ends, or gives the restart up at `--wait` (the line says which); `archon status` shows the version it runs, and `archon log` why it gave up.
 - **"gave up the restart: its own spawns, merges or deliveries still ran after"** Nothing was restarted. Ask again with `archon update --wait <SECS>`, or `archon update --requeue` to restart anyway.
+- **"Dispatch resumed. To restart now"** The short restart drain expired. The blocker names the exact `archon daemon restart --now` command, including `--keep-aether` if requested. While a restart is draining, `archon daemon restart --cancel` releases dispatch and cancels it.
+- **"Archon's aetherd (pid …) is starting"** Archon is waiting for the live aetherd. The startup log beside the archond socket reports Aether's backup or migration phase when available. Archond starts once aetherd answers.
 - **"see its startup log with"** No new archond answered after the restart. Read `archond.log` (see the first section) and run `archon daemon status`.

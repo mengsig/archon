@@ -838,15 +838,15 @@ version created, names the step that did not finish otherwise, and Ctrl-C ends i
 reported in the feed as `Archon's own aetherd restarted, as planned`, not
 as an aetherd that had stopped.
 
-`/upgrade` is `archon daemon upgrade` (or `archon daemon restart`): archond
-holds dispatch while running stage agents finish (at most 30 minutes),
-installs what you named while dispatch stays held, then hands the restart to a detached
-helper process that outlives it, stops, and is started again with
-Archon's own aetherd. The next archond reports the old and new versions in
-the feed. Without `requeue` a drain that runs out gives the restart up and
-dispatch goes on; with it the restart goes ahead and the stages it stopped
-are retried. `keep-aether` restarts archond alone and waits only for its
-own spawns, merges and deliveries, so stage agents keep running. A binary in cargo's bin directory is rebuilt with
+`/upgrade` runs the same upgrade as `archon daemon upgrade` (or
+`archon daemon restart`). Archond installs what you named with dispatch
+open, then holds dispatch for its own spawns, merges and deliveries.
+The wait defaults to 30 seconds. A detached helper restarts archond and
+Archon's own aetherd, which recovers stage agents on startup. The next
+archond reports the old and new versions in the feed. An expired drain
+posts a blocker and releases dispatch, unless you specified `requeue`.
+Use `archon daemon restart --cancel` or `archon daemon restart --now` to
+steer a pending restart. `keep-aether` restarts archond alone. A binary in cargo's bin directory is rebuilt with
 `cargo install --locked --git … --tag v<version>` (or `--branch main`); an
 installer's binary runs its own `<program> update`. `archon status` shows
 the upgrade's progress, and running against installed versions when they

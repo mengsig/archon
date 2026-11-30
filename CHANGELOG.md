@@ -45,6 +45,15 @@
 
 ### Fixed
 
+- Archon waits for its own aetherd to answer while the process is alive,
+  reports migration and backup progress when Aether provides it, and
+  reports a failed child with its startup diagnostics.
+- Restarts wait only for archond's spawns, merges and deliveries, for 30
+  seconds by default. Aether recovers stage agents on restart.
+  `archon daemon restart --cancel` and `--now` steer a pending restart.
+  A drain timeout releases dispatch and posts the exact restart command.
+- Status, doctor and update distinguish a stale running aetherd from an
+  outdated Aether binary and point at the daemon that needs restarting.
 - On Linux, `daemon stop`, `daemon restart` and `archon update` can hand over
   an archond on another protocol. Archon verifies the socket peer owns the
   data lock and sends it SIGTERM through a pidfd. Relaunch waits for the

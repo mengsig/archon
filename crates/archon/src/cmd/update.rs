@@ -2,7 +2,7 @@
 //! and with the SHA-256 check of `install.sh`; then, when asked, update Aether
 //! and restart what runs them (`restart`).
 
-mod aether;
+pub(crate) mod aether;
 mod interrupt;
 mod launch;
 mod location;
@@ -225,7 +225,7 @@ fn can_ask(json: bool) -> bool {
 }
 
 /// Say what will update and restart, and ask. Archon already current still
-/// offers `aether update`, which restarts archond only if it changes Aether.
+/// offers `aether update` and reconciles an older running Aether.
 async fn confirmed(
     plan: &restart::Plan,
     running: Option<&restart::Running>,
@@ -238,8 +238,8 @@ async fn confirmed(
         print!("Update Aether and restart now? [Y/n] ");
     } else {
         println!(
-            "archon {} is current. Aether is updated with `aether update`; archond restarts \
-             only if that changes Aether.",
+            "archon {} is current. Aether is updated with `aether update`; an older running \
+             dedicated aetherd is restarted.",
             plan.installed
         );
         print!("Check Aether now? [Y/n] ");

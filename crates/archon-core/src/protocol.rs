@@ -593,6 +593,8 @@ pub enum Request {
     /// Operator only: install, drain, then restart archond and Archon's own
     /// aetherd. Accepted at once; each step is reported in the feed.
     Upgrade(UpgradeRequest),
+    /// Operator only: cancel or advance a pending restart.
+    SteerRestart(crate::ops::RestartControl),
     /// Operator only, as it asks the network: the latest releases of archon
     /// and aether, kept for `status` and `queue_status`.
     CheckUpdates,
@@ -1257,6 +1259,7 @@ impl Request {
             | Self::OrchestratorRestart
             | Self::OrchestratorAttach
             | Self::Upgrade(_)
+            | Self::SteerRestart(_)
             | Self::Gc { .. }
             | Self::ConfigureGithubWatcher { .. }
             | Self::UpdateLesson { .. }

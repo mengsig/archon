@@ -120,11 +120,56 @@ impl Confirmation {
         if new.next().is_some() {
             return Status::Refused("more than one reviewer followed the capped round");
         }
+        if reviewers(lead, beneath)
+            .any(|peer| peer.agent != reviewer.agent && peer.state == DescendantState::Live)
+        {
+            return Status::WaitingForPeers;
+        }
         match reviewer.state {
             DescendantState::Live => Status::Waiting,
             DescendantState::Stopped => Status::Refused("the confirmation reviewer stopped"),
             DescendantState::Completed => self.completed(reports, &reviewer.agent),
         }
+    }
+
+    /// Grant the slot to a review delegated before the instructions arrived.
+    /// A candidate present in the cap snapshot must prove its exact scope.
+    pub fn adopt_prestarted(
+        &mut self,
+        lead: &AetherAgentId,
+        beneath: &[Descendant],
+        reports: &[Report],
+        at_cap: Option<&BTreeSet<String>>,
+    ) -> Result<bool, &'static str> {
+        if self.existing.is_some() {
+            return Ok(false);
+        }
+        assert_ne!(self.base, self.head);
+        let direct: Vec<_> = reviewers(lead, beneath).collect();
+        let mut candidates = direct.iter().filter(|child| {
+            let after_cap = at_cap.is_some_and(|known| !known.contains(child.agent.as_str()));
+            let exact = reports
+                .iter()
+                .any(|report| report.agent == child.agent.as_str() && self.right_scope(report));
+            after_cap || exact
+        });
+        let Some(candidate) = candidates.next() else {
+            return Ok(false);
+        };
+        if candidates.next().is_some() {
+            return Err("more than one reviewer followed the capped round");
+        }
+        let existing = direct
+            .iter()
+            .filter(|child| child.agent != candidate.agent)
+            .map(|child| child.agent.to_string())
+            .collect::<BTreeSet<_>>();
+        assert!(
+            !existing.is_empty(),
+            "the capped round already had reviewers"
+        );
+        self.existing = Some(existing);
+        Ok(true)
     }
 
     pub fn prepare_delivery(
@@ -155,15 +200,7 @@ impl Confirmation {
         let Some(report) = reports.iter().find(|r| r.agent == agent.as_str()) else {
             return Status::Refused("the confirmation reviewer returned no readable verdict");
         };
-        let right_head = report
-            .head
-            .as_deref()
-            .is_some_and(|head| same_commit(head, &self.head));
-        let right_base = report
-            .base
-            .as_deref()
-            .is_some_and(|base| same_commit(base, &self.base));
-        if !right_head || !right_base {
+        if !self.right_scope(report) {
             return Status::Refused("the confirmation reviewer read a different revision or delta");
         }
         if report.pass != Some(true)
@@ -177,6 +214,17 @@ impl Confirmation {
             );
         }
         Status::Passed
+    }
+
+    fn right_scope(&self, report: &Report) -> bool {
+        report
+            .head
+            .as_deref()
+            .is_some_and(|head| same_commit(head, &self.head))
+            && report
+                .base
+                .as_deref()
+                .is_some_and(|base| same_commit(base, &self.base))
     }
 
     pub async fn tell(

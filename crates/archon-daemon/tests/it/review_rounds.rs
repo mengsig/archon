@@ -489,6 +489,30 @@ async fn omitted_blockers_stay_in_the_prompt_and_count_at_the_cap() {
 }
 
 #[tokio::test]
+async fn an_early_confirmation_of_the_final_fix_settles_at_the_cap() {
+    let (mut review, _) = Loop::pending_cap(Fixes::All).await;
+    let event = reporter(
+        &review.h,
+        &review.lead,
+        json!({
+            "verdict": "pass", "head": review.fixed["commit"], "base": review.capped_head,
+            "resolved_findings": [review.first_id, review.new_id], "findings": []
+        }),
+    );
+    review.reports.push(event.agent.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(8), review.finish())
+        .await
+        .expect("settlement backfills the confirmation");
+    assert_eq!(review.stage().await.state, StageState::Completed);
+    assert_eq!(
+        confirmation_notes(&review.h),
+        0,
+        "the final head was already reviewed"
+    );
+    assert_eq!(read_tally(&review.h, &review.lead).await["confirmed"], true);
+}
+
+#[tokio::test]
 async fn a_live_parallel_review_does_not_consume_the_confirmation() {
     let (mut review, third) = Loop::pending_cap(Fixes::All).await;
     let parent = review.lead.aether_agent.as_ref().unwrap();

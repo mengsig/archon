@@ -463,7 +463,9 @@ async fn restart(request: UpgradeRequest, json: bool) -> anyhow::Result<ExitCode
         Config::load_default().context("not restarting archond: the config does not load")?;
     let text = match transition::connect().await? {
         transition::Connection::Ready(client) => request_upgrade(&client, request).await?,
-        transition::Connection::Down => anyhow::bail!(crate::connect::not_running_text()),
+        transition::Connection::Down => {
+            return Err(ArchonError::Unavailable(crate::connect::not_running_text()).into());
+        }
         transition::Connection::Mismatch(mismatch) => {
             transition::restart(mismatch, &archon_bin()?).await?;
             let mut text = "Restarted archond.".to_owned();

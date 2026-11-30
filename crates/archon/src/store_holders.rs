@@ -300,11 +300,12 @@ mod linux {
         if fields.next() != Some("lock:") || fields.nth(1) != Some("FLOCK") {
             return false;
         }
-        let mode_matches = match (mode, fields.nth(1)) {
-            (LockMode::Shared, Some("READ")) | (LockMode::Exclusive, Some("WRITE")) => true,
-            (LockMode::Unknown, Some(_)) => true,
-            _ => false,
-        };
+        let mode_matches = matches!(
+            (mode, fields.nth(1)),
+            (LockMode::Shared, Some("READ"))
+                | (LockMode::Exclusive, Some("WRITE"))
+                | (LockMode::Unknown, Some(_))
+        );
         mode_matches && fields.next().and_then(|field| field.parse().ok()) == Some(pid)
     }
 

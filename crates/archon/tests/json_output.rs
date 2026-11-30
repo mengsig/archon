@@ -66,6 +66,23 @@ fn commands_without_json_output_refuse_the_flag() {
 }
 
 #[test]
+fn daemon_restart_without_a_daemon_reports_unavailable() {
+    let env = Env::new();
+    let args = ["--json", "daemon", "restart"];
+    let out = env.command(&args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let envelope = parse(&args, &out.stdout);
+    assert_eq!(envelope["error"]["code"], "unavailable", "{envelope}");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("archond is not running")
+    );
+    assert!(!env.path("archond.sock").exists());
+}
+
+#[test]
 fn setup_print_json_carries_the_block() {
     let env = Env::new();
     let printed = json(&env, &["setup", "--print"]);

@@ -1469,10 +1469,11 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   unfixed: a new finding in code a pass already read is `"blocking": false`.
   A re-review, which answers an ID Archon recorded for an earlier review,
   reads a missing or weak test it finds anew, marked `"category": "test-gap"`,
-  as a follow-up, so fix rounds converge; defects still block. A
-  re-review's new blocking finding states `failure_scenario` (the input
-  and the wrong result or crash), or Archon refuses the verdict and it
-  counts for no round. A reviewer whose tools cannot run returns
+  as a follow-up, so fix rounds converge; defects still block. After a
+  recorded fail, a fail whose blockers are all new, none a test gap and
+  none with a `failure_scenario` (the input and the wrong result or
+  crash) is refused and counts for no round; one blocker that stands
+  keeps the whole fail. A reviewer whose tools cannot run returns
   `"verdict": "unable"` with a `reason`: no verdict and no round. Its lead
   replaces it once on another model. If that fails too, the lead ends the
   stage with `REVIEWER INFRASTRUCTURE:`, an infrastructure failure that is

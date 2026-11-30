@@ -207,9 +207,10 @@ impl Verdict {
             }
             return Ok(read);
         }
-        // A later round's fail blocks on an open finding or a concrete new failure only.
+        // Once Archon recorded findings, a fail blocks on an open one or a concrete new failure.
+        let later = re_review || !earlier.is_empty();
         let stated = [reclassified.as_ref(), reclassified_json.as_ref()];
-        let mut vague = stated.into_iter().flatten().filter(|_| re_review);
+        let mut vague = stated.into_iter().flatten().filter(|_| later);
         if let Some(finding) = vague.find_map(|data| vague_new_blocker(data, earlier)) {
             return Err(format!("{VAGUE_BLOCKER_REFUSAL}: {finding}"));
         }
@@ -525,22 +526,27 @@ pub fn unable_to_run(summary: &str, structured: Option<&Value>) -> Option<String
     Some(reason)
 }
 
-/// The first blocking finding of a re-review `data` that answers no `earlier`
-/// ID and states no [`FAILURE_SCENARIO`], described; `None` when there is none.
+/// The first blocking finding of a later review's `data` that answers no
+/// `earlier` ID, is no test gap and states no [`FAILURE_SCENARIO`], described; `None` when
+/// there is none, or when another blocker stands, so no stated defect is lost.
 fn vague_new_blocker(data: &Value, earlier: &BTreeSet<String>) -> Option<String> {
     let findings = data.get("findings")?.as_array()?;
     let answers = |f: &Value| {
         let id = f.get("id").and_then(finding_id);
         id.is_some_and(|id| earlier.contains(id))
     };
+    // A test gap's failure is the missing test, which its category names.
     let names_failure = |f: &Value| {
         let scenario = f.get(FAILURE_SCENARIO).and_then(Value::as_str);
-        scenario.is_some_and(|text| !text.trim().is_empty())
+        scenario.is_some_and(|text| !text.trim().is_empty()) || is_new_test_gap(f)
     };
-    let vague = findings
-        .iter()
-        .find(|f| !Said::is_advisory(f) && !answers(f) && !names_failure(f))?;
+    let mut blockers = findings.iter().filter(|f| !Said::is_advisory(f));
+    if blockers.clone().any(|f| answers(f) || names_failure(f)) {
+        return None;
+    }
+    let vague = blockers.next()?;
     assert!(!answers(vague), "an open earlier finding always blocks");
+    assert!(!names_failure(vague), "a stated failure always blocks");
     Some(describe(vague).unwrap_or_else(|| one_line(&vague.to_string())))
 }
 
@@ -1855,6 +1861,40 @@ mod tests {
             Some(1),
             "an open earlier finding blocks unchanged"
         );
+    }
+
+    /// A vague new blocker beside a stated failure or an open earlier ID keeps
+    /// the whole fail, so no concrete defect is discarded with it.
+    #[test]
+    fn a_vague_blocker_beside_a_standing_one_keeps_the_fail() {
+        let vague = json!({"title": "Consider the error path", "blocking": true});
+        let crash = json!({
+            "title": "Empty input panics", "blocking": true,
+            "failure_scenario": "parse(\"\") panics on an index out of bounds"
+        });
+        let open = json!({"title": "Still racy", "blocking": true, "id": "agt_prior:1"});
+        for standing in [crash, open] {
+            let data = json!({
+                "verdict": "fail", "head": HEAD,
+                "resolved_findings": ["agt_prior:2"], "findings": [vague, standing]
+            });
+            let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
+            assert!(!read.pass, "{data}");
+            assert_eq!(read.blocking, Some(2), "both blockers stand: {data}");
+        }
+    }
+
+    /// A review after Archon recorded findings is a later one even when it
+    /// answers none of them: its vague new blocker is refused all the same.
+    #[test]
+    fn a_later_review_that_answers_no_earlier_id_still_needs_a_scenario() {
+        let data = json!({"verdict": "fail", "head": HEAD, "findings": [
+            {"title": "Consider the error path", "blocking": true, "id": "mine:1"}
+        ]});
+        let refused = Verdict::read_result("", Some(&data), &earlier()).unwrap_err();
+        assert!(refused.starts_with(VAGUE_BLOCKER_REFUSAL), "{refused}");
+        let read = first_read("", Some(&data)).unwrap();
+        assert_eq!(read.blocking, Some(1), "a first review needs no scenario");
     }
 
     /// A reviewer that says it could not run gives no verdict, pass or fail,

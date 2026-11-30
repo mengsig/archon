@@ -2812,12 +2812,16 @@ whatever its `blocking` mark (`Verdict::read_result`). A re-review fail whose
 only blockers were such gaps reads as a pass with them as follow-ups, so a fix
 round no longer starts another because each reviewer finds one more test to
 ask for. A defect, in the change or in the fix, blocks as before, and so does
-an earlier ID still open or a gap the first whole reads listed. A re-review
-fail whose new blocker (one that answers no earlier ID) states no
-`failure_scenario`, the input and the wrong result or crash, is refused as
-no verdict and counts for no round, so a later round fails only on an open
-finding or a concrete new failure. Nothing passes by that refusal: the lead
-must replace the reviewer, and the gate reads the replacement as before. A delta re-review must confirm each blocking ID before
+an earlier ID still open or a gap the first whole reads listed. Once Archon
+recorded findings for other reviewers (a re-review, or any reviewer read
+after a recorded fail, whether or not it answers their IDs), a fail whose
+blockers are all new, none a test gap, and none states a `failure_scenario`
+(the input and the wrong result or crash) is refused as no verdict and
+counts for no round. A later round thus fails only on an open finding or a
+concrete new failure. One blocker that stands keeps the whole fail, vague
+blockers with it, so no stated defect is lost. Nothing passes by that
+refusal: the lead must replace the reviewer, and the gate reads the
+replacement as before. A delta re-review must confirm each blocking ID before
 the change ships. An explicit still-open disposition after a resolution
 requires another confirmation. At `REVIEW_ROUND_CAP` (three), the lead stays
 live while it commits fixes for all open blockers. The live-stage sweep checks for a descendant

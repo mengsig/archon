@@ -2812,13 +2812,15 @@ whatever its `blocking` mark (`Verdict::read_result`). A re-review fail whose
 only blockers were such gaps reads as a pass with them as follow-ups, so a fix
 round no longer starts another because each reviewer finds one more test to
 ask for. A defect, in the change or in the fix, blocks as before, and so does
-an earlier ID still open or a gap the first whole reads listed. Once Archon
-recorded findings for other reviewers (a re-review, or any reviewer read
-after a recorded fail, whether or not it answers their IDs), a fail whose
+an earlier ID still open or a gap the first whole reads listed. In a later
+round (a re-review; a read after findings an earlier attempt handed on; or a
+read after a reviewer created before it failed another head, whether or not
+it answers that fail's IDs), a fail whose
 blockers are all new, none a test gap, and none states a `failure_scenario`
 (the input and the wrong result or crash) is refused as no verdict and
 counts for no round. A later round thus fails only on an open finding or a
-concrete new failure. One blocker that stands keeps the whole fail, vague
+concrete new failure. Parallel reads of one head are one round: a peer's
+fail of the same head asks no scenario (`PriorRounds`). One blocker that stands keeps the whole fail, vague
 blockers with it, so no stated defect is lost. Nothing passes by that
 refusal: the lead must replace the reviewer, and the gate reads the
 replacement as before. A delta re-review must confirm each blocking ID before
@@ -2951,10 +2953,14 @@ The note reads nothing as a verdict: the gate judges the record unchanged.
 A reviewer whose tools could not run (a sandbox or mount failure) completes
 with `"verdict": "unable"` and a `reason`, never a fail: it read nothing, so
 `Verdict::read_result` refuses it as no verdict and it counts for no round.
-Its lead gets a distinct note, recorded under `review_unable:<stage run>`:
-replace that reviewer once, on another model where its policy allows. When
-a second model, or `MAX_UNABLE` (three) reviewers, could not run, the note
-asks the lead to `fail_task` with `REVIEWER INFRASTRUCTURE:`. That prefix
+A reviewer whose task failed (not Aether's cost-budget stop) gave no verdict
+either and is read the same way. Its lead gets a distinct note, recorded
+under `review_unable:<stage run>`: replace that reviewer on one of the other
+reviewer models its contract names (the issuing spawn's `exempt_models`), or
+on the same one when it names no other. Once more reviewers could not run
+than the review owes, so a replacement failed too, the note asks the lead to
+`fail_task` with `REVIEWER INFRASTRUCTURE:`; later ones are left to the gate.
+A readable verdict clears the count, so a later round's failure is replaced. That prefix
 ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a
 sandbox. The run is classed `infrastructure`, never `review`. When
 the same result is the ship record (§8.7), the branch head must hold the

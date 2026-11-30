@@ -150,6 +150,30 @@ or end the summary with a line `VERDICT: PASS` or `VERDICT: FAIL` beside lines \
 `head: <commit>` and `base: <commit>`; the verdict is one of those two words, and a fail always fails, \
 so a review whose findings are all follow-ups or advice is a pass";
 
+/// The review rounds before a reviewer's read: whether an earlier stage attempt
+/// handed findings on, and the heads that reviewers before it failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PriorRounds {
+    pub handed_on: bool,
+    pub failed_heads: BTreeSet<String>,
+}
+
+impl PriorRounds {
+    /// Whether a read of `head` comes after an earlier round: findings were
+    /// handed on, or a fail read another head. A parallel read of one head is one round.
+    pub fn precede(&self, head: &str) -> bool {
+        assert!(!head.is_empty(), "a verdict names its head");
+        let other =
+            |failed: &String| !failed.starts_with(head) && !head.starts_with(failed.as_str());
+        let later = self.handed_on || self.failed_heads.iter().any(other);
+        assert!(
+            self.failed_heads.iter().all(|h| !h.is_empty()),
+            "each fail names its head"
+        );
+        later
+    }
+}
+
 impl Verdict {
     /// Prefer the task's `structured` field when it states a verdict. Aether can
     /// auto-complete a Codex review with its final text in `summary` and no
@@ -161,21 +185,26 @@ impl Verdict {
     /// fail always fails, whatever findings it lists, unless it is a
     /// re-review whose only blockers are new test gaps.
     /// `earlier` holds the finding IDs Archon recorded for other reviewers.
+    /// Any `earlier` ID is read as handed on from an earlier round.
     pub fn read_result(
         summary: &str,
         structured: Option<&Value>,
         earlier: &BTreeSet<String>,
     ) -> Result<Self, String> {
-        Self::read_result_settling(summary, structured, earlier, &BTreeSet::new())
+        let rounds = PriorRounds {
+            handed_on: !earlier.is_empty(),
+            failed_heads: BTreeSet::new(),
+        };
+        Self::read_result_settling(summary, structured, (earlier, &rounds), &BTreeSet::new())
     }
 
-    /// [`Self::read_result`] for a reviewer before whom the blocking findings `open` were
-    /// open. Its prose's blocker mentions (`The blocker was fixed`) dispute no pass when
-    /// its `structured` verdict settles every one.
+    /// [`Self::read_result`] for a reviewer after the review `rounds`, before whom the
+    /// blocking findings `open` were open. Its prose's blocker mentions (`The blocker was
+    /// fixed`) dispute no pass when its `structured` verdict settles every one.
     pub fn read_result_settling(
         summary: &str,
         structured: Option<&Value>,
-        earlier: &BTreeSet<String>,
+        (earlier, rounds): (&BTreeSet<String>, &PriorRounds),
         open: &BTreeSet<String>,
     ) -> Result<Self, String> {
         if let Some(reason) = unable_to_run(summary, structured) {
@@ -207,8 +236,8 @@ impl Verdict {
             }
             return Ok(read);
         }
-        // Once Archon recorded findings, a fail blocks on an open one or a concrete new failure.
-        let later = re_review || !earlier.is_empty();
+        // After an earlier round, a fail blocks on an open finding or a concrete new failure.
+        let later = re_review || rounds.precede(&read.head);
         let stated = [reclassified.as_ref(), reclassified_json.as_ref()];
         let mut vague = stated.into_iter().flatten().filter(|_| later);
         if let Some(finding) = vague.find_map(|data| vague_new_blocker(data, earlier)) {
@@ -1190,7 +1219,8 @@ mod tests {
         structured: Option<&Value>,
         open: &BTreeSet<String>,
     ) -> Result<Verdict, String> {
-        Verdict::read_result_settling(summary, structured, &BTreeSet::new(), open)
+        let rounds = PriorRounds::default();
+        Verdict::read_result_settling(summary, structured, (&BTreeSet::new(), &rounds), open)
     }
 
     /// A re-review's structured pass that resolves `resolved`, listing `findings`.
@@ -1895,6 +1925,30 @@ mod tests {
         assert!(refused.starts_with(VAGUE_BLOCKER_REFUSAL), "{refused}");
         let read = first_read("", Some(&data)).unwrap();
         assert_eq!(read.blocking, Some(1), "a first review needs no scenario");
+    }
+
+    /// Parallel reads of one head are one round: a fail recorded on that head
+    /// asks no scenario of its peer, while a fail on another head does.
+    #[test]
+    fn a_parallel_read_of_the_failed_head_is_no_later_round() {
+        let data = json!({"verdict": "fail", "head": HEAD, "findings": [
+            {"title": "Drops the tail", "blocking": true}
+        ]});
+        let peer = PriorRounds {
+            handed_on: false,
+            failed_heads: [HEAD[..8].to_owned()].into(),
+        };
+        let read = |rounds: &PriorRounds| {
+            Verdict::read_result_settling("", Some(&data), (&earlier(), rounds), &BTreeSet::new())
+        };
+        assert_eq!(read(&peer).unwrap().blocking, Some(1), "one round");
+        let fixed = PriorRounds {
+            handed_on: false,
+            failed_heads: ["0123456789abcdef".to_owned()].into(),
+        };
+        assert!(fixed.precede(HEAD) && !peer.precede(HEAD));
+        let refused = read(&fixed).unwrap_err();
+        assert!(refused.starts_with(VAGUE_BLOCKER_REFUSAL), "{refused}");
     }
 
     /// A reviewer that says it could not run gives no verdict, pass or fail,

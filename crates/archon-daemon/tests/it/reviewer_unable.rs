@@ -1,0 +1,181 @@
+//! A reviewer that could not run, by its `unable` verdict or a failed task, is
+//! replaced on a reviewer model the contract names; a replacement that fails
+//! too ends the stage as reviewer infrastructure, never as a review failure.
+
+use archon_aether::events::{AetherEvent, EventKind};
+use archon_core::aether_ids::AetherAgentId;
+use archon_core::run::{StageOutcome, StageRun, StageState};
+use archon_daemon::executor;
+use serde_json::json;
+
+use crate::common::{Harness, REVIEW_MODEL};
+use crate::executor::adaptive_item;
+use crate::review_rounds::handle;
+
+const BWRAP: &str = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
+
+/// The running lead of a fresh adaptive item, and its agent.
+async fn lead(h: &Harness) -> (StageRun, AetherAgentId) {
+    adaptive_item(h).await;
+    let lead = h.running().await.remove(0);
+    let agent = lead.aether_agent.clone().expect("a lead agent");
+    (lead, agent)
+}
+
+/// The one reviewer model the lead's contract names, as its policy carries it.
+fn named_model(h: &Harness) -> String {
+    let policy = h.backend.requests()[0].delegation_policy.clone();
+    let named = policy.expect("a lead is bounded").exempt_models;
+    assert_eq!(
+        named.len(),
+        1,
+        "the contract names one reviewer model: {named:?}"
+    );
+    named[0].to_string()
+}
+
+/// A reviewer of `lead`'s on `model` whose task failed on the sandbox, as the pump reads it.
+async fn failed_reviewer(h: &Harness, lead: &AetherAgentId, model: &str) -> AetherAgentId {
+    let reviewer = h.backend.delegate(lead, model);
+    let failed = StageOutcome::Failed {
+        error: BWRAP.into(),
+        infra: false,
+    };
+    h.backend.stop_delegated(&reviewer, failed);
+    let kind = EventKind::TaskFailed {
+        error: BWRAP.into(),
+        structured: None,
+    };
+    handle(h, &stopped(lead, &reviewer, kind)).await;
+    reviewer
+}
+
+/// The event of `reviewer`, a child of `lead`, whose task ended as `kind`.
+fn stopped(lead: &AetherAgentId, reviewer: &AetherAgentId, kind: EventKind) -> AetherEvent {
+    AetherEvent {
+        seq: 1,
+        at: archon_core::now(),
+        agent: Some(reviewer.clone()),
+        task: None,
+        parent: Some(lead.clone()),
+        run: None,
+        kind,
+    }
+}
+
+/// The last note `lead` was sent, which names `reviewer`.
+fn note_on(h: &Harness, lead: &AetherAgentId, reviewer: &AetherAgentId) -> String {
+    let messages = h.backend.messages();
+    let (to, note) = messages.last().expect("the lead was told").clone();
+    assert_eq!(&to, lead);
+    assert!(
+        note.contains(&format!("cannot count reviewer {reviewer}")),
+        "{note}"
+    );
+    note
+}
+
+async fn still_running(h: &Harness, lead: &StageRun) -> bool {
+    let stage = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    matches!(stage.state, StageState::Running)
+}
+
+/// A failed reviewer task is replaced on a model the contract names, and a
+/// replacement that fails too asks the lead to stop as reviewer infrastructure.
+#[tokio::test]
+async fn a_reviewer_whose_task_failed_is_replaced_then_stops_the_stage() {
+    let h = Harness::new().await;
+    let (stage, lead) = lead(&h).await;
+    let named = named_model(&h);
+
+    let first = failed_reviewer(&h, &lead, &named).await;
+    let retry = note_on(&h, &lead, &first);
+    assert!(
+        retry.contains(&format!(
+            "its task failed before it gave a verdict: {BWRAP}"
+        )),
+        "{retry}"
+    );
+    let again = format!("on `{named}` again, the only reviewer model your contract names");
+    assert!(
+        retry.contains(&again),
+        "never a model the watchdog cancels: {retry}"
+    );
+    assert!(still_running(&h, &stage).await, "the lead replaces it");
+
+    let second = failed_reviewer(&h, &lead, &named).await;
+    let stop = note_on(&h, &lead, &second);
+    assert!(
+        stop.contains("an error that opens `REVIEWER INFRASTRUCTURE:`"),
+        "{stop}"
+    );
+    assert!(stop.contains("Delegate no other reviewer"), "{stop}");
+
+    failed_reviewer(&h, &lead, &named).await;
+    assert_eq!(
+        h.backend.messages().len(),
+        2,
+        "a later one is left to the gate"
+    );
+    assert!(h.backend.interrupts().is_empty(), "no note interrupts");
+}
+
+/// A readable verdict shows reviews run, so a later reviewer that cannot run
+/// gets its own replacement instead of stopping the stage at once.
+#[tokio::test]
+async fn a_readable_verdict_between_failures_keeps_the_replacement() {
+    let h = Harness::new().await;
+    let (_, lead) = lead(&h).await;
+    let unable = h.backend.delegate(&lead, REVIEW_MODEL);
+    let said = json!({"verdict": "unable", "reason": BWRAP});
+    h.backend.complete_delegated(&unable, said);
+    executor::reviewer_settled(&h.ctx, &lead, &unable)
+        .await
+        .unwrap();
+    assert!(note_on(&h, &lead, &unable).contains("delegate one new reviewer"));
+
+    let read = h.backend.delegate(&lead, REVIEW_MODEL);
+    let verdict = json!({"verdict": "pass", "head": "0000003abcdef", "findings": []});
+    h.backend.complete_delegated(&read, verdict);
+    executor::reviewer_settled(&h.ctx, &lead, &read)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.backend.messages().len(),
+        1,
+        "a readable verdict needs no note"
+    );
+
+    let named = named_model(&h);
+    assert_ne!(
+        named, REVIEW_MODEL,
+        "it ran on another model than the contract's"
+    );
+    let later = failed_reviewer(&h, &lead, REVIEW_MODEL).await;
+    let note = note_on(&h, &lead, &later);
+    let other = format!("same read on one of `{named}`, the other reviewer models");
+    assert!(note.contains(&other), "{note}");
+    assert!(note.contains("delegate one new reviewer"), "{note}");
+    assert!(!note.contains("Delegate no other reviewer"), "{note}");
+}
+
+/// A reviewer the lead cancelled was stopped on purpose: it gets no note.
+#[tokio::test]
+async fn a_cancelled_reviewer_is_no_infrastructure_failure() {
+    let h = Harness::new().await;
+    let (_, lead) = lead(&h).await;
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    let cancelled = StageOutcome::Cancelled {
+        reason: Some("the lead cancelled it".into()),
+    };
+    h.backend.stop_delegated(&reviewer, cancelled);
+    let kind = EventKind::TaskCancelled {
+        reason: Some("the lead cancelled it".into()),
+    };
+    handle(&h, &stopped(&lead, &reviewer, kind)).await;
+    assert!(
+        h.backend.messages().is_empty(),
+        "{:?}",
+        h.backend.messages()
+    );
+}

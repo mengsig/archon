@@ -7,7 +7,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageRun, Verdict as StageVerdict, summary_json};
-use archon_pipeline::review::{ReviewFinding, Verdict};
+use archon_pipeline::review::{PriorRounds, ReviewFinding, Verdict};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -117,11 +117,13 @@ impl Report {
 }
 
 /// The finding IDs Archon recorded for a stage's reviews: those an earlier
-/// attempt handed on, and each report's, beside when its reviewer was created.
+/// attempt handed on, and each report's, beside when its reviewer was created
+/// and, for a fail, the head it read.
 #[derive(Debug, Default)]
 pub(super) struct RecordedIds {
     handed_on: BTreeSet<String>,
     reported: Vec<(String, Vec<String>)>,
+    failed_heads: BTreeMap<String, String>,
     created: BTreeMap<String, usize>,
 }
 
@@ -164,6 +166,7 @@ impl RecordedIds {
             return Ok(Self {
                 handed_on: handed_on.collect(),
                 reported: Vec::new(),
+                failed_heads: BTreeMap::new(),
                 created,
             });
         }
@@ -173,9 +176,14 @@ impl RecordedIds {
             .map(|review| (review.agent.to_owned(), review.finding_ids.clone()))
             .collect();
         assert_eq!(reported.len(), reports.len(), "one review per report");
+        let failed = reports.iter().filter(|r| r.pass == Some(false));
+        let failed_heads = failed
+            .filter_map(|r| Some((r.agent.clone(), r.head.clone()?)))
+            .collect();
         Ok(Self {
             handed_on: prior.iter().map(|f| f.id.clone()).collect(),
             reported,
+            failed_heads,
             created,
         })
     }
@@ -194,12 +202,7 @@ impl RecordedIds {
     /// No ID of its own findings, or of a reviewer created after it, counts.
     pub fn for_reviewer(&self, agent: &str) -> BTreeSet<String> {
         assert!(!agent.is_empty(), "a reviewer's agent id");
-        let own = self.created.get(agent);
-        // `None` for a reviewer another lead delegated, which `created` does not list.
-        let precedes = |by: &str| match self.created.get(by) {
-            _ if by == agent => Some(false),
-            at => at.map(|at| own.is_some_and(|own| at < own)),
-        };
+        let precedes = |by: &str| self.precedes(by, agent);
         let reported = self
             .reported
             .iter()
@@ -214,6 +217,34 @@ impl RecordedIds {
             })
             .cloned()
             .collect()
+    }
+
+    /// The rounds before `agent`'s read: whether an earlier attempt handed
+    /// findings on, and the heads that reviewers created before it failed.
+    pub fn rounds_before(&self, agent: &str) -> PriorRounds {
+        assert!(!agent.is_empty(), "a reviewer's agent id");
+        let failed_heads: BTreeSet<String> = self
+            .failed_heads
+            .iter()
+            .filter(|(by, _)| self.precedes(by, agent) == Some(true))
+            .map(|(_, head)| head.clone())
+            .collect();
+        assert!(failed_heads.len() <= self.failed_heads.len());
+        PriorRounds {
+            handed_on: !self.handed_on.is_empty(),
+            failed_heads,
+        }
+    }
+
+    /// Whether reviewer `by` was created before `agent`; `None` for a reviewer
+    /// another lead delegated, which `created` does not list.
+    fn precedes(&self, by: &str, agent: &str) -> Option<bool> {
+        if by == agent {
+            return Some(false);
+        }
+        let own = self.created.get(agent);
+        let at = self.created.get(by)?;
+        Some(own.is_some_and(|own| at < own))
     }
 }
 
@@ -562,6 +593,7 @@ mod tests {
                 .iter()
                 .map(|&(by, n)| (by.to_owned(), ids(by, n)))
                 .collect(),
+            failed_heads: BTreeMap::new(),
             created: created
                 .iter()
                 .enumerate()
@@ -589,6 +621,24 @@ mod tests {
         assert_eq!(answerable(&ids, "agt_third").len(), 4);
         assert_eq!(answerable(&ids, "agt_unlisted"), ["agt_prior:1"]);
         assert!(RecordedIds::default().for_reviewer("agt_first").is_empty());
+    }
+
+    /// Only fails by reviewers created before a read are rounds before it, and
+    /// findings handed on from an earlier attempt always are.
+    #[test]
+    fn the_rounds_before_a_read_are_its_predecessors_fails() {
+        let mut ids = recorded(&[], &[("agt_first", 1)], &["agt_first", "agt_second"]);
+        ids.failed_heads
+            .insert("agt_first".into(), "abcdef1".into());
+        let before = ids.rounds_before("agt_second");
+        assert_eq!(before.failed_heads, BTreeSet::from(["abcdef1".to_owned()]));
+        assert!(!before.handed_on && before.precede("1234567") && !before.precede("abcdef1234"));
+        assert!(
+            ids.rounds_before("agt_first").failed_heads.is_empty(),
+            "not its own fail"
+        );
+        let handed = recorded(&["agt_prior:1"], &[], &["agt_first"]);
+        assert!(handed.rounds_before("agt_first").precede("abcdef1"));
     }
 
     /// A resumed lead's later attempt is handed IDs of reviewers created after

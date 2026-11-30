@@ -1508,6 +1508,24 @@ impl FakeBackend {
         state.outcomes.insert(task, outcome);
     }
 
+    /// The delegated `agent`'s task ended with `outcome`, failed or cancelled,
+    /// and Aether lists it stopped.
+    pub fn stop_delegated(&self, agent: &AetherAgentId, outcome: StageOutcome) {
+        assert!(
+            !matches!(outcome, StageOutcome::Completed { .. }),
+            "a stopped task did not complete"
+        );
+        let mut state = self.state();
+        let delegated = state.delegated.iter_mut().find(|d| d.agent == *agent);
+        let delegated = delegated.expect("a delegated agent");
+        delegated.state = DescendantState::Stopped;
+        let task = delegated
+            .task
+            .clone()
+            .expect("a delegated agent has a task");
+        state.outcomes.insert(task, outcome);
+    }
+
     /// Aether lists the delegated `agent` completed with no settled task.
     pub fn unsettle_delegated(&self, agent: &AetherAgentId) {
         let mut state = self.state();

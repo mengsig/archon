@@ -1375,7 +1375,8 @@ fn verdict_in(
             structured,
         } => {
             let earlier = recorded.for_reviewer(reviewer.as_str());
-            Verdict::read_result_settling(summary, structured.as_ref(), &earlier, open)
+            let rounds = recorded.rounds_before(reviewer.as_str());
+            Verdict::read_result_settling(summary, structured.as_ref(), (&earlier, &rounds), open)
         }
         _ => Err("did not complete its task".into()),
     }

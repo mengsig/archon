@@ -501,12 +501,27 @@ record, the branch head must hold the record's `tree`. The record names
 the named passes and the named whole-change fails they answered, so the lead
 names every reviewer coverage rests on. With no pass of the head, fewer
 whole-change reads than the level asks for, or a record that would name
-fewer, the run fails at that stage with each reason.
+fewer, the precheck identifies the missing evidence and the next review.
+Archon can use a later completed pass at the branch head if it verifies the
+required coverage. A stage that completes before any required review ran
+gets one repair turn to run it.
+
+Standard review admits one active reviewer and one successor after a fix.
+Give the successor the open finding IDs and the fix delta. A reviewer checks
+its verdict before completing and reports open blockers with a fail. A pass
+can confirm a fix by ID. If it omits the ID, Archon resolves the blocker only
+when the pass reviewed a retained commit that carries the ID's `Review-Fix`
+trailer and changes the finding's recorded path. A re-raised finding needs
+evidence of a fix after its latest listing.
 
 A review loop is capped. A round is a commit a reviewer of the lead failed
 with a blocking finding, parallel reviewers of one head being one round. At
-the third round in one stage attempt, archond cancels the lead and fails the
-stage with an `ESCALATE:` error that lists the open blocking findings (the
+the third failed round in one stage attempt, Archon needs commits with a
+`Review-Fix` trailer for every open blocker and one confirmation of the
+exact fix delta. It can use an already-started confirmation that passes the
+final fixes and explicitly settles each blocker. If confirmation fails or
+the capped wait expires, Archon fails the stage with an `ESCALATE:` error
+that lists the open blocking findings (the
 last round's, each with its place and remedy, then those only earlier rounds
 listed) and names the reviewers whose results hold them in full: the run ends
 and the orchestrator reshapes or retries the item. The stop is marked before

@@ -2248,6 +2248,97 @@ async fn a_reviewer_off_the_contract_s_named_models_is_cancelled() {
     assert!(reason.contains(&named), "{reason}");
 }
 
+#[tokio::test]
+async fn standard_admits_one_reviewer_then_a_single_successor() {
+    let harness = Harness::new().await;
+    let repo = tempfile::tempdir().unwrap();
+    let stage = running_stage(&harness.ctx, repo.path(), STAGE, STAGE_TASK).await;
+    standard_review_driver(&harness, &stage).await;
+    let (agents, pump) = running_pump_beside(&harness, &[STAGE]).await;
+    harness.fake.set_default("cancel", Scripted::ok());
+
+    let first = live_reviewer(&agents, CHILD);
+    harness
+        .fake
+        .set_default("list_agents", Scripted::reply("agents", json!([first])));
+    push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
+    assert!(harness.fake.received_named("cancel").is_empty());
+    let extra = live_reviewer(&agents, CHILD_2);
+    harness.fake.set_default(
+        "list_agents",
+        Scripted::reply("agents", json!([first, extra])),
+    );
+    push(
+        &harness,
+        created(CHILD_2, STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
+    let cancels = harness.fake.received_named("cancel");
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    assert_eq!(cancels[0]["agent"], CHILD_2);
+    assert!(
+        cancels[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("one reviewer per round")
+    );
+
+    let mut first = first;
+    first["status"] = json!({"state": "completed"});
+    let mut extra = extra;
+    extra["status"] = json!({"state": "cancelled"});
+    let successor = "agt_0103";
+    let next = live_reviewer(&agents, successor);
+    harness.fake.set_default(
+        "list_agents",
+        Scripted::reply("agents", json!([first, extra, next])),
+    );
+    push(
+        &harness,
+        created(successor, STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
+    assert_eq!(harness.fake.received_named("cancel").len(), 1);
+    pump.abort();
+}
+
+fn live_reviewer(agents: &Agents, id: &str) -> Value {
+    let mut agent = agents.set(id, "running");
+    agent["parent"] = json!(STAGE);
+    agent["role"] = json!("reviewer");
+    agent["config"] = json!({"effort": "medium"});
+    agents
+        .0
+        .lock()
+        .unwrap()
+        .insert(id.to_owned(), agent.clone());
+    agent
+}
+
+async fn standard_review_driver(harness: &Harness, stage: &StageRun) {
+    use archon_core::{autonomy::ReviewLevel, model::ModelPlan};
+    use archon_pipeline::{Catalog, RunDriver, template::RUN_VARIABLES};
+    let catalog = Catalog::builtin();
+    let mut spec = catalog.get("direct").unwrap().clone();
+    spec.file.pipeline.review.as_mut().unwrap().level = ReviewLevel::Standard;
+    let plan = ModelPlan([(stage.stage_id.clone(), vec![stage.choice.clone()])].into());
+    let vars = RUN_VARIABLES
+        .iter()
+        .map(|key| ((*key).to_owned(), "/work".to_owned()))
+        .collect();
+    let driver = RunDriver::new(Arc::new(spec), plan, vars).unwrap();
+    assert_eq!(driver.reviewers_owed(&stage.stage_id), 1);
+    harness
+        .ctx
+        .runs
+        .lock()
+        .await
+        .drivers
+        .insert(stage.run.clone(), driver);
+}
+
 /// The alias a contract issued before an upgrade may name for `ALLOWED`.
 const ALIAS: (&str, &str) = ("claude-code", "opus");
 

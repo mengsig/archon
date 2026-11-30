@@ -57,6 +57,7 @@ struct FindingClaim {
     continued: Option<String>,
     blocking: bool,
     description: String,
+    path: Option<String>,
 }
 
 impl FindingClaims {
@@ -76,6 +77,7 @@ impl FindingClaims {
                     .cloned(),
                 blocking: finding.blocking,
                 description: finding.description.clone(),
+                path: finding.path.clone(),
             })
             .collect::<Vec<_>>();
         assert_eq!(listed.len(), verdict.listed_findings.len());
@@ -96,7 +98,7 @@ impl FindingClaims {
 pub(super) struct History<'a> {
     dir: &'a Path,
     known: BTreeMap<(String, String), bool>,
-    fixes: BTreeMap<(String, String), BTreeSet<String>>,
+    fixes: BTreeMap<(String, String), fixes::FixPaths>,
 }
 
 impl<'a> History<'a> {
@@ -752,7 +754,13 @@ fn unnamed_whole(on_record: usize, owed: u32) -> String {
 pub(super) trait Ancestry {
     fn holds(&mut self, ancestor: &str, of: &str) -> Result<bool, ArchonError>;
 
-    fn retains_fix(&mut self, _after: &str, _head: &str, _id: &str) -> Result<bool, ArchonError> {
+    fn retains_fix(
+        &mut self,
+        _after: &str,
+        _head: &str,
+        _id: &str,
+        _path: &str,
+    ) -> Result<bool, ArchonError> {
         Ok(false)
     }
 }
@@ -762,17 +770,22 @@ impl Ancestry for History<'_> {
         History::holds(self, ancestor, of)
     }
 
-    fn retains_fix(&mut self, after: &str, head: &str, id: &str) -> Result<bool, ArchonError> {
+    fn retains_fix(
+        &mut self,
+        after: &str,
+        head: &str,
+        id: &str,
+        path: &str,
+    ) -> Result<bool, ArchonError> {
         assert_ne!(after, head);
         assert!(!id.is_empty());
         let key = (after.to_owned(), head.to_owned());
-        if let Some(fixes) = self.fixes.get(&key) {
-            return Ok(fixes.contains(id));
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.fixes.entry(key.clone()) {
+            entry.insert(fixes::retained(self.dir, after, head)?);
         }
-        let fixes = fixes::retained(self.dir, after, head)?;
-        let retained = fixes.contains(id);
-        self.fixes.insert(key, fixes);
-        Ok(retained)
+        Ok(self.fixes[&key]
+            .get(id)
+            .is_some_and(|paths| paths.contains(path.as_bytes())))
     }
 }
 
@@ -903,7 +916,10 @@ fn with_open_ids(
             format!("the change at the resulting branch head (currently `{head}`)")
         };
         why.push_str(&format!(
-            ". Open blocking finding IDs: {ids}. Commit fixes with `Review-Fix: <id>` trailers. +             Call `mcp__aether__delegate` with role `reviewer` and `wait: false` for one reviewer +             to read {step}. Give it the open IDs and ask for their dispositions. Call `wait_for` +             for that task; include its result before calling `submit_verdict`"
+            ". Open blocking finding IDs: {ids}. Commit fixes with `Review-Fix: <id>` trailers. \
+            Call `mcp__aether__delegate` with role `reviewer` and `wait: false` for one reviewer \
+            to read {step}. Give it the open IDs and ask for their dispositions. Call `wait_for` \
+            for that task; include its result before calling `submit_verdict`"
         ));
     }
     Ok(why)
@@ -958,7 +974,7 @@ fn blocker_states(
                 }
                 continue;
             }
-            match blocker_resolution(history, reads, current, fail, id)? {
+            match blocker_resolution(history, reads, current, (fail, finding, id))? {
                 Some(Resolution::Stated) => continue,
                 Some(Resolution::Inferred(agent)) => {
                     state.inferred.insert(id.to_owned(), agent.to_owned());
@@ -1079,8 +1095,7 @@ fn blocker_resolution<'a>(
     history: &mut impl Ancestry,
     reads: &'a [Placed],
     current: &[bool],
-    fail: &Placed,
-    id: &str,
+    (fail, finding, id): (&Placed, &FindingClaim, &str),
 ) -> Result<Option<Resolution<'a>>, ArchonError> {
     assert!(!fail.pass && !id.is_empty());
     assert_eq!(reads.len(), current.len());
@@ -1103,12 +1118,41 @@ fn blocker_resolution<'a>(
             && !fail.superseded
             && reads_past(history, read, fail)?
             && reads_past_open_claims(history, reads, current, read, id)?
-            && history.retains_fix(&fail.head, &read.head, id)?
+            && let Some(path) = finding.path.as_deref()
+            && fixes_every_listing(history, reads, current, read, (id, path))?
         {
             inferred = Some(Resolution::Inferred(&read.agent));
         }
     }
     Ok(inferred)
+}
+
+fn fixes_every_listing(
+    history: &mut impl Ancestry,
+    reads: &[Placed],
+    current: &[bool],
+    resolution: &Placed,
+    (id, original_path): (&str, &str),
+) -> Result<bool, ArchonError> {
+    assert!(!id.is_empty() && !original_path.is_empty());
+    assert!(resolution.pass && !resolution.superseded);
+    for (read, held) in reads.iter().zip(current) {
+        if read.superseded || (read.pass && !held) {
+            continue;
+        }
+        for finding in &read.claims.listed {
+            if finding.id != id && finding.continued.as_deref() != Some(id) {
+                continue;
+            }
+            let path = finding.path.as_deref().unwrap_or(original_path);
+            if !covers(history, resolution, &read.head)?
+                || !history.retains_fix(&read.head, &resolution.head, id, path)?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn reads_past_open_claims(
@@ -1330,6 +1374,7 @@ mod tests {
                 continued: continued.map(Into::into),
                 blocking: true,
                 description: (*wording).into(),
+                path: None,
             })
             .collect();
         let resolved = resolved.iter().map(|id| (*id).into()).collect();

@@ -94,7 +94,8 @@ impl Corrections {
                 short(head)
             ),
             None if repeated => format!(
-                "The required work is unchanged. Perform the missing step below before calling +                 `submit_verdict` again. {why}"
+                "The required work is unchanged. Perform the missing step below before calling \
+                `submit_verdict` again. {why}"
             ),
             None => why,
         };

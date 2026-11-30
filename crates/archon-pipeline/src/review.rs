@@ -84,6 +84,9 @@ pub struct ReviewFinding {
     pub description: String,
     pub blocking: bool,
     pub id: Option<String>,
+    /// Repository-relative path the review identified as affected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// The reviewer's `category`, lowercased; [`TEST_GAP`] marks a missing or weak test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -120,6 +123,14 @@ impl ReviewFinding {
             description: describe(value).unwrap_or_else(|| one_line(&value.to_string())),
             blocking: !Said::is_follow_up(value),
             id: value.get("id").and_then(finding_id).map(str::to_owned),
+            path: value
+                .get("path")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("file").and_then(Value::as_str))
+                .map(str::trim)
+                .map(|path| path.strip_prefix("./").unwrap_or(path))
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned),
             category: value
                 .get("category")
                 .and_then(Value::as_str)
@@ -304,7 +315,7 @@ impl Verdict {
         };
         let listed = field("findings").and_then(Value::as_array);
         validate_findings(listed)?;
-        let read = Self::judged(pass, head, base, listed, field("resolved_findings"));
+        let read = Self::judged(pass, head, base, listed, field("resolved_findings"))?;
         read.claims_agree(summary, structured)?;
         Ok(read)
     }
@@ -367,13 +378,7 @@ impl Verdict {
         };
         assert!(head.len() >= MIN_COMMIT_CHARS, "a checked commit id");
         let listed = data.get("findings").and_then(Value::as_array);
-        Ok(Self::judged(
-            pass,
-            head,
-            base,
-            listed,
-            data.get("resolved_findings"),
-        ))
+        Self::judged(pass, head, base, listed, data.get("resolved_findings"))
     }
 
     /// The verdict a reviewer stated, `pass` or not, with the findings it `listed`.
@@ -383,7 +388,7 @@ impl Verdict {
         base: Option<String>,
         listed: Option<&Vec<Value>>,
         resolved: Option<&Value>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let listed_findings: Vec<_> = listed
             .into_iter()
             .flatten()
@@ -394,6 +399,9 @@ impl Verdict {
             .filter(|f| f.blocking)
             .map(|f| f.description.clone())
             .collect();
+        if pass && !blocking_findings.is_empty() {
+            return Err("its verdict passes but lists a blocking finding".to_owned());
+        }
         let resolved_findings = ReviewFinding::resolved(resolved);
         let read = Self {
             pass,
@@ -414,7 +422,7 @@ impl Verdict {
             read.findings.unwrap_or(0),
             "one description per listed finding"
         );
-        read
+        Ok(read)
     }
 }
 
@@ -438,7 +446,11 @@ pub fn could_settle(structured: &Value) -> bool {
 
 /// A reviewer explicitly claimed a pass and listed open blocking findings.
 pub fn pass_with_open_blockers(structured: &Value) -> bool {
-    Said::as_worded(structured) == Some(Said::Pass) && Said::lists_blocking(structured)
+    Said::as_worded(structured) == Some(Said::Pass)
+        && structured
+            .get("findings")
+            .and_then(Value::as_array)
+            .is_some_and(|findings| findings.iter().any(|finding| !Said::is_follow_up(finding)))
 }
 
 /// Whether a reviewer's `structured` result settles every `open` blocking finding: it
@@ -681,7 +693,14 @@ impl Evidence {
             Claim::Skipped => Ok(Self::Skipped {
                 reason: reason(review)?,
             }),
-            Claim::Pass => passed(review, text(review, UNVERIFIED)),
+            Claim::Pass => passed(
+                review,
+                review
+                    .get(UNVERIFIED)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim(),
+            ),
             Claim::Fail => Err(RecordError::new(
                 VERDICT_FIELD,
                 format!(
@@ -792,7 +811,7 @@ fn skip_refused(needed: usize) -> RecordError {
 
 /// A pass counts only with the reviewers Archon found and checked. A record
 /// stored before 1.1 names its lead's `reviewer_model` beside Archon's agent.
-fn passed(review: &Value, unverified: String) -> Result<Evidence, RecordError> {
+fn passed(review: &Value, unverified: &str) -> Result<Evidence, RecordError> {
     let refused = |why: &str, remedy: Remedy| {
         let named = why.contains(REVIEWERS_FIELD);
         let problem = match named {
@@ -807,7 +826,7 @@ fn passed(review: &Value, unverified: String) -> Result<Evidence, RecordError> {
             (_, Some(Value::Bool(true))) => Remedy::MissingReview,
             _ => Remedy::Work,
         };
-        return refused(&unverified, remedy);
+        return refused(unverified, remedy);
     }
     let models = lines_of(review, REVIEWER_MODELS, LEGACY_REVIEWER_MODEL);
     let agents = lines_of(review, REVIEWER_AGENTS, LEGACY_REVIEWER_AGENT);

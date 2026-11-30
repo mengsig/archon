@@ -5,6 +5,7 @@ use archon_aether::events::{AetherEvent, EventKind};
 use archon_aether::wire::TaskResult;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
+use archon_core::run::RunState;
 use archon_core::run::{StageRun, StageState, review_tally_key};
 use archon_daemon::{dispatcher, pump};
 use archon_pipeline::contract::REVIEW_CAP_WAIT_MINUTES;
@@ -34,7 +35,7 @@ async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
         &lead,
         &first["commit"],
         None,
-        json!([{"title": "an invalid input panics", "blocking": true}]),
+        json!([{"title": "an invalid input panics", "path": "change.txt", "blocking": true}]),
     );
     handle(&h, &failed).await;
     let id = format!("{}:1", failed.agent.as_ref().unwrap());
@@ -63,9 +64,10 @@ async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
 
     let reviewers = [failed, passed].map(|event| event.agent.unwrap());
     finish(&h, &fixed, &reviewers).await;
+    h.dispatch().await;
     assert!(matches!(
         h.run(&item.id).await.state,
-        archon_core::run::RunState::Succeeded { .. }
+        RunState::Succeeded { .. }
     ));
     let stage = stage_of(&h, &lead).await;
     let review = &stage.structured.unwrap()["review_rounds"];
@@ -73,6 +75,141 @@ async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
     assert_eq!(
         review["rounds"][1]["reviews"][0]["inferred_resolutions"],
         json!([id])
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RejectedFix {
+    OtherPath,
+    Overwritten,
+    WrongId,
+    Empty,
+    Merge,
+    OutsideDelta,
+}
+
+fn rejected_fix(workspace: &std::path::Path, id: &str, case: RejectedFix) {
+    let trailer = match case {
+        RejectedFix::WrongId => "Review-Fix: agt_other:1".to_owned(),
+        _ => format!("Review-Fix: {id}"),
+    };
+    let file = match case {
+        RejectedFix::OtherPath => "unrelated.txt",
+        _ => "change.txt",
+    };
+    if matches!(case, RejectedFix::Empty) {
+        git(
+            workspace,
+            &[
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "Empty fix",
+                "-m",
+                &trailer,
+            ],
+        );
+        change(workspace);
+        return;
+    }
+    std::fs::write(workspace.join(file), "validated input\n").unwrap();
+    git(workspace, &["add", file]);
+    if matches!(case, RejectedFix::Merge) {
+        let parent = git(workspace, &["rev-parse", "HEAD"]);
+        let tree = git(workspace, &["write-tree"]);
+        let side = git(
+            workspace,
+            &["commit-tree", &tree, "-p", &parent, "-m", "Side fix"],
+        );
+        let merged = git(
+            workspace,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &parent,
+                "-p",
+                &side,
+                "-m",
+                "Merge fix",
+                "-m",
+                &trailer,
+            ],
+        );
+        git(workspace, &["update-ref", "HEAD", &merged, &parent]);
+        return;
+    }
+    git(
+        workspace,
+        &["commit", "-qm", "Validate input", "-m", &trailer],
+    );
+    if matches!(case, RejectedFix::Overwritten) {
+        change(workspace);
+    }
+}
+
+#[tokio::test]
+async fn a_tagged_commit_outside_the_retained_reviewed_fix_keeps_the_blocker_open() {
+    for case in [
+        RejectedFix::OtherPath,
+        RejectedFix::Overwritten,
+        RejectedFix::WrongId,
+        RejectedFix::Empty,
+        RejectedFix::Merge,
+        RejectedFix::OutsideDelta,
+    ] {
+        assert_rejects_fix(case).await;
+    }
+}
+
+async fn assert_rejects_fix(case: RejectedFix) {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    let failed = fail(
+        &h,
+        &lead,
+        &first["commit"],
+        None,
+        json!([
+            {"title": "an invalid input panics", "path": "change.txt", "blocking": true}
+        ]),
+    );
+    handle(&h, &failed).await;
+    let id = format!("{}:1", failed.agent.as_ref().unwrap());
+    rejected_fix(&workspace, &id, case);
+    let base = if matches!(case, RejectedFix::OutsideDelta) {
+        let base = record(&workspace)["commit"].clone();
+        change(&workspace);
+        base
+    } else {
+        first["commit"].clone()
+    };
+    let fixed = record(&workspace);
+    let passed = reporter(
+        &h,
+        &lead,
+        json!({
+            "verdict": "pass", "head": fixed["commit"], "base": base, "findings": []
+        }),
+    );
+    handle(&h, &passed).await;
+    let reviewers = [failed, passed].map(|event| event.agent.unwrap());
+    finish(&h, &fixed, &reviewers).await;
+    h.dispatch().await;
+    let RunState::Failed { error, .. } = h.run(&item.id).await.state else {
+        panic!("{case:?} must not clear an open blocker");
+    };
+    assert!(
+        error.contains(&format!("Open blocking finding IDs: {id}")),
+        "{case:?}: {error}"
+    );
+    let stage = stage_of(&h, &lead).await;
+    assert!(
+        stage.structured.unwrap()["review_rounds"]["findings"][&id]["resolved_in"].is_null(),
+        "{case:?}"
     );
 }
 

@@ -123,6 +123,8 @@ async fn a_verdict_with_no_review_runs_the_missing_step_in_the_repair_turn() {
     let lead = only_running(&h, "build").await;
     let workspace = h.run(&item.id).await.workspace;
     let mut proposed = change(&workspace);
+    let omitted = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(omitted.contains("no review ran"), "{omitted}");
     proposed["review"] = json!({"verdict": "pass", "reviewers": ["agt_invented"]});
     let why = refusal(precheck(&h, &lead, proposed.clone()).await);
     assert!(why.contains("no review ran"), "{why}");
@@ -184,7 +186,13 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         why.contains("pass and lists open blocking findings"),
         "{why}"
     );
-    assert!(why.contains("call") || why.contains("Call"), "{why}");
+    assert!(why.contains("Call `submit_verdict` again"), "{why}");
+    verdict["findings"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("blocking");
+    let unclassified = refusal(submit(verdict.clone()).await.unwrap());
+    assert_eq!(unclassified, why);
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(
         submit(verdict.clone()).await.unwrap(),

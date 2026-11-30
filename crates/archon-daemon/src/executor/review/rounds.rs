@@ -1298,6 +1298,7 @@ impl Fail {
                     description: text.clone(),
                     blocking: true,
                     id: None,
+                    path: None,
                     category: None,
                 })
                 .collect(),

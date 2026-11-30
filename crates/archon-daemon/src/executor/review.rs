@@ -116,7 +116,10 @@ pub(super) async fn check_submission(
         && review::pass_with_open_blockers(data)
     {
         return Err(ArchonError::Invalid(
-            "Your verdict is pass and lists open blocking findings. Submit verdict fail with the +             blocker IDs and details, or use blocking: false for genuine follow-ups. Call +             `submit_verdict` again with the corrected verdict before `complete_task`.".into(),
+            "Your verdict is pass and lists open blocking findings. Submit verdict fail with the \
+            blocker IDs and details, or use blocking: false for genuine follow-ups. Call \
+            `submit_verdict` again with the corrected verdict before `complete_task`."
+                .into(),
         ));
     }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
@@ -271,14 +274,10 @@ async fn reviewers(
         }
     };
     let carried = carried_reads(ctx, run, stage, lead).await?;
-    let attempted =
-        confirm::reviewers(lead, &beneath).any(|child| child.state != DescendantState::Stopped);
-    if !attempted && carried.reads.is_empty() {
-        let tally = rounds::attempt_children(ctx, &stage.id).await?;
-        if tally.reports.is_empty() && tally.children.iter().all(|(_, head)| head.is_none()) {
-            let why = missing_review(ctx, run, owed).await?;
-            return Ok(Err(Refusal::new(why, Remedy::MissingReview)));
-        }
+    if carried.reads.is_empty()
+        && let Some(refusal) = unrun_review(ctx, run, stage, &beneath, owed).await?
+    {
+        return Ok(Err(refusal));
     }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
     // With earlier runs' reads on record, a delta reviewer may be all this run names.
@@ -313,11 +312,106 @@ async fn reviewers(
     conclude(ctx, lead, &carried, chosen, checked).await
 }
 
+pub(super) async fn missing_review_precheck(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    owed: u32,
+) -> Result<Option<Refusal>, ArchonError> {
+    let lead = stage
+        .aether_agent
+        .as_ref()
+        .expect("the submitting stage has a lead");
+    let beneath = ctx.backend.descendants(lead).await?;
+    unrun_review(ctx, run, stage, &beneath, owed).await
+}
+
+async fn unrun_review(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    beneath: &[Descendant],
+    owed: u32,
+) -> Result<Option<Refusal>, ArchonError> {
+    assert!(owed > 0);
+    assert_eq!(stage.run, run.id);
+    let lead = stage
+        .aether_agent
+        .as_ref()
+        .expect("a reviewed stage has its lead");
+    if confirm::reviewers(lead, beneath).any(|child| child.state != DescendantState::Stopped) {
+        return Ok(None);
+    }
+    let tally = rounds::attempt_children(ctx, &stage.id).await?;
+    if !tally.reports.is_empty() || tally.children.iter().any(|(_, head)| head.is_some()) {
+        return Ok(None);
+    }
+    let why = missing_review(ctx, run, owed).await?;
+    Ok(Some(Refusal::new(why, Remedy::MissingReview)))
+}
+
+/// A usable review already occupies this head's standard reviewer slot.
+pub(crate) async fn standard_review_already_read(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    beneath: &[Descendant],
+) -> Result<Option<String>, ArchonError> {
+    assert!(!stage.state.is_terminal());
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    let completed: Vec<_> = confirm::reviewers(lead, beneath)
+        .filter(|child| child.state == DescendantState::Completed && child.task.is_some())
+        .collect();
+    if completed.is_empty() {
+        return Ok(None);
+    }
+    let store = ctx.store.lock().await;
+    let run = store.run(&stage.run)?;
+    let recorded = RecordedIds::of(&store, stage, beneath)?;
+    drop(store);
+    let Ok(reads) = earlier_verdicts(ctx, &completed, (stage, beneath, &recorded)).await? else {
+        return Ok(None);
+    };
+    if reads.is_empty() {
+        return Ok(None);
+    }
+    let head = super::restatement::corrections::head_of(&run.workspace).await?;
+    let at_head = |verdict: &Verdict| rounds::same_commit(&head, &verdict.head);
+    if let Some((agent, _)) = reads
+        .iter()
+        .find(|(_, verdict)| !verdict.pass && at_head(verdict))
+    {
+        return Ok(Some(format!(
+            "reviewer {agent} already failed this head. Commit fixes for its open findings before delegating one successor"
+        )));
+    }
+    if !reads
+        .iter()
+        .any(|(_, verdict)| verdict.pass && at_head(verdict))
+    {
+        return Ok(None);
+    }
+    let names: Vec<_> = reads.into_iter().map(|(agent, _)| agent).collect();
+    let checked = reviewers(ctx, &run, stage, &names, 1, None).await?;
+    Ok(checked.ok().map(|found| {
+        assert!(!found.reviewers.is_empty());
+        let agents = found
+            .reviewers
+            .into_iter()
+            .map(|r| r.agent)
+            .collect::<Vec<_>>();
+        format!(
+            "this head already has its standard review. Include reviewers {} in `submit_verdict`",
+            agents.join(", ")
+        )
+    }))
+}
+
 /// Use a later read already returned by one of the lead's reviewers. Every
 /// coverage and blocker check still runs on the resulting set of evidence.
 async fn recover_whole_pass<'a>(
     ctx: &DaemonContext,
-    (run, stage, recorded): (&PipelineRun, &StageRun, &RecordedIds),
+    (run, stage, recorded): (&PipelineRun, &'a StageRun, &RecordedIds),
     beneath: &'a [Descendant],
     (owed, carried): (u32, &Carried),
     (mut chosen, checked): (Chosen<'a>, Checked),
@@ -1607,7 +1701,9 @@ fn whole_review_step(
         |fork| format!("the whole diff `git diff {fork} {head}`"),
     );
     Ok(format!(
-        "For {needed}, call `mcp__aether__delegate` (role `reviewer`, `wait: false`) with +         {scope}. Call `wait_for`, record the reviewers' dispositions and agent IDs in the +         verdict, then call `submit_verdict`"
+        "For {needed}, call `mcp__aether__delegate` (role `reviewer`, `wait: false`) with \
+        {scope}. Call `wait_for`, record the reviewers' dispositions and agent IDs in the \
+        verdict, then call `submit_verdict`"
     ))
 }
 
@@ -1652,7 +1748,9 @@ fn on_branch(
                     whole_review_step(workspace, base, &head, "each missing whole-change read")?
                 } else if why.contains("0 of the reviewers named passed the branch head") {
                     format!(
-                        "Call `mcp__aether__delegate` (role `reviewer`, `wait: false`) for one +                         review of `{head}`, whole or from the last reviewed head. Call +                         `wait_for` and include its result before calling `submit_verdict`"
+                        "Call `mcp__aether__delegate` (role `reviewer`, `wait: false`) for one \
+                        review of `{head}`, whole or from the last reviewed head. Call \
+                        `wait_for` and include its result before calling `submit_verdict`"
                     )
                 } else {
                     String::new()

@@ -2818,7 +2818,9 @@ requires another confirmation. At `REVIEW_ROUND_CAP` (three), the lead stays
 live while it commits fixes for all open blockers. The live-stage sweep checks for a descendant
 commit on the run branch and a `Review-Fix: <id>` trailer for every blocker.
 Once those commits exist, the lead delegates one final review of that exact
-delta. The cap never leaves the lead waiting on a message that does not come.
+delta. Archon can adopt one already-started confirmation and checks its base,
+head, and explicit dispositions against the authorized scope. The cap never
+leaves the lead waiting on a message that does not come.
 Events start the count, but a reviewer's `task.completed` arrives while Aether
 still lists it live and the event after it can be lost, so the sweep counts
 too: each pass for a stage waiting on its lead, and once a minute for every
@@ -2913,6 +2915,12 @@ delta reviewer fails only on a defect in the commits it reads, or an open
 finding left unfixed: a new finding in code a pass already read is
 `"blocking": false`.
 Archon assigns each new finding an ID from its reviewer agent and ordinal.
+An anchored pass may settle an omitted disposition when the reviewed delta
+includes a retained, non-merge commit with that ID's `Review-Fix` trailer
+that changes the recorded finding path. Each reopening needs a later fix.
+Pathless findings and later edits to the fix's paths need explicit reviewer
+dispositions. Standard review's watchdog allows one active reviewer and
+refuses another on a head whose review already holds.
 The stage's `structured.review_rounds` records each review's verdict, model
 and finding count by round, and when each finding was discovered and resolved.
 A same-branch continuation carries forward the open IDs and records whether

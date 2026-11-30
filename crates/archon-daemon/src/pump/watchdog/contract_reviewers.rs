@@ -82,13 +82,12 @@ pub(super) async fn round_violation(
         return Ok(None);
     };
     let stage = ctx.store.lock().await.stage_run(&id)?;
-    assert!(
-        stage
+    if stage.state.is_terminal()
+        || stage
             .aether_agent
             .as_ref()
-            .is_none_or(|parent| parent == lead)
-    );
-    if stage.state.is_terminal() {
+            .is_some_and(|parent| parent != lead)
+    {
         return Ok(None);
     }
     let owed = ctx
@@ -102,7 +101,13 @@ pub(super) async fn round_violation(
         return Ok(None);
     }
     let children = ctx.backend.descendants(lead).await?;
-    Ok(standard_round_refusal(lead, agent, &children))
+    if let Some(why) = standard_round_refusal(lead, agent, &children) {
+        return Ok(Some(why));
+    }
+    if stage.aether_agent.is_none() {
+        return Ok(None);
+    }
+    executor::standard_review_already_read(ctx, &stage, lead, &children).await
 }
 
 fn standard_round_refusal(
@@ -122,7 +127,9 @@ fn standard_round_refusal(
         return None;
     }
     Some(format!(
-        "this stage owes one reviewer per round and {} is already reviewing. +         Call `wait_for` on that reviewer. If it finds a blocker, give its findings and +         their IDs to one successor after committing the fix",
+        "this stage owes one reviewer per round and {} is already reviewing. \
+        Call `wait_for` on that reviewer. If it finds a blocker, give its findings and \
+        their IDs to one successor after committing the fix",
         first.agent
     ))
 }

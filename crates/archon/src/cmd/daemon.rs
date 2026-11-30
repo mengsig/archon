@@ -247,9 +247,6 @@ async fn detach_once(json: bool) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `archon daemon run` in the data directory, so the daemon never holds the
-/// operator's working directory. Its directories are passed as absolute
-/// paths, so relative overrides keep the meaning they have here (§9).
 fn refuse_autostart_during_update() -> anyhow::Result<()> {
     anyhow::ensure!(
         !archon_core::update_progress::holds_autostart(&archon_core::paths::data_dir())?,
@@ -258,6 +255,9 @@ fn refuse_autostart_during_update() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `archon daemon run` in the data directory, so the daemon never holds the
+/// operator's working directory. Its directories are passed as absolute
+/// paths, so relative overrides keep the meaning they have here (§9).
 fn daemon_command(socket: &Path) -> anyhow::Result<Command> {
     let absolute = |path: &Path| {
         std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))

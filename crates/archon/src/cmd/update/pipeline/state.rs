@@ -219,3 +219,79 @@ impl State {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_interrupted_worker_keeps_the_first_unfinished_phase_and_its_inputs() {
+        let data = tempfile::tempdir().unwrap();
+        let archon = data.path().join("bin/archon");
+        let args = UpdateArgs::everything();
+        let mut state = State::open(data.path(), archon.clone(), &args, true).unwrap();
+        state.release = Some("1.6.8".into());
+        state.target = state.release.clone();
+        state.minimum_aether = Some("1.4.4".into());
+        state.aether = Some(AetherBuild {
+            program: data.path().join("bin/aether"),
+            version: "1.4.4".into(),
+        });
+        state.prior_generation = Some(2);
+        for phase in [
+            Phase::Release,
+            Phase::UpdateAether,
+            Phase::StopArchond,
+            Phase::StartAether,
+            Phase::StartArchond,
+            Phase::Orchestrator,
+            Phase::Remote,
+        ] {
+            state.progress.phase = phase;
+            state.progress.error = Some("the previous worker stopped".into());
+            state.save(data.path()).unwrap();
+            let resumed = State::open(data.path(), archon.clone(), &args, true).unwrap();
+            assert_eq!(resumed.progress.phase, phase);
+            assert_eq!(resumed.progress.id, state.progress.id);
+            assert!(resumed.progress.error.is_none());
+            assert!(resumed.progress.lines.starts_with(&state.progress.lines));
+            assert_eq!(resumed.target().unwrap(), "1.6.8");
+            assert_eq!(resumed.aether.unwrap().version, "1.4.4");
+            assert_eq!(resumed.prior_generation, Some(2));
+        }
+        state.progress.phase = Phase::Done;
+        state.progress.error = None;
+        state.save(data.path()).unwrap();
+        let next = State::open(data.path(), archon, &args, true).unwrap();
+        assert_ne!(next.progress.id, state.progress.id);
+        assert_eq!(next.progress.phase, Phase::Release);
+    }
+
+    #[test]
+    fn a_pending_handover_only_resumes_for_the_same_installation_and_release() {
+        let data = tempfile::tempdir().unwrap();
+        let program = data.path().join("archon");
+        let args = UpdateArgs::everything();
+        let mut state = State::open(data.path(), program.clone(), &args, true).unwrap();
+        state.release = Some("1.6.8".into());
+        state.progress.phase = Phase::StartAether;
+        state.save(data.path()).unwrap();
+
+        let err =
+            State::open(data.path(), program.with_file_name("other"), &args, true).unwrap_err();
+        assert!(err.to_string().contains("pending update belongs to"));
+        let err = State::open(data.path(), program.clone(), &args, false).unwrap_err();
+        assert!(err.to_string().contains("mode changed"));
+
+        let mut pinned = UpdateArgs {
+            version: Some("1.6.9".into()),
+            ..args
+        };
+        let err = State::open(data.path(), program.clone(), &pinned, true).unwrap_err();
+        assert!(err.to_string().contains("different release"));
+        pinned.version = Some("v1.6.8".into());
+        let resumed = State::open(data.path(), program, &pinned, true).unwrap();
+        assert_eq!(resumed.progress.id, state.progress.id);
+        assert_eq!(resumed.progress.phase, Phase::StartAether);
+    }
+}

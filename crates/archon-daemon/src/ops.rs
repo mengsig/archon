@@ -423,21 +423,7 @@ async fn upgrade(ctx: &DaemonContext, request: &UpgradeRequest) -> Result<bool, 
         DrainResult::Ready => {}
         DrainResult::Cancelled => return cancelled(ctx).await,
         DrainResult::Expired(own) => {
-            let keep = if request.keep_aether {
-                " --keep-aether"
-            } else {
-                ""
-            };
-            let next = if handover.is_some() {
-                "archon update --yes --requeue".to_owned()
-            } else {
-                format!("archon daemon restart{keep} --now")
-            };
-            let why = format!(
-                "{what} gave up: {own} archond spawns, merges or deliveries still ran after {}s. \
-                 Dispatch resumed. To restart now, run `{next}`.",
-                limit.as_secs()
-            );
+            let why = drain_expired(&what, own, request, handover.is_some());
             return finish_job(ctx, NotificationKind::Blocker, why)
                 .await
                 .map(|()| false);
@@ -463,6 +449,21 @@ async fn upgrade(ctx: &DaemonContext, request: &UpgradeRequest) -> Result<bool, 
         agents,
     )
     .await
+}
+
+fn drain_expired(what: &str, own: usize, request: &UpgradeRequest, handover: bool) -> String {
+    assert!(own > 0, "only unfinished work can expire a drain");
+    assert!(request.drain_secs > 0, "a drain has a deadline");
+    let next = match (handover, request.keep_aether) {
+        (true, _) => "archon update --yes --requeue",
+        (false, true) => "archon daemon restart --keep-aether --now",
+        (false, false) => "archon daemon restart --now",
+    };
+    format!(
+        "{what} gave up: {own} archond spawns, merges or deliveries still ran after {}s. \
+         Dispatch resumed. To restart now, run `{next}`.",
+        request.drain_secs
+    )
 }
 
 async fn hand_off_to_updater(ctx: &DaemonContext, id: &str) -> Result<bool, ArchonError> {

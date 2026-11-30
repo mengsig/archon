@@ -161,10 +161,11 @@ before starting archond, replacing and briefing the orchestrator, and
 restoring the configured remote listener and mount. Archon checks the
 archive's SHA-256 before replacing the installed binary.
 
-Archond waits up to 30 seconds for its own spawns, merges and deliveries
-before handing over. Running stage agents recover in Aether. Use `--wait`
-to set another deadline or `--requeue` to proceed if that deadline expires.
-The daemon restart controls still work during the drain. In shared mode the
+An archond that supports update handover waits up to 30 seconds for its own
+spawns, merges and deliveries. Use `--wait` to set another deadline or
+`--requeue` to proceed if it expires. The daemon restart controls work
+during that drain. Earlier archond releases stop as soon as they receive the
+shutdown request or signal. Running stage agents recover in Aether. In shared mode the
 operator controls when the shared aetherd restarts. A configured handover
 checks the installed versions it can manage and leaves an unstarted
 installation ready for its first launch.

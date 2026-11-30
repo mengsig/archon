@@ -360,6 +360,7 @@ pub enum Command {
     #[command(after_help = "Examples:\n  archon update --check || archon update\n  \
                             archon update --yes --wait 600")]
     Update(UpdateArgs),
+    /// Run a confirmed update in the detached updater session.
     #[command(name = "_update-worker", hide = true)]
     UpdateWorker(UpdateArgs),
 }
@@ -398,9 +399,8 @@ pub struct UpdateArgs {
     /// Install archon only: update no Aether and restart nothing.
     #[arg(long, conflicts_with_all = ["check", "requirements"])]
     pub no_restart: bool,
-    /// Longest wait, in seconds, archond gives what a restart would cut
-    /// short: its own spawns, merges and deliveries. Aether recovers stage
-    /// agents on restart.
+    /// How long an archond that supports update handover waits for its own
+    /// spawns, merges and deliveries. Aether recovers stage agents on restart.
     #[arg(
         long,
         value_name = "SECS",

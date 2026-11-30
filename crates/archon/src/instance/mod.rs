@@ -232,11 +232,15 @@ mod tests {
         let instance = instance();
         let command = instance.aether_command(Path::new("aether"), ["agents"]);
         let envs: Vec<_> = command.get_envs().collect();
-        assert_eq!(envs.len(), 7);
+        assert_eq!(envs.len(), 8);
         let managed = envs.iter().find(|(k, _)| *k == MANAGED_BY_VAR).unwrap();
         assert_eq!(managed.1, Some(OsStr::new("archon")));
         let socket = envs.iter().find(|(k, _)| *k == "AETHER_SOCKET").unwrap();
         assert_eq!(socket.1, Some(instance.socket.as_os_str()));
+        assert!(
+            envs.iter()
+                .any(|(key, value)| *key == "AETHER_REMOTE" && value.is_none())
+        );
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["agents"]);
     }
 

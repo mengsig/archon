@@ -497,8 +497,14 @@ mod tests {
             text.contains("What's new: https://example.test/releases/tag/v1.4.2"),
             "{text}"
         );
-        assert!(!text.contains("waits for running agents"), "{text}");
-        assert!(text.contains("running agents keep running"), "{text}");
+        assert!(
+            text.contains("hands over archond and Archon's own aetherd"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Aether recovers running stage agents"),
+            "{text}"
+        );
         assert!(text.contains("Update and restart now? [Y/n/s]"), "{text}");
         assert_eq!(choice(""), Choice::Update);
         assert_eq!(choice("Yes\n"), Choice::Update);

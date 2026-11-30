@@ -12,13 +12,21 @@ mod release;
 #[path = "common/terminal.rs"]
 mod terminal;
 
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use archon_core::protocol::{
+    ClientFrame, ErrorCode, ErrorReply, PROTOCOL_VERSION, Reply, Request, ServerFrame, Welcome,
+    feature,
+};
 use archon_core::testing::write_script;
+use archon_core::update_progress::{self, Phase, Snapshot};
 use release::{ARCHIVE_MEMBERS, Server, aether_script, archive_members, archon_script, publish};
 use terminal::{Session, Terminal};
 
@@ -588,9 +596,7 @@ fn assert_status_during_update(installed: &Installed) {
     );
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn yes_hands_an_incompatible_archond_to_the_installed_binary() {
+fn shared_handover_fixture() -> Installed {
     let installed = Installed::new();
     let switching = archon_script("9.9.9").replace(
         "*) echo",
@@ -610,6 +616,175 @@ fn yes_hands_an_incompatible_archond_to_the_installed_binary() {
         "[aether]\nmode = \"shared\"\n",
     )
     .unwrap();
+    installed
+}
+
+#[test]
+fn update_stops_compatible_archonds_with_and_without_the_handover_feature() {
+    for supports_handover in [false, true] {
+        let installed = shared_handover_fixture();
+        let daemon = old_compatible_archond(&installed, supports_handover);
+        let update = installed
+            .command(
+                &installed.archon(),
+                &["update", "--yes", "--wait", "1", "--requeue"],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = exit_within(update, Duration::from_secs(12));
+        assert!(output.status.success(), "{output:?}");
+        daemon.join().unwrap();
+        let progress = text(&output.stderr);
+        assert!(progress.contains("Restarted archond 9.9.9"), "{progress}");
+    }
+}
+
+fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> JoinHandle<()> {
+    let listener = UnixListener::bind(installed.socket()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let data = installed.path("data");
+    std::thread::spawn(move || {
+        let (mut reader, mut writer) = welcome_update_client(&listener, supports_handover);
+        let frame = read_frame(&mut reader);
+        if supports_handover {
+            let Request::PrepareUpdate {
+                id,
+                drain_secs: 1,
+                requeue: true,
+            } = frame.request
+            else {
+                panic!(
+                    "missing prepare with requested drain policy: {:?}",
+                    frame.request
+                );
+            };
+            let progress = update_progress::read(&data).unwrap().unwrap();
+            assert_eq!(
+                progress.id, id,
+                "the live checkpoint identifies the handoff"
+            );
+            assert_eq!(progress.phase, Phase::StopArchond);
+            reply(
+                &mut writer,
+                frame.id,
+                Ok(Reply::UpgradeStarted {
+                    text: "Test drain accepted".into(),
+                }),
+            );
+            let (mut reader, mut writer) = welcome_update_client(&listener, supports_handover);
+            drop(listener);
+            let frame = read_frame(&mut reader);
+            assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
+            reply(
+                &mut writer,
+                frame.id,
+                Err(ErrorReply {
+                    code: ErrorCode::Unavailable,
+                    message: "shutting down".into(),
+                }),
+            );
+        } else {
+            assert!(matches!(frame.request, Request::Shutdown), "{frame:?}");
+            drop(listener);
+            reply(&mut writer, frame.id, Ok(Reply::Ok));
+        }
+    })
+}
+
+fn welcome_update_client(
+    listener: &UnixListener,
+    supports_handover: bool,
+) -> (BufReader<UnixStream>, UnixStream) {
+    let mut accepted = None;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while accepted.is_none() {
+        match listener.accept() {
+            Ok((stream, _)) => accepted = Some(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "updater never connected");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("accepting updater: {error}"),
+        }
+    }
+    let mut stream = accepted.unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let hello = read_frame(&mut reader);
+    assert!(matches!(
+        hello.request,
+        Request::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            ..
+        }
+    ));
+    let features = if supports_handover {
+        vec![feature::UPDATE_HANDOVER.to_owned()]
+    } else {
+        Vec::new()
+    };
+    reply(
+        &mut stream,
+        hello.id,
+        Ok(Reply::Welcome(Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            daemon_version: "1.4.12".into(),
+            pid: 4243,
+            min_protocol_version: PROTOCOL_VERSION,
+            features,
+            device: None,
+        })),
+    );
+    (reader, stream)
+}
+
+fn read_frame(reader: &mut BufReader<UnixStream>) -> ClientFrame {
+    let mut line = String::new();
+    assert!(
+        reader.read_line(&mut line).unwrap() > 0,
+        "updater dropped connection"
+    );
+    serde_json::from_str(&line).unwrap()
+}
+
+fn reply(writer: &mut UnixStream, id: u64, result: Result<Reply, ErrorReply>) {
+    let frame = ServerFrame::Reply { id, result };
+    writeln!(writer, "{}", serde_json::to_string(&frame).unwrap()).unwrap();
+}
+
+#[test]
+fn archond_cannot_autostart_in_either_protected_phase() {
+    let installed = Installed::new();
+    let data = installed.path("data");
+    std::fs::create_dir(&data).unwrap();
+    for phase in [Phase::StopArchond, Phase::StartAether] {
+        let mut progress = Snapshot::new();
+        progress.phase = phase;
+        let checkpoint = serde_json::to_vec(&serde_json::json!({"progress": progress})).unwrap();
+        std::fs::write(update_progress::path(&data), checkpoint).unwrap();
+        for args in [&["daemon", "start"][..], &["daemon", "run", "--detach"][..]] {
+            let output = installed
+                .command(&installed.archon(), args)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{output:?}");
+            assert!(
+                text(&output.stderr).contains("handed over by `archon update`"),
+                "{output:?}"
+            );
+            assert!(!installed.socket().exists(), "the updater owns startup");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn yes_hands_an_incompatible_archond_to_the_installed_binary() {
+    let installed = shared_handover_fixture();
     let data = installed.path("data");
     let socket = installed.socket();
     let mut old = legacy::Legacy::start(&data, &socket, "archon", Duration::ZERO);

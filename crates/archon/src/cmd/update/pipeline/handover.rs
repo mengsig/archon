@@ -291,6 +291,7 @@ pub(super) async fn start_archond(state: &mut State) -> anyhow::Result<()> {
     }
     let Started { welcome } =
         installed_archon::<Started>(state, &["daemon", "start"], START).await?;
+    anyhow::ensure!(welcome.pid > 0, "archond did not identify its process");
     let target = state.target()?;
     anyhow::ensure!(
         welcome.daemon_version == target,
@@ -333,21 +334,12 @@ pub(super) async fn orchestrator(
         state.prior_generation = Some(current.as_ref().map_or(0, |info| info.generation));
         state.save(data)?;
     }
+    assert!(
+        state.prior_generation.is_some(),
+        "the previous generation is checkpointed before replacement"
+    );
     if !state.dedicated {
-        let aether = state
-            .aether
-            .as_ref()
-            .context("the installed Aether build is missing")?;
-        let mut command = tokio::process::Command::new(&aether.program);
-        command
-            .args(["mcp", "refresh", "archon"])
-            .env_remove("AETHER_REMOTE");
-        if let Some(socket) = &config.aether.socket {
-            command.env("AETHER_SOCKET", socket);
-        }
-        tools::run_command(command, RPC)
-            .await
-            .context("refreshing Archon's tools in shared Aether")?;
+        refresh_shared_tools(state, config).await?;
     }
     let info: OrchestratorInfo =
         installed_archon(state, &["orchestrator", "restart"], BRIEF).await?;
@@ -365,6 +357,29 @@ pub(super) async fn orchestrator(
         "Restarted and briefed orchestrator generation {} on archon {target}.",
         info.generation
     ));
+    Ok(())
+}
+
+async fn refresh_shared_tools(state: &State, config: &Config) -> anyhow::Result<()> {
+    assert!(
+        !state.dedicated,
+        "the managed daemon loads its tools on startup"
+    );
+    let aether = state
+        .aether
+        .as_ref()
+        .context("the installed Aether build is missing")?;
+    let program = checked_program(&aether.program)?;
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(["mcp", "refresh", "archon"])
+        .env_remove("AETHER_REMOTE");
+    if let Some(socket) = &config.aether.socket {
+        command.env("AETHER_SOCKET", socket);
+    }
+    tools::run_command(command, RPC)
+        .await
+        .context("refreshing Archon's tools in shared Aether")?;
     Ok(())
 }
 

@@ -135,6 +135,9 @@ terminal while you wait.
 - While archond drains a spawn, merge or delivery, `archon daemon restart
   --now` advances it and `archon daemon restart --cancel` returns dispatch
   to normal.
-- After an error, `archon status` shows the failed step and last observed
-  components. Run `archon update --yes` to resume after addressing the
-  reported error.
+- **"Dispatch resumed. To restart now"** The drain expired. Run the command
+  in the blocker. During a release handover it is `archon update --yes
+  --requeue`.
+- **"Update stopped at"** `archon status` shows the failed step and last
+  observed components. Run `archon update --yes` to resume after addressing
+  the reported error.

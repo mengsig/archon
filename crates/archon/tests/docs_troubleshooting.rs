@@ -240,12 +240,8 @@ const BLOCKERS: &[(&str, &str)] = &[
         "archond did not answer",
     ),
     (
-        "crates/archon/src/cmd/update/restart.rs",
-        "gave up the restart: its own spawns, merges or deliveries still ran after",
-    ),
-    (
-        "crates/archon/src/cmd/update/restart.rs",
-        "see its startup log with",
+        "crates/archon-core/src/update_progress.rs",
+        "Update stopped at",
     ),
     (
         "crates/archon-daemon/src/ops.rs",

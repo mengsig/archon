@@ -35,6 +35,8 @@ struct AtHead {
     claim: Option<Claim>,
     /// Why the stage fails, once the cap is reached.
     spent: Option<String>,
+    #[serde(default)]
+    last_work: Option<String>,
 }
 
 impl Corrections {
@@ -74,6 +76,8 @@ impl Corrections {
         at.malformed += u32::from(counted);
         at.claim = at.claim.into_iter().chain(claim).min();
         let why = refusal.why;
+        let repeated = !counted && at.last_work.as_deref() == Some(why.as_str());
+        at.last_work = (!counted).then(|| why.clone());
         at.spent = (at.malformed > RECORD_CORRECTIONS).then(|| {
             format!(
                 "{why}. Record correction cap reached: {} malformed records at head {}",
@@ -88,6 +92,9 @@ impl Corrections {
                  {} correction(s) left at head {}",
                 RECORD_CORRECTIONS + 1 - at.malformed,
                 short(head)
+            ),
+            None if repeated => format!(
+                "The required work is unchanged. Perform the missing step below before calling +                 `submit_verdict` again. {why}"
             ),
             None => why,
         };
@@ -132,7 +139,7 @@ pub(super) fn save(
 }
 
 /// The branch head of the run worktree `workspace`.
-pub(super) async fn head_of(workspace: &Path) -> Result<String, ArchonError> {
+pub(in crate::executor) async fn head_of(workspace: &Path) -> Result<String, ArchonError> {
     let workspace = workspace.to_owned();
     let head = tokio::task::spawn_blocking(move || {
         DaemonGit::sealed_in(&workspace)
@@ -214,10 +221,11 @@ mod tests {
     #[test]
     fn a_refusal_that_needs_more_than_a_rewrite_is_not_counted() {
         let mut state = None;
-        for _ in 0..4 {
+        for attempt in 0..4 {
             let unread = Refusal::work("no reviewer passed the head");
             let (next, told) = Corrections::refuse(state.as_ref(), HEAD, None, unread);
-            assert_eq!(told, "no reviewer passed the head");
+            assert!(told.ends_with("no reviewer passed the head"), "{told}");
+            assert_eq!(told.contains("Perform the missing step"), attempt > 0);
             assert_eq!((next.heads[HEAD].malformed, next.any_spent()), (0, None));
             state = Some(next);
         }

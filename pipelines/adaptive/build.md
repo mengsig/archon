@@ -84,7 +84,8 @@ read again.
    contract asks; each re-review is ONE new agent that reads only the fix
    (`base` the head the earlier reviews read), given the open findings,
    each beside its fix, and the regression evidence, and verifies each is
-   fixed with no regression. No new whole-change read is owed. If the
+   fixed with no regression. Run any missing coverage the record precheck
+   identifies before resubmitting. If the
    operator adds scope while a review runs, let it finish, keep its verdict
    for the commit it read, and have the whole change read again with the
    addition. After three failed rounds, follow the contract's cap rule.

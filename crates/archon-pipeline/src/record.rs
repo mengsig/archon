@@ -7,6 +7,8 @@ pub enum Remedy {
     Rewrite,
     /// It takes more than words, such as a review, a commit or waiting.
     Work,
+    /// No required reviewer ran. The lead needs its review step.
+    MissingReview,
 }
 
 /// A refused record: what its agent is told, and what answers it.

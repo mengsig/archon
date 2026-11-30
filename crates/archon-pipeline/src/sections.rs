@@ -119,8 +119,8 @@ pub(crate) fn record_repair(stage: &StageSpec, attempt: u32, owed: Owed, report:
             " Archon counts only reviewers the agent handing in the record delegated \
                  itself, and checks every agent id against Aether: name in \
                  `review.reviewers` each one you delegated that passed the change, copying \
-                 its agent id exactly. If you delegated none, delegate one over the whole \
-                 change from the merge base and name it."
+                 its agent id exactly. If no review ran, call `mcp__aether__delegate` for the \
+                 required whole-change reviewers, then `wait_for` and record their results."
         }
         false => "",
     };

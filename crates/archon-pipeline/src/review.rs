@@ -24,6 +24,7 @@ const IMPLICIT_REVIEWER_AGENTS: &str = "implicit_reviewer_agents";
 const UNVERIFIED: &str = archon_core::run::REVIEW_REFUSED_KEY;
 /// Set beside [`UNVERIFIED`] when rewriting the record alone answers the refusal.
 const REWRITABLE: &str = "unverified_rewritable";
+const MISSING_REVIEW: &str = "unverified_missing_review";
 /// What Archon wrote for the one reviewer before a review could need several,
 /// beside the model its lead named.
 const LEGACY_REVIEWER_AGENT: &str = "reviewer_agent";
@@ -36,7 +37,7 @@ const REVIEWER_CORRECTIONS: &str = "reviewer_id_corrections";
 const REVIEWED_HEAD: &str = "reviewed_head";
 /// Where the whole pull request a review item passed started, from GitHub's base.
 const REVIEWED_FORK: &str = "reviewed_fork";
-const ARCHON_KEYS: [&str; 11] = [
+const ARCHON_KEYS: [&str; 12] = [
     REVIEWED_HEAD,
     REVIEWED_FORK,
     REVIEWER_AGENTS,
@@ -46,6 +47,7 @@ const ARCHON_KEYS: [&str; 11] = [
     IMPLICIT_REVIEWER_AGENTS,
     UNVERIFIED,
     REWRITABLE,
+    MISSING_REVIEW,
     LEGACY_REVIEWER_AGENT,
     LEGACY_REVIEWER_MODEL,
 ];
@@ -434,6 +436,11 @@ pub fn could_settle(structured: &Value) -> bool {
     could
 }
 
+/// A reviewer explicitly claimed a pass and listed open blocking findings.
+pub fn pass_with_open_blockers(structured: &Value) -> bool {
+    Said::as_worded(structured) == Some(Said::Pass) && Said::lists_blocking(structured)
+}
+
 /// Whether a reviewer's `structured` result settles every `open` blocking finding: it
 /// [could settle](could_settle) and its `resolved_findings` names each. None open, none settled.
 fn settles_every(structured: &Value, open: &BTreeSet<String>) -> bool {
@@ -795,10 +802,10 @@ fn passed(review: &Value, unverified: String) -> Result<Evidence, RecordError> {
         Err(RecordError::new(REVIEWERS_FIELD, problem, REVIEW_SHAPE).remedied_by(remedy))
     };
     if !unverified.is_empty() {
-        let rewritable = review.get(REWRITABLE) == Some(&Value::Bool(true));
-        let remedy = match rewritable {
-            true => Remedy::Rewrite,
-            false => Remedy::Work,
+        let remedy = match (review.get(REWRITABLE), review.get(MISSING_REVIEW)) {
+            (Some(Value::Bool(true)), _) => Remedy::Rewrite,
+            (_, Some(Value::Bool(true))) => Remedy::MissingReview,
+            _ => Remedy::Work,
         };
         return refused(&unverified, remedy);
     }
@@ -890,6 +897,9 @@ pub fn record_check(structured: &mut Value, found: Option<Result<Vec<Reviewer>, 
             review.insert(UNVERIFIED.into(), refused.why.into());
             if refused.remedy == Remedy::Rewrite {
                 review.insert(REWRITABLE.into(), true.into());
+            }
+            if refused.remedy == Remedy::MissingReview {
+                review.insert(MISSING_REVIEW.into(), true.into());
             }
         }
         None => {}

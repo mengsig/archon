@@ -311,7 +311,7 @@ pub(super) fn holds_tree(
 /// An `onto` item's change starts at its frozen head, which the branch holds; a
 /// newer base a refresh merged is a start too, as both hold the item's change.
 /// A refresh's change also starts at the branch head it merged into.
-fn fork_points(dir: &Path, base: Base, head: &str) -> Result<Vec<String>, ArchonError> {
+pub(super) fn fork_points(dir: &Path, base: Base, head: &str) -> Result<Vec<String>, ArchonError> {
     let mut starts = base_starts(dir, base, head)?;
     let Some(from) = base.merged_from else {
         return Ok(starts);
@@ -451,15 +451,15 @@ pub(super) fn counted(
     );
     let in_play = match in_play(history, placed)? {
         Ok(in_play) => in_play,
-        Err(why) => return Ok(Err(why)),
+        Err(why) => return with_open_ids(history, placed, head, why).map(Err),
     };
     let reads: Vec<Placed> = in_play.iter().map(|i| placed[*i].clone()).collect();
     let (passes, answered, carried) = match judged(history, &reads, head, owed)? {
         Ok(judged) => judged,
-        Err(why) => return Ok(Err(why)),
+        Err(why) => return with_open_ids(history, placed, head, why).map(Err),
     };
     if let Some(why) = open_left_out(history, placed, &in_play, head)? {
-        return Ok(Err(why));
+        return with_open_ids(history, placed, head, why).map(Err);
     }
     let beside = beside_play(placed, &in_play);
     let current = holding_passes(history, &beside, head)?;
@@ -866,14 +866,47 @@ fn open_blocker(
 ) -> Result<Option<String>, ArchonError> {
     let open = open_blockers(history, reads, current)?;
     Ok(open.first().map(|blocker| {
-        let ids = open.iter().map(|b| b.id.as_str()).collect::<Vec<_>>().join(", ");
         format!(
-            "reviewer {} failed the change at {}, and no subsequent review confirmed blocker {} resolved. Open blocking finding IDs: {ids}",
+            "reviewer {} failed the change at {}, and no subsequent review confirmed blocker {} resolved",
             blocker.agent,
             short(&blocker.head),
             blocker.id
         )
     }))
+}
+
+fn with_open_ids(
+    history: &mut impl Ancestry,
+    placed: &[Placed],
+    head: &str,
+    mut why: String,
+) -> Result<String, ArchonError> {
+    assert!(!why.is_empty());
+    assert!(!head.is_empty());
+    let current = holding_passes(history, placed, head)?;
+    let open = open_blockers(history, placed, &current)?;
+    if !open.is_empty() {
+        let ids = open
+            .iter()
+            .map(|b| b.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let step = if open.iter().all(|b| b.head == open[0].head)
+            && open[0].head != head
+            && history.holds(&open[0].head, head)?
+        {
+            format!(
+                "the fix delta from `{}` to `{head}` once it includes those fixes",
+                open[0].head
+            )
+        } else {
+            format!("the change at the resulting branch head (currently `{head}`)")
+        };
+        why.push_str(&format!(
+            ". Open blocking finding IDs: {ids}. Commit fixes with `Review-Fix: <id>` trailers. +             Call `mcp__aether__delegate` with role `reviewer` and `wait: false` for one reviewer +             to read {step}. Give it the open IDs and ask for their dispositions. Call `wait_for` +             for that task; include its result before calling `submit_verdict`"
+        ));
+    }
+    Ok(why)
 }
 
 /// A blocking finding no read resolved as [`blocker_resolved`] counts it:

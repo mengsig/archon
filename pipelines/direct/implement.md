@@ -31,8 +31,9 @@ Attempt {{attempt}}: build on what the branch already holds.
 6. When review is required, delegate with `wait: false` on committed changes:
    the base (`{{base_commit}}`) and head commits,
    changed paths, the checks you ran and the verdict your contract shows.
-   Apply your contract's command bounds, its blocking class and its
-   one-reviewer re-review of only the fix.
+   Apply your contract's command bounds and blocking class. Give one
+   successor the open finding IDs and the fix delta. If the record precheck
+   asks for missing coverage, run that review before resubmitting.
 
 Finish with `complete_task`: the `structured` data your contract requires,
 `pr.summary` and `evidence` included, and a summary of a few lines: what changed, the checks and their results,

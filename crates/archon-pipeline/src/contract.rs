@@ -991,10 +991,9 @@ starts the diff read:\n\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
 ```\n\n\
 Use `\"fail\"` with findings for failures. The `verdict` is exactly `\"pass\"` or \
-`\"fail\"`; a fail always fails, so a review with only follow-ups passes. A reviewer \
-that cannot set `structured` \
-makes that JSON its whole last message: no `complete_task` or YAML, nothing \
-before or after it.\n\n\
+`\"fail\"`. A pass lists only follow-ups. Ask each reviewer to check its verdict with \
+`mcp__archon__submit_verdict` if available before completing. If it cannot set `structured`, \
+its last message is the JSON alone.\n\n\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
 tests for changed behaviour, and broken documented behaviour, as the brief narrows or \
 extends them. Tell reviewers so, and to mark every finding `\"blocking\": true` or \
@@ -1016,7 +1015,8 @@ Replace any cancelled reader with a whole-change read. Commit fixes with a \
 fix and read only the delta from the last reviewed head, including after a pass. Amend \
 or rebase needs whole-change reads. List all open findings and their IDs \
 (`reviewer-agent:1-based position in findings`) in the prompt. \
-Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward. \
+Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward \
+unless a pass covered the committed fix. \
 Tell every delta reviewer to fail only on a defect in its commits or an open finding \
 unfixed: a new finding in code a pass already read is `\"blocking\": false`. At 3 failed \
 rounds, commit all fixes, then wait for Archon to request one final confirmation, or end \
@@ -1362,8 +1362,8 @@ pub const RECORD_CORRECTIONS: u32 = 2;
 const SUBMIT_RECORDS_RULE: &str = "\
 \n## Record precheck\n\n\
 - Before you finish, call `mcp__archon__submit_verdict` with the `summary` and `structured` \
-you will finish with (skip it if you have no such tool). Fix and resubmit any refused record \
-(a malformed one gets 2 corrections per head). Archon checks the final result again at settlement.\n";
+you will finish with (skip it if you have no such tool). Run any missing review before \
+resubmitting. Malformed records get 2 corrections per head. Archon checks again at settlement.\n";
 
 /// Where a strict stage's own `fail` leads, which its `on_fail` decides.
 fn strict_fail_route(stage: &StageSpec) -> String {
@@ -2644,10 +2644,10 @@ mod tests {
             "never prose alone",
             "{\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\"",
             "Use `\"fail\"` with findings for failures",
-            "The `verdict` is exactly `\"pass\"` or `\"fail\"`; a fail always fails",
-            "so a review with only follow-ups passes",
-            "A reviewer that cannot set `structured` makes that JSON its whole last message",
-            "no `complete_task` or YAML, nothing before or after it",
+            "The `verdict` is exactly `\"pass\"` or `\"fail\"`",
+            "A pass lists only follow-ups",
+            "check its verdict with `mcp__archon__submit_verdict`",
+            "its last message is the JSON alone",
             "Each agent named must be a different one you delegated to yourself",
             "must have passed the branch head itself",
             "Name every reviewer of yours that coverage rests on, earlier whole-change reads included",

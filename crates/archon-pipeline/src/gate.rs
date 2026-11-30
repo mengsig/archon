@@ -247,10 +247,15 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
         Ok(Some(evidence)) => GroupResult::Pass {
             summary: format!("{summary}\n\n{}", evidence.line()),
         },
-        Err(Refusal { why: headline, .. }) => {
+        Err(Refusal {
+            why: headline,
+            remedy,
+        }) => {
             // A repair that still hands in no valid ship record has none to loop on.
             let spent = member.record_repair == Some(RecordRepair::Spent);
-            let unrecorded = broken || (spent && refuses_ship_record(&headline));
+            let unrecorded = broken
+                || remedy == crate::Remedy::MissingReview
+                || (spent && refuses_ship_record(&headline));
             refused(headline, unrecorded)
         }
     }

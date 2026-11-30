@@ -83,6 +83,13 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
         );
 
         if correct {
+            assert!(why.contains("each missing whole-change read"), "{why}");
+            assert!(why.contains("`mcp__aether__delegate`"), "{why}");
+            let repeat = refusal(precheck(&h, &lead, proposed.clone()).await);
+            assert!(
+                repeat.contains("The required work is unchanged"),
+                "{repeat}"
+            );
             let whole = h
                 .backend
                 .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
@@ -90,8 +97,6 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
                 &whole,
                 json!({"verdict": "pass", "head": proposed["commit"]}),
             );
-            let mut proposed = proposed;
-            proposed["review"] = pass_by(&[whole])["review"].clone();
             assert!(matches!(
                 precheck(&h, &lead, proposed.clone()).await,
                 Ok(Reply::Ok)
@@ -109,6 +114,93 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
             assert_settlement_refuses(&h, &item, proposed, &why).await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_verdict_with_no_review_runs_the_missing_step_in_the_repair_turn() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let workspace = h.run(&item.id).await.workspace;
+    let mut proposed = change(&workspace);
+    proposed["review"] = json!({"verdict": "pass", "reviewers": ["agt_invented"]});
+    let why = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(why.contains("no review ran"), "{why}");
+    assert!(why.contains(proposed["commit"].as_str().unwrap()), "{why}");
+    assert!(why.contains("`mcp__aether__delegate`"), "{why}");
+
+    settle(&h, SUMMARY, proposed.clone()).await;
+    h.dispatch().await;
+    let repair = only_running(&h, "build").await;
+    assert_eq!(repair.attempt, lead.attempt + 1);
+    let reviewer = h
+        .backend
+        .delegate(repair.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    h.backend.complete_delegated(
+        &reviewer,
+        json!({
+            "verdict": "pass", "head": proposed["commit"], "findings": []
+        }),
+    );
+    proposed["review"] = pass_by(&[reviewer])["review"].clone();
+    assert!(matches!(
+        precheck(&h, &repair, proposed.clone()).await,
+        Ok(Reply::Ok)
+    ));
+    settle(&h, SUMMARY, proposed).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
+        .unwrap();
+    let mut proposed = change(&h.run(&item.id).await.workspace);
+    let mut verdict = json!({
+        "verdict": "pass", "head": proposed["commit"],
+        "findings": [{"title": "Check a boundary case in follow-up", "blocking": true}]
+    });
+    let submit = |verdict| {
+        let request = call(Some(&reviewer), "Reviewed.", verdict, false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            forwarded_reply(&h, &reviewer, request),
+        )
+    };
+    let why = refusal(submit(verdict.clone()).await.unwrap());
+    assert!(
+        why.contains("pass and lists open blocking findings"),
+        "{why}"
+    );
+    assert!(why.contains("call") || why.contains("Call"), "{why}");
+    verdict["findings"][0]["blocking"] = json!(false);
+    assert!(matches!(
+        submit(verdict.clone()).await.unwrap(),
+        Ok(Reply::Ok)
+    ));
+    h.backend.complete_delegated(&reviewer, verdict);
+    proposed["review"] = pass_by(&[reviewer])["review"].clone();
+    assert!(matches!(
+        precheck(&h, &lead, proposed.clone()).await,
+        Ok(Reply::Ok)
+    ));
+    settle(&h, SUMMARY, proposed).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
 }
 
 #[tokio::test]

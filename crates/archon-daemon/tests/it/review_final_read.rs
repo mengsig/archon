@@ -43,6 +43,7 @@ pub(crate) async fn owed_final_read(h: &Harness, item: &QueueItemId) -> String {
         .expect("the refusal")
         .to_owned();
     assert!(why.contains("exactly one reviewer"), "{why}");
+    assert!(why.contains("fail stands like any other"), "{why}");
     why
 }
 

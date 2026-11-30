@@ -123,8 +123,8 @@ pub(crate) fn record_repair(stage: &StageSpec, attempt: u32, owed: Owed, report:
                  required whole-change reviewers, then `wait_for` and record their results. If \
                  the refusal owes one more review, delegate exactly one reviewer of the whole \
                  change from the merge base at the branch head, give it the open finding IDs, \
-                 and name it beside the reviewers named before: only its blocking findings \
-                 fail the stage."
+                 and name it beside the reviewers named before. Its fail stands like any \
+                 other; with only follow-ups it passes."
         }
         false => "",
     };

@@ -1805,8 +1805,8 @@ fn final_review_step(
         "Every fail on record is answered, so one review settles this. Call \
         `mcp__aether__delegate` (role `reviewer`, `wait: false`) for exactly one reviewer of \
         {scope}, judging the fixes since the last reviewed head first. Call `wait_for`, list \
-        it among the reviewers beside {}, then call `submit_verdict`. Only blocking \
-        findings it raises fail the stage",
+        it among the reviewers beside {}, then call `submit_verdict`. Tell it a review \
+        with only follow-ups (`\"blocking\": false`) passes: its fail stands like any other",
         named.join(", ")
     ))
 }

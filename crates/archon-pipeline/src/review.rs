@@ -430,7 +430,7 @@ impl Verdict {
 }
 
 /// Whether a reviewer's `structured` result could settle blockers at all: its `verdict`
-/// is `"pass"` and each finding it lists is marked `"blocking": false`.
+/// is `"pass"` and each finding it lists is [advisory](Said::is_advisory).
 pub fn could_settle(structured: &Value) -> bool {
     let verdict = structured.get("verdict").and_then(Value::as_str);
     let passes = verdict.is_some_and(|word| word.trim().eq_ignore_ascii_case("pass"));
@@ -438,7 +438,7 @@ pub fn could_settle(structured: &Value) -> bool {
         None | Some(Value::Null) => Some(&[][..]),
         Some(listed) => listed.as_array().map(Vec::as_slice),
     };
-    let follow_ups = findings.is_some_and(|listed| listed.iter().all(Said::is_follow_up));
+    let follow_ups = findings.is_some_and(|listed| listed.iter().all(Said::is_advisory));
     let could = passes && follow_ups;
     assert!(
         !could || !Said::lists_blocking(structured),
@@ -447,13 +447,14 @@ pub fn could_settle(structured: &Value) -> bool {
     could
 }
 
-/// A reviewer explicitly claimed a pass and listed open blocking findings.
+/// A reviewer explicitly claimed a pass and listed a finding that is not
+/// [advisory](Said::is_advisory), as [`ReviewFinding`] reads it.
 pub fn pass_with_open_blockers(structured: &Value) -> bool {
     Said::as_worded(structured) == Some(Said::Pass)
         && structured
             .get("findings")
             .and_then(Value::as_array)
-            .is_some_and(|findings| findings.iter().any(|finding| !Said::is_follow_up(finding)))
+            .is_some_and(|findings| findings.iter().any(|finding| !Said::is_advisory(finding)))
 }
 
 /// Whether a reviewer's `structured` result settles every `open` blocking finding: it
@@ -1152,6 +1153,44 @@ mod tests {
         let with_follow_up = re_review(&["agt_first:1", "agt_first:2"], follow_up);
         let prose = "Verdict: PASS. The blocker was fixed.";
         assert!(read_after(prose, Some(&with_follow_up), &open_before()).is_ok());
+        let advisory = json!([{"description": "rename x", "severity": "minor"}]);
+        let with_advisory = re_review(&["agt_first:1", "agt_first:2"], advisory);
+        let read = read_after(prose, Some(&with_advisory), &open_before());
+        assert!(
+            read.is_ok_and(|read| read.pass),
+            "an advisory point settles"
+        );
+    }
+
+    /// A live pass is refused, and settles nothing, only beside a finding
+    /// [`ReviewFinding`] reads as a blocker: an unmarked advisory severity is none.
+    #[test]
+    fn a_pass_beside_an_unmarked_advisory_finding_is_no_pass_with_open_blockers() {
+        let pass = |finding: Value| json!({"verdict": "pass", "head": HEAD, "findings": [finding]});
+        for advisory in [
+            json!({"description": "rename x", "severity": "minor"}),
+            json!({"description": "rename x", "severity": "Nit"}),
+            json!({"description": "rename x", "severity": "high", "blocking": false}),
+        ] {
+            assert!(
+                !pass_with_open_blockers(&pass(advisory.clone())),
+                "{advisory}"
+            );
+            assert!(could_settle(&pass(advisory.clone())), "{advisory}");
+        }
+        for blocker in [
+            json!({"description": "data loss"}),
+            json!({"description": "data loss", "severity": "minor", "blocking": true}),
+            json!({"description": "data loss", "severity": "high"}),
+        ] {
+            assert!(pass_with_open_blockers(&pass(blocker.clone())), "{blocker}");
+            assert!(!could_settle(&pass(blocker.clone())), "{blocker}");
+        }
+        let advisory_fail = json!({"verdict": "fail", "head": HEAD,
+            "findings": [{"description": "rename x", "severity": "minor"}]});
+        assert!(!could_settle(&advisory_fail), "a fail settles nothing");
+        let read = Verdict::read_result("", Some(&advisory_fail), &BTreeSet::new()).unwrap();
+        assert!(!read.pass, "a fail always fails, even with only follow-ups");
     }
 
     #[test]

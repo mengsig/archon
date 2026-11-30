@@ -109,11 +109,11 @@
   review of the final head would settle the record, the stage gets its repair
   turn with the exact step: delegate one reviewer of the whole diff from the
   merge base, name it beside the reviewers named before and resubmit;
-  `submit_verdict` says the same. Only blocking findings of that review fail
-  the stage, and a second such refusal is final. Before, the run failed and
-  the item was requeued. A finding with no `blocking` field and an advisory
-  severity (`minor`, `low`, `nit`, …) no longer counts as a blocker or opens
-  a review round, and the contract says a later round's new blocker names a
+  `submit_verdict` says the same. A fail of that review stands like any
+  other, and a second such refusal is final. Before, the run failed and the
+  item was requeued. A finding with no `blocking` field and an advisory
+  severity (`minor`, `low`, `nit`, …) no longer counts as a blocker, opens a
+  review round or refuses a reviewer's pass, and the contract says a later round's new blocker names a
   concrete failure and the confirming review reads the whole change from the
   merge base when no reviewer named did. Strict coverage counts are
   unchanged.

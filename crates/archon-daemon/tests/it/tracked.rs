@@ -281,6 +281,35 @@ async fn read_tools_answer_while_the_writer_is_held() {
     );
 }
 
+/// An item with an approved intent shows its acceptance, which once read on
+/// the writer: `queue wait` polls `get_item` and timed out behind busy stages.
+#[tokio::test]
+async fn get_item_with_an_intent_answers_while_the_writer_is_held() {
+    let h = Harness::new().await;
+    let item = h.enqueue("read my acceptance").await;
+    {
+        let mut store = h.ctx.store.lock().await;
+        let mut row = store.item(&item.id).expect("the item");
+        row.intent = Some(Box::new(archon_core::intent::IntentBinding {
+            id: "approved".into(),
+            version: 1,
+            requirements: Vec::new(),
+        }));
+        store.update_item(&row).expect("the intent is bound");
+    }
+    let holder = hold_the_writer(Arc::clone(&h.ctx)).await;
+    let began = Instant::now();
+    let reply = h.cli(Request::GetItem { item: item.id.clone() }).await;
+    let took = began.elapsed();
+    let Ok(Reply::ItemDetail(detail)) = reply else {
+        panic!("get_item answers with the item: {reply:?}");
+    };
+    assert!(detail.item.intent.is_some(), "the intent is read back");
+    assert!(took < READ_LIMIT, "get_item waited {took:?} on the writer");
+    assert!(!holder.is_finished(), "answered within the hold");
+    holder.await.expect("the holder ends");
+}
+
 async fn settle(h: &Harness, item: &QueueItemId) {
     let cancelled = QueueState::Cancelled { reason: None };
     let mut store = h.ctx.store.lock().await;

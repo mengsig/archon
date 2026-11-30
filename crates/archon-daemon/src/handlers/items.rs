@@ -25,6 +25,7 @@ use super::revise::{self, Ceiling};
 use crate::context::DaemonContext;
 use crate::executor::operator_merge;
 use crate::knobs::ItemRoute;
+use crate::readers::ReadOn;
 use crate::resolve::{self, RepoEnv};
 use crate::worktree::WorktreeManager;
 use crate::{executor, knobs, learned, sizing};
@@ -533,9 +534,11 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     let estimates = ctx.config.limits.count_estimated_cost;
     let (default_efforts, worker_policies) = plan_defaults(ctx, id).await?;
     let stage_warnings = crate::inbox_health::warnings(ctx, archon_core::now(), Some(id)).await?;
+    // Read before this view takes its reader: readiness runs git and takes one of its own.
+    let viewed = ctx.read_store().await?.item(id)?;
+    let acceptance = executor::acceptance::readiness(ctx, &viewed, ReadOn::Reader).await?;
     let store = ctx.read_store().await?;
     let item = store.item(id)?;
-    let acceptance = executor::acceptance::readiness(ctx, &item).await?;
     let mut runs = store.runs_for_item(id)?;
     let mut stages = Vec::new();
     let mut delegations = BTreeMap::new();

@@ -81,7 +81,8 @@ pub(crate) async fn label(
     if let (Some(item), Ok(shown)) = (item, &mut shown) {
         let item = ctx.store.lock().await.item(item)?;
         if item.intent.is_some() {
-            let readiness = super::super::acceptance::readiness(ctx, &item).await?;
+            let readiness = super::super::acceptance::readiness(ctx, &item, crate::readers::ReadOn::Writer)
+                .await?;
             shown.body = acceptance_body(
                 &shown.body,
                 &super::super::acceptance::readiness_text(&readiness, item.autonomy.proposal),

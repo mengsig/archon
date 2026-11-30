@@ -217,12 +217,13 @@ async fn start_job(
             "an upgrade is already under way: {phase}"
         )));
     }
+    let kept = kept_aether(ctx, request.keep_aether);
     job.queue(request, DrainAction::Wait);
     job.handover = handover;
     drop(job);
     ctx.ops.wake.notify_one();
     Ok(format!(
-        "Accepted {what}; each step is reported in the feed, and `archon status` shows how far it is."
+        "Accepted {what}{kept}; each step is reported in the feed, and `archon status` shows how far it is."
     ))
 }
 
@@ -241,6 +242,7 @@ pub async fn steer(ctx: &DaemonContext, control: RestartControl) -> Result<Strin
         return Err(ArchonError::Unavailable("no restart is pending".into()));
     };
     refuse_during_local_update(ctx)?;
+    let kept = kept_aether(ctx, keep_aether);
     job.queue(
         UpgradeRequest {
             archon: None,
@@ -253,7 +255,18 @@ pub async fn steer(ctx: &DaemonContext, control: RestartControl) -> Result<Strin
     );
     drop(job);
     ctx.ops.wake.notify_one();
-    Ok("Accepted an immediate restart. Follow it in the feed and `archon status`.".into())
+    Ok(format!(
+        "Accepted an immediate restart{kept}. Follow it in the feed and `archon status`."
+    ))
+}
+
+/// How a reply acknowledges that Archon's aetherd stays up; empty when it
+/// restarts or when archond does not manage one.
+fn kept_aether(ctx: &DaemonContext, keep_aether: bool) -> &'static str {
+    match keep_aether && ctx.config.aether.mode == AetherMode::Dedicated {
+        true => " of archond alone; Archon's aetherd and its stage agents keep running",
+        false => "",
+    }
 }
 
 fn refuse_during_local_update(ctx: &DaemonContext) -> Result<(), ArchonError> {
@@ -280,8 +293,12 @@ fn steer_pending(
             "the pending restart is being cancelled".into(),
         ));
     }
+    let kept = kept_aether(ctx, pending.keep_aether);
     let (action, text) = match control {
-        RestartControl::Cancel => (DrainAction::Cancel, "Cancelling the pending restart."),
+        RestartControl::Cancel => (
+            DrainAction::Cancel,
+            "Cancelling the pending restart.".to_owned(),
+        ),
         RestartControl::Now { keep_aether: true }
             if !pending.keep_aether && ctx.config.aether.mode == AetherMode::Dedicated =>
         {
@@ -291,12 +308,12 @@ fn steer_pending(
         }
         RestartControl::Now { .. } => (
             DrainAction::Now,
-            "Advancing the pending restart without waiting for the drain.",
+            format!("Advancing the pending restart{kept} without waiting for the drain."),
         ),
     };
     pending.action = action;
     ctx.ops.steer.notify_one();
-    Ok(text.into())
+    Ok(text)
 }
 
 /// What the upgrade under way is doing, for `status`.
@@ -793,13 +810,13 @@ async fn report_restart(ctx: &DaemonContext) -> Result<(), ArchonError> {
 /// upgrade is the old binary. Refresh it so Aether starts the new one, and
 /// owe the orchestrator a restart for the new tools. The sentence added to the report.
 async fn refresh_bridge(ctx: &DaemonContext) -> String {
-    let by_hand = "Run `archon aether mcp refresh archon`, then `archon orchestrator restart`.";
+    let by_hand = refresh_by_hand(ctx.config.aether.mode);
     let client = match ctx.aether.client() {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(%error, "the archon MCP server was not refreshed after the upgrade");
             return format!(
-                " Aether is not connected, so the MCP server was not refreshed. {by_hand}"
+                " archond is not connected to Aether, so Aether may still run the previous `archon mcp`. {by_hand}"
             );
         }
     };
@@ -810,7 +827,7 @@ async fn refresh_bridge(ctx: &DaemonContext) -> String {
         Ok(McpHealth::Ready { .. }) => {
             crate::supervisor::owe_orchestrator_restart(ctx).await;
             crate::supervisor::check_mcp_soon(ctx);
-            " Refreshed Archon's MCP server in Aether; the orchestrator restarts to get its tools."
+            " Aether now runs the installed `archon mcp`; the orchestrator restarts to load its tools."
                 .to_owned()
         }
         Ok(health) => {
@@ -818,11 +835,25 @@ async fn refresh_bridge(ctx: &DaemonContext) -> String {
                 ?health,
                 "the archon MCP server is not ready after the refresh"
             );
-            format!(" Aether refreshed the MCP server but it is not ready ({health:?}). {by_hand}")
+            format!(
+                " Aether restarted the `archon mcp` server, but it is not ready ({health:?}). {by_hand}"
+            )
         }
         Err(error) => {
             tracing::warn!(%error, "the archon MCP server was not refreshed after the upgrade");
-            format!(" Refreshing the MCP server failed: {error}. {by_hand}")
+            format!(" Aether could not restart the `archon mcp` server: {error}. {by_hand}")
+        }
+    }
+}
+
+/// The commands that load the installed `archon mcp` into the Aether archond uses.
+fn refresh_by_hand(mode: AetherMode) -> &'static str {
+    match mode {
+        AetherMode::Dedicated => {
+            "Run `archon aether mcp refresh archon`, then `archon orchestrator restart`."
+        }
+        AetherMode::Shared => {
+            "Run `aether mcp refresh archon` against the shared aetherd, then `archon orchestrator restart`."
         }
     }
 }
@@ -877,6 +908,21 @@ mod tests {
             restart_aether: false,
         };
         assert_eq!(kept.helper_args(), ["daemon", "relaunch", "--keep-aether"]);
+    }
+
+    #[test]
+    fn the_mcp_refresh_by_hand_names_the_aether_archond_uses() {
+        let dedicated = refresh_by_hand(AetherMode::Dedicated);
+        assert!(
+            dedicated.starts_with("Run `archon aether mcp refresh archon`"),
+            "{dedicated}"
+        );
+        let shared = refresh_by_hand(AetherMode::Shared);
+        assert!(
+            shared.starts_with("Run `aether mcp refresh archon`"),
+            "{shared}"
+        );
+        assert!(!shared.contains("archon aether"), "{shared}");
     }
 
     #[test]

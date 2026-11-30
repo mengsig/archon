@@ -13,7 +13,7 @@ use archon_client::ArchonClient;
 use archon_core::config::{AetherMode, Config};
 use archon_core::error::ArchonError;
 use archon_core::ops::{RestartControl, UpgradeRequest, UpgradeTarget};
-use archon_core::protocol::{ClientKind, Reply, Request};
+use archon_core::protocol::{ClientKind, Reply, Request, Welcome, feature};
 use archon_daemon::DaemonOptions;
 
 use super::{emit, instance};
@@ -493,15 +493,29 @@ async fn restart(request: Request, keep_aether: bool, json: bool) -> anyhow::Res
     let config =
         Config::load_default().context("not restarting archond: the config does not load")?;
     let text = match transition::connect().await? {
-        transition::Connection::Ready(client) => upgrade_reply(&client, request).await?,
+        transition::Connection::Ready(client) => {
+            let request = negotiated(client.welcome(), request)?;
+            let mut text = upgrade_reply(&client, request).await?;
+            if keep_aether
+                && config.aether.mode == AetherMode::Dedicated
+                && !text.contains("aetherd")
+            {
+                text.push_str(" Archon's aetherd keeps running.");
+            }
+            text
+        }
         transition::Connection::Down => {
             return Err(ArchonError::Unavailable(crate::connect::not_running_text()).into());
         }
         transition::Connection::Mismatch(mismatch) => {
             transition::restart(mismatch, &archon_bin()?).await?;
             let mut text = "Restarted archond.".to_owned();
+            if keep_aether && config.aether.mode == AetherMode::Dedicated {
+                text.push_str(" Archon's aetherd keeps running.");
+            }
             if !keep_aether && config.aether.mode == AetherMode::Dedicated {
                 let client = connect_running().await?;
+                let request = negotiated(client.welcome(), request)?;
                 let started = upgrade_reply(&client, request).await.context(
                     "archond restarted, but could not schedule the restart of its aetherd",
                 )?;
@@ -516,15 +530,40 @@ async fn restart(request: Request, keep_aether: bool, json: bool) -> anyhow::Res
 
 async fn cancel_restart(json: bool) -> anyhow::Result<ExitCode> {
     let client = connect_running().await?;
-    let text = upgrade_reply(
-        &client,
-        Request::SteerRestart {
-            control: RestartControl::Cancel,
-        },
-    )
-    .await?;
+    let control = RestartControl::Cancel;
+    let request = negotiated(client.welcome(), Request::SteerRestart { control })?;
+    let text = upgrade_reply(&client, request).await?;
     emit(json, || Ok(serde_json::json!({"restart": text})), &text)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Restart controls need an archond that serves them. An earlier protocol-27
+/// build gets the immediate restart it understands, and cannot cancel one.
+fn negotiated(welcome: &Welcome, request: Request) -> anyhow::Result<Request> {
+    let served = welcome
+        .features
+        .iter()
+        .any(|f| f == feature::RESTART_CONTROL);
+    let Request::SteerRestart { control } = request else {
+        return Ok(request);
+    };
+    if served {
+        return Ok(Request::SteerRestart { control });
+    }
+    let version = &welcome.daemon_version;
+    match control {
+        RestartControl::Now { keep_aether } => Ok(Request::Upgrade(UpgradeRequest {
+            archon: None,
+            aether: None,
+            drain_secs: 1,
+            requeue: true,
+            keep_aether,
+        })),
+        RestartControl::Cancel => anyhow::bail!(
+            "archond {version} predates restart controls, so it cannot cancel its pending restart; \
+             let the restart finish or give up, or stop archond with `archon daemon stop`"
+        ),
+    }
 }
 
 pub(super) async fn request_upgrade(
@@ -585,6 +624,56 @@ pub async fn mcp() -> anyhow::Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    use archon_core::protocol::PROTOCOL_VERSION;
+
+    fn welcome(features: &[&str]) -> Welcome {
+        Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            daemon_version: "1.6.5".into(),
+            pid: 7,
+            min_protocol_version: PROTOCOL_VERSION,
+            features: features.iter().map(|f| (*f).to_owned()).collect(),
+            device: None,
+        }
+    }
+
+    #[test]
+    fn restart_controls_reach_an_archond_that_predates_them_as_it_understands() {
+        let now = Request::SteerRestart {
+            control: RestartControl::Now { keep_aether: true },
+        };
+        let served = negotiated(&welcome(&[feature::RESTART_CONTROL]), now.clone()).unwrap();
+        assert_eq!(served, now, "a current archond is steered");
+        let Request::Upgrade(fallback) = negotiated(&welcome(&[]), now).unwrap() else {
+            panic!("an earlier archond gets an upgrade request");
+        };
+        assert_eq!(
+            (fallback.drain_secs, fallback.requeue),
+            (1, true),
+            "it restarts at once"
+        );
+        assert!(fallback.keep_aether, "the keep-Aether choice is kept");
+        assert!(fallback.archon.is_none() && fallback.aether.is_none());
+
+        let cancel = Request::SteerRestart {
+            control: RestartControl::Cancel,
+        };
+        let error = negotiated(&welcome(&[]), cancel).unwrap_err().to_string();
+        assert!(
+            error.contains("archond 1.6.5 predates restart controls"),
+            "{error}"
+        );
+        assert!(error.contains("`archon daemon stop`"), "{error}");
+        let other = Request::Upgrade(UpgradeRequest {
+            archon: None,
+            aether: None,
+            drain_secs: 30,
+            requeue: false,
+            keep_aether: false,
+        });
+        assert_eq!(negotiated(&welcome(&[]), other.clone()).unwrap(), other);
+    }
+
     use super::*;
 
     #[test]

@@ -26,9 +26,36 @@ pub async fn run(program: &Path, args: &[&OsStr], timeout: Duration) -> anyhow::
 }
 
 pub async fn run_command(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     timeout: Duration,
 ) -> anyhow::Result<Output> {
+    let shown = command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    let output = finish(command, timeout).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        anyhow::bail!("`{shown}` failed ({}): {detail}", output.status);
+    }
+    Ok(output)
+}
+
+/// Runs `program args` within `timeout` and returns its output whatever its exit status.
+pub async fn output(program: &Path, args: &[&OsStr], timeout: Duration) -> anyhow::Result<Output> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    finish(command, timeout).await
+}
+
+async fn finish(mut command: tokio::process::Command, timeout: Duration) -> anyhow::Result<Output> {
     assert!(
         !timeout.is_zero(),
         "a zero timeout never lets a command run"
@@ -43,16 +70,6 @@ pub async fn run_command(
         .await
         .map_err(|_| anyhow::anyhow!("`{shown}` did not finish within {timeout:?}"))?
         .with_context(|| format!("running `{shown}`"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        anyhow::bail!("`{shown}` failed ({}): {detail}", output.status);
-    }
     Ok(output)
 }
 

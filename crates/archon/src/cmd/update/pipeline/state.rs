@@ -56,45 +56,60 @@ impl State {
         Ok(Some(state))
     }
 
+    /// The pending update, resumed, or a new one from the `installed` release.
+    /// A different `--version` replaces a pending update that has not yet
+    /// stopped archond; after that it must finish first.
     pub fn open(
         data: &Path,
         archon: PathBuf,
         args: &UpdateArgs,
         dedicated: bool,
+        installed: &str,
     ) -> anyhow::Result<Self> {
+        assert!(!installed.is_empty(), "the installed release is known");
         let config = std::path::absolute(archon_core::paths::config_dir())?;
         let socket = std::path::absolute(archon_client::default_socket())?;
-        match Self::load(data)? {
+        let switched = match Self::load(data)? {
             Some(mut pending) if pending.progress.phase != Phase::Done => {
-                pending.resume(&archon, &config, &socket, args, dedicated)?;
-                Ok(pending)
+                pending.check_owner(&archon, &config, &socket, dedicated)?;
+                match pending.switch_from(args)? {
+                    None => {
+                        pending.resume(args);
+                        return Ok(pending);
+                    }
+                    Some(line) => Some(line),
+                }
             }
-            _ => Ok(Self {
-                progress: Snapshot::new(),
-                archon,
-                config,
-                socket,
-                dedicated,
-                requested: args.version.clone(),
-                previous: super::super::Version::current().to_string(),
-                release: None,
-                target: None,
-                minimum_aether: None,
-                aether: None,
-                handover: None,
-                prior_generation: None,
-                wait: args.wait,
-                requeue: args.requeue,
-            }),
+            _ => None,
+        };
+        let mut fresh = Self {
+            progress: Snapshot::new(),
+            archon,
+            config,
+            socket,
+            dedicated,
+            requested: args.version.clone(),
+            previous: installed.to_owned(),
+            release: None,
+            target: None,
+            minimum_aether: None,
+            aether: None,
+            handover: None,
+            prior_generation: None,
+            wait: args.wait,
+            requeue: args.requeue,
+        };
+        if let Some(line) = switched {
+            fresh.note(line);
         }
+        Ok(fresh)
     }
 
-    fn resume(
-        &mut self,
+    fn check_owner(
+        &self,
         archon: &Path,
         config: &Path,
         socket: &Path,
-        args: &UpdateArgs,
         dedicated: bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -108,19 +123,33 @@ impl State {
             self.dedicated == dedicated,
             "[aether] mode changed during the update"
         );
-        if let Some(requested) = &args.version {
-            let version: super::super::Version = requested.parse()?;
-            let matches = self
-                .release
-                .as_deref()
-                .or(self.requested.as_deref())
-                .and_then(|saved| saved.parse().ok())
-                .is_some_and(|saved| version == saved);
-            anyhow::ensure!(
-                matches,
-                "a different release is already pending; resume with `archon update --yes`"
-            );
+        Ok(())
+    }
+
+    /// `Some` with the line that records the switch when `args` names another
+    /// release, which is allowed only before archond is stopped.
+    fn switch_from(&self, args: &UpdateArgs) -> anyhow::Result<Option<String>> {
+        let Some(requested) = &args.version else {
+            return Ok(None);
+        };
+        let version: super::super::Version = requested.parse()?;
+        let saved = self.release.as_deref().or(self.requested.as_deref());
+        let pending = saved.and_then(|saved| saved.parse::<super::super::Version>().ok());
+        if pending.as_ref() == Some(&version) {
+            return Ok(None);
         }
+        let shown = pending.map_or_else(|| "the latest release".to_owned(), |v| v.to_string());
+        anyhow::ensure!(
+            matches!(self.progress.phase, Phase::Release | Phase::UpdateAether),
+            "the pending update to {shown} already reached ‘{}’; finish it with `archon update --yes`, then choose {version}",
+            self.progress.phase.describe()
+        );
+        Ok(Some(format!(
+            "Switched the pending update from {shown} to {version} before archond was stopped."
+        )))
+    }
+
+    fn resume(&mut self, args: &UpdateArgs) {
         if args.wait != DEFAULT_DRAIN_SECS || args.requeue {
             self.wait = args.wait;
             self.requeue = args.requeue;
@@ -130,7 +159,6 @@ impl State {
         self.progress.started_at = update_progress::now_secs();
         let phase = self.progress.phase.describe();
         self.note(format!("Resuming update. {phase}."));
-        Ok(())
     }
 
     pub fn save(&self, data: &Path) -> anyhow::Result<()> {
@@ -229,7 +257,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let archon = data.path().join("bin/archon");
         let args = UpdateArgs::everything();
-        let mut state = State::open(data.path(), archon.clone(), &args, true).unwrap();
+        let mut state = State::open(data.path(), archon.clone(), &args, true, "1.6.7").unwrap();
         state.release = Some("1.6.8".into());
         state.target = state.release.clone();
         state.minimum_aether = Some("1.4.4".into());
@@ -250,7 +278,7 @@ mod tests {
             state.progress.phase = phase;
             state.progress.error = Some("the previous worker stopped".into());
             state.save(data.path()).unwrap();
-            let resumed = State::open(data.path(), archon.clone(), &args, true).unwrap();
+            let resumed = State::open(data.path(), archon.clone(), &args, true, "1.6.7").unwrap();
             assert_eq!(resumed.progress.phase, phase);
             assert_eq!(resumed.progress.id, state.progress.id);
             assert!(resumed.progress.error.is_none());
@@ -262,7 +290,7 @@ mod tests {
         state.progress.phase = Phase::Done;
         state.progress.error = None;
         state.save(data.path()).unwrap();
-        let next = State::open(data.path(), archon, &args, true).unwrap();
+        let next = State::open(data.path(), archon, &args, true, "1.6.7").unwrap();
         assert_ne!(next.progress.id, state.progress.id);
         assert_eq!(next.progress.phase, Phase::Release);
     }
@@ -272,26 +300,81 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let program = data.path().join("archon");
         let args = UpdateArgs::everything();
-        let mut state = State::open(data.path(), program.clone(), &args, true).unwrap();
+        let mut state = State::open(data.path(), program.clone(), &args, true, "1.6.7").unwrap();
         state.release = Some("1.6.8".into());
         state.progress.phase = Phase::StartAether;
         state.save(data.path()).unwrap();
 
-        let err =
-            State::open(data.path(), program.with_file_name("other"), &args, true).unwrap_err();
+        let err = State::open(
+            data.path(),
+            program.with_file_name("other"),
+            &args,
+            true,
+            "1.6.7",
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("pending update belongs to"));
-        let err = State::open(data.path(), program.clone(), &args, false).unwrap_err();
+        let err = State::open(data.path(), program.clone(), &args, false, "1.6.7").unwrap_err();
         assert!(err.to_string().contains("mode changed"));
 
         let mut pinned = UpdateArgs {
             version: Some("1.6.9".into()),
             ..args
         };
-        let err = State::open(data.path(), program.clone(), &pinned, true).unwrap_err();
-        assert!(err.to_string().contains("different release"));
+        let err = State::open(data.path(), program.clone(), &pinned, true, "1.6.7").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("finish it with `archon update --yes`"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("then choose 1.6.9"), "{err}");
         pinned.version = Some("v1.6.8".into());
-        let resumed = State::open(data.path(), program, &pinned, true).unwrap();
+        let resumed = State::open(data.path(), program, &pinned, true, "1.6.7").unwrap();
         assert_eq!(resumed.progress.id, state.progress.id);
         assert_eq!(resumed.progress.phase, Phase::StartAether);
+    }
+
+    #[test]
+    fn another_release_replaces_a_pending_update_until_archond_is_stopped() {
+        let data = tempfile::tempdir().unwrap();
+        let program = data.path().join("archon");
+        let args = UpdateArgs::everything();
+        for phase in [Phase::Release, Phase::UpdateAether] {
+            let mut state =
+                State::open(data.path(), program.clone(), &args, true, "1.6.7").unwrap();
+            state.release = Some("1.6.8".into());
+            state.target = state.release.clone();
+            state.progress.phase = phase;
+            state.progress.error = Some("the download kept failing".into());
+            state.save(data.path()).unwrap();
+
+            let other = UpdateArgs {
+                version: Some("v1.6.6".into()),
+                ..UpdateArgs::everything()
+            };
+            let switched =
+                State::open(data.path(), program.clone(), &other, true, "1.6.8").unwrap();
+            assert_ne!(
+                switched.progress.id, state.progress.id,
+                "a new update starts"
+            );
+            assert_eq!(switched.progress.phase, Phase::Release);
+            assert_eq!(
+                switched.previous, "1.6.8",
+                "it starts from what is installed"
+            );
+            assert_eq!(switched.requested.as_deref(), Some("v1.6.6"));
+            assert!(switched.release.is_none() && switched.progress.error.is_none());
+            assert!(
+                switched
+                    .progress
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("Switched the pending update from 1.6.8 to 1.6.6")),
+                "{:?}",
+                switched.progress.lines
+            );
+            std::fs::remove_file(update_progress::path(data.path())).unwrap();
+        }
     }
 }

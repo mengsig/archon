@@ -146,8 +146,10 @@ pub mod feature {
     pub const DESIGN_UNSUBSCRIBE: &str = "design_unsubscribe";
     pub const DESIGN_ITERATIONS: &str = "design_iterations";
     pub const UPDATE_HANDOVER: &str = "update_handover";
+    /// `steer_restart`: cancel or advance a pending restart.
+    pub const RESTART_CONTROL: &str = "restart_control";
     /// Every feature this release serves.
-    pub const ALL: [&str; 14] = [
+    pub const ALL: [&str; 15] = [
         CHANGES,
         TASK_GRAPH,
         RUN_PLAN,
@@ -162,6 +164,7 @@ pub mod feature {
         DESIGN_ITERATIONS,
         DESIGN_UNSUBSCRIBE,
         UPDATE_HANDOVER,
+        RESTART_CONTROL,
     ];
 }
 
@@ -215,7 +218,7 @@ pub fn negotiate(
             let introduced = match **f {
                 feature::DESIGN_SESSIONS | feature::DESIGN_UNSUBSCRIBE => DESIGN_PROTOCOL_VERSION,
                 feature::DESIGN_ITERATIONS => DESIGN_ITERATIONS_PROTOCOL_VERSION,
-                feature::UPDATE_HANDOVER => PROTOCOL_VERSION,
+                feature::UPDATE_HANDOVER | feature::RESTART_CONTROL => PROTOCOL_VERSION,
                 _ => FIRST_FEATURE_PROTOCOL_VERSION,
             };
             protocol_version >= introduced

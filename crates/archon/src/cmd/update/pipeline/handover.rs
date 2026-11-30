@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use archon_client::ArchonClient;
 use archon_core::config::Config;
 use archon_core::ops::bare_version;
-use archon_core::protocol::{OrchestratorInfo, Reply, Request, Welcome, feature};
+use archon_core::protocol::{ErrorCode, OrchestratorInfo, Reply, Request, Welcome, feature};
 use archon_core::remote::RemoteView;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
@@ -23,6 +23,9 @@ const RPC: Duration = Duration::from_secs(10);
 const START: Duration = Duration::from_secs(120);
 const BRIEF: Duration = Duration::from_secs(150);
 const POLL: Duration = Duration::from_millis(500);
+/// How long a refusal archond lifts by itself is retried before the update stops resumably.
+const LINK_RETRY: Duration = Duration::from_secs(120);
+const LINK_RETRY_EVERY: Duration = Duration::from_secs(3);
 
 pub(super) async fn update_aether(state: &mut State, instance: &Instance) -> anyhow::Result<()> {
     let program = super::super::super::doctor::find_program(Path::new(AETHER_PROGRAM))
@@ -99,6 +102,8 @@ pub(super) async fn stop_archond(
             drain_and_stop(&client, state, details).await?;
         }
         Connection::Ready(client) => {
+            let note = grace(&client, state.wait, &details).await;
+            state.note(note);
             tokio::time::timeout(RPC, crate::cmd::daemon::request_shutdown(&client))
                 .await
                 .context("waiting for archond to acknowledge shutdown")??;
@@ -192,6 +197,69 @@ async fn drain_and_stop(
         );
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// An earlier compatible archond cannot drain for the updater. Give it up to
+/// the drain wait to finish the work it reports before it is stopped.
+async fn grace(
+    client: &ArchonClient,
+    wait: u64,
+    details: &watch::Sender<Option<String>>,
+) -> String {
+    assert!(wait > 0, "the update has a drain wait");
+    let version = client.welcome().daemon_version.clone();
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(wait);
+    loop {
+        let reply = client
+            .request_within(Request::Status(Default::default()), RPC)
+            .await;
+        let busy = match reply {
+            Ok(Reply::Status(status)) => busy_with(&status),
+            Ok(other) => {
+                let error = crate::connect::unexpected(&other, "status");
+                return format!(
+                    "archond {version} did not report its work ({error:#}); stopping it now."
+                );
+            }
+            Err(error) => {
+                return format!(
+                    "archond {version} did not report its work ({error}); stopping it now."
+                );
+            }
+        };
+        let waited = started.elapsed().as_secs();
+        let Some(busy) = busy else {
+            return format!(
+                "archond {version} predates update handover; stopping it with no work in hand after {waited}s."
+            );
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return format!(
+                "archond {version} predates update handover; stopping it after its {wait}s grace with {busy}."
+            );
+        }
+        details.send_replace(Some(format!(
+            "archond {version} predates update handover; waiting up to {}s for {busy}.",
+            left.as_secs().max(1)
+        )));
+        tokio::time::sleep(POLL.min(left)).await;
+    }
+}
+
+/// What an earlier archond still does that stopping it would cut short: a run
+/// without a running agent is being spawned, merged or delivered.
+fn busy_with(status: &archon_core::protocol::DaemonStatus) -> Option<String> {
+    if let Some(upgrade) = &status.upgrade {
+        return Some(format!("its own upgrade ({upgrade})"));
+    }
+    if status.recovery.is_some() {
+        return Some("its startup recovery".to_owned());
+    }
+    let between = status.active_runs.saturating_sub(status.running_agents);
+    (between > 0)
+        .then(|| format!("{between} runs between agents (spawning, merging or delivering)"))
 }
 
 async fn connection() -> anyhow::Result<Connection> {
@@ -311,40 +379,65 @@ pub(super) async fn orchestrator(
     state: &mut State,
     data: &Path,
     config: &Config,
+    details: watch::Sender<Option<String>>,
 ) -> anyhow::Result<()> {
     let plan = handover_plan(state)?;
     if !plan.archond {
         return Ok(());
     }
-    let current = orchestrator_status(state).await?;
     let target = state.target()?.to_owned();
-    if let Some(current) = current.as_ref()
-        && generation_ready(current, &target)
-        && state
-            .prior_generation
-            .map_or(!plan.restart_archond, |before| current.generation > before)
-    {
-        state.note(format!(
-            "Orchestrator generation {} runs on archon {target} and has its brief.",
-            current.generation
-        ));
-        return Ok(());
+    let deadline = Instant::now() + LINK_RETRY;
+    let mut refreshed = state.dedicated;
+    for attempt in 1.. {
+        let current = orchestrator_status(state).await?;
+        if let Some(current) = current.as_ref()
+            && generation_ready(current, &target)
+            && state
+                .prior_generation
+                .map_or(!plan.restart_archond, |before| current.generation > before)
+        {
+            state.note(format!(
+                "Orchestrator generation {} runs on archon {target} and has its brief.",
+                current.generation
+            ));
+            return Ok(());
+        }
+        if state.prior_generation.is_none() {
+            state.prior_generation = Some(current.as_ref().map_or(0, |info| info.generation));
+            state.save(data)?;
+        }
+        if !refreshed {
+            refresh_shared_tools(state, config).await?;
+            refreshed = true;
+        }
+        match installed_archon::<OrchestratorInfo>(state, &["orchestrator", "restart"], BRIEF).await
+        {
+            Ok(info) => return record_replacement(state, &info, &target),
+            Err(error) if is_transient(&error) && Instant::now() < deadline => {
+                details.send_replace(Some(format!(
+                    "archond refused to replace the orchestrator (attempt {attempt}): {error:#}. Retrying."
+                )));
+            }
+            Err(error) if is_transient(&error) => {
+                return Err(error.context(format!(
+                    "archond kept refusing to replace the orchestrator for {}s",
+                    LINK_RETRY.as_secs()
+                )));
+            }
+            Err(error) => return Err(error),
+        }
+        tokio::time::sleep(LINK_RETRY_EVERY).await;
     }
-    if state.prior_generation.is_none() {
-        state.prior_generation = Some(current.as_ref().map_or(0, |info| info.generation));
-        state.save(data)?;
-    }
-    assert!(
-        state.prior_generation.is_some(),
-        "the previous generation is checkpointed before replacement"
-    );
-    if !state.dedicated {
-        refresh_shared_tools(state, config).await?;
-    }
-    let info: OrchestratorInfo =
-        installed_archon(state, &["orchestrator", "restart"], BRIEF).await?;
+    unreachable!("the retry loop returns")
+}
+
+fn record_replacement(
+    state: &mut State,
+    info: &OrchestratorInfo,
+    target: &str,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
-        generation_ready(&info, &target),
+        generation_ready(info, target),
         "the new orchestrator is not ready on archon {target}"
     );
     anyhow::ensure!(
@@ -358,6 +451,16 @@ pub(super) async fn orchestrator(
         info.generation
     ));
     Ok(())
+}
+
+/// A refusal archond lifts by itself: its Aether link is down or it is
+/// still recovering its runs after the start.
+fn is_transient(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<Refused>().is_some_and(|refused| {
+            matches!(refused.code, ErrorCode::Unavailable | ErrorCode::Recovering)
+        })
+    })
 }
 
 async fn refresh_shared_tools(state: &State, config: &Config) -> anyhow::Result<()> {
@@ -413,6 +516,21 @@ pub(super) async fn remote(state: &mut State, config: &Config) -> anyhow::Result
     Ok(())
 }
 
+/// What the installed archon printed for a refused request (`--json`).
+#[derive(Debug)]
+struct Refused {
+    code: ErrorCode,
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 async fn installed_archon<T: DeserializeOwned>(
     state: &State,
     words: &[&str],
@@ -421,11 +539,40 @@ async fn installed_archon<T: DeserializeOwned>(
     assert!(!words.is_empty(), "the target Archon runs a command");
     let mut args = vec![OsStr::new("--json")];
     args.extend(words.iter().map(OsStr::new));
-    let output = tools::run(&state.archon, &args, timeout)
+    let shown = words.join(" ");
+    let output = tools::output(&state.archon, &args, timeout)
         .await
-        .with_context(|| format!("running `archon {}`", words.join(" ")))?;
-    serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("decoding `archon {}`", words.join(" ")))
+        .with_context(|| format!("running `archon {shown}`"))?;
+    if !output.status.success() {
+        let error = match refusal(&output.stdout) {
+            Some(refused) => anyhow::Error::new(refused),
+            None => anyhow::anyhow!(
+                "exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        };
+        return Err(error.context(format!("`archon {shown}` failed")));
+    }
+    serde_json::from_slice(&output.stdout).with_context(|| format!("decoding `archon {shown}`"))
+}
+
+/// The `{"error": {"code", "message"}}` envelope a failed `--json` command prints.
+fn refusal(stdout: &[u8]) -> Option<Refused> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        error: Body,
+    }
+    #[derive(serde::Deserialize)]
+    struct Body {
+        code: ErrorCode,
+        message: String,
+    }
+    let Envelope { error } = serde_json::from_slice(stdout).ok()?;
+    Some(Refused {
+        code: error.code,
+        message: error.message,
+    })
 }
 
 pub(super) async fn inventory(state: &State, config: &Config) -> String {

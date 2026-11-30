@@ -14,6 +14,7 @@ const REPORT_EVERY: Duration = Duration::from_secs(5);
 const LOG_TAIL_BYTES: u64 = 8 * 1024;
 const PROGRESS_PREFIX: &str = "AETHER_STARTUP_V1 ";
 const ERROR_PREFIX: &str = "AETHER_STARTUP_ERROR_V1 ";
+const STDERR_NAME: &str = "aetherd-stderr.log";
 
 pub(super) fn start(
     instance: &Instance,
@@ -29,8 +30,7 @@ pub(super) fn start(
         "the daemon gets an absolute socket"
     );
     let log = StartupLog::snapshot(&instance.socket);
-    let diagnostics = tempfile::tempfile_in(&instance.data_dir)
-        .context("opening a private file for aetherd's startup diagnostics")?;
+    let (diagnostics, kept) = stderr_file(&instance.archon_data_dir)?;
     // The detached CLI can time out before its child does. Own the daemon directly.
     let child = instance
         .aether_daemon_command(aether)?
@@ -49,6 +49,29 @@ pub(super) fn start(
         report,
         Instant::now,
     )
+    .with_context(|| format!("aetherd's stderr is kept in {}", kept.display()))
+}
+
+/// aetherd's stderr for its whole life, under a name the operator can read
+/// later. A fresh file replaces the name, so an earlier aetherd keeps its own.
+fn stderr_file(dir: &Path) -> anyhow::Result<(File, PathBuf)> {
+    assert!(dir.is_absolute(), "Archon's data directory is resolved");
+    let path = dir.join(STDERR_NAME);
+    let staged = tempfile::NamedTempFile::new_in(dir).with_context(|| {
+        format!(
+            "opening a private file in {} for aetherd's stderr",
+            dir.display()
+        )
+    })?;
+    let file = staged
+        .persist(&path)
+        .with_context(|| format!("keeping aetherd's stderr at {}", path.display()))?;
+    assert_eq!(
+        file.metadata()?.len(),
+        0,
+        "each start begins a new stderr file"
+    );
+    Ok((file, path))
 }
 
 fn wait_for_start(
@@ -68,7 +91,8 @@ fn wait_for_start(
         "startup evidence is separate from the socket"
     );
     let started = now();
-    let mut report_at = started;
+    // A start that answers within the first interval reports nothing.
+    let mut report_at = started + REPORT_EVERY;
     let mut warned = false;
     let pid = child.id();
     loop {
@@ -96,7 +120,7 @@ fn wait_for_start(
                 }
             };
             let message = report(socket, pid, at.duration_since(started), progress.as_ref());
-            tracing::info!("{message}");
+            tracing::debug!("{message}");
             publish(message);
             report_at = at + REPORT_EVERY;
         }
@@ -134,18 +158,23 @@ fn exited(socket: &Path, pid: u32, status: ExitStatus, failure: &str) -> anyhow:
     )
 }
 
+/// aetherd's own failure record first, then what it wrote to stderr.
 fn startup_failure(pid: u32, log: &StartupLog, diagnostics: &mut File) -> String {
+    let record = match log.records() {
+        Ok(records) => record_for::<Failure>(&records, ERROR_PREFIX, |record| record.pid == pid)
+            .map(|record| record.error),
+        Err(error) => Some(format!("reading {}: {error}", log.path.display())),
+    };
     let stderr = match read_tail(diagnostics) {
-        Ok(text) if !text.trim().is_empty() => return text.trim().to_owned(),
-        Ok(_) => "the daemon wrote nothing to stderr".to_owned(),
-        Err(error) => format!("reading the daemon's stderr: {error}"),
+        Ok(text) if text.trim().is_empty() => None,
+        Ok(text) => Some(text.trim().to_owned()),
+        Err(error) => Some(format!("reading the daemon's stderr: {error}")),
     };
-    let records = match log.records() {
-        Ok(records) => records,
-        Err(error) => return format!("{stderr}; reading {}: {error}", log.path.display()),
-    };
-    record_for::<Failure>(&records, ERROR_PREFIX, |record| record.pid == pid)
-        .map_or(stderr, |record| record.error)
+    match (record, stderr) {
+        (Some(record), Some(stderr)) => format!("{record}; stderr: {stderr}"),
+        (Some(only), None) | (None, Some(only)) => only,
+        (None, None) => "the daemon wrote nothing to stderr".to_owned(),
+    }
 }
 
 #[derive(Deserialize)]

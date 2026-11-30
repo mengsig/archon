@@ -12,6 +12,8 @@ use crate::error::ArchonError;
 pub const DEFAULT_DRAIN_SECS: u64 = 30 * 60;
 /// The longest wait an upgrade accepts.
 pub const MAX_DRAIN_SECS: u64 = 24 * 60 * 60;
+/// The daemon a detached relaunch helper is waiting to replace.
+pub const RELAUNCH_PREVIOUS_PID: &str = "ARCHON_RELAUNCH_PREVIOUS_PID";
 /// Longest version an upgrade accepts, e.g. `v1.2.3-rc.1`.
 const MAX_VERSION_CHARS: usize = 40;
 

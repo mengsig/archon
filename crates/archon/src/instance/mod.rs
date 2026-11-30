@@ -106,11 +106,23 @@ impl Instance {
     {
         let mut command = Command::new(aether);
         command.args(args);
+        self.configure_aether(&mut command);
+        command
+    }
+
+    /// Start Aether independently of the agent, if any, that asked for it.
+    pub fn aether_daemon_command(&self, aether: &Path) -> anyhow::Result<Command> {
+        let mut command = archon_core::daemon_env::detached_command(aether)
+            .context("preparing an independent launch for Archon's aetherd")?;
+        self.configure_aether(&mut command);
+        Ok(command)
+    }
+
+    fn configure_aether(&self, command: &mut Command) {
         for (name, value) in self.env() {
             command.env(name, value);
         }
         command.env(MANAGED_BY_VAR, MANAGED_BY);
-        command
     }
 }
 

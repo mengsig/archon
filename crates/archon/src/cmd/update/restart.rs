@@ -20,6 +20,7 @@ use archon_core::protocol::{ErrorCode, OrchestratorInfo, Reply, Request};
 use super::interrupt::Interrupt;
 use super::tools;
 use super::version::Version;
+use crate::cmd::daemon::{request_upgrade, transition};
 use crate::cmd::doctor::find_program;
 use crate::connect::{connect_existing, connect_running, unexpected};
 use crate::instance::AETHER_PROGRAM;
@@ -193,7 +194,22 @@ pub(super) enum Seen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Running {
     pub pid: u32,
-    pub version: String,
+    /// Unknown when the daemon refused the handshake.
+    pub version: Option<String>,
+}
+
+impl Running {
+    pub(super) fn is_version(&self, version: &str) -> bool {
+        self.version
+            .as_deref()
+            .is_some_and(|running| bare_version(running) == bare_version(version))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Restart {
+    Accepted,
+    Listening,
 }
 
 /// The effect of `aether update`.
@@ -207,7 +223,7 @@ pub(super) struct AetherUpdate {
 pub(super) trait Steps {
     async fn update_aether(&self) -> anyhow::Result<AetherUpdate>;
     async fn running_archond(&self) -> anyhow::Result<Option<Running>>;
-    async fn request_restart(&self, plan: &Plan) -> anyhow::Result<()>;
+    async fn request_restart(&self, plan: &Plan, old: &Running) -> anyhow::Result<Restart>;
     async fn observe(&self, old_pid: u32) -> Seen;
     async fn refresh_mcp(&self) -> anyhow::Result<()>;
     /// The Archon version that created the orchestrator generation now
@@ -284,7 +300,7 @@ pub(super) async fn apply(
             .push("archond is not running; nothing to restart.".to_owned());
         return Ok(outcome);
     };
-    let current = bare_version(&old.version) == bare_version(&plan.installed);
+    let current = old.is_version(&plan.installed);
     let switched = match plan.archon_changed || !current {
         true => switch_archond(steps, plan, &old, &mut outcome, progress).await?,
         false => {
@@ -337,7 +353,10 @@ async fn switch_archond(
     if let Some(older) = &older {
         detail.push_str(&format!(
             "; archond {} waits up to {}s for them first, then restarts anyway",
-            old.version, older.drain_secs
+            old.version
+                .as_deref()
+                .expect("the older build reported a version"),
+            older.drain_secs
         ));
     }
     let plan = older.as_ref().unwrap_or(plan);
@@ -361,7 +380,7 @@ fn for_older_archond(plan: &Plan, old: &Running) -> Option<Plan> {
     let first: Version = AGENTS_OUT_OF_DRAIN_SINCE
         .parse()
         .expect("a release version");
-    let version = bare_version(&old.version).parse::<Version>();
+    let version = bare_version(old.version.as_deref()?).parse::<Version>();
     if version.is_ok_and(|version| version >= first) {
         return None;
     }
@@ -497,10 +516,10 @@ async fn ask_restart(
     plan: &Plan,
     old: &Running,
     deadline: tokio::time::Instant,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Restart> {
     assert!(old.pid > 0, "a running archond has a pid");
     let limit = deadline.saturating_duration_since(tokio::time::Instant::now());
-    tokio::time::timeout_at(deadline, steps.request_restart(plan))
+    tokio::time::timeout_at(deadline, steps.request_restart(plan, old))
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("archond did not answer the request")))
         .with_context(|| {
@@ -524,7 +543,9 @@ async fn restart(
 ) -> anyhow::Result<Switched> {
     assert!(limit >= POLL, "the wait allows a poll");
     let deadline = tokio::time::Instant::now() + limit;
-    ask_restart(steps, plan, old, deadline).await?;
+    if ask_restart(steps, plan, old, deadline).await? == Restart::Listening {
+        return Ok(Switched::Now);
+    }
     // Accepted: from here archond restarts whether or not this one waits for it.
     progress.mark(Phase::RestartingArchond);
     let polls = limit.as_secs() / POLL.as_secs();
@@ -646,16 +667,28 @@ impl Steps for Live {
     }
 
     async fn running_archond(&self) -> anyhow::Result<Option<Running>> {
-        Ok(connect_existing().await?.map(|client| {
-            let welcome = client.welcome();
-            Running {
-                pid: welcome.pid,
-                version: welcome.daemon_version.clone(),
-            }
-        }))
+        Ok(match transition::connect().await? {
+            transition::Connection::Ready(client) => Some(Running {
+                pid: client.welcome().pid,
+                version: Some(client.welcome().daemon_version.clone()),
+            }),
+            transition::Connection::Mismatch(mismatch) => Some(Running {
+                pid: mismatch.pid()?,
+                version: None,
+            }),
+            transition::Connection::Down => None,
+        })
     }
 
-    async fn request_restart(&self, plan: &Plan) -> anyhow::Result<()> {
+    async fn request_restart(&self, plan: &Plan, old: &Running) -> anyhow::Result<Restart> {
+        let client = match transition::connect().await? {
+            transition::Connection::Ready(client) if client.welcome().pid == old.pid => client,
+            transition::Connection::Mismatch(mismatch) if mismatch.pid()? == old.pid => {
+                transition::restart(mismatch, &self.archon).await?;
+                return Ok(Restart::Listening);
+            }
+            _ => anyhow::bail!("archond changed while preparing the update restart"),
+        };
         // Aether and the stage agents in it keep running for the next archond.
         let request = UpgradeRequest {
             archon: None,
@@ -664,13 +697,8 @@ impl Steps for Live {
             requeue: plan.requeue,
             keep_aether: true,
         };
-        request.check()?;
-        let client = connect_running().await?;
-        match client.call(Request::Upgrade(request)).await? {
-            Ok(Reply::UpgradeStarted { .. }) => Ok(()),
-            Ok(other) => Err(unexpected(&other, "upgrade_started")),
-            Err(refusal) => Err(archon_client::refusal_error(refusal).into()),
-        }
+        request_upgrade(&client, request).await?;
+        Ok(Restart::Accepted)
     }
 
     async fn observe(&self, old_pid: u32) -> Seen {

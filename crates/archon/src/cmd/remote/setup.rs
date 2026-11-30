@@ -80,8 +80,6 @@ impl Steps {
 struct Mounted {
     origin: String,
     target: String,
-    /// archond runs without the mount config.toml now names.
-    restart_owed: bool,
 }
 
 pub(crate) async fn setup(args: RemoteSetupArgs, json: bool) -> anyhow::Result<ExitCode> {
@@ -95,22 +93,15 @@ pub(crate) async fn setup(args: RemoteSetupArgs, json: bool) -> anyhow::Result<E
         "Start archond",
         "Aether's listener forwards to archond, so it must run; nothing else changes here.",
     );
-    let client = connect_or_start().await?;
+    let mut client = connect_or_start().await?;
     let was_enabled = remote_view(&client, Request::RemoteStatus).await?.enabled;
     let config = Config::load_default()?;
     let aether_mode = config.aether.mode;
-    let mounted = match bring_up(&client, &args, config, &mut steps).await {
+    let mounted = match bring_up(&mut client, &args, config, &mut steps).await {
         Ok(mounted) => mounted,
         Err(error) if was_enabled => return Err(error),
         Err(error) => return Err(switch_back_off(&client, error).await),
     };
-    if mounted.restart_owed {
-        bail!(
-            "archond reads [remote] mounted_at and trusted_origins only when it starts. \
-             Restart it with `archon daemon restart` (running work survives), then run \
-             `archon remote setup` again to check the address and pair"
-        );
-    }
     let remote = remote_view(&client, Request::RemoteStatus).await?;
     let pairing = match args.no_pair {
         true => None,
@@ -155,11 +146,12 @@ async fn set_up_archon(steps: &mut Steps) -> anyhow::Result<()> {
 /// Every step after archond runs; the caller switches archond's listener
 /// back off when one fails and it was off before.
 async fn bring_up(
-    client: &ArchonClient,
+    client: &mut ArchonClient,
     args: &RemoteSetupArgs,
     config: Config,
     steps: &mut Steps,
 ) -> anyhow::Result<Mounted> {
+    let dynamic_port = config.remote.socket_address()?.port() == 0;
     steps.begin(
         "Check Aether and Tailscale",
         "Archon's phone app is served through Aether's mount. Nothing is opened, published \
@@ -187,17 +179,43 @@ async fn bring_up(
         "Aether forwards /archon to archond, which then answers only Aether's origins.",
     );
     withdraw_public_origins(client, steps).await?;
-    aether.ensure_mount(&mounts, &target, steps).await?;
     let trusted = trusted_origins(&public, &origin)?;
-    let restart_owed = restart_owed(client, &trusted, steps).await?;
-    if !restart_owed {
-        verify(&origin, steps).await?;
+    let live = remote_view(client, Request::RemoteStatus).await?;
+    let restart_owed = !serves_mount(&live, &trusted);
+    anyhow::ensure!(
+        !restart_owed || !dynamic_port,
+        "Aether's mount needs a stable target across the restart. Set [remote] address to a fixed loopback port"
+    );
+    aether.ensure_mount(&mounts, &target, steps).await?;
+    write_mount_config(&trusted, steps)?;
+    if restart_owed {
+        reload_mount(client, &target, &trusted, steps).await?;
     }
-    Ok(Mounted {
-        origin,
-        target,
-        restart_owed,
-    })
+    verify(&origin, steps).await?;
+    Ok(Mounted { origin, target })
+}
+
+async fn reload_mount(
+    client: &mut ArchonClient,
+    target: &str,
+    trusted: &[String],
+    steps: &mut Steps,
+) -> anyhow::Result<()> {
+    steps.begin(
+        "Restart archond",
+        "Load the mount and trusted origins while Aether and its stage agents keep running.",
+    );
+    *client = super::super::daemon::restart_and_connect(client).await?;
+    anyhow::ensure!(
+        serves_mount(&remote_view(client, Request::RemoteStatus).await?, trusted),
+        "archond did not load the mount and trusted origins"
+    );
+    anyhow::ensure!(
+        enable(client, steps).await? == target,
+        "archond's listener moved during restart; check Aether's mount target"
+    );
+    steps.changed("archond restarted.");
+    Ok(())
 }
 
 /// Switch archond's listener on and return the loopback address Aether
@@ -274,13 +292,7 @@ fn trusted_origins(public: &[String], published: &str) -> anyhow::Result<Vec<Str
     Ok(trusted)
 }
 
-/// Write the mount into config.toml; whether the running archond still
-/// serves without it, so a restart is owed.
-async fn restart_owed(
-    client: &ArchonClient,
-    trusted: &[String],
-    steps: &mut Steps,
-) -> anyhow::Result<bool> {
+fn write_mount_config(trusted: &[String], steps: &mut Steps) -> anyhow::Result<()> {
     let path = archon_core::paths::config_dir().join(CONFIG_FILE_NAME);
     if super::setup_config::ensure_mounted(&path, PREFIX, trusted)? {
         steps.changed(&format!(
@@ -290,9 +302,11 @@ async fn restart_owed(
     } else {
         steps.note(&format!("{} already names the mount.", path.display()));
     }
-    let live = remote_view(client, Request::RemoteStatus).await?;
-    let serving = live.mounted_at.as_deref() == Some(PREFIX) && live.trusted_origins == trusted;
-    Ok(!serving)
+    Ok(())
+}
+
+fn serves_mount(live: &RemoteView, trusted: &[String]) -> bool {
+    live.mounted_at.as_deref() == Some(PREFIX) && live.trusted_origins == trusted
 }
 
 /// A failed step leaves archond's listener as this run found it: off, so
@@ -481,7 +495,7 @@ async fn pair(
     let mounted = format!("{origin}{PREFIX}/pair");
     anyhow::ensure!(
         code.urls.contains(&mounted),
-        "archond offers no pairing at {mounted}; restart it with `archon daemon restart`"
+        "archond offers no pairing at {mounted}; check its remote configuration"
     );
     if !steps.json {
         println!("\n{}", pairing_text(&code, origin)?);

@@ -131,6 +131,14 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+struct StopReplacement<'a>(&'a Env);
+
+impl Drop for StopReplacement<'_> {
+    fn drop(&mut self) {
+        self.0.run(&["daemon", "stop", "--keep-aether"]);
+    }
+}
+
 #[test]
 fn the_listener_is_off_until_enabled_and_comes_back_after_a_restart() {
     let env = Env::with_config(&config_on(0));
@@ -195,12 +203,13 @@ fn setup_mounts_archon_on_aether_as_the_one_origin_and_a_rerun_changes_nothing()
         r#"{{"Web":{{"localhost:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{archond_port}"}}}}}}}}}}"#
     );
     std::fs::write(tools.join("serve.json"), direct).unwrap();
-    let first = wizard(&env, &tools, &["remote", "setup", "--yes"]);
-    assert!(!first.status.success(), "{first:?}");
-    assert!(
-        stderr(&first).contains("archon daemon restart"),
-        "{first:?}"
-    );
+    let _stop_replacement = StopReplacement(&env);
+    let first = json(&wizard(
+        &env,
+        &tools,
+        &["--json", "remote", "setup", "--yes"],
+    ));
+    common::wait_for_exit(daemon);
     let config = std::fs::read_to_string(env.path("config/config.toml")).unwrap();
     assert!(
         config.contains("mounted_at = \"/archon\"\ntrusted_origins = [\"https://localhost\"]"),
@@ -219,30 +228,17 @@ fn setup_mounts_archon_on_aether_as_the_one_origin_and_a_rerun_changes_nothing()
         !made.contains("tailscale funnel"),
         "Funnel is never touched: {made}"
     );
-    stop_daemon(&env, daemon);
-    let daemon = start_daemon(&env);
-    let second = json(&wizard(
-        &env,
-        &tools,
-        &["--json", "remote", "setup", "--yes"],
-    ));
-    assert_eq!(second["origin"], ORIGIN, "{second}");
+    assert_eq!(first["origin"], ORIGIN, "{first}");
+    assert_eq!(first["changed"], true, "{first}");
+    assert_eq!(first["remote"]["mounted_at"], "/archon", "{first}");
     assert_eq!(
-        second["changed"], false,
-        "the restart was all that was owed: {second}"
-    );
-    assert_eq!(second["remote"]["mounted_at"], "/archon", "{second}");
-    assert_eq!(
-        second["remote"]["trusted_origins"],
+        first["remote"]["trusted_origins"],
         serde_json::json!([ORIGIN])
     );
-    assert_eq!(second["remote"]["public_origins"], serde_json::json!([]));
-    assert_eq!(
-        second["pairing"]["urls"][0],
-        "https://localhost/archon/pair"
-    );
+    assert_eq!(first["remote"]["public_origins"], serde_json::json!([]));
+    assert_eq!(first["pairing"]["urls"][0], "https://localhost/archon/pair");
     assert!(calls(&tools).contains("curl -fsS --max-time 45 https://localhost/archon/api/health"));
-    browser_reaches_both_daemons(&env, aether, archond_port, &second);
+    browser_reaches_both_daemons(&env, aether, archond_port, &first);
     std::fs::remove_file(tools.join("calls")).unwrap();
     let config_before = std::fs::read_to_string(env.path("config/config.toml")).unwrap();
     let again = wizard(&env, &tools, &["remote", "setup", "--no-pair"]);
@@ -258,7 +254,6 @@ fn setup_mounts_archon_on_aether_as_the_one_origin_and_a_rerun_changes_nothing()
     }
     let config_after = std::fs::read_to_string(env.path("config/config.toml")).unwrap();
     assert_eq!(config_before, config_after);
-    stop_daemon(&env, daemon);
 }
 
 /// A browser on the Aether origin pairs with Aether and, through the

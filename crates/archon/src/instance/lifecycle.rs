@@ -247,8 +247,14 @@ fn run_aether(instance: &Instance, aether: &Path, verb: &str) -> anyhow::Result<
         instance.data_dir.is_dir(),
         "the data directory exists first"
     );
-    let output = instance
-        .aether_command(aether, [verb])
+    let mut command = if verb == "daemon" {
+        let mut command = instance.aether_daemon_command(aether)?;
+        command.arg(verb);
+        command
+    } else {
+        instance.aether_command(aether, [verb])
+    };
+    let output = command
         .current_dir(&instance.data_dir)
         .stdin(Stdio::null())
         .output()

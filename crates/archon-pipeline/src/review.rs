@@ -150,22 +150,23 @@ or end the summary with a line `VERDICT: PASS` or `VERDICT: FAIL` beside lines \
 `head: <commit>` and `base: <commit>`; the verdict is one of those two words, and a fail always fails, \
 so a review whose findings are all follow-ups or advice is a pass";
 
-/// The review rounds before a reviewer's read: whether an earlier stage attempt
-/// handed findings on, and the heads that reviewers before it failed.
+/// The review rounds before a reviewer's read: whether it was delegated after
+/// a fail was read (or an earlier attempt handed findings on), and the heads
+/// that reviewers created before it failed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PriorRounds {
-    pub handed_on: bool,
+    pub after_a_fail: bool,
     pub failed_heads: BTreeSet<String>,
 }
 
 impl PriorRounds {
-    /// Whether a read of `head` comes after an earlier round: findings were
-    /// handed on, or a fail read another head. A parallel read of one head is one round.
+    /// Whether a read of `head` comes after an earlier round: it was delegated
+    /// after a fail was read, or a fail read another head. Parallel reads are one round.
     pub fn precede(&self, head: &str) -> bool {
         assert!(!head.is_empty(), "a verdict names its head");
         let other =
             |failed: &String| !failed.starts_with(head) && !head.starts_with(failed.as_str());
-        let later = self.handed_on || self.failed_heads.iter().any(other);
+        let later = self.after_a_fail || self.failed_heads.iter().any(other);
         assert!(
             self.failed_heads.iter().all(|h| !h.is_empty()),
             "each fail names its head"
@@ -185,16 +186,13 @@ impl Verdict {
     /// fail always fails, whatever findings it lists, unless it is a
     /// re-review whose only blockers are new test gaps.
     /// `earlier` holds the finding IDs Archon recorded for other reviewers.
-    /// Any `earlier` ID is read as handed on from an earlier round.
+    /// It reads a first round, where only answering an `earlier` ID makes a re-review.
     pub fn read_result(
         summary: &str,
         structured: Option<&Value>,
         earlier: &BTreeSet<String>,
     ) -> Result<Self, String> {
-        let rounds = PriorRounds {
-            handed_on: !earlier.is_empty(),
-            failed_heads: BTreeSet::new(),
-        };
+        let rounds = PriorRounds::default();
         Self::read_result_settling(summary, structured, (earlier, &rounds), &BTreeSet::new())
     }
 
@@ -216,13 +214,9 @@ impl Verdict {
             .into_iter()
             .flatten()
             .any(|data| answers_earlier(data, earlier));
-        let follow_up = |finding: &Value| re_review && is_new_test_gap(finding);
-        let (mut reclassified, mut reclassified_json) = (structured.cloned(), json.clone());
-        if re_review {
-            for data in [reclassified.as_mut(), reclassified_json.as_mut()] {
-                data.into_iter().for_each(demote_new_test_gaps);
-            }
-        }
+        let (later, reclassified, reclassified_json) =
+            Self::as_read_after(summary, (structured, json.clone()), (re_review, rounds));
+        let follow_up = |finding: &Value| later && is_new_test_gap(finding);
         let read = Self::read_stated(summary, reclassified.as_ref(), reclassified_json.clone())?;
         if read.pass {
             let mentions = match structured.is_some_and(|data| settles_every(data, open)) {
@@ -237,20 +231,45 @@ impl Verdict {
             return Ok(read);
         }
         // After an earlier round, a fail blocks on an open finding or a concrete new failure.
-        let later = re_review || rounds.precede(&read.head);
         let stated = [reclassified.as_ref(), reclassified_json.as_ref()];
         let mut vague = stated.into_iter().flatten().filter(|_| later);
         if let Some(finding) = vague.find_map(|data| vague_new_blocker(data, earlier)) {
             return Err(format!("{VAGUE_BLOCKER_REFUSAL}: {finding}"));
         }
         let blocked = Said::findings_dispute(summary, reclassified.as_ref(), &follow_up);
-        if !re_review || blocked || read.blocking != Some(0) {
+        if !later || blocked || read.blocking != Some(0) {
             return Ok(read);
         }
         // The same findings as stated: any blocker among them was a new test gap.
         let stated = Self::read_stated(summary, structured, json)?;
         assert_eq!(stated.findings, read.findings, "both reads judge one list");
         Ok(read.passed_beside_new_test_gaps(stated.blocking.unwrap_or(0)))
+    }
+
+    /// Whether a read comes after an earlier review round (`re_review`, or after
+    /// `rounds`), and its `structured` and summary `json` as read then: new test gaps follow up.
+    fn as_read_after(
+        summary: &str,
+        (structured, json): (Option<&Value>, Option<Value>),
+        (re_review, rounds): (bool, &PriorRounds),
+    ) -> (bool, Option<Value>, Option<Value>) {
+        let (mut demoted, mut demoted_json) = (structured.cloned(), json.clone());
+        for data in [demoted.as_mut(), demoted_json.as_mut()] {
+            data.into_iter().for_each(demote_new_test_gaps);
+        }
+        // Only the demoted read names the head of a pass beside a blocking new test gap.
+        let head = Self::read_stated(summary, demoted.as_ref(), demoted_json.clone());
+        let later = re_review || head.is_ok_and(|read| rounds.precede(&read.head));
+        assert!(later || !re_review, "a re-review is a later read");
+        if later {
+            return (true, demoted, demoted_json);
+        }
+        assert_eq!(
+            demoted.is_some(),
+            structured.is_some(),
+            "demoting keeps the verdict"
+        );
+        (false, structured.cloned(), json)
     }
 
     /// A re-review reads a test gap it finds anew as a follow-up, so a fail
@@ -1914,17 +1933,47 @@ mod tests {
         }
     }
 
-    /// A review after Archon recorded findings is a later one even when it
-    /// answers none of them: its vague new blocker is refused all the same.
+    /// A review delegated after a fail was read is a later one even when it
+    /// answers no earlier ID: its vague new blocker is refused all the same.
     #[test]
     fn a_later_review_that_answers_no_earlier_id_still_needs_a_scenario() {
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [
             {"title": "Consider the error path", "blocking": true, "id": "mine:1"}
         ]});
-        let refused = Verdict::read_result("", Some(&data), &earlier()).unwrap_err();
+        let after_a_fail = PriorRounds {
+            after_a_fail: true,
+            failed_heads: [HEAD.to_owned()].into(),
+        };
+        let read = |rounds: &PriorRounds| {
+            Verdict::read_result_settling("", Some(&data), (&earlier(), rounds), &BTreeSet::new())
+        };
+        let refused = read(&after_a_fail).unwrap_err();
         assert!(refused.starts_with(VAGUE_BLOCKER_REFUSAL), "{refused}");
-        let read = first_read("", Some(&data)).unwrap();
-        assert_eq!(read.blocking, Some(1), "a first review needs no scenario");
+        let first = read(&PriorRounds::default()).unwrap();
+        assert_eq!(first.blocking, Some(1), "a first review needs no scenario");
+    }
+
+    /// A later read's new test gap follows up whether or not it answers an
+    /// earlier ID, so leaving the IDs out makes a later round no stricter.
+    #[test]
+    fn a_later_read_that_answers_no_earlier_id_follows_up_its_new_test_gaps() {
+        let data = json!({"verdict": "fail", "head": HEAD, "findings": [
+            {"title": "No test for the timeout", "blocking": true, "category": "test-gap"}
+        ]});
+        let after_a_fail = PriorRounds {
+            after_a_fail: true,
+            failed_heads: BTreeSet::new(),
+        };
+        let read = |rounds: &PriorRounds| {
+            Verdict::read_result_settling("", Some(&data), (&earlier(), rounds), &BTreeSet::new())
+        };
+        let later = read(&after_a_fail).unwrap();
+        assert!(later.pass && later.blocking == Some(0), "{later:?}");
+        let first = read(&PriorRounds::default()).unwrap();
+        assert!(
+            !first.pass && first.blocking == Some(1),
+            "a first read's gap blocks"
+        );
     }
 
     /// Parallel reads of one head are one round: a fail recorded on that head
@@ -1935,7 +1984,7 @@ mod tests {
             {"title": "Drops the tail", "blocking": true}
         ]});
         let peer = PriorRounds {
-            handed_on: false,
+            after_a_fail: false,
             failed_heads: [HEAD[..8].to_owned()].into(),
         };
         let read = |rounds: &PriorRounds| {
@@ -1943,7 +1992,7 @@ mod tests {
         };
         assert_eq!(read(&peer).unwrap().blocking, Some(1), "one round");
         let fixed = PriorRounds {
-            handed_on: false,
+            after_a_fail: false,
             failed_heads: ["0123456789abcdef".to_owned()].into(),
         };
         assert!(fixed.precede(HEAD) && !peer.precede(HEAD));

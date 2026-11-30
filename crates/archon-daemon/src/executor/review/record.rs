@@ -28,11 +28,17 @@ pub(super) struct Report {
     pub finding_count: Option<usize>,
     pub findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
+    /// How many children the lead had when it was read: a reviewer created
+    /// later was delegated after it. `None` in a tally an earlier archond kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<usize>,
 }
 
 impl Report {
-    pub fn new(child: &Descendant, verdict: &Verdict) -> Self {
+    /// `child`'s `verdict`, read when its lead had `seen` children.
+    pub fn new(child: &Descendant, verdict: &Verdict, seen: usize) -> Self {
         assert!(!verdict.head.is_empty(), "a verdict identifies its head");
+        assert!(seen > 0, "the child is among those its lead had");
         assert_eq!(verdict.findings.unwrap_or(0), verdict.listed_findings.len());
         Self {
             agent: child.agent.to_string(),
@@ -43,6 +49,7 @@ impl Report {
             finding_count: verdict.findings,
             findings: verdict.listed_findings.clone(),
             resolved_findings: verdict.resolved_findings.clone(),
+            seen: Some(seen),
         }
     }
 
@@ -112,6 +119,8 @@ impl Report {
             finding_count: listed.as_ref().map(Vec::len),
             findings: listed.unwrap_or_default(),
             resolved_findings: ReviewFinding::resolved(field("resolved_findings")),
+            // A review stage is no child of a lead.
+            seen: None,
         })
     }
 }
@@ -123,8 +132,17 @@ impl Report {
 pub(super) struct RecordedIds {
     handed_on: BTreeSet<String>,
     reported: Vec<(String, Vec<String>)>,
-    failed_heads: BTreeMap<String, String>,
+    fails: Vec<ReadFail>,
     created: BTreeMap<String, usize>,
+}
+
+/// A recorded fail: its reviewer, the head it read, and how many children its
+/// lead had when it was read.
+#[derive(Debug, Clone)]
+struct ReadFail {
+    agent: String,
+    head: String,
+    seen: Option<usize>,
 }
 
 impl RecordedIds {
@@ -166,7 +184,7 @@ impl RecordedIds {
             return Ok(Self {
                 handed_on: handed_on.collect(),
                 reported: Vec::new(),
-                failed_heads: BTreeMap::new(),
+                fails: Vec::new(),
                 created,
             });
         }
@@ -177,13 +195,16 @@ impl RecordedIds {
             .collect();
         assert_eq!(reported.len(), reports.len(), "one review per report");
         let failed = reports.iter().filter(|r| r.pass == Some(false));
-        let failed_heads = failed
-            .filter_map(|r| Some((r.agent.clone(), r.head.clone()?)))
+        let fails = failed
+            .filter_map(|r| {
+                let (agent, head, seen) = (r.agent.clone(), r.head.clone()?, r.seen);
+                Some(ReadFail { agent, head, seen })
+            })
             .collect();
         Ok(Self {
             handed_on: prior.iter().map(|f| f.id.clone()).collect(),
             reported,
-            failed_heads,
+            fails,
             created,
         })
     }
@@ -219,19 +240,28 @@ impl RecordedIds {
             .collect()
     }
 
-    /// The rounds before `agent`'s read: whether an earlier attempt handed
-    /// findings on, and the heads that reviewers created before it failed.
+    /// The rounds before `agent`'s read: whether it was delegated after a fail
+    /// was read or findings were handed on, and the heads earlier reviewers failed.
     pub fn rounds_before(&self, agent: &str) -> PriorRounds {
         assert!(!agent.is_empty(), "a reviewer's agent id");
-        let failed_heads: BTreeSet<String> = self
-            .failed_heads
+        let before: Vec<&ReadFail> = self
+            .fails
             .iter()
-            .filter(|(by, _)| self.precedes(by, agent) == Some(true))
-            .map(|(_, head)| head.clone())
+            .filter(|fail| self.precedes(&fail.agent, agent) == Some(true))
             .collect();
-        assert!(failed_heads.len() <= self.failed_heads.len());
+        let own = self.created.get(agent);
+        // A fail read when its lead had `seen` children came before the `seen`-th.
+        let read_first =
+            |fail: &&ReadFail| fail.seen.zip(own).is_some_and(|(seen, own)| *own >= seen);
+        let after_a_fail = !self.handed_on.is_empty() || before.iter().any(read_first);
+        let failed_heads: BTreeSet<String> = before.iter().map(|f| f.head.clone()).collect();
+        assert!(failed_heads.len() <= self.fails.len());
+        assert!(
+            failed_heads.iter().all(|head| !head.is_empty()),
+            "a fail names its head"
+        );
         PriorRounds {
-            handed_on: !self.handed_on.is_empty(),
+            after_a_fail,
             failed_heads,
         }
     }
@@ -593,7 +623,7 @@ mod tests {
                 .iter()
                 .map(|&(by, n)| (by.to_owned(), ids(by, n)))
                 .collect(),
-            failed_heads: BTreeMap::new(),
+            fails: Vec::new(),
             created: created
                 .iter()
                 .enumerate()
@@ -623,18 +653,28 @@ mod tests {
         assert!(RecordedIds::default().for_reviewer("agt_first").is_empty());
     }
 
-    /// Only fails by reviewers created before a read are rounds before it, and
-    /// findings handed on from an earlier attempt always are.
+    /// A reviewer delegated after a fail was read comes after it, whatever
+    /// head it reads; one created before that read is its parallel peer.
     #[test]
-    fn the_rounds_before_a_read_are_its_predecessors_fails() {
-        let mut ids = recorded(&[], &[("agt_first", 1)], &["agt_first", "agt_second"]);
-        ids.failed_heads
-            .insert("agt_first".into(), "abcdef1".into());
-        let before = ids.rounds_before("agt_second");
-        assert_eq!(before.failed_heads, BTreeSet::from(["abcdef1".to_owned()]));
-        assert!(!before.handed_on && before.precede("1234567") && !before.precede("abcdef1234"));
+    fn the_rounds_before_a_read_are_the_fails_read_before_it_was_delegated() {
+        let created = ["agt_first", "agt_peer", "agt_next"];
+        let mut ids = recorded(&[], &[("agt_first", 1)], &created);
+        let (agent, head) = ("agt_first".to_owned(), "abcdef1".to_owned());
+        ids.fails.push(ReadFail {
+            agent,
+            head,
+            seen: Some(2),
+        });
+        let peer = ids.rounds_before("agt_peer");
+        assert_eq!(peer.failed_heads, BTreeSet::from(["abcdef1".to_owned()]));
+        assert!(!peer.after_a_fail && !peer.precede("abcdef1234") && peer.precede("1234567"));
+        let next = ids.rounds_before("agt_next");
         assert!(
-            ids.rounds_before("agt_first").failed_heads.is_empty(),
+            next.after_a_fail && next.precede("abcdef1234"),
+            "same head, later round"
+        );
+        assert!(
+            !ids.rounds_before("agt_first").precede("abcdef1"),
             "not its own fail"
         );
         let handed = recorded(&["agt_prior:1"], &[], &["agt_first"]);

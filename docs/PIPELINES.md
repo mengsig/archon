@@ -1467,11 +1467,12 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   round's open findings by ID and reviews the new delta. A delta reviewer
   fails only on a defect in the commits it reads, or an open finding left
   unfixed: a new finding in code a pass already read is `"blocking": false`.
-  A re-review, which answers an ID Archon recorded for an earlier review,
-  reads a missing or weak test it finds anew, marked `"category": "test-gap"`,
-  as a follow-up, so fix rounds converge; defects still block. After a
-  fail recorded on an earlier head (parallel reads of one head are one
-  round), a fail whose blockers are all new, none a test gap and
+  A later read (a re-review, which answers an ID Archon recorded for an
+  earlier review, or any reviewer delegated after a fail was read) reads a
+  missing or weak test it finds anew, marked `"category": "test-gap"`,
+  as a follow-up, so fix rounds converge; defects still block. In a later
+  read (parallel reads delegated before a fail was read are one round), a
+  fail whose blockers are all new, none a test gap and
   none with a `failure_scenario` (the input and the wrong result or
   crash) is refused and counts for no round; one blocker that stands
   keeps the whole fail. A reviewer whose tools cannot run returns

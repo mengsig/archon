@@ -37,17 +37,22 @@ fn named_model(h: &Harness) -> String {
 /// A reviewer of `lead`'s on `model` whose task failed on the sandbox, as the pump reads it.
 async fn failed_reviewer(h: &Harness, lead: &AetherAgentId, model: &str) -> AetherAgentId {
     let reviewer = h.backend.delegate(lead, model);
+    fails(h, lead, &reviewer).await;
+    reviewer
+}
+
+/// `reviewer`, delegated already, failed its task on the sandbox, as the pump reads it.
+async fn fails(h: &Harness, lead: &AetherAgentId, reviewer: &AetherAgentId) {
     let failed = StageOutcome::Failed {
         error: BWRAP.into(),
         infra: false,
     };
-    h.backend.stop_delegated(&reviewer, failed);
+    h.backend.stop_delegated(reviewer, failed);
     let kind = EventKind::TaskFailed {
         error: BWRAP.into(),
         structured: None,
     };
-    handle(h, &stopped(lead, &reviewer, kind)).await;
-    reviewer
+    handle(h, &stopped(lead, reviewer, kind)).await;
 }
 
 /// The event of `reviewer`, a child of `lead`, whose task ended as `kind`.
@@ -157,6 +162,32 @@ async fn a_readable_verdict_between_failures_keeps_the_replacement() {
     assert!(note.contains(&other), "{note}");
     assert!(note.contains("delegate one new reviewer"), "{note}");
     assert!(!note.contains("Delegate no other reviewer"), "{note}");
+    let replacement = failed_reviewer(&h, &lead, &named).await;
+    let stop = note_on(&h, &lead, &replacement);
+    assert!(
+        stop.contains("Delegate no other reviewer"),
+        "its replacement failed: {stop}"
+    );
+}
+
+/// Parallel reads that cannot run each get one replacement; the first
+/// replacement that cannot run either ends the stage, whatever else is owed.
+#[tokio::test]
+async fn parallel_reads_each_get_one_replacement_and_a_failed_one_stops() {
+    let h = Harness::new().await;
+    let (_, lead) = lead(&h).await;
+    let named = named_model(&h);
+    let peers = [0, 1].map(|_| h.backend.delegate(&lead, &named));
+    for peer in &peers {
+        fails(&h, &lead, peer).await;
+        let note = note_on(&h, &lead, peer);
+        assert!(note.contains("delegate one new reviewer"), "{note}");
+    }
+    let replacement = failed_reviewer(&h, &lead, &named).await;
+    let stop = note_on(&h, &lead, &replacement);
+    assert!(stop.contains("opens `REVIEWER INFRASTRUCTURE:`"), "{stop}");
+    assert!(stop.contains("Delegate no other reviewer"), "{stop}");
+    assert_eq!(h.backend.messages().len(), 3, "one note each");
 }
 
 /// A reviewer the lead cancelled was stopped on purpose: it gets no note.

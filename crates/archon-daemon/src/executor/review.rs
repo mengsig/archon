@@ -2204,6 +2204,7 @@ mod tests {
             finding_count: Some(0),
             findings: Vec::new(),
             resolved_findings: Vec::new(),
+            seen: None,
         };
         let reports = ["agt_r1", "agt_r2", "agt_r3", "agt_gone"].map(|a| report(a, Some(true)));
         let before = |reviewer: &str| -> Vec<String> {

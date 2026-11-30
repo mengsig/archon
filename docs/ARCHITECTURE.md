@@ -2804,23 +2804,27 @@ Fewer fail the run with the reasons. Review rounds count commits with at least
 one blocking fail.
 
 Later rounds converge on what the first reads judged. The whole-change reads
-judge the change's tests once; a re-review, a verdict that answers in
+judge the change's tests once; a later read (a re-review, a verdict that answers in
 `resolved_findings` or `findings[].id` an ID Archon recorded before it (handed
 on by an earlier attempt, or of a reviewer created before this one; never an
-unknown ID or one of its own), that finds a missing or weak test anew marks it `"category": "test-gap"`, and Archon reads it as a follow-up
-whatever its `blocking` mark (`Verdict::read_result`). A re-review fail whose
+unknown ID or one of its own), or any read of a later round as below) that
+finds a missing or weak test anew marks it `"category": "test-gap"`, and Archon reads it as a follow-up
+whatever its `blocking` mark (`Verdict::read_result_settling`). A later fail whose
 only blockers were such gaps reads as a pass with them as follow-ups, so a fix
 round no longer starts another because each reviewer finds one more test to
 ask for. A defect, in the change or in the fix, blocks as before, and so does
 an earlier ID still open or a gap the first whole reads listed. In a later
-round (a re-review; a read after findings an earlier attempt handed on; or a
-read after a reviewer created before it failed another head, whether or not
-it answers that fail's IDs), a fail whose
+round (a re-review; a read after findings an earlier attempt handed on; a
+reviewer delegated after a fail was read, whatever head it reads; or a read
+after a reviewer created before it failed another head), whether or not it
+answers that fail's IDs, a fail whose
 blockers are all new, none a test gap, and none states a `failure_scenario`
 (the input and the wrong result or crash) is refused as no verdict and
 counts for no round. A later round thus fails only on an open finding or a
-concrete new failure. Parallel reads of one head are one round: a peer's
-fail of the same head asks no scenario (`PriorRounds`). One blocker that stands keeps the whole fail, vague
+concrete new failure. Each report keeps `seen`, how many children the lead
+had when it was read, so a reviewer created at or past it was delegated after
+that fail; parallel reads, delegated before it was read, are one round
+(`PriorRounds`). A fail an older archond kept without `seen` falls back to the head. One blocker that stands keeps the whole fail, vague
 blockers with it, so no stated defect is lost. Nothing passes by that
 refusal: the lead must replace the reviewer, and the gate reads the
 replacement as before. A delta re-review must confirm each blocking ID before
@@ -2957,10 +2961,12 @@ A reviewer whose task failed (not Aether's cost-budget stop) gave no verdict
 either and is read the same way. Its lead gets a distinct note, recorded
 under `review_unable:<stage run>`: replace that reviewer on one of the other
 reviewer models its contract names (the issuing spawn's `exempt_models`), or
-on the same one when it names no other. Once more reviewers could not run
-than the review owes, so a replacement failed too, the note asks the lead to
-`fail_task` with `REVIEWER INFRASTRUCTURE:`; later ones are left to the gate.
-A readable verdict clears the count, so a later round's failure is replaced. That prefix
+on the same one when it names no other. Aether does not say which reviewer
+replaces which, so a reviewer delegated after a failure was read (each record
+keeps how many children the lead had then) stands for its replacement: if it
+cannot run either, the note asks the lead to `fail_task` with `REVIEWER
+INFRASTRUCTURE:`, and later ones are left to the gate; a readable one closes
+that failure alone. A parallel reviewer delegated before gets its own replacement. That prefix
 ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a
 sandbox. The run is classed `infrastructure`, never `review`. When
 the same result is the ship record (§8.7), the branch head must hold the

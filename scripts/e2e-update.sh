@@ -28,7 +28,9 @@ USAGE
 }
 
 binary() {
-    [ -f "$1" ] && [ -x "$1" ] || die "not an executable: $1"
+    if ! { [ -f "$1" ] && [ -x "$1" ]; }; then
+        die "not an executable: $1"
+    fi
     (CDPATH='' cd -- "$(dirname -- "$1")" && printf '%s/%s\n' "$PWD" "$(basename -- "$1")")
 }
 

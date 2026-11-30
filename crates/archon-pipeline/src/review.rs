@@ -1279,7 +1279,7 @@ mod tests {
             first_read(&held, None).is_err(),
             "prose may take a pass back"
         );
-        let findings = json!({"head": HEAD, "base": "1234567", "findings": [{"title": "nit"}]});
+        let findings = json!({"head": HEAD, "base": "1234567", "findings": [{"title": "nit", "blocking": false}]});
         let read = first_read("Two nits.\nVERDICT: Passed", Some(&findings)).unwrap();
         assert!(read.pass && read.head == HEAD);
         assert_eq!(
@@ -1479,9 +1479,15 @@ mod tests {
             assert!(first_read(&example, Some(&failing)).is_err(), "{example:?}");
         }
         let top = format!("Done.\n~~~JSON\n{pass}\n~~~");
-        assert!(first_read(&top, Some(&failing)).unwrap().pass);
+        let follow_up = json!({"head": HEAD, "findings": [{"title": "nit", "blocking": false}]});
+        assert!(first_read(&top, Some(&follow_up)).unwrap().pass);
+        assert!(
+            first_read(&top, Some(&failing))
+                .unwrap_err()
+                .contains("lists a blocking finding")
+        );
         let unclosed = format!("Done.\n```json\n{pass}");
-        assert!(first_read(&unclosed, Some(&failing)).unwrap().pass);
+        assert!(first_read(&unclosed, Some(&follow_up)).unwrap().pass);
     }
 
     #[test]

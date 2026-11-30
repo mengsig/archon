@@ -508,7 +508,9 @@ gets one repair turn to run it.
 
 Standard review admits one active reviewer and one successor after a fix.
 Give the successor the open finding IDs and the fix delta. A reviewer checks
-its verdict before completing and reports open blockers with a fail. A pass
+its verdict before completing and reports open blockers with a fail. Every
+finding on a pass must explicitly set `"blocking": false`. Report paths
+relative to the repository, in `path`, and put line numbers in `line`. A pass
 can confirm a fix by ID. If it omits the ID, Archon resolves the blocker only
 when the pass reviewed a retained commit that carries the ID's `Review-Fix`
 trailer and changes the finding's recorded path. A re-raised finding needs

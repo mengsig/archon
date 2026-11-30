@@ -260,18 +260,10 @@ async fn reviewers(
     owed: u32,
     shipped: Option<String>,
 ) -> Result<Finding, ArchonError> {
-    let lead = stage.aether_agent.as_ref().ok_or_else(|| {
-        ArchonError::Protocol(format!("completed stage {} has no agent", stage.id))
-    })?;
-    let beneath = match ctx.backend.descendants(lead).await {
+    let lead = lead_of(stage)?;
+    let beneath = match lead_descendants(ctx, lead).await? {
         Ok(beneath) => beneath,
-        // Left live: the pump's reconciliation settles and checks it again.
-        Err(error) if transient(&error) => return Err(error),
-        Err(error) => {
-            return Ok(Err(Refusal::work(format!(
-                "Aether could not list the agents the lead delegated to: {error}"
-            ))));
-        }
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let carried = carried_reads(ctx, run, stage, lead).await?;
     if carried.reads.is_empty()
@@ -318,12 +310,32 @@ pub(super) async fn missing_review_precheck(
     stage: &StageRun,
     owed: u32,
 ) -> Result<Option<Refusal>, ArchonError> {
-    let lead = stage
-        .aether_agent
-        .as_ref()
-        .expect("the submitting stage has a lead");
-    let beneath = ctx.backend.descendants(lead).await?;
+    let lead = lead_of(stage)?;
+    let beneath = match lead_descendants(ctx, lead).await? {
+        Ok(beneath) => beneath,
+        Err(refusal) => return Ok(Some(refusal)),
+    };
     unrun_review(ctx, run, stage, &beneath, owed).await
+}
+
+fn lead_of(stage: &StageRun) -> Result<&AetherAgentId, ArchonError> {
+    stage.aether_agent.as_ref().ok_or_else(|| {
+        ArchonError::Protocol(format!("review-holding stage {} has no lead", stage.id))
+    })
+}
+
+async fn lead_descendants(
+    ctx: &DaemonContext,
+    lead: &AetherAgentId,
+) -> Result<Result<Vec<Descendant>, Refusal>, ArchonError> {
+    match ctx.backend.descendants(lead).await {
+        Ok(beneath) => Ok(Ok(beneath)),
+        // The pump can retry without settling the stage.
+        Err(error) if transient(&error) => Err(error),
+        Err(error) => Ok(Err(Refusal::work(format!(
+            "Aether could not list the agents the lead delegated to: {error}"
+        )))),
+    }
 }
 
 async fn unrun_review(
@@ -335,11 +347,8 @@ async fn unrun_review(
 ) -> Result<Option<Refusal>, ArchonError> {
     assert!(owed > 0);
     assert_eq!(stage.run, run.id);
-    let lead = stage
-        .aether_agent
-        .as_ref()
-        .expect("a reviewed stage has its lead");
-    if confirm::reviewers(lead, beneath).any(|child| child.state != DescendantState::Stopped) {
+    let lead = lead_of(stage)?;
+    if confirm::reviewers(lead, beneath).next().is_some() {
         return Ok(None);
     }
     let tally = rounds::attempt_children(ctx, &stage.id).await?;
@@ -1316,7 +1325,11 @@ fn pick_named<'a>(
             return Err(wrong_list(missing(&children, name)));
         };
         if !finished(child) {
-            return Err(Refusal::work(format!("it names {}", held(child))));
+            let action = match (&child.state, &child.task) {
+                (DescendantState::Live, Some(task)) => format!("Call `wait_for` with tasks [\"{task}\"]"),
+                _ => "Call `mcp__aether__delegate` with role `reviewer` and `wait: false` for one replacement covering the same diff. Give it any open finding IDs and call `wait_for` before submitting".into(),
+            };
+            return Err(Refusal::work(format!("it names {}. {action}", held(child))));
         }
         assert_ne!(child.agent, *lead, "a lead is not its own reviewer");
         picked.push(child);

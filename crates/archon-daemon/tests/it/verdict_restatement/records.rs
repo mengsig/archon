@@ -4,7 +4,7 @@ use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{RunState, StageOutcome, StageRun};
 use serde_json::{Value, json};
 
-use super::{call, failure, forwarded_reply, only_running, settle};
+use super::{call, forwarded_reply, only_running, settle};
 use crate::capped_retry::{first_run_escalates, lead_agent, retried, strict_item};
 use crate::common::delivery::record as unshipped;
 use crate::common::delivery::{change, pass_by, reviewed_by, shipped_by, verdict_on};
@@ -83,7 +83,7 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
         );
 
         if correct {
-            assert!(why.contains("each missing whole-change read"), "{why}");
+            assert!(why.contains("exactly one reviewer"), "{why}");
             assert!(why.contains("`mcp__aether__delegate`"), "{why}");
             let repeat = refusal(precheck(&h, &lead, proposed.clone()).await);
             assert!(
@@ -111,7 +111,9 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
                 QueueState::Succeeded { .. }
             ));
         } else {
-            assert_settlement_refuses(&h, &item, proposed, &why).await;
+            settle(&h, SUMMARY, proposed).await;
+            let owed = crate::review_final_read::owed_final_read(&h, &item.id).await;
+            assert!(why.contains(&owed), "the precheck told the same: {why}");
         }
     }
 }
@@ -229,12 +231,8 @@ async fn head_moving_after_precheck_is_refused_at_settlement() {
     assert_ne!(moved["tree"], proposed["tree"]);
 
     settle(&h, SUMMARY, proposed).await;
-    let error = failure(&h, &item).await;
-    assert!(
-        error.contains("the review this pipeline declares is not on record"),
-        "{error}"
-    );
-    assert!(error.contains("ship record"), "{error}");
+    let owed = crate::review_final_read::owed_final_read(&h, &item.id).await;
+    assert!(owed.contains("ship record"), "{owed}");
 }
 
 #[tokio::test]

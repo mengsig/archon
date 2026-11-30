@@ -511,8 +511,8 @@ async fn a_review_of_the_tail_after_the_base_refs_moved_passes_nothing() {
     h.settle_running(|_| passed.clone()).await;
     h.dispatch().await;
 
-    let state = h.state(&item.id).await;
-    assert!(matches!(state, QueueState::Failed { .. }), "{state:?}");
+    let owed = crate::review_final_read::owed_final_read(&h, &item.id).await;
+    assert!(owed.contains("read only from"), "{owed}");
     assert!(h.orchestrator(request_merge(&item)).await.is_err());
     assert!(!gh.calls().iter().any(|c| c.starts_with("pr merge")));
     nothing_pushed_to_the_fork(&h, &gh, &second);
@@ -556,8 +556,8 @@ async fn a_review_of_the_tail_against_a_mirror_s_base_passes_nothing() {
     h.settle_running(|_| passed.clone()).await;
     h.dispatch().await;
 
-    let state = h.state(&item.id).await;
-    assert!(matches!(state, QueueState::Failed { .. }), "{state:?}");
+    let owed = crate::review_final_read::owed_final_read(&h, &item.id).await;
+    assert!(owed.contains("read only from"), "{owed}");
     assert!(h.orchestrator(request_merge(&item)).await.is_err());
     assert!(!gh.calls().iter().any(|c| c.starts_with("pr merge")));
 }

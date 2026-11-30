@@ -523,18 +523,22 @@ pub(super) fn one_read_settles(
     if placed.iter().any(|read| !read.pass && read.head == head) {
         return Ok(false);
     }
+    // Named reads lead `placed`, so the final read joins them last, before the unnamed.
     let mut with_final = placed.to_vec();
-    with_final.push(Placed {
-        agent: FINAL_READ.to_owned(),
-        named: true,
-        left_out: false,
-        carried: false,
-        pass: true,
-        head: head.to_owned(),
-        base: None,
-        superseded: false,
-        claims: Arc::default(),
-    });
+    with_final.insert(
+        named_count(placed),
+        Placed {
+            agent: FINAL_READ.to_owned(),
+            named: true,
+            left_out: false,
+            carried: false,
+            pass: true,
+            head: head.to_owned(),
+            base: None,
+            superseded: false,
+            claims: Arc::default(),
+        },
+    );
     Ok(counted(history, &with_final, head, owed)?.is_ok())
 }
 
@@ -1643,6 +1647,12 @@ mod tests {
             "{evidence}"
         );
         assert!(settles(&committed_after, "c4", 1));
+        let beside_earlier = [
+            read("agt_b", true, "c3", Some("c2")),
+            earlier("agt_a", true, "c2", None),
+        ];
+        assert!(count(&beside_earlier, "c4", 1).is_err());
+        assert!(settles(&beside_earlier, "c4", 1), "earlier reads follow it");
 
         let failed_head = [
             read("agt_a", true, "c3", None),

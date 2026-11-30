@@ -3,6 +3,8 @@
 //! read instead of a failed run, and a blocker that read finds still fails it.
 
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::id::QueueItemId;
+use archon_core::queue::QueueState;
 use archon_core::run::{RunState, StageRun, StageState};
 use serde_json::{Value, json};
 
@@ -14,32 +16,43 @@ use crate::review_rounds::{fail, finish, handle, reporter};
 /// The marker the gate reads to give an owed final read its repair turn.
 const OWED: &str = "unverified_final_review";
 
-async fn build_attempts(h: &Harness, item: &archon_core::id::QueueItemId) -> Vec<StageRun> {
-    let run = h.run(item).await;
-    let store = h.ctx.store.lock().await;
-    let stages = store.stage_runs(&run.id).unwrap();
+async fn build_attempts(h: &Harness, item: &QueueItemId) -> Vec<StageRun> {
+    let stages = h.stages(item).await;
     stages
         .into_iter()
         .filter(|s| s.stage_id == "build")
         .collect()
 }
 
-/// The first attempt's refused review, and the live repair attempt it opened.
-async fn refused_then_repaired(h: &Harness, item: &archon_core::id::QueueItemId) -> StageRun {
-    let attempts = build_attempts(h, item).await;
-    assert_eq!(attempts.len(), 2, "one repair turn: {attempts:#?}");
-    let review = &attempts[0].structured.as_ref().unwrap()["review"];
+/// Why the gate owed one final read of the item's settled stage, which it gave its
+/// repair turn rather than failing the item: the refused attempt's `unverified`.
+pub(crate) async fn owed_final_read(h: &Harness, item: &QueueItemId) -> String {
+    let state = h.state(item).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    let repair = h.running().await.remove(0);
+    assert!(repair.attempt >= 2, "a repair turn runs: {repair:#?}");
+    let stages = h.stages(item).await;
+    let refused = stages
+        .iter()
+        .find(|s| s.stage_id == repair.stage_id && s.attempt == repair.attempt - 1)
+        .expect("the refused attempt is stored");
+    let review = &refused.structured.as_ref().expect("a settled record")["review"];
     assert_eq!(review[OWED], json!(true), "{review}");
-    let why = review["unverified"].as_str().unwrap();
+    let why = review["unverified"]
+        .as_str()
+        .expect("the refusal")
+        .to_owned();
     assert!(why.contains("exactly one reviewer"), "{why}");
+    why
+}
+
+/// The first attempt's refused review, and the live repair attempt it opened.
+async fn refused_then_repaired(h: &Harness, item: &QueueItemId) -> StageRun {
+    let why = owed_final_read(h, item).await;
     assert!(why.contains("from the merge base"), "{why}");
-    assert!(
-        !matches!(h.run(item).await.state, RunState::Failed { .. }),
-        "the gate does not fail finished work for coverage"
-    );
+    assert_eq!(build_attempts(h, item).await.len(), 2, "one repair turn");
     let repair = h.running().await.remove(0);
     assert_eq!(repair.stage_id, "build");
-    assert_eq!(repair.attempt, 2, "{repair:#?}");
     repair
 }
 

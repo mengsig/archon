@@ -716,7 +716,8 @@ async fn a_reviewer_reading_from_the_frozen_head_read_the_whole_onto_change() {
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }
 
-/// A reviewer who read only from a commit after the frozen head still needs an anchor.
+/// A reviewer who read only from a commit after the frozen head still needs an anchor:
+/// the stage owes one whole-change read.
 #[tokio::test]
 async fn a_reviewer_reading_from_after_the_frozen_head_still_needs_an_anchor() {
     let (h, gh, head) = setup().await;
@@ -741,9 +742,7 @@ async fn a_reviewer_reading_from_after_the_frozen_head_still_needs_an_anchor() {
     h.settle_running(|_| built.clone()).await;
     h.dispatch().await;
 
-    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-        panic!("the review is refused: {:?}", h.state(&item.id).await);
-    };
+    let error = crate::review_final_read::owed_final_read(&h, &item.id).await;
     assert!(error.contains("read only from"), "{error}");
 }
 

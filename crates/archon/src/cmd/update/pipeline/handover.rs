@@ -211,25 +211,20 @@ async fn grace(
     let started = Instant::now();
     let deadline = started + Duration::from_secs(wait);
     loop {
-        let reply = client
+        // A failed probe is retried within the grace: it says nothing about the work.
+        let busy = match client
             .request_within(Request::Status(Default::default()), RPC)
-            .await;
-        let busy = match reply {
+            .await
+        {
             Ok(Reply::Status(status)) => busy_with(&status),
-            Ok(other) => {
-                let error = crate::connect::unexpected(&other, "status");
-                return format!(
-                    "archond {version} did not report its work ({error:#}); stopping it now."
-                );
-            }
-            Err(error) => {
-                return format!(
-                    "archond {version} did not report its work ({error}); stopping it now."
-                );
-            }
+            Ok(other) => Some(format!(
+                "its work unreported ({:#})",
+                crate::connect::unexpected(&other, "status")
+            )),
+            Err(error) => Some(format!("its work unreported ({error})")),
         };
-        let waited = started.elapsed().as_secs();
         let Some(busy) = busy else {
+            let waited = started.elapsed().as_secs();
             return format!(
                 "archond {version} predates update handover; stopping it with no work in hand after {waited}s."
             );
@@ -248,8 +243,9 @@ async fn grace(
     }
 }
 
-/// What an earlier archond still does that stopping it would cut short: a run
-/// without a running agent is being spawned, merged or delivered.
+/// What an earlier archond reports that stopping it would cut short. Its
+/// status has no per-run phase, so a run without a running agent is the best
+/// available sign of a spawn, merge or delivery; agents in one run can hide another.
 fn busy_with(status: &archon_core::protocol::DaemonStatus) -> Option<String> {
     if let Some(upgrade) = &status.upgrade {
         return Some(format!("its own upgrade ({upgrade})"));
@@ -258,8 +254,9 @@ fn busy_with(status: &archon_core::protocol::DaemonStatus) -> Option<String> {
         return Some("its startup recovery".to_owned());
     }
     let between = status.active_runs.saturating_sub(status.running_agents);
-    (between > 0)
-        .then(|| format!("{between} runs between agents (spawning, merging or delivering)"))
+    (between > 0).then(|| {
+        format!("{between} runs without a running agent (likely spawning, merging or delivering)")
+    })
 }
 
 async fn connection() -> anyhow::Result<Connection> {

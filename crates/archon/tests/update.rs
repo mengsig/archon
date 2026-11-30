@@ -714,6 +714,55 @@ fn quiet_status() -> DaemonStatus {
     }
 }
 
+/// A dedicated aetherd that is slow to start, then fails: the updater waits
+/// for it, keeps its stderr, and never starts archond without it.
+#[test]
+fn a_dedicated_update_holds_archond_until_its_aetherd_answers() {
+    let installed = shared_handover_fixture_with(|installed| {
+        format!(
+            "[ \"$*\" != '--json daemon start' ] || : > '{}'\n",
+            installed.path("archond-started").display()
+        )
+    });
+    std::fs::remove_file(installed.path("config/config.toml")).unwrap();
+    let setup = installed
+        .command(&installed.archon(), &["setup"])
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    let slow = aether_script(16, 17).replace(
+        "*) exit 64",
+        "update|mcp) echo done ;;\ndaemon) sleep 7; echo 'aetherd: the store is locked' >&2; exit 1 ;;\n*) exit 64",
+    );
+    write_script(&installed.path("tools/aether"), &slow);
+    let daemon = old_compatible_archond(&installed, true);
+    let update = installed
+        .command(
+            &installed.archon(),
+            &["update", "--yes", "--wait", "1", "--requeue"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = exit_within(update, Duration::from_secs(30));
+    daemon.join().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let progress = text(&output.stderr);
+    assert!(progress.contains("is starting on"), "{progress}");
+    assert!(
+        !installed.path("archond-started").exists(),
+        "archond started before its aetherd answered: {progress}"
+    );
+    let record = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, Phase::StartAether, "{record:?}");
+    let error = record.error.unwrap();
+    assert!(error.contains("the store is locked"), "{error}");
+    assert!(error.contains("aetherd-stderr.log"), "{error}");
+}
+
 #[test]
 fn a_refused_orchestrator_replacement_is_retried_until_archond_accepts_it() {
     // The first replacement is refused while archond's Aether link is still down.
@@ -846,7 +895,17 @@ fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> Joi
                 }),
             );
         } else {
-            // The grace period asks for its work until it reports none.
+            // A failed probe does not end the grace; it asks until no work is reported.
+            assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
+            reply(
+                &mut writer,
+                frame.id,
+                Err(ErrorReply {
+                    code: ErrorCode::Internal,
+                    message: "status is busy".into(),
+                }),
+            );
+            frame = read_frame(&mut reader);
             for (active_runs, running_agents) in [(2, 1), (1, 1)] {
                 assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
                 let status = DaemonStatus {

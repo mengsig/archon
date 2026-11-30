@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 1.7.0
+
+Archon 1.7.0 is the first release validated on hard set v3 against the
+native CLIs and Aether.
+
 ### Added
 
 - `withdraw_question` (MCP, the orchestrator only) closes a question it asked
@@ -17,10 +22,19 @@
   contract names it and says when it binds, and the deadline warning fires
   against it. No wake, hold, steer extension or delayed retry moves a stage
   past it, and a stage that would start after it fails `item deadline passed`
-  instead. Before, an agent planned for its full stage window and the caller
+  instead (#518). Before, an agent planned for its full stage window and the caller
   cut it off mid-work. The protocol is now 27.
 
 ### Changed
+
+- Benchmark trials pass their actual wall limit to Archon as the item's
+  deadline (#519).
+- Daemon messages to stage agents arrive as Archon notes, with the operator
+  marker reserved for the operator's own words (#516).
+- The integration branch incorporates the pre-release history for 1.6.7
+  (`65cd2064`). The opt-in Antigravity provider (#508), repository preview
+  stacks and saved recipes (#509), and fixes for review loops and stalled
+  leads (#511) already shipped in 1.6.7 and are described below.
 
 - A refused ship or review record names the field and what a valid value
   looks like, such as ``Expected: `"review": {"verdict": "pass",
@@ -31,12 +45,12 @@
   into a pass or a `no_change` claim, or its pass into a skip. The cap does not
   change how a reply with no `structured` or a failure is settled. Before, a refusal often gave no valid
   shape and nothing bounded the attempts. The stage contract states the
-  cap.
+  cap (#523).
 - The stage contract tells agents to defer the full test suite only when an
   integration gate will test the final tree. Without one it says to run the
   configured full checks (within any operator or repository limit) and report
   any check not run as an unresolved gap, never as passed. Before, any
-  repository with checks was told the suite runs after integration.
+  repository with checks was told the suite runs after integration (#521).
 - The stage contract's deadline section reserves the window's last fifth (at
   least 10 minutes, never over half) for final verification, review and
   hand-off, and says time running out never makes unverified work pass. The
@@ -45,6 +59,16 @@
 
 ### Fixed
 
+- Live design keeps a picture only once it shows the state requested in an
+  operator note. Pending or unverified captures stay out of accepted design
+  evidence (#529).
+- A refused Claude login pauses the engine and alerts the operator once,
+  keeping work available for recovery. Troubleshooting documents the
+  recovery outcome (#517, #522).
+- Garbage collection preserves retryable worktrees and limits reclamation
+  to build caches (#514).
+- Sibling items that edit the same files can all deliver their changes
+  (#510).
 - The open question list only holds questions that still need the operator. A
   settings confirmation whose change is already in force, or that can no longer
   be applied (you are told), a merge confirmation whose pull request was
@@ -55,18 +79,17 @@
   declines a confirmation, and `no` closes one whose earlier answer was refused
   or whose execution left the question open. Authority checks use the apply
   paths' own validation, so disabled learning closes unapplicable corrections
-  and undos while a memory retry with feedback still to deliver stays open.
+  and undos while a memory retry with feedback still to deliver stays open (#530).
 - Work queued `onto` a pull request could judge the wrong diff: its base was
   read from the registered checkout's `main` and `origin/main`, which nothing
   fetched, so a stale checkout widened a one-line pull request to every commit
   since. Each start now fetches the pull request's base branch from `origin`
   (updating only `origin/<base>`) and starts the change where the head left
-  it. A base that cannot be fetched fails the item with the reason.
+  it. A base that cannot be fetched fails the item with the reason (#528).
 - The remote web app can load all its assets concurrently behind
   `tailscale serve`. Archon now defaults to 128 HTTP connections and 16
   upgraded WebSocket sessions. An explicit `[remote] max_connections` still
-  caps both unless `max_http_connections` overrides the HTTP cap.
-
+  caps both unless `max_http_connections` overrides the HTTP cap (#527).
 - A review could reach its cap and tell the lead nothing: the third failed
   reviewer was missed by the event that should have counted it, so the lead
   got only the ordinary list of the round before, waited, and failed. The
@@ -77,7 +100,7 @@
   stage at the cap, or possibly at it, whose review cannot be counted or
   handed over for 30 minutes ends with the error. While `Review-Fix` trailers
   are missing the lead is told which IDs still lack one and after which head,
-  and told again whenever that changes.
+  and told again whenever that changes (#524).
 - A re-review whose structured result settles every open blocker is read as
   a pass even when its prose names them (`Verdict: PASS. The blocker was
   fixed.`), not refused as a disputed pass. It settles them when its
@@ -89,7 +112,7 @@
   `blockers` and `blocking` stop disputing it: every other check of the prose
   reads as before (`(risk high)`, `No open issues were investigated`, a
   `FAIL` line). With no open blocker, or a record or branch that cannot be
-  read, the prose is read as before.
+  read, the prose is read as before (#512).
 - Strict review no longer runs a stage out of time with successive fix
   rounds. A re-review reads a missing or weak test it finds anew
   (`"category": "test-gap"`) as a follow-up, and a re-review fail with no
@@ -102,7 +125,14 @@
   instructions Aether acknowledges no send of within 30 minutes end the
   stage too. The findings note's
   open blockers are now the gate's own, so a retry keeps a carried blocker's
-  one ID and only a pass that holds for the head resolves one.
+  one ID and only a pass that holds for the head resolves one (#513).
+
+### Tests
+
+- Check the live intent picture before finishing (#531).
+- Cover protocol 27 in the remote web app's protocol range test (#525).
+- Give the item deadline tests the login cause required for an engine hold
+  (#520).
 
 ## 1.6.7
 

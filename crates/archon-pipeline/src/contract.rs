@@ -212,9 +212,9 @@ pub fn delegation_rules(
          - Aether's `delegate` hands a scoped part of this stage to a child agent. \
          {depth}\n\
          {workspaces}\
-         - Choose each child's model and effort within Archon's policy for this item: \
-         {models}. Archon cancels a child outside it. Aether's `list_models` lists what \
-         is connected, not what is allowed.\n\
+         - Child policy for this item: {models}. Archon cancels violations. Use stronger \
+         models within policy when needed. Older Aether may cap at your tier. \
+         `list_models` shows connected models.\n\
          {sizing}\
          - Wait for every child (`wait_for`) or cancel it (`cancel_agent`) before you \
          finish: Archon cancels whatever still runs when your stage ends, and that work \
@@ -2018,8 +2018,8 @@ mod tests {
             "Archon cancels an agent a third level down",
             "pass `workspace_mode: \"isolated\"`",
             "bring only the changes you accept into your workspace with `integrate_workspace`",
-            "policy for this item: a/one, b/two. Archon cancels a child outside it.",
-            "`list_models` lists what is connected, not what is allowed",
+            "policy for this item: a/one, b/two. Archon cancels violations.",
+            "`list_models` shows connected models",
             "Wait for every child (`wait_for`) or cancel it (`cancel_agent`) before you finish",
             "A child that finished cannot be asked again",
         ] {
@@ -2059,6 +2059,13 @@ mod tests {
             "{read_only}"
         );
         assert!(read_only.contains("policy for this item: a/one. Archon cancels"));
+    }
+
+    #[test]
+    fn delegation_rules_explain_when_a_lead_can_use_a_stronger_model() {
+        let rules = delegation_rules(WorkspaceMode::Worktree, "any allowed model", 2, None, false);
+        assert!(rules.contains("Use stronger models within policy when needed."));
+        assert!(rules.contains("Older Aether may cap at your tier."));
     }
 
     /// `[limits] max_delegation_depth` decides how deep children are told

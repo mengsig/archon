@@ -5,9 +5,9 @@
 //! reviewer-count, verbatim-JSON and risk wording, for the orchestrator's
 //! retry-or-report rule and its rule for items editing the same files, for
 //! the re-review test-gap and cap-bound rules, and for the deadline's reserve
-//! for verification and hand-off, and for the orchestrator withdrawing its stale
-//! questions. These changes apply with and without effort
-//! sizing.
+//! for verification and hand-off, for the orchestrator withdrawing its stale
+//! questions, and for the delegation tier guidance. These changes apply with
+//! and without effort sizing.
 //! One input differs since: dispatch holds an item while the catalog lists no
 //! model, so the harness lists some, and the contracts' worker line reads as
 //! 1.6.3 worded it for such a catalog ("places none of", not "is empty").

@@ -1960,6 +1960,7 @@ mod tests {
         );
         let agent_config = create.config.unwrap();
         assert!(agent_config.long_lived && !agent_config.leaf);
+        assert_eq!(agent_config.delegation_policy, None);
         let ToolExposure::Except { names } = agent_config.tools else {
             panic!("the orchestrator hides a fixed set");
         };
@@ -2491,11 +2492,11 @@ mod tests {
         for said in [
             "`workspace_root`: one mirror, or `scratch/` when it reads no code",
             "`workspace_mode: isolated` for its own copy of the mirror to build in",
-            "It may delegate to the depth in This installation.",
-            "an agent deeper, one placed in a registered repository or an \
-             item's worktree, and one whose model or effort `model_policy` refuses, globally or \
-             for the mirror it reads",
-            "reports as `policy_violation`",
+            "Helpers follow the depth in This installation and the global and mirror `model_policy`.",
+            "Archon reports `policy_violation` and cancels helpers that break either rule or work \
+             in a registered repo or item worktree.",
+            "Use stronger models within policy when needed.",
+            "Some older Aether versions may cap at your tier.",
             "Never delegate for an external request (GitHub without operator standing).",
         ] {
             assert!(prompt.contains(said), "missing {said:?}");

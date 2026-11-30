@@ -23457,7 +23457,7 @@
           "description": "The tier a worker takes when the lead names no model."
         },
         "exempt_models": {
-          "description": "The models an exempt child may run on whatever its tier: the reviewer\nmodels the contract names. Aether holds any other to the lead's tier.",
+          "description": "The reviewer models the contract names for the exempt role. Older\nAether versions may hold unlisted models to the lead's tier.",
           "items": {
             "$ref": "#/$defs/ModelRef"
           },

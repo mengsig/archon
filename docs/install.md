@@ -86,12 +86,10 @@ reference attachment support and the Antigravity engine. The installer selects A
 when no `aether` is installed; it preserves an existing installation.
 Upgrade an older existing Aether with `aether update --version v1.4.4`
 and restart aetherd before using Archon 1.6.7.
-A confirmed `archon update` run by Archon 1.6.5 or later pins Aether to
-the required release only when the installed Aether is older. An update from 1.6.4 or
-earlier runs that release's own Aether step, so upgrade Aether first as above. At the required release or later it runs `aether update --yes`, allowing
-future releases without forcing a downgrade;
-`--check`, `--requirements`, `--no-restart` and a declined question leave
-Aether as it is. Check the installed release with `aether --version`.
+A confirmed `archon update` reads the target Archon release's Aether
+requirement. It pins `aether update` to that release if the installed Aether
+is older. At or above the requirement it runs `aether update --yes` to look
+for a newer release. Check the installed release with `aether --version`.
 The protocol compatibility probe is separate from the release requirement:
 Archon asks for protocol 24 and accepts down to 17.
 Since Aether 1.2.7,
@@ -149,117 +147,59 @@ archive holds `LICENSE` and `THIRD-PARTY-NOTICES`; the installer and
 ## Updating
 
 ```sh
-archon update            # install the latest release when it is newer
-archon update --check    # only report: exit 0 when up to date, 10 when a newer release exists
-archon update --version v1.6.7     # install exactly this release
+archon update                     # ask to run the whole update on a terminal
+archon update --yes               # run or resume the update without asking
+archon update --version v1.6.7    # select a specific release
+archon update --check            # exit 10 if a newer release exists, 0 otherwise
+archon update --no-restart        # install the Archon binary only
 ```
 
-A release that needs more than this, such as 1.5.0 from 1.4.x, lists its
-steps in [upgrading.md](upgrading.md).
+Once confirmed, the updater runs in its own session. It verifies and installs
+the Archon release, runs `aether update`, stops archond, and brings Archon's
+own aetherd up on the installed build. It waits through Aether's migrations
+before starting archond, replacing and briefing the orchestrator, and
+restoring the configured remote listener and mount. Archon checks the
+archive's SHA-256 before replacing the installed binary.
 
-`archon update` downloads the same archive as the installer, makes the same
-SHA-256 check, and renames the new binary over the old one in the same
-directory. A failed download or check leaves the installed `archon` as it
-was, and so does an update you interrupt, which also removes what it had
-downloaded. The rename is the last thing an update does, after every
-download and check: a signal that arrives later than that stops nothing,
-and the update reports the new version. An update that was killed outright
-can leave a `.archon-update.*` directory beside the binary; a later update
-removes it once it is more than an hour old. It uses the network only when
-you run it,
-and sends nothing but the download requests. Like the installer, it runs `curl` or `wget`,
-`sha256sum` or `shasum`, and `tar`.
+An archond that supports update handover waits up to 30 seconds for its own
+spawns, merges and deliveries. Use `--wait` to set another deadline or
+`--requeue` to proceed if it expires. The daemon restart controls work
+during that drain. Earlier archond releases stop as soon as they receive the
+shutdown request or signal. Running stage agents recover in Aether. In shared mode the
+operator controls when the shared aetherd restarts. A configured handover
+checks the installed versions it can manage and leaves an unstarted
+installation ready for its first launch.
 
-The install itself interrupts no running item. A running `archond` keeps
-the old version until it restarts. On a terminal `archon update` then says
-what it would restart and asks `[Y/n]`; `--yes` answers for scripts, and
-`--no-restart` installs `archon` alone:
+Watch progress in the invoking terminal or with `archon status`, including
+when archond is down. The feed replays the steps that ran during downtime
+once archond returns. The launch-time update shows progress before opening
+the TUI. Ctrl-C closes the foreground view and returns 130. The detached
+updater keeps running. A failed step reports the last observed state of the
+daemons and the orchestrator. Run `archon update --yes` to retry from the
+saved step in `update-state.json` under the data directory.
 
-```sh
-archon update --yes                  # install, update Aether, restart everything
-archon update --yes --wait 600 --requeue
-```
-
-An accepted restart does, in order: update Aether as described above; the restart of
-`archond` alone, at once (`archon daemon restart --keep-aether`): Aether and
-the stage agents running in it keep running, and the new archond takes up
-their stages as after any daemon restart; and `archon orchestrator
-restart`, which gives the orchestrator the new tools. It never waits for
-stage agents to finish. archond waits only for its own spawns, merges and
-deliveries under way (at most `--wait`); one still busy after 30 seconds
-restarts by itself once they end, or gives up at `--wait` unless
-`--requeue`, and the update says so and returns. An archond older than
-1.4.9 waits for its stage agents too, so it is given 10 seconds and then
-restarts anyway; they keep running all the same. On Linux, if archond
-speaks another protocol, the updater verifies the exclusive data-lock owner
-and stops it with SIGTERM. The installed binary relaunches it, keeping
-Aether running. When Aether has been updated and Archon's own aetherd
-still runs the older binary, archond is asked to restart Archon's own
-aetherd in the background. It waits for its own spawns, merges and deliveries
-for up to `--wait`. Aether recovers the stage agents on startup. If archond
-restarts only later, run `archon daemon restart` once it is back. In shared mode your own
-aetherd is never restarted; Archon's tools in it are refreshed with `aether
-mcp refresh archon`. Nothing is restarted when `archond` is not running: the next
-command that needs it starts the new version. When `archond` already runs
-the installed version, only an orchestrator another archon created is
-restarted (an earlier update cut short after archond's restart leaves one).
-An archond restarted on a release with another daemon protocol refuses the
-running update at hello; that refusal is taken as the restart done, and the
-orchestrator is restarted by the installed `archon` (an updater from 1.4.7
-or earlier waits out its deadline instead: run `archon update --yes` again).
-The updater of 1.4.8 still waits for every running stage agent before it
-restarts archond, up to 30 minutes: to update from 1.4.8, run `archon update
---no-restart`, then `archon update --yes`, which restarts the 1.4.8 archond
-in about 10 seconds with its stage agents kept running.
-A failed `aether update` is reported as a warning (exit 1) after the
-restart. Where some of Archon's config directory, data directory and
-socket are moved from their defaults (`ARCHON_CONFIG_DIR`,
-`ARCHON_DATA_DIR`, `ARCHON_SOCKET`) and others are not, the new archon is
-installed but nothing is restarted, and the command fails naming them: the
-archond it would reach may be another setup's.
-
-Each step is said on stderr as it starts (`archon: update: restarting
-archond (pid 4242, for at most 30s; running stage agents keep running)`),
-and each has a deadline: `aether update` ten minutes, the archond restart
-30 seconds, the question to a current archond about which archon created
-the orchestrator one minute, the orchestrator restart three minutes. With
-`--yes` and a running `archond`, the command exits 0 once archond runs the
-new version and the orchestrator, if one runs, is in a generation the new
-version created, or once archond said it restarts by itself; otherwise it
-exits non-zero naming the step that did not finish.
-The install report then names no commands to run by hand. Ctrl-C (SIGINT),
-SIGTERM or SIGHUP ends it at any step, the question included: it names the
-step it stopped, says what finishes the restart by hand, and exits 128 plus
-the signal (130 for Ctrl-C); at launch it then exits instead of opening.
-Without `--yes`, off a terminal, the command prints what to run by hand:
-
-```sh
-archon daemon restart --keep-aether
-```
-
-It also reports whether your Aether serves what the new version needs, and
-prints `aether update` when it does not.
+Off a terminal, use `--yes` or set `[update] auto_update = true` to update
+Aether and hand over the daemons. Without either, `archon update` installs
+the Archon binary and reports the running versions. For the first upgrade
+from a CLI that predates the detached updater, install the new release
+binary first. Older protocol handover uses the guarded socket peer and
+data lock check on Linux with pidfds. Some historical releases require
+additional migration steps. [Upgrading](upgrading.md)
 
 ### The check at launch
 
-Each `archon`, `archon tui` and `archon chat` on a terminal looks for a
-newer release of Archon and of Aether before it opens, and offers:
+A bare `archon`, `archon tui` or `archon chat` checks for newer Archon and
+Aether releases before opening. The prompt accepts `Y` or Enter to update,
+`n` to continue, and `s` to skip those versions. A launch can also offer to
+resume an unfinished update. After the updater finishes, the installed
+Archon opens the requested view.
 
-```text
-Archon 1.6.7 is available (this is 1.6.6).
-Update and restart now? [Y/n/s] (s: skip these versions)
-```
-
-`Y` (or Enter) runs `archon update --yes` and then starts the new `archon`
-against the restarted archond;
-`n` goes on and asks again at the next launch; `s` skips these versions
-until a newer one is released. The check waits at most 1.5 seconds for
-GitHub, reuses an answer for `[update] cache_for` (an hour), is silent
-offline and retries ten minutes after a failure, and sends only the
-requests `archon update --check` and `aether update --check` send. The
-answer and the skipped versions are kept in `update-check.json` in the data
-directory. Switch it off with `[update] check_on_launch = false`, or for one
-shell with `ARCHON_NO_UPDATE_CHECK=1`. Nothing is asked off a terminal.
+The check waits at most 1.5 seconds for the network, reuses an answer for
+`[update] cache_for` (one hour by default), and retries ten minutes after a
+failure. `update-check.json` in the data directory stores the cached
+versions and skips. Set `[update] auto_update = true` to accept the update
+on launch without a prompt. Set `[update] check_on_launch = false` or
+`ARCHON_NO_UPDATE_CHECK=1` to disable the launch-time check.
 
 `archon status`, `archon doctor` and the orchestrator's `queue_status` say
 when the running orchestrator is behind: for example `generation 7, created

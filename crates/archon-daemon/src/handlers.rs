@@ -60,7 +60,10 @@ pub(crate) fn features() -> Vec<&'static str> {
         graph::FEATURES,
         github_links::FEATURES,
         crate::remote::FEATURES,
-        &[archon_core::protocol::feature::ENQUEUE_ADVICE],
+        &[
+            archon_core::protocol::feature::ENQUEUE_ADVICE,
+            archon_core::protocol::feature::UPDATE_HANDOVER,
+        ],
     ]
     .concat();
     let mut unique = served.clone();
@@ -745,6 +748,13 @@ async fn handle_queue(
         Request::OrchestratorRestart => control::orchestrator_restart(ctx).await,
         Request::Upgrade(request) => Ok(Reply::UpgradeStarted {
             text: ops::start(ctx, request).await?,
+        }),
+        Request::PrepareUpdate {
+            id,
+            drain_secs,
+            requeue,
+        } => Ok(Reply::UpgradeStarted {
+            text: ops::prepare_update(ctx, id, drain_secs, requeue).await?,
         }),
         Request::SteerRestart { control } => Ok(Reply::UpgradeStarted {
             text: ops::steer(ctx, control).await?,

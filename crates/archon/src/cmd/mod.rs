@@ -127,6 +127,7 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Daemon(command) => daemon::run(command, json).await,
         Command::Mcp => daemon::mcp().await,
         Command::Update(args) => update::run(args, json).await,
+        Command::UpdateWorker(args) => update::worker(args).await,
     }
 }
 
@@ -196,7 +197,8 @@ fn json_refusal(command: Option<&Command>) -> Option<&'static str> {
         | Command::Schema(_)
         | Command::Gc { .. }
         | Command::Orchestrator { .. }
-        | Command::Update(_) => None,
+        | Command::Update(_)
+        | Command::UpdateWorker(_) => None,
     }
 }
 

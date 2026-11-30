@@ -13,6 +13,7 @@ use archon_core::ops::{
     DEFAULT_DRAIN_SECS, MAX_DRAIN_SECS, RestartControl, UpgradeRequest, UpgradeTarget,
 };
 use archon_core::protocol::{ClientKind, DaemonStatus, Reply, RepoAdd, Request, WaitingReasonCode};
+use archon_core::update_progress::{self, Phase, Snapshot};
 use archon_daemon::handlers;
 use archon_daemon::ops::{self, Program, RestartPlan};
 use common::Harness;
@@ -130,6 +131,125 @@ async fn a_restart_holds_dispatch_until_running_work_finishes() {
     );
     assert!(h.ctx.ops.draining(), "the hold lasts until archond stops");
     assert_eq!(h.ops.snapshot().installs, [], "a restart installs nothing");
+    worker.abort();
+}
+
+#[tokio::test]
+async fn the_local_updater_owns_the_handoff_and_can_advance_the_drain() {
+    let h = Harness::new().await;
+    let _spawning = begin_spawn(&h).await;
+    let worker = worker(&h);
+    let (request, lock) = updater_checkpoint(&h, 30);
+    assert!(matches!(
+        h.cli(request.clone()).await,
+        Err(ArchonError::Invalid(_))
+    ));
+
+    lock.lock().unwrap();
+    let competing = h.cli(Request::Upgrade(restart(30, false))).await;
+    assert!(
+        matches!(competing, Err(ArchonError::Unavailable(ref text)) if text.contains("local update owns"))
+    );
+    assert!(matches!(
+        h.cli(request).await,
+        Ok(Reply::UpgradeStarted { .. })
+    ));
+    eventually("local handover holds dispatch", || async {
+        h.ctx.ops.draining()
+    })
+    .await;
+    steer(&h, RestartControl::Now { keep_aether: false }).await;
+    handed_off(&h).await;
+    assert!(
+        h.ops.snapshot().restarts.is_empty(),
+        "the updater starts the replacement"
+    );
+    assert!(
+        system_lines(&h)
+            .await
+            .iter()
+            .any(|line| line.contains("Handing over archond to the local updater"))
+    );
+    worker.abort();
+}
+
+fn updater_checkpoint(h: &Harness, drain_secs: u64) -> (Request, std::fs::File) {
+    let data = &h.ctx.paths.data_dir;
+    std::fs::create_dir_all(data).unwrap();
+    let mut progress = Snapshot::new();
+    progress.phase = Phase::StopArchond;
+    let request = Request::PrepareUpdate {
+        id: progress.id.clone(),
+        drain_secs,
+        requeue: false,
+    };
+    let record = serde_json::to_vec(&serde_json::json!({"progress": progress})).unwrap();
+    std::fs::write(update_progress::path(data), record).unwrap();
+    let lock = std::fs::File::create(update_progress::lock_path(data)).unwrap();
+    (request, lock)
+}
+
+#[tokio::test]
+async fn an_expired_local_handover_releases_dispatch_and_names_the_resume_command() {
+    let h = Harness::new().await;
+    let _spawning = begin_spawn(&h).await;
+    let worker = worker(&h);
+    let (request, lock) = updater_checkpoint(&h, 1);
+    lock.lock().unwrap();
+    assert!(matches!(
+        h.cli(request).await,
+        Ok(Reply::UpgradeStarted { .. })
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        eventually("handover expiry", || async {
+            h.notices(NotificationKind::Blocker)
+                .await
+                .iter()
+                .any(|text| {
+                    text.contains("Dispatch resumed")
+                        && text.contains("archon update --yes --requeue")
+                })
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!h.ctx.ops.draining());
+    assert!(h.ops.snapshot().restarts.is_empty());
+    worker.abort();
+}
+
+#[tokio::test]
+async fn losing_the_updater_during_a_drain_leaves_archond_and_dispatch_running() {
+    let h = Harness::new().await;
+    let _spawning = begin_spawn(&h).await;
+    let worker = worker(&h);
+    let (request, lock) = updater_checkpoint(&h, 30);
+    lock.lock().unwrap();
+    assert!(matches!(
+        h.cli(request).await,
+        Ok(Reply::UpgradeStarted { .. })
+    ));
+    eventually("local handover holds dispatch", || async {
+        h.ctx.ops.draining()
+    })
+    .await;
+    drop(lock);
+    steer(&h, RestartControl::Now { keep_aether: false }).await;
+    eventually("the lost updater releases dispatch", || async {
+        h.notices(NotificationKind::Outcome)
+            .await
+            .iter()
+            .any(|text| text.contains("updater stopped before handover"))
+    })
+    .await;
+    assert!(!h.ctx.ops.draining());
+    assert!(h.ops.snapshot().restarts.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), h.ctx.ops.stopping())
+            .await
+            .is_err()
+    );
     worker.abort();
 }
 
@@ -429,6 +549,11 @@ async fn only_the_operator_upgrades_checks_releases_or_watches_github() {
     };
     for request in [
         Request::Upgrade(restart(60, false)),
+        Request::PrepareUpdate {
+            id: "update-test".into(),
+            drain_secs: 30,
+            requeue: false,
+        },
         Request::SteerRestart {
             control: RestartControl::Cancel,
         },

@@ -145,8 +145,9 @@ pub mod feature {
     pub const DESIGN_SESSIONS: &str = "design_sessions";
     pub const DESIGN_UNSUBSCRIBE: &str = "design_unsubscribe";
     pub const DESIGN_ITERATIONS: &str = "design_iterations";
-    /// Every feature protocol 26 defines.
-    pub const ALL: [&str; 13] = [
+    pub const UPDATE_HANDOVER: &str = "update_handover";
+    /// Every feature this release serves.
+    pub const ALL: [&str; 14] = [
         CHANGES,
         TASK_GRAPH,
         RUN_PLAN,
@@ -160,6 +161,7 @@ pub mod feature {
         DESIGN_SESSIONS,
         DESIGN_ITERATIONS,
         DESIGN_UNSUBSCRIBE,
+        UPDATE_HANDOVER,
     ];
 }
 
@@ -213,6 +215,7 @@ pub fn negotiate(
             let introduced = match **f {
                 feature::DESIGN_SESSIONS | feature::DESIGN_UNSUBSCRIBE => DESIGN_PROTOCOL_VERSION,
                 feature::DESIGN_ITERATIONS => DESIGN_ITERATIONS_PROTOCOL_VERSION,
+                feature::UPDATE_HANDOVER => PROTOCOL_VERSION,
                 _ => FIRST_FEATURE_PROTOCOL_VERSION,
             };
             protocol_version >= introduced
@@ -593,6 +596,12 @@ pub enum Request {
     /// Operator only: install, drain, then restart archond and Archon's own
     /// aetherd. Accepted at once; each step is reported in the feed.
     Upgrade(UpgradeRequest),
+    /// Operator only: drain and stop for the local updater, which starts the replacement.
+    PrepareUpdate {
+        id: String,
+        drain_secs: u64,
+        requeue: bool,
+    },
     /// Operator only: cancel or advance a pending restart.
     SteerRestart {
         control: crate::ops::RestartControl,
@@ -1261,6 +1270,7 @@ impl Request {
             | Self::OrchestratorRestart
             | Self::OrchestratorAttach
             | Self::Upgrade(_)
+            | Self::PrepareUpdate { .. }
             | Self::SteerRestart { .. }
             | Self::Gc { .. }
             | Self::ConfigureGithubWatcher { .. }

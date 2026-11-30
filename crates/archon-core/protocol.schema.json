@@ -2795,6 +2795,33 @@
           "type": "object"
         },
         {
+          "description": "Operator only: drain and stop for the local updater, which starts the replacement.",
+          "properties": {
+            "cmd": {
+              "const": "prepare_update",
+              "type": "string"
+            },
+            "drain_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "requeue": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cmd",
+            "id",
+            "drain_secs",
+            "requeue"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Operator only: cancel or advance a pending restart.",
           "properties": {
             "cmd": {
@@ -17820,6 +17847,33 @@
           "type": "object"
         },
         {
+          "description": "Operator only: drain and stop for the local updater, which starts the replacement.",
+          "properties": {
+            "cmd": {
+              "const": "prepare_update",
+              "type": "string"
+            },
+            "drain_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "requeue": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cmd",
+            "id",
+            "drain_secs",
+            "requeue"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Operator only: cancel or advance a pending restart.",
           "properties": {
             "cmd": {
@@ -23625,7 +23679,8 @@
     "enqueue_advice",
     "design_sessions",
     "design_iterations",
-    "design_unsubscribe"
+    "design_unsubscribe",
+    "update_handover"
   ],
   "min_web_protocol_version": 23,
   "protocol_version": 27,

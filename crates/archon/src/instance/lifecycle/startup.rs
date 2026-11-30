@@ -15,7 +15,11 @@ const LOG_TAIL_BYTES: u64 = 8 * 1024;
 const PROGRESS_PREFIX: &str = "AETHER_STARTUP_V1 ";
 const ERROR_PREFIX: &str = "AETHER_STARTUP_ERROR_V1 ";
 
-pub(super) fn start(instance: &Instance, aether: &Path) -> anyhow::Result<()> {
+pub(super) fn start(
+    instance: &Instance,
+    aether: &Path,
+    report: &dyn Fn(String),
+) -> anyhow::Result<()> {
     assert!(
         instance.data_dir.is_dir(),
         "the data directory exists first"
@@ -37,7 +41,14 @@ pub(super) fn start(instance: &Instance, aether: &Path) -> anyhow::Result<()> {
         .stderr(diagnostics.try_clone()?)
         .spawn()
         .with_context(|| format!("starting Archon's own aetherd with {}", aether.display()))?;
-    wait_for_start(child, diagnostics, &instance.socket, &log, Instant::now)
+    wait_for_start(
+        child,
+        diagnostics,
+        &instance.socket,
+        &log,
+        report,
+        Instant::now,
+    )
 }
 
 fn wait_for_start(
@@ -45,6 +56,7 @@ fn wait_for_start(
     mut diagnostics: File,
     socket: &Path,
     log: &StartupLog,
+    publish: &dyn Fn(String),
     mut now: impl FnMut() -> Instant,
 ) -> anyhow::Result<()> {
     assert!(
@@ -83,22 +95,22 @@ fn wait_for_start(
                     None
                 }
             };
-            report(socket, pid, at.duration_since(started), progress.as_ref());
+            let message = report(socket, pid, at.duration_since(started), progress.as_ref());
+            tracing::info!("{message}");
+            publish(message);
             report_at = at + REPORT_EVERY;
         }
         std::thread::sleep(POLL);
     }
 }
 
-fn report(socket: &Path, pid: u32, elapsed: Duration, progress: Option<&Progress>) {
+fn report(socket: &Path, pid: u32, elapsed: Duration, progress: Option<&Progress>) -> String {
     let step = progress.map_or_else(|| "process is running".to_owned(), Progress::describe);
-    let message = format!(
+    format!(
         "Archon's aetherd (pid {pid}) is starting on {} ({}s elapsed): {step}",
         socket.display(),
         elapsed.as_secs()
-    );
-    eprintln!("archon: {message}");
-    tracing::info!("{message}");
+    )
 }
 
 fn reap_in_background(mut child: Child) {

@@ -218,6 +218,55 @@ async fn reload_mount(
     Ok(())
 }
 
+/// Check the listener archond restored from disk, and restore its existing
+/// Aether mount when needed. The tailnet publication and devices live separately.
+pub(crate) async fn reapply(config: &Config, live: &RemoteView) -> anyhow::Result<String> {
+    if !live.enabled {
+        return Ok("Remote access is disabled.".to_owned());
+    }
+    let listening = live.listening.as_deref().with_context(|| {
+        format!(
+            "archond remote is enabled but not listening: {}",
+            live.error.as_deref().unwrap_or("no reason given")
+        )
+    })?;
+    anyhow::ensure!(
+        live.mounted_at == config.remote.mounted_at
+            && live.trusted_origins == config.remote.trusted_origins,
+        "archond did not load the configured remote mount and origins"
+    );
+    let Some(prefix) = &live.mounted_at else {
+        return Ok(format!("Remote listener restored on {listening}."));
+    };
+    let address: std::net::SocketAddr = listening
+        .parse()
+        .context("reading archond's remote listener address")?;
+    anyhow::ensure!(
+        address.ip().is_loopback(),
+        "Aether's remote mount requires a loopback listener"
+    );
+    let target = archon_core::remote::local_target(address);
+    let aether = Aether::new(config.clone())?;
+    let mounts = aether.mounts().await?;
+    let mut steps = Steps {
+        json: true,
+        count: 0,
+        changed: false,
+    };
+    if prefix == PREFIX {
+        aether.ensure_mount(&mounts, &target, &mut steps).await?;
+    } else {
+        anyhow::ensure!(
+            mounts
+                .iter()
+                .any(|mount| &mount.prefix == prefix && mount.target == target),
+            "the configured remote mount {prefix} does not forward to {target}"
+        );
+    }
+    aether.ensure_listening(&mut steps).await?;
+    Ok(format!("Remote access restored at {prefix}."))
+}
+
 /// Switch archond's listener on and return the loopback address Aether
 /// forwards to.
 async fn enable(client: &ArchonClient, steps: &mut Steps) -> anyhow::Result<String> {

@@ -254,7 +254,8 @@ impl Confirmation {
                 "`resolved_findings` or still open by including its `id` in `findings`. Review the ",
                 "fix delta for regressions. The reviewer fails only on a defect in the commits ",
                 "it reads, or an open finding left unfixed: a new finding in code a pass already ",
-                "read is `\"blocking\": false`. ",
+                "read is `\"blocking\": false`. A new blocking finding names a concrete ",
+                "failure: the input and the wrong result or crash. ",
                 "Use the usual structured verdict and record the reviewer's result.\n\n{}",
             ),
             self.base, self.head, findings

@@ -503,6 +503,41 @@ pub(super) fn counted(
     }))
 }
 
+/// The agent of the hypothetical read [`one_read_settles`] adds; no Aether agent has it.
+const FINAL_READ: &str = "archon-final-read";
+
+/// Whether one more named pass of the whole change at `head`, resolving nothing,
+/// would make `placed` hold: every fail and blocker is answered, and only whole-change
+/// coverage or a pass of the final head is missing. A fail of `head` itself never settles.
+pub(super) fn one_read_settles(
+    history: &mut impl Ancestry,
+    placed: &[Placed],
+    head: &str,
+    owed: u32,
+) -> Result<bool, ArchonError> {
+    assert!(owed >= 1, "only an owed review is checked");
+    assert!(
+        placed.iter().all(|read| read.agent != FINAL_READ),
+        "no reviewer is the hypothetical final read"
+    );
+    if placed.iter().any(|read| !read.pass && read.head == head) {
+        return Ok(false);
+    }
+    let mut with_final = placed.to_vec();
+    with_final.push(Placed {
+        agent: FINAL_READ.to_owned(),
+        named: true,
+        left_out: false,
+        carried: false,
+        pass: true,
+        head: head.to_owned(),
+        base: None,
+        superseded: false,
+        claims: Arc::default(),
+    });
+    Ok(counted(history, &with_final, head, owed)?.is_ok())
+}
+
 /// Why a named read in `placed` is refused when no named or carried read anchors
 /// it and the lead's earlier reviewers are not read; `None` when every one is anchored.
 pub(super) fn unanchored_named(
@@ -1568,6 +1603,63 @@ mod tests {
 
     fn count(placed: &[Placed], head: &str, owed: u32) -> Result<Vec<usize>, String> {
         held(placed, head, owed).map(|held| held.passes)
+    }
+
+    fn settles(placed: &[Placed], head: &str, owed: u32) -> bool {
+        one_read_settles(&mut Line, placed, head, owed).unwrap()
+    }
+
+    /// Coverage and final-head evidence that one whole-change pass of the head settles,
+    /// and what it never settles: a fail of the head, a blocker no read resolved, or a
+    /// level owing more than one more whole-change read.
+    #[test]
+    fn one_final_read_settles_only_missing_coverage_or_head_evidence() {
+        let deltas_only = [
+            read("agt_a", false, "c2", Some("c1")),
+            read("agt_b", true, "c3", Some("c2")),
+        ];
+        let unanchored = count(&deltas_only, "c3", 1).unwrap_err();
+        assert!(unanchored.contains("read only from c1"), "{unanchored}");
+        assert!(settles(&deltas_only, "c3", 1));
+        assert!(
+            !settles(&deltas_only, "c3", 2),
+            "strict owes two more reads"
+        );
+        let one_whole = [read("agt_a", true, "c3", None)];
+        let short = count(&one_whole, "c3", 2).unwrap_err();
+        assert!(
+            short.starts_with("1 of the reviewers read the whole"),
+            "{short}"
+        );
+        assert!(
+            settles(&one_whole, "c3", 2),
+            "one more whole read makes two"
+        );
+
+        let committed_after = [read("agt_a", true, "c3", None)];
+        let evidence = count(&committed_after, "c4", 1).unwrap_err();
+        assert!(
+            evidence.starts_with("0 of the reviewers named passed"),
+            "{evidence}"
+        );
+        assert!(settles(&committed_after, "c4", 1));
+
+        let failed_head = [
+            read("agt_a", true, "c3", None),
+            read("agt_b", false, "c4", Some("c3")),
+        ];
+        assert!(!settles(&failed_head, "c4", 1), "a fail of the head stands");
+        let unresolved = [
+            claiming(read("agt_a", false, "c3", None), &[("race", None)], &[]),
+            read("agt_b", true, "c4", Some("c3")),
+        ];
+        assert!(count(&unresolved, "c4", 1).is_err());
+        assert!(!settles(&unresolved, "c4", 1), "an open blocker stands");
+        let resolved = [
+            claiming(read("agt_a", false, "c3", None), &[("race", None)], &[]),
+            claiming(read("agt_b", true, "c4", Some("c3")), &[], &["agt_a:1"]),
+        ];
+        assert!(count(&resolved, "c4", 1).is_ok(), "nothing is owed");
     }
 
     #[test]

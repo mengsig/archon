@@ -103,6 +103,20 @@
   stage too. The findings note's
   open blockers are now the gate's own, so a retry keeps a carried blocker's
   one ID and only a pass that holds for the head resolves one.
+- A passing final round no longer fails finished work at the gate for
+  `required whole-change review coverage still outstanding` or for a commit
+  after the last pass. When every fail on record is answered and one more
+  review of the final head would settle the record, the stage gets its repair
+  turn with the exact step: delegate one reviewer of the whole diff from the
+  merge base, name it beside the reviewers named before and resubmit;
+  `submit_verdict` says the same. Only blocking findings of that review fail
+  the stage, and a second such refusal is final. Before, the run failed and
+  the item was requeued. A finding with no `blocking` field and an advisory
+  severity (`minor`, `low`, `nit`, …) no longer counts as a blocker or opens
+  a review round, and the contract says a later round's new blocker names a
+  concrete failure and the confirming review reads the whole change from the
+  merge base when no reviewer named did. Strict coverage counts are
+  unchanged.
 
 ## 1.6.7
 

@@ -1636,6 +1636,43 @@ mod tests {
         assert_eq!(rounds_of(&fails), 2);
     }
 
+    /// A round is a fix round: a fail with a blocking finding. Advisory points a reviewer
+    /// gave an advisory severity without marking them do not open one; a real blocker does.
+    #[test]
+    fn only_a_blocking_fail_opens_a_round() {
+        let read = |findings: serde_json::Value| {
+            let data =
+                serde_json::json!({"verdict": "fail", "head": "aaaaaaa1", "findings": findings});
+            Verdict::read(Some(&data)).unwrap()
+        };
+        let nits = read(serde_json::json!([
+            {"title": "rename x", "severity": "minor"},
+            {"title": "wording", "severity": "Nit"},
+            {"title": "docs", "blocking": false, "severity": "high"},
+        ]));
+        assert_eq!(nits.blocking, Some(0));
+        assert!(!blocks(&nits), "advisory points are follow-ups");
+        for real in [
+            serde_json::json!([{"title": "data loss on retry"}]),
+            serde_json::json!([{"title": "race", "severity": "minor", "blocking": true}]),
+            serde_json::json!([{"title": "crash", "severity": "high"}]),
+        ] {
+            let real = read(real);
+            assert_eq!(real.blocking, Some(1), "{real:?}");
+            assert!(blocks(&real), "a real blocker still opens a round");
+        }
+        let fails = [
+            fail("aaaaaaa1", &["race"]),
+            fail("aaaaaaa1", &["race"]),
+            fail("bbbbbbb2", &["race"]),
+        ];
+        assert_eq!(
+            rounds_of(&fails),
+            2,
+            "one round per failed revision, not per reviewer"
+        );
+    }
+
     #[test]
     fn an_abbreviated_head_is_the_same_round_as_the_full_one() {
         let fails = [fail("aaaaaaa", &[]), fail("aaaaaaa1234567", &[])];

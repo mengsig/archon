@@ -253,9 +253,12 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
         }) => {
             // A repair that still hands in no valid ship record has none to loop on.
             let spent = member.record_repair == Some(RecordRepair::Spent);
-            let unrecorded = broken
-                || remedy == crate::Remedy::MissingReview
-                || (spent && refuses_ship_record(&headline));
+            // A missing review or one owed final read gets the repair turn, not a failure.
+            let loops = matches!(
+                remedy,
+                crate::Remedy::MissingReview | crate::Remedy::FinalReview
+            );
+            let unrecorded = broken || loops || (spent && refuses_ship_record(&headline));
             refused(headline, unrecorded)
         }
     }

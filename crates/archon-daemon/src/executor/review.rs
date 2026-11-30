@@ -150,6 +150,9 @@ enum Checked {
     /// read from this fork.
     Held(Held, String, Option<String>),
     Refused(String),
+    /// Every fail is answered and only whole-change coverage or a pass of the final
+    /// head is missing: one more review of the whole change at the head settles it.
+    Owed(String),
     /// The passes hold, but the ship record names another tree than the head's:
     /// rewriting the record answers that.
     Misrecorded(String),
@@ -430,7 +433,7 @@ async fn recover_whole_pass<'a>(
         .as_ref()
         .expect("a checked stage has a lead");
     assert_eq!(chosen.picked.len(), chosen.verdicts.len());
-    if !matches!(&checked, Checked::Refused(_)) {
+    if !matches!(&checked, Checked::Refused(_) | Checked::Owed(_)) {
         return Ok((chosen, checked));
     }
     let omitted: Vec<_> = confirm::reviewers(lead, beneath)
@@ -512,6 +515,7 @@ async fn conclude(
             lead_children(beneath, lead)
         ))),
         Checked::Refused(why) => Err(Refusal::work(why)),
+        Checked::Owed(why) => Err(Refusal::new(why, Remedy::FinalReview)),
         Checked::Misrecorded(why) => Err(Refusal::new(why, Remedy::Rewrite)),
         Checked::Unanchored(_) => unreachable!("the earlier reviewers were read"),
     })
@@ -1751,31 +1755,60 @@ fn on_branch(
     {
         return Ok(Checked::Unanchored(stray));
     }
-    Ok(
-        match coverage::counted(&mut history, &placed, &head, expect.owed)? {
-            Ok(held) => Checked::Held(held, head, None),
-            Err(why) => {
-                let step = if why.contains("read only from")
-                    || why.contains("reviewers read the whole change")
-                {
-                    whole_review_step(workspace, base, &head, "each missing whole-change read")?
-                } else if why.contains("0 of the reviewers named passed the branch head") {
-                    format!(
-                        "Call `mcp__aether__delegate` (role `reviewer`, `wait: false`) for one \
-                        review of `{head}`, whole or from the last reviewed head. Call \
-                        `wait_for` and include its result before calling `submit_verdict`"
-                    )
-                } else {
-                    String::new()
-                };
-                Checked::Refused(if step.is_empty() {
-                    why
-                } else {
-                    format!("{why}. {step}")
-                })
-            }
-        },
-    )
+    let why = match coverage::counted(&mut history, &placed, &head, expect.owed)? {
+        Ok(held) => return Ok(Checked::Held(held, head, None)),
+        Err(why) => why,
+    };
+    if coverage::one_read_settles(&mut history, &placed, &head, expect.owed)? {
+        let step = final_review_step(workspace, base, &head, &placed)?;
+        return Ok(Checked::Owed(format!("{why}. {step}")));
+    }
+    let step = if why.contains("read only from") || why.contains("reviewers read the whole change")
+    {
+        whole_review_step(workspace, base, &head, "each missing whole-change read")?
+    } else if why.contains("0 of the reviewers named passed the branch head") {
+        format!(
+            "Call `mcp__aether__delegate` (role `reviewer`, `wait: false`) for one review of \
+            `{head}`, whole or from the last reviewed head. Call `wait_for` and include its \
+            result before calling `submit_verdict`"
+        )
+    } else {
+        String::new()
+    };
+    Ok(Checked::Refused(match step.is_empty() {
+        true => why,
+        false => format!("{why}. {step}"),
+    }))
+}
+
+/// What settles a review that owes one more read: exactly one reviewer of the whole
+/// change from the merge base at `head`, named beside the reviewers `placed` names.
+fn final_review_step(
+    dir: &std::path::Path,
+    base: Base<'_>,
+    head: &str,
+    placed: &[coverage::Placed],
+) -> Result<String, ArchonError> {
+    assert!(is_commit_id(head), "the final read is of a commit");
+    let named: Vec<&str> = placed
+        .iter()
+        .filter(|read| read.named)
+        .map(|read| read.agent.as_str())
+        .collect();
+    assert!(!named.is_empty(), "a checked record names a reviewer");
+    let forks = coverage::fork_points(dir, base, head)?;
+    let scope = forks.last().map_or_else(
+        || format!("the entire change at `{head}`"),
+        |fork| format!("the whole diff `git diff {fork} {head}` from the merge base"),
+    );
+    Ok(format!(
+        "Every fail on record is answered, so one review settles this. Call \
+        `mcp__aether__delegate` (role `reviewer`, `wait: false`) for exactly one reviewer of \
+        {scope}, judging the fixes since the last reviewed head first. Call `wait_for`, name \
+        it in `review.reviewers` beside {}, then call `submit_verdict`. Only blocking \
+        findings it raises fail the stage",
+        named.join(", ")
+    ))
 }
 
 /// `checked`, beside the tree the ship record names. A rewrite of the record answers
@@ -1790,7 +1823,7 @@ async fn beside_tree(
     };
     let held_at = match &checked {
         Checked::Held(_, head, _) => Some(head.clone()),
-        Checked::Refused(_) => None,
+        Checked::Refused(_) | Checked::Owed(_) => None,
         Checked::Misrecorded(_) | Checked::Unanchored(_) => {
             unreachable!("the reviews alone are judged before the tree")
         }
@@ -1813,6 +1846,9 @@ async fn beside_tree(
         (Checked::Held(..), Err(why)) => Checked::Misrecorded(why),
         // Said first and briefly: the record keeps one line of a bounded length.
         (Checked::Refused(why), Err(_)) => Checked::Refused(format!(
+            "the ship record names another tree than the branch head's, and {why}"
+        )),
+        (Checked::Owed(why), Err(_)) => Checked::Owed(format!(
             "the ship record names another tree than the branch head's, and {why}"
         )),
         _ => unreachable!("matched above"),

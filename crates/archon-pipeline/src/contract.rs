@@ -1018,8 +1018,10 @@ or rebase needs whole-change reads. List all open findings and their IDs \
 Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward \
 unless a pass covered the committed fix. \
 Tell every delta reviewer to fail only on a defect in its commits or an open finding \
-unfixed: a new finding in code a pass already read is `\"blocking\": false`. At 3 failed \
-rounds, commit all fixes, then wait for Archon to request one final confirmation, or end \
+unfixed: a new finding in code a pass already read is `\"blocking\": false`. Later \
+rounds judge the fixes and delta; a new blocker names a concrete failure. The last \
+pass is of the final head; if no reviewer named read the whole change, it reads the \
+whole change from the merge base. At 3 failed rounds, commit all fixes, then wait for Archon to request one final confirmation, or end \
 the stage after 30 minutes with no new commit or running child. If you cannot commit \
 every fix, fail.\n";
 

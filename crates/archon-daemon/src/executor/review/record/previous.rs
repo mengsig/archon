@@ -151,7 +151,7 @@ pub(in crate::executor) fn prior_handoff(
             "The last review read `{head}`. Review the new delta if that head is still an ancestor.\n"
         ));
     }
-    let rule = "Return confirmed fixes as IDs in `resolved_findings`. Keep the `id` on each finding still open. A reviewer fails only on a defect in the commits it reads, or an open finding left unfixed: a new finding in code a pass already read is `\"blocking\": false`.";
+    let rule = "Return confirmed fixes as IDs in `resolved_findings`. Keep the `id` on each finding still open. A reviewer fails only on a defect in the commits it reads, or an open finding left unfixed: a new finding in code a pass already read is `\"blocking\": false`. A new blocking finding names a concrete failure: the input and the wrong result or crash.";
     if delegates_review {
         objective.push_str(
             "Give the next reviewer this list or its file path and the instructions below.\n",

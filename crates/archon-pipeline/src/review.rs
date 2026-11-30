@@ -25,6 +25,8 @@ const UNVERIFIED: &str = archon_core::run::REVIEW_REFUSED_KEY;
 /// Set beside [`UNVERIFIED`] when rewriting the record alone answers the refusal.
 const REWRITABLE: &str = "unverified_rewritable";
 const MISSING_REVIEW: &str = "unverified_missing_review";
+/// Set beside [`UNVERIFIED`] when one review of the whole change at the final head answers it.
+const FINAL_REVIEW: &str = "unverified_final_review";
 /// What Archon wrote for the one reviewer before a review could need several,
 /// beside the model its lead named.
 const LEGACY_REVIEWER_AGENT: &str = "reviewer_agent";
@@ -37,7 +39,7 @@ const REVIEWER_CORRECTIONS: &str = "reviewer_id_corrections";
 const REVIEWED_HEAD: &str = "reviewed_head";
 /// Where the whole pull request a review item passed started, from GitHub's base.
 const REVIEWED_FORK: &str = "reviewed_fork";
-const ARCHON_KEYS: [&str; 12] = [
+const ARCHON_KEYS: [&str; 13] = [
     REVIEWED_HEAD,
     REVIEWED_FORK,
     REVIEWER_AGENTS,
@@ -48,6 +50,7 @@ const ARCHON_KEYS: [&str; 12] = [
     UNVERIFIED,
     REWRITABLE,
     MISSING_REVIEW,
+    FINAL_REVIEW,
     LEGACY_REVIEWER_AGENT,
     LEGACY_REVIEWER_MODEL,
 ];
@@ -121,7 +124,7 @@ impl ReviewFinding {
     fn from_value(value: &Value) -> Self {
         Self {
             description: describe(value).unwrap_or_else(|| one_line(&value.to_string())),
-            blocking: !Said::is_follow_up(value),
+            blocking: !Said::is_advisory(value),
             id: value.get("id").and_then(finding_id).map(str::to_owned),
             path: value
                 .get("path")
@@ -821,10 +824,15 @@ fn passed(review: &Value, unverified: &str) -> Result<Evidence, RecordError> {
         Err(RecordError::new(REVIEWERS_FIELD, problem, REVIEW_SHAPE).remedied_by(remedy))
     };
     if !unverified.is_empty() {
-        let remedy = match (review.get(REWRITABLE), review.get(MISSING_REVIEW)) {
-            (Some(Value::Bool(true)), _) => Remedy::Rewrite,
-            (_, Some(Value::Bool(true))) => Remedy::MissingReview,
-            _ => Remedy::Work,
+        let marked = |key: &str| review.get(key) == Some(&Value::Bool(true));
+        let remedy = if marked(REWRITABLE) {
+            Remedy::Rewrite
+        } else if marked(MISSING_REVIEW) {
+            Remedy::MissingReview
+        } else if marked(FINAL_REVIEW) {
+            Remedy::FinalReview
+        } else {
+            Remedy::Work
         };
         return refused(unverified, remedy);
     }
@@ -919,6 +927,9 @@ pub fn record_check(structured: &mut Value, found: Option<Result<Vec<Reviewer>, 
             }
             if refused.remedy == Remedy::MissingReview {
                 review.insert(MISSING_REVIEW.into(), true.into());
+            }
+            if refused.remedy == Remedy::FinalReview {
+                review.insert(FINAL_REVIEW.into(), true.into());
             }
         }
         None => {}
@@ -1494,7 +1505,7 @@ mod tests {
     fn a_verdict_describes_each_blocking_finding() {
         let findings = json!([
             {"title": " Leaks  the\nhandle ", "path": "src/a.rs", "line": 7, "remedy": "close it"},
-            {"severity": "low", "issue": "Drops the tail", "path": "src/b.rs"},
+            {"severity": "medium", "issue": "Drops the tail", "path": "src/b.rs"},
             {"title": "", "summary": "Third finding"}
         ]);
         let data = json!({"verdict": "fail", "head": HEAD, "findings": findings});

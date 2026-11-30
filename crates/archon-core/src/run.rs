@@ -42,6 +42,20 @@ pub enum BlockerMentions {
 /// Finding severities that a passing verdict cannot carry.
 const BLOCKING_SEVERITIES: [&str; 4] = ["blocking", "blocker", "critical", "high"];
 
+/// Severities that name an advisory point: unmarked, such a finding is a follow-up.
+const ADVISORY_SEVERITIES: [&str; 10] = [
+    "nit",
+    "minor",
+    "low",
+    "info",
+    "informational",
+    "suggestion",
+    "advisory",
+    "follow-up",
+    "followup",
+    "optional",
+];
+
 /// `structured` keys a result may give its verdict under, in the order read.
 const VERDICT_KEYS: [&str; 3] = ["verdict", "result", "status"];
 
@@ -216,6 +230,24 @@ impl Verdict {
         BLOCKING_SEVERITIES
             .iter()
             .any(|b| b.eq_ignore_ascii_case(severity))
+    }
+
+    /// Whether `finding` names only an advisory point: marked `"blocking": false`, or
+    /// unmarked with an advisory `severity` such as `"minor"`. A mark always wins.
+    pub fn is_advisory(finding: &serde_json::Value) -> bool {
+        if let Some(marked) = finding.get("blocking").and_then(serde_json::Value::as_bool) {
+            return !marked;
+        }
+        let severity = finding.get("severity").and_then(|s| s.as_str());
+        let severity = severity.unwrap_or_default().trim();
+        let advisory = ADVISORY_SEVERITIES
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(severity));
+        assert!(
+            !(advisory && Self::blocks(finding)),
+            "an advisory point never blocks"
+        );
+        advisory
     }
 
     /// Whether `finding` is a follow-up that never fails a review: marked

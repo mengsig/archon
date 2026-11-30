@@ -85,7 +85,9 @@ read again.
    (`base` the head the earlier reviews read), given the open findings,
    each beside its fix, and the regression evidence, and verifies each is
    fixed with no regression. No new whole-change read is owed once coverage
-   holds. Run any review the precheck names as missing. If the
+   holds; when it does not, or a commit followed the last pass, the
+   confirming review reads the whole change from the merge base at the
+   final head. Run any review the precheck names as missing. If the
    operator adds scope while a review runs, let it finish, keep its verdict
    for the commit it read, and have the whole change read again with the
    addition. After three failed rounds, follow the contract's cap rule.

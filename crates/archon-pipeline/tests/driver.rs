@@ -1854,6 +1854,52 @@ fn adaptive_fails_a_build_that_completed_without_a_review_on_record() {
     }
 }
 
+/// A passing final round whose review lacks only whole-change coverage or a pass of the
+/// final head gets the repair turn for that one read; the read's blocker still fails the run.
+#[test]
+fn adaptive_gives_an_owed_final_review_its_repair_turn_and_a_blocker_still_fails() {
+    let owed = |why: &'static str| {
+        Agent::DoneStructured(
+            "Done.",
+            serde_json::json!({"review": {"verdict": "pass", "reviewers": ["agt_1"],
+                "unverified": why, "unverified_final_review": true}}),
+        )
+    };
+    let coverage = "0 of the reviewers read the whole change as the branch holds it";
+    let blocked = Agent::DoneStructured(
+        "Done.",
+        serde_json::json!({"review": {"verdict": "pass", "reviewers": ["agt_1", "agt_2"],
+            "unverified": "reviewer agt_2 failed the change at 0123abcd"}}),
+    );
+    for (repair, why) in [
+        (owed(coverage), coverage),
+        (blocked, "reviewer agt_2 failed the change"),
+    ] {
+        let mut sim = sim("adaptive");
+        sim.start();
+        let first = sim.settle("build", 0, owed(coverage));
+        assert_eq!(spawned(&first), slots(&[("build", 2, 0)]), "{first:#?}");
+        let done = sim.settle("build", 0, repair.clone());
+        assert!(spawned(&done).is_empty(), "{repair:?} reached ship");
+        let (stage, error) = failed(&done);
+        assert_eq!(stage, "build");
+        assert!(error.contains(why), "{repair:?}: {error}");
+    }
+    let settled = Agent::DoneStructured(
+        "Done.",
+        serde_json::json!({"review": {"verdict": "pass", "reviewers": ["agt_1", "agt_2"],
+            "reviewer_models": ["a/1", "a/1"], "reviewer_agents": ["agt_1", "agt_2"]}}),
+    );
+    let mut sim = sim("adaptive");
+    sim.start();
+    sim.settle("build", 0, owed(coverage));
+    let done = sim.settle("build", 0, settled);
+    assert!(
+        finish_state(&done).is_none_or(|state| !matches!(state, RunState::Failed { .. })),
+        "the final read settles the gate: {done:#?}"
+    );
+}
+
 /// Only a ship agent could judge whether a skip was warranted; archond
 /// cannot, so the change is reviewed or the item asks for no review at all.
 #[test]

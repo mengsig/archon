@@ -120,7 +120,11 @@ pub(crate) fn record_repair(stage: &StageSpec, attempt: u32, owed: Owed, report:
                  itself, and checks every agent id against Aether: name in \
                  `review.reviewers` each one you delegated that passed the change, copying \
                  its agent id exactly. If no review ran, call `mcp__aether__delegate` for the \
-                 required whole-change reviewers, then `wait_for` and record their results."
+                 required whole-change reviewers, then `wait_for` and record their results. If \
+                 the refusal owes one more review, delegate exactly one reviewer of the whole \
+                 change from the merge base at the branch head, give it the open finding IDs, \
+                 and name it beside the reviewers named before: only its blocking findings \
+                 fail the stage."
         }
         false => "",
     };

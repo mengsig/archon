@@ -210,10 +210,17 @@ async fn grace(
     let version = client.welcome().daemon_version.clone();
     let started = Instant::now();
     let deadline = started + Duration::from_secs(wait);
+    let mut busy = "its work unreported".to_owned();
     loop {
-        // A failed probe is retried within the grace: it says nothing about the work.
+        // No probe starts after the deadline, and each ends by it.
         let left = deadline.saturating_duration_since(Instant::now());
-        let busy = match client
+        if left.is_zero() {
+            return format!(
+                "archond {version} predates update handover; stopping it after its {wait}s grace with {busy}."
+            );
+        }
+        // A failed probe is retried within the grace: it says nothing about the work.
+        let reported = match client
             .request_within(Request::Status(Default::default()), RPC.min(left))
             .await
         {
@@ -224,24 +231,19 @@ async fn grace(
             )),
             Err(error) => Some(format!("its work unreported ({error})")),
         };
-        let Some(busy) = busy else {
+        let Some(reported) = reported else {
             let waited = started.elapsed().as_secs();
             return format!(
                 "archond {version} predates update handover; stopping it with no work in hand after {waited}s."
             );
         };
-        // The next probe gets at least one poll's time and still ends by the deadline.
+        busy = reported;
         let left = deadline.saturating_duration_since(Instant::now());
-        if left < POLL * 2 {
-            return format!(
-                "archond {version} predates update handover; stopping it after its {wait}s grace with {busy}."
-            );
-        }
         details.send_replace(Some(format!(
             "archond {version} predates update handover; waiting up to {}s for {busy}.",
             left.as_secs().max(1)
         )));
-        tokio::time::sleep(POLL).await;
+        tokio::time::sleep(POLL.min(left)).await;
     }
 }
 

@@ -658,22 +658,48 @@ fn update_stops_compatible_archonds_with_and_without_the_handover_feature() {
 }
 
 #[test]
-fn a_stalled_status_does_not_stretch_the_grace_past_its_wait() {
+fn the_grace_lasts_its_wait_whether_status_fails_at_once_or_stalls() {
+    for stalls in [false, true] {
+        let (stopped_after, progress) = grace_with_failing_status(stalls);
+        assert!(
+            stopped_after >= Duration::from_millis(1900),
+            "the grace ended early: {stopped_after:?}"
+        );
+        assert!(
+            stopped_after < Duration::from_secs(3),
+            "the grace outlasted its wait: {stopped_after:?}"
+        );
+        assert!(
+            progress.contains("stopping it after its 2s grace with its work unreported"),
+            "{progress}"
+        );
+    }
+}
+
+/// How long after its welcome an archond whose status never succeeds is told
+/// to stop by `update --wait 2`, and the update's progress.
+fn grace_with_failing_status(stalls: bool) -> (Duration, String) {
     let installed = shared_handover_fixture();
     let listener = UnixListener::bind(installed.socket()).unwrap();
     listener.set_nonblocking(true).unwrap();
     let daemon = std::thread::spawn(move || {
         let (mut reader, mut writer) = welcome_update_client(&listener, false);
-        let first = Instant::now();
-        // Every status probe goes unanswered until archond is told to stop.
+        let welcomed = Instant::now();
         loop {
             let frame = read_frame(&mut reader);
             if matches!(frame.request, Request::Shutdown) {
                 drop(listener);
                 reply(&mut writer, frame.id, Ok(Reply::Ok));
-                return first.elapsed();
+                return welcomed.elapsed();
             }
             assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
+            if !stalls {
+                let refusal = ErrorReply {
+                    code: ErrorCode::Internal,
+                    message: "status is busy".into(),
+                };
+                reply(&mut writer, frame.id, Err(refusal));
+            }
         }
     });
     let update = installed
@@ -688,15 +714,7 @@ fn a_stalled_status_does_not_stretch_the_grace_past_its_wait() {
     let output = exit_within(update, Duration::from_secs(12));
     let stopped_after = daemon.join().unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(
-        stopped_after < Duration::from_secs(3),
-        "the grace outlasted its wait: {stopped_after:?}"
-    );
-    let progress = text(&output.stderr);
-    assert!(
-        progress.contains("stopping it after its 2s grace with its work unreported"),
-        "{progress}"
-    );
+    (stopped_after, text(&output.stderr))
 }
 
 /// A status with nothing under way, for the fake archonds below.

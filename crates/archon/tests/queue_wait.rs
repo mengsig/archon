@@ -2,13 +2,13 @@
 mod common;
 
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
 use archon_core::id::{FeedItemId, PipelineRunId, QueueItemId};
 use archon_core::notify::{FeedEntry, FeedItem};
 use archon_core::protocol::{
-    ClientFrame, ItemDetail, PROTOCOL_VERSION, Reply, Request, ServerFrame, Welcome,
+    ClientFrame, ErrorReply, ItemDetail, PROTOCOL_VERSION, Reply, Request, ServerFrame, Welcome,
 };
 use archon_core::queue::{QueueItem, QueueState};
 use common::Env;
@@ -321,4 +321,146 @@ fn failed_or_cancelled_dependency_returns_promptly_with_its_name_and_every_item(
                 .contains(state)
         );
     }
+}
+
+/// How long a fixture waits for `queue wait` to connect or reconnect.
+const ACCEPT_LIMIT: Duration = Duration::from_secs(10);
+
+/// One fixture connection: its first `refused` snapshots answer
+/// `unavailable` as a busy archond's timeout does, and `hang_up` drops the
+/// connection at its first snapshot instead.
+fn answer_connection(stream: UnixStream, row: &QueueItem, refused: usize, hang_up: bool) {
+    let mut writer = stream.try_clone().unwrap();
+    let mut gets = 0;
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else { break };
+        let frame: ClientFrame = serde_json::from_str(&line).unwrap();
+        let result = match frame.request {
+            Request::Hello { .. } => Ok(Reply::Welcome(Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_version: "fixture".into(),
+                pid: std::process::id(),
+                min_protocol_version: PROTOCOL_VERSION,
+                features: Vec::new(),
+                device: None,
+            })),
+            Request::SubscribeFeed { .. } => Ok(Reply::Subscribed { id: 1, last_seq: 0 }),
+            Request::GetItem { .. } if hang_up => return,
+            Request::GetItem { item } => {
+                assert_eq!(item, row.id, "the waited item is polled");
+                gets += 1;
+                if gets <= refused {
+                    let busy = archon_core::ArchonError::Unavailable(
+                        "archond did not answer `get_item` within 60s".into(),
+                    );
+                    Err(ErrorReply::from(&busy))
+                } else {
+                    Ok(snapshot(row.clone(), None))
+                }
+            }
+            other => panic!("unexpected request {other:?}"),
+        };
+        let response = ServerFrame::Reply {
+            id: frame.id,
+            result,
+        };
+        if writeln!(writer, "{}", serde_json::to_string(&response).unwrap()).is_err() {
+            break;
+        }
+    }
+}
+
+/// The next client of `listener`; a client that never comes fails the test.
+fn accept_within(listener: &UnixListener, limit: Duration) -> UnixStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + limit;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "no client came within {limit:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("accept: {error}"),
+        }
+    }
+}
+
+fn wait_for(env: &Env, row: &QueueItem) -> std::process::Output {
+    let id = row.id.to_string();
+    env.command(&["queue", "wait", &id, "--timeout", "30s", "--json"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn unanswered_polls_are_retried_until_archond_answers() {
+    let env = Env::new();
+    let row = item(succeeded());
+    let listener = UnixListener::bind(env.path("archond.sock")).unwrap();
+    let served = row.clone();
+    let server = std::thread::spawn(move || {
+        let stream = accept_within(&listener, ACCEPT_LIMIT);
+        answer_connection(stream, &served, 2, false);
+    });
+    let out = wait_for(&env, &row);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["items"][0]["state"]["state"], "succeeded");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("poll 1/8 failed"), "{stderr}");
+    assert!(stderr.contains("poll 2/8 failed"), "{stderr}");
+}
+
+#[test]
+fn a_dropped_connection_reconnects_while_archond_still_runs() {
+    let env = Env::new();
+    let row = item(succeeded());
+    let listener = UnixListener::bind(env.path("archond.sock")).unwrap();
+    let served = row.clone();
+    let server = std::thread::spawn(move || {
+        let first = accept_within(&listener, ACCEPT_LIMIT);
+        answer_connection(first, &served, 0, true);
+        let second = accept_within(&listener, ACCEPT_LIMIT);
+        answer_connection(second, &served, 0, false);
+    });
+    let out = wait_for(&env, &row);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("reconnecting"), "{stderr}");
+}
+
+#[test]
+fn archond_gone_is_a_clear_unavailable_error_not_a_failed_item() {
+    let env = Env::new();
+    let row = item(QueueState::Queued);
+    let socket = env.path("archond.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let served = row.clone();
+    let server = std::thread::spawn(move || {
+        let stream = accept_within(&listener, ACCEPT_LIMIT);
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        answer_connection(stream, &served, 0, true);
+    });
+    let started = Instant::now();
+    let out = wait_for(&env, &row);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "no wait for the deadline"
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "unavailable", "{value}");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("archond went away while waiting"),
+        "{message}"
+    );
 }

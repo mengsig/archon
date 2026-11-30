@@ -83,8 +83,12 @@ The default timeout is **30m**; override it
 with a positive whole number and `s`, `m`, `h`, `d` or `w`, e.g. `90s` or `2h`.
 The deadline covers connection, subscription and daemon requests as well as
 waiting for state changes. It subscribes before reading state and reconciles
-state periodically. Connection, subscription and request failures remain
-errors rather than being silently retried.
+state periodically. A poll archond does not answer (`unavailable`, such as
+a request timeout on a busy daemon, or `recovering`) is retried after 1s,
+doubling to at most 16s, with a note on stderr; a dropped connection or feed
+reconnects. The wait fails with `unavailable` only when archond is gone, so
+it cannot reconnect, or after 8 failed polls in a row. Any other error ends
+the wait at once. A retry never reports a running item as failed.
 
 Exit statuses:
 
@@ -107,7 +111,8 @@ envelope instead. Waiting never cancels an item.
 ## Errors
 
 Under `--json` an error prints one `{"error":{"code":...,"message":...}}`
-object on stdout and nothing on stderr, and exits 1. A command line that
+object on stdout and nothing on stderr but `queue wait`'s retry notes, and
+exits 1. A command line that
 does not parse (an unknown flag, a missing argument) prints the same
 envelope with the code `invalid_argument` and exits 2, as it does without
 `--json`. `queue wait` reports what it waited for with the statuses above.

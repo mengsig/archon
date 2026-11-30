@@ -440,7 +440,8 @@ pub(super) async fn announce(
         item.state.is_terminal(),
         "only finished items are announced"
     );
-    let acceptance = super::acceptance::readiness(ctx, item, crate::readers::ReadOn::Writer).await?;
+    let acceptance =
+        super::acceptance::readiness(ctx, item, crate::readers::ReadOn::Writer).await?;
     let summary = if item.intent.is_some() {
         format!(
             "{}\n{}",

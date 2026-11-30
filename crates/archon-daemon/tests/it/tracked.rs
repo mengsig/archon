@@ -299,7 +299,11 @@ async fn get_item_with_an_intent_answers_while_the_writer_is_held() {
     }
     let holder = hold_the_writer(Arc::clone(&h.ctx)).await;
     let began = Instant::now();
-    let reply = h.cli(Request::GetItem { item: item.id.clone() }).await;
+    let reply = h
+        .cli(Request::GetItem {
+            item: item.id.clone(),
+        })
+        .await;
     let took = began.elapsed();
     let Ok(Reply::ItemDetail(detail)) = reply else {
         panic!("get_item answers with the item: {reply:?}");

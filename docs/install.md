@@ -164,8 +164,15 @@ archive's SHA-256 before replacing the installed binary.
 An archond that supports update handover waits up to 30 seconds for its own
 spawns, merges and deliveries. Use `--wait` to set another deadline or
 `--requeue` to proceed if it expires. The daemon restart controls work
-during that drain. Earlier archond releases stop as soon as they receive the
-shutdown request or signal. Running stage agents recover in Aether. In shared mode the
+during that drain. An earlier archond on the same protocol cannot drain for
+the updater: it gets the same `--wait` as a grace period and stops once
+it reports no more active runs than running agents, or when the grace runs
+out. This is best effort: its status counts runs and agents but not which
+run each agent belongs to, so a spawn, merge or delivery can still be cut
+short while another run has more than one agent. An archond on another protocol stops
+on its signal. Running stage agents recover in Aether. The updater retries
+an orchestrator replacement that archond refuses while its Aether link is
+down for up to two minutes before it stops at that step. In shared mode the
 operator controls when the shared aetherd restarts. A configured handover
 checks the installed versions it can manage and leaves an unstarted
 installation ready for its first launch.
@@ -176,7 +183,10 @@ once archond returns. The launch-time update shows progress before opening
 the TUI. Ctrl-C closes the foreground view and returns 130. The detached
 updater keeps running. A failed step reports the last observed state of the
 daemons and the orchestrator. Run `archon update --yes` to retry from the
-saved step in `update-state.json` under the data directory.
+saved step in `update-state.json` under the data directory. Until archond
+is stopped, `archon update --yes --version <release>` replaces the pending
+update with another release. The updater's own output is appended to
+`update.log` in the data directory.
 
 Off a terminal, use `--yes` or set `[update] auto_update = true` to update
 Aether and hand over the daemons. Without either, `archon update` installs
@@ -192,7 +202,9 @@ A bare `archon`, `archon tui` or `archon chat` checks for newer Archon and
 Aether releases before opening. The prompt accepts `Y` or Enter to update,
 `n` to continue, and `s` to skip those versions. A launch can also offer to
 resume an unfinished update. After the updater finishes, the installed
-Archon opens the requested view.
+Archon opens the requested view. An update that failed is resumed only when
+you answer the prompt, even with `auto_update`, and a launch whose update
+fails opens Archon without it, so a lasting failure never blocks a launch.
 
 The check waits at most 1.5 seconds for the network, reuses an answer for
 `[update] cache_for` (one hour by default), and retries ten minutes after a
@@ -232,6 +244,12 @@ The orchestrator's chat takes the same upgrade targets as `/upgrade`
 ([guide](guide.md#upgrading-and-watching-from-the-orchestrators-chat)).
 
 The startup log beside the archond socket shows Aether startup progress.
+Archon's aetherd keeps its stderr in `aetherd-stderr.log` in Archon's data
+directory, replaced at each start; a start that fails reports Aether's own
+error record and then that stderr.
+`--now` and `--cancel` need an archond that serves restart controls. An
+earlier build on the same protocol takes `--now` as a restart with a
+one-second drain and refuses `--cancel`.
 Between installation and restart, a new
 CLI may be unable to talk to the old archond after a protocol change;
 wait for the detached restart to finish. In shared mode, or when keeping

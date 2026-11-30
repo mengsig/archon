@@ -271,16 +271,7 @@ pub async fn offer(config: &archon_core::config::UpdateConfig) -> Launch {
     let data = archon_core::paths::data_dir();
     match archon_core::update_progress::read(&data) {
         Ok(Some(state)) if state.phase != archon_core::update_progress::Phase::Done => {
-            eprintln!("archon: {}", state.describe());
-            if config.auto_update
-                || matches!(
-                    answer("Follow or resume this update? [Y/n] ").await,
-                    Choice::Update
-                )
-            {
-                return update().await;
-            }
-            return Launch::Go;
+            return pending(&state, config.auto_update, terminal).await;
         }
         Err(error) => eprintln!("archon: the update record could not be read: {error}"),
         _ => {}
@@ -342,13 +333,66 @@ async fn ask(path: &Path, mut cache: Cache, found: &[Offer], source: &Source) ->
     }
 }
 
+/// Said when an update did not finish: the launch goes on without it.
+const RECOVERY: &str = "Archon opens without the update. Before archond is stopped, \
+    `archon update --yes --version <release>` switches to another release.";
+
+/// What a launch does with an update that did not finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    Resume,
+    Ask,
+    Open,
+}
+
+/// A failed update is resumed only when the operator says so, so a failure
+/// that repeats cannot hold every launch; an interrupted one is followed.
+fn pending_action(failed: bool, auto_update: bool, terminal: bool) -> Pending {
+    match (failed, auto_update, terminal) {
+        (false, true, _) => Pending::Resume,
+        (_, _, true) => Pending::Ask,
+        (_, _, false) => Pending::Open,
+    }
+}
+
+async fn pending(
+    state: &archon_core::update_progress::Snapshot,
+    auto: bool,
+    terminal: bool,
+) -> Launch {
+    eprintln!("archon: {}", state.describe());
+    let failed = state.error.is_some();
+    let action = pending_action(failed, auto, terminal);
+    if failed {
+        eprintln!("archon: {RECOVERY}");
+    }
+    let resume = match action {
+        Pending::Resume => true,
+        Pending::Ask => {
+            let prompt = if failed {
+                "Resume this update now? [Y/n] "
+            } else {
+                "Follow or resume this update? [Y/n] "
+            };
+            matches!(answer(prompt).await, Choice::Update)
+        }
+        Pending::Open => false,
+    };
+    if resume { update().await } else { Launch::Go }
+}
+
 async fn update() -> Launch {
     match super::run(UpdateArgs::everything(), false).await {
         Ok(code) if code == std::process::ExitCode::SUCCESS => Launch::Again,
+        // The updater printed why; open whichever archon is installed now.
+        Ok(code) if code == std::process::ExitCode::FAILURE => {
+            eprintln!("archon: the update did not finish. {RECOVERY}");
+            Launch::Again
+        }
         Ok(code) => Launch::Exit(code),
         Err(error) => {
-            eprintln!("archon: the update failed: {error:#}");
-            Launch::Exit(std::process::ExitCode::FAILURE)
+            eprintln!("archon: the update failed: {error:#}. {RECOVERY}");
+            Launch::Again
         }
     }
 }
@@ -393,6 +437,18 @@ mod tests {
                 .map(str::to_owned)
                 .map_err(|e| anyhow::anyhow!(e))
         }
+    }
+
+    #[test]
+    fn a_failed_update_never_resumes_by_itself_and_never_holds_the_launch() {
+        assert_eq!(pending_action(true, true, false), Pending::Open);
+        assert_eq!(pending_action(true, true, true), Pending::Ask);
+        assert_eq!(pending_action(true, false, true), Pending::Ask);
+        assert_eq!(pending_action(true, false, false), Pending::Open);
+        assert_eq!(pending_action(false, true, false), Pending::Resume);
+        assert_eq!(pending_action(false, false, true), Pending::Ask);
+        assert_eq!(pending_action(false, false, false), Pending::Open);
+        assert!(RECOVERY.contains("--version <release>"));
     }
 
     const HOUR: u64 = 3_600;

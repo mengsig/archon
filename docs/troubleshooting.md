@@ -140,4 +140,12 @@ terminal while you wait.
   --requeue`.
 - **"Update stopped at"** `archon status` shows the failed step and last
   observed components. Run `archon update --yes` to resume after addressing
-  the reported error.
+  the reported error. Before archond is stopped, `archon update --yes
+  --version <release>` switches to another release instead; `update.log` in
+  the data directory holds the updater's full output.
+- **"archond kept refusing to replace the orchestrator"** archond's Aether
+  link stayed down for two minutes after the handover. Check `archon status`
+  for the link, then run `archon update --yes`.
+- **"predates restart controls"** archond is an earlier build on the same
+  protocol. Let its pending restart finish or give up, or stop it with
+  `archon daemon stop`.

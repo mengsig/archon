@@ -107,3 +107,73 @@ fn version_one_error_is_read_when_the_daemon_leaves_stderr_empty() {
         "the daemon wrote nothing to stderr"
     );
 }
+
+#[test]
+fn startup_reports_wait_one_interval_and_come_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("aetherd.sock");
+    let mut child = Command::new("sh")
+        .args(["-c", "read -r line"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let started = Instant::now();
+    let mut tick = 0;
+    let mut listener = None;
+    let said = std::cell::RefCell::new(Vec::new());
+    let log = StartupLog::snapshot(&socket);
+    wait_for_start(
+        child,
+        tempfile::tempfile().unwrap(),
+        &socket,
+        &log,
+        &|message| said.borrow_mut().push(message),
+        || {
+            if tick == 4 {
+                listener = Some(UnixListener::bind(&socket).unwrap());
+            }
+            let at = started + Duration::from_secs(tick * 4);
+            tick += 1;
+            at
+        },
+    )
+    .unwrap();
+    let said = said.into_inner();
+    let elapsed: Vec<&str> = said
+        .iter()
+        .map(|line| {
+            line.split(" elapsed")
+                .next()
+                .unwrap()
+                .rsplit('(')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(elapsed, ["8s", "16s"], "{said:?}");
+    drop(input);
+}
+
+#[test]
+fn a_failed_start_reports_its_record_and_its_stderr_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = StartupLog::snapshot(&dir.path().join("aetherd.sock"));
+    std::fs::write(
+        &log.path,
+        "AETHER_STARTUP_ERROR_V1 {\"pid\":42,\"error\":\"could not migrate\"}\n",
+    )
+    .unwrap();
+    let (mut diagnostics, path) = stderr_file(dir.path()).unwrap();
+    std::io::Write::write_all(&mut diagnostics, b"panicked at store.rs\n").unwrap();
+    assert_eq!(
+        startup_failure(42, &log, &mut diagnostics),
+        "could not migrate; stderr: panicked at store.rs"
+    );
+    let (_next, again) = stderr_file(dir.path()).unwrap();
+    assert_eq!(path, again, "every start keeps stderr under one name");
+    assert!(
+        std::fs::read(&again).unwrap().is_empty(),
+        "a new start begins a new file"
+    );
+}

@@ -1,8 +1,10 @@
 //! The local update record, readable when either daemon is down.
 
-use std::fs::{File, TryLockError};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +90,11 @@ pub fn path(data_dir: &Path) -> PathBuf {
     data_dir.join("update-state.json")
 }
 
+/// What the detached updater writes to stdout and stderr, appended per run.
+pub fn log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("update.log")
+}
+
 pub fn lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join("update.lock")
 }
@@ -119,6 +126,48 @@ pub fn read(data_dir: &Path) -> io::Result<Option<Snapshot>> {
     Ok(Some(record.progress))
 }
 
+/// How long a claim waits out status probes, which hold the lock shared for an instant.
+const PROBE_WAIT: Duration = Duration::from_secs(2);
+const PROBE_RETRY: Duration = Duration::from_millis(5);
+
+/// The updater's exclusive lock, or `None` while another updater holds it.
+/// A shared holder is a status probe ([`active`]), never an updater, so the
+/// claim waits it out instead of mistaking it for one.
+pub fn claim(data_dir: &Path) -> io::Result<Option<File>> {
+    assert!(
+        data_dir.is_absolute(),
+        "the updater resolves its data directory"
+    );
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(lock_path(data_dir))?;
+    let deadline = Instant::now() + PROBE_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        // Only an exclusive holder, another updater, refuses a shared lock.
+        match lock.try_lock_shared() {
+            Ok(()) => lock.unlock()?,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("status probes held the updater lock for {PROBE_WAIT:?}"),
+            ));
+        }
+        std::thread::sleep(PROBE_RETRY);
+    }
+}
+
 pub fn active(data_dir: &Path) -> io::Result<bool> {
     let lock = match File::open(lock_path(data_dir)) {
         Ok(lock) => lock,
@@ -143,4 +192,57 @@ pub fn owns_handover(data_dir: &Path, id: &str) -> io::Result<bool> {
 pub fn holds_autostart(data_dir: &Path) -> io::Result<bool> {
     Ok(read(data_dir)?
         .is_some_and(|record| matches!(record.phase, Phase::StopArchond | Phase::StartAether)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe_lock(data: &Path) -> File {
+        let file = File::open(lock_path(data)).unwrap();
+        file.try_lock_shared().unwrap();
+        file
+    }
+
+    #[test]
+    fn a_status_probe_holding_the_lock_does_not_turn_the_claim_away() {
+        let data = tempfile::tempdir().unwrap();
+        drop(claim(data.path()).unwrap().unwrap());
+        let probe = probe_lock(data.path());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(probe);
+        });
+        let started = Instant::now();
+        let owner = claim(data.path()).unwrap();
+        assert!(owner.is_some(), "a shared probe is not another updater");
+        assert!(started.elapsed() < PROBE_WAIT, "the probe was waited out");
+        assert!(
+            active(data.path()).unwrap(),
+            "the claim is visible to probes"
+        );
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn a_running_updater_keeps_the_claim_and_probes_see_it() {
+        let data = tempfile::tempdir().unwrap();
+        assert!(!active(data.path()).unwrap(), "no lock file, no updater");
+        let first = claim(data.path())
+            .unwrap()
+            .expect("the first updater claims");
+        let started = Instant::now();
+        assert!(
+            claim(data.path()).unwrap().is_none(),
+            "a second updater attaches"
+        );
+        assert!(started.elapsed() < PROBE_WAIT, "an updater is told at once");
+        assert!(active(data.path()).unwrap());
+        drop(first);
+        assert!(
+            !active(data.path()).unwrap(),
+            "the claim ends with the updater"
+        );
+        assert!(claim(data.path()).unwrap().is_some());
+    }
 }

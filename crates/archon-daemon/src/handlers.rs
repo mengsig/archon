@@ -63,6 +63,7 @@ pub(crate) fn features() -> Vec<&'static str> {
         &[
             archon_core::protocol::feature::ENQUEUE_ADVICE,
             archon_core::protocol::feature::UPDATE_HANDOVER,
+            archon_core::protocol::feature::RESTART_CONTROL,
         ],
     ]
     .concat();

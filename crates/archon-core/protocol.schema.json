@@ -23680,7 +23680,8 @@
     "design_sessions",
     "design_iterations",
     "design_unsubscribe",
-    "update_handover"
+    "update_handover",
+    "restart_control"
   ],
   "min_web_protocol_version": 23,
   "protocol_version": 27,

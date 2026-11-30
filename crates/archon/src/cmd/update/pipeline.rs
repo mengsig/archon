@@ -3,8 +3,8 @@
 mod handover;
 mod state;
 
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read as _, Seek as _};
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
@@ -34,7 +34,7 @@ pub(super) async fn launch(
     authorize()?;
     let data = std::path::absolute(archon_core::paths::data_dir())?;
     crate::instance::create_private_dir(&data)?;
-    let mut diagnostics = tempfile::tempfile_in(&data).context("opening updater diagnostics")?;
+    let (mut diagnostics, from) = updater_log(&data)?;
     let before = update_progress::read(&data)?.map(|snapshot| (snapshot.id, snapshot.lines.len()));
     let mut child = spawn(args, &archon, &data, &diagnostics)?;
     let mut observer = Observer {
@@ -57,12 +57,13 @@ pub(super) async fn launch(
             && (state.progress.phase == Phase::Done || state.progress.error.is_some())
     });
     if !end && !finished {
-        diagnostics.rewind()?;
+        diagnostics.seek(SeekFrom::Start(from))?;
         let mut detail = String::new();
         diagnostics.take(16_384).read_to_string(&mut detail)?;
         anyhow::bail!(
-            "the updater stopped before recording a result. {} Resume with `archon update --yes`.",
-            detail.trim()
+            "the updater stopped before recording a result. {} Its full output is in {}. Resume with `archon update --yes`.",
+            detail.trim(),
+            update_progress::log_path(&data).display()
         );
     }
     let state = state.context("the updater did not write a result")?;
@@ -74,6 +75,24 @@ pub(super) async fn launch(
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// The updater's own output, kept after this terminal closes, and where this run's begins.
+fn updater_log(data: &Path) -> anyhow::Result<(File, u64)> {
+    assert!(
+        data.is_absolute(),
+        "the updater resolves its data directory"
+    );
+    let path = update_progress::log_path(data);
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let from = log.metadata()?.len();
+    Ok((log, from))
 }
 
 fn authorize() -> anyhow::Result<()> {
@@ -192,11 +211,14 @@ pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
         .context("locating the installation directory")?;
     let _installation = location::lock_install(dir)?;
     let config = Config::load_default().context("loading the updater's configuration")?;
+    // The launcher starts the installed file, so this worker is the installed release.
+    let installed = Version::current().to_string();
     let mut state = State::open(
         &data,
         archon,
         &args,
         config.aether.mode == AetherMode::Dedicated,
+        &installed,
     )?;
     state.save(&data)?;
     if let Err(error) = drive(&mut state, &data, &config).await {
@@ -210,24 +232,10 @@ pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
 }
 
 fn claim(data: &Path) -> anyhow::Result<Option<File>> {
-    assert!(
-        data.is_absolute(),
-        "the updater resolves its data directory"
-    );
-    let path = update_progress::lock_path(data);
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(Some(lock)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(error)) => Err(error).context("locking the updater"),
-    }
+    update_progress::claim(data).with_context(|| {
+        let path = update_progress::lock_path(data);
+        format!("locking the updater at {}", path.display())
+    })
 }
 
 async fn drive(state: &mut State, data: &Path, config: &Config) -> anyhow::Result<()> {
@@ -290,7 +298,7 @@ async fn apply(
             Phase::Orchestrator
         }
         Phase::Orchestrator => {
-            handover::orchestrator(state, data, config).await?;
+            handover::orchestrator(state, data, config, details).await?;
             Phase::Remote
         }
         Phase::Remote => {

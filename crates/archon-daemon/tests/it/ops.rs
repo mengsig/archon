@@ -387,6 +387,55 @@ async fn advancing_a_pending_restart_preserves_its_aether_choice() {
 }
 
 #[tokio::test]
+async fn the_default_drain_acknowledges_a_kept_aetherd_and_can_be_advanced_at_once() {
+    let h = Harness::new().await;
+    begin_spawn(&h).await;
+    let worker = worker(&h);
+    let started = tokio::time::Instant::now();
+    let accepted = start(
+        &h,
+        UpgradeRequest {
+            keep_aether: true,
+            ..restart(DEFAULT_DRAIN_SECS, false)
+        },
+    )
+    .await;
+    assert!(
+        accepted.starts_with("Accepted a drained restart;"),
+        "{accepted}"
+    );
+    assert!(
+        accepted.ends_with(" Archon's aetherd and its stage agents keep running."),
+        "{accepted}"
+    );
+    eventually("the drain tells how to steer it", || async {
+        system_lines(&h).await.iter().any(|line| {
+            line.contains("for up to 30s")
+                && line.contains("`archon daemon restart --now`")
+                && line.contains("`archon daemon restart --cancel`")
+        })
+    })
+    .await;
+    let advanced = steer(&h, RestartControl::Now { keep_aether: true }).await;
+    assert_eq!(
+        advanced,
+        "Advancing the pending restart without waiting for the drain. Archon's aetherd and its stage agents keep running."
+    );
+    tokio::time::timeout(Duration::from_secs(3), handed_off(&h))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(DEFAULT_DRAIN_SECS),
+        "advanced before the drain ran out"
+    );
+    let plan = RestartPlan {
+        restart_aether: false,
+    };
+    assert_eq!(h.ops.snapshot().restarts, [plan]);
+    worker.abort();
+}
+
+#[tokio::test]
 async fn an_expired_drain_posts_the_exact_restart_command_and_releases_dispatch() {
     let h = Harness::new().await;
     begin_spawn(&h).await;

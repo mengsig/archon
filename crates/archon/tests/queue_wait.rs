@@ -179,10 +179,10 @@ fn wait_with_reason(
     let server =
         std::thread::spawn(move || serve(listener, rows, transition, stall, waiting_reason));
     let started = Instant::now();
-    let out = env
-        .command(&args.iter().map(String::as_str).collect::<Vec<_>>())
-        .output()
-        .unwrap();
+    let out = output_within(
+        env.command(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+        CHILD_LIMIT,
+    );
     let elapsed = started.elapsed();
     server.join().unwrap();
     (out, elapsed)
@@ -323,6 +323,29 @@ fn failed_or_cancelled_dependency_returns_promptly_with_its_name_and_every_item(
     }
 }
 
+/// The longest a `queue wait` under test may run before it is killed.
+const CHILD_LIMIT: Duration = Duration::from_secs(20);
+
+/// `command`'s output, killing and reaping it when it outlives `limit`.
+fn output_within(mut command: std::process::Command, limit: Duration) -> std::process::Output {
+    use std::process::Stdio;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let killed = child.wait_with_output().unwrap();
+            panic!("queue wait ran past {limit:?}: {killed:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
 /// How long a fixture waits for `queue wait` to connect or reconnect.
 const ACCEPT_LIMIT: Duration = Duration::from_secs(10);
 
@@ -355,6 +378,8 @@ fn welcome() -> Reply {
 }
 
 fn answer_connection(stream: UnixStream, row: &QueueItem, script: &Script) {
+    // A client that stops talking ends the connection instead of hanging the fixture.
+    stream.set_read_timeout(Some(ACCEPT_LIMIT)).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut gets = 0;
     let busy = archon_core::ArchonError::Unavailable(
@@ -448,10 +473,10 @@ fn wait_scripted(
             answer_connection(stream, &served, script);
         }
     });
-    let out = env
-        .command(&["queue", "wait", arg, "--timeout", "30s", "--json"])
-        .output()
-        .unwrap();
+    let out = output_within(
+        env.command(&["queue", "wait", arg, "--timeout", "10s", "--json"]),
+        CHILD_LIMIT,
+    );
     server.join().unwrap();
     out
 }

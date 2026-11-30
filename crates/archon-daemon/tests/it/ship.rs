@@ -1258,9 +1258,26 @@ async fn a_refused_review_is_no_pass_for_the_leads_model() {
         .await
         .unwrap();
     h.dispatch().await;
-    let (lead, _) = settle_reviewed_by(&h, 0, 1).await;
+    let lead = h.running().await.remove(0);
+    let reviewer = h
+        .backend
+        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    let built = shipped_by(
+        &h,
+        &lead,
+        "Built; reviewed",
+        pass_by(std::slice::from_ref(&reviewer)),
+    )
+    .await;
+    h.backend
+        .complete_delegated(&reviewer, verdict_on(&built, "fail"));
+    h.settle_running(|_| built.clone()).await;
+    h.dispatch().await;
     let error = failed(&h, &item).await;
-    assert!(error.contains("the lead delegated to no agent"), "{error}");
+    assert!(
+        error.contains("0 of the reviewers named passed the branch head"),
+        "{error}"
+    );
     assert!(gh.calls().is_empty(), "nothing is delivered");
 
     let run = h.run(&item.id).await;

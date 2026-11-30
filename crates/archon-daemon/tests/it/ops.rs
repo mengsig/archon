@@ -13,6 +13,7 @@ use archon_core::ops::{
     DEFAULT_DRAIN_SECS, MAX_DRAIN_SECS, RestartControl, UpgradeRequest, UpgradeTarget,
 };
 use archon_core::protocol::{ClientKind, DaemonStatus, Reply, RepoAdd, Request, WaitingReasonCode};
+use archon_core::update_progress::{self, Phase, Snapshot};
 use archon_daemon::handlers;
 use archon_daemon::ops::{self, Program, RestartPlan};
 use common::Harness;
@@ -130,6 +131,52 @@ async fn a_restart_holds_dispatch_until_running_work_finishes() {
     );
     assert!(h.ctx.ops.draining(), "the hold lasts until archond stops");
     assert_eq!(h.ops.snapshot().installs, [], "a restart installs nothing");
+    worker.abort();
+}
+
+#[tokio::test]
+async fn the_local_updater_owns_the_handoff_and_can_advance_the_drain() {
+    let h = Harness::new().await;
+    let _spawning = begin_spawn(&h).await;
+    let worker = worker(&h);
+    let data = &h.ctx.paths.data_dir;
+    std::fs::create_dir_all(data).unwrap();
+    let mut progress = Snapshot::new();
+    progress.phase = Phase::StopArchond;
+    let request = Request::PrepareUpdate {
+        id: progress.id.clone(),
+        drain_secs: 30,
+        requeue: false,
+    };
+    let record = serde_json::to_vec(&serde_json::json!({"progress": progress})).unwrap();
+    std::fs::write(update_progress::path(data), record).unwrap();
+    assert!(matches!(
+        h.cli(request.clone()).await,
+        Err(ArchonError::Invalid(_))
+    ));
+
+    let lock = std::fs::File::create(update_progress::lock_path(data)).unwrap();
+    lock.lock().unwrap();
+    assert!(matches!(
+        h.cli(request).await,
+        Ok(Reply::UpgradeStarted { .. })
+    ));
+    eventually("local handover holds dispatch", || async {
+        h.ctx.ops.draining()
+    })
+    .await;
+    steer(&h, RestartControl::Now { keep_aether: false }).await;
+    handed_off(&h).await;
+    assert!(
+        h.ops.snapshot().restarts.is_empty(),
+        "the updater starts the replacement"
+    );
+    assert!(
+        system_lines(&h)
+            .await
+            .iter()
+            .any(|line| line.contains("Handing over archond to the local updater"))
+    );
     worker.abort();
 }
 
@@ -429,6 +476,11 @@ async fn only_the_operator_upgrades_checks_releases_or_watches_github() {
     };
     for request in [
         Request::Upgrade(restart(60, false)),
+        Request::PrepareUpdate {
+            id: "update-test".into(),
+            drain_secs: 30,
+            requeue: false,
+        },
         Request::SteerRestart {
             control: RestartControl::Cancel,
         },

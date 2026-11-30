@@ -50,6 +50,7 @@ mod storage;
 pub mod supervisor;
 mod tracked;
 pub mod triggers;
+mod update_progress;
 mod workers;
 pub mod worktree;
 
@@ -493,6 +494,7 @@ fn spawn_workers(
     worker!("github sync", github_sync::run);
     worker!("github outbox", github::outbox::run);
     worker!("upgrades", ops::run);
+    worker!("update progress", update_progress::run);
     worker!("design delivery", design::sweep);
     let auto_gc = ctx.config.worktrees.auto_gc;
     if auto_gc {
@@ -504,7 +506,7 @@ fn spawn_workers(
     }
     assert_eq!(
         workers.len(),
-        25 + usize::from(auto_gc) + usize::from(verifies),
+        26 + usize::from(auto_gc) + usize::from(verifies),
         "every daemon worker is supervised"
     );
 }

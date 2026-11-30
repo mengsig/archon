@@ -104,6 +104,18 @@ pub fn read(data_dir: &Path) -> io::Result<Option<Snapshot>> {
         Err(error) => return Err(error),
     };
     let record: Record = serde_json::from_slice(&bytes)?;
+    if record.progress.id.is_empty()
+        || record
+            .progress
+            .lines
+            .iter()
+            .any(|line| line.trim().is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "update progress is missing its id or a report",
+        ));
+    }
     Ok(Some(record.progress))
 }
 

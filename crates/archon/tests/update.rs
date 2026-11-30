@@ -467,6 +467,31 @@ fn yes_with_json_prints_one_object_holding_the_install_and_the_restart() {
     );
 }
 
+#[test]
+fn config_opt_in_confirms_an_update_without_a_terminal() {
+    let installed = Installed::new();
+    publish(
+        &installed.releases(),
+        "v9.9.9",
+        &target(),
+        &archon_script("9.9.9"),
+        true,
+    );
+    std::fs::create_dir(installed.path("config")).unwrap();
+    std::fs::write(
+        installed.path("config/config.toml"),
+        "[update]\nauto_update = true\n",
+    )
+    .unwrap();
+    let aether = aether_script(16, 17).replace("*) exit 64", "update) echo done ;;\n*) exit 64");
+    write_script(&installed.path("tools/aether"), &aether);
+    let output = installed.update(&["--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["current"], "9.9.9");
+    assert_eq!(value["update"]["phase"], "done");
+}
+
 fn wait_until(condition: impl Fn() -> bool, problem: &str) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !condition() {
@@ -504,7 +529,7 @@ fn ctrl_c_detaches_the_waiter_and_a_second_update_follows_the_same_job() {
         true,
     );
     blocking_aether(&installed);
-    let update = |json: bool| {
+    let update = |json: bool, stderr: Stdio| {
         let mut command = installed.command(&installed.archon(), &["update", "--yes"]);
         if json {
             command.arg("--json");
@@ -512,11 +537,11 @@ fn ctrl_c_detaches_the_waiter_and_a_second_update_follows_the_same_job() {
         command
             .env("AETHER_BACKGROUND_JOB", "proc_TEST")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(stderr)
             .spawn()
             .unwrap()
     };
-    let first = update(false);
+    let first = update(false, Stdio::piped());
     let calls = installed.path("data/aether-calls");
     wait_until(|| calls.is_file(), "the update never reached Aether");
     let out = end_with(first, "INT");
@@ -527,18 +552,40 @@ fn ctrl_c_detaches_the_waiter_and_a_second_update_follows_the_same_job() {
     );
     let data = installed.path("data");
     assert!(archon_core::update_progress::active(&data).unwrap());
-    let second = update(true);
-    std::thread::sleep(Duration::from_millis(500));
+    assert_status_during_update(&installed);
+    let log_path = installed.path("attached.log");
+    let second = update(true, std::fs::File::create(&log_path).unwrap().into());
+    wait_until(
+        || {
+            std::fs::read_to_string(&log_path)
+                .unwrap()
+                .contains("following its progress")
+        },
+        "the second command did not attach",
+    );
     std::fs::write(installed.path("data/release-aether"), "").unwrap();
     let out = exit_within(second, Duration::from_secs(8));
     assert!(out.status.success(), "{out:?}");
-    assert!(
-        text(&out.stderr).contains("following its progress"),
-        "{out:?}"
-    );
     assert_eq!(std::fs::read_to_string(calls).unwrap(), "update\n");
     let version_requests = installed.server.requests();
     assert_eq!(version_requests, ["/latest/download/VERSION"]);
+}
+
+fn assert_status_during_update(installed: &Installed) {
+    let status = installed
+        .command(&installed.archon(), &["--json", "status"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["update"]["phase"], "update_aether");
+    assert_eq!(status["update"]["running"], true);
+    assert!(
+        status["archond_error"]
+            .as_str()
+            .unwrap()
+            .contains("archond is not running")
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -640,6 +687,15 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
     assert!(
         first.contains("Resume with `archon update --yes`"),
         "{first}"
+    );
+    let status = installed
+        .command(&installed.archon(), &["status"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    assert!(
+        text(&status.stdout).contains("Resume with `archon update --yes`"),
+        "{status:?}"
     );
     let version_requests = installed.server.requests();
     assert_eq!(version_requests, ["/latest/download/VERSION"]);

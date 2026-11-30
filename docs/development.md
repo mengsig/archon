@@ -105,6 +105,30 @@ tree or command, or a restart of archond, runs it again.
 run it under `dash` when there is one, else under `sh`; `ARCHON_TEST_SH`
 names another shell.
 
+## Release handover acceptance test
+
+Run this on Linux with the published Archon 1.4.12 and Aether 1.2.11
+binaries. Supply two builds of the detached updater with distinct versions
+so the later build can be served as the target release. The fixture also
+takes a directory in Aether's release layout with `latest/download/VERSION`
+and the archive, SHA-256 and changelog under `download/v1.4.4/`.
+
+```sh
+make e2e-update \
+  OLD_ARCHON=/path/to/1.4.12/archon \
+  ENTRY_ARCHON=/path/to/entry/archon TARGET_ARCHON=/path/to/target/archon \
+  OLD_AETHER=/path/to/1.2.11/aether ENTRY_AETHER=/path/to/1.2.11/aether \
+  AETHER_RELEASE_DIR=/path/to/aether-releases AETHER_TARGET_VERSION=1.4.4
+```
+
+The fixture starts the historical daemons, the orchestrator and a stage
+running against a local model stub. It puts the updater binary on disk and
+runs one `archon update --yes`. It checks both daemon versions, the new
+generation's brief, the original stage attempt's completion, the restored
+loopback listener and the replayed update feed. It needs the release assets
+locally and runs outside hosted CI. Failures keep the isolated fixture
+under `.archon/evidence/`. Set `KEEP=1` to also keep passing output.
+
 ## Remote access
 
 archond embeds the mobile web app (`crates/archon-remote/web`, built into the

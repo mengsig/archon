@@ -350,15 +350,13 @@ pub enum Command {
     },
     /// Update archon and Aether, then restart what runs them.
     ///
-    /// Downloads the release for this machine, verifies its SHA-256 and
-    /// replaces this binary in place. Then, after you confirm (or with
-    /// --yes), runs `aether update` and restarts archond, Archon's own
-    /// aetherd and the orchestrator in order, so the update takes effect
-    /// now; running items resume as after any archond restart. Your own
-    /// aetherd is never restarted. Without --yes and a terminal, or with
-    /// --no-restart, nothing is restarted and the commands for it are
-    /// printed. Exit 0: up to date or updated; 10 with --check: a newer
-    /// release exists; 1: error.
+    /// After confirmation or with --yes, a detached updater verifies and
+    /// installs the release, runs `aether update`, and hands over archond,
+    /// Archon's own aetherd, the orchestrator and remote access. Running
+    /// stages recover in Aether. Follow with `archon status` and resume with
+    /// `archon update --yes`. Use --no-restart for a binary-only install.
+    /// Exit 0: up to date or updated; 10 with --check: a newer release
+    /// exists; 1: error.
     #[command(after_help = "Examples:\n  archon update --check || archon update\n  \
                             archon update --yes --wait 600")]
     Update(UpdateArgs),

@@ -177,23 +177,45 @@ impl State {
     }
 
     pub fn report(&self) -> Value {
-        let status = match (self.progress.error.as_ref(), self.target.as_ref()) {
-            (Some(_), _) => "failed",
-            (None, Some(target)) if target == &self.previous => "up_to_date",
-            (None, _) => "updated",
+        let before_swap = self.progress.phase == Phase::Release;
+        let current = if before_swap {
+            Some(self.previous.as_str())
+        } else {
+            self.target.as_deref()
         };
+        let restarted = matches!(
+            self.progress.phase,
+            Phase::Orchestrator | Phase::Remote | Phase::Done
+        ) && self.handover.is_some_and(|plan| plan.restart_archond);
         json!({
-            "status": status,
-            "current": self.target,
+            "status": self.release_status(),
+            "current": current,
             "previous": self.previous,
             "release": self.release,
             "directory": self.archon.parent(),
             "update": self.progress,
             "restart": {
-                "restarted": self.handover.is_some_and(|plan| plan.restart_archond),
+                "restarted": restarted,
                 "steps": self.progress.lines,
                 "warnings": self.progress.error.iter().collect::<Vec<_>>(),
             }
         })
+    }
+
+    fn release_status(&self) -> &'static str {
+        if self.progress.phase != Phase::Done {
+            return "failed";
+        }
+        let (Ok(previous), Some(Ok(target))) = (
+            self.previous.parse(),
+            self.target.as_deref().map(str::parse),
+        ) else {
+            return "failed";
+        };
+        match super::super::Step::decide(&previous, &target, true) {
+            super::super::Step::UpToDate => "up_to_date",
+            super::super::Step::Downgrade => "downgraded",
+            _ => "updated",
+        }
     }
 }

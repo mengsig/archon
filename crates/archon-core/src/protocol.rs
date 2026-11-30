@@ -146,7 +146,7 @@ pub mod feature {
     pub const DESIGN_UNSUBSCRIBE: &str = "design_unsubscribe";
     pub const DESIGN_ITERATIONS: &str = "design_iterations";
     pub const UPDATE_HANDOVER: &str = "update_handover";
-    /// Every feature protocol 26 defines.
+    /// Every feature this release serves.
     pub const ALL: [&str; 14] = [
         CHANGES,
         TASK_GRAPH,
@@ -215,6 +215,7 @@ pub fn negotiate(
             let introduced = match **f {
                 feature::DESIGN_SESSIONS | feature::DESIGN_UNSUBSCRIBE => DESIGN_PROTOCOL_VERSION,
                 feature::DESIGN_ITERATIONS => DESIGN_ITERATIONS_PROTOCOL_VERSION,
+                feature::UPDATE_HANDOVER => PROTOCOL_VERSION,
                 _ => FIRST_FEATURE_PROTOCOL_VERSION,
             };
             protocol_version >= introduced

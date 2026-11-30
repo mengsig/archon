@@ -35,10 +35,10 @@ pub(super) async fn launch(
     let data = std::path::absolute(archon_core::paths::data_dir())?;
     crate::instance::create_private_dir(&data)?;
     let mut diagnostics = tempfile::tempfile_in(&data).context("opening updater diagnostics")?;
-    let before = update_progress::read(&data)?;
+    let before = update_progress::read(&data)?.map(|snapshot| (snapshot.id, snapshot.lines.len()));
     let mut child = spawn(args, &archon, &data, &diagnostics)?;
     let mut observer = Observer {
-        cursor: before.map(|snapshot| (snapshot.id, snapshot.lines.len())),
+        cursor: before.clone(),
         spoken: Instant::now(),
     };
     let end = tokio::select! {
@@ -51,9 +51,11 @@ pub(super) async fn launch(
     };
     observer.publish(&data, false)?;
     let state = State::load(&data)?;
-    let finished = state
-        .as_ref()
-        .is_some_and(|state| state.progress.phase == Phase::Done || state.progress.error.is_some());
+    let finished = state.as_ref().is_some_and(|state| {
+        let position = (state.progress.id.clone(), state.progress.lines.len());
+        before.as_ref() != Some(&position)
+            && (state.progress.phase == Phase::Done || state.progress.error.is_some())
+    });
     if !end && !finished {
         diagnostics.rewind()?;
         let mut detail = String::new();
@@ -166,6 +168,7 @@ impl Observer {
 }
 
 pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
+    anyhow::ensure!(args.yes, "the updater requires a confirmed update");
     authorize()?;
     let session = rustix::process::setsid().context("starting the updater's own session")?;
     assert_eq!(

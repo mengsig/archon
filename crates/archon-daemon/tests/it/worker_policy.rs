@@ -2,6 +2,7 @@
 //! Aether, the worker rule in its contract, and the note `get_item` shows
 //! when the model policy leaves the lead no permitted worker.
 
+use archon_aether::backend::stage_create_agent;
 use archon_core::config::Config;
 use archon_core::delegation::WorkerChoice;
 use archon_core::model::{Effort, ModelChoice, ModelPlan, ModelRef};
@@ -83,19 +84,26 @@ fn worker_line(request: &SpawnRequest) -> &str {
     request.instructions[at..].lines().next().unwrap()
 }
 
-/// A delegating lead is sent its pipeline's worker default as Aether's
-/// delegation policy, the balanced tier resolved to the model the allowlist
-/// permits, its reviewers bounded to the model its contract names, and its
-/// contract and `get_item` say so.
+/// The allowlist narrows the pipeline's balanced worker default while the
+/// adaptive lead's stronger reviewer is exempted by model.
 #[tokio::test]
-async fn an_adaptive_lead_is_sent_balanced_workers_and_its_reviewer_as_its_policy() {
-    let mut config = Config::default();
-    config.models.allow = vec![MODEL.parse().unwrap(), REVIEW_MODEL.parse().unwrap()];
+async fn an_adaptive_lead_is_sent_balanced_workers_and_its_stronger_reviewer() {
+    let mut config = allowing(&[MODEL, REVIEW_MODEL]);
     config.models.max_effort = Some(Effort::High);
+    config.review.default_tier = Tier::Strong;
     let h = Harness::with_config(config).await;
-    seed_review_catalog(&h).await;
+    set_catalog(
+        &h,
+        &[
+            (MODEL, Tier::Balanced),
+            (OTHER_BALANCED, Tier::Balanced),
+            (REVIEW_MODEL, Tier::Strong),
+        ],
+    )
+    .await;
     let item = adaptive_item(&h).await;
     let build = h.backend.requests()[0].clone();
+    assert_eq!(build.choice.model, MODEL.parse().unwrap());
     let policy = build
         .delegation_policy
         .expect("a delegating lead is bounded");
@@ -106,12 +114,11 @@ async fn an_adaptive_lead_is_sent_balanced_workers_and_its_reviewer_as_its_polic
         (Some(Tier::Balanced), Some(Effort::Medium), Some(2))
     );
     assert_eq!(policy.exempt_roles, ["reviewer"]);
-    assert_eq!(policy.exempt_models.len(), 1, "{policy:?}");
-    let named = policy.exempt_models[0].to_string();
+    assert_eq!(policy.exempt_models, [REVIEW_MODEL.parse().unwrap()]);
     assert!(
         build
             .instructions
-            .contains(&format!("on {named} at tier balanced")),
+            .contains(&format!("on {REVIEW_MODEL} at tier strong")),
         "the contract names the reviewer the policy allows: {}",
         build.instructions
     );
@@ -218,12 +225,13 @@ async fn a_named_reviewer_denied_mid_run_is_left_out_of_the_lead_s_policy() {
     assert!(!policy.exempt_models.contains(&denied), "{policy:?}");
 }
 
-/// A plan's `<stage>.workers` replaces the pipeline default.
+/// A plan's `<stage>.workers` can name a model above the lead's tier.
 #[tokio::test]
-async fn a_planned_workers_key_replaces_the_default_and_no_default_sends_none() {
+async fn a_planned_stronger_worker_replaces_the_pipeline_default() {
     let h = Harness::new().await;
+    set_catalog(&h, &[(MODEL, Tier::Balanced), (REVIEW_MODEL, Tier::Strong)]).await;
     add_origin(&h);
-    let low = choice(MODEL, Effort::Low);
+    let low = choice(REVIEW_MODEL, Effort::Low);
     let plan = ModelPlan(
         [
             ("build".to_owned(), vec![choice(MODEL, Effort::Medium)]),
@@ -244,15 +252,19 @@ async fn a_planned_workers_key_replaces_the_default_and_no_default_sends_none() 
     assert_eq!(policy.max_parallel, Some(2), "the pipeline's cap stays");
 }
 
-/// An old item, or a pipeline of the user's own, with no worker default:
-/// the lead is sent no policy and no worker rule, and gets no note, as before.
+/// A balanced lead with no configured workers sends no tier ceiling to Aether.
 #[tokio::test]
-async fn a_lead_with_no_worker_policy_keeps_the_current_behaviour() {
+async fn a_balanced_lead_without_configured_workers_sends_no_delegation_policy() {
     let h = Harness::new().await;
+    set_catalog(&h, &[(MODEL, Tier::Balanced), (REVIEW_MODEL, Tier::Strong)]).await;
     let item = led_item(&h).await;
     let lead = h.backend.requests()[0].clone();
     assert!(!lead.leaf, "the lead delegates");
+    assert_eq!(lead.choice.model, MODEL.parse().unwrap());
     assert_eq!(lead.delegation_policy, None);
+    let create = stage_create_agent(&lead, lead.network.expect("the run's network"));
+    let frame = serde_json::to_value(&create).unwrap();
+    assert!(frame["config"].get("delegation_policy").is_none());
     assert!(
         !lead.instructions.contains("- Workers ("),
         "{}",

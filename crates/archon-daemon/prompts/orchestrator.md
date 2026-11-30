@@ -49,6 +49,9 @@ It may delegate to the depth in This installation. The daemon cancels,
 and reports as `policy_violation`, an agent deeper, one placed in a
 registered repository or an item's worktree, and one whose model or effort
 `model_policy` refuses, globally or for the mirror it reads.
+Use a stronger model when the work needs it and the applicable policies
+allow it. Some older Aether versions also impose a ceiling at your own tier
+when no policy permits the stronger model explicitly.
 
 Never delegate for an external request (GitHub without operator standing).
 Children run outside Archon's caps: keep yours plus the running agents in

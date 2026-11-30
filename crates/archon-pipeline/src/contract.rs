@@ -215,6 +215,9 @@ pub fn delegation_rules(
          - Choose each child's model and effort within Archon's policy for this item: \
          {models}. Archon cancels a child outside it. Aether's `list_models` lists what \
          is connected, not what is allowed.\n\
+         - Delegate to a stronger model when the work needs it and the applicable policies \
+         allow it. Some older Aether versions also impose a ceiling at your own tier when \
+         no policy permits the stronger model explicitly.\n\
          {sizing}\
          - Wait for every child (`wait_for`) or cancel it (`cancel_agent`) before you \
          finish: Archon cancels whatever still runs when your stage ends, and that work \
@@ -2059,6 +2062,17 @@ mod tests {
             "{read_only}"
         );
         assert!(read_only.contains("policy for this item: a/one. Archon cancels"));
+    }
+
+    #[test]
+    fn delegation_rules_explain_when_a_lead_can_use_a_stronger_model() {
+        let rules = delegation_rules(WorkspaceMode::Worktree, "any allowed model", 2, None, false);
+        assert!(rules.contains(
+            "Delegate to a stronger model when the work needs it and the applicable policies allow it."
+        ));
+        assert!(rules.contains(
+            "Some older Aether versions also impose a ceiling at your own tier when no policy permits the stronger model explicitly."
+        ));
     }
 
     /// `[limits] max_delegation_depth` decides how deep children are told

@@ -1960,6 +1960,7 @@ mod tests {
         );
         let agent_config = create.config.unwrap();
         assert!(agent_config.long_lived && !agent_config.leaf);
+        assert_eq!(agent_config.delegation_policy, None);
         let ToolExposure::Except { names } = agent_config.tools else {
             panic!("the orchestrator hides a fixed set");
         };
@@ -2496,6 +2497,8 @@ mod tests {
              item's worktree, and one whose model or effort `model_policy` refuses, globally or \
              for the mirror it reads",
             "reports as `policy_violation`",
+            "Use a stronger model when the work needs it and the applicable policies allow it.",
+            "Some older Aether versions also impose a ceiling at your own tier",
             "Never delegate for an external request (GitHub without operator standing).",
         ] {
             assert!(prompt.contains(said), "missing {said:?}");

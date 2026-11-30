@@ -82,8 +82,8 @@ pub struct WorkerPolicy {
     /// `reviewer` when the lead owes reviewers. Empty: every child is a worker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_roles: Vec<String>,
-    /// The models an exempt child may run on whatever its tier: the reviewer
-    /// models the contract names. Aether holds any other to the lead's tier.
+    /// The reviewer models the contract names for the exempt role. Older
+    /// Aether versions may hold unlisted models to the lead's tier.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_models: Vec<ModelRef>,
 }

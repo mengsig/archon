@@ -1208,6 +1208,8 @@ mod tests {
             serde_json::json!({"tier": "balanced", "effort": "medium"})
         );
         assert_eq!(sent["max_parallel"], 2);
+        assert_eq!(sent["default_tier"], "balanced");
+        assert_eq!(sent["max_effort"], "medium");
         assert_eq!(sent["exempt_roles"], serde_json::json!(["reviewer"]));
         assert_eq!(sent["exempt_models"][0]["provider"], "codex");
         // A request stored before the field existed loads without it and is resent as it was.
@@ -1290,6 +1292,7 @@ mod tests {
             "as the request recorded"
         );
         assert!(frame.get("objective").is_none());
+        assert!(frame["config"].get("delegation_policy").is_none());
         let stage = stage_create_agent(&request(), NetworkPolicy::Denied);
         let (node_scope, stage_scope) = (node.scope.unwrap(), stage.scope.unwrap());
         assert_eq!(node_scope.workspace_root, stage_scope.workspace_root);

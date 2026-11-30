@@ -306,8 +306,8 @@ effort, or missing or unrecognised effort. Without the key the
 lead is told to use a model the item's policy allows other than its own, or
 its own when the policy allows no other.
 
-A delegating lead's workers (every child but a reviewer) are bounded too.
-The pipeline declares their default, and an item's `model_plan` may replace
+A pipeline can bound a delegating lead's workers (every child but a reviewer).
+The pipeline can declare their default, and an item's `model_plan` may replace
 it with up to four `{model|tier, effort}` choices under `<stage>.workers`
 (and say why in `model_reasons`, an effort above the default needing it):
 
@@ -322,12 +322,12 @@ Archon sends the result to the lead's Aether agent as its
 `config.delegation_policy`: `{workers: [{model|tier, effort}], default_tier,
 max_effort, max_parallel, exempt_roles, exempt_models}`. When the stage owes
 reviewers, `exempt_roles` is `["reviewer"]` and `exempt_models` the models
-the contract names for them: a child with that role is not held to
-`workers`, may run on those models, and on any other is held to the lead's
-tier. Aether's `delegate` refuses a child outside it, and Archon's
-delegation watchdog cancels a reviewer on a model outside `exempt_models`,
-so a lead cannot pass a clone of its own model off as a reviewer. A named
-reviewer the model policy has since denied is left out of `exempt_models`.
+the contract names for them. A named reviewer may run above the lead's tier.
+Some older Aether versions apply a lead-tier ceiling to unlisted reviewers.
+Archon's delegation watchdog enforces the reviewer models named in the
+contract. A named reviewer the model policy has since denied is left out of
+`exempt_models`.
+
 The policy sent is narrowed to the model policy in force at the spawn, and
 `get_item` shows it so: each effort is capped at `[models] max_effort`, a
 denied planned model is dropped, and a tier is kept whole only under an open
@@ -347,6 +347,11 @@ work alone, and Archon's delegation watchdog cancels any child of it but a
 reviewer as it spawns. The lead's own model is never the fallback. Either way Archon records a stage note, shown by `get_item`:
 `no permitted worker model resolved (<cause>); the lead works alone` (or the
 one worker it may use). The stage is neither deferred nor failed.
+
+With neither a `<stage>.workers` choice nor a `[pipeline.workers]` default,
+Archon omits `config.delegation_policy`. On Aether versions without an
+implicit parent-tier ceiling, a lead can delegate to a stronger model subject
+to Archon's model policy and any reviewer rules.
 
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,

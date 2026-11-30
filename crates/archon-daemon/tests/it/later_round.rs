@@ -3,10 +3,11 @@
 //! Parallel reads delegated before that fail was read are one round.
 
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::ports::AgentBackend;
 use archon_daemon::executor;
 use serde_json::{Value, json};
 
-use crate::common::{Harness, REVIEW_MODEL};
+use crate::common::{Harness, MODEL, REVIEW_MODEL};
 use crate::executor::adaptive_item;
 
 const HEAD: &str = "0000003abcdef";
@@ -90,6 +91,41 @@ async fn a_fail_read_late_still_precedes_the_reviewer_delegated_after_it() {
         None,
         "delegated before it settled"
     );
+    failed(&h, &lead, &next, vague()).await;
+    let note = refused(&h, &lead, &next).expect("delegated after it settled");
+    assert!(note.contains("names no concrete failure"), "{note}");
+}
+
+/// A worker's own child, which Aether lists after every child of the lead,
+/// moves no reviewer's place: one delegated after a fail settled is still later.
+#[tokio::test]
+async fn a_grandchild_moves_no_reviewer_delegated_after_a_fail() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let lead = lead.aether_agent.clone().expect("a lead agent");
+    let first = h.backend.delegate(&lead, REVIEW_MODEL);
+    let worker = h.backend.delegate_as(&lead, MODEL, "worker");
+    h.backend.delegate_as(&worker, MODEL, "worker");
+    let concrete = json!({
+        "title": "an invalid input panics", "blocking": true,
+        "failure_scenario": "a crafted input reaches it",
+    });
+    let verdict = json!({"verdict": "fail", "head": HEAD, "findings": [concrete]});
+    h.backend.complete_delegated(&first, verdict);
+    let next = h.backend.delegate(&lead, REVIEW_MODEL);
+    let listed = h.backend.descendants(&lead).await.unwrap();
+    let order: Vec<_> = listed.iter().map(|d| d.parent == lead).collect();
+    assert_eq!(
+        order,
+        [true, true, true, false],
+        "the grandchild comes last"
+    );
+    executor::reviewer_settled(&h.ctx, &lead, &first)
+        .await
+        .unwrap();
+    assert_eq!(refused(&h, &lead, &first), None, "a concrete fail counts");
+
     failed(&h, &lead, &next, vague()).await;
     let note = refused(&h, &lead, &next).expect("delegated after it settled");
     assert!(note.contains("names no concrete failure"), "{note}");

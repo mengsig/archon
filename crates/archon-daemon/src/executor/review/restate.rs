@@ -28,7 +28,7 @@ use archon_pipeline::review::UNABLE_REFUSAL;
 
 use self::unable::{Told, Unable, record_readable, record_unable};
 use super::record::RecordedIds;
-use super::{open_before_reviewer, read_settling, result_of, seen_when_settled};
+use super::{open_before_reviewer, own_children, read_settling, result_of, seen_when_settled};
 use crate::context::DaemonContext;
 use crate::executor::resume;
 
@@ -211,11 +211,13 @@ async fn replaced_unable(
     save(ctx, &key, &list, unable::MAX_UNABLE).await
 }
 
-/// Where `reviewer` stands among its lead's children, oldest first.
+/// Where `reviewer` stands among its lead's own children, oldest first: the
+/// places [`seen_when_settled`] counts.
 fn created_at(beneath: &[Descendant], reviewer: &Descendant) -> usize {
-    let at = beneath.iter().position(|d| d.agent == reviewer.agent);
+    let children = own_children(&reviewer.parent, beneath);
+    let at = children.iter().position(|agent| **agent == reviewer.agent);
     let at = at.expect("the reviewer is among its lead's children");
-    assert!(at < beneath.len());
+    assert!(at < children.len());
     at
 }
 

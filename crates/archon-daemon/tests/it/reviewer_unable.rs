@@ -8,7 +8,7 @@ use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_daemon::executor;
 use serde_json::json;
 
-use crate::common::{Harness, REVIEW_MODEL};
+use crate::common::{Harness, MODEL, REVIEW_MODEL};
 use crate::executor::adaptive_item;
 use crate::review_rounds::handle;
 
@@ -215,6 +215,26 @@ async fn parallel_reads_each_get_one_replacement_and_a_failed_one_stops() {
     assert!(stop.contains("opens `REVIEWER INFRASTRUCTURE:`"), "{stop}");
     assert!(stop.contains("Delegate no other reviewer"), "{stop}");
     assert_eq!(h.backend.messages().len(), 3, "one note each");
+}
+
+/// A worker's own child, which Aether lists after every child of the lead,
+/// moves no replacement's place: one that cannot run either still stops.
+#[tokio::test]
+async fn a_grandchild_moves_no_replacement_before_the_failure_it_replaces() {
+    let h = Harness::new().await;
+    let (_, lead) = lead(&h).await;
+    let named = named_model(&h);
+    let first = h.backend.delegate(&lead, &named);
+    let worker = h.backend.delegate_as(&lead, MODEL, "worker");
+    h.backend.delegate_as(&worker, MODEL, "worker");
+    fails(&h, &lead, &first).await;
+    let retry = note_on(&h, &lead, &first);
+    assert!(retry.contains("delegate one new reviewer"), "{retry}");
+
+    let replacement = failed_reviewer(&h, &lead, &named).await;
+    let stop = note_on(&h, &lead, &replacement);
+    assert!(stop.contains("opens `REVIEWER INFRASTRUCTURE:`"), "{stop}");
+    assert!(stop.contains("Delegate no other reviewer"), "{stop}");
 }
 
 /// A reviewer the lead cancelled was stopped on purpose: it gets no note.

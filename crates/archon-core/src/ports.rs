@@ -523,8 +523,8 @@ pub trait AgentBackend: Send + Sync {
         Ok(None)
     }
 
-    /// How many of `children`, in creation order, Aether created before `agent`'s
-    /// `task` settled; `None` when its events cannot say.
+    /// How many of `children`, one lead's own children in creation order and never
+    /// its grandchildren, Aether created before `agent`'s `task` settled; `None` when its events cannot say.
     async fn created_before_settled(
         &self,
         _agent: &AetherAgentId,

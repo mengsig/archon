@@ -1360,27 +1360,46 @@ async fn result_of(
     }
 }
 
-/// How many of `beneath`, its lead's descendants in creation order, existed when
-/// `child`'s task settled: a later one was delegated after its result. All of
-/// them when Aether's events cannot say, as when the result is read at once.
+/// `lead`'s own children among its descendants `beneath`, in creation order. Aether
+/// lists every grandchild after them, so counting one would misplace a later child.
+fn own_children<'a>(lead: &AetherAgentId, beneath: &'a [Descendant]) -> Vec<&'a AetherAgentId> {
+    let children: Vec<&AetherAgentId> = beneath
+        .iter()
+        .filter(|d| d.parent == *lead)
+        .map(|d| &d.agent)
+        .collect();
+    assert!(children.len() <= beneath.len(), "children are descendants");
+    assert!(
+        children.iter().all(|child| *child != lead),
+        "a lead is no child of its own"
+    );
+    children
+}
+
+/// How many of its lead's own children existed when `child`'s task settled: a
+/// later one was delegated after its result. All of them when Aether's events
+/// cannot say, as when the result is read at once.
 async fn seen_when_settled(
     ctx: &DaemonContext,
     child: &Descendant,
     beneath: &[Descendant],
 ) -> Result<usize, ArchonError> {
     let task = child.task.as_ref().expect("a settled child has a task");
-    let own = beneath.iter().position(|d| d.agent == child.agent);
-    let own = own.expect("the child is among its lead's descendants");
-    let agents: Vec<AetherAgentId> = beneath.iter().map(|d| d.agent.clone()).collect();
+    let children: Vec<AetherAgentId> = own_children(&child.parent, beneath)
+        .into_iter()
+        .cloned()
+        .collect();
+    let own = children.iter().position(|agent| *agent == child.agent);
+    let own = own.expect("the child is among its lead's children");
     let told = ctx
         .backend
-        .created_before_settled(&child.agent, task, &agents)
+        .created_before_settled(&child.agent, task, &children)
         .await?;
-    let seen = told.unwrap_or(beneath.len());
+    let seen = told.unwrap_or(children.len());
     assert!(
-        own < seen && seen <= beneath.len(),
+        own < seen && seen <= children.len(),
         "it existed, among those listed: {seen} of {} for the {own}-th",
-        beneath.len()
+        children.len()
     );
     Ok(seen)
 }

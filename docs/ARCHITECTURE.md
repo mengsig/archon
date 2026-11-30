@@ -2824,7 +2824,8 @@ counts for no round. A later round thus fails only on an open finding or a
 concrete new failure. Each report keeps `seen`, how many children the lead
 had when its task settled by Aether's event order (`created_before_settled`),
 however late Archon reads it, so a reviewer created at or past it was delegated
-after that fail; parallel reads, delegated before it settled, are one round
+after that fail. Only the lead's own children count: Aether lists every
+grandchild after them, so a worker's child never shifts a reviewer's place; parallel reads, delegated before it settled, are one round
 (`PriorRounds`). A backend whose events cannot say counts the children at the
 read. A fail an older archond kept without `seen` falls back to the head. One blocker that stands keeps the whole fail, vague
 blockers with it, so no stated defect is lost. Nothing passes by that

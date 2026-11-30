@@ -147,7 +147,7 @@ struct ReadFail {
 
 impl RecordedIds {
     /// The IDs `stage`'s saved tally records; `beneath` lists its lead's
-    /// descendants in creation order.
+    /// descendants, each child of the lead in creation order.
     pub fn of(
         store: &Store,
         stage: &StageRun,
@@ -170,10 +170,15 @@ impl RecordedIds {
         (reports, prior): (&[Report], &[Finding]),
         beneath: &[Descendant],
     ) -> Result<Self, ArchonError> {
-        let created = beneath
-            .iter()
-            .enumerate()
-            .map(|(at, d)| (d.agent.to_string(), at))
+        let lead = stage.aether_agent.as_ref();
+        assert!(
+            lead.is_some() || beneath.is_empty(),
+            "only a lead has descendants"
+        );
+        // Places among the lead's own children, the places a report's `seen` counts.
+        let children = lead.map(|lead| super::own_children(lead, beneath));
+        let created = (children.unwrap_or_default().iter().enumerate())
+            .map(|(at, agent)| (agent.to_string(), at))
             .collect();
         if reports.is_empty() {
             assert!(

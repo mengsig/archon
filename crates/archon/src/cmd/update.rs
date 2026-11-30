@@ -232,8 +232,7 @@ async fn confirmed(
     progress: &restart::Progress,
 ) -> anyhow::Result<bool> {
     assert!(can_ask(false), "a question needs a terminal on both ends");
-    let stale = running
-        .is_some_and(|archond| archon_core::ops::bare_version(&archond.version) != plan.installed);
+    let stale = running.is_some_and(|archond| !archond.is_version(&plan.installed));
     if plan.archon_changed || stale {
         println!("{}", restart::announce(plan, running));
         print!("Update Aether and restart now? [Y/n] ");

@@ -45,6 +45,16 @@
 
 ### Fixed
 
+- On Linux, `daemon stop`, `daemon restart` and `archon update` can hand over
+  an archond on another protocol. Archon verifies the socket peer owns the
+  data lock and sends it SIGTERM through a pidfd. Relaunch waits for the
+  outgoing daemon to release its log lock as well as its data lock.
+- Detached archond and Archon's own aetherd start without the caller's Aether
+  job or agent tags. On Linux, they also leave the caller's Aether systemd
+  scope so Aether can reap the agent without stopping either daemon.
+- `archon remote setup` restarts archond when it needs to load the mount
+  settings, then checks the address and offers pairing in the same run.
+
 - The open question list only holds questions that still need the operator. A
   settings confirmation whose change is already in force, or that can no longer
   be applied (you are told), a merge confirmation whose pull request was

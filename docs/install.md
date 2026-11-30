@@ -190,7 +190,10 @@ deliveries under way (at most `--wait`); one still busy after 30 seconds
 restarts by itself once they end, or gives up at `--wait` unless
 `--requeue`, and the update says so and returns. An archond older than
 1.4.9 waits for its stage agents too, so it is given 10 seconds and then
-restarts anyway; they keep running all the same. When
+restarts anyway; they keep running all the same. On Linux, if archond
+speaks another protocol, the updater verifies the exclusive data-lock owner
+and stops it with SIGTERM. The installed binary relaunches it, keeping
+Aether running. When
 `aether update` installed a new Aether and archond runs the new archon
 before the update returns, archond is then asked to restart Archon's own
 aetherd in the background, once its stage agents finish (at most `--wait`,
@@ -333,6 +336,13 @@ copy is back.
 directory you can write. For a `cargo install` or a build directory it
 refuses and prints the command to use instead. Running the installer again
 also updates.
+
+On Linux, `archon daemon stop --keep-aether` and `archon daemon restart`
+can also stop and replace an archond that speaks a different protocol. If
+Archon's own aetherd runs, stopping both in this case requires `--force`,
+and restarting both hands the Aether restart to the replacement archond
+so it can drain work as usual. On macOS use a client from the running
+daemon's build for the initial stop.
 
 ## Uninstalling
 

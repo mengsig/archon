@@ -4,6 +4,9 @@
 #[allow(dead_code, reason = "only the canned hello is used here")]
 #[path = "common/tui.rs"]
 mod archond;
+#[cfg(target_os = "linux")]
+#[path = "common/legacy_archond.rs"]
+mod legacy;
 #[path = "common/release.rs"]
 mod release;
 #[path = "common/terminal.rs"]
@@ -644,6 +647,57 @@ fn a_restart_onto_a_newer_protocol_renews_the_orchestrator_through_the_installed
     assert!(
         asked[0].keep_aether && asked[0].archon.is_none(),
         "Aether and its stage agents keep running: {asked:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn yes_hands_an_incompatible_archond_to_the_installed_binary() {
+    let installed = Installed::new();
+    let switching = archon_script("9.9.9").replace(
+        "*) echo",
+        r#"'daemon relaunch --keep-aether')
+    for i in $(seq 1 100); do
+        [ -f "$ARCHON_DATA_DIR/replacement-ready" ] && exit 0
+        sleep 0.05
+    done
+    exit 1 ;;
+'--json orchestrator restart') echo '{"freshness":{"created_by":"9.9.9"}}' ;;
+*) echo"#,
+    );
+    publish(&installed.releases(), "v9.9.9", &target(), &switching, true);
+    let updating = aether_script(16, 17).replace("*) exit 64", "update) echo done ;;\n*) exit 64");
+    write_script(&installed.path("tools/aether"), &updating);
+    let data = installed.path("data");
+    let socket = installed.socket();
+    let mut old = legacy::Legacy::start(&data, &socket, "archon", Duration::ZERO);
+    let update = installed
+        .command(&installed.archon(), &["update", "--yes"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while old.child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let replacement = old.child.try_wait().unwrap().map(|status| {
+        assert!(status.success(), "{status}");
+        let daemon = legacy::Legacy::start(&data, &socket, "archon", Duration::ZERO);
+        std::fs::write(data.join("replacement-ready"), "").unwrap();
+        daemon
+    });
+    let out = exit_within(update, Duration::from_secs(12));
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        replacement.is_some(),
+        "the old daemon was not stopped: {stderr}"
+    );
+    assert!(stderr.contains("Sent SIGTERM"), "{stderr}");
+    assert!(
+        stdout.contains("Restarted the orchestrator on archon 9.9.9."),
+        "{stdout}"
     );
 }
 

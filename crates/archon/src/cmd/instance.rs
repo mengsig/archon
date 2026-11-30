@@ -590,7 +590,17 @@ pub(crate) fn aether_command(config: &Config, args: &[OsString]) -> anyhow::Resu
                 "Archon's own Aether is not set up ({} is missing); run `archon setup`",
                 instance.config_path().display()
             );
-            instance.aether_command(aether, args)
+            if args
+                .iter()
+                .find(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
+                .is_some_and(|arg| arg == "daemon")
+            {
+                let mut command = instance.aether_daemon_command(aether)?;
+                command.args(args);
+                command
+            } else {
+                instance.aether_command(aether, args)
+            }
         }
     };
     Ok(command)

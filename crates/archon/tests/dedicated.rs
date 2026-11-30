@@ -241,6 +241,28 @@ fn setup_seeds_and_the_lifecycle_drives_archons_own_aether() {
     assert_eq!(contents(&env.path("operator-aether")), operator_before);
 }
 
+#[test]
+fn starting_archons_aether_clears_the_callers_job_context() {
+    let env = Env::new();
+    env.run(&["setup"]);
+    archon_core::testing::write_script(
+        &env.path("bin/aether"),
+        "#!/bin/sh\n[ \"$*\" = daemon ] || exit 64\n\
+         printf '%s|%s|%s\\n' \"$AETHER_BACKGROUND_JOB\" \"$AETHER_ENGINE_AGENT\" \"$AETHER_CONFIG_DIR\"\n",
+    );
+    let out = env
+        .command(&["aether", "daemon"])
+        .env("AETHER_BACKGROUND_JOB", "proc_test")
+        .env("AETHER_ENGINE_AGENT", "agt_test")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        format!("||{}", env.path("config/aether").display())
+    );
+}
+
 /// An upgrade from before 1.0 leaves `archon.toml` and no `config.toml`: setup
 /// says so, writes a config that changes nothing, and never touches one after.
 #[test]

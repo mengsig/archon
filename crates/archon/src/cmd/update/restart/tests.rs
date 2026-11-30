@@ -30,7 +30,7 @@ impl Fake {
             }),
             running: Some(Running {
                 pid: 7,
-                version: "archon 1.4.1".into(),
+                version: Some("archon 1.4.1".into()),
             }),
             seen: RefCell::new(seen.into()),
             orchestrator_fails: false,
@@ -61,12 +61,12 @@ impl Steps for Fake {
         self.log("running").await;
         Ok(self.running.clone())
     }
-    async fn request_restart(&self, plan: &Plan) -> anyhow::Result<()> {
+    async fn request_restart(&self, plan: &Plan, _old: &Running) -> anyhow::Result<Restart> {
         self.asked
             .borrow_mut()
             .push((plan.drain_secs, plan.requeue));
         self.log("request").await;
-        Ok(())
+        Ok(Restart::Accepted)
     }
     async fn observe(&self, _: u32) -> Seen {
         self.log("observe").await;
@@ -102,7 +102,7 @@ fn current_archond() -> (Fake, Plan) {
     let mut fake = Fake::new(vec![]);
     fake.running = Some(Running {
         pid: 7,
-        version: "1.4.2".into(),
+        version: Some("1.4.2".into()),
     });
     let current = Plan {
         archon_changed: false,
@@ -504,7 +504,7 @@ fn every_phase_names_itself_and_how_to_finish_by_hand() {
 fn the_announcement_names_each_restart_and_spares_the_operators_aetherd() {
     let archond = Running {
         pid: 7,
-        version: "archon 1.4.1".into(),
+        version: Some("archon 1.4.1".into()),
     };
     let text = announce(&plan(true), Some(&archond));
     for part in [
@@ -548,7 +548,7 @@ async fn an_archond_that_waits_for_its_agents_is_asked_to_restart_anyway_soon() 
         let mut fake = Fake::new(vec![Seen::New]);
         fake.running = Some(Running {
             pid: 7,
-            version: version.into(),
+            version: Some(version.into()),
         });
         let plan = Plan {
             drain_secs: 1800,

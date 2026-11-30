@@ -50,6 +50,20 @@ pub(crate) fn terminate(path: &Path, holder: &Holder) -> io::Result<()> {
     linux::terminate(path, holder)
 }
 
+/// Signal a daemon only if the socket peer and recorded PID own the exclusive flock.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminate_archond(path: &Path, pid: u32, socket: &Path) -> io::Result<()> {
+    linux::terminate_archond(path, pid, socket)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn terminate_archond(_path: &Path, _pid: u32, _socket: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "verifying and signalling an exclusive lock owner requires Linux pidfds and /proc",
+    ))
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn discover(_path: &Path) -> io::Result<Vec<Holder>> {
     Err(io::Error::new(
@@ -195,7 +209,7 @@ mod linux {
             .into_iter()
             .map(|(pid, mode)| {
                 let id = pid
-                    .filter(|pid| has_locked_fd(*pid, dev, ino).unwrap_or(false))
+                    .filter(|pid| has_locked_fd(*pid, dev, ino, mode).unwrap_or(false))
                     .and_then(|pid| identity(pid, dev, ino).ok());
                 Ok(Holder {
                     pid: id.as_ref().and(pid),
@@ -231,7 +245,35 @@ mod linux {
                 .any(|arg| *arg == b"archond" || *arg == b"daemon")
     }
 
-    fn has_locked_fd(pid: u32, dev: u64, ino: u64) -> io::Result<bool> {
+    fn is_archond(id: &Identity) -> bool {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let bytes = id.exe.as_os_str().as_bytes();
+        let live_path = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
+        let exe = Path::new(std::ffi::OsStr::from_bytes(live_path));
+        if exe.file_name() != Some(std::ffi::OsStr::new("archon"))
+            && !std::env::current_exe().is_ok_and(|current| current == exe)
+        {
+            return false;
+        }
+        let mut args = id
+            .args
+            .strip_suffix(&[0])
+            .unwrap_or(&id.args)
+            .split(|b| *b == 0);
+        let _program = args.next();
+        matches!(
+            (args.next(), args.next(), args.next(), args.next()),
+            (
+                Some(b"daemon"),
+                Some(b"run"),
+                None | Some(b"--detached-child"),
+                None
+            )
+        )
+    }
+
+    fn has_locked_fd(pid: u32, dev: u64, ino: u64, mode: LockMode) -> io::Result<bool> {
         for entry in fs::read_dir(format!("/proc/{pid}/fd"))? {
             let entry = entry?;
             let meta = match fs::metadata(entry.path()) {
@@ -246,26 +288,78 @@ mod linux {
                 "/proc/{pid}/fdinfo/{}",
                 entry.file_name().to_string_lossy()
             ))?;
-            if info.lines().any(|line| {
-                line.starts_with("lock:") && line.split_whitespace().any(|part| part == "FLOCK")
-            }) {
+            if info.lines().any(|line| is_holder_entry(line, pid, mode)) {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
+    fn is_holder_entry(line: &str, pid: u32, mode: LockMode) -> bool {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("lock:") || fields.nth(1) != Some("FLOCK") {
+            return false;
+        }
+        let mode_matches = match (mode, fields.nth(1)) {
+            (LockMode::Shared, Some("READ")) | (LockMode::Exclusive, Some("WRITE")) => true,
+            (LockMode::Unknown, Some(_)) => true,
+            _ => false,
+        };
+        mode_matches && fields.next().and_then(|field| field.parse().ok()) == Some(pid)
+    }
+
     pub(super) fn terminate(path: &Path, holder: &Holder) -> io::Result<()> {
-        if holder.mode != LockMode::Shared {
-            return Err(refused("only shared holders can be stopped"));
+        signal_holder(path, holder, LockMode::Shared, |id| !protected(id))
+    }
+
+    pub(super) fn terminate_archond(path: &Path, pid: u32, socket: &Path) -> io::Result<()> {
+        assert!(
+            socket.is_absolute(),
+            "the daemon records an absolute socket path"
+        );
+        assert!(
+            path.is_absolute(),
+            "the lock path is resolved before discovery"
+        );
+        let holders = discover(path)?;
+        let [holder] = holders.as_slice() else {
+            return Err(refused("exclusive lock ownership is ambiguous"));
+        };
+        if holder.pid != Some(pid) || holder.mode != LockMode::Exclusive {
+            return Err(refused(
+                "the socket peer does not own the exclusive data lock",
+            ));
+        }
+        let record: archon_queue::data_lock::Holder =
+            serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)?;
+        if record.pid != pid || record.socket != socket {
+            return Err(refused(
+                "the data lock record does not match the socket peer and path",
+            ));
+        }
+        signal_holder(path, holder, LockMode::Exclusive, is_archond)
+    }
+
+    fn signal_holder(
+        path: &Path,
+        holder: &Holder,
+        mode: LockMode,
+        allowed: impl Fn(&Identity) -> bool,
+    ) -> io::Result<()> {
+        if holder.mode != mode {
+            return Err(refused(
+                "the lock holder does not have the required lock mode",
+            ));
         }
         let pid = holder.pid.ok_or_else(|| refused("holder PID is unknown"))?;
         let old = holder
             .identity
             .as_ref()
             .ok_or_else(|| refused("holder identity is unknown"))?;
-        if protected(old) {
-            return Err(refused("refusing to stop an Archon process"));
+        if !allowed(old) {
+            return Err(refused(
+                "the lock holder is not the required kind of process",
+            ));
         }
         let raw = i32::try_from(pid).map_err(|_| refused("invalid holder PID"))?;
         let pid =
@@ -277,14 +371,14 @@ mod linux {
             return Err(refused("lock file changed"));
         }
         let current = identity(raw as u32, old.dev, old.ino)?;
-        if current != *old || protected(&current) {
-            return Err(refused("holder identity changed or is protected"));
+        if current != *old {
+            return Err(refused("holder identity changed"));
         }
         let locks = entries(old.dev, old.ino)?;
-        if locks.as_slice() != [(Some(raw as u32), LockMode::Shared)] {
+        if locks.as_slice() != [(Some(raw as u32), mode)] {
             return Err(refused("lock ownership changed or is ambiguous"));
         }
-        if !has_locked_fd(raw as u32, old.dev, old.ino)? {
+        if !has_locked_fd(raw as u32, old.dev, old.ino, mode)? {
             return Err(refused("holder no longer has a locked file descriptor"));
         }
         if identity(raw as u32, old.dev, old.ino)? != *old {

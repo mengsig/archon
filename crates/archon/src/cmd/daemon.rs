@@ -1,5 +1,7 @@
 //! `archon daemon run|start|stop|status|restart|upgrade` and `archon mcp`.
 
+pub(super) mod transition;
+
 use std::io::Read as _;
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitCode, Stdio};
@@ -22,8 +24,6 @@ use crate::views::fetch_status;
 
 const STOP_WAIT: Duration = Duration::from_secs(10);
 const STOP_POLL: Duration = Duration::from_millis(100);
-/// How long the restart helper waits for the archond that started it to exit.
-const RELAUNCH_WAIT: Duration = Duration::from_secs(120);
 /// How long `--detach` waits for its daemon to listen. Shorter than the
 /// client's autostart timeout, so the client still hears how it ended.
 const DETACH_WAIT: Duration = Duration::from_secs(8);
@@ -50,7 +50,7 @@ pub async fn run(command: DaemonCommand, json: bool) -> anyhow::Result<ExitCode>
         DaemonCommand::Status => status(json).await,
         DaemonCommand::Restart { drain, keep_aether } => {
             refuse_mixed_locations("daemon restart")?;
-            upgrade(upgrade_request(None, None, drain, keep_aether)?, json).await
+            restart(upgrade_request(None, None, drain, keep_aether)?, json).await
         }
         DaemonCommand::Upgrade {
             archon,
@@ -60,7 +60,13 @@ pub async fn run(command: DaemonCommand, json: bool) -> anyhow::Result<ExitCode>
             refuse_mixed_locations("daemon upgrade")?;
             upgrade(upgrade_request(archon, aether, drain, false)?, json).await
         }
-        DaemonCommand::Relaunch { keep_aether } => relaunch(keep_aether).await,
+        DaemonCommand::Relaunch { keep_aether } => {
+            let client = transition::relaunch(keep_aether).await.context(
+                "archond relaunch failed; check its startup log and run `archon daemon start`",
+            )?;
+            report_running(&client, false)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -235,13 +241,15 @@ fn daemon_command(socket: &Path) -> anyhow::Result<Command> {
     let socket = absolute(socket)?;
     create_private_dir(&data)?;
     assert!(data.is_dir(), "the daemon starts in an existing directory");
-    let mut command = Command::new(archon_bin()?);
+    let mut command = archon_core::daemon_env::detached_command(archon_bin()?)
+        .context("preparing an independent launch for archond")?;
     command
         .args(["daemon", "run"])
         .current_dir(&data)
         .env("ARCHON_DATA_DIR", &data)
         .env("ARCHON_CONFIG_DIR", &config)
-        .env("ARCHON_SOCKET", &socket);
+        .env("ARCHON_SOCKET", &socket)
+        .env_remove(archon_core::ops::RELAUNCH_PREVIOUS_PID);
     Ok(command)
 }
 
@@ -315,7 +323,7 @@ async fn stop(
         )
         .into());
     }
-    let (mut value, mut text) = stop_archond(force).await?;
+    let (mut value, mut text) = stop_archond(force, keep_aether).await?;
     if !keep_aether && owns_aetherd()? {
         let (aether_value, aether_text) = instance::stop_aether().await?;
         value["aether"] = aether_value;
@@ -333,12 +341,32 @@ fn owns_aetherd() -> anyhow::Result<bool> {
     Ok(config.aether.mode == AetherMode::Dedicated)
 }
 
-async fn stop_archond(force: bool) -> anyhow::Result<(serde_json::Value, String)> {
-    let Some(client) = connect_existing().await? else {
-        let text = "archond is not running.".to_owned();
-        return Ok((serde_json::json!({"stopped": false}), text));
+async fn stop_archond(
+    force: bool,
+    keep_aether: bool,
+) -> anyhow::Result<(serde_json::Value, String)> {
+    let pid = match transition::connect().await? {
+        transition::Connection::Ready(client) => stop_compatible(client, force).await?,
+        transition::Connection::Down => {
+            let text = "archond is not running.".to_owned();
+            return Ok((serde_json::json!({"stopped": false}), text));
+        }
+        transition::Connection::Mismatch(mismatch) => {
+            anyhow::ensure!(
+                keep_aether || force || !owns_aetherd()?,
+                "archond speaks a different protocol, so its active runs cannot be checked. \
+                 Use `archon daemon stop --keep-aether` to keep them running, or add `--force` to stop Aether too."
+            );
+            transition::stop(mismatch).await?
+        }
     };
+    let value = serde_json::json!({"stopped": true, "pid": pid});
+    Ok((value, format!("Stopped archond (pid {pid}).")))
+}
+
+async fn stop_compatible(client: ArchonClient, force: bool) -> anyhow::Result<u32> {
     let pid = client.welcome().pid;
+    assert!(pid > 0, "archond reports its PID");
     let active = fetch_status(&client).await?.active_runs;
     refuse_stop_with_runs(active, force)?;
     match client.call(Request::Shutdown).await {
@@ -350,8 +378,7 @@ async fn stop_archond(force: bool) -> anyhow::Result<(serde_json::Value, String)
     }
     drop(client);
     wait_until_gone().await?;
-    let value = serde_json::json!({"stopped": true, "pid": pid});
-    Ok((value, format!("Stopped archond (pid {pid}).")))
+    Ok(pid)
 }
 
 /// Stopping kills the agents of active runs and fails their items, so it needs `--force`.
@@ -426,47 +453,76 @@ async fn upgrade(request: UpgradeRequest, json: bool) -> anyhow::Result<ExitCode
     // archond leaves for good when the new one cannot load the config.
     Config::load_default().context("not restarting archond: the config does not load")?;
     let client = connect_running().await?;
-    let text = match client.call(Request::Upgrade(request)).await? {
-        Ok(Reply::UpgradeStarted { text }) => text,
-        Ok(other) => return Err(unexpected(&other, "upgrade_started")),
-        Err(refusal) => return Err(archon_client::refusal_error(refusal).into()),
+    let text = request_upgrade(&client, request).await?;
+    emit(json, || Ok(serde_json::json!({"started": text})), &text)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn restart(request: UpgradeRequest, json: bool) -> anyhow::Result<ExitCode> {
+    let config =
+        Config::load_default().context("not restarting archond: the config does not load")?;
+    let text = match transition::connect().await? {
+        transition::Connection::Ready(client) => request_upgrade(&client, request).await?,
+        transition::Connection::Down => anyhow::bail!(crate::connect::not_running_text()),
+        transition::Connection::Mismatch(mismatch) => {
+            transition::restart(mismatch, &archon_bin()?).await?;
+            let mut text = "Restarted archond.".to_owned();
+            if !request.keep_aether && config.aether.mode == AetherMode::Dedicated {
+                let client = connect_running().await?;
+                let started = request_upgrade(&client, request).await.context(
+                    "archond restarted, but could not schedule the restart of its aetherd",
+                )?;
+                text.push_str(&format!("\n{started}"));
+            }
+            text
+        }
     };
     emit(json, || Ok(serde_json::json!({"started": text})), &text)?;
     Ok(ExitCode::SUCCESS)
 }
 
-/// The helper archond starts for an upgrade's restart: once archond has let
-/// go of its data directory, stop Archon's own aetherd unless kept, then
-/// start both again. Its output goes to archond's startup log.
-async fn relaunch(keep_aether: bool) -> anyhow::Result<ExitCode> {
-    wait_for_data_dir(RELAUNCH_WAIT).await?;
-    if !keep_aether && owns_aetherd()? {
-        let (_, text) = instance::stop_aether().await?;
-        println!("{text}");
+pub(super) async fn request_upgrade(
+    client: &ArchonClient,
+    request: UpgradeRequest,
+) -> anyhow::Result<String> {
+    request.check()?;
+    match client.call(Request::Upgrade(request)).await? {
+        Ok(Reply::UpgradeStarted { text }) => Ok(text),
+        Ok(other) => Err(unexpected(&other, "upgrade_started")),
+        Err(refusal) => Err(archon_client::refusal_error(refusal).into()),
     }
-    let client = connect_or_start().await?;
-    report_running(&client, false)?;
-    Ok(ExitCode::SUCCESS)
 }
 
-/// Wait until no archond holds the data directory: it has exited then,
-/// even if its parent has not reaped it yet.
-async fn wait_for_data_dir(limit: Duration) -> anyhow::Result<()> {
-    let data = std::path::absolute(archon_core::paths::data_dir())
-        .context("resolving the data directory")?;
-    let deadline = tokio::time::Instant::now() + limit;
+/// Apply changes that archond reads at startup, leaving Aether and its stage agents running.
+pub(super) async fn restart_and_connect(client: &ArchonClient) -> anyhow::Result<ArchonClient> {
+    const WAIT: Duration = Duration::from_secs(30);
+    refuse_mixed_locations("remote setup")?;
+    Config::load_default().context("not restarting archond: the config does not load")?;
+    let old_pid = client.welcome().pid;
+    assert!(old_pid > 0, "archond reports its PID");
+    let request = UpgradeRequest {
+        archon: None,
+        aether: None,
+        drain_secs: WAIT.as_secs(),
+        requeue: false,
+        keep_aether: true,
+    };
+    request_upgrade(client, request).await?;
+    tokio::time::timeout(WAIT + STOP_WAIT, wait_for_replacement(old_pid))
+        .await
+        .context(
+            "archond did not restart in time; see `archon log` and retry `archon remote setup`",
+        )?
+}
+
+async fn wait_for_replacement(old_pid: u32) -> anyhow::Result<ArchonClient> {
     loop {
-        match archon_queue::DataLock::share(&data) {
-            Ok(lock) => {
-                drop(lock);
-                return Ok(());
-            }
-            Err(ArchonError::Unavailable(held)) if tokio::time::Instant::now() >= deadline => {
-                anyhow::bail!("nothing was restarted: after {limit:?}, {held}")
-            }
-            Err(ArchonError::Unavailable(_)) => tokio::time::sleep(STOP_POLL).await,
-            Err(error) => return Err(error.into()),
+        if let Some(client) = connect_existing().await?
+            && client.welcome().pid != old_pid
+        {
+            return Ok(client);
         }
+        tokio::time::sleep(STOP_POLL).await;
     }
 }
 

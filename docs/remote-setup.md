@@ -35,9 +35,7 @@ a step stops. The reference, with the threat model, is
 ## The short version
 
 ```sh
-archon remote setup          # on the computer: mounts, publishes, checks
-archon daemon restart        # once, when it asks: archond reads the mount at start
-archon remote setup          # again: checks the address and shows a QR code
+archon remote setup          # on the computer: mounts, publishes, checks and pairs
 archon aether remote pair    # pair the same browser with Aether too
 ```
 
@@ -71,9 +69,9 @@ open it like an app.
    `[remote] mounted_at = "/archon"` and `trusted_origins` (Aether's public
    origins) into Archon's `config.toml`, keeping the rest of the file as
    written, and drops any origin archond used to answer directly.
-6. **Restart, once.** archond reads `mounted_at` and `trusted_origins` only
-   when it starts, so the first run stops here and asks for
-   `archon daemon restart`. Run setup again afterwards.
+6. **Restart archond if needed.** Setup waits for archond to load
+   `mounted_at` and `trusted_origins`. Aether and its stage agents keep
+   running.
 7. **Check the address.** It fetches `/archon/api/health` through the HTTPS
    address with `curl`, as your phone will. The first request may wait a
    few seconds while Tailscale fetches the certificate.
@@ -149,7 +147,8 @@ works through the mount alone.
 | this user may not change Tailscale | `sudo tailscale set --operator=$USER` once. |
 | Serve is off for your tailnet | Turn it on at the link it prints. |
 | Aether already mounts /archon on … | Another target holds the prefix: `archon aether remote mount remove /archon` if it is no other daemon. |
-| Restart it with `archon daemon restart` | Do, then run `archon remote setup` again. |
+| Aether's mount needs a stable target | Set `[remote] address` to a fixed loopback port, then run setup again. |
+| archond did not restart in time | Check `archon log` and run setup again. |
 | cannot edit safely | Add the two lines it prints under `[remote]` in `config.toml` by hand. |
 | the listener did not open | Another program holds port 8378: set `[remote] address` in `config.toml` and restart archond. |
 | … did not answer | Wait a moment for the certificate and run it again; `archon aether remote status` shows whether Aether forwards. |

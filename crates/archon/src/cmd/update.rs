@@ -1,13 +1,11 @@
-//! `archon update`: replace this archon with a released one, from the assets
-//! and with the SHA-256 check of `install.sh`; then, when asked, update Aether
-//! and restart what runs them (`restart`).
+//! Install a verified Archon release, optionally handing it over to a detached updater.
 
 pub(crate) mod aether;
 mod interrupt;
 mod launch;
 mod location;
+mod pipeline;
 mod release;
-mod restart;
 mod tools;
 pub(crate) mod version;
 
@@ -25,7 +23,7 @@ use self::version::Version;
 use super::{emit, to_json};
 use crate::cli::UpdateArgs;
 use crate::connect::{archon_bin, connect_existing};
-use archon_core::config::{AetherMode, Config};
+use archon_core::config::Config;
 
 /// `archon update --check` exits with this when a newer release exists.
 const UPDATE_AVAILABLE: u8 = 10;
@@ -89,165 +87,89 @@ pub async fn before_launch() -> anyhow::Result<Option<ExitCode>> {
     Err(error).context("starting the updated archon")
 }
 
-/// What `archon update` prints. Under `--json --yes` the install report is
-/// kept, so the restart adds to it and one object is printed.
-struct Report {
-    json: bool,
-    kept: Option<serde_json::Value>,
-    defer: bool,
-}
-
-impl Report {
-    fn say(&mut self, value: serde_json::Value, text: &str) -> anyhow::Result<()> {
-        if self.json && self.defer {
-            self.kept = Some(value);
-            return Ok(());
-        }
-        emit(self.json, || Ok(value), text)
-    }
-}
-
 pub async fn run(args: UpdateArgs, json: bool) -> anyhow::Result<ExitCode> {
     if args.requirements {
         let own = Requirement::own();
         emit(json, || to_json(&own), &own.render())?;
         return Ok(ExitCode::SUCCESS);
     }
-    let mut report = Report {
-        json,
-        kept: None,
-        defer: args.yes,
-    };
-    // Listened for before anything is staged, so no interrupt leaves it behind.
     let mut interrupts = Interrupts::listen()?;
-    // Refused before any request: an archon that cannot be replaced asks nothing.
-    let place = match args.check {
-        true => None,
-        false => Some(Place::of_this_archon()?),
+    if !args.check && !args.no_restart {
+        let confirmation = tokio::select! {
+            biased;
+            signal = interrupts.next() => return interrupted(signal, None),
+            choice = confirmation(&args, json) => choice?,
+        };
+        match confirmation {
+            Confirmation::Full => return pipeline::launch(&args, json, &mut interrupts).await,
+            Confirmation::InstallOnly => {}
+            Confirmation::Declined => return Ok(ExitCode::SUCCESS),
+        }
+    }
+    install_only(&args, json, &mut interrupts).await
+}
+
+pub async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
+    pipeline::worker(args).await
+}
+
+async fn install_only(
+    args: &UpdateArgs,
+    json: bool,
+    interrupts: &mut Interrupts,
+) -> anyhow::Result<ExitCode> {
+    let place = if args.check {
+        None
+    } else {
+        Some(Place::of_this_archon()?)
     };
+    let _lock = place
+        .as_ref()
+        .map(|place| location::lock_install(&place.dir))
+        .transpose()?;
     let prepared = tokio::select! {
         biased;
-        // The preparation is dropped where it waited, which kills its download.
         interrupt = interrupts.next() => return interrupted(interrupt, place),
-        prepared = prepare(&args, place.as_ref(), &mut report) => prepared?,
+        prepared = prepare(args, place.as_ref(), json) => prepared?,
     };
-    // Named before the swap: the restart may need the installed archon.
-    let program = place.as_ref().map(|place| place.dir.join(BINARIES[0]));
-    // Nothing here waits: the swap and its report end whole.
-    let (code, installed) = match (prepared, place) {
-        (Prepared::Reported(code), _) => (code, None),
-        (Prepared::Staged(staged), Some(place)) => {
-            (commit(&staged, &place, &mut report)?, Some(staged.wanted))
-        }
+    match (prepared, place) {
+        (Prepared::Reported(code), _) => Ok(code),
+        (Prepared::Staged(staged), Some(place)) => commit(&staged, &place, json),
         (Prepared::Staged(_), None) => unreachable!("--check stages nothing"),
-    };
-    if args.check || args.no_restart {
-        return Ok(code);
-    }
-    let live = restart::Live {
-        archon: program.context("only --check has no archon to install")?,
-    };
-    let progress = restart::Progress::new();
-    let restart = restart_after(&args, &mut report, code, installed, &live, &progress);
-    match restart::until_interrupted(restart, &progress, interrupts.next()).await {
-        restart::Ended::Done(result) => result.with_context(|| {
-            let during = progress.current();
-            format!("the update's restart stopped while {}", during.describe())
-        }),
-        restart::Ended::Interrupted { by, during } => {
-            eprintln!(
-                "archon: update interrupted by {} while {}. The new archon is installed; {}.",
-                by.name(),
-                during.describe(),
-                during.remedy()
-            );
-            Ok(ExitCode::from(by.exit_code()))
-        }
     }
 }
 
-/// Update Aether and restart, after the operator confirms or `--yes`. A run
-/// that cannot ask has printed the commands for it, and stops there.
-async fn restart_after(
-    args: &UpdateArgs,
-    report: &mut Report,
-    code: ExitCode,
-    installed: Option<Version>,
-    live: &restart::Live,
-    progress: &restart::Progress,
-) -> anyhow::Result<ExitCode> {
-    use restart::Steps as _;
-    let config = Config::load_default().context("loading the config to restart from")?;
-    let plan = restart::Plan {
-        installed: installed
-            .clone()
-            .unwrap_or_else(Version::current)
-            .to_string(),
-        archon_changed: installed.is_some(),
-        dedicated: config.aether.mode == AetherMode::Dedicated,
-        drain_secs: args.wait,
-        requeue: args.requeue,
-    };
-    if !args.yes && !can_ask(report.json) {
-        return Ok(code);
+enum Confirmation {
+    Full,
+    InstallOnly,
+    Declined,
+}
+
+async fn confirmation(args: &UpdateArgs, json: bool) -> anyhow::Result<Confirmation> {
+    use std::io::{IsTerminal as _, Write as _};
+    if args.yes || Config::load_default()?.update.auto_update {
+        return Ok(Confirmation::Full);
     }
-    // The archond a partial environment reaches may be another setup's.
-    super::daemon::refuse_mixed_locations("update")?;
-    let running = live.running_archond().await?;
-    if !args.yes && !confirmed(&plan, running.as_ref(), progress).await? {
-        return Ok(code);
+    if json || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Ok(Confirmation::InstallOnly);
     }
-    let outcome = restart::apply(live, &plan, progress).await?;
-    let value = serde_json::json!({
-        "restarted": outcome.restarted, "steps": outcome.lines, "warnings": outcome.warnings,
-    });
-    match report.kept.take() {
-        Some(mut install) if report.json => {
-            install["restart"] = value;
-            report.defer = false;
-            report.say(install, "")?;
-        }
-        _ => report.say(value, &outcome.lines.join("\n"))?,
-    }
-    for warning in &outcome.warnings {
-        eprintln!("archon: warning: {warning}");
-    }
-    Ok(match outcome.warnings.is_empty() {
-        true => code,
-        false => ExitCode::FAILURE,
+    print!("Update Archon and Aether and hand over the running daemons? [Y/n] ");
+    std::io::stdout()
+        .flush()
+        .context("writing the update question")?;
+    let answer = read_answer(std::io::stdin()).await?;
+    Ok(if is_yes(&answer) {
+        Confirmation::Full
+    } else {
+        Confirmation::Declined
     })
 }
 
-/// Whether a question can be put: a terminal on both ends, and no `--json`.
-fn can_ask(json: bool) -> bool {
-    use std::io::IsTerminal as _;
-    !json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-}
-
-/// Say what will update and restart, and ask. Archon already current still
-/// offers `aether update` and reconciles an older running Aether.
-async fn confirmed(
-    plan: &restart::Plan,
-    running: Option<&restart::Running>,
-    progress: &restart::Progress,
-) -> anyhow::Result<bool> {
-    assert!(can_ask(false), "a question needs a terminal on both ends");
-    let stale = running.is_some_and(|archond| !archond.is_version(&plan.installed));
-    if plan.archon_changed || stale {
-        println!("{}", restart::announce(plan, running));
-        print!("Update Aether and restart now? [Y/n] ");
-    } else {
-        println!(
-            "archon {} is current. Aether is updated with `aether update`; an older running \
-             dedicated aetherd is restarted.",
-            plan.installed
-        );
-        print!("Check Aether now? [Y/n] ");
-    }
-    std::io::Write::flush(&mut std::io::stdout()).context("writing the question")?;
-    progress.mark(restart::Phase::Asking);
-    let answer = read_answer(std::io::stdin()).await?;
-    Ok(restart::is_yes(&answer))
+fn is_yes(answer: &str) -> bool {
+    matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "" | "y" | "yes"
+    )
 }
 
 /// One line from `input`, read on a thread of its own: whatever the
@@ -261,7 +183,16 @@ async fn read_answer(input: impl std::io::Read + Send + 'static) -> anyhow::Resu
             let mut answer = String::new();
             let read = std::io::BufReader::new(input)
                 .read_line(&mut answer)
-                .map(|_| answer);
+                .and_then(|read| {
+                    if read == 0 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "no update answer",
+                        ))
+                    } else {
+                        Ok(answer)
+                    }
+                });
             // No one waits once a signal ended the update; the process exits.
             let _update_ended = sender.send(read);
         })
@@ -311,11 +242,7 @@ fn interrupted(interrupt: Interrupt, place: Option<Place>) -> anyhow::Result<Exi
 
 /// Everything before the swap: `place` is where to stage, `None` to only
 /// report. Changes nothing outside the staging directory.
-async fn prepare(
-    args: &UpdateArgs,
-    place: Option<&Place>,
-    report: &mut Report,
-) -> anyhow::Result<Prepared> {
+async fn prepare(args: &UpdateArgs, place: Option<&Place>, json: bool) -> anyhow::Result<Prepared> {
     assert_eq!(
         place.is_none(),
         args.check,
@@ -330,23 +257,14 @@ async fn prepare(
     let step = Step::decide(&current, &wanted, args.version.is_some());
     let installs = matches!(step, Step::Upgrade | Step::Downgrade);
     if let Some(place) = place.filter(|_| installs) {
-        let restarts = args.yes && !args.no_restart;
-        let staged = stage(
-            &source,
-            place,
-            step,
-            (current, wanted),
-            report.json,
-            restarts,
-        )
-        .await?;
+        let staged = stage(&source, place, step, (current, wanted), json).await?;
         return Ok(Prepared::Staged(staged));
     }
     let (status, text) = standing(step, &current, &wanted);
     let value = serde_json::json!({
         "status": status, "current": current.to_string(), "release": wanted.to_string(),
     });
-    report.say(value, &text)?;
+    emit(json, || Ok(value), &text)?;
     let available = args.check && step == Step::Upgrade;
     let code = if available { UPDATE_AVAILABLE } else { 0 };
     Ok(Prepared::Reported(ExitCode::from(code)))
@@ -362,18 +280,31 @@ struct Place {
 
 impl Place {
     fn of_this_archon() -> anyhow::Result<Self> {
-        let exe = archon_bin()?;
-        if let Some(refused) = location::refusal(&exe, location::cargo_bin_dir().as_deref()) {
-            anyhow::bail!(refused);
-        }
+        let exe = installed_archon()?;
         let dir = exe
             .parent()
-            .context("the archon executable has no directory")?
-            .to_path_buf();
+            .expect("the installation binary has a directory")
+            .to_owned();
+        Self::new(dir)
+    }
+
+    fn new(dir: PathBuf) -> anyhow::Result<Self> {
         let staging = location::stage_in(&dir)?;
         location::remove_stale(&dir, staging.path(), SystemTime::now())?;
         Ok(Self { dir, staging })
     }
+}
+
+fn installed_archon() -> anyhow::Result<PathBuf> {
+    let exe = archon_bin()?;
+    if let Some(refused) = location::refusal(&exe, location::cargo_bin_dir().as_deref()) {
+        anyhow::bail!(refused);
+    }
+    anyhow::ensure!(
+        exe.parent().is_some(),
+        "the archon executable has no directory"
+    );
+    Ok(exe)
 }
 
 /// The status name and the line for a release that is not being installed.
@@ -419,15 +350,13 @@ fn read_small(path: &Path) -> anyhow::Result<String> {
 }
 
 /// Download, verify and diagnose `wanted`, all before the swap: a signal that
-/// ends any of it leaves the installed archon as it was. `restarts`: `--yes`
-/// restarts archond next, so its report names no command to run by hand.
+/// ends any of it leaves the installed archon as it was.
 async fn stage(
     source: &Source,
     place: &Place,
     step: Step,
     (current, wanted): (Version, Version),
     json: bool,
-    restarts: bool,
 ) -> anyhow::Result<Staged> {
     assert_ne!(current, wanted, "an equal version is never installed");
     assert!(
@@ -444,7 +373,7 @@ async fn stage(
         .with_context(|| format!("archon {current} is unchanged; installing {wanted} failed"))?;
     let needed = Requirement::of(&binaries.join(BINARIES[0])).await;
     let aether = aether_report(&wanted, needed).await;
-    let archond = archond_report(&wanted, restarts).await;
+    let archond = archond_report(&wanted).await;
     Ok(Staged {
         binaries,
         step,
@@ -457,7 +386,7 @@ async fn stage(
 
 /// Swap the staged release in and report it. Nothing here waits, so no
 /// signal can end an update between its swap and its report.
-fn commit(staged: &Staged, place: &Place, report: &mut Report) -> anyhow::Result<ExitCode> {
+fn commit(staged: &Staged, place: &Place, json: bool) -> anyhow::Result<ExitCode> {
     let Staged {
         binaries,
         step,
@@ -482,7 +411,7 @@ fn commit(staged: &Staged, place: &Place, report: &mut Report) -> anyhow::Result
         "archond_running": running, "aether_compatible": aether_ok,
     });
     let text = format!("{done} archon {current} to {wanted}.\n{archond_line}\n{aether_line}");
-    report.say(value, &text)?;
+    emit(json, || Ok(value), &text)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -555,28 +484,18 @@ async fn aether_report(
     }
 }
 
-/// Whether an archond is running, and what happens to it after an update:
-/// `restarts` when this update restarts it next. Never fails: what cannot
-/// be asked stops no update.
-async fn archond_report(new: &Version, restarts: bool) -> (Option<bool>, String) {
-    const BY_HAND: &str = "run `archon daemon restart --keep-aether`, which keeps running stage \
+/// Tell a binary-only install how to bring its running archond up to date.
+async fn archond_report(new: &Version) -> (Option<bool>, String) {
+    const RESTART: &str = "run `archon daemon restart --keep-aether`, which keeps running stage \
                            agents and gives the orchestrator the new tools";
-    const NEXT: &str = "it restarts next, and its running stage agents keep running in Aether";
-    let restart = if restarts { NEXT } else { BY_HAND };
     match connect_existing().await {
         Ok(Some(client)) => {
             let welcome = client.welcome();
-            let line = match restarts {
-                true => format!(
-                    "archond (pid {}) runs {}; {restart}.",
-                    welcome.pid, welcome.daemon_version
-                ),
-                false => format!(
-                    "archond (pid {}) still runs {}, and the update itself interrupts no running \
-                     item; to switch it to {new}, {restart}.",
-                    welcome.pid, welcome.daemon_version
-                ),
-            };
+            let line = format!(
+                "archond (pid {}) still runs {}, and the update itself interrupts no running \
+                     item; to switch it to {new}, {RESTART}.",
+                welcome.pid, welcome.daemon_version
+            );
             (Some(true), line)
         }
         Ok(None) => {
@@ -588,7 +507,7 @@ async fn archond_report(new: &Version, restarts: bool) -> (Option<bool>, String)
         }
         Err(error) => {
             let line = format!(
-                "archond could not be asked whether it runs ({error:#}); if it does, {restart}."
+                "archond could not be asked whether it runs ({error:#}); if it does, {RESTART}."
             );
             (None, line)
         }
@@ -639,7 +558,7 @@ mod tests {
         let answer = tokio::time::timeout(Duration::from_secs(30), read_answer(terminal)).await;
         let answer = answer.expect("input ended").unwrap();
         assert_eq!(answer, "n");
-        assert!(!restart::is_yes(&answer));
+        assert!(!is_yes(&answer));
     }
 
     #[test]

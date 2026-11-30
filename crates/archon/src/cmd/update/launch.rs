@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
+use super::is_yes;
 use super::release::Source;
-use super::restart::is_yes;
 use super::version::Version;
 use crate::cli::UpdateArgs;
 use crate::cmd::doctor::find_program;
@@ -139,8 +139,7 @@ pub(super) fn question(offers: &[Offer], source: &Source) -> String {
         }
     }
     text.push_str(
-        "Updating restarts archond at once; running agents keep running in Aether \
-         (`archon update` does the same later).\n\
+        "Updating hands over archond and Archon's own aetherd; Aether recovers running stage agents.\n\
          Update and restart now? [Y/n/s] (s: skip these versions) ",
     );
     text
@@ -258,12 +257,33 @@ pub enum Launch {
 /// check that cannot run is silent, an update that fails is reported.
 pub async fn offer(config: &archon_core::config::UpdateConfig) -> Launch {
     use std::io::IsTerminal as _;
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let quiet = !config.check_on_launch
         || std::env::var_os(NO_CHECK_ENV).is_some()
-        || !std::io::stdin().is_terminal()
-        || !std::io::stdout().is_terminal();
+        || (!config.auto_update && !terminal)
+        || !matches!(
+            crate::connect::principal(),
+            archon_client::Principal::Operator
+        );
     if quiet {
         return Launch::Go;
+    }
+    let data = archon_core::paths::data_dir();
+    match archon_core::update_progress::read(&data) {
+        Ok(Some(state)) if state.phase != archon_core::update_progress::Phase::Done => {
+            eprintln!("archon: {}", state.describe());
+            if config.auto_update
+                || matches!(
+                    answer("Follow or resume this update? [Y/n] ").await,
+                    Choice::Update
+                )
+            {
+                return update().await;
+            }
+            return Launch::Go;
+        }
+        Err(error) => eprintln!("archon: the update record could not be read: {error}"),
+        _ => {}
     }
     let Ok(source) = Source::from_env() else {
         return Launch::Go;
@@ -286,18 +306,30 @@ pub async fn offer(config: &archon_core::config::UpdateConfig) -> Launch {
     if found.is_empty() {
         return Launch::Go;
     }
+    if config.auto_update {
+        return update().await;
+    }
     ask(&path, cache, &found, &network.source).await
 }
 
-async fn ask(path: &Path, mut cache: Cache, found: &[Offer], source: &Source) -> Launch {
-    print!("{}", question(found, source));
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    let mut answer = String::new();
-    if let Err(error) = std::io::stdin().read_line(&mut answer) {
-        eprintln!("archon: reading the answer: {error}; not updating");
-        return Launch::Go;
+async fn answer(prompt: &str) -> Choice {
+    use std::io::Write as _;
+    print!("{prompt}");
+    let result = match std::io::stdout().flush() {
+        Ok(()) => super::read_answer(std::io::stdin()).await,
+        Err(error) => Err(error.into()),
+    };
+    match result {
+        Ok(answer) => choice(&answer),
+        Err(error) => {
+            eprintln!("archon: reading the update answer: {error}");
+            Choice::Later
+        }
     }
-    match choice(&answer) {
+}
+
+async fn ask(path: &Path, mut cache: Cache, found: &[Offer], source: &Source) -> Launch {
+    match answer(&question(found, source)).await {
         Choice::Later => Launch::Go,
         Choice::Skip => {
             cache.skipped.extend(found.iter().map(Offer::key));
@@ -306,19 +338,18 @@ async fn ask(path: &Path, mut cache: Cache, found: &[Offer], source: &Source) ->
             }
             Launch::Go
         }
-        Choice::Update => match super::run(UpdateArgs::everything(), false).await {
-            Ok(code) if code == std::process::ExitCode::SUCCESS => Launch::Again,
-            Ok(code) if super::interrupt::Interrupt::ended(code).is_some() => Launch::Exit(code),
-            // Opened by the installed archon, which also drops the update's signal handlers.
-            Ok(_) => {
-                eprintln!("archon: the update did not finish cleanly; opening anyway");
-                Launch::Again
-            }
-            Err(error) => {
-                eprintln!("archon: the update failed: {error:#}; opening anyway");
-                Launch::Again
-            }
-        },
+        Choice::Update => update().await,
+    }
+}
+
+async fn update() -> Launch {
+    match super::run(UpdateArgs::everything(), false).await {
+        Ok(code) if code == std::process::ExitCode::SUCCESS => Launch::Again,
+        Ok(code) => Launch::Exit(code),
+        Err(error) => {
+            eprintln!("archon: the update failed: {error:#}");
+            Launch::Exit(std::process::ExitCode::FAILURE)
+        }
     }
 }
 

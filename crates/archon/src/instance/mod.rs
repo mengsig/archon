@@ -122,6 +122,7 @@ impl Instance {
         for (name, value) in self.env() {
             command.env(name, value);
         }
+        command.env_remove("AETHER_REMOTE");
         command.env(MANAGED_BY_VAR, MANAGED_BY);
     }
 }

@@ -17,15 +17,22 @@ fn a_living_old_daemon_can_answer_after_forty_silent_minutes() {
     let mut minute = 0;
     let mut listener = None;
     let log = StartupLog::snapshot(&socket);
-    wait_for_start(child, tempfile::tempfile().unwrap(), &socket, &log, || {
-        if minute == 40 {
-            listener = Some(UnixListener::bind(&socket).unwrap());
-        }
-        assert!(minute <= 40, "readiness was not noticed");
-        let at = started + Duration::from_secs(minute * 60);
-        minute += 10;
-        at
-    })
+    wait_for_start(
+        child,
+        tempfile::tempfile().unwrap(),
+        &socket,
+        &log,
+        &drop,
+        || {
+            if minute == 40 {
+                listener = Some(UnixListener::bind(&socket).unwrap());
+            }
+            assert!(minute <= 40, "readiness was not noticed");
+            let at = started + Duration::from_secs(minute * 60);
+            minute += 10;
+            at
+        },
+    )
     .unwrap();
     assert_eq!(minute, 50, "waited until the socket answered");
     assert!(is_listening(&socket));
@@ -44,7 +51,7 @@ fn a_daemon_that_dies_reports_its_stderr_promptly() {
         .unwrap();
     let started = Instant::now();
     let log = StartupLog::snapshot(&socket);
-    let error = wait_for_start(child, diagnostics, &socket, &log, || {
+    let error = wait_for_start(child, diagnostics, &socket, &log, &drop, || {
         let now = Instant::now();
         assert!(
             now.duration_since(started) < Duration::from_secs(3),

@@ -339,7 +339,8 @@ history = 30                   # no effect: `archon chat` replays what the phone
 
 [update]
 check_on_launch = true         # `archon`, `archon tui` and `archon chat` look for a newer Archon or Aether and offer to update
-cache_for = "1h"               # an answer younger than this is reused; a failed check is retried after 10 minutes
+cache_for = "1h"               # reuse a recent answer and retry a failed check after 10 minutes
+auto_update = false            # confirm the full update automatically on launch or with `archon update`
 
 [worktrees]
 # root = "~/archon-worktrees"  # unset: <data>/worktrees

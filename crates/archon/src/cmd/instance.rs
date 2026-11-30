@@ -4,7 +4,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::process::CommandExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::Context as _;
@@ -643,13 +643,18 @@ pub fn aether_status(config: &Config) -> anyhow::Result<(serde_json::Value, Stri
 /// Stop Archon's own aetherd with `aether stop`, once it is known to be this
 /// data directory's.
 pub async fn stop_aether() -> anyhow::Result<(serde_json::Value, String)> {
+    stop_aether_with(AETHER_PROGRAM.into()).await
+}
+
+pub(crate) async fn stop_aether_with(
+    program: PathBuf,
+) -> anyhow::Result<(serde_json::Value, String)> {
     let instance = Instance::resolve()?;
     refuse_another_instance(&instance).await?;
     let socket = instance.socket.clone();
-    let stopped =
-        tokio::task::spawn_blocking(move || lifecycle::stop(&instance, Path::new(AETHER_PROGRAM)))
-            .await
-            .context("stopping Archon's own aetherd")??;
+    let stopped = tokio::task::spawn_blocking(move || lifecycle::stop(&instance, &program))
+        .await
+        .context("stopping Archon's own aetherd")??;
     let text = match stopped {
         Stop::Stopped => format!(
             "Stopped Archon's own aetherd (socket {}).",

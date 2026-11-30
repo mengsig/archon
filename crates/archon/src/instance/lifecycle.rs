@@ -55,6 +55,14 @@ pub fn is_listening(socket: &Path) -> bool {
 /// Start the instance's `aetherd` unless it already answers. A registration an
 /// older setup wrote is repaired first, and an aetherd that loaded it restarts.
 pub fn ensure_running(instance: &Instance, aether: &Path) -> anyhow::Result<Start> {
+    ensure_running_with_progress(instance, aether, &|message| eprintln!("archon: {message}"))
+}
+
+pub fn ensure_running_with_progress(
+    instance: &Instance,
+    aether: &Path,
+    report: &dyn Fn(String),
+) -> anyhow::Result<Start> {
     if is_listening(&instance.socket) && !must_reload(instance)? {
         return Ok(Start::AlreadyRunning);
     }
@@ -76,7 +84,7 @@ pub fn ensure_running(instance: &Instance, aether: &Path) -> anyhow::Result<Star
     if is_listening(&instance.socket) {
         return Ok(Start::StartedMeanwhile);
     }
-    start_daemon(instance, aether)?;
+    start_daemon(instance, aether, report)?;
     Ok(match stale_daemon {
         true => Start::Restarted,
         false => Start::Started,
@@ -112,11 +120,11 @@ fn must_reload(instance: &Instance) -> anyhow::Result<bool> {
 
 /// `aether daemon`, retried while the aetherd before it still holds the
 /// store: it stops answering first and lets go of the store as it exits.
-fn start_daemon(instance: &Instance, aether: &Path) -> anyhow::Result<()> {
+fn start_daemon(instance: &Instance, aether: &Path, report: &dyn Fn(String)) -> anyhow::Result<()> {
     assert!(RELEASE_POLL < RELEASE_WAIT, "the wait allows a retry");
     let deadline = Instant::now() + RELEASE_WAIT;
     loop {
-        let error = match startup::start(instance, aether) {
+        let error = match startup::start(instance, aether, report) {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };

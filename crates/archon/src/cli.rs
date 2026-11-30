@@ -362,6 +362,8 @@ pub enum Command {
     #[command(after_help = "Examples:\n  archon update --check || archon update\n  \
                             archon update --yes --wait 600")]
     Update(UpdateArgs),
+    #[command(name = "_update-worker", hide = true)]
+    UpdateWorker(UpdateArgs),
 }
 
 #[derive(Debug, clap::Subcommand)]

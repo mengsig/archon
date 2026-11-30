@@ -126,10 +126,15 @@ A failed orchestrator is not a timeout: `archon tui` opens the TUI on it, so its
 
 ## `archon update` seems to hang
 
-archond restarts at once and never waits for stage agents, which keep running in Aether; each step says on stderr how long it may take. The update from 1.4.8 or earlier is that release's own code, which waits for running stage agents to finish, up to 30 minutes (1.4.7 ignores Ctrl-C there). From 1.4.8 run `archon update --no-restart`, then `archon update --yes`: the new archon restarts the old archond in about 10 seconds, keeping its stage agents running. An update of 1.4.8 already waiting can be ended with Ctrl-C; the new archon is installed, and archond restarts on it by itself once its stage agents finish, or gives up, after which `archon update --yes` restarts it.
+Run `archon status` to see the current step while either daemon is down.
+An aetherd that is still alive can take time to back up and migrate its
+store. Archon starts archond as soon as Aether answers and reports the
+backup or migration progress when Aether provides it. You can close the
+terminal while you wait.
 
-- **"still drains its own spawns, merges or deliveries"** archond is finishing work it had under way, and restarts by itself once it ends, or gives the restart up at `--wait` (the line says which); `archon status` shows the version it runs, and `archon log` why it gave up.
-- **"gave up the restart: its own spawns, merges or deliveries still ran after"** Nothing was restarted. Ask again with `archon update --wait <SECS>`, or `archon update --requeue` to restart anyway.
-- **"Dispatch resumed. To restart now"** The short restart drain expired. The blocker names the exact `archon daemon restart --now` command, including `--keep-aether` if requested. While a restart is draining, `archon daemon restart --cancel` releases dispatch and cancels it.
-- **"Archon's aetherd (pid …) is starting"** Archon is waiting for the live aetherd. The startup log beside the archond socket reports Aether's backup or migration phase when available. Archond starts once aetherd answers.
-- **"see its startup log with"** No new archond answered after the restart. Read `archond.log` (see the first section) and run `archon daemon status`.
+- While archond drains a spawn, merge or delivery, `archon daemon restart
+  --now` advances it and `archon daemon restart --cancel` returns dispatch
+  to normal.
+- After an error, `archon status` shows the failed step and last observed
+  components. Run `archon update --yes` to resume after addressing the
+  reported error.

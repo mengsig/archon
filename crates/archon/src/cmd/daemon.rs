@@ -115,6 +115,7 @@ async fn status(json: bool) -> anyhow::Result<ExitCode> {
 async fn foreground(detached: bool) -> anyhow::Result<ExitCode> {
     if detached {
         leave_terminal_session()?;
+        refuse_autostart_during_update()?;
     }
     warn_if_mixed(detached);
     let mut config = Config::load_default()?;
@@ -201,6 +202,7 @@ async fn detach(json: bool) -> anyhow::Result<ExitCode> {
 }
 
 async fn detach_once(json: bool) -> anyhow::Result<ExitCode> {
+    refuse_autostart_during_update()?;
     warn_if_mixed(false);
     let socket = archon_client::default_socket();
     let socket =
@@ -248,6 +250,14 @@ async fn detach_once(json: bool) -> anyhow::Result<ExitCode> {
 /// `archon daemon run` in the data directory, so the daemon never holds the
 /// operator's working directory. Its directories are passed as absolute
 /// paths, so relative overrides keep the meaning they have here (§9).
+fn refuse_autostart_during_update() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !archon_core::update_progress::holds_autostart(&archon_core::paths::data_dir())?,
+        "archond is being handed over by `archon update`; follow it with `archon status`"
+    );
+    Ok(())
+}
+
 fn daemon_command(socket: &Path) -> anyhow::Result<Command> {
     let absolute = |path: &Path| {
         std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))
@@ -385,6 +395,13 @@ async fn stop_compatible(client: ArchonClient, force: bool) -> anyhow::Result<u3
     assert!(pid > 0, "archond reports its PID");
     let active = fetch_status(&client).await?.active_runs;
     refuse_stop_with_runs(active, force)?;
+    request_shutdown(&client).await?;
+    drop(client);
+    wait_until_gone().await?;
+    Ok(pid)
+}
+
+pub(super) async fn request_shutdown(client: &ArchonClient) -> anyhow::Result<()> {
     match client.call(Request::Shutdown).await {
         Ok(Ok(_)) => {}
         Ok(Err(refusal)) => return Err(archon_client::refusal_error(refusal).into()),
@@ -392,9 +409,7 @@ async fn stop_compatible(client: ArchonClient, force: bool) -> anyhow::Result<u3
         Err(ArchonError::Unavailable(_) | ArchonError::Io { .. }) => {}
         Err(e) => return Err(e).context("asking archond to shut down"),
     }
-    drop(client);
-    wait_until_gone().await?;
-    Ok(pid)
+    Ok(())
 }
 
 /// Stopping kills the agents of active runs and fails their items, so it needs `--force`.

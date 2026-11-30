@@ -22,6 +22,13 @@
 
 ### Changed
 
+- An accepted `archon update` runs as one detached, resumable job. It
+  verifies the release, updates Aether, hands over archond and Archon's
+  aetherd, briefs a new orchestrator generation and reapplies remote access.
+  Follow the steps in the terminal, `archon status` or the feed. Run
+  `archon update --yes` to resume after a failure, or set
+  `[update] auto_update = true` to accept updates automatically.
+
 - A refused ship or review record names the field and what a valid value
   looks like, such as ``Expected: `"review": {"verdict": "pass",
   "reviewers": ["agt_…"]}` ``. A record that `submit_verdict` finds malformed

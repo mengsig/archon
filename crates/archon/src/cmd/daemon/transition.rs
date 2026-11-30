@@ -57,7 +57,7 @@ pub(crate) async fn connect() -> anyhow::Result<Connection> {
     })
 }
 
-pub(super) async fn stop(mismatch: Mismatch) -> anyhow::Result<u32> {
+pub(crate) async fn stop(mismatch: Mismatch) -> anyhow::Result<u32> {
     let pid = mismatch.pid()?;
     let lock = data_lock()?;
     signal(&mismatch, &lock, &socket()?, pid)?;
@@ -167,6 +167,10 @@ async fn wait_for_shutdown(socket: &Path, previous: Option<u32>) -> anyhow::Resu
         }
         tokio::time::sleep(STOP_POLL).await;
     }
+}
+
+pub(crate) async fn wait_for_update_shutdown() -> anyhow::Result<()> {
+    wait_for_shutdown(&socket()?, None).await
 }
 
 fn data_lock() -> anyhow::Result<PathBuf> {

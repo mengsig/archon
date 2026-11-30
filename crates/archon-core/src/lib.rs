@@ -69,6 +69,7 @@ pub mod steer;
 pub mod testing;
 pub mod timing_report;
 pub mod tracked;
+pub mod update_progress;
 mod verdict_prose;
 
 pub use error::{ArchonError, Result};

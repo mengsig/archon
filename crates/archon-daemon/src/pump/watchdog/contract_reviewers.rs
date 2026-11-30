@@ -155,8 +155,8 @@ fn alone_refusal(policy: &WorkerPolicy, role: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "child with role {role:?}: no permitted worker model resolved for this stage, so \
-         its lead works alone and delegates only {}",
+        "child with role {role:?}: no worker is permitted for this stage (its lead may delegate \
+         no workers), so its lead works alone and delegates only {}",
         match policy.exempt_roles.is_empty() {
             true => "nothing".to_owned(),
             false => format!("role {}", policy.exempt_roles.join(", ")),
@@ -341,6 +341,17 @@ mod tests {
             alone_refusal(&planned, "worker"),
             None,
             "a policy with workers is Aether's to hold"
+        );
+    }
+
+    #[test]
+    fn a_plan_that_forbids_workers_cancels_a_worker_but_not_a_reviewer() {
+        let forbidden = WorkerPolicy::alone().with_reviewers(vec!["codex/terra".parse().unwrap()]);
+        assert_eq!(alone_refusal(&forbidden, "reviewer"), None);
+        let why = alone_refusal(&forbidden, "worker").expect("a worker is cancelled");
+        assert!(
+            why.contains("may delegate no workers") && why.contains("role reviewer"),
+            "{why}"
         );
     }
 }

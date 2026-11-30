@@ -237,7 +237,12 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
         .map(|note| format!(" Archon narrowed them: {note}."))
         .unwrap_or_default();
     if policy.workers.is_empty() {
-        assert!(narrowed.note.is_some(), "a lead left alone is told why");
+        // A plan that forbade workers narrowed nothing, so no note says why.
+        if narrowed.note.is_none() {
+            return "- Workers (every child but a reviewer): no workers: you work alone; \
+                    delegate only the reviewers this contract asks for.\n"
+                .to_owned();
+        }
         return format!(
             "- Workers (every child but a reviewer): none. Do the work yourself and \
              delegate only the reviewers you owe.{why}\n"
@@ -1405,6 +1410,22 @@ installed on this machine, or the user's homes.\n";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lead_the_plan_forbids_workers_is_told_to_work_alone() {
+        use archon_core::delegation::{Narrowed, WorkerPolicy};
+        let text = super::worker_rule(&Narrowed {
+            policy: WorkerPolicy::alone(),
+            note: None,
+        });
+        assert!(
+            text.contains(
+                "no workers: you work alone; delegate only the reviewers this contract asks for"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("Archon narrowed"), "{text}");
+    }
 
     fn stage(kind: StageKind, gate: Gate, fan_out: u32) -> StageSpec {
         StageSpec {

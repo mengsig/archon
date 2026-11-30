@@ -348,6 +348,16 @@ reviewer as it spawns. The lead's own model is never the fallback. Either way Ar
 `no permitted worker model resolved (<cause>); the lead works alone` (or the
 one worker it may use). The stage is neither deferred nor failed.
 
+An explicitly present but empty `<stage>.workers` list (`"build.workers": []`)
+forbids workers outright: the lead is sent the same works-alone policy
+(`workers = []`, `default_tier = "fast"`, effort low, `max_parallel = 1`) with
+its reviewer exemptions, its contract reads "no workers: you work alone;
+delegate only the reviewers this contract asks for", and the delegation
+watchdog cancels any child of it but a reviewer as it spawns. No stage note is
+recorded, as nothing was narrowed. This is how an operator's "no sub-agents"
+constraint in a brief is enforced at delegation rather than left as prose; an
+absent key keeps the pipeline default.
+
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,
 and the stage delegates that many independent reviewers:

@@ -2384,21 +2384,45 @@ fn a_repair_without_a_valid_ship_record_fails_the_run_without_a_fix_loop() {
     assert!(!error.contains("fix loop"), "{error}");
 }
 
-/// The same record on a first attempt is refused on its merits, not broken:
-/// it gets no repair turn and takes the stage's fix loop, as before.
+/// The same record on a first attempt is written wrong, which a rewrite alone
+/// answers: it gets the repair turn, not the stage's fix loop back to `build`.
 #[test]
-fn a_first_invalid_ship_record_takes_the_fix_loop() {
+fn a_first_invalid_ship_record_gets_the_repair_turn_before_any_fix_loop() {
     let mut sim = looping_record_sim();
     sim.start();
     sim.settle("build", 0, Agent::Done("Built."));
     let empty = Agent::DoneStructured("Packed.", serde_json::json!({}));
-    let looped = sim.settle("pack", 0, empty);
-    assert_eq!(spawned(&looped), slots(&[("build", 2, 0)]), "{looped:#?}");
+    let repair = sim.settle("pack", 0, empty);
+    assert_eq!(spawned(&repair), slots(&[("pack", 2, 0)]), "{repair:#?}");
+    let prompt = &spawn_plans(&repair)[0].prompt;
+    assert!(prompt.contains("Archon record repair"), "{prompt}");
     assert!(
-        sim.stages
-            .iter()
-            .all(|s| s.record_repair == Some(RecordRepair::Open))
+        prompt.contains("`commit`"),
+        "the exact correction: {prompt}"
     );
+    assert_eq!(spawn_plans(&repair)[0].record_repair, RecordRepair::Spent);
+}
+
+/// A finished, reviewed change whose ship record left out `pr` is not lost to
+/// that slip: the repair turn quotes the correction, and its record ships.
+#[test]
+fn a_ship_record_without_its_pr_is_corrected_in_the_repair_turn() {
+    let mut sim = sim("direct");
+    sim.writes_record = false;
+    sim.start();
+    let id = "0123456789abcdef0123456789abcdef01234567";
+    let unnamed = serde_json::json!({"commit": id, "tree": id});
+    let repair = sim.settle("implement", 0, Agent::DoneStructured("Fixed.", unnamed));
+    assert_eq!(
+        spawned(&repair),
+        slots(&[("implement", 2, 0)]),
+        "{repair:#?}"
+    );
+    let prompt = &spawn_plans(&repair)[0].prompt;
+    assert!(prompt.contains("`pr` is missing"), "{prompt}");
+    sim.writes_record = true;
+    let done = sim.settle("implement", 0, Agent::Done("Record handed in."));
+    assert_eq!(shipping(&done).record_stage, "implement");
 }
 
 /// A stated fail beside a valid record passed an ungated record stage before
@@ -2526,6 +2550,16 @@ fn a_record_stage_that_reports_no_change_succeeds_without_shipping() {
     sim.writes_record = false;
     sim.start();
     let empty = serde_json::json!({"no_change": {"reason": "  "}});
+    let repair = sim.settle(
+        "implement",
+        0,
+        Agent::DoneStructured("Checked.", empty.clone()),
+    );
+    assert_eq!(
+        spawned(&repair),
+        slots(&[("implement", 2, 0)]),
+        "one repair turn"
+    );
     let done = sim.settle("implement", 0, Agent::DoneStructured("Checked.", empty));
     assert!(failed(&done).1.contains("is not on record"));
 

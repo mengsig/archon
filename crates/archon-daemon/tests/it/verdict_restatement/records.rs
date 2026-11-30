@@ -1,7 +1,7 @@
 use archon_core::error::ArchonError;
 use archon_core::protocol::Reply;
 use archon_core::queue::{QueueItem, QueueState};
-use archon_core::run::{RunState, StageOutcome, StageRun};
+use archon_core::run::{RecordRepair, RunState, StageOutcome, StageRun};
 use serde_json::{Value, json};
 
 use super::{call, forwarded_reply, only_running, settle};
@@ -236,7 +236,7 @@ async fn head_moving_after_precheck_is_refused_at_settlement() {
 }
 
 #[tokio::test]
-async fn an_empty_pr_body_has_the_settlement_refusal_in_stage() {
+async fn an_empty_pr_body_gets_the_repair_turn_then_has_the_settlement_refusal() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
@@ -249,6 +249,11 @@ async fn an_empty_pr_body_has_the_settlement_refusal_in_stage() {
     assert!(told.contains("`pr.body` is empty"), "{told}");
     assert_eq!(only_running(&h, "build").await.id, lead.id);
 
+    // Finished, reviewed work is not lost to the slip: the stage is entered once more.
+    settle(&h, SUMMARY, proposed.clone()).await;
+    let repair = only_running(&h, "build").await;
+    assert_ne!(repair.id, lead.id, "the repair turn is a new attempt");
+    assert_eq!(repair.record_repair, Some(RecordRepair::Spent));
     assert_settlement_refuses(&h, &item, proposed, gate_headline(&told)).await;
 }
 
@@ -307,28 +312,35 @@ async fn a_corrected_record_is_accepted_on_the_reviewed_head() {
     ));
 }
 
+/// The cap ends the corrections, never the finished work: the lead completes
+/// with its record, which the gate reads; a refused one gets the repair turn.
 #[tokio::test]
-async fn the_correction_cap_fails_the_stage_with_the_last_refusal() {
-    let h = Harness::new().await;
-    let (item, lead, proposed) = reviewed_lead(&h).await;
-    for left in ["2 correction(s) left", "1 correction(s) left"] {
+async fn the_correction_cap_leaves_the_record_to_the_gate_and_its_repair_turn() {
+    for corrected in [true, false] {
+        let h = Harness::new().await;
+        let (item, lead, proposed) = reviewed_lead(&h).await;
+        for left in ["2 correction(s) left", "1 correction(s) left"] {
+            let told = refusal(precheck(&h, &lead, untitled(&proposed)).await);
+            assert!(told.contains(left), "{told}");
+        }
         let told = refusal(precheck(&h, &lead, untitled(&proposed)).await);
-        assert!(told.contains(left), "{told}");
-    }
-    let told = refusal(precheck(&h, &lead, untitled(&proposed)).await);
-    assert!(told.contains("call `fail_task`"), "{told}");
-    // A third correction is not read, however good, and does not settle either.
-    let late = refusal(precheck(&h, &lead, proposed.clone()).await);
-    assert!(late.contains("cap reached: 3 malformed records"), "{late}");
-    assert!(told.starts_with(&late), "{told}");
+        assert!(told.contains("do not call `fail_task`"), "{told}");
+        // A further submission is not read, however good.
+        let late = refusal(precheck(&h, &lead, proposed.clone()).await);
+        assert!(late.contains("cap reached: 3 malformed records"), "{late}");
+        assert!(told.starts_with(&late), "{told}");
 
-    settle(&h, SUMMARY, proposed).await;
-    let RunState::Failed { stage_id, error } = h.run(&item.id).await.state else {
-        panic!("the cap fails the run");
-    };
-    assert_eq!(stage_id, "build");
-    assert!(error.contains("`pr.title` must be one line"), "{error}");
-    assert!(error.contains(&late), "{error}");
+        if corrected {
+            settle(&h, SUMMARY, proposed).await;
+            let state = h.state(&item.id).await;
+            assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+            continue;
+        }
+        settle(&h, SUMMARY, untitled(&proposed)).await;
+        let repair = only_running(&h, "build").await;
+        assert_ne!(repair.id, lead.id, "the repair turn is a new attempt");
+        assert_eq!(repair.record_repair, Some(RecordRepair::Spent));
+    }
 }
 
 #[tokio::test]

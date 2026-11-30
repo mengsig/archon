@@ -462,8 +462,11 @@ findings it fixed:
 When the object is missing, the verdict is anything else, or the pass names
 fewer reviewers than the level asks for, Archon fails the run at that stage
 and nothing ships. A record that is broken rather than refused gets one
-repair turn first. Broken means a result without `structured`, or a pass that
-names no reviewer. The stage is entered once more with the refusal quoted.
+repair turn first. Broken means a result without `structured`, a pass that
+names no reviewer, or a record whose refusal a rewrite alone answers (a
+missing `pr`, an empty `pr.body`, a short commit hash): finished, reviewed
+work is not lost to a record-format slip. The stage is entered once more with
+the refusal quoted.
 The reviewers it then names are checked as above, so they must be agents it
 delegated itself. The repair attempt is marked as one on its stage run: a
 second broken record fails the run, with no fix loop, as does an invalid

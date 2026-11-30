@@ -258,7 +258,11 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
                 remedy,
                 crate::Remedy::MissingReview | crate::Remedy::FinalReview
             );
-            let unrecorded = broken || loops || (spent && refuses_ship_record(&headline));
+            // Finished work whose record a rewrite alone answers is corrected, not lost.
+            let rewrite = remedy == crate::Remedy::Rewrite
+                && member.record_repair == Some(RecordRepair::Open);
+            let unrecorded =
+                broken || loops || rewrite || (spent && refuses_ship_record(&headline));
             refused(headline, unrecorded)
         }
     }

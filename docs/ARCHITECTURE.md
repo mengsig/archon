@@ -3289,9 +3289,9 @@ what archond stores and delivers; one that names no single object of that
 type is refused, saying so. 40 digits are resolved too, as in a SHA-256
 worktree they abbreviate; elsewhere they stay the full SHA-1 id. The gate checks the record before the
 review: a pass without one fails the run at that stage, so no delivery is
-ever asked for without it. A result without `structured`, or a pass that
-names no reviewer, first gets one repair turn: the stage is entered again
-with the refusal quoted. Every stage run carries a persisted
+ever asked for without it. A result without `structured`, a pass that
+names no reviewer, or a record whose refusal is a `Rewrite` (below) first
+gets one repair turn: the stage is entered again with the refusal quoted. Every stage run carries a persisted
 `record_repair` marker. `open` means a broken record of that attempt gets
 the turn. The repair attempt and each later attempt of its stage are
 `spent`: a broken record of one fails the run without a fix loop, as does
@@ -3316,8 +3316,11 @@ answers it (`Remedy`); a refused reviewer list carries that in the record's
 `review.unverified_rewritable`. The precheck counts only `Rewrite` refusals,
 by stage attempt and branch head in the store's `record_corrections:` key, and
 infers nothing from a refusal's words: past two corrections the
-refusal is final, and settlement fails a completion still at that head with
-it, as it does one whose review claims more than a refused record of that
+precheck refuses that head for good and tells the lead to complete with its
+record rather than fail. Settlement then hands that completion to the gate
+while the attempt's repair turn is open, so a refusal a rewrite answers gets
+the turn; on a spent attempt it fails the completion with the refusal. It
+always fails one whose review claims more than a refused record of that
 head did, or nothing (a `no_change` record) after a refused `fail`. The key is
 dropped with the attempt. Settlement offers no correction of its own: replies
 settled as sent and failed ones never reach the cap, and the repair turn above

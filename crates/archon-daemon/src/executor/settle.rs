@@ -11,14 +11,16 @@ use archon_core::notify::{FeedEntry, Notification, NotificationKind};
 use archon_core::plan_origin::TierMove;
 use archon_core::queue::QueueItem;
 use archon_core::run::{
-    PipelineRun, RecordRepair, RunState, StageOutcome, StageRun, StageState, Verdict, VerdictNote,
+    PipelineRun, REVIEW_HANDOFF_KEY, RecordRepair, RunState, StageOutcome, StageRun, StageState,
+    Verdict, VerdictNote,
 };
 use archon_core::steer::RunEdit;
 use archon_pipeline::{EngineAction, PipelineSpec, SpawnPlan};
 
 use super::{
     FollowUp, RunTable, SettleRetry, descendants, engine_wait, finish, gates, notional, pages,
-    recover, restatement, resume, ship, siblings, spawn, stall, swarm, team,
+    recover, restatement, resume, review::recovery as handoff, ship, siblings, spawn, stall, swarm,
+    team,
 };
 use crate::context::DaemonContext;
 use crate::disk::{self, FullDisk};
@@ -38,7 +40,9 @@ pub(super) async fn settle(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<FollowUp, ArchonError> {
-    let _claim = if matches!(outcome, StageOutcome::Completed { .. }) {
+    let _claim = if matches!(outcome, StageOutcome::Completed { .. })
+        || handoff::reported(&outcome).is_some()
+    {
         let Some(claim) = claim_verification(ctx, id).await else {
             return Ok(FollowUp::default());
         };
@@ -163,6 +167,20 @@ async fn settle_verified(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<FollowUp, ArchonError> {
+    if let Some(error) = handoff::reported(&outcome) {
+        match handoff::decide(ctx, id).await? {
+            handoff::Disposition::AsReported => {}
+            handoff::Disposition::Capped(capped) => return settle_capped(ctx, id, capped).await,
+            handoff::Disposition::Repair(repair) => {
+                let stop = StageOutcome::Failed {
+                    error: error.to_owned(),
+                    infra: false,
+                };
+                return settle_as_sent(ctx, &repair.stage, &repair.run, stop, Some(repair.record))
+                    .await;
+            }
+        }
+    }
     let completed = matches!(outcome, StageOutcome::Completed { .. });
     // A completion of a stage the review cap already stopped is not verified.
     if !completed || stall::escalation_marked(&*ctx.store.lock().await, id)? {
@@ -219,7 +237,7 @@ async fn settle_verified(
         return settle_capped(ctx, id, capped).await;
     }
     if as_sent {
-        return settle_as_sent(ctx, &stage, &run, outcome).await;
+        return settle_as_sent(ctx, &stage, &run, outcome, None).await;
     }
     // Leave the stage live until verification is persisted. If interrupted,
     // reconnect reconciliation reads the task outcome and verifies it again.
@@ -375,17 +393,22 @@ fn decided_as_sent(
     driver.decides_as_sent(&stage.stage_id, summary, structured.as_ref())
 }
 
-/// Persist a completed outcome for the driver to fail, loop or repair as sent.
+/// Persist a completion the driver can read as sent, or a stop with a proven
+/// handoff whose record can be repaired once.
 async fn settle_as_sent(
     ctx: &DaemonContext,
     seen: &StageRun,
     seen_run: &PipelineRun,
     outcome: StageOutcome,
+    handoff: Option<serde_json::Value>,
 ) -> Result<FollowUp, ArchonError> {
-    assert!(matches!(outcome, StageOutcome::Completed { .. }));
+    assert_eq!(
+        matches!(outcome, StageOutcome::Failed { .. }),
+        handoff.is_some()
+    );
     assert_eq!(seen.run, seen_run.id, "a stage settles into its own run");
     let mut table = ctx.runs.lock().await;
-    let (stage, run, all) = {
+    let (mut stage, run, all) = {
         let store = ctx.store.lock().await;
         let stage = store.stage_run(&seen.id)?;
         let run = store.run(&stage.run)?;
@@ -402,6 +425,14 @@ async fn settle_as_sent(
         let all = store.stage_runs(&run.id)?;
         (stage, run, all)
     };
+    if let Some(record) = handoff {
+        assert_eq!(stage.record_repair, Some(RecordRepair::Open));
+        assert!(
+            stage.structured.is_none(),
+            "a live stage holds no result yet"
+        );
+        stage.structured = Some(serde_json::json!({ (REVIEW_HANDOFF_KEY): record }));
+    }
     Box::pin(persist(ctx, &mut table, stage, run, &all, (outcome, None))).await
 }
 

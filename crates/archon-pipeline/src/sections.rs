@@ -102,11 +102,29 @@ pub(crate) const RECORD_REPAIR_OPENING: &str = "Archon record repair:";
 
 /// The feedback of `stage` re-entered once after attempt `attempt` completed
 /// with a broken delivery record, which `report` quotes.
-pub(crate) fn record_repair(stage: &StageSpec, attempt: u32, owed: Owed, report: &str) -> String {
+pub(crate) fn record_repair(
+    stage: &StageSpec,
+    attempt: u32,
+    owed: Owed,
+    report: &str,
+    handoff: Option<&serde_json::Value>,
+) -> String {
     assert!(attempt >= 1, "attempts are 1-based");
     assert!(owed != Owed::default(), "only an owed record is repaired");
     let report = report.trim();
     assert!(!report.is_empty(), "a repair quotes what was refused");
+    if let Some(handoff) = handoff {
+        return format!(
+            "{RECORD_REPAIR_OPENING} attempt {attempt} of stage `{id}` stopped at the handoff. \
+             Archon verified the committed head and its review. If a real blocker or failed check \
+             remains, report its cause. Otherwise keep the branch unchanged and use these fields \
+             in your `structured` result without delegating another review. Supply the remaining \
+             record fields from the work and checks, call `submit_verdict`, and complete with the \
+             accepted record. This is the one repair turn.\n\n```json\n{handoff}\n```\n\n\
+             Previous lead's report:\n{report}",
+            id = stage.id,
+        );
+    }
     let record = match owed.ship_record {
         true => {
             " Read `git rev-parse HEAD` and `git rev-parse HEAD^{tree}` after your last \

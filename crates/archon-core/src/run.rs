@@ -1277,6 +1277,9 @@ pub struct ModelSegment {
 /// why it refused the review pass the result claims.
 pub const REVIEW_REFUSED_KEY: &str = "unverified";
 
+/// The daemon's verified review handoff, present only on a stopped stage.
+pub const REVIEW_HANDOFF_KEY: &str = "archon_review_handoff";
+
 /// How a team slot refused before any agent, its role's worktree unprepared, starts.
 pub const ROLE_WORKTREE_FAILED: &str = "preparing the role's worktree failed:";
 
@@ -1289,6 +1292,19 @@ pub const REVIEW_NOT_ON_RECORD: &str = "the review this pipeline declares is not
 pub const STATED_FAILURE: &str = "its agent stated a failure";
 
 impl StageRun {
+    pub fn stopped_review_handoff(&self) -> Option<&serde_json::Value> {
+        let StageState::Failed { error } = &self.state else {
+            return None;
+        };
+        if self.record_repair != Some(RecordRepair::Open) || !StageOutcome::ends_run(error) {
+            return None;
+        }
+        self.structured
+            .as_ref()?
+            .get(REVIEW_HANDOFF_KEY)
+            .filter(|value| value.is_object())
+    }
+
     pub fn zero_cost_create_refusal(&self) -> bool {
         self.cost_usd == 0.0
             && self.aether_agent.is_none()

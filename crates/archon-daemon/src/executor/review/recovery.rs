@@ -1,0 +1,219 @@
+use archon_core::catalog::StageKind;
+use archon_core::error::ArchonError;
+use archon_core::id::StageRunId;
+use archon_core::run::{PipelineRun, RecordRepair, StageOutcome, StageRun};
+use serde_json::{Value, json};
+
+use super::{Capped, Selection, capped_at_completion, reviewers, verified_review};
+use crate::context::DaemonContext;
+use crate::worktree::{self, daemon_git::DaemonGit};
+
+/// A lead's report can request a repair turn. Only verified review evidence
+/// can authorize it, and its repair must still pass every normal gate.
+pub(in crate::executor) fn reported(outcome: &StageOutcome) -> Option<&str> {
+    let error = match outcome {
+        StageOutcome::Failed {
+            error,
+            infra: false,
+        } => error,
+        StageOutcome::Completed {
+            summary,
+            structured,
+        } if archon_pipeline::review::Claim::of(structured.as_ref())
+            != Some(archon_pipeline::review::Claim::Fail) =>
+        {
+            summary
+        }
+        _ => return None,
+    };
+    let error = error.trim();
+    let (prefix, reason) = error.split_once(':')?;
+    let line = reason.lines().next()?.trim().to_ascii_lowercase();
+    let record = [
+        "review record",
+        "ship record",
+        "structured verdict",
+        "structured result",
+        archon_core::run::REVIEW_NOT_ON_RECORD,
+    ]
+    .iter()
+    .any(|field| line.contains(field));
+    let refused = [
+        "refus",
+        "reject",
+        "invalid",
+        "malformed",
+        "unverified",
+        "not accept",
+        "not be accept",
+        "get the review record accept",
+        "not on record",
+        "could not submit",
+        "couldn't submit",
+        "cannot submit",
+        "can't submit",
+        "unable to submit",
+    ]
+    .iter()
+    .any(|action| line.contains(action));
+    match prefix {
+        "BLOCKED" | "ESCALATE" if record && refused => Some(error),
+        "ESCALATE"
+            if line.contains("review")
+                && [
+                    "round cap",
+                    "review cap",
+                    "review rounds",
+                    "final confirmation",
+                ]
+                .iter()
+                .any(|word| line.contains(word))
+                && [
+                    "handoff",
+                    "record",
+                    "submit",
+                    "cannot finish",
+                    "unable to finish",
+                ]
+                .iter()
+                .any(|action| line.contains(action)) =>
+        {
+            Some(error)
+        }
+        _ => None,
+    }
+}
+
+pub(in crate::executor) enum Disposition {
+    AsReported,
+    Capped(Capped),
+    Repair(Box<Repair>),
+}
+
+pub(in crate::executor) struct Repair {
+    pub stage: StageRun,
+    pub run: PipelineRun,
+    pub record: Value,
+}
+
+pub(in crate::executor) async fn decide(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+) -> Result<Disposition, ArchonError> {
+    let Some((stage, run, owed)) = eligible(ctx, id).await? else {
+        return Ok(Disposition::AsReported);
+    };
+    if let Some(capped) = capped_at_completion(ctx, &stage).await? {
+        return Ok(Disposition::Capped(capped));
+    }
+    let Ok(found) = reviewers(ctx, &run, &stage, Selection::Settled, owed, None).await? else {
+        return Ok(Disposition::AsReported);
+    };
+    let Some(review) = found.submission() else {
+        return Ok(Disposition::AsReported);
+    };
+    if !still_committed(&run, &found.head).await? {
+        return Ok(Disposition::AsReported);
+    }
+    let verified = verified_review(&run, &found.head).await?;
+    let record = json!({"commit": verified.head, "tree": verified.tree, "review": review});
+    Ok(Disposition::Repair(Box::new(Repair { stage, run, record })))
+}
+
+async fn eligible(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+) -> Result<Option<(StageRun, PipelineRun, u32)>, ArchonError> {
+    let table = ctx.runs.lock().await;
+    let store = ctx.store.lock().await;
+    let stage = store.stage_run(id)?;
+    if stage.state.is_terminal()
+        || stage.aether_agent.is_none()
+        || stage.only_reviews == Some(true)
+        || stage.record_repair != Some(RecordRepair::Open)
+        || super::super::stall::escalation_marked(&store, &stage.id)?
+    {
+        return Ok(None);
+    }
+    let run = store.run(&stage.run)?;
+    let Some(spec) = table.drivers.get(&run.id).map(|driver| driver.spec()) else {
+        return Ok(None);
+    };
+    let Some(work) = spec
+        .stage(&stage.stage_id)
+        .filter(|work| work.kind == StageKind::Work)
+    else {
+        return Ok(None);
+    };
+    let owed = spec.owed(work);
+    let Some(duty) = owed.review.filter(|duty| duty.reviewers > 0) else {
+        return Ok(None);
+    };
+    assert_eq!(stage.run, run.id);
+    Ok(run
+        .workspace
+        .join(".git")
+        .exists()
+        .then_some((stage, run, duty.reviewers)))
+}
+
+async fn still_committed(run: &PipelineRun, reviewed: &str) -> Result<bool, ArchonError> {
+    assert!(run.workspace.is_absolute());
+    assert!(worktree::stack::is_commit_id(reviewed));
+    let (workspace, branch, reviewed) = (
+        run.workspace.clone(),
+        run.branch.clone(),
+        reviewed.to_owned(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let clean = DaemonGit::sealed_in(&workspace)
+            .args(["status", "--porcelain", "--untracked-files=no"])
+            .text()?
+            .trim()
+            .is_empty();
+        Ok(clean
+            && worktree::head(&workspace)?.is_branch(&branch)
+            && worktree::commit_id(&workspace, "HEAD")?.as_deref() == Some(reviewed.as_str()))
+    })
+    .await
+    .map_err(|error| ArchonError::io("verify stopped handoff head", std::io::Error::other(error)))?
+}
+
+/// The repair can reuse only the daemon's recorded IDs from the immediately
+/// preceding handoff, and only before this lead has delegated any new work.
+pub(super) async fn source(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    named: &[String],
+) -> Result<Option<StageRun>, ArchonError> {
+    if stage.record_repair != Some(RecordRepair::Spent) {
+        return Ok(None);
+    }
+    let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
+    let previous = stages.into_iter().find(|previous| {
+        previous.stage_id == stage.stage_id
+            && previous.fan_index == stage.fan_index
+            && previous.attempt.checked_add(1) == Some(stage.attempt)
+            && previous.stopped_review_handoff().is_some()
+    });
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    assert_eq!(previous.stage_id, stage.stage_id);
+    assert_eq!(stage.run, previous.run);
+    let saved = previous
+        .stopped_review_handoff()
+        .and_then(archon_pipeline::review::claimed_reviewers);
+    let matches = saved
+        .is_some_and(|ids| ids.len() == named.len() && ids.iter().all(|id| named.contains(id)));
+    if !matches
+        || !ctx
+            .backend
+            .descendants(super::lead_of(stage)?)
+            .await?
+            .is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(previous))
+}

@@ -662,7 +662,10 @@ fn review_rules(duty: ReviewDuty) -> String {
                  wrote any of it. {}",
                 delegate_all(many, duty.records_verdict)
             ),
-            format!("\"<agent id>\", … {many} or more"),
+            (1..=many)
+                .map(|index| format!("\"<reviewer {index} agent id>\""))
+                .collect::<Vec<_>>()
+                .join(", "),
         ),
     };
     let skip = match duty.may_skip {
@@ -692,7 +695,8 @@ fn review_rules(duty: ReviewDuty) -> String {
          by {who}. {REVIEWER_COUNT_RULE}\n\
          {REVIEWER_VERDICT_RULES}{follow_ups}\
          - Record it in `complete_task`'s `structured` data, beside any other keys, naming \
-         the agent id `delegate` returned for {rests_on}:\n\n\
+         the agent id `delegate` returned for {rests_on}. Copy each `agt_…` ID. `wait_for` \
+         uses the `tsk_…` ID. The lead's review object uses this shape:\n\n\
          ```json\n{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [{named}]}}}}\n```\n\n\
          {skip}\
          {rounds}{coverage}{open}\n\
@@ -990,8 +994,9 @@ pub const REVIEWER_COUNT_RULE: &str =
 
 const REVIEWER_VERDICT_RULES: &str = "\
 - Paste this JSON verbatim into each reviewer's instructions as its `complete_task` `structured`, \
-never prose alone; a result without `verdict` and `head` counts for nothing. `base` \
-starts the diff read:\n\n\
+never prose alone; a result without `verdict` and `head` counts for nothing. Give it the full \
+commit hashes. `head` is the commit it reads. `base` starts the diff read at the merge base \
+for a whole review or the last reviewed head for a delta:\n\n\
 ```json\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
 ```\n\n\
@@ -1028,9 +1033,11 @@ unfixed: a new finding in code a pass already read is `\"blocking\": false`. Lat
 rounds judge the fixes and delta; a new blocker states `failure_scenario` (the input and \
 the wrong result or crash), else Archon refuses it. The last \
 pass is of the final head; if no reviewer named read the whole change, it reads the \
-whole change from the merge base. At 3 failed rounds, commit all fixes, then wait for Archon to request one final confirmation, or end \
-the stage after 30 minutes with no new commit or running child. If you cannot commit \
-every fix, fail.\n";
+whole change from the merge base. The cap counts 3 distinct heads failed with blocking findings. \
+At 3 failed rounds, commit all fixes, then wait for Archon to request one final confirmation, or end \
+the stage after 30 minutes with no new commit or running child. Use the base and head in that \
+request and list the resolved IDs in the reviewer's `resolved_findings` array. A passing \
+confirmation goes straight to record precheck. If you cannot commit every fix, fail.\n";
 
 /// A review-only lead's rounds: one, whose findings it records rather than fixes.
 const REVIEW_ONLY_ROUNDS_RULE: &str = "\
@@ -1050,13 +1057,14 @@ const REVIEW_ONLY_OPEN_RULE: &str =
 
 const REVIEW_COVERAGE_RULE: &str = "\
 - Archon checks a pass against Aether and the branch. Each agent named must be a \
-different one you delegated to yourself that completed with that verdict. As many as \
+different one you delegated to yourself that completed its review, unless a handoff repair \
+supplies a verified list to reuse. As many as \
 the review asks must have read the whole change, passing or with findings fixed, and \
 one must have passed the branch head itself: whole, or as a delta whose `base` a \
 reviewer read the change up to. A pass of an earlier head only \
 anchors such a delta. A fail stands until a pass read past it, or after an amend or \
 rebase until a pass of the whole change. Name every reviewer of yours that \
-coverage rests on, earlier whole-change reads included, passed or failed. Anything else fails the run. \
+coverage rests on, earlier whole-change reads included, passed or failed. \
 Never report `pass` for a review that did not run or did not pass: ";
 
 const REVIEW_LINE_RULE: &str = "\
@@ -1371,9 +1379,12 @@ pub const RECORD_CORRECTIONS: u32 = 2;
 const SUBMIT_RECORDS_RULE: &str = "\
 \n## Record precheck\n\n\
 - Before you finish, call `mcp__archon__submit_verdict` with the `summary` and `structured` \
-you will finish with (skip it if you have no such tool). Run any missing review before \
-resubmitting. Malformed records get 2 corrections per head. Archon checks again at settlement. \
-Never fail finished work over a refused record: complete with it, and the gate gives one repair turn.\n";
+you will finish with (skip it if you have no such tool). If accepted, finish with those same \
+arguments. If refused, follow the specific correction and resubmit. Delegate another review \
+only if the response requires one. Malformed records get 2 corrections per head. If you reach \
+the correction cap with finished work and a passing review, complete with the record you have \
+so Archon can check it at settlement and offer its one repair turn. Use `fail_task` for an \
+actual blocker, failed check or unresolved review failure.\n";
 
 /// Where a strict stage's own `fail` leads, which its `on_fail` decides.
 fn strict_fail_route(stage: &StageSpec) -> String {
@@ -1734,6 +1745,7 @@ mod tests {
                 "List all open findings and their IDs",
                 "Ask for `resolved_findings` and `findings[].id` for open issues",
                 "Carry omissions forward",
+                "A passing confirmation goes straight to record precheck",
                 "Tell every delta reviewer to fail only on a defect in its commits or an open \
                  finding unfixed",
                 "a new finding in code a pass already read is `\"blocking\": false`",
@@ -2674,6 +2686,8 @@ mod tests {
             "A pass lists only follow-ups",
             "check its verdict with `mcp__archon__submit_verdict`",
             "its last message is the JSON alone",
+            "`wait_for` uses the `tsk_…` ID.",
+            "for a whole review or the last reviewed head for a delta",
             "Each agent named must be a different one you delegated to yourself",
             "must have passed the branch head itself",
             "Name every reviewer of yours that coverage rests on, earlier whole-change reads included",
@@ -2722,7 +2736,7 @@ mod tests {
         let strict = work_contract(owing(3, false));
         for said in [
             "reviewed by 3 agents you delegate to, each working alone and none of which wrote any of it",
-            "\"reviewers\": [\"<agent id>\", … 3 or more]",
+            "\"reviewers\": [\"<reviewer 1 agent id>\", \"<reviewer 2 agent id>\", \"<reviewer 3 agent id>\"]",
             "Delegate all 3 yourself; naming fewer fails the run",
             // A run continuing a capped review owes the whole reads earlier runs lack, and a delta.
             "each whole-change read they made still counts toward the 3: delegate only the \

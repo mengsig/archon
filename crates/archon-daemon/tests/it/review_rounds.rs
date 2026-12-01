@@ -544,6 +544,50 @@ async fn a_live_parallel_review_does_not_consume_the_confirmation() {
 }
 
 #[tokio::test]
+async fn handoff_reuses_the_passing_final_confirmation_after_lead_escalation() {
+    let mut review = Loop::at_cap(Fixes::All).await;
+    let resolved = json!([review.first_id, review.new_id]);
+    review.confirm("pass", resolved, json!([])).await;
+    assert_eq!(read_tally(&review.h, &review.lead).await["confirmed"], true);
+    let stopped = StageOutcome::Failed {
+        error: "ESCALATE: the review round cap was reached and I cannot finish the handoff".into(),
+        infra: false,
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        review.h.settle_running(|_| stopped.clone()),
+    )
+    .await
+    .expect("handoff settles within the test bound");
+    review.h.dispatch().await;
+    let state = review.h.state(&review.item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    review.finish().await;
+    let state = review.h.state(&review.item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert_eq!(confirmation_notes(&review.h), 1);
+}
+
+#[tokio::test]
+async fn handoff_keeps_an_accepted_confirmation_after_a_redundant_pass() {
+    let mut review = Loop::at_cap(Fixes::All).await;
+    let resolved = json!([review.first_id, review.new_id]);
+    review.confirm("pass", resolved, json!([])).await;
+    let redundant = reporter(
+        &review.h,
+        &review.lead,
+        json!({"verdict": "pass", "head": review.fixed["commit"], "findings": []}),
+    );
+    handle(&review.h, &redundant).await;
+    assert_eq!(review.stage().await.state, StageState::Running);
+    review.finish().await;
+    assert!(matches!(
+        review.h.state(&review.item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+}
+
+#[tokio::test]
 async fn a_new_blocker_from_an_existing_parallel_reviewer_still_stops_the_stage() {
     let (review, third) = Loop::pending_cap(Fixes::All).await;
     let peer = review

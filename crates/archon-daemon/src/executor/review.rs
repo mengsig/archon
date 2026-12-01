@@ -10,6 +10,7 @@ mod confirm;
 mod coverage;
 mod handoff;
 mod record;
+pub(super) mod recovery;
 mod restate;
 mod rounds;
 
@@ -63,6 +64,19 @@ struct Found {
     /// The reviewer ids Archon resolved other than as the lead named them.
     corrections: Vec<String>,
     inferred: InferredResolutions,
+}
+
+impl Found {
+    fn submission(&self) -> Option<serde_json::Value> {
+        assert!(!self.reads.is_empty(), "a verified review has evidence");
+        assert!(
+            !self.reviewers.is_empty(),
+            "a verified review counts reviewers"
+        );
+        let agents: Vec<_> = self.reads.iter().map(|(agent, _)| agent).collect();
+        (agents.len() <= MAX_NAMED_REVIEWERS)
+            .then(|| serde_json::json!({"verdict": "pass", "reviewers": agents}))
+    }
 }
 
 /// Finding ID to the reviewer whose passing read contained its committed fix.
@@ -189,7 +203,19 @@ pub(super) async fn verify(
     let shipped = record.and_then(Result::ok).map(|record| record.tree);
     let count = owed.review.map_or(0, |duty| duty.reviewers);
     let found = match review::claimed_reviewers(&structured) {
-        Some(named) if count > 0 => Some(reviewers(ctx, run, stage, &named, count, shipped).await?),
+        Some(named) if count > 0 => {
+            let source = recovery::source(ctx, stage, &named).await?;
+            let selection = Selection::Named(&named);
+            let checked = reviewers(
+                ctx,
+                run,
+                source.as_ref().unwrap_or(stage),
+                selection,
+                count,
+                shipped,
+            );
+            Some(checked.await?)
+        }
         _ => None,
     };
     let (implicit, reads, corrections) = match &found {
@@ -253,13 +279,18 @@ async fn verified_review(run: &PipelineRun, head: &str) -> Result<RunReview, Arc
     })
 }
 
-/// The `named` agents that passed `stage`'s change as the branch holds it, or why they
-/// are not the `owed` reviewers or the branch does not hold the `shipped` tree.
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    Named(&'a [String]),
+    Settled,
+}
+
+/// The verified review of the branch, or why its evidence or tree is refused.
 async fn reviewers(
     ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
-    named: &[String],
+    selection: Selection<'_>,
     owed: u32,
     shipped: Option<String>,
 ) -> Result<Finding, ArchonError> {
@@ -278,33 +309,78 @@ async fn reviewers(
     // With earlier runs' reads on record, a delta reviewer may be all this run names.
     let owed_named = if carried.reads.is_empty() { owed } else { 1 };
     let attempt = (stage, beneath.as_slice(), &recorded);
-    let chosen = match choose(ctx, (lead, attempt), &beneath, named, owed_named).await? {
-        Ok(chosen) => chosen,
-        Err(refused) => return Ok(Err(refused)),
+    let (chosen, correction) = match selection {
+        Selection::Settled => (
+            settled_choice(ctx, (lead, attempt), owed_named).await?,
+            None,
+        ),
+        Selection::Named(named) => {
+            match choose(ctx, (lead, attempt), &beneath, named, owed_named).await? {
+                Ok(chosen) => (Ok(chosen), None),
+                Err(refused) if needs_known_id_rewrite(lead, &beneath, named) => (
+                    settled_choice(ctx, (lead, attempt), owed_named).await?,
+                    Some(refused),
+                ),
+                Err(refused) => return Ok(Err(refused)),
+            }
+        }
     };
-    assert!(
-        chosen.picked.len() >= owed_named as usize,
-        "the review level's reviewers were picked"
-    );
-    let checked = check_chosen(
+    let chosen = match chosen {
+        Ok(chosen) => chosen,
+        Err(refused) => return Ok(Err(correction.unwrap_or(refused))),
+    };
+    let found = verify_choice(
         ctx,
         (run, stage, &recorded),
         &beneath,
-        &chosen,
         (owed, &carried),
+        chosen,
+        shipped,
+    )
+    .await?;
+    Ok(match (correction, found) {
+        (Some(refusal), Ok(found)) => Err(found.submission().map_or(refusal, |review| {
+            Refusal::new(
+                format!("the submitted reviewer IDs do not identify the verified review at {}. Set `structured.review` to `{review}`", found.head),
+                Remedy::Rewrite,
+            )
+        })),
+        (Some(refusal), Err(_)) => Err(refusal),
+        (None, found) => found,
+    })
+}
+
+async fn verify_choice(
+    ctx: &DaemonContext,
+    (run, stage, recorded): (&PipelineRun, &StageRun, &RecordedIds),
+    beneath: &[Descendant],
+    (owed, carried): (u32, &Carried),
+    chosen: Chosen<'_>,
+    shipped: Option<String>,
+) -> Result<Finding, ArchonError> {
+    assert!(
+        !chosen.picked.is_empty(),
+        "at least one reviewer was picked"
+    );
+    assert_eq!(chosen.picked.len(), chosen.verdicts.len());
+    let checked = check_chosen(
+        ctx,
+        (run, stage, recorded),
+        beneath,
+        &chosen,
+        (owed, carried),
     );
     let checked = checked.await?;
     let (chosen, checked) = recover_whole_pass(
         ctx,
-        (run, stage, &recorded),
-        &beneath,
-        (owed, &carried),
+        (run, stage, recorded),
+        beneath,
+        (owed, carried),
         (chosen, checked),
     )
     .await?;
     let checked = beside_tree(&run.workspace, checked, shipped).await?;
-    let lead = (lead, beneath.as_slice());
-    conclude(ctx, lead, &carried, chosen, checked).await
+    conclude(ctx, (lead_of(stage)?, beneath), carried, chosen, checked).await
 }
 
 pub(super) async fn missing_review_precheck(
@@ -404,18 +480,11 @@ pub(crate) async fn standard_review_already_read(
         return Ok(None);
     }
     let names: Vec<_> = reads.into_iter().map(|(agent, _)| agent).collect();
-    let checked = reviewers(ctx, &run, stage, &names, 1, None).await?;
-    Ok(checked.ok().map(|found| {
-        assert!(!found.reviewers.is_empty());
-        let agents = found
-            .reviewers
-            .into_iter()
-            .map(|r| r.agent)
-            .collect::<Vec<_>>();
-        format!(
-            "this head already has its standard review. Include reviewers {} in `submit_verdict`",
-            agents.join(", ")
-        )
+    let checked = reviewers(ctx, &run, stage, Selection::Named(&names), 1, None).await?;
+    Ok(checked.ok().and_then(|found| {
+        found.submission().map(|record| format!(
+            "this head already has its standard review. Set `structured.review` to `{record}`, call `submit_verdict`, then complete the task with the accepted record"
+        ))
     }))
 }
 
@@ -1037,6 +1106,58 @@ async fn choose<'a>(
         picked,
         verdicts,
         corrections,
+    }))
+}
+
+fn needs_known_id_rewrite(lead: &AetherAgentId, beneath: &[Descendant], named: &[String]) -> bool {
+    beneath.iter().any(|child| {
+        child.parent == *lead
+            && (child.state == DescendantState::Stopped
+                || !child.role.eq_ignore_ascii_case(REVIEWER_ROLE))
+            && named.iter().any(|id| id == child.agent.as_str())
+    })
+}
+
+async fn settled_choice<'a>(
+    ctx: &DaemonContext,
+    (lead, (stage, beneath, recorded)): (
+        &'a AetherAgentId,
+        (&StageRun, &'a [Descendant], &RecordedIds),
+    ),
+    owed: u32,
+) -> Result<Result<Chosen<'a>, Refusal>, ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    assert!(owed > 0);
+    if beneath
+        .iter()
+        .any(|child| child.parent == *lead && child.state == DescendantState::Live)
+    {
+        return Ok(Err(Refusal::work(
+            "wait for all delegated agents before recording the review",
+        )));
+    }
+    let completed: Vec<_> = confirm::reviewers(lead, beneath)
+        .filter(|child| child.state == DescendantState::Completed && child.task.is_some())
+        .collect();
+    let reads = earlier_verdicts(ctx, &completed, (stage, beneath, recorded)).await?;
+    let reads = match reads {
+        Ok(reads) => reads,
+        Err(why) => return Ok(Err(Refusal::work(why))),
+    };
+    if reads.len() < owed as usize || reads.len() > MAX_NAMED_REVIEWERS {
+        return Ok(Err(Refusal::work(
+            "no usable list of completed reviewers was found",
+        )));
+    }
+    let picked: Vec<_> = completed
+        .into_iter()
+        .filter(|child| reads.iter().any(|(agent, _)| agent == child.agent.as_str()))
+        .collect();
+    assert_eq!(picked.len(), reads.len());
+    Ok(Ok(Chosen {
+        picked,
+        verdicts: reads,
+        corrections: Vec::new(),
     }))
 }
 

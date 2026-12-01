@@ -869,6 +869,11 @@ async fn confirmation_refusal(
         .as_mut()
         .expect("the capped review is authorized");
     let findings = records.blocking_at(&confirm.base);
+    if tally.confirmed {
+        return Ok(confirm
+            .has_new_blocker(&findings)
+            .then(|| "another blocker was reported at the capped head".into()));
+    }
     let at_cap = tally.fix_wait.as_ref().map(|wait| &wait.reviewers);
     match confirm.adopt_prestarted(lead, beneath, &tally.reports, at_cap) {
         Ok(true) => {

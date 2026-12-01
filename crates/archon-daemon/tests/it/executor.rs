@@ -1944,7 +1944,10 @@ async fn failure_notice_is_concise_and_stage_evidence_keeps_the_full_error() {
 #[tokio::test]
 async fn failure_notices_handle_empty_errors_and_bound_unicode_causes() {
     for (error, expected) in [
-        (String::new(), "No failure detail was recorded."),
+        (
+            String::new(),
+            "The stage failed, and neither its agent nor Aether gave an error",
+        ),
         ("é".repeat(1000), "…"),
     ] {
         let h = Harness::new().await;

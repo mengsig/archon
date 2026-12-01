@@ -66,6 +66,19 @@
 
 ### Fixed
 
+- A clarification's fallback now reaches its lead when nobody answers. A lead
+  kept for a later attempt of its slot never got the timeout's fallback, since
+  delivery looked for the attempt that asked, and one fallback Archon could not
+  deliver held back every later one. Delivery now finds the asking agent's
+  live attempt and retries each fallback on its own.
+- A stage question that no orchestrator can answer (none created, not running,
+  or blocked on a spent quota) records its fallback at once, with why, and the
+  reply says to proceed; it no longer waits the whole clarification timeout.
+  With a running orchestrator the question waits as before.
+- Every failed or cancelled stage records why: a blank error or a cancel
+  without a reason records a line saying nobody gave one, `archon queue show`
+  prints a cancelled stage's reason, and a failed stage's headline quotes the
+  first line of its first stopped slot's cause.
 - `archon queue wait` no longer exits 1 while its items still run when archond
   is slow to answer. `get_item` of an item with an approved intent read its
   acceptance under archond's writer lock, so it queued behind busy stage

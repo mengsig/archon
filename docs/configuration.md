@@ -604,7 +604,9 @@ initiative_contract_bytes = 2048 # 1..=16384
   gets a short bound. Capped by `max_stage_timeout_minutes`.
 - `clarification_timeout_minutes`: how long a stage holds work dependent on an
   unanswered question before recording its fallback and proceeding. An active
-  operator directive with `clarifications=proceed` records the choice at once.
+  operator directive with `clarifications=proceed` records the choice at once,
+  and so does a question no orchestrator can answer (none created, not
+  running, or blocked on a spent quota), with that reason.
 - `max_agent_messages`: the counted `message_orchestrator` calls one stage agent
   may make in its lifetime (questions are uncapped), and the messages one run node's inbox may
   relay. Each message is an orchestrator turn. Past it an agent keeps 3

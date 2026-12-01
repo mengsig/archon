@@ -617,6 +617,35 @@ pub async fn is_live(client: &AetherClient, id: &AetherAgentId) -> Result<bool, 
     Ok(LIVE_STATES.contains(&state_of(&agent).as_str()))
 }
 
+/// Why no orchestrator can take a stage's question now, or `None` when one
+/// can (or Aether cannot tell, which keeps the timed wait).
+pub(crate) async fn orchestrator_absence(
+    ctx: &DaemonContext,
+) -> Result<Option<String>, ArchonError> {
+    // A switch in progress ends first, so a replacement is never read as absence.
+    let _steady = steady(ctx).await;
+    let Some(id) = current_orchestrator(ctx).await? else {
+        return Ok(Some("no orchestrator agent was ever created".into()));
+    };
+    let blocked = match ctx.backend.is_live(&id).await {
+        Ok(false) => return Ok(Some(format!("orchestrator {id} is not running"))),
+        Ok(true) => ctx.backend.quota_blocked(&id).await,
+        Err(error) => Err(error),
+    };
+    match blocked {
+        Ok(Some(true)) => Ok(Some(format!(
+            "orchestrator {id} is blocked on a spent quota"
+        ))),
+        Ok(Some(false)) => Ok(None),
+        Ok(None) => Ok(Some(format!("orchestrator {id} is unknown to Aether"))),
+        Err(error) if error.is_store() => Err(error),
+        Err(error) => {
+            tracing::warn!(orchestrator = %id, %error, "cannot tell whether the orchestrator can answer; the question waits its timeout");
+            Ok(None)
+        }
+    }
+}
+
 /// This store's identity, created on first use. Mixed into idempotency keys
 /// built from per-store counters so a fresh store never reuses one.
 pub async fn store_id(ctx: &DaemonContext) -> Result<StoreId, ArchonError> {

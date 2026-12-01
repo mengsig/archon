@@ -661,7 +661,24 @@ async fn decide(
     Ok(follow)
 }
 
-/// The terminal stage run for `outcome`.
+/// What a failed stage run records when neither its agent nor Aether said why.
+pub(crate) const UNSTATED_FAILURE: &str =
+    "The stage failed, and neither its agent nor Aether gave an error";
+/// What a cancelled stage run records when its canceller gave no reason.
+pub(crate) const UNSTATED_CANCEL: &str =
+    "The stage was cancelled, and whoever cancelled it gave no reason";
+
+/// `text`, or `unstated` when it is blank: every stopped stage says why.
+fn stated_or(text: String, unstated: &str) -> String {
+    assert!(!unstated.trim().is_empty(), "the stand-in says something");
+    if text.trim().is_empty() {
+        return unstated.to_owned();
+    }
+    text
+}
+
+/// The terminal stage run for `outcome`. A failure or cancel always records
+/// a first line saying why, so a stopped stage stays diagnosable.
 pub(super) fn settled_stage(
     mut stage: StageRun,
     outcome: StageOutcome,
@@ -690,10 +707,12 @@ pub(super) fn settled_stage(
         }
         StageOutcome::Failed { error, infra } => {
             stage.infrastructure_failure = infra;
-            StageState::Failed { error }
+            StageState::Failed {
+                error: stated_or(error, UNSTATED_FAILURE),
+            }
         }
         StageOutcome::Cancelled { reason } => {
-            stage.summary = reason;
+            stage.summary = Some(stated_or(reason.unwrap_or_default(), UNSTATED_CANCEL));
             StageState::Cancelled
         }
         StageOutcome::TimedOut => StageState::TimedOut,
@@ -1769,6 +1788,40 @@ mod tests {
         assert_ne!(note, Some(VerdictNote::MissingVerdictLine), "{note:?}");
         unnote_missing_verdict(&mut other, false);
         assert_eq!(other.verdict_note, note, "only a missing line is dropped");
+    }
+
+    /// A stop that nobody explained still records a first line saying so.
+    #[test]
+    fn every_failed_or_cancelled_stage_records_why() {
+        let now = archon_core::now();
+        let unexplained = [
+            StageOutcome::Cancelled { reason: None },
+            StageOutcome::Cancelled {
+                reason: Some(" \n".into()),
+            },
+        ];
+        for outcome in unexplained {
+            let settled = settled_stage(running("build"), outcome, now);
+            assert_eq!(settled.state, StageState::Cancelled);
+            assert_eq!(settled.summary.as_deref(), Some(UNSTATED_CANCEL));
+        }
+        let blank = StageOutcome::Failed {
+            error: String::new(),
+            infra: false,
+        };
+        let failed = settled_stage(running("build"), blank, now);
+        let unstated = StageState::Failed {
+            error: UNSTATED_FAILURE.into(),
+        };
+        assert_eq!(failed.state, unstated);
+        let said = StageOutcome::Cancelled {
+            reason: Some("restarted: the lead delegated against its brief".into()),
+        };
+        let kept = settled_stage(running("build"), said, now);
+        assert_eq!(
+            kept.summary.as_deref(),
+            Some("restarted: the lead delegated against its brief")
+        );
     }
 
     #[test]

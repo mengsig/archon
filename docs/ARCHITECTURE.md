@@ -1429,7 +1429,12 @@ transaction also persists `clarification:<id>` in Store kv. `get_item` lists the
 full history; status lists open questions. A marked live inbox answer or steer
 note resolves its question. A dispatch maintenance pass records an unanswered
 question's fallback after `clarification_timeout_minutes` (default 30) and
-retries its idempotent delivery until the live stage receives it. Open questions
+retries its idempotent delivery until the live stage receives it: the asking
+agent's live attempt, which a kept agent (§6.7) may have moved on to, and each
+question's delivery apart, so one that fails holds back no other. A question no
+orchestrator can answer (none recorded, not live in Aether, or blocked on a
+spent quota) records its fallback at once with that reason; its receipt is its
+delivery. Open questions
 are valid watchdog waits. Active, operator-owned directives with typed
 `clarifications=proceed` record assumptions immediately, also when set after
 a question was opened; clearing or expiration revokes future authorization.

@@ -133,6 +133,10 @@ fn failed_group(
             failure_counts(stage, members)
         ),
     };
+    let headline = match first_cause(stage, members) {
+        Some(cause) => format!("{headline} ({cause})"),
+        None => headline,
+    };
     // Bold labels, not headings: feedback is embedded at any heading depth.
     let mut report = format!("**Stage `{}` attempt {attempt}: {headline}**\n", stage.id);
     for member in members.iter().filter(|m| !member_passes(stage, m)) {
@@ -143,6 +147,37 @@ fn failed_group(
         headline,
         report: clip(&report, MAX_FEEDBACK_CHARS),
     }
+}
+
+/// The longest cause a headline quotes; the report keeps the whole text.
+const MAX_CAUSE_CHARS: usize = 200;
+
+/// Why the first member that stopped without a verdict stopped, from the
+/// first line of its error or cancel reason, so the headline says why.
+fn first_cause(stage: &StageSpec, members: &[&StageRun]) -> Option<String> {
+    let member = members
+        .iter()
+        .find(|m| !member_passes(stage, m) && m.state != StageState::Completed)?;
+    assert!(
+        member.state.is_terminal(),
+        "only finished members are named"
+    );
+    let why = match &member.state {
+        StageState::Failed { error } => error.clone(),
+        StageState::Cancelled => member.summary.clone().unwrap_or_default(),
+        StageState::TimedOut => format!("timed out after {}", ran_for(member)),
+        StageState::Completed | StageState::Spawning | StageState::Running => return None,
+    };
+    let line = why.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut cause: String = line.chars().take(MAX_CAUSE_CHARS).collect();
+    if cause.len() < line.len() {
+        cause.push('…');
+    }
+    assert!(!cause.contains('\n'), "a headline stays one line");
+    Some(match members.len() {
+        1 => cause,
+        _ => format!("{}: {cause}", slot_label(stage, member.fan_index)),
+    })
 }
 
 fn failure_counts(stage: &StageSpec, members: &[&StageRun]) -> String {

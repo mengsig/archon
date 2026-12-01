@@ -186,6 +186,8 @@ mod tests {
             json!({"id": ONE, "resolution": "not fixed yet; still open"}),
             json!({"id": ONE, "resolution": "The finding is unresolved"}),
             json!({"id": ONE, "summary": "Fixed in c3, then reopened"}),
+            json!({"id": ONE, "resolution": "The finding stays open"}),
+            json!({"id": ONE, "summary": "Reopened; fix failed"}),
             json!({"id": ONE, "summary": "Partially fixed: one caller still deadlocks"}),
             json!({"id": ONE, "notes": ["guard added", "hasn't been verified, still failing"]}),
         ] {

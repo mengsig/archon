@@ -2940,12 +2940,14 @@ entry is the ID string; an object with that `id` beside notes such as
 `state`, `disposition`, `resolution`, `summary`, `note`, `notes`, `reason` or
 `details`) says the finding is still open (`review/resolved/still_open.rs`).
 Each clause of a note states the finding open now (a short status such as
-`open` or `pending review`, `is unresolved`, `still open`, `partially fixed`,
-`not yet fixed`), open once (`reopened`, `didn't fix it`, or a statement
-marked past by `previously`, `was` or `had been` before it, or `until` or
-`before` after it) or fixed. A note says the finding is still open when it
-states it open now, or open once with no fix stated after: `Previously
-reopened, but fixed in c3` confirms it. A reviewer's
+`open` or `pending review`, `is unresolved`, `stays open`, `partially fixed`,
+`not yet fixed`, `the fix is incomplete`), open once (`reopened`, `reverted`,
+`the fix failed`, `didn't fix it`, or a statement marked past by
+`previously`, `was` or `had been` before it, or `until` or `before` after it)
+or fixed (`fixed`, `c3 resolves it`; the noun `the fix` states nothing). A
+note says the finding is still open when it states it open now, or open once
+with no fix stated after: `Previously reopened, but fixed in c3` confirms it,
+`Reopened; fix failed` does not. A reviewer's
 `submit_verdict` refuses an entry that confirms no finding ID or says its
 finding is still open, so none is dropped unseen. A confirmation counts only
 when its review read every commit since the finding was last listed open: the

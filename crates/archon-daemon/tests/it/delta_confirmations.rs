@@ -169,7 +169,7 @@ type Second = fn(&str) -> Option<Value>;
 /// and the refusal names the pass and what it confirmed.
 #[tokio::test]
 async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
-    let seconds: [(&str, Second); 5] = [
+    let seconds: [(&str, Second); 7] = [
         ("left out", |_| None),
         ("noted open", |id| {
             Some(json!({"id": id, "resolution": "not fixed yet; still open"}))
@@ -179,6 +179,12 @@ async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
         }),
         ("reopened after the fix", |id| {
             Some(json!({"id": id, "summary": "Fixed, then reopened by the second commit"}))
+        }),
+        ("stays open", |id| {
+            Some(json!({"id": id, "resolution": "The finding stays open"}))
+        }),
+        ("fix failed", |id| {
+            Some(json!({"id": id, "summary": "Reopened; fix failed"}))
         }),
         ("partly fixed", |id| {
             Some(json!({"id": id, "summary": "Partially fixed: one caller still deadlocks"}))

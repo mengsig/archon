@@ -27,8 +27,10 @@ const STATUSES: [&[&str]; 12] = [
 /// The most words a status clause has, so `partial writes are retried` is no status.
 const STATUS_CLAUSE_WORDS: usize = 3;
 
-/// Before an [`OPEN_STATES`] word, these state the finding open now: `is unresolved`.
-const PREDICATES: [&str; 7] = ["is", "are", "still", "remains", "remain", "left", "keeps"];
+/// Before an [`OPEN_STATES`] word, these state the finding open now: `is unresolved`, `stays open`.
+const PREDICATES: [&str; 9] = [
+    "is", "are", "still", "remains", "remain", "stays", "stay", "left", "keeps",
+];
 
 const OPEN_STATES: [&str; 11] = [
     "open",
@@ -56,11 +58,16 @@ const PARTLY: [&str; 8] = [
     "somewhat",
 ];
 
-/// Before a fix word, past any [`FILLERS`], these state the finding open now:
-/// `not yet fixed`, `hasn't been resolved`, `needs a fix`. Apostrophes are dropped.
-const NOT_NOW: [&str; 19] = [
+/// Before a fix word, past any [`FILLERS`], these and the [`MODALS`] state the
+/// finding open now: `not yet fixed`, `hasn't been resolved`. Apostrophes are dropped.
+const NEGATIONS: [&str; 12] = [
     "not", "never", "isnt", "hasnt", "havent", "doesnt", "dont", "arent", "cannot", "cant", "wont",
-    "nor", "will", "should", "must", "needs", "need", "awaiting", "awaits",
+    "nor",
+];
+
+/// A fix these come before is yet to be made: `will be fixed`, `needs a fix`.
+const MODALS: [&str; 7] = [
+    "will", "should", "must", "needs", "need", "awaiting", "awaits",
 ];
 
 /// Before a fix word, these state a fix that did not take: `didn't fix it in c2`.
@@ -85,6 +92,7 @@ const FILLERS: [&str; 15] = [
     "truly",
 ];
 
+/// What a negation, modal or qualifier may come before: `not fixed`, `needs a fix`.
 const FIX_WORDS: [&str; 10] = [
     "fixed",
     "fix",
@@ -96,6 +104,57 @@ const FIX_WORDS: [&str; 10] = [
     "address",
     "addresses",
     "solved",
+];
+
+/// The fix words that state a fix was made: `fixed`, `c3 resolves it`. A noun
+/// such as `the fix` states nothing of whether it held.
+const FIXED: [&str; 8] = [
+    "fixed",
+    "fixes",
+    "resolved",
+    "resolves",
+    "addressed",
+    "addresses",
+    "solved",
+    "solves",
+];
+
+/// Words stating the finding came back after a fix, which a later fix settles.
+const REOPENINGS: [&str; 3] = ["reopened", "reverted", "regressed"];
+
+/// Nouns naming a fix: `the fix failed`, `the patch doesn't work`.
+const FIX_NOUNS: [&str; 4] = ["fix", "fixes", "patch", "workaround"];
+
+/// Words between a fix noun and what it did: `the fix attempt has failed`.
+const FIX_LINKS: [&str; 13] = [
+    "attempt", "attempts", "has", "have", "had", "was", "were", "is", "are", "also", "itself",
+    "does", "did",
+];
+
+/// After a fix noun, these state it does not hold now: `the fix fails`, `is incomplete`.
+const FAILS_NOW: [&str; 6] = [
+    "fails",
+    "breaks",
+    "regresses",
+    "incomplete",
+    "insufficient",
+    "ineffective",
+];
+
+/// After a fix noun, these state it did not hold: `the fix failed`.
+const FAILED_THEN: [&str; 2] = ["failed", "broke"];
+
+/// After a fix noun and a negation, these state it does not hold: `the fix doesn't work`.
+const HOLDS: [&str; 9] = [
+    "work",
+    "works",
+    "hold",
+    "holds",
+    "help",
+    "helps",
+    "enough",
+    "sufficient",
+    "complete",
 ];
 
 /// Words before a statement that mark it past: `previously reopened`, `was unresolved`.
@@ -200,7 +259,12 @@ fn statement_at(words: &[&str], at: usize) -> (Option<Said>, usize) {
     if word == "no" && next == "longer" {
         return (Some(Said::Fixed), 2);
     }
-    let negated = NOT_NOW.contains(&word) || NOT_THEN.contains(&word);
+    if FIX_NOUNS.contains(&word)
+        && let Some((said, used)) = failed_fix(&words[at + 1..])
+    {
+        return (Some(said), used + 1);
+    }
+    let negated = NEGATIONS.contains(&word) || MODALS.contains(&word) || NOT_THEN.contains(&word);
     if let Some(used) = negated.then(|| fix_after(&words[at + 1..])).flatten() {
         let then = NOT_THEN.contains(&word);
         return (
@@ -214,14 +278,42 @@ fn statement_at(words: &[&str], at: usize) -> (Option<Said>, usize) {
     {
         return (Some(Said::OpenNow), 2);
     }
-    if word == "reopened" {
+    if REOPENINGS.contains(&word) {
         return (Some(Said::OpenOnce), 1);
     }
     if word == "re" && next == "opened" {
         return (Some(Said::OpenOnce), 2);
     }
-    let fixed = FIX_WORDS.contains(&word);
+    let fixed = FIXED.contains(&word);
     (fixed.then_some(Said::Fixed), 1)
+}
+
+/// What `rest`, the words after a fix noun, state of that fix when it did not
+/// hold, and how many words that reads: `failed`, `is incomplete`, `doesn't work`.
+fn failed_fix(rest: &[&str]) -> Option<(Said, usize)> {
+    let at = rest.iter().position(|word| !FIX_LINKS.contains(word))?;
+    let (links, word) = (&rest[..at], rest[at]);
+    assert!(links.iter().all(|link| FIX_LINKS.contains(link)));
+    let past = NOT_THEN.contains(&word)
+        || links
+            .iter()
+            .any(|link| PAST.contains(link) || *link == "did");
+    let said = if past { Said::OpenOnce } else { Said::OpenNow };
+    if FAILS_NOW.contains(&word) {
+        return Some((said, at + 1));
+    }
+    if FAILED_THEN.contains(&word) {
+        return Some((Said::OpenOnce, at + 1));
+    }
+    let negated = NEGATIONS.contains(&word) || NOT_THEN.contains(&word);
+    if !negated || !rest.get(at + 1).is_some_and(|next| HOLDS.contains(next)) {
+        return None;
+    }
+    assert!(
+        at + 2 <= rest.len(),
+        "the negation and what does not hold are read"
+    );
+    Some((said, at + 2))
 }
 
 /// How many words of `rest`, the words after a negation, reach a fix word past any [`FILLERS`].
@@ -265,6 +357,11 @@ mod tests {
             "Pending",
             "Fixed? Not yet.",
             "Still open on Windows; fixed on Linux",
+            "The finding stays open",
+            "It stays unresolved",
+            "Fixed, but the fix is incomplete",
+            "the fix does not work",
+            "The patch doesn't hold under load",
         ] {
             assert!(says_open(note), "{note}");
         }
@@ -281,6 +378,10 @@ mod tests {
             "has been reopened",
             "Previously reopened",
             "didn't fix the race",
+            "Reopened; fix failed",
+            "Reopened, and the fix didn't work",
+            "Fixed in c3, reverted in c4",
+            "Fixed, then regressed",
         ] {
             assert!(says_open(open), "{open}");
         }
@@ -292,6 +393,9 @@ mod tests {
             "Unresolved before c3, now fixed",
             "was partially fixed in c2; fully fixed in c3",
             "didn't fix it in c2; c3 fixes it",
+            "The first fix failed; c3 fixes it",
+            "the fix was incomplete; fixed in c4",
+            "Regressed in c2, resolved in c3",
         ] {
             assert!(!says_open(fixed), "{fixed}");
         }
@@ -309,6 +413,8 @@ mod tests {
             "not only fixed but covered by a test",
             "Fixed: the lock is not held across the await",
             "Fixed the unresolved import",
+            "Fixed in the fix commit",
+            "the fix adds a guard; c3 also fixes the race",
             "partial writes are now retried",
             "the file is opened once",
             "",

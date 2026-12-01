@@ -136,6 +136,12 @@ pub(super) async fn check_submission(
                 .into(),
         ));
     }
+    if let Some(why) = sent.structured.and_then(review::unread_resolutions) {
+        return Err(ArchonError::Invalid(format!(
+            "In your verdict, {why}. Call `submit_verdict` again with the corrected verdict \
+             before `complete_task`."
+        )));
+    }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
     let open = open_before_reviewer(ctx, (stage, &beneath), agent, None);
     let outcome = StageOutcome::Completed {

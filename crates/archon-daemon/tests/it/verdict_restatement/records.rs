@@ -213,8 +213,8 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     ));
 }
 
-/// A confirmation the gate cannot read is refused while the reviewer can fix it,
-/// never dropped unseen; an object naming the finding's `id` is read.
+/// A confirmation the gate cannot read, naming no finding or giving an unknown
+/// `status`, is refused while the reviewer can fix it, never dropped unseen.
 #[tokio::test]
 async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing() {
     let h = Harness::new().await;
@@ -244,19 +244,21 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
         "{why}"
     );
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
-    for still_open in [
-        json!([{"id": "agt_prior:1", "status": "open"}]),
-        json!([{"id": "agt_prior:1", "resolution": "not fixed yet; still open"}]),
-        json!([{"id": "agt_prior:1", "resolution": "The finding is unresolved"}]),
-    ] {
-        let why = refusal(submit(still_open).await.unwrap());
-        assert!(why.contains("lists agt_prior:1 as not fixed"), "{why}");
-    }
-    for confirmed in [
+    let why = refusal(
+        submit(json!([{"id": "agt_prior:1", "status": "fixed"}]))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        why.contains("agt_prior:1 (`\"fixed\"`) is not `\"resolved\"` or `\"open\"`"),
+        "{why}"
+    );
+    for readable in [
         json!([{"id": "agt_prior:1", "summary": "guarded"}]),
-        json!([{"id": "agt_prior:1", "summary": "Previously reopened, but fixed in c3"}]),
+        json!([{"id": "agt_prior:1", "status": "resolved", "note": "not fixed"}]),
+        json!([{"id": "agt_prior:1", "status": "open"}]),
     ] {
-        assert!(matches!(submit(confirmed).await.unwrap(), Ok(Reply::Ok)));
+        assert!(matches!(submit(readable).await.unwrap(), Ok(Reply::Ok)));
     }
 }
 

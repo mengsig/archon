@@ -307,7 +307,7 @@ mod tests {
         let reason = "`agt_a:1`, `agt_a:2`: reviewer agt_b passed c2 (a delta from c1) without";
         assert!(none.contains(reason), "{none}");
         assert!(
-            none.contains("an object with that `id` counts too"),
+            none.contains("list each finding still open again in `findings` with its `id`"),
             "{none}"
         );
     }

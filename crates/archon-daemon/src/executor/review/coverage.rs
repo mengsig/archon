@@ -960,9 +960,10 @@ fn with_open_ids(
             ". Open blocking finding IDs: {ids}. Why each is open: {each}. Commit fixes with \
             `Review-Fix: <id>` trailers. Call `mcp__aether__delegate` with role `reviewer` and \
             `wait: false` for one reviewer to read {step}. Give it the open IDs and ask it to \
-            return each ID it confirms fixed in `resolved_findings` (`[\"<id>\"]`; an object \
-            with that `id` counts too) and to keep the `id` on each finding still open. Call \
-            `wait_for` for that task; include its result before calling `submit_verdict`"
+            return each ID it confirms fixed in `resolved_findings` (`[\"<id>\"]`, or an object \
+            with that `id` and an optional `status` of `\"resolved\"` or `\"open\"`) and to list \
+            each finding still open again in `findings` with its `id`. Call `wait_for` for that \
+            task; include its result before calling `submit_verdict`"
         ));
     }
     Ok(why)

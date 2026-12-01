@@ -113,10 +113,10 @@ impl ReviewFinding {
         )
     }
 
-    /// The finding IDs a `resolved_findings` list confirms fixed: each an ID string,
-    /// or an object with that `id` whose own fields do not say it is still open.
-    pub fn resolved(value: Option<&Value>) -> Vec<String> {
-        resolved::confirmed(value)
+    /// The finding IDs a `resolved_findings` list confirms fixed: each an ID string, or
+    /// an object with that `id` and no `status` but `"resolved"`, and none of the `listed`.
+    pub fn resolved(value: Option<&Value>, listed: &[Self]) -> Vec<String> {
+        resolved::confirmed(value, listed)
     }
 
     fn from_value(value: &Value) -> Self {
@@ -461,7 +461,7 @@ impl Verdict {
         if pass && !blocking_findings.is_empty() {
             return Err("its verdict passes but lists a blocking finding".to_owned());
         }
-        let resolved_findings = ReviewFinding::resolved(resolved);
+        let resolved_findings = ReviewFinding::resolved(resolved, &listed_findings);
         let read = Self {
             pass,
             head,
@@ -525,16 +525,18 @@ fn settles_every(structured: &Value, open: &BTreeSet<String>) -> bool {
     if open.is_empty() || !could_settle(structured) {
         return false;
     }
-    let resolved: BTreeSet<String> = ReviewFinding::resolved(structured.get("resolved_findings"))
-        .into_iter()
-        .collect();
+    let listed = ReviewFinding::listed(structured).unwrap_or_default();
+    let resolved: BTreeSet<String> =
+        ReviewFinding::resolved(structured.get("resolved_findings"), &listed)
+            .into_iter()
+            .collect();
     open.is_subset(&resolved)
 }
 
 /// Whether `data` resolves or lists any ID Archon recorded `earlier`: only
 /// that makes a re-review, never an ID the reviewer made up or gave itself.
 fn answers_earlier(data: &Value, earlier: &BTreeSet<String>) -> bool {
-    let resolved = ReviewFinding::resolved(data.get("resolved_findings"));
+    let resolved = ReviewFinding::resolved(data.get("resolved_findings"), &[]);
     let listed = data.get("findings").and_then(Value::as_array);
     let listed_ids = listed
         .into_iter()

@@ -1,9 +1,10 @@
 //! A first reviewer fails the change with two blockers and a delta reviewer
-//! confirms them fixed, in the shapes reviewers give: objects with `id` beside
-//! `summary` or `resolution`, with or without a structured `verdict`. Every
-//! confirmed blocker settles the gate; one left unconfirmed, or listed with a
-//! note saying it is still open, keeps the change from shipping, and the
-//! refusal says what the confirmation lacks.
+//! confirms them fixed, in the shapes reviewers give: ID strings, or objects
+//! with `id` beside notes, with or without a structured `verdict`. Every
+//! confirmed blocker settles the gate. One left out, given `"status": "open"`
+//! or an unknown status, or listed again in `findings`, keeps the change from
+//! shipping, as does a confirmation whose delta skips the fix; the refusal
+//! names the reviewer and what its confirmation lacks.
 
 use std::path::Path;
 
@@ -38,20 +39,26 @@ async fn failed_then_fixed(h: &Harness, lead: &StageRun, workspace: &Path) -> Fi
     handle(h, &event).await;
     let first = event.agent.unwrap();
     let ids = [format!("{first}:1"), format!("{first}:2")];
-    std::fs::write(workspace.join("change.txt"), "checked and unlocked\n").unwrap();
-    git(workspace, &["add", "change.txt"]);
-    let trailers = format!("Review-Fix: {}\nReview-Fix: {}", ids[0], ids[1]);
-    git(
-        workspace,
-        &["commit", "-qm", "Fix both blockers", "-m", &trailers],
-    );
-    let shipped = record(workspace);
+    let shipped = commit_fix(workspace, "checked and unlocked", &ids);
     Fixed {
         failed_head,
         first,
         ids,
         shipped,
     }
+}
+
+/// Commit `text` with a `Review-Fix` trailer for each of `ids`; the ship record.
+fn commit_fix(workspace: &Path, text: &str, ids: &[String]) -> Value {
+    assert!(!ids.is_empty(), "a fix names what it fixes");
+    std::fs::write(workspace.join("change.txt"), format!("{text}\n")).unwrap();
+    git(workspace, &["add", "change.txt"]);
+    let trailers: Vec<String> = ids.iter().map(|id| format!("Review-Fix: {id}")).collect();
+    git(
+        workspace,
+        &["commit", "-qm", "Fix blockers", "-m", &trailers.join("\n")],
+    );
+    record(workspace)
 }
 
 /// The delta reviewer completes with `structured` and `summary`; its agent.
@@ -72,13 +79,15 @@ async fn delta_review(
     reviewer
 }
 
-/// The lead completes naming both reviewers, with the `delta_review` note leads wrote.
-async fn lead_passes(h: &Harness, fixed: &Fixed, delta: &AetherAgentId) {
-    let mut result = fixed.shipped.clone();
+/// The lead completes `shipped` naming `reviewers`, with the `delta_review` note leads wrote.
+async fn lead_passes(h: &Harness, fixed: &Fixed, shipped: &Value, reviewers: &[&AetherAgentId]) {
+    assert!(!reviewers.is_empty(), "a pass rests on a reviewer");
+    let mut result = shipped.clone();
+    let named: Vec<&str> = reviewers.iter().map(|r| r.as_str()).collect();
     result["review"] = json!({
         "verdict": "pass",
-        "reviewers": [fixed.first.as_str(), delta.as_str()],
-        "delta_review": {"base": fixed.failed_head, "head": fixed.shipped["commit"],
+        "reviewers": named,
+        "delta_review": {"base": fixed.failed_head, "head": shipped["commit"],
             "resolved_findings": fixed.ids, "verdict": "pass"},
     });
     let outcome = StageOutcome::Completed {
@@ -89,37 +98,45 @@ async fn lead_passes(h: &Harness, fixed: &Fixed, delta: &AetherAgentId) {
     h.dispatch().await;
 }
 
+/// A delta pass of the fix from the failing head, confirming `resolved`.
+fn confirming(fixed: &Fixed, resolved: Value) -> Value {
+    json!({"verdict": "pass", "base": fixed.failed_head, "head": fixed.shipped["commit"],
+        "findings": [], "resolved_findings": resolved})
+}
+
 /// The delta reviewer's result for `fixed`: its `summary` and `structured`.
 type Shape = fn(&Fixed) -> (String, Value);
+
+fn id_strings(fixed: &Fixed) -> (String, Value) {
+    ("Verdict: PASS.".into(), confirming(fixed, json!(fixed.ids)))
+}
 
 fn summaries(fixed: &Fixed) -> (String, Value) {
     let [one, two] = &fixed.ids;
     let resolved = json!([{"id": one, "summary": "null check added"},
         {"id": two, "summary": "lock released before the await"}]);
-    let verdict = json!({"verdict": "pass", "base": fixed.failed_head,
-        "head": fixed.shipped["commit"], "findings": [], "resolved_findings": resolved});
-    ("Verdict: PASS. Both blockers were fixed.".into(), verdict)
+    let summary = "Verdict: PASS. Both blockers were fixed.".into();
+    (summary, confirming(fixed, resolved))
 }
 
 fn resolutions_with_checks(fixed: &Fixed) -> (String, Value) {
     let [one, two] = &fixed.ids;
     let resolved = json!([{"id": one, "resolution": "guarded", "risk": "low"},
         {"id": two, "resolution": "released", "risk": "low"}]);
-    let verdict = json!({"verdict": "pass", "base": fixed.failed_head,
-        "head": fixed.shipped["commit"], "findings": [], "resolved_findings": resolved,
-        "checks": ["cargo test -p archon-daemon: ok"]});
+    let mut verdict = confirming(fixed, resolved);
+    verdict["checks"] = json!(["cargo test -p archon-daemon: ok"]);
     ("Reviewed the fix delta.".into(), verdict)
 }
 
-/// A note recounting a reopening the fix then settled still confirms the finding.
-fn historical_reopening(fixed: &Fixed) -> (String, Value) {
-    let (summary, mut verdict) = summaries(fixed);
+/// Only `status` is read: a note beside a `"resolved"` or absent status is not.
+fn status_beside_notes(fixed: &Fixed) -> (String, Value) {
     let [one, two] = &fixed.ids;
-    verdict["resolved_findings"] = json!([
-        {"id": one, "summary": "Previously reopened, but fixed in the fix commit"},
-        {"id": two, "resolution": "Reopened at the failing head, resolved now"}
-    ]);
-    (summary, verdict)
+    let resolved = json!([{"id": one, "status": "resolved", "summary": "was open"},
+        {"id": two, "disposition": "reopened, then fixed"}]);
+    (
+        "Reviewed the fix delta.".into(),
+        confirming(fixed, resolved),
+    )
 }
 
 /// As one run's reviewer returned it: no `verdict` in `structured`, which a
@@ -137,12 +154,13 @@ fn no_structured_verdict(fixed: &Fixed) -> (String, Value) {
 }
 
 #[tokio::test]
-async fn a_delta_pass_confirming_blockers_as_objects_lets_the_change_ship() {
-    let shapes: [(&str, Shape); 4] = [
+async fn a_delta_pass_confirming_blockers_in_any_documented_shape_lets_the_change_ship() {
+    let shapes: [(&str, Shape); 5] = [
+        ("ID strings", id_strings),
         ("summaries", summaries),
         ("resolutions", resolutions_with_checks),
+        ("status beside notes", status_beside_notes),
         ("no structured verdict", no_structured_verdict),
-        ("historical reopening", historical_reopening),
     ];
     for (name, shape) in shapes {
         let h = Harness::new().await;
@@ -152,7 +170,7 @@ async fn a_delta_pass_confirming_blockers_as_objects_lets_the_change_ship() {
         let fixed = failed_then_fixed(&h, &lead, &workspace).await;
         let (summary, structured) = shape(&fixed);
         let delta = delta_review(&h, &lead, &summary, structured).await;
-        lead_passes(&h, &fixed, &delta).await;
+        lead_passes(&h, &fixed, &fixed.shipped, &[&fixed.first, &delta]).await;
         let state = h.state(&item.id).await;
         assert!(
             matches!(state, QueueState::Succeeded { .. }),
@@ -161,33 +179,37 @@ async fn a_delta_pass_confirming_blockers_as_objects_lets_the_change_ship() {
     }
 }
 
-/// The second blocker's `resolved_findings` entry, or `None` to leave it out.
-type Second = fn(&str) -> Option<Value>;
+/// How the delta pass leaves the second blocker, `open`, unconfirmed in its `structured`.
+type Unconfirmed = fn(&str, &mut Value);
 
-/// A delta pass confirms the first blocker and not the second, which it leaves
-/// out or lists with a note saying it is still open: the change does not ship,
-/// and the refusal names the pass and what it confirmed.
+/// A delta pass confirms the first blocker and leaves the second open: the
+/// change does not ship, and the refusal names the pass and what it confirmed.
 #[tokio::test]
 async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
-    let seconds: [(&str, Second); 7] = [
-        ("left out", |_| None),
-        ("noted open", |id| {
-            Some(json!({"id": id, "resolution": "not fixed yet; still open"}))
+    let seconds: [(&str, Unconfirmed); 4] = [
+        ("left out", |_, _| {}),
+        ("status open", |open, structured| {
+            let entry = json!({"id": open, "status": "open", "summary": "fixed"});
+            structured["resolved_findings"]
+                .as_array_mut()
+                .unwrap()
+                .push(entry);
         }),
-        ("stated unresolved", |id| {
-            Some(json!({"id": id, "resolution": "The finding is unresolved"}))
+        ("unknown status", |open, structured| {
+            let entry = json!({"id": open, "status": "fixed"});
+            structured["resolved_findings"]
+                .as_array_mut()
+                .unwrap()
+                .push(entry);
         }),
-        ("reopened after the fix", |id| {
-            Some(json!({"id": id, "summary": "Fixed, then reopened by the second commit"}))
-        }),
-        ("stays open", |id| {
-            Some(json!({"id": id, "resolution": "The finding stays open"}))
-        }),
-        ("fix failed", |id| {
-            Some(json!({"id": id, "summary": "Reopened; fix failed"}))
-        }),
-        ("partly fixed", |id| {
-            Some(json!({"id": id, "summary": "Partially fixed: one caller still deadlocks"}))
+        ("listed again in findings", |open, structured| {
+            let entry = json!({"id": open, "status": "resolved"});
+            structured["resolved_findings"]
+                .as_array_mut()
+                .unwrap()
+                .push(entry);
+            let again = json!({"id": open, "title": "still deadlocks", "blocking": false});
+            structured["findings"].as_array_mut().unwrap().push(again);
         }),
     ];
     for (name, second) in seconds {
@@ -197,12 +219,11 @@ async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
         let workspace = h.run(&item.id).await.workspace;
         let fixed = failed_then_fixed(&h, &lead, &workspace).await;
         let open = &fixed.ids[1];
-        let (_, mut structured) = summaries(&fixed);
         let first = json!({"id": fixed.ids[0], "summary": "null check added"});
-        structured["resolved_findings"] =
-            json!([first].into_iter().chain(second(open)).collect::<Vec<_>>());
+        let mut structured = confirming(&fixed, json!([first]));
+        second(open, &mut structured);
         let delta = delta_review(&h, &lead, "Reviewed the fix delta.", structured).await;
-        lead_passes(&h, &fixed, &delta).await;
+        lead_passes(&h, &fixed, &fixed.shipped, &[&fixed.first, &delta]).await;
         let QueueState::Failed { error, .. } = h.state(&item.id).await else {
             panic!("{name}: an unconfirmed blocker must keep the change from shipping")
         };
@@ -219,4 +240,57 @@ async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
         );
         assert!(error.contains(&why), "{name}: {error}");
     }
+}
+
+/// A confirmation whose delta starts after the fix, so it never read the fix
+/// of the failing head, resolves nothing: the change does not ship.
+#[tokio::test]
+async fn a_confirmation_that_skips_the_fix_keeps_the_change_from_shipping() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let fixed = failed_then_fixed(&h, &lead, &workspace).await;
+    let later = change(&workspace);
+    let mut structured = confirming(&fixed, json!(fixed.ids));
+    structured["base"] = fixed.shipped["commit"].clone();
+    structured["head"] = later["commit"].clone();
+    let delta = delta_review(&h, &lead, "Reviewed the last commit.", structured).await;
+    lead_passes(&h, &fixed, &later, &[&fixed.first, &delta]).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("a confirmation that skips the fix must keep the change from shipping")
+    };
+    let [one, two] = &fixed.ids;
+    assert!(
+        error.contains(&format!("Open blocking finding IDs: {one}, {two}.")),
+        "{error}"
+    );
+}
+
+/// Fail, fix one, a delta fail that confirms it and lists the other again,
+/// fix that, and a delta pass from the second fail confirming it: the change ships.
+#[tokio::test]
+async fn a_chain_of_delta_reviews_settles_each_blocker_where_it_was_confirmed() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let fixed = failed_then_fixed(&h, &lead, &workspace).await;
+    let [one, two] = fixed.ids.clone();
+    let still = json!([{"id": two, "title": "lock still held", "blocking": true,
+        "failure_scenario": "two callers still deadlock"}]);
+    let second_head = fixed.shipped["commit"].clone();
+    let relisting = json!({"verdict": "fail", "base": fixed.failed_head, "head": second_head,
+        "findings": still, "resolved_findings": [one]});
+    let event = reporter(&h, &lead, relisting);
+    handle(&h, &event).await;
+    let second = event.agent.unwrap();
+    let relisted = format!("{second}:1");
+    let shipped = commit_fix(&workspace, "unlocked", &[two.clone(), relisted.clone()]);
+    let confirm = json!({"verdict": "pass", "base": second_head, "head": shipped["commit"],
+        "findings": [], "resolved_findings": [two, {"id": relisted}]});
+    let third = delta_review(&h, &lead, "Reviewed the second fix.", confirm).await;
+    lead_passes(&h, &fixed, &shipped, &[&fixed.first, &second, &third]).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }

@@ -2933,31 +2933,21 @@ trigger, never `send_message`: Aether labels a message from Archon's socket
 an authenticated operator instruction, and the fleet pump would record it
 as the operator's words in that inbox. In each re-review the lead includes the
 open findings and their IDs. A reviewer returns the IDs of confirmed fixes in
-`resolved_findings` and uses `findings[].id` for a finding still open. Each
-entry is the ID string; an object with that `id` beside notes such as
-`summary`, `resolution` or `disposition` counts too, unless it sets
-`"resolved": false`, `"fixed": false` or `"open": true`, or a note (`status`,
-`state`, `disposition`, `resolution`, `summary`, `note`, `notes`, `reason` or
-`details`) says the finding is still open (`review/resolved/still_open.rs`).
-Each clause of a note states the finding open now (a short status such as
-`open` or `pending review`, `is unresolved`, `stays open`, `partially fixed`,
-`not yet fixed`, `the fix is incomplete`), open once (`reopened`, `reverted`,
-`the fix failed`, `didn't fix it`, or a statement marked past by
-`previously`, `was` or `had been` before it, or `until` or `before` after it)
-or fixed (`fixed`, `c3 resolves it`; the noun `the fix` states nothing). A
-note says the finding is still open when it states it open now, or open once
-with no fix stated after: `Previously reopened, but fixed in c3` confirms it,
-`Reopened; fix failed` does not. A reviewer's
-`submit_verdict` refuses an entry that confirms no finding ID or says its
-finding is still open, so none is dropped unseen. A confirmation counts only
-when its review read every commit since the finding was last listed open: the
-whole change, or a delta from the failing head or from a later read listing
-the ID. While
-the gate holds a blocker open, its refusal says for each ID why: which passes
-read past the fail without confirming it, or why a confirmation does not count
-(the branch no longer holds its head, its pass does not hold for the branch
-head, it read the failing head or a commit not after it, a later read lists
-the ID open again, or its delta starts after the failing head). A
+`resolved_findings` and lists a finding still open again in `findings` under
+its `id`. Each `resolved_findings` entry is the ID string, or an object with
+that `id` and an optional `status`: absent or `"resolved"` confirms the
+finding, `"open"` does not, and a reviewer's `submit_verdict` refuses any
+other value, or an entry naming no finding ID, so none is dropped unseen.
+Other fields beside the `id` (`summary`, `resolution`, ...) are notes the
+gate never reads. An ID the same review also lists in `findings` stays open
+(`review/resolved.rs`). A confirmation counts only when its review read
+every commit since the finding was last listed open: the whole change, or a
+delta from the failing head or from a later read listing the ID. While the
+gate holds a blocker open, its refusal says for each ID why: which passes
+read past the fail without confirming it, or why a confirmation does not
+count (the branch no longer holds its head, its pass does not hold for the
+branch head, it read the failing head or a commit not after it, a later read
+lists the ID open again, or its delta starts after the failing head). A
 delta reviewer fails only on a defect in the commits it reads, or an open
 finding left unfixed: a new finding in code a pass already read is
 `"blocking": false`.

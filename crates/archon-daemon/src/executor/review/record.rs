@@ -117,8 +117,11 @@ impl Report {
                 .filter(|b| super::is_commit_id(b))
                 .map(str::to_owned),
             finding_count: listed.as_ref().map(Vec::len),
+            resolved_findings: ReviewFinding::resolved(
+                field("resolved_findings"),
+                listed.as_deref().unwrap_or_default(),
+            ),
             findings: listed.unwrap_or_default(),
-            resolved_findings: ReviewFinding::resolved(field("resolved_findings")),
             // A review stage is no child of a lead.
             seen: None,
         })

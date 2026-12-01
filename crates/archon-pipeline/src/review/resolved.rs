@@ -1,64 +1,59 @@
-//! The finding IDs a reviewer confirms fixed in `resolved_findings`. The
-//! documented entry is the ID string; an object with that `id` beside notes
-//! (`summary`, `resolution`, `disposition`, ...) counts too, unless it says the
-//! finding is still open.
+//! The finding IDs a reviewer confirms fixed in `resolved_findings`. An entry
+//! is the ID string, or an object with that `id` and an optional `status`:
+//! absent or `"resolved"` confirms the finding, `"open"` does not. Any other
+//! field is a note the gate never reads. An ID the same review lists again in
+//! `findings` stays open, whatever `resolved_findings` says.
 
-mod still_open;
+use serde_json::Value;
 
-use serde_json::{Map, Value};
-
-use super::{finding_id, one_line};
+use super::{ReviewFinding, finding_id, one_line};
 
 /// How many unreadable entries a refusal quotes.
 const SHOWN_ENTRIES: usize = 3;
 
-/// Keys whose text, or list of texts, may say an entry's finding is not fixed.
-const NOTE_KEYS: [&str; 9] = [
-    "status",
-    "state",
-    "disposition",
-    "resolution",
-    "summary",
-    "note",
-    "notes",
-    "reason",
-    "details",
-];
+/// The `status` that confirms an entry's finding fixed; omitting it does too.
+const RESOLVED: &str = "resolved";
+/// The `status` that withholds confirmation: the finding is not fixed.
+const OPEN: &str = "open";
 
 /// What one `resolved_findings` entry says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry<'a> {
     /// It confirms the finding with this ID fixed.
     Confirmed(&'a str),
-    /// An object naming this ID whose own fields say it is not fixed.
-    StillOpen(&'a str),
+    /// An object naming a finding ID with `"status": "open"`.
+    Open,
+    /// An object naming this ID whose `status` is neither [`RESOLVED`] nor [`OPEN`].
+    UnknownStatus(&'a str, &'a Value),
     /// No finding ID Archon can read.
     Unread,
 }
 
-/// The IDs `value`, a `resolved_findings` list, confirms fixed, in order.
-pub(super) fn confirmed(value: Option<&Value>) -> Vec<String> {
+/// The IDs `value`, a `resolved_findings` list, confirms fixed, in order, less
+/// any ID among the `listed` findings: a review that lists an ID again holds it open.
+pub(super) fn confirmed(value: Option<&Value>, listed: &[ReviewFinding]) -> Vec<String> {
     let entries = value
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
+    let relisted = |id: &str| listed.iter().any(|f| f.id.as_deref() == Some(id));
     let ids: Vec<String> = entries
         .iter()
         .filter_map(|value| match entry(value) {
-            Entry::Confirmed(id) => Some(id.to_owned()),
-            Entry::StillOpen(_) | Entry::Unread => None,
+            Entry::Confirmed(id) if !relisted(id) => Some(id.to_owned()),
+            _ => None,
         })
         .collect();
     assert!(ids.len() <= entries.len(), "one ID per entry at most");
     assert!(
         ids.iter()
-            .all(|id| id.starts_with("agt_") && id.contains(':')),
+            .all(|id| finding_id(&Value::from(id.as_str())).is_some()),
         "only finding IDs are confirmed"
     );
     ids
 }
 
-/// Why `structured`'s `resolved_findings` confirms less than it lists, for a
-/// reviewer to correct; `None` when every entry confirms a finding ID.
+/// Why `structured`'s `resolved_findings` cannot be read as the contract says,
+/// for a reviewer to correct; `None` when every entry is readable.
 pub(super) fn unread(structured: &Value) -> Option<String> {
     let listed = structured
         .get("resolved_findings")
@@ -87,22 +82,21 @@ pub(super) fn unread(structured: &Value) -> Option<String> {
              `agt_<reviewer>:1`, or an object with that `id`"
         ));
     }
-    let open: Vec<&str> = read
+    let unknown: Vec<String> = read
         .iter()
         .filter_map(|(_, said)| match said {
-            Entry::StillOpen(id) => Some(*id),
+            Entry::UnknownStatus(id, status) => {
+                Some(format!("{id} (`{}`)", one_line(&status.to_string())))
+            }
             _ => None,
         })
         .collect();
-    assert!(
-        open.iter()
-            .all(|id| finding_id(&Value::from(*id)).is_some())
-    );
-    (!open.is_empty()).then(|| {
+    (!unknown.is_empty()).then(|| {
         format!(
-            "`resolved_findings` lists {} as not fixed: list there only findings you \
-             confirm fixed, and keep each still open in `findings` with its `id`",
-            open.join(", ")
+            "the `status` of `resolved_findings` entries {} is not `\"{RESOLVED}\"` or \
+             `\"{OPEN}\"`: omit it or give `\"{RESOLVED}\"` for a finding you confirm fixed, \
+             and list a finding still open in `findings` with its `id`",
+            unknown.join(", ")
         )
     })
 }
@@ -111,37 +105,14 @@ fn entry(value: &Value) -> Entry<'_> {
     if let Some(id) = finding_id(value) {
         return Entry::Confirmed(id);
     }
-    let Some(fields) = value.as_object() else {
+    let Some(id) = value.get("id").and_then(finding_id) else {
         return Entry::Unread;
     };
-    match fields.get("id").and_then(finding_id) {
-        None => Entry::Unread,
-        Some(id) if says_open(fields) => Entry::StillOpen(id),
-        Some(id) => Entry::Confirmed(id),
-    }
-}
-
-/// Whether an entry's own fields say its finding is not fixed: `"resolved": false`,
-/// `"fixed": false`, `"open": true`, or a note under one of the [`NOTE_KEYS`] saying so.
-fn says_open(fields: &Map<String, Value>) -> bool {
-    let denied = ["resolved", "fixed"]
-        .iter()
-        .any(|key| fields.get(*key) == Some(&Value::Bool(false)));
-    let flagged = fields.get("open") == Some(&Value::Bool(true));
-    let worded = NOTE_KEYS
-        .iter()
-        .filter_map(|key| fields.get(*key))
-        .flat_map(texts)
-        .any(still_open::says_open);
-    denied || flagged || worded
-}
-
-/// The text of a note: a string, or the strings of a list.
-fn texts(note: &Value) -> Vec<&str> {
-    match note {
-        Value::String(text) => vec![text.as_str()],
-        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
+    match value.get("status") {
+        None => Entry::Confirmed(id),
+        Some(Value::String(status)) if status == RESOLVED => Entry::Confirmed(id),
+        Some(Value::String(status)) if status == OPEN => Entry::Open,
+        Some(status) => Entry::UnknownStatus(id, status),
     }
 }
 
@@ -154,18 +125,17 @@ mod tests {
     const TWO: &str = "agt_01M8S7CF58VJJFZ3H6APQMFTCM:2";
 
     fn ids(list: Value) -> Vec<String> {
-        confirmed(Some(&list))
+        confirmed(Some(&list), &[])
     }
 
+    /// Notes beside the `id` are never read: only `status` withholds a confirmation.
     #[test]
     fn every_shape_reviewers_give_confirms_its_id() {
         let shapes = [
             json!([ONE, TWO]),
             json!([{"id": ONE, "summary": "null check added"}, {"id": TWO, "summary": "lock dropped"}]),
             json!([{"id": ONE, "resolution": "fixed in c3", "risk": "low"}, {"id": TWO, "resolution": "test added"}]),
-            json!([{"id": ONE, "disposition": "resolved"}, {"id": TWO, "status": "fixed"}]),
-            json!([ONE, {"id": TWO, "resolved": true}]),
-            json!([{"id": ONE, "summary": "Previously reopened, but fixed in c3"}, TWO]),
+            json!([{"id": ONE, "status": "resolved"}, {"id": TWO, "disposition": "still open"}]),
         ];
         for shape in shapes {
             assert_eq!(ids(shape.clone()), [ONE, TWO], "{shape}");
@@ -174,26 +144,29 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_that_says_its_finding_is_open_confirms_nothing() {
-        for open in [
-            json!({"id": ONE, "status": "open"}),
-            json!({"id": ONE, "disposition": "Still-Open"}),
-            json!({"id": ONE, "resolution": "not_fixed"}),
-            json!({"id": ONE, "state": "partially fixed"}),
-            json!({"id": ONE, "resolved": false}),
-            json!({"id": ONE, "fixed": false, "summary": "fixed later"}),
-            json!({"id": ONE, "open": true}),
-            json!({"id": ONE, "resolution": "not fixed yet; still open"}),
-            json!({"id": ONE, "resolution": "The finding is unresolved"}),
-            json!({"id": ONE, "summary": "Fixed in c3, then reopened"}),
-            json!({"id": ONE, "resolution": "The finding stays open"}),
-            json!({"id": ONE, "summary": "Reopened; fix failed"}),
-            json!({"id": ONE, "summary": "Partially fixed: one caller still deadlocks"}),
-            json!({"id": ONE, "notes": ["guard added", "hasn't been verified, still failing"]}),
-        ] {
-            assert_eq!(ids(json!([open.clone(), TWO])), [TWO], "{open}");
-            let why = unread(&json!({"resolved_findings": [open.clone()]})).expect("refused");
-            assert!(why.contains(ONE) && why.contains("`findings`"), "{why}");
+    fn an_open_status_or_a_relisted_id_confirms_nothing() {
+        let open = json!([{"id": ONE, "status": "open", "summary": "fixed"}, TWO]);
+        assert_eq!(ids(open.clone()), [TWO]);
+        assert_eq!(unread(&json!({"resolved_findings": open})), None);
+        let relisted = ReviewFinding {
+            description: "still deadlocks".into(),
+            blocking: true,
+            id: Some(TWO.into()),
+            path: None,
+            category: None,
+        };
+        let both = json!([ONE, {"id": TWO, "status": "resolved"}]);
+        assert_eq!(confirmed(Some(&both), &[relisted]), [ONE]);
+    }
+
+    #[test]
+    fn an_unknown_status_confirms_nothing_and_is_named_for_the_reviewer() {
+        for status in [json!("fixed"), json!("Resolved"), json!(true), json!(null)] {
+            let list = json!([{"id": ONE, "status": status}, TWO]);
+            assert_eq!(ids(list.clone()), [TWO], "{status}");
+            let why = unread(&json!({"resolved_findings": list})).expect("refused");
+            assert!(why.contains(ONE) && why.contains("`status`"), "{why}");
+            assert!(!why.contains(TWO), "{why}");
         }
     }
 

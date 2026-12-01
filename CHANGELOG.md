@@ -13,13 +13,16 @@ questions by themselves and makes review rounds converge. It requires
 and restart aetherd, then run `archon update --yes`. The protocol is now 27.
 There is no store migration.
 
-Measured on hard set v3 (blocks solved; Aether candidate is the 1.5.1
-candidate, Archon is this release on it):
+Measured on hard set v3: blocks passed out of the blocks run. The Aether
+candidate is the 1.5.1 candidate; Archon is this release on it.
 
-| Model | Blocks | Native | Aether 1.5.0 | Aether candidate | Archon |
+| Model | Blocks run | Native | Aether 1.5.0 | Aether candidate | Archon |
 | --- | --- | --- | --- | --- | --- |
 | Haiku | 220 | 90 | 105 | 98 | 111 |
-| Luna (partial run) | 122 | 45 | 50 | 53 | 55 |
+| Luna (stopped at 129 of 220) | 129 | 47 | 55 | 56 | 56 |
+
+On Luna, Archon is not worse than native; its comparisons with both Aether
+arms are inconclusive.
 
 ### Added
 

@@ -2939,7 +2939,8 @@ that `id` and an optional `status`: absent or `"resolved"` confirms the
 finding, `"open"` does not, and a reviewer's `submit_verdict` refuses any
 other value, or an entry naming no finding ID, so none is dropped unseen.
 Other fields beside the `id` (`summary`, `resolution`, ...) are notes the
-gate never reads. An ID the same review also lists in `findings` stays open
+gate never reads. An ID the same review also lists in `findings`, or gives
+`"open"` or an unknown status in any entry, stays open
 (`review/resolved.rs`). A confirmation counts only when its review read
 every commit since the finding was last listed open: the whole change, or a
 delta from the failing head or from a later read listing the ID. While the

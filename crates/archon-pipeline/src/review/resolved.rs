@@ -2,7 +2,7 @@
 //! is the ID string, or an object with that `id` and an optional `status`:
 //! absent or `"resolved"` confirms the finding, `"open"` does not. Any other
 //! field is a note the gate never reads. An ID the same review lists again in
-//! `findings` stays open, whatever `resolved_findings` says.
+//! `findings`, or gives `"open"` or an unknown status in any entry, stays open.
 
 use serde_json::Value;
 
@@ -21,28 +21,39 @@ const OPEN: &str = "open";
 enum Entry<'a> {
     /// It confirms the finding with this ID fixed.
     Confirmed(&'a str),
-    /// An object naming a finding ID with `"status": "open"`.
-    Open,
+    /// An object naming this ID with `"status": "open"`.
+    Open(&'a str),
     /// An object naming this ID whose `status` is neither [`RESOLVED`] nor [`OPEN`].
     UnknownStatus(&'a str, &'a Value),
     /// No finding ID Archon can read.
     Unread,
 }
 
-/// The IDs `value`, a `resolved_findings` list, confirms fixed, in order, less
-/// any ID among the `listed` findings: a review that lists an ID again holds it open.
+/// The IDs `value`, a `resolved_findings` list, confirms fixed, in order, less any
+/// ID another entry leaves open and any among the `listed` findings: both hold it open.
 pub(super) fn confirmed(value: Option<&Value>, listed: &[ReviewFinding]) -> Vec<String> {
-    let entries = value
+    let entries: Vec<Entry> = value
         .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    let relisted = |id: &str| listed.iter().any(|f| f.id.as_deref() == Some(id));
-    let ids: Vec<String> = entries
+        .map_or(&[][..], Vec::as_slice)
         .iter()
-        .filter_map(|value| match entry(value) {
-            Entry::Confirmed(id) if !relisted(id) => Some(id.to_owned()),
-            _ => None,
-        })
+        .map(entry)
         .collect();
+    let held_open = |id: &str| {
+        listed.iter().any(|f| f.id.as_deref() == Some(id))
+            || entries.iter().any(|said| match said {
+                Entry::Open(open) | Entry::UnknownStatus(open, _) => *open == id,
+                Entry::Confirmed(_) | Entry::Unread => false,
+            })
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for said in &entries {
+        if let Entry::Confirmed(id) = said
+            && !held_open(id)
+            && !ids.iter().any(|known| known == id)
+        {
+            ids.push((*id).to_owned());
+        }
+    }
     assert!(ids.len() <= entries.len(), "one ID per entry at most");
     assert!(
         ids.iter()
@@ -111,7 +122,7 @@ fn entry(value: &Value) -> Entry<'_> {
     match value.get("status") {
         None => Entry::Confirmed(id),
         Some(Value::String(status)) if status == RESOLVED => Entry::Confirmed(id),
-        Some(Value::String(status)) if status == OPEN => Entry::Open,
+        Some(Value::String(status)) if status == OPEN => Entry::Open(id),
         Some(status) => Entry::UnknownStatus(id, status),
     }
 }
@@ -157,6 +168,16 @@ mod tests {
         };
         let both = json!([ONE, {"id": TWO, "status": "resolved"}]);
         assert_eq!(confirmed(Some(&both), &[relisted]), [ONE]);
+        let duplicated = json!([ONE, TWO, {"id": ONE, "status": "open"}, {"id": TWO, "status": 1}]);
+        assert!(
+            ids(duplicated).is_empty(),
+            "any entry leaving an ID open holds it open"
+        );
+        assert_eq!(
+            ids(json!([ONE, {"id": ONE}])),
+            [ONE],
+            "an ID is confirmed once"
+        );
     }
 
     #[test]

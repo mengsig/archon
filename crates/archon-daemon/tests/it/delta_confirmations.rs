@@ -2,7 +2,7 @@
 //! confirms them fixed, in the shapes reviewers give: ID strings, or objects
 //! with `id` beside notes, with or without a structured `verdict`. Every
 //! confirmed blocker settles the gate. One left out, given `"status": "open"`
-//! or an unknown status, or listed again in `findings`, keeps the change from
+//! or an unknown status in any entry, or listed again in `findings`, keeps the change from
 //! shipping, as does a confirmation whose delta skips the fix; the refusal
 //! names the reviewer and what its confirmation lacks.
 
@@ -186,7 +186,7 @@ type Unconfirmed = fn(&str, &mut Value);
 /// change does not ship, and the refusal names the pass and what it confirmed.
 #[tokio::test]
 async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
-    let seconds: [(&str, Unconfirmed); 4] = [
+    let seconds: [(&str, Unconfirmed); 5] = [
         ("left out", |_, _| {}),
         ("status open", |open, structured| {
             let entry = json!({"id": open, "status": "open", "summary": "fixed"});
@@ -194,6 +194,13 @@ async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
                 .as_array_mut()
                 .unwrap()
                 .push(entry);
+        }),
+        ("confirmed and open in two entries", |open, structured| {
+            let entries = [json!(open), json!({"id": open, "status": "open"})];
+            structured["resolved_findings"]
+                .as_array_mut()
+                .unwrap()
+                .extend(entries);
         }),
         ("unknown status", |open, structured| {
             let entry = json!({"id": open, "status": "fixed"});

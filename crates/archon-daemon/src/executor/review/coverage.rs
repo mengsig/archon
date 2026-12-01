@@ -962,8 +962,9 @@ fn with_open_ids(
             `wait: false` for one reviewer to read {step}. Give it the open IDs and ask it to \
             return each ID it confirms fixed in `resolved_findings` (`[\"<id>\"]`, or an object \
             with that `id` and an optional `status` of `\"resolved\"` or `\"open\"`) and to list \
-            each finding still open again in `findings` with its `id`. Call `wait_for` for that \
-            task; include its result before calling `submit_verdict`"
+            each finding still open again in `findings` with its `id` (an ID in both lists stays \
+            open). Call `wait_for` for that task; include its result before calling \
+            `submit_verdict`"
         ));
     }
     Ok(why)

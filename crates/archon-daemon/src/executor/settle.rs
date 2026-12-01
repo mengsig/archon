@@ -381,6 +381,47 @@ async fn resume_premature(
     Ok(follow)
 }
 
+/// Settle the warm resume `id` whose lead could not be told to go on as the
+/// early end it follows, sent as is: the driver gives the record repair.
+pub(super) async fn settle_unresumed(
+    ctx: &DaemonContext,
+    table: &mut RunTable,
+    id: &StageRunId,
+) -> Result<FollowUp, ArchonError> {
+    let (stage, run, all) = {
+        let store = ctx.store.lock().await;
+        let stage = store.stage_run(id)?;
+        assert!(
+            super::premature::is_resume(&store, id)?,
+            "only a warm resume is unresumed"
+        );
+        let run = store.run(&stage.run)?;
+        let all = store.stage_runs(&run.id)?;
+        (stage, run, all)
+    };
+    if stage.state.is_terminal() {
+        return Ok(FollowUp::default());
+    }
+    assert!(stage.aether_agent.is_none(), "no agent took the resume");
+    let ended = all
+        .iter()
+        .rfind(|s| {
+            (&s.stage_id, s.attempt, s.fan_index)
+                == (&stage.stage_id, stage.attempt, stage.fan_index)
+                && s.ended_early()
+        })
+        .expect("a warm resume follows an early end of its slot");
+    let StageState::Failed { error } = &ended.state else {
+        unreachable!("an early end is a failure")
+    };
+    tracing::info!(stage = %id, "lead that ended early cannot go on; its end settles as sent");
+    let sent = StageOutcome::Completed {
+        summary: error.clone(),
+        structured: None,
+    };
+    Box::pin(persist(ctx, table, stage, run, &all, (sent, None))).await
+}
+
 /// Settle a completion of a stage whose review already failed the round
 /// cap, its reviewers' events having been missed, as the cap's escalation.
 async fn settle_capped(

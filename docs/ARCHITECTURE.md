@@ -2064,8 +2064,8 @@ recorded `failed` under `run::EARLY_END`, and a run of the same attempt
 takes the agent over, told to finish (`premature::continuation_note`). This
 spends no retry and stops nothing the lead delegated, so its reviewers'
 reads still count. The slot gets this once: a second early end, or one the
-lead cannot be told of, settles as sent and takes the record repair with a
-fresh agent. Any other end of such a lead ends its agent with its attempt.
+lead cannot be told of (`Issued::NotResumed`), settles as sent and takes the
+record repair with a fresh agent. Any other end of such a lead ends its agent with its attempt.
 A long-lived lead that ends in prose without completing its task leaves the
 task open, so the stall watchdog or its deadline catches it instead.
 

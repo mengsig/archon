@@ -226,3 +226,38 @@ async fn a_changed_head_without_a_review_of_the_new_commits_is_refused() {
         "no review is on record: {stored:?}"
     );
 }
+
+/// The lead that ended early is gone when its resume comes: its early end
+/// settles as sent, and the record repair follows with a fresh agent.
+#[tokio::test]
+async fn an_early_end_its_lead_cannot_be_told_of_takes_the_record_repair() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let first = h.running().await.remove(0);
+    // Aether loses the lead as its task ends, before Archon can tell it.
+    h.backend.kill(&lead_agent(&first));
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+
+    let repair = h.running().await.remove(0);
+    assert_eq!(repair.attempt, 2, "the record repair is the next attempt");
+    assert_ne!(lead_agent(&repair), lead_agent(&first), "a fresh lead");
+    let requests = h.backend.requests();
+    assert_eq!(requests.len(), 2, "one fresh agent");
+    let objective = &requests[1].objective;
+    assert!(
+        objective.contains("Archon record repair: attempt 1"),
+        "{objective}"
+    );
+    let unresumed: Vec<StageRun> = h
+        .stages(&item.id)
+        .await
+        .into_iter()
+        .filter(|s| s.attempt == 1 && s.id != first.id)
+        .collect();
+    let [unresumed] = unresumed.as_slice() else {
+        panic!("one warm resume was reserved: {unresumed:?}")
+    };
+    assert_eq!(unresumed.state, StageState::Completed, "settled as sent");
+    assert!(unresumed.aether_agent.is_none(), "no agent took it");
+}

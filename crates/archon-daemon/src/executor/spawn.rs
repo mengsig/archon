@@ -1796,6 +1796,9 @@ pub(super) enum Issued {
     /// The kept agent cannot go on, and a fresh one runs another model: a
     /// replacement attempt is reserved for it instead.
     Rerouted,
+    /// The lead that ended early cannot be told to go on: its early end
+    /// settles as sent, so the record repair follows with a fresh agent.
+    NotResumed,
 }
 
 /// Resume the slot's kept agent when there is one and it takes the message;
@@ -1845,6 +1848,9 @@ async fn resume_or_spawn(
         let retune = spawn.wake_retune.clone().filter(|_| spawn.woken);
         if resume::hand_over(ctx, stage, &kept, (&spawn.request, retune)).await? {
             return Ok(Issued::Resumed(kept.agent));
+        }
+        if spawn.premature_resume {
+            return Ok(Issued::NotResumed);
         }
         if spawn.deadline_wake {
             return Ok(Issued::NotWoken);
@@ -2357,6 +2363,10 @@ async fn record(
                 settle::ModelRefusal::Frozen(reason.to_owned()),
             )
             .await;
+        }
+        Ok(Issued::NotResumed) => {
+            table.spawn_errors.remove(&stage.id);
+            return settle::settle_unresumed(ctx, table, &stage.id).await;
         }
         Ok(Issued::NotWoken) => {
             table.spawn_errors.remove(&stage.id);

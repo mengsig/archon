@@ -96,10 +96,7 @@ impl Confirmation {
             !self.findings.is_empty(),
             "confirmation has findings to verify"
         );
-        if capped
-            .iter()
-            .any(|(id, _)| !self.findings.iter().any(|(known, _)| known == id))
-        {
+        if self.has_new_blocker(capped) {
             return Status::Refused("another blocker was reported at the capped head");
         }
         let mut direct = reviewers(lead, beneath).peekable();
@@ -130,6 +127,12 @@ impl Confirmation {
             DescendantState::Stopped => Status::Refused("the confirmation reviewer stopped"),
             DescendantState::Completed => self.completed(reports, &reviewer.agent),
         }
+    }
+
+    pub fn has_new_blocker(&self, capped: &[(&str, &str)]) -> bool {
+        capped
+            .iter()
+            .any(|(id, _)| !self.findings.iter().any(|(known, _)| known == id))
     }
 
     /// Grant the slot to a review delegated before the instructions arrived.
@@ -256,7 +259,7 @@ impl Confirmation {
                 "it reads, or an open finding left unfixed: a new finding in code a pass already ",
                 "read is `\"blocking\": false`. A new blocking finding states its concrete ",
                 "failure in `failure_scenario`: the input and the wrong result or crash. ",
-                "Use the usual structured verdict and record the reviewer's result.\n\n{}",
+                "If it passes, precheck and complete. Report any blockers.\n\n{}",
             ),
             self.base, self.head, findings
         );

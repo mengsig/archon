@@ -80,6 +80,18 @@ pub(crate) fn evaluate(
         members.iter().all(|m| m.state.is_terminal()),
         "only finished groups are evaluated"
     );
+    if let [member] = members
+        && member.stopped_review_handoff().is_some()
+    {
+        assert!(owed.review.is_some_and(|duty| duty.reviewers > 0));
+        let StageState::Failed { error } = &member.state else {
+            unreachable!("a handoff repair follows a reported stop")
+        };
+        return GroupResult::Unrecorded {
+            headline: "the lead stopped before recording its verified review".into(),
+            report: clip(error, MAX_FEEDBACK_CHARS),
+        };
+    }
     if owed != Owed::default()
         && members.iter().all(|m| decided_since_repairs(m))
         && repairable(stage, members, owed)

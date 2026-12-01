@@ -85,19 +85,21 @@ read again.
    (`base` the head the earlier reviews read), given the open findings,
    each beside its fix, and the regression evidence, and verifies each is
    fixed with no regression. No new whole-change read is owed once coverage
-   holds; when it does not, or a commit followed the last pass, the
-   confirming review reads the whole change from the merge base at the
-   final head. Run any review the precheck names as missing. If the
+   holds. A new commit after a pass needs a delta review. Any missing
+   whole-change read starts at the merge base.
+   Run any review the precheck names as missing. If the
    operator adds scope while a review runs, let it finish, keep its verdict
    for the commit it read, and have the whole change read again with the
    addition. After three failed rounds, follow the contract's cap rule.
    Settle disputed findings with evidence.
-7. **Finish or fail.** An unresolved blocking finding, a failed check, a
-   review your contract asks for that did not run, or delegation you needed
-   and could not get fail this stage via `fail_task`; use `BLOCKED:` for
-   missing access or prerequisites. Advice left open fails nothing. Never
-   complete with failed work. Leave a clean working tree, with every child
-   finished or cancelled.
+7. **Finish or fail.** When checks and review pass on the committed head,
+   precheck the record, apply any correction it asks for, and complete the
+   task. If the correction limit is reached, hand in the record so Archon
+   can check it at settlement. An unresolved blocking finding, a failed check,
+   or a required review you could not run fails via `fail_task`. Advice left open fails nothing.
+   Reserve `BLOCKED:` for an action only the operator can take and
+   `ESCALATE:` for work that needs another pipeline. Leave a clean working
+   tree, with every child finished or cancelled.
 
 Call `complete_task` with the `structured` data your contract requires: the
 ship record and, where reviewers were asked for, the review record naming the

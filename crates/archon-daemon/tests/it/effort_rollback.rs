@@ -7,8 +7,8 @@
 //! the re-review test-gap and cap-bound rules, and for the deadline's reserve
 //! for verification and hand-off, and for the orchestrator withdrawing its stale
 //! questions, and for `unable` reviewers, later blockers' `failure_scenario`
-//! and finished work kept over a refused record. These changes apply with and
-//! without effort sizing.
+//! and finished work kept over a refused record, including the handoff instructions
+//! for a passed review. These changes apply with and without effort sizing.
 //! One input differs since: dispatch holds an item while the catalog lists no
 //! model, so the harness lists some, and the contracts' worker line reads as
 //! 1.6.3 worded it for such a catalog ("places none of", not "is empty").

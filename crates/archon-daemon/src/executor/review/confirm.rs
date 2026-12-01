@@ -258,7 +258,8 @@ impl Confirmation {
                 "fix delta for regressions. The reviewer fails only on a defect in the commits ",
                 "it reads, or an open finding left unfixed: a new finding in code a pass already ",
                 "read is `\"blocking\": false`. A new blocking finding states its concrete ",
-                "failure in `failure_scenario`: the input and the wrong result or crash. ",
+                "failure in `failure_scenario`: the input and the wrong result or crash. Each ",
+                "blocking finding gives a `citation` or `evidence`. ",
                 "If it passes, precheck and complete. Report any blockers.\n\n{}",
             ),
             self.base, self.head, findings

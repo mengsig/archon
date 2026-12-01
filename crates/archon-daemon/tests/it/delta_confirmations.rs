@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::common::delivery::{change, record};
 use crate::common::{Harness, git};
 use crate::executor::adaptive_item;
-use crate::review_rounds::{fail, handle, reporter};
+use crate::review_rounds::{fail, findings_notes, handle, reporter};
 
 /// The failed head, the reviewer that failed it, its two blocker IDs and the
 /// ship record of the commit that fixes both.
@@ -32,8 +32,8 @@ struct Fixed {
 async fn failed_then_fixed(h: &Harness, lead: &StageRun, workspace: &Path) -> Fixed {
     let failed_head = change(workspace)["commit"].clone();
     let findings = json!([
-        {"title": "missing null check", "blocking": true, "failure_scenario": "a null input panics"},
-        {"title": "lock held across await", "blocking": true, "failure_scenario": "two callers deadlock"}
+        {"title": "missing null check", "blocking": true, "failure_scenario": "a null input panics", "evidence": "a failing test"},
+        {"title": "lock held across await", "blocking": true, "failure_scenario": "two callers deadlock", "evidence": "a failing test"}
     ]);
     let event = fail(h, lead, &failed_head, None, findings);
     handle(h, &event).await;
@@ -285,7 +285,7 @@ async fn a_chain_of_delta_reviews_settles_each_blocker_where_it_was_confirmed() 
     let fixed = failed_then_fixed(&h, &lead, &workspace).await;
     let [one, two] = fixed.ids.clone();
     let still = json!([{"id": two, "title": "lock still held", "blocking": true,
-        "failure_scenario": "two callers still deadlock"}]);
+        "failure_scenario": "two callers still deadlock", "evidence": "a failing test"}]);
     let second_head = fixed.shipped["commit"].clone();
     let relisting = json!({"verdict": "fail", "base": fixed.failed_head, "head": second_head,
         "findings": still, "resolved_findings": [one]});
@@ -298,6 +298,112 @@ async fn a_chain_of_delta_reviews_settles_each_blocker_where_it_was_confirmed() 
         "findings": [], "resolved_findings": [two, {"id": relisted}]});
     let third = delta_review(&h, &lead, "Reviewed the second fix.", confirm).await;
     lead_passes(&h, &fixed, &shipped, &[&fixed.first, &second, &third]).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+/// The lead's record of a review that `reviewers` passed at `shipped`.
+async fn lead_completes(h: &Harness, shipped: &Value, reviewers: &[&AetherAgentId]) {
+    assert!(!reviewers.is_empty(), "a pass rests on a reviewer");
+    let mut result = shipped.clone();
+    let named: Vec<&str> = reviewers.iter().map(|r| r.as_str()).collect();
+    result["review"] = json!({"verdict": "pass", "reviewers": named});
+    let outcome = StageOutcome::Completed {
+        summary: "Disputed and reviewed".into(),
+        structured: Some(result),
+    };
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+}
+
+/// A whole read fails the change on one cited blocker the request refutes, and
+/// the lead disputes it in an empty commit quoting the request: the failed head,
+/// the blocker's ID, its reviewer and the dispute's ship record.
+async fn failed_then_disputed(
+    h: &Harness,
+    lead: &StageRun,
+    workspace: &Path,
+) -> (Value, String, AetherAgentId, Value) {
+    let failed_head = change(workspace)["commit"].clone();
+    let findings = json!([{"title": "unknown ids should answer 404", "blocking": true,
+        "citation": "the request: \"answer 404 for an unknown id\""}]);
+    let event = fail(h, lead, &failed_head, None, findings);
+    handle(h, &event).await;
+    let first = event.agent.unwrap();
+    let id = format!("{first}:1");
+    let body = format!("The request says \"answer 400 for a malformed id\".\n\nReview-Fix: {id}");
+    git(
+        workspace,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Dispute blocker",
+            "-m",
+            &body,
+        ],
+    );
+    (failed_head, id, first, record(workspace))
+}
+
+/// A blocker the lead disputed and the next reviewer withdraws settles: the change ships.
+#[tokio::test]
+async fn a_disputed_blocker_the_next_reviewer_withdraws_lets_the_change_ship() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let (failed_head, id, first, shipped) = failed_then_disputed(&h, &lead, &workspace).await;
+    let withdrawn = json!({"verdict": "pass", "base": failed_head, "head": shipped["commit"],
+        "findings": [], "resolved_findings": [{"id": id, "status": "withdrawn"}]});
+    let delta = delta_review(&h, &lead, "Withdrawn: the request asks for 400.", withdrawn).await;
+    lead_completes(&h, &shipped, &[&first, &delta]).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+/// A blocker the lead disputed and the next reviewer upholds with a citation
+/// stays open: the change does not ship.
+#[tokio::test]
+async fn a_disputed_blocker_the_next_reviewer_upholds_keeps_the_change_from_shipping() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let (failed_head, id, first, shipped) = failed_then_disputed(&h, &lead, &workspace).await;
+    let cited = "citation: the request: \"answer 404 for an unknown id\"";
+    let notes = findings_notes(&h);
+    assert!(notes.iter().any(|note| note.contains(cited)), "{notes:?}");
+    let upheld = json!({"verdict": "fail", "base": failed_head, "head": shipped["commit"],
+        "findings": [{"id": id, "title": "unknown ids should answer 404", "blocking": true,
+            "citation": "docs/api.md:12: \"an unknown id answers 404\""}]});
+    let event = reporter(&h, &lead, upheld);
+    handle(&h, &event).await;
+    let delta = event.agent.unwrap();
+    lead_completes(&h, &shipped, &[&first, &delta]).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("an upheld blocker must keep the change from shipping")
+    };
+    assert!(error.contains(&id), "{error}");
+}
+
+/// A fail whose only blocker cites nothing is malformed: it counts for no round
+/// and blocks nothing, so a whole-change pass of the same head ships.
+#[tokio::test]
+async fn an_uncited_blocker_blocks_nothing() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let shipped = change(&workspace);
+    let opinion = json!([{"title": "should answer 404", "blocking": true,
+        "failure_scenario": "GET /x answers 400"}]);
+    let event = fail(&h, &lead, &shipped["commit"], None, opinion);
+    handle(&h, &event).await;
+    let pass = json!({"verdict": "pass", "head": shipped["commit"], "findings": []});
+    let second = delta_review(&h, &lead, "Reviewed the change.", pass).await;
+    lead_completes(&h, &shipped, &[&second]).await;
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }

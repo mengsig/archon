@@ -2826,7 +2826,17 @@ answers that fail's IDs, a fail whose
 blockers are all new, none a test gap, and none states a `failure_scenario`
 (the input and the wrong result or crash) is refused as no verdict and
 counts for no round. A later round thus fails only on an open finding or a
-concrete new failure. Each report keeps `seen`, how many children the lead
+concrete new failure. In any round, a blocking finding, an earlier ID listed
+again included, gives `citation` (a short verbatim quote of the request, or a
+spec or doc line with its path) or, for a defect that needs no spec (a crash,
+failing test, data loss or security hole), `evidence` (a test name, command
+output or code line). A fail listing a blocker with neither is refused as
+malformed, at the reviewer's `submit_verdict` and at the gate, and counts for
+no round, so a reviewer's own opinion of the expected behaviour never starts
+a fix (`uncited_blocker` in `review.rs`). A finding's recorded description
+ends with what it cites (`(citation: …)` or `(evidence: …)`), so every list
+of open findings Archon hands a lead, live, resumed or for a capped
+confirmation, carries the cited text. Each report keeps `seen`, how many children the lead
 had when its task settled by Aether's event order (`created_before_settled`),
 however late Archon reads it, so a reviewer created at or past it was delegated
 after that fail. Only the lead's own children count: Aether lists every
@@ -2936,7 +2946,10 @@ open findings and their IDs. A reviewer returns the IDs of confirmed fixes in
 `resolved_findings` and lists a finding still open again in `findings` under
 its `id`. Each `resolved_findings` entry is the ID string, or an object with
 that `id` and an optional `status`: absent or `"resolved"` confirms the
-finding, `"open"` does not, and a reviewer's `submit_verdict` refuses any
+finding, `"withdrawn"` settles one the lead disputed (it quoted the request
+or spec text that refutes the finding, in a commit with the finding's
+`Review-Fix` trailer, and changed no code for it) and the reviewer does not
+uphold, `"open"` does neither, and a reviewer's `submit_verdict` refuses any
 other value, or an entry naming no finding ID, so none is dropped unseen.
 Other fields beside the `id` (`summary`, `resolution`, ...) are notes the
 gate never reads. An ID the same review also lists in `findings`, or gives

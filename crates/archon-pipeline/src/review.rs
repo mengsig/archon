@@ -120,8 +120,14 @@ impl ReviewFinding {
     }
 
     fn from_value(value: &Value) -> Self {
+        let described = describe(value).unwrap_or_else(|| one_line(&value.to_string()));
+        // The text it rests on travels with it, so every handoff carries what it cites.
+        let description = match grounds(value) {
+            Some(grounds) => format!("{described} ({grounds})"),
+            None => described,
+        };
         Self {
-            description: describe(value).unwrap_or_else(|| one_line(&value.to_string())),
+            description,
             blocking: !Said::is_advisory(value),
             id: value.get("id").and_then(finding_id).map(str::to_owned),
             path: value
@@ -228,8 +234,11 @@ impl Verdict {
             }
             return Ok(read);
         }
-        // After an earlier round, a fail blocks on an open finding or a concrete new failure.
         let stated = [reclassified.as_ref(), reclassified_json.as_ref()];
+        if let Some(finding) = stated.into_iter().flatten().find_map(uncited_blocker) {
+            return Err(format!("{UNCITED_BLOCKER_REFUSAL}: {finding}"));
+        }
+        // After an earlier round, a fail blocks on an open finding or a concrete new failure.
         let mut vague = stated.into_iter().flatten().filter(|_| later);
         if let Some(finding) = vague.find_map(|data| vague_new_blocker(data, earlier)) {
             return Err(format!("{VAGUE_BLOCKER_REFUSAL}: {finding}"));
@@ -561,6 +570,19 @@ wrong result or crash), else it is `\"blocking\": false`";
 /// The field a later round's new blocking finding states its failure in.
 pub const FAILURE_SCENARIO: &str = "failure_scenario";
 
+/// The field a blocking finding quotes the request, or a spec or doc line with its path, in.
+pub const CITATION: &str = "citation";
+
+/// The field a defect that needs no spec gives its test name, command output or code line in.
+pub const EVIDENCE: &str = "evidence";
+
+/// Opens the refusal of a blocking finding grounded in neither the request nor evidence.
+pub const UNCITED_BLOCKER_REFUSAL: &str = "its blocking finding is malformed, so it does not \
+block: a blocking finding gives `citation` (a short verbatim quote of the request, or a spec or \
+doc line with its path) or, for a defect that needs no spec (a crash, failing test, data loss or \
+security hole), `evidence` (a test name, command output or code line); restate it with one, or \
+mark it `\"blocking\": false`";
+
 /// Why a reviewer could not run, when its result says `"verdict": "unable"` in
 /// `structured` or else its summary's JSON: an infrastructure failure, not a verdict.
 pub fn unable_to_run(summary: &str, structured: Option<&Value>) -> Option<String> {
@@ -599,6 +621,60 @@ fn vague_new_blocker(data: &Value, earlier: &BTreeSet<String>) -> Option<String>
     assert!(!answers(vague), "an open earlier finding always blocks");
     assert!(!names_failure(vague), "a stated failure always blocks");
     Some(describe(vague).unwrap_or_else(|| one_line(&vague.to_string())))
+}
+
+/// The first blocking finding `data` lists with neither [`CITATION`] nor [`EVIDENCE`],
+/// described; `None` when every blocker is grounded. Re-listed IDs cite again.
+fn uncited_blocker(data: &Value) -> Option<String> {
+    let findings = data.get("findings")?.as_array()?;
+    let uncited = findings
+        .iter()
+        .filter(|f| !Said::is_advisory(f))
+        .find(|f| !grounded(f.get(CITATION)) && !grounded(f.get(EVIDENCE)))?;
+    assert!(
+        ReviewFinding::from_value(uncited).blocking,
+        "the gate reads it as blocking"
+    );
+    let described = describe(uncited).unwrap_or_else(|| one_line(&uncited.to_string()));
+    assert!(!described.contains('\n'), "a refusal quotes one line");
+    Some(described)
+}
+
+/// Whether a [`CITATION`] or [`EVIDENCE`] field holds text.
+fn grounded(value: Option<&Value>) -> bool {
+    grounding(value).is_some()
+}
+
+/// What `finding` rests on as one line, `citation: …` or `evidence: …`; `None` for neither.
+fn grounds(finding: &Value) -> Option<String> {
+    let (key, text) = [CITATION, EVIDENCE]
+        .into_iter()
+        .find_map(|key| Some((key, grounding(finding.get(key))?)))?;
+    assert!(!text.is_empty(), "only text grounds a finding");
+    let line = format!("{key}: {text}");
+    assert!(!line.contains('\n'), "a description stays one line");
+    Some(line)
+}
+
+/// The text of a [`CITATION`] or [`EVIDENCE`] field: a non-empty string, or an object
+/// whose `quote` or `text` is one, after its `path` when it gives one.
+fn grounding(value: Option<&Value>) -> Option<String> {
+    let (text, path) = match value? {
+        Value::String(text) => (text.as_str(), None),
+        Value::Object(fields) => {
+            let text = ["quote", "text"]
+                .into_iter()
+                .find_map(|key| fields.get(key).and_then(Value::as_str))?;
+            (text, fields.get("path").and_then(Value::as_str))
+        }
+        _ => return None,
+    };
+    let text = one_line(text);
+    if text.is_empty() {
+        return None;
+    }
+    let path = path.map(one_line).filter(|path| !path.is_empty());
+    Some(path.map_or_else(|| text.clone(), |path| format!("{path}: {text}")))
 }
 
 /// Whether `finding` states a concrete [`FAILURE_SCENARIO`].
@@ -1344,7 +1420,7 @@ mod tests {
         }
         for blocker in [
             json!({"description": "data loss"}),
-            json!({"description": "data loss", "severity": "minor", "blocking": true}),
+            json!({"description": "data loss", "severity": "minor", "blocking": true, "evidence": "a failing test"}),
             json!({"description": "data loss", "severity": "high"}),
         ] {
             assert!(pass_with_open_blockers(&pass(blocker.clone())), "{blocker}");
@@ -1361,7 +1437,8 @@ mod tests {
     fn blocker_mentions_stay_disputed_unless_every_open_blocker_is_resolved_by_id() {
         let prose = "Verdict: PASS. The blocker was fixed.";
         let open = open_before();
-        let blocking = json!([{"description": "auth bypass", "blocking": true}]);
+        let blocking =
+            json!([{"description": "auth bypass", "blocking": true, "evidence": "a failing test"}]);
         let unmarked = json!([{"description": "auth bypass"}]);
         let both = ["agt_first:1", "agt_first:2"];
         for structured in [
@@ -1426,7 +1503,10 @@ mod tests {
             first_read(&fenced, None).unwrap_err(),
             "its finding is unreadable: {}"
         );
-        let fenced = fenced.replace("{}, {}", "{\"title\":\"first\"}, {\"title\":\"second\"}");
+        let fenced = fenced.replace(
+            "{}, {}",
+            "{\"title\":\"first\",\"evidence\":\"t\"}, {\"title\":\"second\",\"evidence\":\"t\"}",
+        );
         let read = first_read(&fenced, None).unwrap();
         assert!(!read.pass && read.head == HEAD && read.findings == Some(2));
         let line = format!("Looks right.\nhead: {HEAD}\nbase: 1234567abc\nverdict: Pass\n");
@@ -1611,7 +1691,7 @@ mod tests {
             refused.len() < long.len(),
             "the quote is clipped: {refused}"
         );
-        let blocked = json!({"verdict": "pass", "head": HEAD, "findings": [{"title": "defect", "blocking": true}]});
+        let blocked = json!({"verdict": "pass", "head": HEAD, "findings": [{"title": "defect", "blocking": true, "evidence": "a failing test"}]});
         let refused = first_read("Verdict: pass.", Some(&blocked)).unwrap_err();
         assert!(refused.contains("lists a blocking finding"), "{refused}");
         let unreadable = json!({"verdict": "pass", "head": HEAD, "findings": [{"blocking": true}]});
@@ -1731,8 +1811,9 @@ mod tests {
             "A bare finding",
             {"file": "...", "line": 104, "blocking": true, "summary": "...", "failure_scenario": "..."}
         ]);
+        // The shape alone: a reviewer's result is refused while its blockers cite nothing.
         let data = json!({"verdict": "fail", "head": HEAD, "findings": findings});
-        let read = first_read("", Some(&data)).unwrap();
+        let read = Verdict::read(Some(&data)).unwrap();
         assert_eq!(read.blocking, Some(3));
         assert_eq!(
             read.blocking_findings,
@@ -1749,7 +1830,7 @@ mod tests {
         for finding in [
             json!({}),
             json!(null),
-            json!({"severity": "high", "blocking": true}),
+            json!({"severity": "high", "blocking": true, "evidence": "a failing test"}),
         ] {
             for verdict in ["pass", "fail"] {
                 let data = json!({"verdict": verdict, "head": HEAD, "findings": [finding]});
@@ -1774,8 +1855,7 @@ mod tests {
     /// follow-up, and a fail with no other blocker passes with it.
     #[test]
     fn a_re_review_reads_a_new_test_gap_as_a_follow_up() {
-        let gap =
-            json!({"title": "No test for the timeout", "blocking": true, "category": " Test-Gap "});
+        let gap = json!({"title": "No test for the timeout", "blocking": true, "category": " Test-Gap ", "evidence": "a failing test"});
         let data = json!({
             "verdict": "fail", "head": HEAD,
             "resolved_findings": ["agt_prior:1"], "findings": [gap]
@@ -1796,8 +1876,7 @@ mod tests {
     /// the gap is reclassified before the pass is held to its findings.
     #[test]
     fn a_re_review_passes_beside_a_new_test_gap_marked_blocking() {
-        let gap =
-            json!({"title": "No test for the retry", "blocking": true, "category": "test-gap"});
+        let gap = json!({"title": "No test for the retry", "blocking": true, "category": "test-gap", "evidence": "a failing test"});
         let data = json!({
             "verdict": "pass", "head": HEAD,
             "resolved_findings": ["agt_prior:1"], "findings": [gap]
@@ -1819,9 +1898,9 @@ mod tests {
     /// its verdict or the summary's JSON lists that blocker.
     #[test]
     fn a_re_review_pass_beside_a_real_blocker_is_disputed() {
-        let gap =
-            json!({"title": "No test for the retry", "blocking": true, "category": "test-gap"});
-        let defect = json!({"title": "Retry never stops", "blocking": true});
+        let gap = json!({"title": "No test for the retry", "blocking": true, "category": "test-gap", "evidence": "a failing test"});
+        let defect =
+            json!({"title": "Retry never stops", "blocking": true, "evidence": "a failing test"});
         let data = json!({
             "verdict": "pass", "head": HEAD,
             "resolved_findings": ["agt_prior:1"], "findings": [gap, defect]
@@ -1844,12 +1923,12 @@ mod tests {
     /// or a real blocker beside it, leaves the fail standing.
     #[test]
     fn a_re_review_fail_converts_only_on_its_own_new_gaps() {
-        let gap =
-            json!({"title": "No test for the retry", "blocking": true, "category": "test-gap"});
+        let gap = json!({"title": "No test for the retry", "blocking": true, "category": "test-gap", "evidence": "a failing test"});
         let follow_up = json!({"title": "Rename the helper", "blocking": false});
         let defect = json!({
             "title": "Retry never stops", "blocking": true,
-            "failure_scenario": "a server that always answers 503 is retried forever"
+            "failure_scenario": "a server that always answers 503 is retried forever",
+            "evidence": "a failing test"
         });
         let fail = |findings: Value| {
             json!({
@@ -1881,8 +1960,7 @@ mod tests {
     /// re-review: its new gap disputes no pass.
     #[test]
     fn a_wrapped_summary_s_earlier_id_makes_a_re_review() {
-        let gap =
-            json!({"title": "No test for the retry", "blocking": true, "category": "test-gap"});
+        let gap = json!({"title": "No test for the retry", "blocking": true, "category": "test-gap", "evidence": "a failing test"});
         let inner = json!({
             "verdict": "pass", "head": HEAD,
             "resolved_findings": ["agt_prior:1"], "findings": [gap]
@@ -1904,8 +1982,7 @@ mod tests {
     /// ID it still lists, whatever category it gives that.
     #[test]
     fn a_defect_or_a_first_reads_test_gap_still_blocks() {
-        let gap =
-            json!({"title": "No test for the timeout", "blocking": true, "category": "test-gap"});
+        let gap = json!({"title": "No test for the timeout", "blocking": true, "category": "test-gap", "evidence": "a failing test"});
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [gap]});
         let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
         assert!(!read.pass, "the whole read judges the tests");
@@ -1913,7 +1990,8 @@ mod tests {
 
         let defect = json!({
             "title": "Lock released twice", "blocking": true, "category": "defect",
-            "failure_scenario": "two concurrent writers panic on the second unlock"
+            "failure_scenario": "two concurrent writers panic on the second unlock",
+            "evidence": "a failing test"
         });
         let data = json!({
             "verdict": "fail", "head": HEAD,
@@ -1921,9 +1999,12 @@ mod tests {
         });
         let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
         assert!(!read.pass, "a defect blocks");
-        assert_eq!(read.blocking_findings, ["Lock released twice"]);
+        assert_eq!(
+            read.blocking_findings,
+            ["Lock released twice (evidence: a failing test)"]
+        );
 
-        let open = json!({"title": "Still untested", "blocking": true, "category": "test-gap", "id": "agt_prior:1"});
+        let open = json!({"title": "Still untested", "blocking": true, "category": "test-gap", "id": "agt_prior:1", "evidence": "a failing test"});
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [open]});
         let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
         assert!(!read.pass, "an open earlier ID blocks");
@@ -1934,7 +2015,7 @@ mod tests {
     /// it counts for no round; an open earlier ID or a first read still blocks.
     #[test]
     fn a_re_reviews_vague_new_blocker_is_refused_but_an_open_finding_blocks() {
-        let vague = json!({"title": "Consider the error path", "blocking": true});
+        let vague = json!({"title": "Consider the error path", "blocking": true, "evidence": "a failing test"});
         let data = json!({
             "verdict": "fail", "head": HEAD,
             "resolved_findings": ["agt_prior:1"], "findings": [vague]
@@ -1947,7 +2028,7 @@ mod tests {
         let read = first_read("", Some(&first)).unwrap();
         assert_eq!(read.blocking, Some(1), "a first read needs no scenario");
 
-        let open = json!({"title": "Still racy", "blocking": true, "id": "agt_prior:1"});
+        let open = json!({"title": "Still racy", "blocking": true, "id": "agt_prior:1", "evidence": "a failing test"});
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [open, {
             "title": "Nit", "blocking": false
         }]});
@@ -1959,16 +2040,82 @@ mod tests {
         );
     }
 
+    /// A blocker grounded in neither the request nor evidence is refused as malformed,
+    /// in any round, so it counts for no round; a cited or evidenced one blocks.
+    #[test]
+    fn only_a_cited_or_evidenced_blocker_blocks() {
+        let fail = |finding: Value| json!({"verdict": "fail", "head": HEAD, "findings": [finding]});
+        let uncited = json!({"title": "Should return 404", "blocking": true, "failure_scenario": "GET /x gives 400"});
+        let blank = json!({"title": "Should return 404", "blocking": true, "citation": {"quote": " ", "path": "docs/api.md"}});
+        for finding in [uncited, blank, json!("A bare blocker")] {
+            let refused = first_read("", Some(&fail(finding.clone()))).unwrap_err();
+            assert!(
+                refused.starts_with(UNCITED_BLOCKER_REFUSAL),
+                "{finding}: {refused}"
+            );
+        }
+        let cited = [
+            json!({"title": "Should return 404", "blocking": true, "citation": "\"unknown ids answer 404\""}),
+            json!({"title": "Should return 404", "blocking": true,
+                "citation": {"quote": "unknown ids answer 404", "path": "docs/api.md:12"}}),
+            json!({"title": "Empty input panics", "blocking": true, "evidence": "test parse_empty: index out of bounds"}),
+        ];
+        let carried = [
+            "Should return 404 (citation: \"unknown ids answer 404\")",
+            "Should return 404 (citation: docs/api.md:12: unknown ids answer 404)",
+            "Empty input panics (evidence: test parse_empty: index out of bounds)",
+        ];
+        for (finding, line) in cited.into_iter().zip(carried) {
+            let read = first_read("", Some(&fail(finding.clone()))).unwrap();
+            assert_eq!((read.pass, read.blocking), (false, Some(1)), "{finding}");
+            assert_eq!(read.blocking_findings, [line], "its handoff line cites it");
+        }
+        let follow_up = json!({"title": "Rename it", "blocking": false});
+        let read = first_read("", Some(&fail(follow_up))).unwrap();
+        assert_eq!(read.blocking, Some(0), "a follow-up cites nothing");
+    }
+
+    /// A finding the lead disputed is upheld only with a citation, or withdrawn.
+    #[test]
+    fn a_disputed_finding_is_upheld_with_a_citation_or_withdrawn() {
+        let upheld = |extra: Value| {
+            let mut finding =
+                json!({"title": "Should return 404", "blocking": true, "id": "agt_prior:1"});
+            finding
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({"verdict": "fail", "head": HEAD, "findings": [finding]})
+        };
+        let refused = Verdict::read_result("", Some(&upheld(json!({}))), &earlier()).unwrap_err();
+        assert!(refused.starts_with(UNCITED_BLOCKER_REFUSAL), "{refused}");
+        let cited = upheld(json!({"citation": "docs/api.md:12: unknown ids answer 404"}));
+        let read = Verdict::read_result("", Some(&cited), &earlier()).unwrap();
+        assert_eq!(
+            (read.pass, read.blocking),
+            (false, Some(1)),
+            "upheld, it blocks"
+        );
+        let withdrawn = json!({"verdict": "pass", "head": HEAD, "findings": [],
+            "resolved_findings": [{"id": "agt_prior:1", "status": "withdrawn"}]});
+        let read = Verdict::read_result("", Some(&withdrawn), &earlier()).unwrap();
+        assert!(
+            read.pass && read.resolved_findings == ["agt_prior:1"],
+            "{read:?}"
+        );
+    }
+
     /// A vague new blocker beside a stated failure or an open earlier ID keeps
     /// the whole fail, so no concrete defect is discarded with it.
     #[test]
     fn a_vague_blocker_beside_a_standing_one_keeps_the_fail() {
-        let vague = json!({"title": "Consider the error path", "blocking": true});
+        let vague = json!({"title": "Consider the error path", "blocking": true, "evidence": "a failing test"});
         let crash = json!({
             "title": "Empty input panics", "blocking": true,
-            "failure_scenario": "parse(\"\") panics on an index out of bounds"
+            "failure_scenario": "parse(\"\") panics on an index out of bounds",
+            "evidence": "a failing test"
         });
-        let open = json!({"title": "Still racy", "blocking": true, "id": "agt_prior:1"});
+        let open = json!({"title": "Still racy", "blocking": true, "id": "agt_prior:1", "evidence": "a failing test"});
         for standing in [crash, open] {
             let data = json!({
                 "verdict": "fail", "head": HEAD,
@@ -1985,7 +2132,7 @@ mod tests {
     #[test]
     fn a_later_review_that_answers_no_earlier_id_still_needs_a_scenario() {
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [
-            {"title": "Consider the error path", "blocking": true, "id": "mine:1"}
+            {"title": "Consider the error path", "blocking": true, "id": "mine:1", "evidence": "a failing test"}
         ]});
         let after_a_fail = PriorRounds {
             after_a_fail: true,
@@ -2005,7 +2152,7 @@ mod tests {
     #[test]
     fn a_later_read_that_answers_no_earlier_id_follows_up_its_new_test_gaps() {
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [
-            {"title": "No test for the timeout", "blocking": true, "category": "test-gap"}
+            {"title": "No test for the timeout", "blocking": true, "category": "test-gap", "evidence": "a failing test"}
         ]});
         let after_a_fail = PriorRounds {
             after_a_fail: true,
@@ -2029,6 +2176,7 @@ mod tests {
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [{
             "title": "No test for the timeout", "blocking": true, "category": "test-gap",
             "failure_scenario": "a server that never answers hangs the client forever",
+            "evidence": "a failing test",
         }]});
         let after_a_fail = PriorRounds {
             after_a_fail: true,
@@ -2046,7 +2194,7 @@ mod tests {
     #[test]
     fn a_parallel_read_of_the_failed_head_is_no_later_round() {
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [
-            {"title": "Drops the tail", "blocking": true}
+            {"title": "Drops the tail", "blocking": true, "evidence": "a failing test"}
         ]});
         let peer = PriorRounds {
             after_a_fail: false,
@@ -2091,8 +2239,7 @@ mod tests {
     /// IDs of its own, or unknown ones, keeps its test gaps blocking.
     #[test]
     fn a_read_naming_no_recorded_id_keeps_its_test_gaps_blocking() {
-        let gap =
-            json!({"title": "No test for the timeout", "blocking": true, "category": "test-gap"});
+        let gap = json!({"title": "No test for the timeout", "blocking": true, "category": "test-gap", "evidence": "a failing test"});
         let own = json!({"title": "Typo", "blocking": false, "id": "agt_self:2"});
         let unknown = json!({
             "verdict": "fail", "head": HEAD,
@@ -2125,15 +2272,21 @@ mod tests {
         assert!(first_read("", Some(&data)).unwrap().pass);
 
         let mixed = json!([
-            {"title": "Drops the tail", "blocking": true},
+            {"title": "Drops the tail", "blocking": true, "evidence": "a failing test"},
             {"title": "Rename the helper", "blocking": false},
-            {"title": "Unmarked", "severity": "medium"}
+            {"title": "Unmarked", "severity": "medium", "evidence": "a failing test"}
         ]);
         let data = json!({"verdict": "fail", "head": HEAD, "findings": mixed});
         let read = first_read("", Some(&data)).unwrap();
         assert!(!read.pass);
         assert_eq!(read.blocking, Some(2));
-        assert_eq!(read.blocking_findings, ["Drops the tail", "Unmarked"]);
+        assert_eq!(
+            read.blocking_findings,
+            [
+                "Drops the tail (evidence: a failing test)",
+                "Unmarked (evidence: a failing test)"
+            ]
+        );
 
         let empty = json!({"verdict": "fail", "head": HEAD, "findings": []});
         assert!(!first_read("", Some(&empty)).unwrap().pass);
@@ -2150,10 +2303,11 @@ mod tests {
             first_read("", Some(&data)).unwrap().pass,
             "nor disputes a pass"
         );
-        let unmarked_high = json!([{"title": "x", "severity": "high"}]);
+        let unmarked_high =
+            json!([{"title": "x", "severity": "high", "evidence": "a failing test"}]);
         let data = json!({"verdict": "fail", "head": HEAD, "findings": unmarked_high});
         assert!(!first_read("", Some(&data)).unwrap().pass);
-        let pass_blocking = json!([{"title": "x", "blocking": true}]);
+        let pass_blocking = json!([{"title": "x", "blocking": true, "evidence": "a failing test"}]);
         let data = json!({"verdict": "pass", "head": HEAD, "findings": pass_blocking});
         let refused = first_read("", Some(&data)).unwrap_err();
         assert!(
@@ -2193,8 +2347,8 @@ mod tests {
         let metadata = json!({
             "head": HEAD,
             "findings": [
-                {"title": "still open", "blocking": true, "id": "agt_prior:1"},
-                {"title": "another blocker", "blocking": true, "id": "agt_prior:0"}
+                {"title": "still open", "blocking": true, "id": "agt_prior:1", "evidence": "a failing test"},
+                {"title": "another blocker", "blocking": true, "id": "agt_prior:0", "evidence": "a failing test"}
             ],
             "resolved_findings": ["agt_prior:2", "invalid", null]
         });
@@ -2490,6 +2644,12 @@ mod tests {
             assert!(result.get("structured").is_none());
             let summary = result["summary"].as_str().unwrap();
             let data: Value = serde_json::from_str(summary).unwrap();
+            if !pass {
+                // Recorded before blockers had to cite: its reviewer is now asked to restate.
+                let refused = first_read(summary, None).unwrap_err();
+                assert!(refused.starts_with(UNCITED_BLOCKER_REFUSAL), "{refused}");
+                continue;
+            }
             let verdict = first_read(summary, result.get("structured")).unwrap();
             assert_eq!(verdict.pass, pass, "{}", review["agent"]);
             assert_eq!(verdict.head, data["head"]);
@@ -2610,7 +2770,11 @@ mod tests {
                     assert_eq!(read.base.as_deref(), data["base"].as_str(), "{agent}");
                     assert!(serde_json::from_str::<Value>(summary).is_err(), "{agent}");
                 }
-                "fail" => assert!(!read.unwrap().pass, "{agent}"),
+                // Recorded before blockers had to cite: its reviewer is now asked to restate.
+                "fail" => match read {
+                    Ok(read) => assert!(!read.pass, "{agent}"),
+                    Err(why) => assert!(why.starts_with(UNCITED_BLOCKER_REFUSAL), "{agent}: {why}"),
+                },
                 "refused" => assert!(read.is_err(), "{agent}: {read:?}"),
                 other => panic!("{agent}: unknown outcome {other}"),
             }
@@ -2660,7 +2824,7 @@ mod tests {
             assert!(first_read(&summary, None).unwrap().pass, "{word}");
         }
         let word = "approve_with_nonblocking_finding";
-        let blocking = json!([{"title": "t", "blocking": true}]);
+        let blocking = json!([{"title": "t", "blocking": true, "evidence": "a failing test"}]);
         let headless = json!({"verdict": word, "findings": []});
         let taken_back = format!("{}\n\nDo not merge yet.", given(word, json!([])));
         for (summary, structured) in [
@@ -2698,7 +2862,7 @@ mod tests {
         let read = first_read(&format!("{fail}\n\nVERDICT: FAIL"), None).unwrap();
         assert!(!read.pass);
         let blocking = json!({"verdict": "pass", "head": HEAD,
-            "findings": [{"title": "t", "blocking": true}]});
+            "findings": [{"title": "t", "blocking": true, "evidence": "a failing test"}]});
         let newer = "fedcba9876543210fedcba9876543210fedcba98";
         for summary in [
             format!("{pass}\n\nChanges needed before merge."),
@@ -2736,7 +2900,9 @@ mod tests {
         let structured = json!({"verdict": "pass", "head": HEAD});
         let fenced = |data: Value| format!("```json\n{data}\n```");
         let fail = fenced(json!({"verdict": "fail"}));
-        let blocking = fenced(json!({"findings": [{"title": "t", "blocking": true}]}));
+        let blocking = fenced(
+            json!({"findings": [{"title": "t", "blocking": true, "evidence": "a failing test"}]}),
+        );
         let elsewhere = fenced(json!({"head": "fedcba9876543"}));
         let line_form = format!("{pass}\n{fail}\nhead: {HEAD}\nVERDICT: PASS");
         assert!(first_read(&line_form, None).is_err(), "{line_form}");
@@ -2778,7 +2944,7 @@ mod tests {
         let lists = [
             json!([]),
             json!([{"title": "rename", "blocking": false}]),
-            json!([{"title": "data loss", "blocking": true}]),
+            json!([{"title": "data loss", "blocking": true, "evidence": "a failing test"}]),
         ];
         assert!(archon_core::run::FAIL_WORDS.contains(&"changes requested"));
         for word in archon_core::run::FAIL_WORDS
@@ -2797,7 +2963,8 @@ mod tests {
     #[test]
     fn a_pass_word_passes_beside_follow_ups_and_falls_to_a_blocking_finding() {
         let follow_up = json!([{"title": "rename", "blocking": false}]);
-        let blocking = json!([{"title": "data loss", "blocking": true}]);
+        let blocking =
+            json!([{"title": "data loss", "blocking": true, "evidence": "a failing test"}]);
         for word in archon_core::run::PASS_WORDS
             .iter()
             .flat_map(|w| spellings(w))
@@ -2817,7 +2984,8 @@ mod tests {
 
     #[test]
     fn any_other_word_stays_unreadable_and_is_never_called_a_pass() {
-        let blocking = json!([{"title": "data loss", "blocking": true}]);
+        let blocking =
+            json!([{"title": "data loss", "blocking": true, "evidence": "a failing test"}]);
         for word in [
             "maybe",
             "changes",
@@ -2865,7 +3033,7 @@ mod tests {
     #[test]
     fn a_fail_with_follow_ups_fails_however_its_result_is_written() {
         let follow_up = json!([{"title": "rename", "blocking": false}]);
-        let blocking = json!({"findings": [{"title": "data loss", "blocking": true}]});
+        let blocking = json!({"findings": [{"title": "data loss", "blocking": true, "evidence": "a failing test"}]});
         let fail = json!({"verdict": "fail", "head": HEAD, "findings": follow_up});
         for summary in [
             format!("{fail}\nhead: {HEAD}\nVERDICT: FAIL"),

@@ -68,12 +68,16 @@ read again.
    for ordinary risk, high where the change's risk is medium or more,
    security or an invariant is at stake, or the brief asks for depth. Require the
    verdict your contract shows, on the head it read, with actionable
-   findings (path, issue, impact, remedy).
+   findings (path, issue, impact, remedy), each blocking one with the
+   `citation` or `evidence` your contract names.
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
    contract allows one; otherwise use your own and say so in the summary. Do
    not create a reviewer per worker.
-6. **Fix.** Fix blocking findings and failed checks yourself while context is
+6. **Fix.** Before applying a blocking finding, reread the request or spec
+   text it cites. If the finding contradicts it, dispute it as your contract
+   says, quoting that text, and change no code for it. Fix the other
+   blocking findings and failed checks yourself while context is
    warm, in new commits, and rerun the checks the fix affects. Run the full
    suite again only for a fix whose broad impact you can name, or where the
    project's policy demands it; never because a tree that passed was
@@ -82,9 +86,10 @@ read again.
    pass: Archon delivers only commits a passing reviewer read, so batch
    fixes. Only the first whole-change read takes as many reviewers as your
    contract asks; each re-review is ONE new agent that reads only the fix
-   (`base` the head the earlier reviews read), given the open findings,
-   each beside its fix, and the regression evidence, and verifies each is
-   fixed with no regression. No new whole-change read is owed once coverage
+   (`base` the head the earlier reviews read), given the request verbatim,
+   the open findings, each beside its fix or dispute and the text it cites,
+   and the regression evidence, and verifies each is fixed, upheld or
+   withdrawn, with no other requested or documented behaviour changed. No new whole-change read is owed once coverage
    holds. A new commit after a pass needs a delta review. Any missing
    whole-change read starts at the merge base.
    Run any review the precheck names as missing. If the

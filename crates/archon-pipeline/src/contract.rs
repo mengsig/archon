@@ -1003,7 +1003,9 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 `mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
 tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
-`false`: only blocking ones fail. A re-reviewer marks a missing or weak test it finds \
+`false`: only blocking ones fail. A blocker quotes the request, or a spec or doc line with its \
+path, in `citation`; a crash, failing test, data loss or security hole may give `evidence` \
+instead: a test name, command output or code line. Archon refuses a blocker with neither. A re-reviewer marks a missing or weak test it finds \
 anew `\"category\": \"test-gap\"`: a follow-up. List the rest as follow-ups in your summary";
 
 /// Distinct heads failed with blockers before escalation or one confirmation.
@@ -1017,7 +1019,12 @@ pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
 const REVIEW_ROUNDS_RULE: &str = "\
 - Delegate with `wait: false`, then use `wait_for`. Wait for all readers before editing. \
 Replace any cancelled reader with a whole-change read. Commit fixes with a \
-`Review-Fix: <id>` trailer per blocker. Have one new reviewer verify each open finding's \
+`Review-Fix: <id>` trailer per blocker. Reread the text a blocker cites first; if the request \
+or spec refutes it, change no code: commit its trailer (empty if need be) quoting the refuting \
+text, and list it as disputed. The next reviewer upholds it, listed with its `id` and a \
+`citation`, or gives it `\"status\": \"withdrawn\"` in `resolved_findings`. Give delta reviewers \
+the request verbatim and each cited text: they check no fix changed other requested or documented \
+behaviour. Have one new reviewer verify each open finding's \
 fix and read only the delta from the last reviewed head, including after a pass. Amend \
 or rebase needs whole-change reads. List all open findings and their IDs \
 (`reviewer-agent:1-based position in findings`) in the prompt. \
@@ -1323,7 +1330,7 @@ const VERDICT_RULES: &str = "\n## Verdict\n\n\
 ```json\n\
 {\"verdict\": \"pass\" | \"fail\",\n \
 \"findings\": [{\"severity\": \"critical|high|medium|low\", \"blocking\": true | false, \
-\"title\": \"…\", \"detail\": \"…\", \"path\": \"relative/path:line\"}]}\n\
+\"title\": \"…\", \"detail\": \"…\", \"path\": \"relative/path:line\", \"citation\": \"…\"}]}\n\
 ```\n\n\
 - The `verdict` is exactly `\"pass\"` or `\"fail\"`, no other word. The stage prompt \
 defines which findings make it `fail`; apply its rule exactly. A `fail` lists a \
@@ -1331,6 +1338,8 @@ finding and always fails; a review with only advice is a `pass`.\n\
 - Mark each finding `\"blocking\": true` when that rule makes it fail the verdict, \
 else `false`: a pass beside a blocking finding counts as a fail, and an unmarked \
 finding blocks when its severity is critical or high.\n\
+- A blocker quotes the request, or a spec or doc line with its path, in `citation`, \
+or gives `evidence`: a test name, command output or code line.\n\
 - End the `summary` with a final line that is exactly `VERDICT: PASS` or \
 `VERDICT: FAIL`, matching the structured verdict. A missing or unreadable verdict \
 counts as a fail.\n";
@@ -1344,10 +1353,12 @@ a fail included. `fail_task` means only that the review could not be done.\n\
 ```json\n\
 {\"verdict\": \"pass\" | \"fail\",\n \
 \"findings\": [{\"severity\": \"critical|high|medium|low\", \"blocking\": true | false, \
-\"title\": \"…\", \"detail\": \"issue, impact, remedy\", \"path\": \"relative/path:line\"}]}\n\
+\"title\": \"…\", \"detail\": \"issue, impact, remedy\", \"path\": \"relative/path:line\", \"citation\": \"…\"}]}\n\
 ```\n\n\
 - A blocking finding or a failed check makes it `fail`, which never merges. Mark each \
 finding `\"blocking\"`; an unmarked one blocks when its severity is critical or high.\n\
+- A blocker quotes the request, or a spec or doc line with its path, in `citation`, \
+or gives `evidence`: a test name, command output or code line.\n\
 - End the `summary` with a final line that is exactly `VERDICT: PASS` or \
 `VERDICT: FAIL`, matching the structured verdict.\n";
 
@@ -1618,6 +1629,8 @@ mod tests {
             assert!(text.contains("a review with only advice is a `pass`"));
             assert!(text.contains("\"blocking\": true | false"), "{kind:?}");
             assert!(text.contains("finding blocks when its severity is critical or high"));
+            assert!(text.contains(CITED_BLOCKER), "{kind:?}");
+            assert!(text.contains("\"citation\": \"…\"}]"), "{kind:?}");
         }
         let work = instructions(
             &stage(StageKind::Work, Gate::None, 1),
@@ -1743,6 +1756,12 @@ mod tests {
                     "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
                 ),
                 "marks a missing or weak test it finds anew `\"category\": \"test-gap\"`: a follow-up",
+                "A blocker quotes the request, or a spec or doc line with its path, in `citation`",
+                "may give `evidence` instead: a test name, command output or code line",
+                "Archon refuses a blocker with neither",
+                "if the request or spec refutes it, change no code",
+                "or gives it `\"status\": \"withdrawn\"` in `resolved_findings`",
+                "Give delta reviewers the request verbatim and each cited text",
             ] {
                 assert!(text.contains(said), "missing {said:?} in {text}");
             }
@@ -2212,6 +2231,23 @@ mod tests {
             }),
             ship_record: false,
         }
+    }
+
+    /// What every Verdict section asks of a blocking finding.
+    const CITED_BLOCKER: &str = "A blocker quotes the request, or a spec or doc line with its \
+        path, in `citation`, or gives `evidence`: a test name, command output or code line.";
+
+    /// A review-only lead records findings in the same schema, its blockers cited.
+    #[test]
+    fn a_review_only_lead_cites_its_blockers() {
+        let mut review_only = owing(1, false);
+        review_only.review = review_only.review.map(|duty| ReviewDuty {
+            records_verdict: true,
+            ..duty
+        });
+        let text = work_contract(review_only);
+        assert!(text.contains(CITED_BLOCKER), "{text}");
+        assert!(text.contains("\"path\": \"relative/path:line\", \"citation\": \"…\"}]"));
     }
 
     /// A lead delegates the reviewers its review level names and no more: a further

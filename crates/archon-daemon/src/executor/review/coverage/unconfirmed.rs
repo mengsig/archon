@@ -4,7 +4,7 @@
 
 use archon_core::error::ArchonError;
 
-use super::{Ancestry, OpenBlocker, Placed, answers, listing_not_read_past, short};
+use super::{Ancestry, OpenBlocker, Placed, answers, covers, listing_not_read_past, short};
 
 /// How many IDs a pass's `resolved_findings` is quoted with.
 const SHOWN_IDS: usize = 3;
@@ -21,6 +21,9 @@ pub(super) enum Gap<'a> {
     NotAfter,
     /// This read lists the finding open at a head the confirmation did not read past.
     Relisted(&'a Placed),
+    /// Its delta starts after the failing head and after every later listing of
+    /// the finding, so it did not read every commit since the finding was last open.
+    FromAfter,
 }
 
 /// What keeps `read`'s confirmation of `id`, which `fail` listed, from resolving
@@ -49,8 +52,35 @@ pub(super) fn gap<'a>(
     if !whole && !later {
         return Ok(Some(Gap::NotAfter));
     }
-    let relisted = listing_not_read_past(history, reads, current, read, id)?;
-    Ok(relisted.map(Gap::Relisted))
+    if let Some(relisted) = listing_not_read_past(history, reads, current, read, id)? {
+        return Ok(Some(Gap::Relisted(relisted)));
+    }
+    let from_listing = reads_from_a_listing(history, (reads, current), read, (fail, id))?;
+    Ok((!from_listing).then_some(Gap::FromAfter))
+}
+
+/// Whether `read` read every commit after `fail`'s head, or after the head of a
+/// later read that lists `id` open, so no commit since it was open went unread.
+fn reads_from_a_listing(
+    history: &mut impl Ancestry,
+    (reads, current): (&[Placed], &[bool]),
+    read: &Placed,
+    (fail, id): (&Placed, &str),
+) -> Result<bool, ArchonError> {
+    assert_eq!(reads.len(), current.len(), "one mark per read");
+    assert!(fail.claims.lists(id), "the fail lists its blocker");
+    if covers(history, read, &fail.head)? {
+        return Ok(true);
+    }
+    for (other, held) in reads.iter().zip(current) {
+        if other.superseded || (other.pass && !held) || !other.claims.lists(id) {
+            continue;
+        }
+        if covers(history, read, &other.head)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Why each `open` blocker is open among `reads`, blockers with one reason
@@ -80,7 +110,7 @@ pub(super) fn reasons(
 }
 
 /// Why no read of `reads` confirmed `blocker`: the first confirmation's gap, else
-/// the passes that read past its fail without listing it in `resolved_findings`.
+/// the passes that read past its fail without confirming it in `resolved_findings`.
 fn why_open(
     history: &mut impl Ancestry,
     (reads, current): (&[Placed], &[bool]),
@@ -122,7 +152,7 @@ fn unlisted(
         ));
     }
     Ok(format!(
-        "{} without listing it in `resolved_findings`",
+        "{} without confirming it in `resolved_findings`",
         passes.join(" and ")
     ))
 }
@@ -175,6 +205,13 @@ fn described(gap: Gap, read: &Placed, fail: &Placed) -> String {
              `resolved_findings`",
             other.agent,
             short(&other.head)
+        ),
+        Gap::FromAfter => format!(
+            "{by} at {at}, but that review read only {}, after the failing head {}: a \
+             confirmation reads every commit from that head, or from a later review that \
+             lists it open (`findings[].id`)",
+            span(read),
+            short(&fail.head)
         ),
     }
 }
@@ -263,7 +300,7 @@ mod tests {
         let why = refused(&delta_confirming(&["agt_a:1"]), "c2");
         assert!(why.contains("Open blocking finding IDs: agt_a:2."), "{why}");
         let reason = "Why each is open: `agt_a:2`: reviewer agt_b passed c2 (a delta from c1; \
-                      its `resolved_findings` gives agt_a:1) without listing it in \
+                      its `resolved_findings` gives agt_a:1) without confirming it in \
                       `resolved_findings`.";
         assert!(why.contains(reason), "{why}");
         let none = refused(&delta_confirming(&[]), "c2");
@@ -302,5 +339,36 @@ mod tests {
             why.contains("reviewer agt_c lists it still open (`findings[].id`) at c3"),
             "{why}"
         );
+    }
+
+    /// A confirmation counts only when its delta reads every commit since the
+    /// finding was last listed open: from the failing head or a later listing.
+    #[test]
+    fn a_confirmation_whose_delta_starts_after_the_failing_head_does_not_count() {
+        let bridged = |confirming: (&str, Option<&str>)| {
+            [
+                read("agt_a", (false, "c1", None), &[""]),
+                read("agt_b", (true, "c2", Some("c1")), &[]),
+                read_resolving(
+                    "agt_c",
+                    (true, confirming.0, confirming.1),
+                    &[],
+                    &["agt_a:1"],
+                ),
+            ]
+        };
+        let why = refused(&bridged(("c3", Some("c2"))), "c3");
+        assert!(why.contains("Open blocking finding IDs: agt_a:1."), "{why}");
+        let reason = "reviewer agt_c lists it in `resolved_findings` at c3, but that review read \
+                      only a delta from c2, after the failing head c1";
+        assert!(why.contains(reason), "{why}");
+        let from_fail = bridged(("c3", Some("c1")));
+        assert!(counted(&mut Line, &from_fail, "c3", 1).unwrap().is_ok());
+        let relisted = [
+            read("agt_a", (false, "c1", None), &[""]),
+            read("agt_b", (false, "c2", Some("c1")), &["agt_a:1"]),
+            read_resolving("agt_c", (true, "c3", Some("c2")), &[], &["agt_a:1"]),
+        ];
+        assert!(counted(&mut Line, &relisted, "c3", 1).unwrap().is_ok());
     }
 }

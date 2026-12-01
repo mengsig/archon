@@ -2935,16 +2935,22 @@ as the operator's words in that inbox. In each re-review the lead includes the
 open findings and their IDs. A reviewer returns the IDs of confirmed fixes in
 `resolved_findings` and uses `findings[].id` for a finding still open. Each
 entry is the ID string; an object with that `id` beside notes such as
-`summary`, `resolution` or `disposition` counts too, unless its `status`,
-`disposition`, `resolution` or `state` says the finding is still open, or it
-sets `"resolved": false` or `"fixed": false` (`review/resolved.rs`). A
-reviewer's `submit_verdict` refuses an entry that confirms no finding ID, so
-none is dropped unseen. While
+`summary`, `resolution` or `disposition` counts too, unless a note
+(`status`, `state`, `disposition`, `resolution`, `summary`, `note`, `notes`,
+`reason` or `details`) says the finding is still open, as a status
+(`open`, `pending`), a phrase (`still open`, `partially fixed`) or a negated
+fix (`not fixed yet`, `hasn't been resolved`), or it sets `"resolved": false`,
+`"fixed": false` or `"open": true` (`review/resolved.rs`). A reviewer's
+`submit_verdict` refuses an entry that confirms no finding ID or says its
+finding is still open, so none is dropped unseen. A confirmation counts only
+when its review read every commit since the finding was last listed open: the
+whole change, or a delta from the failing head or from a later read listing
+the ID. While
 the gate holds a blocker open, its refusal says for each ID why: which passes
-read past the fail without listing it, or why a confirmation does not count
+read past the fail without confirming it, or why a confirmation does not count
 (the branch no longer holds its head, its pass does not hold for the branch
-head, it read the failing head or a commit not after it, or a later read lists
-the ID open again). A
+head, it read the failing head or a commit not after it, a later read lists
+the ID open again, or its delta starts after the failing head). A
 delta reviewer fails only on a defect in the commits it reads, or an open
 finding left unfixed: a new finding in code a pass already read is
 `"blocking": false`.

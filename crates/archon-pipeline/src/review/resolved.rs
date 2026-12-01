@@ -3,6 +3,8 @@
 //! (`summary`, `resolution`, `disposition`, ...) counts too, unless it says the
 //! finding is still open.
 
+mod still_open;
+
 use serde_json::{Map, Value};
 
 use super::{finding_id, one_line};
@@ -10,21 +12,17 @@ use super::{finding_id, one_line};
 /// How many unreadable entries a refusal quotes.
 const SHOWN_ENTRIES: usize = 3;
 
-/// Keys whose short word may say an entry's finding is not fixed.
-const STATE_KEYS: [&str; 4] = ["status", "disposition", "resolution", "state"];
-
-/// Words that say a finding is not fixed, compared lowercased with `_` and `-` as spaces.
-const STILL_OPEN: [&str; 10] = [
-    "open",
-    "still open",
-    "reopened",
-    "unresolved",
-    "not resolved",
-    "unfixed",
-    "not fixed",
-    "partial",
-    "partially fixed",
-    "partially resolved",
+/// Keys whose text, or list of texts, may say an entry's finding is not fixed.
+const NOTE_KEYS: [&str; 9] = [
+    "status",
+    "state",
+    "disposition",
+    "resolution",
+    "summary",
+    "note",
+    "notes",
+    "reason",
+    "details",
 ];
 
 /// What one `resolved_findings` entry says.
@@ -124,17 +122,27 @@ fn entry(value: &Value) -> Entry<'_> {
 }
 
 /// Whether an entry's own fields say its finding is not fixed: `"resolved": false`,
-/// `"fixed": false`, or a [`STILL_OPEN`] word under one of the [`STATE_KEYS`].
+/// `"fixed": false`, `"open": true`, or a note under one of the [`NOTE_KEYS`] saying so.
 fn says_open(fields: &Map<String, Value>) -> bool {
     let denied = ["resolved", "fixed"]
         .iter()
         .any(|key| fields.get(*key) == Some(&Value::Bool(false)));
-    let worded = STATE_KEYS
+    let flagged = fields.get("open") == Some(&Value::Bool(true));
+    let worded = NOTE_KEYS
         .iter()
-        .filter_map(|key| fields.get(*key).and_then(Value::as_str))
-        .map(|word| word.trim().to_ascii_lowercase().replace(['_', '-'], " "))
-        .any(|word| STILL_OPEN.contains(&word.as_str()));
-    denied || worded
+        .filter_map(|key| fields.get(*key))
+        .flat_map(texts)
+        .any(still_open::says_open);
+    denied || flagged || worded
+}
+
+/// The text of a note: a string, or the strings of a list.
+fn texts(note: &Value) -> Vec<&str> {
+    match note {
+        Value::String(text) => vec![text.as_str()],
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +181,10 @@ mod tests {
             json!({"id": ONE, "state": "partially fixed"}),
             json!({"id": ONE, "resolved": false}),
             json!({"id": ONE, "fixed": false, "summary": "fixed later"}),
+            json!({"id": ONE, "open": true}),
+            json!({"id": ONE, "resolution": "not fixed yet; still open"}),
+            json!({"id": ONE, "summary": "Partially fixed: one caller still deadlocks"}),
+            json!({"id": ONE, "notes": ["guard added", "hasn't been verified, still failing"]}),
         ] {
             assert_eq!(ids(json!([open.clone(), TWO])), [TWO], "{open}");
             let why = unread(&json!({"resolved_findings": [open.clone()]})).expect("refused");

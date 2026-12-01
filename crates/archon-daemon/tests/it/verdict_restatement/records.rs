@@ -244,9 +244,13 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
         "{why}"
     );
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
-    let still_open = json!([{"id": "agt_prior:1", "status": "open"}]);
-    let why = refusal(submit(still_open).await.unwrap());
-    assert!(why.contains("lists agt_prior:1 as not fixed"), "{why}");
+    for still_open in [
+        json!([{"id": "agt_prior:1", "status": "open"}]),
+        json!([{"id": "agt_prior:1", "resolution": "not fixed yet; still open"}]),
+    ] {
+        let why = refusal(submit(still_open).await.unwrap());
+        assert!(why.contains("lists agt_prior:1 as not fixed"), "{why}");
+    }
     let confirmed = json!([{"id": "agt_prior:1", "summary": "guarded"}]);
     assert!(matches!(submit(confirmed).await.unwrap(), Ok(Reply::Ok)));
 }

@@ -1,8 +1,9 @@
 //! A first reviewer fails the change with two blockers and a delta reviewer
 //! confirms them fixed, in the shapes reviewers give: objects with `id` beside
 //! `summary` or `resolution`, with or without a structured `verdict`. Every
-//! confirmed blocker settles the gate; one left unconfirmed keeps the change
-//! from shipping, and the refusal says what the confirmation lacks.
+//! confirmed blocker settles the gate; one left unconfirmed, or listed with a
+//! note saying it is still open, keeps the change from shipping, and the
+//! refusal says what the confirmation lacks.
 
 use std::path::Path;
 
@@ -148,31 +149,50 @@ async fn a_delta_pass_confirming_blockers_as_objects_lets_the_change_ship() {
     }
 }
 
+/// The second blocker's `resolved_findings` entry, or `None` to leave it out.
+type Second = fn(&str) -> Option<Value>;
+
+/// A delta pass confirms the first blocker and not the second, which it leaves
+/// out or lists with a note saying it is still open: the change does not ship,
+/// and the refusal names the pass and what it confirmed.
 #[tokio::test]
 async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
-    let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
-    let lead = h.running().await.remove(0);
-    let workspace = h.run(&item.id).await.workspace;
-    let fixed = failed_then_fixed(&h, &lead, &workspace).await;
-    let (_, mut structured) = summaries(&fixed);
-    structured["resolved_findings"] = json!([{"id": fixed.ids[0], "summary": "null check added"}]);
-    let delta = delta_review(&h, &lead, "Reviewed the fix delta.", structured).await;
-    lead_passes(&h, &fixed, &delta).await;
-    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-        panic!("an unconfirmed blocker must keep the change from shipping")
-    };
-    let open = &fixed.ids[1];
-    assert!(
-        error.contains(&format!("Open blocking finding IDs: {open}.")),
-        "{error}"
-    );
-    let why = format!(
-        "`{open}`: reviewer {delta} passed {} (a delta from {}; its `resolved_findings` gives {}) \
-         without listing it in `resolved_findings`",
-        &fixed.shipped["commit"].as_str().unwrap()[..12],
-        &fixed.failed_head.as_str().unwrap()[..12],
-        fixed.ids[0]
-    );
-    assert!(error.contains(&why), "{error}");
+    let seconds: [(&str, Second); 3] = [
+        ("left out", |_| None),
+        ("noted open", |id| {
+            Some(json!({"id": id, "resolution": "not fixed yet; still open"}))
+        }),
+        ("partly fixed", |id| {
+            Some(json!({"id": id, "summary": "Partially fixed: one caller still deadlocks"}))
+        }),
+    ];
+    for (name, second) in seconds {
+        let h = Harness::new().await;
+        let item = adaptive_item(&h).await;
+        let lead = h.running().await.remove(0);
+        let workspace = h.run(&item.id).await.workspace;
+        let fixed = failed_then_fixed(&h, &lead, &workspace).await;
+        let open = &fixed.ids[1];
+        let (_, mut structured) = summaries(&fixed);
+        let first = json!({"id": fixed.ids[0], "summary": "null check added"});
+        structured["resolved_findings"] =
+            json!([first].into_iter().chain(second(open)).collect::<Vec<_>>());
+        let delta = delta_review(&h, &lead, "Reviewed the fix delta.", structured).await;
+        lead_passes(&h, &fixed, &delta).await;
+        let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+            panic!("{name}: an unconfirmed blocker must keep the change from shipping")
+        };
+        assert!(
+            error.contains(&format!("Open blocking finding IDs: {open}.")),
+            "{name}: {error}"
+        );
+        let why = format!(
+            "`{open}`: reviewer {delta} passed {} (a delta from {}; its `resolved_findings` \
+             gives {}) without confirming it in `resolved_findings`",
+            &fixed.shipped["commit"].as_str().unwrap()[..12],
+            &fixed.failed_head.as_str().unwrap()[..12],
+            fixed.ids[0]
+        );
+        assert!(error.contains(&why), "{name}: {error}");
+    }
 }

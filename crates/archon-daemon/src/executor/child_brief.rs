@@ -9,11 +9,15 @@ use archon_aether::wire::Command;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
+use archon_core::id::PipelineRunId;
+use archon_core::notify::NotificationKind;
+use archon_core::queue::QueueItem;
 use archon_pipeline::child_brief;
 use serde_json::Value;
 
 use super::{late_child, resume};
 use crate::context::DaemonContext;
+use crate::feed;
 
 /// Send `child`, just delegated by `parent`, its item's request, once. `Err`
 /// only while Aether does not answer or the store fails, so the event is
@@ -44,28 +48,71 @@ pub(crate) async fn brief_new_child(
         tracing::info!(%child, "child ended before its request could be sent");
         return Ok(());
     };
-    if held
-        .texts
-        .iter()
-        .any(|text| child_brief::holds_brief(text, &item.brief))
-    {
+    let Some(note) = note_for(&held, &item) else {
         tracing::info!(%child, item = %item.id, "child already holds its item's request");
         return Ok(());
-    }
-    let reviewer = held.role.eq_ignore_ascii_case(REVIEWER_ROLE);
-    let note = child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer);
+    };
     let key = format!("child-brief:{child}");
     match ctx.backend.send_note(child, &note, &key).await {
         Ok(()) => {
-            tracing::info!(%child, item = %item.id, reviewer, "child sent its item's request");
+            tracing::info!(%child, item = %item.id, "child sent its item's request");
             Ok(())
         }
         Err(error) if resume::unanswered(&error) || error.is_store() => Err(error),
-        Err(refusal) => {
-            tracing::warn!(%child, %refusal, "child's request not sent; it has most likely ended");
-            Ok(())
-        }
+        Err(refusal) => refused(ctx, child, (&item, stage.run), &refusal).await,
     }
+}
+
+/// The note `held` lacks: the request, or for a reviewer that holds it only
+/// the order to check it; `None` when it holds all it would be sent.
+fn note_for(held: &HeldChild, item: &QueueItem) -> Option<String> {
+    assert!(
+        !item.brief.trim().is_empty(),
+        "an empty request is not sent"
+    );
+    let reviewer = held.role.eq_ignore_ascii_case(REVIEWER_ROLE);
+    let holds = |test: &dyn Fn(&str) -> bool| held.texts.iter().any(|text| test(text));
+    if !holds(&|text| child_brief::holds_brief(text, &item.brief)) {
+        let note = child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer);
+        return Some(note);
+    }
+    if reviewer && !holds(&child_brief::holds_reviewer_order) {
+        return Some(child_brief::reviewer_order_note(item.id.as_str()));
+    }
+    None
+}
+
+/// A refused note: nothing more for a child that has ended, else the operator
+/// is told the live child works from its lead's brief alone.
+async fn refused(
+    ctx: &DaemonContext,
+    child: &AetherAgentId,
+    (item, run): (&QueueItem, PipelineRunId),
+    refusal: &ArchonError,
+) -> Result<(), ArchonError> {
+    assert!(
+        !resume::unanswered(refusal),
+        "an unanswered call is retried"
+    );
+    if !ctx.backend.is_live(child).await? {
+        tracing::info!(%child, %refusal, "child ended before its request was sent");
+        return Ok(());
+    }
+    let text = format!(
+        "Archon could not send {child} item {}'s original request ({refusal}); it works \
+         from its lead's brief alone",
+        item.id
+    );
+    tracing::warn!(%child, %refusal, "a live child's request was refused");
+    feed::notify(
+        ctx,
+        NotificationKind::Decision,
+        text,
+        Some(item.id.clone()),
+        Some(run),
+    )
+    .await?;
+    Ok(())
 }
 
 /// What Aether holds of a child: its role, and its instructions and its

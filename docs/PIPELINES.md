@@ -364,10 +364,12 @@ verbatim, as an Archon note the moment it sees the child created (Aether folds
 it into the child's running turn). The note puts the brief between
 `<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>` lines,
 cut at 16 KiB with a pointer to `archon queue show <item>` for the rest. It then
-lists the files and links the brief names, and tells a child with role
-`reviewer` to check each stated requirement against the change. A child whose
-objective or instructions already carry the brief is sent nothing, and the
-note's idempotency key sends it once per child. Each work stage's contract puts
+lists the files and links the brief names (bounded, with a count of any left
+out), and tells a child with role `reviewer` to check each stated requirement
+against the change. A child whose objective or instructions already carry the
+whole brief is sent nothing, except a reviewer, which still gets that order; the
+note's idempotency key sends it once per child. A live child whose note Aether
+refuses is reported to the operator as a decision. Each work stage's contract puts
 the request's explicit constraints (process, scope, "no sub-agents", file or
 tool limits) above the stage's default process.
 

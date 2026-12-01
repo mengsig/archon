@@ -1397,6 +1397,16 @@ impl FakeBackend {
     }
 
     /// The next `send_message` calls fail with these errors, in order.
+    /// `is_live` reports the delegated `agent` live, as Aether does while it works.
+    pub fn keep_live(&self, agent: &AetherAgentId) {
+        let mut state = self.state();
+        assert!(
+            state.delegated.iter().any(|d| d.agent == *agent),
+            "a delegated child"
+        );
+        state.woken.push(agent.clone());
+    }
+
     pub fn fail_next_message(&self, error: ArchonError) {
         self.state().message_failures.push_back(error);
     }

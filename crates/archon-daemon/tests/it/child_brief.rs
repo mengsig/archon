@@ -10,8 +10,10 @@ use archon_aether::AetherEvent;
 use archon_aether::events::EventKind;
 use archon_aether::fake::{self, FakeAether, Scripted};
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::error::ArchonError;
+use archon_core::notify::{FeedEntry, NotificationKind};
 use archon_daemon::pump;
-use archon_pipeline::child_brief::{BRIEF_BEGIN, BRIEF_END};
+use archon_pipeline::child_brief::{BRIEF_BEGIN, BRIEF_END, REVIEWER_ORDER};
 use common::Harness;
 use serde_json::{Value, json};
 
@@ -85,7 +87,11 @@ async fn a_new_worker_and_reviewer_get_the_verbatim_request_and_a_holder_gets_no
         .backend
         .delegate_as(&lead, common::REVIEW_MODEL, "Reviewer");
     let holder = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    let holding_reviewer = h
+        .backend
+        .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
     let summary = "Build the parser fix.".to_owned();
+    let pasted = format!("Request:\n{brief}");
     hold_children(
         &aether,
         Held::from([
@@ -99,11 +105,16 @@ async fn a_new_worker_and_reviewer_get_the_verbatim_request_and_a_holder_gets_no
             ),
             (
                 holder.to_string(),
-                ("worker", String::new(), format!("Request:\n{brief}")),
+                ("worker", String::new(), pasted.clone()),
+            ),
+            (
+                holding_reviewer.to_string(),
+                ("reviewer", String::new(), pasted),
             ),
         ]),
     );
-    for (seq, child) in [&worker, &reviewer, &holder].into_iter().enumerate() {
+    let children = [&worker, &reviewer, &holder, &holding_reviewer];
+    for (seq, child) in children.into_iter().enumerate() {
         let event = created(&lead, child, 10 + seq as u64);
         pump::handle_fleet_event(&h.ctx, &event)
             .await
@@ -113,25 +124,73 @@ async fn a_new_worker_and_reviewer_get_the_verbatim_request_and_a_holder_gets_no
             .await
             .expect("handled");
     }
-    let block = format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}", brief.trim());
+    let block = format!("{BRIEF_BEGIN}\n{brief}\n{BRIEF_END}");
     let [to_worker] = notes_to(&h, &worker)
         .try_into()
         .expect("one note to the worker");
     assert!(to_worker.contains(&block), "{to_worker}");
     assert!(to_worker.contains(item.id.as_str()), "{to_worker}");
-    assert!(!to_worker.contains("As a reviewer"), "{to_worker}");
+    assert!(!to_worker.contains(REVIEWER_ORDER), "{to_worker}");
     let [to_reviewer] = notes_to(&h, &reviewer)
         .try_into()
         .expect("one note to the reviewer");
     assert!(to_reviewer.contains(&block), "{to_reviewer}");
-    assert!(
-        to_reviewer.contains("check each requirement the request states"),
-        "{to_reviewer}"
-    );
+    assert!(to_reviewer.contains(REVIEWER_ORDER), "{to_reviewer}");
     assert!(
         notes_to(&h, &holder).is_empty(),
         "a child holding the request gets no copy"
     );
+    let [order] = notes_to(&h, &holding_reviewer)
+        .try_into()
+        .expect("one note");
+    assert!(order.contains(REVIEWER_ORDER), "{order}");
+    assert!(
+        !order.contains(BRIEF_BEGIN),
+        "the request is not sent twice: {order}"
+    );
+}
+
+#[tokio::test]
+async fn a_live_child_whose_request_is_refused_is_reported() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = h.enqueue("refused note").await;
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    let lead = stage.aether_agent.clone().expect("a lead");
+    let live = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    let ended = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    h.backend.keep_live(&live);
+    let held =
+        |child: &AetherAgentId| (child.to_string(), ("worker", String::new(), String::new()));
+    hold_children(&aether, Held::from([held(&live), held(&ended)]));
+    for (seq, child) in [&live, &ended].into_iter().enumerate() {
+        let refusal = ArchonError::Invalid("aether: payload refused".into());
+        h.backend.fail_next_message(refusal);
+        let event = created(&lead, child, 20 + seq as u64);
+        pump::handle_fleet_event(&h.ctx, &event)
+            .await
+            .expect("handled");
+    }
+    let store = h.ctx.store.lock().await;
+    let reported: Vec<String> = store
+        .feed_after(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry.entry {
+            FeedEntry::Notification(n) if n.kind == NotificationKind::Decision => Some(n.text),
+            _ => None,
+        })
+        .filter(|text| text.contains("original request"))
+        .collect();
+    let [report] = reported
+        .try_into()
+        .expect("only the live child is reported");
+    assert!(
+        report.contains(live.as_str()) && report.contains(item.id.as_str()),
+        "{report}"
+    );
+    assert!(report.contains("payload refused"), "{report}");
 }
 
 #[tokio::test]

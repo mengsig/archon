@@ -3117,7 +3117,7 @@ async fn a_reviewer_still_running_keeps_earlier_ones_from_anchoring() {
 /// is blocking or a follow-up.
 fn fail_on(built: &StageOutcome, blocking: bool) -> serde_json::Value {
     let mut fail = verdict_on(built, "fail");
-    fail["findings"] = serde_json::json!([{"title": "drops the tail", "blocking": blocking}]);
+    fail["findings"] = serde_json::json!([{"title": "drops the tail", "blocking": blocking, "evidence": "a failing test"}]);
     fail
 }
 
@@ -4013,6 +4013,7 @@ fn round_fail(n: usize) -> serde_json::Value {
         "severity": "high",
         "title": format!("finding {n}"),
         "failure_scenario": format!("input {n} panics"),
+        "evidence": "a failing test",
     });
     serde_json::json!({
         "verdict": "fail",

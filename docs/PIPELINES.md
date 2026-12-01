@@ -1476,7 +1476,17 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   fail whose blockers are all new, none a test gap and
   none with a `failure_scenario` (the input and the wrong result or
   crash) is refused and counts for no round; one blocker that stands
-  keeps the whole fail. A reviewer whose tools cannot run returns
+  keeps the whole fail. In every round a blocking finding cites what it
+  rests on: `citation`, a verbatim quote of the request or a spec or doc
+  line with its path, or for a crash, failing test, data loss or security
+  hole `evidence`, a test name, command output or code line. A fail with an
+  uncited blocker is refused as malformed and counts for no round. The lead
+  rereads the cited text before fixing; a finding the request or spec
+  refutes it disputes, quoting that text, instead of changing code, and the
+  next reviewer upholds it with a citation or withdraws it with
+  `"status": "withdrawn"` in `resolved_findings`. Delta reviewers get the
+  request verbatim and each cited text, and check that no fix changed other
+  requested or documented behaviour. A reviewer whose tools cannot run returns
   `"verdict": "unable"` with a `reason`: no verdict and no round, as is a
   reviewer whose task failed. Its lead replaces it once, on another reviewer
   model its contract names. If that fails too, or more than eight

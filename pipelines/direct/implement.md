@@ -34,6 +34,8 @@ Attempt {{attempt}}: build on what the branch already holds.
    Apply your contract's command bounds, its blocking class and its
    one-reviewer re-review of only the fix; if no reviewer read the whole
    change, that review reads it from the merge base. Run any missing review.
+   Dispute, as your contract says, a blocker the text it cites refutes; give
+   the re-reviewer the brief verbatim.
 
 Finish with `complete_task`: the `structured` data your contract requires,
 `pr.summary` and `evidence` included, and a summary of a few lines: what changed, the checks and their results,

@@ -42,8 +42,8 @@ async fn says_fixed(
 /// A whole read failing `head` with two blockers; its reviewer and their IDs.
 async fn two_blockers(h: &Harness, lead: &StageRun, head: &Value) -> (AetherAgentId, [String; 2]) {
     let findings = json!([
-        {"title": "missing null check", "blocking": true},
-        {"title": "lock held across await", "blocking": true}
+        {"title": "missing null check", "blocking": true, "evidence": "a failing test"},
+        {"title": "lock held across await", "blocking": true, "evidence": "a failing test"}
     ]);
     let event = fail(h, lead, head, None, findings);
     handle(h, &event).await;
@@ -182,7 +182,7 @@ async fn a_re_review_held_behind_an_unreadable_one_is_read_by_its_recovered_ids(
     for passes in [true, false] {
         let (h, _, lead, workspace) = led().await;
         let first = change(&workspace);
-        let blocker = json!([{"title": "missing null check", "blocking": true}]);
+        let blocker = json!([{"title": "missing null check", "blocking": true, "evidence": "a failing test"}]);
         let earlier = fail(&h, &lead, &first["commit"], None, blocker);
         let earlier_agent = earlier.agent.clone().unwrap();
         h.backend.unsettle_delegated(&earlier_agent);
@@ -210,7 +210,7 @@ fn failed_read(first: &Value) -> StageOutcome {
     StageOutcome::Completed {
         summary: "reviewed".into(),
         structured: Some(json!({"verdict": "fail", "head": first["commit"],
-            "findings": [{"title": "missing null check", "blocking": true}]})),
+            "findings": [{"title": "missing null check", "blocking": true, "evidence": "a failing test"}]})),
     }
 }
 
@@ -223,7 +223,7 @@ fn re_review(
     earlier: &AetherAgentId,
     passes: bool,
 ) -> (AetherEvent, StageOutcome) {
-    let gap = json!({"title": "no test for it", "blocking": true, "category": "test-gap"});
+    let gap = json!({"title": "no test for it", "blocking": true, "category": "test-gap", "evidence": "a failing test"});
     let verdict = json!({
         "verdict": if passes { "pass" } else { "fail" },
         "head": head["commit"], "base": base["commit"],

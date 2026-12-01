@@ -34,8 +34,9 @@ const RECORD_PRECHECK_BUDGET: usize = 425;
 /// before it capped the reviewers a lead delegates at those its review names,
 /// 2,300 before the cap's 30-minute end sat beside the delta-reviewer rule,
 /// 2,400 before later rounds' blockers named a failure and the last pass read the final head,
-/// 2,650 before a reviewer that could not run said `unable` and a later blocker its scenario.
-const REVIEW_HOLDER_BUDGET: usize = 2_850;
+/// 2,650 before a reviewer that could not run said `unable` and a later blocker its scenario,
+/// 2,850 before blockers cited the request and leads disputed the ones it refutes.
+const REVIEW_HOLDER_BUDGET: usize = 3_050;
 /// What a work stage of a team pipeline adds: committing where the roles fork.
 const RUN_TREE_BUDGET: usize = 550;
 /// What judging the change's risk adds: the rubric, to the record stage and
@@ -55,8 +56,9 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// 159,400 before the run-node rule, 162,100 before the cap's 30-minute end sat
 /// beside the delta-reviewer rule, 162,500 before the record correction cap, 162,700
 /// before later rounds' blockers named a failure and the last pass read the final head,
-/// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal.
-const TOTAL_BUDGET: usize = 164_500;
+/// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal,
+/// 164,500 before cited blockers and disputed findings.
+const TOTAL_BUDGET: usize = 164_900;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {
@@ -204,8 +206,9 @@ fn direct_is_the_cheapest_shipping_pipeline() {
     // before it said to run the full check in the foreground, 1,800 before it
     // asked for before and after evidence, 2,000 before it named the
     // re-queue hint for risky work, 2,100 before it deferred to fast checks,
-    // 2,150 before the confirming review read the whole change when none had.
-    assert!(direct.prompt <= 2_250, "prompt is {} B", direct.prompt);
+    // 2,150 before the confirming review read the whole change when none had,
+    // 2,250 before it disputed blockers their cited text refutes.
+    assert!(direct.prompt <= 2_400, "prompt is {} B", direct.prompt);
     let fixed = |pipeline: &str| -> usize {
         let stages = costs.iter().filter(|c| c.pipeline == pipeline);
         stages.map(|c| c.contract + c.delegation + c.prompt).sum()

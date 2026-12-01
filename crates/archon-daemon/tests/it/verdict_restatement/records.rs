@@ -2,6 +2,7 @@ use archon_core::error::ArchonError;
 use archon_core::protocol::Reply;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{RecordRepair, RunState, StageOutcome, StageRun};
+use archon_pipeline::review::UNCITED_BLOCKER_REFUSAL;
 use serde_json::{Value, json};
 
 use super::{call, forwarded_reply, only_running, settle};
@@ -174,7 +175,7 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let mut proposed = change(&h.run(&item.id).await.workspace);
     let mut verdict = json!({
         "verdict": "pass", "head": proposed["commit"],
-        "findings": [{"title": "Check a boundary case in follow-up", "blocking": true}]
+        "findings": [{"title": "Check a boundary case in follow-up", "blocking": true, "evidence": "a failing test"}]
     });
     let submit = |verdict| {
         let request = call(Some(&reviewer), "Reviewed.", verdict, false);
@@ -250,15 +251,57 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
             .unwrap(),
     );
     assert!(
-        why.contains("agt_prior:1 (`\"fixed\"`) is not `\"resolved\"` or `\"open\"`"),
+        why.contains(
+            "agt_prior:1 (`\"fixed\"`) is not `\"resolved\"`, `\"withdrawn\"` or `\"open\"`"
+        ),
         "{why}"
     );
     for readable in [
         json!([{"id": "agt_prior:1", "summary": "guarded"}]),
         json!([{"id": "agt_prior:1", "status": "resolved", "note": "not fixed"}]),
         json!([{"id": "agt_prior:1", "status": "open"}]),
+        json!([{"id": "agt_prior:1", "status": "withdrawn"}]),
     ] {
         assert!(matches!(submit(readable).await.unwrap(), Ok(Reply::Ok)));
+    }
+}
+
+/// A reviewer's precheck refuses a blocking finding that cites neither the request nor
+/// evidence, so it restates it before completing; a cited or evidenced one is accepted.
+#[tokio::test]
+async fn a_reviewer_restates_an_uncited_blocker_before_completing() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
+        .unwrap();
+    let proposed = change(&h.run(&item.id).await.workspace);
+    let submit = |finding: Value| {
+        let verdict = json!({"verdict": "fail", "head": proposed["commit"], "findings": [finding]});
+        let request = call(Some(&reviewer), "Reviewed.", verdict, false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            forwarded_reply(&h, &reviewer, request),
+        )
+    };
+    let opinion = json!({"title": "should answer 404", "blocking": true,
+        "failure_scenario": "GET /x answers 400"});
+    let why = refusal(submit(opinion).await.unwrap());
+    assert!(why.starts_with(UNCITED_BLOCKER_REFUSAL), "{why}");
+    assert!(why.contains("should answer 404"), "{why}");
+    for grounded in [
+        json!({"title": "should answer 404", "blocking": true,
+            "citation": "docs/api.md:12: \"an unknown id answers 404\""}),
+        json!({"title": "empty input panics", "blocking": true,
+            "evidence": "test parse_empty panicked: index out of bounds"}),
+    ] {
+        assert!(matches!(submit(grounded).await.unwrap(), Ok(Reply::Ok)));
     }
 }
 
@@ -413,7 +456,7 @@ async fn handoff_cannot_use_a_failed_review() {
         .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
     let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reviewer))).await;
     let mut fail = verdict_on(&built, "fail");
-    fail["findings"] = json!([{"title": "the change drops valid input", "blocking": true}]);
+    fail["findings"] = json!([{"title": "the change drops valid input", "blocking": true, "evidence": "a failing test"}]);
     h.backend.complete_delegated(&reviewer, fail);
     assert_handoff_stops(&h, &item, "BLOCKED: the review record was refused").await;
 }

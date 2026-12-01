@@ -1,7 +1,8 @@
 //! The finding IDs a reviewer confirms fixed in `resolved_findings`. An entry
 //! is the ID string, or an object with that `id` and an optional `status`:
-//! absent or `"resolved"` confirms the finding, `"open"` does not. Any other
-//! field is a note the gate never reads. An ID the same review lists again in
+//! absent or `"resolved"` confirms the finding, `"withdrawn"` settles a finding
+//! the lead disputed and the reviewer no longer upholds, `"open"` does neither. Any
+//! other field is a note the gate never reads. An ID the same review lists again in
 //! `findings`, or gives `"open"` or an unknown status in any entry, stays open.
 
 use serde_json::Value;
@@ -13,17 +14,19 @@ const SHOWN_ENTRIES: usize = 3;
 
 /// The `status` that confirms an entry's finding fixed; omitting it does too.
 const RESOLVED: &str = "resolved";
+/// The `status` that settles a disputed finding its reviewer cannot uphold with a citation.
+const WITHDRAWN: &str = "withdrawn";
 /// The `status` that withholds confirmation: the finding is not fixed.
 const OPEN: &str = "open";
 
 /// What one `resolved_findings` entry says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry<'a> {
-    /// It confirms the finding with this ID fixed.
+    /// It confirms the finding with this ID fixed, or withdraws it.
     Confirmed(&'a str),
     /// An object naming this ID with `"status": "open"`.
     Open(&'a str),
-    /// An object naming this ID whose `status` is neither [`RESOLVED`] nor [`OPEN`].
+    /// An object naming this ID whose `status` is not [`RESOLVED`], [`WITHDRAWN`] or [`OPEN`].
     UnknownStatus(&'a str, &'a Value),
     /// No finding ID Archon can read.
     Unread,
@@ -104,9 +107,10 @@ pub(super) fn unread(structured: &Value) -> Option<String> {
         .collect();
     (!unknown.is_empty()).then(|| {
         format!(
-            "the `status` of `resolved_findings` entries {} is not `\"{RESOLVED}\"` or \
-             `\"{OPEN}\"`: omit it or give `\"{RESOLVED}\"` for a finding you confirm fixed, \
-             and list a finding still open in `findings` with its `id`",
+            "the `status` of `resolved_findings` entries {} is not `\"{RESOLVED}\"`, \
+             `\"{WITHDRAWN}\"` or `\"{OPEN}\"`: omit it or give `\"{RESOLVED}\"` for a finding you \
+             confirm fixed, `\"{WITHDRAWN}\"` for a disputed finding you do not uphold, and list a \
+             finding still open in `findings` with its `id`",
             unknown.join(", ")
         )
     })
@@ -121,7 +125,9 @@ fn entry(value: &Value) -> Entry<'_> {
     };
     match value.get("status") {
         None => Entry::Confirmed(id),
-        Some(Value::String(status)) if status == RESOLVED => Entry::Confirmed(id),
+        Some(Value::String(status)) if status == RESOLVED || status == WITHDRAWN => {
+            Entry::Confirmed(id)
+        }
         Some(Value::String(status)) if status == OPEN => Entry::Open(id),
         Some(status) => Entry::UnknownStatus(id, status),
     }
@@ -152,6 +158,17 @@ mod tests {
             assert_eq!(ids(shape.clone()), [ONE, TWO], "{shape}");
             assert_eq!(unread(&json!({"resolved_findings": shape})), None);
         }
+    }
+
+    /// A disputed finding the reviewer withdraws settles as a fixed one does, unless held open.
+    #[test]
+    fn a_withdrawn_finding_settles_unless_another_entry_holds_it_open() {
+        let withdrawn =
+            json!([{"id": ONE, "status": "withdrawn", "why": "the brief asks for it"}, TWO]);
+        assert_eq!(ids(withdrawn.clone()), [ONE, TWO]);
+        assert_eq!(unread(&json!({"resolved_findings": withdrawn})), None);
+        let held = json!([{"id": ONE, "status": "withdrawn"}, {"id": ONE, "status": "open"}]);
+        assert!(ids(held).is_empty(), "an open entry still holds it open");
     }
 
     #[test]

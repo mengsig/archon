@@ -3,6 +3,8 @@
 //! order to check each requirement. A lead's own brief to a child is its
 //! paraphrase; requirements it drops would otherwise reach no child at all.
 
+use std::collections::HashSet;
+
 /// Most bytes of the request a note carries; the rest is named, not sent.
 pub const CHILD_BRIEF_LIMIT: usize = 16 * 1024;
 
@@ -114,34 +116,41 @@ fn documents_section(brief: &str, whole: &str) -> String {
 
 /// The files and links `brief` names, in order, once each: a URL, a path with a
 /// document's extension, a well-known file name, or a path in a code span.
-pub fn named_documents(brief: &str) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
+pub fn named_documents(brief: &str) -> Vec<&str> {
+    let mut found: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut consider = |token, code| {
+        if let Some(document) = as_document(token, code)
+            && seen.insert(document)
+        {
+            found.push(document);
+        }
+    };
     let separators = |c: char| c.is_whitespace() || "()[]<>\"',|".contains(c);
     // Between backticks are the odd segments: code spans, whole paths in them.
     for (at, segment) in brief.split('`').enumerate() {
         let code = at % 2 == 1 && !segment.contains(char::is_whitespace);
-        let tokens: Vec<&str> = match code {
-            true => vec![segment],
-            false => segment.split(separators).collect(),
-        };
-        for document in tokens.into_iter().filter_map(|t| as_document(t, code)) {
-            if !found.contains(&document) {
-                found.push(document);
-            }
+        if code {
+            consider(segment, true);
+            continue;
         }
+        segment
+            .split(separators)
+            .for_each(|token| consider(token, false));
     }
-    debug_assert!(found.iter().all(|d| !d.is_empty()));
+    debug_assert_eq!(found.len(), seen.len(), "each document once");
+    assert!(found.iter().all(|d| !d.is_empty()));
     found
 }
 
 /// `token` as a document: trimmed of punctuation and of a `:line` suffix. A
 /// `code` span's path needs no extension: prose like "and/or" is not one.
-fn as_document(token: &str, code: bool) -> Option<String> {
+fn as_document(token: &str, code: bool) -> Option<&str> {
     let token = token
         .trim_start_matches('*')
         .trim_end_matches(['.', ':', ';', '!', '?', '*']);
     if token.starts_with("https://") || token.starts_with("http://") {
-        return (token.len() > "https://".len()).then(|| token.to_owned());
+        return (token.len() > "https://".len()).then_some(token);
     }
     let path = strip_line_suffix(token);
     if path.contains("://") || path.is_empty() {
@@ -159,7 +168,7 @@ fn as_document(token: &str, code: bool) -> Option<String> {
         None => EXTENSIONLESS_DOCUMENTS.contains(&name),
     };
     let code_path = code && path.contains('/') && path.chars().all(is_path_char);
-    (documented || code_path).then(|| path.to_owned())
+    (documented || code_path).then_some(path)
 }
 
 fn is_path_char(c: char) -> bool {
@@ -278,6 +287,26 @@ mod tests {
         assert!(
             note.contains(REVIEWER_ORDER),
             "the order survives the bound"
+        );
+    }
+
+    #[test]
+    fn a_request_naming_many_distinct_documents_is_scanned_in_linear_time() {
+        // Quadratic deduplication would take billions of comparisons here.
+        let brief: String = (0..60_000).map(|n| format!("d/{n}.md d/{n}.md ")).collect();
+        let named = named_documents(&brief);
+        assert_eq!(named.len(), 60_000, "each distinct path once");
+        assert_eq!(
+            (named[0], named[59_999]),
+            ("d/0.md", "d/59999.md"),
+            "in order"
+        );
+        let note = child_brief_note("qi_many", &brief, false);
+        assert!(note.len() <= CHILD_NOTE_LIMIT);
+        let listed = note.matches("\n- `d/").count();
+        assert!(
+            note.contains(&format!("{} more it names", 60_000 - listed)),
+            "{listed}"
         );
     }
 

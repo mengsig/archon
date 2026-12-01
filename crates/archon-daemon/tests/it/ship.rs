@@ -1218,7 +1218,7 @@ async fn a_review_of_another_tree_than_the_ship_record_fails_the_item() {
     h.settle_running(|_| recorded.clone()).await;
     h.dispatch().await;
     in_repair_turn(&h, &item, "the ship record names").await;
-    // The repair attempt counts only reviewers it delegated itself.
+    // The first attempt's review still counts for the repair, and still read another tree.
     h.settle_running(|_| recorded.clone()).await;
     h.dispatch().await;
 
@@ -1227,7 +1227,7 @@ async fn a_review_of_another_tree_than_the_ship_record_fails_the_item() {
         error.contains("the review this pipeline declares is not on record"),
         "{error}"
     );
-    assert!(error.contains("no review ran"), "{error}");
+    assert!(error.contains("the ship record names tree"), "{error}");
     assert!(gh.calls().is_empty(), "nothing is delivered");
     assert_eq!(pushed(&origin_of(&h), &run.branch), None);
 }

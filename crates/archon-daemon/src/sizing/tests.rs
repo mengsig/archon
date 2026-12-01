@@ -168,6 +168,7 @@ fn spawn_of(model: &str, effort: Effort) -> SpawnPlan {
         workspace: archon_core::catalog::WorkspaceMode::Worktree,
         team: None,
         keep: false,
+        outlives_task: false,
         resume: None,
         reviewers: None,
         workers: None,

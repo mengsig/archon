@@ -102,6 +102,14 @@ pub(crate) struct StoredSpawn {
     /// The agent was told its stage deadline nears; it is told once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deadline_warned: bool,
+    /// The wake resumes, still live, a lead that ended its task without its
+    /// stage result: it is the slot's one warm resume, and spends no retry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub premature_resume: bool,
+    /// `request.keep` only so an early end can be resumed warm
+    /// (`SpawnPlan::outlives_task`): otherwise the agent ends with its attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outlives_task: bool,
     /// The effort rule `request.instructions` were rendered with, decided as
     /// the spawn was reserved. `None` on a spawn stored by 1.6.3, which its
     /// instructions tell instead.
@@ -126,6 +134,16 @@ pub(crate) struct StoredSpawn {
 }
 
 impl StoredSpawn {
+    /// Whether its agent is kept past its attempt for a later one (§6.7); one
+    /// that only [`Self::outlives_task`] for a warm resume is not.
+    pub(crate) fn keeps_agent(&self) -> bool {
+        assert!(
+            !self.outlives_task || self.request.keep,
+            "an agent outlives its task only as Aether keeps it"
+        );
+        self.request.keep && !self.outlives_task
+    }
+
     /// The effort rule `request` was rendered with; `None` when nothing
     /// recorded tells, which the watchdog reads as permissive. Only the
     /// [`issuing_spawn`] of an agent tells the rule that agent holds.
@@ -273,6 +291,8 @@ pub(super) struct Retry {
     pub extension: Option<chrono::Duration>,
     /// It replaces a failure on its engine's login (`StoredSpawn::login_wake`).
     pub engine_login: bool,
+    /// It resumes a live lead that ended early (`StoredSpawn::premature_resume`).
+    pub premature: bool,
 }
 
 /// Move the deadline in stage run `id`'s stored request to `until`, as
@@ -1160,6 +1180,8 @@ fn reserve_one(
         not_before: None,
         deadline_wake: false,
         deadline_warned: false,
+        premature_resume: false,
+        outlives_task: plan.outlives_task,
         effort_contract: Some(effort),
         issued_reviewers: plan.reviewers.clone(),
         wake_retune,
@@ -1209,9 +1231,15 @@ fn bind_takeover(
         );
         spawn.request.deadline = Some(deadline::bounded(now + extension, spawn.item_deadline));
     }
+    let premature = retry.as_ref().is_some_and(|r| r.premature);
     let wake = retry.and_then(|r| r.wake);
-    let woken = wake.is_some();
-    assert!(woken || extension.is_none(), "only a wake is extended");
+    assert!(!premature || wake.is_some(), "a warm resume keeps its lead");
+    // A lead that ended early is live and parked: it is told to go on, not woken.
+    let woken = wake.is_some() && !premature;
+    assert!(
+        wake.is_some() || extension.is_none(),
+        "only a wake is extended"
+    );
     let (resume, replaces) = match wake {
         Some(kept) => {
             let woken = resume::wake_in(resume, replaces, kept);
@@ -1225,6 +1253,7 @@ fn bind_takeover(
     spawn.resume = resume;
     spawn.replaces = replaces;
     spawn.woken = woken;
+    spawn.premature_resume = premature;
     spawn.login_wake = retry_login;
     spawn.not_before = not_before;
     spawn.deadline_wake = extension.is_some();
@@ -1385,7 +1414,7 @@ fn build_request(
         attach_run: run.aether_run.clone(),
         parent: None,
         network: None,
-        keep: plan.keep,
+        keep: plan.keep || plan.outlives_task,
         delegation_policy: workers.map(|narrowed| narrowed.policy.clone()),
     }
 }
@@ -1767,6 +1796,9 @@ pub(super) enum Issued {
     /// The kept agent cannot go on, and a fresh one runs another model: a
     /// replacement attempt is reserved for it instead.
     Rerouted,
+    /// The lead that ended early cannot be told to go on: its early end
+    /// settles as sent, so the record repair follows with a fresh agent.
+    NotResumed,
 }
 
 /// Resume the slot's kept agent when there is one and it takes the message;
@@ -1816,6 +1848,9 @@ async fn resume_or_spawn(
         let retune = spawn.wake_retune.clone().filter(|_| spawn.woken);
         if resume::hand_over(ctx, stage, &kept, (&spawn.request, retune)).await? {
             return Ok(Issued::Resumed(kept.agent));
+        }
+        if spawn.premature_resume {
+            return Ok(Issued::NotResumed);
         }
         if spawn.deadline_wake {
             return Ok(Issued::NotWoken);
@@ -2328,6 +2363,10 @@ async fn record(
                 settle::ModelRefusal::Frozen(reason.to_owned()),
             )
             .await;
+        }
+        Ok(Issued::NotResumed) => {
+            table.spawn_errors.remove(&stage.id);
+            return settle::settle_unresumed(ctx, table, &stage.id).await;
         }
         Ok(Issued::NotWoken) => {
             table.spawn_errors.remove(&stage.id);

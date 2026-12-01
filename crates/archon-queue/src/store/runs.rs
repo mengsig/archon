@@ -540,14 +540,14 @@ fn write_stage(conn: &Connection, stage: &StageRun, holds_agent: bool) -> Result
 }
 
 /// Whether `later` takes the agent of `earlier`, an attempt that failed for
-/// infrastructure, as the replacement that woke the agent in place (§6.3).
+/// infrastructure or ended early, as the replacement that resumed the agent in place (§6.3).
 fn woken_from(earlier: &StageRun, later: &StageRun) -> bool {
     earlier.run == later.run
         && earlier.stage_id == later.stage_id
         && earlier.fan_index == later.fan_index
         && earlier.attempt == later.attempt
         && earlier.state.is_terminal()
-        && earlier.infrastructure_failure
+        && (earlier.infrastructure_failure || earlier.ended_early())
         && earlier.started_at < later.started_at
 }
 

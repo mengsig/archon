@@ -44,6 +44,7 @@ pub(crate) mod onto;
 pub(crate) mod operator_merge;
 mod pages;
 pub(crate) mod plan_view;
+mod premature;
 mod proposal;
 pub mod pull_requests;
 pub mod quota_wait;

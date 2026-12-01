@@ -9,7 +9,7 @@ const SESSION: &str = "ds_01M621D9ZBJPTMDTV26KKQNBE1";
 
 #[test]
 fn the_version_and_feature_are_26() {
-    assert_eq!(PROTOCOL_VERSION, 26);
+    const { assert!(PROTOCOL_VERSION >= 26, "27 added the item deadline on top") };
     assert_eq!(MIN_WEB_PROTOCOL_VERSION, 23);
     assert!(feature::ALL.contains(&feature::DESIGN_ITERATIONS));
     let both = [feature::DESIGN_SESSIONS, feature::DESIGN_ITERATIONS];
@@ -93,4 +93,20 @@ fn a_finish_card_and_note_view_of_an_older_daemon_still_read() {
     };
     let value = serde_json::to_value(&with).unwrap();
     assert_eq!(value["history"][0]["note"], "D1");
+}
+
+#[test]
+fn restart_control_is_a_protocol_27_feature_beside_update_handover() {
+    assert!(feature::ALL.contains(&feature::RESTART_CONTROL));
+    let served = [feature::UPDATE_HANDOVER, feature::RESTART_CONTROL];
+    let at = |version| {
+        negotiate(ClientKind::ArchonWeb, version, "web", &served)
+            .unwrap()
+            .features
+    };
+    assert_eq!(at(PROTOCOL_VERSION), served.map(str::to_owned));
+    assert!(
+        at(26).is_empty(),
+        "a protocol 26 client is never offered either"
+    );
 }

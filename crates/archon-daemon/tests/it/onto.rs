@@ -163,6 +163,7 @@ fn request(title: &str, onto: Option<OntoTarget>, depends_on: &[&QueueItem]) -> 
         intent: None,
         onto,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(PIPELINE.into()),
         title: title.into(),
@@ -450,6 +451,97 @@ async fn an_onto_items_worktree_starts_from_the_frozen_head_and_its_agents_are_t
     assert!(told.contains(&head), "{told}");
 }
 
+/// `origin`'s `main` gains a commit the harness repository never fetched, and
+/// `feature` is one commit on top of it; returns that base and the head.
+fn feature_past_a_moved_base(h: &Harness) -> (String, String) {
+    let clone = h.dir.path().join("upstream");
+    git(&clone, &["checkout", "--quiet", "--detach", "origin/main"]);
+    std::fs::write(clone.join("landed.txt"), "landed\n").unwrap();
+    git(&clone, &["add", "landed.txt"]);
+    git(&clone, &["commit", "--quiet", "-m", "Landed upstream"]);
+    git(&clone, &["push", "--quiet", "origin", "HEAD:main"]);
+    let base = git(&clone, &["rev-parse", "HEAD"]);
+    std::fs::write(clone.join("readme.txt"), "one line\n").unwrap();
+    git(&clone, &["add", "readme.txt"]);
+    git(&clone, &["commit", "--quiet", "-m", "One line"]);
+    git(
+        &clone,
+        &["push", "--quiet", "--force", "origin", "HEAD:feature"],
+    );
+    (base, git(&clone, &["rev-parse", "HEAD"]))
+}
+
+/// Queue `pipeline` onto #100, shown at `head`, and dispatch it.
+async fn dispatch_onto(h: &Harness, gh: &Gh, pipeline: &str, head: &str) -> QueueItem {
+    gh.show(100, head, json!({}));
+    let mut asked = request("onto 100", Some(OntoTarget::Pr(100)), &[]);
+    asked.pipeline = Some(pipeline.into());
+    asked.model_plan = ModelPlan::default().into();
+    let Reply::Item(item) = h.cli(Request::Enqueue(asked)).await.unwrap() else {
+        panic!("enqueue replied no item");
+    };
+    h.dispatch().await;
+    item
+}
+
+#[tokio::test]
+async fn an_onto_change_starts_at_the_fetched_base_when_the_local_base_refs_are_behind() {
+    for pipeline in ["review", "direct"] {
+        let (h, gh, _) = setup().await;
+        let stale = git(&h.repo, &["rev-parse", "main"]);
+        let (base, head) = feature_past_a_moved_base(&h);
+        assert_eq!(git(&h.repo, &["rev-parse", "origin/main"]), stale);
+
+        dispatch_onto(&h, &gh, pipeline, &head).await;
+
+        let prompt = h.backend.requests().remove(0).objective;
+        assert!(
+            prompt.contains(&format!("`{base}`")),
+            "{pipeline}: {prompt}"
+        );
+        assert!(!prompt.contains(&stale), "{pipeline}: {prompt}");
+        assert_eq!(git(&h.repo, &["rev-parse", "origin/main"]), base);
+        assert_eq!(git(&h.repo, &["rev-parse", "main"]), stale, "left alone");
+    }
+}
+
+#[tokio::test]
+async fn an_onto_review_ignores_a_local_base_that_already_holds_the_head() {
+    let (h, gh, _) = setup().await;
+    let (base, head) = feature_past_a_moved_base(&h);
+    // The operator merged the pull request locally and has not pushed it.
+    git(&h.repo, &["fetch", "--quiet", "origin", "feature"]);
+    git(&h.repo, &["merge", "--quiet", "--ff-only", &head]);
+
+    dispatch_onto(&h, &gh, "review", &head).await;
+
+    let prompt = h.backend.requests().remove(0).objective;
+    let starts = prompt.split("where the change starts (`").nth(1);
+    let starts = starts.and_then(|rest| rest.split('`').next());
+    assert_eq!(starts, Some(base.as_str()), "{prompt}");
+}
+
+#[tokio::test]
+async fn an_onto_item_whose_base_cannot_be_fetched_fails_instead_of_using_a_stale_ref() {
+    let (h, gh, head) = setup().await;
+    git(&origin_of(&h), &["update-ref", "-d", "refs/heads/main"]);
+
+    let item = dispatch_onto(&h, &gh, "review", &head).await;
+
+    let state = h.item(&item.id).await.state;
+    let QueueState::Failed { error, .. } = &state else {
+        panic!("expected a failed item, got {state:?}");
+    };
+    assert!(error.contains("the base `main`"), "{error}");
+    assert!(error.contains("`origin` has no branch `main`"), "{error}");
+    assert!(h.backend.requests().is_empty(), "no stage ran");
+
+    git(&h.repo, &["push", "--quiet", "origin", "main"]);
+    retry(&h, &item).await;
+    h.dispatch().await;
+    assert_eq!(h.backend.requests().len(), 1, "it starts once fetchable");
+}
+
 /// An item onto #100 through `direct`, dispatched, whose one stage commits a
 /// change; returns the item and that change's commit once delivery ran.
 async fn delivered_onto(h: &Harness, before_settle: impl FnOnce()) -> (QueueItem, String) {
@@ -624,7 +716,8 @@ async fn a_reviewer_reading_from_the_frozen_head_read_the_whole_onto_change() {
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }
 
-/// A reviewer who read only from a commit after the frozen head still needs an anchor.
+/// A reviewer who read only from a commit after the frozen head still needs an anchor:
+/// the stage owes one whole-change read.
 #[tokio::test]
 async fn a_reviewer_reading_from_after_the_frozen_head_still_needs_an_anchor() {
     let (h, gh, head) = setup().await;
@@ -649,9 +742,7 @@ async fn a_reviewer_reading_from_after_the_frozen_head_still_needs_an_anchor() {
     h.settle_running(|_| built.clone()).await;
     h.dispatch().await;
 
-    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-        panic!("the review is refused: {:?}", h.state(&item.id).await);
-    };
+    let error = crate::review_final_read::owed_final_read(&h, &item.id).await;
     assert!(error.contains("read only from"), "{error}");
 }
 

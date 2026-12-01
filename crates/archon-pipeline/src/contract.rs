@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use archon_core::catalog::{Gate, StageKind, WorkspaceMode};
+use archon_core::deadline;
 use archon_core::model::{EFFORT_RUBRIC, Effort, EffortContract, ModelChoice, ModelRef};
 use archon_core::policy::ModelPolicy;
 use archon_core::run::StageOutcome;
@@ -79,7 +80,7 @@ pub fn instructions(
     if holds_verdict(stage, owed) {
         out.push_str(SUBMIT_VERDICT_RULE);
         if owed.requires_records() {
-            out.push_str("- Fix and resubmit any refused record. If asked to restate, keep `restating: true` on the corrected submission.\n");
+            out.push_str("- Check your records with it too. Fix and resubmit any refused record (a malformed one gets 2 corrections per head). If asked to restate, keep `restating: true` on the corrected submission.\n");
         }
     } else if owed.requires_records() {
         out.push_str(SUBMIT_RECORDS_RULE);
@@ -110,30 +111,71 @@ pub fn instructions(
     out
 }
 
-/// The section naming when Archon stops a stage of `kind` in `mode`: `minutes`
-/// after its start, at `deadline`. Only a stage that may commit hears of
-/// committing, and only if its task has it commit: some work stages do not.
-pub fn deadline_rule(
-    kind: StageKind,
-    mode: WorkspaceMode,
-    minutes: u32,
-    deadline: archon_core::Timestamp,
-) -> String {
-    assert!(minutes >= 1, "validated stages have a timeout");
+/// The section naming when Archon stops a stage of `kind` in `mode`: its
+/// effective `window`, the earlier of its own and the item's deadline, and
+/// the reserve kept for verification and hand-off ([`deadline::reserve_minutes`]).
+/// Only a stage that may commit hears of committing, and only if its task has it commit.
+pub fn deadline_rule(kind: StageKind, mode: WorkspaceMode, window: deadline::Effective) -> String {
+    assert!(window.minutes >= 1, "validated stages have a timeout");
     let commits =
         mode == WorkspaceMode::Worktree && matches!(kind, StageKind::Work | StageKind::Team);
-    let pace = match commits {
-        true => {
+    render_deadline(commits, window)
+}
+
+/// Contract `instructions` with its deadline section restated for `window`,
+/// as when an engine hold moves an unissued stage's deadline; `None` without one.
+pub fn restate_deadline(instructions: &str, window: deadline::Effective) -> Option<String> {
+    let start = instructions.find(DEADLINE_HEADING)?;
+    let stops = start + instructions[start..].find(STOPS_RULE)?;
+    let mut end = stops + 1 + instructions[stops + 1..].find('\n')? + 1;
+    // A contract stored before the reserve was stated has only the first line.
+    if instructions[end..].starts_with(&RESERVE_RULE[1..]) {
+        end += instructions[end..].find('\n')? + 1;
+    }
+    let commits = instructions[start..end].contains(COMMIT_HAND_OFF);
+    let restated = format!(
+        "{}{}{}",
+        &instructions[..start],
+        render_deadline(commits, window),
+        &instructions[end..]
+    );
+    assert_eq!(
+        restated.matches(DEADLINE_HEADING).count(),
+        instructions.matches(DEADLINE_HEADING).count(),
+        "one deadline section replaced by one"
+    );
+    Some(restated)
+}
+
+fn render_deadline(commits: bool, window: deadline::Effective) -> String {
+    let minutes = window.minutes;
+    assert!(minutes >= 1, "a window has at least a minute");
+    let (pace, hand_off) = match commits {
+        true => (
             "If your task has you commit, commit each working step as you go, so a \
-             retry builds on it. Finish"
-        }
-        false => "Finish",
+             retry builds on it. Finish",
+            COMMIT_HAND_OFF,
+        ),
+        false => ("Finish", "report"),
     };
+    let why = match window.binds {
+        deadline::Binds::Stage => "",
+        deadline::Binds::Item => {
+            " This is the item's own deadline, set by whoever queued it and earlier than \
+             your stage's window: it is never extended, so plan for it, not for the stage's."
+        }
+    };
+    let reserve = deadline::reserve_minutes(minutes);
     let rule = format!(
         "\n## Deadline\n\n\
          - Archon stops you and every agent you delegated to at {at}, {minutes} minutes \
-         after your start, and the stage fails. {pace} with time to spare.\n",
-        at = deadline.format("%Y-%m-%d %H:%M UTC"),
+         after your start, and the stage fails.{why} {pace} with time to spare.\
+         {RESERVE_RULE}{reserve} minutes, from {from}, for final verification, review and \
+         hand-off: start no new work then, and give no child a task that cannot end before \
+         it. Finish verifying, {hand_off}. Time running out never makes unverified work \
+         pass: name what is unverified or unfinished.\n",
+        at = window.at.format("%Y-%m-%d %H:%M UTC"),
+        from = window.reserve_from().format("%H:%M UTC"),
     );
     debug_assert!(rule.ends_with('\n'), "sections end with a newline");
     rule
@@ -195,7 +237,12 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
         .map(|note| format!(" Archon narrowed them: {note}."))
         .unwrap_or_default();
     if policy.workers.is_empty() {
-        assert!(narrowed.note.is_some(), "a lead left alone is told why");
+        // A plan that forbade workers narrowed nothing, so no note says why.
+        if narrowed.note.is_none() {
+            return "- Workers (every child but a reviewer): no workers: you work alone; \
+                    delegate only the reviewers this contract asks for.\n"
+                .to_owned();
+        }
         return format!(
             "- Workers (every child but a reviewer): none. Do the work yourself and \
              delegate only the reviewers you owe.{why}\n"
@@ -615,7 +662,10 @@ fn review_rules(duty: ReviewDuty) -> String {
                  wrote any of it. {}",
                 delegate_all(many, duty.records_verdict)
             ),
-            format!("\"<agent id>\", … {many} or more"),
+            (1..=many)
+                .map(|index| format!("\"<reviewer {index} agent id>\""))
+                .collect::<Vec<_>>()
+                .join(", "),
         ),
     };
     let skip = match duty.may_skip {
@@ -644,8 +694,8 @@ fn review_rules(duty: ReviewDuty) -> String {
          - Your stage holds this run's review: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
          {REVIEWER_VERDICT_RULES}{follow_ups}\
-         - Record it in `complete_task`'s `structured` data, beside any other keys, naming \
-         the agent id `delegate` returned for {rests_on}:\n\n\
+         - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
+         (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
          ```json\n{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [{named}]}}}}\n```\n\n\
          {skip}\
          {rounds}{coverage}{open}\n\
@@ -790,6 +840,10 @@ const REVIEWER_RULE: &str = "- Delegate every reviewer with role `reviewer`";
 const NAMED_REVIEWERS: &str = ", each on one of these models, taken in turn: ";
 const PROFILE_REVIEWERS: &str = ", on ";
 const DEADLINE_HEADING: &str = "\n## Deadline\n";
+/// How the deadline section's last line opens, and a committing stage's hand-off.
+const RESERVE_RULE: &str = "\n- Keep the last ";
+const STOPS_RULE: &str = "\n- Archon stops you and every agent you delegated to at ";
+const COMMIT_HAND_OFF: &str = "commit what works and report";
 const DELEGATION_HEADING: &str = "\n## Delegation\n";
 
 /// The effort rule contract `instructions` states, as rendered here: `None`
@@ -939,24 +993,26 @@ pub const REVIEWER_COUNT_RULE: &str =
 
 const REVIEWER_VERDICT_RULES: &str = "\
 - Paste this JSON verbatim into each reviewer's instructions as its `complete_task` `structured`, \
-never prose alone; a result without `verdict` and `head` counts for nothing. `base` \
-starts the diff read:\n\n\
+never prose alone. Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
 ```json\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
 ```\n\n\
 Use `\"fail\"` with findings for failures. The `verdict` is exactly `\"pass\"` or \
-`\"fail\"`; a fail always fails, so a review with only follow-ups passes. A reviewer \
-that cannot set `structured` \
-makes that JSON its whole last message: no `complete_task` or YAML, nothing \
-before or after it.\n\n\
+`\"fail\"`, or `\"unable\"` with a `reason` when tools prevent review. An unable review counts \
+for no round. A pass lists only follow-ups. Ask it to check its verdict with \
+`mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
-tests for changed behaviour, and broken documented behaviour, as the brief narrows or \
-extends them. Tell reviewers so, and to mark every finding `\"blocking\": true` or \
-`false`: only blocking ones fail. List the rest as follow-ups in your summary";
+tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
+`false`: only blocking ones fail. A re-reviewer marks a missing or weak test it finds \
+anew `\"category\": \"test-gap\"`: a follow-up. List the rest as follow-ups in your summary";
 
 /// Distinct heads failed with blockers before escalation or one confirmation.
 /// Parallel reviewers of one head count as one round in the stage attempt.
 pub const REVIEW_ROUND_CAP: usize = 3;
+
+/// Minutes archond waits on a capped lead with no reviewer reading, for its
+/// fix trailers and then for its confirmation reviewer, before it ends the stage.
+pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
 
 const REVIEW_ROUNDS_RULE: &str = "\
 - Delegate with `wait: false`, then use `wait_for`. Wait for all readers before editing. \
@@ -965,11 +1021,14 @@ Replace any cancelled reader with a whole-change read. Commit fixes with a \
 fix and read only the delta from the last reviewed head, including after a pass. Amend \
 or rebase needs whole-change reads. List all open findings and their IDs \
 (`reviewer-agent:1-based position in findings`) in the prompt. \
-Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward. \
+Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward \
+unless a pass covered the committed fix. \
 Tell every delta reviewer to fail only on a defect in its commits or an open finding \
-unfixed: a new finding in code a pass already read is `\"blocking\": false`. At 3 failed \
-rounds, commit all fixes, then wait for Archon to request one final confirmation. If you \
-cannot commit every fix, fail.\n";
+unfixed: a new finding in code a pass already read is `\"blocking\": false`. New blockers \
+need `failure_scenario` (input and wrong result or crash). The last pass reads the final head. \
+Use the merge base for a whole read. After 3 heads fail with blockers, commit all fixes and wait \
+for Archon's one final confirmation. Use its base and head. On pass, precheck and complete. \
+The stage ends after 30 minutes with no new commit or running child. If you cannot commit every fix, fail.\n";
 
 /// A review-only lead's rounds: one, whose findings it records rather than fixes.
 const REVIEW_ONLY_ROUNDS_RULE: &str = "\
@@ -988,14 +1047,10 @@ const REVIEW_ONLY_OPEN_RULE: &str =
     "with a blocking finding open, record `fail` as the Verdict section says.";
 
 const REVIEW_COVERAGE_RULE: &str = "\
-- Archon checks a pass against Aether and the branch. Each agent named must be a \
-different one you delegated to yourself that completed with that verdict. As many as \
-the review asks must have read the whole change, passing or with findings fixed, and \
-one must have passed the branch head itself: whole, or as a delta whose `base` a \
-reviewer read the change up to. A pass of an earlier head only \
-anchors such a delta. A fail stands until a pass read past it, or after an amend or \
-rebase until a pass of the whole change. Name every reviewer of yours that \
-coverage rests on, earlier whole-change reads included, passed or failed. Anything else fails the run. \
+- Name distinct reviewers you delegated, earlier whole reads included, unless a repair supplies verified IDs. As many as \
+the review asks must have read the whole change, passing or with findings fixed. One \
+must have passed the branch head itself, whole or as a delta from a reviewed base. A fail \
+stands until a pass read past it. After amend or rebase, get a whole-change pass. \
 Never report `pass` for a review that did not run or did not pass: ";
 
 const REVIEW_LINE_RULE: &str = "\
@@ -1303,11 +1358,16 @@ const SUBMIT_VERDICT_RULE: &str = "\
 `structured` (skip it if you have no such tool). If it asks, restate once as it says; \
 that submission is final. Then finish with what you last submitted.\n";
 
+/// Corrections a malformed record gets at one head before its stage fails, as
+/// `SUBMIT_RECORDS_RULE` tells it.
+pub const RECORD_CORRECTIONS: u32 = 2;
+
 const SUBMIT_RECORDS_RULE: &str = "\
 \n## Record precheck\n\n\
-- Before you finish, call `mcp__archon__submit_verdict` with the `summary` and `structured` \
-you will finish with (skip it if you have no such tool). Fix and resubmit any refused record. \
-Archon checks the final result again at settlement.\n";
+- Before you finish, call `mcp__archon__submit_verdict` with your final `summary` and `structured` \
+(skip it if you have no such tool). On acceptance, complete with that result. Follow the refusal \
+and resubmit. Malformed records get 2 corrections per head. At the cap, hand in finished work \
+for one repair turn. Use `fail_task` for failed work or real blockers.\n";
 
 /// Where a strict stage's own `fail` leads, which its `on_fail` decides.
 fn strict_fail_route(stage: &StageSpec) -> String {
@@ -1348,6 +1408,22 @@ installed on this machine, or the user's homes.\n";
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_lead_the_plan_forbids_workers_is_told_to_work_alone() {
+        use archon_core::delegation::{Narrowed, WorkerPolicy};
+        let text = super::worker_rule(&Narrowed {
+            policy: WorkerPolicy::alone(),
+            note: None,
+        });
+        assert!(
+            text.contains(
+                "no workers: you work alone; delegate only the reviewers this contract asks for"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("Archon narrowed"), "{text}");
+    }
+
     fn stage(kind: StageKind, gate: Gate, fan_out: u32) -> StageSpec {
         StageSpec {
             id: "s".into(),
@@ -1369,10 +1445,15 @@ mod tests {
         }
     }
 
+    fn window(minutes: u32, binds: deadline::Binds) -> deadline::Effective {
+        let at = "2026-10-30T14:05:00Z".parse().unwrap();
+        deadline::Effective { at, minutes, binds }
+    }
+
     #[test]
     fn the_deadline_names_its_time_and_asks_only_committing_stages_to_commit() {
-        let at: archon_core::Timestamp = "2026-10-30T14:05:00Z".parse().unwrap();
-        let work = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, 180, at);
+        let stage = deadline::Binds::Stage;
+        let work = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, window(180, stage));
         assert!(work.starts_with("\n## Deadline\n\n"), "{work}");
         assert!(work.contains("at 2026-10-30 14:05 UTC, 180 minutes after your start"));
         assert!(work.contains("every agent you delegated to"), "{work}");
@@ -1380,7 +1461,7 @@ mod tests {
             work.contains("If your task has you commit, commit each working step as you go"),
             "{work}"
         );
-        let team = deadline_rule(StageKind::Team, WorkspaceMode::Worktree, 90, at);
+        let team = deadline_rule(StageKind::Team, WorkspaceMode::Worktree, window(90, stage));
         assert!(team.contains("If your task has you commit"), "{team}");
         for (kind, mode) in [
             (StageKind::Review, WorkspaceMode::Worktree),
@@ -1388,11 +1469,82 @@ mod tests {
             (StageKind::Work, WorkspaceMode::RepoReadonly),
             (StageKind::Work, WorkspaceMode::Scratch),
         ] {
-            let text = deadline_rule(kind, mode, 45, at);
+            let text = deadline_rule(kind, mode, window(45, stage));
             assert!(text.contains("45 minutes after your start"), "{text}");
             assert!(text.contains("Finish with time to spare."), "{text}");
             assert!(!text.contains("commit"), "{kind:?} in {mode:?}: {text}");
         }
+    }
+
+    #[test]
+    fn the_deadline_reserves_its_last_minutes_for_verification_and_hand_off() {
+        let work = deadline_rule(
+            StageKind::Work,
+            WorkspaceMode::Worktree,
+            window(180, deadline::Binds::Stage),
+        );
+        assert!(
+            work.contains("Keep the last 36 minutes, from 13:29 UTC, for final verification"),
+            "{work}"
+        );
+        assert!(work.contains("never makes unverified work pass"), "{work}");
+        assert!(!work.contains("item's own deadline"), "{work}");
+    }
+
+    #[test]
+    fn a_restated_deadline_replaces_only_the_deadline_section() {
+        let stage = deadline::Binds::Stage;
+        let told = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, window(60, stage));
+        let contract = format!("task\n{told}\n## Delegation\n\n- rules\n");
+        let moved = deadline::Effective {
+            at: "2026-10-30T15:35:00Z".parse().unwrap(),
+            minutes: 60,
+            binds: stage,
+        };
+        let restated = restate_deadline(&contract, moved).unwrap();
+        let fresh = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, moved);
+        assert_eq!(
+            restated,
+            format!("task\n{fresh}\n## Delegation\n\n- rules\n")
+        );
+        assert!(restated.contains("from 15:23 UTC"), "{restated}");
+        let report = deadline_rule(
+            StageKind::Report,
+            WorkspaceMode::Worktree,
+            window(60, stage),
+        );
+        let restated = restate_deadline(&report, moved).unwrap();
+        assert!(
+            !restated.contains("commit"),
+            "the hand-off is kept: {restated}"
+        );
+        assert_eq!(restate_deadline("no deadline", moved), None);
+        let legacy = "task\n\n## Deadline\n\n- Archon stops you and every agent you delegated \
+             to at 2026-10-30 14:05 UTC, 60 minutes after your start, and the stage fails. \
+             Finish with time to spare.\n\n## Delegation\n";
+        let restated = restate_deadline(legacy, moved).unwrap();
+        let fresh = deadline_rule(StageKind::Report, WorkspaceMode::Worktree, moved);
+        assert_eq!(restated, format!("task\n{fresh}\n## Delegation\n"));
+    }
+
+    #[test]
+    fn an_item_deadline_that_binds_is_named_as_the_item_s() {
+        let text = deadline_rule(
+            StageKind::Work,
+            WorkspaceMode::Worktree,
+            window(40, deadline::Binds::Item),
+        );
+        let expected = "\n## Deadline\n\n\
+            - Archon stops you and every agent you delegated to at 2026-10-30 14:05 UTC, 40 \
+            minutes after your start, and the stage fails. This is the item's own deadline, set \
+            by whoever queued it and earlier than your stage's window: it is never extended, so \
+            plan for it, not for the stage's. If your task has you commit, commit each working \
+            step as you go, so a retry builds on it. Finish with time to spare.\n\
+            - Keep the last 10 minutes, from 13:55 UTC, for final verification, review and \
+            hand-off: start no new work then, and give no child a task that cannot end before \
+            it. Finish verifying, commit what works and report. Time running out never makes \
+            unverified work pass: name what is unverified or unfinished.\n";
+        assert_eq!(text, expected);
     }
 
     #[test]
@@ -1576,17 +1728,21 @@ mod tests {
                 "List all open findings and their IDs",
                 "Ask for `resolved_findings` and `findings[].id` for open issues",
                 "Carry omissions forward",
+                "On pass, precheck and complete",
                 "Tell every delta reviewer to fail only on a defect in its commits or an open \
                  finding unfixed",
                 "a new finding in code a pass already read is `\"blocking\": false`",
                 "If you cannot commit every fix, fail",
                 "As many as the review asks must have read the whole change",
-                "one must have passed the branch head itself",
-                "A pass of an earlier head only anchors such a delta",
-                "A fail stands until a pass read past it",
+                "must have passed the branch head itself, whole or as a delta from a reviewed base",
+                "stands until a pass read past it",
                 &format!(
-                    "At {REVIEW_ROUND_CAP} failed rounds, commit all fixes, then wait for Archon to request one final confirmation"
+                    "After {REVIEW_ROUND_CAP} heads fail with blockers, commit all fixes and wait for Archon's one final confirmation"
                 ),
+                &format!(
+                    "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
+                ),
+                "marks a missing or weak test it finds anew `\"category\": \"test-gap\"`: a follow-up",
             ] {
                 assert!(text.contains(said), "missing {said:?} in {text}");
             }
@@ -2147,6 +2303,8 @@ mod tests {
             assert!(verdict.contains("that submission is final"), "{kind:?}");
             if owed.requires_records() {
                 assert!(verdict.contains("Fix and resubmit any refused record"));
+                let cap = format!("gets {RECORD_CORRECTIONS} corrections per head");
+                assert!(verdict.contains(&cap), "{verdict}");
             }
             assert!(
                 verdict.contains("(skip it if you have no such tool)"),
@@ -2506,13 +2664,15 @@ mod tests {
             "never prose alone",
             "{\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\"",
             "Use `\"fail\"` with findings for failures",
-            "The `verdict` is exactly `\"pass\"` or `\"fail\"`; a fail always fails",
-            "so a review with only follow-ups passes",
-            "A reviewer that cannot set `structured` makes that JSON its whole last message",
-            "no `complete_task` or YAML, nothing before or after it",
-            "Each agent named must be a different one you delegated to yourself",
+            "The `verdict` is exactly `\"pass\"` or `\"fail\"`",
+            "A pass lists only follow-ups",
+            "check its verdict with `mcp__archon__submit_verdict`",
+            "its last message is the JSON alone",
+            "`wait_for` takes `tsk_…` IDs",
+            "Give full hashes for `head` (reviewed commit) and `base` (diff start)",
+            "Name distinct reviewers you delegated, earlier whole reads included",
             "must have passed the branch head itself",
-            "Name every reviewer of yours that coverage rests on, earlier whole-change reads included",
+            "Name each reviewer the pass rests on, a failed one whose findings you fixed included",
             "Blocking findings are correctness bugs, security or safety issues",
             "mark every finding `\"blocking\": true` or `false`",
             "List the rest as follow-ups",
@@ -2558,7 +2718,7 @@ mod tests {
         let strict = work_contract(owing(3, false));
         for said in [
             "reviewed by 3 agents you delegate to, each working alone and none of which wrote any of it",
-            "\"reviewers\": [\"<agent id>\", … 3 or more]",
+            "\"reviewers\": [\"<reviewer 1 agent id>\", \"<reviewer 2 agent id>\", \"<reviewer 3 agent id>\"]",
             "Delegate all 3 yourself; naming fewer fails the run",
             // A run continuing a capped review owes the whole reads earlier runs lack, and a delta.
             "each whole-change read they made still counts toward the 3: delegate only the \

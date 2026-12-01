@@ -25,6 +25,7 @@ use super::revise::{self, Ceiling};
 use crate::context::DaemonContext;
 use crate::executor::operator_merge;
 use crate::knobs::ItemRoute;
+use crate::readers::ReadOn;
 use crate::resolve::{self, RepoEnv};
 use crate::worktree::WorktreeManager;
 use crate::{executor, knobs, learned, sizing};
@@ -140,6 +141,7 @@ fn unplanned_item(
         model_reasons: req.model_reasons.clone(),
         budget_usd: req.budget_usd,
         stage_timeouts: req.stage_timeouts.clone(),
+        deadline: req.deadline,
         autonomy: resolved.autonomy,
         origin: req.origin.clone(),
         supersedes: None,
@@ -169,6 +171,7 @@ async fn enqueue_plan(
     let spec = &resolved.spec;
     let given = resolve_draft(ctx, (env, route), spec, (draft, reasons), (by, legacy)).await?;
     check_stage_timeouts(ctx, &resolved.spec, &req.stage_timeouts)?;
+    check_item_deadline(req.deadline, archon_core::now())?;
     let plan = filled_plan(ctx, route, env, &resolved.base, spec, given, legacy).await?;
     check_plan(ctx, env, &resolved.spec, &plan)?;
     let budgeted = Budgeted {
@@ -531,9 +534,11 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     let estimates = ctx.config.limits.count_estimated_cost;
     let (default_efforts, worker_policies) = plan_defaults(ctx, id).await?;
     let stage_warnings = crate::inbox_health::warnings(ctx, archon_core::now(), Some(id)).await?;
+    // Read before this view takes its reader: readiness runs git and takes one of its own.
+    let viewed = ctx.read_store().await?.item(id)?;
+    let acceptance = executor::acceptance::readiness(ctx, &viewed, ReadOn::Reader).await?;
     let store = ctx.read_store().await?;
     let item = store.item(id)?;
-    let acceptance = executor::acceptance::readiness(ctx, &item).await?;
     let mut runs = store.runs_for_item(id)?;
     let mut stages = Vec::new();
     let mut delegations = BTreeMap::new();
@@ -672,7 +677,7 @@ pub(super) enum SteeredUpdate {
     Stored(Box<Stored>),
     /// The steer ended the run (a skipped stage can leave the next one
     /// nothing to run), so the patch is applied by [`update`] afterwards.
-    RunEnded(ItemPatch),
+    RunEnded(Box<ItemPatch>),
 }
 
 /// [`update`] of an item whose live run the caller just steered, with the
@@ -687,7 +692,7 @@ pub(super) async fn update_steered(
     let current = ctx.store.lock().await.item(id)?;
     assert_eq!(&current.id, id, "the store returns the item asked for");
     if !matches!(current.state, QueueState::Running { .. }) {
-        return Ok(SteeredUpdate::RunEnded(patch));
+        return Ok(SteeredUpdate::RunEnded(Box::new(patch)));
     }
     let prepared = prepare_update(ctx, current, patch, (Ceiling::Enforced, by)).await?;
     let stored = Box::pin(store_prepared(ctx, table, id, prepared)).await?;
@@ -696,6 +701,7 @@ pub(super) async fn update_steered(
 
 fn check_patch_values(patch: &ItemPatch) -> Result<(), ArchonError> {
     check_item_budget(patch.budget_usd)?;
+    check_item_deadline(patch.deadline, archon_core::now())?;
     if let Some(tags) = &patch.tags {
         check_tags(tags)?;
     }
@@ -1015,6 +1021,18 @@ fn check_sized_while_starting(
     )))
 }
 
+/// Whether the update would take the succeeded item's no-change path.
+pub(crate) async fn autonomy_in_force(
+    ctx: &DaemonContext,
+    id: &QueueItemId,
+    patch: &archon_core::autonomy::AutonomyPatch,
+) -> Result<bool, ArchonError> {
+    let item = ctx.store.lock().await.item(id)?;
+    let unchanged = revise::unchanged(ctx, &item, patch).await?;
+    // Other items can record a new grant even with identical autonomy.
+    Ok(matches!(item.state, QueueState::Succeeded { .. }) && unchanged)
+}
+
 /// A succeeded item takes an autonomy-only patch. `merge = auto` turns on
 /// GitHub's auto-merge of its open pull request, at the reviewed commit
 /// only; `merge = manual` withdraws one still owed.
@@ -1131,6 +1149,9 @@ fn apply_patch(
         item.budget_usd = Some(budget);
     }
     item.stage_timeouts.extend(patch.stage_timeouts);
+    if let Some(deadline) = patch.deadline {
+        item.deadline = Some(deadline);
+    }
     for dep in patch.add_depends_on {
         if !item.dependencies.contains(&dep) {
             item.dependencies.push(dep);
@@ -1685,6 +1706,21 @@ pub(crate) fn check_stage_timeouts(
         }
     }
     Ok(())
+}
+
+/// An item deadline, when given, lies ahead of `now`: one already passed
+/// could only fail the item at its first stage.
+pub(crate) fn check_item_deadline(
+    deadline: Option<archon_core::Timestamp>,
+    now: archon_core::Timestamp,
+) -> Result<(), ArchonError> {
+    match deadline {
+        Some(at) if at <= now => Err(ArchonError::Invalid(format!(
+            "deadline {} has already passed; give a time ahead (RFC 3339)",
+            at.to_rfc3339()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn check_reasons(

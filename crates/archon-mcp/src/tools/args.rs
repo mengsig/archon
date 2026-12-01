@@ -157,6 +157,11 @@ fn action_request(tool: &str, args: &mut Args) -> Result<Request, ToolError> {
             answer: args.required_text("answer")?,
             caller: None,
         },
+        "withdraw_question" => Request::WithdrawQuestion {
+            question: args.required("question")?,
+            reason: args.required_text("reason")?,
+            caller: None,
+        },
         "publish_report" => publish_report(args)?,
         "autonomy_policy" => Request::Autonomy {
             repo: args.optional("repo")?,
@@ -437,6 +442,7 @@ fn enqueue(args: &mut Args) -> Result<EnqueueRequest, ToolError> {
         model_reasons: args.optional_reasons()?,
         budget_usd: args.optional_budget("budget_usd")?,
         stage_timeouts: args.optional("stage_timeouts")?.unwrap_or_default(),
+        deadline: args.optional("deadline")?,
         idempotency_key: args.optional_text("idempotency_key")?,
         autonomy: args.optional("autonomy")?.unwrap_or_default(),
         origin: args.optional("origin")?,
@@ -631,13 +637,15 @@ fn update_item(args: &mut Args) -> Result<Request, ToolError> {
         add_depends_on: args.optional("add_depends_on")?.unwrap_or_default(),
         budget_usd: args.optional_budget("budget_usd")?,
         stage_timeouts: args.optional("stage_timeouts")?.unwrap_or_default(),
+        deadline: args.optional("deadline")?,
         brief_append: args.optional_text("brief_append")?,
         autonomy: args.optional_autonomy()?,
     };
     if patch == ItemPatch::default() {
         return Err(ToolError(
             "update_item: nothing to change; pass at least one of title, priority, model_plan, \
-             model_reasons, tags, add_depends_on, budget_usd, stage_timeouts, brief_append, autonomy"
+             model_reasons, tags, add_depends_on, budget_usd, stage_timeouts, deadline, brief_append, \
+             autonomy"
                 .into(),
         ));
     }

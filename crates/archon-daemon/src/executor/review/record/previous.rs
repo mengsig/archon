@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
@@ -15,6 +15,26 @@ pub(in crate::executor::review) fn prior_findings(
     stage: &StageRun,
 ) -> Result<Vec<Finding>, ArchonError> {
     Ok(previous(store, stage)?.map_or_else(Vec::new, |p| p.findings))
+}
+
+/// The blocking finding IDs an earlier attempt of `stage`'s own run handed it still open;
+/// those of earlier runs are on the gate's list, by the reads it carries.
+pub(in crate::executor::review) fn same_run_blockers(
+    store: &Store,
+    stage: &StageRun,
+) -> Result<BTreeSet<String>, ArchonError> {
+    let attempts = store.stage_runs(&stage.run)?;
+    assert!(
+        attempts.iter().any(|s| s.id == stage.id),
+        "the run lists its stage"
+    );
+    let findings = findings_before(&attempts, stage, true)?
+        .into_iter()
+        .flat_map(|prior| prior.findings);
+    Ok(findings
+        .filter(|f| f.blocking && f.resolved_in.is_none())
+        .map(|f| f.id)
+        .collect())
 }
 
 pub(super) struct Prior {
@@ -131,7 +151,7 @@ pub(in crate::executor) fn prior_handoff(
             "The last review read `{head}`. Review the new delta if that head is still an ancestor.\n"
         ));
     }
-    let rule = "Return confirmed fixes as IDs in `resolved_findings`. Keep the `id` on each finding still open. A reviewer fails only on a defect in the commits it reads, or an open finding left unfixed: a new finding in code a pass already read is `\"blocking\": false`.";
+    let rule = "Return confirmed fixes as IDs in `resolved_findings`. Keep the `id` on each finding still open. A reviewer fails only on a defect in the commits it reads, or an open finding left unfixed: a new finding in code a pass already read is `\"blocking\": false`. A new blocking finding states its concrete failure in `failure_scenario`: the input and the wrong result or crash.";
     if delegates_review {
         objective.push_str(
             "Give the next reviewer this list or its file path and the instructions below.\n",

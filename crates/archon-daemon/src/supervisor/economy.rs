@@ -11,7 +11,9 @@ use archon_aether::wire::Agent;
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::config::{MAX_COMPACTION_TOKENS, OrchestratorConfig};
+use archon_core::engine_login::EngineRefusal;
 use archon_core::error::ArchonError;
+use archon_core::notify::FeedEntry;
 use archon_core::protocol::OrchestratorFreshness;
 use archon_queue::Store;
 use archon_queue::store::keys;
@@ -72,6 +74,15 @@ pub struct RefreshTried {
     pub at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether its failed tries were announced. A refusal held on its
+    /// engine's login announces none, so a later failed try still owes it.
+    /// A record from before it is owed: a second alert is safe, a missed one is not.
+    #[serde(default)]
+    pub told: bool,
+    /// Whether its latest refusal was held on its engine's login, so it owes
+    /// no alert; unknown (`false`) in a record from before it.
+    #[serde(default)]
+    pub held: bool,
 }
 
 impl RefreshTried {
@@ -84,7 +95,14 @@ impl RefreshTried {
             tries: earlier.map_or(1, |tried| tried.tries.saturating_add(1)),
             at: now,
             error: None,
+            told: earlier.is_some_and(|tried| tried.told),
+            held: false,
         }
+    }
+
+    /// Whether its failed tries still owe the operator their alert.
+    fn owes_alert(&self) -> bool {
+        self.error.is_some() && self.tries >= REFRESH_TRIES && !self.told && !self.held
     }
 }
 
@@ -219,24 +237,27 @@ pub(super) fn unfinished_refresh(
     Ok(super::frozen_for_another(store, generation)?.then_some(generation))
 }
 
-/// Keep why finishing a refresh failed, for `status`; returns the error to
-/// raise. A store failure is raised as it is.
+/// Keep why finishing a refresh failed with `refusal`, for `status`; returns
+/// the error to raise. A store failure is raised as it is. A refusal that
+/// held a provider was announced with that hold, so it brings no `Blocker`.
 async fn keep_failure(
     ctx: &DaemonContext,
     attempt: RefreshTried,
-    error: ArchonError,
+    refusal: EngineRefusal,
 ) -> Result<ArchonError, ArchonError> {
+    let held = refusal.held.is_some();
+    let error = refusal.into_error();
     if error.is_store() {
         return Ok(error);
     }
     let failed = RefreshTried {
         error: Some(crate::executor::clip(&error.to_string(), 200)),
+        held,
         ..attempt
     };
     write_kv(ctx, REFRESH_TRIED_KEY, &failed).await?;
-    if failed.tries == REFRESH_TRIES {
-        announce_failures(ctx).await?;
-    }
+    assert!(failed.tries > 0, "a failed refresh was tried");
+    announce_failures(ctx, &failed).await?;
     Ok(error)
 }
 
@@ -318,6 +339,8 @@ fn delay_reason(tried: Option<&RefreshTried>) -> String {
         return "it waits until the orchestrator is idle with no news due".to_owned();
     };
     let attempts = if tries == 1 { "attempt" } else { "attempts" };
+    // Kept by an older build too, which may have stored an engine's words.
+    let error = archon_core::engine_login::engine_safe(error);
     format!(
         "{tries} {attempts} failed, the last with: {error}; retried every {} minutes while it is idle",
         REFRESH_RETRY.num_minutes()
@@ -340,7 +363,8 @@ pub(super) async fn unrecorded_refresh_delay(
         let waits = ctx.config.orchestrator.refresh_on_upgrade;
         return Ok(waits.then(|| delay_reason(tried.as_ref())));
     }
-    let reason = match tried.and_then(|tried| tried.error) {
+    let error = tried.and_then(|tried| tried.error);
+    let reason = match error.as_deref().map(archon_core::engine_login::engine_safe) {
         Some(error) => format!(
             "the fresh generation has not started, the last attempt failed with: {error}; Archon keeps retrying"
         ),
@@ -422,14 +446,59 @@ async fn begin_refresh(
     Ok(Some(attempt))
 }
 
-/// Tell the operator the refresh failed [`REFRESH_TRIES`] times.
-async fn announce_failures(ctx: &DaemonContext) -> Result<(), ArchonError> {
+/// Announce a failing refresh whose alert is still owed, as one an older
+/// build kept is (see [`RefreshTried::told`]); it is then recorded told.
+pub(super) async fn announce_owed(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let tried = parse_kv::<RefreshTried>(&*ctx.read_store().await?, REFRESH_TRIED_KEY)?;
+    match tried {
+        Some(tried) => announce_failures(ctx, &tried).await,
+        None => Ok(()),
+    }
+}
+
+/// Tell the operator `tried` failed [`REFRESH_TRIES`] or more times, if it
+/// owes that and is still the latest attempt (see [`tell_if_current`]).
+async fn announce_failures(ctx: &DaemonContext, tried: &RefreshTried) -> Result<(), ArchonError> {
+    let mut store = ctx.store.lock().await;
+    let told = tell_if_current(&mut store, tried)?;
+    drop(store);
+    crate::feed::publish(ctx, told.into_iter().collect());
+    Ok(())
+}
+
+/// Append `tried`'s owed alert with its record as told, in one save, when it
+/// is still `store`'s latest attempt: a newer attempt is never overwritten.
+fn tell_if_current(
+    store: &mut Store,
+    tried: &RefreshTried,
+) -> Result<Option<archon_core::notify::FeedItem>, ArchonError> {
+    if !tried.owes_alert()
+        || parse_kv::<RefreshTried>(store, REFRESH_TRIED_KEY)?.as_ref() != Some(tried)
+    {
+        return Ok(None);
+    }
     let text = format!(
-        "The orchestrator's refresh after the upgrade failed {REFRESH_TRIES} times; Archon keeps trying every {} minutes while it is idle, or `archon orchestrator restart` refreshes it now.",
+        "The orchestrator's refresh after the upgrade failed {} times; Archon keeps trying every {} minutes while it is idle, or `archon orchestrator restart` refreshes it now.",
+        tried.tries,
         REFRESH_RETRY.num_minutes()
     );
-    crate::feed::system(ctx, text).await?;
-    Ok(())
+    let told = RefreshTried {
+        told: true,
+        ..tried.clone()
+    };
+    assert!(
+        told.error.is_some() && !told.owes_alert(),
+        "only an owed failure is told"
+    );
+    let entry = FeedEntry::System {
+        text,
+        command_id: None,
+        command_result: None,
+    };
+    let record = serde_json::to_string(&told)?;
+    let item =
+        store.append_feed_with_kv(entry, archon_core::now(), &[(REFRESH_TRIED_KEY, &record)])?;
+    Ok(Some(item))
 }
 
 /// Whether held news is due at the time it is now that the caller holds `store`,
@@ -793,6 +862,35 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_kept_before_told_was_recorded_still_owes_its_alert() {
+        let read = |raw: &str| serde_json::from_str::<RefreshTried>(raw).unwrap();
+        let at = r#""at":"2026-11-28T00:00:00Z""#;
+        for tries in [2, 3, 5] {
+            let legacy = read(&format!(
+                r#"{{"generation":4,"tries":{tries},{at},"error":"x"}}"#
+            ));
+            assert!(
+                !legacy.told,
+                "its alert may never have gone out: {legacy:?}"
+            );
+        }
+        let legacy = read(&format!(r#"{{"generation":4,"tries":3,{at},"error":"x"}}"#));
+        assert!(legacy.owes_alert() && !legacy.held, "unknown is owed");
+        let held = RefreshTried {
+            held: true,
+            ..legacy
+        };
+        assert!(
+            !held.owes_alert(),
+            "a held refusal was announced with its hold"
+        );
+        let told = read(&format!(r#"{{"generation":4,"tries":3,{at},"told":true}}"#));
+        assert!(told.told && told.error.is_none());
+        let round = serde_json::to_string(&told).unwrap();
+        assert_eq!(read(&round), told, "a saved attempt reads back as it was");
+    }
+
+    #[test]
     fn a_failed_refresh_waits_out_its_pause_and_is_never_given_up() {
         let now = at(0);
         let tried = |generation, tries, minutes| RefreshTried {
@@ -800,6 +898,8 @@ mod tests {
             tries,
             at: at(minutes),
             error: Some("busy".into()),
+            told: false,
+            held: false,
         };
         assert!(retry_due(4, None, now), "never tried");
         let older = tried(3, REFRESH_TRIES, 0);
@@ -814,6 +914,41 @@ mod tests {
         assert!(retry_due(4, Some(&spent), now), "never gives up for good");
     }
 
+    /// A snapshot a newer attempt replaced before its alert went out (startup
+    /// read it, then a refresh tried again) is not told, nor written back.
+    #[test]
+    fn a_stale_refresh_snapshot_is_not_told_over_a_newer_attempt() {
+        let mut store = Store::open_in_memory().unwrap();
+        let tried = |tries, minutes| RefreshTried {
+            generation: 4,
+            tries,
+            at: at(minutes),
+            error: Some("busy".into()),
+            told: false,
+            held: false,
+        };
+        let stale = tried(REFRESH_TRIES, 0);
+        let newer = tried(REFRESH_TRIES + 1, 10);
+        let raw = serde_json::to_string(&newer).unwrap();
+        store.kv_set(REFRESH_TRIED_KEY, &raw).unwrap();
+
+        assert!(tell_if_current(&mut store, &stale).unwrap().is_none());
+        assert_eq!(store.kv_get(REFRESH_TRIED_KEY).unwrap(), Some(raw));
+        assert!(
+            store.feed_after(0, 10).unwrap().is_empty(),
+            "no stale alert"
+        );
+
+        let item = tell_if_current(&mut store, &newer).unwrap();
+        assert!(item.is_some(), "the latest attempt is told");
+        let kept = parse_kv::<RefreshTried>(&store, REFRESH_TRIED_KEY).unwrap();
+        assert_eq!(
+            kept.map(|t| (t.tries, t.told)),
+            Some((REFRESH_TRIES + 1, true))
+        );
+        assert_eq!(store.feed_after(0, 10).unwrap().len(), 1, "told once");
+    }
+
     #[test]
     fn status_is_told_why_an_owed_refresh_has_not_happened() {
         let waiting = delay_reason(None);
@@ -823,6 +958,8 @@ mod tests {
             tries: 1,
             at: at(0),
             error: None,
+            told: false,
+            held: false,
         };
         assert_eq!(delay_reason(Some(&running)), waiting, "no failure yet");
         let failed = RefreshTried {

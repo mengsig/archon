@@ -53,6 +53,56 @@ fn review_event_seq(
     }
 }
 
+/// The seq of the event that settled `agent`'s `task`; `None` before it settles.
+async fn settled_seq(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+    task: &AetherTaskId,
+) -> Result<Option<u64>, ArchonError> {
+    const SETTLED: [&str; 2] = ["task.completed", "task.failed"];
+    let query = EventQuery {
+        agent: Some(agent.clone()),
+        task: Some(task.clone()),
+        types: SETTLED.map(str::to_owned).to_vec(),
+        ..EventQuery::default()
+    };
+    let events = client.latest_events_raw(query, 1).await?;
+    let Some(event) = events.first() else {
+        return Ok(None);
+    };
+    let kind = SETTLED
+        .into_iter()
+        .find(|kind| event["kind"]["type"] == *kind);
+    let kind = kind.ok_or_else(|| {
+        ArchonError::Protocol(format!("unexpected event settling {agent} task {task}"))
+    })?;
+    review_event_seq(event, agent, task, kind).map(Some)
+}
+
+/// The seq of the event that created `agent`; `None` when Aether keeps none.
+async fn created_seq(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+) -> Result<Option<u64>, ArchonError> {
+    let query = EventQuery {
+        agent: Some(agent.clone()),
+        types: vec!["agent.created".into()],
+        ..EventQuery::default()
+    };
+    let events = client.latest_events_raw(query, 1).await?;
+    let Some(event) = events.first() else {
+        return Ok(None);
+    };
+    let seq = event["seq"].as_u64().filter(|seq| *seq > 0);
+    let created = event["agent_id"] == agent.as_str() && event["kind"]["type"] == "agent.created";
+    match seq {
+        Some(seq) if created => Ok(Some(seq)),
+        _ => Err(ArchonError::Protocol(format!(
+            "unexpected agent.created event when reading {agent}"
+        ))),
+    }
+}
+
 #[derive(Debug)]
 pub struct AetherBackend {
     link: Arc<AetherLink>,
@@ -216,6 +266,47 @@ fn block_reason(agent: &Agent) -> Option<&str> {
     }
     let reason = agent.status.get("reason")?;
     reason.get("block").and_then(serde_json::Value::as_str)
+}
+
+/// Send Archon's own `note` as a trigger, which Aether labels with its source,
+/// never as an authenticated operator instruction. A refusal because an older
+/// archond already sent this delivery as a message under the key counts as sent.
+async fn trigger_note(
+    client: &AetherClient,
+    to: &AetherAgentId,
+    note: &str,
+    idempotency_key: &str,
+) -> Result<(), ArchonError> {
+    trigger_note_unless_message(client, to, note, idempotency_key)
+        .await
+        .map(drop)
+}
+
+/// [`trigger_note`]; `false` when the key already created a message, which the
+/// inbox then holds in place of the note.
+async fn trigger_note_unless_message(
+    client: &AetherClient,
+    to: &AetherAgentId,
+    note: &str,
+    idempotency_key: &str,
+) -> Result<bool, ArchonError> {
+    assert!(!note.trim().is_empty(), "a note says something");
+    assert!(!idempotency_key.is_empty(), "notes are always keyed");
+    let payload = serde_json::json!({ "note": note });
+    match client.trigger(to, payload, idempotency_key).await {
+        Err(ArchonError::Invalid(why)) if sent_as_message(&why, idempotency_key) => {
+            tracing::info!(%to, key = idempotency_key, "note already delivered as a message");
+            Ok(false)
+        }
+        result => result.map(|()| true),
+    }
+}
+
+/// Whether Aether refused a submission because `key` already created a message.
+fn sent_as_message(refusal: &str, key: &str) -> bool {
+    refusal.contains(&format!(
+        "idempotency_key `{key}` already created a message "
+    ))
 }
 
 /// Whether Aether blocked `agent` for inspection: a tool call it started has
@@ -532,10 +623,10 @@ pub fn task_outcome(task: &Task) -> Option<StageOutcome> {
             summary: result.summary.clone(),
             structured: result.structured.clone(),
         }),
-        TaskStatus::Failed { error, .. } => Some(StageOutcome::Failed {
-            error: error.clone(),
-            infra: false,
-        }),
+        TaskStatus::Failed { error, structured } => Some(archon_core::engine_login::task_failed(
+            error,
+            structured.as_ref(),
+        )),
         TaskStatus::Cancelled { reason } => Some(StageOutcome::Cancelled {
             reason: reason.clone(),
         }),
@@ -935,7 +1026,7 @@ impl AgentBackend for AetherBackend {
         let mut resumed = Vec::with_capacity(blocked.len());
         for agent in blocked {
             let key = format!("{idempotency_key}:{agent}");
-            client.send_message(&agent, note, &[], &key).await?;
+            trigger_note(&client, &agent, note, &key).await?;
             match client.resume(&agent).await {
                 Ok(()) => resumed.push(agent),
                 // Someone else may have resumed it since the tree was read.
@@ -994,6 +1085,31 @@ impl AgentBackend for AetherBackend {
             })
     }
 
+    async fn created_before_settled(
+        &self,
+        agent: &AetherAgentId,
+        task: &AetherTaskId,
+        children: &[AetherAgentId],
+    ) -> Result<Option<usize>, ArchonError> {
+        let own = children.iter().position(|child| child == agent);
+        let own = own.expect("the settled agent is among the children asked about");
+        let client = self.link.client()?;
+        let Some(settled_at) = settled_seq(&client, agent, task).await? else {
+            return Ok(None);
+        };
+        // The children created after it settled are the newest: walk back past them.
+        for (at, child) in children.iter().enumerate().skip(own + 1).rev() {
+            let Some(created_at) = created_seq(&client, child).await? else {
+                return Ok(None);
+            };
+            if created_at < settled_at {
+                return Ok(Some(at + 1));
+            }
+        }
+        assert!(own < children.len(), "it counts among the children");
+        Ok(Some(own + 1))
+    }
+
     async fn send_message(
         &self,
         to: &AetherAgentId,
@@ -1012,13 +1128,41 @@ impl AgentBackend for AetherBackend {
         note: &str,
         idempotency_key: &str,
     ) -> Result<(), ArchonError> {
-        assert!(!note.trim().is_empty(), "a note says something");
-        assert!(!idempotency_key.is_empty(), "notes are always keyed");
-        let payload = serde_json::json!({ "note": note });
-        self.link
-            .client()?
-            .trigger(to, payload, idempotency_key)
-            .await
+        trigger_note(&*self.link.client()?, to, note, idempotency_key).await
+    }
+
+    async fn send_note_unless_message(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<bool, ArchonError> {
+        trigger_note_unless_message(&*self.link.client()?, to, note, idempotency_key).await
+    }
+
+    /// Told first, so the note is in its inbox when the probe turn starts.
+    async fn release_quota_hold(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<(), ArchonError> {
+        assert!(!note.trim().is_empty(), "a released agent is told why");
+        assert!(!idempotency_key.is_empty(), "the note is sent once");
+        let client = self.link.client()?;
+        let exhausted = |agent: &Agent| block_reason(agent) == Some("exhausted");
+        trigger_note(&client, to, note, idempotency_key).await?;
+        if !exhausted(&client.get_agent(to).await?) {
+            return Ok(());
+        }
+        match client.resume(to).await {
+            Ok(()) => Ok(()),
+            // Its probe may have run, or someone resumed it, since it was read.
+            Err(refusal) => match client.get_agent(to).await {
+                Ok(now) if !exhausted(&now) => Ok(()),
+                _ => Err(refusal),
+            },
+        }
     }
 
     async fn send_message_with_attachments(

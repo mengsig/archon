@@ -221,6 +221,16 @@ pub enum UiStep {
         /// The selector.
         selector: String,
     },
+    /// Press a key in the focused element: `Enter`, `ArrowDown`, `Control+k`.
+    Press {
+        /// The key, with any `Control+`, `Shift+`, `Alt+` or `Meta+` first.
+        key: String,
+    },
+    /// Type text into the focused element.
+    Type {
+        /// The text.
+        text: String,
+    },
     /// Wait for an animation or a request.
     Wait {
         /// Milliseconds.
@@ -234,6 +244,8 @@ pub const MAX_UI_STEPS: usize = 12;
 pub const MAX_STEP_WAIT_MS: u32 = 5000;
 /// The longest selector of a step, in characters.
 pub const MAX_STEP_SELECTOR_CHARS: usize = 300;
+/// The longest text one step types, in characters.
+pub const MAX_STEP_TEXT_CHARS: usize = 300;
 
 /// Why `steps` cannot be replayed, in plain words.
 pub fn check_steps(steps: &[UiStep]) -> Result<(), String> {
@@ -258,6 +270,27 @@ pub fn check_steps(steps: &[UiStep]) -> Result<(), String> {
                     ));
                 }
             }
+            UiStep::Press { key } => {
+                if key_stroke(key).is_none() {
+                    return Err(format!(
+                        "step {at}: `{}` is not a key; name one such as Enter, Escape, Tab, \
+                         ArrowRight, a single character, or Control+k",
+                        clean_text(key, 40)
+                    ));
+                }
+            }
+            UiStep::Type { text } => {
+                if text.is_empty() {
+                    return Err(format!("step {at}: the text is empty"));
+                }
+                if text.chars().count() > MAX_STEP_TEXT_CHARS || text.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "step {at}: the text is too long or has control characters; press Enter \
+                         with a press step"
+                    ));
+                }
+            }
             UiStep::Wait { ms } if *ms > MAX_STEP_WAIT_MS => {
                 return Err(format!("step {at}: wait at most {MAX_STEP_WAIT_MS} ms"));
             }
@@ -265,6 +298,116 @@ pub fn check_steps(steps: &[UiStep]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A key press as the browser is told it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyStroke {
+    /// `KeyboardEvent.key`.
+    pub key: String,
+    /// `KeyboardEvent.code`.
+    pub code: String,
+    /// The text the key produces, when it produces any.
+    pub text: Option<String>,
+    /// CDP modifier bitmask: Alt 1, Control 2, Meta 4, Shift 8.
+    pub modifiers: u8,
+}
+
+const NAMED_KEYS: [&str; 13] = [
+    "Enter",
+    "Escape",
+    "Tab",
+    "Backspace",
+    "Delete",
+    "ArrowLeft",
+    "ArrowUp",
+    "ArrowRight",
+    "ArrowDown",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+];
+
+/// The press a [`UiStep::Press`] names, or `None` when it names no key.
+pub fn key_stroke(spec: &str) -> Option<KeyStroke> {
+    let mut modifiers = 0;
+    let mut name = spec;
+    while let Some((held, rest)) = name.split_once('+').filter(|(_, rest)| !rest.is_empty()) {
+        modifiers |= match held {
+            "Alt" => 1,
+            "Control" => 2,
+            "Meta" => 4,
+            "Shift" => 8,
+            _ => return None,
+        };
+        name = rest;
+    }
+    let (key, code, text) = if name == "Space" {
+        (" ".to_owned(), "Space".to_owned(), Some(" ".to_owned()))
+    } else if NAMED_KEYS.contains(&name) {
+        let text = (name == "Enter").then(|| "\r".to_owned());
+        (name.to_owned(), name.to_owned(), text)
+    } else {
+        let mut chars = name.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return None;
+        };
+        if !c.is_ascii_graphic() {
+            return None;
+        }
+        let code = match c {
+            'a'..='z' | 'A'..='Z' => format!("Key{}", c.to_ascii_uppercase()),
+            '0'..='9' => format!("Digit{c}"),
+            '/' => "Slash".to_owned(),
+            '.' => "Period".to_owned(),
+            ',' => "Comma".to_owned(),
+            _ => String::new(),
+        };
+        (name.to_owned(), code, Some(name.to_owned()))
+    };
+    // A chord is a command, not text: Control+k types nothing.
+    let text = text.filter(|_| modifiers & (1 | 2 | 4) == 0);
+    Some(KeyStroke {
+        key,
+        code,
+        text,
+        modifiers,
+    })
+}
+
+/// What Archon says on a note that has no after picture, followed by why.
+pub const NO_PICTURE: &str = "No reliable picture";
+
+/// What Archon says on a note whose final picture it would not keep.
+pub const NO_FINAL: &str = "No final picture";
+
+/// Archon's newest thread entry beginning with one of `prefixes`.
+fn archon_said<'a>(note: &'a DesignNote, prefixes: &[&str]) -> Option<&'a str> {
+    assert!(!prefixes.is_empty(), "something to look for");
+    note.thread
+        .iter()
+        .rev()
+        .filter(|e| e.from == ReplyAuthor::Archon)
+        .map(|e| e.text.as_str())
+        .find(|text| prefixes.iter().any(|prefix| text.starts_with(prefix)))
+}
+
+/// Why Finish kept no final picture of a note that has none.
+pub fn no_final(note: &DesignNote) -> Option<&str> {
+    if note.final_asset.is_some() {
+        return None;
+    }
+    archon_said(note, &[NO_FINAL])
+}
+
+/// Why a note with neither an after nor a final picture has none.
+pub fn no_picture(note: &DesignNote) -> Option<&str> {
+    if note.after_asset.is_some() || note.final_asset.is_some() {
+        return None;
+    }
+    archon_said(note, &[NO_PICTURE, NO_FINAL, NO_VISIBLE_CHANGE])
+        .filter(|text| !text.starts_with(NO_VISIBLE_CHANGE))
 }
 
 /// What Archon says on a note whose after picture matched its before picture
@@ -283,18 +426,15 @@ pub fn retake_asked(note: &DesignNote) -> bool {
 }
 
 /// The notice of a done note that has no after picture to compare because
-/// the one taken matched the before picture: Archon's newest thread entry
-/// that begins with [`NO_VISIBLE_CHANGE`]. A note with a real after picture
-/// has none.
+/// the one taken matched the before picture: Archon's thread entry that
+/// begins with [`NO_VISIBLE_CHANGE`], unless a later one says
+/// [`NO_PICTURE`]. A note with a real after picture has none.
 pub fn no_visible_change(note: &DesignNote) -> Option<&str> {
     if note.after_asset.is_some() {
         return None;
     }
-    note.thread
-        .iter()
-        .rev()
-        .find(|e| e.from == ReplyAuthor::Archon && e.text.starts_with(NO_VISIBLE_CHANGE))
-        .map(|e| e.text.as_str())
+    archon_said(note, &[NO_VISIBLE_CHANGE, NO_PICTURE])
+        .filter(|text| text.starts_with(NO_VISIBLE_CHANGE))
 }
 
 /// One message in a note's conversation.

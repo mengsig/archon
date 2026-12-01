@@ -228,6 +228,9 @@ fn ends_run_class(error: &str) -> Option<FailureClass> {
     if error.starts_with(StageOutcome::ESCALATE_PREFIX) {
         return Some(FailureClass::Escalated);
     }
+    if error.starts_with(StageOutcome::REVIEWER_INFRASTRUCTURE_PREFIX) {
+        return Some(FailureClass::Infrastructure);
+    }
     let blocked = error.starts_with(StageOutcome::BLOCKED_PREFIX);
     blocked.then_some(FailureClass::Blocked)
 }

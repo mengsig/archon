@@ -9,14 +9,26 @@
 //! mail that never comes. Each reviewer is named once, and at most
 //! [`MAX_NOTES`] per stage attempt; nothing is read as a verdict that the
 //! gate would not read, which still judges the lead's record unchanged.
+//!
+//! A reviewer that says it could not run (`"verdict": "unable"`), or whose task
+//! failed, is no review at all: its lead is told to replace it once on another
+//! reviewer model its contract names. When a replacement cannot run either
+//! ([`unable`] says which reviewer replaces which), the lead is told to stop
+//! the stage as `REVIEWER INFRASTRUCTURE:`.
+
+mod unable;
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
+use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
-use archon_core::run::StageRun;
+use archon_core::run::{StageOutcome, StageRun};
+use archon_pipeline::review::UNABLE_REFUSAL;
 
-use super::{result_of, verdict_in};
+use self::unable::{Told, Unable, record_readable, record_unable};
+use super::record::RecordedIds;
+use super::{open_before_reviewer, own_children, read_settling, result_of, seen_when_settled};
 use crate::context::DaemonContext;
 use crate::executor::resume;
 
@@ -29,7 +41,8 @@ const REVIEWER_ROLE: &str = "reviewer";
 /// What the replacement reviewer is told to return, pasted by the lead.
 const SHAPE: &str = "End by calling `complete_task` with `structured` set to \
 {\"verdict\": \"pass\" or \"fail\", \"head\": \"<full commit you read>\", \"base\": \"<commit the diff starts at>\", \
-\"findings\": [...]}, each finding marked \"blocking\": true or false. If you cannot call it, \
+\"findings\": [...]}, each finding marked \"blocking\": true or false. If your tools cannot run, the verdict \
+is \"unable\" with a \"reason\", never a fail. If you cannot call it, \
 your final message is that JSON object alone: no `complete_task` word, no YAML, nothing before or after it.";
 
 /// Tell `lead` at once when `reviewer`, its child that just settled, returned
@@ -47,16 +60,42 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Some(child) = settled_reviewer(&beneath, lead, reviewer) else {
         return Ok(());
     };
-    let why = match result_of(ctx, child).await? {
-        Ok(outcome) => match verdict_in(outcome) {
-            Ok(_) => return Ok(()),
-            Err(why) => why,
-        },
-        // Aether could not show the result: that is no shape a reviewer can fix.
-        Err(_) => return Ok(()),
+    // Aether could not show the result: that is no shape a reviewer can fix.
+    let Ok(outcome) = result_of(ctx, child).await? else {
+        return Ok(());
+    };
+    if let Some(why) = task_failed(&outcome) {
+        return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
+    }
+    // A reviewer stopped otherwise (cancelled, out of budget) was stopped on purpose.
+    if child.state != DescendantState::Completed {
+        return Ok(());
+    }
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage, &beneath)?;
+    let open = open_before_reviewer(ctx, (&stage, &beneath), &child.agent, None);
+    let why = match read_settling(outcome, (&child.agent, &recorded), open).await? {
+        Ok(_) => return replaced_unable(ctx, &stage.id, &beneath, child).await,
+        Err(why) => why,
     };
     assert!(!why.is_empty(), "a refusal says why");
+    if why.starts_with(UNABLE_REFUSAL) {
+        return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
+    }
     tell(ctx, &stage, lead, reviewer, &why).await
+}
+
+/// Why a reviewer whose task failed could not run, from its error; `None` for
+/// any other outcome, and for Aether's cost-budget stop, which is no fault.
+fn task_failed(outcome: &StageOutcome) -> Option<String> {
+    let StageOutcome::Failed { error, .. } = outcome else {
+        return None;
+    };
+    if StageOutcome::is_cost_budget_stop(error) {
+        return None;
+    }
+    let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!error.contains('\n'), "the reason is one line");
+    Some(format!("its task failed before it gave a verdict: {error}"))
 }
 
 /// The live stage attempt `lead` holds, when it runs on its own task and its
@@ -83,7 +122,7 @@ async fn owing_stage(
     Ok((owed > 0).then_some(stage))
 }
 
-/// `reviewer` as a direct child of `lead` delegated as a reviewer that completed its task.
+/// `reviewer` as a direct child of `lead` delegated as a reviewer that ended its task.
 fn settled_reviewer<'a>(
     beneath: &'a [Descendant],
     lead: &AetherAgentId,
@@ -92,7 +131,7 @@ fn settled_reviewer<'a>(
     let child = beneath
         .iter()
         .find(|d| d.agent == *reviewer && d.parent == *lead)?;
-    let settled = child.state == DescendantState::Completed && child.task.is_some();
+    let settled = child.state != DescendantState::Live && child.task.is_some();
     (settled && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)).then_some(child)
 }
 
@@ -106,7 +145,7 @@ async fn tell(
     reviewer: &AetherAgentId,
     why: &str,
 ) -> Result<(), ArchonError> {
-    let mut told = load(ctx, &stage.id).await?;
+    let mut told: Vec<String> = load(ctx, &key(&stage.id)).await?;
     let repeat = told.iter().any(|agent| agent == reviewer.as_str());
     if !repeat && told.len() >= MAX_NOTES {
         tracing::info!(stage = %stage.id, %reviewer, "unreadable reviewer left to the gate: the lead was told {MAX_NOTES} times");
@@ -114,18 +153,122 @@ async fn tell(
     }
     if !repeat {
         told.push(reviewer.to_string());
-        save(ctx, &stage.id, &told).await?;
+        save(ctx, &key(&stage.id), &told, MAX_NOTES).await?;
     }
     assert!(
         told.len() <= MAX_NOTES,
         "the notes of one attempt are bounded"
     );
+    send(ctx, stage, lead, reviewer, &note(reviewer, why)).await
+}
+
+/// Tell `lead`, above the children `beneath`, that `reviewer` could not run:
+/// replace it on another reviewer model, or, if it was a replacement, stop.
+async fn tell_unable(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (lead, beneath): (&AetherAgentId, &[Descendant]),
+    reviewer: &Descendant,
+    why: &str,
+) -> Result<(), ArchonError> {
+    let key = unable_key(&stage.id);
+    let mut list: Vec<Unable> = load(ctx, &key).await?;
+    let recorded = list.len();
+    let at = created_at(beneath, reviewer);
+    let seen = seen_when_settled(ctx, reviewer, beneath).await?;
+    let told = record_unable(&mut list, reviewer.agent.as_str(), (at, seen));
+    if told == Told::Gate {
+        tracing::info!(stage = %stage.id, reviewer = %reviewer.agent, "reviewer that could not run left to the gate");
+        return Ok(());
+    }
+    // A replay, or a stop past a full record, records nothing new.
+    if list.len() > recorded {
+        save(ctx, &key, &list, unable::MAX_UNABLE).await?;
+    }
+    let retry = retry_models(ctx, stage, &reviewer.model).await?;
+    let model = reviewer.model.to_string();
+    let text = unable_note(&reviewer.agent, (&model, &retry), why, told == Told::Stop);
+    send(ctx, stage, lead, &reviewer.agent, &text).await
+}
+
+/// Record that `reviewer`, readable, replaced a failure read before it was
+/// delegated, so a later failure is replaced in turn rather than ending the stage.
+async fn replaced_unable(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    beneath: &[Descendant],
+    reviewer: &Descendant,
+) -> Result<(), ArchonError> {
+    let key = unable_key(stage);
+    let mut list: Vec<Unable> = load(ctx, &key).await?;
+    if list.is_empty() {
+        return Ok(());
+    }
+    let at = created_at(beneath, reviewer);
+    if !record_readable(&mut list, reviewer.agent.as_str(), at) {
+        return Ok(());
+    }
+    save(ctx, &key, &list, unable::MAX_UNABLE).await
+}
+
+/// Where `reviewer` stands among its lead's own children, oldest first: the
+/// places [`seen_when_settled`] counts.
+fn created_at(beneath: &[Descendant], reviewer: &Descendant) -> usize {
+    let children = own_children(&reviewer.parent, beneath);
+    let at = children.iter().position(|agent| **agent == reviewer.agent);
+    let at = at.expect("the reviewer is among its lead's children");
+    assert!(at < children.len());
+    at
+}
+
+/// Where a replacement for a reviewer on `failed` may run: the other reviewer
+/// models the stage's contract names, `failed` alone, or any its policy allows.
+async fn retry_models(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    failed: &ModelRef,
+) -> Result<String, ArchonError> {
+    let spawn = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
+    let policy = spawn.and_then(|spawn| spawn.request.delegation_policy);
+    let named = policy
+        .map(|policy| policy.exempt_models)
+        .unwrap_or_default();
+    if named.is_empty() {
+        return Ok(format!(
+            "another model than `{failed}` that your policy allows"
+        ));
+    }
+    let others: Vec<String> = named
+        .iter()
+        .filter(|model| *model != failed)
+        .map(|model| format!("`{model}`"))
+        .collect();
+    if others.is_empty() {
+        return Ok(format!(
+            "`{failed}` again, the only reviewer model your contract names"
+        ));
+    }
+    assert!(
+        others.len() <= named.len(),
+        "the others are among the named"
+    );
+    let others = others.join(", ");
+    Ok(format!(
+        "one of {others}, the other reviewer models your contract names"
+    ))
+}
+
+/// Deliver `text` on `reviewer` to `lead`, keyed so Aether delivers it once.
+async fn send(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    reviewer: &AetherAgentId,
+    text: &str,
+) -> Result<(), ArchonError> {
+    assert!(!text.is_empty(), "a note says something");
     let key = format!("archon:restate:{}:{reviewer}", stage.id);
-    match ctx
-        .backend
-        .send_note(lead, &note(reviewer, why), &key)
-        .await
-    {
+    match ctx.backend.send_note(lead, text, &key).await {
         Ok(()) => {
             tracing::info!(stage = %stage.id, %lead, %reviewer, "lead told its reviewer's result is unreadable");
             Ok(())
@@ -152,25 +295,67 @@ fn note(reviewer: &AetherAgentId, why: &str) -> String {
     text
 }
 
+/// The note on `reviewer`, on `model`, that could not run: replace it on
+/// `retry`, or, when this is the `last` that may fail, end the stage.
+fn unable_note(
+    reviewer: &AetherAgentId,
+    (model, retry): (&str, &str),
+    why: &str,
+    last: bool,
+) -> String {
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stop = StageOutcome::REVIEWER_INFRASTRUCTURE_PREFIX;
+    let next = if last {
+        format!(
+            "A replacement reviewer could not run either, so no review can run here: call \
+             `fail_task` with an error that opens `{stop}` and names each reviewer's failure. \
+             Delegate no other reviewer, and record no review verdict."
+        )
+    } else {
+        format!(
+            "That is its tools failing, not a verdict, and it counts for no round. Before you \
+             complete, delegate one new reviewer (role `reviewer`) for the same read on {retry}, \
+             and name it instead of {reviewer} in `review.reviewers`. If it cannot run either, \
+             call `fail_task` with an error that opens `{stop}` and names both failures."
+        )
+    };
+    let text = format!("Archon cannot count reviewer {reviewer} on `{model}`: {why}. {next}");
+    assert!(
+        text.contains(stop),
+        "the note names the infrastructure stop"
+    );
+    assert!(!text.contains('\n'), "the note is one line");
+    text
+}
+
 fn key(stage: &StageRunId) -> String {
     format!("review_restate:{stage}")
 }
 
-async fn load(ctx: &DaemonContext, stage: &StageRunId) -> Result<Vec<String>, ArchonError> {
-    let key = key(stage);
-    let Some(raw) = ctx.store.lock().await.kv_get(&key)? else {
+fn unable_key(stage: &StageRunId) -> String {
+    format!("review_unable:{stage}")
+}
+
+async fn load<T: serde::de::DeserializeOwned>(
+    ctx: &DaemonContext,
+    key: &str,
+) -> Result<Vec<T>, ArchonError> {
+    let Some(raw) = ctx.store.lock().await.kv_get(key)? else {
         return Ok(Vec::new());
     };
     serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {e}")))
 }
 
-async fn save(ctx: &DaemonContext, stage: &StageRunId, told: &[String]) -> Result<(), ArchonError> {
-    assert!(
-        told.len() <= MAX_NOTES,
-        "at most {MAX_NOTES} notes are recorded"
-    );
+async fn save<T: serde::Serialize>(
+    ctx: &DaemonContext,
+    key: &str,
+    told: &[T],
+    max: usize,
+) -> Result<(), ArchonError> {
+    assert!(told.len() <= max, "at most {max} notes are recorded");
+    assert!(!told.is_empty(), "a note is recorded before it is sent");
     let raw = serde_json::to_string(told)?;
-    ctx.store.lock().await.kv_set(&key(stage), &raw)
+    ctx.store.lock().await.kv_set(key, &raw)
 }
 
 #[cfg(test)]
@@ -187,6 +372,57 @@ mod tests {
         ));
         assert!(text.contains("instead of agt_01M6E466SN1MYBYNPT02P7CBAA in `review.reviewers`"));
         assert!(text.contains("\"verdict\": \"pass\" or \"fail\"") && text.contains("no YAML"));
+    }
+
+    #[test]
+    fn a_reviewer_that_could_not_run_is_replaced_once_then_ends_the_stage() {
+        let reviewer = AetherAgentId::parse("agt_01M6E466SN1MYBYNPT02P7CBAA").unwrap();
+        let why = format!("{UNABLE_REFUSAL}: bwrap: Can't mount proc on /newroot/proc");
+        let models = ("codex/gpt-6.1-terra", "one of `claude-code/opus`");
+        let retry = unable_note(&reviewer, models, &why, false);
+        assert!(
+            retry.contains("same read on one of `claude-code/opus`, and name it"),
+            "{retry}"
+        );
+        assert!(
+            retry.contains("counts for no round") && retry.contains("bwrap"),
+            "{retry}"
+        );
+        assert!(
+            retry.contains("instead of agt_01M6E466SN1MYBYNPT02P7CBAA"),
+            "{retry}"
+        );
+        let stop = unable_note(&reviewer, models, &why, true);
+        assert!(
+            stop.contains("`fail_task` with an error that opens `REVIEWER INFRASTRUCTURE:`"),
+            "{stop}"
+        );
+        assert!(!stop.contains("delegate one new reviewer"), "{stop}");
+        assert!(StageOutcome::ends_run(
+            "REVIEWER INFRASTRUCTURE: both failed"
+        ));
+    }
+
+    #[test]
+    fn a_failed_task_is_a_reviewer_that_could_not_run_but_a_budget_stop_is_not() {
+        let failed = StageOutcome::Failed {
+            error: "bwrap: Can't mount proc\non /newroot/proc".into(),
+            infra: false,
+        };
+        let why = task_failed(&failed).expect("a failed task could not run");
+        assert!(
+            why.ends_with("bwrap: Can't mount proc on /newroot/proc"),
+            "{why}"
+        );
+        let budget = StageOutcome::Failed {
+            error: "cost budget of $2: $2.0100 spent".into(),
+            infra: false,
+        };
+        assert!(StageOutcome::is_cost_budget_stop(
+            "cost budget of $2: $2.0100 spent"
+        ));
+        assert_eq!(task_failed(&budget), None);
+        assert_eq!(task_failed(&StageOutcome::Cancelled { reason: None }), None);
     }
 
     #[test]
@@ -208,9 +444,14 @@ mod tests {
             child("agt_r", &lead, "Reviewer", DescendantState::Completed),
             child("agt_w", &lead, "worker", DescendantState::Completed),
             child("agt_l", &lead, "reviewer", DescendantState::Live),
+            child("agt_s", &lead, "reviewer", DescendantState::Stopped),
             child("agt_g", &other, "reviewer", DescendantState::Completed),
         ];
         assert!(settled_reviewer(&beneath, &lead, &id("agt_r")).is_some());
+        assert!(
+            settled_reviewer(&beneath, &lead, &id("agt_s")).is_some(),
+            "a failed reviewer is read"
+        );
         for not in ["agt_w", "agt_l", "agt_g", "agt_none"] {
             assert!(
                 settled_reviewer(&beneath, &lead, &id(not)).is_none(),

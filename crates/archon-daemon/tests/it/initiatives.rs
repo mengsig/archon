@@ -124,6 +124,7 @@ async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
     let first = &detail.members[0];
     let mut onto = h.item(&first.id).await;
     let head = common::git(&h.repo, &["rev-parse", "main"]);
+    common::delivery::add_origin(&h);
     onto.onto = Some(Box::new(OntoPullRequest {
         target: OntoTarget::Pr(100),
         pr: PullRequestRef::from_url("https://github.com/o/r/pull/100").unwrap(),
@@ -197,7 +198,11 @@ async fn enqueue_is_atomic_and_idempotent_and_live_contract_delivery_recovers() 
     h.restart();
     archon_daemon::executor::recover(&h.ctx).await.unwrap();
     h.dispatch().await;
-    let deliveries = h.backend.messages();
+    assert!(
+        h.backend.relayed().is_empty(),
+        "a contract is Archon's note"
+    );
+    let deliveries = h.backend.notes();
     assert!(
         deliveries
             .iter()
@@ -263,7 +268,11 @@ async fn a_contract_is_revised_within_the_configured_limits() {
         panic!("an initiative");
     };
     assert_eq!(revised.initiative.contract, longer);
-    let delivered: Vec<String> = h.backend.messages().into_iter().map(|(_, m)| m).collect();
+    assert!(
+        h.backend.relayed().is_empty(),
+        "a contract is Archon's note"
+    );
+    let delivered: Vec<String> = h.backend.notes().into_iter().map(|(_, m)| m).collect();
     assert!(!delivered.is_empty(), "the running members are told");
     assert!(delivered.iter().all(|m| m.contains("Use customer_id.")));
     assert!(

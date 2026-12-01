@@ -119,6 +119,7 @@ async fn enqueue(
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(pipeline.into()),
         title: format!("a change through {pipeline}"),
@@ -182,6 +183,28 @@ async fn failed(h: &Harness, item: &QueueItem) -> String {
         QueueState::Failed { error, .. } => error,
         other => panic!("the item fails: {other:?}"),
     }
+}
+
+/// The item still runs, in its stage's one repair turn, whose objective
+/// quotes `refusal`: finished work is not lost to its record. Returns it.
+async fn in_repair_turn(h: &Harness, item: &QueueItem, refusal: &str) -> String {
+    assert_eq!(
+        h.state(&item.id).await.kind(),
+        "running",
+        "repaired in stage"
+    );
+    let requests = h.backend.requests();
+    let objective = requests
+        .last()
+        .expect("the repair's request")
+        .objective
+        .clone();
+    assert!(
+        objective.contains("Archon record repair: attempt 1"),
+        "{objective}"
+    );
+    assert!(objective.contains(refusal), "{objective}");
+    objective
 }
 
 fn stage_labels(h: &Harness) -> Vec<String> {
@@ -898,14 +921,16 @@ async fn a_no_change_claim_beside_a_commit_or_a_dirty_tree_fails_the_stage() {
     assert!(quiet.iter().all(|gh| gh.calls().is_empty()));
 }
 
-/// A stage that leaves no usable record is told what is missing before
-/// anything is delivered.
+/// A stage that leaves no usable record is told what is missing in its one
+/// repair turn, and fails with it when the record stays broken.
 #[tokio::test]
 async fn a_missing_ship_record_fails_the_stage_that_owes_it() {
     let (h, gh) = delivering().await;
     let (item, run) = started(&h, "direct").await;
     let mut partial = change(&run.workspace);
     partial.as_object_mut().unwrap().remove("pr");
+    settle_with(&h, partial.clone()).await;
+    in_repair_turn(&h, &item, "`pr` is missing").await;
     settle_with(&h, partial).await;
     let error = failed(&h, &item).await;
     assert!(
@@ -949,6 +974,8 @@ async fn a_short_hash_that_names_no_such_object_is_refused() {
     let mut wrong = change(&run.workspace);
     let commit = wrong["commit"].as_str().unwrap().to_owned();
     wrong["tree"] = json!(commit[..9]);
+    settle_with(&h, wrong.clone()).await;
+    in_repair_turn(&h, &item, "names no single tree").await;
     settle_with(&h, wrong).await;
 
     let error = failed(&h, &item).await;
@@ -1189,13 +1216,17 @@ async fn a_review_of_another_tree_than_the_ship_record_fails_the_item() {
         .complete_delegated(&reviewer, verdict_on(&later, "pass"));
     h.settle_running(|_| recorded.clone()).await;
     h.dispatch().await;
+    in_repair_turn(&h, &item, "the ship record names").await;
+    // The repair attempt counts only reviewers it delegated itself.
+    h.settle_running(|_| recorded.clone()).await;
+    h.dispatch().await;
 
     let error = failed(&h, &item).await;
     assert!(
         error.contains("the review this pipeline declares is not on record"),
         "{error}"
     );
-    assert!(error.contains("the ship record names"), "{error}");
+    assert!(error.contains("no review ran"), "{error}");
     assert!(gh.calls().is_empty(), "nothing is delivered");
     assert_eq!(pushed(&origin_of(&h), &run.branch), None);
 }
@@ -1257,9 +1288,26 @@ async fn a_refused_review_is_no_pass_for_the_leads_model() {
         .await
         .unwrap();
     h.dispatch().await;
-    let (lead, _) = settle_reviewed_by(&h, 0, 1).await;
+    let lead = h.running().await.remove(0);
+    let reviewer = h
+        .backend
+        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    let built = shipped_by(
+        &h,
+        &lead,
+        "Built; reviewed",
+        pass_by(std::slice::from_ref(&reviewer)),
+    )
+    .await;
+    h.backend
+        .complete_delegated(&reviewer, verdict_on(&built, "fail"));
+    h.settle_running(|_| built.clone()).await;
+    h.dispatch().await;
     let error = failed(&h, &item).await;
-    assert!(error.contains("the lead delegated to no agent"), "{error}");
+    assert!(
+        error.contains("0 of the reviewers named passed the branch head"),
+        "{error}"
+    );
     assert!(gh.calls().is_empty(), "nothing is delivered");
 
     let run = h.run(&item.id).await;
@@ -1833,7 +1881,8 @@ async fn a_second_refusal_fails_the_item_with_both_reasons() {
         "{error}"
     );
     let first = format!(
-        "The first refusal was: the review this pipeline declares is not on record: {TOO_FEW}"
+        "The first refusal was: the review this pipeline declares is not on record: \
+         `review.reviewers`: {TOO_FEW}"
     );
     assert!(error.contains(&first), "both reasons: {error}");
     let second = format!("{reviewer} failed");
@@ -1923,8 +1972,8 @@ async fn a_steered_run_is_not_repaired() {
     assert!(!brief_of(&h, &item).await.contains(REPAIR_OPENING));
 }
 
-/// A record whose hash names no object is repaired by asking for the hashes
-/// alone: the work stands, and `direct` owes no review to show again.
+/// A record whose hash names no object is repaired in its stage by asking
+/// for the hashes alone: the work stands, and `direct` owes no review.
 #[tokio::test]
 async fn a_refused_ship_record_is_repaired_without_redoing_the_work() {
     let (h, gh) = delivering_repairing(true).await;
@@ -1934,13 +1983,17 @@ async fn a_refused_ship_record_is_repaired_without_redoing_the_work() {
     wrong["tree"] = json!(commit[..9]);
     settle_with(&h, wrong).await;
 
-    assert_eq!(h.state(&item.id).await.kind(), "running", "repaired");
+    let objective = in_repair_turn(&h, &item, "names no single tree").await;
+    assert!(
+        objective.contains("redo nothing that is done"),
+        "{objective}"
+    );
+    assert!(
+        !objective.contains("delegate exactly one reviewer"),
+        "{objective}"
+    );
     let brief = brief_of(&h, &item).await;
-    assert!(brief.contains(REPAIR_OPENING), "{brief}");
-    assert!(brief.contains("names no single tree"), "{brief}");
-    assert!(brief.contains("change no code and redo nothing"), "{brief}");
-    assert!(!brief.contains("Delegate one reviewer"), "{brief}");
-    assert!(!brief.contains("delegate one reviewer"), "{brief}");
+    assert!(!brief.contains(REPAIR_OPENING), "no item repair: {brief}");
 
     settle_with(&h, record(&run.workspace)).await;
     succeeded(&h, &item).await;

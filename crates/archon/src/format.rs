@@ -47,9 +47,20 @@ fn repo_label(names: &RepoNames, id: Option<&RepoId>) -> String {
     }
 }
 
+#[cfg(test)]
+fn status(status: &DaemonStatus, names: &RepoNames, verbose: bool) -> String {
+    status_with_aether(status, names, verbose, None, None)
+}
+
 /// One `key: value` line per fact; `aether: connected|disconnected` is what
 /// scripts and the end-to-end test look for. `verbose` lists each storage.
-pub fn status(status: &DaemonStatus, names: &RepoNames, verbose: bool) -> String {
+pub fn status_with_aether(
+    status: &DaemonStatus,
+    names: &RepoNames,
+    verbose: bool,
+    installed: Option<&crate::cmd::update::version::Version>,
+    dedicated: Option<bool>,
+) -> String {
     let mut out = String::new();
     if !status.waiting_items.is_empty() {
         let _ = writeln!(
@@ -83,13 +94,13 @@ pub fn status(status: &DaemonStatus, names: &RepoNames, verbose: bool) -> String
     if let Some(upgrade) = &status.upgrade {
         let _ = writeln!(out, "upgrade: {upgrade}");
     }
-    for line in status.versions.iter().flat_map(|versions| versions.lines()) {
-        let _ = writeln!(out, "versions: {line}");
-    }
-    if let Some(hint) = status.versions.as_ref().and_then(|v| v.update_hint()) {
-        let _ = writeln!(out, "{hint}");
-    }
-    link_lines(&mut out, status, verbose);
+    version_lines(&mut out, status, installed);
+    link_lines(&mut out, status, verbose, installed, dedicated);
+    queue_lines(&mut out, status, names);
+    out
+}
+
+fn queue_lines(out: &mut String, status: &DaemonStatus, names: &RepoNames) {
     let _ = writeln!(
         out,
         "queue: {} queued, {} blocked, {} active runs, {} running agents",
@@ -121,7 +132,7 @@ pub fn status(status: &DaemonStatus, names: &RepoNames, verbose: bool) -> String
     for directive in &status.directives {
         let _ = writeln!(out, "directive: {}", directive_line(directive));
     }
-    merge_lines(&mut out, &status.merge_granted, &status.merges_waiting);
+    merge_lines(out, &status.merge_granted, &status.merges_waiting);
     let gates = match status.open_gates {
         0 => String::new(),
         1 => ", 1 gate waiting for approval".to_owned(),
@@ -134,12 +145,44 @@ pub fn status(status: &DaemonStatus, names: &RepoNames, verbose: bool) -> String
         "not available"
     };
     let _ = write!(out, "lavish: {lavish}");
-    out
+}
+
+fn version_lines(
+    out: &mut String,
+    status: &DaemonStatus,
+    installed: Option<&crate::cmd::update::version::Version>,
+) {
+    let Some(mut versions) = status.versions.clone() else {
+        return;
+    };
+    if let Some(installed) = installed {
+        versions.aether.installed = Some(installed.to_string());
+    }
+    for line in versions.lines() {
+        let _ = writeln!(out, "versions: {line}");
+    }
+    if installed.is_some() {
+        // Release updates depend on the binary. The link line advises restarts.
+        versions.aether.running = None;
+    }
+    if let Some(hint) = versions.update_hint() {
+        let _ = writeln!(out, "{hint}");
+    }
 }
 
 /// Aether, the orchestrator and what archond depends on, one line each.
-fn link_lines(out: &mut String, status: &DaemonStatus, verbose: bool) {
-    let _ = writeln!(out, "aether: {}", aether_link(&status.aether));
+fn link_lines(
+    out: &mut String,
+    status: &DaemonStatus,
+    verbose: bool,
+    installed: Option<&crate::cmd::update::version::Version>,
+    dedicated: Option<bool>,
+) {
+    let _ = writeln!(
+        out,
+        "aether: {}",
+        aether_link(&status.aether, installed, dedicated)
+    );
     let orchestrator = match (&status.orchestrator, &status.orchestrator_refresh_delayed) {
         (Some(info), None) => orchestrator_line(info),
         (Some(info), Some(reason)) => {
@@ -210,6 +253,9 @@ fn link_lines(out: &mut String, status: &DaemonStatus, verbose: bool) {
         .saturating_sub(status.github_outbox.len() as u64);
     if unlisted > 0 {
         let _ = writeln!(out, "github outbox: {unlisted} more not confirmed posted");
+    }
+    for hold in &status.engine_holds {
+        let _ = writeln!(out, "paused: {}", sanitize_line(&hold.describe()));
     }
     if let Some(host) = &status.host_load {
         let _ = writeln!(out, "host: {}", host_load_line(host));
@@ -345,7 +391,11 @@ pub fn disk_line(disk: &DiskStatus) -> String {
     line
 }
 
-pub fn aether_link(link: &AetherLinkStatus) -> String {
+fn aether_link(
+    link: &AetherLinkStatus,
+    installed: Option<&crate::cmd::update::version::Version>,
+    dedicated: Option<bool>,
+) -> String {
     match link {
         AetherLinkStatus::Connected {
             daemon_version,
@@ -354,16 +404,24 @@ pub fn aether_link(link: &AetherLinkStatus) -> String {
         } => {
             let connected =
                 format!("connected (aetherd {daemon_version}, protocol {protocol_version})");
-            let minimum: crate::cmd::update::version::Version = crate::cmd::REQUIRED_AETHER_VERSION
-                .parse()
-                .expect("the required Aether release is valid");
+            use crate::cmd::update::aether::{RESTART_DEDICATED, minimum_version, old_daemon_hint};
+
+            let minimum = minimum_version();
             match daemon_version.parse::<crate::cmd::update::version::Version>() {
                 Ok(version) if version < minimum => format!(
-                    "{connected}; below required Aether {minimum}; run `aether update --version v{minimum}` and restart aetherd"
+                    "{connected}; below required Aether {minimum}; {}",
+                    old_daemon_hint(installed, dedicated)
                 ),
                 Err(_) => format!(
                     "{connected}; cannot compare with required Aether {minimum}; run `archon doctor`"
                 ),
+                Ok(version)
+                    if dedicated == Some(true)
+                        && installed.is_some_and(|binary| *binary > version) =>
+                {
+                    let binary = installed.expect("the installed version was compared");
+                    format!("{connected}; Aether {binary} is installed; {RESTART_DEDICATED}")
+                }
                 _ => connected,
             }
         }
@@ -972,10 +1030,17 @@ pub(crate) mod tests {
             protocol_version: 26,
             instance_id: "test".into(),
         };
-        let old = aether_link(&link("1.4.3"));
-        assert!(old.contains("1.4.3") && old.contains("1.4.4"), "{old}");
-        assert!(old.contains("aether update"), "{old}");
-        let current = aether_link(&link("1.4.4"));
+        let old = aether_link(&link("1.5.0"), None, None);
+        assert!(old.contains("1.5.0") && old.contains("1.5.1"), "{old}");
+        assert!(old.contains("archon doctor"), "{old}");
+        let binary = "1.5.1".parse().unwrap();
+        let installed = aether_link(&link("1.5.0"), Some(&binary), Some(true));
+        assert!(installed.contains("archon daemon restart"), "{installed}");
+        assert!(
+            !installed.contains("aether update --version"),
+            "{installed}"
+        );
+        let current = aether_link(&link("1.5.1"), None, None);
         assert!(current.contains("connected"), "{current}");
         assert!(!current.contains("below required"), "{current}");
     }
@@ -1069,6 +1134,7 @@ pub(crate) mod tests {
             clarifications: Vec::new(),
             github_outbox: Vec::new(),
             github_outbox_pending: 0,
+            engine_holds: Vec::new(),
         }
     }
 
@@ -1205,6 +1271,36 @@ pub(crate) mod tests {
         assert!(!text.contains("versions: aether"), "{text}");
         assert!(
             text.contains("\nupgrade: a drained restart: draining"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn status_with_a_current_binary_recommends_only_restarting_archons_aetherd() {
+        use archon_core::ops::{ProgramVersions, Versions};
+
+        let mut up = status_with(AetherLinkStatus::Connected {
+            daemon_version: "1.5.0".into(),
+            protocol_version: 20,
+            instance_id: "old".into(),
+        });
+        up.versions = Some(Versions {
+            aether: ProgramVersions {
+                running: Some("1.5.0".into()),
+                installed: Some("1.5.0".into()),
+                latest: Some("1.5.1".into()),
+            },
+            ..Versions::default()
+        });
+        let installed = "1.5.1".parse().unwrap();
+        let text = status_with_aether(&up, &RepoNames::new(), false, Some(&installed), Some(true));
+        assert!(text.contains("running 1.5.0, installed 1.5.1"), "{text}");
+        assert!(
+            text.contains("restart Archon's aetherd with `archon daemon restart`"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("aether update") && !text.contains("update available"),
             "{text}"
         );
     }

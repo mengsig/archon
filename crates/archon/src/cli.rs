@@ -350,18 +350,19 @@ pub enum Command {
     },
     /// Update archon and Aether, then restart what runs them.
     ///
-    /// Downloads the release for this machine, verifies its SHA-256 and
-    /// replaces this binary in place. Then, after you confirm (or with
-    /// --yes), runs `aether update` and restarts archond, Archon's own
-    /// aetherd and the orchestrator in order, so the update takes effect
-    /// now; running items resume as after any archond restart. Your own
-    /// aetherd is never restarted. Without --yes and a terminal, or with
-    /// --no-restart, nothing is restarted and the commands for it are
-    /// printed. Exit 0: up to date or updated; 10 with --check: a newer
-    /// release exists; 1: error.
+    /// After confirmation or with --yes, a detached updater verifies and
+    /// installs the release, runs `aether update`, and hands over archond,
+    /// Archon's own aetherd, the orchestrator and remote access. Running
+    /// stages recover in Aether. Follow with `archon status` and resume with
+    /// `archon update --yes`. Use --no-restart for a binary-only install.
+    /// Exit 0: up to date or updated; 10 with --check: a newer release
+    /// exists; 1: error.
     #[command(after_help = "Examples:\n  archon update --check || archon update\n  \
                             archon update --yes --wait 600")]
     Update(UpdateArgs),
+    /// Run a confirmed update in the detached updater session.
+    #[command(name = "_update-worker", hide = true)]
+    UpdateWorker(UpdateArgs),
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -398,14 +399,16 @@ pub struct UpdateArgs {
     /// Install archon only: update no Aether and restart nothing.
     #[arg(long, conflicts_with_all = ["check", "requirements"])]
     pub no_restart: bool,
-    /// Longest wait, in seconds, archond gives what a restart would cut
-    /// short: its own spawns, merges and deliveries before it restarts
-    /// (stage agents keep running), and the stage agents in Archon's own
-    /// aetherd before a new Aether restarts it, in the background.
-    #[arg(long, value_name = "SECS", default_value_t = archon_core::ops::DEFAULT_DRAIN_SECS)]
+    /// How long an archond that supports update handover waits for its own
+    /// spawns, merges and deliveries. Aether recovers stage agents on restart.
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = archon_core::ops::DEFAULT_DRAIN_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=archon_core::ops::MAX_DRAIN_SECS)
+    )]
     pub wait: u64,
-    /// When the wait runs out, restart anyway: stages stopped with aetherd
-    /// are retried. Without it the restart is given up.
+    /// When the wait runs out, restart anyway.
     #[arg(long)]
     pub requeue: bool,
 }
@@ -968,6 +971,15 @@ pub fn parse_stage_timeout(text: &str) -> Result<(String, u32), String> {
     }
 }
 
+/// `--timeout` as a positive age, such as 90m or 4h.
+fn parse_item_timeout(text: &str) -> Result<archon_core::age::Age, String> {
+    match archon_core::age::Age::parse(text) {
+        Ok(age) if age.secs() > 0 => Ok(age),
+        Ok(_) => Err(format!("{text:?}: a timeout is longer than zero")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// File inputs are decoded here; policy and pipeline validation belong to archond.
 #[derive(Debug, Args)]
 pub struct QueueAddArgs {
@@ -1018,6 +1030,13 @@ pub struct QueueAddArgs {
     /// A stage's timeout in minutes, as STAGE=MINUTES; repeat for several.
     #[arg(long, value_name = "STAGE=MINUTES", value_parser = parse_stage_timeout)]
     pub stage_timeout: Vec<(String, u32)>,
+    /// Wall limit for the whole item (RFC 3339): no stage agent runs past it,
+    /// and each is told it when it comes before the stage's own timeout.
+    #[arg(long, value_name = "RFC3339", conflicts_with = "timeout")]
+    pub deadline: Option<archon_core::Timestamp>,
+    /// The same wall limit as an age from now, such as 90m or 4h.
+    #[arg(long, value_name = "AGE", value_parser = parse_item_timeout)]
+    pub timeout: Option<archon_core::age::Age>,
     /// Review family: strict, standard or none; omitted uses daemon defaults.
     #[arg(long)]
     pub review: Option<archon_core::autonomy::ReviewLevel>,
@@ -1118,8 +1137,8 @@ pub enum DaemonCommand {
     },
     /// Whether archond is running (exit code 3 when not).
     Status,
-    /// Hold dispatch until running stage agents finish, then restart archond
-    /// and, in dedicated mode, Archon's own aetherd. Running work survives.
+    /// Restart archond and, in dedicated mode, Archon's own aetherd.
+    /// Aether recovers running stage agents.
     Restart {
         #[command(flatten)]
         drain: DrainArgs,
@@ -1127,8 +1146,14 @@ pub enum DaemonCommand {
         /// deliveries: stage agents keep running in Aether.
         #[arg(long)]
         keep_aether: bool,
+        /// Advance a pending restart or start one immediately.
+        #[arg(long, conflicts_with_all = ["cancel", "wait", "requeue"])]
+        now: bool,
+        /// Cancel a pending restart before handoff.
+        #[arg(long, conflicts_with_all = ["keep_aether", "wait", "requeue"])]
+        cancel: bool,
     },
-    /// Drain, install archon and/or aether, then restart as `archon daemon restart`
+    /// Install archon and/or aether, then restart as `archon daemon restart`
     /// does. A cargo build is rebuilt with `cargo install --git`; an
     /// installer's binary updates itself with `<program> update`.
     #[command(after_help = "Examples:\n  archon daemon upgrade --archon latest\n  \
@@ -1156,11 +1181,15 @@ pub enum DaemonCommand {
 
 #[derive(Debug, Args)]
 pub struct DrainArgs {
-    /// Longest wait, in seconds, for running stage agents to finish.
-    #[arg(long, value_name = "SECS", default_value_t = archon_core::ops::DEFAULT_DRAIN_SECS)]
+    /// Longest wait for archond's spawns, merges and deliveries to finish.
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = archon_core::ops::DEFAULT_DRAIN_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=archon_core::ops::MAX_DRAIN_SECS)
+    )]
     pub wait: u64,
-    /// When the wait runs out, restart anyway: stages stopped with aetherd
-    /// are retried. Without it the restart is given up.
+    /// When the wait runs out, restart anyway.
     #[arg(long)]
     pub requeue: bool,
 }
@@ -1429,20 +1458,24 @@ mod tests {
         assert_eq!(aether.as_deref(), Some("latest"));
         assert_eq!(drain.wait, archon_core::ops::DEFAULT_DRAIN_SECS);
         assert!(!drain.requeue);
-        let Command::Daemon(DaemonCommand::Restart { drain, keep_aether }) = parse(&[
+        let Command::Daemon(DaemonCommand::Restart {
+            drain, keep_aether, ..
+        }) = parse(&[
             "daemon",
             "restart",
             "--keep-aether",
             "--wait",
             "30",
             "--requeue",
-        ]) else {
+        ])
+        else {
             panic!("restart");
         };
         assert_eq!(drain.wait, 30);
         assert!(drain.requeue && keep_aether);
-        let Command::Daemon(DaemonCommand::Restart { drain, keep_aether }) =
-            parse(&["daemon", "restart"])
+        let Command::Daemon(DaemonCommand::Restart {
+            drain, keep_aether, ..
+        }) = parse(&["daemon", "restart"])
         else {
             panic!("restart defaults");
         };
@@ -1455,6 +1488,34 @@ mod tests {
             vec!["daemon", "restart", "--archon", "latest"],
         ] {
             assert!(Cli::try_parse_from([vec!["archon"], args].concat()).is_err());
+        }
+    }
+
+    #[test]
+    fn restart_controls_parse_and_reject_ambiguous_options() {
+        let Command::Daemon(DaemonCommand::Restart {
+            now: true,
+            keep_aether: true,
+            ..
+        }) = parse(&["daemon", "restart", "--now", "--keep-aether"])
+        else {
+            panic!("immediate archond restart");
+        };
+        let Command::Daemon(DaemonCommand::Restart { cancel: true, .. }) =
+            parse(&["daemon", "restart", "--cancel"])
+        else {
+            panic!("cancel restart");
+        };
+        for options in [
+            vec!["--cancel", "--now"],
+            vec!["--cancel", "--keep-aether"],
+            vec!["--now", "--wait", "30"],
+            vec!["--now", "--requeue"],
+        ] {
+            assert!(
+                Cli::try_parse_from([vec!["archon", "daemon", "restart"], options].concat())
+                    .is_err()
+            );
         }
     }
 

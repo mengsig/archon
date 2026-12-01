@@ -29,7 +29,13 @@ pub(super) enum Status {
 
 pub(super) enum Eligibility {
     NoBranch,
-    AwaitingFixes,
+    /// The capped IDs no `Review-Fix` trailer after `base`, the capped head,
+    /// counts for yet, and the branch head they were looked for at.
+    AwaitingFixes {
+        missing: Vec<String>,
+        base: String,
+        head: String,
+    },
     Ready(Confirmation),
 }
 
@@ -50,8 +56,17 @@ impl Confirmation {
         let Some((base, head, fixes)) = fixes else {
             return Ok(Eligibility::NoBranch);
         };
-        if findings.iter().any(|(id, _)| !fixes.contains(*id)) {
-            return Ok(Eligibility::AwaitingFixes);
+        let missing: Vec<String> = findings
+            .iter()
+            .filter(|(id, _)| !fixes.contains(*id))
+            .map(|(id, _)| (*id).to_owned())
+            .collect();
+        if !missing.is_empty() {
+            return Ok(Eligibility::AwaitingFixes {
+                missing,
+                base,
+                head,
+            });
         }
         assert_ne!(base, head, "trailer evidence requires a later commit");
         let findings = findings
@@ -81,10 +96,7 @@ impl Confirmation {
             !self.findings.is_empty(),
             "confirmation has findings to verify"
         );
-        if capped
-            .iter()
-            .any(|(id, _)| !self.findings.iter().any(|(known, _)| known == id))
-        {
+        if self.has_new_blocker(capped) {
             return Status::Refused("another blocker was reported at the capped head");
         }
         let mut direct = reviewers(lead, beneath).peekable();
@@ -105,11 +117,62 @@ impl Confirmation {
         if new.next().is_some() {
             return Status::Refused("more than one reviewer followed the capped round");
         }
+        if reviewers(lead, beneath)
+            .any(|peer| peer.agent != reviewer.agent && peer.state == DescendantState::Live)
+        {
+            return Status::WaitingForPeers;
+        }
         match reviewer.state {
             DescendantState::Live => Status::Waiting,
             DescendantState::Stopped => Status::Refused("the confirmation reviewer stopped"),
             DescendantState::Completed => self.completed(reports, &reviewer.agent),
         }
+    }
+
+    pub fn has_new_blocker(&self, capped: &[(&str, &str)]) -> bool {
+        capped
+            .iter()
+            .any(|(id, _)| !self.findings.iter().any(|(known, _)| known == id))
+    }
+
+    /// Grant the slot to a review delegated before the instructions arrived.
+    /// A candidate present in the cap snapshot must prove its exact scope.
+    pub fn adopt_prestarted(
+        &mut self,
+        lead: &AetherAgentId,
+        beneath: &[Descendant],
+        reports: &[Report],
+        at_cap: Option<&BTreeSet<String>>,
+    ) -> Result<bool, &'static str> {
+        if self.existing.is_some() {
+            return Ok(false);
+        }
+        assert_ne!(self.base, self.head);
+        let direct: Vec<_> = reviewers(lead, beneath).collect();
+        let mut candidates = direct.iter().filter(|child| {
+            let after_cap = at_cap.is_some_and(|known| !known.contains(child.agent.as_str()));
+            let exact = reports
+                .iter()
+                .any(|report| report.agent == child.agent.as_str() && self.right_scope(report));
+            after_cap || exact
+        });
+        let Some(candidate) = candidates.next() else {
+            return Ok(false);
+        };
+        if candidates.next().is_some() {
+            return Err("more than one reviewer followed the capped round");
+        }
+        let existing = direct
+            .iter()
+            .filter(|child| child.agent != candidate.agent)
+            .map(|child| child.agent.to_string())
+            .collect::<BTreeSet<_>>();
+        assert!(
+            !existing.is_empty(),
+            "the capped round already had reviewers"
+        );
+        self.existing = Some(existing);
+        Ok(true)
     }
 
     pub fn prepare_delivery(
@@ -140,15 +203,7 @@ impl Confirmation {
         let Some(report) = reports.iter().find(|r| r.agent == agent.as_str()) else {
             return Status::Refused("the confirmation reviewer returned no readable verdict");
         };
-        let right_head = report
-            .head
-            .as_deref()
-            .is_some_and(|head| same_commit(head, &self.head));
-        let right_base = report
-            .base
-            .as_deref()
-            .is_some_and(|base| same_commit(base, &self.base));
-        if !right_head || !right_base {
+        if !self.right_scope(report) {
             return Status::Refused("the confirmation reviewer read a different revision or delta");
         }
         if report.pass != Some(true)
@@ -162,6 +217,17 @@ impl Confirmation {
             );
         }
         Status::Passed
+    }
+
+    fn right_scope(&self, report: &Report) -> bool {
+        report
+            .head
+            .as_deref()
+            .is_some_and(|head| same_commit(head, &self.head))
+            && report
+                .base
+                .as_deref()
+                .is_some_and(|base| same_commit(base, &self.base))
     }
 
     pub async fn tell(
@@ -191,8 +257,9 @@ impl Confirmation {
                 "`resolved_findings` or still open by including its `id` in `findings`. Review the ",
                 "fix delta for regressions. The reviewer fails only on a defect in the commits ",
                 "it reads, or an open finding left unfixed: a new finding in code a pass already ",
-                "read is `\"blocking\": false`. ",
-                "Use the usual structured verdict and record the reviewer's result.\n\n{}",
+                "read is `\"blocking\": false`. A new blocking finding states its concrete ",
+                "failure in `failure_scenario`: the input and the wrong result or crash. ",
+                "If it passes, precheck and complete. Report any blockers.\n\n{}",
             ),
             self.base, self.head, findings
         );

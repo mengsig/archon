@@ -1,7 +1,4 @@
-//! The operator's drained upgrade and restart against a fake installer and
-//! restart helper: the drain holds dispatch and waits for running stage
-//! agents (not for one that keeps Aether), gives up or restarts when its
-//! wait runs out, an install failure holds nothing, and only the operator may ask.
+//! The operator's upgrade and restart against a fake installer and restart helper.
 
 use crate::common;
 
@@ -10,12 +7,16 @@ use std::time::Duration;
 
 use archon_core::config::{AetherMode, Config};
 use archon_core::error::ArchonError;
+use archon_core::id::StageRunId;
 use archon_core::notify::{FeedEntry, NotificationKind};
-use archon_core::ops::{UpgradeRequest, UpgradeTarget};
+use archon_core::ops::{
+    DEFAULT_DRAIN_SECS, MAX_DRAIN_SECS, RestartControl, UpgradeRequest, UpgradeTarget,
+};
 use archon_core::protocol::{ClientKind, DaemonStatus, Reply, RepoAdd, Request, WaitingReasonCode};
+use archon_core::update_progress::{self, Phase, Snapshot};
 use archon_daemon::handlers;
 use archon_daemon::ops::{self, Program, RestartPlan};
-use common::{Harness, completed};
+use common::Harness;
 use tokio::task::JoinHandle;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -76,12 +77,23 @@ async fn handed_off(h: &Harness) {
         .expect("the restart was handed off");
 }
 
+async fn begin_spawn(h: &Harness) -> StageRunId {
+    let id = StageRunId::new();
+    assert!(h.ctx.runs.lock().await.in_flight.insert(id.clone()));
+    id
+}
+
+async fn steer(h: &Harness, control: RestartControl) -> String {
+    match h.cli(Request::SteerRestart { control }).await {
+        Ok(Reply::UpgradeStarted { text }) => text,
+        other => panic!("restart control replied {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_restart_holds_dispatch_until_running_work_finishes() {
     let h = Harness::new().await;
-    let first = h.enqueue("running").await;
-    h.dispatch().await;
-    assert_eq!(h.running().await.len(), 1, "one stage agent runs");
+    let spawning = begin_spawn(&h).await;
     let worker = worker(&h);
 
     let text = start(&h, restart(60, false)).await;
@@ -107,7 +119,7 @@ async fn a_restart_holds_dispatch_until_running_work_finishes() {
     );
     assert!(h.ops.snapshot().restarts.is_empty(), "nothing restarts yet");
 
-    h.settle_running(|_| completed("done")).await;
+    assert!(h.ctx.runs.lock().await.in_flight.remove(&spawning));
     handed_off(&h).await;
     let plan = RestartPlan {
         restart_aether: true,
@@ -119,7 +131,125 @@ async fn a_restart_holds_dispatch_until_running_work_finishes() {
     );
     assert!(h.ctx.ops.draining(), "the hold lasts until archond stops");
     assert_eq!(h.ops.snapshot().installs, [], "a restart installs nothing");
-    assert_ne!(first.id, waiting.id);
+    worker.abort();
+}
+
+#[tokio::test]
+async fn the_local_updater_owns_the_handoff_and_can_advance_the_drain() {
+    let h = Harness::new().await;
+    let _spawning = begin_spawn(&h).await;
+    let worker = worker(&h);
+    let (request, lock) = updater_checkpoint(&h, 30);
+    assert!(matches!(
+        h.cli(request.clone()).await,
+        Err(ArchonError::Invalid(_))
+    ));
+
+    lock.lock().unwrap();
+    let competing = h.cli(Request::Upgrade(restart(30, false))).await;
+    assert!(
+        matches!(competing, Err(ArchonError::Unavailable(ref text)) if text.contains("local update owns"))
+    );
+    assert!(matches!(
+        h.cli(request).await,
+        Ok(Reply::UpgradeStarted { .. })
+    ));
+    eventually("local handover holds dispatch", || async {
+        h.ctx.ops.draining()
+    })
+    .await;
+    steer(&h, RestartControl::Now { keep_aether: false }).await;
+    handed_off(&h).await;
+    assert!(
+        h.ops.snapshot().restarts.is_empty(),
+        "the updater starts the replacement"
+    );
+    assert!(
+        system_lines(&h)
+            .await
+            .iter()
+            .any(|line| line.contains("Handing over archond to the local updater"))
+    );
+    worker.abort();
+}
+
+fn updater_checkpoint(h: &Harness, drain_secs: u64) -> (Request, std::fs::File) {
+    let data = &h.ctx.paths.data_dir;
+    std::fs::create_dir_all(data).unwrap();
+    let mut progress = Snapshot::new();
+    progress.phase = Phase::StopArchond;
+    let request = Request::PrepareUpdate {
+        id: progress.id.clone(),
+        drain_secs,
+        requeue: false,
+    };
+    let record = serde_json::to_vec(&serde_json::json!({"progress": progress})).unwrap();
+    std::fs::write(update_progress::path(data), record).unwrap();
+    let lock = std::fs::File::create(update_progress::lock_path(data)).unwrap();
+    (request, lock)
+}
+
+#[tokio::test]
+async fn an_expired_local_handover_releases_dispatch_and_names_the_resume_command() {
+    let h = Harness::new().await;
+    let _spawning = begin_spawn(&h).await;
+    let worker = worker(&h);
+    let (request, lock) = updater_checkpoint(&h, 1);
+    lock.lock().unwrap();
+    assert!(matches!(
+        h.cli(request).await,
+        Ok(Reply::UpgradeStarted { .. })
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        eventually("handover expiry", || async {
+            h.notices(NotificationKind::Blocker)
+                .await
+                .iter()
+                .any(|text| {
+                    text.contains("Dispatch resumed")
+                        && text.contains("archon update --yes --requeue")
+                })
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!h.ctx.ops.draining());
+    assert!(h.ops.snapshot().restarts.is_empty());
+    worker.abort();
+}
+
+#[tokio::test]
+async fn losing_the_updater_during_a_drain_leaves_archond_and_dispatch_running() {
+    let h = Harness::new().await;
+    let _spawning = begin_spawn(&h).await;
+    let worker = worker(&h);
+    let (request, lock) = updater_checkpoint(&h, 30);
+    lock.lock().unwrap();
+    assert!(matches!(
+        h.cli(request).await,
+        Ok(Reply::UpgradeStarted { .. })
+    ));
+    eventually("local handover holds dispatch", || async {
+        h.ctx.ops.draining()
+    })
+    .await;
+    drop(lock);
+    steer(&h, RestartControl::Now { keep_aether: false }).await;
+    eventually("the lost updater releases dispatch", || async {
+        h.notices(NotificationKind::Outcome)
+            .await
+            .iter()
+            .any(|text| text.contains("updater stopped before handover"))
+    })
+    .await;
+    assert!(!h.ctx.ops.draining());
+    assert!(h.ops.snapshot().restarts.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), h.ctx.ops.stopping())
+            .await
+            .is_err()
+    );
     worker.abort();
 }
 
@@ -160,37 +290,204 @@ async fn a_restart_that_keeps_aether_hands_off_at_once_while_a_stage_agent_runs(
 }
 
 #[tokio::test]
-async fn a_drain_that_runs_out_gives_up_and_lets_dispatch_go_on() {
+async fn aetherd_restart_hands_off_while_the_existing_stage_agent_runs() {
     let h = Harness::new().await;
-    h.enqueue("still running").await;
+    h.enqueue("Aether recovers me on restart").await;
     h.dispatch().await;
+    let running = h.running().await;
+    assert_eq!(running.len(), 1);
+    let worker = worker(&h);
+
+    start(&h, restart(DEFAULT_DRAIN_SECS, false)).await;
+    tokio::time::timeout(Duration::from_secs(3), handed_off(&h))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.ops.snapshot().restarts,
+        [RestartPlan {
+            restart_aether: true
+        }]
+    );
+    assert_eq!(
+        h.running().await,
+        running,
+        "the restart has not requeued the stage"
+    );
+    assert!(
+        system_lines(&h)
+            .await
+            .iter()
+            .any(|line| line.contains("Aether recovers them"))
+    );
+    worker.abort();
+}
+
+#[test]
+fn the_drain_default_is_short_and_the_maximum_excludes_half_an_hour() {
+    assert_eq!(DEFAULT_DRAIN_SECS, 30);
+    assert!(restart(30 * 60, false).check().is_err());
+    assert!(restart(MAX_DRAIN_SECS, false).check().is_ok());
+}
+
+#[tokio::test]
+async fn cancelling_a_drain_releases_dispatch_and_accepts_another_restart() {
+    let h = Harness::new().await;
+    let spawning = begin_spawn(&h).await;
+    let worker = worker(&h);
+    start(&h, restart(DEFAULT_DRAIN_SECS, false)).await;
+    eventually("the restart is draining", || async { h.ctx.ops.draining() }).await;
+
+    assert!(
+        steer(&h, RestartControl::Cancel)
+            .await
+            .contains("Cancelling")
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        eventually("dispatch is released", || async { !h.ctx.ops.draining() }).await;
+    })
+    .await
+    .unwrap();
+    assert!(h.ops.snapshot().restarts.is_empty());
+    assert!(h.ctx.runs.lock().await.in_flight.remove(&spawning));
+    start(&h, restart(DEFAULT_DRAIN_SECS, false)).await;
+    handed_off(&h).await;
+    worker.abort();
+}
+
+#[tokio::test]
+async fn advancing_a_pending_restart_preserves_its_aether_choice() {
+    let h = Harness::new().await;
+    begin_spawn(&h).await;
+    let worker = worker(&h);
+    start(
+        &h,
+        UpgradeRequest {
+            keep_aether: true,
+            ..restart(DEFAULT_DRAIN_SECS, false)
+        },
+    )
+    .await;
+    eventually("the restart is draining", || async { h.ctx.ops.draining() }).await;
+
+    assert!(
+        steer(&h, RestartControl::Now { keep_aether: false })
+            .await
+            .contains("Advancing")
+    );
+    tokio::time::timeout(Duration::from_secs(3), handed_off(&h))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.ops.snapshot().restarts,
+        [RestartPlan {
+            restart_aether: false
+        }]
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn the_default_drain_acknowledges_a_kept_aetherd_and_can_be_advanced_at_once() {
+    let h = Harness::new().await;
+    begin_spawn(&h).await;
+    let worker = worker(&h);
+    let started = tokio::time::Instant::now();
+    let accepted = start(
+        &h,
+        UpgradeRequest {
+            keep_aether: true,
+            ..restart(DEFAULT_DRAIN_SECS, false)
+        },
+    )
+    .await;
+    assert!(
+        accepted.starts_with("Accepted a drained restart;"),
+        "{accepted}"
+    );
+    assert!(
+        accepted.ends_with(" Archon's aetherd and its stage agents keep running."),
+        "{accepted}"
+    );
+    eventually("the drain tells how to steer it", || async {
+        system_lines(&h).await.iter().any(|line| {
+            line.contains("for up to 30s")
+                && line.contains("`archon daemon restart --now`")
+                && line.contains("`archon daemon restart --cancel`")
+        })
+    })
+    .await;
+    let advanced = steer(&h, RestartControl::Now { keep_aether: true }).await;
+    assert_eq!(
+        advanced,
+        "Advancing the pending restart without waiting for the drain. Archon's aetherd and its stage agents keep running."
+    );
+    tokio::time::timeout(Duration::from_secs(3), handed_off(&h))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(DEFAULT_DRAIN_SECS),
+        "advanced before the drain ran out"
+    );
+    let plan = RestartPlan {
+        restart_aether: false,
+    };
+    assert_eq!(h.ops.snapshot().restarts, [plan]);
+    worker.abort();
+}
+
+#[tokio::test]
+async fn an_expired_drain_posts_the_exact_restart_command_and_releases_dispatch() {
+    let h = Harness::new().await;
+    begin_spawn(&h).await;
     let worker = worker(&h);
 
     start(&h, restart(1, false)).await;
-    eventually("the upgrade gave up", || async {
-        status(&h).await.upgrade.is_none()
+    eventually("the upgrade posted a blocker", || async {
+        h.notices(NotificationKind::Blocker)
+            .await
+            .iter()
+            .any(|text| {
+                text.contains("gave up: 1 archond spawns")
+                    && text.contains("`archon daemon restart --now`")
+            })
     })
     .await;
     assert!(!h.ctx.ops.draining(), "dispatch is released");
     assert!(h.ops.snapshot().restarts.is_empty());
-    let outcomes = h.notices(NotificationKind::Outcome).await;
-    assert!(
-        outcomes
-            .iter()
-            .any(|t| t.contains("gave up: 1 stage agents still ran after 1s")),
-        "{outcomes:?}"
-    );
     assert_eq!(h.kv("upgrade_restart").await, None);
-    // The next one is accepted again.
-    start(&h, restart(1, true)).await;
-    handed_off(&h).await;
-    let lines = system_lines(&h).await;
+
     assert!(
-        lines
-            .iter()
-            .any(|t| t.contains("the 1 stage agents still running are stopped")),
-        "{lines:?}"
+        steer(&h, RestartControl::Now { keep_aether: false })
+            .await
+            .contains("Accepted")
     );
+    handed_off(&h).await;
+    assert_eq!(
+        h.ops.snapshot().restarts,
+        [RestartPlan {
+            restart_aether: true
+        }]
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn requeue_advances_an_expired_drain() {
+    let h = Harness::new().await;
+    begin_spawn(&h).await;
+    let worker = worker(&h);
+
+    start(&h, restart(1, true)).await;
+    tokio::time::timeout(Duration::from_secs(3), handed_off(&h))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.ops.snapshot().restarts,
+        [RestartPlan {
+            restart_aether: true
+        }]
+    );
+    assert!(h.notices(NotificationKind::Blocker).await.is_empty());
     worker.abort();
 }
 
@@ -263,8 +560,7 @@ async fn a_cargo_build_installs_the_latest_release_by_its_tag() {
 #[tokio::test]
 async fn one_upgrade_runs_at_a_time_and_shared_mode_keeps_aether_out() {
     let h = Harness::new().await;
-    h.enqueue("keeps the drain waiting").await;
-    h.dispatch().await;
+    begin_spawn(&h).await;
     let worker = worker(&h);
     start(&h, restart(60, false)).await;
     let second = h.cli(Request::Upgrade(restart(60, false))).await;
@@ -302,6 +598,14 @@ async fn only_the_operator_upgrades_checks_releases_or_watches_github() {
     };
     for request in [
         Request::Upgrade(restart(60, false)),
+        Request::PrepareUpdate {
+            id: "update-test".into(),
+            drain_secs: 30,
+            requeue: false,
+        },
+        Request::SteerRestart {
+            control: RestartControl::Cancel,
+        },
         Request::CheckUpdates,
         Request::RepoAdd(watch.clone()),
     ] {
@@ -432,67 +736,45 @@ async fn status_shows_versions_that_differ_and_check_updates_reads_the_latest() 
 }
 
 #[tokio::test]
-async fn an_upgrade_installs_only_after_running_work_finishes() {
+async fn an_upgrade_keeps_dispatch_open_during_install_and_drains_before_restart() {
     let h = Harness::new().await;
-    h.ops
-        .state
-        .lock()
-        .unwrap()
-        .binaries
-        .insert(Program::Archon, PathBuf::from("/opt/archon/bin/archon"));
-    h.enqueue("finishes with the old tools").await;
-    h.dispatch().await;
-    let worker = worker(&h);
-    let request = UpgradeRequest {
-        archon: Some(UpgradeTarget::Latest),
-        ..restart(60, false)
-    };
-    start(&h, request).await;
-    eventually("the drain holds dispatch", || async {
-        h.ctx.ops.draining()
-    })
-    .await;
-    assert!(
-        h.ops.snapshot().installs.is_empty(),
-        "old binary stays installed during the drain"
-    );
-    h.settle_running(|_| completed("done")).await;
-    handed_off(&h).await;
-    assert_eq!(h.ops.snapshot().installs.len(), 1);
-    assert!(
-        h.ctx.ops.draining(),
-        "dispatch stays held through installation"
-    );
-    worker.abort();
-}
-
-#[tokio::test]
-async fn an_expired_upgrade_drain_installs_nothing() {
-    let h = Harness::new().await;
-    h.ops
-        .state
-        .lock()
-        .unwrap()
-        .binaries
-        .insert(Program::Archon, PathBuf::from("/opt/archon/bin/archon"));
-    h.enqueue("still running").await;
-    h.dispatch().await;
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    {
+        let mut fake = h.ops.state.lock().unwrap();
+        fake.binaries
+            .insert(Program::Archon, PathBuf::from("/opt/archon/bin/archon"));
+        fake.install_barrier = Some(gate.clone());
+    }
+    let spawning = begin_spawn(&h).await;
     let worker = worker(&h);
     start(
         &h,
         UpgradeRequest {
             archon: Some(UpgradeTarget::Latest),
-            ..restart(1, false)
+            ..restart(60, false)
         },
     )
     .await;
-    eventually("the upgrade gave up", || async {
-        status(&h).await.upgrade.is_none()
+    eventually("installation has started", || async {
+        !h.ops.snapshot().installs.is_empty()
     })
     .await;
-    assert!(h.ops.snapshot().installs.is_empty());
+    assert!(
+        !h.ctx.ops.draining(),
+        "dispatch stays open during installation"
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), gate.wait())
+        .await
+        .unwrap();
+    eventually("dispatch is held for the restart", || async {
+        h.ctx.ops.draining()
+    })
+    .await;
     assert!(h.ops.snapshot().restarts.is_empty());
-    assert!(!h.ctx.ops.draining());
+    assert!(h.ctx.runs.lock().await.in_flight.remove(&spawning));
+    handed_off(&h).await;
+    assert_eq!(h.ops.snapshot().installs.len(), 1);
     worker.abort();
 }
 

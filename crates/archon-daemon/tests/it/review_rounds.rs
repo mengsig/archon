@@ -14,19 +14,19 @@ use crate::common::delivery::{change, pass_by, record};
 use crate::common::{Harness, REVIEW_MODEL, git};
 use crate::executor::adaptive_item;
 
-struct Loop {
-    h: Harness,
+pub(crate) struct Loop {
+    pub(crate) h: Harness,
     item: QueueItem,
-    lead: StageRun,
-    reports: Vec<AetherAgentId>,
-    capped_head: String,
-    fixed: Value,
-    first_id: String,
-    new_id: String,
+    pub(crate) lead: StageRun,
+    pub(crate) reports: Vec<AetherAgentId>,
+    pub(crate) capped_head: String,
+    pub(crate) fixed: Value,
+    pub(crate) first_id: String,
+    pub(crate) new_id: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Fixes {
+pub(crate) enum Fixes {
     None,
     All,
     OnlyOne,
@@ -35,13 +35,13 @@ enum Fixes {
 }
 
 impl Loop {
-    async fn at_cap(fixes: Fixes) -> Self {
+    pub(crate) async fn at_cap(fixes: Fixes) -> Self {
         let (review, third) = Self::pending_cap(fixes).await;
         handle(&review.h, &third).await;
         review
     }
 
-    async fn pending_cap(fixes: Fixes) -> (Self, AetherEvent) {
+    pub(crate) async fn pending_cap(fixes: Fixes) -> (Self, AetherEvent) {
         let h = Harness::new().await;
         let item = adaptive_item(&h).await;
         let lead = h.running().await.remove(0);
@@ -51,7 +51,7 @@ impl Loop {
         let third = change(&workspace);
         let mut findings = vec![
             json!({"title": "null check still bypassed", "blocking": true, "id": first_id}),
-            json!({"title": "malformed record panics", "blocking": true}),
+            json!({"title": "malformed record panics", "blocking": true, "failure_scenario": "a crafted input reaches it"}),
         ];
         if fixes == Fixes::Large {
             findings.extend(large_findings());
@@ -93,7 +93,7 @@ impl Loop {
         (review, third_read)
     }
 
-    async fn stage(&self) -> StageRun {
+    pub(crate) async fn stage(&self) -> StageRun {
         self.h
             .ctx
             .store
@@ -143,7 +143,7 @@ impl Loop {
     }
 }
 
-async fn finish(h: &Harness, fixed: &Value, approvals: &[AetherAgentId]) {
+pub(crate) async fn finish(h: &Harness, fixed: &Value, approvals: &[AetherAgentId]) {
     assert!(!approvals.is_empty());
     let mut built = fixed.clone();
     built["review"] = pass_by(approvals)["review"].clone();
@@ -161,9 +161,11 @@ async fn first_two_reviews(
     omit_earlier: bool,
 ) -> (String, Value, [AetherEvent; 2]) {
     let first = change(workspace);
-    let mut findings = vec![json!({"title": "missing null check", "blocking": true})];
+    let mut findings = vec![
+        json!({"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}),
+    ];
     if omit_earlier {
-        findings.push(json!({"title": "an earlier blocker was omitted", "blocking": true}));
+        findings.push(json!({"title": "an earlier blocker was omitted", "blocking": true, "failure_scenario": "a crafted input reaches it"}));
     }
     let first_read = fail(h, lead, &first["commit"], None, json!(findings));
     let first_id = format!("{}:1", first_read.agent.as_ref().unwrap());
@@ -201,7 +203,7 @@ fn commit_fixes(workspace: &Path, ids: &[&str]) {
     );
 }
 
-fn fail(
+pub(crate) fn fail(
     h: &Harness,
     lead: &StageRun,
     head: &Value,
@@ -215,7 +217,7 @@ fn fail(
     )
 }
 
-fn reporter(h: &Harness, lead: &StageRun, verdict: Value) -> AetherEvent {
+pub(crate) fn reporter(h: &Harness, lead: &StageRun, verdict: Value) -> AetherEvent {
     let parent = lead.aether_agent.clone().unwrap();
     let reviewer = h.backend.delegate(&parent, REVIEW_MODEL);
     report_event(h, lead, &reviewer, verdict)
@@ -245,7 +247,7 @@ fn report_event(
     }
 }
 
-async fn handle(h: &Harness, event: &AetherEvent) {
+pub(crate) async fn handle(h: &Harness, event: &AetherEvent) {
     tokio::time::timeout(
         std::time::Duration::from_secs(8),
         pump::handle_fleet_event(&h.ctx, event),
@@ -412,7 +414,7 @@ async fn a_new_blocker_in_confirmation_still_escalates() {
             "fail",
             resolved,
             json!([
-                {"title": "new blocker outside fix delta", "blocking": true, "path": "untouched.rs"}
+                {"title": "new blocker outside fix delta", "blocking": true, "path": "untouched.rs", "failure_scenario": "a crafted input reaches it"}
             ]),
         )
         .await;
@@ -489,6 +491,30 @@ async fn omitted_blockers_stay_in_the_prompt_and_count_at_the_cap() {
 }
 
 #[tokio::test]
+async fn an_early_confirmation_of_the_final_fix_settles_at_the_cap() {
+    let (mut review, _) = Loop::pending_cap(Fixes::All).await;
+    let event = reporter(
+        &review.h,
+        &review.lead,
+        json!({
+            "verdict": "pass", "head": review.fixed["commit"], "base": review.capped_head,
+            "resolved_findings": [review.first_id, review.new_id], "findings": []
+        }),
+    );
+    review.reports.push(event.agent.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(8), review.finish())
+        .await
+        .expect("settlement backfills the confirmation");
+    assert_eq!(review.stage().await.state, StageState::Completed);
+    assert_eq!(
+        confirmation_notes(&review.h),
+        0,
+        "the final head was already reviewed"
+    );
+    assert_eq!(read_tally(&review.h, &review.lead).await["confirmed"], true);
+}
+
+#[tokio::test]
 async fn a_live_parallel_review_does_not_consume_the_confirmation() {
     let (mut review, third) = Loop::pending_cap(Fixes::All).await;
     let parent = review.lead.aether_agent.as_ref().unwrap();
@@ -518,6 +544,74 @@ async fn a_live_parallel_review_does_not_consume_the_confirmation() {
 }
 
 #[tokio::test]
+async fn handoff_reuses_the_passing_final_confirmation_after_lead_escalation() {
+    let mut review = Loop::at_cap(Fixes::All).await;
+    let resolved = json!([review.first_id, review.new_id]);
+    review.confirm("pass", resolved, json!([])).await;
+    assert_eq!(read_tally(&review.h, &review.lead).await["confirmed"], true);
+    let stopped = StageOutcome::Failed {
+        error: "ESCALATE: the review round cap was reached and I cannot finish the handoff".into(),
+        infra: false,
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        review.h.settle_running(|_| stopped.clone()),
+    )
+    .await
+    .expect("handoff settles within the test bound");
+    review.h.dispatch().await;
+    let state = review.h.state(&review.item.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    review.finish().await;
+    let state = review.h.state(&review.item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert_eq!(confirmation_notes(&review.h), 1);
+}
+
+#[tokio::test]
+async fn handoff_keeps_an_accepted_confirmation_after_a_redundant_pass() {
+    let mut review = Loop::at_cap(Fixes::All).await;
+    let resolved = json!([review.first_id, review.new_id]);
+    review.confirm("pass", resolved, json!([])).await;
+    let redundant = reporter(
+        &review.h,
+        &review.lead,
+        json!({"verdict": "pass", "head": review.fixed["commit"], "findings": []}),
+    );
+    handle(&review.h, &redundant).await;
+    assert_eq!(review.stage().await.state, StageState::Running);
+    review.finish().await;
+    assert!(matches!(
+        review.h.state(&review.item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+}
+
+#[tokio::test]
+async fn handoff_cannot_repair_an_unconfirmed_round_cap() {
+    let review = Loop::at_cap(Fixes::All).await;
+    let stopped = StageOutcome::Failed {
+        error: "ESCALATE: the review round cap was reached and I cannot finish the handoff".into(),
+        infra: false,
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        review.h.settle_running(|_| stopped.clone()),
+    )
+    .await
+    .expect("unconfirmed handoff settles within the test bound");
+    review.h.dispatch().await;
+    let QueueState::Failed { error, .. } = review.h.state(&review.item.id).await else {
+        panic!("an unconfirmed cap must fail the item");
+    };
+    assert!(
+        error.contains("the lead finished before the confirmation passed"),
+        "{error}"
+    );
+    assert!(review.h.running().await.is_empty());
+}
+
+#[tokio::test]
 async fn a_new_blocker_from_an_existing_parallel_reviewer_still_stops_the_stage() {
     let (review, third) = Loop::pending_cap(Fixes::All).await;
     let peer = review
@@ -531,7 +625,7 @@ async fn a_new_blocker_from_an_existing_parallel_reviewer_still_stops_the_stage(
         &peer,
         json!({
             "verdict": "fail", "head": review.capped_head,
-            "findings": [{"title": "late parallel blocker", "blocking": true}]
+            "findings": [{"title": "late parallel blocker", "blocking": true, "failure_scenario": "a crafted input reaches it"}]
         }),
     );
     handle(&review.h, &parallel_fail).await;
@@ -544,7 +638,7 @@ async fn a_new_blocker_from_an_existing_parallel_reviewer_still_stops_the_stage(
 
 /// The findings notes delivered, each checked to be Archon's own trigger:
 /// a message would reach the lead labelled an operator instruction.
-fn findings_notes(h: &Harness) -> Vec<String> {
+pub(crate) fn findings_notes(h: &Harness) -> Vec<String> {
     let findings = |note: &String| note.starts_with("These blocking findings are open");
     let messages = h.backend.messages().into_iter().map(|(_, note)| note);
     let notes: Vec<String> = h
@@ -571,7 +665,7 @@ async fn follow_up_findings_start_no_further_review() {
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
     let findings = json!([
-        {"title": "missing null check", "blocking": true},
+        {"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"},
         {"title": "rename the helper", "blocking": false}
     ]);
     let failed = fail(&h, &lead, &first["commit"], None, findings);
@@ -607,7 +701,7 @@ async fn a_later_review_leaving_a_blocker_open_tells_the_lead_again() {
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
     let findings = json!([
-        {"title": "missing null check", "blocking": true},
+        {"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"},
         {"title": "rename the helper", "blocking": false}
     ]);
     let failed = fail(&h, &lead, &first["commit"], None, findings);
@@ -643,7 +737,7 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
     let lead_id = lead.aether_agent.clone().unwrap();
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true}]);
+    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
     handle(&h, &fail(&h, &lead, &first["commit"], None, findings)).await;
     assert_eq!(findings_notes(&h).len(), 1, "the failed review is told");
 
@@ -679,12 +773,12 @@ async fn a_replay_after_the_open_list_changed_sends_no_second_note() {
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true}]);
+    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
     let first_read = fail(&h, &lead, &first["commit"], None, findings);
     handle(&h, &first_read).await;
 
     let second = change(&workspace);
-    let findings = json!([{"title": "malformed record panics", "blocking": true}]);
+    let findings = json!([{"title": "malformed record panics", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
     let second_read = fail(
         &h,
         &lead,
@@ -714,7 +808,7 @@ async fn a_verdict_read_when_its_agent_completes_is_told_then() {
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true}]);
+    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
     let verdict = json!({"verdict": "fail", "head": first["commit"], "findings": findings});
     let reviewer = review_settling_live(&h, &lead, verdict).await;
     assert!(
@@ -727,7 +821,7 @@ async fn a_verdict_read_when_its_agent_completes_is_told_then() {
     assert!(notes[0].contains(&format!("{reviewer}:1")), "{}", notes[0]);
 
     let second = change(&workspace);
-    let findings = json!([{"title": "malformed record panics", "blocking": true}]);
+    let findings = json!([{"title": "malformed record panics", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
     let verdict = json!({"verdict": "fail", "head": second["commit"], "base": first["commit"], "findings": findings});
     let later = review_settling_live(&h, &lead, verdict).await;
     assert_eq!(
@@ -752,7 +846,7 @@ async fn a_resolution_at_a_newer_head_outranks_an_older_parallel_read() {
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true}]);
+    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
     let failed = fail(&h, &lead, &first["commit"], None, findings);
     let blocker = format!("{}:1", failed.agent.as_ref().unwrap());
     handle(&h, &failed).await;
@@ -794,7 +888,7 @@ async fn a_resolution_on_a_diverged_head_leaves_the_blocker_open() {
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true}]);
+    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
     let failed = fail(&h, &lead, &first["commit"], None, findings);
     let blocker = format!("{}:1", failed.agent.as_ref().unwrap());
     handle(&h, &failed).await;
@@ -835,8 +929,9 @@ async fn a_continuation_from_a_diverged_head_keeps_its_own_id() {
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let root = change(&workspace);
     let ours = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true}]);
-    let first = fail(&h, &lead, &ours["commit"], Some(&root["commit"]), findings);
+    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
+    // A whole read anchors the deltas from `root`, as the gate needs to judge them.
+    let first = fail(&h, &lead, &ours["commit"], None, findings);
     let original = format!("{}:1", first.agent.as_ref().unwrap());
     handle(&h, &first).await;
 
@@ -925,7 +1020,7 @@ fn confirmation_notes(h: &Harness) -> usize {
 }
 
 fn large_findings() -> Vec<Value> {
-    (1..=20).map(|n| json!({"title": format!("large report finding {n}: {}", "λ".repeat(180)), "blocking": true})).collect()
+    (1..=20).map(|n| json!({"title": format!("large report finding {n}: {}", "λ".repeat(180)), "blocking": true, "failure_scenario": "a crafted input reaches it"})).collect()
 }
 
 fn full_handoff(workspace: &Path, prompt: &str) -> String {
@@ -939,6 +1034,23 @@ fn full_handoff(workspace: &Path, prompt: &str) -> String {
         "large details stay in the file"
     );
     std::fs::read_to_string(workspace.join(path)).unwrap()
+}
+
+#[tokio::test]
+async fn a_partly_fixed_oversized_cap_links_the_findings_still_owed() {
+    let review = Loop::at_cap(Fixes::Large).await;
+    let workspace = review.workspace().await;
+    commit_fixes(&workspace, &[review.first_id.as_str()]);
+    review.h.dispatch().await;
+    let notes = review.h.backend.messages();
+    let note = &notes.last().unwrap().1;
+    assert!(note.contains("(21 in all)"), "{note}");
+    let owed = full_handoff(&workspace, note);
+    assert!(!owed.contains(&format!("{}: ", review.first_id)), "fixed");
+    for n in 2..=22 {
+        let id = format!("{}:{n}: ", review.reports[2]);
+        assert!(owed.contains(&id), "still owed: {n}");
+    }
 }
 
 #[tokio::test]
@@ -1042,19 +1154,21 @@ async fn a_permanent_report_write_failure_refuses_the_replacement_before_spawn()
 }
 
 async fn retry_on_branch(first: &Loop) {
-    first
-        .h
-        .cli(Request::RetryItem {
-            item: first.item.id.clone(),
-            model_plan: None,
-            model_reasons: None,
-            fresh: false,
-            brief_append: None,
-            stage_timeouts: Default::default(),
-        })
-        .await
-        .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(12), first.h.dispatch())
+    retry_on_branch_of(&first.h, &first.item).await;
+}
+
+pub(crate) async fn retry_on_branch_of(h: &Harness, item: &QueueItem) {
+    h.cli(Request::RetryItem {
+        item: item.id.clone(),
+        model_plan: None,
+        model_reasons: None,
+        fresh: false,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(12), h.dispatch())
         .await
         .expect("retry issues or refuses its lead");
 }
@@ -1141,7 +1255,7 @@ async fn an_upgraded_tally_restores_already_counted_findings_and_their_ordinals(
         &initial["commit"],
         None,
         json!([
-            {"title": "a follow-up", "blocking": false}, {"title": "older blocker", "blocking": true}
+            {"title": "a follow-up", "blocking": false}, {"title": "older blocker", "blocking": true, "failure_scenario": "a crafted input reaches it"}
         ]),
     );
     let reviewer = first.agent.unwrap();
@@ -1152,7 +1266,7 @@ async fn an_upgraded_tally_restores_already_counted_findings_and_their_ordinals(
         &lead,
         &next["commit"],
         Some(&initial["commit"]),
-        json!([{"title": "another blocker", "blocking": true}]),
+        json!([{"title": "another blocker", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
     );
     handle(&h, &second).await;
     let notes = h.backend.messages();
@@ -1197,7 +1311,7 @@ async fn a_forgotten_legacy_verdict_retains_its_blocker_without_an_extra_round()
         &lead,
         &initial["commit"],
         None,
-        json!([{"title": "older blocker", "blocking": true}]),
+        json!([{"title": "older blocker", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
     );
     let reviewer = first.agent.unwrap();
     seed_legacy_tally(&h, &lead, &reviewer, &initial["commit"]).await;
@@ -1207,7 +1321,7 @@ async fn a_forgotten_legacy_verdict_retains_its_blocker_without_an_extra_round()
         &lead,
         &second_head["commit"],
         Some(&initial["commit"]),
-        json!([{"title": "new blocker", "blocking": true}]),
+        json!([{"title": "new blocker", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
     );
     assert_ne!(second.agent.as_ref(), Some(&reviewer));
     h.backend.forget_delegated(&reviewer);
@@ -1228,7 +1342,7 @@ async fn a_forgotten_legacy_verdict_retains_its_blocker_without_an_extra_round()
     assert_eq!(tally["reports"][0]["head"], initial["commit"]);
 }
 
-async fn read_tally(h: &Harness, lead: &StageRun) -> Value {
+pub(crate) async fn read_tally(h: &Harness, lead: &StageRun) -> Value {
     let key = review_tally_key(&lead.id);
     let store = h.ctx.store.lock().await;
     serde_json::from_str(&store.kv_get(&key).unwrap().unwrap()).unwrap()
@@ -1254,7 +1368,7 @@ async fn a_pass_must_confirm_the_blocker_even_if_the_lead_omits_its_reviewer() {
             &lead,
             &first["commit"],
             None,
-            json!([{"title": "invalid input panics", "blocking": true}]),
+            json!([{"title": "invalid input panics", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
         );
         handle(&h, &fail).await;
         let failed = fail.agent.unwrap();
@@ -1311,7 +1425,7 @@ async fn a_reopened_blocker_needs_a_resolution_after_the_reopening() {
             &lead,
             &initial["commit"],
             None,
-            json!([{"title": "invalid input panics", "blocking": true}]),
+            json!([{"title": "invalid input panics", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
         );
         handle(&h, &first).await;
         let first = first.agent.unwrap();

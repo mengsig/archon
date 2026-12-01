@@ -25,6 +25,11 @@ mod model_evidence;
 mod operator;
 mod repo_watch;
 mod repos;
+pub(crate) use control::{caps_change, resume_in_force};
+pub(crate) use items::autonomy_in_force;
+pub(crate) use learning::{check_correction, check_retry, restore_target, undo_in_force};
+pub(crate) use repos::{check_registration, repo_update_in_force};
+pub(crate) use settings::{overlay, settings_change};
 mod revise;
 mod settings;
 mod stages;
@@ -55,7 +60,11 @@ pub(crate) fn features() -> Vec<&'static str> {
         graph::FEATURES,
         github_links::FEATURES,
         crate::remote::FEATURES,
-        &[archon_core::protocol::feature::ENQUEUE_ADVICE],
+        &[
+            archon_core::protocol::feature::ENQUEUE_ADVICE,
+            archon_core::protocol::feature::UPDATE_HANDOVER,
+            archon_core::protocol::feature::RESTART_CONTROL,
+        ],
     ]
     .concat();
     let mut unique = served.clone();
@@ -414,6 +423,7 @@ fn check_named_caller(
         | Request::SubmitVerdict { caller, .. }
         | Request::AskOperator { caller, .. }
         | Request::RecordChatAnswer { caller, .. }
+        | Request::WithdrawQuestion { caller, .. }
         | Request::RequestAuthority { caller, .. } => caller.as_ref(),
         _ => None,
     };
@@ -740,6 +750,16 @@ async fn handle_queue(
         Request::Upgrade(request) => Ok(Reply::UpgradeStarted {
             text: ops::start(ctx, request).await?,
         }),
+        Request::PrepareUpdate {
+            id,
+            drain_secs,
+            requeue,
+        } => Ok(Reply::UpgradeStarted {
+            text: ops::prepare_update(ctx, id, drain_secs, requeue).await?,
+        }),
+        Request::SteerRestart { control } => Ok(Reply::UpgradeStarted {
+            text: ops::steer(ctx, control).await?,
+        }),
         Request::CheckUpdates => Ok(Reply::Versions(Box::new(ops::check_updates(ctx).await?))),
         Request::RemoteStatus => Ok(Reply::Remote(Box::new(ctx.remote.view()))),
         Request::ConfigureRemote { change } => {
@@ -839,6 +859,11 @@ async fn handle_operator(ctx: &DaemonContext, request: Request) -> Result<Reply,
             answer,
             caller,
         } => operator::record_chat_answer(ctx, &question, &answer, caller.as_ref()).await,
+        Request::WithdrawQuestion {
+            question,
+            reason,
+            caller,
+        } => operator::withdraw_question(ctx, &question, &reason, caller.as_ref()).await,
         Request::ListQuestions { open_only } => operator::questions(ctx, open_only).await,
         Request::FeedHistory {
             before,

@@ -2,6 +2,260 @@
 
 ## Unreleased
 
+## 1.7.0
+
+Released 2026-12-02.
+
+Archon 1.7.0 bounds stage agents by an item's deadline, hands over Archon,
+archond and its aetherd in one resumable `archon update`, closes settled
+questions by themselves and makes review rounds converge. It requires
+**Aether 1.5.1**. Update Aether first with `aether update --version v1.5.1`
+and restart aetherd, then run `archon update --yes`. The protocol is now 27.
+There is no store migration.
+
+Measured on hard set v3: blocks passed out of the blocks run. The Aether
+candidate is the 1.5.1 candidate; Archon is this release on it.
+
+| Model | Blocks run | Native | Aether 1.5.0 | Aether candidate | Archon |
+| --- | --- | --- | --- | --- | --- |
+| Haiku | 220 | 90 | 105 | 98 | 111 |
+| Luna (stopped at 129 of 220) | 129 | 47 | 55 | 56 | 56 |
+
+On Luna, Archon is not worse than native; its comparisons with both Aether
+arms are inconclusive.
+
+### Added
+
+- `withdraw_question` (MCP, the orchestrator only) closes a question it asked
+  with `ask_operator` that no longer needs an answer, with its reason. It
+  cannot close a confirmation, a gate or another agent's question. It is part
+  of protocol 27; a shared-mode Aether registration needs
+  `withdraw_question = "mutation"` in its `classes` ([#530](https://github.com/mengsig/archon/pull/530)).
+- An item may carry a `deadline`, its caller's wall limit for the whole item:
+  `enqueue` and `update_item` take it (RFC 3339), and `archon queue add` has
+  `--deadline` and `--timeout <age>`, resolved once at enqueue. Each stage
+  agent's deadline is the earlier of its stage's window and the item's
+  deadline, so the agent and every child it delegates to stop by it, the
+  contract names it and says when it binds, and the deadline warning fires
+  against it. No wake, hold, steer extension or delayed retry moves a stage
+  past it, and a stage that would start after it fails `item deadline passed`
+  instead. Before, an agent planned for its full stage window and the caller
+  cut it off mid-work. The protocol is now 27 ([#518](https://github.com/mengsig/archon/pull/518)).
+
+### Changed
+
+- Update handover follow-ups. The updater no longer mistakes a status probe
+  for another updater when it takes its lock. It retries an orchestrator
+  replacement refused while archond's Aether link is down, for up to two
+  minutes, before it stops resumably at that step. An earlier archond on the
+  same protocol gets the `--wait` grace period instead of an immediate stop.
+  A failed update no longer blocks every launch: it resumes only when the
+  operator answers, and `archon update --yes --version <release>` switches a
+  pending update to another release until archond is stopped. `archon daemon
+  restart --now` and `--cancel` negotiate the new `restart_control` feature,
+  so an earlier protocol-27 archond gets a clear answer. Restart replies say
+  when Archon's aetherd keeps running, MCP refresh hints name the command for
+  the Aether in use, and aetherd's stderr (`aetherd-stderr.log`) and the
+  updater's output (`update.log`) are kept in the data directory ([#542](https://github.com/mengsig/archon/pull/542)).
+- An accepted `archon update` runs as one detached, resumable job. It
+  verifies the release, updates Aether, hands over archond and Archon's
+  aetherd, briefs a new orchestrator generation and reapplies remote access.
+  Follow the steps in the terminal, `archon status` or the feed. Run
+  `archon update --yes` to resume after a failure, or set
+  `[update] auto_update = true` to accept updates automatically ([#541](https://github.com/mengsig/archon/pull/541)).
+- A refused ship or review record names the field and what a valid value
+  looks like, such as ``Expected: `"review": {"verdict": "pass",
+  "reviewers": ["agt_…"]}` ``. A record that `submit_verdict` finds malformed
+  can be corrected twice at the same branch head; a third such refusal there
+  is final, and the stage fails with it. A new commit starts over and still
+  needs its review, and a correction never turns a refused record's `fail`
+  into a pass or a `no_change` claim, or its pass into a skip. The cap does not
+  change how a reply with no `structured` or a failure is settled. Before, a refusal often gave no valid
+  shape and nothing bounded the attempts. The stage contract states the
+  cap ([#523](https://github.com/mengsig/archon/pull/523)).
+- The stage contract tells agents to defer the full test suite only when an
+  integration gate will test the final tree. Without one it says to run the
+  configured full checks (within any operator or repository limit) and report
+  any check not run as an unresolved gap, never as passed. Before, any
+  repository with checks was told the suite runs after integration ([#521](https://github.com/mengsig/archon/pull/521)).
+- The stage contract's deadline section reserves the window's last fifth (at
+  least 10 minutes, never over half) for final verification, review and
+  hand-off, and says time running out never makes unverified work pass. The
+  deadline warning now comes as that reserve begins, so a short stage is
+  warned 10 minutes before its end instead of a fifth ([#518](https://github.com/mengsig/archon/pull/518)).
+- No message from archond reaches a stage agent labelled an authenticated
+  operator instruction any more. The hung-call wake, deadline warning, quota
+  report and release, roster, resume and record request, inspection clear,
+  clarification assumption, refusal echo, initiative contract and
+  orchestrator steers go as Archon's own note. Only the operator's words keep
+  the label: an operator's steer note, now headed "Archon relays the
+  operator's steer", chat to the orchestrator, and a design note's words and
+  the operator's answers in its thread, now headed "Archon relays the
+  operator's words", with its pictures. The note's context (app details,
+  chain, references, instructions, and on a resume the agent's and Archon's
+  thread entries) goes just before them as Archon's note. A steer's
+  model notice goes as Archon's note apart from the note beside it, and the
+  notes steered in while a kept agent was parked follow its resume note each
+  under its own key, as its author's; a refused model is reported as such,
+  never as a steer that did not arrive. Design
+  notices Archon writes itself (preview unreachable, finish, undo) go as its
+  note too, and a delivery an earlier archond already sent as a message
+  under the same key counts as sent after the upgrade. A design delivery or
+  steer an earlier archond left owed records no author, so it goes as
+  Archon's note headed "(queued before upgrade; provenance unknown)", without
+  its pictures, even when the operator wrote it: Archon never grants operator
+  authority without a recorded provenance. One the earlier archond had sent
+  already counts as sent, and a resumed fix settles on its answer to the
+  unmarked message its inbox holds ([#516](https://github.com/mengsig/archon/pull/516)).
+- Benchmark trials tell Archon their real wall limit as the item's
+  deadline, two minutes before the harness kills the trial, and record
+  whether it was passed ([#519](https://github.com/mengsig/archon/pull/519)).
+
+### Fixed
+
+- A clarification's fallback now reaches its lead when nobody answers. A lead
+  kept for a later attempt of its slot never got the timeout's fallback, since
+  delivery looked for the attempt that asked, and one fallback Archon could not
+  deliver held back every later one. Delivery now finds the asking agent's
+  live attempt and retries each fallback on its own ([#544](https://github.com/mengsig/archon/pull/544)).
+- A stage question that no orchestrator can answer (none created, not running,
+  or blocked on a spent quota) records its fallback at once, with why, and the
+  reply says to proceed; it no longer waits the whole clarification timeout.
+  With a running orchestrator the question waits as before ([#544](https://github.com/mengsig/archon/pull/544)).
+- Every failed or cancelled stage records why: a blank error or a cancel
+  without a reason records a line saying nobody gave one, `archon queue show`
+  prints a cancelled stage's reason, and a failed stage's headline quotes the
+  first line of its first stopped slot's cause ([#544](https://github.com/mengsig/archon/pull/544)).
+- `archon queue wait` no longer exits 1 while its items still run when archond
+  is slow to answer. `get_item` of an item with an approved intent read its
+  acceptance under archond's writer lock, so it queued behind busy stage
+  writers and could pass the 60s request timeout; it now reads on a reader
+  connection. `queue wait` also retries a poll archond did not answer (1s,
+  doubling to 16s, at most 8 in a row, noted on stderr) and reconnects a
+  dropped connection or feed, failing only when archond is gone or the limit
+  is reached ([#543](https://github.com/mengsig/archon/pull/543)).
+- Archon waits for its own aetherd to answer while the process is alive,
+  reports migration and backup progress when Aether provides it, and
+  reports a failed child with its startup diagnostics ([#540](https://github.com/mengsig/archon/pull/540)).
+- Restarts wait only for archond's spawns, merges and deliveries, for 30
+  seconds by default. Aether recovers stage agents on restart.
+  `archon daemon restart --cancel` and `--now` steer a pending restart.
+  A drain timeout releases dispatch and posts the exact restart command ([#540](https://github.com/mengsig/archon/pull/540)).
+- Status, doctor and update distinguish a stale running aetherd from an
+  outdated Aether binary and point at the daemon that needs restarting ([#540](https://github.com/mengsig/archon/pull/540)).
+- On Linux, `daemon stop`, `daemon restart` and `archon update` can hand over
+  an archond on another protocol. Archon verifies the socket peer owns the
+  data lock and sends it SIGTERM through a pidfd. Relaunch waits for the
+  outgoing daemon to release its log lock as well as its data lock ([#539](https://github.com/mengsig/archon/pull/539)).
+- Detached archond and Archon's own aetherd start without the caller's Aether
+  job or agent tags. On Linux, they also leave the caller's Aether systemd
+  scope so Aether can reap the agent without stopping either daemon ([#539](https://github.com/mengsig/archon/pull/539)).
+- `archon remote setup` restarts archond when it needs to load the mount
+  settings, then checks the address and offers pairing in the same run ([#539](https://github.com/mengsig/archon/pull/539)).
+- The open question list only holds questions that still need the operator. A
+  settings confirmation whose change is already in force, or that can no longer
+  be applied (you are told), a merge confirmation whose pull request was
+  merged, closed or moved on, and a question from an ended agent or about an
+  item cancelled since now close by themselves with the reason, including the
+  ones already stale at upgrade. Closing applies nothing. Before, they stayed
+  listed for good, and some could not even be rejected: `/reject <n>` now
+  declines a confirmation, and `no` closes one whose earlier answer was refused
+  or whose execution left the question open. Authority checks use the apply
+  paths' own validation, so disabled learning closes unapplicable corrections
+  and undos while a memory retry with feedback still to deliver stays open ([#530](https://github.com/mengsig/archon/pull/530)).
+- Work queued `onto` a pull request could judge the wrong diff: its base was
+  read from the registered checkout's `main` and `origin/main`, which nothing
+  fetched, so a stale checkout widened a one-line pull request to every commit
+  since. Each start now fetches the pull request's base branch from `origin`
+  (updating only `origin/<base>`) and starts the change where the head left
+  it. A base that cannot be fetched fails the item with the reason ([#528](https://github.com/mengsig/archon/pull/528)).
+- The remote web app can load all its assets concurrently behind
+  `tailscale serve`. Archon now defaults to 128 HTTP connections and 16
+  upgraded WebSocket sessions. An explicit `[remote] max_connections` still
+  caps both unless `max_http_connections` overrides the HTTP cap ([#527](https://github.com/mengsig/archon/pull/527)).
+- A review could reach its cap and tell the lead nothing: the third failed
+  reviewer was missed by the event that should have counted it, so the lead
+  got only the ordinary list of the round before, waited, and failed. The
+  sweep now counts every running stage's review (once a minute, each pass once
+  the lead waits), so a lead at the cap gets the instructions or its stage
+  stops with `ESCALATE:`, and a failed review only the sweep reads still sends
+  the lead its finding IDs. A stop saved but never issued is now issued, and a
+  stage at the cap, or possibly at it, whose review cannot be counted or
+  handed over for 30 minutes ends with the error. While `Review-Fix` trailers
+  are missing the lead is told which IDs still lack one and after which head,
+  and told again whenever that changes ([#524](https://github.com/mengsig/archon/pull/524)).
+- A re-review whose structured result settles every open blocker is read as
+  a pass even when its prose names them (`Verdict: PASS. The blocker was
+  fixed.`), not refused as a disputed pass. It settles them when its
+  `verdict` is `pass`, it lists no finding but `"blocking": false` ones, and
+  its `resolved_findings` names every blocking finding ID open before it on
+  the gate's own list or handed on by an earlier attempt of the same run;
+  unknown IDs count for nothing. A review carried from an earlier run is read
+  the same way, in order. Only the words `blocker`,
+  `blockers` and `blocking` stop disputing it: every other check of the prose
+  reads as before (`(risk high)`, `No open issues were investigated`, a
+  `FAIL` line). With no open blocker, or a record or branch that cannot be
+  read, the prose is read as before ([#512](https://github.com/mengsig/archon/pull/512)).
+- Strict review no longer runs a stage out of time with successive fix
+  rounds. A re-review reads a missing or weak test it finds anew
+  (`"category": "test-gap"`) as a follow-up, and a re-review fail with no
+  other blocker passes; defects and open earlier IDs still block. At the
+  review-round cap, archond ends the stage itself after 30 minutes with no
+  new commit, nothing the lead delegated running and a fix trailer or the
+  confirmation still missing, rather than leave the lead waiting, and tells
+  the lead which `Review-Fix` trailers it still owes. The 30 minutes start
+  again at each new commit and when the confirmation instructions arrive;
+  instructions Aether acknowledges no send of within 30 minutes end the
+  stage too. The findings note's
+  open blockers are now the gate's own, so a retry keeps a carried blocker's
+  one ID and only a pass that holds for the head resolves one ([#513](https://github.com/mengsig/archon/pull/513)).
+- A passing final round no longer fails finished work at the gate for
+  `required whole-change review coverage still outstanding` or for a commit
+  after the last pass. When every fail on record is answered and one more
+  review of the final head would settle the record, the stage gets its repair
+  turn with the exact step: delegate one reviewer of the whole diff from the
+  merge base, name it beside the reviewers named before and resubmit;
+  `submit_verdict` says the same. A fail of that review stands like any
+  other, and a second such refusal is final. Before, the run failed and the
+  item was requeued. A finding with no `blocking` field and an advisory
+  severity (`minor`, `low`, `nit`, …) no longer counts as a blocker, opens a
+  review round or refuses a reviewer's pass, and the contract says a later round's new blocker names a
+  concrete failure and the confirming review reads the whole change from the
+  merge base when no reviewer named did. Strict coverage counts are
+  unchanged ([#536](https://github.com/mengsig/archon/pull/536)).
+- A Claude login that fails no longer fails work. A stage task that Aether
+  fails with `provider_auth` (or "Failed to authenticate" from an older
+  Aether), and a stage agent or orchestrator that Aether suspends on its
+  login, pause new stages on that engine while other engines go on. The
+  stage waits without spending a retry, and the operator gets one alert per
+  outage, with a reminder every 2 h. Archon probes the login at least every
+  5 minutes (before: up to 30), resumes the waiting stages once it works and
+  posts how long the outage lasted. A stage's login waits no longer run out
+  (before: 48 per slot). Alerts, logs, status and retry notes name only a
+  fixed cause, never the engine's error text. `archon status` and `queue_status` show the pause ([#517](https://github.com/mengsig/archon/pull/517), [#522](https://github.com/mengsig/archon/pull/522)).
+- A backlog split into sibling items that edit the same files now delivers
+  whole. The orchestrator chains such items with `depends_on` or keeps them as
+  one item; a merge refused because a sibling landed first (a conflicting pull
+  request, or a local base that moved) names `refresh_item` instead of a retry
+  that reran the stale branch; and a pull request whose reviewed refresh
+  resolved the conflict merges at the refreshed head, as a local branch already
+  did, instead of being refused as "moved since it was reviewed" ([#510](https://github.com/mengsig/archon/pull/510)).
+- Live design keeps a picture only once it shows the state the operator's
+  note describes. The agent reads each picture and reports it right or
+  wrong; a blank, missing-element or unlike-final picture is not kept, and
+  the note says why there is none, so later stages no longer take a plain
+  page or an error screen as proof ([#529](https://github.com/mengsig/archon/pull/529)).
+- Garbage collection never reclaims a retryable worktree: a failed item
+  keeps its build caches and every other ignored file for its retry, and
+  only `gc_after` removes its worktree. Cache cleanup deletes only the
+  known build-output directories, never anything under `.archon/` ([#514](https://github.com/mengsig/archon/pull/514)).
+- A stage whose committed change and review already pass is no longer
+  failed over its record. A refused reviewer list gets the exact correction
+  when completed review evidence already passes the head, a stopped lead's
+  cause is kept, and one record repair turn opens only after the change and
+  its review are verified again. A redundant pass no longer unsettles a
+  settled confirmation, while a new blocker still fails ([#545](https://github.com/mengsig/archon/pull/545)).
+
 ## 1.6.7
 
 Released 2026-11-28.

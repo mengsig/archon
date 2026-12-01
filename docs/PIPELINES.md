@@ -202,7 +202,13 @@ once is set by `[limits]` instead.
   never shortened. An item may override it per stage with `stage_timeouts`
   (`enqueue`, `update_item`, `steer_item`) within `[limits] max_stage_timeout_minutes`.
   The agent's contract names the deadline that applies, so give a stage
-  that builds and tests room for both.
+  that builds and tests room for both. An item `deadline` (its caller's wall
+  limit, ARCHITECTURE "Item deadline") shortens a stage whose window would end
+  later: the contract then names the item's deadline and says it binds.
+  Either way it reserves the window's last fifth, at least 10 minutes and
+  never over half of it, for final verification, review and hand-off: no new
+  work starts then, and time running out never makes unverified work pass.
+  The daemon's deadline warning comes as that reserve begins.
 - Every `{{placeholder}}` in a prompt is a known variable (see below). The
   `team.*` variables are only allowed in a team stage's prompt.
 
@@ -342,6 +348,16 @@ reviewer as it spawns. The lead's own model is never the fallback. Either way Ar
 `no permitted worker model resolved (<cause>); the lead works alone` (or the
 one worker it may use). The stage is neither deferred nor failed.
 
+An explicitly present but empty `<stage>.workers` list (`"build.workers": []`)
+forbids workers outright: the lead is sent the same works-alone policy
+(`workers = []`, `default_tier = "fast"`, effort low, `max_parallel = 1`) with
+its reviewer exemptions, its contract reads "no workers: you work alone;
+delegate only the reviewers this contract asks for", and the delegation
+watchdog cancels any child of it but a reviewer as it spawns. No stage note is
+recorded, as nothing was narrowed. This is how an operator's "no sub-agents"
+constraint in a brief is enforced at delegation rather than left as prose; an
+absent key keeps the pipeline default.
+
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,
 and the stage delegates that many independent reviewers:
@@ -446,8 +462,11 @@ findings it fixed:
 When the object is missing, the verdict is anything else, or the pass names
 fewer reviewers than the level asks for, Archon fails the run at that stage
 and nothing ships. A record that is broken rather than refused gets one
-repair turn first. Broken means a result without `structured`, or a pass that
-names no reviewer. The stage is entered once more with the refusal quoted.
+repair turn first. Broken means a result without `structured`, a pass that
+names no reviewer, or a record whose refusal a rewrite alone answers (a
+missing `pr`, an empty `pr.body`, a short commit hash): finished, reviewed
+work is not lost to a record-format slip. The stage is entered once more with
+the refusal quoted.
 The reviewers it then names are checked as above, so they must be agents it
 delegated itself. The repair attempt is marked as one on its stage run: a
 second broken record fails the run, with no fix loop, as does an invalid
@@ -495,12 +514,29 @@ record, the branch head must hold the record's `tree`. The record names
 the named passes and the named whole-change fails they answered, so the lead
 names every reviewer coverage rests on. With no pass of the head, fewer
 whole-change reads than the level asks for, or a record that would name
-fewer, the run fails at that stage with each reason.
+fewer, the precheck identifies the missing evidence and the next review.
+Archon can use a later completed pass at the branch head if it verifies the
+required coverage. A stage that completes before any required review ran
+gets one repair turn to run it.
+
+Standard review admits one active reviewer and one successor after a fix.
+Give the successor the open finding IDs and the fix delta. A reviewer checks
+its verdict before completing and reports open blockers with a fail. Every
+finding on a pass must explicitly set `"blocking": false`. Report paths
+relative to the repository, in `path`, and put line numbers in `line`. A pass
+can confirm a fix by ID. If it omits the ID, Archon resolves the blocker only
+when the pass reviewed a retained commit that carries the ID's `Review-Fix`
+trailer and changes the finding's recorded path. A re-raised finding needs
+evidence of a fix after its latest listing.
 
 A review loop is capped. A round is a commit a reviewer of the lead failed
 with a blocking finding, parallel reviewers of one head being one round. At
-the third round in one stage attempt, archond cancels the lead and fails the
-stage with an `ESCALATE:` error that lists the open blocking findings (the
+the third failed round in one stage attempt, Archon needs commits with a
+`Review-Fix` trailer for every open blocker and one confirmation of the
+exact fix delta. It can use an already-started confirmation that passes the
+final fixes and explicitly settles each blocker. If confirmation fails or
+the capped wait expires, Archon fails the stage with an `ESCALATE:` error
+that lists the open blocking findings (the
 last round's, each with its place and remedy, then those only earlier rounds
 listed) and names the reviewers whose results hold them in full: the run ends
 and the orchestrator reshapes or retries the item. The stop is marked before
@@ -1070,8 +1106,28 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   repository's git identity, leave a clean tree, do not push, and return
   `commit`, `tree`, `checks` and `pr` in `structured` (see "Shipping").
 - **Stages that owe a review or ship record** submit their proposed result
-  through `submit_verdict`. Correct any refusal and submit again before
-  finishing. Settlement rechecks the records against the branch and Aether.
+  through `submit_verdict` before finishing. A refusal names the field and
+  what a valid value looks like; correct it and submit again. Settlement
+  rechecks the records against the branch and Aether.
+  A *malformed* record, one that rewriting alone can answer (no `structured`,
+  a missing or invalid `commit`, `tree`, `pr.title` or `pr.body`, a review
+  with no readable verdict, an allowed skip without its `reason`, a `commit`
+  or `tree` naming another than the head whose review holds (or, on a refresh
+  owing no reviewer, than the checked head), or a pass whose reviewer list is
+  wrong while the agent has completed `reviewer` children enough to name: too
+  few or too many, or one named twice), gets two corrections at the same branch
+  head. A third such refusal there is final:
+  later submissions are refused and the stage fails with that refusal. A new
+  commit starts over and needs its review as ever; a head the branch returns
+  to keeps its count. What needs more than a rewrite is not counted, such as a
+  reviewer that did not pass the head or still runs, too few reviewers to
+  name, a skip where review is required, or a result Aether cannot show. At
+  one head, a correction never turns a refused record's `fail` into a pass, or
+  its pass into `skipped`, and no `no_change` record follows a refused `fail`
+  there. Only `submit_verdict` offers corrections: an agent that completes
+  without it is settled as described under review records. The cap binds
+  `submit_verdict` and a completion handing in a record: a reply with no
+  `structured`, a stated failure or `fail_task` is settled as before.
 - **Ship stages**, in a pipeline of your own that has one. `structured`
   includes `{"pr_url": …}` or `{"commit": …}`. The commits a ship stage is
   given are delivered as they are: it does not amend, rebase, squash or
@@ -1410,9 +1466,28 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   are listed in the `pr.body` and left. A re-review confirms the previous
   round's open findings by ID and reviews the new delta. A delta reviewer
   fails only on a defect in the commits it reads, or an open finding left
-  unfixed: a new finding in code a pass already read is `"blocking": false`. At three failed rounds, finish committing fixes for every
+  unfixed: a new finding in code a pass already read is `"blocking": false`.
+  A later read (a re-review, which answers an ID Archon recorded for an
+  earlier review, or any reviewer delegated after a fail was read) reads a
+  missing or weak test it finds anew, marked `"category": "test-gap"`,
+  as a follow-up, so fix rounds converge; defects still block, and a test gap
+  that states a `failure_scenario` is a defect. In a later
+  read (parallel reads delegated before a fail was read are one round), a
+  fail whose blockers are all new, none a test gap and
+  none with a `failure_scenario` (the input and the wrong result or
+  crash) is refused and counts for no round; one blocker that stands
+  keeps the whole fail. A reviewer whose tools cannot run returns
+  `"verdict": "unable"` with a `reason`: no verdict and no round, as is a
+  reviewer whose task failed. Its lead replaces it once, on another reviewer
+  model its contract names. If that fails too, or more than eight
+  reviewers of the attempt could not run, the lead ends the stage with
+  `REVIEWER INFRASTRUCTURE:`, an infrastructure failure that is not a
+  review failure. At three failed rounds, finish committing fixes for every
   open blocker with `Review-Fix: <id>` trailers and wait for Archon to request
-  one final confirmation. Large finding lists are linked from the handoff.
+  one final confirmation; Archon sends it, or ends the stage after 30 minutes
+  with no new commit and nothing the lead delegated running. While trailers are
+  missing it names the IDs and the head they must follow, and says so again when
+  either changes. Large finding lists are linked from the handoff.
   Missing fixes, a failed confirmation, or early completion escalates. A
   retry on the same branch keeps the earlier runs' reviews while the branch
   holds their heads, so its new lead owes only the whole reads they lack and

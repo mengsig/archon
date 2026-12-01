@@ -1,6 +1,7 @@
 //! The real [`OpsPort`]: the programs on this machine, run without a shell
 //! under a time limit, and the detached `archon daemon relaunch` helper.
 
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -38,6 +39,45 @@ struct Ran {
 }
 
 impl SystemOps {
+    /// Prepare the helper, which redirects diagnostics to archond's startup log.
+    pub fn restart_command(
+        &self,
+        plan: &RestartPlan,
+        previous_pid: u32,
+    ) -> Result<Command, ArchonError> {
+        assert!(previous_pid > 1, "the previous daemon has a real PID");
+        assert!(
+            self.workdir.is_absolute(),
+            "the helper's working directory is resolved"
+        );
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&self.startup_log)
+            .map_err(|e| ArchonError::io(format!("opening {}", self.startup_log.display()), e))?;
+        let stderr = log
+            .try_clone()
+            .map_err(|e| ArchonError::io("sharing the startup log", e))?;
+        let mut command = Command::from(
+            archon_core::daemon_env::detached_command(&self.archon_bin)
+                .map_err(|e| ArchonError::io("preparing an independent archond relaunch", e))?,
+        );
+        command
+            .args(plan.helper_args())
+            .env(
+                archon_core::ops::RELAUNCH_PREVIOUS_PID,
+                previous_pid.to_string(),
+            )
+            .current_dir(&self.workdir)
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(stderr)
+            .process_group(0)
+            .kill_on_drop(false);
+        Ok(command)
+    }
+
     async fn run(
         &self,
         program: &Path,
@@ -140,25 +180,8 @@ impl OpsPort for SystemOps {
     }
 
     fn spawn_restart(&self, plan: &RestartPlan) -> Result<(), ArchonError> {
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.startup_log)
-            .map_err(|e| ArchonError::io(format!("opening {}", self.startup_log.display()), e))?;
-        let stderr = log
-            .try_clone()
-            .map_err(|e| ArchonError::io("sharing the startup log", e))?;
-        let mut command = Command::new(&self.archon_bin);
-        command
-            .args(plan.helper_args())
-            .current_dir(&self.workdir)
-            .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(stderr)
-            // Its own group, and never killed with archond: it outlives it.
-            .process_group(0)
-            .kill_on_drop(false);
-        let mut child = command
+        let mut child = self
+            .restart_command(plan, std::process::id())?
             .spawn()
             .map_err(|e| ArchonError::io("starting `archon daemon relaunch`", e))?;
         // Reaped while archond still runs; once it exits, init adopts it.

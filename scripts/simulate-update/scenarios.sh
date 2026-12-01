@@ -39,7 +39,6 @@ daemon_field() {
 }
 
 has_stage_agent() { [ -n "$(stage_agent "$1")" ]; }
-is_one_of() { [ "$1" = "$2" ] || [ "$1" = "$3" ]; }
 new_pid_on() { [ "$1" = "$2" ] && [ "$3" != "$4" ]; }
 item_succeeded() { [ "$(item_state "$1")" = succeeded ]; }
 daemon_on() { [ "$(daemon_field daemon_version)" = "$1" ]; }
@@ -170,7 +169,7 @@ reset_to() {
 fresh_store() {
     kept=$ROOT/out/store-before-reset.$$.$(date +%s)
     mkdir -p "$kept" || die "creating $kept"
-    for file in "$ROOT/archon-data"/archon.db*; do
+    for file in "$ROOT/archon-data"/archon.db* "$ROOT/archon-data"/update-state.json; do
         [ -e "$file" ] || continue
         mv "$file" "$kept/" || die "moving $file out of the sandbox store"
     done
@@ -189,8 +188,12 @@ check_interrupt() {
     fi
 }
 
+update_done() {
+    [ "$(archon_json status 2>/dev/null | json '(d.get("update") or {}).get("phase")')" = done ]
+}
+
 scenario_b() {
-    say "scenario B: archon update --yes, Ctrl+C while it restarts archond"
+    say "scenario B: Ctrl+C detaches the operator from a running update"
     reset_to "$OLD_BIN"
     start_stage B || return
     expect "B: archond on OLD" "runs $(daemon_field daemon_version)" daemon_on "$OLD_VERSION"
@@ -198,60 +201,19 @@ scenario_b() {
     result=$ROOT/out/scenario-b.json
     # shellcheck disable=SC2086
     python3 "$HERE/pty_driver.py" interrupt --transcript "$transcript" --result "$result" \
-        --exit-limit 3 -- env -i $SANDBOX_ENV archon update --yes
+        --trigger 'Stopping archond for handover' --exit-limit 3 -- env -i $SANDBOX_ENV archon update --yes
     check_interrupt "$result"
-    installed=$(version_of "$ROOT/bin/archon")
-    expect "B: installed archon runs" "reports '$installed', want $OLD_VERSION or $NEW_VERSION" \
-        is_one_of "$installed" "$OLD_VERSION" "$NEW_VERSION"
-    recover_other_protocol B
-    started=$(now)
-    bounded 30 sb archon daemon start >>"$ROOT/out/scenario-b-start.log" 2>&1
-    if wait_until 30 "archond to answer" daemon_answers; then
+    expect "B: interrupt tells the truth" "the updater continues independently" \
+        grep -q 'while it runs independently' "$transcript"
+    if wait_until 60 "detached update to finish" update_done && daemon_on "$NEW_VERSION"; then
         pid=$(daemon_field pid)
         own_pid "$pid"
-        check "B: archond answers" OK "$(daemon_field daemon_version) pid $pid after $(since "$started")s"
+        check "B: update finishes" OK "archond $NEW_VERSION pid $pid"
     else
-        check "B: archond answers" FAIL "no answer to daemon status within 30s"
+        check "B: update finishes" FAIL "last progress: $(last_progress "$transcript")"
     fi
     check_agent_alive B
     finish_stage B
-    check_interrupt_told "$transcript"
-}
-
-# Interrupted across a protocol change, the old archond still runs and the
-# installed archon cannot reach it: stop it as docs/upgrading.md says.
-recover_other_protocol() {
-    status_file=$ROOT/out/status-after-$1.txt
-    bounded 30 sb archon daemon status >"$status_file" 2>&1
-    grep -q 'speaks daemon protocol' "$status_file" || return 0
-    pid=$(cat "$RUN/archond.pid" 2>/dev/null)
-    if [ -z "$pid" ] || [ "$pid" != "$DAEMON_PID" ]; then
-        check "$1: pid file names archond" FAIL "archond.pid says '$pid', archond is pid $DAEMON_PID"
-        return
-    fi
-    sandbox_pid "$pid" || die "pid $pid from archond.pid is not this sandbox's"
-    kill -TERM "$pid" || die "signalling archond pid $pid"
-    if wait_until 30 "archond pid $pid to exit" gone_pid "$pid"; then
-        check "$1: other-protocol recovery" OK "archond pid $pid, unreachable by the installed archon, stopped by its pid file"
-    else
-        check "$1: other-protocol recovery" FAIL "pid $pid still runs 30s after SIGTERM"
-    fi
-}
-
-gone_pid() { ! kill -0 "$1" 2>/dev/null; }
-
-# What the interrupt said happens to archond must be what happens.
-check_interrupt_told() {
-    said=$(grep -a 'interrupted by' "$1" | cut -c1-300)
-    case $said in
-        *"may not have been asked"*)
-            check "B: interrupt tells the truth" OK "archond runs $(daemon_field daemon_version): it says $said" ;;
-        *"as it was asked"*)
-            wait_until 30 "archond on $NEW_VERSION" daemon_on "$NEW_VERSION"
-            expect "B: interrupt tells the truth" "archond runs $(daemon_field daemon_version) after: $said" \
-                daemon_on "$NEW_VERSION" ;;
-        *) check "B: interrupt tells the truth" FAIL "no interrupt message in $1" ;;
-    esac
 }
 
 # Prefix each line of stdin with the seconds since it started.

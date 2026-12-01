@@ -36,7 +36,7 @@ The daemon did not answer the change within the MCP call's 15 s budget, but may 
 
 ## Dispatch is held
 
-- **"Its stages wait instead of failing"** An engine's login failed (expired OAuth token, revoked credentials, or a provider outage), so Archon holds that engine: its failed stages wait, nothing new starts on it, and other engines go on. Archon checks the login on its own, waiting up to 30 minutes between checks, and wakes the waiting agents with their context once it works. If it does not come back, renew it: `archon aether login <provider>`, or run the engine's CLI once (for example `claude`). Nothing needs a retry.
+- **"Its stages wait instead of failing"** An engine's login failed (expired OAuth token, revoked credentials, or a provider outage), so Archon holds that engine: its failed stages wait, nothing new starts on it, and other engines go on. This covers a task Aether fails with `provider_auth` or "Failed to authenticate" and an agent Aether suspends on its login. You get one alert per outage and a reminder every two hours; `archon status` shows `paused: engine ... paused for auth`. Archon checks the login on its own, at least every 5 minutes, wakes the waiting agents with their context once it works, and posts how long the engine was out ("Engine `claude-code` logs in again after 9 h 47 min out; 3 stage(s) that waited on it resume, woken agents with their context, and new stages start on it again."). A probe that fails, times out or is refused only leaves the engine held until the next check. If it does not come back, renew it: `claude /login` for Claude Code (or set Aether's long-lived token file from `claude setup-token`, see Aether's docs), `archon aether login <provider>`, or run the engine's CLI once. Nothing needs a retry.
 - **"Dispatch is held:"** from the disk check. Free space is below `limits.min_free_gb`, or a write failed on a full disk. No new agent starts until space is back. Run `archon gc` to reclaim space.
 - **"is above [limits] max_load_per_cpu"** (not a blocker; shown by `archon status` and `archon queue show <id>`). The host's load per CPU is over your limit, so nothing new starts and running agents finish. It resumes by itself once load drops; raise `max_load_per_cpu` under `[limits]` in your config (docs/configuration.md) to hold less.
 - **"is below [limits] min_available_memory_gb"** (not a blocker). The host has less free memory than your limit, so nothing new starts. It resumes when memory is free again; lower `min_available_memory_gb` under `[limits]` to hold less.
@@ -126,8 +126,26 @@ A failed orchestrator is not a timeout: `archon tui` opens the TUI on it, so its
 
 ## `archon update` seems to hang
 
-archond restarts at once and never waits for stage agents, which keep running in Aether; each step says on stderr how long it may take. The update from 1.4.8 or earlier is that release's own code, which waits for running stage agents to finish, up to 30 minutes (1.4.7 ignores Ctrl-C there). From 1.4.8 run `archon update --no-restart`, then `archon update --yes`: the new archon restarts the old archond in about 10 seconds, keeping its stage agents running. An update of 1.4.8 already waiting can be ended with Ctrl-C; the new archon is installed, and archond restarts on it by itself once its stage agents finish, or gives up, after which `archon update --yes` restarts it.
+Run `archon status` to see the current step while either daemon is down.
+An aetherd that is still alive can take time to back up and migrate its
+store. Archon starts archond as soon as Aether answers and reports the
+backup or migration progress when Aether provides it. You can close the
+terminal while you wait.
 
-- **"still drains its own spawns, merges or deliveries"** archond is finishing work it had under way, and restarts by itself once it ends, or gives the restart up at `--wait` (the line says which); `archon status` shows the version it runs, and `archon log` why it gave up.
-- **"gave up the restart: its own spawns, merges or deliveries still ran after"** Nothing was restarted. Ask again with `archon update --wait <SECS>`, or `archon update --requeue` to restart anyway.
-- **"see its startup log with"** No new archond answered after the restart. Read `archond.log` (see the first section) and run `archon daemon status`.
+- While archond drains a spawn, merge or delivery, `archon daemon restart
+  --now` advances it and `archon daemon restart --cancel` returns dispatch
+  to normal.
+- **"Dispatch resumed. To restart now"** The drain expired. Run the command
+  in the blocker. During a release handover it is `archon update --yes
+  --requeue`.
+- **"Update stopped at"** `archon status` shows the failed step and last
+  observed components. Run `archon update --yes` to resume after addressing
+  the reported error. Before archond is stopped, `archon update --yes
+  --version <release>` switches to another release instead; `update.log` in
+  the data directory holds the updater's full output.
+- **"archond kept refusing to replace the orchestrator"** archond's Aether
+  link stayed down for two minutes after the handover. Check `archon status`
+  for the link, then run `archon update --yes`.
+- **"predates restart controls"** archond is an earlier build on the same
+  protocol. Let its pending restart finish or give up, or stop it with
+  `archon daemon stop`.

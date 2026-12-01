@@ -4,16 +4,18 @@
 
 use crate::common;
 use crate::feedback_common;
+use crate::stale_questions::{asked_at, closed_with, reconcile};
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::catalog::StageKind;
-use archon_core::config::Config;
+use archon_core::config::{AetherMode, Config};
 use archon_core::error::ArchonError;
 use archon_core::feedback::Credit;
 use archon_core::id::QueueItemId;
 use archon_core::outcome::CorrectionCause::{self, Budget, Infrastructure, Quality, Scope};
 use archon_core::protocol::{ClientKind, Reply, Request};
 use archon_daemon::handlers;
+use archon_queue::store::keys;
 use common::{Harness, plan};
 use feedback_common::*;
 
@@ -372,4 +374,33 @@ async fn disabled_learning_records_no_correction() {
         "{error}"
     );
     assert!(learning_why(&off, &run.item).await.feedback.is_empty());
+}
+
+#[tokio::test]
+async fn correction_and_undo_confirmations_close_once_learning_is_disabled() {
+    let mut off = Config::default();
+    off.learning.enabled = false;
+    off.aether.mode = AetherMode::Dedicated;
+    let h = Harness::with_config(off).await;
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(keys::ORCHESTRATOR_AGENT, common::ORCHESTRATOR)
+        .unwrap();
+    let run = sample(&h, &model("cheap"), 0.2).await;
+    let actions = [
+        Request::LearningCorrect(request(&run, "implement", CorrectionCause::Quality)),
+        Request::LearningUndo {
+            feedback: archon_core::id::FeedbackId::new(),
+        },
+    ];
+    for (seq, action) in (1..).zip(actions) {
+        let question = asked_at(&h, seq, action).await;
+
+        reconcile(&h).await;
+
+        let reason = closed_with(&h, &question.id).await;
+        assert!(reason.contains("learning is disabled"), "{reason}");
+    }
 }

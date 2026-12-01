@@ -1,4 +1,3 @@
-use std::io::Write as _;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
@@ -19,9 +18,15 @@ fn shim(body: &str) -> Shim {
     let log = base.join("calls.log");
     let program = base.join("aether");
     let script = format!(
-        "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$*\" \"$AETHER_CONFIG_DIR\" \
+        "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$1\" \"$AETHER_CONFIG_DIR\" \
          \"$AETHER_DATA_DIR\" \"$AETHER_SOCKET\" \"$ARCHON_CONFIG_DIR\" \"$ARCHON_DATA_DIR\" \
-         \"$ARCHON_SOCKET\" \"$(pwd -P)\" >> '{}'\n{body}\n",
+         \"$ARCHON_SOCKET\" \"$(pwd -P)\" >> '{}'\n{body}\n\
+         if [ \"$1\" = daemon ]; then\n\
+         [ \"$2 $3\" = '--foreground --detached' ] || exit 99\n\
+         printf 'ready|\\n' >> '{}'\n\
+         sleep 1\n\
+         fi\n",
+        log.display(),
         log.display()
     );
     archon_core::testing::write_script(&program, &script);
@@ -44,6 +49,7 @@ impl Shim {
     fn calls(&self) -> Vec<Vec<String>> {
         let text = std::fs::read_to_string(&self.log).unwrap_or_default();
         text.lines()
+            .filter(|line| !line.starts_with("ready|"))
             .map(|line| line.split('|').map(str::to_owned).collect())
             .collect()
     }
@@ -59,7 +65,7 @@ fn fake_aetherd(log: PathBuf, socket: PathBuf, lives: usize) -> JoinHandle<()> {
         while Instant::now() < deadline {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
             let count = |verb: &str| text.lines().filter(|l| l.starts_with(verb)).count();
-            let (starts, stops) = (count("daemon|"), count("stop|"));
+            let (starts, stops) = (count("ready|"), count("stop|"));
             if listener.is_none() && starts > stops {
                 std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
                 listener = Some(UnixListener::bind(&socket).unwrap());
@@ -147,7 +153,7 @@ fn a_failed_start_carries_aethers_words() {
 
 #[test]
 fn an_instance_without_setup_is_never_started() {
-    let shim = shim("exit 0");
+    let shim = shim(":");
     std::fs::remove_file(shim.instance.config_path()).unwrap();
     let error = ensure_running(&shim.instance, &shim.program).unwrap_err();
     assert!(error.to_string().contains("archon setup"), "{error}");
@@ -166,7 +172,7 @@ fn names_callers(instance: &Instance) -> bool {
 
 #[test]
 fn an_old_registration_is_repaired_before_the_first_start() {
-    let shim = shim("exit 0");
+    let shim = shim(":");
     std::fs::write(shim.instance.config_path(), OLD_REGISTRATION).unwrap();
     let daemon = fake_aetherd(shim.log.clone(), shim.instance.socket.clone(), 1);
     let started = ensure_running(&shim.instance, &shim.program).unwrap();
@@ -183,7 +189,7 @@ fn an_old_registration_is_repaired_before_the_first_start() {
 /// archon command repairs the file and restarts aetherd, which alone loads it.
 #[test]
 fn a_running_aetherd_with_an_old_registration_is_restarted_once() {
-    let shim = shim("exit 0");
+    let shim = shim(":");
     let daemon = fake_aetherd(shim.log.clone(), shim.instance.socket.clone(), 2);
     assert_eq!(
         ensure_running(&shim.instance, &shim.program).unwrap(),
@@ -210,7 +216,7 @@ fn a_running_aetherd_with_an_old_registration_is_restarted_once() {
 /// before its restart): the file is current, the daemon is not.
 #[test]
 fn a_reload_owed_from_an_earlier_command_restarts_the_running_aetherd() {
-    let shim = shim("exit 0");
+    let shim = shim(":");
     let daemon = fake_aetherd(shim.log.clone(), shim.instance.socket.clone(), 2);
     ensure_running(&shim.instance, &shim.program).unwrap();
     std::fs::write(shim.instance.config_path(), OLD_REGISTRATION).unwrap();
@@ -240,82 +246,4 @@ fn a_start_that_races_the_stopped_aetherd_is_retried_until_the_store_is_free() {
     assert_eq!(verbs, ["daemon", "daemon", "daemon"], "two refusals");
     stop(&shim.instance, &shim.program).unwrap();
     daemon.join().unwrap();
-}
-
-fn bind_after(socket: PathBuf, delay: Duration) -> JoinHandle<UnixListener> {
-    std::thread::spawn(move || {
-        std::thread::sleep(delay);
-        UnixListener::bind(&socket).unwrap()
-    })
-}
-
-#[test]
-fn a_slow_start_is_waited_for_while_the_daemon_is_healthy() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("aetherd.sock");
-    let listener = bind_after(socket.clone(), Duration::from_millis(600));
-    wait_for_slow_start(&socket, Duration::from_secs(5), Duration::from_secs(10)).unwrap();
-    drop(listener.join().unwrap());
-}
-
-/// Stands in for an aetherd that recovers for `span`, adding a line to its
-/// startup log every `every`, and answers on `socket` only after that.
-fn log_then_bind(socket: PathBuf, every: Duration, span: Duration) -> JoinHandle<UnixListener> {
-    assert!(every < span, "it logs more than once before it answers");
-    let log = socket.with_extension("startup.log");
-    std::thread::spawn(move || {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .unwrap();
-        let started = Instant::now();
-        while started.elapsed() < span {
-            file.write_all(b"recovering\n").unwrap();
-            std::thread::sleep(every);
-        }
-        UnixListener::bind(&socket).unwrap()
-    })
-}
-
-#[test]
-fn a_slow_start_that_keeps_logging_outlasts_the_silence_limit() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("aetherd.sock");
-    // Forty writes fit in the silence limit, so a writer a loaded host stalls
-    // for a while still keeps the start alive.
-    let (every, quiet) = (Duration::from_millis(50), Duration::from_secs(2));
-    let span = quiet + Duration::from_secs(1);
-    let started = Instant::now();
-    let daemon = log_then_bind(socket.clone(), every, span);
-    wait_for_slow_start(&socket, quiet, Duration::from_secs(60)).unwrap();
-    assert!(
-        started.elapsed() >= span,
-        "it answered only after the limit"
-    );
-    drop(daemon.join().unwrap());
-}
-
-#[test]
-fn a_silent_daemon_that_never_answers_fails_the_start() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("aetherd.sock");
-    let error = wait_for_slow_start(&socket, Duration::from_millis(300), Duration::from_secs(5))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("wrote nothing"), "{error}");
-}
-
-#[test]
-fn aether_giving_up_on_a_living_daemon_is_waited_out_not_failed() {
-    let shim = shim(
-        "echo 'Error: io: the daemon did not answer on the socket within 10s; it is still \
-         running, and anything it wrote while starting is in the log' >&2; exit 1",
-    );
-    std::fs::create_dir_all(shim.instance.socket.parent().unwrap()).unwrap();
-    let listener = bind_after(shim.instance.socket.clone(), Duration::from_millis(800));
-    let start = ensure_running(&shim.instance, &shim.program).unwrap();
-    assert_eq!(start, Start::Started);
-    assert_eq!(shim.calls().len(), 1, "aether daemon ran once, not retried");
-    drop(listener.join().unwrap());
 }

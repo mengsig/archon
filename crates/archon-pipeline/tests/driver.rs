@@ -573,6 +573,37 @@ fn gate_headlines_name_each_terminal_failure() {
     assert!(error.contains("1 timed out, 1 failing verdict"), "{error}");
 }
 
+/// The run's first error line says why the stage stopped, not only how many.
+#[test]
+fn a_failed_stage_headline_quotes_the_first_line_of_its_cause() {
+    let mut run = sim("agent-testing");
+    run.start();
+    run.settle("plan", 0, Agent::Done("charters"));
+    run.settle("exercise", 1, Agent::Done("done"));
+    let actions = run.settle(
+        "exercise",
+        0,
+        Agent::Error("app would not start\nstack trace"),
+    );
+    let (_, error) = failed(&actions);
+    let first = error.lines().next().unwrap();
+    assert!(
+        first.ends_with("1 of 2 did not pass: 1 failed (#1: app would not start)"),
+        "{first}"
+    );
+    let mut run = sim("agent-testing");
+    run.start();
+    run.settle("plan", 0, Agent::Done("charters"));
+    run.settle("exercise", 1, Agent::Done("done"));
+    let actions = run.settle("exercise", 0, Agent::TimedOut);
+    let (_, error) = failed(&actions);
+    let first = error.lines().next().unwrap();
+    assert!(
+        first.contains("1 timed out (#1: timed out after "),
+        "{first}"
+    );
+}
+
 #[test]
 fn agent_testing_report_sees_every_testers_summary() {
     let mut sim = sim("agent-testing");
@@ -1824,7 +1855,7 @@ fn adaptive_fails_a_build_that_completed_without_a_review_on_record() {
                 "Done.",
                 serde_json::json!({"review": {"verdict": "skipped"}}),
             ),
-            "`review.reason`",
+            "`review.verdict` is \"skipped\"",
             false,
         ),
         (
@@ -1852,6 +1883,52 @@ fn adaptive_fails_a_build_that_completed_without_a_review_on_record() {
         assert!(error.contains("is not on record"), "{error}");
         assert!(error.contains(why), "{outcome:?}: {error}");
     }
+}
+
+/// A passing final round whose review lacks only whole-change coverage or a pass of the
+/// final head gets the repair turn for that one read; the read's blocker still fails the run.
+#[test]
+fn adaptive_gives_an_owed_final_review_its_repair_turn_and_a_blocker_still_fails() {
+    let owed = |why: &'static str| {
+        Agent::DoneStructured(
+            "Done.",
+            serde_json::json!({"review": {"verdict": "pass", "reviewers": ["agt_1"],
+                "unverified": why, "unverified_final_review": true}}),
+        )
+    };
+    let coverage = "0 of the reviewers read the whole change as the branch holds it";
+    let blocked = Agent::DoneStructured(
+        "Done.",
+        serde_json::json!({"review": {"verdict": "pass", "reviewers": ["agt_1", "agt_2"],
+            "unverified": "reviewer agt_2 failed the change at 0123abcd"}}),
+    );
+    for (repair, why) in [
+        (owed(coverage), coverage),
+        (blocked, "reviewer agt_2 failed the change"),
+    ] {
+        let mut sim = sim("adaptive");
+        sim.start();
+        let first = sim.settle("build", 0, owed(coverage));
+        assert_eq!(spawned(&first), slots(&[("build", 2, 0)]), "{first:#?}");
+        let done = sim.settle("build", 0, repair.clone());
+        assert!(spawned(&done).is_empty(), "{repair:?} reached ship");
+        let (stage, error) = failed(&done);
+        assert_eq!(stage, "build");
+        assert!(error.contains(why), "{repair:?}: {error}");
+    }
+    let settled = Agent::DoneStructured(
+        "Done.",
+        serde_json::json!({"review": {"verdict": "pass", "reviewers": ["agt_1", "agt_2"],
+            "reviewer_models": ["a/1", "a/1"], "reviewer_agents": ["agt_1", "agt_2"]}}),
+    );
+    let mut sim = sim("adaptive");
+    sim.start();
+    sim.settle("build", 0, owed(coverage));
+    let done = sim.settle("build", 0, settled);
+    assert!(
+        finish_state(&done).is_none_or(|state| !matches!(state, RunState::Failed { .. })),
+        "the final read settles the gate: {done:#?}"
+    );
 }
 
 /// Only a ship agent could judge whether a skip was warranted; archond
@@ -2338,21 +2415,45 @@ fn a_repair_without_a_valid_ship_record_fails_the_run_without_a_fix_loop() {
     assert!(!error.contains("fix loop"), "{error}");
 }
 
-/// The same record on a first attempt is refused on its merits, not broken:
-/// it gets no repair turn and takes the stage's fix loop, as before.
+/// The same record on a first attempt is written wrong, which a rewrite alone
+/// answers: it gets the repair turn, not the stage's fix loop back to `build`.
 #[test]
-fn a_first_invalid_ship_record_takes_the_fix_loop() {
+fn a_first_invalid_ship_record_gets_the_repair_turn_before_any_fix_loop() {
     let mut sim = looping_record_sim();
     sim.start();
     sim.settle("build", 0, Agent::Done("Built."));
     let empty = Agent::DoneStructured("Packed.", serde_json::json!({}));
-    let looped = sim.settle("pack", 0, empty);
-    assert_eq!(spawned(&looped), slots(&[("build", 2, 0)]), "{looped:#?}");
+    let repair = sim.settle("pack", 0, empty);
+    assert_eq!(spawned(&repair), slots(&[("pack", 2, 0)]), "{repair:#?}");
+    let prompt = &spawn_plans(&repair)[0].prompt;
+    assert!(prompt.contains("Archon record repair"), "{prompt}");
     assert!(
-        sim.stages
-            .iter()
-            .all(|s| s.record_repair == Some(RecordRepair::Open))
+        prompt.contains("`commit`"),
+        "the exact correction: {prompt}"
     );
+    assert_eq!(spawn_plans(&repair)[0].record_repair, RecordRepair::Spent);
+}
+
+/// A finished, reviewed change whose ship record left out `pr` is not lost to
+/// that slip: the repair turn quotes the correction, and its record ships.
+#[test]
+fn a_ship_record_without_its_pr_is_corrected_in_the_repair_turn() {
+    let mut sim = sim("direct");
+    sim.writes_record = false;
+    sim.start();
+    let id = "0123456789abcdef0123456789abcdef01234567";
+    let unnamed = serde_json::json!({"commit": id, "tree": id});
+    let repair = sim.settle("implement", 0, Agent::DoneStructured("Fixed.", unnamed));
+    assert_eq!(
+        spawned(&repair),
+        slots(&[("implement", 2, 0)]),
+        "{repair:#?}"
+    );
+    let prompt = &spawn_plans(&repair)[0].prompt;
+    assert!(prompt.contains("`pr` is missing"), "{prompt}");
+    sim.writes_record = true;
+    let done = sim.settle("implement", 0, Agent::Done("Record handed in."));
+    assert_eq!(shipping(&done).record_stage, "implement");
 }
 
 /// A stated fail beside a valid record passed an ungated record stage before
@@ -2480,6 +2581,16 @@ fn a_record_stage_that_reports_no_change_succeeds_without_shipping() {
     sim.writes_record = false;
     sim.start();
     let empty = serde_json::json!({"no_change": {"reason": "  "}});
+    let repair = sim.settle(
+        "implement",
+        0,
+        Agent::DoneStructured("Checked.", empty.clone()),
+    );
+    assert_eq!(
+        spawned(&repair),
+        slots(&[("implement", 2, 0)]),
+        "one repair turn"
+    );
     let done = sim.settle("implement", 0, Agent::DoneStructured("Checked.", empty));
     assert!(failed(&done).1.contains("is not on record"));
 

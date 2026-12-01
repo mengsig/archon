@@ -6,6 +6,7 @@ use archon_core::run::{
     CLIP_MARKER, RecordRepair, StageOutcome, StageRun, StageState, Verdict, VerdictNote,
 };
 
+use crate::record::Refusal;
 use crate::review::Evidence;
 use crate::ship::ShipRecord;
 use crate::spec::{Owed, Scenarios, StageSpec};
@@ -79,6 +80,18 @@ pub(crate) fn evaluate(
         members.iter().all(|m| m.state.is_terminal()),
         "only finished groups are evaluated"
     );
+    if let [member] = members
+        && member.stopped_review_handoff().is_some()
+    {
+        assert!(owed.review.is_some_and(|duty| duty.reviewers > 0));
+        let StageState::Failed { error } = &member.state else {
+            unreachable!("a handoff repair follows a reported stop")
+        };
+        return GroupResult::Unrecorded {
+            headline: "the lead stopped before recording its verified review".into(),
+            report: clip(error, MAX_FEEDBACK_CHARS),
+        };
+    }
     if owed != Owed::default()
         && members.iter().all(|m| decided_since_repairs(m))
         && repairable(stage, members, owed)
@@ -132,6 +145,10 @@ fn failed_group(
             failure_counts(stage, members)
         ),
     };
+    let headline = match first_cause(stage, members) {
+        Some(cause) => format!("{headline} ({cause})"),
+        None => headline,
+    };
     // Bold labels, not headings: feedback is embedded at any heading depth.
     let mut report = format!("**Stage `{}` attempt {attempt}: {headline}**\n", stage.id);
     for member in members.iter().filter(|m| !member_passes(stage, m)) {
@@ -142,6 +159,37 @@ fn failed_group(
         headline,
         report: clip(&report, MAX_FEEDBACK_CHARS),
     }
+}
+
+/// The longest cause a headline quotes; the report keeps the whole text.
+const MAX_CAUSE_CHARS: usize = 200;
+
+/// Why the first member that stopped without a verdict stopped, from the
+/// first line of its error or cancel reason, so the headline says why.
+fn first_cause(stage: &StageSpec, members: &[&StageRun]) -> Option<String> {
+    let member = members
+        .iter()
+        .find(|m| !member_passes(stage, m) && m.state != StageState::Completed)?;
+    assert!(
+        member.state.is_terminal(),
+        "only finished members are named"
+    );
+    let why = match &member.state {
+        StageState::Failed { error } => error.clone(),
+        StageState::Cancelled => member.summary.clone().unwrap_or_default(),
+        StageState::TimedOut => format!("timed out after {}", ran_for(member)),
+        StageState::Completed | StageState::Spawning | StageState::Running => return None,
+    };
+    let line = why.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut cause: String = line.chars().take(MAX_CAUSE_CHARS).collect();
+    if cause.len() < line.len() {
+        cause.push('…');
+    }
+    assert!(!cause.contains('\n'), "a headline stays one line");
+    Some(match members.len() {
+        1 => cause,
+        _ => format!("{}: {cause}", slot_label(stage, member.fan_index)),
+    })
 }
 
 fn failure_counts(stage: &StageSpec, members: &[&StageRun]) -> String {
@@ -246,34 +294,44 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
         Ok(Some(evidence)) => GroupResult::Pass {
             summary: format!("{summary}\n\n{}", evidence.line()),
         },
-        Err(headline) => {
+        Err(Refusal {
+            why: headline,
+            remedy,
+        }) => {
             // A repair that still hands in no valid ship record has none to loop on.
             let spent = member.record_repair == Some(RecordRepair::Spent);
-            let unrecorded = broken || (spent && refuses_ship_record(&headline));
+            // A missing review or one owed final read gets the repair turn, not a failure.
+            let loops = matches!(
+                remedy,
+                crate::Remedy::MissingReview | crate::Remedy::FinalReview
+            );
+            // Finished work whose record a rewrite alone answers is corrected, not lost.
+            let rewrite = remedy == crate::Remedy::Rewrite
+                && member.record_repair == Some(RecordRepair::Open);
+            let unrecorded =
+                broken || loops || rewrite || (spent && refuses_ship_record(&headline));
             refused(headline, unrecorded)
         }
     }
 }
 
 /// The gate's refusal of a result's records after the daemon verified them.
-pub fn check_records(owed: Owed, structured: Option<&serde_json::Value>) -> Result<(), String> {
+pub fn check_records(owed: Owed, structured: Option<&serde_json::Value>) -> Result<(), Refusal> {
     read_records(owed, structured).map(drop)
 }
 
 fn read_records(
     owed: Owed,
     structured: Option<&serde_json::Value>,
-) -> Result<Option<Evidence>, String> {
+) -> Result<Option<Evidence>, Refusal> {
     if owed.ship_record {
         if crate::ship::no_change_reason(structured).is_some() {
             return Ok(None);
         }
-        ShipRecord::read(structured).map_err(|why| format!("{SHIP_REFUSAL}: {why}"))?;
+        ShipRecord::read(structured).map_err(|why| why.under(SHIP_REFUSAL))?;
     }
     owed.review
-        .map(|duty| {
-            Evidence::read(structured, duty).map_err(|why| format!("{REVIEW_REFUSAL}: {why}"))
-        })
+        .map(|duty| Evidence::read(structured, duty).map_err(|why| why.under(REVIEW_REFUSAL)))
         .transpose()
 }
 
@@ -568,6 +626,94 @@ pub(crate) use archon_core::run::clip;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::Remedy;
+
+    #[test]
+    fn only_a_record_written_wrong_is_a_rewrite_to_answer() {
+        let owed = Owed {
+            ship_record: true,
+            review: Some(crate::spec::ReviewDuty {
+                reviewers: 1,
+                may_skip: false,
+                records_verdict: false,
+            }),
+        };
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let record = |review: serde_json::Value| {
+            serde_json::json!({"commit": id, "tree": id,
+                "pr": {"title": "t", "body": "b"}, "review": review})
+        };
+        let refused = |structured: Option<&serde_json::Value>| {
+            check_records(owed, structured).expect_err("not a record that holds")
+        };
+        let pass = |more: serde_json::Value| {
+            let mut review = serde_json::json!({"verdict": "pass"});
+            let more = more.as_object().expect("an object").clone();
+            review.as_object_mut().expect("an object").extend(more);
+            review
+        };
+        for (review, words, remedy) in [
+            (
+                serde_json::Value::Null,
+                "`review.verdict` is missing",
+                Remedy::Rewrite,
+            ),
+            (
+                serde_json::json!({"verdict": "ok?"}),
+                "`review.verdict` is",
+                Remedy::Rewrite,
+            ),
+            (
+                serde_json::json!({"verdict": "skipped"}),
+                "\"skipped\"",
+                Remedy::Work,
+            ),
+            (
+                serde_json::json!({"verdict": "skipped", "reason": "a typo"}),
+                "\"skipped\"",
+                Remedy::Work,
+            ),
+            (
+                serde_json::json!({"verdict": "fail"}),
+                "is `fail`",
+                Remedy::Work,
+            ),
+            (pass(serde_json::json!({})), "not checked", Remedy::Work),
+            (
+                pass(serde_json::json!({"unverified": "it names no one",
+                    "unverified_rewritable": true})),
+                "it names no one",
+                Remedy::Rewrite,
+            ),
+            (
+                pass(serde_json::json!({"unverified": "agt_a failed it"})),
+                "agt_a failed it",
+                Remedy::Work,
+            ),
+        ] {
+            let refusal = refused(Some(&record(review)));
+            let why = &refusal.why;
+            assert!(why.starts_with(REVIEW_REFUSAL), "{why}");
+            assert!(why.contains(words) && why.contains(". Expected: "), "{why}");
+            assert_eq!(refusal.remedy, remedy, "{why}");
+        }
+        let none = refused(None);
+        assert!(none.why.starts_with(SHIP_REFUSAL), "{}", none.why);
+        assert_eq!(none.remedy, Remedy::Rewrite);
+        let skippable = Owed {
+            review: owed.review.map(|duty| crate::spec::ReviewDuty {
+                may_skip: true,
+                ..duty
+            }),
+            ..owed
+        };
+        let unsaid = record(serde_json::json!({"verdict": "skipped"}));
+        let unsaid = check_records(skippable, Some(&unsaid)).expect_err("no reason");
+        assert!(unsaid.why.contains("`review.reason`"), "{}", unsaid.why);
+        assert_eq!(unsaid.remedy, Remedy::Rewrite);
+        let nothing = serde_json::json!({"no_change": {"reason": "already done"}});
+        assert_eq!(check_records(owed, Some(&nothing)), Ok(()));
+    }
 
     #[test]
     fn record_refusal_names_only_record_refusals() {

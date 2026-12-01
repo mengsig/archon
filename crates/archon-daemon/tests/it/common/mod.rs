@@ -814,9 +814,42 @@ pub fn verdict(pass: bool) -> StageOutcome {
 /// far as the fake knows: `is_live` reports one live only while a test
 /// holds it in its turn (`hold_turn`, until `end_turn`), while a node is
 /// live until cancelled or killed.
+/// A delegated agent's creation, or its task's settlement, as Aether orders events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Event {
+    Created(AetherAgentId),
+    Settled(AetherTaskId),
+}
+
 #[derive(Default)]
 pub struct FakeBackend {
     state: StdMutex<FakeState>,
+}
+
+impl FakeState {
+    /// `task` settled with `outcome`, as Aether's latest event on it.
+    fn settle(&mut self, task: AetherTaskId, outcome: StageOutcome) {
+        self.event_order
+            .retain(|event| *event != Event::Settled(task.clone()));
+        self.event_order.push(Event::Settled(task.clone()));
+        self.outcomes.insert(task, outcome);
+    }
+
+    /// How many of `children` were created before `task` settled; `None` when the
+    /// order of either is unknown.
+    fn created_before_settled(
+        &self,
+        task: &AetherTaskId,
+        children: &[AetherAgentId],
+    ) -> Option<usize> {
+        let at = |wanted: &Event| self.event_order.iter().position(|event| event == wanted);
+        let settled = at(&Event::Settled(task.clone()))?;
+        let created: Option<Vec<usize>> = children
+            .iter()
+            .map(|child| at(&Event::Created(child.clone())))
+            .collect();
+        Some(created?.into_iter().filter(|at| *at < settled).count())
+    }
 }
 
 #[derive(Default)]
@@ -883,6 +916,12 @@ struct FakeState {
     lost_node_replies: u32,
     /// Agents `is_live` reports dead: cancelled ones and those `kill` took.
     dead: BTreeSet<AetherAgentId>,
+    /// Orchestrators Aether runs, live until killed.
+    orchestrators: BTreeSet<AetherAgentId>,
+    /// Agents whose pulse Aether no longer has, though `is_live` says live.
+    forgotten_pulses: BTreeSet<AetherAgentId>,
+    /// The next `is_live` calls fail with these errors, in order.
+    live_failures: VecDeque<ArchonError>,
     /// Agents Aether holds as failed, which `wake` revives; it refuses others.
     failed: BTreeSet<AetherAgentId>,
     /// Agents whose state Aether names as one Archon does not know: neither
@@ -913,6 +952,8 @@ struct FakeState {
     message_failures: VecDeque<ArchonError>,
     /// Agents a stage agent delegated to, as Aether holds them.
     delegated: Vec<Descendant>,
+    /// Their creations and task settlements in Aether's event order.
+    event_order: Vec<Event>,
     descendant_failures: VecDeque<ArchonError>,
     pulse_failures: VecDeque<ArchonError>,
     /// Every `descendants` call, in order.
@@ -945,7 +986,7 @@ struct FakeState {
 
 impl FakeState {
     fn knows(&self, agent: &AetherAgentId) -> bool {
-        self.is_stage_agent(agent) || self.is_node(agent)
+        self.is_stage_agent(agent) || self.is_node(agent) || self.orchestrators.contains(agent)
     }
 
     fn network_default(&self) -> NetworkPolicy {
@@ -987,7 +1028,12 @@ impl FakeState {
             return false;
         }
         let woken = self.woken.contains(agent);
-        self.is_node(agent) || self.in_turn.contains(agent) || self.is_kept(agent) || woken
+        let orchestrator = self.orchestrators.contains(agent);
+        self.is_node(agent)
+            || self.in_turn.contains(agent)
+            || self.is_kept(agent)
+            || woken
+            || orchestrator
     }
 
     /// The network a node's request stated.
@@ -1278,6 +1324,13 @@ impl FakeBackend {
         self.state().login_probes.clone()
     }
 
+    /// Aether runs `agent` as the orchestrator: live until `kill` takes it.
+    pub fn run_orchestrator(&self, agent: &AetherAgentId) {
+        let mut state = self.state();
+        assert!(!state.dead.contains(agent), "a killed agent stays dead");
+        state.orchestrators.insert(agent.clone());
+    }
+
     /// Aether forgot `agent`: `is_live` reports it dead from now on.
     pub fn kill(&self, agent: &AetherAgentId) {
         let mut state = self.state();
@@ -1406,6 +1459,18 @@ impl FakeBackend {
             .collect()
     }
 
+    /// Deliveries sent with `send_message`, which Aether labels an
+    /// authenticated operator instruction: recipient, text.
+    pub fn relayed(&self) -> Vec<(AetherAgentId, String)> {
+        let state = self.state();
+        state
+            .delivered
+            .iter()
+            .filter(|(key, ..)| !state.note_keys.contains(key))
+            .map(|(_, to, content)| (to.clone(), content.clone()))
+            .collect()
+    }
+
     /// The held stage agent's turn ended: it is `completed` in Aether.
     pub fn end_turn(&self, agent: &AetherAgentId) {
         let held = self.state().in_turn.remove(agent);
@@ -1427,6 +1492,7 @@ impl FakeBackend {
         // As Aether names an agent: `agt_` and the 26 characters of a ULID.
         let agent = AetherAgentId::parse(&format!("agt_{n:026}")).expect("agent id");
         let task = AetherTaskId::parse(&format!("tsk_child{n:04}")).expect("task id");
+        state.event_order.push(Event::Created(agent.clone()));
         state.delegated.push(Descendant {
             agent: agent.clone(),
             parent: parent.clone(),
@@ -1472,7 +1538,7 @@ impl FakeBackend {
             summary: "reviewed".into(),
             structured: Some(structured),
         };
-        state.outcomes.insert(task, outcome);
+        state.settle(task, outcome);
     }
 
     /// The model of an in-flight turn may differ from the agent's current model.
@@ -1493,7 +1559,36 @@ impl FakeBackend {
             .task
             .clone()
             .expect("a delegated agent has a task");
-        state.outcomes.insert(task, outcome);
+        state.settle(task, outcome);
+    }
+
+    /// The delegated `agent`'s task ended with `outcome`, failed or cancelled,
+    /// and Aether lists it stopped.
+    pub fn stop_delegated(&self, agent: &AetherAgentId, outcome: StageOutcome) {
+        assert!(
+            !matches!(outcome, StageOutcome::Completed { .. }),
+            "a stopped task did not complete"
+        );
+        let mut state = self.state();
+        let delegated = state.delegated.iter_mut().find(|d| d.agent == *agent);
+        let delegated = delegated.expect("a delegated agent");
+        delegated.state = DescendantState::Stopped;
+        let task = delegated
+            .task
+            .clone()
+            .expect("a delegated agent has a task");
+        state.settle(task, outcome);
+    }
+
+    /// Aether lists the delegated `agent` completed with no settled task.
+    pub fn unsettle_delegated(&self, agent: &AetherAgentId) {
+        let mut state = self.state();
+        let delegated = state.delegated.iter_mut().find(|d| d.agent == *agent);
+        let delegated = delegated.expect("a delegated agent");
+        delegated.state = DescendantState::Completed;
+        let task = delegated.task.clone();
+        let task = task.expect("only a task can stay unsettled");
+        state.outcomes.remove(&task);
     }
 
     /// Aether answers every read of the delegated `agent`'s result with `error`.
@@ -1536,6 +1631,17 @@ impl FakeBackend {
     /// The next `pulse` calls fail with these errors, in order.
     pub fn fail_next_pulse(&self, error: ArchonError) {
         self.state().pulse_failures.push_back(error);
+    }
+
+    /// The next `is_live` call fails with `error`.
+    pub fn fail_next_live_check(&self, error: ArchonError) {
+        self.state().live_failures.push_back(error);
+    }
+
+    /// Aether answers `agent`'s pulse with nothing, as for an agent it forgot
+    /// between two reads, while `is_live` still says live.
+    pub fn forget_pulse(&self, agent: &AetherAgentId) {
+        self.state().forgotten_pulses.insert(agent.clone());
     }
 
     /// The next `clear_inspection` calls fail with these errors, in order.
@@ -1593,6 +1699,7 @@ pub fn enqueue_request(
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(repo.into())),
         pipeline: Some(pipeline.into()),
         title: title.into(),
@@ -1762,6 +1869,9 @@ impl AgentBackend for FakeBackend {
 
     async fn is_live(&self, agent: &AetherAgentId) -> Result<bool, ArchonError> {
         self.check_state(agent).await;
+        if let Some(error) = self.state().live_failures.pop_front() {
+            return Err(error);
+        }
         Ok(self.state().holds_live(agent))
     }
 
@@ -1986,7 +2096,7 @@ impl AgentBackend for FakeBackend {
             return Err(error);
         }
         let delegated = state.delegated.iter().any(|d| d.agent == *agent);
-        if !state.knows(agent) && !delegated {
+        if (!state.knows(agent) && !delegated) || state.forgotten_pulses.contains(agent) {
             return Ok(None);
         }
         let read = state.pulses.get(agent).copied().unwrap_or_default();
@@ -2061,7 +2171,9 @@ impl AgentBackend for FakeBackend {
         if let Some(error) = state.outcome_failures.pop_front() {
             return Err(error);
         }
-        let told = |(_, to, text): &(String, AetherAgentId, String)| to == agent && text == message;
+        let told = |(_, to, text): &(String, AetherAgentId, String)| {
+            to == agent && archon_core::ports::is_told(text, message)
+        };
         assert!(
             state.delivered.iter().any(told),
             "asked about a message never sent"
@@ -2095,16 +2207,46 @@ impl AgentBackend for FakeBackend {
             .await
     }
 
-    /// Delivered like a message, so `messages()` lists it, and marked a note.
+    async fn created_before_settled(
+        &self,
+        _agent: &AetherAgentId,
+        task: &AetherTaskId,
+        children: &[AetherAgentId],
+    ) -> Result<Option<usize>, ArchonError> {
+        Ok(self.state().created_before_settled(task, children))
+    }
+
+    /// Delivered like a message, so `messages()` lists it, and marked a note. A key
+    /// a message already took counts as sent, as the Aether backend takes it.
     async fn send_note(
         &self,
         to: &AetherAgentId,
         note: &str,
         idempotency_key: &str,
     ) -> Result<(), ArchonError> {
+        self.send_note_unless_message(to, note, idempotency_key)
+            .await
+            .map(drop)
+    }
+
+    async fn send_note_unless_message(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<bool, ArchonError> {
+        let as_message = {
+            let state = self.state();
+            let mut delivered = state.delivered.iter();
+            !state.note_keys.contains(idempotency_key)
+                && delivered.any(|(key, at, _)| key == idempotency_key && at == to)
+        };
+        if as_message {
+            return Ok(false);
+        }
         self.send_message(to, note, idempotency_key).await?;
         self.state().note_keys.insert(idempotency_key.to_owned());
-        Ok(())
+        Ok(true)
     }
 
     async fn send_message_with_attachments(

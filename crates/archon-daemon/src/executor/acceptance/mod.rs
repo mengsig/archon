@@ -1,11 +1,11 @@
 //! Runtime enforcement of approved intent, independent of review and CI.
 mod deviations;
 pub(super) mod images;
-mod pages;
+pub(crate) mod pages;
 mod records;
 mod spawn;
 
-pub(super) use deviations::{pending, resume_decisions};
+pub(super) use deviations::{pending, resume_decisions, stranded_questions};
 pub(crate) use records::{readiness, readiness_text, require_current};
 pub(super) use spawn::{attach, observes_requirements, section, select_model};
 

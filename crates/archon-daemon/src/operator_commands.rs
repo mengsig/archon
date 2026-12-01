@@ -329,6 +329,28 @@ fn not_one_gate(gates: &[archon_core::notify::Question]) -> String {
     )
 }
 
+/// The number of the open authority or merge confirmation `reference` names,
+/// which `/reject` declines as `/answer N no` does.
+async fn open_confirmation(
+    ctx: &DaemonContext,
+    reference: &str,
+) -> Result<Option<u64>, ArchonError> {
+    let reference = QuestionRef::parse(reference).map_err(ArchonError::Invalid)?;
+    let open = ctx.store.lock().await.questions(true)?;
+    let named = open.into_iter().find(|q| match &reference {
+        QuestionRef::Id(id) => &q.id == id,
+        QuestionRef::Number(n) => q.number == *n,
+    });
+    let Some(question) = named else {
+        return Ok(None);
+    };
+    assert!(question.is_open() && question.number > 0, "listed as open");
+    let merge = ctx.store.lock().await.merge_by_question(&question.id)?;
+    let confirmation =
+        merge.is_some() || crate::authority::is_confirmation(ctx, &question.id).await?;
+    Ok(confirmation.then_some(question.number))
+}
+
 async fn gate_alias(ctx: &DaemonContext, text: &str) -> Result<Option<String>, ArchonError> {
     let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let decision = match name.to_ascii_lowercase().as_str() {
@@ -343,6 +365,12 @@ async fn gate_alias(ctx: &DaemonContext, text: &str) -> Result<Option<String>, A
     } else {
         ("", rest)
     };
+    if decision == "reject"
+        && !reference.is_empty()
+        && let Some(number) = open_confirmation(ctx, reference).await?
+    {
+        return Ok(Some(format!("/answer {number} no")));
+    }
     let store = ctx.store.lock().await;
     let mut gates = Vec::new();
     for question in store.questions(true)? {

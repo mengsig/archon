@@ -1265,6 +1265,35 @@ async fn a_crash_before_the_deadline_heard_after_it_is_still_retried() {
     ));
 }
 
+/// A rate limit Aether reports as an agent's failure still waits before its
+/// retry: the fixed words it is shown with keep its class, none of its own.
+#[tokio::test]
+async fn a_rate_limited_agent_failure_waits_before_its_retry() {
+    let h = Harness::new().await;
+    h.enqueue("engine rate limited").await;
+    h.dispatch().await;
+    let first = h.running().await.remove(0);
+    let error = "model error from claude-code/opus: RateLimit: slow down hunter2";
+    let event = agent_failed(&first, archon_core::now(), error);
+    pump::handle_fleet_event(&h.ctx, &event)
+        .await
+        .expect("handled");
+    h.dispatch().await;
+
+    assert_eq!(h.backend.requests().len(), 1, "not retried yet");
+    let notices = h.notices(NotificationKind::Progress).await;
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("in 5 min, waiting for the rate limit to lift")),
+        "{notices:?}"
+    );
+    assert!(
+        notices.iter().all(|n| !n.contains("hunter2")),
+        "{notices:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_stage_aether_forgot_settles_at_its_deadline() {
     let h = Harness::new().await;
@@ -1915,7 +1944,10 @@ async fn failure_notice_is_concise_and_stage_evidence_keeps_the_full_error() {
 #[tokio::test]
 async fn failure_notices_handle_empty_errors_and_bound_unicode_causes() {
     for (error, expected) in [
-        (String::new(), "No failure detail was recorded."),
+        (
+            String::new(),
+            "The stage failed, and neither its agent nor Aether gave an error",
+        ),
         ("é".repeat(1000), "…"),
     ] {
         let h = Harness::new().await;
@@ -2691,6 +2723,17 @@ async fn refused_review(h: &Harness, item: &archon_core::queue::QueueItem) -> St
     error
 }
 
+/// Why the lead's review was refused, owing one final read: the stage gets its
+/// repair turn and nothing is delivered.
+async fn owed_review(h: &Harness, item: &archon_core::queue::QueueItem) -> String {
+    h.dispatch().await;
+    let branch = h.run(&item.id).await.branch;
+    assert_eq!(pushed(&origin_of(h), &branch), None, "nothing is delivered");
+    let why = crate::review_final_read::owed_final_read(h, &item.id).await;
+    assert!(why.contains("from the merge base"), "{why}");
+    why
+}
+
 /// The stage flag makes a guarded agent a delegating one: it is told how,
 /// within which models, and to put its review on record. No agent ships:
 /// archond opens the pull request, with the review it verified in its body.
@@ -2908,7 +2951,7 @@ async fn a_reviewer_that_failed_the_change_is_no_pass() {
 }
 
 /// A pass holds for the commit its reviewer read: a later commit needs a
-/// reviewer of its own, who read from the first one's head.
+/// reviewer of its own, which the stage's repair turn is given to run.
 #[tokio::test]
 async fn a_commit_after_the_review_needs_its_own_reviewer() {
     let h = Harness::new().await;
@@ -2921,7 +2964,7 @@ async fn a_commit_after_the_review_needs_its_own_reviewer() {
     let named = pass_by(std::slice::from_ref(&first));
     let later = shipped_by(&h, &lead, "Built, then fixed", named).await;
     h.settle_running(|_| later.clone()).await;
-    let error = refused_review(&h, &item).await;
+    let error = owed_review(&h, &item).await;
     assert!(
         error.contains(&format!("{first} passed")) && error.contains("commits after it"),
         "{error}"
@@ -3004,7 +3047,7 @@ async fn an_earlier_unnamed_whole_change_pass_anchors_the_named_delta() {
 }
 
 /// A cancelled earlier review, or one of a commit the branch never held,
-/// anchors nothing: the named delta is refused as before.
+/// anchors nothing: the named delta is refused, owing one whole-change read.
 #[tokio::test]
 async fn an_earlier_review_that_cannot_anchor_leaves_the_named_delta_refused() {
     let h = Harness::new().await;
@@ -3013,7 +3056,7 @@ async fn an_earlier_review_that_cannot_anchor_leaves_the_named_delta_refused() {
     let (fixed, first_head) = fix_named_alone(&h, &lead).await;
     unanchoring_reviewers(&h, &lead, &first_head);
     h.settle_running(|_| fixed.clone()).await;
-    let error = refused_review(&h, &item).await;
+    let error = owed_review(&h, &item).await;
     assert!(error.contains("read only from"), "{error}");
     assert!(
         error.contains("nor any earlier one of this attempt"),
@@ -3966,7 +4009,11 @@ fn review_round_event(h: &Harness, lead: &StageRun, n: usize) -> AetherEvent {
 
 /// A failing verdict on head `n` with one blocking finding, `finding n`.
 fn round_fail(n: usize) -> serde_json::Value {
-    let finding = serde_json::json!({"severity": "high", "title": format!("finding {n}")});
+    let finding = serde_json::json!({
+        "severity": "high",
+        "title": format!("finding {n}"),
+        "failure_scenario": format!("input {n} panics"),
+    });
     serde_json::json!({
         "verdict": "fail",
         "head": format!("{n:07}abcdef"),

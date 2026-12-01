@@ -369,6 +369,7 @@ fn trial_result(
         note,
         archon_work: None,
         graded_on_timeout: None,
+        archon_limit: outcome.archon_limit,
     }
 }
 

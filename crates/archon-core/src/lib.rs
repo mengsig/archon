@@ -22,6 +22,8 @@ pub mod config_files;
 pub mod conversation;
 pub mod cost;
 pub mod crash;
+pub mod daemon_env;
+pub mod deadline;
 pub mod delegation;
 pub mod design;
 pub mod effort_sizing;
@@ -67,6 +69,7 @@ pub mod steer;
 pub mod testing;
 pub mod timing_report;
 pub mod tracked;
+pub mod update_progress;
 mod verdict_prose;
 
 pub use error::{ArchonError, Result};

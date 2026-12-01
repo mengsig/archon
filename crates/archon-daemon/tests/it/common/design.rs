@@ -52,6 +52,10 @@ pub struct FakeBrowser {
     /// No selector matches anything on the page.
     no_elements: Mutex<bool>,
     load_error: Mutex<Option<adb::BrowserError>>,
+    /// Every picture shows nothing.
+    blank: Mutex<bool>,
+    /// The query and fragment the page is at, kept until it navigates away.
+    location: Mutex<Option<String>>,
     /// The `accept` of the file input under any drop point, if one is there.
     drop_accept: Mutex<Option<String>>,
     /// The dialog the page has open, until it is answered.
@@ -60,6 +64,12 @@ pub struct FakeBrowser {
 }
 
 impl FakeBrowser {
+    /// The page is at `/` with this query or fragment.
+    pub fn is_at(&self, location: &str) {
+        assert!(location.starts_with('/'), "a location in the app");
+        *self.location.lock().unwrap() = Some(location.into());
+    }
+
     fn new(pid: u32) -> Self {
         Self {
             calls: Mutex::default(),
@@ -71,10 +81,20 @@ impl FakeBrowser {
             pictures: Mutex::default(),
             no_elements: Mutex::default(),
             load_error: Mutex::default(),
+            location: Mutex::default(),
+            blank: Mutex::default(),
             drop_accept: Mutex::default(),
             dialog: Mutex::default(),
             pid,
         }
+    }
+
+    /// The page failed to load: the preview is down.
+    pub fn fail_navigation(&self) {
+        let _ = self.events.send(adb::BrowserEvent::NavigationFailed {
+            url: "http://127.0.0.1/".into(),
+            error: "connection refused".into(),
+        });
     }
 
     /// The page crashed.
@@ -154,6 +174,11 @@ impl FakeBrowser {
     /// From now on no selector matches an element.
     pub fn finds_no_elements(&self) {
         *self.no_elements.lock().unwrap() = true;
+    }
+
+    /// From now on the page renders as one colour.
+    pub fn renders_blank(&self) {
+        *self.blank.lock().unwrap() = true;
     }
 
     pub fn fail_next_load(&self) {
@@ -260,6 +285,9 @@ impl PreviewBrowser for FakeBrowser {
         self.calls.lock().unwrap().screencasts_stopped += 1;
         Ok(())
     }
+    async fn is_blank(&self, _: (&str, &[u8])) -> Result<bool, adb::BrowserError> {
+        Ok(*self.blank.lock().unwrap())
+    }
     async fn capture(
         &self,
         clip: Option<adb::ClipRect>,
@@ -334,6 +362,15 @@ impl PreviewBrowser for FakeBrowser {
     }
     async fn current_path(&self) -> Result<String, adb::BrowserError> {
         Ok("/".into())
+    }
+    async fn current_location(&self) -> Result<String, adb::BrowserError> {
+        // Scripted (a query, a redirect), else the path last navigated to.
+        if let Some(location) = self.location.lock().unwrap().clone() {
+            return Ok(location);
+        }
+        let last = self.calls.lock().unwrap().navigated.last().cloned();
+        let path = last.and_then(|url| url.splitn(4, '/').nth(3).map(|p| format!("/{p}")));
+        Ok(path.unwrap_or("/".into()))
     }
     async fn wait_network_idle(&self, _: Duration, _: Duration) -> Result<bool, adb::BrowserError> {
         self.op("settle");

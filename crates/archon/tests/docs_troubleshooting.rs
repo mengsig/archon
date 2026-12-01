@@ -37,6 +37,10 @@ const BLOCKERS: &[(&str, &str)] = &[
         "Its stages wait instead of failing",
     ),
     (
+        "crates/archon-daemon/src/dispatcher/engine_hold.rs",
+        "stage(s) that waited on it resume",
+    ),
+    (
         "crates/archon-core/src/host_load.rs",
         "is above [limits] max_load_per_cpu",
     ),
@@ -236,12 +240,12 @@ const BLOCKERS: &[(&str, &str)] = &[
         "archond did not answer",
     ),
     (
-        "crates/archon/src/cmd/update/restart.rs",
-        "gave up the restart: its own spawns, merges or deliveries still ran after",
+        "crates/archon-core/src/update_progress.rs",
+        "Update stopped at",
     ),
     (
-        "crates/archon/src/cmd/update/restart.rs",
-        "see its startup log with",
+        "crates/archon-daemon/src/ops.rs",
+        "Dispatch resumed. To restart now",
     ),
     (
         "crates/archon-daemon/src/design/reports.rs",

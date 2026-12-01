@@ -11,14 +11,16 @@ use archon_core::notify::{FeedEntry, Notification, NotificationKind};
 use archon_core::plan_origin::TierMove;
 use archon_core::queue::QueueItem;
 use archon_core::run::{
-    PipelineRun, RecordRepair, RunState, StageOutcome, StageRun, StageState, Verdict, VerdictNote,
+    PipelineRun, REVIEW_HANDOFF_KEY, RecordRepair, RunState, StageOutcome, StageRun, StageState,
+    Verdict, VerdictNote,
 };
 use archon_core::steer::RunEdit;
 use archon_pipeline::{EngineAction, PipelineSpec, SpawnPlan};
 
 use super::{
     FollowUp, RunTable, SettleRetry, descendants, engine_wait, finish, gates, notional, pages,
-    recover, restatement, resume, ship, siblings, spawn, stall, swarm, team,
+    recover, restatement, resume, review::recovery as handoff, ship, siblings, spawn, stall, swarm,
+    team,
 };
 use crate::context::DaemonContext;
 use crate::disk::{self, FullDisk};
@@ -38,7 +40,9 @@ pub(super) async fn settle(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<FollowUp, ArchonError> {
-    let _claim = if matches!(outcome, StageOutcome::Completed { .. }) {
+    let _claim = if matches!(outcome, StageOutcome::Completed { .. })
+        || handoff::reported(&outcome).is_some()
+    {
         let Some(claim) = claim_verification(ctx, id).await else {
             return Ok(FollowUp::default());
         };
@@ -163,6 +167,20 @@ async fn settle_verified(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<FollowUp, ArchonError> {
+    if let Some(error) = handoff::reported(&outcome) {
+        match handoff::decide(ctx, id).await? {
+            handoff::Disposition::AsReported => {}
+            handoff::Disposition::Capped(capped) => return settle_capped(ctx, id, capped).await,
+            handoff::Disposition::Repair(repair) => {
+                let stop = StageOutcome::Failed {
+                    error: error.to_owned(),
+                    infra: false,
+                };
+                return settle_as_sent(ctx, &repair.stage, &repair.run, stop, Some(repair.record))
+                    .await;
+            }
+        }
+    }
     let completed = matches!(outcome, StageOutcome::Completed { .. });
     // A completion of a stage the review cap already stopped is not verified.
     if !completed || stall::escalation_marked(&*ctx.store.lock().await, id)? {
@@ -219,10 +237,11 @@ async fn settle_verified(
         return settle_capped(ctx, id, capped).await;
     }
     if as_sent {
-        return settle_as_sent(ctx, &stage, &run, outcome).await;
+        return settle_as_sent(ctx, &stage, &run, outcome, None).await;
     }
     // Leave the stage live until verification is persisted. If interrupted,
     // reconnect reconciliation reads the task outcome and verifies it again.
+    let outcome = restatement::corrections::bound(ctx, &run, &stage, outcome).await?;
     let outcome = super::intent::verify(ctx, &run, &stage, outcome).await?;
     let proposal_refused = matches!(&outcome, StageOutcome::Failed { error, .. }
         if super::intent::is_refusal(error));
@@ -281,7 +300,7 @@ async fn settle_verified(
                 was_completed,
                 "only a completed stage holds a verified review"
             );
-            store.record_run_review(&current_run.id, verified)?;
+            store.record_run_review(&current_run.id, &verified.review)?;
         }
         assert!(
             all.iter().any(|s| s.id == current_stage.id),
@@ -300,7 +319,16 @@ async fn settle_verified(
     }
     // Other verification failures are final stage outcomes, not infrastructure
     // failures from Aether: they must not enter the stage's retry path.
-    Box::pin(persist(ctx, &mut table, stage, run, &all, outcome)).await
+    let inferred = verified.as_ref().map(|verified| &verified.inferred);
+    Box::pin(persist(
+        ctx,
+        &mut table,
+        stage,
+        run,
+        &all,
+        (outcome, inferred),
+    ))
+    .await
 }
 
 /// Settle a completion of a stage whose review already failed the round
@@ -365,17 +393,22 @@ fn decided_as_sent(
     driver.decides_as_sent(&stage.stage_id, summary, structured.as_ref())
 }
 
-/// Persist a completed outcome for the driver to fail, loop or repair as sent.
+/// Persist a completion the driver can read as sent, or a stop with a proven
+/// handoff whose record can be repaired once.
 async fn settle_as_sent(
     ctx: &DaemonContext,
     seen: &StageRun,
     seen_run: &PipelineRun,
     outcome: StageOutcome,
+    handoff: Option<serde_json::Value>,
 ) -> Result<FollowUp, ArchonError> {
-    assert!(matches!(outcome, StageOutcome::Completed { .. }));
+    assert_eq!(
+        matches!(outcome, StageOutcome::Failed { .. }),
+        handoff.is_some()
+    );
     assert_eq!(seen.run, seen_run.id, "a stage settles into its own run");
     let mut table = ctx.runs.lock().await;
-    let (stage, run, all) = {
+    let (mut stage, run, all) = {
         let store = ctx.store.lock().await;
         let stage = store.stage_run(&seen.id)?;
         let run = store.run(&stage.run)?;
@@ -392,7 +425,15 @@ async fn settle_as_sent(
         let all = store.stage_runs(&run.id)?;
         (stage, run, all)
     };
-    Box::pin(persist(ctx, &mut table, stage, run, &all, outcome)).await
+    if let Some(record) = handoff {
+        assert_eq!(stage.record_repair, Some(RecordRepair::Open));
+        assert!(
+            stage.structured.is_none(),
+            "a live stage holds no result yet"
+        );
+        stage.structured = Some(serde_json::json!({ (REVIEW_HANDOFF_KEY): record }));
+    }
+    Box::pin(persist(ctx, &mut table, stage, run, &all, (outcome, None))).await
 }
 
 /// Settle one stage run while the caller holds the run table. A stage run
@@ -427,7 +468,7 @@ pub(super) async fn settle_locked(
     }
     let outcome = recorded(outcome, flagged);
     // Cancellation also polls settlement deep inside a request's follow-up chain.
-    Box::pin(persist(ctx, table, stage, run, &all, outcome)).await
+    Box::pin(persist(ctx, table, stage, run, &all, (outcome, None))).await
 }
 
 /// A stage that failed with its workspace gone failed for that, whatever
@@ -536,7 +577,7 @@ async fn persist(
     stage: StageRun,
     run: PipelineRun,
     all: &[StageRun],
-    outcome: StageOutcome,
+    (outcome, inferred): (StageOutcome, Option<&super::review::InferredResolutions>),
 ) -> Result<FollowUp, ArchonError> {
     let design_end =
         (stage.kind == Some(archon_core::catalog::StageKind::Design)).then_some(match &outcome {
@@ -554,7 +595,7 @@ async fn persist(
         let mut store = ctx.store.lock().await;
         // A final restated verdict that is no pass stands over the result.
         let mut settled = restatement::bound(&store, settled)?;
-        let previous_review = super::review::attach_rounds(&store, &mut settled)?;
+        let previous_review = super::review::attach_rounds(&store, &mut settled, inferred)?;
         let kept = resume::after_settle(&store, &settled)?;
         let owes_stop = descendants::owe(&mut store, &settled, false)?;
         if let Some((stage, rounds)) = previous_review {
@@ -651,7 +692,24 @@ async fn decide(
     Ok(follow)
 }
 
-/// The terminal stage run for `outcome`.
+/// What a failed stage run records when neither its agent nor Aether said why.
+pub(crate) const UNSTATED_FAILURE: &str =
+    "The stage failed, and neither its agent nor Aether gave an error";
+/// What a cancelled stage run records when its canceller gave no reason.
+pub(crate) const UNSTATED_CANCEL: &str =
+    "The stage was cancelled, and whoever cancelled it gave no reason";
+
+/// `text`, or `unstated` when it is blank: every stopped stage says why.
+fn stated_or(text: String, unstated: &str) -> String {
+    assert!(!unstated.trim().is_empty(), "the stand-in says something");
+    if text.trim().is_empty() {
+        return unstated.to_owned();
+    }
+    text
+}
+
+/// The terminal stage run for `outcome`. A failure or cancel always records
+/// a first line saying why, so a stopped stage stays diagnosable.
 pub(super) fn settled_stage(
     mut stage: StageRun,
     outcome: StageOutcome,
@@ -680,10 +738,12 @@ pub(super) fn settled_stage(
         }
         StageOutcome::Failed { error, infra } => {
             stage.infrastructure_failure = infra;
-            StageState::Failed { error }
+            StageState::Failed {
+                error: stated_or(error, UNSTATED_FAILURE),
+            }
         }
         StageOutcome::Cancelled { reason } => {
-            stage.summary = reason;
+            stage.summary = Some(stated_or(reason.unwrap_or_default(), UNSTATED_CANCEL));
             StageState::Cancelled
         }
         StageOutcome::TimedOut => StageState::TimedOut,
@@ -698,11 +758,6 @@ pub(super) fn settled_stage(
 /// Re-spawns per slot for failures on a full disk. They wait for free space
 /// and do not use up `limits.infra_retries` (ARCHITECTURE §6.3).
 const MAX_DISK_FULL_RETRIES: usize = 5;
-
-/// Wakes per slot of agents that failed on their engine's login. Each waits
-/// for a probe to find the engine logged in, so only probes that wrongly
-/// find it so spend them; none uses up `limits.infra_retries`.
-const MAX_LOGIN_WAKES: usize = 48;
 
 /// How long an infrastructure retry waits out a cause that clears with time.
 const TRANSIENT_WAIT_MINUTES: i64 = 5;
@@ -788,7 +843,9 @@ impl RetryKind {
             Self::DiskFull => MAX_DISK_FULL_RETRIES,
             Self::Refused => archon_pipeline::swarm::MAX_CORRECTIONS,
             Self::Timeout => 1,
-            Self::EngineLogin => MAX_LOGIN_WAKES,
+            // Each wake waits for a probe to find the login, so they are paced, not
+            // counted: an outage leaves the item waiting, never failed.
+            Self::EngineLogin => usize::MAX,
         }
     }
 }
@@ -824,7 +881,7 @@ async fn infra_retry(
             .report_full(error, FullDisk::Aether, Instant::now());
     }
     if kind == RetryKind::EngineLogin {
-        engine_wait::hold(ctx, stage, error).await?;
+        engine_wait::hold(ctx, stage).await?;
     }
     respawn(ctx, table, (stage, run, all), outcome, error, kind).await
 }
@@ -872,7 +929,8 @@ pub(super) async fn deadline_stopped(
 
 /// Reserve the replacement of `stage`'s slot, which ended with `outcome` on
 /// `error`, as the retry of `kind` it is; `None` when the slot has none left.
-/// A run that took a deadline wake is the slot's last: what ends it is final.
+/// A run that took a deadline wake is the slot's last: what ends it is final,
+/// unless its engine's login failed, which is no end of the agent's own.
 async fn respawn(
     ctx: &DaemonContext,
     table: &mut RunTable,
@@ -888,7 +946,9 @@ async fn respawn(
         ),
         "a {kind:?} retry replaces a matching outcome, not {outcome:?}"
     );
-    if run.state.is_terminal() || took_deadline_wake(&*ctx.store.lock().await, stage)? {
+    let last =
+        kind != RetryKind::EngineLogin && took_deadline_wake(&*ctx.store.lock().await, stage)?;
+    if run.state.is_terminal() || last {
         return Ok(None);
     }
     let slot: Vec<&StageRun> = all
@@ -926,7 +986,11 @@ async fn respawn(
         return Ok(None);
     };
     assert!(!woken || wake.is_some(), "only a planned wake is kept");
-    let text = retry_text(stage, run, error, kind, woken, waits, (retry, limit));
+    let shown = match kind {
+        RetryKind::EngineLogin => archon_core::engine_login::LOGIN_REFUSED.to_owned(),
+        _ => archon_core::engine_login::engine_safe(error),
+    };
+    let text = retry_text(stage, run, &shown, kind, woken, waits, (retry, limit));
     progress(ctx, run, text).await?;
     // Issued at once, or by the sweep once a disk hold ends; in either
     // case after what the failed agent delegated is stopped and reaped.
@@ -994,7 +1058,7 @@ fn retry_text(
     });
     let count = match (kind, woken) {
         (RetryKind::Timeout, _) => "it times out if Aether cannot wake it".to_owned(),
-        (RetryKind::EngineLogin, _) => format!("no retry spent; wait {retry} of {limit}"),
+        (RetryKind::EngineLogin, _) => format!("no retry spent; wait {retry}"),
         (_, true) => "a fresh agent if Aether cannot wake it".to_owned(),
         (_, false) => format!("{retry} of {limit}"),
     };
@@ -1124,7 +1188,7 @@ async fn replace(
     let woken = retry.wake.is_some();
     descendants::owe(&mut store, failed, woken)?;
     let mut failed = restatement::bound(&store, failed.clone())?;
-    let previous_review = super::review::attach_rounds(&store, &mut failed)?;
+    let previous_review = super::review::attach_rounds(&store, &mut failed, None)?;
     let Some(id) = spawn::reserve_replacement(ctx, &mut store, &failed, &plan, retry)? else {
         return Ok(None);
     };
@@ -1755,6 +1819,40 @@ mod tests {
         assert_ne!(note, Some(VerdictNote::MissingVerdictLine), "{note:?}");
         unnote_missing_verdict(&mut other, false);
         assert_eq!(other.verdict_note, note, "only a missing line is dropped");
+    }
+
+    /// A stop that nobody explained still records a first line saying so.
+    #[test]
+    fn every_failed_or_cancelled_stage_records_why() {
+        let now = archon_core::now();
+        let unexplained = [
+            StageOutcome::Cancelled { reason: None },
+            StageOutcome::Cancelled {
+                reason: Some(" \n".into()),
+            },
+        ];
+        for outcome in unexplained {
+            let settled = settled_stage(running("build"), outcome, now);
+            assert_eq!(settled.state, StageState::Cancelled);
+            assert_eq!(settled.summary.as_deref(), Some(UNSTATED_CANCEL));
+        }
+        let blank = StageOutcome::Failed {
+            error: String::new(),
+            infra: false,
+        };
+        let failed = settled_stage(running("build"), blank, now);
+        let unstated = StageState::Failed {
+            error: UNSTATED_FAILURE.into(),
+        };
+        assert_eq!(failed.state, unstated);
+        let said = StageOutcome::Cancelled {
+            reason: Some("restarted: the lead delegated against its brief".into()),
+        };
+        let kept = settled_stage(running("build"), said, now);
+        assert_eq!(
+            kept.summary.as_deref(),
+            Some("restarted: the lead delegated against its brief")
+        );
     }
 
     #[test]

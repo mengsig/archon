@@ -622,6 +622,7 @@ async fn depends_on(h: &Harness, title: &str, after: &QueueItem) -> QueueItem {
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(PIPELINE.into()),
         title: title.into(),

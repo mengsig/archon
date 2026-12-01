@@ -17,6 +17,41 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const MIN_KEY: &str = "aether_protocol_min";
 const MAX_KEY: &str = "aether_protocol_max";
 
+const VERSION_HINT_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) const RESTART_DEDICATED: &str = "restart Archon's aetherd with `archon daemon restart`";
+
+pub(crate) fn minimum_version() -> super::version::Version {
+    crate::cmd::REQUIRED_AETHER_VERSION
+        .parse()
+        .expect("valid minimum Aether version")
+}
+
+/// Guidance for a daemon below the minimum. Shared installations have their own operator.
+pub(crate) fn old_daemon_hint(
+    installed: Option<&super::version::Version>,
+    dedicated: Option<bool>,
+) -> String {
+    let minimum = minimum_version();
+    match (dedicated, installed) {
+        (Some(true), Some(version)) if *version >= minimum => {
+            format!("installed Aether {version} meets the minimum; {RESTART_DEDICATED}")
+        }
+        (Some(true), Some(version)) => format!(
+            "installed Aether {version} is below the minimum; run `aether update --version v{minimum}`, then {RESTART_DEDICATED}"
+        ),
+        (Some(true), None) => format!(
+            "check the binary with `aether --version`; if below {minimum}, run `aether update --version v{minimum}`, then {RESTART_DEDICATED}"
+        ),
+        (Some(false), _) => format!(
+            "ask the shared aetherd's operator to check its installed version and restart the configured service on Aether {minimum} or newer"
+        ),
+        (None, _) => {
+            "run `archon doctor` to check the installed Aether and the configured daemon".to_owned()
+        }
+    }
+}
+
 /// The Aether protocols an archon speaks, oldest to newest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requirement {
@@ -77,12 +112,45 @@ struct Schema {
     protocol_version: u32,
 }
 
+/// Read the installed binary's version without relying on archond's cache.
+pub(crate) async fn installed_version() -> anyhow::Result<Option<super::version::Version>> {
+    let Some(aether) = find_program(Path::new(AETHER_PROGRAM)) else {
+        return Ok(None);
+    };
+    let line = version_line(&aether, VERSION_HINT_TIMEOUT).await?;
+    Ok(Some(release_from_version_line(&line)?))
+}
+
+pub(super) async fn version_line(aether: &Path, timeout: Duration) -> anyhow::Result<String> {
+    let output = tools::run(aether, &[OsStr::new("--version")], timeout).await?;
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    anyhow::ensure!(
+        !line.is_empty(),
+        "`{} --version` printed nothing",
+        aether.display()
+    );
+    Ok(line)
+}
+
+pub(super) fn release_from_version_line(output: &str) -> anyhow::Result<super::version::Version> {
+    let mut words = output.split_whitespace();
+    anyhow::ensure!(
+        words.next() == Some("aether"),
+        "unexpected Aether version: {output}"
+    );
+    words
+        .next()
+        .context("Aether did not report a release version")?
+        .parse()
+        .with_context(|| format!("invalid Aether release version: {output}"))
+}
+
 /// What the `aether` on PATH serves; `None` when there is none.
 pub async fn installed() -> anyhow::Result<Option<Served>> {
     let Some(aether) = find_program(Path::new(AETHER_PROGRAM)) else {
         return Ok(None);
     };
-    let version = tools::run(&aether, &[OsStr::new("--version")], PROBE_TIMEOUT).await?;
+    let version = version_line(&aether, PROBE_TIMEOUT).await?;
     let schema = tools::run(&aether, &[OsStr::new("schema")], PROBE_TIMEOUT).await?;
     let schema: Schema = serde_json::from_slice(&schema.stdout)
         .with_context(|| format!("reading `{} schema`", aether.display()))?;
@@ -92,7 +160,7 @@ pub async fn installed() -> anyhow::Result<Option<Served>> {
         aether.display()
     );
     Ok(Some(Served {
-        version: String::from_utf8_lossy(&version.stdout).trim().to_owned(),
+        version,
         min: schema.min_protocol_version,
         max: schema.protocol_version,
     }))
@@ -141,10 +209,7 @@ fn version_problem(archon: &str, minimum: Option<&str>, version_line: &str) -> O
             ));
         }
     };
-    let installed = version_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|v| v.parse::<super::version::Version>().ok());
+    let installed = release_from_version_line(version_line).ok();
     match installed {
         Some(version) if version < minimum => {
             return Some(format!(
@@ -195,17 +260,17 @@ mod tests {
     fn minimum_release_is_checked_even_when_protocols_overlap() {
         let needed = Requirement::own();
         let mut aether = Served {
-            version: "aether 1.4.3".into(),
+            version: "aether 1.5.0".into(),
             min: 17,
             max: 26,
         };
         let (ok, line) = verdict("archon 1.6.5", needed.clone(), Some(&aether));
         assert!(
-            !ok && line.contains("1.4.3") && line.contains("1.4.4"),
+            !ok && line.contains("1.5.0") && line.contains("1.5.1"),
             "{line}"
         );
         assert!(line.contains("aether update"));
-        aether.version = "aether 1.4.4".into();
+        aether.version = "aether 1.5.1".into();
         assert!(verdict("archon 1.6.5", needed, Some(&aether)).0);
     }
 

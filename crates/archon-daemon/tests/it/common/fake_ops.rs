@@ -26,6 +26,7 @@ pub struct FakeOpsState {
     pub latest: BTreeMap<Program, String>,
     /// Why every install fails; `None` lets them pass.
     pub install_fails: Option<String>,
+    pub install_barrier: Option<Arc<tokio::sync::Barrier>>,
     pub restart_fails: bool,
     pub installs: Vec<InstallStep>,
     pub restarts: Vec<RestartPlan>,
@@ -60,10 +61,16 @@ impl OpsPort for FakeOps {
     }
 
     async fn install(&self, step: &InstallStep) -> Result<(), ArchonError> {
-        let mut state = self.state.lock().expect("fake ops");
-        state.installs.push(step.clone());
-        match &state.install_fails {
-            Some(why) => Err(ArchonError::Unavailable(why.clone())),
+        let (barrier, failure) = {
+            let mut state = self.state.lock().expect("fake ops");
+            state.installs.push(step.clone());
+            (state.install_barrier.clone(), state.install_fails.clone())
+        };
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+        match failure {
+            Some(why) => Err(ArchonError::Unavailable(why)),
             None => Ok(()),
         }
     }

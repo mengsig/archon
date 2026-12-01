@@ -270,7 +270,7 @@ adaptive = 3
 
 [worktrees]
 auto_gc = true                 # archond collects finished runs' worktrees itself
-cache_after = "1h"             # then deletes their build caches (git-ignored files)
+cache_after = "1h"             # then deletes the build caches of succeeded or cancelled items
 gc_after = "7d"                # and removes worktrees without uncommitted changes
 cache_dirs = ["target"]        # only these caches; unset = target, node_modules, .venv and similar build output
 item_cache = true              # each item builds in its own cargo target dir, deleted when it ends
@@ -339,7 +339,8 @@ history = 30                   # no effect: `archon chat` replays what the phone
 
 [update]
 check_on_launch = true         # `archon`, `archon tui` and `archon chat` look for a newer Archon or Aether and offer to update
-cache_for = "1h"               # an answer younger than this is reused; a failed check is retried after 10 minutes
+cache_for = "1h"               # reuse a recent answer and retry a failed check after 10 minutes
+auto_update = false            # confirm the full update automatically on launch or with `archon update`
 
 [worktrees]
 # root = "~/archon-worktrees"  # unset: <data>/worktrees
@@ -603,7 +604,9 @@ initiative_contract_bytes = 2048 # 1..=16384
   gets a short bound. Capped by `max_stage_timeout_minutes`.
 - `clarification_timeout_minutes`: how long a stage holds work dependent on an
   unanswered question before recording its fallback and proceeding. An active
-  operator directive with `clarifications=proceed` records the choice at once.
+  operator directive with `clarifications=proceed` records the choice at once,
+  and so does a question no orchestrator can answer (none created, not
+  running, or blocked on a spent quota), with that reason.
 - `max_agent_messages`: the counted `message_orchestrator` calls one stage agent
   may make in its lifetime (questions are uncapped), and the messages one run node's inbox may
   relay. Each message is an orchestrator turn. Past it an agent keeps 3
@@ -770,6 +773,7 @@ landed: that call finishes the promotion, realigning and running the hook.
 address = "127.0.0.1:8378"
 allow_remote = false
 max_connections = 16
+max_http_connections = 128
 ```
 
 The mobile web app's listener ([remote.md](remote.md)). It is off until
@@ -777,13 +781,19 @@ The mobile web app's listener ([remote.md](remote.md)). It is off until
 only say where it binds once on. `address` is `host:port`; a non-loopback
 host is refused unless `allow_remote = true`, and the listener speaks plain
 HTTP either way, so publish it with `tailscale serve` or a TLS proxy.
-`max_connections` (1 to 1024) caps the HTTP connections and WebSocket
-sessions served at once. An idle keep-alive connection gives its slot back
-after 3 seconds, so a tab holds only its WebSocket once loaded. A connection
-beyond the cap is answered `503`: under `/api` and `/ws` with
-`Retry-After: 2`, and the app shows "Can't connect" while it retries; a page
-load with a busy page whose `Retry-After` grows from 2 to at most 30 seconds,
-jittered, before it reloads itself. A change takes effect when archond restarts.
+`max_connections` caps upgraded WebSocket sessions (default 16).
+`max_http_connections` caps HTTP connections, including static files,
+API requests and WebSocket handshakes (default 128 when both keys are
+omitted). An explicit `max_connections` also sets the HTTP cap unless
+`max_http_connections` is set, preserving existing configurations.
+Both keys accept 1 to 1024. Use at least 128 HTTP slots to give a proxied
+page load of about 100 files room for API requests and handshakes.
+
+An idle HTTP keep-alive connection releases its slot after 3 seconds.
+When the HTTP cap is reached, archond answers `503` with `Retry-After: 2`
+for `/api` and `/ws`. A refused page navigation gets a busy page that
+reloads itself after a jittered delay of 2 to 30 seconds. A change takes
+effect when archond restarts.
 
 ## Push notifications
 
@@ -830,8 +840,8 @@ disk is full:
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `[worktrees] auto_gc` | `true` | `archond` collects by itself: when it starts, every 30 minutes, and when low disk space holds dispatch. `false` leaves collecting to `archon gc`. |
-| `[worktrees] cache_after` | `"1h"` | This long after an item's last run finished, the build caches in its worktree are deleted. Source files, uncommitted changes and commits stay. |
-| `[worktrees] cache_dirs` | unset | What counts as a build cache. Unset: the ignored files under the known build-output directories: `target`, `dist`, `build`, `.venv`, `venv` and `.tox` at the top of the worktree, and `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache` and `.ruff_cache` at any depth. Other ignored files such as `.env` or a local database stay. `["target"]`: only ignored files under `target/`. |
+| `[worktrees] cache_after` | `"1h"` | This long after an item's last run finished, the build caches in its worktree are deleted, once the item succeeded or was cancelled. A failed item keeps them, and every other ignored file, for its retry. Source files, uncommitted changes and commits stay. |
+| `[worktrees] cache_dirs` | unset | What counts as a build cache. Unset: the ignored directories `target`, `dist`, `build`, `.venv`, `venv` and `.tox` at the top of the worktree, and `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache` and `.ruff_cache` at any depth, but none inside `.archon/` or inside another ignored directory. Other ignored files such as `.env`, `.archon/reports/`, bench results or a local database stay. `["target"]`: only ignored files under `target/`. A path under `.archon` is refused. |
 | `[worktrees] gc_after` | `"7d"` | This long after an item's last run finished, its worktree is removed. A worktree with uncommitted changes is kept; [three kinds of directory](#what-is-deleted-with-uncommitted-work) are not. |
 | `[limits] min_free_gb` | `10` | While the data directory's or the worktree root's filesystem has less free space than this, in GiB, no item and no stage agent starts; running agents finish. `0` turns the check off. |
 | `[limits] max_load_per_cpu` | unset (off) | While the host's 1-minute load average (`/proc/loadavg`) divided by the CPU count is above this, no item and no stage agent starts; running agents finish. Dispatch resumes once load is below 90% of the limit. Must be positive; remove the key to turn the check off. Off by default so a busy build machine is not held unless you choose a limit; `1.5` is a sensible start. `archon status` and each waiting item show the measured load and the next step. Without `/proc` (not Linux) the check cannot run and does not hold; `archon status` says so. |
@@ -860,7 +870,9 @@ it skipped:
 It removes build caches, the worktrees and scratch directories of finished
 items, and what a fresh retry or a team run set aside. It never touches an
 item that is still queued or running, your own checkout of the repository,
-any branch or commit, or the published copies of reports.
+any branch or commit, or the published copies of reports. It deletes no
+caches from the worktree of a failed item, which a retry runs in again: only
+`gc_after` removes that worktree.
 
 When a pass removed a worktree, it then has Aether delete the workspaces
 Aether made for the agents a stage delegated to, and runs `git worktree

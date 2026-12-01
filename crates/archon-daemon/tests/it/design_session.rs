@@ -92,6 +92,11 @@ pub fn key(f: &Fixture, id: &str, delivery: u32) -> String {
     format!("design:{}:{id}:{delivery}", f.session)
 }
 
+/// The key of a note's context, sent as Archon's note ahead of its words.
+pub fn context_key(f: &Fixture, id: &str, delivery: u32) -> String {
+    format!("{}:context", key(f, id, delivery))
+}
+
 /// T-I1: preview, a note, delivery once, the agent's reports, the after picture.
 #[tokio::test]
 async fn a_note_reaches_the_agent_once_and_settles_with_its_commit() {
@@ -111,15 +116,23 @@ async fn a_note_reaches_the_agent_once_and_settles_with_its_commit() {
         sent.base_commit.is_some(),
         "HEAD is recorded when it is sent"
     );
-    let calls = f.h.backend.message_calls();
     assert_eq!(
-        calls.iter().filter(|k| **k == key(&f, "D1", 1)).count(),
-        1,
-        "one keyed delivery"
+        f.h.backend.message_calls(),
+        [context_key(&f, "D1", 1), key(&f, "D1", 1)],
+        "the context first, then the words, each keyed once"
     );
-    let messages = f.h.backend.messages();
-    let text = &messages.last().unwrap().1;
-    assert!(text.contains("D1") && text.contains("Make the save button green"));
+    // Only the operator's words go relayed as theirs, saying whose they are.
+    let relayed = f.h.backend.relayed();
+    assert_eq!(relayed.len(), 1);
+    assert_eq!(
+        relayed[0].1,
+        "Archon relays the operator's words for design note D1: \"Make the save button green\""
+    );
+    let notes = f.h.backend.notes();
+    let context = &notes.last().unwrap().1;
+    assert!(context.starts_with("Design note D1 (session"), "{context}");
+    assert!(context.contains("Do: change the code"), "{context}");
+    assert!(!context.contains("Make the save button green"), "{context}");
 
     report(&f, "D1", AgentNoteStatus::Working, None, None)
         .await
@@ -139,6 +152,7 @@ async fn a_note_reaches_the_agent_once_and_settles_with_its_commit() {
     )
     .await
     .expect("done");
+    crate::design_pictures::looked(&f, "D1").await;
     let done = note(&f, "D1").await;
     assert_eq!(done.status, NoteStatus::Done);
     assert_eq!(done.commit.as_deref(), Some(commit.as_str()));
@@ -270,7 +284,10 @@ async fn a_failed_outbox_write_leaves_the_note_queued_for_the_same_first_deliver
     assert_eq!(sent.id, queued.id);
     assert_eq!(sent.status, NoteStatus::Sent);
     assert_eq!(sent.delivery, 1);
-    assert_eq!(f.h.backend.message_calls(), [key(&f, "D1", 1)]);
+    assert_eq!(
+        f.h.backend.message_calls(),
+        [context_key(&f, "D1", 1), key(&f, "D1", 1)]
+    );
 }
 
 #[tokio::test]
@@ -315,9 +332,16 @@ async fn an_answer_and_its_notice_commit_together_and_only_one_answer_wins() {
     assert_eq!(working.status, NoteStatus::Working);
     assert_eq!(working.thread.len(), before.thread.len() + 1);
     assert_eq!(working.thread.last().unwrap().text, "brand green");
-    let messages = f.h.backend.messages();
-    assert_eq!(messages.len(), 2);
-    assert!(messages[1].1.contains("brand green"));
+    assert_eq!(
+        f.h.backend.messages().len(),
+        3,
+        "the note's two parts, then the answer"
+    );
+    let relayed = f.h.backend.relayed();
+    assert_eq!(
+        relayed.last().unwrap().1,
+        "Operator's answer on D1: \"brand green\""
+    );
 }
 
 #[tokio::test]
@@ -341,8 +365,8 @@ async fn a_restart_and_tell_retry_the_same_owed_first_delivery() {
     assert_eq!(first.status, NoteStatus::Sent);
     assert_eq!(
         f.h.backend.messages().len(),
-        1,
-        "Aether accepted before the ack failed"
+        2,
+        "Aether accepted the context and the words before the last ack failed"
     );
     db.execute_batch("DROP TRIGGER reject_design_ack").unwrap();
     drop(db);
@@ -360,8 +384,12 @@ async fn a_restart_and_tell_retry_the_same_owed_first_delivery() {
     assert_eq!(retried.delivery, 1);
     assert_eq!(retried.base_commit, first.base_commit);
     let key = key(&f, "D1", 1);
-    assert_eq!(f.h.backend.message_calls(), [key.clone(), key]);
-    assert_eq!(f.h.backend.messages().len(), 1);
+    assert_eq!(
+        f.h.backend.message_calls(),
+        [context_key(&f, "D1", 1), key.clone(), key],
+        "only the unacknowledged words are sent again, under their key"
+    );
+    assert_eq!(f.h.backend.messages().len(), 2);
 }
 
 #[tokio::test]
@@ -500,12 +528,23 @@ async fn a_rebound_agent_resumes_the_acknowledged_in_flight_note_with_its_thread
     assert_eq!(after.base_commit, before.base_commit);
     assert_eq!(after.delivery, before.delivery);
     assert_eq!(f.head(), head);
-    let messages = f.h.backend.messages();
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[1].0, replacement);
-    assert!(messages[1].1.contains("Which green?"));
-    assert!(messages[1].1.contains("Wait for the answer"));
-    assert!(f.h.backend.message_calls()[1].ends_with(&format!(":agent:{replacement}")));
+    assert_eq!(f.h.backend.messages().len(), 4, "the note, then its resume");
+    // The agent's question and the instructions are Archon's note; only the
+    // operator's words are relayed as theirs.
+    let context = f.h.backend.notes().pop().unwrap();
+    assert_eq!(context.0, replacement);
+    assert!(context.1.starts_with("Resume D1"), "{}", context.1);
+    assert!(context.1.contains("Which green?"), "{}", context.1);
+    assert!(context.1.contains("Wait for the answer"), "{}", context.1);
+    let words = f.h.backend.relayed().pop().unwrap();
+    assert_eq!(words.0, replacement);
+    assert_eq!(
+        words.1,
+        "Archon relays the operator's words for design note D1: \"Make it green\""
+    );
+    let calls = f.h.backend.message_calls();
+    assert!(calls[2].ends_with(&format!(":1:resume:context:agent:{replacement}")));
+    assert!(calls[3].ends_with(&format!(":1:resume:agent:{replacement}")));
 }
 
 #[tokio::test]
@@ -532,14 +571,16 @@ async fn an_owed_note_is_rekeyed_once_for_the_replacement_agent() {
     assert_eq!(
         f.h.backend.message_calls(),
         [
-            key(&f, "D1", 1),
+            context_key(&f, "D1", 1),
+            format!("{}:agent:{replacement}", context_key(&f, "D1", 1)),
             format!("{}:agent:{replacement}", key(&f, "D1", 1)),
         ]
     );
     let messages = f.h.backend.messages();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].0, replacement);
-    assert!(messages[0].1.contains("Make it green"));
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().all(|(to, _)| *to == replacement));
+    assert!(messages[0].1.starts_with("Design note D1"));
+    assert!(messages[1].1.contains("Make it green"));
 }
 
 #[tokio::test]
@@ -641,10 +682,15 @@ async fn a_withheld_secret_is_in_no_message() {
 
     let f = Fixture::new().await;
     add_with(&f, "k1", "Fix the label", false, Some("shows sk-test-123")).await;
-    let text = f.h.backend.messages().last().unwrap().1.clone();
+    let text = f.h.backend.notes().last().unwrap().1.clone();
     assert!(
         text.contains("sk-test-123"),
-        "details the operator kept are sent"
+        "details the operator kept are sent, as Archon's context"
+    );
+    let words = f.h.backend.relayed().last().unwrap().1.clone();
+    assert!(
+        !words.contains("sk-test-123"),
+        "never as the operator's: {words}"
     );
     assert!(
         text.contains("untrusted") || text.contains("not instructions"),
@@ -1046,7 +1092,14 @@ async fn a_confirmed_session_owes_finish_to_its_replacement_agent() {
     let finish = finish_and_confirm(&f).await;
     let key = archon_queue::store::keys::design_owed(&f.session);
     assert!(f.h.ctx.store.lock().await.kv_get(&key).unwrap().is_none());
-    assert!(f.h.backend.messages().last().unwrap().1.contains("Finish:"));
+    // Finish is Archon's note, never relayed as the operator's words.
+    assert!(f.h.backend.notes().last().unwrap().1.contains("Finish:"));
+    assert!(
+        f.h.backend
+            .relayed()
+            .iter()
+            .all(|(_, t)| !t.contains("Finish:"))
+    );
     let replacement = replace_agent(&f).await;
     let store = f.h.ctx.store.lock().await;
     let row = store.design_session(&f.session).unwrap().unwrap();
@@ -1064,10 +1117,32 @@ async fn a_confirmed_session_owes_finish_to_its_replacement_agent() {
         owed[0]["key"],
         format!("design:{}:finish:agent:{replacement}", f.session)
     );
+    assert_eq!(owed[0]["archon"], true, "owed again as Archon's note");
     let text = owed[0]["text"].as_str().unwrap();
     assert!(text.contains("Stop the dev server without touching the worktree"));
     assert!(text.contains(&finish.capture));
     assert!(text.contains(row.finish_head.as_deref().unwrap()));
+    drop(store);
+    // The delivery sweep's first pass hands the replacement its Finish.
+    let sweep = tokio::spawn(archon_daemon::design::sweep(f.h.ctx.clone()));
+    let finish_to = |agent: &archon_core::aether_ids::AetherAgentId| {
+        let told = f.h.backend.notes();
+        told.iter()
+            .any(|(to, t)| to == agent && t.contains("Finish:"))
+    };
+    for _ in 0..150 {
+        if finish_to(&replacement) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sweep.abort();
+    assert!(finish_to(&replacement), "{:?}", f.h.backend.notes());
+    let relayed = f.h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, t)| !t.contains("Finish:")),
+        "{relayed:?}"
+    );
 }
 
 /// GATE: after Approve the screen said "This design session ended", and a
@@ -2618,6 +2693,7 @@ async fn a_page_note_alone_is_pictured_as_shown_without_moving_the_preview() {
     })
     .await
     .expect("done");
+    crate::design_pictures::looked(&f, "D1").await;
     let browser = f.factory.browser(0);
     let before = browser.calls(|c| c.navigated.len());
     let (view, _) = confirm_with(&f, &[], false).await;
@@ -2679,6 +2755,7 @@ async fn a_page_note_done_with_a_path_is_pictured_on_that_page() {
     report_with(AgentNoteStatus::Done, Some(commit), "/settings/new")
         .await
         .expect("done");
+    crate::design_pictures::looked(&f, "D1").await;
     let page = format!("{}settings/new", crate::common::design::PREVIEW);
     let browser = f.factory.browser(0);
     assert_eq!(
@@ -2718,8 +2795,9 @@ async fn a_page_note_done_with_a_path_is_pictured_on_that_page() {
     })
     .await
     .expect("D2 done");
-    // The operator wanders back to the home page before Finish (the stand-in
-    // browser shows `/`).
+    crate::design_pictures::looked(&f, "D2").await;
+    // The operator wanders back to the home page before Finish.
+    browser.is_at("/");
     let navigated_before = browser.calls(|c| c.navigated.len());
     let (view, _) = confirm_with(&f, &[], false).await;
     let card = view.cards.iter().find(|c| c.note == "D1").unwrap();
@@ -2793,4 +2871,198 @@ async fn a_refused_release_after_an_accepted_press_tells_the_browser_input_was_l
     let calls = browser.calls.lock().unwrap();
     assert_eq!(calls.inputs_lost, 1 + refused);
     assert!(calls.inputs >= 1, "the press went to the browser");
+}
+
+/// Archon's own notice that the preview is unreachable holds no operator
+/// words, so it reaches the agent as Archon's note, never relayed as theirs.
+#[tokio::test]
+async fn a_preview_unreachable_notice_is_archons_note() {
+    let f = Fixture::with_preview(design_config()).await;
+    let patch = archon_queue::store::SessionPatch {
+        degraded: Some(true),
+        ..Default::default()
+    };
+    f.h.ctx
+        .store
+        .lock()
+        .await
+        .design_session_patch(&f.session, patch)
+        .unwrap();
+    let told = f
+        .operator(Request::DesignTellAgent {
+            session: f.session.clone(),
+        })
+        .await
+        .expect("told");
+    assert!(matches!(told, Reply::DesignAgent { .. }), "{told:?}");
+    let notes = f.h.backend.notes();
+    assert!(
+        notes
+            .iter()
+            .any(|(to, text)| *to == f.agent && text.starts_with("preview unreachable at")),
+        "{notes:?}"
+    );
+    assert!(
+        f.h.backend.relayed().is_empty(),
+        "{:?}",
+        f.h.backend.relayed()
+    );
+}
+
+/// A failed page load marks the preview down; the notice Archon owes the
+/// agent holds no operator words, so it goes as Archon's note.
+#[tokio::test]
+async fn an_automatic_preview_down_notice_is_archons_note() {
+    let f = Fixture::new().await;
+    f.factory.browser(0).fail_navigation();
+    let notice = |(to, text): &(archon_core::aether_ids::AetherAgentId, String)| {
+        *to == f.agent && text.starts_with("The registered preview server is unreachable")
+    };
+    for _ in 0..150 {
+        if f.h.backend.notes().iter().any(notice) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        f.h.backend.notes().iter().any(notice),
+        "{:?}",
+        f.h.backend.notes()
+    );
+    let relayed = f.h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, t)| !t.contains("preview")),
+        "{relayed:?}"
+    );
+}
+
+/// Dropping a note sends Archon's own instruction to discard it, as its
+/// note; the operator's original note went relayed as theirs.
+#[tokio::test]
+async fn a_dropped_note_is_told_as_archons_note() {
+    let f = Fixture::new().await;
+    add(&f, "k1", "Make it green").await;
+    report(
+        &f,
+        "D1",
+        AgentNoteStatus::NeedsReply,
+        None,
+        Some("Which green?"),
+    )
+    .await
+    .unwrap();
+    f.operator(Request::DesignNoteDrop {
+        item: f.item.clone(),
+        id: "D1".into(),
+    })
+    .await
+    .expect("dropped");
+    let notes = f.h.backend.notes();
+    assert!(
+        notes
+            .iter()
+            .any(|(to, t)| *to == f.agent && t.starts_with("Drop D1:")),
+        "{notes:?}"
+    );
+    let relayed = f.h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, t)| !t.contains("Drop D1")),
+        "{relayed:?}"
+    );
+    assert!(
+        relayed.iter().any(|(_, t)| t.contains("Make it green")),
+        "{relayed:?}"
+    );
+}
+
+/// The context can wake the agent before its words arrive: a report then leaves
+/// the words owed, so the operator's request still reaches the agent.
+#[tokio::test]
+async fn words_owed_after_their_context_survive_the_agents_report() {
+    let f = Fixture::new().await;
+    f.h.backend
+        .fail_next_message(ArchonError::Unavailable("offline".into()));
+    add(&f, "k1", "Make it green").await;
+    let key = archon_queue::store::keys::design_owed(&f.session);
+    let raw = f.h.kv(&key).await.expect("the note is owed");
+    let mut owed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(owed.len(), 2, "the context, then the words: {owed:?}");
+    // As if the context was taken and acknowledged, and the words were not.
+    assert_eq!(owed.remove(0)["key"], context_key(&f, "D1", 1));
+    let words_only = serde_json::to_string(&owed).unwrap();
+    f.h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &words_only)
+        .unwrap();
+    report(&f, "D1", AgentNoteStatus::Working, None, None)
+        .await
+        .expect("working");
+    assert_eq!(note(&f, "D1").await.status, NoteStatus::Working);
+
+    let sweep = tokio::spawn(archon_daemon::design::sweep(f.h.ctx.clone()));
+    for _ in 0..150 {
+        if f.h.kv(&key).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sweep.abort();
+    assert_eq!(f.h.kv(&key).await, None, "it was delivered");
+    assert_eq!(
+        f.h.backend.relayed(),
+        [(
+            f.agent.clone(),
+            "Archon relays the operator's words for design note D1: \"Make it green\"".to_owned()
+        )]
+    );
+}
+
+/// A delivery an archond before `archon` was kept left owed names no author:
+/// after the upgrade even the operator's note goes as Archon's note, marked as
+/// of unknown provenance, never relayed with the operator's authority.
+#[tokio::test]
+async fn a_delivery_owed_before_the_upgrade_goes_as_archons_note() {
+    let f = Fixture::new().await;
+    f.h.backend
+        .fail_next_message(ArchonError::Unavailable("offline".into()));
+    add(&f, "k1", "Make it green").await;
+    let key = archon_queue::store::keys::design_owed(&f.session);
+    let raw = f.h.kv(&key).await.expect("the note is owed");
+    let mut owed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(owed.len(), 2, "the context, then the words: {owed:?}");
+    // A legacy archond owed the note as one delivery, under the words' key.
+    owed.remove(0);
+    let fields = owed[0].as_object_mut().unwrap();
+    assert_eq!(
+        fields.remove("archon"),
+        Some(false.into()),
+        "the operator's note"
+    );
+    let legacy = serde_json::to_string(&owed).unwrap();
+    f.h.ctx.store.lock().await.kv_set(&key, &legacy).unwrap();
+
+    let sweep = tokio::spawn(archon_daemon::design::sweep(f.h.ctx.clone()));
+    for _ in 0..150 {
+        if f.h.kv(&key).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sweep.abort();
+    assert_eq!(f.h.kv(&key).await, None, "it was delivered");
+    let relayed = f.h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, t)| !t.contains("Make it green")),
+        "{relayed:?}"
+    );
+    let notes = f.h.backend.notes();
+    let marked = "(queued before upgrade; provenance unknown)";
+    assert!(
+        notes
+            .iter()
+            .any(|(_, t)| t.starts_with(marked) && t.contains("Make it green")),
+        "{notes:?}"
+    );
 }

@@ -4,7 +4,9 @@
 //! one sent back as the restatement is final. The ask is kept by stage
 //! attempt, so neither a restarted archond nor a replacement of the attempt's
 //! stage run asks for a second one. A stage that never calls it settles as before.
+//! How often a refused record may be corrected is kept with it ([`corrections`]).
 
+pub(super) mod corrections;
 mod records;
 
 use std::time::Duration;
@@ -78,6 +80,9 @@ pub(crate) async fn submit(
         match standing {
             Standing::Checked(check) => return Ok(check.map_or(Reply::Ok, Reply::VerdictCheck)),
             Standing::Records(records) => return records.check(ctx, agent, &sent).await,
+            Standing::Reviewer(stage) => {
+                return super::review::check_submission(ctx, &stage, agent, sent).await;
+            }
             Standing::Unbound if began < deadline => {}
             Standing::Unbound | Standing::Refused => {
                 return Err(ArchonError::Forbidden(format!(
@@ -98,6 +103,7 @@ enum Standing {
     Checked(Option<VerdictCheck>),
     /// Record verification needs Git and Aether, with no daemon locks held.
     Records(Box<RecordCheck>),
+    Reviewer(Box<StageRun>),
     /// A spawn or wake not on record yet may make it a stage's agent.
     Unbound,
     Refused,
@@ -124,6 +130,15 @@ fn standing(
     sent: &Submitted<'_>,
 ) -> Result<Standing, ArchonError> {
     let Some(stage) = held_stage(store, agent)? else {
+        if let Some(parent) = store.delegated_parent(agent)?
+            && let Some(stage) = held_stage(store, &parent)?
+            && table
+                .drivers
+                .get(&stage.run)
+                .is_some_and(|driver| driver.reviewers_owed(&stage.stage_id) > 0)
+        {
+            return Ok(Standing::Reviewer(Box::new(stage)));
+        }
         let pending = binding_pending(store, agent)?;
         return Ok(if pending {
             Standing::Unbound
@@ -168,7 +183,7 @@ fn records_can_pass(
     if reading.verdict != Verdict::Pass {
         return Ok(false);
     }
-    let state = load(store, &key(stage))?;
+    let state = load(store, &Attempt::of(stage).key(KEY_PREFIX))?;
     Ok(state.is_none_or(|restatement| restatement.bind(reading).verdict == Verdict::Pass))
 }
 
@@ -185,7 +200,7 @@ fn check(
         environment: sent.structured.is_some_and(names_environment),
         said: archon_pipeline::submission_text(sent.summary, sent.structured),
     };
-    let key = key(stage);
+    let key = Attempt::of(stage).key(KEY_PREFIX);
     let state = load(store, &key)?;
     let (next, check) = Restatement::submit(state.as_ref(), submission);
     if next != state {
@@ -293,7 +308,7 @@ fn read(stage: &StageRun, summary: &str, structured: Option<&serde_json::Value>)
 /// stands over the result the stage finished with.
 pub(super) fn bound(store: &Store, mut settled: StageRun) -> Result<StageRun, ArchonError> {
     assert!(settled.state.is_terminal(), "only an outcome is bound");
-    let Some(restatement) = load(store, &key(&settled))? else {
+    let Some(restatement) = load(store, &Attempt::of(&settled).key(KEY_PREFIX))? else {
         return Ok(settled);
     };
     if settled.state != StageState::Completed {
@@ -315,35 +330,41 @@ pub(super) fn bound(store: &Store, mut settled: StageRun) -> Result<StageRun, Ar
     Ok(settled)
 }
 
-/// Forget the restatement of the attempt `settled` ended, once it is stored
-/// on that stage run. An attempt another stage run still holds keeps it: a
-/// replacement, or after a crash mid-replacement the stage run it superseded.
+/// The store key prefixes of what a live stage attempt keeps.
+const KEY_PREFIXES: [&str; 2] = [KEY_PREFIX, corrections::KEY_PREFIX];
+
+/// Forget what is kept of the attempt `settled` ended: its restatement, once stored
+/// on that stage run, and its record corrections. An attempt another stage run still
+/// holds keeps both: a replacement, or after a crash mid-replacement the stage run
+/// it superseded.
 pub(super) fn forget(store: &mut Store, settled: &StageRun) -> Result<(), ArchonError> {
     assert!(
         settled.state.is_terminal(),
         "a running attempt keeps its ask"
     );
-    let key = key(settled);
-    if store.kv_get(&key)?.is_none() {
-        return Ok(());
+    let attempt = Attempt::of(settled);
+    for prefix in KEY_PREFIXES {
+        let key = attempt.key(prefix);
+        if store.kv_get(&key)?.is_some() && !attempt.lives_beside(store, Some(settled))? {
+            store.kv_delete(&key)?;
+        }
     }
-    if Attempt::of(settled).lives_beside(store, Some(settled))? {
-        return Ok(());
-    }
-    store.kv_delete(&key)
+    Ok(())
 }
 
-/// Delete the restatements of stage attempts none of whose stage runs is
-/// live, and those whose run history pruning has since deleted.
+/// Delete what is kept of stage attempts none of whose stage runs is live,
+/// and of those whose run history pruning has since deleted.
 pub(super) fn forget_ended(store: &mut Store) -> Result<(), ArchonError> {
-    for (key, _) in store.kv_prefix(KEY_PREFIX)? {
-        let live = match Attempt::of_key(&key)?.lives_beside(store, None) {
-            Ok(live) => live,
-            Err(ArchonError::NotFound(_)) => false,
-            Err(e) => return Err(e),
-        };
-        if !live {
-            store.kv_delete(&key)?;
+    for prefix in KEY_PREFIXES {
+        for (key, _) in store.kv_prefix(prefix)? {
+            let live = match Attempt::of_key(prefix, &key)?.lives_beside(store, None) {
+                Ok(live) => live,
+                Err(ArchonError::NotFound(_)) => false,
+                Err(e) => return Err(e),
+            };
+            if !live {
+                store.kv_delete(&key)?;
+            }
         }
     }
     Ok(())
@@ -368,10 +389,10 @@ impl Attempt {
         }
     }
 
-    /// The attempt a [`key`] names; the stage id comes last, as it may hold a `:`.
-    fn of_key(key: &str) -> Result<Self, ArchonError> {
-        let corrupt = || ArchonError::Corrupt(format!("restatement key {key}"));
-        let raw = key.strip_prefix(KEY_PREFIX).ok_or_else(corrupt)?;
+    /// The attempt a [`Self::key`] names; the stage id comes last, as it may hold a `:`.
+    fn of_key(prefix: &str, key: &str) -> Result<Self, ArchonError> {
+        let corrupt = || ArchonError::Corrupt(format!("stage attempt key {key}"));
+        let raw = key.strip_prefix(prefix).ok_or_else(corrupt)?;
         let mut parts = raw.splitn(4, ':');
         let mut part = || parts.next().ok_or_else(corrupt);
         let run = PipelineRunId::parse(part()?).map_err(|_| corrupt())?;
@@ -388,6 +409,13 @@ impl Attempt {
             fan_index,
             stage_id,
         })
+    }
+
+    /// The store key of what `prefix` keeps of this attempt.
+    fn key(&self, prefix: &str) -> String {
+        assert!(!self.stage_id.is_empty(), "a stage run names its stage");
+        let (run, attempt, fan) = (&self.run, self.attempt, self.fan_index);
+        format!("{prefix}{run}:{attempt}:{fan}:{}", self.stage_id)
     }
 
     fn holds(&self, stage: &StageRun) -> bool {
@@ -412,13 +440,6 @@ impl Attempt {
     }
 }
 
-/// The key of the stage attempt `stage` is a run of.
-fn key(stage: &StageRun) -> String {
-    assert!(!stage.stage_id.is_empty(), "a stage run names its stage");
-    let (run, attempt, fan) = (&stage.run, stage.attempt, stage.fan_index);
-    format!("{KEY_PREFIX}{run}:{attempt}:{fan}:{}", stage.stage_id)
-}
-
 fn load(store: &Store, key: &str) -> Result<Option<Restatement>, ArchonError> {
     assert!(key.starts_with(KEY_PREFIX), "a restatement key");
     let Some(raw) = store.kv_get(key)? else {
@@ -438,7 +459,7 @@ mod tests {
         let run = PipelineRunId::new();
         for stage_id in ["e2e", "odd:1:2"] {
             let key = format!("{KEY_PREFIX}{run}:2:3:{stage_id}");
-            let attempt = Attempt::of_key(&key).expect("a key Archon wrote");
+            let attempt = Attempt::of_key(KEY_PREFIX, &key).expect("a key Archon wrote");
             let named = Attempt {
                 run: run.clone(),
                 attempt: 2,
@@ -448,12 +469,12 @@ mod tests {
             assert_eq!(attempt, named);
         }
         for corrupt in ["verdict_restatement:run_x:1:0:e2e", "verdict_restatement:"] {
-            let refused = Attempt::of_key(corrupt);
+            let refused = Attempt::of_key(KEY_PREFIX, corrupt);
             assert!(matches!(refused, Err(ArchonError::Corrupt(_))), "{corrupt}");
         }
         let short = format!("{KEY_PREFIX}{run}:2");
         assert!(matches!(
-            Attempt::of_key(&short),
+            Attempt::of_key(KEY_PREFIX, &short),
             Err(ArchonError::Corrupt(_))
         ));
     }

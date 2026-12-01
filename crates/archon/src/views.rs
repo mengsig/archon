@@ -2,9 +2,12 @@
 //! slash commands, so `/status` and `archon status` read the same.
 
 use archon_client::ArchonClient;
+use archon_core::config::{AetherMode, Config};
 use archon_core::id::{QueueItemId, queue_item_prefix};
 use archon_core::lesson::{Lesson, LessonQuery, LessonState};
-use archon_core::protocol::{DaemonStatus, ItemQuery, ItemSummary, Reply, Request};
+use archon_core::protocol::{
+    AetherLinkStatus, DaemonStatus, ItemQuery, ItemSummary, Reply, Request,
+};
 use archon_core::queue::QueueState;
 use archon_core::repo::Repo;
 
@@ -99,13 +102,42 @@ pub async fn status_text(client: &ArchonClient, verbose: bool) -> anyhow::Result
         .collect();
     }
     let names = format::repo_names(&fetch_repos(client).await?);
-    let mut text = format::status(&status, &names, verbose);
+    let (installed, dedicated) = aether_status_context(&status).await;
+    let mut text =
+        format::status_with_aether(&status, &names, verbose, installed.as_ref(), dedicated);
     let lessons = proposed_lessons(client).await?;
     if !lessons.is_empty() {
         text.push_str("\n\nProposed lessons waiting for you:\n");
         text.push_str(&crate::cmd::lessons::proposed_text(&lessons));
     }
     Ok(text)
+}
+
+async fn aether_status_context(
+    status: &DaemonStatus,
+) -> (Option<crate::cmd::update::version::Version>, Option<bool>) {
+    if !matches!(status.aether, AetherLinkStatus::Connected { .. }) {
+        return (None, None);
+    }
+    let dedicated = match Config::load_default() {
+        Ok(config) => config.aether.mode == AetherMode::Dedicated,
+        Err(error) => {
+            tracing::warn!(%error, "reading Aether mode for status");
+            return (None, None);
+        }
+    };
+    let installed = if dedicated {
+        match crate::cmd::update::aether::installed_version().await {
+            Ok(installed) => installed,
+            Err(error) => {
+                tracing::warn!(%error, "reading the installed Aether version for status");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    (installed, Some(dedicated))
 }
 
 pub async fn queue_text(client: &ArchonClient, query: ItemQuery) -> anyhow::Result<String> {

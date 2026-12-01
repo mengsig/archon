@@ -226,6 +226,7 @@ async fn a_written_plan_gives_each_task_a_worker_with_its_task_and_peers() {
         (stage.as_str(), roles.as_slice()),
         ("build", &TASKS.map(String::from)[..])
     );
+    assert!(h.backend.relayed().is_empty(), "a roster is Archon's note");
     let roster = h.backend.messages();
     assert_eq!(
         roster.len(),

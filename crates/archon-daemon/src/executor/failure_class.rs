@@ -87,6 +87,9 @@ fn marked(error: &str) -> Option<FailureClass> {
     {
         return Some(FailureClass::Structural);
     }
+    if lead.starts_with(StageOutcome::REVIEWER_INFRASTRUCTURE_PREFIX) {
+        return Some(FailureClass::Environmental);
+    }
     lead.starts_with(StageOutcome::BLOCKED_PREFIX)
         .then_some(FailureClass::External)
 }

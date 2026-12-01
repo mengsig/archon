@@ -94,6 +94,7 @@ async fn quick_pr_in(h: &Harness, repo: &str) -> QueueItem {
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(repo.into())),
         pipeline: Some("direct".into()),
         title: format!("a change in {repo}"),

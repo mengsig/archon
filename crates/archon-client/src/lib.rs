@@ -123,7 +123,29 @@ impl FeedSubscription {
 impl ArchonClient {
     /// Connect and send `hello`; `Unavailable` when nothing listens.
     pub async fn connect(socket: &Path, kind: ClientKind) -> Result<Self, ArchonError> {
-        let stream = open(socket).await?;
+        Self::handshake_on(open(socket).await?, kind).await
+    }
+
+    /// Keep the kernel's socket peer PID even if the handshake is refused.
+    /// Some platforms do not report a PID for Unix socket peers.
+    pub async fn connect_with_peer_pid(
+        socket: &Path,
+        kind: ClientKind,
+    ) -> (Result<Self, ArchonError>, Option<u32>) {
+        let stream = match open(socket).await {
+            Ok(stream) => stream,
+            Err(error) => return (Err(error), None),
+        };
+        let pid = stream
+            .peer_cred()
+            .ok()
+            .and_then(|credentials| credentials.pid())
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 1);
+        (Self::handshake_on(stream, kind).await, pid)
+    }
+
+    async fn handshake_on(stream: UnixStream, kind: ClientKind) -> Result<Self, ArchonError> {
         let (read, write) = stream.into_split();
         let (lines_tx, lines_rx) = mpsc::channel(WRITE_QUEUE);
         let shared = Arc::new(Shared::new(lines_tx));
@@ -291,7 +313,7 @@ const INCOMPATIBLE_MARK: &str = "this archon speaks daemon protocol";
 fn incompatible(detail: &str) -> ArchonError {
     ArchonError::Protocol(format!(
         "{INCOMPATIBLE_MARK} {PROTOCOL_VERSION} but archond does not: {detail}. \
-         Restart the daemon from the same build (`archon daemon stop --keep-aether`, then retry)"
+         Use an archon client from the running daemon's build, or switch archond to this build."
     ))
 }
 

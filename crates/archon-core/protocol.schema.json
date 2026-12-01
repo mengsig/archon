@@ -236,6 +236,16 @@
           "const": "cancelled",
           "description": "Stopped at the operator's request.",
           "type": "string"
+        },
+        {
+          "const": "picture_ok",
+          "description": "Looked at the picture just taken: it shows the note's state.",
+          "type": "string"
+        },
+        {
+          "const": "picture_wrong",
+          "description": "The picture just taken, or the stored after picture, is wrong.",
+          "type": "string"
         }
       ]
     },
@@ -2526,6 +2536,38 @@
           "type": "object"
         },
         {
+          "description": "The orchestrator closes a question it asked that nobody needs to\nanswer any more. Never a confirmation or a gate's question.",
+          "properties": {
+            "caller": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AetherAgentId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Aether's out-of-band MCP caller identity, never a tool argument."
+            },
+            "cmd": {
+              "const": "withdraw_question",
+              "type": "string"
+            },
+            "question": {
+              "$ref": "#/$defs/QuestionId"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "question",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "cmd": {
               "const": "list_questions",
@@ -2749,6 +2791,50 @@
           },
           "required": [
             "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Operator only: drain and stop for the local updater, which starts the replacement.",
+          "properties": {
+            "cmd": {
+              "const": "prepare_update",
+              "type": "string"
+            },
+            "drain_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "requeue": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cmd",
+            "id",
+            "drain_secs",
+            "requeue"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Operator only: cancel or advance a pending restart.",
+          "properties": {
+            "cmd": {
+              "const": "steer_restart",
+              "type": "string"
+            },
+            "control": {
+              "$ref": "#/$defs/RestartControl"
+            }
+          },
+          "required": [
+            "cmd",
+            "control"
           ],
           "type": "object"
         },
@@ -4777,7 +4863,7 @@
               "type": "boolean"
             },
             "path": {
-              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere.",
+              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere. For `picture_ok`: the held picture file that was read.",
               "type": [
                 "string",
                 "null"
@@ -5331,6 +5417,13 @@
           ],
           "default": null,
           "description": "Free space where archond writes, and whether it holds dispatch.\n`None` from an archond that predates the check."
+        },
+        "engine_holds": {
+          "description": "Engines paused because their login failed: no new stage starts on\none, and its stages wait until a probe finds it logged in again.",
+          "items": {
+            "$ref": "#/$defs/EngineHoldStatus"
+          },
+          "type": "array"
         },
         "github": {
           "anyOf": [
@@ -6965,6 +7058,36 @@
       ],
       "type": "string"
     },
+    "EngineHoldStatus": {
+      "description": "`DaemonStatus::engine_holds`: one engine paused on its refused login.",
+      "properties": {
+        "engine": {
+          "type": "string"
+        },
+        "error": {
+          "description": "The login failure that started it.",
+          "type": "string"
+        },
+        "next_probe_secs": {
+          "description": "Seconds until the next login probe.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "since": {
+          "description": "When the outage started.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "engine",
+        "since",
+        "error",
+        "next_probe_secs"
+      ],
+      "type": "object"
+    },
     "EnqueueInitiative": {
       "properties": {
         "atomic": {
@@ -7019,6 +7142,14 @@
           "format": "double",
           "type": [
             "number",
+            "null"
+          ]
+        },
+        "deadline": {
+          "description": "The caller's wall limit for the whole item; it must lie ahead. Stage\nagents are stopped by it and told it when it is earlier than theirs.",
+          "format": "date-time",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -9418,6 +9549,14 @@
             "null"
           ]
         },
+        "deadline": {
+          "description": "A new wall limit for the whole item, which must lie ahead; stage\nagents spawned from then on are bounded by it.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "model_plan": {
           "anyOf": [
             {
@@ -9584,6 +9723,14 @@
         "created_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "deadline": {
+          "description": "The caller's wall limit for the whole item: no stage agent's deadline\nlies past it, and no stage starts once it passed.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "dependencies": {
           "description": "Items that must have succeeded before this one dispatches.",
@@ -13600,6 +13747,14 @@
           "format": "date-time",
           "type": "string"
         },
+        "deadline": {
+          "description": "The caller's wall limit for the whole item: no stage agent's deadline\nlies past it, and no stage starts once it passed.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "dependencies": {
           "description": "Items that must have succeeded before this one dispatches.",
           "items": {
@@ -14537,6 +14692,14 @@
                 "created_at": {
                   "format": "date-time",
                   "type": "string"
+                },
+                "deadline": {
+                  "description": "The caller's wall limit for the whole item: no stage agent's deadline\nlies past it, and no stage starts once it passed.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "dependencies": {
                   "description": "Items that must have succeeded before this one dispatches.",
@@ -17425,6 +17588,38 @@
           "type": "object"
         },
         {
+          "description": "The orchestrator closes a question it asked that nobody needs to\nanswer any more. Never a confirmation or a gate's question.",
+          "properties": {
+            "caller": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AetherAgentId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Aether's out-of-band MCP caller identity, never a tool argument."
+            },
+            "cmd": {
+              "const": "withdraw_question",
+              "type": "string"
+            },
+            "question": {
+              "$ref": "#/$defs/QuestionId"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "question",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "cmd": {
               "const": "list_questions",
@@ -17648,6 +17843,50 @@
           },
           "required": [
             "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Operator only: drain and stop for the local updater, which starts the replacement.",
+          "properties": {
+            "cmd": {
+              "const": "prepare_update",
+              "type": "string"
+            },
+            "drain_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "requeue": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cmd",
+            "id",
+            "drain_secs",
+            "requeue"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Operator only: cancel or advance a pending restart.",
+          "properties": {
+            "cmd": {
+              "const": "steer_restart",
+              "type": "string"
+            },
+            "control": {
+              "$ref": "#/$defs/RestartControl"
+            }
+          },
+          "required": [
+            "cmd",
+            "control"
           ],
           "type": "object"
         },
@@ -19677,7 +19916,7 @@
               "type": "boolean"
             },
             "path": {
-              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere.",
+              "description": "For a done page note (no element picked, such as a New screen\nsketch): the app path that shows the change, e.g. `/settings`.\nThe preview goes there and the after and final pictures are taken\nthere. For `picture_ok`: the held picture file that was read.",
               "type": [
                 "string",
                 "null"
@@ -19907,6 +20146,38 @@
         "behavior"
       ],
       "type": "string"
+    },
+    "RestartControl": {
+      "description": "Operator control of a pending restart.",
+      "oneOf": [
+        {
+          "enum": [
+            "cancel"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "now": {
+              "properties": {
+                "keep_aether": {
+                  "description": "Preserve Aether when starting a new restart, or require it of the pending restart.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "keep_aether"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "now"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Restatement": {
       "description": "What a stage attempt's one restatement stands at.",
@@ -22425,6 +22696,44 @@
         },
         {
           "additionalProperties": false,
+          "description": "Press a key in the focused element: `Enter`, `ArrowDown`, `Control+k`.",
+          "properties": {
+            "do": {
+              "const": "press",
+              "type": "string"
+            },
+            "key": {
+              "description": "The key, with any `Control+`, `Shift+`, `Alt+` or `Meta+` first.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "do",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Type text into the focused element.",
+          "properties": {
+            "do": {
+              "const": "type",
+              "type": "string"
+            },
+            "text": {
+              "description": "The text.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "do",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Wait for an animation or a request.",
           "properties": {
             "do": {
@@ -22447,7 +22756,7 @@
       ]
     },
     "UpgradeRequest": {
-      "description": "An operator's upgrade: drain, install what is named, restart archond\nand, in dedicated mode, Archon's own aetherd. With neither program\nnamed it is a drained restart.",
+      "description": "An operator's upgrade: install what is named, drain, restart archond\nand, in dedicated mode, Archon's own aetherd. With neither program\nnamed it is a drained restart.",
       "properties": {
         "aether": {
           "anyOf": [
@@ -22472,7 +22781,7 @@
           "default": null
         },
         "drain_secs": {
-          "description": "Longest wait for running stage agents to finish.",
+          "description": "Longest wait for archond's spawns, merges and deliveries to finish.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -22484,7 +22793,7 @@
         },
         "requeue": {
           "default": false,
-          "description": "When the wait runs out, restart anyway and let the interrupted stages\nbe retried, instead of giving the restart up.",
+          "description": "When the wait runs out, restart anyway.",
           "type": "boolean"
         }
       },
@@ -23370,10 +23679,12 @@
     "enqueue_advice",
     "design_sessions",
     "design_iterations",
-    "design_unsubscribe"
+    "design_unsubscribe",
+    "update_handover",
+    "restart_control"
   ],
   "min_web_protocol_version": 23,
-  "protocol_version": 26,
+  "protocol_version": 27,
   "server_frame": {
     "$ref": "#/$defs/ServerFrame"
   },

@@ -102,6 +102,10 @@ pub(crate) struct StoredSpawn {
     /// The agent was told its stage deadline nears; it is told once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deadline_warned: bool,
+    /// The wake resumes, still live, a lead that ended its task without its
+    /// stage result: it is the slot's one warm resume, and spends no retry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub premature_resume: bool,
     /// The effort rule `request.instructions` were rendered with, decided as
     /// the spawn was reserved. `None` on a spawn stored by 1.6.3, which its
     /// instructions tell instead.
@@ -273,6 +277,8 @@ pub(super) struct Retry {
     pub extension: Option<chrono::Duration>,
     /// It replaces a failure on its engine's login (`StoredSpawn::login_wake`).
     pub engine_login: bool,
+    /// It resumes a live lead that ended early (`StoredSpawn::premature_resume`).
+    pub premature: bool,
 }
 
 /// Move the deadline in stage run `id`'s stored request to `until`, as
@@ -1160,6 +1166,7 @@ fn reserve_one(
         not_before: None,
         deadline_wake: false,
         deadline_warned: false,
+        premature_resume: false,
         effort_contract: Some(effort),
         issued_reviewers: plan.reviewers.clone(),
         wake_retune,
@@ -1209,9 +1216,15 @@ fn bind_takeover(
         );
         spawn.request.deadline = Some(deadline::bounded(now + extension, spawn.item_deadline));
     }
+    let premature = retry.as_ref().is_some_and(|r| r.premature);
     let wake = retry.and_then(|r| r.wake);
-    let woken = wake.is_some();
-    assert!(woken || extension.is_none(), "only a wake is extended");
+    assert!(!premature || wake.is_some(), "a warm resume keeps its lead");
+    // A lead that ended early is live and parked: it is told to go on, not woken.
+    let woken = wake.is_some() && !premature;
+    assert!(
+        wake.is_some() || extension.is_none(),
+        "only a wake is extended"
+    );
     let (resume, replaces) = match wake {
         Some(kept) => {
             let woken = resume::wake_in(resume, replaces, kept);
@@ -1225,6 +1238,7 @@ fn bind_takeover(
     spawn.resume = resume;
     spawn.replaces = replaces;
     spawn.woken = woken;
+    spawn.premature_resume = premature;
     spawn.login_wake = retry_login;
     spawn.not_before = not_before;
     spawn.deadline_wake = extension.is_some();
@@ -1385,7 +1399,7 @@ fn build_request(
         attach_run: run.aether_run.clone(),
         parent: None,
         network: None,
-        keep: plan.keep,
+        keep: plan.keep || plan.outlives_task,
         delegation_policy: workers.map(|narrowed| narrowed.policy.clone()),
     }
 }

@@ -642,7 +642,9 @@ async fn recorded(
     };
     // The repair turn's broken record fails the run: it is not asked again.
     let repair_spent = stage.record_repair == Some(RecordRepair::Spent);
-    if repair_spent || !records_ship(ctx, stage).await {
+    // A warm resume after an early end was the slot's one: it is not asked again.
+    let resumed_warm = super::premature::is_resume(&*ctx.store.lock().await, &stage.id)?;
+    if repair_spent || resumed_warm || !records_ship(ctx, stage).await {
         return Ok(Some(outcome));
     }
     let why = if structured.is_none() {

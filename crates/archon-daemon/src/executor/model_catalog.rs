@@ -513,6 +513,7 @@ mod tests {
             workspace: WorkspaceMode::Scratch,
             team: None,
             keep: false,
+            outlives_task: false,
             resume: None,
             reviewers: Some(vec![old.clone()]),
             workers: Some(
@@ -550,6 +551,7 @@ mod tests {
             workspace: WorkspaceMode::Scratch,
             team: None,
             keep: false,
+            outlives_task: false,
             resume: None,
             reviewers: None,
             workers: None,

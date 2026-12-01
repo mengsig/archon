@@ -236,6 +236,11 @@ async fn settle_verified(
     {
         return settle_capped(ctx, id, capped).await;
     }
+    if owed.ship_record
+        && let Some(follow) = resume_premature(ctx, &stage, &outcome).await?
+    {
+        return Ok(follow);
+    }
     if as_sent {
         return settle_as_sent(ctx, &stage, &run, outcome, None).await;
     }
@@ -329,6 +334,51 @@ async fn settle_verified(
         (outcome, inferred),
     ))
     .await
+}
+
+/// Resume the lead of `seen` once, warm, when it completed its task without
+/// the stage record it owes; `None` when it handed one in, its agent did not
+/// outlive the task, or its slot already took its warm resume.
+async fn resume_premature(
+    ctx: &DaemonContext,
+    seen: &StageRun,
+    outcome: &StageOutcome,
+) -> Result<Option<FollowUp>, ArchonError> {
+    let StageOutcome::Completed {
+        summary,
+        structured,
+    } = outcome
+    else {
+        panic!("only a completion ends early")
+    };
+    if !super::premature::ended_early(summary, structured.as_ref()) {
+        return Ok(None);
+    }
+    let mut table = ctx.runs.lock().await;
+    let (stage, run, all, outlives) = {
+        let store = ctx.store.lock().await;
+        let stage = store.stage_run(&seen.id)?;
+        let run = store.run(&stage.run)?;
+        let all = store.stage_runs(&run.id)?;
+        let outlives = super::premature::outlives_task(&store, &stage.id)?;
+        (stage, run, all, outlives)
+    };
+    // Cancellation, another settle or a driver decision won the race.
+    if stage.state != seen.state || stage.state.is_terminal() || !outlives {
+        return Ok(None);
+    }
+    assert_eq!(stage.run, run.id, "a stage settles into its own run");
+    let error = super::premature::failure(summary);
+    let ended = StageOutcome::Failed {
+        error: error.clone(),
+        infra: false,
+    };
+    let kind = RetryKind::Premature;
+    let follow = respawn(ctx, &mut table, (&stage, &run, &all), &ended, &error, kind).await?;
+    if follow.is_some() {
+        tracing::info!(stage = %stage.id, "lead ended early; resuming it warm");
+    }
+    Ok(follow)
 }
 
 /// Settle a completion of a stage whose review already failed the round
@@ -799,6 +849,8 @@ enum RetryKind {
     Timeout,
     /// An agent whose engine's login failed, woken once the engine works.
     EngineLogin,
+    /// A lead that ended its task without its stage result, resumed once warm.
+    Premature,
 }
 
 impl RetryKind {
@@ -832,6 +884,11 @@ impl RetryKind {
             }
             StageState::Failed { .. } if stage.failed_on_engine_login() => Self::EngineLogin,
             StageState::Failed { error } if disk::is_disk_full(error) => Self::DiskFull,
+            StageState::Failed { error }
+                if !stage.infrastructure_failure && error.starts_with(super::premature::ENDED) =>
+            {
+                Self::Premature
+            }
             StageState::TimedOut => Self::Timeout,
             _ => Self::Infra,
         }
@@ -842,7 +899,7 @@ impl RetryKind {
             Self::Infra => ctx.config.limits.infra_retries as usize,
             Self::DiskFull => MAX_DISK_FULL_RETRIES,
             Self::Refused => archon_pipeline::swarm::MAX_CORRECTIONS,
-            Self::Timeout => 1,
+            Self::Timeout | Self::Premature => 1,
             // Each wake waits for a probe to find the login, so they are paced, not
             // counted: an outage leaves the item waiting, never failed.
             Self::EngineLogin => usize::MAX,
@@ -965,7 +1022,9 @@ async fn respawn(
     let (retry, wake) = slot_retry(ctx, &failed, &slot, kind, planner, error).await?;
     let limit = kind.limit(ctx);
     // A timed-out agent goes on only woken: a fresh one could not finish either.
-    if retry > limit || (kind == RetryKind::Timeout && wake.is_none()) {
+    // An early end without its resume is the stage's own, which settles as sent.
+    let wakes_only = matches!(kind, RetryKind::Timeout | RetryKind::Premature);
+    if retry > limit || (wakes_only && wake.is_none()) {
         return Ok(None);
     }
     let refusal = (kind == RetryKind::Refused).then_some((error, retry));
@@ -974,12 +1033,14 @@ async fn respawn(
         waits.map(|_| archon_core::now() + chrono::Duration::minutes(TRANSIENT_WAIT_MINUTES));
     let extension =
         (kind == RetryKind::Timeout).then(|| chrono::Duration::minutes(DEADLINE_WAKE_MINUTES));
+    let premature = kind == RetryKind::Premature;
     let reserved = spawn::Retry {
         nth: slot.len(),
         not_before,
         wake: wake.clone(),
         extension,
         engine_login: kind == RetryKind::EngineLogin,
+        premature,
     };
     let replaced = replace(ctx, table, run, all, &failed, reserved, refusal).await?;
     let Some((replacement, woken)) = replaced else {
@@ -992,6 +1053,14 @@ async fn respawn(
     };
     let text = retry_text(stage, run, &shown, kind, woken, waits, (retry, limit));
     progress(ctx, run, text).await?;
+    // A lead resumed warm keeps its reviewers, processes and worktree as they stand.
+    if premature {
+        assert!(woken, "a warm resume goes on in its own lead");
+        return Ok(Some(FollowUp {
+            issue: vec![replacement],
+            ..FollowUp::default()
+        }));
+    }
     // Issued at once, or by the sweep once a disk hold ends; in either
     // case after what the failed agent delegated is stopped and reaped.
     Ok(Some(FollowUp {
@@ -1017,9 +1086,11 @@ fn took_deadline_wake(store: &archon_queue::Store, stage: &StageRun) -> Result<b
 fn passing_cause(kind: RetryKind, error: &str) -> Option<&'static str> {
     match kind {
         RetryKind::Infra => transient_cause(error),
-        RetryKind::DiskFull | RetryKind::Refused | RetryKind::Timeout | RetryKind::EngineLogin => {
-            None
-        }
+        RetryKind::DiskFull
+        | RetryKind::Refused
+        | RetryKind::Timeout
+        | RetryKind::EngineLogin
+        | RetryKind::Premature => None,
     }
 }
 
@@ -1052,6 +1123,10 @@ fn retry_text(
             "a failed engine login",
             " once its engine's login works again",
         ),
+        (RetryKind::Premature, _) => (
+            "an early end",
+            " in the same agent, which goes on from where it stopped",
+        ),
     };
     let when = waits.map_or(String::new(), |cause| {
         format!(" in {TRANSIENT_WAIT_MINUTES} min, waiting for {cause},")
@@ -1059,6 +1134,7 @@ fn retry_text(
     let count = match (kind, woken) {
         (RetryKind::Timeout, _) => "it times out if Aether cannot wake it".to_owned(),
         (RetryKind::EngineLogin, _) => format!("no retry spent; wait {retry}"),
+        (RetryKind::Premature, _) => "no retry spent; once per attempt".to_owned(),
         (_, true) => "a fresh agent if Aether cannot wake it".to_owned(),
         (_, false) => format!("{retry} of {limit}"),
     };
@@ -1093,6 +1169,10 @@ async fn slot_retry(
         .count();
     if kind == RetryKind::Timeout {
         let wake = (replaced < kind.limit(ctx)).then(|| resume::wake_at_deadline(failed));
+        return Ok((1 + replaced, wake.flatten()));
+    }
+    if kind == RetryKind::Premature {
+        let wake = (replaced < kind.limit(ctx)).then(|| super::premature::resume_of(failed));
         return Ok((1 + replaced, wake.flatten()));
     }
     // Each failed login wakes the same agent again, once its engine works.
@@ -1168,8 +1248,8 @@ async fn replace(
     let mut retry = retry;
     // A deadline wake goes on in the stopped agent, on the model it runs: nothing
     // is chosen here, and issuing it waits for a catalog that lists that model.
-    let mut store = if retry.extension.is_some() {
-        assert!(retry.wake.is_some(), "only a wake is extended");
+    let mut store = if retry.extension.is_some() || retry.premature {
+        assert!(retry.wake.is_some(), "only a wake is extended or resumed warm");
         // The plan's choice may since have moved, or never been the agent's.
         assert!(
             failed.aether_agent.is_some(),
@@ -1186,7 +1266,10 @@ async fn replace(
     };
     // Owed before the replacement exists, so it never starts beside them.
     let woken = retry.wake.is_some();
-    descendants::owe(&mut store, failed, woken)?;
+    // A lead resumed warm goes on owning what it delegated: nothing is stopped.
+    if !retry.premature {
+        descendants::owe(&mut store, failed, woken)?;
+    }
     let mut failed = restatement::bound(&store, failed.clone())?;
     let previous_review = super::review::attach_rounds(&store, &mut failed, None)?;
     let Some(id) = spawn::reserve_replacement(ctx, &mut store, &failed, &plan, retry)? else {
@@ -1419,6 +1502,7 @@ async fn replace_model_slot(
         not_before: None,
         extension: None,
         engine_login: false,
+        premature: false,
     };
     match replace(ctx, table, run, all, &failed, retry, None).await {
         Ok(Some((id, _))) => Ok(FollowUp {

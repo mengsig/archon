@@ -86,6 +86,9 @@ pub struct SpawnPlan {
     /// A later stage may loop back here: the agent is kept after its task
     /// settles so that the next attempt can resume it.
     pub keep: bool,
+    /// The lead hands in the ship record: its agent outlives a task it ends
+    /// early, so Archon can resume it once in place of a cold retry.
+    pub outlives_task: bool,
     /// What the kept agent of the slot's previous attempt is told instead of
     /// spawning anew; `None` when only a fresh agent will do.
     pub resume: Option<String>,
@@ -1504,6 +1507,7 @@ impl RunDriver {
             sections::context(&self.spec, stage, &at.feedback, &at.previous, &at.approved);
         let keep = self.keeps_agent(&stage.id);
         let owed = self.spec.owed(stage);
+        let outlives_task = owed.ship_record && stage.kind == StageKind::Work && stage.fan_out == 1;
         let resume = (keep && at.attempt > 1 && !at.feedback.trim().is_empty())
             .then(|| sections::resume_message(stage, at.attempt, &at.feedback, owed));
         // The daemon advises within the policy current when it spawns.
@@ -1547,6 +1551,7 @@ impl RunDriver {
                     workspace: mode,
                     team,
                     keep,
+                    outlives_task,
                     resume: resume.clone(),
                     reviewers: reviewers.clone(),
                     workers: workers.clone(),

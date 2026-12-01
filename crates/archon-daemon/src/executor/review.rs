@@ -4,7 +4,8 @@
 //! A named delta read it left unanchored may rest on a fresh lead's settled
 //! earlier reviewers, which Archon finds, checks and records itself. A
 //! reviewer of the attempt that failed the change counts, named or not. Reads
-//! from the item's earlier runs on the branch count while it still holds their heads.
+//! from the item's earlier runs on the branch, and from this run's earlier attempts
+//! by other leads, count while it still holds their heads.
 
 mod confirm;
 mod coverage;
@@ -902,8 +903,10 @@ async fn lost_fail(
     Ok(None)
 }
 
-/// The attempts of `stage` in the item's earlier runs on `run`'s branch and in its worktree
-/// whose lead is not `lead`. A review item's frozen head carries none.
+/// The attempts of `stage` in the item's earlier runs on `run`'s branch and in its worktree,
+/// then the settled earlier attempts of `run` itself, whose lead is not `lead`: a passing
+/// review a cold retry's predecessor left on record still counts. A review item's frozen
+/// head carries none.
 fn earlier_stages(
     store: &archon_queue::Store,
     run: &PipelineRun,
@@ -931,9 +934,23 @@ fn earlier_stages(
             s.stage_id == stage.stage_id && s.aether_agent.as_ref().is_some_and(|a| a != lead)
         }));
     }
+    let carried_runs = stages.len();
+    let mut own: Vec<StageRun> = store
+        .stage_runs(&run.id)?
+        .into_iter()
+        .filter(|s| s.stage_id == stage.stage_id && s.id != stage.id)
+        .filter(|s| s.state.is_terminal() && s.started_at < stage.started_at)
+        .filter(|s| s.aether_agent.as_ref().is_some_and(|a| a != lead))
+        .collect();
+    own.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+    stages.extend(own);
     assert!(
-        stages.iter().all(|s| s.run != run.id),
-        "the stage's own run is not carried"
+        stages[..carried_runs].iter().all(|s| s.run != run.id),
+        "earlier runs come first, the stage's own run after them"
+    );
+    assert!(
+        stages.iter().all(|s| s.id != stage.id),
+        "the stage does not carry itself"
     );
     Ok(stages)
 }
@@ -1377,7 +1394,8 @@ async fn ran_another_attempt(ctx: &DaemonContext, stage: &StageRun) -> Result<bo
     Ok(shares_agent(&runs, stage))
 }
 
-/// Whether another of the run's stage `runs` names `stage`'s agent.
+/// Whether another attempt among the run's stage `runs` names `stage`'s agent. A run of the
+/// same slot and attempt (a warm resume, a wake) is the same attempt going on.
 fn shares_agent(runs: &[StageRun], stage: &StageRun) -> bool {
     let lead = stage
         .aether_agent
@@ -1388,8 +1406,12 @@ fn shares_agent(runs: &[StageRun], stage: &StageRun) -> bool {
         runs.iter().any(|s| s.id == stage.id),
         "a stage is checked within its own run"
     );
+    let same_attempt = |s: &StageRun| {
+        (s.stage_id.as_str(), s.attempt, s.fan_index)
+            == (stage.stage_id.as_str(), stage.attempt, stage.fan_index)
+    };
     runs.iter()
-        .any(|s| s.id != stage.id && s.aether_agent.as_ref() == Some(lead))
+        .any(|s| s.id != stage.id && !same_attempt(s) && s.aether_agent.as_ref() == Some(lead))
 }
 
 /// The lead's direct children, other than the `picked` ones, that completed

@@ -357,6 +357,9 @@ also retains answers and assumptions after the run. An answer sent to the live
 stage using `send_message` or a steer note includes `[clarification:<id>]`.
 After `[limits] clarification_timeout_minutes` (default 30), Archon records
 the fallback and delivers it to the stage, retrying delivery after disconnects.
+When no orchestrator can answer (none was created, it is not running, or it is
+blocked on a spent quota), Archon records the fallback at once with that
+reason, and the receipt tells the stage to proceed.
 
 Archon writes the message to the feed itself, whole, with its stage, sender
 and kind (`archon log --item <id>`): an escalation shows in the chat as a

@@ -916,6 +916,8 @@ struct FakeState {
     lost_node_replies: u32,
     /// Agents `is_live` reports dead: cancelled ones and those `kill` took.
     dead: BTreeSet<AetherAgentId>,
+    /// Orchestrators Aether runs, live until killed.
+    orchestrators: BTreeSet<AetherAgentId>,
     /// Agents Aether holds as failed, which `wake` revives; it refuses others.
     failed: BTreeSet<AetherAgentId>,
     /// Agents whose state Aether names as one Archon does not know: neither
@@ -980,7 +982,7 @@ struct FakeState {
 
 impl FakeState {
     fn knows(&self, agent: &AetherAgentId) -> bool {
-        self.is_stage_agent(agent) || self.is_node(agent)
+        self.is_stage_agent(agent) || self.is_node(agent) || self.orchestrators.contains(agent)
     }
 
     fn network_default(&self) -> NetworkPolicy {
@@ -1022,7 +1024,12 @@ impl FakeState {
             return false;
         }
         let woken = self.woken.contains(agent);
-        self.is_node(agent) || self.in_turn.contains(agent) || self.is_kept(agent) || woken
+        let orchestrator = self.orchestrators.contains(agent);
+        self.is_node(agent)
+            || self.in_turn.contains(agent)
+            || self.is_kept(agent)
+            || woken
+            || orchestrator
     }
 
     /// The network a node's request stated.
@@ -1311,6 +1318,13 @@ impl FakeBackend {
     /// Every engine `engine_login` probed, in order.
     pub fn login_probes(&self) -> Vec<String> {
         self.state().login_probes.clone()
+    }
+
+    /// Aether runs `agent` as the orchestrator: live until `kill` takes it.
+    pub fn run_orchestrator(&self, agent: &AetherAgentId) {
+        let mut state = self.state();
+        assert!(!state.dead.contains(agent), "a killed agent stays dead");
+        state.orchestrators.insert(agent.clone());
     }
 
     /// Aether forgot `agent`: `is_live` reports it dead from now on.

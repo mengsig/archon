@@ -1,5 +1,6 @@
 use crate::agent_messages::{inbox, messages, send};
 use crate::common::{self, Harness};
+use archon_core::aether_ids::AetherAgentId;
 use archon_core::agent_message::{
     Clarification, ClarificationOptions, ClarificationResolution, MessageKind,
 };
@@ -7,10 +8,11 @@ use archon_core::autonomy::{ClarificationPolicy, Directive, DirectiveSource};
 use archon_core::config::Config;
 use archon_core::error::ArchonError;
 use archon_core::protocol::{ClientKind, Reply, Request};
-use archon_core::run::StageRun;
+use archon_core::run::{StageRun, StageState};
 use archon_daemon::{clarifications, handlers};
 use serde_json::json;
 
+/// A running stage, with a live orchestrator that can answer its questions.
 async fn running(config: Config) -> (Harness, StageRun) {
     let h = Harness::with_config(config).await;
     h.enqueue("clarification regression").await;
@@ -18,7 +20,31 @@ async fn running(config: Config) -> (Harness, StageRun) {
     let stage = h.running().await.remove(0);
     assert!(stage.aether_agent.is_some());
     assert!(!stage.state.is_terminal());
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(
+            archon_queue::store::keys::ORCHESTRATOR_AGENT,
+            common::ORCHESTRATOR,
+        )
+        .unwrap();
+    h.backend.run_orchestrator(&orchestrator());
     (h, stage)
+}
+
+fn orchestrator() -> AetherAgentId {
+    AetherAgentId::parse(common::ORCHESTRATOR).unwrap()
+}
+
+/// Archon's notes to `agent` that name the clarification `record`.
+fn notes_naming(h: &Harness, record: &Clarification) -> Vec<String> {
+    h.backend
+        .notes()
+        .into_iter()
+        .filter(|(to, text)| *to == record.agent && text.contains(record.id.as_str()))
+        .map(|(_, text)| text)
+        .collect()
 }
 
 async fn ask(
@@ -427,4 +453,159 @@ async fn forwarded_cli_and_observer_cannot_grant_a_proceed_directive() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Settle `stage` for its infrastructure and hand its kept agent to the next
+/// attempt of its slot, as a wake in place does (§6.7).
+async fn move_to_later_attempt(h: &Harness, stage: &StageRun) -> StageRun {
+    let mut store = h.ctx.store.lock().await;
+    let mut earlier = stage.clone();
+    earlier.state = StageState::Failed {
+        error: "engine restarted".into(),
+    };
+    earlier.infrastructure_failure = true;
+    earlier.finished_at = Some(archon_core::now());
+    store.upsert_stage_run(&earlier).unwrap();
+    let mut later = stage.clone();
+    later.id = archon_core::id::StageRunId::new();
+    later.attempt = stage.attempt + 1;
+    store.upsert_stage_run(&later).unwrap();
+    let agent = stage.aether_agent.as_ref().unwrap();
+    let holder = store.stage_run_by_agent(agent).unwrap().unwrap();
+    assert_eq!(holder.id, later.id, "the agent moved to the later attempt");
+    later
+}
+
+/// A lead kept across attempts (§6.7) still waits on the question it asked in
+/// the earlier one: the timeout's fallback must reach it in its new attempt.
+#[tokio::test]
+async fn a_timed_out_fallback_reaches_the_asker_after_it_moved_to_a_later_attempt() {
+    let (h, stage) = running(Config::default()).await;
+    let record = ask(&h, &stage, None).await;
+    let later = move_to_later_attempt(&h, &stage).await;
+    assert_eq!(later.aether_agent.as_ref(), Some(&record.agent));
+    clarifications::expire(&h.ctx, record.deadline)
+        .await
+        .unwrap();
+    assert!(matches!(
+        detail(&h, &record).await.resolution,
+        Some(ClarificationResolution::Assumed { .. })
+    ));
+    let delivered = notes_naming(&h, &record);
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert!(delivered[0].contains(&record.fallback));
+}
+
+/// A fallback that cannot be delivered is retried without holding back the
+/// fallbacks behind it.
+#[tokio::test]
+async fn one_undelivered_fallback_does_not_hold_back_the_next() {
+    let (h, stage) = running(Config::default()).await;
+    let first = ask(&h, &stage, None).await;
+    let second = ask(&h, &stage, None).await;
+    assert!(first.asked_at <= second.asked_at);
+    h.backend
+        .fail_next_message(ArchonError::Unavailable("temporary disconnect".into()));
+    let late = second.deadline.max(first.deadline);
+    assert!(clarifications::expire(&h.ctx, late).await.is_err());
+    assert_eq!(notes_naming(&h, &first).len(), 0, "the failed delivery");
+    assert_eq!(
+        notes_naming(&h, &second).len(),
+        1,
+        "delivered in the same pass"
+    );
+    clarifications::expire(&h.ctx, late).await.unwrap();
+    assert_eq!(
+        notes_naming(&h, &first).len(),
+        1,
+        "retried on the next pass"
+    );
+    assert_eq!(notes_naming(&h, &second).len(), 1, "never sent twice");
+}
+
+/// With no orchestrator able to answer, a question costs no wait: its fallback
+/// is recorded at once, with why, and told in the reply.
+#[tokio::test]
+async fn a_question_nobody_can_answer_applies_its_fallback_at_once() {
+    let (h, stage) = running(Config::default()).await;
+    let fallback = || {
+        Some(ClarificationOptions {
+            fallback: "Use JSON to match the existing API".into(),
+            proceed_directive: None,
+        })
+    };
+    let quota = archon_core::ports::TreePulse {
+        quota_blocked: true,
+        ..Default::default()
+    };
+    h.backend.set_pulse(&orchestrator(), quota);
+    let blocked = ask(&h, &stage, fallback()).await;
+    assert!(matches!(&blocked.resolution,
+        Some(ClarificationResolution::Assumed { choice, reason, .. })
+            if choice == &blocked.fallback && reason.contains("spent quota")));
+    h.backend.kill(&orchestrator());
+    let reply = handlers::handle(
+        &h.ctx,
+        ClientKind::ArchonMcp,
+        Request::MessageOrchestrator {
+            caller: stage.aether_agent.clone(),
+            kind: MessageKind::Question,
+            text: "Which output format should we use?".into(),
+            clarification: fallback(),
+        },
+    )
+    .await
+    .unwrap();
+    let Reply::MessageReceipt {
+        clarification: Some(stopped),
+        ..
+    } = reply
+    else {
+        panic!("question receipt");
+    };
+    let Some(ClarificationResolution::Assumed { reason, .. }) = &stopped.resolution else {
+        panic!("applied at once: {stopped:?}");
+    };
+    assert!(reason.starts_with("No orchestrator can answer"), "{reason}");
+    assert!(reason.contains("is not running"), "{reason}");
+    assert_eq!(detail(&h, &stopped).await, *stopped, "recorded as shown");
+    // Recorded for the orchestrator and the review, and told once: in the reply.
+    let asked = messages(&h).await;
+    assert_eq!(
+        asked
+            .iter()
+            .filter(|m| m.kind == MessageKind::Question)
+            .count(),
+        2
+    );
+    clarifications::expire(&h.ctx, archon_core::now())
+        .await
+        .unwrap();
+    assert!(notes_naming(&h, &stopped).is_empty());
+}
+
+/// The open question still holds the stall watchdog off its asker once the
+/// asker moved on to a later attempt.
+#[tokio::test]
+async fn an_asker_moved_to_a_later_attempt_is_not_mistaken_for_a_stall() {
+    let (h, stage) = running(Config::default()).await;
+    let record = ask(&h, &stage, None).await;
+    let later = move_to_later_attempt(&h, &stage).await;
+    h.ctx.activity.saw(
+        &record.agent,
+        archon_core::now() - chrono::Duration::minutes(21),
+    );
+    h.backend.set_pulse(
+        &record.agent,
+        archon_core::ports::TreePulse {
+            engine_alive: Some(false),
+            running: true,
+            ..Default::default()
+        },
+    );
+    archon_daemon::dispatcher::dispatch_once(&h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(h.running().await, vec![later]);
+    assert!(detail(&h, &record).await.resolution.is_none());
 }

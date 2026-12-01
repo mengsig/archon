@@ -573,6 +573,37 @@ fn gate_headlines_name_each_terminal_failure() {
     assert!(error.contains("1 timed out, 1 failing verdict"), "{error}");
 }
 
+/// The run's first error line says why the stage stopped, not only how many.
+#[test]
+fn a_failed_stage_headline_quotes_the_first_line_of_its_cause() {
+    let mut run = sim("agent-testing");
+    run.start();
+    run.settle("plan", 0, Agent::Done("charters"));
+    run.settle("exercise", 1, Agent::Done("done"));
+    let actions = run.settle(
+        "exercise",
+        0,
+        Agent::Error("app would not start\nstack trace"),
+    );
+    let (_, error) = failed(&actions);
+    let first = error.lines().next().unwrap();
+    assert!(
+        first.ends_with("1 of 2 did not pass: 1 failed (#1: app would not start)"),
+        "{first}"
+    );
+    let mut run = sim("agent-testing");
+    run.start();
+    run.settle("plan", 0, Agent::Done("charters"));
+    run.settle("exercise", 1, Agent::Done("done"));
+    let actions = run.settle("exercise", 0, Agent::TimedOut);
+    let (_, error) = failed(&actions);
+    let first = error.lines().next().unwrap();
+    assert!(
+        first.contains("1 timed out (#1: timed out after "),
+        "{first}"
+    );
+}
+
 #[test]
 fn agent_testing_report_sees_every_testers_summary() {
     let mut sim = sim("agent-testing");

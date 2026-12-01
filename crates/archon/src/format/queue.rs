@@ -477,7 +477,10 @@ fn stage_line(stage: &StageRun, retry: u32, run: &RunState) -> String {
         StageState::Completed => "completed".to_owned(),
         StageState::Failed { error } if run_failure == Some(error.as_str()) => "failed".to_owned(),
         StageState::Failed { error } => format!("failed: {}", plain_line(error)),
-        StageState::Cancelled => "cancelled".to_owned(),
+        StageState::Cancelled => match stage.summary.as_deref().map(plain_line) {
+            Some(why) if !why.is_empty() => format!("cancelled: {why}"),
+            _ => "cancelled".to_owned(),
+        },
         StageState::TimedOut => "timed out".to_owned(),
     };
     let verdict = stage

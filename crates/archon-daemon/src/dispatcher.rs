@@ -190,6 +190,10 @@ async fn dispatch_with_catalog(
     }
     engine_hold::check(ctx).await?;
     keep_error(&mut first_error, executor::sweep_live_stages(ctx).await)?;
+    keep_error(
+        &mut first_error,
+        executor::brief_deferred_children(ctx).await,
+    )?;
     let mut merged = DispatchPlan::default();
     let mut last = None;
     for _ in 0..MAX_PASSES {

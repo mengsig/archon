@@ -211,6 +211,7 @@ pub fn delegation_rules(
         "\n## Delegation\n\n\
          - Aether's `delegate` hands a scoped part of this stage to a child agent. \
          {depth}\n\
+         {REQUEST_OUTRANKS_WORKERS}\
          {workspaces}\
          - Choose each child's model and effort within Archon's policy for this item: \
          {models}. Archon cancels a child outside it. Aether's `list_models` lists what \
@@ -328,7 +329,16 @@ then bring only the changes you accept into your workspace with \
 `integrate_workspace`; nothing integrates by itself. A child that only reads (a \
 reviewer, a researcher) shares your workspace and sees the change as it stands.\n";
 
+/// The request's own process constraints come before the stage prompt's push to delegate.
+const REQUEST_OUTRANKS_WORKERS: &str = "\
+- A request that forbids sub-agents or workers outranks the stage prompt: delegate no \
+worker and build alone, but still delegate the reviewers this contract asks for, as \
+they are the gate, not workers. An empty `<stage>.workers` plan key sets an item's \
+worker cap to 0, and Archon enforces it.\n";
+
 const DELEGATE_HAND_OFF: &str = "\
+- Archon sends each child the item's request verbatim as it starts, and tells a reviewer to check each requirement against the change: do \
+not paste the request again, and drop no requirement from your brief.\n\
 - A child starts cold and pays to read whatever you do not tell it. Hand it what you \
 hold, in a few lines: what done means, the paths that matter and what you found \
 there. Never your conversation or the project's history. Read a bounded local \
@@ -1200,6 +1210,8 @@ delivers that head, failing the run when they differ. It adds the review and lat
 stages' results to the body.\n";
 
 const WORK_RULES: &str = "\n## Work stage\n\n\
+- The request's explicit constraints (process, scope, \"no sub-agents\", file or tool \
+limits) outrank the stage prompt's and this contract's default process: follow them.\n\
 - Use the report format the stage prompt gives for your summary. If it gives none, \
 list what changed and why, the files touched, the exact verification commands you ran \
 with their results, and any known gaps.\n\
@@ -2146,6 +2158,52 @@ mod tests {
                 "the list of child rules ends the section"
             );
         }
+    }
+
+    /// A request's "no sub-agents" or other process limit outranks the
+    /// stage's push to delegate; reviewers still run, and cap 0 is stated.
+    #[test]
+    fn a_request_s_constraints_outrank_the_stage_s_default_process() {
+        let work = kind_rules(StageKind::Work);
+        assert!(
+            work.contains(
+                "explicit constraints (process, scope, \"no sub-agents\", file or tool \
+                 limits) outrank the stage prompt's and this contract's default process"
+            ),
+            "{work}"
+        );
+        let rules = delegation_rules(WorkspaceMode::Worktree, "a/one", 2, None, false);
+        for said in [
+            "A request that forbids sub-agents or workers outranks the stage prompt: delegate \
+             no worker and build alone",
+            "still delegate the reviewers this contract asks for, as they are the gate, not workers",
+            "An empty `<stage>.workers` plan key sets an item's worker cap to 0",
+            "Archon sends each child the item's request verbatim as it starts",
+            "tells a reviewer to check each requirement against the change",
+            "do not paste the request again, and drop no requirement from your brief",
+        ] {
+            assert!(rules.contains(said), "missing {said:?} in {rules}");
+        }
+        let alone = archon_core::delegation::Narrowed {
+            policy: archon_core::delegation::WorkerPolicy::alone(),
+            note: None,
+        };
+        assert!(worker_rule(&alone).contains("no workers: you work alone"));
+        let adaptive = crate::Catalog::builtin()
+            .get("adaptive")
+            .expect("built-in")
+            .clone();
+        let build = adaptive.prompts.get("build.md").expect("the build prompt");
+        let step = build
+            .find("**Delegate what pays.**")
+            .expect("the delegation step");
+        assert!(
+            build[step..].starts_with(
+                "**Delegate what pays.** The request's explicit constraints outrank this\n   step"
+            ),
+            "the request comes first in the delegation step"
+        );
+        assert!(build.contains("still delegate\n   the reviewers your contract asks for"));
     }
 
     /// Dependency facts accompany the actual base prepared by the daemon.

@@ -2305,12 +2305,14 @@ async fn record(
             let agent = spawned.agent.clone();
             let follow = spawned_ok(ctx, stage, spawned).await?;
             design_started(ctx, stage, &agent).await;
+            super::child_brief::brief_early_children(ctx, &stage.id).await;
             return Ok(follow);
         }
         Ok(Issued::Resumed(agent)) => {
             table.spawn_errors.remove(&stage.id);
             let follow = resume::resumed_ok(ctx, stage, agent.clone()).await?;
             design_started(ctx, stage, &agent).await;
+            super::child_brief::brief_early_children(ctx, &stage.id).await;
             return Ok(follow);
         }
         Ok(Issued::CatalogRefused(refusal)) => {

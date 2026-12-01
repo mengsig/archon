@@ -54,7 +54,8 @@ pub(in crate::executor) struct FindingsFile {
 
 impl FindingsFile {
     pub(in crate::executor) fn install(&self, workspace: &Path) -> Result<(), ArchonError> {
-        write_list(workspace, &self.name(), &self.text)
+        assert!(self.text.len() > INLINE_BYTES, "a short list is inline");
+        write_report(workspace, &self.name(), &self.text)
             .map_err(|e| ArchonError::io("writing the complete review finding list", e))
     }
 
@@ -70,13 +71,19 @@ pub(super) fn digest(text: &str) -> String {
         .collect()
 }
 
-fn write_list(workspace: &Path, name: &str, text: &str) -> io::Result<()> {
+/// Write `text` to `.archon/reports/<name>` in `workspace` whole or not at all:
+/// a reader never sees part of it, and concurrent writers of one name agree.
+pub(in crate::executor) fn write_report(
+    workspace: &Path,
+    name: &str,
+    text: &str,
+) -> io::Result<()> {
     assert!(workspace.is_absolute());
-    assert!(text.len() > INLINE_BYTES && !name.contains('/'));
+    assert!(!text.is_empty() && !name.is_empty() && !name.contains('/'));
     let worktree = open(workspace, DIRECTORY, Mode::empty())?;
     let archon = subdirectory(&File::from(worktree), ".archon")?;
     let reports = subdirectory(&archon, "reports")?;
-    let temporary = format!(".review-findings-{}", ReportId::new());
+    let temporary = format!(".{name}-{}", ReportId::new());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
     let mut file = File::from(openat(
         &reports,
@@ -90,7 +97,7 @@ fn write_list(workspace: &Path, name: &str, text: &str) -> io::Result<()> {
     if result.is_err()
         && let Err(error) = unlinkat(&reports, temporary.as_str(), rustix::fs::AtFlags::empty())
     {
-        tracing::warn!(%error, %temporary, "could not remove incomplete review findings file");
+        tracing::warn!(%error, %temporary, "could not remove an incomplete report file");
     }
     result
 }

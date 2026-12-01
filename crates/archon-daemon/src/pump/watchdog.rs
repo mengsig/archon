@@ -101,6 +101,8 @@ pub(super) async fn agent_created(
         run.is_some()
     };
     if belongs_to_run {
+        // First, so the request reaches the child early in its first turn.
+        executor::brief_new_child(ctx, agent, parent).await?;
         record_effort(ctx, agent, parent, model).await?;
         executor::lift_new_child(ctx, agent, parent).await?;
     }

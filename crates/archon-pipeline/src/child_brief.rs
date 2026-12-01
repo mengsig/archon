@@ -1,0 +1,139 @@
+//! The note Archon sends every child delegated beneath a stage's lead: the
+//! item's request verbatim and, for a reviewer, the order to check each
+//! requirement. A lead's own brief to a child is its paraphrase; requirements
+//! it drops would otherwise reach no child at all.
+
+/// Most bytes of the request a note carries; the rest is read from a file.
+pub const CHILD_BRIEF_LIMIT: usize = 16 * 1024;
+
+/// The lines that delimit the verbatim request.
+pub const BRIEF_BEGIN: &str = "<<<ARCHON ITEM REQUEST: BEGIN>>>";
+pub const BRIEF_END: &str = "<<<ARCHON ITEM REQUEST: END>>>";
+
+/// What a reviewer child is told beneath the request.
+pub const REVIEWER_ORDER: &str = "As a reviewer: check each requirement the request states \
+    against the change, and report every one the change misses as a finding that cites it.";
+
+/// Whether `brief` is longer than a note carries, so its whole text must be
+/// written where the child can read it.
+pub fn is_cut(brief: &str) -> bool {
+    brief.len() > CHILD_BRIEF_LIMIT
+}
+
+/// Archon's note to a child of item `item`'s stage, whose request is `brief`:
+/// its bytes exactly, up to [`CHILD_BRIEF_LIMIT`] on a character boundary, then
+/// one line with the bytes omitted and `whole`, where the full request is.
+pub fn child_brief_note(item: &str, brief: &str, reviewer: bool, whole: &str) -> String {
+    assert!(!item.trim().is_empty(), "a request belongs to an item");
+    assert!(!brief.trim().is_empty(), "an empty request is not sent");
+    assert!(!whole.contains('\n'), "the pointer is one line");
+    let shown = &brief[..floor_char_boundary(brief, CHILD_BRIEF_LIMIT)];
+    let omitted = brief.len() - shown.len();
+    let cut = match omitted {
+        0 => String::new(),
+        _ => format!(
+            "Archon: {omitted} bytes of the request are omitted here; read it whole in {whole}\n"
+        ),
+    };
+    let review = match reviewer {
+        true => format!("\n{REVIEWER_ORDER}\n"),
+        false => String::new(),
+    };
+    let note = format!(
+        "Archon: the original request of item {item}, verbatim. Your parent's brief is its \
+         summary; the request's explicit constraints (process, scope, \"no sub-agents\", \
+         file or tool limits) bind your part of the work too, and you read the documents \
+         it names yourself. Ask your parent where the two conflict.\n\n\
+         {BRIEF_BEGIN}\n{shown}\n{BRIEF_END}\n{cut}{review}"
+    );
+    debug_assert!(note.len() <= CHILD_BRIEF_LIMIT + 1024 + whole.len() + item.len());
+    note
+}
+
+/// The largest index at most `limit` that starts a character of `text`.
+fn floor_char_boundary(text: &str, limit: usize) -> usize {
+    if limit >= text.len() {
+        return text.len();
+    }
+    let mut at = limit;
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    assert!(
+        at > limit.saturating_sub(4),
+        "a character is at most 4 bytes"
+    );
+    at
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block_of(note: &str) -> &str {
+        let start = note.find(BRIEF_BEGIN).unwrap() + BRIEF_BEGIN.len() + 1;
+        let end = note.rfind(BRIEF_END).unwrap() - 1;
+        &note[start..end]
+    }
+
+    #[test]
+    fn a_short_request_is_sent_whole_between_its_delimiters() {
+        let brief = "Fix the parser.\nDo not use sub-agents. See `docs/SPEC.md`.";
+        let note = child_brief_note("qi_1", brief, false, "/w/request.txt");
+        let block = format!("{BRIEF_BEGIN}\n{brief}\n{BRIEF_END}\n");
+        assert!(note.ends_with(&block), "{note}");
+        assert!(!note.contains("omitted"), "{note}");
+        assert!(!note.contains("/w/request.txt"), "no pointer when whole");
+        assert!(
+            !note.contains(REVIEWER_ORDER),
+            "a worker is not told to review"
+        );
+    }
+
+    #[test]
+    fn the_request_keeps_its_leading_and_trailing_whitespace() {
+        for brief in ["\n  Fix the parser.\n\n", "\t Fix it \r\n", " x"] {
+            let note = child_brief_note("qi_1", brief, false, "/w/r.txt");
+            assert_eq!(block_of(&note), brief, "{brief:?}");
+        }
+    }
+
+    #[test]
+    fn a_reviewer_is_told_to_check_every_requirement() {
+        let note = child_brief_note("qi_1", "Ship the thing.", true, "/w/r.txt");
+        let order = note.find(REVIEWER_ORDER).expect("the order");
+        assert!(order > note.find(BRIEF_END).unwrap(), "after the request");
+    }
+
+    #[test]
+    fn a_long_request_is_cut_at_the_limit_and_names_its_file() {
+        // A multi-byte character straddles the limit: the cut never splits it.
+        let brief = format!(
+            "{}é{}",
+            "a".repeat(CHILD_BRIEF_LIMIT - 1),
+            "b ".repeat(2500)
+        );
+        assert!(is_cut(&brief));
+        let note = child_brief_note("qi_long", &brief, true, "/w/.archon/reports/r.txt");
+        let shown = block_of(&note);
+        assert_eq!(shown.len(), CHILD_BRIEF_LIMIT - 1, "cut before the é");
+        assert!(brief.starts_with(shown), "the part sent is verbatim");
+        let omitted = brief.len() - shown.len();
+        let line = format!(
+            "\n{BRIEF_END}\nArchon: {omitted} bytes of the request are omitted here; \
+             read it whole in /w/.archon/reports/r.txt\n"
+        );
+        assert!(note.contains(&line), "{}", &note[note.len() - 400..]);
+        assert!(note.contains(REVIEWER_ORDER), "the order survives the cut");
+        assert!(note.len() < CHILD_BRIEF_LIMIT + 1024);
+    }
+
+    #[test]
+    fn a_request_at_the_limit_is_not_cut() {
+        let brief = "a".repeat(CHILD_BRIEF_LIMIT);
+        assert!(!is_cut(&brief));
+        let note = child_brief_note("qi_edge", &brief, false, "/w/r.txt");
+        assert_eq!(block_of(&note), brief);
+        assert!(!note.contains("omitted"));
+    }
+}

@@ -19,8 +19,9 @@ const POLICY: &str = "any model the policy allows";
 
 /// Byte budgets, a little above what the built-ins weigh today. A work
 /// stage's carries the tree-check rule and the foreground-check rule. Both
-/// grew 100 B when the contract said the Aether parent never replies.
-const PLAIN_BUDGET: usize = 3_750;
+/// grew 100 B when the contract said the Aether parent never replies; 3,750
+/// before a work stage put the request's constraints above its process.
+const PLAIN_BUDGET: usize = 3_900;
 /// 3,550 before the verdict section asked for each finding's `blocking` mark,
 /// 3,800 before it asked for `submit_verdict` ahead of `complete_task`, 4,150 before
 /// blocking findings gave a `citation` or `evidence`.
@@ -58,8 +59,9 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// beside the delta-reviewer rule, 162,500 before the record correction cap, 162,700
 /// before later rounds' blockers named a failure and the last pass read the final head,
 /// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal,
-/// 164,500 before cited blockers and disputed findings.
-const TOTAL_BUDGET: usize = 166_400;
+/// 164,500 before cited blockers and disputed findings, 166,400 before the
+/// request outranked the stage's process and every child was sent it.
+const TOTAL_BUDGET: usize = 170_800;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {

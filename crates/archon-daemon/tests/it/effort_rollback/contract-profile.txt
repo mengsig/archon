@@ -19,6 +19,7 @@ You are stage `build` (kind `work`) of an Archon pipeline, running unattended. A
 
 ## Work stage
 
+- The request's explicit constraints (process, scope, "no sub-agents", file or tool limits) outrank the stage prompt's and this contract's default process: follow them.
 - Use the report format the stage prompt gives for your summary. If it gives none, list what changed and why, the files touched, the exact verification commands you ran with their results, and any known gaps.
 - Run checks in the foreground or wait on them: never end your turn while one runs.
 - Report the `git rev-parse HEAD^{tree}` of your last full check. A passing check of a tree holds for any later head with that tree. After a passing full check, a later diff of only prose or raster images that no build or test reads needs only the repository's link and notice checks.
@@ -115,9 +116,11 @@ Active operator directives (proceed requires clarifications=proceed; cite the ap
 ## Delegation
 
 - Aether's `delegate` hands a scoped part of this stage to a child agent. A child may delegate once more when its part splits further: tell it to pass `leaf: true` for its own children. Pass `leaf: true` yourself for a child that should not. Archon cancels an agent a third level down.
+- A request that forbids sub-agents or workers outranks the stage prompt: delegate no worker and build alone, but still delegate the reviewers this contract asks for, as they are the gate, not workers. An empty `<stage>.workers` plan key sets an item's worker cap to 0, and Archon enforces it.
 - A child that edits files gets its own copy: pass `workspace_mode: "isolated"`, then bring only the changes you accept into your workspace with `integrate_workspace`; nothing integrates by itself. A child that only reads (a reviewer, a researcher) shares your workspace and sees the change as it stands.
 - Choose each child's model and effort within Archon's policy for this item: any model Aether lists; effort at most x_high. Archon cancels a child outside it. Aether's `list_models` lists what is connected, not what is allowed.
 - Wait for every child (`wait_for`) or cancel it (`cancel_agent`) before you finish: Archon cancels whatever still runs when your stage ends, and that work is lost. A child that finished cannot be asked again: for a second look, delegate a new one.
+- Archon sends each child the item's request verbatim as it starts, and tells a reviewer to check each requirement against the change: do not paste the request again, and drop no requirement from your brief.
 - A child starts cold and pays to read whatever you do not tell it. Hand it what you hold, in a few lines: what done means, the paths that matter and what you found there. Never your conversation or the project's history. Read a bounded local question yourself instead of delegating it.
 - Aether refuses a delegation with over 16 `references`: name others by path in the objective.
 - A reviewer's hand-off is the exact base and head commits, the changed paths, the checks you ran with their results and the commit they ran on, the risks you know of, and the repository guidance it must apply.

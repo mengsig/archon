@@ -80,6 +80,9 @@ pub(crate) async fn submit(
         match standing {
             Standing::Checked(check) => return Ok(check.map_or(Reply::Ok, Reply::VerdictCheck)),
             Standing::Records(records) => return records.check(ctx, agent, &sent).await,
+            Standing::Reviewer(stage) => {
+                return super::review::check_submission(ctx, &stage, agent, sent).await;
+            }
             Standing::Unbound if began < deadline => {}
             Standing::Unbound | Standing::Refused => {
                 return Err(ArchonError::Forbidden(format!(
@@ -100,6 +103,7 @@ enum Standing {
     Checked(Option<VerdictCheck>),
     /// Record verification needs Git and Aether, with no daemon locks held.
     Records(Box<RecordCheck>),
+    Reviewer(Box<StageRun>),
     /// A spawn or wake not on record yet may make it a stage's agent.
     Unbound,
     Refused,
@@ -126,6 +130,15 @@ fn standing(
     sent: &Submitted<'_>,
 ) -> Result<Standing, ArchonError> {
     let Some(stage) = held_stage(store, agent)? else {
+        if let Some(parent) = store.delegated_parent(agent)?
+            && let Some(stage) = held_stage(store, &parent)?
+            && table
+                .drivers
+                .get(&stage.run)
+                .is_some_and(|driver| driver.reviewers_owed(&stage.stage_id) > 0)
+        {
+            return Ok(Standing::Reviewer(Box::new(stage)));
+        }
         let pending = binding_pending(store, agent)?;
         return Ok(if pending {
             Standing::Unbound

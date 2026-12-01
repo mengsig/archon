@@ -2720,6 +2720,17 @@ async fn refused_review(h: &Harness, item: &archon_core::queue::QueueItem) -> St
     error
 }
 
+/// Why the lead's review was refused, owing one final read: the stage gets its
+/// repair turn and nothing is delivered.
+async fn owed_review(h: &Harness, item: &archon_core::queue::QueueItem) -> String {
+    h.dispatch().await;
+    let branch = h.run(&item.id).await.branch;
+    assert_eq!(pushed(&origin_of(h), &branch), None, "nothing is delivered");
+    let why = crate::review_final_read::owed_final_read(h, &item.id).await;
+    assert!(why.contains("from the merge base"), "{why}");
+    why
+}
+
 /// The stage flag makes a guarded agent a delegating one: it is told how,
 /// within which models, and to put its review on record. No agent ships:
 /// archond opens the pull request, with the review it verified in its body.
@@ -2937,7 +2948,7 @@ async fn a_reviewer_that_failed_the_change_is_no_pass() {
 }
 
 /// A pass holds for the commit its reviewer read: a later commit needs a
-/// reviewer of its own, who read from the first one's head.
+/// reviewer of its own, which the stage's repair turn is given to run.
 #[tokio::test]
 async fn a_commit_after_the_review_needs_its_own_reviewer() {
     let h = Harness::new().await;
@@ -2950,7 +2961,7 @@ async fn a_commit_after_the_review_needs_its_own_reviewer() {
     let named = pass_by(std::slice::from_ref(&first));
     let later = shipped_by(&h, &lead, "Built, then fixed", named).await;
     h.settle_running(|_| later.clone()).await;
-    let error = refused_review(&h, &item).await;
+    let error = owed_review(&h, &item).await;
     assert!(
         error.contains(&format!("{first} passed")) && error.contains("commits after it"),
         "{error}"
@@ -3033,7 +3044,7 @@ async fn an_earlier_unnamed_whole_change_pass_anchors_the_named_delta() {
 }
 
 /// A cancelled earlier review, or one of a commit the branch never held,
-/// anchors nothing: the named delta is refused as before.
+/// anchors nothing: the named delta is refused, owing one whole-change read.
 #[tokio::test]
 async fn an_earlier_review_that_cannot_anchor_leaves_the_named_delta_refused() {
     let h = Harness::new().await;
@@ -3042,7 +3053,7 @@ async fn an_earlier_review_that_cannot_anchor_leaves_the_named_delta_refused() {
     let (fixed, first_head) = fix_named_alone(&h, &lead).await;
     unanchoring_reviewers(&h, &lead, &first_head);
     h.settle_running(|_| fixed.clone()).await;
-    let error = refused_review(&h, &item).await;
+    let error = owed_review(&h, &item).await;
     assert!(error.contains("read only from"), "{error}");
     assert!(
         error.contains("nor any earlier one of this attempt"),
@@ -3995,7 +4006,11 @@ fn review_round_event(h: &Harness, lead: &StageRun, n: usize) -> AetherEvent {
 
 /// A failing verdict on head `n` with one blocking finding, `finding n`.
 fn round_fail(n: usize) -> serde_json::Value {
-    let finding = serde_json::json!({"severity": "high", "title": format!("finding {n}")});
+    let finding = serde_json::json!({
+        "severity": "high",
+        "title": format!("finding {n}"),
+        "failure_scenario": format!("input {n} panics"),
+    });
     serde_json::json!({
         "verdict": "fail",
         "head": format!("{n:07}abcdef"),

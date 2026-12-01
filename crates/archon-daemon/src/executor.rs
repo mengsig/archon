@@ -90,6 +90,7 @@ pub(crate) use discard::item_stopped;
 pub(crate) use finish::{notification, notify};
 pub(crate) use late_child::lift_new_child;
 pub(crate) use recover::{prune_finished_run_vars, set_run_auto_merge};
+pub(crate) use review::standard_review_already_read;
 pub(crate) use revive::revived;
 pub(crate) use roster::prune_settled_rosters;
 pub(crate) use run_node::recover_message_node;
@@ -441,13 +442,15 @@ pub async fn reviewer_settled(
     stop_capped_review(ctx, capped).await
 }
 
+/// Called by the event pump when `reviewer`, an agent `lead` delegated to, failed
+/// or was cancelled: stops a capped confirmation, else tells the lead when it could not run.
 pub(crate) async fn reviewer_stopped(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
 ) -> Result<(), ArchonError> {
     let Some(capped) = review::confirmation_reviewer_stopped(ctx, lead, reviewer).await? else {
-        return Ok(());
+        return review::reviewer_unreadable(ctx, lead, reviewer).await;
     };
     stop_capped_review(ctx, capped).await
 }

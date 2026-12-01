@@ -568,10 +568,11 @@ async fn read_child(
     if let Some(verdict) = &verdict
         && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
     {
+        let seen = super::seen_when_settled(ctx, child, beneath).await?;
         if tally.reports.is_empty() {
             tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
         }
-        tally.reports.push(Report::new(child, verdict));
+        tally.reports.push(Report::new(child, verdict, seen));
         tally.untold.insert(child.agent.to_string());
     }
     tally.record(&child.agent, verdict);
@@ -694,8 +695,8 @@ async fn capped_waiting(
 ) -> Result<Option<Capped>, ArchonError> {
     assert!(tally.stopped.is_none());
     let rounds = rounds_of(&tally.fails);
-    if tally.confirm.is_none() && rounds == REVIEW_ROUND_CAP && trigger.live() {
-        match prepare_confirmation(ctx, stage, (lead, beneath), tally).await? {
+    if tally.confirm.is_none() && rounds == REVIEW_ROUND_CAP {
+        match prepare_confirmation(ctx, stage, (lead, beneath), trigger.live(), tally).await? {
             Prepare::Waiting => return Ok(None),
             Prepare::Ready => {}
             Prepare::Refused(why) => {
@@ -727,6 +728,7 @@ async fn prepare_confirmation(
     ctx: &DaemonContext,
     stage: &StageRun,
     (lead, beneath): (&AetherAgentId, &[Descendant]),
+    live: bool,
     tally: &mut Tally,
 ) -> Result<Prepare, ArchonError> {
     assert!(
@@ -741,21 +743,13 @@ async fn prepare_confirmation(
         return Ok(Prepare::Refused(None));
     }
     let run = ctx.store.lock().await.run(&stage.run)?;
-    let reviewers: BTreeSet<_> = confirm::reviewers(lead, beneath)
-        .map(|r| r.agent.to_string())
-        .collect();
-    match &tally.fix_wait {
-        Some(wait) if !reviewers.is_subset(&wait.reviewers) => {
-            return Ok(Prepare::Refused(Some(
-                "another review started before confirmation was authorized".into(),
-            )));
-        }
-        Some(_) => {}
-        None => {
-            tally.fix_wait = Some(FixWait::new(reviewers));
-            tally.lead_wait.get_or_insert_with(archon_core::now);
-            save(ctx, &stage.id, tally).await?;
-        }
+    if live && tally.fix_wait.is_none() {
+        let reviewers = confirm::reviewers(lead, beneath)
+            .map(|r| r.agent.to_string())
+            .collect();
+        tally.fix_wait = Some(FixWait::new(reviewers));
+        tally.lead_wait.get_or_insert_with(archon_core::now);
+        save(ctx, &stage.id, tally).await?;
     }
     let workspace = run.workspace.clone();
     match Confirmation::eligible(run, &head, &latest).await? {
@@ -770,6 +764,9 @@ async fn prepare_confirmation(
             base,
             head,
         } => {
+            if !live {
+                return Ok(Prepare::Refused(None));
+            }
             // A new commit is the lead's progress: its bound starts again.
             if tally.lead_wait_head.as_deref() != Some(head.as_str()) {
                 tally.lead_wait = Some(archon_core::now());
@@ -872,6 +869,22 @@ async fn confirmation_refusal(
         .as_mut()
         .expect("the capped review is authorized");
     let findings = records.blocking_at(&confirm.base);
+    let at_cap = tally.fix_wait.as_ref().map(|wait| &wait.reviewers);
+    match confirm.adopt_prestarted(lead, beneath, &tally.reports, at_cap) {
+        Ok(true) => {
+            tally.fix_wait = None;
+            tally.confirm_sent = None;
+            tally.lead_wait_head = Some(confirm.head.clone());
+            tally.lead_wait = Some(archon_core::now());
+            save(ctx, &stage.id, tally).await?;
+        }
+        Ok(false) => {}
+        Err(why) => return Ok(Some(why.into())),
+    }
+    let confirm = tally
+        .confirm
+        .as_mut()
+        .expect("the authorized scope stays frozen");
     match confirm.status(lead, beneath, &tally.reports, &findings) {
         Status::Passed => {
             let waited = tally.lead_wait.take().is_some();
@@ -1240,7 +1253,10 @@ async fn backfill_reports(
                     .await?
                     .filter(|v| blocks(v) && same_commit(&v.head, &fail.head))
                 {
-                    Some(verdict) => Report::new(child, &verdict),
+                    Some(verdict) => {
+                        let seen = super::seen_when_settled(ctx, child, beneath).await?;
+                        Report::new(child, &verdict, seen)
+                    }
                     None => fail.report(Some(child)),
                 }
             }
@@ -1286,10 +1302,12 @@ impl Fail {
                     description: text.clone(),
                     blocking: true,
                     id: None,
+                    path: None,
                     category: None,
                 })
                 .collect(),
             resolved_findings: Vec::new(),
+            seen: None,
         }
     }
 }
@@ -1621,6 +1639,43 @@ mod tests {
             fail("bbbbbbb2", &["c"]),
         ];
         assert_eq!(rounds_of(&fails), 2);
+    }
+
+    /// A round is a fix round: a fail with a blocking finding. Advisory points a reviewer
+    /// gave an advisory severity without marking them do not open one; a real blocker does.
+    #[test]
+    fn only_a_blocking_fail_opens_a_round() {
+        let read = |findings: serde_json::Value| {
+            let data =
+                serde_json::json!({"verdict": "fail", "head": "aaaaaaa1", "findings": findings});
+            Verdict::read(Some(&data)).unwrap()
+        };
+        let nits = read(serde_json::json!([
+            {"title": "rename x", "severity": "minor"},
+            {"title": "wording", "severity": "Nit"},
+            {"title": "docs", "blocking": false, "severity": "high"},
+        ]));
+        assert_eq!(nits.blocking, Some(0));
+        assert!(!blocks(&nits), "advisory points are follow-ups");
+        for real in [
+            serde_json::json!([{"title": "data loss on retry"}]),
+            serde_json::json!([{"title": "race", "severity": "minor", "blocking": true}]),
+            serde_json::json!([{"title": "crash", "severity": "high"}]),
+        ] {
+            let real = read(real);
+            assert_eq!(real.blocking, Some(1), "{real:?}");
+            assert!(blocks(&real), "a real blocker still opens a round");
+        }
+        let fails = [
+            fail("aaaaaaa1", &["race"]),
+            fail("aaaaaaa1", &["race"]),
+            fail("bbbbbbb2", &["race"]),
+        ];
+        assert_eq!(
+            rounds_of(&fails),
+            2,
+            "one round per failed revision, not per reviewer"
+        );
     }
 
     #[test]

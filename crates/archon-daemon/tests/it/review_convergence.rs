@@ -5,6 +5,7 @@ use archon_aether::events::{AetherEvent, EventKind};
 use archon_aether::wire::TaskResult;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
+use archon_core::run::RunState;
 use archon_core::run::{StageRun, StageState, review_tally_key};
 use archon_daemon::{dispatcher, pump};
 use archon_pipeline::contract::REVIEW_CAP_WAIT_MINUTES;
@@ -22,6 +23,196 @@ fn rounds(tally: &Value) -> usize {
     tally["fails"].as_array().map_or(0, Vec::len)
 }
 
+#[tokio::test]
+async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    let failed = fail(
+        &h,
+        &lead,
+        &first["commit"],
+        None,
+        json!([{"title": "an invalid input panics", "path": "change.txt", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
+    );
+    handle(&h, &failed).await;
+    let id = format!("{}:1", failed.agent.as_ref().unwrap());
+    std::fs::write(workspace.join("change.txt"), "validated input\n").unwrap();
+    git(&workspace, &["add", "change.txt"]);
+    git(
+        &workspace,
+        &[
+            "commit",
+            "-qm",
+            "Validate input",
+            "-m",
+            &format!("Review-Fix: {id}"),
+        ],
+    );
+    let fixed = record(&workspace);
+    let passed = reporter(
+        &h,
+        &lead,
+        json!({
+            "verdict": "pass", "head": fixed["commit"], "base": first["commit"], "findings": []
+        }),
+    );
+    handle(&h, &passed).await;
+    assert_eq!(findings_notes(&h).len(), 1, "the fix leaves nothing open");
+
+    let reviewers = [failed, passed].map(|event| event.agent.unwrap());
+    finish(&h, &fixed, &reviewers).await;
+    h.dispatch().await;
+    assert!(matches!(
+        h.run(&item.id).await.state,
+        RunState::Succeeded { .. }
+    ));
+    let stage = stage_of(&h, &lead).await;
+    let review = &stage.structured.unwrap()["review_rounds"];
+    assert_eq!(review["findings"][&id]["resolved_in"]["number"], 2);
+    assert_eq!(
+        review["rounds"][1]["reviews"][0]["inferred_resolutions"],
+        json!([id])
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RejectedFix {
+    OtherPath,
+    Overwritten,
+    WrongId,
+    Empty,
+    Merge,
+    OutsideDelta,
+}
+
+fn rejected_fix(workspace: &std::path::Path, id: &str, case: RejectedFix) {
+    let trailer = match case {
+        RejectedFix::WrongId => "Review-Fix: agt_other:1".to_owned(),
+        _ => format!("Review-Fix: {id}"),
+    };
+    let file = match case {
+        RejectedFix::OtherPath => "unrelated.txt",
+        _ => "change.txt",
+    };
+    if matches!(case, RejectedFix::Empty) {
+        git(
+            workspace,
+            &[
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "Empty fix",
+                "-m",
+                &trailer,
+            ],
+        );
+        change(workspace);
+        return;
+    }
+    std::fs::write(workspace.join(file), "validated input\n").unwrap();
+    git(workspace, &["add", file]);
+    if matches!(case, RejectedFix::Merge) {
+        let parent = git(workspace, &["rev-parse", "HEAD"]);
+        let tree = git(workspace, &["write-tree"]);
+        let side = git(
+            workspace,
+            &["commit-tree", &tree, "-p", &parent, "-m", "Side fix"],
+        );
+        let merged = git(
+            workspace,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &parent,
+                "-p",
+                &side,
+                "-m",
+                "Merge fix",
+                "-m",
+                &trailer,
+            ],
+        );
+        git(workspace, &["update-ref", "HEAD", &merged, &parent]);
+        return;
+    }
+    git(
+        workspace,
+        &["commit", "-qm", "Validate input", "-m", &trailer],
+    );
+    if matches!(case, RejectedFix::Overwritten) {
+        change(workspace);
+    }
+}
+
+#[tokio::test]
+async fn a_tagged_commit_outside_the_retained_reviewed_fix_keeps_the_blocker_open() {
+    for case in [
+        RejectedFix::OtherPath,
+        RejectedFix::Overwritten,
+        RejectedFix::WrongId,
+        RejectedFix::Empty,
+        RejectedFix::Merge,
+        RejectedFix::OutsideDelta,
+    ] {
+        assert_rejects_fix(case).await;
+    }
+}
+
+async fn assert_rejects_fix(case: RejectedFix) {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    let failed = fail(
+        &h,
+        &lead,
+        &first["commit"],
+        None,
+        json!([
+            {"title": "an invalid input panics", "path": "change.txt", "blocking": true, "failure_scenario": "a crafted input reaches it"}
+        ]),
+    );
+    handle(&h, &failed).await;
+    let id = format!("{}:1", failed.agent.as_ref().unwrap());
+    rejected_fix(&workspace, &id, case);
+    let base = if matches!(case, RejectedFix::OutsideDelta) {
+        let base = record(&workspace)["commit"].clone();
+        change(&workspace);
+        base
+    } else {
+        first["commit"].clone()
+    };
+    let fixed = record(&workspace);
+    let passed = reporter(
+        &h,
+        &lead,
+        json!({
+            "verdict": "pass", "head": fixed["commit"], "base": base, "findings": []
+        }),
+    );
+    handle(&h, &passed).await;
+    let reviewers = [failed, passed].map(|event| event.agent.unwrap());
+    finish(&h, &fixed, &reviewers).await;
+    h.dispatch().await;
+    let RunState::Failed { error, .. } = h.run(&item.id).await.state else {
+        panic!("{case:?} must not clear an open blocker");
+    };
+    assert!(
+        error.contains(&format!("Open blocking finding IDs: {id}")),
+        "{case:?}: {error}"
+    );
+    let stage = stage_of(&h, &lead).await;
+    assert!(
+        stage.structured.unwrap()["review_rounds"]["findings"][&id]["resolved_in"].is_null(),
+        "{case:?}"
+    );
+}
+
 /// Each fix round's re-review finds one more test to ask for, as small models
 /// did until the stage timed out. The gaps become follow-ups: the defect the
 /// second round found is fixed, the third round passes and the change ships.
@@ -37,7 +228,7 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
         &lead,
         &first["commit"],
         None,
-        json!([{"title": "lock held across await", "blocking": true}]),
+        json!([{"title": "lock held across await", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
     );
     let first_id = format!("{}:1", whole.agent.as_ref().unwrap());
     handle(&h, &whole).await;
@@ -50,7 +241,7 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
             "verdict": "fail", "head": second["commit"], "base": first["commit"],
             "resolved_findings": [first_id],
             "findings": [
-                {"title": "the fix releases the lock twice", "blocking": true},
+                {"title": "the fix releases the lock twice", "blocking": true, "failure_scenario": "a crafted input reaches it"},
                 {"title": "no test for the lock timeout", "blocking": true, "category": "test-gap"}
             ]
         }),
@@ -141,7 +332,7 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
         json!({
             "verdict": "fail", "head": second["commit"], "base": first["commit"],
             "findings": [
-                {"title": "deadlock when both writers retry", "blocking": true, "category": "defect"},
+                {"title": "deadlock when both writers retry", "blocking": true, "category": "defect", "failure_scenario": "a crafted input reaches it"},
                 {"title": "writers test still missing", "blocking": true, "category": "test-gap", "id": first_id}
             ]
         }),
@@ -398,7 +589,7 @@ async fn a_capping_fail_no_event_counted_is_found_by_the_sweep() {
     let mut base = Value::Null;
     for title in ["first defect", "second defect"] {
         let head = change(&workspace)["commit"].clone();
-        let blocker = json!([{"title": title, "blocking": true}]);
+        let blocker = json!([{"title": title, "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
         let earlier = (!base.is_null()).then_some(&base);
         handle(&h, &fail(&h, &lead, &head, earlier, blocker)).await;
         base = head;
@@ -406,7 +597,7 @@ async fn a_capping_fail_no_event_counted_is_found_by_the_sweep() {
     let third = change(&workspace)["commit"].clone();
     let verdict = json!({
         "verdict": "fail", "head": third, "base": base,
-        "findings": [{"title": "third defect", "blocking": true}]
+        "findings": [{"title": "third defect", "blocking": true, "failure_scenario": "a crafted input reaches it"}]
     });
     let parent = lead.aether_agent.as_ref().unwrap();
     let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
@@ -643,7 +834,7 @@ async fn fail_two_rounds(h: &Harness, lead: &StageRun) -> Value {
     let mut base = Value::Null;
     for title in ["first defect", "second defect"] {
         let head = change(&workspace)["commit"].clone();
-        let blocker = json!([{"title": title, "blocking": true}]);
+        let blocker = json!([{"title": title, "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
         let earlier = (!base.is_null()).then_some(&base);
         handle(h, &fail(h, lead, &head, earlier, blocker)).await;
         base = head;
@@ -680,7 +871,7 @@ async fn an_unrecorded_resume_reads_a_cited_reviewer_first_whatever_the_event_or
     let (h, lead) = unrecorded_resume().await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace)["commit"].clone();
-    let blocker = json!([{"title": "first defect", "blocking": true}]);
+    let blocker = json!([{"title": "first defect", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
     let earlier = fail(&h, &lead, &first, None, blocker);
     let earlier_id = format!("{}:1", earlier.agent.as_ref().unwrap());
     let second = change(&workspace)["commit"].clone();
@@ -708,7 +899,7 @@ async fn an_unrecorded_resume_counts_a_reviewer_its_event_found_live() {
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let head = change(&workspace)["commit"].clone();
     let verdict = json!({"verdict": "fail", "head": head, "base": base,
-        "findings": [{"title": "third defect", "blocking": true}]});
+        "findings": [{"title": "third defect", "blocking": true, "failure_scenario": "a crafted input reaches it"}]});
     let parent = lead.aether_agent.as_ref().unwrap();
     let child = h.backend.delegate(parent, REVIEW_MODEL);
     h.backend.settle_delegated_task(&child, verdict.clone());
@@ -745,7 +936,7 @@ async fn third_fail(h: &Harness, lead: &StageRun, base: &Value, role: &str) -> A
     let head = change(&workspace)["commit"].clone();
     let verdict = json!({
         "verdict": "fail", "head": head, "base": base,
-        "findings": [{"title": "third defect", "blocking": true}]
+        "findings": [{"title": "third defect", "blocking": true, "failure_scenario": "a crafted input reaches it"}]
     });
     let parent = lead.aether_agent.as_ref().unwrap();
     let child = h.backend.delegate_as(parent, REVIEW_MODEL, role);
@@ -825,7 +1016,7 @@ async fn a_sub_cap_fail_only_the_sweep_reads_still_tells_the_lead() {
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let head = change(&workspace)["commit"].clone();
-    let blocker = json!([{"title": "first defect", "blocking": true}]);
+    let blocker = json!([{"title": "first defect", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
     let missed = fail(&h, &lead, &head, None, blocker);
     let id = format!("{}:1", missed.agent.unwrap());
     h.backend

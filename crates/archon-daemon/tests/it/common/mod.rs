@@ -814,9 +814,42 @@ pub fn verdict(pass: bool) -> StageOutcome {
 /// far as the fake knows: `is_live` reports one live only while a test
 /// holds it in its turn (`hold_turn`, until `end_turn`), while a node is
 /// live until cancelled or killed.
+/// A delegated agent's creation, or its task's settlement, as Aether orders events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Event {
+    Created(AetherAgentId),
+    Settled(AetherTaskId),
+}
+
 #[derive(Default)]
 pub struct FakeBackend {
     state: StdMutex<FakeState>,
+}
+
+impl FakeState {
+    /// `task` settled with `outcome`, as Aether's latest event on it.
+    fn settle(&mut self, task: AetherTaskId, outcome: StageOutcome) {
+        self.event_order
+            .retain(|event| *event != Event::Settled(task.clone()));
+        self.event_order.push(Event::Settled(task.clone()));
+        self.outcomes.insert(task, outcome);
+    }
+
+    /// How many of `children` were created before `task` settled; `None` when the
+    /// order of either is unknown.
+    fn created_before_settled(
+        &self,
+        task: &AetherTaskId,
+        children: &[AetherAgentId],
+    ) -> Option<usize> {
+        let at = |wanted: &Event| self.event_order.iter().position(|event| event == wanted);
+        let settled = at(&Event::Settled(task.clone()))?;
+        let created: Option<Vec<usize>> = children
+            .iter()
+            .map(|child| at(&Event::Created(child.clone())))
+            .collect();
+        Some(created?.into_iter().filter(|at| *at < settled).count())
+    }
 }
 
 #[derive(Default)]
@@ -913,6 +946,8 @@ struct FakeState {
     message_failures: VecDeque<ArchonError>,
     /// Agents a stage agent delegated to, as Aether holds them.
     delegated: Vec<Descendant>,
+    /// Their creations and task settlements in Aether's event order.
+    event_order: Vec<Event>,
     descendant_failures: VecDeque<ArchonError>,
     pulse_failures: VecDeque<ArchonError>,
     /// Every `descendants` call, in order.
@@ -1439,6 +1474,7 @@ impl FakeBackend {
         // As Aether names an agent: `agt_` and the 26 characters of a ULID.
         let agent = AetherAgentId::parse(&format!("agt_{n:026}")).expect("agent id");
         let task = AetherTaskId::parse(&format!("tsk_child{n:04}")).expect("task id");
+        state.event_order.push(Event::Created(agent.clone()));
         state.delegated.push(Descendant {
             agent: agent.clone(),
             parent: parent.clone(),
@@ -1484,7 +1520,7 @@ impl FakeBackend {
             summary: "reviewed".into(),
             structured: Some(structured),
         };
-        state.outcomes.insert(task, outcome);
+        state.settle(task, outcome);
     }
 
     /// The model of an in-flight turn may differ from the agent's current model.
@@ -1505,7 +1541,25 @@ impl FakeBackend {
             .task
             .clone()
             .expect("a delegated agent has a task");
-        state.outcomes.insert(task, outcome);
+        state.settle(task, outcome);
+    }
+
+    /// The delegated `agent`'s task ended with `outcome`, failed or cancelled,
+    /// and Aether lists it stopped.
+    pub fn stop_delegated(&self, agent: &AetherAgentId, outcome: StageOutcome) {
+        assert!(
+            !matches!(outcome, StageOutcome::Completed { .. }),
+            "a stopped task did not complete"
+        );
+        let mut state = self.state();
+        let delegated = state.delegated.iter_mut().find(|d| d.agent == *agent);
+        let delegated = delegated.expect("a delegated agent");
+        delegated.state = DescendantState::Stopped;
+        let task = delegated
+            .task
+            .clone()
+            .expect("a delegated agent has a task");
+        state.settle(task, outcome);
     }
 
     /// Aether lists the delegated `agent` completed with no settled task.
@@ -2119,6 +2173,15 @@ impl AgentBackend for FakeBackend {
     ) -> Result<(), ArchonError> {
         self.send_message_with_attachments(to, content, idempotency_key, &[])
             .await
+    }
+
+    async fn created_before_settled(
+        &self,
+        _agent: &AetherAgentId,
+        task: &AetherTaskId,
+        children: &[AetherAgentId],
+    ) -> Result<Option<usize>, ArchonError> {
+        Ok(self.state().created_before_settled(task, children))
     }
 
     /// Delivered like a message, so `messages()` lists it, and marked a note. A key

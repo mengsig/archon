@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use archon_core::error::ArchonError;
-use archon_core::run::{PipelineRun, REVIEW_NOT_ON_RECORD, StageOutcome, StageRun};
+use archon_core::run::{PipelineRun, REVIEW_NOT_ON_RECORD, RecordRepair, StageOutcome, StageRun};
 use archon_pipeline::contract::RECORD_CORRECTIONS;
 use archon_pipeline::review::Claim;
 use archon_pipeline::{Refusal, Remedy};
@@ -35,16 +35,27 @@ struct AtHead {
     claim: Option<Claim>,
     /// Why the stage fails, once the cap is reached.
     spent: Option<String>,
+    #[serde(default)]
+    last_work: Option<String>,
 }
 
 impl Corrections {
     /// Why a record of `head` claiming `claim` ([`claimed`]) is refused whatever else it holds.
     pub(super) fn bars(&self, head: &str, claim: Option<Claim>) -> Option<String> {
+        let spent = self.spent_at(head).map(str::to_owned);
+        spent.or_else(|| self.changes_verdict(head, claim))
+    }
+
+    /// Why `head`'s corrections are spent, once [`RECORD_CORRECTIONS`] are used.
+    fn spent_at(&self, head: &str) -> Option<&str> {
+        assert!(!head.is_empty(), "a record is of a head");
+        self.heads.get(head)?.spent.as_deref()
+    }
+
+    /// Why a record of `head` claiming `claim` claims more than a refused one of it did.
+    fn changes_verdict(&self, head: &str, claim: Option<Claim>) -> Option<String> {
         assert!(!head.is_empty(), "a record is of a head");
         let at = self.heads.get(head)?;
-        if at.spent.is_some() {
-            return at.spent.clone();
-        }
         let was = at.claim?;
         // A record claiming nothing drops a refused fail, though not a pass.
         let lenient = claim.map_or(was == Claim::Fail, |now| now > was);
@@ -74,6 +85,8 @@ impl Corrections {
         at.malformed += u32::from(counted);
         at.claim = at.claim.into_iter().chain(claim).min();
         let why = refusal.why;
+        let repeated = !counted && at.last_work.as_deref() == Some(why.as_str());
+        at.last_work = (!counted).then(|| why.clone());
         at.spent = (at.malformed > RECORD_CORRECTIONS).then(|| {
             format!(
                 "{why}. Record correction cap reached: {} malformed records at head {}",
@@ -82,12 +95,20 @@ impl Corrections {
             )
         });
         let told = match &at.spent {
-            Some(spent) => format!("{spent}. The stage fails with this: call `fail_task` with it"),
+            Some(spent) => format!(
+                "{spent}. Stop resubmitting, and do not call `fail_task` for a record: your \
+                 committed work stands. Complete the task with the record as you hold it; \
+                 Archon's gate reads it again and gives a stage one repair turn to correct it"
+            ),
             None if counted => format!(
                 "{why}. Correct the record and call `submit_verdict` again before you finish: \
                  {} correction(s) left at head {}",
                 RECORD_CORRECTIONS + 1 - at.malformed,
                 short(head)
+            ),
+            None if repeated => format!(
+                "The required work is unchanged. Perform the missing step below before calling \
+                `submit_verdict` again. {why}"
             ),
             None => why,
         };
@@ -132,7 +153,7 @@ pub(super) fn save(
 }
 
 /// The branch head of the run worktree `workspace`.
-pub(super) async fn head_of(workspace: &Path) -> Result<String, ArchonError> {
+pub(in crate::executor) async fn head_of(workspace: &Path) -> Result<String, ArchonError> {
     let workspace = workspace.to_owned();
     let head = tokio::task::spawn_blocking(move || {
         DaemonGit::sealed_in(&workspace)
@@ -147,7 +168,9 @@ pub(super) async fn head_of(workspace: &Path) -> Result<String, ArchonError> {
 }
 
 /// `outcome`, failed when the completed record is one the precheck of `stage`'s
-/// attempt already refused for good: its cap is spent, or it changes the verdict.
+/// attempt already refused for good: it changes the verdict, or its cap is spent
+/// on an attempt with no repair turn left. With one left, the gate reads the
+/// record in full and a refusal a rewrite answers gets that turn.
 pub(in crate::executor) async fn bound(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -161,8 +184,13 @@ pub(in crate::executor) async fn bound(
     let Some(state) = load(&*ctx.store.lock().await, stage)? else {
         return Ok(outcome);
     };
+    let repairable = stage.record_repair == Some(RecordRepair::Open);
     let barred = match head_of(&run.workspace).await {
-        Ok(head) => state.bars(&head, claimed(structured.as_ref())),
+        Ok(head) => {
+            let spent = state.spent_at(&head).filter(|_| !repairable);
+            let spent = spent.map(str::to_owned);
+            spent.or_else(|| state.changes_verdict(&head, claimed(structured.as_ref())))
+        }
         // Nothing to compare with: what the cap already refused stays refused.
         Err(error) => state.any_spent().map(|why| format!("{why} ({error})")),
     };
@@ -198,7 +226,8 @@ mod tests {
         assert!(told.contains("1 correction(s) left"), "{told}");
         assert_eq!(second.bars(HEAD, Some(Claim::Pass)), None);
         let (third, told) = refused(Some(&second), Claim::Pass);
-        assert!(told.contains("call `fail_task`"), "{told}");
+        assert!(told.contains("do not call `fail_task`"), "{told}");
+        assert!(told.contains("Complete the task"), "{told}");
         let why = third.bars(HEAD, Some(Claim::Pass)).expect("spent");
         assert!(why.starts_with("`pr.body` is empty. "), "{why}");
         assert!(why.contains("cap reached: 3 malformed"), "{why}");
@@ -214,10 +243,11 @@ mod tests {
     #[test]
     fn a_refusal_that_needs_more_than_a_rewrite_is_not_counted() {
         let mut state = None;
-        for _ in 0..4 {
+        for attempt in 0..4 {
             let unread = Refusal::work("no reviewer passed the head");
             let (next, told) = Corrections::refuse(state.as_ref(), HEAD, None, unread);
-            assert_eq!(told, "no reviewer passed the head");
+            assert!(told.ends_with("no reviewer passed the head"), "{told}");
+            assert_eq!(told.contains("Perform the missing step"), attempt > 0);
             assert_eq!((next.heads[HEAD].malformed, next.any_spent()), (0, None));
             state = Some(next);
         }

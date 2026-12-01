@@ -1,10 +1,10 @@
 use archon_core::error::ArchonError;
 use archon_core::protocol::Reply;
 use archon_core::queue::{QueueItem, QueueState};
-use archon_core::run::{RunState, StageOutcome, StageRun};
+use archon_core::run::{RecordRepair, RunState, StageOutcome, StageRun};
 use serde_json::{Value, json};
 
-use super::{call, failure, forwarded_reply, only_running, settle};
+use super::{call, forwarded_reply, only_running, settle};
 use crate::capped_retry::{first_run_escalates, lead_agent, retried, strict_item};
 use crate::common::delivery::record as unshipped;
 use crate::common::delivery::{change, pass_by, reviewed_by, shipped_by, verdict_on};
@@ -83,6 +83,13 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
         );
 
         if correct {
+            assert!(why.contains("exactly one reviewer"), "{why}");
+            assert!(why.contains("`mcp__aether__delegate`"), "{why}");
+            let repeat = refusal(precheck(&h, &lead, proposed.clone()).await);
+            assert!(
+                repeat.contains("The required work is unchanged"),
+                "{repeat}"
+            );
             let whole = h
                 .backend
                 .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
@@ -90,8 +97,6 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
                 &whole,
                 json!({"verdict": "pass", "head": proposed["commit"]}),
             );
-            let mut proposed = proposed;
-            proposed["review"] = pass_by(&[whole])["review"].clone();
             assert!(matches!(
                 precheck(&h, &lead, proposed.clone()).await,
                 Ok(Reply::Ok)
@@ -106,9 +111,106 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
                 QueueState::Succeeded { .. }
             ));
         } else {
-            assert_settlement_refuses(&h, &item, proposed, &why).await;
+            settle(&h, SUMMARY, proposed).await;
+            let owed = crate::review_final_read::owed_final_read(&h, &item.id).await;
+            assert!(why.contains(&owed), "the precheck told the same: {why}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_verdict_with_no_review_runs_the_missing_step_in_the_repair_turn() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let workspace = h.run(&item.id).await.workspace;
+    let mut proposed = change(&workspace);
+    let omitted = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(omitted.contains("no review ran"), "{omitted}");
+    proposed["review"] = json!({"verdict": "pass", "reviewers": ["agt_invented"]});
+    let why = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(why.contains("no review ran"), "{why}");
+    assert!(why.contains(proposed["commit"].as_str().unwrap()), "{why}");
+    assert!(why.contains("`mcp__aether__delegate`"), "{why}");
+
+    settle(&h, SUMMARY, proposed.clone()).await;
+    h.dispatch().await;
+    let repair = only_running(&h, "build").await;
+    assert_eq!(repair.attempt, lead.attempt + 1);
+    let reviewer = h
+        .backend
+        .delegate(repair.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    h.backend.complete_delegated(
+        &reviewer,
+        json!({
+            "verdict": "pass", "head": proposed["commit"], "findings": []
+        }),
+    );
+    proposed["review"] = pass_by(&[reviewer])["review"].clone();
+    assert!(matches!(
+        precheck(&h, &repair, proposed.clone()).await,
+        Ok(Reply::Ok)
+    ));
+    settle(&h, SUMMARY, proposed).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
+        .unwrap();
+    let mut proposed = change(&h.run(&item.id).await.workspace);
+    let mut verdict = json!({
+        "verdict": "pass", "head": proposed["commit"],
+        "findings": [{"title": "Check a boundary case in follow-up", "blocking": true}]
+    });
+    let submit = |verdict| {
+        let request = call(Some(&reviewer), "Reviewed.", verdict, false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            forwarded_reply(&h, &reviewer, request),
+        )
+    };
+    let why = refusal(submit(verdict.clone()).await.unwrap());
+    assert!(
+        why.contains("pass and lists open blocking findings"),
+        "{why}"
+    );
+    assert!(why.contains("Call `submit_verdict` again"), "{why}");
+    verdict["findings"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("blocking");
+    let unclassified = refusal(submit(verdict.clone()).await.unwrap());
+    assert_eq!(unclassified, why);
+    verdict["findings"][0]["blocking"] = json!(false);
+    assert!(matches!(
+        submit(verdict.clone()).await.unwrap(),
+        Ok(Reply::Ok)
+    ));
+    h.backend.complete_delegated(&reviewer, verdict);
+    proposed["review"] = pass_by(&[reviewer])["review"].clone();
+    assert!(matches!(
+        precheck(&h, &lead, proposed.clone()).await,
+        Ok(Reply::Ok)
+    ));
+    settle(&h, SUMMARY, proposed).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
 }
 
 #[tokio::test]
@@ -129,16 +231,12 @@ async fn head_moving_after_precheck_is_refused_at_settlement() {
     assert_ne!(moved["tree"], proposed["tree"]);
 
     settle(&h, SUMMARY, proposed).await;
-    let error = failure(&h, &item).await;
-    assert!(
-        error.contains("the review this pipeline declares is not on record"),
-        "{error}"
-    );
-    assert!(error.contains("ship record"), "{error}");
+    let owed = crate::review_final_read::owed_final_read(&h, &item.id).await;
+    assert!(owed.contains("ship record"), "{owed}");
 }
 
 #[tokio::test]
-async fn an_empty_pr_body_has_the_settlement_refusal_in_stage() {
+async fn an_empty_pr_body_gets_the_repair_turn_then_has_the_settlement_refusal() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
@@ -151,6 +249,11 @@ async fn an_empty_pr_body_has_the_settlement_refusal_in_stage() {
     assert!(told.contains("`pr.body` is empty"), "{told}");
     assert_eq!(only_running(&h, "build").await.id, lead.id);
 
+    // Finished, reviewed work is not lost to the slip: the stage is entered once more.
+    settle(&h, SUMMARY, proposed.clone()).await;
+    let repair = only_running(&h, "build").await;
+    assert_ne!(repair.id, lead.id, "the repair turn is a new attempt");
+    assert_eq!(repair.record_repair, Some(RecordRepair::Spent));
     assert_settlement_refuses(&h, &item, proposed, gate_headline(&told)).await;
 }
 
@@ -209,28 +312,35 @@ async fn a_corrected_record_is_accepted_on_the_reviewed_head() {
     ));
 }
 
+/// The cap ends the corrections, never the finished work: the lead completes
+/// with its record, which the gate reads; a refused one gets the repair turn.
 #[tokio::test]
-async fn the_correction_cap_fails_the_stage_with_the_last_refusal() {
-    let h = Harness::new().await;
-    let (item, lead, proposed) = reviewed_lead(&h).await;
-    for left in ["2 correction(s) left", "1 correction(s) left"] {
+async fn the_correction_cap_leaves_the_record_to_the_gate_and_its_repair_turn() {
+    for corrected in [true, false] {
+        let h = Harness::new().await;
+        let (item, lead, proposed) = reviewed_lead(&h).await;
+        for left in ["2 correction(s) left", "1 correction(s) left"] {
+            let told = refusal(precheck(&h, &lead, untitled(&proposed)).await);
+            assert!(told.contains(left), "{told}");
+        }
         let told = refusal(precheck(&h, &lead, untitled(&proposed)).await);
-        assert!(told.contains(left), "{told}");
-    }
-    let told = refusal(precheck(&h, &lead, untitled(&proposed)).await);
-    assert!(told.contains("call `fail_task`"), "{told}");
-    // A third correction is not read, however good, and does not settle either.
-    let late = refusal(precheck(&h, &lead, proposed.clone()).await);
-    assert!(late.contains("cap reached: 3 malformed records"), "{late}");
-    assert!(told.starts_with(&late), "{told}");
+        assert!(told.contains("do not call `fail_task`"), "{told}");
+        // A further submission is not read, however good.
+        let late = refusal(precheck(&h, &lead, proposed.clone()).await);
+        assert!(late.contains("cap reached: 3 malformed records"), "{late}");
+        assert!(told.starts_with(&late), "{told}");
 
-    settle(&h, SUMMARY, proposed).await;
-    let RunState::Failed { stage_id, error } = h.run(&item.id).await.state else {
-        panic!("the cap fails the run");
-    };
-    assert_eq!(stage_id, "build");
-    assert!(error.contains("`pr.title` must be one line"), "{error}");
-    assert!(error.contains(&late), "{error}");
+        if corrected {
+            settle(&h, SUMMARY, proposed).await;
+            let state = h.state(&item.id).await;
+            assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+            continue;
+        }
+        settle(&h, SUMMARY, untitled(&proposed)).await;
+        let repair = only_running(&h, "build").await;
+        assert_ne!(repair.id, lead.id, "the repair turn is a new attempt");
+        assert_eq!(repair.record_repair, Some(RecordRepair::Spent));
+    }
 }
 
 #[tokio::test]

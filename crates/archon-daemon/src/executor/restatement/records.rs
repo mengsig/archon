@@ -77,6 +77,16 @@ impl RecordCheck {
         if refusal.is_some() {
             return Ok(refusal);
         }
+        if let Some(duty) = owed
+            .review
+            .filter(|duty| duty.reviewers > 0 && !duty.may_skip)
+            && Claim::of(sent.structured).is_none()
+            && archon_pipeline::ship::no_change_reason(sent.structured).is_none()
+            && let Some(refusal) =
+                review::missing_review_precheck(ctx, &self.run, &self.stage, duty.reviewers).await?
+        {
+            return Ok(Some(refusal));
+        }
         let (outcome, _) = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
         let StageOutcome::Completed { structured, .. } = outcome else {
             unreachable!("review verification keeps a completion completed, not {outcome:?}")

@@ -664,6 +664,13 @@ fn a_stages_own_stop_is_read_from_the_stage_run_that_said_it() {
     assert_eq!(blocked.failure, Some(FailureClass::Blocked));
     let escalated = own("ESCALATE: split the work", false);
     assert_eq!(escalated.failure, Some(FailureClass::Escalated));
+    let unreviewable = own("REVIEWER INFRASTRUCTURE: bwrap failed twice", false);
+    assert_eq!(
+        unreviewable.failure,
+        Some(FailureClass::Infrastructure),
+        "reviewers that could not run are no review failure"
+    );
+    assert!(!unreviewable.is_scored());
     let backend = failed_with("implement", "BLOCKED: quota exhausted", |run| {
         let error = "BLOCKED: quota exhausted".into();
         let state = StageState::Failed { error };

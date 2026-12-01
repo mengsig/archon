@@ -7,11 +7,12 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageRun, Verdict as StageVerdict, summary_json};
-use archon_pipeline::review::{ReviewFinding, Verdict};
+use archon_pipeline::review::{PriorRounds, ReviewFinding, Verdict};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::InferredResolutions;
 use super::rounds::{load_from, same_commit};
 pub(in crate::executor) use previous::prior_handoff;
 use previous::{previous, update_previous};
@@ -27,11 +28,17 @@ pub(super) struct Report {
     pub finding_count: Option<usize>,
     pub findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
+    /// How many children the lead had when its task settled: a reviewer created
+    /// later was delegated after it. `None` in a tally an earlier archond kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<usize>,
 }
 
 impl Report {
-    pub fn new(child: &Descendant, verdict: &Verdict) -> Self {
+    /// `child`'s `verdict`, settled when its lead had `seen` children.
+    pub fn new(child: &Descendant, verdict: &Verdict, seen: usize) -> Self {
         assert!(!verdict.head.is_empty(), "a verdict identifies its head");
+        assert!(seen > 0, "the child is among those its lead had");
         assert_eq!(verdict.findings.unwrap_or(0), verdict.listed_findings.len());
         Self {
             agent: child.agent.to_string(),
@@ -42,6 +49,7 @@ impl Report {
             finding_count: verdict.findings,
             findings: verdict.listed_findings.clone(),
             resolved_findings: verdict.resolved_findings.clone(),
+            seen: Some(seen),
         }
     }
 
@@ -111,22 +119,35 @@ impl Report {
             finding_count: listed.as_ref().map(Vec::len),
             findings: listed.unwrap_or_default(),
             resolved_findings: ReviewFinding::resolved(field("resolved_findings")),
+            // A review stage is no child of a lead.
+            seen: None,
         })
     }
 }
 
 /// The finding IDs Archon recorded for a stage's reviews: those an earlier
-/// attempt handed on, and each report's, beside when its reviewer was created.
+/// attempt handed on, and each report's, beside when its reviewer was created
+/// and, for a fail, the head it read.
 #[derive(Debug, Default)]
 pub(super) struct RecordedIds {
     handed_on: BTreeSet<String>,
     reported: Vec<(String, Vec<String>)>,
+    fails: Vec<ReadFail>,
     created: BTreeMap<String, usize>,
+}
+
+/// A recorded fail: its reviewer, the head it read, and how many children its
+/// lead had when its task settled.
+#[derive(Debug, Clone)]
+struct ReadFail {
+    agent: String,
+    head: String,
+    seen: Option<usize>,
 }
 
 impl RecordedIds {
     /// The IDs `stage`'s saved tally records; `beneath` lists its lead's
-    /// descendants in creation order.
+    /// descendants, each child of the lead in creation order.
     pub fn of(
         store: &Store,
         stage: &StageRun,
@@ -149,10 +170,15 @@ impl RecordedIds {
         (reports, prior): (&[Report], &[Finding]),
         beneath: &[Descendant],
     ) -> Result<Self, ArchonError> {
-        let created = beneath
-            .iter()
-            .enumerate()
-            .map(|(at, d)| (d.agent.to_string(), at))
+        let lead = stage.aether_agent.as_ref();
+        assert!(
+            lead.is_some() || beneath.is_empty(),
+            "only a lead has descendants"
+        );
+        // Places among the lead's own children, the places a report's `seen` counts.
+        let children = lead.map(|lead| super::own_children(lead, beneath));
+        let created = (children.unwrap_or_default().iter().enumerate())
+            .map(|(at, agent)| (agent.to_string(), at))
             .collect();
         if reports.is_empty() {
             assert!(
@@ -163,6 +189,7 @@ impl RecordedIds {
             return Ok(Self {
                 handed_on: handed_on.collect(),
                 reported: Vec::new(),
+                fails: Vec::new(),
                 created,
             });
         }
@@ -172,9 +199,17 @@ impl RecordedIds {
             .map(|review| (review.agent.to_owned(), review.finding_ids.clone()))
             .collect();
         assert_eq!(reported.len(), reports.len(), "one review per report");
+        let failed = reports.iter().filter(|r| r.pass == Some(false));
+        let fails = failed
+            .filter_map(|r| {
+                let (agent, head, seen) = (r.agent.clone(), r.head.clone()?, r.seen);
+                Some(ReadFail { agent, head, seen })
+            })
+            .collect();
         Ok(Self {
             handed_on: prior.iter().map(|f| f.id.clone()).collect(),
             reported,
+            fails,
             created,
         })
     }
@@ -193,12 +228,7 @@ impl RecordedIds {
     /// No ID of its own findings, or of a reviewer created after it, counts.
     pub fn for_reviewer(&self, agent: &str) -> BTreeSet<String> {
         assert!(!agent.is_empty(), "a reviewer's agent id");
-        let own = self.created.get(agent);
-        // `None` for a reviewer another lead delegated, which `created` does not list.
-        let precedes = |by: &str| match self.created.get(by) {
-            _ if by == agent => Some(false),
-            at => at.map(|at| own.is_some_and(|own| at < own)),
-        };
+        let precedes = |by: &str| self.precedes(by, agent);
         let reported = self
             .reported
             .iter()
@@ -213,6 +243,43 @@ impl RecordedIds {
             })
             .cloned()
             .collect()
+    }
+
+    /// The rounds before `agent`'s read: whether it was delegated after a fail
+    /// was read or findings were handed on, and the heads earlier reviewers failed.
+    pub fn rounds_before(&self, agent: &str) -> PriorRounds {
+        assert!(!agent.is_empty(), "a reviewer's agent id");
+        let before: Vec<&ReadFail> = self
+            .fails
+            .iter()
+            .filter(|fail| self.precedes(&fail.agent, agent) == Some(true))
+            .collect();
+        let own = self.created.get(agent);
+        // A fail read when its lead had `seen` children came before the `seen`-th.
+        let read_first =
+            |fail: &&ReadFail| fail.seen.zip(own).is_some_and(|(seen, own)| *own >= seen);
+        let after_a_fail = !self.handed_on.is_empty() || before.iter().any(read_first);
+        let failed_heads: BTreeSet<String> = before.iter().map(|f| f.head.clone()).collect();
+        assert!(failed_heads.len() <= self.fails.len());
+        assert!(
+            failed_heads.iter().all(|head| !head.is_empty()),
+            "a fail names its head"
+        );
+        PriorRounds {
+            after_a_fail,
+            failed_heads,
+        }
+    }
+
+    /// Whether reviewer `by` was created before `agent`; `None` for a reviewer
+    /// another lead delegated, which `created` does not list.
+    fn precedes(&self, by: &str, agent: &str) -> Option<bool> {
+        if by == agent {
+            return Some(false);
+        }
+        let own = self.created.get(agent);
+        let at = self.created.get(by)?;
+        Some(own.is_some_and(|own| at < own))
     }
 }
 
@@ -257,12 +324,24 @@ struct Review<'a> {
     finding_count: Option<usize>,
     finding_ids: Vec<String>,
     next_round_resolved: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inferred_resolutions: Vec<String>,
     #[serde(skip)]
     reported: &'a [ReviewFinding],
 }
 
 impl<'a> Rounds<'a> {
     pub fn new(stage: &StageRun, reports: &'a [Report], prior: Vec<Finding>, first: usize) -> Self {
+        Self::build(stage, reports, prior, first, None)
+    }
+
+    fn build(
+        stage: &StageRun,
+        reports: &'a [Report],
+        prior: Vec<Finding>,
+        first: usize,
+        inferred: Option<&InferredResolutions>,
+    ) -> Self {
         let mut result = Self {
             rounds: Vec::new(),
             findings: prior.into_iter().map(|f| (f.id.clone(), f)).collect(),
@@ -280,7 +359,8 @@ impl<'a> Rounds<'a> {
                 stage: stage.clone(),
                 number: round.number,
             };
-            let (open, resolved) = round.record(&mut result.findings, reads.into_iter(), &at);
+            let (open, resolved) =
+                round.record(&mut result.findings, reads.into_iter(), &at, inferred);
             for id in resolved.difference(&open) {
                 let finding = result
                     .findings
@@ -407,6 +487,7 @@ impl<'a> Round<'a> {
         findings: &mut BTreeMap<String, Finding>,
         reports: impl Iterator<Item = &'a Report>,
         at: &RoundId,
+        inferred: Option<&InferredResolutions>,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut open = BTreeSet::new();
         let mut resolved = BTreeSet::new();
@@ -418,13 +499,25 @@ impl<'a> Round<'a> {
                     .zip(self.head)
                     .is_none_or(|(a, b)| same_commit(a, b))
             );
-            let known_open = |f: &&Finding| f.resolved_in.is_none() && f.found_in != *at;
+            let known_open = |id: &String| {
+                findings
+                    .get(id)
+                    .is_some_and(|f| f.resolved_in.is_none() && f.found_in != *at)
+            };
+            let implicit: Vec<String> = inferred
+                .into_iter()
+                .flat_map(|verified| verified.iter())
+                .filter(|(id, by)| *by == &report.agent && known_open(id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            assert!(implicit.is_empty() || report.pass == Some(true));
+            resolved.extend(implicit.iter().cloned());
             resolved.extend(
                 report
                     .pass
                     .into_iter()
                     .flat_map(|_| &report.resolved_findings)
-                    .filter(|id| findings.get(*id).filter(known_open).is_some())
+                    .filter(|id| known_open(id))
                     .cloned(),
             );
             let mut finding_ids = Vec::with_capacity(report.findings.len());
@@ -445,6 +538,7 @@ impl<'a> Round<'a> {
                 finding_count: report.finding_count,
                 finding_ids,
                 next_round_resolved: None,
+                inferred_resolutions: implicit,
                 reported: &report.findings,
             });
         }
@@ -488,6 +582,7 @@ fn record_finding(
 pub(in crate::executor) fn attach(
     store: &Store,
     stage: &mut StageRun,
+    inferred: Option<&InferredResolutions>,
 ) -> Result<Option<(StageRunId, Value)>, ArchonError> {
     assert!(stage.state.is_terminal(), "the stage has a settled outcome");
     if let Some(object) = stage.structured.as_mut().and_then(Value::as_object_mut) {
@@ -509,7 +604,7 @@ pub(in crate::executor) fn attach(
     };
     let prior = previous(store, stage)?;
     let findings = prior.as_ref().map_or_else(Vec::new, |p| p.findings.clone());
-    let rounds = Rounds::new(stage, reports, findings, first);
+    let rounds = Rounds::build(stage, reports, findings, first, inferred);
     let previous = prior.and_then(|p| update_previous(p, stage, &rounds));
     let mut structured = match stage.structured.take() {
         Some(Value::Object(object)) => object,
@@ -533,6 +628,7 @@ mod tests {
                 .iter()
                 .map(|&(by, n)| (by.to_owned(), ids(by, n)))
                 .collect(),
+            fails: Vec::new(),
             created: created
                 .iter()
                 .enumerate()
@@ -560,6 +656,34 @@ mod tests {
         assert_eq!(answerable(&ids, "agt_third").len(), 4);
         assert_eq!(answerable(&ids, "agt_unlisted"), ["agt_prior:1"]);
         assert!(RecordedIds::default().for_reviewer("agt_first").is_empty());
+    }
+
+    /// A reviewer delegated after a fail was read comes after it, whatever
+    /// head it reads; one created before that read is its parallel peer.
+    #[test]
+    fn the_rounds_before_a_read_are_the_fails_read_before_it_was_delegated() {
+        let created = ["agt_first", "agt_peer", "agt_next"];
+        let mut ids = recorded(&[], &[("agt_first", 1)], &created);
+        let (agent, head) = ("agt_first".to_owned(), "abcdef1".to_owned());
+        ids.fails.push(ReadFail {
+            agent,
+            head,
+            seen: Some(2),
+        });
+        let peer = ids.rounds_before("agt_peer");
+        assert_eq!(peer.failed_heads, BTreeSet::from(["abcdef1".to_owned()]));
+        assert!(!peer.after_a_fail && !peer.precede("abcdef1234") && peer.precede("1234567"));
+        let next = ids.rounds_before("agt_next");
+        assert!(
+            next.after_a_fail && next.precede("abcdef1234"),
+            "same head, later round"
+        );
+        assert!(
+            !ids.rounds_before("agt_first").precede("abcdef1"),
+            "not its own fail"
+        );
+        let handed = recorded(&["agt_prior:1"], &[], &["agt_first"]);
+        assert!(handed.rounds_before("agt_first").precede("abcdef1"));
     }
 
     /// A resumed lead's later attempt is handed IDs of reviewers created after

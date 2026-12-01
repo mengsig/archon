@@ -7,6 +7,11 @@ pub enum Remedy {
     Rewrite,
     /// It takes more than words, such as a review, a commit or waiting.
     Work,
+    /// No required reviewer ran. The lead needs its review step.
+    MissingReview,
+    /// Every fail on record is answered and only whole-change coverage or a
+    /// pass of the final head is missing: one more review settles it.
+    FinalReview,
 }
 
 /// A refused record: what its agent is told, and what answers it.

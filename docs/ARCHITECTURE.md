@@ -2804,21 +2804,41 @@ Fewer fail the run with the reasons. Review rounds count commits with at least
 one blocking fail.
 
 Later rounds converge on what the first reads judged. The whole-change reads
-judge the change's tests once; a re-review, a verdict that answers in
+judge the change's tests once; a later read (a re-review, a verdict that answers in
 `resolved_findings` or `findings[].id` an ID Archon recorded before it (handed
 on by an earlier attempt, or of a reviewer created before this one; never an
-unknown ID or one of its own), that finds a missing or weak test anew marks it `"category": "test-gap"`, and Archon reads it as a follow-up
-whatever its `blocking` mark (`Verdict::read_result`). A re-review fail whose
+unknown ID or one of its own), or any read of a later round as below) that
+finds a missing or weak test anew marks it `"category": "test-gap"`, and Archon reads it as a follow-up
+whatever its `blocking` mark (`Verdict::read_result_settling`). A later fail whose
 only blockers were such gaps reads as a pass with them as follow-ups, so a fix
 round no longer starts another because each reviewer finds one more test to
 ask for. A defect, in the change or in the fix, blocks as before, and so does
-an earlier ID still open or a gap the first whole reads listed. A delta re-review must confirm each blocking ID before
+an earlier ID still open or a gap the first whole reads listed. In a later
+round (a re-review; a read after findings an earlier attempt handed on; a
+reviewer delegated after a fail was read, whatever head it reads; or a read
+after a reviewer created before it failed another head), whether or not it
+answers that fail's IDs, a fail whose
+blockers are all new, none a test gap, and none states a `failure_scenario`
+(the input and the wrong result or crash) is refused as no verdict and
+counts for no round. A later round thus fails only on an open finding or a
+concrete new failure. Each report keeps `seen`, how many children the lead
+had when its task settled by Aether's event order (`created_before_settled`),
+however late Archon reads it, so a reviewer created at or past it was delegated
+after that fail. Only the lead's own children count: Aether lists every
+grandchild after them, so a worker's child never shifts a reviewer's place; parallel reads, delegated before it settled, are one round
+(`PriorRounds`). A backend whose events cannot say counts the children at the
+read. A fail an older archond kept without `seen` falls back to the head. One blocker that stands keeps the whole fail, vague
+blockers with it, so no stated defect is lost. Nothing passes by that
+refusal: the lead must replace the reviewer, and the gate reads the
+replacement as before. A delta re-review must confirm each blocking ID before
 the change ships. An explicit still-open disposition after a resolution
 requires another confirmation. At `REVIEW_ROUND_CAP` (three), the lead stays
 live while it commits fixes for all open blockers. The live-stage sweep checks for a descendant
 commit on the run branch and a `Review-Fix: <id>` trailer for every blocker.
 Once those commits exist, the lead delegates one final review of that exact
-delta. The cap never leaves the lead waiting on a message that does not come.
+delta. Archon can adopt one already-started confirmation and checks its base,
+head, and explicit dispositions against the authorized scope. The cap never
+leaves the lead waiting on a message that does not come.
 Events start the count, but a reviewer's `task.completed` arrives while Aether
 still lists it live and the event after it can be lost, so the sweep counts
 too: each pass for a stage waiting on its lead, and once a minute for every
@@ -2913,6 +2933,12 @@ delta reviewer fails only on a defect in the commits it reads, or an open
 finding left unfixed: a new finding in code a pass already read is
 `"blocking": false`.
 Archon assigns each new finding an ID from its reviewer agent and ordinal.
+An anchored pass may settle an omitted disposition when the reviewed delta
+includes a retained, non-merge commit with that ID's `Review-Fix` trailer
+that changes the recorded finding path. Each reopening needs a later fix.
+Pathless findings and later edits to the fix's paths need explicit reviewer
+dispositions. Standard review's watchdog allows one active reviewer and
+refuses another on a head whose review already holds.
 The stage's `structured.review_rounds` records each review's verdict, model
 and finding count by round, and when each finding was discovered and resolved.
 A same-branch continuation carries forward the open IDs and records whether
@@ -2929,7 +2955,26 @@ with the note read and the lead parked for mail that never came, until the
 item's deadline. A lead that completes first meets the record precheck, which
 refuses the same reviewer. A replayed event resends only the keyed note; a
 stage attempt gets at most `MAX_NOTES` (two) and a resumed one (§6.7) none.
-The note reads nothing as a verdict: the gate judges the record unchanged. When
+The note reads nothing as a verdict: the gate judges the record unchanged.
+
+A reviewer whose tools could not run (a sandbox or mount failure) completes
+with `"verdict": "unable"` and a `reason`, never a fail: it read nothing, so
+`Verdict::read_result` refuses it as no verdict and it counts for no round.
+A reviewer whose task failed (not Aether's cost-budget stop) gave no verdict
+either and is read the same way. Its lead gets a distinct note, recorded
+under `review_unable:<stage run>`: replace that reviewer on one of the other
+reviewer models its contract names (the issuing spawn's `exempt_models`), or
+on the same one when it names no other. Aether does not say which reviewer
+replaces which, so a reviewer delegated after a failure settled (each record
+keeps how many children the lead had then, as reports do) stands for its
+replacement: if it cannot run either, the note asks the lead to `fail_task`
+with `REVIEWER INFRASTRUCTURE:`, and later ones are left to the gate; a
+readable one closes that failure alone, and after a stop closes nothing. A
+parallel reviewer delegated before gets its own replacement. The record holds
+eight failures; each one past it gets the stop note too. An earlier archond's
+record (agents alone) reads as failures any later one replaces. That prefix
+ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a
+sandbox. The run is classed `infrastructure`, never `review`. When
 the same result is the ship record (§8.7), the branch head must hold the
 record's `tree`, the tree delivery later checks: what ships is what was read.
 
@@ -3281,9 +3326,9 @@ what archond stores and delivers; one that names no single object of that
 type is refused, saying so. 40 digits are resolved too, as in a SHA-256
 worktree they abbreviate; elsewhere they stay the full SHA-1 id. The gate checks the record before the
 review: a pass without one fails the run at that stage, so no delivery is
-ever asked for without it. A result without `structured`, or a pass that
-names no reviewer, first gets one repair turn: the stage is entered again
-with the refusal quoted. Every stage run carries a persisted
+ever asked for without it. A result without `structured`, a pass that
+names no reviewer, or a record whose refusal is a `Rewrite` (below) first
+gets one repair turn: the stage is entered again with the refusal quoted. Every stage run carries a persisted
 `record_repair` marker. `open` means a broken record of that attempt gets
 the turn. The repair attempt and each later attempt of its stage are
 `spent`: a broken record of one fails the run without a fix loop, as does
@@ -3308,8 +3353,11 @@ answers it (`Remedy`); a refused reviewer list carries that in the record's
 `review.unverified_rewritable`. The precheck counts only `Rewrite` refusals,
 by stage attempt and branch head in the store's `record_corrections:` key, and
 infers nothing from a refusal's words: past two corrections the
-refusal is final, and settlement fails a completion still at that head with
-it, as it does one whose review claims more than a refused record of that
+precheck refuses that head for good and tells the lead to complete with its
+record rather than fail. Settlement then hands that completion to the gate
+while the attempt's repair turn is open, so a refusal a rewrite answers gets
+the turn; on a spent attempt it fails the completion with the refusal. It
+always fails one whose review claims more than a refused record of that
 head did, or nothing (a `no_change` record) after a refused `fail`. The key is
 dropped with the attempt. Settlement offers no correction of its own: replies
 settled as sent and failed ones never reach the cap, and the repair turn above

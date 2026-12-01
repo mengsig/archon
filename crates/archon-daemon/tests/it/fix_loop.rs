@@ -835,7 +835,11 @@ async fn the_helpers_of_a_kept_agent_are_stopped_and_it_stays() {
 /// no event of it is seen.
 fn fails_unheard(h: &Harness, lead: &AetherAgentId, n: usize) -> AetherAgentId {
     let reviewer = h.backend.delegate(lead, REVIEW_MODEL);
-    let finding = serde_json::json!({"severity": "high", "title": format!("finding {n}")});
+    let finding = serde_json::json!({
+        "severity": "high",
+        "title": format!("finding {n}"),
+        "failure_scenario": format!("input {n} panics"),
+    });
     let verdict = serde_json::json!({"verdict": "fail", "head": format!("{n:07}abcdef"), "findings": [finding]});
     h.backend.complete_delegated(&reviewer, verdict);
     reviewer

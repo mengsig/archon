@@ -26,13 +26,16 @@ const PLAIN_BUDGET: usize = 3_750;
 const REVIEW_BUDGET: usize = 4_150;
 const RECORD_BUDGET: usize = 1_550;
 /// What asking a record holder to submit its result for precheck adds; 275
-/// before it said how many corrections a malformed record gets.
-const RECORD_PRECHECK_BUDGET: usize = 325;
+/// before it said how many corrections a malformed record gets, 325 before it
+/// said finished work completes with a refused record rather than fails.
+const RECORD_PRECHECK_BUDGET: usize = 425;
 /// What holding a review adds: the record, the verdict, summary line and risk
 /// call each reviewer returns, the blocking class and the round cap. 2,200
 /// before it capped the reviewers a lead delegates at those its review names,
-/// 2,300 before the cap's 30-minute end sat beside the delta-reviewer rule.
-const REVIEW_HOLDER_BUDGET: usize = 2_400;
+/// 2,300 before the cap's 30-minute end sat beside the delta-reviewer rule,
+/// 2,400 before later rounds' blockers named a failure and the last pass read the final head,
+/// 2,650 before a reviewer that could not run said `unable` and a later blocker its scenario.
+const REVIEW_HOLDER_BUDGET: usize = 2_850;
 /// What a work stage of a team pipeline adds: committing where the roles fork.
 const RUN_TREE_BUDGET: usize = 550;
 /// What judging the change's risk adds: the rubric, to the record stage and
@@ -50,8 +53,10 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// strict stage's rule named what its `fail` needs to re-run setup, 157,500
 /// before the review holders' reviewer-count rule, 157,800 before record prechecks,
 /// 159,400 before the run-node rule, 162,100 before the cap's 30-minute end sat
-/// beside the delta-reviewer rule, 162,500 before the record correction cap.
-const TOTAL_BUDGET: usize = 162_700;
+/// beside the delta-reviewer rule, 162,500 before the record correction cap, 162,700
+/// before later rounds' blockers named a failure and the last pass read the final head,
+/// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal.
+const TOTAL_BUDGET: usize = 164_500;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {
@@ -198,8 +203,9 @@ fn direct_is_the_cheapest_shipping_pipeline() {
     // 1,600 B before the prompt carried the PR-body attribution rule, 1,700
     // before it said to run the full check in the foreground, 1,800 before it
     // asked for before and after evidence, 2,000 before it named the
-    // re-queue hint for risky work, 2,100 before it deferred to fast checks.
-    assert!(direct.prompt <= 2_150, "prompt is {} B", direct.prompt);
+    // re-queue hint for risky work, 2,100 before it deferred to fast checks,
+    // 2,150 before the confirming review read the whole change when none had.
+    assert!(direct.prompt <= 2_250, "prompt is {} B", direct.prompt);
     let fixed = |pipeline: &str| -> usize {
         let stages = costs.iter().filter(|c| c.pipeline == pipeline);
         stages.map(|c| c.contract + c.delegation + c.prompt).sum()

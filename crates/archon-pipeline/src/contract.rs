@@ -237,7 +237,12 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
         .map(|note| format!(" Archon narrowed them: {note}."))
         .unwrap_or_default();
     if policy.workers.is_empty() {
-        assert!(narrowed.note.is_some(), "a lead left alone is told why");
+        // A plan that forbade workers narrowed nothing, so no note says why.
+        if narrowed.note.is_none() {
+            return "- Workers (every child but a reviewer): no workers: you work alone; \
+                    delegate only the reviewers this contract asks for.\n"
+                .to_owned();
+        }
         return format!(
             "- Workers (every child but a reviewer): none. Do the work yourself and \
              delegate only the reviewers you owe.{why}\n"
@@ -991,10 +996,10 @@ starts the diff read:\n\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
 ```\n\n\
 Use `\"fail\"` with findings for failures. The `verdict` is exactly `\"pass\"` or \
-`\"fail\"`; a fail always fails, so a review with only follow-ups passes. A reviewer \
-that cannot set `structured` \
-makes that JSON its whole last message: no `complete_task` or YAML, nothing \
-before or after it.\n\n\
+`\"fail\"`, or `\"unable\"` with a `reason` when the reviewer's tools could not run (never \
+a fail): it counts for no round. A pass lists only follow-ups. Ask each reviewer to check its verdict with \
+`mcp__archon__submit_verdict` if available before completing. If it cannot set `structured`, \
+its last message is the JSON alone.\n\n\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
 tests for changed behaviour, and broken documented behaviour, as the brief narrows or \
 extends them. Tell reviewers so, and to mark every finding `\"blocking\": true` or \
@@ -1016,10 +1021,14 @@ Replace any cancelled reader with a whole-change read. Commit fixes with a \
 fix and read only the delta from the last reviewed head, including after a pass. Amend \
 or rebase needs whole-change reads. List all open findings and their IDs \
 (`reviewer-agent:1-based position in findings`) in the prompt. \
-Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward. \
+Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward \
+unless a pass covered the committed fix. \
 Tell every delta reviewer to fail only on a defect in its commits or an open finding \
-unfixed: a new finding in code a pass already read is `\"blocking\": false`. At 3 failed \
-rounds, commit all fixes, then wait for Archon to request one final confirmation, or end \
+unfixed: a new finding in code a pass already read is `\"blocking\": false`. Later \
+rounds judge the fixes and delta; a new blocker states `failure_scenario` (the input and \
+the wrong result or crash), else Archon refuses it. The last \
+pass is of the final head; if no reviewer named read the whole change, it reads the \
+whole change from the merge base. At 3 failed rounds, commit all fixes, then wait for Archon to request one final confirmation, or end \
 the stage after 30 minutes with no new commit or running child. If you cannot commit \
 every fix, fail.\n";
 
@@ -1362,8 +1371,9 @@ pub const RECORD_CORRECTIONS: u32 = 2;
 const SUBMIT_RECORDS_RULE: &str = "\
 \n## Record precheck\n\n\
 - Before you finish, call `mcp__archon__submit_verdict` with the `summary` and `structured` \
-you will finish with (skip it if you have no such tool). Fix and resubmit any refused record \
-(a malformed one gets 2 corrections per head). Archon checks the final result again at settlement.\n";
+you will finish with (skip it if you have no such tool). Run any missing review before \
+resubmitting. Malformed records get 2 corrections per head. Archon checks again at settlement. \
+Never fail finished work over a refused record: complete with it, and the gate gives one repair turn.\n";
 
 /// Where a strict stage's own `fail` leads, which its `on_fail` decides.
 fn strict_fail_route(stage: &StageSpec) -> String {
@@ -1403,6 +1413,22 @@ installed on this machine, or the user's homes.\n";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lead_the_plan_forbids_workers_is_told_to_work_alone() {
+        use archon_core::delegation::{Narrowed, WorkerPolicy};
+        let text = super::worker_rule(&Narrowed {
+            policy: WorkerPolicy::alone(),
+            note: None,
+        });
+        assert!(
+            text.contains(
+                "no workers: you work alone; delegate only the reviewers this contract asks for"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("Archon narrowed"), "{text}");
+    }
 
     fn stage(kind: StageKind, gate: Gate, fan_out: u32) -> StageSpec {
         StageSpec {
@@ -2644,10 +2670,10 @@ mod tests {
             "never prose alone",
             "{\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\"",
             "Use `\"fail\"` with findings for failures",
-            "The `verdict` is exactly `\"pass\"` or `\"fail\"`; a fail always fails",
-            "so a review with only follow-ups passes",
-            "A reviewer that cannot set `structured` makes that JSON its whole last message",
-            "no `complete_task` or YAML, nothing before or after it",
+            "The `verdict` is exactly `\"pass\"` or `\"fail\"`",
+            "A pass lists only follow-ups",
+            "check its verdict with `mcp__archon__submit_verdict`",
+            "its last message is the JSON alone",
             "Each agent named must be a different one you delegated to yourself",
             "must have passed the branch head itself",
             "Name every reviewer of yours that coverage rests on, earlier whole-change reads included",

@@ -269,3 +269,49 @@ async fn a_child_gone_before_it_is_read_is_sent_nothing() {
     assert!(notes_to(&h, &child).is_empty());
     assert!(notes_to(&h, &lead).is_empty(), "a gone child is no warning");
 }
+
+#[tokio::test]
+async fn a_child_created_before_its_stage_is_bound_is_briefed_once_it_runs() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    h.backend.lose_next_reply();
+    let item = h.enqueue("early child").await;
+    h.dispatch().await;
+    assert_eq!(h.backend.created(), 1, "the lead exists, its reply lost");
+    assert!(h.running().await.is_empty(), "the stage is not bound yet");
+    // As Aether names its first agent; its parent is the run's node.
+    let lead = AetherAgentId::parse(&format!("agt_{:04}", 1)).expect("agent id");
+    let node = h.backend.requests()[0].parent.clone().expect("a run node");
+    handle(&h, &created(&node, &lead, 60)).await;
+    let reviewer = h
+        .backend
+        .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
+    hold_children(
+        &aether,
+        Held::from([(reviewer.to_string(), ("reviewer", String::new()))]),
+    );
+    handle(&h, &created(&lead, &reviewer, 61)).await;
+    assert!(
+        notes_to(&h, &reviewer).is_empty(),
+        "no stage to brief from yet"
+    );
+
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    assert_eq!(
+        stage.aether_agent.as_ref(),
+        Some(&lead),
+        "the reply is recorded"
+    );
+    let [note] = notes_to(&h, &reviewer)
+        .try_into()
+        .expect("briefed as the stage runs");
+    assert!(
+        note.contains(&format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}", item.brief)),
+        "{note}"
+    );
+    assert!(note.contains(REVIEWER_ORDER), "{note}");
+    // A replay of its creation sends nothing more.
+    handle(&h, &created(&lead, &reviewer, 61)).await;
+    assert_eq!(notes_to(&h, &reviewer).len(), 1);
+}

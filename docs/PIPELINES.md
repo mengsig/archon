@@ -369,7 +369,9 @@ worktree, which holds it whole. A child with role `reviewer` is also told to
 check each stated requirement against the change; children read the documents
 the brief names themselves. Archon records, per stage run, each child the note
 reached and sends a recorded child nothing more; it never reads a child's
-instructions to guess whether it holds the brief. A note Aether refuses is
+instructions to guess whether it holds the brief. A child created before
+Archon records its stage's spawn reply is noted as pending and briefed once
+the stage runs. A note Aether refuses is
 skipped only for a child Aether reports ended or no longer knows; for any other,
 the stage's lead is warned to pass the request on itself (the operator, when the
 lead refuses that too). Each work stage's contract puts

@@ -12,15 +12,17 @@ use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, StageRunId};
 use archon_core::notify::NotificationKind;
 use archon_core::queue::QueueItem;
-use archon_core::run::StageRun;
+use archon_core::run::{StageRun, StageState};
 use archon_pipeline::child_brief;
+use archon_queue::Store;
 use serde_json::Value;
 
-use super::{late_child, resume, review};
+use super::{resume, review};
 use crate::context::DaemonContext;
 use crate::feed;
 
-/// `kv` prefix of the children of run `run` the request reached.
+/// `kv` prefix of run `run`'s records: the children its request reached, and
+/// those seen before their stage was bound to its lead.
 pub(super) fn delivered_prefix(run: &PipelineRunId) -> String {
     format!("child_brief/{run}/")
 }
@@ -29,18 +31,121 @@ fn delivered_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId)
     format!("{}{stage}/{child}", delivered_prefix(run))
 }
 
+fn pending_prefix(run: &PipelineRunId, lead: &AetherAgentId) -> String {
+    format!("{}pending/{lead}/", delivered_prefix(run))
+}
+
 /// Send `child`, just delegated by `parent`, its item's request, once per
-/// stage run. `Err` only while Aether does not answer or the store fails, so
-/// the event is handled again.
+/// stage run; a child created before its stage is bound to its lead is sent it
+/// once the stage runs. `Err` only while Aether does not answer or the store
+/// fails, so the event is handled again.
 pub(crate) async fn brief_new_child(
     ctx: &DaemonContext,
     child: &AetherAgentId,
     parent: &AetherAgentId,
 ) -> Result<(), ArchonError> {
     assert_ne!(child, parent, "an agent is not its own parent");
-    let Some(stage) = late_child::running_stage_of(ctx, parent).await? else {
+    let depth = ctx.config.limits.max_delegation_depth;
+    let placed = place(&mut *ctx.store.lock().await, child, parent, depth)?;
+    let Some(stage) = placed else {
         return Ok(());
     };
+    deliver(ctx, child, &stage).await?;
+    // Children deferred earlier whose delivery at the stage's start failed.
+    brief_deferred(ctx, &stage).await
+}
+
+/// The running stage `parent`'s new `child` is beneath, by the delegations
+/// Archon recorded. `None` outside every stage, or with the child deferred: it
+/// is recorded under the store lock the stage's binding takes, so either the
+/// child sees the stage running or the binding sees the child.
+fn place(
+    store: &mut Store,
+    child: &AetherAgentId,
+    parent: &AetherAgentId,
+    max_depth: u32,
+) -> Result<Option<StageRun>, ArchonError> {
+    let mut at = parent.clone();
+    // One hop per delegation level, and one more for a corrupted cycle.
+    for _ in 0..=max_depth {
+        if let Some(stage) = store.stage_run_by_agent(&at)? {
+            assert_eq!(stage.aether_agent.as_ref(), Some(&at), "the stage's lead");
+            if stage.state == StageState::Running {
+                return Ok(Some(stage));
+            }
+            return defer(store, &stage.run, &at, child);
+        }
+        let Some(up) = store.delegated_parent(&at)? else {
+            // A stage agent Aether created before Archon recorded its spawn reply.
+            return match store.agent_run(&at)? {
+                Some(run) => defer(store, &run, &at, child),
+                None => Ok(None),
+            };
+        };
+        at = up;
+    }
+    tracing::warn!(%parent, "no stage lead found within the delegation depth");
+    Ok(None)
+}
+
+fn defer(
+    store: &mut Store,
+    run: &PipelineRunId,
+    lead: &AetherAgentId,
+    child: &AetherAgentId,
+) -> Result<Option<StageRun>, ArchonError> {
+    assert_ne!(lead, child, "a child is not its lead");
+    let key = format!("{}{child}", pending_prefix(run, lead));
+    store.kv_set(&key, &archon_core::now().to_string())?;
+    tracing::info!(%child, %lead, "child created before its stage runs; briefed once it does");
+    Ok(None)
+}
+
+/// Brief every child deferred beneath `stage`'s lead, now that it runs. A
+/// failure keeps them deferred: the next child created beneath it retries.
+pub(crate) async fn brief_early_children(ctx: &DaemonContext, stage: &StageRunId) {
+    let stage = match ctx.store.lock().await.stage_run(stage) {
+        Ok(stage) => stage,
+        Err(error) => {
+            tracing::warn!(%stage, %error, "stage not read; its early children wait");
+            return;
+        }
+    };
+    if let Err(error) = brief_deferred(ctx, &stage).await {
+        tracing::warn!(stage = %stage.id, %error, "early children not briefed yet; retried at the next child");
+    }
+}
+
+async fn brief_deferred(ctx: &DaemonContext, stage: &StageRun) -> Result<(), ArchonError> {
+    let Some(lead) = stage.aether_agent.as_ref() else {
+        return Ok(());
+    };
+    if stage.state != StageState::Running {
+        return Ok(());
+    }
+    let prefix = pending_prefix(&stage.run, lead);
+    let deferred = ctx.store.lock().await.kv_prefix(&prefix)?;
+    for (key, _) in deferred {
+        let raw = key.strip_prefix(&prefix).expect("a key under its prefix");
+        let child = AetherAgentId::parse(raw)
+            .map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
+        deliver(ctx, &child, stage).await?;
+        ctx.store.lock().await.kv_delete(&key)?;
+    }
+    Ok(())
+}
+
+/// Send `child` of the running `stage` its item's request unless it was sent.
+async fn deliver(
+    ctx: &DaemonContext,
+    child: &AetherAgentId,
+    stage: &StageRun,
+) -> Result<(), ArchonError> {
+    assert_eq!(
+        stage.state,
+        StageState::Running,
+        "only a running stage briefs"
+    );
     assert_ne!(
         stage.aether_agent.as_ref(),
         Some(child),
@@ -63,20 +168,18 @@ pub(crate) async fn brief_new_child(
         return Ok(());
     };
     let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
-    let whole = whole_request_at(ctx, &stage, &item, &workspace).await?;
+    let whole = whole_request_at(ctx, stage, &item, &workspace).await?;
     let note = child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole);
     let note_key = format!("child-brief:{}:{child}", stage.id);
     match ctx.backend.send_note(child, &note, &note_key).await {
         Ok(()) => {
-            ctx.store
-                .lock()
-                .await
-                .kv_set(&key, &archon_core::now().to_string())?;
+            let now = archon_core::now().to_string();
+            ctx.store.lock().await.kv_set(&key, &now)?;
             tracing::info!(%child, item = %item.id, reviewer, "child sent its item's request");
             Ok(())
         }
         Err(error) if resume::unanswered(&error) || error.is_store() => Err(error),
-        Err(refusal) => refused(ctx, child, (&item, &stage), &refusal).await,
+        Err(refusal) => refused(ctx, child, (&item, stage), &refusal).await,
     }
 }
 

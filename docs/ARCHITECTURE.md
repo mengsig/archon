@@ -2833,7 +2833,10 @@ failing test, data loss or security hole), `evidence` (a test name, command
 output or code line). A fail listing a blocker with neither is refused as
 malformed, at the reviewer's `submit_verdict` and at the gate, and counts for
 no round, so a reviewer's own opinion of the expected behaviour never starts
-a fix (`uncited_blocker` in `review.rs`). Each report keeps `seen`, how many children the lead
+a fix (`uncited_blocker` in `review.rs`). A finding's recorded description
+ends with what it cites (`(citation: …)` or `(evidence: …)`), so every list
+of open findings Archon hands a lead, live, resumed or for a capped
+confirmation, carries the cited text. Each report keeps `seen`, how many children the lead
 had when its task settled by Aether's event order (`created_before_settled`),
 however late Archon reads it, so a reviewer created at or past it was delegated
 after that fail. Only the lead's own children count: Aether lists every

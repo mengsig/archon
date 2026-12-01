@@ -22,8 +22,9 @@ const POLICY: &str = "any model the policy allows";
 /// grew 100 B when the contract said the Aether parent never replies.
 const PLAIN_BUDGET: usize = 3_750;
 /// 3,550 before the verdict section asked for each finding's `blocking` mark,
-/// 3,800 before it asked for `submit_verdict` ahead of `complete_task`.
-const REVIEW_BUDGET: usize = 4_150;
+/// 3,800 before it asked for `submit_verdict` ahead of `complete_task`, 4,150 before
+/// blocking findings gave a `citation` or `evidence`.
+const REVIEW_BUDGET: usize = 4_300;
 const RECORD_BUDGET: usize = 1_550;
 /// What asking a record holder to submit its result for precheck adds; 275
 /// before it said how many corrections a malformed record gets, 325 before it
@@ -58,7 +59,7 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// before later rounds' blockers named a failure and the last pass read the final head,
 /// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal,
 /// 164,500 before cited blockers and disputed findings.
-const TOTAL_BUDGET: usize = 164_900;
+const TOTAL_BUDGET: usize = 166_400;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {

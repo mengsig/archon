@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::common::delivery::{change, record};
 use crate::common::{Harness, git};
 use crate::executor::adaptive_item;
-use crate::review_rounds::{fail, handle, reporter};
+use crate::review_rounds::{fail, findings_notes, handle, reporter};
 
 /// The failed head, the reviewer that failed it, its two blocker IDs and the
 /// ship record of the commit that fixes both.
@@ -372,6 +372,9 @@ async fn a_disputed_blocker_the_next_reviewer_upholds_keeps_the_change_from_ship
     let lead = h.running().await.remove(0);
     let workspace = h.run(&item.id).await.workspace;
     let (failed_head, id, first, shipped) = failed_then_disputed(&h, &lead, &workspace).await;
+    let cited = "citation: the request: \"answer 404 for an unknown id\"";
+    let notes = findings_notes(&h);
+    assert!(notes.iter().any(|note| note.contains(cited)), "{notes:?}");
     let upheld = json!({"verdict": "fail", "base": failed_head, "head": shipped["commit"],
         "findings": [{"id": id, "title": "unknown ids should answer 404", "blocking": true,
             "citation": "docs/api.md:12: \"an unknown id answers 404\""}]});

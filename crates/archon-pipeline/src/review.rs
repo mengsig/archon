@@ -120,8 +120,14 @@ impl ReviewFinding {
     }
 
     fn from_value(value: &Value) -> Self {
+        let described = describe(value).unwrap_or_else(|| one_line(&value.to_string()));
+        // The text it rests on travels with it, so every handoff carries what it cites.
+        let description = match grounds(value) {
+            Some(grounds) => format!("{described} ({grounds})"),
+            None => described,
+        };
         Self {
-            description: describe(value).unwrap_or_else(|| one_line(&value.to_string())),
+            description,
             blocking: !Said::is_advisory(value),
             id: value.get("id").and_then(finding_id).map(str::to_owned),
             path: value
@@ -634,17 +640,41 @@ fn uncited_blocker(data: &Value) -> Option<String> {
     Some(described)
 }
 
-/// Whether a [`CITATION`] or [`EVIDENCE`] field holds text: a non-empty string, or an
-/// object whose `quote` or `text` is one, the path beside it.
+/// Whether a [`CITATION`] or [`EVIDENCE`] field holds text.
 fn grounded(value: Option<&Value>) -> bool {
-    let text = match value {
-        Some(Value::String(text)) => Some(text.as_str()),
-        Some(Value::Object(fields)) => ["quote", "text"]
-            .into_iter()
-            .find_map(|key| fields.get(key).and_then(Value::as_str)),
-        _ => None,
+    grounding(value).is_some()
+}
+
+/// What `finding` rests on as one line, `citation: …` or `evidence: …`; `None` for neither.
+fn grounds(finding: &Value) -> Option<String> {
+    let (key, text) = [CITATION, EVIDENCE]
+        .into_iter()
+        .find_map(|key| Some((key, grounding(finding.get(key))?)))?;
+    assert!(!text.is_empty(), "only text grounds a finding");
+    let line = format!("{key}: {text}");
+    assert!(!line.contains('\n'), "a description stays one line");
+    Some(line)
+}
+
+/// The text of a [`CITATION`] or [`EVIDENCE`] field: a non-empty string, or an object
+/// whose `quote` or `text` is one, after its `path` when it gives one.
+fn grounding(value: Option<&Value>) -> Option<String> {
+    let (text, path) = match value? {
+        Value::String(text) => (text.as_str(), None),
+        Value::Object(fields) => {
+            let text = ["quote", "text"]
+                .into_iter()
+                .find_map(|key| fields.get(key).and_then(Value::as_str))?;
+            (text, fields.get("path").and_then(Value::as_str))
+        }
+        _ => return None,
     };
-    text.is_some_and(|text| !text.trim().is_empty())
+    let text = one_line(text);
+    if text.is_empty() {
+        return None;
+    }
+    let path = path.map(one_line).filter(|path| !path.is_empty());
+    Some(path.map_or_else(|| text.clone(), |path| format!("{path}: {text}")))
 }
 
 /// Whether `finding` states a concrete [`FAILURE_SCENARIO`].
@@ -1969,7 +1999,10 @@ mod tests {
         });
         let read = Verdict::read_result("", Some(&data), &earlier()).unwrap();
         assert!(!read.pass, "a defect blocks");
-        assert_eq!(read.blocking_findings, ["Lock released twice"]);
+        assert_eq!(
+            read.blocking_findings,
+            ["Lock released twice (evidence: a failing test)"]
+        );
 
         let open = json!({"title": "Still untested", "blocking": true, "category": "test-gap", "id": "agt_prior:1", "evidence": "a failing test"});
         let data = json!({"verdict": "fail", "head": HEAD, "findings": [open]});
@@ -2027,9 +2060,15 @@ mod tests {
                 "citation": {"quote": "unknown ids answer 404", "path": "docs/api.md:12"}}),
             json!({"title": "Empty input panics", "blocking": true, "evidence": "test parse_empty: index out of bounds"}),
         ];
-        for finding in cited {
+        let carried = [
+            "Should return 404 (citation: \"unknown ids answer 404\")",
+            "Should return 404 (citation: docs/api.md:12: unknown ids answer 404)",
+            "Empty input panics (evidence: test parse_empty: index out of bounds)",
+        ];
+        for (finding, line) in cited.into_iter().zip(carried) {
             let read = first_read("", Some(&fail(finding.clone()))).unwrap();
             assert_eq!((read.pass, read.blocking), (false, Some(1)), "{finding}");
+            assert_eq!(read.blocking_findings, [line], "its handoff line cites it");
         }
         let follow_up = json!({"title": "Rename it", "blocking": false});
         let read = first_read("", Some(&fail(follow_up))).unwrap();
@@ -2241,7 +2280,13 @@ mod tests {
         let read = first_read("", Some(&data)).unwrap();
         assert!(!read.pass);
         assert_eq!(read.blocking, Some(2));
-        assert_eq!(read.blocking_findings, ["Drops the tail", "Unmarked"]);
+        assert_eq!(
+            read.blocking_findings,
+            [
+                "Drops the tail (evidence: a failing test)",
+                "Unmarked (evidence: a failing test)"
+            ]
+        );
 
         let empty = json!({"verdict": "fail", "head": HEAD, "findings": []});
         assert!(!first_read("", Some(&empty)).unwrap().pass);

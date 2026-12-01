@@ -89,7 +89,7 @@ pub fn reviewer_order_note(item: &str) -> String {
 fn documents_section(brief: &str, whole: &str) -> String {
     let named = named_documents(brief);
     if named.is_empty() {
-        return "The request names no documents.\n".to_owned();
+        return "Archon found no document paths or links in the request.\n".to_owned();
     }
     let mut listed = Vec::new();
     let mut bytes = 0;
@@ -115,7 +115,7 @@ fn documents_section(brief: &str, whole: &str) -> String {
 }
 
 /// The files and links `brief` names, in order, once each: a URL, a path with a
-/// document's extension, a well-known file name, or a path in a code span.
+/// document's extension, a well-known or upper-case file name, or a code span's path.
 pub fn named_documents(brief: &str) -> Vec<&str> {
     let mut found: Vec<&str> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
@@ -127,16 +127,12 @@ pub fn named_documents(brief: &str) -> Vec<&str> {
         }
     };
     let separators = |c: char| c.is_whitespace() || "()[]<>\"',|".contains(c);
-    // Between backticks are the odd segments: code spans, whole paths in them.
+    // Between backticks are the odd segments: code spans, whose paths need no extension.
     for (at, segment) in brief.split('`').enumerate() {
         let code = at % 2 == 1 && !segment.contains(char::is_whitespace);
-        if code {
-            consider(segment, true);
-            continue;
-        }
         segment
             .split(separators)
-            .for_each(|token| consider(token, false));
+            .for_each(|token| consider(token, code));
     }
     debug_assert_eq!(found.len(), seen.len(), "each document once");
     assert!(found.iter().all(|d| !d.is_empty()));
@@ -144,7 +140,7 @@ pub fn named_documents(brief: &str) -> Vec<&str> {
 }
 
 /// `token` as a document: trimmed of punctuation and of a `:line` suffix. A
-/// `code` span's path needs no extension: prose like "and/or" is not one.
+/// `code` span's path needs no extension; in prose, "and/or" is not one.
 fn as_document(token: &str, code: bool) -> Option<&str> {
     let token = token
         .trim_start_matches('*')
@@ -165,10 +161,24 @@ fn as_document(token: &str, code: bool) -> Option<&str> {
             !stem.is_empty()
                 && DOCUMENT_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
         }
-        None => EXTENSIONLESS_DOCUMENTS.contains(&name),
+        None => EXTENSIONLESS_DOCUMENTS.contains(&name) || is_upper_case_document(path, name),
     };
     let code_path = code && path.contains('/') && path.chars().all(is_path_char);
     (documented || code_path).then_some(path)
+}
+
+/// A path like `docs/SPEC`: an upper-case file name, as documents are named,
+/// in a directory with a lower-case name, unlike "TCP/IP".
+fn is_upper_case_document(path: &str, name: &str) -> bool {
+    debug_assert!(path.ends_with(name), "the name ends its path");
+    let Some(directory) = path.strip_suffix(name).and_then(|d| d.strip_suffix('/')) else {
+        return false;
+    };
+    let upper = name.chars().filter(char::is_ascii_uppercase).count() >= 2
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || "_-".contains(c));
+    upper && directory.chars().any(|c| c.is_ascii_lowercase()) && path.chars().all(is_path_char)
 }
 
 fn is_path_char(c: char) -> bool {
@@ -251,7 +261,7 @@ mod tests {
     fn a_reviewer_is_told_to_check_every_requirement() {
         let note = child_brief_note("qi_1", "Ship the thing.", true);
         assert!(note.contains(REVIEWER_ORDER), "{note}");
-        assert!(note.contains("The request names no documents."), "{note}");
+        assert!(note.contains("found no document paths or links"), "{note}");
         let alone = reviewer_order_note("qi_1");
         assert!(holds_reviewer_order(&alone) && !alone.contains(BRIEF_BEGIN));
     }
@@ -326,6 +336,37 @@ mod tests {
                 "Makefile",
                 "Dockerfile",
             ]
+        );
+    }
+
+    #[test]
+    fn prose_paths_without_an_extension_and_listed_code_spans_are_documents() {
+        let brief = "Read docs/SPEC and design/API-V2, then `docs/a.md,docs/b.md` and \
+            `src/bin/tool`. Not TCP/IP, input/output, SPEC or `make lint`.";
+        assert_eq!(
+            named_documents(brief),
+            [
+                "docs/SPEC",
+                "design/API-V2",
+                "docs/a.md",
+                "docs/b.md",
+                "src/bin/tool"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_document_named_past_the_cut_is_still_listed() {
+        let brief = format!("{} Read docs/LATE.", "a ".repeat(CHILD_BRIEF_LIMIT));
+        let note = child_brief_note("qi_late", &brief, false);
+        assert!(
+            !block_of(&note).contains("docs/LATE"),
+            "it lies past the cut"
+        );
+        assert!(
+            note.contains("- `docs/LATE`"),
+            "{}",
+            &note[note.len() - 400..]
         );
     }
 

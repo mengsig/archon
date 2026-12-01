@@ -2055,6 +2055,20 @@ A steer for a resumed attempt patches and messages the agent but does not
 interrupt it, since the attempt settles on its turn's last word; the
 attempt then settles on the turn that took the steer's message.
 
+**An early end.** The lead of a stage that owes the ship record and is not
+kept (`SpawnPlan::outlives_task`) is created `long_lived` too, only so that
+an early end can be resumed. A completion with no structured result, or
+one whose result holds neither `commit` nor `no_change` or sets
+`"unfinished": true`, and states no failure, is an early end. The attempt is
+recorded `failed` under `run::EARLY_END`, and a run of the same attempt
+takes the agent over, told to finish (`premature::continuation_note`). This
+spends no retry and stops nothing the lead delegated, so its reviewers'
+reads still count. The slot gets this once: a second early end, or one the
+lead cannot be told of, settles as sent and takes the record repair with a
+fresh agent. Any other end of such a lead ends its agent with its attempt.
+A long-lived lead that ends in prose without completing its task leaves the
+task open, so the stall watchdog or its deadline catches it instead.
+
 ## 7. Scheduling, caps and budgets
 
 ### 7.1 Capacity unit

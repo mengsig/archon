@@ -903,7 +903,10 @@ pub(super) fn after_settle(store: &Store, settled: &StageRun) -> Result<Option<K
         !woken || settled.aether_task.is_none(),
         "a woken agent took its attempt without a task"
     );
-    assert!(!(kept && outlives), "a kept agent is resumed by its slot already");
+    assert!(
+        !(kept && outlives),
+        "a kept agent is resumed by its slot already"
+    );
     Ok(match (kept, &settled.state) {
         (true, StageState::Completed) => Some(Kept::Park(agent)),
         (true, _) => Some(Kept::End(agent)),

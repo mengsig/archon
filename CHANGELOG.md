@@ -66,6 +66,15 @@
 
 ### Fixed
 
+- A lead that ends its task without its stage result, or with one that says
+  the work is unfinished, is resumed once in the same agent before any cold
+  retry. Its worktree, history and reviewers stand, and no retry is spent. A
+  second early end gets the record repair with a fresh agent, as before. A
+  passing review that an earlier attempt of the run left on record now counts
+  while the branch still holds its head. A lead that ships that head unchanged
+  needs no new review, and one that commits past it owes only a delta review
+  of the new commits. Before, the next attempt started cold and reviewed the
+  whole change again.
 - A clarification's fallback now reaches its lead when nobody answers. A lead
   kept for a later attempt of its slot never got the timeout's fallback, since
   delivery looked for the attempt that asked, and one fallback Archon could not

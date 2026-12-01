@@ -39,6 +39,10 @@ struct OwedStop {
     /// delegated is stopped from its children down, not through it.
     #[serde(default)]
     keep: bool,
+    /// Its agent outlived its task only for a warm resume (`StoredSpawn::outlives_task`):
+    /// Aether keeps it live, so no turn end is waited for before the cancel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    outlives: bool,
 }
 
 /// What asking Aether for the cancel came to.
@@ -68,11 +72,10 @@ pub(super) fn owe(store: &mut Store, settled: &StageRun, woken: bool) -> Result<
     let Some(agent) = &settled.aether_agent else {
         return Ok(false);
     };
-    let (leaf, kept) = match load_spawn(store, &settled.id) {
-        // Aether keeps one that outlives its task alive too: its own end is `resume::after_settle`'s.
-        Ok(spawn) => (spawn.request.leaf, spawn.request.keep),
+    let (leaf, kept, outlives) = match load_spawn(store, &settled.id) {
+        Ok(spawn) => (spawn.request.leaf, spawn.keeps_agent(), spawn.outlives_task),
         // Without its request, nothing says it could not delegate.
-        Err(ArchonError::NotFound(_)) => (false, false),
+        Err(ArchonError::NotFound(_)) => (false, false, false),
         Err(error) => return Err(error),
     };
     if leaf {
@@ -90,6 +93,7 @@ pub(super) fn owe(store: &mut Store, settled: &StageRun, woken: bool) -> Result<
         cancelled_at: None,
         reported: false,
         keep: woken || (kept && settled.state == StageState::Completed),
+        outlives,
     };
     store.kv_set(&stop_key(&settled.id), &serde_json::to_string(&owed)?)?;
     Ok(true)
@@ -167,7 +171,7 @@ async fn request_cancel(
         "an accepted cancel is not repeated"
     );
     // A kept agent's turn never ends it, and it is not the one cancelled.
-    if !owed.keep && turn_still_ending(ctx, &owed, now).await? {
+    if !owed.keep && !owed.outlives && turn_still_ending(ctx, &owed, now).await? {
         return Ok(Requested::Later);
     }
     let cancelled = match owed.keep {

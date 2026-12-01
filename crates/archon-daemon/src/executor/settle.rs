@@ -1247,7 +1247,10 @@ async fn replace(
     // A deadline wake goes on in the stopped agent, on the model it runs: nothing
     // is chosen here, and issuing it waits for a catalog that lists that model.
     let mut store = if retry.extension.is_some() || retry.premature {
-        assert!(retry.wake.is_some(), "only a wake is extended or resumed warm");
+        assert!(
+            retry.wake.is_some(),
+            "only a wake is extended or resumed warm"
+        );
         // The plan's choice may since have moved, or never been the agent's.
         assert!(
             failed.aether_agent.is_some(),

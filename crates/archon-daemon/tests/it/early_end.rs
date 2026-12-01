@@ -46,9 +46,7 @@ async fn reviewed_then_ended(h: &Harness) -> (StageRun, Vec<AetherAgentId>, Valu
 /// The resumed lead's agent ends its turn with `outcome`.
 async fn resumed_ends(h: &Harness, agent: &AetherAgentId, outcome: StageOutcome) {
     h.backend.answer(agent, outcome);
-    executor::turn_ended(&h.ctx, agent)
-        .await
-        .expect("turn end");
+    executor::turn_ended(&h.ctx, agent).await.expect("turn end");
     h.dispatch().await;
 }
 
@@ -87,11 +85,17 @@ async fn an_early_end_resumes_the_same_lead_once_not_a_cold_retry() {
     let item = strict_item(&h).await;
     let (first, reviewers, _) = reviewed_then_ended(&h).await;
     let agent = lead_agent(&first);
-    assert!(h.backend.requests()[0].keep, "a ship-record lead outlives its task");
+    assert!(
+        h.backend.requests()[0].keep,
+        "a ship-record lead outlives its task"
+    );
 
     let resumed = h.running().await.remove(0);
     assert_eq!(h.backend.requests().len(), 1, "no fresh agent");
-    assert!(h.backend.woken().is_empty(), "a parked lead is told, not woken");
+    assert!(
+        h.backend.woken().is_empty(),
+        "a parked lead is told, not woken"
+    );
     assert_ne!(resumed.id, first.id);
     assert_eq!(
         (resumed.attempt, resumed.aether_agent.as_ref()),
@@ -175,7 +179,13 @@ async fn a_changed_head_ships_on_a_delta_review_of_the_new_commits() {
     let item = strict_item(&h).await;
     let (cold, reviewers, head) = cold_after_two_early_ends(&h).await;
     let delta = h.backend.delegate(&lead_agent(&cold), REVIEW_MODEL);
-    let built = shipped_by(&h, &cold, "one more fix", pass_by(std::slice::from_ref(&delta))).await;
+    let built = shipped_by(
+        &h,
+        &cold,
+        "one more fix",
+        pass_by(std::slice::from_ref(&delta)),
+    )
+    .await;
     let mut verdict = verdict_on(&built, "pass");
     verdict["base"] = head;
     h.backend.complete_delegated(&delta, verdict);
@@ -186,7 +196,11 @@ async fn a_changed_head_ships_on_a_delta_review_of_the_new_commits() {
     let stored = h.ctx.store.lock().await.stage_run(&cold.id).unwrap();
     let found = recorded_reviewers(stored.structured.as_ref().unwrap());
     let all: Vec<AetherAgentId> = reviewers.iter().cloned().chain([delta]).collect();
-    assert_eq!(found, sorted(&all), "the whole reads on record and the delta");
+    assert_eq!(
+        found,
+        sorted(&all),
+        "the whole reads on record and the delta"
+    );
 }
 
 /// The cold lead commits past the reviewed head and names no new reviewer:

@@ -1175,7 +1175,6 @@ impl StageState {
     }
 }
 
-
 /// How the error of an attempt whose lead ended its task without its stage
 /// result starts: the slot's warm resume finds it by this.
 pub const EARLY_END: &str = "The lead ended its task without its stage result";

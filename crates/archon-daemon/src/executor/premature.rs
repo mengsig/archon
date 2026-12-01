@@ -54,7 +54,10 @@ pub(super) fn failure(summary: &str) -> String {
         true => format!("{ENDED}."),
         false => format!("{ENDED}. It said: {said}"),
     };
-    assert!(error.starts_with(ENDED), "a retry finds an early end by its error");
+    assert!(
+        error.starts_with(ENDED),
+        "a retry finds an early end by its error"
+    );
     error
 }
 
@@ -62,7 +65,10 @@ pub(super) fn failure(summary: &str) -> String {
 pub(super) fn resume_of(failed: &StageRun) -> Option<KeptAgent> {
     let agent = failed.aether_agent.clone()?;
     assert!(failed.ended_early(), "only an early end is resumed warm");
-    assert!(!failed.infrastructure_failure, "an early end is the lead's own");
+    assert!(
+        !failed.infrastructure_failure,
+        "an early end is the lead's own"
+    );
     Some(KeptAgent {
         agent,
         message: continuation_note(),
@@ -82,7 +88,10 @@ fn continuation_note() -> String {
                 `complete_task`. If you cannot finish, start the message with `FAILED:` and say \
                 why."
         .to_owned();
-    assert!(note.contains("`json` block"), "the note asks for the record");
+    assert!(
+        note.contains("`json` block"),
+        "the note asks for the record"
+    );
     note
 }
 
@@ -94,7 +103,10 @@ mod tests {
     #[test]
     fn a_result_without_a_stage_record_or_saying_unfinished_ended_early() {
         assert!(ended_early("I reviewed the change.", None));
-        assert!(ended_early("done", Some(&json!({"review": {"verdict": "pass"}}))));
+        assert!(ended_early(
+            "done",
+            Some(&json!({"review": {"verdict": "pass"}}))
+        ));
         assert!(ended_early("done", Some(&json!("not an object"))));
         let unfinished = json!({"commit": "a", "tree": "b", "unfinished": true});
         assert!(ended_early("partial", Some(&unfinished)));
@@ -114,7 +126,10 @@ mod tests {
     fn an_early_end_keeps_what_the_lead_said_under_its_marker() {
         let error = failure("  I stopped after the review.  ");
         assert!(error.starts_with(ENDED), "{error}");
-        assert!(error.ends_with("It said: I stopped after the review."), "{error}");
+        assert!(
+            error.ends_with("It said: I stopped after the review."),
+            "{error}"
+        );
         assert_eq!(failure(""), format!("{ENDED}."));
         let long = "x".repeat(KEPT_SUMMARY_CHARS * 2);
         assert!(failure(&long).chars().count() < KEPT_SUMMARY_CHARS + ENDED.len() + 40);

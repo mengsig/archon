@@ -3605,16 +3605,29 @@ async fn adaptive_holds_a_no_change_claim_to_its_worktree() {
     assert_eq!(stages[0].id, lead.id);
 }
 
-/// A build whose result carries no `structured` object gets one repair turn
-/// in the same run; the repaired record, its reviewer checked against Aether,
-/// lets the run go on and deliver.
+/// The build's lead ends without its record, is resumed once warm in the same
+/// attempt, and ends without it again: the slot goes on to its record repair.
+async fn ends_twice_without_its_record(h: &Harness, summary: &str) {
+    h.settle_running(|_| completed(summary)).await;
+    h.dispatch().await;
+    let resumed = h.running().await.remove(0);
+    assert_eq!(resumed.attempt, 1, "the warm resume keeps its attempt");
+    let agent = lead_agent(&resumed);
+    h.backend.answer(&agent, completed(summary));
+    executor::turn_ended(&h.ctx, &agent)
+        .await
+        .expect("turn end");
+    h.dispatch().await;
+}
+
+/// A build whose result carries no `structured` object, after its one warm
+/// resume, gets one repair turn in the same run; the repaired record, its
+/// reviewer checked against Aether, lets the run go on and deliver.
 #[tokio::test]
 async fn a_build_without_structured_gets_one_repair_turn_and_the_run_delivers() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
-    h.settle_running(|_| completed("Built and reviewed; all green."))
-        .await;
-    h.dispatch().await;
+    ends_twice_without_its_record(&h, "Built and reviewed; all green.").await;
     let repair = h.running().await.remove(0);
     assert_eq!((repair.stage_id.as_str(), repair.attempt), ("build", 2));
     let requests = h.backend.requests();
@@ -3641,8 +3654,7 @@ async fn a_repaired_record_naming_an_agent_that_never_reviewed_is_refused() {
     let elsewhere = h.backend.delegate(&lead_agent(&first), REVIEW_MODEL);
     let passed = serde_json::json!({"verdict": "pass", "findings": []});
     h.backend.complete_delegated(&elsewhere, passed);
-    h.settle_running(|_| completed("Built and reviewed.")).await;
-    h.dispatch().await;
+    ends_twice_without_its_record(&h, "Built and reviewed.").await;
     let repair = h.running().await.remove(0);
     assert_eq!(repair.attempt, 2, "the one repair turn");
     let invented = AetherAgentId::parse("agt_01M7QD00000000000000000000").expect("an id");

@@ -588,6 +588,30 @@ async fn handoff_keeps_an_accepted_confirmation_after_a_redundant_pass() {
 }
 
 #[tokio::test]
+async fn handoff_cannot_repair_an_unconfirmed_round_cap() {
+    let review = Loop::at_cap(Fixes::All).await;
+    let stopped = StageOutcome::Failed {
+        error: "ESCALATE: the review round cap was reached and I cannot finish the handoff".into(),
+        infra: false,
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        review.h.settle_running(|_| stopped.clone()),
+    )
+    .await
+    .expect("unconfirmed handoff settles within the test bound");
+    review.h.dispatch().await;
+    let QueueState::Failed { error, .. } = review.h.state(&review.item.id).await else {
+        panic!("an unconfirmed cap must fail the item");
+    };
+    assert!(
+        error.contains("the lead finished before the confirmation passed"),
+        "{error}"
+    );
+    assert!(review.h.running().await.is_empty());
+}
+
+#[tokio::test]
 async fn a_new_blocker_from_an_existing_parallel_reviewer_still_stops_the_stage() {
     let (review, third) = Loop::pending_cap(Fixes::All).await;
     let peer = review

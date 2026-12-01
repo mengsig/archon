@@ -294,6 +294,11 @@ async fn reviewers(
     owed: u32,
     shipped: Option<String>,
 ) -> Result<Finding, ArchonError> {
+    assert_eq!(
+        stage.run, run.id,
+        "reviewers belong to the run being verified"
+    );
+    assert!(owed > 0, "a review is owed before checking reviewers");
     let lead = lead_of(stage)?;
     let beneath = match lead_descendants(ctx, lead).await? {
         Ok(beneath) => beneath,
@@ -338,16 +343,28 @@ async fn reviewers(
         shipped,
     )
     .await?;
-    Ok(match (correction, found) {
-        (Some(refusal), Ok(found)) => Err(found.submission().map_or(refusal, |review| {
-            Refusal::new(
-                format!("the submitted reviewer IDs do not identify the verified review at {}. Set `structured.review` to `{review}`", found.head),
-                Remedy::Rewrite,
-            )
-        })),
-        (Some(refusal), Err(_)) => Err(refusal),
-        (None, found) => found,
-    })
+    let Some(refusal) = correction else {
+        return Ok(found);
+    };
+    Ok(Err(review_rewrite(found, refusal)))
+}
+
+fn review_rewrite(found: Finding, original: Refusal) -> Refusal {
+    let Ok(found) = found else {
+        return original;
+    };
+    let Some(review) = found.submission() else {
+        return original;
+    };
+    assert!(is_commit_id(&found.head));
+    assert_eq!(review["verdict"], "pass");
+    Refusal::new(
+        format!(
+            "the submitted reviewer IDs do not identify the verified review at {}. Set `structured.review` to `{review}`",
+            found.head
+        ),
+        Remedy::Rewrite,
+    )
 }
 
 async fn verify_choice(

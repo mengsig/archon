@@ -344,19 +344,40 @@ async fn repaired_handoff(error: &str, prechecked: bool) {
 
 #[tokio::test]
 async fn handoff_keeps_a_real_blocker_visible_even_with_a_passing_review() {
+    for error in [
+        "BLOCKED: The work is complete and the review record was accepted, but I need credentials to run the checks",
+        "BLOCKED: the review record was refused\n\nBLOCKED: I need credentials to run the checks",
+    ] {
+        let h = Harness::new().await;
+        let (item, _, _) = reviewed_lead(&h).await;
+        assert_handoff_stops(&h, &item, error).await;
+    }
+}
+
+#[tokio::test]
+async fn handoff_cannot_use_a_failed_review() {
     let h = Harness::new().await;
-    let (item, _, _) = reviewed_lead(&h).await;
-    let error = "BLOCKED: The work is complete and the review record was accepted, but I need credentials to run the checks";
-    stop_handoff(&h, error).await;
-    h.dispatch().await;
-    let QueueState::Failed {
-        error: recorded, ..
-    } = h.state(&item.id).await
-    else {
-        panic!("the blocker must fail the item");
-    };
-    assert_eq!(recorded, format!("stage build: {error}"));
-    assert!(h.running().await.is_empty());
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let reviewer = h
+        .backend
+        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reviewer))).await;
+    let mut fail = verdict_on(&built, "fail");
+    fail["findings"] = json!([{"title": "the change drops valid input", "blocking": true}]);
+    h.backend.complete_delegated(&reviewer, fail);
+    assert_handoff_stops(&h, &item, "BLOCKED: the review record was refused").await;
+}
+
+#[tokio::test]
+async fn handoff_cannot_use_a_dirty_worktree() {
+    let h = Harness::new().await;
+    let (item, _, proposed) = reviewed_lead(&h).await;
+    let workspace = h.run(&item.id).await.workspace;
+    std::fs::write(workspace.join("change.txt"), "uncommitted work").unwrap();
+    let head = git(&workspace, &["rev-parse", "HEAD"]);
+    assert_eq!(Some(head.as_str()), proposed["commit"].as_str());
+    assert_handoff_stops(&h, &item, "BLOCKED: the review record was refused").await;
 }
 
 #[tokio::test]
@@ -365,16 +386,7 @@ async fn handoff_requires_a_pass_on_the_current_head() {
     let (item, _, proposed) = reviewed_lead(&h).await;
     let changed = change(&h.run(&item.id).await.workspace);
     assert_ne!(changed["commit"], proposed["commit"]);
-    let error = "BLOCKED: the review record was refused";
-    stop_handoff(&h, error).await;
-    h.dispatch().await;
-    let QueueState::Failed {
-        error: recorded, ..
-    } = h.state(&item.id).await
-    else {
-        panic!("a stale pass must fail the item");
-    };
-    assert_eq!(recorded, format!("stage build: {error}"));
+    assert_handoff_stops(&h, &item, "BLOCKED: the review record was refused").await;
 }
 
 #[tokio::test]
@@ -386,15 +398,20 @@ async fn handoff_cannot_repeat_the_repair_turn() {
     h.dispatch().await;
     let repair = only_running(&h, "build").await;
     assert_eq!(repair.attempt, lead.attempt + 1);
-    stop_handoff(&h, error).await;
+    assert_handoff_stops(&h, &item, error).await;
+}
+
+async fn assert_handoff_stops(h: &Harness, item: &QueueItem, error: &str) {
+    stop_handoff(h, error).await;
     h.dispatch().await;
     let QueueState::Failed {
         error: recorded, ..
     } = h.state(&item.id).await
     else {
-        panic!("the second stop must fail the item");
+        panic!("the reported stop must fail the item");
     };
     assert_eq!(recorded, format!("stage build: {error}"));
+    assert!(h.running().await.is_empty());
 }
 
 async fn stop_handoff(h: &Harness, error: &str) {

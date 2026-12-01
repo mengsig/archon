@@ -28,7 +28,23 @@ pub(in crate::executor) fn reported(outcome: &StageOutcome) -> Option<&str> {
     };
     let error = error.trim();
     let (prefix, reason) = error.split_once(':')?;
-    let line = reason.lines().next()?.trim().to_ascii_lowercase();
+    let mut lines = reason.lines();
+    let lead_reason = lines.next()?.trim();
+    if lead_reason.is_empty() || !matches!(prefix, "BLOCKED" | "ESCALATE") {
+        return None;
+    }
+    assert!(StageOutcome::ends_run(error));
+    if lines.any(|line| StageOutcome::ends_run(line) || line.trim_start().starts_with("FAILED:")) {
+        return None;
+    }
+    let line = lead_reason.to_ascii_lowercase();
+    (mentions_record_refusal(&line) || (prefix == "ESCALATE" && mentions_cap_handoff(&line)))
+        .then_some(error)
+}
+
+fn mentions_record_refusal(line: &str) -> bool {
+    assert!(!line.is_empty());
+    assert!(!line.contains('\n'));
     let record = [
         "review record",
         "ship record",
@@ -56,32 +72,28 @@ pub(in crate::executor) fn reported(outcome: &StageOutcome) -> Option<&str> {
     ]
     .iter()
     .any(|action| line.contains(action));
-    match prefix {
-        "BLOCKED" | "ESCALATE" if record && refused => Some(error),
-        "ESCALATE"
-            if line.contains("review")
-                && [
-                    "round cap",
-                    "review cap",
-                    "review rounds",
-                    "final confirmation",
-                ]
-                .iter()
-                .any(|word| line.contains(word))
-                && [
-                    "handoff",
-                    "record",
-                    "submit",
-                    "cannot finish",
-                    "unable to finish",
-                ]
-                .iter()
-                .any(|action| line.contains(action)) =>
-        {
-            Some(error)
-        }
-        _ => None,
-    }
+    record && refused
+}
+
+fn mentions_cap_handoff(line: &str) -> bool {
+    assert!(!line.is_empty());
+    assert!(!line.contains('\n'));
+    let capped = [
+        "round cap",
+        "review cap",
+        "review rounds",
+        "final confirmation",
+    ];
+    let handoff = [
+        "handoff",
+        "record",
+        "submit",
+        "cannot finish",
+        "unable to finish",
+    ];
+    line.contains("review")
+        && capped.iter().any(|word| line.contains(word))
+        && handoff.iter().any(|action| line.contains(action))
 }
 
 pub(in crate::executor) enum Disposition {

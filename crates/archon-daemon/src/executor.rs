@@ -87,7 +87,7 @@ use archon_pipeline::{RunDriver, ShipPlan, SpawnPlan};
 use crate::context::DaemonContext;
 use crate::worktree::users::LiveWorkspaces;
 
-pub(crate) use child_brief::brief_new_child;
+pub(crate) use child_brief::{brief_deferred_children, brief_new_child};
 pub(crate) use discard::item_stopped;
 pub(crate) use finish::{notification, notify};
 pub(crate) use late_child::lift_new_child;

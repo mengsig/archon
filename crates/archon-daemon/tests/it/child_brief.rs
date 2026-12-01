@@ -14,7 +14,7 @@ use archon_core::error::ArchonError;
 use archon_core::notify::{FeedEntry, NotificationKind};
 use archon_core::protocol::{Reply, Request};
 use archon_core::queue::QueueItem;
-use archon_daemon::pump;
+use archon_daemon::{dispatcher, executor, pump};
 use archon_pipeline::child_brief::{BRIEF_BEGIN, BRIEF_END, CHILD_BRIEF_LIMIT, REVIEWER_ORDER};
 use common::Harness;
 use serde_json::{Value, json};
@@ -270,10 +270,9 @@ async fn a_child_gone_before_it_is_read_is_sent_nothing() {
     assert!(notes_to(&h, &lead).is_empty(), "a gone child is no warning");
 }
 
-#[tokio::test]
-async fn a_child_created_before_its_stage_is_bound_is_briefed_once_it_runs() {
-    let h = Harness::new().await;
-    let aether = common::connect_aether_for_delegations(&h).await;
+/// A reviewer delegated by the lead of an item's first stage before Archon
+/// records the lead's spawn reply: the stage is not bound yet.
+async fn early_reviewer(h: &Harness, aether: &FakeAether) -> (QueueItem, AetherAgentId) {
     h.backend.lose_next_reply();
     let item = h.enqueue("early child").await;
     h.dispatch().await;
@@ -282,20 +281,36 @@ async fn a_child_created_before_its_stage_is_bound_is_briefed_once_it_runs() {
     // As Aether names its first agent; its parent is the run's node.
     let lead = AetherAgentId::parse(&format!("agt_{:04}", 1)).expect("agent id");
     let node = h.backend.requests()[0].parent.clone().expect("a run node");
-    handle(&h, &created(&node, &lead, 60)).await;
+    handle(h, &created(&node, &lead, 60)).await;
     let reviewer = h
         .backend
         .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
-    hold_children(
-        &aether,
-        Held::from([(reviewer.to_string(), ("reviewer", String::new()))]),
-    );
-    handle(&h, &created(&lead, &reviewer, 61)).await;
+    let held = Held::from([(reviewer.to_string(), ("reviewer", String::new()))]);
+    hold_children(aether, held);
+    handle(h, &created(&lead, &reviewer, 61)).await;
     assert!(
-        notes_to(&h, &reviewer).is_empty(),
+        notes_to(h, &reviewer).is_empty(),
         "no stage to brief from yet"
     );
+    (item, lead)
+}
 
+fn assert_briefed_reviewer(h: &Harness, item: &QueueItem, lead: &AetherAgentId) {
+    let reviewer = AetherAgentId::parse(&format!("agt_{:026}", 1)).expect("agent id");
+    let [note] = notes_to(h, &reviewer)
+        .try_into()
+        .expect("briefed once the stage runs");
+    let block = format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}", item.brief);
+    assert!(note.contains(&block), "{note}");
+    assert!(note.contains(REVIEWER_ORDER), "{note}");
+    assert!(notes_to(h, lead).is_empty(), "nothing to warn the lead of");
+}
+
+#[tokio::test]
+async fn a_child_created_before_its_stage_is_bound_is_briefed_once_it_runs() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let (item, lead) = early_reviewer(&h, &aether).await;
     h.dispatch().await;
     let stage = h.running().await.remove(0);
     assert_eq!(
@@ -303,15 +318,39 @@ async fn a_child_created_before_its_stage_is_bound_is_briefed_once_it_runs() {
         Some(&lead),
         "the reply is recorded"
     );
-    let [note] = notes_to(&h, &reviewer)
-        .try_into()
-        .expect("briefed as the stage runs");
-    assert!(
-        note.contains(&format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}", item.brief)),
-        "{note}"
-    );
-    assert!(note.contains(REVIEWER_ORDER), "{note}");
-    // A replay of its creation sends nothing more.
+    assert_briefed_reviewer(&h, &item, &lead);
+    // A replay of its creation, or another pass, sends nothing more.
+    let reviewer = AetherAgentId::parse(&format!("agt_{:026}", 1)).expect("agent id");
     handle(&h, &created(&lead, &reviewer, 61)).await;
-    assert_eq!(notes_to(&h, &reviewer).len(), 1);
+    h.dispatch().await;
+    assert_briefed_reviewer(&h, &item, &lead);
+}
+
+#[tokio::test]
+async fn an_early_child_whose_brief_failed_at_the_stage_start_gets_it_next_pass() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let (item, lead) = early_reviewer(&h, &aether).await;
+    // Aether does not answer while the spawn reply is recorded, nor at the
+    // retry later in that dispatch.
+    for _ in 0..2 {
+        h.backend
+            .fail_next_message(ArchonError::Unavailable("aether: no answer".into()));
+    }
+    executor::coordination::reconcile(&h.ctx)
+        .await
+        .expect("coordination");
+    let failed = dispatcher::dispatch_once(&h.ctx).await;
+    assert!(
+        matches!(failed, Err(ArchonError::Unavailable(_))),
+        "the pass reports the failure: {failed:?}"
+    );
+    assert_eq!(h.running().await.len(), 1, "the stage runs");
+    let reviewer = AetherAgentId::parse(&format!("agt_{:026}", 1)).expect("agent id");
+    let calls = h.backend.message_calls();
+    assert_eq!(calls.len(), 2, "both tries failed: {calls:?}");
+    assert!(notes_to(&h, &reviewer).is_empty(), "the note failed");
+    // No other child is created: the next dispatch pass retries on its own.
+    h.dispatch().await;
+    assert_briefed_reviewer(&h, &item, &lead);
 }

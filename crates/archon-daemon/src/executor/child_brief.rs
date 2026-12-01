@@ -21,10 +21,17 @@ use super::{resume, review};
 use crate::context::DaemonContext;
 use crate::feed;
 
-/// `kv` prefix of run `run`'s records: the children its request reached, and
-/// those seen before their stage was bound to its lead.
+/// `kv` prefix of the children run `run`'s request reached.
 pub(super) fn delivered_prefix(run: &PipelineRunId) -> String {
     format!("child_brief/{run}/")
+}
+
+/// `kv` prefix of children seen before their stage was bound to its lead.
+const PENDING_PREFIX: &str = "child_brief_pending/";
+
+/// `kv` prefix of run `run`'s children seen before their stage ran.
+pub(super) fn pending_run_prefix(run: &PipelineRunId) -> String {
+    format!("{PENDING_PREFIX}{run}/")
 }
 
 fn delivered_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId) -> String {
@@ -32,7 +39,7 @@ fn delivered_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId)
 }
 
 fn pending_prefix(run: &PipelineRunId, lead: &AetherAgentId) -> String {
-    format!("{}pending/{lead}/", delivered_prefix(run))
+    format!("{}{lead}/", pending_run_prefix(run))
 }
 
 /// Send `child`, just delegated by `parent`, its item's request, once per
@@ -50,9 +57,7 @@ pub(crate) async fn brief_new_child(
     let Some(stage) = placed else {
         return Ok(());
     };
-    deliver(ctx, child, &stage).await?;
-    // Children deferred earlier whose delivery at the stage's start failed.
-    brief_deferred(ctx, &stage).await
+    deliver(ctx, child, &stage).await
 }
 
 /// The running stage `parent`'s new `child` is beneath, by the delegations
@@ -102,7 +107,7 @@ fn defer(
 }
 
 /// Brief every child deferred beneath `stage`'s lead, now that it runs. A
-/// failure keeps them deferred: the next child created beneath it retries.
+/// failure keeps them deferred for the next dispatch pass to retry.
 pub(crate) async fn brief_early_children(ctx: &DaemonContext, stage: &StageRunId) {
     let stage = match ctx.store.lock().await.stage_run(stage) {
         Ok(stage) => stage,
@@ -112,8 +117,36 @@ pub(crate) async fn brief_early_children(ctx: &DaemonContext, stage: &StageRunId
         }
     };
     if let Err(error) = brief_deferred(ctx, &stage).await {
-        tracing::warn!(stage = %stage.id, %error, "early children not briefed yet; retried at the next child");
+        tracing::warn!(stage = %stage.id, %error, "early children not briefed yet; retried next dispatch pass");
     }
+}
+
+/// Brief the deferred children of every stage that now runs, as each dispatch
+/// pass does, after a restart too; a stage not running yet keeps its own.
+pub(crate) async fn brief_deferred_children(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let leads: std::collections::BTreeSet<AetherAgentId> = {
+        let store = ctx.store.lock().await;
+        let mut leads = std::collections::BTreeSet::new();
+        for (key, _) in store.kv_prefix(PENDING_PREFIX)? {
+            let fields: Vec<&str> = key[PENDING_PREFIX.len()..].split('/').collect();
+            let [_run, lead, _child] = fields[..] else {
+                return Err(ArchonError::Corrupt(format!(
+                    "kv {key}: not run/lead/child"
+                )));
+            };
+            let lead = AetherAgentId::parse(lead)
+                .map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
+            leads.insert(lead);
+        }
+        leads
+    };
+    for lead in leads {
+        let stage = ctx.store.lock().await.stage_run_by_agent(&lead)?;
+        if let Some(stage) = stage.filter(|s| s.state == StageState::Running) {
+            brief_deferred(ctx, &stage).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn brief_deferred(ctx: &DaemonContext, stage: &StageRun) -> Result<(), ArchonError> {

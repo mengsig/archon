@@ -1285,7 +1285,11 @@ impl FakeBackend {
     /// `is_live` and `is_stopped` both say no.
     pub fn report_unknown_state(&self, agent: &AetherAgentId) {
         let mut state = self.state();
-        assert!(state.knows(agent), "only a created agent has a state");
+        let delegated = state.delegated.iter().any(|d| d.agent == *agent);
+        assert!(
+            state.knows(agent) || delegated,
+            "only a created agent has a state"
+        );
         state.unknown_state.insert(agent.clone());
     }
 
@@ -1396,7 +1400,6 @@ impl FakeBackend {
         self.state().open_calls.insert(agent.clone(), call);
     }
 
-    /// The next `send_message` calls fail with these errors, in order.
     /// `is_live` reports the delegated `agent` live, as Aether does while it works.
     pub fn keep_live(&self, agent: &AetherAgentId) {
         let mut state = self.state();
@@ -1407,6 +1410,7 @@ impl FakeBackend {
         state.woken.push(agent.clone());
     }
 
+    /// The next `send_message` calls fail with these errors, in order.
     pub fn fail_next_message(&self, error: ArchonError) {
         self.state().message_failures.push_back(error);
     }

@@ -337,8 +337,7 @@ they are the gate, not workers. An empty `<stage>.workers` plan key sets an item
 worker cap to 0, and Archon enforces it.\n";
 
 const DELEGATE_HAND_OFF: &str = "\
-- Archon sends each child the item's request verbatim, with the documents it names, \
-as it starts, and tells a reviewer to check each requirement against the change: do \
+- Archon sends each child the item's request verbatim as it starts, and tells a reviewer to check each requirement against the change: do \
 not paste the request again, and drop no requirement from your brief.\n\
 - A child starts cold and pays to read whatever you do not tell it. Hand it what you \
 hold, in a few lines: what done means, the paths that matter and what you found \
@@ -2179,7 +2178,7 @@ mod tests {
              no worker and build alone",
             "still delegate the reviewers this contract asks for, as they are the gate, not workers",
             "An empty `<stage>.workers` plan key sets an item's worker cap to 0",
-            "Archon sends each child the item's request verbatim, with the documents it names",
+            "Archon sends each child the item's request verbatim as it starts",
             "tells a reviewer to check each requirement against the change",
             "do not paste the request again, and drop no requirement from your brief",
         ] {

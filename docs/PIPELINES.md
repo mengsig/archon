@@ -361,15 +361,18 @@ absent key keeps the pipeline default.
 A lead's brief to a child is its own summary of the request, so Archon also
 sends every child delegated beneath a running stage the item's request
 verbatim, as an Archon note the moment it sees the child created (Aether folds
-it into the child's running turn). The note puts the brief between
-`<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>` lines,
-cut at 16 KiB with a pointer to `archon queue show <item>` for the rest. It then
-lists the files and links the brief names (bounded, with a count of any left
-out), and tells a child with role `reviewer` to check each stated requirement
-against the change. A child whose objective or instructions already carry the
-whole brief is sent nothing, except a reviewer, which still gets that order; the
-note's idempotency key sends it once per child. A live child whose note Aether
-refuses is reported to the operator as a decision. Each work stage's contract puts
+it into the child's running turn). The note puts the brief's exact bytes between
+`<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>` lines.
+Past 16 KiB it is cut on a character boundary, followed by one line giving the
+bytes omitted and the path of `.archon/reports/request-<item>.txt` in the run's
+worktree, which holds it whole. A child with role `reviewer` is also told to
+check each stated requirement against the change; children read the documents
+the brief names themselves. Archon records, per stage run, each child the note
+reached and sends a recorded child nothing more; it never reads a child's
+instructions to guess whether it holds the brief. A note Aether refuses is
+skipped only for a child Aether reports ended or no longer knows; for any other,
+the stage's lead is warned to pass the request on itself (the operator, when the
+lead refuses that too). Each work stage's contract puts
 the request's explicit constraints (process, scope, "no sub-agents", file or
 tool limits) above the stage's default process.
 

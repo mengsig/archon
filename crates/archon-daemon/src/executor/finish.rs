@@ -88,6 +88,9 @@ pub(super) async fn finish_run(
             ShippingProof::None => false,
         };
         store.kv_delete(&format!("dispatch_model_wait/{}", run.id))?;
+        for (key, _) in store.kv_prefix(&super::child_brief::delivered_prefix(&run.id))? {
+            store.kv_delete(&key)?;
+        }
         run.finish(state, now)?;
         let mut finished =
             store.finish_run_with_plan(&run, plan.as_ref(), item_state(&run), now)?;

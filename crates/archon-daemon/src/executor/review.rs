@@ -5,7 +5,8 @@
 //! earlier reviewers, which Archon finds, checks and records itself. A
 //! reviewer of the attempt that failed the change counts, named or not. Reads
 //! from the item's earlier runs on the branch, and from this run's earlier attempts
-//! by other leads, count while it still holds their heads.
+//! by other leads, count while it still holds their heads; a lead that delegated no
+//! reviewer rests on them alone while they cover its head.
 
 mod confirm;
 mod coverage;
@@ -317,6 +318,9 @@ async fn reviewers(
     {
         return Ok(Err(refusal));
     }
+    if !carried.reads.is_empty() && confirm::reviewers(lead, &beneath).next().is_none() {
+        return carried_alone(ctx, run, &carried, owed, shipped).await;
+    }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
     // With earlier runs' reads on record, a delta reviewer may be all this run names.
     let owed_named = if carried.reads.is_empty() { owed } else { 1 };
@@ -354,6 +358,51 @@ async fn reviewers(
         return Ok(found);
     };
     Ok(Err(review_rewrite(found, refusal)))
+}
+
+/// The review that the reads `carried` from earlier leads make alone, for a lead
+/// that delegated no reviewer: it holds while they cover the branch head unchanged.
+async fn carried_alone(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    carried: &Carried,
+    owed: u32,
+    shipped: Option<String>,
+) -> Result<Finding, ArchonError> {
+    assert!(!carried.reads.is_empty(), "only carried reads stand alone");
+    assert_eq!(
+        carried.reads.len(),
+        carried.reviewers.len(),
+        "each carried read names its reviewer"
+    );
+    // Read as named: every carried read is one of this review's, so none anchors another.
+    let read = (carried.reads.clone(), Vec::new(), Some(Vec::new()));
+    let checked = holding(ctx, run, read, &[], owed).await?;
+    let (held, head) = match beside_tree(&run.workspace, checked, shipped).await? {
+        Checked::Held(held, head, _) => (held, head),
+        Checked::Refused(why) => return Ok(Err(Refusal::work(why))),
+        Checked::Owed(why) => return Ok(Err(Refusal::new(why, Remedy::FinalReview))),
+        Checked::Misrecorded(why) => return Ok(Err(Refusal::new(why, Remedy::Rewrite))),
+        Checked::Unanchored(_) => unreachable!("carried reads are judged without anchors"),
+    };
+    assert!(is_commit_id(&head), "the passes are held to a commit");
+    let mut counted: Vec<usize> = held.passes.into_iter().chain(held.answered).collect();
+    counted.sort_unstable();
+    counted.dedup();
+    assert!(!counted.is_empty(), "a review that holds has a pass");
+    tracing::info!(%head, reads = carried.reads.len(), "earlier leads' reviews stand for an unchanged head");
+    Ok(Ok(Found {
+        reviewers: counted
+            .into_iter()
+            .map(|i| carried.reviewers[i].clone())
+            .collect(),
+        head,
+        fork: None,
+        implicit: held.implicit,
+        inferred: held.inferred,
+        reads: carried.reads.clone(),
+        corrections: Vec::new(),
+    }))
 }
 
 fn review_rewrite(found: Finding, original: Refusal) -> Refusal {
@@ -2367,6 +2416,20 @@ mod tests {
             !shares_agent(std::slice::from_ref(&kept), &kept),
             "alone in its run"
         );
+    }
+
+    /// A warm resume or a wake goes on in the same attempt: it is no other one.
+    #[test]
+    fn a_lead_resumed_in_its_own_attempt_shares_no_agent() {
+        let run = PipelineRunId::new();
+        let ended = attempt(&run, 1, "agt_lead");
+        let resumed = attempt(&run, 1, "agt_lead");
+        let runs = [ended.clone(), resumed.clone()];
+        assert!(!shares_agent(&runs, &resumed));
+        assert!(!shares_agent(&runs, &ended));
+        let later = attempt(&run, 2, "agt_lead");
+        let runs = [ended, resumed.clone(), later];
+        assert!(shares_agent(&runs, &resumed), "a later attempt is another");
     }
 
     /// Only what this lead delegated and completed may anchor, and nothing

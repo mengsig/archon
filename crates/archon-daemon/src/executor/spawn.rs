@@ -106,6 +106,10 @@ pub(crate) struct StoredSpawn {
     /// stage result: it is the slot's one warm resume, and spends no retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub premature_resume: bool,
+    /// `request.keep` only so an early end can be resumed warm
+    /// (`SpawnPlan::outlives_task`): otherwise the agent ends with its attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outlives_task: bool,
     /// The effort rule `request.instructions` were rendered with, decided as
     /// the spawn was reserved. `None` on a spawn stored by 1.6.3, which its
     /// instructions tell instead.
@@ -130,6 +134,16 @@ pub(crate) struct StoredSpawn {
 }
 
 impl StoredSpawn {
+    /// Whether its agent is kept past its attempt for a later one (§6.7); one
+    /// that only [`Self::outlives_task`] for a warm resume is not.
+    pub(crate) fn keeps_agent(&self) -> bool {
+        assert!(
+            !self.outlives_task || self.request.keep,
+            "an agent outlives its task only as Aether keeps it"
+        );
+        self.request.keep && !self.outlives_task
+    }
+
     /// The effort rule `request` was rendered with; `None` when nothing
     /// recorded tells, which the watchdog reads as permissive. Only the
     /// [`issuing_spawn`] of an agent tells the rule that agent holds.
@@ -1167,6 +1181,7 @@ fn reserve_one(
         deadline_wake: false,
         deadline_warned: false,
         premature_resume: false,
+        outlives_task: plan.outlives_task,
         effort_contract: Some(effort),
         issued_reviewers: plan.reviewers.clone(),
         wake_retune,

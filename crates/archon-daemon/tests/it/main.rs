@@ -28,6 +28,7 @@ mod design_session;
 mod design_undo;
 mod device_authority;
 mod disk;
+mod early_end;
 mod e2e_fake_aether;
 mod effort_rollback;
 mod effort_sizing;

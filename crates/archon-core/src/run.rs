@@ -1175,6 +1175,11 @@ impl StageState {
     }
 }
 
+
+/// How the error of an attempt whose lead ended its task without its stage
+/// result starts: the slot's warm resume finds it by this.
+pub const EARLY_END: &str = "The lead ended its task without its stage result";
+
 /// One agent's worth of work: a stage, its attempt number, and for fan-out
 /// stages which parallel slot it filled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1316,6 +1321,12 @@ impl StageRun {
                     || error.starts_with(ROLE_WORKTREE_FAILED)
                     || error.strip_prefix("stage ").and_then(|s| s.strip_prefix(&self.stage_id))
                         .is_some_and(|s| s.starts_with(" refused at spawn:")))
+    }
+
+    /// Whether its lead ended the task without its stage result, which Archon
+    /// records under [`EARLY_END`] and resumes once in the same agent.
+    pub fn ended_early(&self) -> bool {
+        matches!(&self.state, StageState::Failed { error } if error.starts_with(EARLY_END))
     }
 
     /// Whether its agent failed on its engine's login: an infrastructure

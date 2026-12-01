@@ -5,13 +5,10 @@
 
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
-use archon_core::run::{StageOutcome, StageRun, StageState};
+use archon_core::run::{EARLY_END as ENDED, StageOutcome, StageRun};
 use archon_queue::Store;
 
 use super::spawn::{self, KeptAgent};
-
-/// How the error of an attempt that ended early starts; a retry finds it by this.
-pub(super) const ENDED: &str = "The lead ended its task without its stage result";
 
 /// The most of the lead's own summary the early end's error keeps.
 const KEPT_SUMMARY_CHARS: usize = 1500;
@@ -31,10 +28,11 @@ pub(super) fn ended_early(summary: &str, structured: Option<&serde_json::Value>)
     unfinished || !recorded
 }
 
-/// Whether the agent of `stage` outlives its task, so a warm resume can reach it.
+/// Whether the agent of `stage` outlives its task for a warm resume. A kept
+/// agent is not: its slot resumes it already, by its record repair.
 pub(super) fn outlives_task(store: &Store, stage: &StageRunId) -> Result<bool, ArchonError> {
     match spawn::load_spawn(store, stage) {
-        Ok(spawn) => Ok(spawn.request.keep),
+        Ok(spawn) => Ok(spawn.outlives_task && spawn.request.keep),
         Err(ArchonError::NotFound(_)) => Ok(false),
         Err(error) => Err(error),
     }
@@ -63,10 +61,7 @@ pub(super) fn failure(summary: &str) -> String {
 /// The lead of `failed`, which ended early, told to go on; `None` without one.
 pub(super) fn resume_of(failed: &StageRun) -> Option<KeptAgent> {
     let agent = failed.aether_agent.clone()?;
-    assert!(
-        matches!(&failed.state, StageState::Failed { error } if error.starts_with(ENDED)),
-        "only an early end is resumed warm"
-    );
+    assert!(failed.ended_early(), "only an early end is resumed warm");
     assert!(!failed.infrastructure_failure, "an early end is the lead's own");
     Some(KeptAgent {
         agent,

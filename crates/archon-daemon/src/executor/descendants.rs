@@ -69,6 +69,7 @@ pub(super) fn owe(store: &mut Store, settled: &StageRun, woken: bool) -> Result<
         return Ok(false);
     };
     let (leaf, kept) = match load_spawn(store, &settled.id) {
+        // Aether keeps one that outlives its task alive too: its own end is `resume::after_settle`'s.
         Ok(spawn) => (spawn.request.leaf, spawn.request.keep),
         // Without its request, nothing says it could not delegate.
         Err(ArchonError::NotFound(_)) => (false, false),

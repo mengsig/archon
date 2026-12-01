@@ -739,7 +739,7 @@ pub(super) async fn stop(
 /// already pruned says no, which only costs its run a turn-end wait.
 fn is_kept(store: &Store, stage: &StageRunId) -> Result<bool, ArchonError> {
     match load_spawn(store, stage) {
-        Ok(spawn) => Ok(spawn.request.keep),
+        Ok(spawn) => Ok(spawn.keeps_agent()),
         Err(ArchonError::NotFound(_)) => Ok(false),
         Err(error) => Err(error),
     }
@@ -883,25 +883,31 @@ pub(super) fn parked(
 
 /// What becomes of the agent of `settled`: `None` for one that ends with its
 /// task, as every agent not kept or woken does. A woken one has no task to end
-/// with, so it ends with its attempt.
+/// with, and one that outlived its task only for a warm resume outlives it no
+/// further: either ends with its attempt.
 pub(super) fn after_settle(store: &Store, settled: &StageRun) -> Result<Option<Kept>, ArchonError> {
     assert!(settled.state.is_terminal(), "only a settled attempt");
     let Some(agent) = settled.aether_agent.clone() else {
         return Ok(None);
     };
-    let (kept, woken) = match load_spawn(store, &settled.id) {
-        Ok(spawn) => (spawn.request.keep, spawn.woken && spawn.resume.is_some()),
-        Err(ArchonError::NotFound(_)) => (false, false),
+    let (kept, woken, outlives) = match load_spawn(store, &settled.id) {
+        Ok(spawn) => (
+            spawn.keeps_agent(),
+            spawn.woken && spawn.resume.is_some(),
+            spawn.outlives_task,
+        ),
+        Err(ArchonError::NotFound(_)) => (false, false, false),
         Err(error) => return Err(error),
     };
     assert!(
         !woken || settled.aether_task.is_none(),
         "a woken agent took its attempt without a task"
     );
+    assert!(!(kept && outlives), "a kept agent is resumed by its slot already");
     Ok(match (kept, &settled.state) {
         (true, StageState::Completed) => Some(Kept::Park(agent)),
         (true, _) => Some(Kept::End(agent)),
-        (false, _) => woken.then_some(Kept::End(agent)),
+        (false, _) => (woken || outlives).then_some(Kept::End(agent)),
     })
 }
 

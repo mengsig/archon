@@ -884,9 +884,7 @@ impl RetryKind {
             }
             StageState::Failed { .. } if stage.failed_on_engine_login() => Self::EngineLogin,
             StageState::Failed { error } if disk::is_disk_full(error) => Self::DiskFull,
-            StageState::Failed { error }
-                if !stage.infrastructure_failure && error.starts_with(super::premature::ENDED) =>
-            {
+            StageState::Failed { .. } if !stage.infrastructure_failure && stage.ended_early() => {
                 Self::Premature
             }
             StageState::TimedOut => Self::Timeout,

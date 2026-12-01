@@ -66,7 +66,7 @@ pub(crate) async fn lift_new_child(
 
 /// The running stage whose lead is `agent` or delegated, at some depth, to
 /// it, by the delegations Archon recorded; `None` for any other agent.
-async fn running_stage_of(
+pub(super) async fn running_stage_of(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
 ) -> Result<Option<StageRun>, ArchonError> {

@@ -21,10 +21,13 @@ read again.
    hold. Where the change alters something visible or measurable, capture
    its `before` now, on the unchanged tree: a screenshot saved under
    `.archon/evidence/` (never committed), the numbers, or the decisive output.
-2. **Delegate what pays.** A worker is for an independent deliverable with
-   explicit interfaces and paths it alone owns, when running it beside your
-   own work saves more than briefing it, integrating it and the reading it
-   repeats. No number of workers is right in itself; often it is none. Do a
+2. **Delegate what pays.** The request's explicit constraints outrank this
+   step: where it forbids sub-agents or workers, or limits the process, scope,
+   files or tools, follow it; build alone when it says so, and still delegate
+   the reviewers your contract asks for, as they are the gate, not workers.
+   A worker is for an independent deliverable with explicit interfaces and
+   paths it alone owns, when running it beside your own work saves more
+   than briefing it, integrating it and the reading it repeats. No number of workers is right in itself; often it is none. Do a
    bounded local read yourself instead of sending a child to research it.
    Use leaf workers unless a bounded subproblem benefits from another level
    allowed by the contract; each works in an isolated workspace. Sequence

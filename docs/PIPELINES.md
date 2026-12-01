@@ -358,6 +358,19 @@ recorded, as nothing was narrowed. This is how an operator's "no sub-agents"
 constraint in a brief is enforced at delegation rather than left as prose; an
 absent key keeps the pipeline default.
 
+A lead's brief to a child is its own summary of the request, so Archon also
+sends every child delegated beneath a running stage the item's request
+verbatim, as an Archon note the moment it sees the child created (Aether folds
+it into the child's running turn). The note puts the brief between
+`<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>` lines,
+cut at 16 KiB with a pointer to `archon queue show <item>` for the rest. It then
+lists the files and links the brief names, and tells a child with role
+`reviewer` to check each stated requirement against the change. A child whose
+objective or instructions already carry the brief is sent nothing, and the
+note's idempotency key sends it once per child. Each work stage's contract puts
+the request's explicit constraints (process, scope, "no sub-agents", file or
+tool limits) above the stage's default process.
+
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,
 and the stage delegates that many independent reviewers:

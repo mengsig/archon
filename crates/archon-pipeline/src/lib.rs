@@ -10,6 +10,7 @@ pub mod acceptance;
 pub mod autonomy;
 pub mod builtin;
 pub mod catalog;
+pub mod child_brief;
 pub mod contract;
 pub mod engine;
 pub mod evidence;

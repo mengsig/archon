@@ -10,6 +10,7 @@ mod carried_review;
 mod changes;
 mod chat_answer;
 mod chat_ops;
+mod child_brief;
 mod clarifications;
 mod common;
 mod compose_teardown;

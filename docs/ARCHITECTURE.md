@@ -2935,12 +2935,17 @@ as the operator's words in that inbox. In each re-review the lead includes the
 open findings and their IDs. A reviewer returns the IDs of confirmed fixes in
 `resolved_findings` and uses `findings[].id` for a finding still open. Each
 entry is the ID string; an object with that `id` beside notes such as
-`summary`, `resolution` or `disposition` counts too, unless a note
-(`status`, `state`, `disposition`, `resolution`, `summary`, `note`, `notes`,
-`reason` or `details`) says the finding is still open, as a status
-(`open`, `pending`), a phrase (`still open`, `partially fixed`) or a negated
-fix (`not fixed yet`, `hasn't been resolved`), or it sets `"resolved": false`,
-`"fixed": false` or `"open": true` (`review/resolved.rs`). A reviewer's
+`summary`, `resolution` or `disposition` counts too, unless it sets
+`"resolved": false`, `"fixed": false` or `"open": true`, or a note (`status`,
+`state`, `disposition`, `resolution`, `summary`, `note`, `notes`, `reason` or
+`details`) says the finding is still open (`review/resolved/still_open.rs`).
+Each clause of a note states the finding open now (a short status such as
+`open` or `pending review`, `is unresolved`, `still open`, `partially fixed`,
+`not yet fixed`), open once (`reopened`, `didn't fix it`, or a statement
+marked past by `previously`, `was` or `had been` before it, or `until` or
+`before` after it) or fixed. A note says the finding is still open when it
+states it open now, or open once with no fix stated after: `Previously
+reopened, but fixed in c3` confirms it. A reviewer's
 `submit_verdict` refuses an entry that confirms no finding ID or says its
 finding is still open, so none is dropped unseen. A confirmation counts only
 when its review read every commit since the finding was last listed open: the

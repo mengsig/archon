@@ -165,6 +165,7 @@ mod tests {
             json!([{"id": ONE, "resolution": "fixed in c3", "risk": "low"}, {"id": TWO, "resolution": "test added"}]),
             json!([{"id": ONE, "disposition": "resolved"}, {"id": TWO, "status": "fixed"}]),
             json!([ONE, {"id": TWO, "resolved": true}]),
+            json!([{"id": ONE, "summary": "Previously reopened, but fixed in c3"}, TWO]),
         ];
         for shape in shapes {
             assert_eq!(ids(shape.clone()), [ONE, TWO], "{shape}");
@@ -183,6 +184,8 @@ mod tests {
             json!({"id": ONE, "fixed": false, "summary": "fixed later"}),
             json!({"id": ONE, "open": true}),
             json!({"id": ONE, "resolution": "not fixed yet; still open"}),
+            json!({"id": ONE, "resolution": "The finding is unresolved"}),
+            json!({"id": ONE, "summary": "Fixed in c3, then reopened"}),
             json!({"id": ONE, "summary": "Partially fixed: one caller still deadlocks"}),
             json!({"id": ONE, "notes": ["guard added", "hasn't been verified, still failing"]}),
         ] {

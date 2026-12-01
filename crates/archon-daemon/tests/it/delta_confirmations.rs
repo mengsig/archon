@@ -111,6 +111,17 @@ fn resolutions_with_checks(fixed: &Fixed) -> (String, Value) {
     ("Reviewed the fix delta.".into(), verdict)
 }
 
+/// A note recounting a reopening the fix then settled still confirms the finding.
+fn historical_reopening(fixed: &Fixed) -> (String, Value) {
+    let (summary, mut verdict) = summaries(fixed);
+    let [one, two] = &fixed.ids;
+    verdict["resolved_findings"] = json!([
+        {"id": one, "summary": "Previously reopened, but fixed in the fix commit"},
+        {"id": two, "resolution": "Reopened at the failing head, resolved now"}
+    ]);
+    (summary, verdict)
+}
+
 /// As one run's reviewer returned it: no `verdict` in `structured`, which a
 /// final `VERDICT:` line beside `head:` and `base:` lines states instead.
 fn no_structured_verdict(fixed: &Fixed) -> (String, Value) {
@@ -127,10 +138,11 @@ fn no_structured_verdict(fixed: &Fixed) -> (String, Value) {
 
 #[tokio::test]
 async fn a_delta_pass_confirming_blockers_as_objects_lets_the_change_ship() {
-    let shapes: [(&str, Shape); 3] = [
+    let shapes: [(&str, Shape); 4] = [
         ("summaries", summaries),
         ("resolutions", resolutions_with_checks),
         ("no structured verdict", no_structured_verdict),
+        ("historical reopening", historical_reopening),
     ];
     for (name, shape) in shapes {
         let h = Harness::new().await;
@@ -157,10 +169,16 @@ type Second = fn(&str) -> Option<Value>;
 /// and the refusal names the pass and what it confirmed.
 #[tokio::test]
 async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
-    let seconds: [(&str, Second); 3] = [
+    let seconds: [(&str, Second); 5] = [
         ("left out", |_| None),
         ("noted open", |id| {
             Some(json!({"id": id, "resolution": "not fixed yet; still open"}))
+        }),
+        ("stated unresolved", |id| {
+            Some(json!({"id": id, "resolution": "The finding is unresolved"}))
+        }),
+        ("reopened after the fix", |id| {
+            Some(json!({"id": id, "summary": "Fixed, then reopened by the second commit"}))
         }),
         ("partly fixed", |id| {
             Some(json!({"id": id, "summary": "Partially fixed: one caller still deadlocks"}))

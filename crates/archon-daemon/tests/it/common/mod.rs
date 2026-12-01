@@ -918,6 +918,10 @@ struct FakeState {
     dead: BTreeSet<AetherAgentId>,
     /// Orchestrators Aether runs, live until killed.
     orchestrators: BTreeSet<AetherAgentId>,
+    /// Agents whose pulse Aether no longer has, though `is_live` says live.
+    forgotten_pulses: BTreeSet<AetherAgentId>,
+    /// The next `is_live` calls fail with these errors, in order.
+    live_failures: VecDeque<ArchonError>,
     /// Agents Aether holds as failed, which `wake` revives; it refuses others.
     failed: BTreeSet<AetherAgentId>,
     /// Agents whose state Aether names as one Archon does not know: neither
@@ -1629,6 +1633,17 @@ impl FakeBackend {
         self.state().pulse_failures.push_back(error);
     }
 
+    /// The next `is_live` call fails with `error`.
+    pub fn fail_next_live_check(&self, error: ArchonError) {
+        self.state().live_failures.push_back(error);
+    }
+
+    /// Aether answers `agent`'s pulse with nothing, as for an agent it forgot
+    /// between two reads, while `is_live` still says live.
+    pub fn forget_pulse(&self, agent: &AetherAgentId) {
+        self.state().forgotten_pulses.insert(agent.clone());
+    }
+
     /// The next `clear_inspection` calls fail with these errors, in order.
     pub fn fail_next_inspection(&self, error: ArchonError) {
         self.state().inspection_failures.push_back((error, false));
@@ -1854,6 +1869,9 @@ impl AgentBackend for FakeBackend {
 
     async fn is_live(&self, agent: &AetherAgentId) -> Result<bool, ArchonError> {
         self.check_state(agent).await;
+        if let Some(error) = self.state().live_failures.pop_front() {
+            return Err(error);
+        }
         Ok(self.state().holds_live(agent))
     }
 
@@ -2078,7 +2096,7 @@ impl AgentBackend for FakeBackend {
             return Err(error);
         }
         let delegated = state.delegated.iter().any(|d| d.agent == *agent);
-        if !state.knows(agent) && !delegated {
+        if (!state.knows(agent) && !delegated) || state.forgotten_pulses.contains(agent) {
             return Ok(None);
         }
         let read = state.pulses.get(agent).copied().unwrap_or_default();

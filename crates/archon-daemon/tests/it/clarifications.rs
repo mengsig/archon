@@ -12,14 +12,20 @@ use archon_core::run::{StageRun, StageState};
 use archon_daemon::{clarifications, handlers};
 use serde_json::json;
 
-/// A running stage, with a live orchestrator that can answer its questions.
-async fn running(config: Config) -> (Harness, StageRun) {
+/// A running stage, with no orchestrator ever recorded.
+async fn running_alone(config: Config) -> (Harness, StageRun) {
     let h = Harness::with_config(config).await;
     h.enqueue("clarification regression").await;
     h.dispatch().await;
     let stage = h.running().await.remove(0);
     assert!(stage.aether_agent.is_some());
     assert!(!stage.state.is_terminal());
+    (h, stage)
+}
+
+/// A running stage, with a live orchestrator that can answer its questions.
+async fn running(config: Config) -> (Harness, StageRun) {
+    let (h, stage) = running_alone(config).await;
     h.ctx
         .store
         .lock()
@@ -608,4 +614,82 @@ async fn an_asker_moved_to_a_later_attempt_is_not_mistaken_for_a_stall() {
         .unwrap();
     assert_eq!(h.running().await, vec![later]);
     assert!(detail(&h, &record).await.resolution.is_none());
+}
+
+fn json_fallback() -> Option<ClarificationOptions> {
+    Some(ClarificationOptions {
+        fallback: "Use JSON to match the existing API".into(),
+        proceed_directive: None,
+    })
+}
+
+async fn delivered_marker(h: &Harness, record: &Clarification) -> Option<String> {
+    let key = format!("clarification_delivered:{}", record.id);
+    h.ctx.store.lock().await.kv_get(&key).unwrap()
+}
+
+/// `record` was settled at once for `why`, its reply was its delivery, and no
+/// note repeats it.
+async fn assert_applied_at_once(h: &Harness, record: &Clarification, why: &str) {
+    let Some(ClarificationResolution::Assumed { choice, reason, .. }) = &record.resolution else {
+        panic!("applied at once: {record:?}");
+    };
+    assert_eq!(choice, &record.fallback);
+    assert!(reason.starts_with("No orchestrator can answer"), "{reason}");
+    assert!(reason.contains(why), "{reason}");
+    assert_eq!(detail(h, record).await, *record, "recorded as replied");
+    assert_eq!(delivered_marker(h, record).await.as_deref(), Some("true"));
+    clarifications::expire(&h.ctx, record.deadline)
+        .await
+        .unwrap();
+    assert!(
+        notes_naming(h, record).is_empty(),
+        "told once, in the reply"
+    );
+}
+
+#[tokio::test]
+async fn a_question_with_no_orchestrator_ever_created_applies_its_fallback_at_once() {
+    let (h, stage) = running_alone(Config::default()).await;
+    let record = ask(&h, &stage, json_fallback()).await;
+    assert_applied_at_once(&h, &record, "no orchestrator agent was ever created").await;
+}
+
+#[tokio::test]
+async fn a_question_whose_orchestrator_aether_forgot_applies_its_fallback_at_once() {
+    let (h, stage) = running(Config::default()).await;
+    h.backend.forget_pulse(&orchestrator());
+    let record = ask(&h, &stage, json_fallback()).await;
+    assert_applied_at_once(&h, &record, "is unknown to Aether").await;
+}
+
+/// When Aether cannot say whether the orchestrator can answer, the question
+/// keeps its timed wait: open, undelivered, and its fallback sent at timeout.
+#[tokio::test]
+async fn a_question_keeps_its_timed_wait_when_the_orchestrator_check_fails() {
+    let (h, stage) = running(Config::default()).await;
+    h.backend
+        .fail_next_live_check(ArchonError::Unavailable("aetherd busy".into()));
+    let live_failed = ask(&h, &stage, json_fallback()).await;
+    h.backend
+        .fail_next_pulse(ArchonError::Unavailable("aetherd busy".into()));
+    let quota_failed = ask(&h, &stage, json_fallback()).await;
+    for record in [&live_failed, &quota_failed] {
+        assert!(record.resolution.is_none(), "{record:?}");
+        assert!(detail(&h, record).await.resolution.is_none());
+        assert_eq!(delivered_marker(&h, record).await, None);
+    }
+    let early = live_failed.deadline - chrono::Duration::seconds(1);
+    clarifications::expire(&h.ctx, early).await.unwrap();
+    assert!(
+        notes_naming(&h, &live_failed).is_empty(),
+        "before its deadline"
+    );
+    let late = live_failed.deadline.max(quota_failed.deadline);
+    clarifications::expire(&h.ctx, late).await.unwrap();
+    for record in [&live_failed, &quota_failed] {
+        assert_eq!(notes_naming(&h, record).len(), 1, "sent at timeout");
+        assert!(matches!(detail(&h, record).await.resolution,
+            Some(ClarificationResolution::Assumed { reason, .. }) if reason == "Clarification timeout elapsed"));
+    }
 }

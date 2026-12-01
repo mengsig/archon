@@ -213,6 +213,44 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     ));
 }
 
+/// A confirmation the gate cannot read is refused while the reviewer can fix it,
+/// never dropped unseen; an object naming the finding's `id` is read.
+#[tokio::test]
+async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
+        .unwrap();
+    let proposed = change(&h.run(&item.id).await.workspace);
+    let submit = |resolved: Value| {
+        let verdict = json!({"verdict": "pass", "head": proposed["commit"], "findings": [],
+            "resolved_findings": resolved});
+        let request = call(Some(&reviewer), "Reviewed.", verdict, false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            forwarded_reply(&h, &reviewer, request),
+        )
+    };
+    let why = refusal(submit(json!(["A:1"])).await.unwrap());
+    assert!(
+        why.contains("1 `resolved_findings` entry names no finding ID (`\"A:1\"`)"),
+        "{why}"
+    );
+    assert!(why.contains("Call `submit_verdict` again"), "{why}");
+    let still_open = json!([{"id": "agt_prior:1", "status": "open"}]);
+    let why = refusal(submit(still_open).await.unwrap());
+    assert!(why.contains("lists agt_prior:1 as not fixed"), "{why}");
+    let confirmed = json!([{"id": "agt_prior:1", "summary": "guarded"}]);
+    assert!(matches!(submit(confirmed).await.unwrap(), Ok(Reply::Ok)));
+}
+
 #[tokio::test]
 async fn head_moving_after_precheck_is_refused_at_settlement() {
     let h = Harness::new().await;

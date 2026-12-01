@@ -1,6 +1,8 @@
 //! The review a pipeline declares one of its stages holds (ARCHITECTURE §8.2): what its
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
+mod resolved;
+
 use std::collections::BTreeSet;
 
 use archon_core::run::{
@@ -111,14 +113,10 @@ impl ReviewFinding {
         )
     }
 
+    /// The finding IDs a `resolved_findings` list confirms fixed: each an ID string,
+    /// or an object with that `id` whose own fields do not say it is still open.
     pub fn resolved(value: Option<&Value>) -> Vec<String> {
-        value
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(finding_id)
-            .map(str::to_owned)
-            .collect()
+        resolved::confirmed(value)
     }
 
     fn from_value(value: &Value) -> Self {
@@ -485,6 +483,12 @@ impl Verdict {
         );
         Ok(read)
     }
+}
+
+/// Why a reviewer's `structured` `resolved_findings` confirms less than it lists,
+/// so the reviewer can correct it; `None` when every entry confirms a finding ID.
+pub fn unread_resolutions(structured: &Value) -> Option<String> {
+    resolved::unread(structured)
 }
 
 /// Whether a reviewer's `structured` result could settle blockers at all: its `verdict`
@@ -1283,6 +1287,42 @@ mod tests {
             "an advisory point settles"
         );
     }
+
+    /// Delta reviewers confirmed blockers as objects (`id` beside `summary`, or
+    /// `resolution`, `risk` and a `checks` list), some with no structured `verdict`:
+    /// each confirmed ID is read, and settles the pass's prose about the blockers.
+    #[test]
+    fn a_delta_pass_confirming_blockers_as_objects_resolves_them() {
+        let base = "1234567abcdef";
+        let shapes = [
+            json!([{"id": "agt_first:1", "summary": "null check added"},
+                {"id": "agt_first:2", "summary": "lock released"}]),
+            json!([{"id": "agt_first:1", "resolution": "guarded", "risk": "low"},
+                {"id": "agt_first:2", "resolution": "released", "risk": "low"}]),
+        ];
+        let lines = format!("The blockers were fixed.\nhead: {HEAD}\nbase: {base}\nVERDICT: PASS");
+        for resolved in shapes {
+            let stated = json!({"verdict": "pass", "base": base, "head": HEAD, "findings": [],
+                "resolved_findings": resolved, "checks": ["cargo test: ok"]});
+            let mut unstated = stated.clone();
+            unstated.as_object_mut().unwrap().remove("verdict");
+            for (summary, structured) in [(FIXED_PROSE, &stated), (lines.as_str(), &unstated)] {
+                let read = read_after(summary, Some(structured), &open_before());
+                let read = read.unwrap_or_else(|why| panic!("{structured}: {why}"));
+                assert!(read.pass && read.base.as_deref() == Some(base));
+                assert_eq!(read.resolved_findings, ["agt_first:1", "agt_first:2"]);
+            }
+        }
+        let partly = json!({"verdict": "pass", "head": HEAD, "findings": [],
+            "resolved_findings": [{"id": "agt_first:1", "summary": "guarded"}]});
+        let read = read_after(FIXED_PROSE, Some(&partly), &open_before());
+        assert!(
+            read.is_err(),
+            "one blocker left open still disputes the prose"
+        );
+    }
+
+    const FIXED_PROSE: &str = "Verdict: PASS. The blockers were fixed.";
 
     /// A live pass is refused, and settles nothing, only beside a finding
     /// [`ReviewFinding`] reads as a blocker: an unmarked advisory severity is none.

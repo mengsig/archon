@@ -16,6 +16,7 @@ mod compose_teardown;
 mod crash_marker;
 mod deadline;
 mod delivery_safety;
+mod delta_confirmations;
 mod dependencies;
 mod design_assets;
 mod design_gate;

@@ -2933,7 +2933,18 @@ trigger, never `send_message`: Aether labels a message from Archon's socket
 an authenticated operator instruction, and the fleet pump would record it
 as the operator's words in that inbox. In each re-review the lead includes the
 open findings and their IDs. A reviewer returns the IDs of confirmed fixes in
-`resolved_findings` and uses `findings[].id` for a finding still open. A
+`resolved_findings` and uses `findings[].id` for a finding still open. Each
+entry is the ID string; an object with that `id` beside notes such as
+`summary`, `resolution` or `disposition` counts too, unless its `status`,
+`disposition`, `resolution` or `state` says the finding is still open, or it
+sets `"resolved": false` or `"fixed": false` (`review/resolved.rs`). A
+reviewer's `submit_verdict` refuses an entry that confirms no finding ID, so
+none is dropped unseen. While
+the gate holds a blocker open, its refusal says for each ID why: which passes
+read past the fail without listing it, or why a confirmation does not count
+(the branch no longer holds its head, its pass does not hold for the branch
+head, it read the failing head or a commit not after it, or a later read lists
+the ID open again). A
 delta reviewer fails only on a defect in the commits it reads, or an open
 finding left unfixed: a new finding in code a pass already read is
 `"blocking": false`.

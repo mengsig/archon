@@ -12,6 +12,7 @@
 //! a carried fail, anchored or not, stands as one of this attempt would.
 
 mod fixes;
+mod unconfirmed;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -954,11 +955,14 @@ fn with_open_ids(
         } else {
             format!("the change at the resulting branch head (currently `{head}`)")
         };
+        let each = unconfirmed::reasons(history, (placed, &current), &open)?;
         why.push_str(&format!(
-            ". Open blocking finding IDs: {ids}. Commit fixes with `Review-Fix: <id>` trailers. \
-            Call `mcp__aether__delegate` with role `reviewer` and `wait: false` for one reviewer \
-            to read {step}. Give it the open IDs and ask for their dispositions. Call `wait_for` \
-            for that task; include its result before calling `submit_verdict`"
+            ". Open blocking finding IDs: {ids}. Why each is open: {each}. Commit fixes with \
+            `Review-Fix: <id>` trailers. Call `mcp__aether__delegate` with role `reviewer` and \
+            `wait: false` for one reviewer to read {step}. Give it the open IDs and ask it to \
+            return each ID it confirms fixed in `resolved_findings` (`[\"<id>\"]`; an object \
+            with that `id` counts too) and to keep the `id` on each finding still open. Call \
+            `wait_for` for that task; include its result before calling `submit_verdict`"
         ));
     }
     Ok(why)
@@ -1143,20 +1147,16 @@ fn blocker_resolution<'a>(
         if read.superseded || (read.pass && !held) {
             continue;
         }
-        if read.claims.resolved.contains(id) {
-            let whole = *held && read.base.is_none() && answers(history, read, fail)?;
-            let later = !fail.superseded
-                && read.head != fail.head
-                && history.holds(&fail.head, &read.head)?;
-            if (whole || later) && reads_past_open_claims(history, reads, current, read, id)? {
-                return Ok(Some(Resolution::Stated));
-            }
+        if read.claims.resolved.contains(id)
+            && unconfirmed::gap(history, (reads, current), (read, *held), (fail, id))?.is_none()
+        {
+            return Ok(Some(Resolution::Stated));
         }
         if inferred.is_none()
             && *held
             && !fail.superseded
             && reads_past(history, read, fail)?
-            && reads_past_open_claims(history, reads, current, read, id)?
+            && listing_not_read_past(history, reads, current, read, id)?.is_none()
             && let Some(path) = finding.path.as_deref()
             && fixes_every_listing(history, reads, current, read, (id, path))?
         {
@@ -1194,13 +1194,15 @@ fn fixes_every_listing(
     Ok(true)
 }
 
-fn reads_past_open_claims(
+/// The first of `reads` that lists `id` open at a head `resolution` did not read
+/// past: its own or one it does not follow. `None` when it read past every listing.
+fn listing_not_read_past<'a>(
     history: &mut impl Ancestry,
-    reads: &[Placed],
+    reads: &'a [Placed],
     current: &[bool],
     resolution: &Placed,
     id: &str,
-) -> Result<bool, ArchonError> {
+) -> Result<Option<&'a Placed>, ArchonError> {
     assert_eq!(reads.len(), current.len());
     assert!(!resolution.superseded && !id.is_empty());
     for (read, held) in reads.iter().zip(current) {
@@ -1208,10 +1210,10 @@ fn reads_past_open_claims(
             continue;
         }
         if read.head == resolution.head || !history.holds(&read.head, &resolution.head)? {
-            return Ok(false);
+            return Ok(Some(read));
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// Whether one of the counted passes answers `fail`.

@@ -1110,7 +1110,7 @@ async fn findings_note(
         Err(error) => return Ok(Err(error.to_string())),
     };
     Ok(Ok(Some(format!(
-        "These blocking findings are open. For the next review, give the reviewer this list or its file path. Ask for each ID's disposition and a review of the new delta. Non-blocking findings are follow-ups for your result and need no further review.\n\n{list}"
+        "These blocking findings are open. For the next review, give the reviewer this list or its file path. Ask the reviewer to return each ID it confirms fixed in `resolved_findings`, to keep the `id` on each finding still open, and to review the new delta. Non-blocking findings are follow-ups for your result and need no further review.\n\n{list}"
     ))))
 }
 

@@ -860,8 +860,8 @@ const VERDICT_FIELD: &str = "review.verdict";
 const REVIEWERS_FIELD: &str = "review.reviewers";
 /// What a valid review record looks like.
 const REVIEW_SHAPE: &str = "`\"review\": {\"verdict\": \"pass\", \"reviewers\": [\"agt_…\"]}`, \
-    each the agent id `delegate` returned for a reviewer you delegated that passed the change \
-    at `git rev-parse HEAD`";
+    with agent IDs from `delegate` or a verified repair list. Include the pass at \
+    `git rev-parse HEAD` and the earlier reads it relies on, including failures whose fixes were confirmed";
 
 /// What a review record says of the change, from the strictest to the most lenient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

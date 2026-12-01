@@ -259,9 +259,7 @@ impl Confirmation {
                 "it reads, or an open finding left unfixed: a new finding in code a pass already ",
                 "read is `\"blocking\": false`. A new blocking finding states its concrete ",
                 "failure in `failure_scenario`: the input and the wrong result or crash. ",
-                "Use the usual structured verdict. If this confirmation passes, submit the ",
-                "ship and review records and complete the task. Report a failed confirmation ",
-                "with its blocking findings.\n\n{}",
+                "If it passes, precheck and complete. Report any blockers.\n\n{}",
             ),
             self.base, self.head, findings
         );

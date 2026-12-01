@@ -1902,8 +1902,8 @@ fn whole_review_step(
     );
     Ok(format!(
         "For {needed}, call `mcp__aether__delegate` (role `reviewer`, `wait: false`) with \
-        {scope}. Call `wait_for`, record the reviewers' dispositions and agent IDs in the \
-        verdict, then call `submit_verdict`"
+        {scope}. Call `wait_for` with the task IDs. If the review holds, copy the agent IDs \
+        to `structured.review.reviewers` and call `submit_verdict`"
     ))
 }
 

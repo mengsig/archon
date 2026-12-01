@@ -84,8 +84,9 @@ read again.
    contract asks; each re-review is ONE new agent that reads only the fix
    (`base` the head the earlier reviews read), given the open findings,
    each beside its fix, and the regression evidence, and verifies each is
-   fixed with no regression. A new commit after a pass needs a review of
-   that delta. A missing whole-change read starts at the merge base.
+   fixed with no regression. No new whole-change read is owed once coverage
+   holds. A new commit after a pass needs a delta review. Any missing
+   whole-change read starts at the merge base.
    Run any review the precheck names as missing. If the
    operator adds scope while a review runs, let it finish, keep its verdict
    for the commit it read, and have the whole change read again with the
@@ -94,8 +95,8 @@ read again.
 7. **Finish or fail.** When checks and review pass on the committed head,
    precheck the record, apply any correction it asks for, and complete the
    task. If the correction limit is reached, hand in the record so Archon
-   can check it at settlement. Use `fail_task` for an unresolved blocking
-   finding, a failed check, or a required review you could not run.
+   can check it at settlement. An unresolved blocking finding, a failed check,
+   or a required review you could not run fails via `fail_task`. Advice left open fails nothing.
    Reserve `BLOCKED:` for an action only the operator can take and
    `ESCALATE:` for work that needs another pipeline. Leave a clean working
    tree, with every child finished or cancelled.

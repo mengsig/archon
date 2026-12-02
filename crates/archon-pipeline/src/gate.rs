@@ -164,6 +164,9 @@ fn failed_group(
 /// Why a member that completed with `"unfinished": true` did not pass.
 const UNFINISHED_CAUSE: &str =
     "its result says the work is unfinished (`\"unfinished\": true`), which never passes";
+/// The refusal of any owed record whose result says its work is unfinished.
+const UNFINISHED_REFUSAL: &str = "the result says its work is unfinished \
+     (`\"unfinished\": true`): finish the work, then hand in the record without it";
 
 /// The longest cause a headline quotes; the report keeps the whole text.
 const MAX_CAUSE_CHARS: usize = 200;
@@ -336,6 +339,10 @@ fn read_records(
     owed: Owed,
     structured: Option<&serde_json::Value>,
 ) -> Result<Option<Evidence>, Refusal> {
+    // Whatever the record owes, unfinished work answers only to more work.
+    if crate::ship::says_unfinished(structured) {
+        return Err(Refusal::new(UNFINISHED_REFUSAL, crate::Remedy::Work));
+    }
     if owed.ship_record {
         if crate::ship::no_change_reason(structured).is_some() {
             return Ok(None);
@@ -429,7 +436,7 @@ fn broken_record(structured: Option<&serde_json::Value>, owed: Owed) -> bool {
 fn team_headline(stage: &StageSpec, members: &[&StageRun]) -> String {
     let outcomes: Vec<String> = members
         .iter()
-        .filter(|m| m.state != StageState::Completed)
+        .filter(|m| !member_passes(stage, m))
         .map(|m| role_outcome(stage, m))
         .collect();
     assert!(
@@ -446,6 +453,7 @@ pub(crate) fn role_outcome(stage: &StageSpec, member: &StageRun) -> String {
         .get(member.fan_index as usize)
         .expect("validated: one role per team slot");
     let how = match &member.state {
+        StageState::Completed if unfinished(member) => "handed in unfinished work",
         StageState::Completed => "completed",
         StageState::Failed { .. } => "failed",
         StageState::TimedOut => "timed out",

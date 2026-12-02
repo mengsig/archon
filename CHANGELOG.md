@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed
+
+- A `review` item whose required pull request comment the engine's approval
+  refused no longer fails and loses its passing verdict. Its lead hands
+  Archon the verdict and the prepared comment before posting; a refused post
+  completes with `"publication": {"state": "refused", "reason": …}`, the item
+  succeeds, and Archon raises a "Review passed, post refused" blocker naming
+  the reason and how to authorize the post. `archon queue retry` on an
+  unchanged pull request head posts the kept comment without a new review; a
+  moved head is reviewed again. Archon never posts the comment itself.
+
 ### Changed
 
 - A reviewer's `resolved_findings` entry confirms a finding by structure only:

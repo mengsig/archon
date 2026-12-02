@@ -120,9 +120,11 @@ pub(crate) fn record(
     checked: Option<&Value>,
 ) -> Result<Option<KeptPost>, ArchonError> {
     let item = store.item(&run.item)?;
+    assert_eq!(item.id, run.item, "the run's own item");
     let Some(onto) = reviewed_pr(&item) else {
         return Ok(None);
     };
+    assert!(is_commit_id(&onto.head_sha), "frozen at enqueue");
     let Some(reported) = reported(checked) else {
         return Ok(None);
     };
@@ -142,6 +144,7 @@ pub(crate) fn record(
     let Some(body) = reported.body.or(earlier.map(|kept| kept.body)) else {
         return Ok(None);
     };
+    assert!(!body.is_empty(), "a kept post has its comment");
     let kept = KeptPost {
         run: run.id.clone(),
         head,
@@ -199,6 +202,7 @@ pub(crate) async fn settle(
 /// The blocker that names a passed review's owed post and how to authorize it.
 fn owed_text(item: &QueueItem, onto: &OntoPullRequest, owed: &KeptPost) -> String {
     assert!(owed.state != PostState::Posted, "only an owed post is told");
+    assert!(is_commit_id(&owed.head), "kept for a full commit id");
     let why = match (owed.state, owed.reason.as_deref()) {
         (PostState::Refused, Some(reason)) => format!("the approval refused it: {reason}"),
         (PostState::Refused, None) => "the approval refused it and gave no reason".to_owned(),
@@ -233,6 +237,7 @@ pub(crate) async fn on_retry(
     let Some(kept) = load(&*ctx.store.lock().await, &item.id)? else {
         return Ok(None);
     };
+    assert!(is_commit_id(&onto.head_sha), "frozen at enqueue");
     let repo = repo.ok_or_else(|| {
         ArchonError::Invalid(format!(
             "{} reviews a pull request but has no repository",

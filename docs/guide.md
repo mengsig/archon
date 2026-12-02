@@ -1240,6 +1240,23 @@ recorded verdict too: the lead completes with `VERDICT: FAIL` and its
 findings, the item fails with them, and `archon model-evidence --pipeline
 review` counts it in the lead's pass share.
 
+**Posting the review.** When the brief asks for the review as a pull
+request comment, the lead posts it, under the engine's own approval.
+Before it posts, it hands Archon its verdict and the prepared comment
+through `submit_verdict` (`"publication": {"state": "prepared", "body":
+…}`), and once Archon accepts the review, it keeps both with the frozen
+head. If the engine's approval, or any permission check, refuses the post,
+the lead completes with `"state": "refused"` and the reason the approval
+gave, rather than failing. The item succeeds with its pass on record, and
+Archon raises a blocker, "Review passed, post refused", with that reason
+and how to authorize the post: allow it in the engine's approval and run
+`archon queue retry <item>`, or post the comment yourself. A retry while
+the pull request's head is still the one the review passed carries that
+pass: its lead reviews nothing and only posts the kept comment. Once the
+head has moved, the retry drops the kept review and reviews again; queue a
+new `review` item to review the new head. Archon never posts the comment
+itself, so the approval boundary stays where it was.
+
 `archon merge`, `/merge` and `request_merge` of that item then merge the
 pull request, under the usual confirmation or `grant_merge`, only:
 

@@ -8,11 +8,12 @@ use crate::common;
 use archon_core::dependency::DependencyLink;
 use archon_core::id::QueueItemId;
 use archon_core::model::ModelPlan;
-use archon_core::protocol::{EnqueueRequest, Reply, RepoRef, Request};
+use archon_core::protocol::{EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
 use archon_core::queue::{QueueItem, QueueState};
+use archon_core::repo::ShipMode;
 use archon_core::run::StageOutcome;
 use common::delivery::{FakeGh, add_origin, change, origin_of};
-use common::{Harness, REPO_NAME, git};
+use common::{Harness, PIPELINE, REPO_NAME, completed, git};
 use serde_json::{Value, json};
 
 async fn delivering() -> (Harness, FakeGh) {
@@ -213,4 +214,49 @@ async fn a_parent_merged_before_its_child_starts_is_not_stacked_on() {
         links(&h, &child.id).await,
         vec![DependencyLink::Waits { item: parent.id }]
     );
+}
+
+/// In a `local` repository a parent whose own ship stage committed its branch
+/// recorded no `local_commit`, yet delivered that branch: it is stacked on.
+#[tokio::test]
+async fn a_local_parent_shipped_by_its_own_ship_stage_is_stacked_on() {
+    let h = Harness::new().await;
+    let patch = RepoPatch {
+        ship: Some(ShipMode::Local),
+        ..RepoPatch::default()
+    };
+    let local = Request::RepoUpdate {
+        repo: RepoRef(REPO_NAME.into()),
+        patch,
+    };
+    h.cli(local).await.expect("ship locally");
+    let parent = h.enqueue("Parent").await;
+    let mut asked = common::enqueue_request(REPO_NAME, PIPELINE, "Child", common::plan());
+    asked.depends_on = vec![parent.id.clone()];
+    let Reply::Item(child) = h.cli(Request::Enqueue(asked)).await.expect("enqueue") else {
+        panic!("enqueue replied no item");
+    };
+    h.dispatch().await;
+    let parent_run = h.run(&parent.id).await;
+    change(&parent_run.workspace);
+    h.settle_running(|_| completed("implemented")).await;
+    h.dispatch().await;
+    h.settle_running(|_| common::verdict(true)).await;
+    h.dispatch().await;
+    h.settle_running(|_| completed("committed locally")).await;
+    h.dispatch().await;
+    succeeded(&h, &parent).await;
+
+    running(&h, &child).await;
+    let child_run = h.run(&child.id).await;
+    let parent_head = git(&h.repo, &["rev-parse", &parent_run.branch]);
+    assert_eq!(
+        git(&child_run.workspace, &["rev-parse", "HEAD"]),
+        parent_head
+    );
+    let shown = links(&h, &child.id).await;
+    let [DependencyLink::Stacks { item, branch, .. }] = shown.as_slice() else {
+        panic!("the child stacks on its parent's branch: {shown:?}");
+    };
+    assert_eq!((item, branch), (&parent.id, &parent_run.branch));
 }

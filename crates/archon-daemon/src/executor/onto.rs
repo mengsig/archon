@@ -148,8 +148,10 @@ fn reviewed_dependency_pass(
 
 /// The reviewed pull request whose commits `item`'s branch carries beneath
 /// its own: its [`reviewed_dependency`], else one an item it stacks on
-/// carries, at any depth. Its delivery is held to that review as a direct
-/// stack's is. `None` for an `onto` item or with none in its stack.
+/// carries, at any depth; a dependency that delivered no branch of its own
+/// was only waited for and carries nothing into it. Its delivery is held to
+/// that review as a direct stack's is. `None` for an `onto` item or with none
+/// in its stack.
 pub(crate) fn reviewed_ancestry(
     store: &Store,
     item: &QueueItem,
@@ -185,7 +187,10 @@ pub(crate) fn reviewed_ancestry_pass(
         };
         for id in &owner.dependencies {
             let dependency = store.item(id)?;
-            if dependency.onto.is_none() && dependency.repo == owner.repo {
+            if dependency.onto.is_some() || dependency.repo != owner.repo {
+                continue;
+            }
+            if super::dependency_kind::builds_on(store, &dependency)? {
                 pending.push(dependency);
             }
         }

@@ -10,9 +10,10 @@
   starts from the base, with no pull request looked up. Before, the dependent
   failed at start with a missing pull request (or was refused for an `onto`
   parent), and every item after it was cancelled. A parent with its own
-  unmerged pull request is stacked on as before. `queue show` and `get_item`
-  now say of each dependency whether the item stacks on its pull request or
-  waits for it.
+  unmerged pull request, or with `ship = local` a branch it committed, is
+  stacked on as before. `queue show` and `get_item` now say of each
+  dependency whether the item stacks on its pull request (a passed review's
+  included) or waits for it.
 
 ### Changed
 

@@ -1161,16 +1161,18 @@ both, as in `direct → adaptive`.
 ### Stacked changes
 
 An item that `depends_on` an unmerged item of its own repository stacks on it
-when that item delivered a branch of its own (its own pull request, or a
-local commit with `ship = local`): its branch forks from the first unmerged
+when that item delivered a branch of its own (its own pull request, or with
+`ship = local` its branch, unless it needed no change): its branch forks from the first unmerged
 parent's, and `archond` opens its pull request against that branch. A
 dependency that delivered no branch of its own, because it needed no change,
 shipped nothing (a measurement or report), or went into another pull request
-`onto`, is only waited for: the item starts from the base, and nothing of the
-dependency's is merged in. `archon queue show` and `get_item` say of each
+`onto`, is only waited for: the item starts from the base, nothing of the
+dependency's is merged in, and its delivery is not held to any review that
+dependency built on. `archon queue show` and `get_item` say of each
 dependency which it is ("stacks on PR #12 …" or "waits for qi_… …"). Several
-open parents are fine: the item stacks on all of them. One stacked on a passed `review` item
-starts from the head it passed instead (see
+open parents are fine: the item stacks on all of them. One stacked on a
+passed `review` item starts from the head it passed instead, and is shown
+stacked on that pull request (see
 [Reviewing a contributor's pull request](#reviewing-a-contributors-pull-request)).
 Other parents are merged in. A parent's merge retargets the child PR; later parent commits are merged
 forward. Conflicts create a fix item on the child branch, visible in the queue.

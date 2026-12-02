@@ -4,6 +4,7 @@
 
 use archon_core::dependency::DependencyLink;
 use archon_core::error::ArchonError;
+use archon_core::pull_request::OntoPullRequest;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
 use archon_core::run::{PipelineRun, StageState};
@@ -26,7 +27,8 @@ pub(crate) enum Delivered {
 }
 
 /// What `parent`'s newest run delivered in a repository shipping by `ship`:
-/// in `pr` mode a pull request recorded for the run, else a local commit.
+/// in `pr` mode a pull request recorded for the run; with `local`, its branch
+/// unless its record said no change was needed.
 pub(crate) fn delivered(
     store: &Store,
     parent: &QueueItem,
@@ -45,21 +47,42 @@ pub(crate) fn delivered(
             Some(_) => Delivered::Branch(Box::new(run)),
             None => Delivered::Nothing,
         }),
-        ShipMode::Local => {
-            let stages = store.stage_runs(&run.id)?;
-            assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
-            let committed = stages.iter().any(|s| {
-                s.state == StageState::Completed
-                    && s.structured
-                        .as_ref()
-                        .is_some_and(|d| d.get(LOCAL_COMMIT_KEY).is_some())
-            });
-            Ok(match committed {
-                true => Delivered::Branch(Box::new(run)),
-                false => Delivered::Nothing,
-            })
-        }
+        ShipMode::Local => Ok(match shipped_no_change(store, &run)? {
+            true => Delivered::Nothing,
+            false => Delivered::Branch(Box::new(run)),
+        }),
     }
+}
+
+/// Whether a `local` run's record said no change was needed and nothing was
+/// delivered: a ship agent's commit or a delivery without a record still is.
+fn shipped_no_change(store: &Store, run: &PipelineRun) -> Result<bool, ArchonError> {
+    assert!(run.shipped, "only a shipped run is asked about");
+    let stages = store.stage_runs(&run.id)?;
+    assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
+    let completed = || stages.iter().filter(|s| s.state == StageState::Completed);
+    let committed = completed().any(|s| {
+        let data = s.structured.as_ref();
+        data.is_some_and(|d| d.get(LOCAL_COMMIT_KEY).is_some())
+    });
+    let unchanged = completed()
+        .any(|s| archon_pipeline::ship::no_change_reason(s.structured.as_ref()).is_some());
+    Ok(unchanged && !committed)
+}
+
+/// Whether a dependent of `parent` builds on its code: its newest run
+/// delivered a branch of its own in its repository.
+pub(crate) fn builds_on(store: &Store, parent: &QueueItem) -> Result<bool, ArchonError> {
+    let Some(repo) = &parent.repo else {
+        return Ok(false);
+    };
+    let ship = store.repo(&crate::resolve::repo_ref(repo))?.ship;
+    let delivered = delivered(store, parent, ship)?;
+    assert!(
+        matches!(delivered, Delivered::Nothing) || parent.onto.is_none() || ship == ShipMode::Local,
+        "a pull request `onto` delivered no branch of its own"
+    );
+    Ok(matches!(delivered, Delivered::Branch(_)))
 }
 
 /// How `item` relates to each of its dependencies, in order: the stack
@@ -75,6 +98,7 @@ pub(crate) fn links(store: &Store, item: &QueueItem) -> Result<Vec<DependencyLin
         },
         None => None,
     };
+    let reviewed = super::onto::reviewed_dependency(store, item)?;
     let mut links = Vec::with_capacity(item.dependencies.len());
     for id in &item.dependencies {
         if let Some(parent) = stacked.iter().find(|p| &p.parent_item == id) {
@@ -82,6 +106,10 @@ pub(crate) fn links(store: &Store, item: &QueueItem) -> Result<Vec<DependencyLin
             continue;
         }
         let parent = store.item(id)?;
+        if let Some(link) = reviewed_link(&parent, reviewed.as_ref()) {
+            links.push(link);
+            continue;
+        }
         let link = match ship.filter(|_| !started && parent.repo == item.repo) {
             None => DependencyLink::Waits { item: id.clone() },
             Some(ship) => unstarted(store, &parent, ship)?,
@@ -117,6 +145,25 @@ fn stacks(store: &Store, parent: &StackParent) -> Result<DependencyLink, ArchonE
         pull_request: recorded.map(|recorded| recorded.pr),
         merged: parent.merged,
         closed: parent.closed,
+    })
+}
+
+/// The passed review `parent` whose reviewed head the item starts from, if
+/// it is the one: the item builds on that pull request's commits.
+fn reviewed_link(parent: &QueueItem, reviewed: Option<&OntoPullRequest>) -> Option<DependencyLink> {
+    let reviewed = reviewed?;
+    let onto = parent
+        .onto
+        .as_deref()
+        .filter(|onto| onto.pr == reviewed.pr)?;
+    assert!(onto.review_only, "only a review item is started on");
+    assert!(!onto.head_ref.is_empty(), "frozen with its head branch");
+    Some(DependencyLink::Stacks {
+        item: parent.id.clone(),
+        branch: onto.head_ref.clone(),
+        pull_request: Some(onto.pr.clone()),
+        merged: false,
+        closed: false,
     })
 }
 

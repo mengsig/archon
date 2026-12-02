@@ -8,6 +8,7 @@ use crate::common;
 use std::os::unix::fs::PermissionsExt;
 
 use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
+use archon_core::dependency::DependencyLink;
 use archon_core::error::ArchonError;
 use archon_core::merge::{MergeAuthority, MergeRequest, MergeState};
 use archon_core::notify::NotificationKind;
@@ -706,6 +707,71 @@ async fn a_stack_on_reviewed_fork_commits_ships_them_unchanged_in_a_pull_request
         gh.calls()
             .iter()
             .any(|c| c.starts_with("pr create --base main"))
+    );
+    nothing_pushed_to_the_fork(&h, &gh, &head);
+}
+
+/// `get_item` shows an item started at a passed review's head as stacked
+/// on that pull request, as it builds on its commits.
+#[tokio::test]
+async fn a_stack_on_a_passed_review_is_shown_stacked_on_its_pull_request() {
+    let (h, _gh, head, review) = reviewed_fork().await;
+    let item = stacked_on(&h, &review, &head).await;
+
+    let asked = Request::GetItem {
+        item: item.id.clone(),
+    };
+    let Reply::ItemDetail(detail) = h.cli(asked).await.expect("get_item") else {
+        panic!("get_item replied no detail");
+    };
+    let [
+        DependencyLink::Stacks {
+            item: on,
+            branch,
+            pull_request: Some(pr),
+            merged: false,
+            closed: false,
+        },
+    ] = detail.dependencies.as_slice()
+    else {
+        panic!("stacked on #200: {:?}", detail.dependencies);
+    };
+    assert_eq!((on, branch.as_str()), (&review.id, "patch"));
+    assert_eq!(pr.url(), FORK_PR);
+}
+
+/// An item after one that built on a passed review but shipped nothing only
+/// waited for it: it starts from the base, carries none of the review's
+/// commits, and its delivery is not held to that review.
+#[tokio::test]
+async fn an_item_after_a_review_stack_that_shipped_nothing_is_not_held_to_the_review() {
+    let (h, gh, head, review) = reviewed_fork().await;
+    let first = stacked_on(&h, &review, &head).await;
+    let unchanged = StageOutcome::Completed {
+        summary: "Measured on #200; nothing to change".into(),
+        structured: Some(json!({"no_change": {"reason": "measured only"}})),
+    };
+    h.settle_running(|_| unchanged.clone()).await;
+    h.dispatch().await;
+    let state = h.state(&first.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+
+    let mut asked = enqueue_request("after the measurement", "direct", ReviewLevel::None);
+    asked.depends_on = vec![first.id.clone()];
+    let after = enqueue(&h, asked).await.expect("waits for it");
+    h.dispatch().await;
+    let workspace = h.run(&after.id).await.workspace;
+    let base = git(&origin_of(&h), &["rev-parse", "main"]);
+    assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), base);
+    settle_stacked(&h, &after, own_commit).await;
+
+    let state = h.state(&after.id).await;
+    let QueueState::Succeeded { summary, .. } = &state else {
+        panic!("it ships on its own: {state:?}");
+    };
+    assert!(
+        summary.contains("https://github.com/o/r/pull/1"),
+        "{summary}"
     );
     nothing_pushed_to_the_fork(&h, &gh, &head);
 }

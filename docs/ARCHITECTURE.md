@@ -3741,13 +3741,16 @@ same-repository parent's branch and merges the other parents in. Whether a
 dependency is a stack parent at all is decided from what its newest run
 recorded delivering (`executor/dependency_kind.rs`), never from a failed
 lookup: in `pr` mode a pull request recorded for the run (`run_pull_requests`)
-of an item with no `onto`, with `ship = local` a `local_commit` on the run's
-record. A dependency that delivered nothing of its own (no ship, a
+of an item with no `onto`, with `ship = local` the run's branch unless its
+record said no change was needed and committed nothing. A dependency that delivered nothing of its own (no ship, a
 `no_change` record, or commits pushed `onto` another pull request) is an
 ordering dependency only: the dependent forks from the base, and GitHub is
 not asked about the dependency's branch. `get_item` (`ItemDetail.dependencies`)
 shows each dependency as `stacks` (with its branch, pull request and whether
-it merged or closed), `waits`, or `undecided` before the item starts. A parent
+it merged or closed), `waits`, or `undecided` before the item starts; a passed
+`review` item whose reviewed head the item starts from shows as `stacks` on
+that pull request. The reviewed-ancestry walk that holds a delivery to a
+review crosses only dependencies that delivered a branch of their own. A parent
 is open until its pull request merges or closes unmerged; one already
 settled at the fork is no stack parent. `stacks` persists each parent's
 item, branch, SHA, order and whether it merged or closed, and

@@ -12,7 +12,8 @@
 //! every child sent it, and for the hang guard that replaced the stage deadline
 //! (its contract section, and the shipped pipelines' `timeout_minutes` left to
 //! their default), and for the adaptive lead that builds alone (its catalog
-//! text and its reviewer-only Delegation section, with no worker line). These
+//! text and its reviewer-only Delegation section, with no worker line), and for
+//! reviewers held to medium effort or higher and blockers that give a probe. These
 //! changes apply with and without effort sizing. One input differs since:
 //! dispatch holds an item while the catalog lists no model, so the harness
 //! lists some.

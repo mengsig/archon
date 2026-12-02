@@ -446,7 +446,14 @@ delta:
 Each finding is marked `"blocking": true` or `false`. Blocking findings are
 correctness bugs, security or safety issues, failing or missing tests for
 changed behaviour, and broken documented behaviour; a brief may narrow or
-extend the class. The rest are follow-ups the lead lists in its summary and
+extend the class. A blocker cites the request (or gives `evidence` for a crash,
+data loss or security hole), and a new one gives `probe`,
+`{"command", "expected", "observed"}`: a probe of the reviewer's own that the
+lead can rerun to see the violation. Archon records a blocker without a probe
+as a follow-up rather than refusing the result, and an earlier finding a
+re-review upholds needs no new one. Every reviewer runs at `medium` effort or
+higher, whatever its lead's effort, and is told to list the behaviour the
+request requires or clearly implies and to probe the change for each. The rest are follow-ups the lead lists in its summary and
 `pr.body`: a `pass` beside follow-ups passes, and a `pass` with a finding
 marked `"blocking": true` is refused. A `fail` always fails, whatever its
 findings, but only its blocking ones (a finding with no mark among them)

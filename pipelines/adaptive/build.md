@@ -57,12 +57,14 @@ read again.
    - the repository guidance it must apply and only the parts of a spec that
      bear on the change: no conversation, no project history.
 
-   Choose its effort yourself, never below one your contract names: medium
-   for ordinary risk, high where the change's risk is medium or more,
+   Choose its effort yourself, never below medium even when your own is
+   lower, and never below one your contract names: medium for ordinary risk, high where the change's risk is medium or more,
    security or an invariant is at stake, or the brief asks for depth. Require the
    verdict your contract shows, on the head it read, with actionable
    findings (path, issue, impact, remedy), each blocking one with the
-   `citation` or `evidence` your contract names.
+   `citation` or `evidence` and the rerunnable `probe` your contract names.
+   Tell it to list the behaviour the request requires or clearly implies
+   and to probe the change for each itself.
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
    contract allows one; otherwise use your own and say so in the summary.

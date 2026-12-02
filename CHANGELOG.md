@@ -4,6 +4,21 @@
 
 ### Changed
 
+- Every reviewer a stage delegates (direct, adaptive, swarm integrate; whole
+  reads and re-reviews) runs at `medium` effort or higher, even when its lead
+  runs at `low` or the item's plan names a `low` reviewer; an explicit higher
+  review effort still wins, and only a model policy capping efforts at `low`
+  lowers it. The effort rubric no longer offers `low` for reviews. Existing
+  `model_plan` files load unchanged: a planned `low` reviewer is raised.
+- Reviewers are told to list the behaviour the request requires or clearly
+  implies (ordering and precedence, boundaries, invariants of rejected
+  operations, interface shapes, formats) and to probe the change for each
+  themselves. A new blocking finding also gives `probe`
+  (`{"command", "expected", "observed"}`), a probe the lead can rerun that shows
+  the violation. The gate records a blocker without one as a non-blocking
+  follow-up, never as a refused record, so a `fail` whose blockers all lack one
+  passes with them as follow-ups. An earlier finding a re-review upholds needs
+  no new probe.
 - The orchestrator prompt reserves `swarm` for large requests whose independent
   parts are specified by interfaces (a frontend and a backend), never for small,
   ordinary or multi-module changes, which one lead builds with full context, so

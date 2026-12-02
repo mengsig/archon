@@ -802,7 +802,7 @@ fn named_reviewer_rules(
     let models: Vec<String> = choices
         .iter()
         .map(|c| {
-            let effort = cap.map_or(c.effort, |cap| c.effort.min(cap));
+            let effort = floored_reviewer_effort(c.effort, cap);
             format!("{} at effort {effort}", c.model)
         })
         .collect();
@@ -821,7 +821,10 @@ fn floored_reviewer_rules(choices: &[ModelChoice], cap: Option<Effort>) -> Strin
     assert!(!choices.is_empty(), "a plan names reviewers");
     let models: Vec<String> = choices
         .iter()
-        .map(|c| format!("{} at effort {}", c.model, effort_range(c.effort, cap)))
+        .map(|c| {
+            let floor = floored_reviewer_effort(c.effort, cap);
+            format!("{} at effort {}", c.model, effort_range(floor, cap))
+        })
         .collect();
     let rules = format!(
         "- Delegate every reviewer with role `reviewer`, each on one of these models, \
@@ -832,6 +835,23 @@ fn floored_reviewer_rules(choices: &[ModelChoice], cap: Option<Effort>) -> Strin
     );
     debug_assert!(rules.ends_with('\n'), "sections end with a newline");
     rules
+}
+
+/// The least effort a delegated reviewer runs at, whatever its lead's effort or
+/// plan: at low effort a reviewer approves most defective changes.
+pub const REVIEWER_EFFORT_FLOOR: Effort = Effort::Medium;
+
+/// A reviewer's `planned` effort raised to [`REVIEWER_EFFORT_FLOOR`], then held
+/// within `cap`, the policy's `max_effort`: only a cap below the floor lowers it.
+pub fn floored_reviewer_effort(planned: Effort, cap: Option<Effort>) -> Effort {
+    let raised = planned.max(REVIEWER_EFFORT_FLOOR);
+    let effort = cap.map_or(raised, |cap| raised.min(cap));
+    assert!(cap.is_none_or(|cap| effort <= cap), "the cap holds");
+    assert!(
+        effort >= REVIEWER_EFFORT_FLOOR || cap.is_some_and(|cap| cap < REVIEWER_EFFORT_FLOOR),
+        "only a cap below the floor lowers a reviewer"
+    );
+    effort
 }
 
 /// `floor` and the higher efforts `cap` leaves: `high`, `high or higher`, `high up to x_high`.
@@ -864,8 +884,11 @@ pub(crate) fn unnamed_reviewer_effort(floor: Effort, cap: Option<Effort>) -> Str
 /// The rubric's efforts for a review, cheapest first, with the diff each fits:
 /// [`EFFORT_RUBRIC`]'s reviews, level for level.
 const REVIEW_EFFORTS: [(Effort, &str); 4] = [
-    (Effort::Low, "for a trivial or small low-risk diff"),
-    (Effort::Medium, "for an ordinary diff"),
+    (
+        Effort::Low,
+        "only where the model policy caps efforts at low",
+    ),
+    (Effort::Medium, "for an ordinary, small or trivial diff"),
     (Effort::High, "for a risky diff or shared code"),
     (Effort::XHigh, "for concurrency or security analysis"),
 ];
@@ -873,25 +896,27 @@ const REVIEW_EFFORTS: [(Effort, &str); 4] = [
 /// Where the rubric is absolute: it sets a reviewer's effort from the diff,
 /// the default only where it leaves the diff open, and never above `cap`.
 pub(crate) fn reviewer_effort_rule(cap: Option<Effort>) -> String {
+    let floor = floored_reviewer_effort(Effort::Low, cap);
     let levels: Vec<String> = REVIEW_EFFORTS
         .iter()
-        .filter(|(effort, _)| cap.is_none_or(|cap| *effort <= cap))
+        .filter(|(effort, _)| *effort >= floor && cap.is_none_or(|cap| *effort <= cap))
         .map(|(effort, fits)| format!("`{effort}` {fits}"))
         .collect();
-    assert!(!levels.is_empty(), "low is within every cap");
+    assert!(!levels.is_empty(), "the floor is within every cap");
     let ceiling = match cap {
         Some(cap) if cap < Effort::Max => format!("; never above {cap}, the model policy's cap"),
         _ => String::new(),
     };
     let rule = format!(
         "{SIZED_REVIEWERS}; otherwise the \
-         rubric decides: {}{ceiling}. This replaces any effort floor the stage prompt \
-         names. {REASON_RULE}",
+         rubric decides: {}{ceiling}; never below `{floor}`, even for a trivial diff or \
+         when your own effort is lower. This replaces any other effort floor the stage \
+         prompt names. {REASON_RULE}",
         levels.join(", ")
     );
     debug_assert!(
-        rule.contains("`low`"),
-        "every cap leaves the cheapest level"
+        rule.contains(&format!("`{floor}` ")),
+        "every cap leaves the floor's level"
     );
     rule
 }
@@ -1003,10 +1028,15 @@ pub const REASON_RULE: &str =
 /// A model other than `own` where `policy` allows one, else `own`: advice
 /// that names only what the daemon lets a reviewer run on.
 fn fallback_reviewer_rules(own: &ModelRef, policy: &ModelPolicy) -> String {
+    let floor = floored_reviewer_effort(Effort::Low, policy.max_effort);
+    let efforts = format!(
+        " Give each reviewer effort {}, whatever your own.",
+        effort_range(floor, policy.max_effort)
+    );
     let Some(allowed) = &policy.allow else {
         return format!(
             "- Delegate every reviewer with role `reviewer`, on a model other than yours \
-             within the model policy: {}.\n",
+             within the model policy: {}.{efforts}\n",
             policy.describe()
         );
     };
@@ -1026,11 +1056,11 @@ fn fallback_reviewer_rules(own: &ModelRef, policy: &ModelPolicy) -> String {
         // When `own` is refused too, the spawn carrying this is refused first.
         true => format!(
             "- Delegate every reviewer with role `reviewer`, on your own model {own}{cap}: \
-             this item allows no other.\n"
+             this item allows no other.{efforts}\n"
         ),
         false => format!(
             "- Delegate every reviewer with role `reviewer`, on one of {}{cap}: the models \
-             this item allows other than yours.\n",
+             this item allows other than yours.{efforts}\n",
             others
                 .iter()
                 .map(ToString::to_string)
@@ -1072,7 +1102,12 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
 `false`: only blocking ones fail. A blocker quotes the request, or a spec or doc line with its \
 path, in `citation`; a crash, failing test, data loss or security hole may give `evidence` \
-instead: a test name, command output or code line. Archon refuses a blocker with neither. A re-reviewer marks a missing or weak test it finds \
+instead: a test name, command output or code line. Archon refuses a blocker with neither. \
+A new blocker also gives `probe`, `{\"command\", \"expected\", \"observed\"}`: a probe \
+you can rerun that shows the violation (a surviving mutant for a missing test). Archon records \
+a blocker without one as a follow-up. Tell each reviewer to list the behaviour the request \
+requires or clearly implies (ordering and precedence, boundaries, invariants of rejected \
+operations, interface shapes, formats) and to probe the change for each itself. A re-reviewer marks a missing or weak test it finds \
 anew `\"category\": \"test-gap\"`: a follow-up. List the rest as follow-ups in your summary";
 
 /// Distinct heads failed with blockers before escalation or one confirmation.
@@ -2541,14 +2576,18 @@ mod tests {
         let rules = reviewer_model_rules(Some(&named), &own, &ModelPolicy::default(), false);
         assert!(rules.contains("role `reviewer`"), "{rules}");
         assert!(rules.contains(
-            "claude-code/opus at effort medium up to x_high; claude-code/haiku at effort low up to x_high"
-        ));
+            "claude-code/opus at effort medium up to x_high; claude-code/haiku at effort medium up to x_high"
+        ), "a low plan is raised to the reviewer floor: {rules}");
         assert!(rules.contains("Each effort is a floor, never a ceiling"));
         assert!(rules.contains("on any other model, or below its model's effort, as it spawns"));
         let capped = ModelPolicy::from_lists(&[], &[], Some(archon_core::model::Effort::Medium));
         let rules = reviewer_model_rules(Some(&named), &own, &capped, false);
+        assert!(rules.contains("opus at effort medium; claude-code/haiku at effort medium."));
+        let low_cap = ModelPolicy::from_lists(&[], &[], Some(archon_core::model::Effort::Low));
+        let rules = reviewer_model_rules(Some(&named), &own, &low_cap, false);
         assert!(
-            rules.contains("opus at effort medium; claude-code/haiku at effort low up to medium")
+            rules.contains("opus at effort low; claude-code/haiku at effort low."),
+            "only a cap below the floor lowers it: {rules}"
         );
     }
 
@@ -2585,8 +2624,9 @@ mod tests {
         let rules = reviewer_model_rules(Some(&named), &own, &ModelPolicy::default(), true);
         assert!(rules.contains("role `reviewer`"), "{rules}");
         assert!(
-            rules.contains("claude-code/opus at effort medium; claude-code/haiku at effort low."),
-            "{rules}"
+            rules
+                .contains("claude-code/opus at effort medium; claude-code/haiku at effort medium."),
+            "a low plan is raised to the reviewer floor: {rules}"
         );
         assert!(rules.contains("That effort is the default, for a diff the rubric leaves open"));
         assert!(rules.contains("on any other model as it spawns"), "{rules}");
@@ -2596,8 +2636,10 @@ mod tests {
         );
         let capped = ModelPolicy::from_lists(&[], &[], Some(archon_core::model::Effort::Medium));
         let rules = reviewer_model_rules(Some(&named), &own, &capped, true);
-        assert!(rules.contains("opus at effort medium; claude-code/haiku at effort low."));
-        assert!(rules.contains("`medium` for an ordinary diff; never above medium"));
+        assert!(rules.contains("opus at effort medium; claude-code/haiku at effort medium."));
+        assert!(
+            rules.contains("`medium` for an ordinary, small or trivial diff; never above medium")
+        );
         assert!(
             !rules.contains("x_high"),
             "the cap rules x_high out: {rules}"
@@ -2725,11 +2767,11 @@ mod tests {
         assert_eq!(
             open,
             "That effort is the default, for a diff the rubric leaves open; otherwise the \
-             rubric decides: `low` for a trivial or small low-risk diff, `medium` for an \
-             ordinary diff, `high` for a risky diff or shared code, `x_high` for concurrency or security \
-             analysis. This replaces any \
-             effort floor the stage prompt names. Off the default, lower or higher, state the \
-             reason in one line in your result."
+             rubric decides: `medium` for an ordinary, small or trivial diff, `high` for a \
+             risky diff or shared code, `x_high` for concurrency or security analysis; never \
+             below `medium`, even for a trivial diff or when your own effort is lower. This \
+             replaces any other effort floor the stage prompt names. Off the default, lower or \
+             higher, state the reason in one line in your result."
         );
         assert_eq!(reviewer_effort_rule(Some(Max)), open, "max caps nothing");
         let below_max = reviewer_effort_rule(Some(XHigh));
@@ -2737,36 +2779,36 @@ mod tests {
         assert!(!below_max.contains("`max`"), "{below_max}");
         let capped = reviewer_effort_rule(Some(Medium));
         assert!(
-            capped.contains("`medium` for an ordinary diff; never above medium"),
+            capped.contains("`medium` for an ordinary, small or trivial diff; never above medium"),
             "{capped}"
         );
         assert!(!capped.contains("`high`"), "{capped}");
+        let low = reviewer_effort_rule(Some(Low));
         assert!(
-            reviewer_effort_rule(Some(Low))
-                .contains("`low` for a trivial or small low-risk diff; never above low")
+            low.contains("`low` only where the model policy caps efforts at low; never above low"),
+            "{low}"
         );
+        assert!(!low.contains("`medium`"), "{low}");
         let choice = |effort| ModelChoice {
             model: "codex/m".parse().unwrap(),
             effort,
             tier: None,
         };
-        // A trivial diff may go below any default; no default is a floor or a step up.
+        // A trivial diff may go below any default down to medium; no default is a step up.
         for effort in [Medium, High, XHigh, Max] {
             let rules = named_reviewer_rules(&[choice(effort)], None, true);
             assert!(rules.contains(&format!(
                 "codex/m at effort {effort}. That effort is the default"
             )));
-            assert!(
-                rules.contains("`low` for a trivial or small low-risk diff"),
-                "{rules}"
-            );
+            assert!(rules.contains("never below `medium`"), "{rules}");
+            assert!(!rules.contains("`low`"), "{rules}");
             assert!(rules.contains(REASON_RULE), "{rules}");
             assert!(!rules.contains(&format!("{effort} or higher")), "{rules}");
         }
         // Mixed defaults with the highest at the cap: one ceiling, no contradiction.
         let mixed = named_reviewer_rules(&[choice(Low), choice(High)], Some(High), true);
         assert!(
-            mixed.contains("codex/m at effort low; codex/m at effort high."),
+            mixed.contains("codex/m at effort medium; codex/m at effort high."),
             "{mixed}"
         );
         assert!(mixed.contains("`high` for a risky diff or shared code; never above high"));

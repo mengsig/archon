@@ -175,7 +175,7 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let mut proposed = change(&h.run(&item.id).await.workspace);
     let mut verdict = json!({
         "verdict": "pass", "head": proposed["commit"],
-        "findings": [{"title": "Check a boundary case in follow-up", "blocking": true, "evidence": "a failing test"}]
+        "findings": [{"title": "Check a boundary case in follow-up", "blocking": true, "evidence": "a failing test", "probe": "cargo test"}]
     });
     let submit = |verdict| {
         let request = call(Some(&reviewer), "Reviewed.", verdict, false);
@@ -456,7 +456,7 @@ async fn handoff_cannot_use_a_failed_review() {
         .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
     let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reviewer))).await;
     let mut fail = verdict_on(&built, "fail");
-    fail["findings"] = json!([{"title": "the change drops valid input", "blocking": true, "evidence": "a failing test"}]);
+    fail["findings"] = json!([{"title": "the change drops valid input", "blocking": true, "evidence": "a failing test", "probe": "cargo test"}]);
     h.backend.complete_delegated(&reviewer, fail);
     assert_handoff_stops(&h, &item, "BLOCKED: the review record was refused").await;
 }

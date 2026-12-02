@@ -239,7 +239,7 @@ async fn a_review_stage_records_its_verdict_and_the_next_attempts_resolution() {
         summary: FINDINGS.into(),
         structured: Some(serde_json::json!({
             "verdict": "fail", "head": head,
-            "findings": [{"title": FINDINGS, "blocking": true, "evidence": "a failing test"}]
+            "findings": [{"title": FINDINGS, "blocking": true, "evidence": "a failing test", "probe": "cargo test"}]
         })),
     };
     h.settle_running(|_| failed.clone()).await;
@@ -294,12 +294,11 @@ async fn reopening_a_resolved_id_across_attempts_preserves_its_origin_and_severi
     let workspace = h.run(&item.id).await.workspace;
     let first = running(&h, "review").await;
     let id = format!("{}:1", agent(&first));
-    let original = json!([{"title": FINDINGS, "blocking": true, "evidence": "a failing test"}]);
+    let original = json!([{"title": FINDINGS, "blocking": true, "evidence": "a failing test", "probe": "cargo test"}]);
     record_review_attempt(&h, &workspace, original, json!([]), false).await;
     let other = running(&h, "review").await;
     let other_id = format!("{}:1", agent(&other));
-    let different =
-        json!([{"title": "another defect", "blocking": true, "evidence": "a failing test"}]);
+    let different = json!([{"title": "another defect", "blocking": true, "evidence": "a failing test", "probe": "cargo test"}]);
     let resolved = record_review_attempt(&h, &workspace, different, json!([id]), false).await;
     assert_eq!(resolved["findings"][&id]["resolved_in"]["number"], 2);
     let prompt = h.backend.requests().last().unwrap().objective.clone();
@@ -844,7 +843,7 @@ fn fails_unheard(h: &Harness, lead: &AetherAgentId, n: usize) -> AetherAgentId {
         "severity": "high",
         "title": format!("finding {n}"),
         "failure_scenario": format!("input {n} panics"),
-        "evidence": "a failing test",
+        "evidence": "a failing test", "probe": "cargo test",
     });
     let verdict = serde_json::json!({"verdict": "fail", "head": format!("{n:07}abcdef"), "findings": [finding]});
     h.backend.complete_delegated(&reviewer, verdict);

@@ -11,8 +11,14 @@ pub const BRIEF_BEGIN: &str = "<<<ARCHON ITEM REQUEST: BEGIN>>>";
 pub const BRIEF_END: &str = "<<<ARCHON ITEM REQUEST: END>>>";
 
 /// What a reviewer child is told beneath the request.
-pub const REVIEWER_ORDER: &str = "As a reviewer: check each requirement the request states \
-    against the change, and report every one the change misses as a finding that cites it.";
+pub const REVIEWER_ORDER: &str = "As a reviewer: read the request and list the behaviour it \
+    requires or clearly implies, including ordering and precedence, boundaries and windows, \
+    invariants that hold when an operation is rejected, interface and return shapes, and \
+    formats. Write and run your own small probes of the change for each, and report every \
+    behaviour the change misses as a finding that quotes the request in `citation` (or, for a \
+    crash, data loss or security hole, gives `evidence`) and gives the probe in `probe`: `{\"command\", \"expected\", \"observed\"}`, a command your \
+    parent can rerun. Only such a finding blocks: mark one you cannot reproduce, or the \
+    request does not require, `\"blocking\": false`, a follow-up.";
 
 /// Whether `brief` is longer than a note carries, so its whole text must be
 /// written where the child can read it.
@@ -29,7 +35,7 @@ pub fn child_brief_note(item: &str, brief: &str, reviewer: bool, whole: &str) ->
     assert!(!whole.contains('\n'), "the pointer is one line");
     let shown = &brief[..floor_char_boundary(brief, CHILD_BRIEF_LIMIT)];
     let note = render(item, (shown, brief.len() - shown.len()), reviewer, whole);
-    debug_assert!(note.len() <= CHILD_BRIEF_LIMIT + 1024 + whole.len() + item.len());
+    debug_assert!(note.len() <= CHILD_BRIEF_LIMIT + 2048 + whole.len() + item.len());
     note
 }
 
@@ -174,7 +180,7 @@ mod tests {
         );
         assert!(note.contains(&line), "{}", &note[note.len() - 400..]);
         assert!(note.contains(REVIEWER_ORDER), "the order survives the cut");
-        assert!(note.len() < CHILD_BRIEF_LIMIT + 1024);
+        assert!(note.len() < CHILD_BRIEF_LIMIT + 2048);
     }
 
     #[test]

@@ -1119,8 +1119,7 @@ async fn a_strict_review_whose_whole_reads_all_failed_ships_on_one_delta_pass() 
         .map(|_| h.backend.delegate(&agent, REVIEW_MODEL))
         .collect();
     let read = shipped_by(&h, &lead, "the first head", json!({})).await;
-    let failing =
-        json!([{"title": "drops the tail", "blocking": true, "evidence": "a failing test"}]);
+    let failing = json!([{"title": "drops the tail", "blocking": true, "evidence": "a failing test", "probe": "cargo test"}]);
     for reviewer in &first {
         let mut verdict = verdict_on(&read, "fail");
         verdict["findings"] = failing.clone();

@@ -130,7 +130,7 @@ async fn a_final_whole_change_read_that_finds_a_blocker_still_fails() {
     h.dispatch().await;
 
     let repair = refused_then_repaired(&h, &item.id).await;
-    let blocker = json!([{"title": "data loss on retry", "path": "change.txt", "blocking": true, "evidence": "a failing test"}]);
+    let blocker = json!([{"title": "data loss on retry", "path": "change.txt", "blocking": true, "evidence": "a failing test", "probe": "cargo test"}]);
     let whole = fail(&h, &repair, &fixed["commit"], None, blocker);
     handle(&h, &whole).await;
     finish(&h, &fixed, &[agent(&delta), agent(&whole)]).await;

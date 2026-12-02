@@ -173,8 +173,8 @@ async fn an_update_item_model_plan_and_reviewer_plan_pin_their_models_through_di
     resume_and_dispatch(&h, &item.id).await;
     let spawned = h.backend.requests().pop().expect("the implementer");
     assert_eq!(spawned.choice, fast(Effort::Low), "the planned model runs");
-    // By default a planned reviewer effort is a floor ("low or higher").
-    let named = format!("taken in turn: {FAST} at effort low");
+    // A planned low reviewer effort is raised to the reviewer floor, medium.
+    let named = format!("taken in turn: {FAST} at effort medium.");
     assert!(
         spawned.instructions.contains(&named),
         "its reviewers run on the planned model: {}",
@@ -599,4 +599,76 @@ async fn a_pin_that_left_the_catalog_names_the_command_its_state_takes() {
     assert!(h.state(&item.id).await.is_model_pin_block());
     let blocked = next_action(&h, &item.id).await;
     assert!(blocked.contains("archon queue retry"), "{blocked}");
+}
+
+/// The reviewer rule line of a lead's contract `instructions`.
+fn reviewer_rule(instructions: &str) -> &str {
+    let rule = instructions
+        .lines()
+        .find(|line| line.starts_with("- Delegate every reviewer with role `reviewer`"));
+    rule.unwrap_or_else(|| panic!("no reviewer rule: {instructions}"))
+}
+
+/// The `stage` lead of a `pipeline` item at low effort under `reviewers`, a
+/// `<stage>.review` plan or none, as dispatched: its reviewer rule line.
+async fn low_lead_reviewer_rule(pipeline: &str, stage: &str, reviewers: Option<&str>) -> String {
+    let h = harness().await;
+    common::delivery::add_origin(&h);
+    let mut plan = serde_json::json!({stage: [{"model": FAST, "effort": "low"}]});
+    if let Some(effort) = reviewers {
+        plan[format!("{stage}.review")] = serde_json::json!([{"model": FAST, "effort": effort}]);
+    }
+    let mut request = request(
+        pipeline,
+        serde_json::from_value(plan).unwrap(),
+        "review=standard",
+    );
+    let why = serde_json::json!({format!("{stage}.review"): "the change is risky"});
+    request.model_reasons = reviewers.map(|_| serde_json::from_value(why).unwrap());
+    let Ok(Reply::Item(item)) = h.cli(Request::Enqueue(request)).await else {
+        panic!("{pipeline}: the item is taken");
+    };
+    h.dispatch().await;
+    assert!(
+        matches!(h.state(&item.id).await, QueueState::Running { .. }),
+        "{pipeline}: the lead runs"
+    );
+    let spawned = h.backend.requests().pop().expect("the lead");
+    assert_eq!(
+        spawned.choice,
+        fast(Effort::Low),
+        "{pipeline}: the lead runs at low"
+    );
+    reviewer_rule(&spawned.instructions).to_owned()
+}
+
+/// A lead at low effort still delegates its reviewers at medium or higher, in
+/// direct and adaptive alike, whether a plan names them low or none names them;
+/// an explicit higher review effort stays as planned.
+#[tokio::test]
+async fn a_low_effort_lead_delegates_reviewers_at_medium_or_higher() {
+    for (pipeline, stage) in [("direct", "implement"), ("adaptive", "build")] {
+        for planned in [None, Some("low")] {
+            let rule = low_lead_reviewer_rule(pipeline, stage, planned).await;
+            assert!(
+                rule.contains("effort medium"),
+                "{pipeline} {planned:?}: {rule}"
+            );
+            assert!(
+                rule.contains("never below `medium`"),
+                "{pipeline} {planned:?}: {rule}"
+            );
+            assert!(
+                !rule.contains("effort low"),
+                "{pipeline} {planned:?}: {rule}"
+            );
+            assert!(!rule.contains("`low`"), "{pipeline} {planned:?}: {rule}");
+        }
+        let high = low_lead_reviewer_rule(pipeline, stage, Some("high")).await;
+        let named = format!("taken in turn: {FAST} at effort high.");
+        assert!(
+            high.contains(&named),
+            "{pipeline}: an explicit high stays: {high}"
+        );
+    }
 }

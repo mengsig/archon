@@ -2388,9 +2388,9 @@ which available model and effort are the cheapest plausible choices. With
 `[models] effort_sizing` (on unless the global config sets it `false`) one
 effort rubric (`archon_core::model::EFFORT_RUBRIC`) sizes every effort Archon
 asks an agent to choose, word for word in the orchestrator prompt and in every
-stage contract that may delegate: `low` for lookups, listing, formatting,
-mechanical edits and reviews of trivial or small low-risk diffs; `medium` for
-routine changes and reviews of ordinary diffs; `high` for non-trivial design, risky diffs and reviews of shared code;
+stage contract that may delegate: `low` for lookups, listing, formatting and
+mechanical edits, never a review; `medium` for routine changes and reviews of
+ordinary, small or trivial diffs, the least any reviewer runs at; `high` for non-trivial design, risky diffs and reviews of shared code;
 `x_high` for hard reasoning, such as root-causing a regression, concurrency or
 security analysis, or a fix that failed twice. Take the cheapest that fits.
 With it off (1.6.3's rules), the highest effort (`x_high`) is for a reasoning
@@ -2568,8 +2568,8 @@ on another model or below its model's effort as it spawns, before it does
 any work, and the contract states the floor so the lead delegates at it, when
 the lead was issued 1.6.3's rule (`effort_sizing = false`). Under the rubric,
 the default, each effort is instead the default for its reviewer, kept where the rubric leaves the diff open. Otherwise the rubric
-decides the review's level (`low` for a trivial or small low-risk diff,
-`medium` for an ordinary one, `high` for a risky diff or shared code, `x_high` for concurrency
+decides the review's level (`medium` for an ordinary, small or trivial diff,
+`high` for a risky diff or shared code, `x_high` for concurrency
 or security analysis), and the lead states the reason in one line in its result,
 lower or higher; the watchdog then cancels only a reviewer on another model. This check relies on the lead using
 the required reviewer role; children with other roles follow the general model
@@ -2582,8 +2582,11 @@ lead's, or the lead's own when the policy allows no other, and the watchdog hold
 reviewers only to the model policy. The `[review]` profile's contract asks such
 reviewers for at least medium effort, and at least high when the lead rates the
 change's risk medium or high, within the policy's `max_effort`. With effort
-sizing on it names its `default_effort` (default `medium`; `low` is honoured)
-as such a reviewer's default, sized to the diff the same way.
+sizing on it names its `default_effort` (default `medium`)
+as such a reviewer's default, sized to the diff the same way. No contract
+names a reviewer effort below `medium` (`REVIEWER_EFFORT_FLOOR`): a planned or
+configured `low` is raised, whatever the lead's own effort, and only a policy
+`max_effort` of `low` lowers it.
 
 **Stage timeouts (deprecated).** `enqueue`, `update_item` and `steer_item` take
 `stage_timeouts`, a `{"<stage-id>": minutes}` map for the item, within

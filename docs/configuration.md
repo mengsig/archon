@@ -75,16 +75,17 @@ from the lead when `prefer_other_provider` is set and a permitted model of
 another provider exists. If no permitted model reaches the tier, the contract
 names the best permitted one, or the lead's own model, and says so; the agent is
 never sent to look for a model the policy would refuse. `default_effort`
-(default `medium`) is each reviewer's default, which the lead may lower to
-`low` for a small, low-risk diff or raise by the effort rubric below. In an
+(default `medium`) is each reviewer's default, which the lead may raise by the
+effort rubric below but never lower: every reviewer runs at `medium` or higher,
+whatever the lead's own effort, unless the model policy caps efforts at `low`. In an
 explicit `<stage>.review` plan each effort is a default too: archond cancels a
 reviewer only on a model the plan does not name, or above the policy's cap.
 
 `[models] effort_sizing` (default `true` since 1.6.4, global only) sizes every
 effort by one rubric. The orchestrator sizes each stage's effort, and every
-delegating contract each child's: `low` for lookups, listing, formatting,
-mechanical edits and reviews of trivial or small low-risk diffs; `medium` for
-routine changes and reviews of ordinary diffs; `high` for non-trivial design,
+delegating contract each child's: `low` for lookups, listing, formatting and
+mechanical edits, never a review; `medium` for routine changes and reviews of
+ordinary, small or trivial diffs, the least any reviewer runs at; `high` for non-trivial design,
 risky diffs and reviews of shared code; `x_high` for hard reasoning, such as root-causing a regression,
 concurrency or security analysis, or a fix that failed twice. A reviewer's
 effort moves with it, and the lead states the reason in one line. A stage the
@@ -240,7 +241,7 @@ or vendor. Turning this setting on refuses these runs.
 ```toml
 [review]                       # reviewers with no explicit <stage>.review plan
 default_tier = "balanced"
-default_effort = "medium"      # the default; the lead may lower it to low for a small, low-risk diff
+default_effort = "medium"      # the default; reviewers never run below medium
 prefer_other_provider = true
 auto_repair = true             # one automatic retry when the review, ship record, requirement results or a fixable delivery is refused
 independent_acceptance = false # true: refuse intent acceptance with no model apart from every builder

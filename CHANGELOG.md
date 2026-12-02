@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+
+- A dependency is built on only when it delivered a branch of its own. One
+  whose run shipped nothing (a no-change or measurement item) or delivered
+  into another pull request (`onto`) is now only waited for: its dependent
+  starts from the base, with no pull request looked up. Before, the dependent
+  failed at start with a missing pull request (or was refused for an `onto`
+  parent), and every item after it was cancelled. A parent with its own
+  unmerged pull request is stacked on as before. `queue show` and `get_item`
+  now say of each dependency whether the item stacks on its pull request or
+  waits for it.
+
 ### Changed
 
 - A reviewer's `resolved_findings` entry confirms a finding by structure only:

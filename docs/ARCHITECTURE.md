@@ -3737,7 +3737,17 @@ to do what archond does in seconds.
 An item queued after others (`depends_on`) starts after their successful
 pipeline runs, including delivery; it does not wait for a merge.
 `executor/start.rs` forks its branch from the first open
-same-repository parent's branch and merges the other parents in. A parent
+same-repository parent's branch and merges the other parents in. Whether a
+dependency is a stack parent at all is decided from what its newest run
+recorded delivering (`executor/dependency_kind.rs`), never from a failed
+lookup: in `pr` mode a pull request recorded for the run (`run_pull_requests`)
+of an item with no `onto`, with `ship = local` a `local_commit` on the run's
+record. A dependency that delivered nothing of its own (no ship, a
+`no_change` record, or commits pushed `onto` another pull request) is an
+ordering dependency only: the dependent forks from the base, and GitHub is
+not asked about the dependency's branch. `get_item` (`ItemDetail.dependencies`)
+shows each dependency as `stacks` (with its branch, pull request and whether
+it merged or closed), `waits`, or `undecided` before the item starts. A parent
 is open until its pull request merges or closes unmerged; one already
 settled at the fork is no stack parent. `stacks` persists each parent's
 item, branch, SHA, order and whether it merged or closed, and
@@ -3756,8 +3766,9 @@ pull request onto it, so a child ships onto its parent's branch.
 (`executor/coordination.rs`), woken when an item finishes or an initiative
 changes, and every 5 minutes for changes made outside Archon. GitHub and
 merge maintenance never delay the admission of unrelated items. Only a
-dependency that shipped is a stack parent: an `ask` or errand, or a run
-whose record stage a steer removed, has no branch to stack on.
+dependency that delivered a branch of its own is a stack parent: an `ask` or
+errand, a run that needed no change or whose record stage a steer removed,
+and an `onto` delivery have no branch to stack on.
 
 A pass asks GitHub once per repository, `gh pr list --state open --limit
 1000`, and looks up with `gh pr list --head <branch> --state all` only a

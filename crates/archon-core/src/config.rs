@@ -728,6 +728,9 @@ pub struct LimitsConfig {
     pub per_pipeline: BTreeMap<String, u32>,
     /// Most delegations below a stage agent or the orchestrator (§7.4).
     pub max_delegation_depth: u32,
+    /// Whether a lead that may start workers is offered to let them message each
+    /// other; a measurement switch for comparing talk on and off (§7.4).
+    pub peer_messaging: bool,
     /// Deprecated: bounds the `stage_timeouts` an item may ask for, which no
     /// longer stop a stage; the hang guard (`hang_minutes`) does.
     pub max_stage_timeout_minutes: u32,
@@ -769,6 +772,7 @@ impl Default for LimitsConfig {
             min_available_memory_gb: None,
             per_pipeline: BTreeMap::new(),
             max_delegation_depth: DEFAULT_DELEGATION_DEPTH,
+            peer_messaging: true,
             max_stage_timeout_minutes: DEFAULT_STAGE_TIMEOUT_MINUTES,
             learned_stage_timeouts: None,
             refresh_stage_timeout_minutes: DEFAULT_REFRESH_STAGE_TIMEOUT_MINUTES,
@@ -1979,6 +1983,10 @@ mod tests {
     fn structural_ceilings_default_to_their_old_values_and_are_bounded() {
         let limits = Config::default().limits;
         assert_eq!(limits.max_delegation_depth, 2);
+        assert!(
+            limits.peer_messaging,
+            "leads are offered peer messaging by default"
+        );
         assert_eq!(limits.max_agent_messages, 20);
         assert_eq!(limits.max_stage_timeout_minutes, 1440);
         assert!(!limits.learned_stage_timeouts());
@@ -1997,6 +2005,12 @@ mod tests {
         .unwrap();
         raised.validate().unwrap();
         assert_eq!(raised.limits.initiatives().contract_bytes, 8192);
+        let quiet: Config = toml::from_str("[limits]\npeer_messaging = false").unwrap();
+        quiet.validate().unwrap();
+        assert!(
+            !quiet.limits.peer_messaging,
+            "the measurement switch turns it off"
+        );
         for wrong in [
             "max_delegation_depth = 0",
             "max_delegation_depth = 5",

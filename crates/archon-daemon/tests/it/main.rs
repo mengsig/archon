@@ -120,6 +120,7 @@ mod refresh;
 mod report_retention;
 mod restack;
 mod restack_landed;
+mod retired_swarm;
 mod retry;
 mod review_convergence;
 mod review_final_read;

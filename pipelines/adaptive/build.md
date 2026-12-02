@@ -9,26 +9,48 @@ Attempt {{attempt}}: preserve earlier work and address all feedback below.
 {{feedback}}
 
 Keep ownership of this change from sizing through fixes and verification, in
-one context: you build all of it yourself. Your only children are the
-reviewers your stage contract's Review on record section asks for, which may be
-none; its Delegation section says how they are created, which models they may
-use and what each must be told. Reading is most of what a run costs: read what
-the change needs once, and hand a reviewer what you know instead of having it
-read again.
+one context. You decide whether to build it alone or to split it among
+builders; the reviewers your stage contract's Review on record section asks
+for, which may be none, are not builders. Its Delegation and Builders
+sections say how children are created, which models you and they run on and
+what each must be told. Reading is most of what a run costs: read what the
+change needs once, and hand a child what you know instead of having it read
+again.
 
 1. **Size.** Read the repository guidance, then the code the change touches
    and its callers: search first, open the part you need, reread nothing you
    hold. Where the change alters something visible or measurable, capture
    its `before` now, on the unchanged tree: a screenshot saved under
    `.archon/evidence/` (never committed), the numbers, or the decisive output.
-2. **Build it yourself.** Make every part of the change in this context:
-   the implementation, the research it needs and its tests. Do each bounded
-   read yourself; delegate nothing but the reviewers, as they are the gate.
-   Hold every requirement of the request across all the parts it touches: a
-   rule stated once applies everywhere it bears. Keep generated outputs
-   ignored and check disk headroom before costly builds; never copy build
-   caches or source trees into `/tmp`. While you edit, run the checks and
-   tests the edit affects, and add regression coverage where useful. A
+2. **Decide, then build.** Build it yourself by default: one lead holding the
+   whole request builds most changes best, multi-file and multi-module ones
+   included. Split only when all of these hold: the change is large; its
+   parts are independent, live in disjoint files and meet at interfaces you
+   can state exactly before anyone starts; and running them at once saves
+   more than briefing the builders, integrating their work and the context
+   they lack. When in doubt, do not split. Weigh your own capability and
+   your builders' (your contract's Builders section names both): weaker or
+   cheaper models lose more to splitting, through requirements that drift
+   between parts and errors at integration, so they should split less.
+   Keep tightly coupled work, and anything that touches a shared invariant,
+   yourself. The request's explicit constraints outrank this step: where it
+   forbids sub-agents or limits the process, follow it.
+
+   Build what you keep in this context: the implementation, the research it
+   needs and its tests; do each bounded read yourself. Hold every
+   requirement of the request across all the parts it touches: a rule
+   stated once applies everywhere it bears. If you split, plan first: 2 to
+   8 parts, each built by a leaf builder in an isolated workspace that owns
+   paths no other part touches; write each interface exactly (signature,
+   types, error cases) before the builders start; copy every cross-cutting
+   requirement into the brief of each part it affects; and start a part
+   that depends on another only after its prerequisite is integrated.
+   Tell each builder what your contract's Builders section asks for. Wait
+   for every builder, integrate the changes you accept, resolve conflicts,
+   and check the whole against the request yourself. Keep generated
+   outputs ignored and check disk headroom before costly builds; never copy
+   build caches or source trees into `/tmp`. While you edit, run the checks
+   and tests the edit affects, and add regression coverage where useful. A
    blocking or deadlock test must fail in seconds, never hang.
 3. **Commit** the settled change on `{{branch}}` under the repository's own
    commit rules (its contributing guide, commit lint, recent history). Where
@@ -99,8 +121,9 @@ read again.
    tree, with every child finished or cancelled.
 
 Call `complete_task` with the `structured` data your contract requires: the
-ship record and, where reviewers were asked for, the review record naming the
-agent id of each reviewer the pass rests on. The `pr.summary` says what
+ship record, the builders record your Builders section names and, where
+reviewers were asked for, the review record naming the agent id of each
+reviewer the pass rests on. The `pr.summary` says what
 changed at a high level, before and now, in a few terse lines; the
 `evidence` shows it, before and after, captured on the final head (or says
 why nothing can be shown), as your contract's Summary and evidence section
@@ -110,4 +133,5 @@ each reviewer read), advisory findings left open, assumptions and limits.
 The `pr.body` names no model or tool: no
 `Co-Authored-By` or "Generated with" line. Keep the summary to what the
 orchestrator acts on, in a few lines: what changed, the paths, the
-verification commands with their results, and anything left open.
+verification commands with their results, what builders did, and anything
+left open.

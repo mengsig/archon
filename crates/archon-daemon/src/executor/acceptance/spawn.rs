@@ -2,9 +2,12 @@ use crate::context::DaemonContext;
 use crate::resolve::RepoEnv;
 use archon_core::autonomy::ProposalMode;
 use archon_core::catalog::StageKind;
+use archon_core::delegation::WorkerPolicy;
 use archon_core::error::ArchonError;
+use archon_core::id::StageRunId;
 use archon_core::intent::{ApprovedIntent, IntentSource, ReferenceImage};
 use archon_core::model::ModelRef;
+use archon_core::model_tier::ModelCatalog;
 use archon_core::plan_origin::{Authority, PlanSource};
 use archon_core::ports::SpawnRequest;
 use archon_core::queue::QueueItem;
@@ -171,7 +174,7 @@ pub(in crate::executor) fn select_model(
         stages.retain(|s| s.id != failed.id);
         stages.push(failed.clone());
     }
-    let builders = builder_models(&stages);
+    let builders = builder_models(store, &stages)?;
     let repo = item
         .repo
         .as_ref()
@@ -451,12 +454,83 @@ fn vendor(provider: &str) -> &str {
     }
 }
 
-pub(super) fn builder_models(stages: &[StageRun]) -> Vec<ModelRef> {
-    stages
+/// Every model that built in `stages`: each work or team stage's own, and each
+/// one its lead's builders were permitted ([`record_builders`]).
+pub(super) fn builder_models(
+    store: &Store,
+    stages: &[StageRun],
+) -> Result<Vec<ModelRef>, ArchonError> {
+    let mut models: Vec<ModelRef> = Vec::new();
+    let builds = stages
         .iter()
-        .filter(|s| matches!(s.kind, Some(StageKind::Work | StageKind::Team)))
-        .map(|s| s.choice.model.clone())
-        .collect()
+        .filter(|s| matches!(s.kind, Some(StageKind::Work | StageKind::Team)));
+    for stage in builds {
+        let delegated = recorded_builders(store, &stage.id)?;
+        for model in std::iter::once(&stage.choice.model).chain(&delegated) {
+            if !models.contains(model) {
+                models.push(model.clone());
+            }
+        }
+    }
+    assert!(
+        stages
+            .iter()
+            .all(|s| s.kind != Some(StageKind::Work) || models.contains(&s.choice.model)),
+        "every work stage's own model built"
+    );
+    Ok(models)
+}
+
+/// `kv`: `acceptance_builders:<stage run>` → the JSON models its lead's builders
+/// were permitted; kept past the spawn request, which is pruned once it settles.
+const BUILDERS_KEY_PREFIX: &str = "acceptance_builders:";
+
+/// Keep every model the lead of work stage run `id` may start a builder on, a
+/// whole tier standing for its catalog models, so no builder's model judges.
+pub(in crate::executor) fn record_builders(
+    store: &mut Store,
+    id: &StageRunId,
+    workers: &WorkerPolicy,
+    catalog: &ModelCatalog,
+) -> Result<(), ArchonError> {
+    assert!(!workers.workers.is_empty(), "only a lead with builders");
+    let mut models: Vec<ModelRef> = Vec::new();
+    for worker in &workers.workers {
+        let placed: Vec<&ModelRef> = match (&worker.model, worker.tier) {
+            (Some(model), _) => vec![model],
+            (None, Some(tier)) => catalog
+                .candidates()
+                .filter(|m| m.tier == Some(tier))
+                .map(|m| &m.model)
+                .collect(),
+            (None, None) => unreachable!("a worker names a model or a tier"),
+        };
+        for model in placed {
+            if !models.contains(model) {
+                models.push(model.clone());
+            }
+        }
+    }
+    assert!(
+        workers
+            .workers
+            .iter()
+            .filter_map(|w| w.model.as_ref())
+            .all(|m| models.contains(m)),
+        "every named builder model is kept"
+    );
+    store.kv_set(
+        &format!("{BUILDERS_KEY_PREFIX}{id}"),
+        &serde_json::to_string(&models)?,
+    )
+}
+
+fn recorded_builders(store: &Store, id: &StageRunId) -> Result<Vec<ModelRef>, ArchonError> {
+    let Some(raw) = store.kv_get(&format!("{BUILDERS_KEY_PREFIX}{id}"))? else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(&raw)
+        .map_err(|e| ArchonError::Corrupt(format!("builder models of stage run {id}: {e}")))
 }
 
 pub(super) fn independent(model: &ModelRef, builders: &[ModelRef], proposal: ProposalMode) -> bool {
@@ -475,11 +549,11 @@ pub(super) async fn check_judge(
     stage: &StageRun,
     (visual, proposal): (bool, ProposalMode),
 ) -> Result<bool, ArchonError> {
-    let (stages, vision) = {
+    let (builders, vision) = {
         let store = ctx.store.lock().await;
-        (store.stage_runs(&run.id)?, vision_models(&store)?)
+        let stages = store.stage_runs(&run.id)?;
+        (builder_models(&store, &stages)?, vision_models(&store)?)
     };
-    let builders = builder_models(&stages);
     let independent = independent(&stage.choice.model, &builders, proposal);
     if !independent && ctx.config.review.independent_acceptance {
         return Err(ArchonError::Invalid(
@@ -927,6 +1001,42 @@ mod tests {
             model.to_string(),
             "claude-code/old",
             "the other vendor judges"
+        );
+    }
+
+    /// A lead's delegated builders' models are kept past its spawn request, a
+    /// whole tier standing for its catalog models, so none of them judges: with
+    /// only the lead's and a builder's model permitted, strict acceptance refuses.
+    #[test]
+    fn a_delegated_builder_s_model_never_judges() {
+        use archon_core::delegation::WorkerChoice;
+        use archon_core::model::{Effort, ModelChoice};
+        let mut store = Store::open_in_memory().unwrap();
+        let catalog = listed(&["claude-code/lead", "codex/builder", "gemini/judge"]);
+        let mut work =
+            crate::executor::failure_class::tests::stage(StageState::Completed, Effort::Medium);
+        work.kind = Some(StageKind::Work);
+        work.choice.model = "claude-code/lead".parse().unwrap();
+        let builder = ModelChoice::pinned("codex/builder".parse().unwrap(), Effort::Medium);
+        let pinned = WorkerPolicy::new(vec![WorkerChoice::from_plan(&builder)], None, None);
+        record_builders(&mut store, &work.id, &pinned.unwrap(), &catalog).unwrap();
+        let builders = builder_models(&store, std::slice::from_ref(&work)).unwrap();
+        assert_eq!(builders, [work.choice.model.clone(), builder.model.clone()]);
+        let pool = judge_pool(&catalog, |m| m.provider != "gemini", &builders);
+        assert!(
+            judge_model(&pool, &builders, false, true).is_err(),
+            "{builders:?}"
+        );
+        assert!(!independent(&builder.model, &builders, ProposalMode::Off));
+
+        let tier = WorkerChoice::of_tier(Tier::Strong, Effort::Medium);
+        let whole = WorkerPolicy::new(vec![tier], None, None).unwrap();
+        record_builders(&mut store, &work.id, &whole, &catalog).unwrap();
+        let builders = builder_models(&store, &[work]).unwrap();
+        assert_eq!(
+            builders.len(),
+            3,
+            "every strong model may build: {builders:?}"
         );
     }
 }

@@ -163,7 +163,7 @@ pub(super) fn failed(
         .aether_agent
         .clone()
         .ok_or_else(|| ArchonError::Invalid("acceptance has no agent".into()))?;
-    let builders = super::spawn::builder_models(&store.stage_runs(&stage.run)?);
+    let builders = super::spawn::builder_models(store, &store.stage_runs(&stage.run)?)?;
     let record = AcceptanceRecord {
         result,
         reviewer,

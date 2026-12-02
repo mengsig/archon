@@ -216,7 +216,7 @@ fn direct_is_the_cheapest_shipping_pipeline() {
         let stages = costs.iter().filter(|c| c.pipeline == pipeline);
         stages.map(|c| c.contract + c.delegation + c.prompt).sum()
     };
-    let shipping = ["adaptive", "refactor", "performance", "swarm"];
+    let shipping = ["adaptive", "refactor", "performance"];
     for other in shipping {
         assert!(
             fixed("direct") < fixed(other),
@@ -253,5 +253,5 @@ fn no_built_in_declares_a_ship_stage() {
             record.id
         );
     }
-    assert_eq!(shipping, 5, "every repository-changing built-in ships");
+    assert_eq!(shipping, 4, "every repository-changing built-in ships");
 }

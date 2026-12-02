@@ -3750,7 +3750,9 @@ shows each dependency as `stacks` (with its branch, pull request and whether
 it merged or closed), `waits`, or `undecided` before the item starts; a passed
 `review` item whose reviewed head the item starts from shows as `stacks` on
 that pull request. The reviewed-ancestry walk that holds a delivery to a
-review crosses only dependencies that delivered a branch of their own. A parent
+review crosses the item's recorded stack parents (a parent retried since
+still left its commits in the fork) and any dependency that delivered a
+branch of its own, never one only waited for. A parent
 is open until its pull request merges or closes unmerged; one already
 settled at the fork is no stack parent. `stacks` persists each parent's
 item, branch, SHA, order and whether it merged or closed, and

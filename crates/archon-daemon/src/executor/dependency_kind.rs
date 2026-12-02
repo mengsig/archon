@@ -4,7 +4,6 @@
 
 use archon_core::dependency::DependencyLink;
 use archon_core::error::ArchonError;
-use archon_core::pull_request::OntoPullRequest;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
 use archon_core::run::{PipelineRun, StageState};
@@ -98,7 +97,7 @@ pub(crate) fn links(store: &Store, item: &QueueItem) -> Result<Vec<DependencyLin
         },
         None => None,
     };
-    let reviewed = super::onto::reviewed_dependency(store, item)?;
+    let reviewed = super::onto::reviewed_dependency_item(store, item)?;
     let mut links = Vec::with_capacity(item.dependencies.len());
     for id in &item.dependencies {
         if let Some(parent) = stacked.iter().find(|p| &p.parent_item == id) {
@@ -106,8 +105,8 @@ pub(crate) fn links(store: &Store, item: &QueueItem) -> Result<Vec<DependencyLin
             continue;
         }
         let parent = store.item(id)?;
-        if let Some(link) = reviewed_link(&parent, reviewed.as_ref()) {
-            links.push(link);
+        if reviewed.as_ref() == Some(id) {
+            links.push(reviewed_link(&parent));
             continue;
         }
         let link = match ship.filter(|_| !started && parent.repo == item.repo) {
@@ -148,23 +147,19 @@ fn stacks(store: &Store, parent: &StackParent) -> Result<DependencyLink, ArchonE
     })
 }
 
-/// The passed review `parent` whose reviewed head the item starts from, if
-/// it is the one: the item builds on that pull request's commits.
-fn reviewed_link(parent: &QueueItem, reviewed: Option<&OntoPullRequest>) -> Option<DependencyLink> {
-    let reviewed = reviewed?;
-    let onto = parent
-        .onto
-        .as_deref()
-        .filter(|onto| onto.pr == reviewed.pr)?;
+/// The passed review `parent` whose reviewed head the item starts from: the
+/// item builds on that pull request's commits.
+fn reviewed_link(parent: &QueueItem) -> DependencyLink {
+    let onto = parent.onto.as_deref().expect("a review item has `onto`");
     assert!(onto.review_only, "only a review item is started on");
     assert!(!onto.head_ref.is_empty(), "frozen with its head branch");
-    Some(DependencyLink::Stacks {
+    DependencyLink::Stacks {
         item: parent.id.clone(),
         branch: onto.head_ref.clone(),
         pull_request: Some(onto.pr.clone()),
         merged: false,
         closed: false,
-    })
+    }
 }
 
 /// A same-repository `parent` of an item not started yet: waited for when

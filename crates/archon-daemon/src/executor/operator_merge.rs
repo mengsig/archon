@@ -1300,6 +1300,7 @@ async fn base_holds_review(
         "only a review item passes another's pull request"
     );
     let reviewed = super::onto::ReviewedPr {
+        review: shipped.item.id.clone(),
         pr: onto.clone(),
         fork: fork.clone(),
     };

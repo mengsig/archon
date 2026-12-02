@@ -912,6 +912,82 @@ async fn second_level(h: &Harness, gh: &FakeGh, head: &str, review: &QueueItem) 
     second
 }
 
+/// A stack on a stack stays held to the review it carries when its parent is
+/// retried while it runs: the fork it made still holds the reviewed commits,
+/// so a foreign commit on the parent's branch is still refused.
+#[tokio::test]
+async fn a_stack_on_a_stack_stays_held_to_its_review_when_the_parent_is_retried() {
+    let (h, gh, head, review) = reviewed_fork().await;
+    let second = second_level(&h, &gh, &head, &review).await;
+    let first = h.item(&second.dependencies[0]).await;
+    let parent_branch = h.run(&first.id).await.branch;
+    let retry = Request::RetryItem {
+        item: first.id.clone(),
+        model_plan: None,
+        model_reasons: None,
+        fresh: false,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    };
+    h.cli(retry)
+        .await
+        .expect("a shipped stack parent is retried");
+    h.dispatch().await;
+    let runs = h.ctx.store.lock().await.runs_for_item(&first.id).unwrap();
+    let rerun = runs.last().expect("a second run");
+    assert!(!rerun.shipped, "its newest run has shipped nothing yet");
+
+    let workspace = h.run(&second.id).await.workspace;
+    other_commit(&workspace);
+    let to = format!("HEAD:refs/heads/{parent_branch}");
+    git(&workspace, &["push", "--quiet", "origin", &to]);
+    own_commit_named(&workspace, "next.txt");
+    let run = h.run(&second.id).await.id;
+    let stage = h.running().await.into_iter().find(|s| s.run == run);
+    let agent = stage.and_then(|s| s.aether_agent).expect("the stack runs");
+    let made = StageOutcome::Completed {
+        summary: "Built on the stack; cargo test passes".into(),
+        structured: Some(record(&workspace)),
+    };
+    executor::stage_settled(&h.ctx, &agent, made).await.unwrap();
+    h.dispatch().await;
+
+    let QueueState::Failed { error, .. } = h.state(&second.id).await else {
+        panic!("refused: {:?}", h.state(&second.id).await);
+    };
+    assert!(error.contains("other@example.com"), "{error}");
+    nothing_pushed_to_the_fork(&h, &gh, &head);
+}
+
+/// Of two review items of one pull request, only the one that passed and
+/// whose head the item starts from is shown stacked on.
+#[tokio::test]
+async fn only_the_passed_review_of_a_pull_request_is_shown_stacked_on() {
+    let (h, _gh, _head, review) = reviewed_fork().await;
+    let mut again = enqueue_request("review #200 again", "review", ReviewLevel::Standard);
+    again.onto = Some(OntoTarget::Pr(200));
+    let again = enqueue(&h, again).await.expect("a second review");
+    let mut asked = enqueue_request("on both reviews", "direct", ReviewLevel::None);
+    asked.depends_on = vec![review.id.clone(), again.id.clone()];
+    let item = enqueue(&h, asked).await.expect("queued after both");
+
+    let shown = Request::GetItem {
+        item: item.id.clone(),
+    };
+    let Reply::ItemDetail(detail) = h.cli(shown).await.expect("get_item") else {
+        panic!("get_item replied no detail");
+    };
+    let [DependencyLink::Stacks { item: on, .. }, other] = detail.dependencies.as_slice() else {
+        panic!("stacked on the passed review: {:?}", detail.dependencies);
+    };
+    assert_eq!(on, &review.id);
+    assert!(
+        !matches!(other, DependencyLink::Stacks { .. }),
+        "the second review passed nothing: {other:?}"
+    );
+    assert_eq!(other.item(), &again.id);
+}
+
 #[tokio::test]
 async fn a_stack_on_a_stack_on_a_reviewed_pull_request_ships() {
     let (h, gh, head, review) = reviewed_fork().await;

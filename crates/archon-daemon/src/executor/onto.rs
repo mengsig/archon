@@ -89,6 +89,8 @@ pub(super) fn reviewed_fork(stages: &[StageRun]) -> Option<String> {
 /// the commits from `fork`, where it left GitHub's base, to its frozen head.
 #[derive(Debug, Clone)]
 pub(crate) struct ReviewedPr {
+    /// The review item that passed it.
+    pub(crate) review: QueueItemId,
     pub(crate) pr: OntoPullRequest,
     pub(crate) fork: String,
 }
@@ -103,6 +105,15 @@ pub(crate) fn reviewed_dependency(
     item: &QueueItem,
 ) -> Result<Option<OntoPullRequest>, ArchonError> {
     Ok(reviewed_dependency_pass(store, item)?.map(|reviewed| reviewed.pr))
+}
+
+/// The passed review item among `item`'s dependencies whose head it starts
+/// from: the one [`reviewed_dependency`] names.
+pub(crate) fn reviewed_dependency_item(
+    store: &Store,
+    item: &QueueItem,
+) -> Result<Option<QueueItemId>, ArchonError> {
+    Ok(reviewed_dependency_pass(store, item)?.map(|reviewed| reviewed.review))
 }
 
 /// [`reviewed_dependency`] with where its review started; a pass that
@@ -140,7 +151,11 @@ fn reviewed_dependency_pass(
             continue;
         }
         if let Some(fork) = reviewed_fork(&stages) {
-            return Ok(Some(ReviewedPr { pr: *onto, fork }));
+            return Ok(Some(ReviewedPr {
+                review: dependency.id.clone(),
+                pr: *onto,
+                fork,
+            }));
         }
     }
     Ok(None)
@@ -148,10 +163,10 @@ fn reviewed_dependency_pass(
 
 /// The reviewed pull request whose commits `item`'s branch carries beneath
 /// its own: its [`reviewed_dependency`], else one an item it stacks on
-/// carries, at any depth; a dependency that delivered no branch of its own
-/// was only waited for and carries nothing into it. Its delivery is held to
-/// that review as a direct stack's is. `None` for an `onto` item or with none
-/// in its stack.
+/// carries, at any depth. A dependency is crossed when it was recorded as a
+/// stack parent or delivered a branch of its own; one only waited for carries
+/// nothing in. Its delivery is held to that review as a direct stack's is.
+/// `None` for an `onto` item or with none in its stack.
 pub(crate) fn reviewed_ancestry(
     store: &Store,
     item: &QueueItem,
@@ -185,17 +200,33 @@ pub(crate) fn reviewed_ancestry_pass(
             Some(fix) => store.item(&fix.owner)?,
             None => next,
         };
-        for id in &owner.dependencies {
-            let dependency = store.item(id)?;
-            if dependency.onto.is_some() || dependency.repo != owner.repo {
-                continue;
-            }
-            if super::dependency_kind::builds_on(store, &dependency)? {
-                pending.push(dependency);
-            }
-        }
+        pending.extend(carried_dependencies(store, &owner)?);
     }
     Ok(None)
+}
+
+/// The same-repository dependencies without `onto` whose commits `owner`'s
+/// branch may carry: its recorded stack parents, whatever their newest run
+/// is now (a retry does not move a fork made), and any that delivered a branch.
+fn carried_dependencies(store: &Store, owner: &QueueItem) -> Result<Vec<QueueItem>, ArchonError> {
+    let stacked = store.stack_parents(&owner.id)?;
+    assert!(
+        stacked.iter().all(|p| p.item == owner.id),
+        "owner's parents"
+    );
+    let mut carried = Vec::new();
+    for id in &owner.dependencies {
+        let dependency = store.item(id)?;
+        if dependency.onto.is_some() || dependency.repo != owner.repo {
+            continue;
+        }
+        let forked_from = stacked.iter().any(|p| &p.parent_item == id);
+        if forked_from || super::dependency_kind::builds_on(store, &dependency)? {
+            carried.push(dependency);
+        }
+    }
+    assert!(carried.len() <= owner.dependencies.len());
+    Ok(carried)
 }
 
 /// GitHub's base commit of `reviewed`, fetched by id so no remote URL or
@@ -206,7 +237,7 @@ pub(crate) async fn reviewed_base(
     repo: &Repo,
     reviewed: &ReviewedPr,
 ) -> Result<Result<String, String>, ArchonError> {
-    let ReviewedPr { pr, fork } = reviewed;
+    let ReviewedPr { pr, fork, .. } = reviewed;
     assert!(
         pr.review_only,
         "only a review item passes a pull request whole"

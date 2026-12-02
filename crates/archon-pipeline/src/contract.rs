@@ -756,7 +756,7 @@ fn review_rules(duty: ReviewDuty) -> String {
         ),
     };
     let rules = format!(
-        "\n## Review on record\n\n\
+        "{REVIEW_HEADING}\n\
          - Your stage holds this run's review: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
          {REVIEWER_VERDICT_RULES}{follow_ups}\
@@ -1017,24 +1017,25 @@ fn own_reviewer_rules(instructions: &str) -> impl Iterator<Item = &str> {
 /// The sentence of every contract issued since blockers need a probe.
 pub const PROBE_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
 
-/// The sentence a contract issued before [`PROBE_RULE`] stated in its review section.
-const CITATION_RULE: &str = "Archon refuses a blocker with neither.";
+/// How the review section of a rendered contract opens, and how any section does.
+const REVIEW_HEADING: &str = "\n## Review on record\n";
+const SECTION_HEADING: &str = "\n## ";
 
-/// Whether contract `instructions` were issued before [`PROBE_RULE`] (A10): they state
-/// neither rule, or the old one first. The review section precedes quoted lessons, so the
-/// first rule stated is the one issued; its lead keeps it, and no blocker is demoted.
+/// Whether contract `instructions` were issued before [`PROBE_RULE`] (A10): their own
+/// review section, the first so headed, does not state it. Only that section tells: a
+/// rule a later section quotes (a lesson, a brief) is none the lead was issued.
 pub fn issued_before_probes(instructions: &str) -> bool {
-    let probe = instructions.find(PROBE_RULE);
-    let citation = instructions.find(CITATION_RULE);
+    let Some((_, after)) = instructions.split_once(REVIEW_HEADING) else {
+        return true;
+    };
+    let section = after
+        .split_once(SECTION_HEADING)
+        .map_or(after, |(own, _)| own);
     assert!(
-        probe.is_none() || probe != citation,
-        "the rules are distinct sentences"
+        !section.contains(SECTION_HEADING),
+        "a section ends where the next one opens"
     );
-    match (probe, citation) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(probe), Some(citation)) => citation < probe,
-    }
+    !section.contains(PROBE_RULE)
 }
 
 /// The reviewers contract `instructions` names, as rendered here, each at
@@ -1935,30 +1936,47 @@ mod tests {
             ] {
                 assert!(text.contains(said), "missing {said:?} in {text}");
             }
-            assert!(text.contains(PROBE_RULE) && !issued_before_probes(&text));
-            assert!(issued_before_probes(
-                "x. Archon refuses a blocker with neither. y"
-            ));
-            assert!(
-                issued_before_probes(""),
-                "a contract from before either rule"
-            );
-            let quoted = format!("{text}\nLesson: \"Archon refuses a blocker with neither.\"");
-            assert!(
-                !issued_before_probes(&quoted),
-                "a quoted old rule is no old contract"
-            );
-            let legacy = format!("## Review\n{CITATION_RULE}\n## Lessons\n{PROBE_RULE}");
-            assert!(
-                issued_before_probes(&legacy),
-                "a quoted new rule is no new contract"
-            );
             assert!(!text.contains("one new whole-change read at the new head"));
         }
         let delegation = delegation_rules(WorkspaceMode::Worktree, "a/one", 1, None, false);
         assert!(
             delegation.contains("Wait for every child (`wait_for`) or cancel it (`cancel_agent`)")
         );
+    }
+
+    /// Only a contract's own review section tells which blocker rule its lead was issued
+    /// (A10): a rule quoted by a later section, a lesson say, changes neither reading.
+    #[test]
+    fn only_the_review_section_tells_the_blocker_rule_a_lead_was_issued() {
+        const CITATION_RULE: &str = "Archon refuses a blocker with neither.";
+        let lesson = |rule: &str| format!("\n## Learned advice\n\n- Observation: \"{rule}\"\n");
+        for reviewers in [1, 3] {
+            let issued = work_contract(owing(reviewers, false));
+            assert_eq!(issued.matches(PROBE_RULE).count(), 1, "stated once");
+            assert!(!issued_before_probes(&issued));
+            let quoting_old = format!("{issued}{}", lesson(CITATION_RULE));
+            assert!(
+                !issued_before_probes(&quoting_old),
+                "a quoted old rule is no old contract"
+            );
+            let legacy = issued.replace(PROBE_RULE, CITATION_RULE);
+            let oldest = issued.replace(PROBE_RULE, "");
+            for before in [&legacy, &oldest] {
+                assert!(issued_before_probes(before), "the rule it was issued");
+                let quoting_new = format!("{before}{}", lesson(PROBE_RULE));
+                assert!(
+                    issued_before_probes(&quoting_new),
+                    "a quoted new rule is no new contract"
+                );
+            }
+        }
+        assert!(issued_before_probes(""), "no review section, no probe rule");
+        assert!(
+            issued_before_probes(&lesson(PROBE_RULE)),
+            "a stage that holds no review was issued none"
+        );
+        let unheaded = format!("{REVIEW_HEADING}\n- {PROBE_RULE}\n");
+        assert!(!issued_before_probes(&unheaded), "the last section too");
     }
 
     #[test]

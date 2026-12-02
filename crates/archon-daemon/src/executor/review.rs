@@ -129,9 +129,10 @@ pub(super) async fn check_submission(
         ));
     }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
+    let earlier = recorded.for_reviewer(agent.as_str());
     let rounds = recorded.rounds_before(agent.as_str());
     if let Some(data) = sent.structured
-        && review::pass_with_open_blockers(data, &rounds)
+        && review::pass_with_open_blockers(sent.summary, data, (&earlier, &rounds))
     {
         return Err(ArchonError::Invalid(
             "Your verdict is pass and lists open blocking findings. Submit verdict fail with the \
@@ -1650,11 +1651,12 @@ async fn read_settling(
     open: impl Future<Output = Result<BTreeSet<String>, ArchonError>>,
 ) -> Result<Result<Verdict, String>, ArchonError> {
     let unsettled = verdict_in(&outcome, reviewer, recorded, &BTreeSet::new());
+    let earlier = recorded.for_reviewer(reviewer.as_str());
     let rounds = recorded.rounds_before(reviewer.as_str());
     let could = matches!(
         &outcome,
-        StageOutcome::Completed { structured: Some(data), .. }
-            if review::could_settle_as_read(data, &rounds)
+        StageOutcome::Completed { summary, structured: Some(data) }
+            if review::could_settle_as_read(summary, data, (&earlier, &rounds))
     );
     if unsettled.is_ok() || !could {
         return Ok(unsettled);

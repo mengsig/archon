@@ -2884,8 +2884,12 @@ either is marked `"blocking": false`, a follow-up, never a refused record
 (`is_unproven_blocker` in `review.rs`), so a reviewer's own opinion of the
 expected behaviour never starts a fix. An ID recorded blocking that a
 re-review lists again needs no new probe, but still `citation` or `evidence`.
-A lead whose contract was issued before probes (`issued_before_probes`: its stored
-contract lacks the probe rule every review section now states) keeps
+Both read one classification (`Classified` in `review.rs`), so a head written in
+capitals or abbreviated, or an earlier ID answered only in the summary's JSON, puts the
+live check and the gate in the same round.
+A lead whose contract was issued before probes (`issued_before_probes`: the review
+section of its stored contract lacks the probe rule every such section now states; the
+rule quoted in a later section, a lesson or a brief, is none it was issued) keeps
 its rule: a blocker gives `citation` or `evidence`, and one with neither is
 refused as malformed and counts for no round (`uncited_blocker`). A finding's
 recorded description ends with what it cites and its probe, the probe's fields

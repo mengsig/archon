@@ -228,19 +228,12 @@ impl Verdict {
         if let Some(reason) = unable_to_run(summary, structured) {
             return Err(format!("{UNABLE_REFUSAL}: {reason}"));
         }
-        let json = summary_json(summary);
-        let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
-        let re_review = [structured, json.as_ref(), inner.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|data| answers_earlier(data, earlier));
-        // Unproven blockers follow up first, so no other check reads them as blocking.
-        let (proven, proven_json, unproven) = match rounds.issued_before_probes {
-            true => (structured.cloned(), json.clone(), 0),
-            false => without_unproven((structured.cloned(), json.clone()), &rounds.blockers),
-        };
-        let (later, reclassified, reclassified_json) =
-            Self::as_read_after(summary, (proven.as_ref(), proven_json), (re_review, rounds));
+        let Classified {
+            later,
+            unproven,
+            structured: reclassified,
+            json: reclassified_json,
+        } = Classified::of(summary, structured, (earlier, rounds));
         let follow_up =
             |finding: &Value| (later && is_new_test_gap(finding)) || rounds.unproven(finding);
         let read = Self::read_stated(summary, reclassified.as_ref(), reclassified_json.clone())?;
@@ -260,7 +253,7 @@ impl Verdict {
             return Ok(read);
         }
         // The same findings as stated: any blocker among them was demoted to a follow-up.
-        let stated = Self::read_stated(summary, structured, json)?;
+        let stated = Self::read_stated(summary, structured, summary_json(summary))?;
         assert_eq!(stated.findings, read.findings, "both reads judge one list");
         Ok(read.passed_beside_new_test_gaps(stated.blocking.unwrap_or(0)))
     }
@@ -571,50 +564,80 @@ pub fn could_settle(structured: &Value) -> bool {
     could
 }
 
-/// A reviewer explicitly claimed a pass and listed a finding that is not
-/// [advisory](Said::is_advisory), as [`ReviewFinding`] reads it once the `rounds`
-/// [classify](as_classified) it: a follow-up for want of a probe, or a later round's new test gap.
-pub fn pass_with_open_blockers(structured: &Value, rounds: &PriorRounds) -> bool {
-    let read = as_classified(structured, rounds);
-    Said::as_worded(&read) == Some(Said::Pass)
+/// What precedes a reviewer's read: the finding IDs Archon recorded for other reviewers,
+/// which a re-review answers, and the review rounds before it.
+pub type Before<'a> = (&'a BTreeSet<String>, &'a PriorRounds);
+
+/// A result's findings as the gate classifies them before it reads the verdict: blockers
+/// lacking a citation or probe follow up first (unless issued before probes), then, on a
+/// read after an earlier round, new test gaps. The live precheck reads the same.
+struct Classified {
+    /// The read comes after an earlier review round: it re-reviews, or the rounds precede it.
+    later: bool,
+    /// How many blockers follow up for want of a citation or probe.
+    unproven: usize,
+    structured: Option<Value>,
+    /// The summary's JSON, its findings classified as `structured`'s are.
+    json: Option<Value>,
+}
+
+impl Classified {
+    fn of(summary: &str, structured: Option<&Value>, (earlier, rounds): Before<'_>) -> Self {
+        let json = summary_json(summary);
+        let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
+        let re_review = [structured, json.as_ref(), inner.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|data| answers_earlier(data, earlier));
+        // Unproven blockers follow up first, so no other check reads them as blocking.
+        let (proven, proven_json, unproven) = match rounds.issued_before_probes {
+            true => (structured.cloned(), json, 0),
+            false => without_unproven((structured.cloned(), json), &rounds.blockers),
+        };
+        let (later, read, read_json) =
+            Verdict::as_read_after(summary, (proven.as_ref(), proven_json), (re_review, rounds));
+        assert_eq!(
+            read.is_some(),
+            structured.is_some(),
+            "classifying keeps a result given"
+        );
+        assert_eq!(
+            read.as_ref().and_then(|read| read.get("verdict")),
+            structured.and_then(|given| given.get("verdict")),
+            "classifying keeps the verdict"
+        );
+        Self {
+            later,
+            unproven,
+            structured: read,
+            json: read_json,
+        }
+    }
+}
+
+/// A reviewer explicitly claimed a pass in `structured` and listed a finding that is not
+/// [advisory](Said::is_advisory) once the gate [classifies](Classified) its result, read
+/// `before` as the gate reads it: a blocker lacking a probe and a later round's new test
+/// gap are follow-ups.
+pub fn pass_with_open_blockers(summary: &str, structured: &Value, before: Before<'_>) -> bool {
+    let read = Classified::of(summary, Some(structured), before).structured;
+    let read = read.as_ref().expect("a given result stays given");
+    Said::as_worded(read) == Some(Said::Pass)
         && read
             .get("findings")
             .and_then(Value::as_array)
             .is_some_and(|findings| findings.iter().any(|f| !Said::is_advisory(f)))
 }
 
-/// [`could_settle`] for `structured` as the gate reads it after the `rounds`.
-pub fn could_settle_as_read(structured: &Value, rounds: &PriorRounds) -> bool {
-    let read = as_classified(structured, rounds);
+/// [`could_settle`] for `structured` as the gate [classifies](Classified) it `before`.
+pub fn could_settle_as_read(summary: &str, structured: &Value, before: Before<'_>) -> bool {
+    let read = Classified::of(summary, Some(structured), before).structured;
+    let read = read.as_ref().expect("a given result stays given");
     assert!(
-        !could_settle(structured) || could_settle(&read),
+        !could_settle(structured) || could_settle(read),
         "classifying only adds follow-ups"
     );
-    could_settle(&read)
-}
-
-/// `structured` with the follow-ups the gate reads in it marked so, in the gate's order:
-/// blockers lacking a citation or probe (unless issued before probes), then, after an
-/// earlier round, new test gaps.
-fn as_classified(structured: &Value, rounds: &PriorRounds) -> Value {
-    let mut read = structured.clone();
-    if !rounds.issued_before_probes {
-        demote_unproven_blockers(&mut read, &rounds.blockers);
-    }
-    // The gate reads a head in any case as one commit: a parallel read of it is one round.
-    let head = read.get("head").and_then(Value::as_str).map(str::trim);
-    let head = head.filter(|h| !h.is_empty()).map(str::to_ascii_lowercase);
-    let later =
-        head.is_some_and(|head| rounds.precede(&head)) || answers_earlier(&read, &rounds.blockers);
-    if later {
-        demote_new_test_gaps(&mut read);
-    }
-    assert_eq!(
-        read.get("verdict"),
-        structured.get("verdict"),
-        "classifying keeps the verdict"
-    );
-    read
+    could_settle(read)
 }
 
 /// Whether a reviewer's `structured` result settles every `open` blocking finding: it
@@ -1536,6 +1559,16 @@ mod tests {
         Verdict::read_result_settling(summary, structured, (&BTreeSet::new(), &rounds), open)
     }
 
+    /// The live precheck of `structured` under an empty summary, no finding ID recorded.
+    fn open_in_pass(structured: &Value, rounds: &PriorRounds) -> bool {
+        pass_with_open_blockers("", structured, (&BTreeSet::new(), rounds))
+    }
+
+    /// Whether `structured` could settle as the gate reads it, no finding ID recorded.
+    fn settles_as_read(structured: &Value, rounds: &PriorRounds) -> bool {
+        could_settle_as_read("", structured, (&BTreeSet::new(), rounds))
+    }
+
     /// A re-review's structured pass that resolves `resolved`, listing `findings`.
     fn re_review(resolved: &[&str], findings: Value) -> Value {
         json!({"verdict": "pass", "head": HEAD, "findings": findings, "resolved_findings": resolved})
@@ -1620,7 +1653,7 @@ mod tests {
             json!({"description": "rename x", "severity": "high", "blocking": false}),
         ] {
             assert!(
-                !pass_with_open_blockers(&pass(advisory.clone()), &PriorRounds::default()),
+                !open_in_pass(&pass(advisory.clone()), &PriorRounds::default()),
                 "{advisory}"
             );
             assert!(could_settle(&pass(advisory.clone())), "{advisory}");
@@ -1636,16 +1669,16 @@ mod tests {
             json!({"description": "data loss", "severity": "high"}),
         ] {
             let proven = blocker.get("probe").is_some();
-            let open = pass_with_open_blockers(&pass(blocker.clone()), &PriorRounds::default());
+            let open = open_in_pass(&pass(blocker.clone()), &PriorRounds::default());
             assert_eq!(
                 open, proven,
                 "only a proven blocker holds a pass open: {blocker}"
             );
-            assert!(pass_with_open_blockers(&pass(blocker.clone()), &legacy));
+            assert!(open_in_pass(&pass(blocker.clone()), &legacy));
             assert!(!could_settle(&pass(blocker.clone())), "{blocker}");
-            let as_read = could_settle_as_read(&pass(blocker.clone()), &PriorRounds::default());
+            let as_read = settles_as_read(&pass(blocker.clone()), &PriorRounds::default());
             assert_eq!(as_read, !proven, "{blocker}");
-            assert!(!could_settle_as_read(&pass(blocker.clone()), &legacy));
+            assert!(!settles_as_read(&pass(blocker.clone()), &legacy));
         }
         // After a fail, the precheck reads a new test gap as the gate does: a follow-up.
         let gap = json!({"title": "coverage", "category": "test-gap", "blocking": true,
@@ -1663,10 +1696,10 @@ mod tests {
             &BTreeSet::new(),
         );
         assert_eq!(gate.map(|r| (r.pass, r.blocking)), Ok((true, Some(0))));
-        assert!(!pass_with_open_blockers(&mixed, &later));
-        assert!(could_settle_as_read(&mixed, &later));
+        assert!(!open_in_pass(&mixed, &later));
+        assert!(settles_as_read(&mixed, &later));
         assert!(
-            pass_with_open_blockers(&mixed, &PriorRounds::default()),
+            open_in_pass(&mixed, &PriorRounds::default()),
             "a first read's gap blocks"
         );
         let parallel = PriorRounds {
@@ -1675,16 +1708,64 @@ mod tests {
         };
         let upper = json!({"verdict": "pass", "head": HEAD.to_ascii_uppercase(),
             "findings": mixed["findings"].clone()});
-        assert!(
-            pass_with_open_blockers(&upper, &parallel),
-            "one head in any case"
-        );
-        assert!(!could_settle_as_read(&upper, &parallel));
+        assert!(open_in_pass(&upper, &parallel), "one head in any case");
+        assert!(!settles_as_read(&upper, &parallel));
         let advisory_fail = json!({"verdict": "fail", "head": HEAD,
             "findings": [{"description": "rename x", "severity": "minor"}]});
         assert!(!could_settle(&advisory_fail), "a fail settles nothing");
         let read = Verdict::read_result("", Some(&advisory_fail), &BTreeSet::new()).unwrap();
         assert!(!read.pass, "a fail always fails, even with only follow-ups");
+    }
+
+    /// The live precheck classifies a result as the gate does: one head however it is
+    /// written, and a re-review however it answers an ID recorded earlier.
+    #[test]
+    fn the_live_precheck_classifies_a_result_as_the_gate_does() {
+        let probe = json!({"command": "cargo test", "expected": "ok", "observed": "FAILED"});
+        let gap = json!({"title": "coverage", "category": "test-gap", "blocking": true,
+            "citation": "the request", "probe": probe});
+        let none = BTreeSet::new();
+        let parallel = PriorRounds {
+            failed_heads: [HEAD.to_owned()].into(),
+            ..PriorRounds::default()
+        };
+        let capitals = format!("{}...", HEAD.to_ascii_uppercase());
+        for head in [capitals, format!(" {HEAD}\u{2026} "), HEAD[..8].to_owned()] {
+            let first = json!({"verdict": "pass", "head": head, "findings": [gap]});
+            let gate = Verdict::read_result_settling("", Some(&first), (&none, &parallel), &none);
+            assert!(gate.is_err(), "{head}: the gap of a parallel read blocks");
+            assert!(
+                pass_with_open_blockers("", &first, (&none, &parallel)),
+                "{head}"
+            );
+            assert!(
+                !could_settle_as_read("", &first, (&none, &parallel)),
+                "{head}"
+            );
+        }
+        // An ID recorded as a follow-up is no blocker of the rounds, yet answering it re-reviews.
+        let earlier: BTreeSet<String> = ["agt_prior:1".to_owned()].into();
+        let rounds = PriorRounds::default();
+        let answers = json!({"verdict": "pass", "head": HEAD, "findings": [gap],
+            "resolved_findings": ["agt_prior:1"]});
+        let stated = json!({"verdict": "pass", "head": HEAD, "findings": [gap]});
+        for (summary, structured) in [(String::new(), &answers), (answers.to_string(), &stated)] {
+            let before = (&earlier, &rounds);
+            let gate = Verdict::read_result_settling(&summary, Some(structured), before, &none);
+            assert_eq!(gate.map(|read| read.pass), Ok(true), "{summary}");
+            assert!(
+                !pass_with_open_blockers(&summary, structured, before),
+                "{summary}"
+            );
+            assert!(
+                could_settle_as_read(&summary, structured, before),
+                "{summary}"
+            );
+        }
+        assert!(
+            pass_with_open_blockers("", &stated, (&earlier, &rounds)),
+            "a first read that answers no earlier ID keeps its gap blocking"
+        );
     }
 
     #[test]

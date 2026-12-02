@@ -110,8 +110,17 @@ fn a_change_rerouted_from_a_merged_pull_request_keeps_its_label() {
         "{}",
         kept.decided
     );
-    assert_eq!(low.clone().rerouted(url, None), low);
-    assert_eq!(low.clone().rerouted(url, Some(RiskLevel::Low)), low);
+    for before in [None, Some(RiskLevel::Low)] {
+        let own = low.clone().rerouted(url, before);
+        assert_eq!(own.level, RiskLevel::Low, "{before:?}");
+        assert!(own.decided.contains(url), "named: {}", own.decided);
+    }
+    let high = Proposal::read(Some(
+        &json!({"risk": {"level": "high", "why": "ship code"}}),
+    ));
+    let high = Assessment::settle("implement", &high, None);
+    let kept = high.rerouted(url, Some(RiskLevel::Medium));
+    assert_eq!(kept.level, RiskLevel::High, "its own higher call stays");
 }
 
 #[test]

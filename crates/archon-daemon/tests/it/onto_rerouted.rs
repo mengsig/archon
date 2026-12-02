@@ -176,6 +176,129 @@ async fn a_change_onto_a_pull_request_merged_mid_run_ships_in_a_new_one_over_the
         body.contains("<!-- archon-risk -->\n## Risk: medium"),
         "{body}"
     );
+    let stored = h.item(&item.id).await;
+    assert_eq!(
+        stored.onto, None,
+        "an ordinary item with a pull request of its own now"
+    );
+}
+
+/// GitHub merges `feature` into `release`, made from `main`, with a merge
+/// commit; when `conflicting`, `release` then changes `other.txt` too.
+fn merged_into_release(clone: &Path, conflicting: bool) -> String {
+    git(
+        clone,
+        &["checkout", "--quiet", "-B", "release", "origin/main"],
+    );
+    git(
+        clone,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "Merge #100",
+            "origin/feature",
+        ],
+    );
+    if conflicting {
+        std::fs::write(clone.join("other.txt"), "theirs\n").unwrap();
+        git(clone, &["add", "other.txt"]);
+        git(clone, &["commit", "--quiet", "-m", "Their other"]);
+    }
+    git(clone, &["push", "--quiet", "origin", "release"]);
+    git(clone, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn a_rerouted_change_goes_to_the_base_the_pull_request_merged_into_now() {
+    let (h, gh, clone, head) = setup().await;
+    let item = running_onto(&h).await;
+    let merged = merged_into_release(&clone, false);
+    let mut retargeted = shown(&head);
+    retargeted["baseRefName"] = json!("release");
+    gh.headed(100, &retargeted);
+    gh.finish_queued(Some("someone"));
+
+    let checked = ship_low(&h, &item).await;
+
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    let run = h.run(&item.id).await;
+    let delivered = pushed(&origin_of(&h), &run.branch).expect("pushed");
+    let parents = git(
+        &origin_of(&h),
+        &["rev-list", "--parents", "-n", "1", &delivered],
+    );
+    assert_eq!(parents, format!("{delivered} {checked} {merged}"));
+    let create = gh
+        .calls()
+        .into_iter()
+        .find(|c| c.starts_with("pr create"))
+        .expect("opened");
+    assert!(
+        create.contains(&format!("--base release --head {}", run.branch)),
+        "{create}"
+    );
+    let (_, body) = gh.pr_labels(1);
+    assert!(body.contains("which merged into `release`"), "{body}");
+}
+
+#[tokio::test]
+async fn a_rerouted_change_conflicting_with_the_base_s_later_commits_stops() {
+    let (h, gh, clone, head) = setup().await;
+    let item = running_onto(&h).await;
+    merged_into_release(&clone, true);
+    let mut retargeted = shown(&head);
+    retargeted["baseRefName"] = json!("release");
+    gh.headed(100, &retargeted);
+    gh.finish_queued(Some("someone"));
+
+    ship_low(&h, &item).await;
+
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the item stops: {:?}", h.state(&item.id).await);
+    };
+    assert!(
+        error.contains("BLOCKED:") && error.contains("conflicts in:\nother.txt"),
+        "{error}"
+    );
+    let run = h.run(&item.id).await;
+    assert_eq!(pushed(&origin_of(&h), &run.branch), None, "nothing pushed");
+    assert_eq!(gh.count("pr create"), 0, "no pull request opened");
+}
+
+#[tokio::test]
+async fn a_pull_request_merged_at_another_head_than_the_frozen_one_stops_the_reroute() {
+    let (h, gh, clone, head) = setup().await;
+    let item = running_onto(&h).await;
+    std::fs::write(clone.join("feature.txt"), "reworked\n").unwrap();
+    git(&clone, &["commit", "--quiet", "-am", "Reworked after all"]);
+    git(&clone, &["push", "--quiet", "origin", "HEAD:feature"]);
+    let moved = git(&clone, &["rev-parse", "HEAD"]);
+    squash_merge(&clone);
+    let mut shown_moved = shown(&head);
+    shown_moved["headRefOid"] = json!(moved);
+    gh.headed(100, &shown_moved);
+    gh.finish_queued(Some("someone"));
+
+    ship_low(&h, &item).await;
+
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the item stops: {:?}", h.state(&item.id).await);
+    };
+    assert!(
+        error.contains(&format!("at head {moved}, not at {head}")),
+        "{error}"
+    );
+    let run = h.run(&item.id).await;
+    assert_eq!(pushed(&origin_of(&h), &run.branch), None, "nothing pushed");
+    assert!(
+        h.item(&item.id).await.onto.is_some(),
+        "still queued onto it"
+    );
 }
 
 #[tokio::test]

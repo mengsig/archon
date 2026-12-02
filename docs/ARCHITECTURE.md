@@ -3550,15 +3550,27 @@ table and delivers it off every lock:
    is merged or owed auto-merge. The run ends with
    `SHIPPED: updated #<n> to <sha> (<url>)`.
    Before any push, `gh pr view` reads that pull request's state
-   (`ship::rerouted`). Closed unmerged, delivery stops with a `BLOCKED:`
-   error and pushes nothing. Merged, nothing is pushed to its head branch:
-   the checked commit is delivered as a pull request of its own from the
-   run branch into the merged one's base, as in steps 3 and 4. When the
-   base holds the frozen head itself the checked commit goes as it is;
-   otherwise it is merged (never rebased) over the squash or rebase landing
-   of that head, or over the base's head, a conflict being a `BLOCKED:`
-   error. Its body is the usual one with a line naming the merged pull
-   request, and its risk level never goes below that pull request's label.
+   (`ship::rerouted`), and again under the per-pull-request lock; one
+   found merged there or after the push is a failure tried again. Closed
+   unmerged, delivery stops with a `BLOCKED:` error and pushes nothing.
+   Merged, nothing is pushed to its head branch: the checked commit is
+   delivered as a pull request of its own from the run branch into the
+   base GitHub names for the merged one now, as in steps 3 and 4, and only
+   when `origin` is the repository holding it. It must have merged at the
+   frozen head, and the base (fetched from `origin`) must hold that head
+   or a squash or rebase of it a tree or patch proves (§8.8); anything
+   else is a `BLOCKED:` error. The checked commit is merged (never
+   rebased) over the base's current head, over their merge base or, for a
+   squash or rebase, over the frozen head, so a conflict with anything the
+   base gained since is a `BLOCKED:` error too. The merge is not checked
+   again, as a refresh's merge done in place is not; the pull request says
+   so. A merge an earlier try pushed is built on only when it is exactly
+   that merge over a commit the base holds. The body is the usual one,
+   led by a line naming the merged pull request; the risk section names
+   it too, and the level never goes below its label. Delivery fails for
+   another try until GitHub shows that label and section. Once shipped,
+   the item's `onto` is dropped: it is an ordinary item with its own pull
+   request for refresh, merge, dependents and initiatives.
 5. **Persist, then finish.** The `ShipOutcome` is written to `kv`
    `ship:<run>`, a pull request's URL to the record stage run's
    `structured.pr_url` and its identity (host, repository, number) to

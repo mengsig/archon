@@ -11,6 +11,7 @@ use std::path::Path;
 use archon_core::error::ArchonError;
 use serde::Deserialize;
 
+use archon_core::pull_request::OntoPullRequest;
 use archon_core::repo::Repo;
 
 use super::super::gh::{self, needs_operator};
@@ -29,6 +30,14 @@ pub(crate) struct Request<'a> {
     pub draft: bool,
 }
 
+/// What one delivery pushes: `commit` to `branch`, and, for a change first
+/// meant for the pull request `bound`, only to the repository holding it.
+pub(super) struct Push<'a> {
+    pub branch: &'a str,
+    pub commit: &'a str,
+    pub bound: Option<&'a OntoPullRequest>,
+}
+
 /// Push `commit`, the one the checks proved, to `branch` on `repo`'s `origin`, never
 /// forced, as the repository's GitHub login when it has one; what `origin` already
 /// has is a success, so a repeated delivery pushes once.
@@ -36,9 +45,13 @@ pub(super) async fn push(
     binary: &Path,
     data_dir: &Path,
     repo: &Repo,
-    branch: &str,
-    commit: &str,
+    push: Push<'_>,
 ) -> Result<Result<(), String>, ArchonError> {
+    let Push {
+        branch,
+        commit,
+        bound,
+    } = push;
     assert!(!branch.is_empty(), "a run has a branch");
     assert!(stack::is_commit_id(commit), "the checked commit is pushed");
     let token = match gh::token(binary, repo).await {
@@ -48,16 +61,19 @@ pub(super) async fn push(
     };
     let (data_dir, path) = (data_dir.to_owned(), repo.path.clone());
     let (branch, commit) = (branch.to_owned(), commit.to_owned());
-    tokio::task::spawn_blocking(move || push_now(&data_dir, &path, &branch, &commit, token))
-        .await
-        .map_err(|e| ArchonError::io("the push task", std::io::Error::other(e)))?
+    let bound = bound.cloned();
+    tokio::task::spawn_blocking(move || {
+        push_now(&data_dir, &path, (&branch, &commit), bound.as_ref(), token)
+    })
+    .await
+    .map_err(|e| ArchonError::io("the push task", std::io::Error::other(e)))?
 }
 
 fn push_now(
     data_dir: &Path,
     repo: &Path,
-    branch: &str,
-    commit: &str,
+    (branch, commit): (&str, &str),
+    bound: Option<&OntoPullRequest>,
     token: Option<Token>,
 ) -> Result<Result<(), String>, ArchonError> {
     let url = match push_target(repo, token.as_ref())? {
@@ -65,6 +81,11 @@ fn push_now(
         Err(refusal) => return Ok(Err(refusal)),
     };
     let shadow = Shadow::of(data_dir, repo)?;
+    if let Some(onto) = bound
+        && let Some(refusal) = super::existing::bound_to(&shadow, &url, onto, token.is_some())?
+    {
+        return Ok(Err(refusal));
+    }
     let pushed = stack::push(&shadow, &url, branch, commit, token.as_ref())?;
     if pushed.status.success() {
         return Ok(Ok(()));

@@ -161,20 +161,25 @@ impl Assessment {
     }
 
     /// The level of a change first meant for `merged`, a pull request labelled
-    /// `before` that merged before it shipped: it never goes lower there either.
+    /// `before` that merged before it shipped: it never goes lower there either,
+    /// and the decision names that pull request.
     pub fn rerouted(mut self, merged: &str, before: Option<RiskLevel>) -> Self {
         assert!(!merged.is_empty(), "the merged pull request is named");
-        let Some(before) = before.filter(|before| *before > self.level) else {
-            return self;
+        let own = self.level;
+        let kept = before.filter(|before| *before > own);
+        let said = match kept {
+            Some(before) => format!(
+                ", labelled `{before}`, which merged before it shipped, so `{before}` stays."
+            ),
+            None => {
+                ", which merged before it shipped, so it has a pull request of its own.".to_owned()
+            }
         };
-        self.decided = format!(
-            "{} The change was meant for {merged}, labelled `{before}`, which merged before it \
-             shipped, so `{before}` stays.",
-            self.decided
-        );
-        self.level = before;
+        self.decided = format!("{} The change was meant for {merged}{said}", self.decided);
+        self.level = kept.unwrap_or(own);
+        assert!(self.level >= own, "never lower than its own call");
         assert!(
-            self.level >= before,
+            before.is_none_or(|before| self.level >= before),
             "never lower than the merged pull request"
         );
         self

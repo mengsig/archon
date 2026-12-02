@@ -1240,11 +1240,14 @@ item instead.
 
 When the pull request is merged before the item ships, its work is kept:
 nothing is pushed to the merged branch, and the change is merged over the
-updated base and opened as a pull request of its own from the item's branch,
-with the usual description, a line linking the merged pull request and a
-`risk:` label no lower than that pull request's. A merge that conflicts, or
-a pull request closed without being merged, stops the item with a
-`BLOCKED:` error that keeps its commits on its branch and says what to do.
+branch it merged into, as GitHub shows it then, and opened as a pull request
+of its own from the item's branch, with the usual description, a line
+linking the merged pull request and a `risk:` label no lower than that pull
+request's. From then on the item is an ordinary one with that pull request.
+The item stops with a `BLOCKED:` error that keeps its commits on its branch
+and says what to do when the pull request was closed without being merged,
+merged at another head than the one the item was queued onto, landed in a
+way Archon cannot prove, or the merge conflicts.
 
 ### Reviewing a contributor's pull request
 

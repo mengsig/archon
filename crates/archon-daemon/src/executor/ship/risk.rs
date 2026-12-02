@@ -249,6 +249,29 @@ pub(super) async fn level_of(
     Ok(level)
 }
 
+/// Fails, for another try, unless GitHub shows the pull request at `url`
+/// labelled `level` or higher with Archon's risk section naming `merged`.
+pub(super) async fn shows(
+    binary: &Path,
+    repo: &Repo,
+    url: &str,
+    (level, merged): (RiskLevel, &str),
+) -> Result<(), ArchonError> {
+    assert_ne!(url, merged, "two pull requests");
+    let shown = view(binary, repo, url).await.map_err(|why| {
+        ArchonError::Unavailable(format!("{url} could not be read after labelling: {why}"))
+    })?;
+    let labelled = highest_label(&shown.labels).is_some_and(|shown| shown >= level);
+    let noted = shown.body.contains("<!-- archon-risk -->") && shown.body.contains(merged);
+    if labelled && noted {
+        return Ok(());
+    }
+    Err(ArchonError::Unavailable(format!(
+        "{url} does not show the `{}` label and the risk section naming {merged} yet",
+        level.label()
+    )))
+}
+
 async fn view(binary: &Path, repo: &Repo, url: &str) -> Result<Shown, String> {
     let shown = gh::text(binary, repo, &["pr", "view", url, "--json", "labels,body"])
         .await

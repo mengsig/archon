@@ -1271,6 +1271,8 @@ fn get_item_shows_whether_each_dependency_is_stacked_on_or_waited_for() {
     assert!(text.contains(&stacks), "{text}");
     let waits = format!("\nDependency: waits for {waited}; whether it stacks");
     assert!(text.contains(&waits), "{text}");
+    let start = "\nDependencies: starts from the base unless it stacks on a dependency";
+    assert!(text.contains(start), "{text}");
 }
 
 #[test]

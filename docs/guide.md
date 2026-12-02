@@ -1169,7 +1169,12 @@ shipped nothing (a measurement or report), or went into another pull request
 `onto`, is only waited for: the item starts from the base, nothing of the
 dependency's is merged in, and its delivery is not held to any review that
 dependency built on. `archon queue show` and `get_item` say of each
-dependency which it is ("stacks on PR #12 …" or "waits for qi_… …"). Several
+dependency which it is ("stacks on PR #12 …" or "waits for qi_… …"), and
+once where the item starts. That is decided when a run first starts on the
+item's branch and kept for every later run on it; a fresh retry decides
+again. A parent that delivered by pull request while the repository now
+ships locally, or locally while it now ships by pull request, refuses the
+item's start and says what to do. Several
 open parents are fine: the item stacks on all of them. One stacked on a
 passed `review` item starts from the head it passed instead, and is shown
 stacked on that pull request (see

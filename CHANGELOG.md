@@ -14,6 +14,17 @@
   stacked on as before. `queue show` and `get_item` now say of each
   dependency whether the item stacks on its pull request (a passed review's
   included) or waits for it.
+- Which dependencies an item stacks on is now recorded with the branch it
+  forked, and kept for every later run on that branch, none included: an
+  ordinary retry after a fresh one no longer drops the stack, and a retry of
+  a parent no longer hides the pull request its child forked from. A queued
+  fresh retry shows its new branch as undecided, and an item that checks no
+  branch out (`ask`, a scratch errand) only waits for a passed review. The
+  review a branch carries is recorded at its fork, so an item stacked on one
+  that only waited for a stack on a review is no longer held to that review.
+  A dependency is classified by how its own run delivered, not how the
+  repository ships now, and a delivery the item can no longer carry refuses
+  its start with what to do.
 
 ### Changed
 

@@ -1,8 +1,8 @@
 //! Durable ancestry and merge progress for stacked item branches.
 
 use archon_core::error::ArchonError;
-use archon_core::id::{QueueItemId, RepoId};
-use archon_core::pull_request::OntoTarget;
+use archon_core::id::{PipelineRunId, QueueItemId, RepoId};
+use archon_core::pull_request::{OntoPullRequest, OntoTarget, PullRequestRef};
 use archon_core::queue::QueueItem;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,12 @@ pub struct StackParent {
     /// it merged, whatever came of it, so a squash or rebase is handled once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed: Option<String>,
+    /// The parent's run whose delivery the child forked from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<PipelineRunId>,
+    /// The pull request that run had delivered to when the child forked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestRef>,
 }
 
 impl StackParent {
@@ -94,24 +100,106 @@ impl Store {
         tx.commit().ctx("commit stack parent")
     }
 
-    pub fn replace_stack_parents(
+    /// The fork of `item`'s newest branch, once a run started on it.
+    pub fn stack_fork(&self, item: &QueueItemId) -> Result<Option<StackFork>, ArchonError> {
+        let Some(raw) = self.kv_get(&stack_fork_key(item))? else {
+            return Ok(None);
+        };
+        let fork: StackFork = from_json(&raw, "stack fork")?;
+        assert!(!fork.branch.is_empty(), "a fork names its branch");
+        Ok(Some(fork))
+    }
+
+    /// Record `fork`, the branch `item`'s starting run made, with the parents
+    /// it stacks on, none included: both replace an earlier branch's.
+    pub fn record_stack_fork(
         &mut self,
         item: &QueueItemId,
+        fork: &StackFork,
         parents: &[StackParent],
     ) -> Result<(), ArchonError> {
+        assert!(!fork.branch.is_empty(), "a fork names its branch");
+        assert!(
+            parents.iter().all(|p| p.parent_branch != fork.branch),
+            "no branch stacks on itself"
+        );
         let tx = write_tx(&mut self.conn)?;
         for (position, parent) in parents.iter().enumerate() {
             assert_eq!(&parent.item, item);
             assert_eq!(parent.position, position);
             validate_parent(&tx, parent)?;
         }
+        if let Some(review) = &fork.review {
+            validate_review(&tx, item, review)?;
+        }
         tx.execute("DELETE FROM stacks WHERE item=?1", [item.as_str()])
             .ctx("replace stack")?;
         for parent in parents {
             write_parent(&tx, parent)?;
         }
+        super::settings::kv_set(&tx, &stack_fork_key(item), &to_json(fork, "stack fork")?)?;
         tx.commit().ctx("commit stack ancestry")
     }
+}
+
+/// Where an item's branch started, recorded with its stack parents when a run
+/// first started on it: each fresh retry's new branch records its own, and a
+/// retry on the same branch keeps it, as that branch keeps its commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackFork {
+    /// The branch the fork made.
+    pub branch: String,
+    /// The passed review whose commits the branch carries beneath its own,
+    /// at any depth of its stack, as found when it forked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<CarriedReview>,
+}
+
+/// A pull request a review item passed whole, whose commits a branch carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedReview {
+    /// The review item that passed it.
+    pub item: QueueItemId,
+    pub pr: OntoPullRequest,
+    /// Where the change its reviewers read started.
+    pub fork: String,
+    /// The branch starts at the reviewed head itself, the review being one
+    /// of the item's own dependencies, rather than through a stack parent.
+    pub direct: bool,
+}
+
+fn stack_fork_key(item: &QueueItemId) -> String {
+    format!("stack_fork:{item}")
+}
+
+/// A review a fork of `item` carries: a review item's frozen pull request,
+/// one of the item's own dependencies when it starts on its head.
+fn validate_review(
+    conn: &rusqlite::Connection,
+    item: &QueueItemId,
+    review: &CarriedReview,
+) -> Result<(), ArchonError> {
+    assert_ne!(&review.item, item, "no item reviews itself");
+    let child = super::items::load(conn, item)?;
+    let reviewed = super::items::load(conn, &review.item)?;
+    let frozen = reviewed.onto.as_deref();
+    if frozen.is_none_or(|onto| !onto.review_only || onto.pr != review.pr.pr) {
+        return Err(ArchonError::Invalid(format!(
+            "{} is no review item of {}",
+            review.item,
+            review.pr.pr.url()
+        )));
+    }
+    if review.direct && !child.dependencies.contains(&review.item) {
+        return Err(ArchonError::Invalid(
+            "an item starts only on a review it depends on".into(),
+        ));
+    }
+    if !matches!(review.fork.len(), 40 | 64) || !review.fork.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(ArchonError::Invalid("invalid reviewed fork commit".into()));
+    }
+    Ok(())
 }
 
 /// An item that works on another item's branch: a restack fix, or a refresh.

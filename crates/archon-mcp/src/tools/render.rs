@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 
 use archon_core::autonomy::{AutonomyView, Directive, MAX_DIRECTIVES};
 use archon_core::catalog::{CatalogListing, Gate, PipelineSummary, StageSummary};
+use archon_core::dependency::DependencyLink;
 use archon_core::github::GithubWatch;
 use archon_core::id::{PipelineRunId, QueueItemId};
 use archon_core::integration::IntegrationStatus;
@@ -339,6 +340,16 @@ fn sizing_text(text: &mut String, item: &archon_core::queue::QueueItem) {
     }
 }
 
+/// Where an item starts, said once for all its dependencies, then each.
+fn dependency_text(text: &mut String, links: &[DependencyLink]) {
+    if let Some(start) = DependencyLink::starts_from(links) {
+        let _ = write!(text, "\nDependencies: {start}");
+    }
+    for link in links {
+        let _ = write!(text, "\nDependency: {}", link.describe());
+    }
+}
+
 fn item_detail(detail: &ItemDetail) -> String {
     let item = &detail.item;
     let budget = item
@@ -388,9 +399,7 @@ fn item_detail(detail: &ItemDetail) -> String {
             onto.target
         );
     }
-    for link in &detail.dependencies {
-        let _ = write!(text, "\nDependency: {}", link.describe());
-    }
+    dependency_text(&mut text, &detail.dependencies);
     if !item.stage_timeouts.is_empty() {
         let timeouts: Vec<String> = (item.stage_timeouts.iter())
             .map(|(stage, minutes)| format!("{stage} {minutes}m"))

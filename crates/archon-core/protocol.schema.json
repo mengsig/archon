@@ -5841,7 +5841,7 @@
           "type": "object"
         },
         {
-          "description": "The item only waits for its result and starts from the base: it\ndelivered no branch of its own, is in another repository, or had\nmerged by the time the item started.",
+          "description": "The item only waits for its result and builds on none of its code: it\ndelivered no branch of its own, is in another repository, had merged\nby the time the item started, or the item checks no branch out.",
           "properties": {
             "item": {
               "$ref": "#/$defs/QueueItemId"

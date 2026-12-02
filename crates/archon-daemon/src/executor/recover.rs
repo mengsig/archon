@@ -7,6 +7,7 @@ use std::sync::Arc;
 use archon_core::error::ArchonError;
 use archon_core::id::PipelineRunId;
 use archon_core::queue::{QueueItem, QueueState};
+use archon_core::repo::ShipMode;
 use archon_core::run::{PipelineRun, RECOVERY_STAGE, StageRun};
 use archon_core::steer::{RunEdit, Then};
 use archon_pipeline::autonomy::OperatorGates;
@@ -32,7 +33,41 @@ pub(super) fn save_run_vars(
     if let Some(base) = vars.get("base_branch") {
         store.kv_set(&format!("run_base:{run}"), base)?;
     }
+    if let Some(mode) = vars.get(SHIP_MODE_VAR) {
+        store.kv_set(&run_ship_key(run), mode)?;
+    }
     store.kv_set(&run_vars_key(run), &serde_json::to_string(vars)?)
+}
+
+const SHIP_MODE_VAR: &str = "ship.mode";
+
+/// The retained `ship.mode` of a run, which outlives its pruned variables.
+fn run_ship_key(run: &PipelineRunId) -> String {
+    format!("run_ship:{run}")
+}
+
+/// How `run` was to deliver, as recorded when it started: the retained key,
+/// then its variables. `None` for a run that recorded neither.
+pub(super) fn recorded_ship_mode(
+    store: &Store,
+    run: &PipelineRunId,
+) -> Result<Option<ShipMode>, ArchonError> {
+    let mode = match store.kv_get(&run_ship_key(run))? {
+        Some(mode) => Some(mode),
+        None => match load_run_vars(store, run) {
+            Ok(vars) => vars.get(SHIP_MODE_VAR).cloned(),
+            Err(ArchonError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        },
+    };
+    match mode.as_deref() {
+        None => Ok(None),
+        Some("pr") => Ok(Some(ShipMode::Pr)),
+        Some("local") => Ok(Some(ShipMode::Local)),
+        Some(other) => Err(ArchonError::Corrupt(format!(
+            "run {run} recorded the ship mode {other:?}"
+        ))),
+    }
 }
 
 /// Whether `run` delivers with auto-merge on, as its item's `merge` knob now says.
@@ -112,28 +147,47 @@ pub(crate) fn prune_finished_run_vars(store: &mut Store) -> Result<usize, Archon
             Some(found) => found.state.is_terminal(),
             None => true,
         };
-        if finished {
-            if found.is_some() && store.kv_get(&format!("run_base:{run}"))?.is_none() {
-                let vars = match load_run_vars(store, &run) {
-                    Ok(vars) => vars,
-                    Err(error) if error.is_store() => return Err(error),
-                    Err(error) => {
-                        tracing::error!(%run, %error, "run variables are unreadable and left alone");
-                        continue;
-                    }
-                };
-                if let Some(base) = vars.get("base_branch") {
-                    store.kv_set(&format!("run_base:{run}"), base)?;
-                }
-            }
-            if found.is_none() {
-                store.kv_delete(&format!("run_base:{run}"))?;
-            }
-            store.kv_delete(&key)?;
-            pruned += 1;
+        if !finished {
+            continue;
         }
+        match found {
+            Some(_) if !retain_run_records(store, &run)? => continue,
+            Some(_) => {}
+            None => {
+                store.kv_delete(&format!("run_base:{run}"))?;
+                store.kv_delete(&run_ship_key(&run))?;
+            }
+        }
+        store.kv_delete(&key)?;
+        pruned += 1;
     }
     Ok(pruned)
+}
+
+/// Keep the base and ship mode of finished `run` past its variables, which
+/// are about to go; `false` leaves unreadable ones alone, unless its base
+/// was kept before, as only that was ever read from them.
+fn retain_run_records(store: &mut Store, run: &PipelineRunId) -> Result<bool, ArchonError> {
+    let base_key = format!("run_base:{run}");
+    let kept = (store.kv_get(&base_key)?, store.kv_get(&run_ship_key(run))?);
+    if kept.0.is_some() && kept.1.is_some() {
+        return Ok(true);
+    }
+    let vars = match load_run_vars(store, run) {
+        Ok(vars) => vars,
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => {
+            tracing::error!(%run, %error, "run variables are unreadable; no ship mode kept");
+            return Ok(kept.0.is_some());
+        }
+    };
+    if let (None, Some(base)) = (&kept.0, vars.get("base_branch")) {
+        store.kv_set(&base_key, base)?;
+    }
+    if let (None, Some(mode)) = (&kept.1, vars.get(SHIP_MODE_VAR)) {
+        store.kv_set(&run_ship_key(run), mode)?;
+    }
+    Ok(true)
 }
 
 /// Requeue `dispatching` items that never got a run, close questions left

@@ -265,3 +265,263 @@ async fn a_local_parent_shipped_by_its_own_ship_stage_is_stacked_on() {
     };
     assert_eq!((item, branch), (&parent.id, &parent_run.branch));
 }
+
+fn retry(item: &QueueItem, fresh: bool) -> Request {
+    Request::RetryItem {
+        item: item.id.clone(),
+        model_plan: None,
+        model_reasons: None,
+        fresh,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    }
+}
+
+async fn cancel(h: &Harness, item: &QueueItem) {
+    let cancel = Request::CancelItem {
+        item: item.id.clone(),
+        reason: None,
+    };
+    h.cli(cancel).await.expect("cancel");
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Cancelled { .. }), "{state:?}");
+}
+
+async fn newest_run(h: &Harness, item: &QueueItem) -> archon_core::run::PipelineRun {
+    let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
+    runs.into_iter().last().expect("the item ran")
+}
+
+async fn ship_by(h: &Harness, ship: ShipMode) {
+    let patch = RepoPatch {
+        ship: Some(ship),
+        ..RepoPatch::default()
+    };
+    let update = Request::RepoUpdate {
+        repo: RepoRef(REPO_NAME.into()),
+        patch,
+    };
+    h.cli(update).await.expect("the repository's ship mode");
+}
+
+/// A parent that opened pull request #1, and its child running stacked on it.
+async fn stacked_child(h: &Harness) -> (QueueItem, QueueItem) {
+    let parent = enqueue_after(h, "Parent", &[]).await;
+    let child = enqueue_after(h, "Child", &[&parent]).await;
+    h.dispatch().await;
+    settle(h, &parent, change).await;
+    succeeded(h, &parent).await;
+    running(h, &child).await;
+    let stacked = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert_eq!(stacked.len(), 1, "{stacked:?}");
+    (parent, child)
+}
+
+/// Archon saw pull request #1 merge.
+async fn merge_first_pull_request(h: &Harness) {
+    let merged = "pr_settled:github.com/o/r#1";
+    h.ctx.store.lock().await.kv_set(merged, "MERGED").unwrap();
+}
+
+/// An ordinary retry after a fresh one keeps the stack its branch forked on,
+/// though its parent's pull request merged since: the branch still carries
+/// that parent's commits, so the stack is never found anew.
+#[tokio::test]
+async fn an_ordinary_retry_after_a_fresh_one_keeps_the_stack_its_branch_carries() {
+    let (h, _gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    cancel(&h, &child).await;
+    h.cli(retry(&child, true)).await.expect("retried fresh");
+    h.dispatch().await;
+    running(&h, &child).await;
+    let fresh = newest_run(&h, &child).await;
+    let parent_head = git(&h.repo, &["rev-parse", &h.run(&parent.id).await.branch]);
+    assert_eq!(git(&fresh.workspace, &["rev-parse", "HEAD"]), parent_head);
+    cancel(&h, &child).await;
+    merge_first_pull_request(&h).await;
+
+    h.cli(retry(&child, false)).await.expect("retried");
+    h.dispatch().await;
+    let again = newest_run(&h, &child).await;
+    assert_ne!(again.id, fresh.id, "a run started");
+    assert_eq!(again.branch, fresh.branch, "on the same branch");
+    let kept = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    let [kept] = kept.as_slice() else {
+        panic!("the stack its branch carries is kept: {kept:?}");
+    };
+    assert_eq!(kept.parent_item, parent.id);
+    let shown = links(&h, &child.id).await;
+    let [DependencyLink::Stacks { item, .. }] = shown.as_slice() else {
+        panic!("still stacked on its parent: {shown:?}");
+    };
+    assert_eq!(item, &parent.id);
+}
+
+/// A retry of a parent on its own branch leaves the pull request its child
+/// stacked on shown: the child forked from what the parent's earlier run
+/// delivered, which the new run, with no pull request yet, does not change.
+#[tokio::test]
+async fn a_retried_parent_leaves_the_pull_request_its_child_stacked_on() {
+    let (h, _gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    let branch = h.run(&parent.id).await.branch;
+    h.cli(retry(&parent, false))
+        .await
+        .expect("the parent is retried");
+    h.dispatch().await;
+    let rerun = newest_run(&h, &parent).await;
+    assert_eq!(rerun.branch, branch, "on its own branch");
+    let delivered = h.ctx.store.lock().await.run_pull_request(&rerun.id);
+    assert!(
+        delivered.unwrap().is_none(),
+        "the new run delivered nothing yet"
+    );
+
+    let shown = links(&h, &child.id).await;
+    let [
+        DependencyLink::Stacks {
+            item, pull_request, ..
+        },
+    ] = shown.as_slice()
+    else {
+        panic!("still stacked on its parent: {shown:?}");
+    };
+    assert_eq!(item, &parent.id);
+    let number = pull_request.as_ref().map(|pr| pr.number);
+    assert_eq!(number, Some(1), "the pull request it forked from");
+}
+
+/// A queued fresh retry shows what its new branch will do, not what the old
+/// one did: undecided until it starts, then waiting for a parent whose pull
+/// request merged meanwhile, from the base.
+#[tokio::test]
+async fn a_queued_fresh_retry_shows_its_new_branch_undecided() {
+    let (h, _gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    cancel(&h, &child).await;
+    merge_first_pull_request(&h).await;
+    h.cli(retry(&child, true)).await.expect("retried fresh");
+
+    let undecided = DependencyLink::Undecided {
+        item: parent.id.clone(),
+    };
+    assert_eq!(links(&h, &child.id).await, vec![undecided]);
+    h.dispatch().await;
+    running(&h, &child).await;
+    let fresh = newest_run(&h, &child).await;
+    assert_eq!(
+        git(&fresh.workspace, &["rev-parse", "HEAD"]),
+        origin_main(&h)
+    );
+    let waits = DependencyLink::Waits { item: parent.id };
+    assert_eq!(links(&h, &child.id).await, vec![waits]);
+}
+
+/// A parent that delivered pull request #1 is not stacked on once the
+/// repository ships locally: the child's local branch would carry its
+/// unmerged commits, so the start is refused and says why.
+#[tokio::test]
+async fn a_parent_s_open_pull_request_refuses_a_child_that_now_ships_locally() {
+    let (h, _gh) = delivering().await;
+    let parent = enqueue_after(&h, "Parent", &[]).await;
+    h.dispatch().await;
+    settle(&h, &parent, change).await;
+    succeeded(&h, &parent).await;
+    ship_by(&h, ShipMode::Local).await;
+
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    h.dispatch().await;
+    let QueueState::Failed { error, .. } = h.state(&child.id).await else {
+        panic!("refused: {:?}", h.state(&child.id).await);
+    };
+    assert!(error.contains("https://github.com/o/r/pull/1"), "{error}");
+    assert!(error.contains("now ships locally"), "{error}");
+    let stacked = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert!(
+        stacked.is_empty(),
+        "a refused start records no stack: {stacked:?}"
+    );
+}
+
+/// A parent that delivered locally is not passed over once the repository
+/// ships by pull request: no pull request holds its change, so the child,
+/// which would start from the base without it, is refused and told why.
+#[tokio::test]
+async fn a_parent_s_local_delivery_refuses_a_child_that_now_ships_by_pull_request() {
+    let (h, _gh) = delivering().await;
+    ship_by(&h, ShipMode::Local).await;
+    let parent = enqueue_after(&h, "Parent", &[]).await;
+    h.dispatch().await;
+    settle(&h, &parent, change).await;
+    succeeded(&h, &parent).await;
+    let parent_branch = h.run(&parent.id).await.branch;
+    ship_by(&h, ShipMode::Pr).await;
+
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    h.dispatch().await;
+    let QueueState::Failed { error, .. } = h.state(&child.id).await else {
+        panic!("refused: {:?}", h.state(&child.id).await);
+    };
+    assert!(error.contains("delivered its change locally"), "{error}");
+    assert!(error.contains(&parent_branch), "{error}");
+}
+
+/// In a `local` repository a parent that needed no change is only waited
+/// for: its child starts from the base and stacks on nothing.
+#[tokio::test]
+async fn a_local_parent_that_needed_no_change_is_waited_for() {
+    let (h, _gh) = delivering().await;
+    ship_by(&h, ShipMode::Local).await;
+    let parent = enqueue_after(&h, "Measure", &[]).await;
+    let child = enqueue_after(&h, "Act on it", &[&parent]).await;
+    h.dispatch().await;
+    settle(&h, &parent, no_change).await;
+    succeeded(&h, &parent).await;
+
+    running(&h, &child).await;
+    let base = git(&h.repo, &["rev-parse", "main"]);
+    let child_run = h.run(&child.id).await;
+    assert_eq!(git(&child_run.workspace, &["rev-parse", "HEAD"]), base);
+    let waits = DependencyLink::Waits { item: parent.id };
+    assert_eq!(links(&h, &child.id).await, vec![waits.clone()]);
+    let start = DependencyLink::starts_from(&[waits]);
+    assert_eq!(start.as_deref(), Some("starts from the base"));
+}
+
+/// With one parent that shipped nothing and one with a pull request, the
+/// child stacks on the second only, and says once where it starts.
+#[tokio::test]
+async fn mixed_parents_stack_on_the_delivered_one_and_wait_for_the_other() {
+    let (h, _gh) = delivering().await;
+    let measured = enqueue_after(&h, "Measure", &[]).await;
+    h.dispatch().await;
+    settle(&h, &measured, no_change).await;
+    succeeded(&h, &measured).await;
+    let built = enqueue_after(&h, "Build", &[]).await;
+    h.dispatch().await;
+    settle(&h, &built, change).await;
+    succeeded(&h, &built).await;
+
+    let child = enqueue_after(&h, "Child", &[&measured, &built]).await;
+    h.dispatch().await;
+    running(&h, &child).await;
+    let built_branch = h.run(&built.id).await.branch;
+    let child_run = h.run(&child.id).await;
+    let built_head = git(&h.repo, &["rev-parse", &built_branch]);
+    assert_eq!(
+        git(&child_run.workspace, &["rev-parse", "HEAD"]),
+        built_head
+    );
+    let shown = links(&h, &child.id).await;
+    let [
+        DependencyLink::Waits { item: waited },
+        DependencyLink::Stacks { item, .. },
+    ] = shown.as_slice()
+    else {
+        panic!("waits for one, stacks on the other: {shown:?}");
+    };
+    assert_eq!((waited, item), (&measured.id, &built.id));
+    let start = DependencyLink::starts_from(&shown).expect("a start");
+    let on = format!("starts from PR #1 ({}, `{built_branch}`)", built.id);
+    assert_eq!(start, on);
+}

@@ -481,10 +481,11 @@ fn prune_item_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
         .ctx("prune settled pull requests")?;
     let restack = tx
         .execute(
-            "DELETE FROM kv WHERE key IN (SELECT 'restack_target:' || id FROM temp.prune_items)",
+            "DELETE FROM kv WHERE key IN (SELECT 'restack_target:' || id FROM temp.prune_items
+                                          UNION SELECT 'stack_fork:' || id FROM temp.prune_items)",
             [],
         )
-        .ctx("prune restack targets")?;
+        .ctx("prune restack targets and stack forks")?;
     let fixes = tx
         .execute(
             "DELETE FROM kv WHERE key >= 'restack_fix:' AND key < 'restack_fix;'

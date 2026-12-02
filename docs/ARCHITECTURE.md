@@ -3738,25 +3738,40 @@ An item queued after others (`depends_on`) starts after their successful
 pipeline runs, including delivery; it does not wait for a merge.
 `executor/start.rs` forks its branch from the first open
 same-repository parent's branch and merges the other parents in. Whether a
-dependency is a stack parent at all is decided from what its newest run
-recorded delivering (`executor/dependency_kind.rs`), never from a failed
-lookup: in `pr` mode a pull request recorded for the run (`run_pull_requests`)
-of an item with no `onto`, with `ship = local` the run's branch unless
-archond shipped it (no `ship`-kind stage ran), a stage said no change was
-needed, and archond recorded no `local_commit`. A dependency that delivered
-nothing of its own (no ship, a
-`no_change` record, or commits pushed `onto` another pull request) is an
-ordering dependency only: the dependent forks from the base, and GitHub is
-not asked about the dependency's branch. `get_item` (`ItemDetail.dependencies`)
-shows each dependency as `stacks` (with its branch, pull request and whether
-it merged or closed), `waits`, or `undecided` before the item starts; a passed
-`review` item whose reviewed head the item starts from shows as `stacks` on
-that pull request. The reviewed-ancestry walk that holds a delivery to a
-review crosses only the item's own recorded stack parents (a parent retried
-since still left its commits in the fork; one only waited for left none),
-and from them every same-repository dependency further down, as before: a
-retry since may have replaced their records, but not the commits the item's
-fork carries. A parent
+dependency is a stack parent at all is decided when a run first starts on
+the item's branch, from what the dependency's newest run recorded delivering
+(`executor/dependency_kind.rs`), never from a failed lookup nor from how the
+repository ships now: a pull request recorded for the run
+(`run_pull_requests`) of an item with no `onto`, else its branch when it
+delivered locally (archond recorded a `local_commit`, or the run's recorded
+ship mode, `run_ship:<run>`, kept past its pruned variables, was `local` and
+it did not ship a `no_change` through archond). A run that finished before
+Archon kept its ship mode is read by the repository's mode now. A dependency
+that delivered nothing of its own (no ship, a `no_change` record, or commits
+pushed `onto` another pull request) is an ordering dependency only: the
+dependent forks from the base, and GitHub is not asked about the
+dependency's branch. A delivery the dependent's mode cannot carry (an open
+pull request while it ships locally, a local branch while it ships by pull
+request) refuses its start with what to do, so it never starts from a base
+without that change.
+
+That decision is the branch's fork: `Store::record_stack_fork` writes the
+parents (each with the run it forked from and that run's pull request) and
+`stack_fork:<item>` (the branch, and the reviewed pull request the branch
+carries) in one transaction as the run is inserted, so a start that fails
+records nothing. Every later run on that branch keeps them, an empty set
+included, whatever the parents delivered since; a fresh retry's new branch
+decides anew. `get_item` (`ItemDetail.dependencies`) shows each dependency
+of the current branch's fork as `stacks` (with its branch, the pull request
+it forked from, and whether it merged or closed) or `waits`; before a run
+started on the current branch, `undecided` for a dependency that may still
+deliver one, `waits` for the rest, and only `waits` for a pipeline that
+checks no branch out. A passed `review` item whose reviewed head a worktree
+item starts from shows as `stacks` on that pull request. The review a branch
+carries is recorded with its fork: the one it starts on, else the one the
+first stack parent's own fork carries. The delivery hold reads that record;
+for a branch forked before Archon recorded forks it walks only recorded stack
+parents, never an edge a dependency was only waited for on. A parent
 is open until its pull request merges or closes unmerged; one already
 settled at the fork is no stack parent. `stacks` persists each parent's
 item, branch, SHA, order and whether it merged or closed, and

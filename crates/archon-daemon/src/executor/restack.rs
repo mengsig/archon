@@ -62,64 +62,118 @@ pub(super) fn target_base(
     })
 }
 
-/// The parents `item` forks from: its same-repository dependencies whose
-/// newest run delivered a branch of its own (in `pr` mode a pull request not
-/// settled). One that delivered nothing of its own is only waited for.
+/// The parents a start of `item` forks its branch from.
+pub(super) enum Forked {
+    /// Recorded when a run first started on the branch, kept as they are: the
+    /// branch carries their commits whatever they delivered since.
+    Recorded(Vec<StackParent>),
+    /// Found now for a branch no run started on yet, recorded once one does.
+    New(Vec<StackParent>),
+}
+
+/// The parents `item`'s `branch` forks from: as recorded for it, none
+/// included, else its same-repository dependencies whose newest run
+/// delivered a branch of its own that the item's delivery can carry (in
+/// `pr` mode a pull request not settled). One that delivered nothing of its
+/// own is only waited for; one delivered in a mode `repo` no longer ships
+/// by is refused, so the item never starts from a base without it.
 pub(super) async fn parents(
     ctx: &DaemonContext,
     item: &QueueItem,
     repo: &Repo,
-    base: Option<&str>,
-) -> Result<Vec<StackParent>, ArchonError> {
-    let existing = ctx.store.lock().await.stack_parents(&item.id)?;
-    if !existing.is_empty() && item.fresh_retries == 0 {
-        return Ok(existing);
+    branch: &str,
+) -> Result<Forked, ArchonError> {
+    assert!(!branch.is_empty(), "a worktree branch");
+    {
+        let store = ctx.store.lock().await;
+        let existing = store.stack_parents(&item.id)?;
+        let kept = match store.stack_fork(&item.id)? {
+            Some(fork) => fork.branch == branch,
+            // Stacked before forks were recorded: rows a run on this branch started with.
+            None => {
+                let runs = store.runs_for_item(&item.id)?;
+                !existing.is_empty() && runs.iter().any(|r| r.branch == branch)
+            }
+        };
+        if kept {
+            return Ok(Forked::Recorded(existing));
+        }
     }
     let mut pass = Pass::default();
     let mut parents = Vec::new();
     for id in &item.dependencies {
-        let delivered = {
-            let store = ctx.store.lock().await;
-            let parent = store.item(id)?;
-            if parent.repo != item.repo {
-                continue;
-            }
-            super::dependency_kind::delivered(&store, &parent, repo.ship)?
-        };
-        let Delivered::Branch(run) = delivered else {
-            continue;
-        };
-        let head = match repo.ship {
-            ShipMode::Local => None,
-            ShipMode::Pr => {
-                match pull_request(ctx, &mut pass, repo, &run.branch, Some(&run.id)).await? {
-                    Pr::Settled { .. } => continue,
-                    Pr::Open(pr) => pr.head_ref_oid,
-                }
-            }
-        };
-        let sha = parent_sha(ctx, repo, &run.branch, head).await?;
-        parents.push(StackParent {
-            item: item.id.clone(),
-            parent_item: id.clone(),
-            parent_branch: run.branch,
-            parent_sha: sha,
-            position: parents.len(),
-            repository_base: None,
-            merged: false,
-            closed: false,
-            conflict: None,
-            needs_attention: None,
-            landed: None,
-        });
+        if let Some(parent) = new_parent(ctx, &mut pass, (item, repo), id).await? {
+            parents.push(StackParent {
+                position: parents.len(),
+                ..parent
+            });
+        }
     }
     assert!(parents.len() <= item.dependencies.len());
     assert!(
         parents.iter().all(|p| p.parent_item != item.id),
         "no item stacks on itself"
     );
-    save_parents(ctx, repo, item, base, &mut parents).await?;
-    Ok(parents)
+    Ok(Forked::New(parents))
+}
+
+/// Dependency `id` of `item` as a stack parent, by what its newest run
+/// delivered; `None` when there is nothing open to build on.
+async fn new_parent(
+    ctx: &DaemonContext,
+    pass: &mut Pass,
+    (item, repo): (&QueueItem, &Repo),
+    id: &QueueItemId,
+) -> Result<Option<StackParent>, ArchonError> {
+    let delivered = {
+        let store = ctx.store.lock().await;
+        let parent = store.item(id)?;
+        if parent.repo != item.repo {
+            return Ok(None);
+        }
+        super::dependency_kind::delivered(&store, &parent, repo.ship)?
+    };
+    let (run, pr) = match (delivered, repo.ship) {
+        (Delivered::Nothing, _) => return Ok(None),
+        (Delivered::Local(run), ShipMode::Local) => (run, None),
+        (Delivered::PullRequest { run, pr }, ShipMode::Pr) => (run, Some(pr)),
+        (Delivered::PullRequest { pr, .. }, ShipMode::Local)
+            if gh::settled(&*ctx.store.lock().await, &pr)?.is_some() =>
+        {
+            return Ok(None);
+        }
+        (delivered, ship) => {
+            return Err(super::dependency_kind::incompatible(
+                (id, &delivered),
+                &item.id,
+                ship,
+            ));
+        }
+    };
+    let head = match &pr {
+        None => None,
+        Some(_) => match pull_request(ctx, pass, repo, &run.branch, Some(&run.id)).await? {
+            Pr::Settled { .. } => return Ok(None),
+            Pr::Open(open) => open.head_ref_oid,
+        },
+    };
+    let sha = parent_sha(ctx, repo, &run.branch, head).await?;
+    assert_eq!(run.item, *id, "the dependency's own run");
+    Ok(Some(StackParent {
+        item: item.id.clone(),
+        parent_item: id.clone(),
+        parent_branch: run.branch.clone(),
+        parent_sha: sha,
+        position: 0,
+        repository_base: None,
+        merged: false,
+        closed: false,
+        conflict: None,
+        needs_attention: None,
+        landed: None,
+        parent_run: Some(run.id.clone()),
+        pull_request: pr,
+    }))
 }
 
 /// The pull request of `parent`'s branch, by the one its newest run on that
@@ -185,8 +239,9 @@ async fn pull_request(
     })
 }
 
-async fn save_parents(
-    ctx: &DaemonContext,
+/// Name on each new stack parent the branch `item`'s change is for once
+/// they all settle: `base`, else the branch the repository has checked out.
+pub(super) async fn with_repository_base(
     repo: &Repo,
     item: &QueueItem,
     base: Option<&str>,
@@ -194,35 +249,31 @@ async fn save_parents(
 ) -> Result<(), ArchonError> {
     assert!(parents.iter().all(|p| p.item == item.id));
     assert!(parents.len() <= item.dependencies.len());
-    if !parents.is_empty() {
-        let path = repo.path.clone();
-        let base = base.map(str::to_owned);
-        let base = tokio::task::spawn_blocking(move || match base {
-            Some(base) => Ok(base),
-            None => match crate::worktree::head(&path)? {
-                crate::worktree::Head::Branch(branch) => Ok(branch),
-                _ => Err(ArchonError::Invalid(
-                    "stacking from a detached repository requires a base branch".into(),
-                )),
-            },
-        })
-        .await
-        .map_err(|e| {
-            ArchonError::io("resolve stack repository base", std::io::Error::other(e))
-        })??;
-        if !is_plain_branch(&base) {
-            return Err(ArchonError::Invalid(
-                "stack repository base must be a branch name".into(),
-            ));
-        }
-        for parent in parents.iter_mut() {
-            parent.repository_base = Some(base.clone());
-        }
+    if parents.is_empty() {
+        return Ok(());
     }
-    ctx.store
-        .lock()
-        .await
-        .replace_stack_parents(&item.id, parents)
+    let path = repo.path.clone();
+    let base = base.map(str::to_owned);
+    let base = tokio::task::spawn_blocking(move || match base {
+        Some(base) => Ok(base),
+        None => match crate::worktree::head(&path)? {
+            crate::worktree::Head::Branch(branch) => Ok(branch),
+            _ => Err(ArchonError::Invalid(
+                "stacking from a detached repository requires a base branch".into(),
+            )),
+        },
+    })
+    .await
+    .map_err(|e| ArchonError::io("resolve stack repository base", std::io::Error::other(e)))??;
+    if !is_plain_branch(&base) {
+        return Err(ArchonError::Invalid(
+            "stack repository base must be a branch name".into(),
+        ));
+    }
+    for parent in parents.iter_mut() {
+        parent.repository_base = Some(base.clone());
+    }
+    Ok(())
 }
 
 /// The commit a parent is merged at: `origin`'s head of its pull request,

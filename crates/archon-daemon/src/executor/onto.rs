@@ -13,6 +13,7 @@ use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::{Repo, ShipMode};
 use archon_core::run::{StageRun, StageState};
 use archon_queue::Store;
+use archon_queue::store::stacks::{CarriedReview, StackParent};
 
 use super::dependencies::is_plain_branch;
 use super::gh::{self, Headed};
@@ -118,7 +119,7 @@ pub(crate) fn reviewed_dependency_item(
 
 /// [`reviewed_dependency`] with where its review started; a pass that
 /// recorded no start counts for nothing.
-fn reviewed_dependency_pass(
+pub(crate) fn reviewed_dependency_pass(
     store: &Store,
     item: &QueueItem,
 ) -> Result<Option<ReviewedPr>, ArchonError> {
@@ -161,12 +162,37 @@ fn reviewed_dependency_pass(
     Ok(None)
 }
 
+impl ReviewedPr {
+    /// As a fork records it: `direct` when the branch starts at its head.
+    pub(crate) fn carried(self, direct: bool) -> CarriedReview {
+        assert!(self.pr.review_only, "a review item's pull request");
+        assert!(
+            stack::is_commit_id(&self.fork),
+            "recorded as a full commit id"
+        );
+        CarriedReview {
+            item: self.review,
+            pr: self.pr,
+            fork: self.fork,
+            direct,
+        }
+    }
+}
+
+impl From<CarriedReview> for ReviewedPr {
+    fn from(carried: CarriedReview) -> Self {
+        Self {
+            review: carried.item,
+            pr: carried.pr,
+            fork: carried.fork,
+        }
+    }
+}
+
 /// The reviewed pull request whose commits `item`'s branch carries beneath
-/// its own: its [`reviewed_dependency`], else one an item it stacks on
-/// carries, at any depth. The item crosses only the stack parents its own
-/// fork recorded, so one it only waited for carries nothing in; items further
-/// down cross every dependency, as a retry since may have replaced their
-/// records but not the commits the item carries. Its delivery is held to that
+/// its own, at any depth of its stack, as its fork recorded when a run
+/// first started on the branch: a later retry of an item in the stack moves
+/// none of the commits the branch carries. Its delivery is held to that
 /// review as a direct stack's is. `None` for an `onto` item or with none in
 /// its stack.
 pub(crate) fn reviewed_ancestry(
@@ -176,7 +202,8 @@ pub(crate) fn reviewed_ancestry(
     Ok(reviewed_ancestry_pass(store, item)?.map(|reviewed| reviewed.pr))
 }
 
-/// [`reviewed_ancestry`] with where its review started.
+/// [`reviewed_ancestry`] with where its review started. A refresh or restack
+/// fix answers for its owner, whose branch it works on.
 pub(crate) fn reviewed_ancestry_pass(
     store: &Store,
     item: &QueueItem,
@@ -184,11 +211,59 @@ pub(crate) fn reviewed_ancestry_pass(
     if item.onto.is_some() {
         return Ok(None);
     }
-    let mut pending = vec![(item.clone(), true)];
+    let owner = match store.stack_fix(&item.id)? {
+        Some(fix) => store.item(&fix.owner)?,
+        None => item.clone(),
+    };
+    assert!(owner.onto.is_none(), "a fix copies its owner's `onto`");
+    match store.stack_fork(&owner.id)? {
+        Some(fork) => Ok(fork.review.map(ReviewedPr::from)),
+        None => unrecorded_ancestry(store, &owner),
+    }
+}
+
+/// The review a new branch carries: the one it starts on (`reviewed`), else
+/// the first one its stack `parents` carry, as their own forks recorded.
+pub(crate) fn carried_review(
+    store: &Store,
+    reviewed: Option<&ReviewedPr>,
+    parents: &[StackParent],
+) -> Result<Option<CarriedReview>, ArchonError> {
+    if let Some(reviewed) = reviewed {
+        assert!(
+            parents.is_empty(),
+            "refused: a start on a review stacks on nothing"
+        );
+        return Ok(Some(reviewed.clone().carried(true)));
+    }
+    for parent in parents {
+        assert!(parent.is_open(), "a new fork stacks on open parents only");
+        if let Some(carried) = parent_carries(store, parent)? {
+            return Ok(Some(carried.carried(false)));
+        }
+    }
+    Ok(None)
+}
+
+/// The review stack `parent`'s branch carries: as its fork recorded, else,
+/// for a branch forked before forks were recorded, as its stack shows.
+fn parent_carries(store: &Store, parent: &StackParent) -> Result<Option<ReviewedPr>, ArchonError> {
+    assert!(!parent.parent_branch.is_empty(), "a parent's branch");
+    match store.stack_fork(&parent.parent_item)? {
+        Some(fork) if fork.branch == parent.parent_branch => Ok(fork.review.map(ReviewedPr::from)),
+        _ => unrecorded_ancestry(store, &store.item(&parent.parent_item)?),
+    }
+}
+
+/// The review a branch forked before Archon recorded forks carries: its
+/// item's passed review dependency, else one its recorded stack parents
+/// carry, at any depth. A dependency it only waited for carries no code,
+/// so no ordering edge is ever crossed.
+fn unrecorded_ancestry(store: &Store, item: &QueueItem) -> Result<Option<ReviewedPr>, ArchonError> {
+    let mut pending = vec![item.clone()];
     let mut seen = std::collections::HashSet::new();
-    while let Some((next, own_fork)) = pending.pop() {
-        assert!(next.onto.is_none(), "only items without `onto` are walked");
-        if !seen.insert(next.id.clone()) {
+    while let Some(next) = pending.pop() {
+        if next.onto.is_some() || !seen.insert(next.id.clone()) {
             continue;
         }
         if let Some(reviewed) = reviewed_dependency_pass(store, &next)? {
@@ -198,46 +273,19 @@ pub(crate) fn reviewed_ancestry_pass(
             );
             return Ok(Some(reviewed));
         }
-        let owner = match store.stack_fix(&next.id)? {
-            Some(fix) => store.item(&fix.owner)?,
-            None => next,
-        };
-        let carried = carried_dependencies(store, &owner, own_fork)?;
-        pending.extend(carried.into_iter().map(|dependency| (dependency, false)));
+        for parent in store.stack_parents(&next.id)? {
+            assert_eq!(parent.item, next.id, "the walked item's parents");
+            match store.stack_fork(&parent.parent_item)? {
+                Some(fork) if fork.branch == parent.parent_branch => {
+                    if let Some(carried) = fork.review {
+                        return Ok(Some(carried.into()));
+                    }
+                }
+                _ => pending.push(store.item(&parent.parent_item)?),
+            }
+        }
     }
     Ok(None)
-}
-
-/// The same-repository dependencies without `onto` whose commits `owner`'s
-/// branch may carry. For the item walked from (`own_fork`), only its recorded
-/// stack parents, whatever their newest run is now: a retry does not move a
-/// fork made, and one it only waited for carries nothing in. Deeper, every one.
-fn carried_dependencies(
-    store: &Store,
-    owner: &QueueItem,
-    own_fork: bool,
-) -> Result<Vec<QueueItem>, ArchonError> {
-    let stacked = store.stack_parents(&owner.id)?;
-    assert!(
-        stacked.iter().all(|p| p.item == owner.id),
-        "owner's parents"
-    );
-    let mut carried = Vec::new();
-    for id in &owner.dependencies {
-        let dependency = store.item(id)?;
-        if dependency.onto.is_some() || dependency.repo != owner.repo {
-            continue;
-        }
-        if !own_fork || stacked.iter().any(|p| &p.parent_item == id) {
-            carried.push(dependency);
-        }
-    }
-    assert!(carried.len() <= owner.dependencies.len());
-    assert!(
-        carried.iter().all(|d| d.id != owner.id),
-        "no item carries itself"
-    );
-    Ok(carried)
 }
 
 /// GitHub's base commit of `reviewed`, fetched by id so no remote URL or

@@ -6,6 +6,7 @@ use crate::common;
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::config::Config;
+use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::notify::NotificationKind;
 use archon_core::ports::{OpenToolCall, TreePulse};
@@ -471,4 +472,29 @@ async fn a_lead_hung_past_the_window_is_interrupted_then_stopped_as_a_hang() {
          (limits.hang_minutes = 30); last activity: `tool.call_started` from {agent}"
     );
     assert!(error.starts_with(&said), "{error}");
+    assert!(
+        error.contains("; tool call Bash"),
+        "the hang it saw: {error}"
+    );
+    assert!(error.contains("hung again for 31 min"), "{error}");
+}
+
+/// A lead interrupted past the window that cannot be woken stops as a hang,
+/// its error keeping the failed wake and its cause.
+#[tokio::test]
+async fn a_hung_lead_that_cannot_be_woken_keeps_the_cause_in_its_error() {
+    let h = Harness::new().await;
+    let (item, stage) = hung_lead(&h, 31).await;
+    h.backend
+        .fail_next_message(ArchonError::Invalid("agent is archived".into()));
+    sweep(&h).await;
+    assert_eq!(h.backend.interrupts(), vec![lead(&stage)], "interrupted");
+    let failed = h.stages(&item).await.remove(0);
+    let StageState::Failed { error } = &failed.state else {
+        panic!("an unwoken lead stops: {:?}", failed.state);
+    };
+    let said = "agent stalled: stopped by the hang guard after no progress for 31 min";
+    assert!(error.starts_with(said), "{error}");
+    assert!(error.contains("its agent was not woken"), "{error}");
+    assert!(error.contains("agent is archived"), "the cause: {error}");
 }

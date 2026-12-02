@@ -450,10 +450,22 @@ async fn guarded(
             };
             // An interrupt recovers the stage; only a stop settles it, as a hang.
             let stop = hung::act(ctx, stage, lead, &hung, now).await?;
-            Ok(stop.map(|_| hang))
+            Ok(stop.map(|why| hang_and_why(hang, &why)))
         }
         verdict => act_on(ctx, stage, lead, verdict, now).await,
     }
+}
+
+/// The hang guard's `hang` reason, then what the watchdog's stop `why` adds:
+/// a second hang, or a wake that failed and its cause.
+fn hang_and_why(hang: String, why: &str) -> String {
+    assert!(is_stall(&hang) && is_stall(why), "both are stalls");
+    let detail = why
+        .strip_prefix(STALLED)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .expect("a stall opens with its prefix");
+    assert!(!detail.is_empty(), "a stop says why");
+    format!("{hang}; {detail}")
 }
 
 /// How long the activity book must keep an event for the watchdog and the

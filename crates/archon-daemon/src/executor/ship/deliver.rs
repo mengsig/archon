@@ -572,7 +572,7 @@ async fn open_for_delivery(
         title: &plan.record.title,
         body: &body,
         draft: opening.draft,
-        within: bound.map(|onto| onto.pr.repository.as_str()),
+        within: bound.map(|onto| &onto.pr),
     };
     let pr = match deliver_pr(ctx, run, repo, (&commit, bound), request).await? {
         Ok(pr) => pr,
@@ -937,7 +937,7 @@ async fn deliver_pr(
     let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
     assert_eq!(
         request.within,
-        bound.map(|onto| onto.pr.repository.as_str()),
+        bound.map(|onto| &onto.pr),
         "a bound delivery opens where it pushes"
     );
     // Before the push and anything `gh` creates or changes.
@@ -1052,23 +1052,46 @@ fn persist(
             )));
         };
         let mut stage = record.clone();
-        let data = stage.structured.take();
-        let mut data = data
-            .and_then(|d| d.as_object().cloned())
-            .unwrap_or_default();
-        // `commit` stays the one its review read: a merge request carries the
-        // review over to a head pushed since only as it proves (§18.6).
-        match pr_url {
-            Some(url) => data.insert("pr_url".into(), url.clone().into()),
-            None => data.insert(LOCAL_COMMIT_KEY.into(), commit.clone().into()),
-        };
-        stage.structured = Some(data.into());
+        let reviewed = &plan.record.commit;
+        let delivered = (pr_url.as_deref(), commit.as_str());
+        stage.structured = Some(delivered_record(
+            stage.structured.take(),
+            reviewed,
+            delivered,
+        ));
         store.upsert_stage_run(&stage)?;
         if let Some(url) = pr_url {
             super::super::pull_requests::record_delivery(store, &run.id, url, observed)?;
         }
     }
     store.kv_set(&ship_key(&run.id), &serde_json::to_string(outcome)?)
+}
+
+/// The record stage's `data` once its change is delivered as `pr_url`, or
+/// locally as `commit`. A pull request's record names `reviewed` in full.
+fn delivered_record(
+    data: Option<serde_json::Value>,
+    reviewed: &str,
+    (pr_url, commit): (Option<&str>, &str),
+) -> serde_json::Value {
+    use crate::worktree::stack::is_commit_id;
+    assert!(
+        is_commit_id(reviewed),
+        "a plan's record is read in full ids"
+    );
+    assert!(!commit.is_empty(), "a shipped outcome names its commit");
+    let mut data = data
+        .and_then(|d| d.as_object().cloned())
+        .unwrap_or_default();
+    let Some(url) = pr_url else {
+        data.insert(LOCAL_COMMIT_KEY.into(), commit.into());
+        return data.into();
+    };
+    // Never the delivered head: a merge request carries the review over to
+    // a head pushed since only as it proves (§18.6).
+    data.insert("commit".into(), reviewed.into());
+    data.insert("pr_url".into(), url.into());
+    data.into()
 }
 
 /// Let the driver finish the run with `outcome`, which is persisted.
@@ -1295,6 +1318,32 @@ mod tests {
         assert!(!pushes(&vars(&[("ship.mode", "local")])).unwrap());
         assert!(pushes(&vars(&[("ship.mode", "force")])).is_err());
         assert!(pushes(&vars(&[])).is_err());
+    }
+
+    /// A record's own spelling of its commit (here a SHA-256 id with the
+    /// newline `git rev-parse` ends it with) is not what a merge request
+    /// reads, and neither is the delivered head: the reviewed id in full is.
+    #[test]
+    fn a_delivered_record_names_the_reviewed_commit_in_full() {
+        use crate::worktree::stack::is_commit_id;
+        let (reviewed, head) = ("ab".repeat(32), "cd".repeat(32));
+        let url = "https://github.com/o/r/pull/7";
+        let raw = serde_json::json!({"commit": format!("{reviewed}\n"), "tree": "t"});
+        assert!(!is_commit_id(raw["commit"].as_str().unwrap()), "as written");
+
+        let by_pr = delivered_record(Some(raw.clone()), &reviewed, (Some(url), &head));
+        assert_eq!(by_pr["commit"], reviewed.as_str(), "not {head}");
+        assert!(is_commit_id(by_pr["commit"].as_str().unwrap()));
+        assert_eq!(by_pr["pr_url"], url);
+        assert_eq!(by_pr["tree"], "t", "the rest of the record is kept");
+
+        let local = delivered_record(Some(raw.clone()), &reviewed, (None, &head));
+        assert_eq!(local[LOCAL_COMMIT_KEY], head.as_str());
+        assert_eq!(
+            local["commit"], raw["commit"],
+            "a local record is as written"
+        );
+        assert!(local.get("pr_url").is_none());
     }
 
     /// A failed delivery waits for its next try; one in flight is left alone.

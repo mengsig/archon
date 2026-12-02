@@ -11,7 +11,7 @@ use std::path::Path;
 use archon_core::error::ArchonError;
 use serde::Deserialize;
 
-use archon_core::pull_request::OntoPullRequest;
+use archon_core::pull_request::{OntoPullRequest, PullRequestRef};
 use archon_core::repo::Repo;
 
 use super::super::gh::{self, needs_operator};
@@ -28,9 +28,9 @@ pub(crate) struct Request<'a> {
     pub body: &'a str,
     /// Opened as a draft: a member of an atomic initiative, until all pass.
     pub draft: bool,
-    /// The GitHub repository (`owner/name`) it must be found or opened in;
-    /// `None` for whichever `gh` selects.
-    pub within: Option<&'a str>,
+    /// A pull request of the repository, host and all, it must be found or
+    /// opened in; `None` for whichever repository `gh` selects.
+    pub within: Option<&'a PullRequestRef>,
 }
 
 /// What one delivery pushes: `commit` to `branch`, and, for a change first
@@ -306,9 +306,10 @@ async fn create(
     if request.draft {
         args.push("--draft");
     }
-    if let Some(within) = request.within {
+    let named = request.within.map(repository_of);
+    if let Some(named) = &named {
         // Named, so no other repository `gh` selects by now is written to.
-        args.extend(["--repo", within]);
+        args.extend(["--repo", named.as_str()]);
     }
     let created = gh::run(binary, repo, &args, Some(request.body)).await?;
     let listed = match open_prs(binary, repo, request.branch).await? {
@@ -428,60 +429,64 @@ pub(in crate::executor) async fn auto_merge(
         .map_err(refusal)
 }
 
+/// The repository holding `pr` as `gh --repo` takes it, its host named too.
+pub(super) fn repository_of(pr: &PullRequestRef) -> String {
+    assert!(!pr.host.is_empty(), "a pull request is on a host");
+    assert!(pr.repository.contains('/'), "an `owner/name`");
+    format!("{}/{}", pr.host, pr.repository)
+}
+
 /// Why `gh` in `repo` is not asked to find, open or label anything for a
-/// change bound to the GitHub repository `within` (`owner/name`): it works
-/// on another one. `None` when it selects `within`.
+/// change bound to the repository holding `within`: it works on another
+/// one, or on one of that name on another host. `None` when it selects it.
 pub(super) async fn selects_elsewhere(
     binary: &Path,
     repo: &Repo,
-    within: &str,
+    within: &PullRequestRef,
 ) -> Result<Option<String>, ArchonError> {
-    assert!(within.contains('/'), "an `owner/name`: {within:?}");
-    let viewed = match gh::text(binary, repo, &["repo", "view", "--json", "nameWithOwner"]).await {
+    let ours = format!("https://{}", repository_of(within));
+    let viewed = match gh::text(binary, repo, &["repo", "view", "--json", "url"]).await {
         Ok(viewed) => viewed,
         Err(ArchonError::Invalid(blocked)) => return Ok(Some(blocked)),
         Err(error) => return Err(error),
     };
     let selected: Selected = serde_json::from_str(&viewed)
         .map_err(|e| ArchonError::Protocol(format!("invalid `gh repo view` response: {e}")))?;
-    if selected.name_with_owner.is_empty() {
-        return Err(ArchonError::Protocol(
-            "`gh repo view` named no repository".into(),
-        ));
+    let theirs = selected.url.trim_end_matches('/');
+    if !theirs.starts_with("https://") {
+        return Err(ArchonError::Protocol(format!(
+            "`gh repo view` gave {theirs:?} for the repository's URL"
+        )));
     }
-    if selected.name_with_owner.eq_ignore_ascii_case(within) {
+    if theirs.eq_ignore_ascii_case(&ours) {
         return Ok(None);
     }
     Ok(Some(format!(
-        "BLOCKED: `gh` in this repository works on {}, not on {within}, where this change's pull \
-         request merged, so nothing was pushed, opened or changed there. Point `gh repo \
-         set-default` at {within} and retry the item",
-        selected.name_with_owner
+        "BLOCKED: `gh` in this repository works on {theirs}, not on {ours}, where this change's \
+         pull request merged, so nothing was pushed, opened or changed there. Point `gh repo \
+         set-default` at {ours} and retry the item"
     )))
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Selected {
-    name_with_owner: String,
+    url: String,
 }
 
 /// Why the pull request at `url` is not taken for a change bound to the
-/// GitHub repository `within` (`owner/name`): it is in another one.
-pub(super) fn outside(within: &str, url: &str) -> Option<String> {
-    assert!(within.contains('/'), "an `owner/name`: {within:?}");
+/// repository holding `within`: it is in another one, or on another host.
+pub(super) fn outside(within: &PullRequestRef, url: &str) -> Option<String> {
     assert!(!url.is_empty(), "a pull request GitHub listed");
-    let prefix = format!("https://github.com/{within}/pull/");
-    let ours = url.len() > prefix.len()
-        && url.is_char_boundary(prefix.len())
-        && url[..prefix.len()].eq_ignore_ascii_case(&prefix);
-    (!ours).then(|| {
-        format!(
-            "BLOCKED: `gh` gave {url} for this change, which is not in {within}, where its pull \
-             request merged; it was not changed, labelled or recorded. Point `gh repo \
-             set-default` at {within} and retry the item"
-        )
-    })
+    let ours = repository_of(within);
+    let inside = |pr: PullRequestRef| repository_of(&pr).eq_ignore_ascii_case(&ours);
+    if PullRequestRef::from_url(url).is_some_and(inside) {
+        return None;
+    }
+    Some(format!(
+        "BLOCKED: `gh` gave {url} for this change, which is not in {ours}, where its pull \
+         request merged; it was not changed, labelled or recorded. Point `gh repo set-default` \
+         at https://{ours} and retry the item"
+    ))
 }
 
 /// The `gh pr merge` flag of the first method the repository allows:
@@ -559,19 +564,37 @@ mod tests {
 
     #[test]
     fn only_a_pull_request_of_the_named_repository_is_inside_it() {
-        assert_eq!(outside("o/r", "https://github.com/o/r/pull/7"), None);
-        assert_eq!(outside("o/r", "https://github.com/O/R/pull/7"), None);
+        let within = PullRequestRef::from_url("https://github.com/o/r/pull/100").unwrap();
+        assert_eq!(outside(&within, "https://github.com/o/r/pull/7"), None);
+        assert_eq!(outside(&within, "https://github.com/O/R/pull/7"), None);
         for foreign in [
             "https://github.com/fork/r/pull/7",
             "https://github.com/o/r-evil/pull/7",
             "https://github.com/o/r/pull/",
+            "https://github.com/o/r/pull/7/files",
             "https://evil.example/o/r/pull/7",
             "https://github.com/o/r/pull\u{e9}",
         ] {
-            let refusal = outside("o/r", foreign).expect(foreign);
+            let refusal = outside(&within, foreign).expect(foreign);
             assert!(refusal.starts_with("BLOCKED:"), "{refusal}");
-            assert!(refusal.contains(foreign) && refusal.contains("not in o/r"));
+            assert!(refusal.contains(foreign) && refusal.contains("not in github.com/o/r,"));
         }
+    }
+
+    /// A repository of the same name on another host is another repository:
+    /// a github.com mirror of an Enterprise one, or the other way round.
+    #[test]
+    fn a_repository_is_named_with_its_host() {
+        let public = PullRequestRef::from_url("https://github.com/o/r/pull/100").unwrap();
+        let hosted = PullRequestRef::from_url("https://ghe.example.com/o/r/pull/100").unwrap();
+        assert_eq!(repository_of(&public), "github.com/o/r");
+        assert_eq!(repository_of(&hosted), "ghe.example.com/o/r");
+
+        assert_eq!(outside(&hosted, "https://ghe.example.com/o/r/pull/7"), None);
+        let mirror = outside(&hosted, "https://github.com/o/r/pull/7").expect("another host");
+        assert!(mirror.contains("not in ghe.example.com/o/r,"), "{mirror}");
+        let other = outside(&public, "https://ghe.example.com/o/r/pull/7").expect("another host");
+        assert!(other.contains("not in github.com/o/r,"), "{other}");
     }
 
     #[test]

@@ -342,6 +342,9 @@ pub(super) fn bound_to(
     Ok(elsewhere(&stack::pinned_url(shadow, url)?, onto))
 }
 
+/// The one host [`github_slug`] reads an `origin` of.
+const GITHUB_HOST: &str = "github.com";
+
 /// Why `onto`'s pull request is not updated: `origin` is not provably the
 /// github.com repository holding its head. A path on this machine is trusted.
 fn elsewhere(url: &str, onto: &OntoPullRequest) -> Option<String> {
@@ -359,6 +362,14 @@ fn elsewhere(url: &str, onto: &OntoPullRequest) -> Option<String> {
             onto.pr.url()
         ));
     };
+    // A github.com repository of the same name is no mirror to push to.
+    if onto.pr.host != GITHUB_HOST {
+        return Some(format!(
+            "BLOCKED: `origin` is `{slug}` on {GITHUB_HOST}, but {} is on {}; nothing was pushed",
+            onto.pr.url(),
+            onto.pr.host
+        ));
+    }
     if slug.eq_ignore_ascii_case(&onto.head_repository) {
         return None;
     }
@@ -473,6 +484,24 @@ mod tests {
                 "{said}"
             );
         }
+    }
+
+    /// A github.com repository named as the one an Enterprise pull request
+    /// is in does not hold that pull request's head.
+    #[test]
+    fn a_push_never_goes_to_a_repository_of_the_same_name_on_another_host() {
+        let url = "https://ghe.example.com/o/r/pull/100";
+        let hosted = OntoPullRequest {
+            pr: PullRequestRef::from_url(url).unwrap(),
+            ..frozen()
+        };
+        assert_eq!(hosted.head_repository, "o/r", "the same name");
+        for mirror in ["https://github.com/o/r.git", "git@github.com:o/r.git"] {
+            let said = elsewhere(mirror, &hosted).expect(mirror);
+            assert!(said.starts_with("BLOCKED: `origin` is `o/r` on github.com"));
+            assert!(said.contains(url) && said.contains("nothing was pushed"));
+        }
+        assert_eq!(elsewhere("/srv/origin.git", &hosted), None, "a local path");
     }
 
     #[test]

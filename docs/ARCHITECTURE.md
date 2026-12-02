@@ -3558,10 +3558,13 @@ table and delivers it off every lock:
    merged one's base, as in steps 3 and 4. It and its screenshots are
    pushed only to `origin` as `insteadOf` rewrites it (a push-only
    `pushInsteadOf` is not followed), only when that is the repository
-   holding the merged one. `gh` must work on that repository (`gh repo
-   view`) before anything is pushed; the pull request is opened there by
-   name (`--repo`), and one `gh` finds or opens in any other repository is
-   a `BLOCKED:` error before it is retargeted, labelled or recorded. A push
+   holding the merged one, never a github.com repository of the same name
+   when the merged one is on another host. `gh` must work on that
+   repository, host, owner and name (`gh repo view`), before anything is
+   pushed; the pull request is opened there by name (`--repo
+   host/owner/name`), and one `gh` finds or opens in any other repository
+   or on another host is a `BLOCKED:` error before it is retargeted,
+   labelled or recorded. A push
    refused because the pull request merged
    meanwhile is tried again, and the retry takes this path. It must have
    merged at the frozen head and into the base it targeted when queued,
@@ -3595,9 +3598,10 @@ table and delivers it off every lock:
    its own pull request for refresh, merge, dependents and initiatives.
    The branch moves only with a clean worktree under archond's worktrees
    directory; one a crash left holding the merge in both index and files
-   has just its branch moved. The record stage's `commit` stays the
-   checked commit its review read: a merge request carries that review to
-   the delivered merge only as far as §18.6 proves it.
+   has just its branch moved. The record stage's `commit` is the checked
+   commit its review read, written as its full id whatever the stage's own
+   spelling: a merge request carries that review to the delivered merge
+   only as far as §18.6 proves it.
 5. **Persist, then finish.** The `ShipOutcome` is written to `kv`
    `ship:<run>`, a pull request's URL to the record stage run's
    `structured.pr_url` and its identity (host, repository, number) to
@@ -3756,7 +3760,9 @@ one with `git push origin :refs/archon/evidence/<item>/<commit>`.
 At delivery, `executor::ship::risk::label` reads the pull request's labels
 and body (`gh pr view --json labels,body`), creates whichever of the three
 labels the repository lacks (`gh label create` with a colour and the
-level's meaning), sets the one label and removes other `risk:` labels,
+level's meaning; it and `gh label list` name the pull request's own
+repository with `--repo host/owner/name`, so no other one `gh` selects by
+then gets them), sets the one label and removes other `risk:` labels,
 hosts the evidence's screenshots, and rewrites only its own sections of the
 body. The diff evidence is
 `git diff --numstat` of the run's commits against the base it shipped to.

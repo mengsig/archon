@@ -374,48 +374,58 @@ async fn a_rerouted_delivery_opens_by_name_and_keeps_the_reviewed_commit_on_reco
     );
     let create = gh.calls().into_iter().find(|c| c.starts_with("pr create"));
     let create = create.expect("a pull request of its own");
-    assert!(create.ends_with("--body-file - --repo o/r"), "{create}");
+    assert!(
+        create.ends_with("--body-file - --repo github.com/o/r"),
+        "{create}"
+    );
+    // Its labels too: no repository `gh` selects by then gets them instead.
+    let labelling: Vec<String> = gh
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("label "))
+        .collect();
+    assert!(labelling.iter().any(|c| c.starts_with("label create")));
+    for call in &labelling {
+        assert!(call.ends_with(" --repo github.com/o/r"), "{call}");
+    }
     let run = h.run(&item.id).await;
     let delivered = pushed(&origin_of(&h), &run.branch).expect("pushed");
     assert_ne!(delivered, checked, "a merge of the checked commit");
     assert_eq!(recorded_commit(&h, &item).await, json!(checked));
 }
 
-/// `gh` set to work on another repository than the one #100 merged in is
-/// found out before anything is pushed and before `gh` opens or changes
-/// anything there.
+/// `gh` set to work on another repository than the one #100 merged in, or
+/// on one of its name on another host, is found out before anything is
+/// pushed and before `gh` opens or changes anything there.
 #[tokio::test]
 async fn a_reroute_stops_before_any_push_when_gh_works_on_another_repository() {
-    let (h, gh, clone, _head) = setup().await;
-    let item = running_onto(&h).await;
-    squash_merge(&clone);
-    gh.finish_queued(Some("someone"));
-    gh.select("fork/r");
+    for elsewhere in ["github.com/fork/r", "ghe.example.com/o/r"] {
+        let (h, gh, clone, _head) = setup().await;
+        let item = running_onto(&h).await;
+        squash_merge(&clone);
+        gh.finish_queued(Some("someone"));
+        gh.select(elsewhere);
 
-    let checked = ship_low(&h, &item).await;
+        let checked = ship_low(&h, &item).await;
 
-    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-        panic!("the item stops: {:?}", h.state(&item.id).await);
-    };
-    assert!(
-        error.contains("BLOCKED: `gh` in this repository works on fork/r, not on o/r"),
-        "{error}"
-    );
-    let run = h.run(&item.id).await;
-    assert_eq!(pushed(&origin_of(&h), &run.branch), None, "nothing pushed");
-    for changing in ["pr create", "pr edit", "label create"] {
-        assert_eq!(
-            gh.count(changing),
-            0,
-            "no `gh {changing}`: {:?}",
-            gh.calls()
+        let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+            panic!("the item stops: {:?}", h.state(&item.id).await);
+        };
+        let blocked = format!(
+            "BLOCKED: `gh` in this repository works on https://{elsewhere}, not on \
+             https://github.com/o/r,"
         );
+        assert!(error.contains(&blocked), "{error}");
+        let run = h.run(&item.id).await;
+        assert_eq!(pushed(&origin_of(&h), &run.branch), None, "nothing pushed");
+        for changing in ["pr create", "pr edit", "label create"] {
+            let calls = gh.calls();
+            assert_eq!(gh.count(changing), 0, "no `gh {changing}`: {calls:?}");
+        }
+        assert_eq!(git(&h.repo, &["rev-parse", &run.branch]), checked);
+        let still = h.item(&item.id).await.onto;
+        assert!(still.is_some(), "still queued onto it");
     }
-    assert_eq!(git(&h.repo, &["rev-parse", &run.branch]), checked);
-    assert!(
-        h.item(&item.id).await.onto.is_some(),
-        "still queued onto it"
-    );
 }
 
 /// A pull request `gh` lists for the run branch in another repository is
@@ -438,7 +448,7 @@ async fn a_pull_request_found_in_another_repository_is_refused_before_it_is_chan
     };
     assert!(
         error.contains("BLOCKED: `gh` gave https://github.com/fork/r/pull/7 for this change")
-            && error.contains("which is not in o/r"),
+            && error.contains("which is not in github.com/o/r,"),
         "{error}"
     );
     for changing in ["pr create", "pr edit", "label create"] {

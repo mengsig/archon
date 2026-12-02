@@ -10,6 +10,7 @@ use std::path::Path;
 
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
+use archon_core::pull_request::PullRequestRef;
 use archon_core::repo::Repo;
 use archon_core::risk::{LABEL_PREFIX, RiskLevel};
 use archon_pipeline::evidence::{self as shown, Hosted};
@@ -353,7 +354,7 @@ async fn set_label(
     level: RiskLevel,
     present: &[Named],
 ) -> Result<(), String> {
-    ensure_labels(binary, repo).await?;
+    ensure_labels(binary, repo, url).await?;
     let wanted = level.label();
     let stale: Vec<&str> = present
         .iter()
@@ -373,15 +374,22 @@ async fn set_label(
         .map_err(|e| e.to_string())
 }
 
-/// Create whichever of the three risk labels the repository lacks.
-async fn ensure_labels(binary: &Path, repo: &Repo) -> Result<(), String> {
-    let listed = gh::text(
-        binary,
-        repo,
-        &["label", "list", "--json", "name", "--limit", "1000"],
-    )
-    .await
-    .map_err(|e| format!("the repository's labels could not be listed: {e}"))?;
+/// Create whichever of the three risk labels the repository of the pull
+/// request at `url` lacks: that one by name, whichever `gh` selects by now.
+async fn ensure_labels(binary: &Path, repo: &Repo, url: &str) -> Result<(), String> {
+    let Some(pr) = PullRequestRef::from_url(url) else {
+        return Err(format!(
+            "{url} names no repository to keep the risk labels in"
+        ));
+    };
+    let within = super::remote::repository_of(&pr);
+    let within = within.as_str();
+    let list = [
+        "label", "list", "--json", "name", "--limit", "1000", "--repo", within,
+    ];
+    let listed = gh::text(binary, repo, &list)
+        .await
+        .map_err(|e| format!("the repository's labels could not be listed: {e}"))?;
     let names: Vec<Named> = serde_json::from_str(&listed)
         .map_err(|e| format!("invalid `gh label list` response: {e}"))?;
     for level in RiskLevel::ALL {
@@ -397,6 +405,8 @@ async fn ensure_labels(binary: &Path, repo: &Repo) -> Result<(), String> {
             level.color(),
             "--description",
             level.meaning(),
+            "--repo",
+            within,
         ];
         let created = gh::run(binary, repo, &args, None)
             .await

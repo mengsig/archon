@@ -76,16 +76,34 @@ impl Fixture {
     }
 }
 
+/// Whether the files of `tree` hold `commit`, read as a stopped move was
+/// read before its index was: against the commit alone.
+fn files_alone_hold(tree: &Path, commit: &str) -> bool {
+    let asked = std::process::Command::new("git")
+        .arg("-C")
+        .arg(tree)
+        .args(["diff-index", "--quiet", commit, "--"])
+        .status()
+        .expect("git runs");
+    asked.success()
+}
+
 /// Files that hold the commit say nothing of the index, which the worktree's
 /// next commit is made from: the branch moves only once both hold it.
 #[test]
 fn a_stopped_advance_is_finished_only_when_the_index_holds_the_commit_too() {
     let f = fixture("worktrees");
-    std::fs::write(f.tree.join("a.txt"), "two\n").unwrap();
-    let against_files = git(&f.tree, &["diff", "--name-only", &f.to]);
-    assert_eq!(against_files, "", "the files alone are at the commit");
+    git(&f.tree, &["read-tree", "-m", "-u", &f.from, &f.to]);
+    // Staged, then gone from the files: only the index holds it.
+    std::fs::write(f.tree.join("extra.txt"), "extra\n").unwrap();
+    git(&f.tree, &["add", "extra.txt"]);
+    std::fs::remove_file(f.tree.join("extra.txt")).unwrap();
+    assert!(
+        files_alone_hold(&f.tree, &f.to),
+        "the files against the commit do not show what is staged"
+    );
     let staged = git(&f.tree, &["diff", "--cached", "--name-only", &f.to]);
-    assert_eq!(staged, "a.txt", "the index is not");
+    assert_eq!(staged, "extra.txt", "the index holds more than the commit");
 
     assert!(
         !f.finish().unwrap(),
@@ -93,7 +111,7 @@ fn a_stopped_advance_is_finished_only_when_the_index_holds_the_commit_too() {
     );
     assert_eq!(f.run(), f.from, "the branch stays");
 
-    git(&f.tree, &["add", "a.txt"]);
+    git(&f.tree, &["rm", "--quiet", "--cached", "extra.txt"]);
     assert!(f.finish().unwrap(), "index and files hold the commit");
     assert_eq!(f.run(), f.to);
     assert_eq!(git(&f.tree, &["status", "--porcelain"]), "");

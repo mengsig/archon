@@ -414,12 +414,19 @@ pub(super) async fn settle_unresumed(
     let StageState::Failed { error } = &ended.state else {
         unreachable!("an early end is a failure")
     };
-    tracing::info!(stage = %id, "lead that ended early cannot go on; its end settles as sent");
+    // The early end kept its lead's subtree for the resume: with none, it is stopped.
+    let owes_stop = descendants::owe(&mut *ctx.store.lock().await, ended, false)?;
+    tracing::info!(stage = %id, lead = ?ended.aether_agent, owes_stop,
+        "lead that ended early cannot go on; its end settles as sent and its tree is stopped");
     let sent = StageOutcome::Completed {
         summary: error.clone(),
         structured: None,
     };
-    Box::pin(persist(ctx, table, stage, run, &all, (sent, None))).await
+    let mut follow = Box::pin(persist(ctx, table, stage, run, &all, (sent, None))).await?;
+    if owes_stop {
+        follow.descendant_stops.push(ended.id.clone());
+    }
+    Ok(follow)
 }
 
 /// Settle a completion of a stage whose review already failed the round

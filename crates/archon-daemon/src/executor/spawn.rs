@@ -1851,6 +1851,10 @@ async fn resume_or_spawn(
         Ok(catalog) => catalog,
         // A wake goes on in its own agent or not at all: no other model takes it.
         Err(ArchonError::Invalid(_)) if spawn.deadline_wake => return Ok(Issued::NotWoken),
+        // So does a lead that ended early: its end settles, and the record repair follows.
+        Err(ArchonError::Invalid(why) | ArchonError::Policy(why)) if spawn.premature_resume => {
+            return Ok(unresumed_by_catalog(stage, &spawn, &why));
+        }
         Err(ArchonError::Invalid(reason)) => return landed_or_refused(ctx, &spawn, reason).await,
         Err(error) => return Err(error),
     };
@@ -1912,6 +1916,19 @@ async fn resume_or_spawn(
         }
     }
     spawn_bound(ctx, stage, spawn, &checked).await
+}
+
+/// A warm resume whose lead's model the catalog or policy now refuses for
+/// `why`: no other model may take over its context, so it is not resumed.
+fn unresumed_by_catalog(stage: &StageRun, spawn: &StoredSpawn, why: &str) -> Issued {
+    assert!(spawn.premature_resume, "only a warm resume is unresumed");
+    assert!(
+        spawn.resume.is_some() && stage.aether_agent.is_none(),
+        "a warm resume holds its lead, not yet bound to the stage"
+    );
+    tracing::info!(stage = %stage.id, %why,
+        "the lead that ended early runs a model now refused; its end settles as sent");
+    Issued::NotResumed
 }
 
 /// What becomes of a frozen create the catalog refuses for `reason`: the agent

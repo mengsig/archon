@@ -6,6 +6,7 @@ use crate::capped_retry::{lead_agent, strict_item};
 use crate::common;
 
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::ports::DescendantState;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_daemon::executor;
@@ -51,7 +52,9 @@ async fn resumed_ends(h: &Harness, agent: &AetherAgentId, outcome: StageOutcome)
 }
 
 /// Both early ends of the first attempt, then the cold lead of attempt 2.
-async fn cold_after_two_early_ends(h: &Harness) -> (StageRun, Vec<AetherAgentId>, Value) {
+pub(crate) async fn cold_after_two_early_ends(
+    h: &Harness,
+) -> (StageRun, Vec<AetherAgentId>, Value) {
     let (first, reviewers, head) = reviewed_then_ended(h).await;
     resumed_ends(h, &lead_agent(&first), prose_only()).await;
     let cold = h.running().await.remove(0);
@@ -260,4 +263,160 @@ async fn an_early_end_its_lead_cannot_be_told_of_takes_the_record_repair() {
     };
     assert_eq!(unresumed.state, StageState::Completed, "settled as sent");
     assert!(unresumed.aether_agent.is_none(), "no agent took it");
+}
+
+/// The resumed lead hands in a whole record that still says it is
+/// `unfinished`: the slot's one warm resume is spent, so nothing ships and the
+/// record repair, told the work is unfinished, follows with a fresh agent.
+#[tokio::test]
+async fn an_unfinished_record_after_the_warm_resume_never_ships() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let (first, reviewers, _) = reviewed_then_ended(&h).await;
+    let resumed = h.running().await.remove(0);
+    let workspace = h.ctx.store.lock().await.run(&first.run).unwrap().workspace;
+    let mut unfinished = record(&workspace);
+    unfinished["review"] = pass_by(&reviewers)["review"].clone();
+    unfinished["unfinished"] = json!(true);
+    let half = StageOutcome::Completed {
+        summary: "most of it is done".into(),
+        structured: Some(unfinished),
+    };
+    resumed_ends(&h, &lead_agent(&first), half).await;
+
+    let state = h.state(&item.id).await;
+    assert!(state.is_active(), "the item goes on: {state:?}");
+    let repair = h.running().await.remove(0);
+    assert_eq!(repair.attempt, 2, "the record repair is the next attempt");
+    assert_ne!(lead_agent(&repair), lead_agent(&first), "a fresh lead");
+    let objective = &h.backend.requests()[1].objective;
+    assert!(
+        objective.contains("says its work is unfinished") && objective.contains("most of it"),
+        "{objective}"
+    );
+    let ended = h.ctx.store.lock().await.stage_run(&resumed.id).unwrap();
+    assert_eq!(ended.state, StageState::Completed, "settled as sent");
+}
+
+/// The lead that ended early cannot be told to go on, and a reviewer it
+/// delegated still runs: its whole tree is stopped, and the record repair
+/// starts only once nothing it delegated is live.
+#[tokio::test]
+async fn an_unresumed_early_end_stops_the_lead_and_what_it_delegated() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let first = h.running().await.remove(0);
+    let lead = lead_agent(&first);
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.kill(&lead);
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+
+    assert!(
+        h.backend.cancelled().contains(&lead),
+        "the lead's tree is cancelled: {:?}",
+        h.backend.cancelled()
+    );
+    let key = format!("descendant_stop:{}", first.id);
+    assert!(h.kv(&key).await.is_some(), "the stop is owed while it runs");
+    assert!(h.running().await.is_empty(), "nothing starts beside it");
+    assert_eq!(h.backend.requests().len(), 1, "no fresh agent yet");
+
+    h.backend.end_delegated(&reviewer, DescendantState::Stopped);
+    h.dispatch().await;
+    assert!(h.kv(&key).await.is_none(), "the stop is done");
+    let repair = h.running().await.remove(0);
+    assert_eq!(repair.attempt, 2, "the record repair follows");
+    assert_eq!(h.backend.requests().len(), 2, "one fresh agent");
+}
+
+/// The model of the lead that ended early is retired before its resume is
+/// issued: no other model takes over its context, so its early end settles
+/// as sent, its tree is stopped and the record repair follows with a fresh agent.
+#[tokio::test]
+async fn an_early_end_whose_lead_model_is_retired_takes_the_record_repair() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let first = h.running().await.remove(0);
+    let lead = lead_agent(&first);
+    let retired = h.backend.requests()[0].choice.model.clone();
+    let catalog = common::catalog::default_models();
+    let listed = catalog.models().iter().map(|m| m.model.clone());
+    let left: Vec<_> = listed.filter(|model| *model != retired).collect();
+    h.set_catalog(common::catalog::untiered(left)).await;
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+    h.dispatch().await;
+
+    assert!(h.backend.cancelled().contains(&lead), "the lead is stopped");
+    let unresumed: Vec<StageRun> = h
+        .stages(&item.id)
+        .await
+        .into_iter()
+        .filter(|s| s.attempt == 1 && s.id != first.id)
+        .collect();
+    let [unresumed] = unresumed.as_slice() else {
+        panic!("one warm resume was reserved: {unresumed:?}")
+    };
+    assert_eq!(unresumed.state, StageState::Completed, "settled as sent");
+    assert!(unresumed.aether_agent.is_none(), "no agent took it");
+    let state = h.state(&item.id).await;
+    assert!(state.is_active(), "the item goes on: {state:?}");
+    let repair = h.running().await.remove(0);
+    assert_eq!(repair.attempt, 2, "the record repair is the next attempt");
+    assert_ne!(lead_agent(&repair), lead, "a fresh lead");
+}
+
+/// A reviewer the lead delegated before it ended early failed the head with a
+/// blocker. The warm resume goes on with the same attempt, so a record naming
+/// only the other reviewers' passes is refused: the blocker still stands.
+#[tokio::test]
+async fn a_blocker_found_before_the_early_end_stands_after_the_warm_resume() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let first = h.running().await.remove(0);
+    let agent = lead_agent(&first);
+    let blocking = h.backend.delegate(&agent, REVIEW_MODEL);
+    let passing: Vec<AetherAgentId> = (0..3)
+        .map(|_| h.backend.delegate(&agent, REVIEW_MODEL))
+        .collect();
+    let built = shipped_by(&h, &first, "the reviewed head", json!({})).await;
+    let mut fail = verdict_on(&built, "fail");
+    fail["findings"] =
+        json!([{"title": "drops the tail", "blocking": true, "evidence": "a failing test"}]);
+    h.backend.complete_delegated(&blocking, fail);
+    for reviewer in &passing {
+        h.backend
+            .complete_delegated(reviewer, verdict_on(&built, "pass"));
+    }
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+    let resumed = h.running().await.remove(0);
+    assert_eq!(
+        resumed.aether_agent.as_ref(),
+        Some(&agent),
+        "the warm resume"
+    );
+
+    let workspace = h.ctx.store.lock().await.run(&first.run).unwrap().workspace;
+    let mut finished = record(&workspace);
+    finished["review"] = pass_by(&passing)["review"].clone();
+    let done = StageOutcome::Completed {
+        summary: "finished".into(),
+        structured: Some(finished),
+    };
+    resumed_ends(&h, &agent, done).await;
+
+    let branch = h.run(&item.id).await.branch;
+    let origin = common::delivery::origin_of(&h);
+    assert_eq!(
+        common::delivery::pushed(&origin, &branch),
+        None,
+        "nothing ships"
+    );
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the review is refused: {:?}", h.state(&item.id).await);
+    };
+    let stands = format!("reviewer {blocking} failed the change at");
+    assert!(error.contains(&stands), "{error}");
 }

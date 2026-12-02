@@ -975,6 +975,10 @@ struct FakeState {
     stalls: Vec<(String, Arc<tokio::sync::Semaphore>)>,
     /// What `pulse` reports of an agent's tree; an empty pulse otherwise.
     pulses: BTreeMap<AetherAgentId, TreePulse>,
+    /// Agents `waits_on_inbox` shows waiting on their inbox alone.
+    inbox_waits: BTreeSet<AetherAgentId>,
+    /// Every stage agent waits on its inbox alone, as one parked before its spawn was bound.
+    every_agent_waits_on_inbox: bool,
     /// The pulse an agent reports once it was read this many more times.
     pulses_after_reads: BTreeMap<AetherAgentId, (usize, TreePulse)>,
     /// What `open_tool_call` reports of an agent until its turn is interrupted.
@@ -1376,6 +1380,20 @@ impl FakeBackend {
     /// `pulse` reports `pulse` for `agent`'s tree from now on.
     pub fn set_pulse(&self, agent: &AetherAgentId, pulse: TreePulse) {
         self.state().pulses.insert(agent.clone(), pulse);
+    }
+
+    /// `waits_on_inbox` shows `agent` waiting on its inbox alone, or not, from now on.
+    pub fn set_waits_on_inbox(&self, agent: &AetherAgentId, waits: bool) {
+        let mut state = self.state();
+        match waits {
+            true => drop(state.inbox_waits.insert(agent.clone())),
+            false => drop(state.inbox_waits.remove(agent)),
+        }
+    }
+
+    /// Every stage agent, spawned or yet to be, waits on its inbox alone from now on.
+    pub fn every_agent_waits_on_inbox(&self) {
+        self.state().every_agent_waits_on_inbox = true;
     }
 
     /// `agent` reports `pulse` once its current pulse was read `reads` more
@@ -2107,6 +2125,17 @@ impl AgentBackend for FakeBackend {
         let state = self.state();
         let delegated = state.delegated.iter().find(|d| d.agent == *agent);
         Ok(delegated.and_then(|d| d.effort))
+    }
+
+    async fn waits_on_inbox(&self, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
+        let state = self.state();
+        if !state.knows(agent) {
+            return Ok(None);
+        }
+        let stage_agent = state.is_stage_agent(agent);
+        Ok(Some(
+            state.inbox_waits.contains(agent) || (stage_agent && state.every_agent_waits_on_inbox),
+        ))
     }
 
     async fn pulse(&self, agent: &AetherAgentId) -> Result<Option<TreePulse>, ArchonError> {

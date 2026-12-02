@@ -623,9 +623,9 @@ pub(super) fn mark_intent(
     store.kv_set(&intent_key(stage), reason)
 }
 
-/// The escalation archond stops each of `stages` for, still owed when its
-/// earlier cancel went unanswered.
-pub(super) fn owed_escalations(
+/// The escalation or twice-parked stop archond marked each of `stages` for, still
+/// owed when its earlier cancel failed: no scan finds either again, unlike a stall.
+pub(super) fn owed_stops(
     store: &Store,
     stages: &[StageRun],
 ) -> Result<Vec<(StageRunId, String)>, ArchonError> {
@@ -634,7 +634,7 @@ pub(super) fn owed_escalations(
         let Some(reason) = store.kv_get(&intent_key(&stage.id))? else {
             continue;
         };
-        if is_escalation(&reason) {
+        if is_escalation(&reason) || super::prose_turn::is_stop(&reason) {
             owed.push((stage.id.clone(), reason));
         }
     }

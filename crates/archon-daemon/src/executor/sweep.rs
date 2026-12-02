@@ -277,17 +277,17 @@ async fn settle_stalled(
     follow: &mut FollowUp,
 ) -> Result<(), ArchonError> {
     let mut first_error = None;
-    let escalations = stall::owed_escalations(&*ctx.store.lock().await, running)?;
+    let owed = stall::owed_stops(&*ctx.store.lock().await, running)?;
     let watched: Vec<StageRun> = running
         .iter()
-        .filter(|s| !escalations.iter().any(|(id, _)| *id == s.id))
+        .filter(|s| !owed.iter().any(|(id, _)| *id == s.id))
         .cloned()
         .collect();
-    for (stage, reason) in escalations {
+    for (stage, reason) in owed {
         match stop_marked(ctx, &stage, &reason).await {
             Ok(more) => follow.merge(more),
             Err(error) => {
-                tracing::error!(stage = %stage, %error, "stopping an escalated stage failed");
+                tracing::error!(stage = %stage, %error, "retrying a marked stop failed");
                 first_error.get_or_insert(error);
             }
         }
@@ -313,7 +313,7 @@ pub(super) async fn check_outcome(
 ) -> Result<FollowUp, ArchonError> {
     match ctx.backend.task_outcome(task).await {
         Ok(Some(outcome)) => settle::settle(ctx, stage, outcome).await,
-        Ok(None) => Ok(FollowUp::default()),
+        Ok(None) => super::prose_turn::bound(ctx, stage).await,
         Err(error) => {
             // The event pump's reconciliation covers this task on reconnect.
             tracing::warn!(%stage, %task, %error, "could not check a new stage task");

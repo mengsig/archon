@@ -67,6 +67,35 @@ pub(super) async fn idle(
     sweep::stop_marked(ctx, &stage.id, &reason).await
 }
 
+/// `stage`'s new lead, just bound to it, may have parked before its spawn was:
+/// that event found no stage, so a lead parked now is reminded once.
+pub(super) async fn bound(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+) -> Result<FollowUp, ArchonError> {
+    let Some(agent) = ctx.store.lock().await.stage_run(stage)?.aether_agent else {
+        return Ok(FollowUp::default());
+    };
+    let Some(parked) = parked(ctx, &agent).await? else {
+        return Ok(FollowUp::default());
+    };
+    assert_eq!(parked.id, *stage, "one running stage per lead");
+    assert!(
+        parked.aether_task.is_some(),
+        "a parked lead has its own task"
+    );
+    if ctx.store.lock().await.kv_get(&key(stage))?.is_some() {
+        // Its event was read after all: that reminder, or the stop after it, stands.
+        return Ok(FollowUp::default());
+    }
+    let Some(seq) = ctx.backend.event_watermark().await? else {
+        // A backend with no event log sent no event to lose.
+        return Ok(FollowUp::default());
+    };
+    // Any event of this park is at or before the log's head, so none counts twice.
+    remind(ctx, &parked, &agent, seq).await
+}
+
 /// Remind the lead once, then record the event that did so.
 async fn remind(
     ctx: &DaemonContext,
@@ -119,6 +148,10 @@ async fn parked(
     else {
         return Ok(None);
     };
+    // The event may be old: only what Aether shows now says the lead still waits.
+    if ctx.backend.waits_on_inbox(agent).await? != Some(true) {
+        return Ok(None);
+    }
     if ctx.backend.task_outcome(&task).await?.is_some() {
         return Ok(None);
     }

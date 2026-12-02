@@ -15,8 +15,15 @@ use common::{Harness, REVIEW_MODEL};
 /// How the error of a stage stopped for parking twice starts.
 const STOPPED: &str = "The lead ended its turn without its stage result, even after a reminder";
 
-/// Aether's `agent.waiting` on the inbox alone for `stage`'s lead, as event `seq`.
+/// `stage`'s lead waits on its inbox alone, and Aether says so as event `seq`.
 async fn parks(h: &Harness, stage: &StageRun, seq: u64) {
+    h.backend.set_waits_on_inbox(&lead_agent(stage), true);
+    waiting_event(h, stage, seq).await;
+}
+
+/// Aether's `agent.waiting` on the inbox alone for `stage`'s lead, as event `seq`,
+/// whatever the lead does now: a replayed event can be older than its state.
+async fn waiting_event(h: &Harness, stage: &StageRun, seq: u64) {
     let event = AetherEvent {
         seq,
         at: archon_core::now(),
@@ -131,4 +138,83 @@ async fn a_reminded_lead_whose_tree_runs_again_is_not_stopped() {
     assert!(h.backend.cancelled().is_empty(), "nothing is stopped");
     let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
     assert_eq!(stored.state, StageState::Running);
+}
+
+/// The error the stored stage failed with.
+fn failed_error(stored: &StageRun) -> &str {
+    match &stored.state {
+        StageState::Failed { error } => error,
+        other => panic!("the stage fails with a reason: {other:?}"),
+    }
+}
+
+/// An idle event read again after the lead took a message (`ready`) or began to
+/// wait on something else stops nothing: only Aether's state now says it parked.
+#[tokio::test]
+async fn an_old_idle_event_for_a_lead_no_longer_parked_stops_nothing() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let lead = h.running().await.remove(0);
+    parks(&h, &lead, 10).await;
+    assert_eq!(reminders(&h, &lead).len(), 1, "one reminder");
+    h.backend.set_waits_on_inbox(&lead_agent(&lead), false);
+    waiting_event(&h, &lead, 12).await;
+    h.dispatch().await;
+    assert!(h.backend.cancelled().is_empty(), "nothing is stopped");
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert_eq!(stored.state, StageState::Running, "the lead goes on");
+
+    parks(&h, &lead, 13).await;
+    h.dispatch().await;
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert!(failed_error(&stored).starts_with(STOPPED));
+}
+
+/// The cancel of a twice-parked lead goes unanswered: the sweep retries the stop
+/// it marked, with no new idle event, until the stage is stopped.
+#[tokio::test]
+async fn a_stop_whose_cancel_went_unanswered_is_retried_by_the_sweep() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let lead = h.running().await.remove(0);
+    parks(&h, &lead, 10).await;
+    let away = archon_core::error::ArchonError::Unavailable("aether away".into());
+    h.backend.fail_next_cancel(away);
+    parks(&h, &lead, 12).await;
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert_eq!(
+        stored.state,
+        StageState::Running,
+        "the cancel went unanswered"
+    );
+    assert!(h.backend.cancelled().is_empty());
+
+    h.dispatch().await;
+    assert!(
+        h.backend.cancelled().contains(&lead_agent(&lead)),
+        "the sweep stops the lead"
+    );
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert!(failed_error(&stored).starts_with(STOPPED));
+}
+
+/// A lead that parked before its spawn was bound to its stage had its event
+/// find no stage: binding it finds it parked and reminds it once.
+#[tokio::test]
+async fn a_lead_parked_before_its_spawn_was_bound_is_reminded() {
+    let h = Harness::new().await;
+    h.backend.set_event_watermark(40);
+    h.backend.every_agent_waits_on_inbox();
+    strict_item(&h).await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0);
+    assert_eq!(reminders(&h, &lead).len(), 1, "reminded once bound");
+    let key = format!("prose_turn:{}", lead.id);
+    assert_eq!(h.kv(&key).await.as_deref(), Some("40"), "at the log's head");
+
+    // The event that found no stage, read again, is no second park.
+    waiting_event(&h, &lead, 39).await;
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert_eq!(stored.state, StageState::Running, "a reminded lead goes on");
+    assert_eq!(reminders(&h, &lead).len(), 1, "still one reminder");
 }

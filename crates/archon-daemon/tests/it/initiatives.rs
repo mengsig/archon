@@ -173,6 +173,24 @@ async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
     assert!(!calls.iter().any(|c| touched(&c)), "{calls:?}");
 }
 
+/// Pull requests the fixture cannot read are not an empty GitHub: seeding
+/// one stops there and leaves the file as it was.
+#[tokio::test]
+async fn a_fixture_never_writes_over_pull_requests_it_cannot_read() {
+    let h = Harness::new().await;
+    let file = h.dir.path().join("prs.json");
+    let unreadable: [&[u8]; 3] = [&[0xff, 0xfe], b"[]", b"not json"];
+    for unread in unreadable {
+        std::fs::write(&file, unread).unwrap();
+        let seeding = std::panic::AssertUnwindSafe(|| common::initiative::list_as(&h, "run", 100));
+        assert!(std::panic::catch_unwind(seeding).is_err(), "{unread:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), unread, "left as it was");
+    }
+    std::fs::remove_file(&file).unwrap();
+    common::initiative::list_as(&h, "run", 100);
+    assert_eq!(prs(&h)["run"]["number"], 100, "none yet is an empty GitHub");
+}
+
 #[tokio::test]
 async fn enqueue_is_atomic_and_idempotent_and_live_contract_delivery_recovers() {
     let mut h = setup().await;

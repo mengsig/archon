@@ -43,10 +43,14 @@ pub fn prs(h: &Harness) -> Value {
 pub fn list_as(h: &Harness, branch: &str, number: u64) {
     assert!(!branch.is_empty() && number > 0, "a branch's pull request");
     let file = h.dir.path().join("prs.json");
-    let mut state = match std::fs::read_to_string(&file) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap(),
-        Err(_) => serde_json::json!({}),
+    let mut state: Value = match std::fs::read_to_string(&file) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("parsing {}: {error}", file.display())),
+        // No `gh` call has written it yet.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => panic!("reading {}: {error}", file.display()),
     };
+    assert!(state.is_object(), "pull requests by branch: {state}");
     state[branch] = serde_json::json!({
         "url": format!("https://github.com/o/r/pull/{number}"),
         "number": number,

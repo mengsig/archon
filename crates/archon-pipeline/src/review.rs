@@ -250,10 +250,12 @@ impl Verdict {
         }
         let stated = [reclassified.as_ref(), reclassified_json.as_ref()];
         Self::refuse_ungrounded(stated, later, earlier)?;
-        if unproven > 0 && read.blocking == Some(0) && summary_blocker(summary, &follow_up) {
+        let blocked = Said::findings_dispute(summary, reclassified.as_ref(), &follow_up);
+        // Structured findings left no blocker, so one only its summary lists needs restating.
+        let unread = unproven > 0 || (later && !blocked);
+        if unread && read.blocking == Some(0) && summary_blocker(summary, &follow_up) {
             return Err(format!("{SUMMARY_ONLY_BLOCKER}: {VERDICT_HOWTO}"));
         }
-        let blocked = Said::findings_dispute(summary, reclassified.as_ref(), &follow_up);
         if !(later || unproven > 0) || blocked || read.blocking != Some(0) {
             return Ok(read);
         }
@@ -570,30 +572,50 @@ pub fn could_settle(structured: &Value) -> bool {
 }
 
 /// A reviewer explicitly claimed a pass and listed a finding that is not
-/// [advisory](Said::is_advisory), as [`ReviewFinding`] reads it.
-/// A blocker the `rounds` record as a follow-up for want of a probe holds no pass open.
+/// [advisory](Said::is_advisory), as [`ReviewFinding`] reads it once the `rounds`
+/// [classify](as_classified) it: a follow-up for want of a probe, or a later round's new test gap.
 pub fn pass_with_open_blockers(structured: &Value, rounds: &PriorRounds) -> bool {
-    let open = |finding: &Value| !Said::is_advisory(finding) && !rounds.unproven(finding);
-    Said::as_worded(structured) == Some(Said::Pass)
-        && structured
+    let read = as_classified(structured, rounds);
+    Said::as_worded(&read) == Some(Said::Pass)
+        && read
             .get("findings")
             .and_then(Value::as_array)
-            .is_some_and(|findings| findings.iter().any(open))
+            .is_some_and(|findings| findings.iter().any(|f| !Said::is_advisory(f)))
 }
 
-/// [`could_settle`] for `structured` as `rounds` read it: each blocker they record
-/// as a follow-up for want of a probe marked one first.
+/// [`could_settle`] for `structured` as the gate reads it after the `rounds`.
 pub fn could_settle_as_read(structured: &Value, rounds: &PriorRounds) -> bool {
-    if rounds.issued_before_probes {
-        return could_settle(structured);
-    }
-    let (read, _, _) = without_unproven((Some(structured.clone()), None), &rounds.blockers);
-    let read = read.expect("demoting keeps the result");
+    let read = as_classified(structured, rounds);
     assert!(
         !could_settle(structured) || could_settle(&read),
-        "demoting only adds follow-ups"
+        "classifying only adds follow-ups"
     );
     could_settle(&read)
+}
+
+/// `structured` with the follow-ups the gate reads in it marked so, in the gate's order:
+/// blockers lacking a citation or probe (unless issued before probes), then, after an
+/// earlier round, new test gaps.
+fn as_classified(structured: &Value, rounds: &PriorRounds) -> Value {
+    let mut read = structured.clone();
+    if !rounds.issued_before_probes {
+        demote_unproven_blockers(&mut read, &rounds.blockers);
+    }
+    let head = read
+        .get("head")
+        .and_then(Value::as_str)
+        .filter(|h| !h.is_empty());
+    let later =
+        head.is_some_and(|head| rounds.precede(head)) || answers_earlier(&read, &rounds.blockers);
+    if later {
+        demote_new_test_gaps(&mut read);
+    }
+    assert_eq!(
+        read.get("verdict"),
+        structured.get("verdict"),
+        "classifying keeps the verdict"
+    );
+    read
 }
 
 /// Whether a reviewer's `structured` result settles every `open` blocking finding: it
@@ -775,19 +797,20 @@ fn is_unproven_blocker(finding: &Value, upheld: &BTreeSet<String>) -> bool {
     readable && !Said::is_advisory(finding) && !reopens && !proven
 }
 
-/// A full [`PROBE`] as one line, `probe: <command> expected <…>, observed <…>`, so a
-/// handoff carries the command to rerun; `None` for any other value.
+/// A full [`PROBE`] as one line, `probe: {"command": …, "expected": …, "observed": …}`
+/// in JSON, so a handoff carries the exact command to rerun; `None` for any other value.
 fn probe_line(value: Option<&Value>) -> Option<String> {
     if !probed(value) {
         return None;
     }
-    let field = |key: &str| -> Option<String> { Some(one_line(value?.get(key)?.as_str()?)) };
-    let [command, expected, observed] = ["command", "expected", "observed"].map(field);
-    let line = format!(
-        "probe: {} expected {}, observed {}",
-        command?, expected?, observed?
-    );
+    let fields = value?.as_object()?;
+    let exact: serde_json::Map<String, Value> = ["command", "expected", "observed"]
+        .into_iter()
+        .map(|key| (key.to_owned(), fields[key].clone()))
+        .collect();
+    let line = format!("probe: {}", Value::Object(exact));
     assert!(!line.contains('\n'), "a description stays one line");
+    assert!(line.contains("\"command\""), "the probe keeps its command");
     Some(line)
 }
 
@@ -1625,6 +1648,28 @@ mod tests {
             assert_eq!(as_read, !proven, "{blocker}");
             assert!(!could_settle_as_read(&pass(blocker.clone()), &legacy));
         }
+        // After a fail, the precheck reads a new test gap as the gate does: a follow-up.
+        let gap = json!({"title": "coverage", "category": "test-gap", "blocking": true,
+            "citation": "the request", "probe": probe});
+        let mixed = json!({"verdict": "pass", "head": HEAD,
+            "findings": [{"title": "follow up", "blocking": true}, gap]});
+        let later = PriorRounds {
+            after_a_fail: true,
+            ..PriorRounds::default()
+        };
+        let gate = Verdict::read_result_settling(
+            "",
+            Some(&mixed),
+            (&BTreeSet::new(), &later),
+            &BTreeSet::new(),
+        );
+        assert_eq!(gate.map(|r| (r.pass, r.blocking)), Ok((true, Some(0))));
+        assert!(!pass_with_open_blockers(&mixed, &later));
+        assert!(could_settle_as_read(&mixed, &later));
+        assert!(
+            pass_with_open_blockers(&mixed, &PriorRounds::default()),
+            "a first read's gap blocks"
+        );
         let advisory_fail = json!({"verdict": "fail", "head": HEAD,
             "findings": [{"description": "rename x", "severity": "minor"}]});
         assert!(!could_settle(&advisory_fail), "a fail settles nothing");
@@ -2207,7 +2252,7 @@ mod tests {
         assert_eq!(
             read.blocking_findings,
             [
-                "Lock released twice (citation: the request; probe: cargo test expected ok, observed FAILED)"
+                "Lock released twice (citation: the request; probe: {\"command\":\"cargo test\",\"expected\":\"ok\",\"observed\":\"FAILED\"})"
             ]
         );
 
@@ -2280,8 +2325,8 @@ mod tests {
                 "citation": {"quote": "unknown ids answer 404", "path": "docs/api.md:12"}}),
         ];
         let carried = [
-            "Should return 404 (citation: \"unknown ids answer 404\"; probe: curl -i /x expected 404, observed 400)",
-            "Should return 404 (citation: docs/api.md:12: unknown ids answer 404; probe: curl -i /x expected 404, observed 400)",
+            "Should return 404 (citation: \"unknown ids answer 404\"; probe: {\"command\":\"curl -i /x\",\"expected\":\"404\",\"observed\":\"400\"})",
+            "Should return 404 (citation: docs/api.md:12: unknown ids answer 404; probe: {\"command\":\"curl -i /x\",\"expected\":\"404\",\"observed\":\"400\"})",
         ];
         for (finding, line) in cited.into_iter().zip(carried) {
             let read = first_read("", Some(&fail(finding.clone()))).unwrap();
@@ -2352,6 +2397,32 @@ mod tests {
         assert_eq!(read.map(|r| (r.pass, r.blocking)), Ok((true, Some(0))));
     }
 
+    /// A later fail whose structured blockers are all new test gaps, and whose summary's
+    /// JSON lists a proven defect, is refused for restatement: the defect is never dropped.
+    #[test]
+    fn a_later_fail_listing_its_defect_only_in_the_summary_is_restated() {
+        let probe = json!({"command": "t", "expected": "red", "observed": "green"});
+        let gap = json!({"title": "Test gap", "category": "test-gap", "blocking": true,
+            "citation": "reject zero", "probe": probe});
+        let defect = json!({"title": "Zero accepted", "citation": "reject zero", "probe": probe,
+            "failure_scenario": "0 is stored"});
+        let fail = json!({"verdict": "fail", "head": HEAD, "findings": [gap]});
+        let summary = format!(
+            "{}\nVERDICT: FAIL",
+            json!({"verdict": "fail", "findings": [defect]})
+        );
+        let later = PriorRounds {
+            after_a_fail: true,
+            ..PriorRounds::default()
+        };
+        let none = BTreeSet::new();
+        let read = Verdict::read_result_settling(&summary, Some(&fail), (&none, &later), &none);
+        let refused = read.unwrap_err();
+        assert!(refused.starts_with(SUMMARY_ONLY_BLOCKER), "{refused}");
+        let read = Verdict::read_result_settling("", Some(&fail), (&none, &later), &none);
+        assert_eq!(read.map(|r| (r.pass, r.blocking)), Ok((true, Some(0))));
+    }
+
     /// A lead issued its contract before probes keeps its rule (A10): a cited or evidenced
     /// blocker without a probe still fails, and one with neither is refused.
     #[test]
@@ -2401,14 +2472,14 @@ mod tests {
             );
         }
         let probed = json!({"title": "Drops the tail", "blocking": true, "citation": "keep every line",
-            "probe": {"command": "printf 'a\\nb' | tool", "expected": "a b", "observed": "a"}});
+            "probe": {"command": "printf 'a  b\\n' | tool", "expected": "a  b\n", "observed": "a"}});
         let read = first_read("", Some(&fail(vec![unprobed[0].clone(), probed]))).unwrap();
         assert!(!read.pass, "a probed blocker still fails the change");
         assert_eq!(read.blocking, Some(1));
         assert_eq!(
             read.blocking_findings,
             [
-                "Drops the tail (citation: keep every line; probe: printf 'a\\nb' | tool expected a b, observed a)"
+                "Drops the tail (citation: keep every line; probe: {\"command\":\"printf 'a  b\\\\n' | tool\",\"expected\":\"a  b\\n\",\"observed\":\"a\"})"
             ]
         );
         assert!(
@@ -2655,8 +2726,8 @@ mod tests {
         assert_eq!(
             read.blocking_findings,
             [
-                "Drops the tail (citation: the request; probe: cargo test expected ok, observed FAILED)",
-                "Unmarked (citation: the request; probe: cargo test expected ok, observed FAILED)"
+                "Drops the tail (citation: the request; probe: {\"command\":\"cargo test\",\"expected\":\"ok\",\"observed\":\"FAILED\"})",
+                "Unmarked (citation: the request; probe: {\"command\":\"cargo test\",\"expected\":\"ok\",\"observed\":\"FAILED\"})"
             ]
         );
 

@@ -291,6 +291,32 @@ async fn a_replacement_keeps_the_alternates_higher_named_effort() {
     assert_eq!(after[0].effort, Some(Effort::High), "{:?}", after[0]);
 }
 
+/// A named effort above the policy cap is replaced at the effort its contract rendered.
+#[tokio::test]
+async fn a_replacement_keeps_the_rendered_effort_under_a_cap() {
+    let h = Harness::new().await;
+    let (stage, reviewer) = due_review_at(&h, &[(ALTERNATE_MODEL, Effort::High)]).await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let key = format!("spawn_request:{}", stage.id);
+    {
+        let mut store = h.ctx.store.lock().await;
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&store.kv_get(&key).unwrap().unwrap()).unwrap();
+        assert_eq!(saved["issued_reviewers"][1]["effort"], json!("high"));
+        saved["issued_reviewers"][1]["effort"] = json!("x_high");
+        store.kv_set(&key, &saved.to_string()).unwrap();
+    }
+    let dir = h.repo.join(".archon");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "[models]\nmax_effort = \"high\"\n").unwrap();
+    sweep(&h).await;
+    sweep(&h).await;
+    let after = h.backend.descendants(lead).await.unwrap();
+    assert_eq!(after[0].agent, reviewer);
+    assert_eq!(after[0].model.to_string(), ALTERNATE_MODEL);
+    assert_eq!(after[0].effort, Some(Effort::High), "{:?}", after[0]);
+}
+
 #[tokio::test]
 async fn a_reviewer_unblocked_during_replacement_counts_once_on_the_model_that_answered() {
     let h = Harness::new().await;

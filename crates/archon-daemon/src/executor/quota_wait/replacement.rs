@@ -205,17 +205,24 @@ fn named_choices(spawn: &StoredSpawn, reviewer: &Descendant) -> Vec<ModelChoice>
     };
     if let Some(mut choices) = spawn.named_reviewers() {
         let floor = spawn.issued_effort_contract() == Some(EffortContract::Floor);
-        // A contract stating a named effort above medium as its reviewer's least keeps it.
-        let least = spawn
-            .request
-            .instructions
-            .contains(contract::NAMED_EFFORT_LEAST);
+        // A contract stating a named effort above medium as its reviewer's least keeps it,
+        // at the effort the contract rendered (the policy cap applied), never the raw plan.
+        let instructions = &spawn.request.instructions;
+        let least = instructions.contains(contract::NAMED_EFFORT_LEAST);
+        let rendered = least
+            .then(|| contract::stated_reviewers(instructions))
+            .flatten()
+            .unwrap_or_default();
         for choice in &mut choices {
-            let kept = floor || (least && choice.effort > contract::REVIEWER_EFFORT_FLOOR);
-            choice.effort = if kept {
-                effort.max(choice.effort)
-            } else {
-                effort
+            let issued = rendered
+                .iter()
+                .find(|stated| stated.model == choice.model)
+                .map_or(choice.effort, |stated| stated.effort);
+            let kept = floor || (least && issued > contract::REVIEWER_EFFORT_FLOOR);
+            choice.effort = match (floor, kept) {
+                (true, _) => effort.max(choice.effort),
+                (false, true) => effort.max(issued),
+                (false, false) => effort,
             };
         }
         debug_assert!(choices.iter().all(|choice| choice.effort >= effort));

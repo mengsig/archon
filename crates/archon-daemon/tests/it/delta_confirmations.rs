@@ -439,7 +439,7 @@ async fn a_lead_issued_the_rule_before_probes_keeps_its_unprobed_blocker() {
     let lead = h.running().await.remove(0);
     let key = format!("spawn_request:{}", lead.id);
     {
-        let store = h.ctx.store.lock().await;
+        let mut store = h.ctx.store.lock().await;
         let mut saved: Value = serde_json::from_str(&store.kv_get(&key).unwrap().unwrap()).unwrap();
         let issued = saved["request"]["instructions"].as_str().unwrap().replace(
             archon_pipeline::contract::PROBE_RULE,

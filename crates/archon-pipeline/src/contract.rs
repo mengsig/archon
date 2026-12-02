@@ -1017,16 +1017,11 @@ fn own_reviewer_rules(instructions: &str) -> impl Iterator<Item = &str> {
 /// The sentence of every contract issued since blockers need a probe.
 pub const PROBE_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
 
-/// The sentence a contract issued before [`PROBE_RULE`] stated in its review section.
-const CITATION_RULE: &str = "Archon refuses a blocker with neither.";
-
-/// Whether contract `instructions` were issued with a review section from before
-/// [`PROBE_RULE`]: their lead keeps that rule, so no blocker is demoted for want of a probe (A10).
+/// Whether contract `instructions` were issued before [`PROBE_RULE`]: every review section
+/// rendered since states it, so a lead whose contract lacks it keeps the rule it was issued,
+/// and no blocker is demoted for want of a probe (A10).
 pub fn issued_before_probes(instructions: &str) -> bool {
-    let before = instructions.contains(CITATION_RULE);
-    let since = instructions.contains(PROBE_RULE);
-    assert!(!(before && since), "a contract states one blocker rule");
-    before
+    !instructions.contains(PROBE_RULE)
 }
 
 /// The reviewers contract `instructions` names, as rendered here, each at
@@ -1928,7 +1923,18 @@ mod tests {
                 assert!(text.contains(said), "missing {said:?} in {text}");
             }
             assert!(text.contains(PROBE_RULE) && !issued_before_probes(&text));
-            assert!(issued_before_probes(&format!("x. {CITATION_RULE} y")));
+            assert!(issued_before_probes(
+                "x. Archon refuses a blocker with neither. y"
+            ));
+            assert!(
+                issued_before_probes(""),
+                "a contract from before either rule"
+            );
+            let quoted = format!("{text}\nLesson: \"Archon refuses a blocker with neither.\"");
+            assert!(
+                !issued_before_probes(&quoted),
+                "a quoted old rule is no old contract"
+            );
             assert!(!text.contains("one new whole-change read at the new head"));
         }
         let delegation = delegation_rules(WorkspaceMode::Worktree, "a/one", 1, None, false);

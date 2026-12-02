@@ -2878,16 +2878,18 @@ counts for no round. A later round thus fails only on an open finding or a
 concrete new failure. In any round, a new blocking finding gives `citation`
 (a short verbatim quote of the request, or a spec or doc line with its path)
 and `probe` (`{"command", "expected", "observed"}`, all filled). Before any
-other check, at the reviewer's `submit_verdict` and at the gate, one lacking
+other check, at the reviewer's `submit_verdict` and at the gate (both also reading a
+later round's new test gap as a follow-up), one lacking
 either is marked `"blocking": false`, a follow-up, never a refused record
 (`is_unproven_blocker` in `review.rs`), so a reviewer's own opinion of the
 expected behaviour never starts a fix. An ID recorded blocking that a
 re-review lists again needs no new probe, but still `citation` or `evidence`.
-A lead whose contract was issued before probes (`issued_before_probes`) keeps
+A lead whose contract was issued before probes (`issued_before_probes`: its stored
+contract lacks the probe rule every review section now states) keeps
 its rule: a blocker gives `citation` or `evidence`, and one with neither is
 refused as malformed and counts for no round (`uncited_blocker`). A finding's
-recorded description ends with what it cites and its probe (`(citation: …;
-probe: …)` or `(evidence: …)`), so every list
+recorded description ends with what it cites and its probe, the probe's fields
+as exact JSON (`(citation: …; probe: {"command": …})` or `(evidence: …)`), so every list
 of open findings Archon hands a lead, live, resumed or for a capped
 confirmation, carries the cited text. Each report keeps `seen`, how many children the lead
 had when its task settled by Aether's event order (`created_before_settled`),

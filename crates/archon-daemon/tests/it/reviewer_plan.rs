@@ -332,7 +332,7 @@ async fn an_unknown_reviewer_model_is_refused_naming_its_slot() {
 
 const PLANNED_THEN_REVIEWED: &str = r#"[pipeline]
 name = "planned-then-reviewed"
-description = "A plan, then the change that holds the review, then a pass"
+description = "A plan, the change that holds the review, a pass and a gated check"
 version = 1
 workspace = "worktree"
 requires_repo = true
@@ -358,6 +358,13 @@ id = "polish"
 kind = "work"
 prompt = "implement.md"
 timeout_minutes = 60
+
+[[stage]]
+id = "check"
+kind = "test"
+prompt = "implement.md"
+gate = "all_pass"
+timeout_minutes = 60
 "#;
 
 fn three_stage_plan(review: Option<&str>) -> ModelPlanDraft {
@@ -365,6 +372,7 @@ fn three_stage_plan(review: Option<&str>) -> ModelPlanDraft {
         "plan": [{"model": BALANCED, "effort": "medium"}],
         "implement": [{"model": BALANCED, "effort": "medium"}],
         "polish": [{"model": BALANCED, "effort": "medium"}],
+        "check": [{"model": BALANCED, "effort": "medium"}],
     });
     if let Some(model) = review {
         plan["implement.review"] = json!([{"model": model, "effort": "low"}]);
@@ -398,7 +406,11 @@ async fn a_running_update_cannot_name_reviewers_for_a_holder_a_steer_removed() {
     };
     h.cli(request).await.expect("the holder is removed");
     let review = h.item(&item.id).await.autonomy.review;
-    assert_eq!(review, archon_core::autonomy::ReviewLevel::None);
+    assert_eq!(
+        review,
+        archon_core::autonomy::ReviewLevel::Standard,
+        "the gated check keeps the review"
+    );
 
     let named = ItemPatch {
         model_plan: Some(three_stage_plan(Some(BALANCED))),
@@ -411,7 +423,25 @@ async fn a_running_update_cannot_name_reviewers_for_a_holder_a_steer_removed() {
     let error = h.cli(request).await.unwrap_err().to_string();
     assert!(error.contains("\"implement.review\""), "{error}");
     assert!(
-        error.contains("delegates no reviewers at review level none"),
+        error.contains("a steer removed stage \"implement\" from the run"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_reviewer_tier_no_provider_serves_is_refused_naming_its_slot() {
+    let h = harness(Config::default()).await;
+    let plan = draft(json!({
+        "implement": [{"model": BALANCED, "effort": "medium"}],
+        "implement.review": [
+            {"model": BALANCED, "effort": "low"},
+            {"tier": "balanced", "provider": "no-such-provider", "effort": "low"},
+        ],
+    }));
+    let error = enqueue(&h, plan, "review=strict").await.unwrap_err();
+    assert!(error.contains("no-such-provider"), "{error}");
+    assert!(
+        error.contains("in model_plan \"implement.review\", reviewer 2"),
         "{error}"
     );
 }

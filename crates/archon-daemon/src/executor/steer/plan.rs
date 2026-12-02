@@ -362,7 +362,7 @@ fn replan(change: &mut Change, asked: &Asked<'_>, at: &At<'_>, before: &crate::s
 }
 
 /// The stages a steer removed before they started: the run passes them over.
-fn removed(blueprint: &Blueprint) -> BTreeSet<String> {
+pub(super) fn removed(blueprint: &Blueprint) -> BTreeSet<String> {
     let standing = blueprint
         .aborts
         .iter()

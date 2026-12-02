@@ -17,9 +17,13 @@
   `ItemSteered` (protocol feature `steer_adoption`) and records, per key the
   whole request changed, whether the running attempt adopts it now or it
   applies from the next attempt. A retune Aether refuses, or of an attempt the
-  steer stops, applies from the next attempt; `<stage>.review` and
-  `<stage>.workers` keys always wait, and a kept agent whose reviewers or
-  worker policy changed is replaced rather than resumed.
+  steer stops, applies from the next attempt, even when a note of the same
+  steer is still owed; `<stage>.review` and `<stage>.workers` keys always
+  wait, and a kept agent whose reviewers or worker policy changed (also one
+  given workers where it had none) is replaced rather than resumed. An update
+  of a running item that only re-sizes its stages (new tags, say) says so too,
+  and a key the request put back as it was is not listed. A running item's
+  update refuses a `<stage>.review` key for a stage a steer removed.
   `archon queue steer`, `queue show` and the MCP tools print it. Clients that
   did not declare the feature get the item reply as before.
 

@@ -1454,3 +1454,46 @@ async fn a_kept_agent_whose_workers_changed_is_replaced_for_the_next_attempt() {
         "{policy:?}"
     );
 }
+
+/// A kept agent created with no workers' policy ran unbounded; a plan that
+/// names workers since has a fresh agent, bound by them, take the next attempt.
+#[tokio::test]
+async fn a_kept_agent_given_workers_where_it_had_none_is_replaced() {
+    let h = harness().await;
+    let unstaffed = STAFFED_LOOP.replace(
+        "[pipeline.workers]\ntier = \"balanced\"\neffort = \"medium\"\nmax_parallel = 2\n",
+        "",
+    );
+    assert!(
+        !unstaffed.contains("[pipeline.workers]"),
+        "no workers declared"
+    );
+    h.add_pipeline("fix-staffed", &unstaffed);
+    let mut planned = plan();
+    let item = h
+        .enqueue_in("fix-staffed", "staffed later", planned.clone())
+        .await;
+    let item = item.expect("enqueue");
+    h.dispatch().await;
+    let first = settle_recorded(&h, "implemented").await;
+    let created = h.backend.requests().pop().expect("the first implementer");
+    assert!(created.delegation_policy.is_none(), "created unbounded");
+    h.dispatch().await;
+    running(&h, "review").await;
+
+    let workers = vec![choice(REVIEW_MODEL, Effort::Medium)];
+    planned.0.insert("implement.workers".into(), workers);
+    let update = Request::UpdateItem {
+        item: item.id.clone(),
+        patch: archon_core::protocol::ItemPatch {
+            model_plan: Some(planned.into()),
+            ..Default::default()
+        },
+    };
+    h.cli(update).await.expect("updated");
+
+    let fix = sent_back(&h).await;
+    assert_ne!(agent(&fix), agent(&first), "a fresh implementer");
+    let fresh = h.backend.requests().pop().expect("the fresh implementer");
+    assert!(fresh.delegation_policy.is_some(), "bound by its workers");
+}

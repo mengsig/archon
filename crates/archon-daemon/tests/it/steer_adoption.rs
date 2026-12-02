@@ -216,3 +216,105 @@ async fn a_stage_a_steer_inserts_is_planned_for_its_first_attempt() {
         "{adoption:?}"
     );
 }
+
+#[tokio::test]
+async fn a_refused_retune_whose_note_waits_still_applies_from_the_next_attempt() {
+    let h = harness(Config::default()).await;
+    let item = implementing(&h).await;
+    h.backend.fail_next_update(ArchonError::Invalid(
+        "aether: model not allowed here".into(),
+    ));
+    h.backend
+        .fail_next_message(ArchonError::Unavailable("aether: link down".into()));
+    let asked = Steer {
+        note: Some("Keep the change small.".into()),
+        ..lower_effort()
+    };
+    let (_, adoption) = steer(&h, &item, asked).await;
+    assert_eq!(
+        adoption,
+        [adopted("implement", Adoption::NextAttempt)],
+        "the owed note does not keep the refused model"
+    );
+    let updates = h.backend.updates().len();
+    let request = Request::SteerItem {
+        item: item.id.clone(),
+        steer: Steer {
+            note: Some("And keep the tests.".into()),
+            ..Steer::default()
+        },
+    };
+    h.cli(request).await.expect("a later note is delivered");
+    assert_eq!(
+        h.backend.updates().len(),
+        updates,
+        "the refused model is never asked for again"
+    );
+}
+
+#[tokio::test]
+async fn a_tags_update_that_resizes_a_running_item_says_its_keys_wait() {
+    use crate::effort_sizing;
+    let h = effort_sizing::harness(effort_sizing::raising()).await;
+    let live = effort_sizing::enqueue(&h, "Add a button", &[]).await;
+    h.dispatch().await;
+    let patch = ItemPatch {
+        tags: Some(vec!["risk:critical".into()]),
+        ..ItemPatch::default()
+    };
+    let request = Request::UpdateItem {
+        item: live.id.clone(),
+        patch,
+    };
+    let (_, adoption) = steered(h.orchestrator(request).await.expect("updated"));
+    assert_eq!(
+        adoption,
+        [
+            adopted("review", Adoption::NextAttempt),
+            adopted("ship", Adoption::NextAttempt),
+        ],
+        "the running implement keeps its sizing"
+    );
+    let detail = match h.cli(Request::GetItem { item: live.id }).await {
+        Ok(Reply::ItemDetail(detail)) => detail,
+        other => panic!("get_item replied {other:?}"),
+    };
+    let last = detail.steers.last().expect("the resize is recorded");
+    assert!(
+        last.what.contains(&adoption[0].text()) && last.what.contains(&adoption[1].text()),
+        "the history says what the reply does: {}",
+        last.what
+    );
+}
+
+#[tokio::test]
+async fn an_update_after_a_steer_is_measured_from_the_plan_it_found() {
+    let h = harness(Config::default()).await;
+    let item = implementing(&h).await;
+    let asked = Steer {
+        model: Some(FAST.parse().unwrap()),
+        ..Steer::default()
+    };
+    steer(&h, &item, asked).await;
+    let back = draft(json!({
+        "implement": [{"model": BALANCED, "effort": "medium"}],
+        "implement.review": [{"model": FAST, "effort": "low"}],
+    }));
+    let patch = ItemPatch {
+        model_plan: Some(back),
+        ..ItemPatch::default()
+    };
+    let request = Request::UpdateItem {
+        item: item.id.clone(),
+        patch,
+    };
+    let (_, adoption) = steered(h.cli(request).await.expect("updated"));
+    assert_eq!(
+        adoption,
+        [
+            adopted("implement", Adoption::Now),
+            adopted("implement.review", Adoption::NextAttempt),
+        ],
+        "measured from the plan before this update"
+    );
+}

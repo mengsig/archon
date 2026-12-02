@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::{NotificationId, QueueItemId, StageRunId};
-use archon_core::model::ModelReasons;
+use archon_core::model::{ModelPlan, ModelReasons};
 use archon_core::plan_origin::PlannedPlan;
 use archon_core::protocol::{Adoption, PlanAdoption};
 use archon_core::queue::{QueueItem, QueueState};
@@ -110,6 +110,20 @@ pub(crate) async fn steer_run(
     Ok(Some(steered))
 }
 
+/// The stages of `run` a steer removed before they started.
+pub(crate) async fn removed_stages(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+) -> Result<BTreeSet<String>, ArchonError> {
+    let blueprint = recover::blueprint(ctx, run).await?;
+    let removed = plan::removed(&blueprint);
+    assert!(
+        removed.iter().all(|id| blueprint.spec.stage(id).is_some()),
+        "only stages of the run's pipeline are removed"
+    );
+    Ok(removed)
+}
+
 /// After delivery, turn each `Now` adoption whose every live retune Aether
 /// refused for good (the old choice kept, nothing owed) to the next attempt,
 /// and say so in the item's history. A retune still owed is retried, so stays.
@@ -122,14 +136,13 @@ pub(crate) async fn confirm_adoption(
         return Ok(());
     }
     let mut store = ctx.store.lock().await;
-    let owing = owed::owed(&store)?;
     let mut took = BTreeSet::new();
     for retune in &steered.retuned {
         let stage = store.stage_run(&retune.stage)?;
         assert_eq!(stage.stage_id, retune.key, "a retune of its own key");
         let now = stage.current_choice();
         let adopted = (&now.model, now.effort) == (&retune.choice.model, retune.choice.effort);
-        if adopted || owing.contains(&retune.stage) {
+        if adopted || owed::owes_choice(&store, &retune.stage, &retune.choice)? {
             took.insert(retune.key.clone());
         }
     }
@@ -231,14 +244,22 @@ pub(crate) async fn resizable_run(
 }
 
 /// Say in the history of `run`'s item that an update sized its later stages
-/// again; stored with the item, before [`rebuild_resized`].
+/// again, each key it changed from `before` to `after` applying from its next
+/// attempt; stored with the item, before [`rebuild_resized`].
 pub(crate) fn record_resized(
     store: &mut Store,
     run: &PipelineRun,
     by: SteeredBy,
+    (before, after): (&ModelPlan, &ModelPlan),
 ) -> Result<(), ArchonError> {
     assert!(!run.state.is_terminal(), "only a live run is sized again");
-    let (at, what, note) = (archon_core::now(), crate::sizing::RESIZED.to_owned(), None);
+    let adoption = plan::adoptions(before, after, &[]);
+    assert!(adoption.iter().all(|a| a.adoption == Adoption::NextAttempt));
+    let what = std::iter::once(crate::sizing::RESIZED.to_owned())
+        .chain(adoption.iter().map(PlanAdoption::text))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let (at, note) = (archon_core::now(), None);
     let record = SteerRecord { at, by, what, note };
     audit::record(store, &run.item, Some(&run.id), record)
 }

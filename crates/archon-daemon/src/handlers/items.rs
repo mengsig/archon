@@ -900,14 +900,8 @@ async fn store_update(
     id: &QueueItemId,
     update: Update<'_>,
 ) -> Result<(QueueItem, Option<executor::FollowUp>), ArchonError> {
-    let sized = ctx
-        .store
-        .lock()
-        .await
-        .item(id)?
-        .model_plan
-        .sizing()
-        .is_some();
+    let before = ctx.store.lock().await.item(id)?.model_plan;
+    let sized = before.sizing().is_some();
     let live = match update.resizing.filter(|_| sized) {
         Some(_) => executor::steer::resizable_run(ctx, table, id).await?,
         None => None,
@@ -919,7 +913,8 @@ async fn store_update(
         assert!(!resized || sized, "only a sized plan is sized again");
         let live = live.as_ref().filter(|_| resized);
         if let Some(run) = live {
-            executor::steer::record_resized(&mut store, run, by)?;
+            let plans = (before.plan(), item.model_plan.plan());
+            executor::steer::record_resized(&mut store, run, by, plans)?;
         }
         (item, resized)
     };

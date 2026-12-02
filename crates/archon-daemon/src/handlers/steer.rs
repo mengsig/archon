@@ -7,9 +7,11 @@ use archon_core::catalog::StageKind;
 use archon_core::cost::format_usd;
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
-use archon_core::model::ModelReasons;
+use std::collections::BTreeSet;
+
+use archon_core::model::{ModelPlan, ModelPlanDraft, ModelReasons, REVIEWERS_KEY_SUFFIX};
 use archon_core::plan_origin::PlannedPlan;
-use archon_core::protocol::{ItemPatch, PlanAdoption, Reply};
+use archon_core::protocol::{Adoption, ItemPatch, PlanAdoption, Reply};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::steer::{RunEdit, Steer, SteerRecord, SteeredBy};
 use archon_pipeline::PipelineSpec;
@@ -44,10 +46,14 @@ pub(super) async fn steer(
         autonomy: Some(knobs),
         ..ItemPatch::default()
     };
-    if steer == Steer::default() {
-        return items::update(ctx, id, patch, by.into()).await;
-    }
     let item = ctx.store.lock().await.item(id)?;
+    if steer == Steer::default() {
+        let reply = items::update(ctx, id, patch, by.into()).await?;
+        if !matches!(item.state, QueueState::Running { .. }) {
+            return Ok(reply);
+        }
+        return Ok(resized_reply(item.model_plan.plan(), reply));
+    }
     revise::prepare(ctx, &item, &knobs, Ceiling::Enforced).await?;
     // With sizing off, the steer is delivered before the update is stored, as in 1.6.3.
     if ctx.config.models.effort_sizing() && matches!(item.state, QueueState::Running { .. }) {
@@ -114,7 +120,7 @@ async fn steer_running_then_update(
     let Some((steered, revised)) = steer_and_update(ctx, &asked, id, patch).await? else {
         return Ok(None);
     };
-    let adoption = after_update(steered.clone(), &revised);
+    let adoption = after_update(item.model_plan.plan(), steered.clone(), &revised);
     let steered = items::item_reply(ctx, steered.item, steer.budget_usd.is_some()).await;
     Ok(Some(with_adoption(
         budgets_off_of(steered, revised),
@@ -122,26 +128,50 @@ async fn steer_running_then_update(
     )))
 }
 
-/// The steer's adoption, with each key the update after it changed again
-/// (a resize of the stages not yet started) applying from the next attempt.
-fn after_update(steered: Steered, reply: &Reply) -> Vec<PlanAdoption> {
-    let updated = match reply {
-        Reply::Item(item) | Reply::ItemBudgetsOff(item) => item,
-        Reply::ItemSteered { item, .. } | Reply::EnqueueAdvised { item, .. } => &**item,
-        _ => return steered.adoption,
+/// When each key the whole request changed from `original` takes effect: now
+/// where the steer's live retune took and the update after it left the key
+/// as the steer set it, else from the next attempt. A key changed back is none.
+fn after_update(original: &ModelPlan, steered: Steered, reply: &Reply) -> Vec<PlanAdoption> {
+    let Some(updated) = replied_item(reply) else {
+        return steered.adoption;
     };
     assert_eq!(
         updated.id, steered.item.id,
         "the update of the steered item"
     );
-    let mut adoption = steered.adoption;
-    let (before, after) = (steered.item.model_plan.plan(), updated.model_plan.plan());
-    for later in live::adoptions(before, after, &[]) {
-        if !adoption.iter().any(|a| a.key == later.key) {
-            adoption.push(later);
+    let (between, after) = (steered.item.model_plan.plan(), updated.model_plan.plan());
+    let mut adoption = live::adoptions(original, after, &[]);
+    for key in adoption.iter_mut() {
+        let took = steered
+            .adoption
+            .iter()
+            .any(|a| a.key == key.key && a.adoption == Adoption::Now);
+        if took && between.choices_for(&key.key) == after.choices_for(&key.key) {
+            key.adoption = Adoption::Now;
         }
     }
+    assert!(adoption.len() <= original.0.len() + after.0.len());
     adoption
+}
+
+/// The item an item reply carries.
+fn replied_item(reply: &Reply) -> Option<&QueueItem> {
+    match reply {
+        Reply::Item(item) | Reply::ItemBudgetsOff(item) => Some(item),
+        Reply::ItemSteered { item, .. } | Reply::EnqueueAdvised { item, .. } => Some(&**item),
+        _ => None,
+    }
+}
+
+/// `reply` to an update of a running item that steered nothing, saying that
+/// each key it changed from `original` (a resize) applies from the next attempt.
+fn resized_reply(original: &ModelPlan, reply: Reply) -> Reply {
+    let Some(updated) = replied_item(&reply) else {
+        return reply;
+    };
+    let adoption = live::adoptions(original, updated.model_plan.plan(), &[]);
+    assert!(adoption.iter().all(|a| a.adoption == Adoption::NextAttempt));
+    with_adoption(reply, adoption)
 }
 
 /// `reply`, an item's, saying when each plan key a steer of its live run
@@ -292,8 +322,10 @@ pub(super) async fn update(
     let QueueState::Running { run } = &item.state else {
         return items::update(ctx, id, patch, by.into()).await;
     };
+    let original = item.model_plan.plan().clone();
     if !steers {
-        return items::update(ctx, id, patch, by.into()).await;
+        let reply = items::update(ctx, id, patch, by.into()).await?;
+        return Ok(resized_reply(&original, reply));
     }
     if let Some(knobs) = &patch.autonomy {
         revise::prepare(ctx, &item, knobs, Ceiling::Enforced).await?;
@@ -326,13 +358,13 @@ pub(super) async fn update(
         // As 1.6.3: the note is delivered before the rest of the patch is stored.
         let steered = live::steer_run(ctx, &asked, id).await?.ok_or_else(ended)?;
         let reply = items::update(ctx, id, patch, by.into()).await?;
-        let adoption = after_update(steered, &reply);
+        let adoption = after_update(&original, steered, &reply);
         return Ok(with_adoption(reply, adoption));
     }
     // Boxed: the handlers' dispatch future holds this one inline.
     let both = Box::pin(steer_and_update(ctx, &asked, id, patch)).await?;
     let (steered, reply) = both.ok_or_else(ended)?;
-    let adoption = after_update(steered, &reply);
+    let adoption = after_update(&original, steered, &reply);
     Ok(with_adoption(reply, adoption))
 }
 
@@ -354,6 +386,7 @@ async fn running_plan(
         (run, item)
     };
     let spec = frozen::thaw(ctx, &run.id, &run.pipeline).await?;
+    refuse_removed_reviewers(&plan, &live::removed_stages(ctx, &run).await?)?;
     let reasons = patch.model_reasons.take();
     let route = crate::knobs::ItemRoute::new(&item);
     let asked = (plan, reasons.as_ref());
@@ -366,6 +399,27 @@ async fn running_plan(
     items::check_reasons(&spec, reasons.as_ref())?;
     assert!(plan.0.len() >= spec.file.stages.len(), "a choice per stage");
     Ok(Some((plan, reasons)))
+}
+
+/// Refuse a `<stage>.review` key of `plan` whose stage a steer removed from
+/// the run: that stage never runs, so it delegates no reviewers.
+fn refuse_removed_reviewers(
+    plan: &ModelPlanDraft,
+    removed: &BTreeSet<String>,
+) -> Result<(), ArchonError> {
+    for key in plan.0.keys() {
+        let Some(stage) = key.strip_suffix(REVIEWERS_KEY_SUFFIX) else {
+            continue;
+        };
+        assert!(!stage.is_empty(), "a reviewers key names its stage");
+        if removed.contains(stage) {
+            return Err(ArchonError::Invalid(format!(
+                "model_plan {key:?}: a steer removed stage {stage:?} from the run, so it \
+                 delegates no reviewers; drop {key:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Steer an item with no live run. `None` when it is running after all.

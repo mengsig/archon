@@ -113,13 +113,9 @@ fn delegates_otherwise(
         return Ok(false);
     };
     assert!(created.resume.is_none(), "the spawn that created the agent");
-    let (was, now) = (
-        &created.request.delegation_policy,
-        &issuing.request.delegation_policy,
-    );
-    let workers = was.is_some() && was != now;
-    let reviewers =
-        created.issued_reviewers.is_some() && created.issued_reviewers != issuing.issued_reviewers;
+    // A policy added where there was none counts: the kept agent runs unbounded.
+    let workers = created.request.delegation_policy != issuing.request.delegation_policy;
+    let reviewers = created.issued_reviewers != issuing.issued_reviewers;
     Ok(workers || reviewers)
 }
 

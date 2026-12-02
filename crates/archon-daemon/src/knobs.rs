@@ -726,9 +726,9 @@ pub(crate) fn resolve_tiers(
     let stages = draft.0.len();
     let mut plan = draft.resolve(
         |key| tiers.unnamed_effort(spec, key),
-        |key, tier, provider| {
+        |key, slot, tier, provider| {
             let resolved = tiers.resolve((tier, spec.tier_floor(key, tier)), provider);
-            resolved.map_err(|error| in_reviewer_slot(key, None, error))
+            resolved.map_err(|error| in_reviewer_slot(key, slot, error))
         },
     )?;
     if tiers.catalog.not_ready_reason().is_none() {
@@ -745,7 +745,7 @@ pub(crate) fn resolve_tiers(
                     false => tiers
                         .catalog
                         .check(&choice.model)
-                        .map_err(|error| in_reviewer_slot(key, Some(slot), error))?,
+                        .map_err(|error| in_reviewer_slot(key, slot, error))?,
                 };
             }
         }
@@ -756,15 +756,11 @@ pub(crate) fn resolve_tiers(
 
 /// `error` resolving plan key `key`, naming the reviewer plan key and slot
 /// when `key` is one, so the refusal says which reviewer it was.
-fn in_reviewer_slot(key: &str, slot: Option<usize>, error: ArchonError) -> ArchonError {
+fn in_reviewer_slot(key: &str, slot: usize, error: ArchonError) -> ArchonError {
     if !key.ends_with(REVIEWERS_KEY_SUFFIX) {
         return error;
     }
-    let detail = match slot {
-        Some(slot) => format!("in model_plan {key:?}, reviewer {}", slot + 1),
-        None => format!("in model_plan {key:?}"),
-    };
-    error.with_detail(&detail)
+    error.with_detail(&format!("in model_plan {key:?}, reviewer {}", slot + 1))
 }
 
 /// Each key of `plan` whose top effort is above its stage default has a

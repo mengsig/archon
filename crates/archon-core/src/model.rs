@@ -340,13 +340,15 @@ impl From<ModelPlan> for ModelPlanDraft {
 
 impl ModelPlanDraft {
     /// The plan with each missing effort set to `default_for(key)` and each
-    /// tier resolved by `tier_model(key, tier, provider)`; `None` from
-    /// `default_for` names a key the caller already found to be no stage.
+    /// tier resolved by `tier_model(key, slot, tier, provider)`, `slot` the
+    /// choice's 0-based place under its key; `None` from `default_for` names a
+    /// key the caller already found to be no stage.
     pub fn resolve(
         self,
         default_for: impl Fn(&str) -> Option<Effort>,
         mut tier_model: impl FnMut(
             &str,
+            usize,
             Tier,
             Option<&str>,
         ) -> Result<(ModelRef, TierChoice), ArchonError>,
@@ -354,7 +356,7 @@ impl ModelPlanDraft {
         let mut plan = ModelPlan::default();
         for (stage, drafts) in self.0 {
             let mut choices = Vec::with_capacity(drafts.len());
-            for draft in drafts {
+            for (slot, draft) in drafts.into_iter().enumerate() {
                 let (pick, effort) = draft.pick(&stage)?;
                 let effort = effort
                     .or_else(|| default_for(&stage))
@@ -362,7 +364,7 @@ impl ModelPlanDraft {
                 choices.push(match pick {
                     Pick::Model(model) => ModelChoice::pinned(model, effort),
                     Pick::Tier(tier, provider) => {
-                        let (model, tier) = tier_model(&stage, tier, provider.as_deref())?;
+                        let (model, tier) = tier_model(&stage, slot, tier, provider.as_deref())?;
                         ModelChoice {
                             model,
                             effort,
@@ -529,7 +531,7 @@ mod tests {
         let plan = draft
             .resolve(
                 |_| Some(Effort::Low),
-                |_, tier, provider| {
+                |_, _, tier, provider| {
                     asked.push((tier, provider.map(str::to_owned)));
                     let tier = TierChoice {
                         requested: tier,
@@ -563,7 +565,7 @@ mod tests {
             serde_json::json!({"s": [{"model": "a/one", "provider": "a"}]}),
         ] {
             let draft: ModelPlanDraft = serde_json::from_value(bad).unwrap();
-            let refused = draft.resolve(|_| None, |_, _, _| unreachable!());
+            let refused = draft.resolve(|_| None, |_, _, _, _| unreachable!());
             assert!(refused.is_err());
         }
     }

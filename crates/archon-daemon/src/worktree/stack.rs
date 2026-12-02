@@ -234,7 +234,7 @@ pub(crate) fn advance(
 }
 
 /// The canonical worktree of `repo` with `reference` checked out, if one has.
-fn checked_out(repo: &Path, reference: &str) -> Result<Option<PathBuf>, ArchonError> {
+pub(crate) fn checked_out(repo: &Path, reference: &str) -> Result<Option<PathBuf>, ArchonError> {
     assert!(reference.starts_with("refs/heads/"), "a branch");
     let listed = DaemonGit::sealed_in(repo)
         .args(["worktree", "list", "--porcelain", "-z"])
@@ -424,12 +424,12 @@ pub(crate) const EVIDENCE_REFS: &str = "refs/archon/evidence/";
 
 /// Push `commit` to `target`, a new ref under [`EVIDENCE_REFS`] that only
 /// Archon writes and names by the commit it holds: never forced, and what
-/// `url` already has is a success.
+/// `url` already has is a success. Through a [`Pinned`] remote when `pin`.
 pub(crate) fn push_evidence(
     shadow: &Shadow,
     url: &str,
-    commit: &str,
-    target: &str,
+    (commit, target): (&str, &str),
+    pin: bool,
     token: Option<&Token>,
 ) -> Result<Ran, ArchonError> {
     assert!(is_commit_id(commit), "an evidence commit is pushed");
@@ -445,7 +445,7 @@ pub(crate) fn push_evidence(
         shadow,
         url,
         &format!("{commit}:{target}"),
-        (None, false),
+        (None, pin),
         token,
     )
 }

@@ -48,6 +48,9 @@ pub(crate) struct Outcome<'a> {
     pub evidence: &'a shown::Evidence,
     /// Where its screenshot files are read from, if anywhere.
     pub source: Option<Source<'a>>,
+    /// Push the screenshots only where git sends `origin` before any
+    /// `pushInsteadOf`, as a rerouted delivery's checked push goes.
+    pub pinned: bool,
 }
 
 /// What `gh pr view` shows of a pull request's labels and body.
@@ -154,7 +157,14 @@ async fn write_sections(
 ) -> (Result<(), String>, usize, Option<String>) {
     let outcome = sections.labelling.outcome;
     assert!(!outcome.by.is_empty(), "someone wrote the change");
-    let hosted = evidence::host(ctx, repo, outcome.source, url, outcome.evidence).await;
+    let hosted = evidence::host(
+        ctx,
+        repo,
+        (outcome.source, outcome.pinned),
+        url,
+        outcome.evidence,
+    )
+    .await;
     let unattached = hosted.values().filter(|link| link.is_err()).count();
     let (text, full) = composed(body, &sections, &hosted);
     let written = write_body(&ctx.config.github.binary, repo, url, &text).await;
@@ -265,9 +275,8 @@ pub(super) async fn shows(
     let labelled = highest_label(&shown.labels).is_some_and(|shown| shown >= level);
     let heading = format!("## Risk: {level}");
     let meant = format!("The change was meant for {merged},");
-    let noted = archon_pipeline::layout::risk_section(&shown.body).is_some_and(|section| {
-        section.lines().any(|line| line.trim() == heading) && section.contains(&meant)
-    });
+    let noted = archon_pipeline::layout::risk_section(&shown.body)
+        .is_some_and(|section| written(section, &heading, &meant));
     if labelled && noted {
         return Ok(());
     }
@@ -275,6 +284,26 @@ pub(super) async fn shows(
         "{url} does not show the `{}` label and the risk section naming {merged} yet",
         level.label()
     )))
+}
+
+/// Whether Archon's risk `section` opens with `heading` and says `meant`
+/// outside any fenced block, where a quoted old section could stand.
+fn written(section: &str, heading: &str, meant: &str) -> bool {
+    assert!(heading.starts_with("## Risk: "), "a risk heading");
+    assert!(!meant.is_empty(), "a sentence to find");
+    let mut lines = section.lines().map(str::trim).skip(1);
+    if lines.find(|line| !line.is_empty()) != Some(heading) {
+        return false;
+    }
+    let mut fenced = false;
+    for line in lines {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+        } else if !fenced && line.contains(meant) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn view(binary: &Path, repo: &Repo, url: &str) -> Result<Shown, String> {
@@ -410,6 +439,29 @@ mod tests {
 
     fn named(names: &[&str]) -> Vec<Named> {
         names.iter().map(|n| Named { name: (*n).into() }).collect()
+    }
+
+    #[test]
+    fn a_rerouted_section_counts_only_as_written_not_as_quoted() {
+        let (heading, meant) = (
+            "## Risk: high",
+            "The change was meant for https://x/pull/100,",
+        );
+        let fresh =
+            format!("<!-- archon-risk -->\n{heading}\n\nWhy. {meant} so.\n<!-- /archon-risk -->");
+        assert!(written(&fresh, heading, meant));
+        let quoted = format!(
+            "<!-- archon-risk -->\n## Risk: low\n\n```\n{heading}\n{meant}\n```\n<!-- /archon-risk -->"
+        );
+        assert!(
+            !written(&quoted, heading, meant),
+            "an older section quoting it"
+        );
+        let fenced =
+            format!("<!-- archon-risk -->\n{heading}\n```\n{meant}\n```\n<!-- /archon-risk -->");
+        assert!(!written(&fenced, heading, meant), "only inside a fence");
+        let other = "The change was meant for https://x/pull/1000,";
+        assert!(!written(&fresh.replace(meant, other), heading, meant));
     }
 
     #[test]

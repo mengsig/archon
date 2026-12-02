@@ -272,35 +272,66 @@ async fn adopt_reroute(
     claimed: &Claimed,
     outcome: &ShipOutcome,
 ) -> Result<(), ArchonError> {
-    let (
-        Some(onto),
-        ShipOutcome::Shipped {
-            updated: false,
-            pr_url: Some(url),
-            commit,
-            ..
-        },
-    ) = (claimed.onto.as_deref(), outcome)
+    let Some(onto) = claimed.onto.as_deref() else {
+        return Ok(());
+    };
+    adopt(ctx, &claimed.run, (onto, claimed.repo.as_ref()), outcome).await
+}
+
+/// [`adopt_reroute`] for `run` as a restart finds it, its delivery recorded.
+pub(in crate::executor) async fn adopt_recorded(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+) -> Result<(), ArchonError> {
+    let (outcome, item, repo) = {
+        let store = ctx.store.lock().await;
+        let Some(raw) = store.kv_get(&ship_key(&run.id))? else {
+            return Ok(());
+        };
+        let outcome: ShipOutcome = serde_json::from_str(&raw)
+            .map_err(|e| ArchonError::Corrupt(format!("kv {}: {e}", ship_key(&run.id))))?;
+        (outcome, store.item(&run.item)?, repo_of(&store, run)?)
+    };
+    assert_eq!(item.id, run.item, "the run's own item");
+    let Some(onto) = item.onto.as_deref() else {
+        return Ok(());
+    };
+    adopt(ctx, run, (onto, repo.as_ref()), &outcome).await
+}
+
+/// Move `run`'s branch to a rerouted delivery's merge, then drop `onto`.
+async fn adopt(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    (onto, repo): (&OntoPullRequest, Option<&Repo>),
+    outcome: &ShipOutcome,
+) -> Result<(), ArchonError> {
+    let ShipOutcome::Shipped {
+        updated: false,
+        pr_url: Some(url),
+        commit,
+        ..
+    } = outcome
     else {
         return Ok(());
     };
     assert_ne!(*url, onto.pr.url(), "a pull request of its own");
-    let repo = claimed.repo.as_ref().ok_or_else(|| {
+    let repo = repo.ok_or_else(|| {
         ArchonError::Corrupt(format!(
             "run {} delivered {url} but its repository is no longer registered",
-            claimed.run.id
+            run.id
         ))
     })?;
     let (data_dir, path) = (ctx.paths.data_dir.clone(), repo.path.clone());
     let worktrees = ctx.paths.worktrees.clone();
-    let (branch, commit) = (claimed.run.branch.clone(), commit.clone());
+    let (branch, commit) = (run.branch.clone(), commit.clone());
     tokio::task::spawn_blocking(move || {
         advance_to_delivered(&data_dir, &path, &worktrees, (&branch, &commit))
     })
     .await
     .map_err(|e| ArchonError::io("the run branch update", std::io::Error::other(e)))??;
     let mut store = ctx.store.lock().await;
-    forget_onto(&mut store, &claimed.run.item, onto)
+    forget_onto(&mut store, &run.item, onto)
 }
 
 /// Move the local run `branch`, and its worktree under `worktrees`, to the
@@ -323,7 +354,42 @@ fn advance_to_delivered(
         )));
     }
     let shadow = crate::worktree::shadow::Shadow::of(data_dir, repo)?;
-    stack::advance(&shadow, repo, worktrees, branch, &local, commit)
+    match stack::advance(&shadow, repo, worktrees, branch, &local, commit) {
+        Ok(()) => Ok(()),
+        Err(ArchonError::Invalid(why)) => finish_advance(repo, (branch, &local, commit), why),
+        Err(error) => Err(error),
+    }
+}
+
+/// Finish an advance of `branch` from `local` to `commit` a crash cut short
+/// after its worktree took `commit`'s files; `Err(why)` for any other state.
+fn finish_advance(
+    repo: &Path,
+    (branch, local, commit): (&str, &str, &str),
+    why: String,
+) -> Result<(), ArchonError> {
+    use crate::worktree::daemon_git::DaemonGit;
+    let reference = format!("refs/heads/{branch}");
+    let Some(tree) = crate::worktree::stack::checked_out(repo, &reference)? else {
+        return Err(ArchonError::Invalid(why));
+    };
+    assert!(tree.is_absolute(), "git lists absolute worktree paths");
+    // Index and files both at `commit`: only the branch has yet to move.
+    let at_commit = DaemonGit::sealed_in(&tree)
+        .args(["diff-index", "--quiet", commit, "--"])
+        .output()?;
+    if !at_commit.status.success() {
+        return Err(ArchonError::Invalid(why));
+    }
+    let update = [
+        "update-ref",
+        "-m",
+        "archon: reroute",
+        &reference,
+        commit,
+        local,
+    ];
+    DaemonGit::sealed_in(repo).args(update).text().map(drop)
 }
 
 /// Drop `onto` from `item`, which delivered a pull request of its own after
@@ -567,6 +633,7 @@ async fn label_rerouted(
     let merged = rerouted.onto.pr.url();
     assert_ne!(url, merged, "a pull request of its own");
     let before = risk::level_of(binary, repo, &merged).await?;
+    labelling.outcome.pinned = true;
     labelling.assessment = labelling.assessment.rerouted(&merged, before);
     let level = labelling.assessment.level;
     let report = risk::label(ctx, repo, Some(&claimed.run.item), url, labelling).await?;
@@ -671,6 +738,7 @@ fn labelling<'a>(
                 workspace: &claimed.run.workspace,
                 item: &claimed.run.item,
             }),
+            pinned: false,
         },
     }
 }
@@ -899,11 +967,32 @@ async fn deliver_pr(
         Ok(pr) => pr,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    if let Some(refusal) = bound.and_then(|onto| outside(onto, &pr.url)) {
+        return Ok(Err(refusal));
+    }
     match initiative_ship::record(ctx, run, &pr.url).await {
         Ok(()) => Ok(Ok(pr)),
         Err(ArchonError::Invalid(why)) => Ok(Err(why)),
         Err(error) => Err(error),
     }
+}
+
+/// Why the pull request at `url` is not taken for a change rerouted from
+/// `onto`: `gh` found or opened it in another repository than `onto`'s.
+fn outside(onto: &OntoPullRequest, url: &str) -> Option<String> {
+    assert!(!onto.pr.repository.is_empty(), "frozen at enqueue");
+    let prefix = format!("https://github.com/{}/pull/", onto.pr.repository);
+    let ours = url.len() > prefix.len() && url[..prefix.len()].eq_ignore_ascii_case(&prefix);
+    (!ours).then(|| {
+        format!(
+            "BLOCKED: `gh` gave {url} for this change, which is not in {}, the repository {} \
+             merged in; it was neither labelled nor recorded. Point `gh repo set-default` at {} \
+             and retry the item",
+            onto.pr.repository,
+            onto.pr.url(),
+            onto.pr.repository
+        )
+    })
 }
 
 /// Whether the run's ship mode pushes and opens a pull request (`pr`) or
@@ -994,7 +1083,11 @@ fn persist(
             .and_then(|d| d.as_object().cloned())
             .unwrap_or_default();
         match pr_url {
-            Some(url) => data.insert("pr_url".into(), url.clone().into()),
+            Some(url) => {
+                // What was pushed: a reroute delivers a merge of the checked commit.
+                data.insert("commit".into(), commit.clone().into());
+                data.insert("pr_url".into(), url.clone().into())
+            }
             None => data.insert(LOCAL_COMMIT_KEY.into(), commit.clone().into()),
         };
         stage.structured = Some(data.into());

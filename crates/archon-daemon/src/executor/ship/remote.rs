@@ -123,13 +123,14 @@ fn push_target(repo: &Path, token: Option<&Token>) -> Result<Result<String, Stri
 
 /// Push `commit`, the screenshots of a delivery, to `target` under
 /// [`stack::EVIDENCE_REFS`] on `repo`'s `origin`, as [`push`] would; the
-/// destination URL, or an inner `Err` saying why it was not taken.
+/// destination URL, or an inner `Err` saying why it was not taken. A
+/// `pinned` push goes only where [`stack::pinned_url`] says.
 pub(super) async fn push_evidence(
     binary: &Path,
     data_dir: &Path,
     repo: &Repo,
-    commit: &str,
-    target: &str,
+    (commit, target): (&str, &str),
+    pinned: bool,
 ) -> Result<Result<String, String>, ArchonError> {
     assert!(stack::is_commit_id(commit), "an evidence commit");
     assert!(target.starts_with(stack::EVIDENCE_REFS), "an evidence ref");
@@ -146,7 +147,8 @@ pub(super) async fn push_evidence(
             Err(refusal) => return Ok(Err(refusal)),
         };
         let shadow = Shadow::of(&data_dir, &path)?;
-        let ran = stack::push_evidence(&shadow, &url, &commit, &target, token.as_ref())?;
+        let to = (commit.as_str(), target.as_str());
+        let ran = stack::push_evidence(&shadow, &url, to, pinned, token.as_ref())?;
         let said = format!(
             "{} {}",
             ran.stderr_text(),

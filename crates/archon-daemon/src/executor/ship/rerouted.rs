@@ -218,6 +218,10 @@ impl Merging<'_> {
         let Some(landing) = landed::find(self.shadow, self.repo, dep, at)? else {
             return Ok(Err(self.unproven()));
         };
+        // A landing stands in for the frozen head only where the change met the base.
+        if self.met_base_beyond(checked, at)? {
+            return Ok(Err(self.mixed()));
+        }
         assert!(
             stack::contains(self.repo, landing.commit(), at)?,
             "the landing is a commit of the base"
@@ -225,8 +229,17 @@ impl Merging<'_> {
         let over = (dep, &[][..], &landing);
         let landed = match landed::merge(self.shadow, self.repo, self.branch, over, self.identity)?
         {
-            Merge::Contained => checked.to_owned(),
-            Merge::Merged { to, .. } => to,
+            Merge::Merged { from, to } if from == checked => to,
+            Merge::Contained if stack::sha(self.repo, self.branch)? == checked => {
+                checked.to_owned()
+            }
+            // The branch moved off the checked commit meanwhile.
+            Merge::Merged { .. } | Merge::Contained => {
+                return Err(ArchonError::Unavailable(format!(
+                    "`{}` moved off the checked commit {checked} while it was merged",
+                    self.branch
+                )));
+            }
             Merge::Conflict(files) => return Ok(Err(self.conflict(&files))),
         };
         self.plain(&landed, at)
@@ -257,8 +270,8 @@ impl Merging<'_> {
     }
 
     /// The merges of `checked` earlier tries pushed to `origin`'s branch,
-    /// kept only when their tip has exactly the tree [`Self::fresh`] makes
-    /// over the newest base commit they merged. `None` when there are none.
+    /// kept only when every one is exactly the merge a try makes over the
+    /// base commit it names. `None` when there are none such.
     fn pushed_merge(&self, checked: &str) -> Result<Option<String>, ArchonError> {
         let Some(url) = stack::origin_url(self.repo)? else {
             return Ok(None);
@@ -270,46 +283,101 @@ impl Merging<'_> {
             return Ok(None);
         }
         stack::fetch(self.shadow, self.repo, self.branch, &head)?;
-        let Some(newest) = self.merged_base(&head, checked)? else {
+        let Some(links) = self.links(&head, checked)? else {
             return Ok(None);
         };
-        let same = match self.fresh(checked, &newest)? {
-            Ok(fresh) => stack::tree_of(self.repo, &fresh)? == stack::tree_of(self.repo, &head)?,
-            Err(_) => false,
-        };
-        Ok(same.then_some(head))
+        let mut below = checked.to_owned();
+        for (link, second) in &links {
+            // Each try merged what it had over the base as it then stood.
+            let made = match below == checked {
+                true => self.fresh(checked, second)?,
+                false => self.plain(&below, second)?,
+            };
+            let same = match made {
+                Ok(made) => stack::tree_of(self.repo, &made)? == stack::tree_of(self.repo, link)?,
+                Err(_) => false,
+            };
+            if !same {
+                return Ok(None);
+            }
+            below = link.clone();
+        }
+        assert_eq!(below, head, "every link up to the tip is verified");
+        Ok(Some(head))
     }
 
-    /// The newest base commit a chain of merges from `checked` up to `tip`
-    /// merged: every link a two-parent merge, its first parent the link
-    /// below, its second a commit the tip's own second parent holds, which
-    /// the base holds. `None` for any other history.
-    fn merged_base(&self, tip: &str, checked: &str) -> Result<Option<String>, ArchonError> {
-        let mut seconds = Vec::new();
+    /// The merges from `checked` up to `tip`, oldest first, with the base
+    /// commit each merged: every one a two-parent merge whose first parent is
+    /// the one below, each base commit holding the one before and held by
+    /// the base. `None` for any other history.
+    fn links(
+        &self,
+        tip: &str,
+        checked: &str,
+    ) -> Result<Option<Vec<(String, String)>>, ArchonError> {
+        let mut links = Vec::new();
         let mut at = tip.to_owned();
         while at != checked {
-            if seconds.len() == MAX_PUSHED_MERGES {
+            if links.len() == MAX_PUSHED_MERGES {
                 return Ok(None);
             }
             let parents = parents_of(self.repo, &at)?;
             let [first, second] = parents.as_slice() else {
                 return Ok(None);
             };
-            seconds.push(second.clone());
+            links.push((at.clone(), second.clone()));
             at = first.clone();
         }
-        let Some(newest) = seconds.first().cloned() else {
+        links.reverse();
+        let Some((_, newest)) = links.last() else {
             return Ok(None);
         };
-        if !stack::contains(self.repo, &newest, self.base.1)? {
+        if !stack::contains(self.repo, newest, self.base.1)? {
             return Ok(None);
         }
-        for second in &seconds {
-            if !stack::contains(self.repo, second, &newest)? {
+        for pair in links.windows(2) {
+            if !stack::contains(self.repo, &pair[0].1, &pair[1].1)? {
                 return Ok(None);
             }
         }
-        Ok(Some(newest))
+        Ok(Some(links))
+    }
+
+    /// Whether `checked` shares a commit with the base `at` that the frozen
+    /// head does not hold: the change merged the base past where it forked.
+    fn met_base_beyond(&self, checked: &str, at: &str) -> Result<bool, ArchonError> {
+        let ran = DaemonGit::sealed_in(self.repo)
+            .args(["merge-base", "--all", checked, at])
+            .output()?;
+        // `merge-base` exits 1 exactly when the commits share no history.
+        if ran.status.code() == Some(1) {
+            return Ok(false);
+        }
+        if !ran.status.success() {
+            return Err(ran.failure());
+        }
+        let listed = String::from_utf8_lossy(&ran.stdout).into_owned();
+        for common in listed.split_whitespace() {
+            assert!(stack::is_commit_id(common), "merge-base names commits");
+            if !stack::contains(self.repo, common, &self.onto.head_sha)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Why the change is not merged: it merged base commits newer than the
+    /// frozen head, which a squash or rebase of that head cannot stand in for.
+    fn mixed(&self) -> String {
+        let (onto, base) = (self.onto, self.base.0);
+        format!(
+            "BLOCKED: {} merged into `{base}` as a squash or rebase before this change shipped, \
+             but the change had merged commits of `{base}` newer than its head {}, so Archon \
+             cannot tell what of them the landing replaced; nothing was pushed. Queue the work \
+             again without `onto` (a retry stops here again)",
+            onto.pr.url(),
+            onto.head_sha
+        )
     }
 
     /// Why the change is not merged: the base holds neither the frozen head

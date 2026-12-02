@@ -583,6 +583,9 @@ pub(super) async fn driver_of(
     team::replay_merges(&store, &run.id, &mut driver)?;
     if driver.ships_by_daemon() {
         ship::replay(&store, &run.id, &mut driver)?;
+        drop(store);
+        // A crash may have come between persisting a reroute and adopting it.
+        ship::adopt_recorded(ctx, run).await?;
     }
     Ok(driver)
 }

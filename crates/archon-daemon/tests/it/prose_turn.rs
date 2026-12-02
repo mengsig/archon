@@ -26,6 +26,11 @@ async fn parks(h: &Harness, stage: &StageRun, seq: u64) {
         run: None,
         kind: EventKind::AgentWaiting { idle: true },
     };
+    let label = event.kind.label();
+    assert!(
+        pump::FLEET_EVENT_TYPES.contains(&label),
+        "the fleet stream subscribes to {label}"
+    );
     pump::handle_fleet_event(&h.ctx, &event)
         .await
         .expect("the event is handled");

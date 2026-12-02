@@ -238,9 +238,11 @@ pub fn agent_is_stopped(agent: &Agent) -> bool {
 /// inspection or `running`.
 fn tree_pulse(root: &Agent, beneath: &[Agent]) -> TreePulse {
     let tree = || std::iter::once(root).chain(beneath);
+    // Known dead only when every engine of the tree is: an unreported one may run.
     let engine_alive = match tree().any(|a| a.engine_alive == Some(true)) {
         true => Some(true),
-        false => tree().find_map(|a| a.engine_alive),
+        false if tree().all(|a| a.engine_alive == Some(false)) => Some(false),
+        false => None,
     };
     let pulse = TreePulse {
         engine_alive,
@@ -1465,9 +1467,16 @@ mod tests {
         let mut child = held("agt_child", Some("agt_lead"), "running");
         child.last_event_at = Some(at(5));
         let pulse = tree_pulse(&lead, std::slice::from_ref(&child));
-        assert_eq!(pulse.engine_alive, Some(false));
+        assert_eq!(pulse.engine_alive, None, "a dead lead, an unreported child");
         assert_eq!(pulse.last_event_at, Some(at(5)));
         assert!(!pulse.held);
+
+        child.engine_alive = Some(false);
+        assert_eq!(
+            tree_pulse(&lead, std::slice::from_ref(&child)).engine_alive,
+            Some(false),
+            "every engine dead"
+        );
 
         child.engine_alive = Some(true);
         assert_eq!(

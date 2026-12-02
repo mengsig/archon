@@ -264,8 +264,8 @@ pub struct Descendant {
 /// What Aether reports of an agent tree's pulse, for the stage watchdog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TreePulse {
-    /// The lead agent's `engine_alive`, or `Some(true)` when any agent of
-    /// the tree reports a live engine; `None` from an Aether that lacks it.
+    /// `Some(true)` when any agent of the tree reports a live engine,
+    /// `Some(false)` when every one reports a dead one, else `None`.
     pub engine_alive: Option<bool>,
     /// The latest `last_event_at` over the tree; `None` when none reports one.
     pub last_event_at: Option<Timestamp>,

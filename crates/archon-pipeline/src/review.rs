@@ -888,7 +888,7 @@ fn unproven_wherever_listed(stated: [Option<&Value>; 3], upheld: &BTreeSet<Strin
     unproven
 }
 
-/// The probe a recorded finding's `description` carries, as [`probe_line`] wrote it;
+/// The probe a recorded finding's `description` carries, as `probe_line` wrote it;
 /// `None` when it carries none.
 pub fn recorded_probe(description: &str) -> Option<Value> {
     const MARK: &str = "probe: ";

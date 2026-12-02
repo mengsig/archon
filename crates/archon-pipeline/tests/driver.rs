@@ -240,6 +240,55 @@ fn majority_gate_fails_with_one_of_three_reviewers() {
     );
 }
 
+/// A pass whose result says its work is `unfinished` is no pass: the gate
+/// counts it apart and says why.
+#[test]
+fn an_unfinished_pass_never_counts_toward_a_gate() {
+    let mut sim = majority_sim();
+    sim.start();
+    sim.settle("build", 0, Agent::Done("built"));
+    sim.settle("review", 0, Agent::Pass);
+    sim.settle("review", 1, Agent::Fail("wrong"));
+    let unfinished = serde_json::json!({"verdict": "pass", "unfinished": true});
+    let actions = sim.settle("review", 2, Agent::Recorded("Half read.", unfinished));
+    let (stage, error) = failed(&actions);
+    assert_eq!(stage, "review");
+    let first = error.lines().next().unwrap();
+    assert!(
+        first.contains("1 of 3 passed: 1 unfinished, 1 failing verdict"),
+        "{first}"
+    );
+    assert!(first.contains("`\"unfinished\": true`"), "{first}");
+}
+
+/// A ship record beside `"unfinished": true` names a change that is not done:
+/// it never ships, whatever else the record holds. One repair turn may
+/// finish it; a second unfinished record fails the run, saying why.
+#[test]
+fn a_record_that_says_it_is_unfinished_never_ships() {
+    let mut sim = sim_reviewed("direct", ReviewLevel::None);
+    sim.start();
+    let unfinished =
+        || Agent::DoneStructured("Half done.", serde_json::json!({"unfinished": true}));
+    let repair = sim.settle("implement", 0, unfinished());
+    assert!(ship_plans(&repair).is_empty(), "nothing ships: {repair:#?}");
+    assert_eq!(spawned(&repair), slots(&[("implement", 2, 0)]));
+    let prompt = &spawn_plans(&repair)[0].prompt;
+    assert!(prompt.contains("`unfinished` is true"), "{prompt}");
+    assert!(prompt.contains("finish what is left"), "{prompt}");
+    assert!(!prompt.contains("change no code"), "{prompt}");
+    assert!(
+        prompt.contains("Half done."),
+        "the repair quotes the summary"
+    );
+
+    let done = sim.settle("implement", 0, unfinished());
+    assert!(ship_plans(&done).is_empty(), "nothing ships: {done:#?}");
+    let (stage, error) = failed(&done);
+    assert_eq!(stage, "implement");
+    assert!(error.contains("`unfinished` is true"), "{error}");
+}
+
 #[test]
 fn an_unreadable_verdict_fails_the_gate_quoting_what_it_said() {
     let mut sim = majority_sim();

@@ -23,9 +23,8 @@ pub(super) fn ended_early(summary: &str, structured: Option<&serde_json::Value>)
     let Some(serde_json::Value::Object(result)) = structured else {
         return true;
     };
-    let unfinished = result.get("unfinished") == Some(&serde_json::Value::Bool(true));
     let recorded = result.contains_key("commit") || result.contains_key("no_change");
-    unfinished || !recorded
+    archon_pipeline::ship::says_unfinished(structured) || !recorded
 }
 
 /// Whether the agent of `stage` outlives its task for a warm resume. A kept

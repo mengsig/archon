@@ -429,7 +429,7 @@ pub(super) async fn stop_review_loop(
 /// Marked first so the cancel's own events cannot settle it as cancelled,
 /// and under the run table, so a settle in flight sees the mark or the
 /// stage is already settled.
-async fn stop_marked(
+pub(super) async fn stop_marked(
     ctx: &DaemonContext,
     id: &StageRunId,
     reason: &str,

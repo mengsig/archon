@@ -47,6 +47,7 @@ mod pages;
 pub(crate) mod plan_view;
 mod premature;
 mod proposal;
+mod prose_turn;
 pub mod pull_requests;
 pub mod quota_wait;
 mod reap;
@@ -478,6 +479,17 @@ pub async fn turn_ended(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<()
         return Ok(());
     };
     let follow = resume::check(ctx, &stage.id).await?;
+    run_follow_up(ctx, follow).await
+}
+
+/// Called by the event pump when `agent`'s turn left it waiting on its inbox alone, as
+/// event `seq` says: a lead parked with its task open is reminded once, then stopped.
+pub(crate) async fn lead_idle(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    seq: u64,
+) -> Result<(), ArchonError> {
+    let follow = prose_turn::idle(ctx, agent, seq).await?;
     run_follow_up(ctx, follow).await
 }
 

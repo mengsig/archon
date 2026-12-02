@@ -3,7 +3,7 @@
 
 mod resolved;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::run::{
     BlockerMentions, LineKind, Verdict as Said, markdown_lines, strip_label, summary_json,
@@ -168,6 +168,9 @@ pub struct PriorRounds {
     /// Its lead's contract was issued before blockers needed a probe, so none is
     /// demoted for want of one: the rule the lead was issued holds (A10).
     pub issued_before_probes: bool,
+    /// The probe recorded for each of `blockers` that has one: a re-listing that gives
+    /// none of its own keeps it, so the lead's next handoff can still rerun it.
+    pub probes: BTreeMap<String, Value>,
 }
 
 impl PriorRounds {
@@ -183,12 +186,6 @@ impl PriorRounds {
             "each fail names its head"
         );
         later
-    }
-
-    /// Whether `finding` is a blocker these rounds record as a follow-up for want of
-    /// a citation or probe: never under a contract issued before probes.
-    pub fn unproven(&self, finding: &Value) -> bool {
-        !self.issued_before_probes && is_unproven_blocker(finding, &self.blockers)
     }
 }
 
@@ -231,11 +228,13 @@ impl Verdict {
         let Classified {
             later,
             unproven,
+            unproven_stated,
             structured: reclassified,
             json: reclassified_json,
         } = Classified::of(summary, structured, (earlier, rounds));
-        let follow_up =
-            |finding: &Value| (later && is_new_test_gap(finding)) || rounds.unproven(finding);
+        let follow_up = |finding: &Value| {
+            (later && is_new_test_gap(finding)) || unproven_stated.contains(finding)
+        };
         let read = Self::read_stated(summary, reclassified.as_ref(), reclassified_json.clone())?;
         if read.pass {
             Self::refuse_disputed_pass(summary, reclassified.as_ref(), &follow_up, open)?;
@@ -576,6 +575,9 @@ struct Classified {
     later: bool,
     /// How many blockers follow up for want of a citation or probe.
     unproven: usize,
+    /// Those blockers as stated: the bare summary is read again, where only its value
+    /// tells a finding apart.
+    unproven_stated: Vec<Value>,
     structured: Option<Value>,
     /// The summary's JSON, its findings classified as `structured`'s are.
     json: Option<Value>,
@@ -585,15 +587,24 @@ impl Classified {
     fn of(summary: &str, structured: Option<&Value>, (earlier, rounds): Before<'_>) -> Self {
         let json = summary_json(summary);
         let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
-        let re_review = [structured, json.as_ref(), inner.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|data| answers_earlier(data, earlier));
+        let stated = [structured, json.as_ref(), inner.as_ref()];
+        let answers = |data: &Value| answers_earlier(data, earlier);
+        let re_review = stated.into_iter().flatten().any(answers);
+        let unproven_stated = match rounds.issued_before_probes {
+            true => Vec::new(),
+            false => unproven_wherever_listed(stated, &rounds.blockers),
+        };
         // Unproven blockers follow up first, so no other check reads them as blocking.
-        let (proven, proven_json, unproven) = match rounds.issued_before_probes {
+        let (mut proven, mut proven_json, unproven) = match rounds.issued_before_probes {
             true => (structured.cloned(), json, 0),
             false => without_unproven((structured.cloned(), json), &rounds.blockers),
         };
+        for data in [proven.as_mut(), proven_json.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            keep_recorded_probes(data, &rounds.probes);
+        }
         let (later, read, read_json) =
             Verdict::as_read_after(summary, (proven.as_ref(), proven_json), (re_review, rounds));
         assert_eq!(
@@ -609,6 +620,7 @@ impl Classified {
         Self {
             later,
             unproven,
+            unproven_stated,
             structured: read,
             json: read_json,
         }
@@ -616,7 +628,7 @@ impl Classified {
 }
 
 /// A reviewer explicitly claimed a pass in `structured` and listed a finding that is not
-/// [advisory](Said::is_advisory) once the gate [classifies](Classified) its result, read
+/// [advisory](Said::is_advisory) once the gate classifies its result (`Classified`), read
 /// `before` as the gate reads it: a blocker lacking a probe and a later round's new test
 /// gap are follow-ups.
 pub fn pass_with_open_blockers(summary: &str, structured: &Value, before: Before<'_>) -> bool {
@@ -629,7 +641,7 @@ pub fn pass_with_open_blockers(summary: &str, structured: &Value, before: Before
             .is_some_and(|findings| findings.iter().any(|f| !Said::is_advisory(f)))
 }
 
-/// [`could_settle`] for `structured` as the gate [classifies](Classified) it `before`.
+/// [`could_settle`] for `structured` as the gate classifies it (`Classified`) `before`.
 pub fn could_settle_as_read(summary: &str, structured: &Value, before: Before<'_>) -> bool {
     let read = Classified::of(summary, Some(structured), before).structured;
     let read = read.as_ref().expect("a given result stays given");
@@ -808,15 +820,106 @@ fn is_new_test_gap(finding: &Value) -> bool {
     test_gap && new && Said::blocks(finding) && !states_failure(finding)
 }
 
-/// Whether `finding`, a readable object, blocks yet lacks a [`CITATION`] of the request
-/// or a full [`PROBE`], and re-lists no ID recorded blocking in an earlier round (`upheld`):
-/// a follow-up, since the lead cannot rerun it against the request.
-fn is_unproven_blocker(finding: &Value, upheld: &BTreeSet<String>) -> bool {
-    let listed = finding.get("id").and_then(finding_id);
-    let reopens = listed.is_some_and(|id| upheld.contains(id));
+/// Whether `finding`, readable, blocks yet lacks a [`CITATION`] of the request or a full
+/// [`PROBE`]: the lead cannot rerun it against the request.
+fn lacks_proof(finding: &Value) -> bool {
     let readable = (finding.is_object() || finding.is_string()) && describe(finding).is_some();
     let proven = grounded(finding.get(CITATION)) && probed(finding.get(PROBE));
-    readable && !Said::is_advisory(finding) && !reopens && !proven
+    readable && !Said::is_advisory(finding) && !proven
+}
+
+/// For each of `findings`, the ID it is the first of them to give: the listing Archon
+/// records as continuing that ID's finding. One that repeats an ID is a new finding.
+fn continued_ids(findings: &[Value]) -> Vec<Option<&str>> {
+    let mut given = BTreeSet::new();
+    let continued: Vec<Option<&str>> = findings
+        .iter()
+        .map(|finding| {
+            let id = finding.get("id").and_then(finding_id)?;
+            given.insert(id).then_some(id)
+        })
+        .collect();
+    assert_eq!(continued.len(), findings.len(), "one answer per finding");
+    assert_eq!(
+        continued.iter().flatten().count(),
+        given.len(),
+        "each ID is continued once"
+    );
+    continued
+}
+
+/// Which of `findings` follow up for want of proof: each that [`lacks_proof`], but the one
+/// continuing an ID recorded blocking in an earlier round (`upheld`), which needs no new probe.
+fn unproven_blockers(findings: &[Value], upheld: &BTreeSet<String>) -> Vec<bool> {
+    let continued = continued_ids(findings);
+    let unproven: Vec<bool> = findings
+        .iter()
+        .zip(&continued)
+        .map(|(finding, continued)| {
+            let reopens = continued.is_some_and(|id| upheld.contains(id));
+            !reopens && lacks_proof(finding)
+        })
+        .collect();
+    assert_eq!(unproven.len(), findings.len(), "one answer per finding");
+    unproven
+}
+
+/// The findings the `stated` lists hold that follow up for want of proof wherever they
+/// stand: one that blocks in any place is left out, so the lists block as classified.
+fn unproven_wherever_listed(stated: [Option<&Value>; 3], upheld: &BTreeSet<String>) -> Vec<Value> {
+    let (mut unproven, mut kept) = (Vec::new(), Vec::new());
+    let lists = stated
+        .into_iter()
+        .flatten()
+        .filter_map(|data| data.get("findings")?.as_array());
+    for findings in lists {
+        for (finding, follows_up) in findings.iter().zip(unproven_blockers(findings, upheld)) {
+            match follows_up {
+                true => unproven.push(finding.clone()),
+                false => kept.push(finding),
+            }
+        }
+    }
+    unproven.retain(|finding| !kept.contains(&finding));
+    assert!(
+        unproven.iter().all(lacks_proof),
+        "only a blocker lacking proof follows up"
+    );
+    unproven
+}
+
+/// The probe a recorded finding's `description` carries, as [`probe_line`] wrote it;
+/// `None` when it carries none.
+pub fn recorded_probe(description: &str) -> Option<Value> {
+    const MARK: &str = "probe: ";
+    let body = description.strip_suffix(')')?;
+    // A title may hold the mark too: the probe is the first that reads to the end.
+    body.match_indices(MARK).find_map(|(at, _)| {
+        let probe = serde_json::from_str::<Value>(&body[at + MARK.len()..]).ok()?;
+        probed(Some(&probe)).then_some(probe)
+    })
+}
+
+/// Give the blocker of `data` that continues each ID its recorded probe in `probes`,
+/// when it states no full one of its own: its description then carries a command to rerun.
+fn keep_recorded_probes(data: &mut Value, probes: &BTreeMap<String, Value>) {
+    let Some(findings) = data.get_mut("findings").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let kept: Vec<Option<&Value>> = continued_ids(findings)
+        .into_iter()
+        .map(|continued| probes.get(continued?))
+        .collect();
+    assert_eq!(kept.len(), findings.len(), "one answer per finding");
+    for (finding, probe) in findings.iter_mut().zip(kept) {
+        let upheld_bare = !Said::is_advisory(finding) && !probed(finding.get(PROBE));
+        let Some(probe) = probe.filter(|_| upheld_bare) else {
+            continue;
+        };
+        assert!(probed(Some(probe)), "only a full probe is recorded");
+        let fields = finding.as_object_mut().expect("a finding with an ID");
+        fields.insert(PROBE.to_owned(), probe.clone());
+    }
 }
 
 /// A full [`PROBE`] as one line, `probe: {"command": …, "expected": …, "observed": …}`
@@ -849,8 +952,8 @@ fn probed(value: Option<&Value>) -> bool {
     ["command", "expected", "observed"].into_iter().all(filled)
 }
 
-/// `structured` and the summary's `json`, each blocker [`is_unproven_blocker`] picks
-/// marked a follow-up, beside the most either had demoted.
+/// `structured` and the summary's `json`, each of the [`unproven_blockers`] marked a
+/// follow-up, beside the most either had demoted.
 fn without_unproven(
     (mut structured, mut json): (Option<Value>, Option<Value>),
     upheld: &BTreeSet<String>,
@@ -861,34 +964,21 @@ fn without_unproven(
         .map(|data| demote_unproven_blockers(data, upheld))
         .max()
         .unwrap_or(0);
-    let unproven = |data: &Option<Value>| {
-        let findings = data
-            .as_ref()
-            .and_then(|d| d.get("findings")?.as_array().cloned());
-        findings
-            .unwrap_or_default()
-            .iter()
-            .any(|f| is_unproven_blocker(f, upheld))
-    };
-    assert!(
-        !unproven(&structured) && !unproven(&json),
-        "no unproven blocker is left"
-    );
     (structured, json, demoted)
 }
 
-/// Mark each blocking finding `data` lists that [`is_unproven_blocker`] picks
-/// `"blocking": false`; how many it marked.
+/// Mark each of the [`unproven_blockers`] `data` lists `"blocking": false`; how many it marked.
 fn demote_unproven_blockers(data: &mut Value, upheld: &BTreeSet<String>) -> usize {
     let Some(findings) = data.get_mut("findings").and_then(Value::as_array_mut) else {
         return 0;
     };
+    let unproven = unproven_blockers(findings, upheld);
     let listed = findings.len();
-    let mut demoted = 0;
-    for finding in findings.iter_mut() {
-        if !is_unproven_blocker(finding, upheld) {
-            continue;
-        }
+    let picked = findings
+        .iter_mut()
+        .zip(&unproven)
+        .filter(|(_, picked)| **picked);
+    for (finding, _) in picked {
         if let Value::String(text) = finding {
             *finding = serde_json::json!({"description": text.clone()});
         }
@@ -896,11 +986,13 @@ fn demote_unproven_blockers(data: &mut Value, upheld: &BTreeSet<String>) -> usiz
             .as_object_mut()
             .expect("an unproven blocker is an object or text");
         fields.insert("blocking".into(), Value::Bool(false));
-        demoted += 1;
     }
     assert_eq!(findings.len(), listed, "reclassifying drops no finding");
-    assert!(demoted <= listed, "only listed findings are demoted");
-    demoted
+    assert!(
+        !unproven_blockers(findings, upheld).contains(&true),
+        "no unproven blocker is left"
+    );
+    unproven.into_iter().filter(|picked| *picked).count()
 }
 
 /// Whether the summary's JSON, or a wrapped summary's, lists a finding a fail counts as
@@ -2615,6 +2707,104 @@ mod tests {
              "failure_scenario": "two writers lose one update"}]});
         let read = Verdict::read_result("", Some(&unclaimed), &earlier()).unwrap();
         assert!(read.pass, "an ID Archon never recorded reopens nothing");
+    }
+
+    /// Only the listing Archon records as continuing an earlier finding upholds it: a
+    /// second finding under the same ID is new, and follows up without its own probe.
+    #[test]
+    fn a_finding_that_repeats_an_upheld_id_needs_its_own_probe() {
+        let still = json!({"title": "Still racy", "blocking": true, "id": "agt_prior:1",
+            "citation": "no lost updates"});
+        let unrelated = json!({"title": "UNRELATED NEW DEFECT", "blocking": true,
+            "id": "agt_prior:1", "citation": "a different rule", "failure_scenario": "it panics"});
+        let twice = json!({"verdict": "fail", "head": HEAD, "findings": [still, unrelated]});
+        let same = json!({"verdict": "fail", "head": HEAD, "findings": [still, still]});
+        for fail in [&twice, &same] {
+            for (summary, structured) in [(String::new(), Some(fail)), (fail.to_string(), None)] {
+                let read = Verdict::read_result(&summary, structured, &earlier()).unwrap();
+                assert_eq!((read.pass, read.blocking), (false, Some(1)), "{summary}");
+                let upheld = ["Still racy (citation: no lost updates)".to_owned()];
+                assert_eq!(read.blocking_findings, upheld, "{summary}");
+                assert!(!read.listed_findings[1].blocking, "the repeat follows up");
+            }
+        }
+        // A pass beside the repeat alone stands, read live as the gate reads it.
+        let settled = json!({"title": "Was racy", "blocking": false, "id": "agt_prior:1"});
+        let pass = json!({"verdict": "pass", "head": HEAD, "findings": [settled, unrelated]});
+        let disputed = json!({"verdict": "pass", "head": HEAD, "findings": [still, unrelated]});
+        let rounds = PriorRounds {
+            blockers: earlier(),
+            ..PriorRounds::default()
+        };
+        let (ids, none) = (earlier(), BTreeSet::new());
+        let before = (&ids, &rounds);
+        for (summary, structured) in [(String::new(), Some(&pass)), (pass.to_string(), None)] {
+            let read = Verdict::read_result_settling(&summary, structured, before, &none);
+            assert_eq!(read.map(|read| read.pass), Ok(true), "{summary}");
+        }
+        assert!(!pass_with_open_blockers("", &pass, before));
+        assert!(could_settle_as_read("", &pass, before));
+        for (summary, structured) in [
+            (String::new(), Some(&disputed)),
+            (disputed.to_string(), None),
+        ] {
+            let read = Verdict::read_result_settling(&summary, structured, before, &none);
+            assert!(read.is_err(), "the upheld finding still blocks: {summary}");
+        }
+        assert!(pass_with_open_blockers("", &disputed, before));
+    }
+
+    /// A re-review that upholds an earlier blocker by ID and citation alone keeps the probe
+    /// recorded for it, so the lead's next handoff still carries a command to rerun.
+    #[test]
+    fn an_upheld_finding_keeps_its_recorded_probe() {
+        let probe = json!({"command": "cargo test -p x \"a (b)\"", "expected": "ok",
+            "observed": "probe: {FAILED})"});
+        let first = json!({"verdict": "fail", "head": HEAD, "findings": [
+            {"title": "Racy (probe: see below)", "blocking": true,
+             "citation": "no lost updates", "probe": probe}]});
+        let recorded = first_read("", Some(&first))
+            .unwrap()
+            .blocking_findings
+            .remove(0);
+        assert_eq!(recorded_probe(&recorded), Some(probe.clone()), "{recorded}");
+        assert_eq!(recorded_probe("Racy (citation: no lost updates)"), None);
+        let partial = "Racy (probe: {\"command\":\"x\",\"expected\":\"\",\"observed\":\"y\"})";
+        assert_eq!(recorded_probe(partial), None, "no full probe");
+
+        let rounds = PriorRounds {
+            blockers: earlier(),
+            probes: [("agt_prior:1".to_owned(), probe.clone())].into(),
+            ..PriorRounds::default()
+        };
+        let own = json!({"command": "make probe", "expected": "0", "observed": "1"});
+        let upheld = json!({"title": "Still racy", "blocking": true, "id": "agt_prior:1",
+            "citation": "no lost updates"});
+        let repeat = json!({"title": "Racy elsewhere", "blocking": true, "id": "agt_prior:1",
+            "citation": "no lost updates", "probe": own});
+        let bare =
+            json!({"title": "Slow", "blocking": true, "id": "agt_prior:2", "citation": "fast"});
+        let fail = json!({"verdict": "fail", "head": HEAD, "findings": [upheld, repeat, bare]});
+        let (ids, none) = (earlier(), BTreeSet::new());
+        for (summary, structured) in [(String::new(), Some(&fail)), (fail.to_string(), None)] {
+            let read = Verdict::read_result_settling(&summary, structured, (&ids, &rounds), &none);
+            let read = read.unwrap();
+            let kept = format!("Still racy (citation: no lost updates; probe: {probe})");
+            let own = format!("Racy elsewhere (citation: no lost updates; probe: {own})");
+            let listed = [kept, own, "Slow (citation: fast)".to_owned()];
+            assert_eq!(read.blocking_findings, listed, "{summary}");
+            assert_eq!(
+                recorded_probe(&read.blocking_findings[0]),
+                Some(probe.clone())
+            );
+        }
+        // A probe of its own replaces the recorded one.
+        let mut reprobed = upheld.clone();
+        reprobed["probe"] = own.clone();
+        let fail = json!({"verdict": "fail", "head": HEAD, "findings": [reprobed]});
+        let read = Verdict::read_result_settling("", Some(&fail), (&ids, &rounds), &none);
+        let read = read.unwrap().blocking_findings.remove(0);
+        assert_eq!(recorded_probe(&read), Some(own), "{read}");
     }
 
     /// A finding the lead disputed is upheld only with a citation, or withdrawn.

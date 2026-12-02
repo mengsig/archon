@@ -38,15 +38,38 @@ pub(in crate::executor) const MAX_NOTES: usize = 2;
 /// The role a lead delegates its reviewers with, as its contract asks.
 const REVIEWER_ROLE: &str = "reviewer";
 
-/// What the replacement reviewer is told to return, pasted by the lead.
-const SHAPE: &str = "End by calling `complete_task` with `structured` set to \
-{\"verdict\": \"pass\" or \"fail\", \"head\": \"<full commit you read>\", \"base\": \"<commit the diff starts at>\", \
-\"findings\": [...]}, each finding marked \"blocking\": true or false, and each blocking one with \
-\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) and \"probe\" \
+/// What a blocking finding must give, as the contracts issued now state it.
+const PROVEN: &str = "\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) and \"probe\" \
 ({\"command\", \"expected\", \"observed\"}, all filled, one your parent can rerun; a new finding \
-lacking either is a follow-up). If your tools cannot run, the verdict \
+lacking either is a follow-up)";
+
+/// [`PROVEN`] as a contract issued before blockers needed a probe states it.
+const CITED: &str = "\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) or \"evidence\" \
+(a test name, command output or code line)";
+
+/// What the replacement reviewer is told to return, pasted by the lead: each blocker
+/// grounded as the contract its lead was issued asks (`issued_before_probes` or not).
+fn shape(issued_before_probes: bool) -> String {
+    let grounded = match issued_before_probes {
+        true => CITED,
+        false => PROVEN,
+    };
+    let shape = format!(
+        "End by calling `complete_task` with `structured` set to \
+{{\"verdict\": \"pass\" or \"fail\", \"head\": \"<full commit you read>\", \"base\": \"<commit the diff starts at>\", \
+\"findings\": [...]}}, each finding marked \"blocking\": true or false, and each blocking one with \
+{grounded}. If your tools cannot run, the verdict \
 is \"unable\" with a \"reason\", never a fail. If you cannot call it, \
-your final message is that JSON object alone: no `complete_task` word, no YAML, nothing before or after it.";
+your final message is that JSON object alone: no `complete_task` word, no YAML, nothing before or after it."
+    );
+    assert_eq!(
+        shape.contains("\"probe\""),
+        !issued_before_probes,
+        "only a contract issued with the probe rule asks for one"
+    );
+    assert!(!shape.contains('\n'), "the lead pastes one line");
+    shape
+}
 
 /// Tell `lead` at once when `reviewer`, its child that just settled, returned
 /// no verdict the review gate reads, if `lead` holds a live stage attempt that
@@ -84,7 +107,8 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if why.starts_with(UNABLE_REFUSAL) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
-    tell(ctx, &stage, lead, reviewer, &why).await
+    let text = note(reviewer, &why, &shape(recorded.issued_before_probes));
+    tell(ctx, &stage, lead, reviewer, &text).await
 }
 
 /// Why a reviewer whose task failed could not run, from its error; `None` for
@@ -138,7 +162,7 @@ fn settled_reviewer<'a>(
     (settled && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)).then_some(child)
 }
 
-/// Send `lead` the note on `reviewer`, unless it was told about it already
+/// Send `lead` the note `text` on `reviewer`, unless it was told about it already
 /// or about [`MAX_NOTES`] others. The reviewer is recorded first, so a
 /// repeated event resends the keyed note, which Aether delivers once.
 async fn tell(
@@ -146,7 +170,7 @@ async fn tell(
     stage: &StageRun,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
-    why: &str,
+    text: &str,
 ) -> Result<(), ArchonError> {
     let mut told: Vec<String> = load(ctx, &key(&stage.id)).await?;
     let repeat = told.iter().any(|agent| agent == reviewer.as_str());
@@ -162,7 +186,7 @@ async fn tell(
         told.len() <= MAX_NOTES,
         "the notes of one attempt are bounded"
     );
-    send(ctx, stage, lead, reviewer, &note(reviewer, why)).await
+    send(ctx, stage, lead, reviewer, text).await
 }
 
 /// Tell `lead`, above the children `beneath`, that `reviewer` could not run:
@@ -285,16 +309,18 @@ async fn send(
     }
 }
 
-/// The note on `reviewer`: why its result does not count, and what to do instead.
-fn note(reviewer: &AetherAgentId, why: &str) -> String {
+/// The note on `reviewer`: why its result does not count, and what to do instead,
+/// with the `shape` its replacement must return.
+fn note(reviewer: &AetherAgentId, why: &str, shape: &str) -> String {
+    assert!(!shape.is_empty(), "the note states the shape required");
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = format!(
         "Archon cannot count reviewer {reviewer}: {why}. A finished agent cannot be asked \
          again, so before you complete, delegate one new reviewer (role `reviewer`) for the \
          same read, and name it instead of {reviewer} in `review.reviewers`. Paste this into \
-         its instructions: \"{SHAPE}\""
+         its instructions: \"{shape}\""
     );
-    assert!(text.contains(SHAPE), "the note states the shape required");
+    assert!(text.contains(shape), "the note states the shape required");
     text
 }
 
@@ -368,13 +394,40 @@ mod tests {
     #[test]
     fn the_note_names_the_reviewer_the_reason_and_the_shape_on_one_line() {
         let reviewer = AetherAgentId::parse("agt_01M6E466SN1MYBYNPT02P7CBAA").unwrap();
-        let text = note(&reviewer, "its result carries\nno readable verdict");
+        let text = note(
+            &reviewer,
+            "its result carries\nno readable verdict",
+            &shape(false),
+        );
         assert!(!text.contains('\n'), "{text}");
         assert!(text.contains(
             "reviewer agt_01M6E466SN1MYBYNPT02P7CBAA: its result carries no readable verdict."
         ));
         assert!(text.contains("instead of agt_01M6E466SN1MYBYNPT02P7CBAA in `review.reviewers`"));
         assert!(text.contains("\"verdict\": \"pass\" or \"fail\"") && text.contains("no YAML"));
+    }
+
+    /// A lead issued its contract before blockers needed a probe pastes the rule it holds.
+    #[test]
+    fn the_shape_grounds_a_blocker_as_the_leads_contract_was_issued() {
+        let (now, before) = (shape(false), shape(true));
+        assert!(
+            now.contains("and \"probe\"") && now.contains("lacking either is a follow-up"),
+            "{now}"
+        );
+        assert!(
+            before.contains("or \"evidence\" (a test name, command output or code line). If"),
+            "{before}"
+        );
+        assert!(
+            !before.contains("probe") && !before.contains("follow-up"),
+            "{before}"
+        );
+        let reviewer = AetherAgentId::parse("agt_01M6E466SN1MYBYNPT02P7CBAA").unwrap();
+        for shape in [now, before] {
+            let pasted = format!("Paste this into its instructions: \"{shape}\"");
+            assert!(note(&reviewer, "why", &shape).ends_with(&pasted));
+        }
     }
 
     #[test]

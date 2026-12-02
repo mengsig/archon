@@ -18,8 +18,9 @@ use archon_core::queue::QueueItem;
 use archon_daemon::{dispatcher, executor, pump};
 use archon_pipeline::child_brief::{
     BRIEF_BEGIN, BRIEF_END, CHILD_BRIEF_LIMIT, CHILD_PREAMBLE_LIMIT, REVIEWER_ORDER,
-    child_preamble, reviewer_order_note,
+    REVIEWER_ORDER_BEFORE_PROBES, ReviewerOrder, child_preamble, reviewer_order_note,
 };
+use archon_pipeline::contract::PROBE_RULE;
 use common::Harness;
 use serde_json::{Value, json};
 
@@ -225,9 +226,46 @@ async fn with_child_preamble_the_lead_carries_the_request_and_only_a_reviewer_ge
     assert!(notes_to(&h, &worker).is_empty(), "no duplicate request");
     assert!(notes_to(&h, &grandchild).is_empty(), "no duplicate request");
     let [note] = notes_to(&h, &reviewer).try_into().expect("one order");
-    assert_eq!(note, reviewer_order_note(item.id.as_str()));
+    let order = reviewer_order_note(item.id.as_str(), ReviewerOrder::Probes);
+    assert_eq!(
+        note, order,
+        "a lead that holds no review has today's order sent"
+    );
     assert!(!note.contains(&format!("{BRIEF_BEGIN}\n")), "{note}");
     assert!(notes_to(&h, &lead).is_empty(), "nothing to warn of");
+}
+
+/// A lead issued its contract before blockers needed a probe has its review read by the
+/// rule of then, so its reviewer is told that order, with a preamble or without.
+#[tokio::test]
+async fn a_reviewer_of_a_lead_issued_before_probes_is_told_the_order_of_then() {
+    for features in [&[CHILD_PREAMBLE_FEATURE][..], &[]] {
+        let h = Harness::new().await;
+        let aether = common::connect_aether_featuring(&h, features).await;
+        crate::executor::adaptive_item(&h).await;
+        let stage = h.running().await.remove(0);
+        let lead = stage.aether_agent.clone().expect("a lead");
+        let spawn = h.kv(&format!("spawn_request:{}", stage.id)).await;
+        let spawn: Value = serde_json::from_str(&spawn.expect("a stored spawn")).unwrap();
+        let issued = spawn["request"]["instructions"].as_str().unwrap();
+        assert!(issued.contains(PROBE_RULE), "today's contract states it");
+        let before = issued.replace(PROBE_RULE, "Archon refuses a blocker with neither.");
+        let amended = json!(before);
+        crate::link_common::amend_spawn_request(&h.ctx, &stage, "instructions", amended).await;
+
+        let reviewer = h
+            .backend
+            .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
+        let held = Held::from([(reviewer.to_string(), ("reviewer", String::new()))]);
+        hold_children(&aether, held);
+        handle(&h, &created(&lead, &reviewer, 71)).await;
+        let [note] = notes_to(&h, &reviewer).try_into().expect("one note");
+        let order = format!("\n{REVIEWER_ORDER_BEFORE_PROBES}\n");
+        assert!(note.ends_with(&order), "{note}");
+        assert!(!note.contains("Only such a finding blocks"), "{note}");
+        let whole = note.contains(&format!("{BRIEF_BEGIN}\n"));
+        assert_eq!(whole, features.is_empty(), "the request once: {note}");
+    }
 }
 
 #[tokio::test]
@@ -248,7 +286,7 @@ async fn without_child_preamble_a_delegating_lead_gets_none_and_children_their_n
     let [note] = notes_to(&h, &worker).try_into().expect("one note");
     let whole = format!("the output of `archon queue show {}`", item.id);
     let expected =
-        archon_pipeline::child_brief::child_brief_note(item.id.as_str(), brief, false, &whole);
+        archon_pipeline::child_brief::child_brief_note(item.id.as_str(), brief, None, &whole);
     assert_eq!(note, expected, "#549's note, unchanged");
 }
 

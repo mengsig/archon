@@ -390,7 +390,9 @@ leaves room for the framing and keeps the whole within it, with the same
 omitted-bytes line; the whole text is the stage run's own snapshot,
 `.archon/reports/request-<item>.<stage run>.txt`, which nothing rewrites. Such a
 lead's children get no note with the request; a `reviewer` is sent only its
-order to check each requirement. Once the item's brief is amended, a child
+order to check each requirement. A lead whose contract was issued before
+blockers needed a probe has its reviewers sent the order of then, so they mark
+blocking what its review is read by. Once the item's brief is amended, a child
 created after it gets the current request as the note above, since its
 preamble holds the earlier one. Against an Aether without the feature, every
 child gets the note as above.
@@ -451,7 +453,8 @@ extend the class. A new blocker quotes the request (or a spec or doc line) in
 filled: a probe of the reviewer's own that the lead can rerun to see the
 violation. Archon records a new blocker lacking either as a follow-up rather
 than refusing the result, and an earlier blocker a re-review upholds needs no
-new probe. Every reviewer runs at `medium` effort or
+new probe: the finding that lists its ID first keeps the probe recorded for it,
+and any other finding under that ID is a new one. Every reviewer runs at `medium` effort or
 higher, whatever its lead's effort, and is told to list the behaviour the
 request requires or clearly implies and to probe the change for each. The rest are follow-ups the lead lists in its summary and
 `pr.body`: a `pass` beside follow-ups passes, and a `pass` with a finding

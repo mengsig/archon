@@ -2881,9 +2881,15 @@ and `probe` (`{"command", "expected", "observed"}`, all filled). Before any
 other check, at the reviewer's `submit_verdict` and at the gate (both also reading a
 later round's new test gap as a follow-up), one lacking
 either is marked `"blocking": false`, a follow-up, never a refused record
-(`is_unproven_blocker` in `review.rs`), so a reviewer's own opinion of the
+(`unproven_blockers` in `review.rs`), so a reviewer's own opinion of the
 expected behaviour never starts a fix. An ID recorded blocking that a
 re-review lists again needs no new probe, but still `citation` or `evidence`.
+Only the first finding of a list to give an ID upholds it, the one Archon records
+as continuing that finding (`continued_ids`): a later finding under the same ID
+is a new one and needs its own citation and probe. The upheld finding keeps the
+probe recorded for it when it states none (`keep_recorded_probes`, from
+`PriorRounds.probes`, which `recorded_probe` reads back from the finding's latest
+recorded wording to state one).
 Both read one classification (`Classified` in `review.rs`), so a head written in
 capitals or abbreviated, or an earlier ID answered only in the summary's JSON, puts the
 live check and the gate in the same round.
@@ -2891,7 +2897,11 @@ A lead whose contract was issued before probes (`issued_before_probes`: the revi
 section of its stored contract lacks the probe rule every such section now states; the
 rule quoted in a later section, a lesson or a brief, is none it was issued) keeps
 its rule: a blocker gives `citation` or `evidence`, and one with neither is
-refused as malformed and counts for no round (`uncited_blocker`). A finding's
+refused as malformed and counts for no round (`uncited_blocker`). Its reviewers
+are told that rule too (`reviews_before_probes`: its review section holds it to a
+review): the order beneath the request is the earlier one
+(`REVIEWER_ORDER_BEFORE_PROBES`), and so is the shape an unreadable reviewer's
+replacement is given (`restate.rs`). A finding's
 recorded description ends with what it cites and its probe, the probe's fields
 as exact JSON (`(citation: …; probe: {"command": …})` or `(evidence: …)`), so every list
 of open findings Archon hands a lead, live, resumed or for a capped

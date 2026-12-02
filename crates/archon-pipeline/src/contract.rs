@@ -757,7 +757,7 @@ fn review_rules(duty: ReviewDuty) -> String {
     };
     let rules = format!(
         "{REVIEW_HEADING}\n\
-         - Your stage holds this run's review: the change as it finally stands is reviewed \
+         {HOLDS_REVIEW}: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
          {REVIEWER_VERDICT_RULES}{follow_ups}\
          - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
@@ -832,7 +832,7 @@ pub(crate) fn named_effort_least(highest: Effort) -> &'static str {
     NAMED_EFFORT_LEAST
 }
 
-/// What [`named_effort_least`] states: a contract issued with it holds a named effort above
+/// What `named_effort_least` states: a contract issued with it holds a named effort above
 /// `medium` as that reviewer's least, wherever the reviewer is replaced.
 pub const NAMED_EFFORT_LEAST: &str =
     " An effort above `medium` named here is that reviewer's least: the rubric only raises it.";
@@ -1021,13 +1021,13 @@ pub const PROBE_RULE: &str = "Archon records a new blocker lacking either as a f
 const REVIEW_HEADING: &str = "\n## Review on record\n";
 const SECTION_HEADING: &str = "\n## ";
 
-/// Whether contract `instructions` were issued before [`PROBE_RULE`] (A10): their own
-/// review section, the first so headed, does not state it. Only that section tells: a
-/// rule a later section quotes (a lesson, a brief) is none the lead was issued.
-pub fn issued_before_probes(instructions: &str) -> bool {
-    let Some((_, after)) = instructions.split_once(REVIEW_HEADING) else {
-        return true;
-    };
+/// How that section tells a lead its stage holds the review, in every version issued.
+const HOLDS_REVIEW: &str = "- Your stage holds this run's review";
+
+/// The review section of contract `instructions`: the first so headed, up to the next
+/// heading. A later section may quote one (a lesson, a brief), which the lead was not issued.
+fn review_section(instructions: &str) -> Option<&str> {
+    let (_, after) = instructions.split_once(REVIEW_HEADING)?;
     let section = after
         .split_once(SECTION_HEADING)
         .map_or(after, |(own, _)| own);
@@ -1035,7 +1035,24 @@ pub fn issued_before_probes(instructions: &str) -> bool {
         !section.contains(SECTION_HEADING),
         "a section ends where the next one opens"
     );
-    !section.contains(PROBE_RULE)
+    assert!(
+        section.len() <= after.len(),
+        "a section is part of the text"
+    );
+    Some(section)
+}
+
+/// Whether contract `instructions` were issued before [`PROBE_RULE`] (A10): their own
+/// review section does not state it. Only that section tells, never a quoted rule.
+pub fn issued_before_probes(instructions: &str) -> bool {
+    review_section(instructions).is_none_or(|section| !section.contains(PROBE_RULE))
+}
+
+/// Whether contract `instructions` hold their lead to a review read as before
+/// [`PROBE_RULE`]: what its reviewers are still told. A lead holding no review has none read.
+pub fn reviews_before_probes(instructions: &str) -> bool {
+    let holds = |section: &str| section.contains(HOLDS_REVIEW);
+    review_section(instructions).is_some_and(holds) && issued_before_probes(instructions)
 }
 
 /// The reviewers contract `instructions` names, as rendered here, each at
@@ -1961,14 +1978,20 @@ mod tests {
             );
             let legacy = issued.replace(PROBE_RULE, CITATION_RULE);
             let oldest = issued.replace(PROBE_RULE, "");
+            assert!(!reviews_before_probes(&issued), "its reviewers probe");
             for before in [&legacy, &oldest] {
                 assert!(issued_before_probes(before), "the rule it was issued");
+                assert!(reviews_before_probes(before), "its reviewers are told it");
                 let quoting_new = format!("{before}{}", lesson(PROBE_RULE));
                 assert!(
-                    issued_before_probes(&quoting_new),
+                    issued_before_probes(&quoting_new) && reviews_before_probes(&quoting_new),
                     "a quoted new rule is no new contract"
                 );
             }
+        }
+        // A lead that holds no review has no reviewer read by an earlier rule.
+        for unheld in ["", NO_REVIEW_RULES, &lesson(HOLDS_REVIEW)] {
+            assert!(!reviews_before_probes(unheld), "{unheld}");
         }
         assert!(issued_before_probes(""), "no review section, no probe rule");
         assert!(

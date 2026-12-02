@@ -8,7 +8,7 @@ use archon_core::id::StageRunId;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageRun, Verdict as StageVerdict, summary_json};
 use archon_pipeline::contract;
-use archon_pipeline::review::{PriorRounds, ReviewFinding, Verdict};
+use archon_pipeline::review::{PriorRounds, ReviewFinding, Verdict, recorded_probe};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -138,8 +138,10 @@ pub(super) struct RecordedIds {
     reported: Vec<(String, Vec<String>)>,
     /// Those of them recorded blocking: a re-review upholds only these without a new probe.
     blocking: BTreeSet<String>,
+    /// The probe each recorded finding's description carries, by ID.
+    probes: BTreeMap<String, Value>,
     /// The stage's lead was issued its contract before blockers needed a probe.
-    issued_before_probes: bool,
+    pub(super) issued_before_probes: bool,
     fails: Vec<ReadFail>,
     created: BTreeMap<String, usize>,
 }
@@ -153,14 +155,31 @@ struct ReadFail {
     seen: Option<usize>,
 }
 
-/// Whether `stage`'s lead holds a contract issued before blockers needed a probe; a
-/// stage with no stored spawn holds the rules rendered now.
-fn issued_before_probes(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
+/// The contract `stage`'s lead was issued; `None` for a stage with no stored spawn,
+/// which holds the rules rendered now.
+fn issued_contract(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
     let spawn = crate::executor::issuing_spawn(store, &stage.id)?;
-    let instructions = spawn
-        .as_ref()
-        .map(|spawn| spawn.request.instructions.as_str());
-    Ok(instructions.is_some_and(contract::issued_before_probes))
+    Ok(spawn.map(|spawn| spawn.request.instructions))
+}
+
+/// Whether `stage`'s lead holds a contract issued before blockers needed a probe.
+fn issued_before_probes(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
+    let issued = issued_contract(store, stage)?;
+    Ok(issued
+        .as_deref()
+        .is_some_and(contract::issued_before_probes))
+}
+
+/// Whether `stage`'s lead holds a review read as before blockers needed a probe: what
+/// its reviewers are still told.
+pub(in crate::executor) fn reviews_before_probes(
+    store: &Store,
+    stage: &StageRun,
+) -> Result<bool, ArchonError> {
+    let issued = issued_contract(store, stage)?;
+    Ok(issued
+        .as_deref()
+        .is_some_and(contract::reviews_before_probes))
 }
 
 /// The IDs of `findings` recorded blocking.
@@ -174,6 +193,13 @@ fn blocking_ids<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeSet
         "a recorded finding has an ID"
     );
     ids
+}
+
+/// The probe each of `findings` carries in its recorded description, by ID.
+fn probes_of<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeMap<String, Value> {
+    let carried =
+        |finding: &Finding| Some((finding.id.clone(), recorded_probe(&finding.description)?));
+    findings.into_iter().filter_map(carried).collect()
 }
 
 impl RecordedIds {
@@ -220,6 +246,7 @@ impl RecordedIds {
             let handed_on = prior_findings(store, stage)?;
             return Ok(Self {
                 blocking: blocking_ids(&handed_on),
+                probes: probes_of(&handed_on),
                 handed_on: handed_on.into_iter().map(|f| f.id).collect(),
                 reported: Vec::new(),
                 fails: Vec::new(),
@@ -249,6 +276,7 @@ impl RecordedIds {
             handed_on: prior.iter().map(|f| f.id.clone()).collect(),
             reported,
             blocking,
+            probes: rounds.probes(),
             fails,
             created,
             issued_before_probes,
@@ -306,14 +334,18 @@ impl RecordedIds {
             failed_heads.iter().all(|head| !head.is_empty()),
             "a fail names its head"
         );
-        let blockers = (self.for_reviewer(agent).into_iter())
+        let blockers: BTreeSet<String> = (self.for_reviewer(agent).into_iter())
             .filter(|id| self.blocking.contains(id))
+            .collect();
+        let probes = (blockers.iter())
+            .filter_map(|id| Some((id.clone(), self.probes.get(id)?.clone())))
             .collect();
         PriorRounds {
             after_a_fail,
             failed_heads,
             blockers,
             issued_before_probes: self.issued_before_probes,
+            probes,
         }
     }
 
@@ -465,6 +497,29 @@ impl<'a> Rounds<'a> {
 
     fn reviews(&self) -> impl Iterator<Item = &Review<'a>> {
         self.rounds.iter().flat_map(|round| &round.reviews)
+    }
+
+    /// The probe each recorded finding carries, by ID: that of its latest wording to
+    /// state one, which a re-listing that gives none keeps.
+    fn probes(&self) -> BTreeMap<String, Value> {
+        let mut probes = probes_of(self.findings.values());
+        for review in self.reviews() {
+            assert_eq!(
+                review.finding_ids.len(),
+                review.reported.len(),
+                "one ID per finding reported"
+            );
+            let worded = review.finding_ids.iter().zip(review.reported);
+            let carried = worded.filter_map(|(id, finding)| {
+                Some((id.clone(), recorded_probe(&finding.description)?))
+            });
+            probes.extend(carried);
+        }
+        assert!(
+            probes.keys().all(|id| self.findings.contains_key(id)),
+            "only a recorded finding carries a probe"
+        );
+        probes
     }
 
     fn at_head(&self, head: &str) -> Option<&Round<'_>> {
@@ -675,6 +730,7 @@ mod tests {
                 .map(|&(by, n)| (by.to_owned(), ids(by, n)))
                 .collect(),
             blocking: BTreeSet::new(),
+            probes: BTreeMap::new(),
             issued_before_probes: false,
             fails: Vec::new(),
             created: created
@@ -758,6 +814,52 @@ mod tests {
         );
         let handed = recorded(&["agt_prior:1"], &[], &["agt_first"]);
         assert!(handed.rounds_before("agt_first").precede("abcdef1"));
+    }
+
+    /// A re-listing may state a probe of its own: the one kept for the finding is that
+    /// of its latest wording to state one, never an earlier one a re-review replaced.
+    #[test]
+    fn a_recorded_finding_keeps_the_probe_of_its_latest_wording() {
+        use archon_core::model::Effort;
+        use archon_core::run::StageState;
+        use serde_json::json;
+
+        let probe = |observed: &str| json!({"command": "make probe", "expected": "0", "observed": observed});
+        let report = |agent: &str, head: &str, findings: Value| Report {
+            agent: agent.to_owned(),
+            model: "a/review".to_owned(),
+            pass: Some(false),
+            head: Some(head.repeat(40)),
+            base: None,
+            finding_count: findings.as_array().map(Vec::len),
+            findings: ReviewFinding::listed(&json!({ "findings": findings })).expect("a list"),
+            resolved_findings: Vec::new(),
+            seen: None,
+        };
+        let (first, second) = (probe("1"), probe("2"));
+        let found = json!([
+            {"title": "racy", "blocking": true, "citation": "c", "probe": first},
+            {"title": "slow", "blocking": true, "citation": "c"}
+        ]);
+        let reprobed = json!([{"title": "racy still", "id": "agt_a:1", "blocking": true,
+            "citation": "c", "probe": second}]);
+        let bare =
+            json!([{"title": "racy yet", "id": "agt_a:1", "blocking": true, "citation": "c"}]);
+        let reports = [
+            report("agt_a", "1", found),
+            report("agt_b", "2", reprobed),
+            report("agt_c", "3", bare),
+        ];
+        let stage =
+            crate::executor::failure_class::tests::stage(StageState::Running, Effort::Medium);
+        let kept = |reports: &[Report]| Rounds::new(&stage, reports, Vec::new(), 1).probes();
+        let racy = "agt_a:1".to_owned();
+        assert_eq!(kept(&reports[..1]), BTreeMap::from([(racy.clone(), first)]));
+        assert_eq!(
+            kept(&reports),
+            BTreeMap::from([(racy, second)]),
+            "a bare re-listing replaces no probe, and a finding without one has none"
+        );
     }
 
     /// A resumed lead's later attempt is handed IDs of reviewers created after

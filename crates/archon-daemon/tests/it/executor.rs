@@ -4714,7 +4714,8 @@ async fn a_restart_in_the_middle_of_a_round_counts_it_once() {
     let (findings, reviewers) = error
         .split_once("The reviewers' results (")
         .expect("the escalation names the reviewers");
-    let finding = format!("finding 3 (citation: the request) [{third}:1]");
+    let probe = r#"probe: {"command":"cargo test","expected":"ok","observed":"FAILED"}"#;
+    let finding = format!("finding 3 (citation: the request; {probe}) [{third}:1]");
     assert_eq!(
         findings.matches(&finding).count(),
         1,

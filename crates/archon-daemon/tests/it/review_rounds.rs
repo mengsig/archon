@@ -727,6 +727,88 @@ async fn a_later_review_leaving_a_blocker_open_tells_the_lead_again() {
     assert_eq!(findings_notes(&h).len(), 2, "a replay sends nothing new");
 }
 
+/// A delta review that upholds a blocker by ID and citation alone: the lead's next note
+/// and the stored round keep the probe recorded for it. A second finding it lists under
+/// that ID is a new one, a follow-up without a probe of its own, so no open blocker.
+#[tokio::test]
+async fn an_upheld_blocker_keeps_its_probe_and_a_repeat_of_its_id_follows_up() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let first = change(&workspace);
+    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    let failed = fail(&h, &lead, &first["commit"], None, findings);
+    let blocker = format!("{}:1", failed.agent.as_ref().unwrap());
+    handle(&h, &failed).await;
+
+    let second = change(&workspace);
+    let verdict = json!({
+        "verdict": "fail", "head": second["commit"], "base": first["commit"],
+        "findings": [
+            {"title": "still missing", "id": blocker, "blocking": true, "citation": "the request"},
+            {"title": "UNRELATED NEW DEFECT", "id": blocker, "blocking": true, "citation": "a different rule", "failure_scenario": "another input panics"}
+        ]
+    });
+    handle(&h, &reporter(&h, &lead, verdict)).await;
+    let notes = findings_notes(&h);
+    assert_eq!(
+        notes.len(),
+        2,
+        "the open blocker is listed again: {notes:?}"
+    );
+    let probe = r#"probe: {"command":"cargo test","expected":"ok","observed":"FAILED"}"#;
+    let upheld = format!("still missing (citation: the request; {probe})");
+    assert!(notes[0].contains(probe), "{}", notes[0]);
+    assert!(notes[1].contains(&upheld), "{}", notes[1]);
+    assert!(notes[1].contains(&blocker), "{}", notes[1]);
+    assert!(
+        !notes[1].contains("UNRELATED NEW DEFECT"),
+        "a repeat of the ID opens no blocker: {}",
+        notes[1]
+    );
+    let tally = read_tally(&h, &lead).await;
+    let listed = &tally["reports"][1]["findings"];
+    assert_eq!(listed[0]["description"], json!(upheld), "{tally}");
+    assert_eq!(listed[1]["blocking"], json!(false), "{tally}");
+}
+
+/// A lead issued its contract before blockers needed a probe is told, for the reviewer
+/// that replaces an unreadable one, the shape that contract reads: a citation or evidence.
+#[tokio::test]
+async fn a_lead_issued_before_probes_pastes_the_shape_of_then_for_a_replacement() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let lead_id = lead.aether_agent.clone().unwrap();
+    let spawn = h.kv(&format!("spawn_request:{}", lead.id)).await;
+    let spawn: Value = serde_json::from_str(&spawn.expect("a stored spawn")).unwrap();
+    let issued = spawn["request"]["instructions"].as_str().unwrap();
+    let rule = archon_pipeline::contract::PROBE_RULE;
+    assert!(issued.contains(rule), "today's contract states it");
+    let before = json!(issued.replace(rule, "Archon refuses a blocker with neither."));
+    crate::link_common::amend_spawn_request(&h.ctx, &lead, "instructions", before).await;
+
+    let unreadable = h.backend.delegate(&lead_id, REVIEW_MODEL);
+    let outcome = StageOutcome::Completed {
+        summary: "complete_task:\n  verdict: pass\n  findings: []".into(),
+        structured: None,
+    };
+    h.backend.complete_delegated_with(&unreadable, outcome);
+    archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+        .await
+        .unwrap();
+    let restated = format!("cannot count reviewer {unreadable}");
+    let notes = h.backend.notes();
+    let mut told = notes.iter().filter(|(_, note)| note.contains(&restated));
+    let (_, note) = told.next().expect("the lead is told to replace it");
+    assert!(note.contains("or \"evidence\" (a test name"), "{note}");
+    assert!(
+        !note.contains("\"probe\""),
+        "not its contract's rule: {note}"
+    );
+}
+
 /// Only a reviewer whose verdict was read is told the open blockers. Any
 /// other child that settles, a helper or an unreadable reviewer, sends no copy.
 #[tokio::test]

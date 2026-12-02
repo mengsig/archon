@@ -140,6 +140,7 @@ mod stages;
 mod stale_questions;
 mod stall;
 mod steer;
+mod steer_adoption;
 mod steered_models;
 mod swarm;
 mod team;

@@ -2008,6 +2008,16 @@ note. `model_plan` replaces the plan for the agents started from now, and
 each live stage run whose slot gets another model or effort is patched as
 above. While an item is dispatching both are refused.
 
+**Adoption.** A steer or `update_item` that changes a running item's model
+plan replies `ItemSteered` (feature `steer_adoption`): the item, and for each
+changed plan key whether the running attempt adopts it `now` (a live stage
+run of that slot is retuned) or from the `next_attempt` (a key whose stage is
+not running, and every `<stage>.review` and `<stage>.workers` key, which the
+lead's contract and delegation policy fixed at spawn). The steer record's
+`what` says the same, so `archon queue steer`, `queue show` and the MCP tools
+show it. A client that did not declare `steer_adoption` gets `Item` or
+`ItemBudgetsOff` as before.
+
 **Audit.** Every steer is a `SteerRecord {at, by, what, note}` kept with
 the item (`kv.steers:<item>`, the newest 100), a progress entry in the
 feed (`Steered <item> (<by>): <what>.`), and a line in `archon queue show`
@@ -2585,6 +2595,20 @@ reviewers for at least medium effort, and at least high when the lead rates the
 change's risk medium or high, within the policy's `max_effort`. With effort
 sizing on it names its `default_effort` (default `medium`; `low` is honoured)
 as such a reviewer's default, sized to the diff the same way.
+
+A reviewer plan no stage can use is refused before a run is spent on it
+(`PipelineSpec::check_reviewer_plan`). `enqueue` and `update_item` refuse a
+`<stage>.review` key they name when the pipeline declares no review, when
+another stage holds it, or when the item's review level has its stage delegate
+no reviewers (level `none`). `enqueue`, `update_item`, `steer_item` and
+dispatch also refuse a stored or named reviewer whose model the item's policy
+denies or whose effort is over its `max_effort`. Under 1.6.3's rule a planned
+effort is the reviewer's floor, so a floor over the cap is refused too. The
+error names the key, the reviewer's number, its model and effort, and the
+policy rule it breaks. A stored key whose stage has since stopped delegating
+reviewers (a steer lowered the level) is left alone: no reviewer is started
+from it. Dispatch fails the item with the same message when the policy changed
+after it was queued.
 
 **Stage timeouts (deprecated).** `enqueue`, `update_item` and `steer_item` take
 `stage_timeouts`, a `{"<stage-id>": minutes}` map for the item, within

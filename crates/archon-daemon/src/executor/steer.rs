@@ -14,6 +14,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::{NotificationId, QueueItemId, StageRunId};
 use archon_core::model::ModelReasons;
 use archon_core::plan_origin::PlannedPlan;
+use archon_core::protocol::PlanAdoption;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
 use archon_core::steer::{RunEdit, Steer, SteerRecord, SteeredBy};
@@ -66,22 +67,30 @@ pub(crate) fn note_message(note: &str, by: SteeredBy) -> String {
     )
 }
 
+/// An item as a steer left it, with when each plan key the steer changed
+/// takes effect on its live run; empty for an item that waits.
+#[derive(Debug, Clone)]
+pub(crate) struct Steered {
+    pub item: QueueItem,
+    pub adoption: Vec<PlanAdoption>,
+}
+
 /// Steer the live run of item `id`. `None` when the item has no live run
 /// (any more), so nothing changed.
 pub(crate) async fn steer_run(
     ctx: &DaemonContext,
     asked: &Asked<'_>,
     id: &QueueItemId,
-) -> Result<Option<QueueItem>, ArchonError> {
+) -> Result<Option<Steered>, ArchonError> {
     let stored = {
         let mut table = ctx.runs.lock().await;
         steer_stored(ctx, &mut table, asked, id).await?
     };
-    let Some((follow, item)) = stored else {
+    let Some((follow, steered)) = stored else {
         return Ok(None);
     };
     follow_steer(ctx, id, follow).await;
-    Ok(Some(item))
+    Ok(Some(steered))
 }
 
 /// Store the steer of item `id`'s live run with the caller's run table, and
@@ -91,7 +100,7 @@ pub(crate) async fn steer_stored(
     table: &mut RunTable,
     asked: &Asked<'_>,
     id: &QueueItemId,
-) -> Result<Option<(FollowUp, QueueItem)>, ArchonError> {
+) -> Result<Option<(FollowUp, Steered)>, ArchonError> {
     let repo = ctx.store.lock().await.item(id)?.repo;
     let per_item_cap = crate::resolve::item_caps(ctx, repo.as_ref()).budget_usd_per_item;
     let Some((run, stages)) = live_run(ctx, id).await? else {
@@ -104,10 +113,11 @@ pub(crate) async fn steer_stored(
     }
     let delivering = super::ship::delivering(table, &*ctx.store.lock().await, &run.id)?;
     let change = plan::plan(ctx, asked, &run, &stages, per_item_cap, delivering).await?;
+    let adoption = change.adoption.clone();
     let follow = apply(ctx, table, run, change, asked.by).await?;
     let item = ctx.store.lock().await.item(id)?;
     assert_eq!(&item.id, id, "the store returns the item asked for");
-    Ok(Some((follow, item)))
+    Ok(Some((follow, Steered { item, adoption })))
 }
 
 /// A boxed future whose type nests too deep for the compiler to check it

@@ -1521,16 +1521,18 @@ async fn a_review_key_no_pending_stage_owes_holds_nothing() {
             "implement".into(),
             vec![common::choice(common::MODEL, medium)],
         ),
-        (
-            "implement.review".into(),
-            vec![common::choice(HAIKU, medium)],
-        ),
         ("polish".into(), vec![common::choice(common::MODEL, medium)]),
     ]));
-    let item = h
+    let mut item = h
         .enqueue_in("reviewed-then-polished", "retire a finished reviewer", plan)
         .await
         .unwrap();
+    // Enqueue refuses a review key at level none; one stored earlier is kept.
+    item.model_plan.legacy_mut().0.insert(
+        "implement.review".into(),
+        vec![common::choice(HAIKU, medium)],
+    );
+    h.ctx.store.lock().await.update_item(&item).expect("stored");
     h.dispatch().await;
     let running = h.running().await;
     assert_eq!(running.len(), 1, "{:?}", h.state(&item.id).await);

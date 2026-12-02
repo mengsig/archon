@@ -322,6 +322,10 @@ reviewers taking them in turn. Delegate with role exactly `reviewer`
 effort, or missing or unrecognised effort. Without the key the
 lead is told to use a model the item's policy allows other than its own, or
 its own when the policy allows no other.
+Archon refuses the key at `enqueue` and `update_item` when the named stage
+does not hold the review or delegates no reviewers at the item's review level,
+and refuses a reviewer the model policy denies or puts over its `max_effort`
+there, at `steer_item` and again at dispatch.
 
 A delegating lead's workers (every child but a reviewer) are bounded too.
 The pipeline declares their default, and an item's `model_plan` may replace

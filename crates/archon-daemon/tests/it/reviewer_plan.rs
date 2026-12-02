@@ -14,10 +14,10 @@ use archon_core::steer::Steer;
 use common::{Harness, REPO_NAME};
 use serde_json::json;
 
-const BALANCED: &str = "claude-code/claude-sonnet-5";
-const FAST: &str = "claude-code/claude-haiku-5";
+pub(super) const BALANCED: &str = "claude-code/claude-sonnet-5";
+pub(super) const FAST: &str = "claude-code/claude-haiku-5";
 
-async fn harness(config: Config) -> Harness {
+pub(super) async fn harness(config: Config) -> Harness {
     let h = Harness::with_config(config).await;
     let entry = |model: &str, tier| CatalogModel {
         model: model.parse().unwrap(),
@@ -29,7 +29,7 @@ async fn harness(config: Config) -> Harness {
     h
 }
 
-fn draft(plan: serde_json::Value) -> ModelPlanDraft {
+pub(super) fn draft(plan: serde_json::Value) -> ModelPlanDraft {
     serde_json::from_value(plan).expect("a plan draft")
 }
 
@@ -63,7 +63,11 @@ fn request(pipeline: &str, plan: ModelPlanDraft, knobs: &str) -> EnqueueRequest 
     }
 }
 
-async fn enqueue(h: &Harness, plan: ModelPlanDraft, knobs: &str) -> Result<QueueItem, String> {
+pub(super) async fn enqueue(
+    h: &Harness,
+    plan: ModelPlanDraft,
+    knobs: &str,
+) -> Result<QueueItem, String> {
     match h
         .cli(Request::Enqueue(request("direct", plan, knobs)))
         .await

@@ -9,7 +9,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::model::ModelReasons;
 use archon_core::plan_origin::PlannedPlan;
-use archon_core::protocol::{ItemPatch, Reply};
+use archon_core::protocol::{ItemPatch, PlanAdoption, Reply};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::steer::{RunEdit, Steer, SteerRecord, SteeredBy};
 use archon_pipeline::PipelineSpec;
@@ -17,7 +17,7 @@ use archon_pipeline::PipelineSpec;
 use super::items;
 use super::revise::{self, Ceiling};
 use crate::context::DaemonContext;
-use crate::executor::steer::{self as live, Asked, Current, Erased, Sources};
+use crate::executor::steer::{self as live, Asked, Current, Erased, Sources, Steered};
 use crate::executor::{frozen, revived};
 use crate::knobs;
 use crate::resolve::RepoEnv;
@@ -70,12 +70,23 @@ pub(super) async fn steer(
 }
 
 /// The reply to a steer and the update after it: the update's item, said
-/// to be set while budgets are off when the steer's was.
+/// to be set while budgets are off when the steer's was, and with the
+/// steer's adoption of its plan changes.
 fn budgets_off_of(steered: Reply, revised: Reply) -> Reply {
-    match (steered, revised) {
-        (Reply::ItemBudgetsOff(_), Reply::Item(item)) => Reply::ItemBudgetsOff(item),
+    let (budgets_off, adoption) = match steered {
+        Reply::ItemBudgetsOff(_) => (true, Vec::new()),
+        Reply::ItemSteered {
+            adoption,
+            budgets_off,
+            ..
+        } => (budgets_off, adoption),
+        _ => (false, Vec::new()),
+    };
+    let revised = match (budgets_off, revised) {
+        (true, Reply::Item(item)) => Reply::ItemBudgetsOff(item),
         (_, revised) => revised,
-    }
+    };
+    with_adoption(revised, adoption)
 }
 
 /// Steer the live run of item `id` with `steer` and update it with `patch`
@@ -103,8 +114,34 @@ async fn steer_running_then_update(
     let Some((steered, revised)) = steer_and_update(ctx, &asked, id, patch).await? else {
         return Ok(None);
     };
-    let steered = items::item_reply(ctx, steered, steer.budget_usd.is_some()).await;
-    Ok(Some(budgets_off_of(steered, revised)))
+    let adoption = steered.adoption;
+    let steered = items::item_reply(ctx, steered.item, steer.budget_usd.is_some()).await;
+    Ok(Some(with_adoption(
+        budgets_off_of(steered, revised),
+        adoption,
+    )))
+}
+
+/// `reply`, an item's, saying when each plan key a steer of its live run
+/// changed takes effect; as it is when the steer changed none.
+fn with_adoption(reply: Reply, adoption: Vec<PlanAdoption>) -> Reply {
+    if adoption.is_empty() {
+        return reply;
+    }
+    assert!(
+        adoption.iter().all(|a| !a.key.is_empty()),
+        "each adoption names its plan key"
+    );
+    let (item, budgets_off) = match reply {
+        Reply::Item(item) => (item, false),
+        Reply::ItemBudgetsOff(item) => (item, true),
+        other => return other,
+    };
+    Reply::ItemSteered {
+        item: Box::new(item),
+        adoption,
+        budgets_off,
+    }
 }
 
 /// Steer the live run of item `id` as `asked` says and store `patch` of it
@@ -116,7 +153,7 @@ async fn steer_and_update(
     asked: &Asked<'_>,
     id: &QueueItemId,
     patch: ItemPatch,
-) -> Result<Option<(QueueItem, Reply)>, ArchonError> {
+) -> Result<Option<(Steered, Reply)>, ArchonError> {
     let (follow, steered, stored) = {
         let mut table = ctx.runs.lock().await;
         let steering: Erased<'_, _> = Box::pin(live::steer_stored(ctx, &mut table, asked, id));
@@ -129,7 +166,7 @@ async fn steer_and_update(
         let stored = storing.await;
         (follow, steered, stored)
     };
-    assert_eq!(&steered.id, id, "the item that was steered");
+    assert_eq!(&steered.item.id, id, "the item that was steered");
     // The steer is stored whether or not the update was, so its work is owed.
     live::follow_steer(ctx, id, follow).await;
     ctx.dispatch.notify_one();
@@ -189,8 +226,9 @@ async fn steer_run_or_waiting(
         plan: None,
         catalog: catalog.as_ref(),
     };
-    let item = steer_as(ctx, &asked, id).await?;
-    Ok(super::items::item_reply(ctx, item, steer.budget_usd.is_some()).await)
+    let steered = steer_as(ctx, &asked, id).await?;
+    let reply = super::items::item_reply(ctx, steered.item, steer.budget_usd.is_some()).await;
+    Ok(with_adoption(reply, steered.adoption))
 }
 
 /// Steer the item through its live run or as it waits, whichever it is by
@@ -199,17 +237,20 @@ async fn steer_as(
     ctx: &DaemonContext,
     asked: &Asked<'_>,
     id: &QueueItemId,
-) -> Result<QueueItem, ArchonError> {
+) -> Result<Steered, ArchonError> {
     for _ in 0..STATE_CHANGES {
         let state = ctx.store.lock().await.item(id)?.state;
         let steered = match state {
             QueueState::Running { .. } => live::steer_run(ctx, asked, id).await?,
-            _ => steer_waiting(ctx, asked, id).await?,
+            _ => steer_waiting(ctx, asked, id).await?.map(|item| Steered {
+                item,
+                adoption: Vec::new(),
+            }),
         };
-        if let Some(item) = steered {
-            assert_eq!(&item.id, id, "the item that was steered");
+        if let Some(steered) = steered {
+            assert_eq!(&steered.item.id, id, "the item that was steered");
             ctx.dispatch.notify_one();
-            return Ok(item);
+            return Ok(steered);
         }
     }
     Err(ArchonError::Unavailable(format!(
@@ -262,12 +303,14 @@ pub(super) async fn update(
     };
     if !ctx.config.models.effort_sizing() {
         // As 1.6.3: the note is delivered before the rest of the patch is stored.
-        live::steer_run(ctx, &asked, id).await?.ok_or_else(ended)?;
-        return items::update(ctx, id, patch, by.into()).await;
+        let steered = live::steer_run(ctx, &asked, id).await?.ok_or_else(ended)?;
+        let reply = items::update(ctx, id, patch, by.into()).await?;
+        return Ok(with_adoption(reply, steered.adoption));
     }
     // Boxed: the handlers' dispatch future holds this one inline.
     let both = Box::pin(steer_and_update(ctx, &asked, id, patch)).await?;
-    Ok(both.ok_or_else(ended)?.1)
+    let (steered, reply) = both.ok_or_else(ended)?;
+    Ok(with_adoption(reply, steered.adoption))
 }
 
 /// The model plan `patch` gives a running item, taken out of the patch with

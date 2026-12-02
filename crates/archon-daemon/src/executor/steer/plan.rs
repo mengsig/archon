@@ -8,8 +8,9 @@ use archon_core::catalog::StageKind;
 use archon_core::cost::format_usd;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
-use archon_core::model::ModelChoice;
+use archon_core::model::{ModelChoice, ModelPlan};
 use archon_core::policy::ModelPolicy;
+use archon_core::protocol::{Adoption, PlanAdoption};
 use archon_core::run::{PipelineRun, RunState, StageRun};
 use archon_core::steer::{RunEdit, Steer, Then};
 use archon_pipeline::spec::StageSpec;
@@ -46,6 +47,8 @@ pub(super) struct Change {
     pub note: Option<String>,
     /// For the item's history, one entry per thing changed.
     pub what: Vec<String>,
+    /// When each plan key the steer changed takes effect.
+    pub adoption: Vec<PlanAdoption>,
     /// The driver reads something the steer changed.
     pub rebuild: bool,
 }
@@ -61,6 +64,7 @@ impl Change {
             live: BTreeMap::new(),
             note: None,
             what: Vec::new(),
+            adoption: Vec::new(),
             rebuild: false,
         }
     }
@@ -82,6 +86,46 @@ impl At<'_> {
             .iter()
             .filter(|stage| !stage.state.is_terminal())
     }
+
+    /// When a change to plan key `key` takes effect. A live lead is retuned to
+    /// its stage's new choice; reviewers and workers are fixed in its contract.
+    fn adoption(&self, key: &str) -> PlanAdoption {
+        let running = self.live().any(|stage| stage.stage_id == key);
+        let adoption = match running {
+            true => Adoption::Now,
+            false => Adoption::NextAttempt,
+        };
+        PlanAdoption {
+            key: key.to_owned(),
+            adoption,
+        }
+    }
+}
+
+/// The keys `before` and `after` hold apart, with when each takes effect.
+fn adoptions(before: &ModelPlan, after: &ModelPlan, at: &At<'_>) -> Vec<PlanAdoption> {
+    let keys: BTreeSet<&String> = before.0.keys().chain(after.0.keys()).collect();
+    let changed = keys
+        .into_iter()
+        .filter(|key| before.choices_for(key) != after.choices_for(key));
+    let adoption: Vec<PlanAdoption> = changed.map(|key| at.adoption(key)).collect();
+    assert!(
+        adoption.len() <= before.0.len() + after.0.len(),
+        "one entry per key"
+    );
+    adoption
+}
+
+/// Record `adoption` on `change`, for its reply and the item's history.
+fn adopt(change: &mut Change, adoption: Vec<PlanAdoption>) {
+    for adopted in adoption {
+        change.what.push(adopted.text());
+        match change.adoption.iter_mut().find(|a| a.key == adopted.key) {
+            Some(known) => *known = adopted,
+            None => change.adoption.push(adopted),
+        }
+    }
+    debug_assert!(change.adoption.len() <= change.what.len());
 }
 
 fn no_stage(spec: &PipelineSpec, stage: &str) -> ArchonError {
@@ -228,6 +272,7 @@ fn replan(change: &mut Change, asked: &Asked<'_>, at: &At<'_>, before: &crate::s
         return;
     };
     let item = &mut change.blueprint.item;
+    let was = item.model_plan.plan().clone();
     item.model_plan = plan.clone();
     item.model_reasons = reasons.clone();
     // Sized before a live agent is retuned: it gets the effort the plan is stored with.
@@ -248,6 +293,8 @@ fn replan(change: &mut Change, asked: &Asked<'_>, at: &At<'_>, before: &crate::s
         }
     }
     change.what.push("replaced the model plan".to_owned());
+    let adoption = adoptions(&was, plan.plan(), at);
+    adopt(change, adoption);
     change.rebuild = true;
 }
 
@@ -443,12 +490,18 @@ fn retune(
             change.live.entry(stage.id.clone()).or_default().choice = Some(choice);
         }
     }
+    retuned_to(change, at, &now);
+    Ok(())
+}
+
+/// Record that the target stage now runs on `now`, and when it takes effect.
+fn retuned_to(change: &mut Change, at: &At<'_>, now: &ModelChoice) {
     change.what.push(format!(
         "stage `{}` now runs on {} at effort {}",
         at.target, now.model, now.effort
     ));
+    adopt(change, vec![at.adoption(at.target)]);
     change.rebuild = true;
-    Ok(())
 }
 
 /// The item's new dollar cap; live agents with a cap of their own get the

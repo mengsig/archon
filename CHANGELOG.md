@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- A reviewer plan (`<stage>.review`) is checked where it enters the queue.
+  `enqueue` and `update_item` refuse a key whose stage does not hold the
+  pipeline's review or delegates no reviewers at the item's review level.
+  `enqueue`, `update_item`, `steer_item` and dispatch refuse a reviewer whose
+  model the policy denies or whose effort is over `max_effort`. The error names
+  the key, the reviewer, its model and effort, and the rule; before, such a
+  plan was taken and the lead learned of it only at delegation.
+- A steer or `update_item` that changes a running item's model plan replies
+  `ItemSteered` (protocol feature `steer_adoption`) and records, per changed
+  key, whether the running attempt adopts it now or it applies from the next
+  attempt (`<stage>.review` and `<stage>.workers` keys always wait).
+  `archon queue steer`, `queue show` and the MCP tools print it. Clients that
+  did not declare the feature get the item reply as before.
+
 ### Changed
 
 - `adaptive` is one build pipeline whose lead decides whether to build alone

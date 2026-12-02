@@ -520,7 +520,7 @@ async fn a_parent_s_open_pull_request_refuses_a_child_that_now_ships_locally() {
 async fn a_retry_on_a_branch_carrying_an_open_pull_request_refuses_local_delivery() {
     let (h, _gh) = delivering().await;
     let (parent, child) = stacked_child(&h).await;
-    let branch = h.run(&child.id).await.branch;
+    let started = h.run(&child.id).await.id;
     cancel(&h, &child).await;
     ship_by(&h, ShipMode::Local).await;
 
@@ -531,14 +531,62 @@ async fn a_retry_on_a_branch_carrying_an_open_pull_request_refuses_local_deliver
     };
     assert!(error.contains("https://github.com/o/r/pull/1"), "{error}");
     assert!(error.contains("now ships locally"), "{error}");
-    assert_eq!(
-        newest_run(&h, &child).await.branch,
-        branch,
-        "no run started"
-    );
+    assert_eq!(newest_run(&h, &child).await.id, started, "no run started");
     let kept = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
     assert_eq!(kept.len(), 1, "the branch's fork stays: {kept:?}");
     assert_eq!(kept[0].parent_item, parent.id);
+}
+
+/// A stack recorded before forks kept their delivery is held to its parent's
+/// open pull request too: a retry on its branch that now ships locally is refused.
+#[tokio::test]
+async fn an_unrecorded_stack_on_an_open_pull_request_refuses_local_delivery_on_retry() {
+    let (h, _gh) = delivering().await;
+    let (_, child) = stacked_child(&h).await;
+    let started = h.run(&child.id).await.id;
+    as_unrecorded(&h, &child).await;
+    cancel(&h, &child).await;
+    ship_by(&h, ShipMode::Local).await;
+
+    h.cli(retry(&child, false)).await.expect("retried");
+    h.dispatch().await;
+    let QueueState::Failed { error, .. } = h.state(&child.id).await else {
+        panic!("refused: {:?}", h.state(&child.id).await);
+    };
+    assert!(error.contains("https://github.com/o/r/pull/1"), "{error}");
+    assert_eq!(newest_run(&h, &child).await.id, started, "no run started");
+}
+
+/// A retry on a branch carrying a parent's pull request ships locally once
+/// that pull request merged, though Archon never saw it merge: GitHub is asked.
+#[tokio::test]
+async fn a_retry_on_a_branch_whose_parent_merged_unseen_ships_locally() {
+    let (h, gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    let forked = h.run(&child.id).await.branch;
+    cancel(&h, &child).await;
+    ship_by(&h, ShipMode::Local).await;
+    gh.merge_unseen(1, &h.run(&parent.id).await.branch);
+
+    h.cli(retry(&child, false)).await.expect("retried");
+    h.dispatch().await;
+    running(&h, &child).await;
+    assert_eq!(
+        newest_run(&h, &child).await.branch,
+        forked,
+        "the same branch"
+    );
+    let seen = h
+        .ctx
+        .store
+        .lock()
+        .await
+        .kv_get("pr_settled:github.com/o/r#1");
+    assert_eq!(
+        seen.unwrap().as_deref(),
+        Some("MERGED"),
+        "recorded once asked"
+    );
 }
 
 /// A ship that writes `text` to the one file every such parent edits.

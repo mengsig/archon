@@ -20,6 +20,7 @@ pub const FAKE_LOGIN: &str = "devfake";
 /// `fail-<command>` fails it once, `lose-create-reply` loses a create's reply,
 /// `checks` and `annotations` are what `pr checks` and the annotations API say.
 /// `pr view` shows the `view-*` files; a merge at that head marks it merged.
+/// `pr view <url>` of the plain fields shows `shown-<n>.json`.
 /// Labels: `labels` lists the repository's, `labels-<n>` and `body-<n>` hold
 /// pull request n's, and `refuse-labels` makes every `label create` fail.
 const STATEFUL_GH: &str = r#"#!/bin/sh
@@ -76,6 +77,12 @@ if [ "$1 $2 $4 $5" = "pr view --json id,number,url,state,headRefName,headRefOid,
     [ -f "$state/closed" ] && now=CLOSED
     python3 -c 'import json,sys; pr=json.load(open(sys.argv[1])); pr["state"]=sys.argv[2]; pr["headRefOid"]=open(sys.argv[3]).read() if sys.argv[3] else pr["headRefOid"]; print(json.dumps(pr))' \
         "$shown" "$now" "$([ -f "$state/view-head" ] && printf '%s' "$state/view-head")"
+    exit 0
+fi
+if [ "$1 $2 $4 $5" = "pr view --json id,number,url,state,headRefName,headRefOid,baseRefName,body,isDraft,reviewDecision,createdAt,mergedAt" ]; then
+    shown="$state/shown-${3##*/}.json"
+    [ -f "$shown" ] || { echo "GraphQL: Could not resolve to a PullRequest" >&2; exit 1; }
+    cat "$shown"
     exit 0
 fi
 case "$1 $2" in
@@ -285,6 +292,24 @@ impl FakeGh {
     pub fn headed(&self, number: u64, pr: &Value) {
         let file = self.state.join(format!("headed-{number}.json"));
         std::fs::write(file, pr.to_string()).expect("pull request");
+    }
+
+    /// Pull request `number` of `branch` merges on GitHub, unseen by Archon:
+    /// no longer listed open, and `gh pr view <url>` shows it merged.
+    pub fn merge_unseen(&self, number: u64, branch: &str) {
+        let slot = self.state.join(format!("pr-{}", branch.replace('/', "_")));
+        let listed = std::fs::read_to_string(&slot).expect("an open pull request");
+        assert!(listed.starts_with(&format!("{number} ")), "{listed}");
+        std::fs::remove_file(slot).expect("no longer open");
+        let shown = serde_json::json!({
+            "number": number,
+            "url": format!("https://github.com/o/r/pull/{number}"),
+            "state": "MERGED",
+            "headRefName": branch,
+            "baseRefName": "main",
+        });
+        let file = self.state.join(format!("shown-{number}.json"));
+        std::fs::write(file, shown.to_string()).expect("pull request");
     }
 
     /// Whether a `gh pr merge` merged the pull request shown.

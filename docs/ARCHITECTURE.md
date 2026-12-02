@@ -3765,8 +3765,11 @@ empty set included, whatever the parents delivered since, and restacking
 follows the pull request each parent row recorded; a fresh retry's new
 branch decides anew. A retry on the same branch is refused, as a new fork
 would be, when the repository's mode can no longer carry an open parent
-that branch carries. A branch forked before forks were recorded keeps the
-rows a run on it started with, none included. `get_item` (`ItemDetail.dependencies`) shows each dependency
+that branch carries; GitHub is asked whether a carried pull request merged
+since Archon last saw it. A branch forked before forks were recorded keeps
+the rows a run on it started with, none included, each held to the newest
+pull request its parent's branch delivered. `get_item`
+(`ItemDetail.dependencies`) shows each dependency
 of the current branch's fork as `stacks` (with its branch, the pull request
 it forked from, and whether it merged or closed) or `waits`; before a run
 started on the current branch, `undecided` for a dependency that may still
@@ -3776,7 +3779,9 @@ item starts from shows as `stacks` on that pull request. The review a branch
 carries is recorded with its fork: the one it starts on, else the one the
 first stack parent's own fork carries. The delivery hold reads that record;
 for a branch forked before Archon recorded forks it walks only recorded stack
-parents, never an edge a dependency was only waited for on. A parent
+parents, never an edge a dependency was only waited for on. A parent's
+older branch, whose fork went unrecorded, counts only its item's own passed
+review dependency, never the stack of the item's newer branch. A parent
 is open until its pull request merges or closes unmerged; one already
 settled at the fork is no stack parent. `stacks` persists each parent's
 item, branch, SHA, order and whether it merged or closed, and

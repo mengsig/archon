@@ -97,14 +97,21 @@ fn delivered_locally(
 }
 
 /// Why `item`, shipping by `ship`, cannot build on what `parent` delivered:
-/// its commits would reach `item`'s delivery unmerged, or not at all.
+/// its commits would reach `item`'s delivery unmerged, or not at all. A
+/// `recorded` branch carries that delivery already: only a fresh one forks anew.
 pub(crate) fn incompatible(
     (parent, delivered): (&QueueItemId, &Delivered),
-    item: &QueueItemId,
+    (item, recorded): (&QueueItemId, bool),
     ship: ShipMode,
 ) -> ArchonError {
     assert_ne!(parent, item, "no item depends on itself");
     let text = match (delivered, ship) {
+        (Delivered::Local(run), ShipMode::Pr) if recorded => format!(
+            "{parent} delivered its change locally on `{}`, which no pull request holds, and \
+             {item}'s branch carries it but now ships by pull request. Ship locally again and \
+             retry {item}, or retry {item} with `--fresh` once {parent} ships by pull request",
+            run.branch
+        ),
         (Delivered::PullRequest { pr, .. }, ShipMode::Local) => format!(
             "{parent} delivered {}, which has not merged, and {item} now ships locally: its \
              branch would carry that pull request's unmerged commits. Merge or close {} first, \
@@ -251,11 +258,7 @@ fn repo_ship(store: &Store, repo: &RepoId) -> Result<Option<ShipMode>, ArchonErr
 /// when the item forked: a later run of the parent changes nothing here.
 fn stacks(store: &Store, parent: &StackParent) -> Result<DependencyLink, ArchonError> {
     assert!(!parent.parent_branch.is_empty(), "recorded at the fork");
-    let pull_request = match (&parent.pull_request, &parent.parent_run) {
-        (Some(pr), _) => Some(pr.clone()),
-        (None, Some(_)) => None,
-        (None, None) => unrecorded_pull_request(store, parent)?,
-    };
+    let pull_request = pinned_pull_request(store, parent)?;
     Ok(DependencyLink::Stacks {
         item: parent.parent_item.clone(),
         branch: parent.parent_branch.clone(),
@@ -265,23 +268,36 @@ fn stacks(store: &Store, parent: &StackParent) -> Result<DependencyLink, ArchonE
     })
 }
 
-/// The pull request of a stack `parent` recorded before forks kept their
-/// delivery: the newest one a run on its branch delivered to, so a retry
-/// that has none yet changes nothing.
-fn unrecorded_pull_request(
+/// The pull request a stack `parent` row forked from: as recorded with it,
+/// none after a local delivery, else as [`unrecorded_delivery`] finds it.
+pub(crate) fn pinned_pull_request(
     store: &Store,
     parent: &StackParent,
 ) -> Result<Option<PullRequestRef>, ArchonError> {
+    assert!(!parent.parent_branch.is_empty(), "recorded at the fork");
+    match (&parent.pull_request, &parent.parent_run) {
+        (Some(pr), _) => Ok(Some(pr.clone())),
+        (None, Some(_)) => Ok(None),
+        (None, None) => Ok(unrecorded_delivery(store, parent)?.map(|(_, pr)| pr)),
+    }
+}
+
+/// The run and pull request of a stack `parent` recorded before forks kept
+/// their delivery: the newest run on its branch that delivered to one, so a
+/// retry that has none yet changes nothing.
+pub(crate) fn unrecorded_delivery(
+    store: &Store,
+    parent: &StackParent,
+) -> Result<Option<(PipelineRun, PullRequestRef)>, ArchonError> {
     assert!(parent.parent_run.is_none(), "a row with no recorded run");
     let runs = store.runs_for_item(&parent.parent_item)?;
-    for run in runs
-        .iter()
-        .rev()
-        .filter(|r| r.branch == parent.parent_branch)
-    {
+    for run in runs.into_iter().rev() {
         assert_eq!(run.item, parent.parent_item, "the parent's own run");
+        if run.branch != parent.parent_branch {
+            continue;
+        }
         if let Some(recorded) = store.run_pull_request(&run.id)? {
-            return Ok(Some(recorded.pr));
+            return Ok(Some((run, recorded.pr)));
         }
     }
     Ok(None)

@@ -688,7 +688,7 @@ fn a_run_starting_a_branch_is_recorded_with_its_fork_or_not_at_all() {
     assert!(store.runs_for_item(&child.id).unwrap().is_empty(), "no run");
     assert_eq!(store.stack_fork(&child.id).unwrap(), None, "no fork");
     store
-        .insert_run_forked(&run, &fork, &[stacked.clone()])
+        .insert_run_forked(&run, &fork, std::slice::from_ref(&stacked))
         .unwrap();
     assert_eq!(store.runs_for_item(&child.id).unwrap(), vec![run]);
     assert_eq!(store.stack_fork(&child.id).unwrap(), Some(fork));

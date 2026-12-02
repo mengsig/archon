@@ -13,7 +13,7 @@ use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::{Repo, ShipMode};
 use archon_core::run::{StageRun, StageState};
 use archon_queue::Store;
-use archon_queue::store::stacks::{CarriedReview, StackParent};
+use archon_queue::store::stacks::{CarriedReview, StackFork, StackParent};
 
 use super::dependencies::is_plain_branch;
 use super::gh::{self, Headed};
@@ -218,7 +218,7 @@ pub(crate) fn reviewed_ancestry_pass(
     }
     match store.stack_fork(&owner.id)? {
         Some(fork) => Ok(fork.review.map(ReviewedPr::from)),
-        None => unrecorded_ancestry(store, &owner),
+        None => unrecorded_ancestry(store, &owner, None),
     }
 }
 
@@ -256,24 +256,45 @@ pub(crate) fn carried_review(
 }
 
 /// The review stack `parent`'s branch carries: as its fork recorded, else,
-/// for a branch forked before forks were recorded, as its stack shows.
+/// for an item that forked before forks were recorded, as its stack shows.
 fn parent_carries(store: &Store, parent: &StackParent) -> Result<Option<ReviewedPr>, ArchonError> {
     assert!(!parent.parent_branch.is_empty(), "a parent's branch");
     let owner = branch_owner(store, store.item(&parent.parent_item)?)?;
     match store.stack_fork(&owner.id)? {
-        Some(fork) if fork.branch == parent.parent_branch => Ok(fork.review.map(ReviewedPr::from)),
-        _ => unrecorded_ancestry(store, &owner),
+        Some(fork) => recorded_carries(store, &owner, fork, &parent.parent_branch),
+        None => unrecorded_ancestry(store, &owner, Some(&parent.parent_branch)),
     }
 }
 
-/// The review a branch forked before Archon recorded forks carries: its
-/// item's passed review dependency, else one its recorded stack parents
-/// carry, at any depth. A dependency it only waited for carries no code,
-/// so no ordering edge is ever crossed.
-fn unrecorded_ancestry(store: &Store, item: &QueueItem) -> Result<Option<ReviewedPr>, ArchonError> {
-    let mut pending = vec![item.clone()];
+/// The review `owner`'s `branch` carries by the fork recorded for its newest
+/// branch: that fork's for that branch. An older branch's stack went unrecorded,
+/// so only `owner`'s own passed review dependency, never a newer stack, is known.
+fn recorded_carries(
+    store: &Store,
+    owner: &QueueItem,
+    fork: StackFork,
+    branch: &str,
+) -> Result<Option<ReviewedPr>, ArchonError> {
+    assert!(!branch.is_empty(), "a parent's branch");
+    assert!(!fork.branch.is_empty(), "a recorded fork names its branch");
+    if fork.branch == branch {
+        return Ok(fork.review.map(ReviewedPr::from));
+    }
+    reviewed_dependency_pass(store, owner)
+}
+
+/// The review `item`'s `branch` (`None`: its newest), forked before Archon
+/// recorded forks, carries: its item's passed review dependency, else one its
+/// recorded stack parents carry, at any depth. A dependency it only waited for
+/// carries no code, so no ordering edge is ever crossed.
+fn unrecorded_ancestry(
+    store: &Store,
+    item: &QueueItem,
+    branch: Option<&str>,
+) -> Result<Option<ReviewedPr>, ArchonError> {
+    let mut pending = vec![(item.clone(), branch.map(str::to_owned))];
     let mut seen = std::collections::HashSet::new();
-    while let Some(next) = pending.pop() {
+    while let Some((next, branch)) = pending.pop() {
         if next.onto.is_some() || !seen.insert(next.id.clone()) {
             continue;
         }
@@ -284,20 +305,37 @@ fn unrecorded_ancestry(store: &Store, item: &QueueItem) -> Result<Option<Reviewe
             );
             return Ok(Some(reviewed));
         }
+        if !rows_are_of(store, &next, branch.as_deref())? {
+            continue;
+        }
         for parent in store.stack_parents(&next.id)? {
             assert_eq!(parent.item, next.id, "the walked item's parents");
             let owner = branch_owner(store, store.item(&parent.parent_item)?)?;
-            match store.stack_fork(&owner.id)? {
-                Some(fork) if fork.branch == parent.parent_branch => {
-                    if let Some(carried) = fork.review {
-                        return Ok(Some(carried.into()));
-                    }
-                }
-                _ => pending.push(owner),
+            let Some(fork) = store.stack_fork(&owner.id)? else {
+                pending.push((owner, Some(parent.parent_branch.clone())));
+                continue;
+            };
+            if let Some(carried) = recorded_carries(store, &owner, fork, &parent.parent_branch)? {
+                return Ok(Some(carried));
             }
         }
     }
     Ok(None)
+}
+
+/// Whether the stack rows of `item`, which forked before forks were recorded,
+/// are its `branch`'s (`None`: its newest): they are its newest run's.
+fn rows_are_of(store: &Store, item: &QueueItem, branch: Option<&str>) -> Result<bool, ArchonError> {
+    let Some(branch) = branch else {
+        return Ok(true);
+    };
+    assert!(!branch.is_empty(), "a parent's branch");
+    let newest = store.runs_for_item(&item.id)?.pop();
+    assert!(
+        newest.as_ref().is_none_or(|run| run.item == item.id),
+        "its own run"
+    );
+    Ok(newest.is_some_and(|run| run.branch == branch))
 }
 
 /// GitHub's base commit of `reviewed`, fetched by id so no remote URL or

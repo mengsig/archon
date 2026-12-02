@@ -300,26 +300,32 @@ pub(crate) fn pinned_pull_request(
 }
 
 /// What a stack `parent` recorded before forks kept their delivery carried:
-/// the pull request [`unrecorded_delivery`] finds, else its branch when that
-/// branch's newest shipped run delivered locally, a run with no recorded mode
-/// read by `unrecorded`; `None` when neither is known.
+/// the newest delivery its branch made, a pull request or a shipped run's
+/// local one, a run with no recorded mode read by `unrecorded`; `None` if none.
 pub(crate) fn unrecorded_carried(
     store: &Store,
     parent: &StackParent,
     unrecorded: ShipMode,
 ) -> Result<Option<Delivered>, ArchonError> {
-    if let Some((run, pr)) = unrecorded_delivery(store, parent)? {
-        let run = Box::new(run);
-        return Ok(Some(Delivered::PullRequest { run, pr }));
-    }
+    assert!(parent.parent_run.is_none(), "a row with no recorded run");
     let runs = store.runs_for_item(&parent.parent_item)?;
-    let on_branch = |r: &PipelineRun| r.branch == parent.parent_branch && r.shipped;
-    let Some(run) = runs.into_iter().rev().find(on_branch) else {
-        return Ok(None);
-    };
-    assert_eq!(run.item, parent.parent_item, "the parent's own run");
-    let local = delivered_locally(store, &run, unrecorded)?;
-    Ok(local.then(|| Delivered::Local(Box::new(run))))
+    for run in runs.into_iter().rev() {
+        assert_eq!(run.item, parent.parent_item, "the parent's own run");
+        if run.branch != parent.parent_branch {
+            continue;
+        }
+        if let Some(recorded) = store.run_pull_request(&run.id)? {
+            let run = Box::new(run);
+            return Ok(Some(Delivered::PullRequest {
+                run,
+                pr: recorded.pr,
+            }));
+        }
+        if run.shipped && delivered_locally(store, &run, unrecorded)? {
+            return Ok(Some(Delivered::Local(Box::new(run))));
+        }
+    }
+    Ok(None)
 }
 
 /// The run and pull request of a stack `parent` recorded before forks kept

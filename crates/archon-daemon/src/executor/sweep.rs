@@ -23,6 +23,8 @@ use crate::context::DaemonContext;
 const DEADLINE_GRACE_SECS: i64 = 60;
 /// How often the review of a stage that waits on nothing is counted again.
 const REVIEW_RECOUNT_EVERY: Duration = Duration::from_secs(60);
+/// How long the sweep waits to check again whether a just-bound lead parked.
+const PARK_CHECK_RETRY: Duration = Duration::from_secs(30);
 
 /// One pass over every live stage run (ARCHITECTURE §6.3, §16).
 pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonError> {
@@ -32,9 +34,11 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
         let table = ctx.runs.lock().await;
         let due = ship::stalled(&table, Instant::now());
         let at = Instant::now();
+        let park_checks = table.park_checks.iter().filter(|(_, due)| **due <= at);
         let retry: Vec<StageRunId> = (table.settle_retries.iter())
             .filter(|(_, r)| r.not_before <= at)
             .map(|(id, _)| id.clone())
+            .chain(park_checks.map(|(id, _)| id.clone()))
             .collect();
         (table.in_flight.clone(), team::stalled(&table), due, retry)
     };
@@ -218,6 +222,7 @@ async fn clear_settled_blockers(ctx: &DaemonContext) -> Result<(), ArchonError> 
         .into_iter()
         .map(|stage| stage.id)
         .collect();
+    table.park_checks.retain(|id, _| live.contains(id));
     let mut finished: BTreeSet<_> = table
         .settle_retries
         .keys()
@@ -313,15 +318,23 @@ pub(super) async fn check_outcome(
 ) -> Result<FollowUp, ArchonError> {
     match ctx.backend.task_outcome(task).await {
         Ok(Some(outcome)) => settle::settle(ctx, stage, outcome).await,
-        Ok(None) => match super::prose_turn::bound(ctx, stage).await {
-            Err(error) if !error.is_store() && !matches!(error, ArchonError::Corrupt(_)) => {
-                // Aether did not answer: the sweep checks this task again after a backoff.
-                let failures = settle::schedule_retry(&mut *ctx.runs.lock().await, stage);
-                tracing::warn!(%stage, %task, %error, failures, "could not check whether a new lead parked");
-                Ok(FollowUp::default())
+        Ok(None) => {
+            let checked = super::prose_turn::bound(ctx, stage).await;
+            let mut table = ctx.runs.lock().await;
+            match checked {
+                Err(error) if !error.is_store() && !matches!(error, ArchonError::Corrupt(_)) => {
+                    // Aether did not answer: the sweep checks this task again after a wait.
+                    let due = Instant::now() + PARK_CHECK_RETRY;
+                    table.park_checks.insert(stage.clone(), due);
+                    tracing::warn!(%stage, %task, %error, "could not check whether a new lead parked");
+                    Ok(FollowUp::default())
+                }
+                checked => {
+                    table.park_checks.remove(stage);
+                    checked
+                }
             }
-            checked => checked,
-        },
+        }
         Err(error) => {
             // The event pump's reconciliation covers this task on reconnect.
             tracing::warn!(%stage, %task, %error, "could not check a new stage task");

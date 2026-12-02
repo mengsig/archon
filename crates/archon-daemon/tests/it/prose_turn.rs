@@ -240,15 +240,21 @@ async fn a_lead_whose_wait_went_unread_once_bound_is_checked_again() {
 
     {
         let mut table = h.ctx.runs.lock().await;
-        let retry = table
-            .settle_retries
+        assert!(
+            !table.settle_retries.contains_key(&lead.id),
+            "its settlement is never held for the check"
+        );
+        let due = table
+            .park_checks
             .get_mut(&lead.id)
             .expect("a check owed again");
-        // Due now rather than after its backoff.
-        retry.not_before = std::time::Instant::now();
+        // Due now rather than after its wait.
+        *due = std::time::Instant::now();
     }
     h.dispatch().await;
     assert_eq!(reminders(&h, &lead).len(), 1, "reminded on the retry");
+    let checked = h.ctx.runs.lock().await.park_checks.contains_key(&lead.id);
+    assert!(!checked, "a check that read Aether is done");
     let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
     assert_eq!(stored.state, StageState::Running, "a reminded lead goes on");
 }

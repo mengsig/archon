@@ -137,6 +137,9 @@ pub struct RunTable {
     /// Completed stages whose verification failed on a `gh` call, to be
     /// settled again once their wait has passed.
     pub settle_retries: BTreeMap<StageRunId, SettleRetry>,
+    /// Spawned stages whose check for a lead parked before binding could not read
+    /// Aether, and when the sweep checks again; never a hold on their settlement.
+    pub park_checks: BTreeMap<StageRunId, std::time::Instant>,
     /// When the sweep last counted each running stage's review.
     pub review_counts: BTreeMap<StageRunId, std::time::Instant>,
     /// Per-stage verification claims, weak so cancelled attempts release them.

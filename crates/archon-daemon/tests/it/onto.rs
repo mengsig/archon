@@ -765,10 +765,11 @@ async fn a_head_that_moved_since_enqueue_fails_delivery_without_a_force_push() {
     assert!(!gh.calls().contains("pr edit"));
 }
 
-/// A delivered onto item has no branch of its own on `origin`: a child is
-/// not stacked on it and it is not refreshed, both told to queue `onto` it.
+/// A delivered onto item has no branch of its own on `origin`, so it is not
+/// refreshed, told to queue `onto` it; a child only waits for it and starts
+/// from the base, with no pull request of its branch looked up.
 #[tokio::test]
-async fn a_delivered_onto_item_is_neither_stacked_on_nor_refreshed() {
+async fn a_delivered_onto_item_is_waited_for_not_stacked_on_nor_refreshed() {
     let (h, gh, head) = setup().await;
     gh.show(100, &head, json!({}));
     gh.follow_origin(&origin_of(&h));
@@ -787,17 +788,27 @@ async fn a_delivered_onto_item_is_neither_stacked_on_nor_refreshed() {
     let refused = h.orchestrator(refresh).await.unwrap_err().to_string();
     let advice = format!("`onto` {}", parent.id);
     assert!(refused.contains(&advice), "{refused}");
+    let parent_branch = h.run(&parent.id).await.branch;
     let asked = request("child", None, &[&parent]);
     let Reply::Item(child) = h.cli(Request::Enqueue(asked)).await.unwrap() else {
         panic!("enqueue replied no item");
     };
     h.dispatch().await;
 
-    let QueueState::Failed { error, .. } = h.state(&child.id).await else {
-        panic!("the child does not start: {:?}", h.state(&child.id).await);
-    };
-    assert!(error.contains(&advice), "{error}");
-    assert!(error.contains("https://github.com/o/r/pull/100"), "{error}");
+    let state = h.state(&child.id).await;
+    assert_eq!(state.kind(), "running", "the child starts: {state:?}");
+    let workspace = h.run(&child.id).await.workspace;
+    assert_eq!(
+        head_of(&workspace),
+        git(&origin_of(&h), &["rev-parse", "main"])
+    );
+    assert!(
+        !workspace.join("feature.txt").exists(),
+        "none of #100's code"
+    );
+    let stacked = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert!(stacked.is_empty(), "{stacked:?}");
+    assert!(!gh.calls().contains(&parent_branch), "{}", gh.calls());
 }
 
 /// A pull request an `onto` item delivered into belongs to its owner and

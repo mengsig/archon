@@ -12,6 +12,7 @@ pub mod archive;
 mod child_brief;
 pub mod coordination;
 mod dependencies;
+pub(crate) mod dependency_kind;
 mod descendants;
 pub(crate) mod design_ledger;
 pub(crate) mod design_page;

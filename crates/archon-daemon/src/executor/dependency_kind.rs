@@ -1,0 +1,138 @@
+//! Whether a dependent builds on a same-repository dependency's code or only
+//! waits for its result, decided from what the dependency's newest run
+//! recorded delivering (ARCHITECTURE §8.8), never from a failed lookup.
+
+use archon_core::dependency::DependencyLink;
+use archon_core::error::ArchonError;
+use archon_core::queue::{QueueItem, QueueState};
+use archon_core::repo::ShipMode;
+use archon_core::run::{PipelineRun, StageState};
+use archon_queue::Store;
+use archon_queue::store::stacks::StackParent;
+
+use super::dependencies::is_plain_branch;
+use super::ship::LOCAL_COMMIT_KEY;
+
+/// What a dependency's newest run delivered, as recorded.
+#[derive(Debug)]
+pub(crate) enum Delivered {
+    /// Nothing of its own to build on: it shipped nothing (no ship step, or
+    /// no change was needed), or its commits went into the existing pull
+    /// request its `onto` names. A dependent only waits for it.
+    Nothing,
+    /// A branch of its own, delivered by this run: in `pr` mode, with a pull
+    /// request recorded for it.
+    Branch(Box<PipelineRun>),
+}
+
+/// What `parent`'s newest run delivered in a repository shipping by `ship`:
+/// in `pr` mode a pull request recorded for the run, else a local commit.
+pub(crate) fn delivered(
+    store: &Store,
+    parent: &QueueItem,
+    ship: ShipMode,
+) -> Result<Delivered, ArchonError> {
+    let Some(run) = store.runs_for_item(&parent.id)?.pop() else {
+        return Ok(Delivered::Nothing);
+    };
+    assert_eq!(run.item, parent.id, "the parent's own run");
+    if !run.shipped || !is_plain_branch(&run.branch) {
+        return Ok(Delivered::Nothing);
+    }
+    match ship {
+        ShipMode::Pr if parent.onto.is_some() => Ok(Delivered::Nothing),
+        ShipMode::Pr => Ok(match store.run_pull_request(&run.id)? {
+            Some(_) => Delivered::Branch(Box::new(run)),
+            None => Delivered::Nothing,
+        }),
+        ShipMode::Local => {
+            let stages = store.stage_runs(&run.id)?;
+            assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
+            let committed = stages.iter().any(|s| {
+                s.state == StageState::Completed
+                    && s.structured
+                        .as_ref()
+                        .is_some_and(|d| d.get(LOCAL_COMMIT_KEY).is_some())
+            });
+            Ok(match committed {
+                true => Delivered::Branch(Box::new(run)),
+                false => Delivered::Nothing,
+            })
+        }
+    }
+}
+
+/// How `item` relates to each of its dependencies, in order: the stack
+/// parents its start recorded, else what each delivered so far.
+pub(crate) fn links(store: &Store, item: &QueueItem) -> Result<Vec<DependencyLink>, ArchonError> {
+    let stacked = store.stack_parents(&item.id)?;
+    let started = !store.runs_for_item(&item.id)?.is_empty();
+    let ship = match &item.repo {
+        Some(repo) => match store.repo(&crate::resolve::repo_ref(repo)) {
+            Ok(repo) => Some(repo.ship),
+            Err(ArchonError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        },
+        None => None,
+    };
+    let mut links = Vec::with_capacity(item.dependencies.len());
+    for id in &item.dependencies {
+        if let Some(parent) = stacked.iter().find(|p| &p.parent_item == id) {
+            links.push(stacks(store, parent)?);
+            continue;
+        }
+        let parent = store.item(id)?;
+        let link = match ship.filter(|_| !started && parent.repo == item.repo) {
+            None => DependencyLink::Waits { item: id.clone() },
+            Some(ship) => unstarted(store, &parent, ship)?,
+        };
+        links.push(link);
+    }
+    assert_eq!(
+        links.len(),
+        item.dependencies.len(),
+        "one link a dependency"
+    );
+    assert!(
+        links
+            .iter()
+            .zip(&item.dependencies)
+            .all(|(l, id)| l.item() == id)
+    );
+    Ok(links)
+}
+
+/// A recorded stack parent, with the pull request its run delivered to.
+fn stacks(store: &Store, parent: &StackParent) -> Result<DependencyLink, ArchonError> {
+    assert!(!parent.parent_branch.is_empty(), "recorded at the fork");
+    let runs = store.runs_for_item(&parent.parent_item)?;
+    let delivered = runs.iter().rev().find(|r| r.branch == parent.parent_branch);
+    let recorded = match delivered {
+        Some(run) => store.run_pull_request(&run.id)?,
+        None => None,
+    };
+    Ok(DependencyLink::Stacks {
+        item: parent.parent_item.clone(),
+        branch: parent.parent_branch.clone(),
+        pull_request: recorded.map(|recorded| recorded.pr),
+        merged: parent.merged,
+        closed: parent.closed,
+    })
+}
+
+/// A same-repository `parent` of an item not started yet: waited for when
+/// it succeeded with nothing to build on, else decided at the start.
+fn unstarted(
+    store: &Store,
+    parent: &QueueItem,
+    ship: ShipMode,
+) -> Result<DependencyLink, ArchonError> {
+    let item = parent.id.clone();
+    if !matches!(parent.state, QueueState::Succeeded { .. }) {
+        return Ok(DependencyLink::Undecided { item });
+    }
+    Ok(match delivered(store, parent, ship)? {
+        Delivered::Nothing => DependencyLink::Waits { item },
+        Delivered::Branch(_) => DependencyLink::Undecided { item },
+    })
+}

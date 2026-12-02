@@ -2640,6 +2640,9 @@ pub struct ItemDetail {
     #[serde(default)]
     pub acceptance: crate::acceptance::AcceptanceReadiness,
     pub item: QueueItem,
+    /// Each of `item.dependencies`, in order: stacked on or only waited for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<crate::dependency::DependencyLink>,
     pub runs: Vec<PipelineRun>,
     /// Stage runs of every run, oldest first.
     pub stages: Vec<StageRun>,

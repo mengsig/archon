@@ -71,6 +71,7 @@ fn snapshot(row: QueueItem, waiting_reason: Option<archon_core::protocol::Waitin
         stage_notes: Default::default(),
         steers: Vec::new(),
         item: row,
+        dependencies: Vec::new(),
         runs: vec![],
         stages: vec![],
         spent_usd: 0.0,

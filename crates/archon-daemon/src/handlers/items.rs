@@ -569,7 +569,9 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     let switched_to = executor::steer::switched_to(&store, &item)?;
     let message_caps = crate::agent_messages::caps(&store, Some(id))?;
     let stage_notes = executor::stage_note::read(&store, &stages)?;
+    let dependencies = executor::dependency_kind::links(&store, &item)?;
     Ok(Reply::ItemDetail(Box::new(ItemDetail {
+        dependencies,
         acceptance,
         plan_origins: item.model_plan.origins(&item.id),
         default_efforts,

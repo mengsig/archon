@@ -388,6 +388,9 @@ fn item_detail(detail: &ItemDetail) -> String {
             onto.target
         );
     }
+    for link in &detail.dependencies {
+        let _ = write!(text, "\nDependency: {}", link.describe());
+    }
     if !item.stage_timeouts.is_empty() {
         let timeouts: Vec<String> = (item.stage_timeouts.iter())
             .map(|(stage, minutes)| format!("{stage} {minutes}m"))

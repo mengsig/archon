@@ -176,6 +176,9 @@ pub fn item_detail(detail: &ItemDetail, names: &RepoNames, full: bool) -> String
     if !item.dependencies.is_empty() {
         let deps: Vec<String> = item.dependencies.iter().map(ToString::to_string).collect();
         let _ = writeln!(out, "depends on: {}", deps.join(", "));
+        for link in &detail.dependencies {
+            let _ = writeln!(out, "  {}", sanitize_line(&link.describe()));
+        }
     }
     if let Some(onto) = &item.onto {
         let _ = writeln!(out, "{}", sanitize_line(&onto_line(onto)));
@@ -886,6 +889,34 @@ mod tests {
         assert!(text.contains(shown), "{text}");
     }
 
+    /// Each dependency says whether the item stacks on it or only waits for it.
+    #[test]
+    fn each_dependency_shows_whether_it_is_stacked_on_or_waited_for() {
+        use archon_core::dependency::DependencyLink;
+        let mut detail = detail_with_stages();
+        let (stacked, waited) = (QueueItemId::new(), QueueItemId::new());
+        detail.item.dependencies = vec![stacked.clone(), waited.clone()];
+        detail.dependencies = vec![
+            DependencyLink::Stacks {
+                item: stacked.clone(),
+                branch: "archon/parent".into(),
+                pull_request: archon_core::pull_request::PullRequestRef::from_url(
+                    "https://github.com/o/r/pull/7",
+                ),
+                merged: false,
+                closed: false,
+            },
+            DependencyLink::Waits {
+                item: waited.clone(),
+            },
+        ];
+        let text = item_detail(&detail, &RepoNames::new(), false);
+        let stacks = format!("\n  stacks on PR #7 ({stacked}, `archon/parent`)\n");
+        assert!(text.contains(&stacks), "{text}");
+        let waits = format!("\n  waits for {waited}: starts from the base");
+        assert!(text.contains(&waits), "{text}");
+    }
+
     fn detail_with_stages() -> ItemDetail {
         let item = queue_item(None, "add a greeting", "direct");
         let run = pipeline_run(
@@ -913,6 +944,7 @@ mod tests {
             stages: vec![review, ship],
             runs: vec![run],
             item,
+            dependencies: Vec::new(),
             spent_usd: 1.0,
             gates: vec![],
             delegations: Default::default(),
@@ -1278,6 +1310,7 @@ mod tests {
             waiting_on: None,
             waiting_reason: None,
             item,
+            dependencies: Vec::new(),
             runs: vec![run],
             stages: vec![stage],
             spent_usd: 0.0,

@@ -1223,6 +1223,56 @@ fn rendered_autonomy_names_defaults_ceiling_and_directives() {
     );
 }
 
+/// `get_item` says of each dependency whether the item stacks on it or waits.
+#[test]
+fn get_item_shows_whether_each_dependency_is_stacked_on_or_waited_for() {
+    use archon_core::dependency::DependencyLink;
+    use archon_core::protocol::{ItemDetail, Reply};
+    let (stacked, waited) = (QueueItemId::new(), QueueItemId::new());
+    let mut item = item(QueueState::Queued);
+    item.dependencies = vec![stacked.clone(), waited.clone()];
+    let detail = ItemDetail {
+        acceptance: Default::default(),
+        plan_origins: Default::default(),
+        default_efforts: Default::default(),
+        worker_policies: Default::default(),
+        stage_notes: Default::default(),
+        steers: Vec::new(),
+        waiting_on: None,
+        waiting_reason: None,
+        item,
+        dependencies: vec![
+            DependencyLink::Stacks {
+                item: stacked.clone(),
+                branch: "archon/parent".into(),
+                pull_request: archon_core::pull_request::PullRequestRef::from_url(
+                    "https://github.com/o/r/pull/7",
+                ),
+                merged: true,
+                closed: false,
+            },
+            DependencyLink::Undecided {
+                item: waited.clone(),
+            },
+        ],
+        runs: vec![],
+        stages: vec![],
+        spent_usd: 0.0,
+        gates: vec![],
+        delegations: Default::default(),
+        switched_to: None,
+        merges: Vec::new(),
+        stage_warnings: Vec::new(),
+        message_caps: Vec::new(),
+        clarifications: Vec::new(),
+    };
+    let text = render("get_item", &Reply::ItemDetail(Box::new(detail)));
+    let stacks = format!("\nDependency: stacks on PR #7 ({stacked}, `archon/parent`); merged");
+    assert!(text.contains(&stacks), "{text}");
+    let waits = format!("\nDependency: waits for {waited}; whether it stacks");
+    assert!(text.contains(&waits), "{text}");
+}
+
 #[test]
 fn get_item_shows_recorded_reasons_next_to_choices_and_omits_missing_reasons() {
     use archon_core::protocol::{ItemDetail, Reply};
@@ -1242,6 +1292,7 @@ fn get_item_shows_recorded_reasons_next_to_choices_and_omits_missing_reasons() {
         waiting_on: None,
         waiting_reason: None,
         item,
+        dependencies: Vec::new(),
         runs: vec![],
         stages: vec![],
         spent_usd: 0.0,
@@ -1328,6 +1379,7 @@ fn get_item_shows_the_risk_class_and_the_reason_for_each_sized_effort() {
         waiting_on: None,
         waiting_reason: None,
         item: item(QueueState::Queued),
+        dependencies: Vec::new(),
         runs: vec![],
         stages: vec![],
         spent_usd: 0.0,
@@ -1394,6 +1446,7 @@ fn get_item_lists_the_steers_made_to_the_item() {
         waiting_on: None,
         waiting_reason: None,
         item: item(QueueState::Queued),
+        dependencies: Vec::new(),
         runs: vec![],
         stages: vec![],
         spent_usd: 0.0,
@@ -1478,6 +1531,7 @@ fn list_queue_and_get_item_expose_stable_waiting_reasons_in_text_and_json() {
                 stage_notes: Default::default(),
                 steers: Vec::new(),
                 item,
+                dependencies: Vec::new(),
                 runs: vec![],
                 stages: vec![],
                 spent_usd: 0.0,
@@ -1544,6 +1598,7 @@ fn dependency_titles_are_escaped_in_waiting_text() {
                 stage_notes: Default::default(),
                 steers: Vec::new(),
                 item,
+                dependencies: Vec::new(),
                 runs: vec![],
                 stages: vec![],
                 spent_usd: 0.0,

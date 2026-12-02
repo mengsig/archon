@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use super::dependencies::is_plain_branch;
+use super::dependency_kind::Delivered;
 use super::gh::{self, Pass, PullRequest};
 use super::repo_identity::{self, RepoIdentity};
 use crate::context::DaemonContext;
@@ -61,8 +62,9 @@ pub(super) fn target_base(
     })
 }
 
-/// The parents `item` forks from: the shipped runs of its same-repository
-/// dependencies whose pull request is not settled, merged or closed.
+/// The parents `item` forks from: its same-repository dependencies whose
+/// newest run delivered a branch of its own (in `pr` mode a pull request not
+/// settled). One that delivered nothing of its own is only waited for.
 pub(super) async fn parents(
     ctx: &DaemonContext,
     item: &QueueItem,
@@ -76,21 +78,17 @@ pub(super) async fn parents(
     let mut pass = Pass::default();
     let mut parents = Vec::new();
     for id in &item.dependencies {
-        let (parent, run) = {
+        let delivered = {
             let store = ctx.store.lock().await;
             let parent = store.item(id)?;
             if parent.repo != item.repo {
                 continue;
             }
-            let run = store.runs_for_item(id)?.last().cloned();
-            (parent, run)
+            super::dependency_kind::delivered(&store, &parent, repo.ship)?
         };
-        let Some(run) = run.filter(|r| r.shipped && is_plain_branch(&r.branch)) else {
+        let Delivered::Branch(run) = delivered else {
             continue;
         };
-        if let (Some(onto), ShipMode::Pr) = (&parent.onto, repo.ship) {
-            return Err(onto_parent(id, &onto.pr.url(), &item.id));
-        }
         let head = match repo.ship {
             ShipMode::Local => None,
             ShipMode::Pr => {
@@ -122,14 +120,6 @@ pub(super) async fn parents(
     );
     save_parents(ctx, repo, item, base, &mut parents).await?;
     Ok(parents)
-}
-
-/// Why `item` cannot stack on `parent`, delivered into the pull request `pr`.
-fn onto_parent(parent: &QueueItemId, pr: &str, item: &QueueItemId) -> ArchonError {
-    ArchonError::Invalid(format!(
-        "{parent} went into the pull request {pr}, not a branch of its own, so {item} cannot \
-         stack on it: queue the work `onto` {parent} instead"
-    ))
 }
 
 /// The pull request of `parent`'s branch, by the one its newest run on that

@@ -34,7 +34,11 @@ async fn kept(h: &Harness, item: &QueueItem) -> Option<Value> {
 }
 
 /// `structured` as `archon mcp` forwards the lead's `submit_verdict` call.
-async fn submit(h: &Harness, lead: &StageRun, structured: Value) -> Reply {
+async fn try_submit(
+    h: &Harness,
+    lead: &StageRun,
+    structured: Value,
+) -> Result<Reply, archon_core::error::ArchonError> {
     let agent: &AetherAgentId = lead.aether_agent.as_ref().expect("a running lead");
     let request = Request::SubmitVerdict {
         summary: format!("Reviewed {FORK_PR}"),
@@ -51,8 +55,21 @@ async fn submit(h: &Harness, lead: &StageRun, structured: Value) -> Reply {
         caller: agent.clone(),
         request: Box::new(tracked),
     };
-    let reply = handlers::handle(&h.ctx, ClientKind::ArchonMcp, request).await;
+    handlers::handle(&h.ctx, ClientKind::ArchonMcp, request).await
+}
+
+async fn submit(h: &Harness, lead: &StageRun, structured: Value) -> Reply {
+    let reply = try_submit(h, lead, structured).await;
     reply.expect("the lead's record is accepted")
+}
+
+/// GitHub shows #200 at `moved`, a commit pushed after the review.
+fn push_after_review(h: &Harness, gh: &FakeGh) -> String {
+    let moved = contributor_commit(h, "later.txt", "pushed after the review\n");
+    let base = git(&origin_of(h), &["rev-parse", "main"]);
+    gh.headed(200, &shown_pr(&moved, &base));
+    gh.show(&moved, "MERGEABLE", json!([]));
+    moved
 }
 
 fn record(reviewer: &AetherAgentId, publication: Value) -> Value {
@@ -171,8 +188,15 @@ async fn a_retry_on_an_unchanged_head_posts_the_kept_comment_without_a_new_revie
     assert!(told.contains(reviewer.as_str()), "{told}");
     assert!(!told.contains("\n## Posting the review\n"), "{told}");
 
-    // The new lead delegates no reviewer: it names the earlier one and posts.
+    // The new lead delegates no reviewer: it names the earlier one, checks the head and posts.
+    let lead = h.running().await.remove(0);
+    submit(&h, &lead, record(&reviewer, json!({"state": "prepared"}))).await;
     let posted = json!({"state": "posted", "url": format!("{FORK_PR}#issuecomment-1")});
+    submit(&h, &lead, record(&reviewer, posted.clone())).await;
+    assert!(
+        kept(&h, &item).await.is_some(),
+        "kept until the gate has read it"
+    );
     settle(&h, record(&reviewer, posted)).await;
 
     let state = h.state(&item.id).await;
@@ -197,10 +221,7 @@ async fn a_retry_on_an_unchanged_head_posts_the_kept_comment_without_a_new_revie
 #[tokio::test]
 async fn a_retry_after_the_head_moved_drops_the_kept_review_and_reviews_again() {
     let (h, gh, _head, item, reviewer) = refused_post().await;
-    let moved = contributor_commit(&h, "later.txt", "pushed after the review\n");
-    let base = git(&origin_of(&h), &["rev-parse", "main"]);
-    gh.headed(200, &shown_pr(&moved, &base));
-    gh.show(&moved, "MERGEABLE", json!([]));
+    let moved = push_after_review(&h, &gh);
     let spawned = h.backend.requests().len();
 
     h.cli(retry_with(&item, None)).await.expect("retried");
@@ -234,5 +255,56 @@ async fn a_retry_after_the_head_moved_drops_the_kept_review_and_reviews_again() 
         reviewed_head(&stages),
         None,
         "the earlier reviewer does not stand for this run"
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_retry_drops_the_kept_review_and_reviews_again() {
+    let (h, _gh, _head, item, _) = refused_post().await;
+    let spawned = h.backend.requests().len();
+    let mut fresh = retry_with(&item, None);
+    let Request::RetryItem { fresh: asked, .. } = &mut fresh else {
+        unreachable!("a retry request")
+    };
+    *asked = true;
+
+    h.cli(fresh).await.expect("retried fresh");
+    assert!(
+        kept(&h, &item).await.is_none(),
+        "a new branch carries no reviewer"
+    );
+    h.dispatch().await;
+    let told = &h.backend.requests()[spawned].instructions;
+    assert!(told.contains("\n## Posting the review\n"), "{told}");
+    assert!(!told.contains("\n## Kept review to post\n"), "{told}");
+}
+
+#[tokio::test]
+async fn a_push_after_the_retry_was_queued_stops_the_kept_post() {
+    let (h, gh, head, item, reviewer) = refused_post().await;
+    h.cli(retry_with(&item, None)).await.expect("retried");
+    h.dispatch().await;
+    let moved = push_after_review(&h, &gh);
+
+    let refused = h.cli(retry_with(&item, None)).await;
+    refused.expect_err("a running item is not retried");
+    assert!(
+        kept(&h, &item).await.is_some(),
+        "a refused retry changes nothing"
+    );
+
+    let lead = h.running().await.remove(0);
+    let prepared = record(&reviewer, json!({"state": "prepared"}));
+    let told = try_submit(&h, &lead, prepared)
+        .await
+        .expect_err("not posted");
+    let told = told.to_string();
+    assert!(
+        told.contains("do not post") && told.contains(&moved) && told.contains(&head),
+        "{told}"
+    );
+    assert!(
+        kept(&h, &item).await.is_none(),
+        "no later run posts it either"
     );
 }

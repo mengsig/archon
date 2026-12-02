@@ -3029,14 +3029,17 @@ review (`executor/review_post.rs`). Its lead reports the post in
 `body` and the approval's `reason`). Once `submit_verdict` accepts the
 review, archond keeps the pass, the reviewed frozen head, the reviewers and
 the comment under the store key `review_post:<item>`; a `posted` report
-forgets it. When the run succeeds with the post `refused` (or still only
+forgets it at settlement, after the gate has read it. A `prepared` report
+first reads the pull request's live head with `gh`: moved off the frozen
+head, `submit_verdict` refuses it, tells the lead not to post, and drops
+the kept post. When the run succeeds with the post `refused` (or still only
 `prepared`), the item stays succeeded and archond raises a `Blocker`
 naming the reason and how to authorize the post. A non-fresh `retry_item`
-reads the pull request's live head with `gh`: unchanged, the kept post
-stays, the new lead is told to post it without reviewing, and that review
+reads the pull request's live head with `gh` and changes nothing until the
+retry is queued: unchanged, the kept post stays, the new lead is told to post it without reviewing, and that review
 item alone carries its earlier leads' reads, which then stand alone; a lead
 that delegates reviewers of its own is judged without them. Moved, the kept
-post is dropped and the retry reviews again. Archon never posts the comment
+post is dropped and the retry reviews again, as with a fresh retry. Archon never posts the comment
 itself.
 
 A child of a live, owing lead delegated with role `reviewer` that

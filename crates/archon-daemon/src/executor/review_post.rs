@@ -10,7 +10,6 @@ use archon_core::id::{PipelineRunId, QueueItemId};
 use archon_core::notify::NotificationKind;
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::queue::{QueueItem, QueueState};
-use archon_core::repo::Repo;
 use archon_core::run::{PipelineRun, StageState};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
@@ -118,6 +117,7 @@ pub(crate) fn record(
     store: &mut Store,
     run: &PipelineRun,
     checked: Option<&Value>,
+    settling: bool,
 ) -> Result<Option<KeptPost>, ArchonError> {
     let item = store.item(&run.item)?;
     assert_eq!(item.id, run.item, "the run's own item");
@@ -129,7 +129,10 @@ pub(crate) fn record(
         return Ok(None);
     };
     if reported.state == PostState::Posted {
-        store.kv_delete(&key(&item.id))?;
+        // A precheck's report precedes the gate, which still carries the kept pass.
+        if settling {
+            forget(store, &item.id)?;
+        }
         return Ok(None);
     }
     let head = archon_pipeline::review::reviewed_head(checked);
@@ -181,7 +184,7 @@ pub(crate) async fn settle(
             .filter(|stage| stage.state == StageState::Completed)
             .find_map(|stage| stage.structured.as_ref().filter(|s| s.get(FIELD).is_some()));
         match checked {
-            Some(checked) => record(&mut store, run, Some(checked))?,
+            Some(checked) => record(&mut store, run, Some(checked), true)?,
             None => None,
         }
     };
@@ -223,14 +226,22 @@ fn owed_text(item: &QueueItem, onto: &OntoPullRequest, owed: &KeptPost) -> Strin
     )
 }
 
-/// Before a retry of `item`: keep its post for a run that only posts it while
-/// the pull request's head is still the one its reviewers passed; drop it once
-/// the head moved, so the retry reviews again. What the retry should say.
-pub(crate) async fn on_retry(
+/// What a retry does with a kept post: its note, and whether the post is
+/// dropped once the retry is queued, so the retry reviews again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetryPlan {
+    pub note: String,
+    pub drop: bool,
+}
+
+/// Before a retry of `item`, changing nothing: a kept post stays for a run
+/// that only posts it while the pull request's head is still the one its
+/// reviewers passed; a moved head or a `fresh` retry drops it.
+pub(crate) async fn plan_retry(
     ctx: &DaemonContext,
     item: &QueueItem,
-    repo: Option<&Repo>,
-) -> Result<Option<String>, ArchonError> {
+    fresh: bool,
+) -> Result<Option<RetryPlan>, ArchonError> {
     let Some(onto) = reviewed_pr(item) else {
         return Ok(None);
     };
@@ -238,31 +249,93 @@ pub(crate) async fn on_retry(
         return Ok(None);
     };
     assert!(is_commit_id(&onto.head_sha), "frozen at enqueue");
-    let repo = repo.ok_or_else(|| {
+    if fresh {
+        let note = format!(
+            "a fresh retry starts over on a new branch, which carries no earlier reviewer: \
+             the kept review of `{}` is dropped and the head is reviewed again",
+            kept.head
+        );
+        return Ok(Some(RetryPlan { note, drop: true }));
+    }
+    let live = live_head(ctx, item, onto).await?;
+    let url = onto.pr.url();
+    if kept.head.eq_ignore_ascii_case(&onto.head_sha) && kept.head.eq_ignore_ascii_case(&live) {
+        let note = format!(
+            "{url}'s head is still `{}`, which its review passed: this retry posts the kept \
+             comment without reviewing again",
+            kept.head
+        );
+        return Ok(Some(RetryPlan { note, drop: false }));
+    }
+    let note = format!(
+        "{url}'s head moved from `{}` to `{live}`, so the kept review no longer holds: this \
+         retry reviews `{}` again; queue a new `review` item onto the pull request to review \
+         its new head",
+        kept.head, onto.head_sha
+    );
+    Ok(Some(RetryPlan { note, drop: true }))
+}
+
+/// Forget `item`'s kept post, once a retry that reviews again is queued.
+pub(crate) fn forget(store: &mut Store, item: &QueueItemId) -> Result<(), ArchonError> {
+    store.kv_delete(&key(item))?;
+    assert!(store.kv_get(&key(item))?.is_none(), "forgotten");
+    Ok(())
+}
+
+/// The pull request's head as GitHub shows it now.
+async fn live_head(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    onto: &OntoPullRequest,
+) -> Result<String, ArchonError> {
+    let reference = item.repo.as_ref().ok_or_else(|| {
         ArchonError::Invalid(format!(
             "{} reviews a pull request but has no repository",
             item.id
         ))
     })?;
-    let url = onto.pr.url();
-    let live = gh::view_headed(&ctx.config.github.binary, repo, &url)
+    let repo = ctx
+        .store
+        .lock()
         .await
-        .map_err(|e| e.with_detail(&format!("reading {url}'s head to re-deliver its review")))?;
-    let live = live.pr.head_ref_oid.unwrap_or_default();
-    assert!(live.is_empty() || is_commit_id(&live), "checked by gh");
-    if kept.head.eq_ignore_ascii_case(&onto.head_sha) && kept.head.eq_ignore_ascii_case(&live) {
-        return Ok(Some(format!(
-            "{}'s head is still `{}`, which its review passed: this retry posts the kept \
-             comment without reviewing again",
-            url, kept.head
-        )));
+        .repo(&crate::resolve::repo_ref(reference))?;
+    let url = onto.pr.url();
+    let viewed = gh::view_headed(&ctx.config.github.binary, &repo, &url)
+        .await
+        .map_err(|e| e.with_detail(&format!("reading {url}'s head before its review is posted")))?;
+    let live = viewed.pr.head_ref_oid.unwrap_or_default();
+    assert!(is_commit_id(&live) || live.is_empty(), "checked by gh");
+    Ok(live)
+}
+
+/// Why the comment `structured` is about to post must not be posted: the pull
+/// request's head moved off the frozen head its review read. Checked when a
+/// lead reports a `prepared` post, just before it posts; a moved head also
+/// drops any kept post, so no later run posts it either.
+pub(crate) async fn moved_before_post(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    structured: Option<&Value>,
+) -> Result<Option<String>, ArchonError> {
+    if reported(structured).is_none_or(|r| r.state != PostState::Prepared) {
+        return Ok(None);
     }
-    ctx.store.lock().await.kv_delete(&key(&item.id))?;
+    let item = ctx.store.lock().await.item(&run.item)?;
+    let Some(onto) = reviewed_pr(&item) else {
+        return Ok(None);
+    };
+    let live = live_head(ctx, &item, onto).await?;
+    if live.eq_ignore_ascii_case(&onto.head_sha) {
+        return Ok(None);
+    }
+    forget(&mut *ctx.store.lock().await, &item.id)?;
     Ok(Some(format!(
-        "{url}'s head moved from `{}` to `{live}`, so the kept review no longer holds: this \
-         retry reviews `{}` again; queue a new `review` item onto the pull request to review \
-         its new head",
-        kept.head, onto.head_sha
+        "{} moved from `{}`, the head this review read, to `{live}`: do not post this review. \
+         Call `fail_task` saying the pull request moved; queue a new `review` item for its new \
+         head",
+        onto.pr.url(),
+        onto.head_sha
     )))
 }
 
@@ -301,12 +374,15 @@ fn kept_section(onto: &OntoPullRequest, kept: &KeptPost) -> String {
     format!(
         "\n## Kept review to post\n\nAn earlier run of this item passed this head `{}`; its \
          comment was not posted. Archon keeps that verdict and stands by it while the head is \
-         unchanged: do not review again and delegate no reviewer. Post the comment below on {} \
-         exactly as kept, unless the pull request already carries it. Then call \
-         `submit_verdict` and complete with `structured.review` set to `{review}` and \
-         `\"publication\": {{\"state\": \"posted\", \"url\": \"<the comment's URL>\"}}`. If the \
-         post is refused again, do not call `fail_task`: complete with that review and \
-         `\"publication\": {{\"state\": \"refused\", \"reason\": \"<the reason given>\"}}`.\n\n\
+         unchanged: do not review again and delegate no reviewer. Right before posting, call \
+         `submit_verdict` with `structured.review` set to `{review}` and `\"publication\": \
+         {{\"state\": \"prepared\"}}`: Archon reads the pull request's head, and if it moved it \
+         refuses and tells you not to post. Otherwise post the comment below on {} exactly as \
+         kept, unless the pull request already carries it. Then call `submit_verdict` and \
+         complete with that review and `\"publication\": {{\"state\": \"posted\", \"url\": \
+         \"<the comment's URL>\"}}`. If the post is refused again, do not call `fail_task`: \
+         complete with that review and `\"publication\": {{\"state\": \"refused\", \"reason\": \
+         \"<the reason given>\"}}`.\n\n\
          {fence}markdown\n{}\n{fence}\n",
         kept.head,
         onto.pr.url(),

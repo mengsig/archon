@@ -1238,6 +1238,14 @@ branch of its own on `origin`, so it is not refreshed and an item depending
 on it in the same repository does not start: queue that work `onto` the
 item instead.
 
+When the pull request is merged before the item ships, its work is kept:
+nothing is pushed to the merged branch, and the change is merged over the
+updated base and opened as a pull request of its own from the item's branch,
+with the usual description, a line linking the merged pull request and a
+`risk:` label no lower than that pull request's. A merge that conflicts, or
+a pull request closed without being merged, stops the item with a
+`BLOCKED:` error that keeps its commits on its branch and says what to do.
+
 ### Reviewing a contributor's pull request
 
 Someone else's pull request, a fork's included, gets the `review` pipeline:

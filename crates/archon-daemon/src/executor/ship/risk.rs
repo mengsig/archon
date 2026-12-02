@@ -230,6 +230,25 @@ fn highest_label(labels: &[Named]) -> Option<RiskLevel> {
         .max()
 }
 
+/// The highest `risk:` label the pull request at `url` carries now; `None`
+/// when it has none. A pull request GitHub cannot show is worth a retry.
+pub(super) async fn level_of(
+    binary: &Path,
+    repo: &Repo,
+    url: &str,
+) -> Result<Option<RiskLevel>, ArchonError> {
+    assert!(url.starts_with("https://"), "a pull request GitHub listed");
+    let shown = view(binary, repo, url).await.map_err(|why| {
+        ArchonError::Unavailable(format!("the risk label of {url} could not be read: {why}"))
+    })?;
+    let level = highest_label(&shown.labels);
+    assert!(
+        level.is_none() || !shown.labels.is_empty(),
+        "a level comes from a label"
+    );
+    Ok(level)
+}
+
 async fn view(binary: &Path, repo: &Repo, url: &str) -> Result<Shown, String> {
     let shown = gh::text(binary, repo, &["pr", "view", url, "--json", "labels,body"])
         .await

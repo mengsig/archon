@@ -3549,6 +3549,16 @@ table and delivers it off every lock:
    its other members but never edits it or its draft state), and nothing
    is merged or owed auto-merge. The run ends with
    `SHIPPED: updated #<n> to <sha> (<url>)`.
+   Before any push, `gh pr view` reads that pull request's state
+   (`ship::rerouted`). Closed unmerged, delivery stops with a `BLOCKED:`
+   error and pushes nothing. Merged, nothing is pushed to its head branch:
+   the checked commit is delivered as a pull request of its own from the
+   run branch into the merged one's base, as in steps 3 and 4. When the
+   base holds the frozen head itself the checked commit goes as it is;
+   otherwise it is merged (never rebased) over the squash or rebase landing
+   of that head, or over the base's head, a conflict being a `BLOCKED:`
+   error. Its body is the usual one with a line naming the merged pull
+   request, and its risk level never goes below that pull request's label.
 5. **Persist, then finish.** The `ShipOutcome` is written to `kv`
    `ship:<run>`, a pull request's URL to the record stage run's
    `structured.pr_url` and its identity (host, repository, number) to

@@ -25,6 +25,7 @@ use super::super::{
     FollowUp, RunTable, ShipRetry, descendants, fast_check, gh, initiative_ship, recover,
     repo_identity, restack, settle,
 };
+use super::rerouted::{self, Destination};
 use super::{auto_merge, checks, evidence, existing, gate, pr_checks, remote, risk};
 use crate::context::DaemonContext;
 use crate::resolve;
@@ -309,10 +310,86 @@ async fn carry_out(
         };
         return Ok(Carried::Done(shipped, None));
     }
-    if let Some(onto) = &claimed.onto {
-        return into_existing(ctx, claimed, &repo, onto, checked).await;
+    let Some(onto) = claimed.onto.as_deref() else {
+        let opening = Opening {
+            base: &base,
+            draft,
+            acceptance: &acceptance,
+            rerouted: None,
+        };
+        return open_for_delivery(ctx, claimed, &repo, &checked, opening).await;
+    };
+    deliver_onto(ctx, claimed, (&repo, onto), checked, (draft, &acceptance)).await
+}
+
+/// Deliver the `checked` change of an item queued `onto` a pull request: into
+/// it while it is open, in a pull request of its own once it merged.
+async fn deliver_onto(
+    ctx: &DaemonContext,
+    claimed: &Claimed,
+    (repo, onto): (&Repo, &OntoPullRequest),
+    checked: checks::Checked,
+    (draft, acceptance): (bool, &str),
+) -> Result<Carried, ArchonError> {
+    assert!(
+        claimed.onto.as_deref() == Some(onto),
+        "the item's own pull request"
+    );
+    if onto.review_only || onto.is_fork() {
+        // Refused there: Archon never pushes to such a head.
+        return into_existing(ctx, claimed, repo, onto, checked).await;
     }
-    open_for_delivery(ctx, claimed, &repo, &checked, &base, draft, &acceptance).await
+    let refused = |error: String| Ok(Carried::Done(ShipOutcome::Failed { error }, None));
+    match rerouted::destination(ctx, repo, onto).await? {
+        Err(blocked) => refused(blocked),
+        Ok(Destination::Open) => into_existing(ctx, claimed, repo, onto, checked).await,
+        Ok(Destination::Closed) => refused(rerouted::closed(onto, &claimed.run.branch)),
+        Ok(Destination::Merged) => {
+            let opening = Opening {
+                base: &onto.base_ref,
+                draft,
+                acceptance,
+                rerouted: Some(onto),
+            };
+            reroute(ctx, claimed, repo, checked, opening).await
+        }
+    }
+}
+
+/// How a run's own pull request opens: into `base`, and for a change first
+/// meant for the merged pull request `rerouted`, saying so.
+struct Opening<'a> {
+    base: &'a str,
+    draft: bool,
+    acceptance: &'a str,
+    rerouted: Option<&'a OntoPullRequest>,
+}
+
+/// Deliver the checked change of an `onto` item whose pull request merged
+/// before it shipped: merged over where the base now holds that pull request,
+/// in a pull request of its own from the run branch.
+async fn reroute(
+    ctx: &DaemonContext,
+    claimed: &Claimed,
+    repo: &Repo,
+    mut checked: checks::Checked,
+    opening: Opening<'_>,
+) -> Result<Carried, ArchonError> {
+    let onto = opening
+        .rerouted
+        .expect("a rerouted delivery names its pull request");
+    assert_eq!(
+        opening.base, onto.base_ref,
+        "into the merged pull request's base"
+    );
+    let at = (claimed.run.branch.as_str(), checked.commit.as_str());
+    let commit = match rerouted::merged_over(ctx, repo, at, onto).await? {
+        Ok(commit) => commit,
+        Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
+    };
+    tracing::info!(run = %claimed.run.id, merged = %onto.pr.url(), %commit, "onto pull request merged; delivering in a new one");
+    checked.commit = commit;
+    open_for_delivery(ctx, claimed, repo, &checked, opening).await
 }
 
 async fn open_for_delivery(
@@ -320,18 +397,21 @@ async fn open_for_delivery(
     claimed: &Claimed,
     repo: &Repo,
     checked: &checks::Checked,
-    base: &str,
-    draft: bool,
-    acceptance: &str,
+    opening: Opening<'_>,
 ) -> Result<Carried, ArchonError> {
     let (run, plan) = (&claimed.run, &claimed.plan);
     let commit = checked.commit.clone();
+    let base = opening.base;
     // The operator's policy as it stands at delivery, as the checks applied it.
     let has_intent = ctx.store.lock().await.item(&run.item)?.intent.is_some();
+    let body = match opening.rerouted {
+        Some(onto) => format!("{}\n\n{}", plan.body.trim_end(), rerouted::note(onto)),
+        None => plan.body.clone(),
+    };
     let body = if has_intent {
-        risk::acceptance_body(&plan.body, acceptance)
+        risk::acceptance_body(&body, opening.acceptance)
     } else {
-        plan.body.clone()
+        body
     };
     let body = archon_pipeline::pr_body(&body, run.item.as_str(), repo.attribution);
     let request = remote::Request {
@@ -339,7 +419,7 @@ async fn open_for_delivery(
         base,
         title: &plan.record.title,
         body: &body,
-        draft,
+        draft: opening.draft,
     };
     let pr = match deliver_pr(ctx, run, repo, &commit, request).await? {
         Ok(pr) => pr,
@@ -347,7 +427,17 @@ async fn open_for_delivery(
     };
     let url = pr.url.clone();
     let against = format!("`{base}`");
-    let risk = label(ctx, claimed, repo, &url, checked, against, false).await?;
+    let mut labelling = labelling(claimed, checked, against, false);
+    if let Some(onto) = opening.rerouted {
+        let merged = onto.pr.url();
+        let before = risk::level_of(&ctx.config.github.binary, repo, &merged).await?;
+        labelling.assessment = labelling.assessment.rerouted(&merged, before);
+    }
+    let mut risk = risk::label(ctx, repo, Some(&run.item), &url, labelling).await?;
+    if let Some(onto) = opening.rerouted {
+        // The run summary records the reroute after the report its first line starts.
+        risk = format!("{risk}\n\n{}", rerouted::note(onto));
+    }
     let outcome = ShipOutcome::Shipped {
         commit,
         pr_url: Some(url),
@@ -380,7 +470,8 @@ async fn into_existing(
                 "`{head}`, the head of {} when this change was queued",
                 onto.pr.url()
             );
-            let risk = label(ctx, claimed, repo, &url, &checked, against, true).await?;
+            let labelling = labelling(claimed, &checked, against, true);
+            let risk = risk::label(ctx, repo, Some(&claimed.run.item), &url, labelling).await?;
             let outcome = ShipOutcome::Shipped {
                 commit,
                 pr_url: Some(url),
@@ -398,24 +489,21 @@ async fn into_existing(
     Ok(Carried::Done(outcome, observed))
 }
 
-/// Label the pull request at `url` with the risk level `claimed`'s plan
+/// What a pull request is labelled by: the risk level `claimed`'s plan
 /// settled on, the `checked` diff against `against` as its evidence.
-async fn label(
-    ctx: &DaemonContext,
-    claimed: &Claimed,
-    repo: &Repo,
-    url: &str,
-    checked: &checks::Checked,
+fn labelling<'a>(
+    claimed: &'a Claimed,
+    checked: &'a checks::Checked,
     against: String,
     onto: bool,
-) -> Result<String, ArchonError> {
+) -> risk::Labelling<'a> {
     let plan = &claimed.plan;
-    assert_eq!(
-        onto,
-        claimed.onto.is_some(),
+    assert!(
+        !onto || claimed.onto.is_some(),
         "only an onto item adds to another's pull request"
     );
-    let labelling = risk::Labelling {
+    assert!(!against.is_empty(), "the diff's base is named");
+    risk::Labelling {
         assessment: plan.risk.clone(),
         onto,
         diff: checked.diff.as_ref(),
@@ -431,8 +519,7 @@ async fn label(
                 item: &claimed.run.item,
             }),
         },
-    };
-    risk::label(ctx, repo, Some(&claimed.run.item), url, labelling).await
+    }
 }
 
 /// The run branch's head once the worktree holds what the record names

@@ -99,6 +99,22 @@ fn commits_onto_a_pull_request_never_lower_its_label() {
 }
 
 #[test]
+fn a_change_rerouted_from_a_merged_pull_request_keeps_its_label() {
+    let proposal = Proposal::read(Some(&json!({"risk": {"level": "low", "why": "a typo"}})));
+    let low = Assessment::settle("implement", &proposal, None);
+    let url = "https://github.com/o/r/pull/7";
+    let kept = low.clone().rerouted(url, Some(RiskLevel::Medium));
+    assert_eq!(kept.level, RiskLevel::Medium);
+    assert!(
+        kept.decided.contains(url) && kept.decided.contains("`medium` stays"),
+        "{}",
+        kept.decided
+    );
+    assert_eq!(low.clone().rerouted(url, None), low);
+    assert_eq!(low.clone().rerouted(url, Some(RiskLevel::Low)), low);
+}
+
+#[test]
 fn the_highest_call_of_a_review_stage_counts() {
     let a = json!({"risk": {"level": "low", "why": "fine"}});
     let b = json!({"risk": {"level": "high", "why": "locks"}});

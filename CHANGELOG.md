@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- An item queued `onto` a pull request that is merged while it runs now
+  ships: its change is merged over the updated base and delivered as a new
+  pull request from its own branch, with the usual description, a line
+  linking the merged one, and a risk label never lower than that pull
+  request's. One closed unmerged stops with a `BLOCKED:` error and pushes
+  nothing. Before, delivery pushed to the merged pull request's branch and
+  failed, so the work had to be queued again from the base by hand.
 - Enqueue links a new item to an earlier one as a near-duplicate
   (`supersedes`) only when both are for the same repository and pipeline and
   their briefs share at least 80% of their words, besides a near-identical

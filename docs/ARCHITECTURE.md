@@ -2095,11 +2095,27 @@ one whose result holds neither `commit` nor `no_change` or sets
 recorded `failed` under `run::EARLY_END`, and a run of the same attempt
 takes the agent over, told to finish (`premature::continuation_note`). This
 spends no retry and stops nothing the lead delegated, so its reviewers'
-reads still count. The slot gets this once: a second early end, or one the
-lead cannot be told of (`Issued::NotResumed`), settles as sent and takes the
-record repair with a fresh agent. Any other end of such a lead ends its agent with its attempt.
-A long-lived lead that ends in prose without completing its task leaves the
-task open, so the stall watchdog or its deadline catches it instead.
+reads still count. The warm resume goes on with the attempt's review tally
+(`rounds::attempt_resumed`): a blocking fail read before the early end still
+counts as a round, and still stands against a record that leaves its reviewer
+out. The slot gets this once: a second early end, or one the lead cannot be
+told of (`Issued::NotResumed`, also when the catalog now refuses the lead's
+model), settles as sent and takes the record repair with a fresh agent. An
+unresumed lead's whole tree is stopped first (`descendants::owe`), and the
+repair waits for that stop. Any other end of such a lead ends its agent with
+its attempt.
+
+A result that says `"unfinished": true` never passes a gate or ships, whatever
+else it holds (`ship::says_unfinished`). The gate's record repair tells the next
+agent the work is unfinished and to finish what is left, and a second one fails
+the run.
+
+A long-lived lead that ends a turn with its task open, nothing it delegated
+still running and no question or gate holding it, waits on an inbox nobody
+writes to. On Aether's `agent.waiting` for the inbox alone, Archon reminds it
+once (`prose_turn`); the next such wait stops the stage. It fails with an error
+that starts "The lead ended its turn without its stage result", and the gate
+decides the retry.
 
 ## 7. Scheduling, caps and budgets
 
@@ -5738,6 +5754,7 @@ range over its prefix, so a pass costs what is still stored.
 | `descendant_stop:<stage run>` | Not by this pass: the dispatcher deletes it once Aether has confirmed the stop (§6.3). |
 | `archive:<stage run>` | Not by this pass: the archive worker deletes it once Aether archived the stage agent's tree and its run's node retired. |
 | `steer_owed:<stage run>` | Not by this pass: the sweep deletes each step once Aether took it, and the rest when the stage run settled (§6.6). |
+| `prose_turn:<stage run>` | Not by this pass: the stall scan deletes it once its stage run settled. It holds the event sequence of the one reminder sent to a lead parked with its task open (§6.7). |
 | `orchestrator_gave_up`, `orchestrator_failures` | At once: the give-up rule that wrote them was replaced by the revival backoff, and nothing reads them. |
 
 The retention keeps what late events still need: a watched child's entry

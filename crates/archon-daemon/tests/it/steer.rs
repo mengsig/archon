@@ -507,7 +507,7 @@ async fn a_patch_aether_refuses_is_reported_and_kept_for_the_next_agents() {
 }
 
 #[tokio::test]
-async fn a_new_budget_and_more_time_reach_the_running_agent() {
+async fn a_new_budget_reaches_the_running_agent() {
     let h = harness().await;
     let item = h.enqueue("capped").await;
     let capped = Request::UpdateItem {
@@ -528,8 +528,6 @@ async fn a_new_budget_and_more_time_reach_the_running_agent() {
     let mut spawn = stored(h.kv(&key).await);
     assert_eq!(spawn["request"]["cost_budget_usd"], 10.0);
     spawn["request"]["aether_cost_budget"] = true.into();
-    let before: archon_core::Timestamp =
-        serde_json::from_value(spawn["request"]["deadline"].clone()).expect("a deadline");
     h.ctx
         .store
         .lock()
@@ -539,7 +537,6 @@ async fn a_new_budget_and_more_time_reach_the_running_agent() {
 
     let asked = Steer {
         budget_usd: Some(25.0),
-        extend_minutes: Some(45),
         ..Steer::default()
     };
     let steered = steer(&h, &item.id, asked).await.expect("steered");
@@ -552,15 +549,14 @@ async fn a_new_budget_and_more_time_reach_the_running_agent() {
         Some(25.0),
         "ten granted plus fifteen"
     );
-    let later = updates[0].1.deadline.expect("a new deadline");
-    assert_eq!(later, before + chrono::Duration::minutes(45));
+    assert_eq!(
+        updates[0].1.deadline, None,
+        "a stage has no deadline to move"
+    );
     assert_eq!(updates[0].1.choice, None);
     assert!(h.backend.interrupts().is_empty() && h.backend.messages().is_empty());
     let spawn = stored(h.kv(&key).await);
     assert_eq!(spawn["request"]["cost_budget_usd"], 25.0);
-    let kept: archon_core::Timestamp =
-        serde_json::from_value(spawn["request"]["deadline"].clone()).expect("a deadline");
-    assert_eq!(kept, later, "the sweep's timer reads the extended deadline");
 }
 
 #[tokio::test]
@@ -976,15 +972,12 @@ async fn a_waiting_item_takes_what_it_runs_next_and_nothing_that_needs_a_run() {
         nothing_runs.contains("has no running stage to abort or remove yet"),
         "{nothing_runs}"
     );
-    let no_deadline = Steer {
+    let more_time = Steer {
         extend_minutes: Some(10),
         ..Steer::default()
     };
-    let no_deadline = refused(&h, &item.id, no_deadline).await;
-    assert!(
-        no_deadline.contains("has no running stage to give more time"),
-        "{no_deadline}"
-    );
+    let retired = refused(&h, &item.id, more_time).await;
+    assert!(retired.contains("extend_minutes is retired"), "{retired}");
 }
 
 #[tokio::test]
@@ -1441,134 +1434,6 @@ async fn inserting_a_stage_preserves_the_delegated_reviewer_plan() {
     );
 }
 
-/// A steer still owed when a held stage's deadline moved past its own sends
-/// the later one: Aether never ends up with the earlier deadline.
-#[tokio::test]
-async fn an_owed_extension_never_lowers_a_held_stages_moved_deadline() {
-    let h = harness().await;
-    let (item, working) = implementing(&h, "blocked on a usage limit").await;
-    let soon = archon_core::now() + chrono::Duration::minutes(2);
-    common::set_deadline(&h, &working, soon).await;
-    h.backend
-        .fail_next_update(ArchonError::Unavailable("aether busy".into()));
-    let asked = Steer {
-        extend_minutes: Some(3),
-        ..Steer::default()
-    };
-    steer(&h, &item.id, asked).await.expect("steered");
-    assert!(h.backend.updates().is_empty(), "the extension is owed");
-
-    let held = archon_core::ports::TreePulse {
-        held: true,
-        ..archon_core::ports::TreePulse::default()
-    };
-    h.backend.set_pulse(&agent(&working), held);
-    h.dispatch().await;
-
-    let moved = common::stored_deadline(&h, &working)
-        .await
-        .expect("a deadline");
-    assert!(moved > soon + chrono::Duration::minutes(20), "{moved}");
-    let updates = h.backend.updates();
-    assert_eq!(
-        updates.len(),
-        2,
-        "the move, then the owed steer: {updates:?}"
-    );
-    assert_eq!(
-        updates[1].1.deadline,
-        Some(moved),
-        "the steer sends the later one"
-    );
-}
-
-/// A catalog outage holds a steered model back, never the extension beside it.
-#[tokio::test]
-async fn more_time_reaches_the_agent_while_its_new_effort_waits_for_the_catalog() {
-    let h = harness().await;
-    let (item, working) = implementing(&h, "add a greeting").await;
-    h.catalog_server.set_default(
-        "list_models",
-        archon_aether::fake::Scripted::refuse("unavailable", "catalog offline"),
-    );
-    let store = h.ctx.store.lock().await;
-    store.invalidate_model_catalog("catalog offline".into());
-    drop(store);
-
-    let asked = Steer {
-        effort: Some(Effort::Low),
-        extend_minutes: Some(45),
-        ..Steer::default()
-    };
-    steer(&h, &item.id, asked).await.expect("steered");
-    let updates = h.backend.updates();
-    assert_eq!(updates.len(), 1, "{updates:?}");
-    assert_eq!(updates[0].0, agent(&working));
-    assert!(updates[0].1.deadline.is_some(), "the extension is sent");
-    assert_eq!(
-        updates[0].1.choice, None,
-        "the effort waits for the catalog"
-    );
-}
-
-/// An extension steered after a model change still waiting for the catalog
-/// is sent at once, though the steps go on in order.
-#[tokio::test]
-async fn an_extension_after_an_effort_waiting_for_the_catalog_is_sent_at_once() {
-    let h = harness().await;
-    let (item, working) = implementing(&h, "add a greeting").await;
-    h.catalog_server.set_default(
-        "list_models",
-        archon_aether::fake::Scripted::refuse("unavailable", "catalog offline"),
-    );
-    let store = h.ctx.store.lock().await;
-    store.invalidate_model_catalog("catalog offline".into());
-    drop(store);
-
-    let effort = Steer {
-        effort: Some(Effort::Low),
-        ..Steer::default()
-    };
-    let replied = steer(&h, &item.id, effort).await.expect("steered");
-    assert!(h.backend.updates().is_empty(), "the effort waits");
-    let deferred = replied
-        .model_plan
-        .catalog_check
-        .as_ref()
-        .expect("the reply says it waits");
-    assert!(
-        deferred.to_string().contains("catalog offline"),
-        "{deferred}"
-    );
-    assert_eq!(
-        h.item(&item.id).await.model_plan.catalog_check.as_ref(),
-        Some(deferred),
-        "queue show says it waits"
-    );
-    let more_time = Steer {
-        extend_minutes: Some(45),
-        ..Steer::default()
-    };
-    steer(&h, &item.id, more_time).await.expect("steered");
-
-    let updates = h.backend.updates();
-    let sent: Vec<_> = updates.iter().filter_map(|(_, u)| u.deadline).collect();
-    assert!(!sent.is_empty(), "the extension is sent: {updates:?}");
-    assert!(
-        updates
-            .iter()
-            .all(|(to, u)| *to == agent(&working) && u.choice.is_none())
-    );
-    let stored = common::stored_deadline(&h, &working)
-        .await
-        .expect("a deadline");
-    assert_eq!(
-        sent.last(),
-        Some(&stored),
-        "Aether holds the extended deadline"
-    );
-}
-
 /// Aether stops answering `list_models` and archond drops its catalog.
 async fn catalog_offline(h: &Harness) {
     h.catalog_server.set_default(
@@ -1577,44 +1442,6 @@ async fn catalog_offline(h: &Harness) {
     );
     let store = h.ctx.store.lock().await;
     store.invalidate_model_catalog("catalog offline".into());
-}
-
-/// Each extension sent while a model step waits for the catalog reaches a
-/// helper Aether cannot raise with its lead: a second is never taken for a repeat.
-#[tokio::test]
-async fn a_second_extension_reaches_a_helper_while_an_effort_waits_for_the_catalog() {
-    let h = harness().await;
-    let (item, working) = implementing(&h, "with a helper").await;
-    let helper = h.backend.delegate(&agent(&working), MODEL);
-    let soon = archon_core::now() + chrono::Duration::minutes(5);
-    h.backend.limit_delegated(&helper, soon);
-    catalog_offline(&h).await;
-
-    let effort = Steer {
-        effort: Some(Effort::Low),
-        ..Steer::default()
-    };
-    steer(&h, &item.id, effort).await.expect("steered");
-    for minutes in [30, 60] {
-        let more_time = Steer {
-            extend_minutes: Some(minutes),
-            ..Steer::default()
-        };
-        steer(&h, &item.id, more_time).await.expect("steered");
-    }
-
-    let stored = common::stored_deadline(&h, &working)
-        .await
-        .expect("a deadline");
-    let raised: Vec<_> = h
-        .backend
-        .updates()
-        .into_iter()
-        .filter(|(to, _)| *to == helper)
-        .filter_map(|(_, update)| update.deadline)
-        .collect();
-    assert_eq!(raised.len(), 2, "one raise per extension: {raised:?}");
-    assert_eq!(raised.last(), Some(&stored), "the helper holds the second");
 }
 
 /// A model step that waited for the catalog carries the budget stored now
@@ -1723,33 +1550,23 @@ async fn a_refused_deferred_model_still_tells_the_lead_its_note() {
     assert_eq!(owed, None, "nothing is left owed");
 }
 
-/// A model update Aether refuses for good still sends the step's extension and
-/// note; the lead keeps its turn, and the refusal is reported.
+/// A model update Aether refuses for good still sends the step's note; the
+/// lead keeps its turn, and the refusal is reported.
 #[tokio::test]
-async fn a_model_aether_refuses_still_sends_the_steps_note_and_extension() {
+async fn a_model_aether_refuses_still_sends_the_steps_note() {
     const NOTE: &str = "the note beside the refused model";
     let h = harness().await;
     let (item, working) = implementing(&h, "a refused model update").await;
-    let soon = archon_core::now() + chrono::Duration::minutes(30);
-    common::set_deadline(&h, &working, soon).await;
     h.backend.fail_next_update(ArchonError::Invalid(
         "aether: model not allowed here".into(),
     ));
     let asked = Steer {
         effort: Some(Effort::Low),
-        extend_minutes: Some(10),
         note: Some(NOTE.into()),
         ..Steer::default()
     };
     steer(&h, &item.id, asked).await.expect("steered");
 
-    let updates = h.backend.updates();
-    assert_eq!(updates.len(), 1, "{updates:?}");
-    assert_eq!(updates[0].1.choice, None, "the refused model is left out");
-    assert!(
-        updates[0].1.deadline.is_some_and(|d| d > soon),
-        "{updates:?}"
-    );
     let messages = h.backend.messages();
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert!(messages[0].1.contains(NOTE), "{}", messages[0].1);
@@ -1764,8 +1581,8 @@ async fn a_model_aether_refuses_still_sends_the_steps_note_and_extension() {
     let told = feed.iter().find(|n| n.contains("model was refused"));
     let told = told.expect("the refusal is reported");
     assert!(
-        told.contains("Its deadline extension reached the agent"),
-        "the model step's own parts: {told}"
+        told.contains("The model it stored applies to the stage's next agents"),
+        "{told}"
     );
     assert!(!told.contains("did not reach"), "{told}");
     assert_eq!(h.kv(&format!("steer_owed:{}", working.id)).await, None);

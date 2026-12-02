@@ -1,7 +1,7 @@
-//! A steer's extension and budget regrant reach the agents a stage's lead
-//! delegated to (ARCHITECTURE §6.6): in one `subtree` update when aetherd
-//! lists `subtree_update`, one keyed update per helper otherwise. A helper
-//! that holds a later deadline or a larger budget keeps it.
+//! A steer's budget regrant reaches the agents a stage's lead delegated to
+//! (ARCHITECTURE §6.6): in one `subtree` update when aetherd lists
+//! `subtree_update`, one keyed update per helper otherwise. A helper that
+//! holds a larger budget keeps it. Stages have no deadline a steer extends.
 
 use super::*;
 use archon_aether::wire::SUBTREE_UPDATE_FEATURE;
@@ -22,8 +22,8 @@ struct Delegating {
     item: QueueItem,
     /// The run node, the lead and the helper, as Aether holds them.
     tree: Arc<Mutex<Vec<Value>>>,
-    /// The lead's deadline at its spawn.
-    deadline: Timestamp,
+    /// The lead's deadline at its spawn: none, as its item sets none.
+    deadline: Option<Timestamp>,
 }
 
 impl Delegating {
@@ -36,8 +36,8 @@ impl Delegating {
         found["config"].clone()
     }
 
-    fn deadline_of(&self, agent: &str) -> Timestamp {
-        serde_json::from_value(self.config(agent)["deadline"].clone()).expect("a deadline")
+    fn deadline_of(&self, agent: &str) -> Option<Timestamp> {
+        serde_json::from_value(self.config(agent)["deadline"].clone()).expect("a deadline or none")
     }
 
     async fn steer(&self, steer: Steer) {
@@ -78,7 +78,8 @@ async fn delegating(
     let creates = aether.wait_for("create_agent", 2, WAIT).await;
     let lead_config = creates[1]["config"].clone();
     assert_eq!(lead_config["cost_budget"], json!(GRANTED_USD));
-    let deadline = serde_json::from_value(lead_config["deadline"].clone()).expect("a deadline");
+    let deadline =
+        serde_json::from_value(lead_config["deadline"].clone()).expect("a deadline or none");
     let mut agents = fleet.lock().expect("fleet").agents();
     let lead = agents.iter_mut().find(|a| a["id"] == LEAD).expect("lead");
     lead["config"] = lead_config.clone();
@@ -142,24 +143,6 @@ fn assert_updates(aether: &FakeAether, subtree: bool, helper_raised: bool) {
 }
 
 #[tokio::test]
-async fn an_extension_reaches_the_helper_on_both_paths() {
-    for subtree in [true, false] {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let d = delegating(dir.path(), subtree, Value::clone).await;
-        let extend = Steer {
-            extend_minutes: Some(30),
-            ..Steer::default()
-        };
-        d.steer(extend).await;
-        let later = d.deadline + chrono::Duration::minutes(30);
-        assert_eq!(d.deadline_of(LEAD), later, "subtree: {subtree}");
-        assert_eq!(d.deadline_of(HELPER), later, "subtree: {subtree}");
-        assert_eq!(d.config(HELPER)["cost_budget"], json!(GRANTED_USD));
-        assert_updates(&d.aether, subtree, true);
-    }
-}
-
-#[tokio::test]
 async fn a_budget_regrant_reaches_the_helper_on_both_paths() {
     for subtree in [true, false] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -177,31 +160,28 @@ async fn a_budget_regrant_reaches_the_helper_on_both_paths() {
                 "{agent}, subtree: {subtree}"
             );
             assert_eq!(d.deadline_of(agent), d.deadline, "the deadline is left");
+            assert_eq!(d.deadline, None, "a stage has no deadline of its own");
         }
         assert_updates(&d.aether, subtree, true);
     }
 }
 
 #[tokio::test]
-async fn a_helper_with_a_later_deadline_and_a_larger_budget_keeps_them() {
+async fn a_helper_with_a_larger_budget_keeps_it() {
     for subtree in [true, false] {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut kept = None;
-        let d = delegating(dir.path(), subtree, |lead| {
-            let at: Timestamp = serde_json::from_value(lead["deadline"].clone()).unwrap();
-            let own = json!({"deadline": at + chrono::Duration::hours(2), "cost_budget": 100.0});
+        let d = delegating(dir.path(), subtree, |_| {
+            let own = json!({"cost_budget": 100.0});
             kept = Some(own.clone());
             own
         })
         .await;
-        let both = Steer {
-            extend_minutes: Some(30),
+        let regrant = Steer {
             budget_usd: Some(25.0),
             ..Steer::default()
         };
-        d.steer(both).await;
-        let later = d.deadline + chrono::Duration::minutes(30);
-        assert_eq!(d.deadline_of(LEAD), later);
+        d.steer(regrant).await;
         assert_eq!(d.config(LEAD)["cost_budget"], json!(25.0));
         assert_eq!(Some(d.config(HELPER)), kept, "subtree: {subtree}");
         assert_updates(&d.aether, subtree, false);

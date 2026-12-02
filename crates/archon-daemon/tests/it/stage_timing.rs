@@ -66,13 +66,14 @@ async fn wait_for_overrun(stage: &StageRun) {
     }
 }
 
+/// Learned timeouts are deprecated: still opt-in and recorded on new
+/// attempts' plans, they set no deadline.
 #[tokio::test]
-async fn learned_timeouts_are_opt_in_and_only_apply_to_new_attempts() {
+async fn learned_timeouts_are_opt_in_recorded_and_set_no_deadline() {
     let mut h = Harness::new().await;
     seed_history(&h, 720).await;
     let old = start_with_override(&h).await;
-    let configured = old.started_at + chrono::Duration::minutes(120);
-    assert_eq!(stored_deadline(&h, &old).await, Some(configured));
+    assert_eq!(stored_deadline(&h, &old).await, None);
     let old_run = h.ctx.store.lock().await.run(&old.run).unwrap();
     assert!(
         read_plan(&h, &old).await.settings[0]
@@ -86,18 +87,15 @@ async fn learned_timeouts_are_opt_in_and_only_apply_to_new_attempts() {
     h.restart_with(config);
     executor::recover(&h.ctx).await.unwrap();
     h.dispatch().await;
-    assert_eq!(stored_deadline(&h, &old).await, Some(configured));
+    assert_eq!(stored_deadline(&h, &old).await, None);
     assert_timeout_setting(&h, true, SettingSource::Config).await;
     cancel(&h, old_run.item).await;
 
     let new = start_with_override(&h).await;
-    assert_eq!(
-        stored_deadline(&h, &new).await,
-        Some(new.started_at + chrono::Duration::minutes(36))
-    );
+    assert_eq!(stored_deadline(&h, &new).await, None);
     let request = h.backend.requests().pop().unwrap();
-    assert_eq!(request.deadline, stored_deadline(&h, &new).await);
-    assert!(request.instructions.contains("36 minutes after your start"));
+    assert_eq!(request.deadline, None);
+    assert!(!request.instructions.contains("36 minutes after your start"));
     let plan = read_plan(&h, &new).await;
     let setting = &plan.settings[0];
     assert_eq!(setting.timeout_minutes, Some(120));

@@ -25,6 +25,7 @@ pub(crate) mod frozen;
 mod gate_news;
 mod gates;
 pub(crate) mod gh;
+mod hang_guard;
 mod held;
 mod hung;
 pub(crate) mod initiative_ship;

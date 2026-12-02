@@ -111,8 +111,8 @@ pub fn instructions(
     out
 }
 
-/// The section naming when Archon stops a stage of `kind` in `mode`: its
-/// effective `window`, the earlier of its own and the item's deadline, and
+/// The section naming when Archon stops a stage of `kind` in `mode` at its
+/// item's deadline: the effective `window` that deadline leaves, and
 /// the reserve kept for verification and hand-off ([`deadline::reserve_minutes`]).
 /// Only a stage that may commit hears of committing, and only if its task has it commit.
 pub fn deadline_rule(kind: StageKind, mode: WorkspaceMode, window: deadline::Effective) -> String {
@@ -161,8 +161,8 @@ fn render_deadline(commits: bool, window: deadline::Effective) -> String {
     let why = match window.binds {
         deadline::Binds::Stage => "",
         deadline::Binds::Item => {
-            " This is the item's own deadline, set by whoever queued it and earlier than \
-             your stage's window: it is never extended, so plan for it, not for the stage's."
+            " This is the item's own deadline, set by whoever queued it: it is never \
+             extended, so plan for it."
         }
     };
     let reserve = deadline::reserve_minutes(minutes);
@@ -178,6 +178,23 @@ fn render_deadline(commits: bool, window: deadline::Effective) -> String {
         from = window.reserve_from().format("%H:%M UTC"),
     );
     debug_assert!(rule.ends_with('\n'), "sections end with a newline");
+    rule
+}
+
+/// The section stating the stage hang guard: no wall-clock limit, only a
+/// stop after `minutes` with no progress from any agent of the tree.
+pub fn hang_rule(minutes: u32) -> String {
+    assert!(minutes >= 1, "a guard that is on has a window");
+    let rule = format!(
+        "{HANG_HEADING}\n\
+         - Archon sets this stage no time limit: take the time the work needs. It stops you \
+         and every agent you delegated to only when none of you shows progress (a turn, model \
+         output, a tool call or its result, a child's task changing) for {minutes} minutes, \
+         and the stage fails. A foreground check still running counts as progress up to its \
+         own limit; never wait on nothing. If your task has you commit, commit each working \
+         step as you go, so a retry builds on it.\n"
+    );
+    assert!(rule.ends_with('\n'), "sections end with a newline");
     rule
 }
 
@@ -850,6 +867,7 @@ const REVIEWER_RULE: &str = "- Delegate every reviewer with role `reviewer`";
 const NAMED_REVIEWERS: &str = ", each on one of these models, taken in turn: ";
 const PROFILE_REVIEWERS: &str = ", on ";
 const DEADLINE_HEADING: &str = "\n## Deadline\n";
+const HANG_HEADING: &str = "\n## Hang guard\n";
 /// How the deadline section's last line opens, and a committing stage's hand-off.
 const RESERVE_RULE: &str = "\n- Keep the last ";
 const STOPS_RULE: &str = "\n- Archon stops you and every agent you delegated to at ";
@@ -1474,6 +1492,15 @@ mod tests {
     }
 
     #[test]
+    fn the_hang_rule_sets_no_time_limit_and_names_its_window() {
+        let rule = hang_rule(30);
+        assert!(rule.starts_with("\n## Hang guard\n\n"), "{rule}");
+        assert!(rule.contains("no time limit"), "{rule}");
+        assert!(rule.contains("progress (a turn, model output, a tool call or its result, a child's task changing) for 30 minutes"), "{rule}");
+        assert!(!rule.contains(STOPS_RULE), "no deadline to restate: {rule}");
+    }
+
+    #[test]
     fn the_deadline_names_its_time_and_asks_only_committing_stages_to_commit() {
         let stage = deadline::Binds::Stage;
         let work = deadline_rule(StageKind::Work, WorkspaceMode::Worktree, window(180, stage));
@@ -1560,8 +1587,7 @@ mod tests {
         let expected = "\n## Deadline\n\n\
             - Archon stops you and every agent you delegated to at 2026-10-30 14:05 UTC, 40 \
             minutes after your start, and the stage fails. This is the item's own deadline, set \
-            by whoever queued it and earlier than your stage's window: it is never extended, so \
-            plan for it, not for the stage's. If your task has you commit, commit each working \
+            by whoever queued it: it is never extended, so plan for it. If your task has you commit, commit each working \
             step as you go, so a retry builds on it. Finish with time to spare.\n\
             - Keep the last 10 minutes, from 13:55 UTC, for final verification, review and \
             hand-off: start no new work then, and give no child a task that cannot end before \

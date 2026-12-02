@@ -14,14 +14,12 @@ notes = "Read-and-report only; findings become follow-up items. Pick this for a 
 id = "scope"
 kind = "work"
 prompt = "scope.md"
-timeout_minutes = 90
 
 [[stage]]
 id = "audit"
 kind = "report"
 prompt = "audit.md"
 fan_out = 3
-timeout_minutes = 120
 effort = "high"
 nudge = "Strong tier, high effort. Independent auditors, each with its own lens; another provider at the same tier adds independence where the allowlist permits."
 
@@ -29,4 +27,3 @@ nudge = "Strong tier, high effort. Independent auditors, each with its own lens;
 id = "report"
 kind = "report"
 prompt = "report.md"
-timeout_minutes = 45

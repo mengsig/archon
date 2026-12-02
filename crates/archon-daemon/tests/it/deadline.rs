@@ -420,10 +420,20 @@ fn child_created(stage: &StageRun, child: &archon_core::aether_ids::AetherAgentI
     }
 }
 
-/// Run one item to its first stage and extend its deadline, as a steer does:
-/// the stage, the deadline it had and the one it has now.
+/// Run one item with a deadline to its first stage and move the stage's
+/// deadline later, as a held stage's is: the stage, the deadline it had and
+/// the one it has now. Only an item's deadline gives a stage one.
 async fn extended(h: &Harness) -> (StageRun, Timestamp, Timestamp) {
-    h.enqueue("needs more time").await;
+    let mut request = common::enqueue_request(
+        common::REPO_NAME,
+        common::PIPELINE,
+        "needs more time",
+        common::plan(),
+    );
+    request.deadline = Some(archon_core::now() + chrono::Duration::days(1));
+    h.cli(archon_core::protocol::Request::Enqueue(request))
+        .await
+        .expect("enqueued");
     h.dispatch().await;
     let stage = h.running().await.remove(0);
     let old = common::stored_deadline(h, &stage)
@@ -555,60 +565,6 @@ async fn a_nested_child_created_after_an_extension_gets_the_new_deadline() {
         deadlines_sent(&h, &grandchild),
         [later],
         "the nested child is raised"
-    );
-}
-
-/// A steer extending the deadline while a late child is raised is never
-/// lowered by that raise: the read and the raise are one under the lock.
-#[tokio::test]
-async fn a_late_child_raise_never_lowers_a_concurrent_extension() {
-    use archon_core::protocol::{Reply, Request};
-    use std::time::Duration;
-    let h = Harness::new().await;
-    let _aether = common::connect_aether_for_delegations(&h).await;
-    let (stage, old, _) = extended(&h).await;
-    let lead = stage.aether_agent.clone().expect("a lead");
-    let child = h.backend.delegate(&lead, common::REVIEW_MODEL);
-    h.backend.limit_delegated(&child, old);
-    let checks_before = h.backend.descendant_checks().len();
-    let gate = h.backend.hold_descendants_after(0);
-    let (ctx, event) = (h.ctx.clone(), child_created(&stage, &child));
-    let lifting = tokio::spawn(async move { pump::handle_fleet_event(&ctx, &event).await });
-    let held = async {
-        while h.backend.descendant_checks().len() <= checks_before {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), held)
-        .await
-        .expect("the raise reads the lead's tree");
-    let item = h.ctx.store.lock().await.run(&stage.run).unwrap().item;
-    let request = Request::SteerItem {
-        item,
-        steer: archon_core::steer::Steer {
-            extend_minutes: Some(45),
-            ..Default::default()
-        },
-    };
-    let release = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        gate.add_permits(1);
-    };
-    let (steered, ()) = tokio::join!(h.cli(request), release);
-    assert!(matches!(steered, Ok(Reply::Item(_))), "{steered:?}");
-    tokio::time::timeout(Duration::from_secs(10), lifting)
-        .await
-        .expect("the raise ends")
-        .unwrap()
-        .expect("handled");
-    let stored = common::stored_deadline(&h, &stage)
-        .await
-        .expect("a deadline");
-    let sent = deadlines_sent(&h, &child);
-    assert_eq!(
-        sent.last(),
-        Some(&stored),
-        "the child ends at the extension: {sent:?}"
     );
 }
 

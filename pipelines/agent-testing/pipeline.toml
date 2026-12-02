@@ -14,18 +14,15 @@ notes = "Exploratory QA of a CLI, API or UI, before or after a change. Testers f
 id = "plan"
 kind = "work"
 prompt = "plan.md"
-timeout_minutes = 90
 
 [[stage]]
 id = "exercise"
 kind = "report"
 prompt = "exercise.md"
 fan_out = 2
-timeout_minutes = 120
 nudge = "Two testers on different charters; independent discovery (another provider at the same tier helps) finds more distinct defects."
 
 [[stage]]
 id = "report"
 kind = "report"
 prompt = "report.md"
-timeout_minutes = 45

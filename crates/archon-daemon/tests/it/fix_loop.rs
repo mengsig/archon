@@ -168,8 +168,10 @@ async fn the_implementer_is_resumed_through_every_fix_and_reviewers_stay_fresh()
         let told = h.backend.resumed_with(&fix);
         assert!(told.contains(FINDINGS), "{told}");
         assert!(told.contains(&format!("attempt {attempt}")), "{told}");
-        assert!(told.contains("Archon now stops you"), "{told}");
-        assert!(told.contains("If your task has you commit"), "{told}");
+        assert!(
+            !told.contains("Archon now stops you"),
+            "no deadline: {told}"
+        );
         answers(&h, &fix, "added tests/greet.rs; cargo test passes").await;
         let fixed = &h.stages(&item.id).await;
         let fixed = fixed.iter().find(|s| s.id == fix.id).expect("the fix");
@@ -392,8 +394,10 @@ async fn evidence_counts_each_turn_of_the_kept_implementer_once() {
     );
 }
 
+/// A stage has no deadline: resumed without an item deadline, the kept
+/// agent keeps the park's distant limit rather than a stage window.
 #[tokio::test]
-async fn a_kept_agent_waits_parked_and_gets_its_stage_deadline_back() {
+async fn a_kept_agent_waits_parked_and_is_resumed_without_a_stage_deadline() {
     let h = harness().await;
     let (_, first) = implemented(&h, "park").await;
     let implementer = agent(&first);
@@ -406,8 +410,8 @@ async fn a_kept_agent_waits_parked_and_gets_its_stage_deadline_back() {
     let fix = sent_back(&h).await;
     let updates = h.backend.updates();
     assert_eq!(updates.len(), 2, "{updates:?}");
-    let deadline = updates[1].1.deadline.expect("the attempt's deadline");
-    assert!(deadline < archon_core::now() + chrono::Duration::hours(3));
+    let deadline = updates[1].1.deadline.expect("the park's limit, lifted");
+    assert!(deadline > archon_core::now() + chrono::Duration::days(6));
     assert_eq!(agent(&fix), implementer);
 }
 

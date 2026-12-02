@@ -52,6 +52,7 @@ mod github_watch;
 mod graph;
 mod handle_order;
 mod handlers;
+mod hang_guard;
 mod inbox_health;
 mod initiatives;
 mod integration_branch;

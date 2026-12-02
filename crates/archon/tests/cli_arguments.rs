@@ -37,15 +37,18 @@ fn a_cost_range_reaching_too_far_back_is_refused() {
 }
 
 #[test]
-fn every_bad_extension_gets_the_same_message() {
+fn a_retired_extension_is_refused_with_why() {
     let env = Env::new();
-    for bad in ["0", "99999999999", "1441", "soon"] {
-        let args = ["queue", "steer", "qi_1", "--extend", bad];
+    for minutes in ["30", "0", "soon"] {
+        let args = ["queue", "steer", "qi_1", "--extend", minutes];
         let out = env.command(&args).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let expected = format!("{bad:?} is not an extension of 1 to 1440 minutes");
-        assert_eq!(out.status.code(), Some(2), "{bad}: {stderr}");
-        assert!(stderr.contains(&expected), "{bad}: {stderr}");
+        assert_eq!(out.status.code(), Some(2), "{minutes}: {stderr}");
+        assert!(
+            stderr.contains("extend_minutes is retired"),
+            "{minutes}: {stderr}"
+        );
+        assert!(stderr.contains("hang_minutes"), "{minutes}: {stderr}");
     }
 }
 

@@ -344,9 +344,6 @@ fn check_steerable(item: &QueueItem, steer: &Steer) -> Result<(), ArchonError> {
             "has no running stage to abort or remove yet; stages can be steered once it runs",
         );
     }
-    if steer.extend_minutes.is_some() {
-        return refuse("has no running stage to give more time");
-    }
     Ok(())
 }
 

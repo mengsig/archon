@@ -377,9 +377,11 @@ pub(super) async fn hand_over(
         let store = ctx.store.lock().await;
         regranted_cap(&store, stage, agent, request.cost_budget_usd)?
     };
+    // Without an item deadline the stage has none: lift the park's own limit.
+    let deadline = request.deadline.or_else(parked_until);
     let update = AgentUpdate {
         choice: retune,
-        deadline: request.deadline,
+        deadline,
         cost_budget_usd,
     };
     let handed = match ctx.backend.update_agent(agent, update).await {
@@ -923,12 +925,17 @@ pub(super) async fn settle_kept(ctx: &DaemonContext, kept: Kept) -> Result<Follo
     Ok(FollowUp::default())
 }
 
+/// The deadline a parked agent, or one resumed with no item deadline, is
+/// given: far enough ahead never to stop work that still progresses.
+fn parked_until() -> Option<Timestamp> {
+    Some(archon_core::now() + chrono::Duration::days(PARKED_DAYS))
+}
+
 /// Move the agent's deadline past the reviews it now waits for. One that
 /// cannot be parked ends at its stage deadline and is replaced: slower only.
 async fn park(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), ArchonError> {
-    let until = archon_core::now() + chrono::Duration::days(PARKED_DAYS);
     let update = AgentUpdate {
-        deadline: Some(until),
+        deadline: parked_until(),
         ..AgentUpdate::default()
     };
     if let Err(error) = ctx.backend.update_agent(agent, update).await {

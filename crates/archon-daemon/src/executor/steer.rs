@@ -224,7 +224,7 @@ async fn apply(
         let mut store = ctx.store.lock().await;
         store_blueprint(&mut store, &run, &change, now)?;
         follow.merge(cancel_group(&mut store, table, &change, by, now)?);
-        follow.steers = owe_live(&mut store, &change, by, now)?;
+        follow.steers = owe_live(&mut store, &change, by)?;
         let record = SteerRecord {
             at: now,
             by,
@@ -338,7 +338,6 @@ fn owe_live(
     store: &mut Store,
     change: &Change,
     by: SteeredBy,
-    now: Timestamp,
 ) -> Result<Vec<StageRunId>, ArchonError> {
     let mut owing = Vec::new();
     for (id, tune) in &change.live {
@@ -350,7 +349,8 @@ fn owe_live(
             key: NotificationId::new().as_str().to_owned(),
             choice: tune.choice.clone(),
             cost_budget_usd: regranted(&mut stored, tune),
-            deadline: extended(&mut stored, tune, now),
+            // Steers no longer extend deadlines; a step stored before still carries its own.
+            deadline: None,
             interrupt: tune.choice.is_some(),
             lead: retuned_message(tune, by),
             // The note is a step of its own, so a refused model tells the lead nothing here.
@@ -400,25 +400,6 @@ fn owe_note(
     assert_ne!(to_lead.key, to_helpers.key, "each step is keyed apart");
     owed::owe(store, id, to_lead)?;
     owed::owe(store, id, to_helpers)
-}
-
-/// The stage run's new deadline, on its stored request for the sweep's timer.
-fn extended(stored: &mut StoredSpawn, tune: &Tune, now: Timestamp) -> Option<Timestamp> {
-    let minutes = tune.extend_minutes?;
-    let deadline = stored.request.deadline?;
-    // A deadline that just passed is extended from now, not into the past.
-    let asked = deadline.max(now) + chrono::Duration::minutes(i64::from(minutes));
-    // Never past the item's deadline: a steer does not lift the caller's limit.
-    let later = archon_core::deadline::bounded(asked, stored.item_deadline);
-    if later <= deadline {
-        return None;
-    }
-    assert!(
-        later <= asked,
-        "an extension moves the deadline out, at most as asked"
-    );
-    stored.request.deadline = Some(later);
-    Some(later)
 }
 
 /// What the stage run's agent may spend after the item's budget changed;

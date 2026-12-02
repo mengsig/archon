@@ -938,7 +938,7 @@ reference, `[image: shot.png, 14.2 KB]`, not the image. In the terminal UI
 | `archon queue cancel <id>` / `archon queue caps` | cancel an item, or show and change saved operator caps |
 | `archon queue retry <id> [--fresh] [--append "…"] [--stage-timeout <stage>=<minutes>]…` | queue a finished item again in its worktree and branch (a succeeded one delivers into its pull request again, and the retry counts against the run that passed); `--fresh` starts over from the base branch on a new branch and sets the old worktree aside, which worktree gc deletes, uncommitted work included, `worktrees.gc_after` (7 days) after the item's last run; `--append` adds guidance to the brief |
 | `archon queue refresh <id>` | merge a finished item's base branch, fetched from `origin`, into its branch: a new item resolves any conflicts, runs the checks, is reviewed from the new merge base and updates the same pull request (never a rebase or a second pull request); an item queued `onto` a pull request merges that pull request's current head instead. Work no agent needs is done in place and queues nothing: a child whose parent was squash- or rebase-merged is merged over that landing and pushed, and an `onto` item whose branch already holds the pull request's moved head freezes that head for its next ship |
-| `archon queue steer <id> [--note "…"] [--stage <stage>] [--model <provider/model>] [--effort <effort>] [--budget-usd <usd>] [--extend <minutes>] [--stage-timeout <stage>=<minutes>]… [--abort [--then retry\|skip] [--goto <stage>]] [--remove <stage>] [--insert <stage> [--from <pipeline>] [--after <stage>]] [--switch <pipeline>]` | change an item without cancelling it; see [steering an item](#steering-an-item) |
+| `archon queue steer <id> [--note "…"] [--stage <stage>] [--model <provider/model>] [--effort <effort>] [--budget-usd <usd>] [--stage-timeout <stage>=<minutes>]… [--abort [--then retry\|skip] [--goto <stage>]] [--remove <stage>] [--insert <stage> [--from <pipeline>] [--after <stage>]] [--switch <pipeline>]` | change an item without cancelling it; see [steering an item](#steering-an-item) |
 | `archon log` | the complete feed; `--item <id>` keeps one item's entries, `--kind <kind>` (repeatable) some kinds, and `--follow` keeps printing new ones. The orchestrator's replies are in `archon chat`; `--kind orchestrator` finds only those an older Archon recorded, and says so |
 | `archon merge <id> [--ignore-checks]` | merge a succeeded item's pull request at its reviewed commit; see [Merging on request](#merging-on-request). For a `ship = local` repository it fast-forwards the base branch to the item's reviewed commit and keeps the branch; refused, changing nothing, when the base moved, shares no history, or is checked out with local changes. After `archon queue refresh <id>` succeeds, it lands the refresh's reviewed commit |
 | `archon diff <id> [--full]` | show the branch, repository, base and diffstat a `ship = local` item left, and whether `archon merge` would land it now (`/diff <id>` in the chat) |
@@ -1110,8 +1110,8 @@ Give at least one change; several in one command are applied together.
 | `--note "…"` | Adds the text to the brief under a dated `## Amendment` heading and sends it to every agent working on the item now, helpers included. Later stages read it in the brief. |
 | `--model <provider/model>`, `--effort <effort>` | Changes the model or effort of `--stage` (the running stage when omitted), within the model policy. A running agent ends its turn and goes on with its work on the new model; later attempts and retries use it too. |
 | `--budget-usd <usd>` | Sets the item's budget. Running agents that carry their own cap get the difference, and the agents they delegated to are raised to it where theirs is lower. |
-| `--extend <minutes>` | Gives the stage running now more time, up to 1440 minutes a steer, and the agents it delegated to the same deadline where theirs is earlier. |
-| `--stage-timeout <stage>=<minutes>` | Sets the timeout of a stage that has not started yet, within `[limits] max_stage_timeout_minutes`; repeat for several. `queue add` and `queue retry` take it too. |
+| `--extend <minutes>` | Retired: stages have no time limit to extend, so it is refused with why. Archon stops a stage only after `[limits] hang_minutes` with no progress. |
+| `--stage-timeout <stage>=<minutes>` | Deprecated: records a stage's expected minutes, within `[limits] max_stage_timeout_minutes`; it stops nothing. `queue add` and `queue retry` take it too. |
 | `--abort` | Stops the agents of `--stage` now. The stage is then started again with a new agent, or passed over with `--then skip`, or the run continues at another stage with `--goto <stage>`. |
 | `--remove <stage>` | Takes out a stage that has not started, for this run. |
 | `--insert <stage> [--from <pipeline>] [--after <stage>]` | Adds a copy of a stage, from the item's own pipeline or another, among the stages that have not started. |
@@ -1134,8 +1134,8 @@ it met. Steers survive a daemon restart: the run goes on with the stages
 and decisions they left.
 
 An item that is not running takes what it runs next: a note, a budget, a
-stage's model (name the stage), and an insert or a switch. `--abort`,
-`--extend` and `--remove` need a running item. A failed item given
+stage's model (name the stage), and an insert or a switch. `--abort`
+and `--remove` need a running item. A failed item given
 `--insert` or `--switch` is queued again on the same branch and worktree,
 with what its failed run committed; this is how an item whose stage gave
 up with `ESCALATE:` continues on a stronger pipeline instead of starting

@@ -1,0 +1,154 @@
+//! The stage hang guard: a stage has no wall-clock limit and is stopped only
+//! when no agent of its tree shows progress for `limits.hang_minutes`.
+
+use crate::common;
+
+use archon_core::aether_ids::AetherAgentId;
+use archon_core::config::Config;
+use archon_core::id::QueueItemId;
+use archon_core::notify::NotificationKind;
+use archon_core::ports::{OpenToolCall, TreePulse};
+use archon_core::run::{StageRun, StageState};
+use archon_daemon::dispatcher;
+use common::{Harness, MODEL};
+
+/// A tree whose engine lives and runs, so the stall watchdog sees nothing
+/// wrong: only the hang guard can stop it.
+const ALIVE: TreePulse = TreePulse {
+    engine_alive: Some(true),
+    last_event_at: None,
+    held: false,
+    held_for_cause: false,
+    inspection: false,
+    running: true,
+    quota_blocked: false,
+};
+
+fn lead(stage: &StageRun) -> AetherAgentId {
+    stage
+        .aether_agent
+        .clone()
+        .expect("a running stage has an agent")
+}
+
+/// `agent`'s last fleet event, of type `kind`, `minutes` ago.
+fn heard(h: &Harness, agent: &AetherAgentId, kind: &str, minutes: i64) {
+    let then = archon_core::now() - chrono::Duration::minutes(minutes);
+    h.ctx.activity.saw_event(agent, kind, then);
+}
+
+async fn sweep(h: &Harness) {
+    dispatcher::dispatch_once(&h.ctx)
+        .await
+        .expect("dispatch pass");
+}
+
+/// The one running stage of a fresh item, its tree alive and running.
+async fn started(h: &Harness, title: &str) -> (QueueItemId, StageRun) {
+    let item = h.enqueue(title).await;
+    h.dispatch().await;
+    let mut running = h.running().await;
+    assert_eq!(running.len(), 1, "{running:?}");
+    let stage = running.remove(0);
+    h.backend.set_pulse(&lead(&stage), ALIVE);
+    (item.id, stage)
+}
+
+#[tokio::test]
+async fn a_tree_still_working_past_its_old_timeout_is_never_stopped() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "a long build").await;
+    let request = h.backend.requests().pop().expect("a spawn");
+    assert_eq!(
+        request.deadline, None,
+        "the pipeline's 30 min sets no deadline"
+    );
+    let child = h.backend.delegate(&lead(&stage), MODEL);
+
+    // Hours past the pipeline's old `timeout_minutes = 30`, a helper works on.
+    for minutes in [600, 400, 200] {
+        heard(&h, &lead(&stage), "agent.turn_completed", minutes);
+        heard(&h, &child, "agent.usage_updated", 5);
+        sweep(&h).await;
+        let running = h.running().await;
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert_eq!(running[0].id, stage.id, "a working tree is never stopped");
+    }
+}
+
+#[tokio::test]
+async fn a_silent_stage_is_stopped_with_its_last_activity_and_retried() {
+    let h = Harness::new().await;
+    let (item, first) = started(&h, "went quiet").await;
+    heard(&h, &lead(&first), "agent.turn_completed", 31);
+    sweep(&h).await;
+
+    let retry = h.running().await.remove(0);
+    assert_ne!(retry.id, first.id, "a hang is retried like a stall");
+    let failed = h.stages(&item).await.remove(0);
+    let StageState::Failed { error } = &failed.state else {
+        panic!("the silent stage fails: {:?}", failed.state);
+    };
+    let said = format!(
+        "agent stalled: stopped by the hang guard after no progress for 31 min \
+         (limits.hang_minutes = 30); last activity: `agent.turn_completed` from {}",
+        lead(&first)
+    );
+    assert!(error.starts_with(&said), "{error}");
+    assert!(failed.infrastructure_failure);
+    let progress = h.notices(NotificationKind::Progress).await;
+    assert!(
+        progress
+            .iter()
+            .any(|p| p.contains("stopped by the hang guard") && p.contains("retrying (1 of 1)")),
+        "the feed says why: {progress:?}"
+    );
+}
+
+/// A foreground check counts as progress up to its own limit.
+#[tokio::test]
+async fn a_long_check_still_running_is_progress() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "runs make ci").await;
+    let agent = lead(&stage);
+    let then = archon_core::now() - chrono::Duration::minutes(45);
+    let call = OpenToolCall {
+        id: "call_ci".into(),
+        name: "Bash".into(),
+        command: Some("make ci".into()),
+        requested_at: then,
+        last_event_at: then,
+    };
+    h.backend.set_open_call(&agent, call);
+    heard(&h, &agent, "agent.usage_updated", 45);
+    sweep(&h).await;
+    assert_eq!(h.running().await[0].id, stage.id, "make ci may take 60 min");
+}
+
+/// Aether's own newest event of the tree is progress too.
+#[tokio::test]
+async fn an_event_aether_heard_is_progress() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "heard by Aether").await;
+    let recent = archon_core::now() - chrono::Duration::minutes(3);
+    let pulse = TreePulse {
+        last_event_at: Some(recent),
+        ..ALIVE
+    };
+    h.backend.set_pulse(&lead(&stage), pulse);
+    heard(&h, &lead(&stage), "agent.turn_completed", 90);
+    sweep(&h).await;
+    assert_eq!(h.running().await[0].id, stage.id);
+}
+
+#[tokio::test]
+async fn hang_minutes_zero_turns_the_guard_off() {
+    let mut config = Config::default();
+    config.limits.hang_minutes = 0;
+    config.review.auto_repair = false;
+    let h = Harness::with_config(config).await;
+    let (_, stage) = started(&h, "unguarded").await;
+    heard(&h, &lead(&stage), "agent.turn_completed", 600);
+    sweep(&h).await;
+    assert_eq!(h.running().await[0].id, stage.id, "nothing stops it");
+}

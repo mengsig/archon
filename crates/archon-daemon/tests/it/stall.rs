@@ -48,6 +48,15 @@ fn went_silent(h: &Harness, agent: &AetherAgentId, minutes: i64) {
     h.ctx.activity.saw(agent, then);
 }
 
+/// A harness with the hang guard off, so only the stall watchdog judges.
+async fn watchdog_alone() -> Harness {
+    let mut config = archon_core::config::Config::default();
+    config.review.auto_repair = false;
+    config.learning.explore_rate = 0.0;
+    config.limits.hang_minutes = 0;
+    Harness::with_config(config).await
+}
+
 async fn sweep(h: &Harness) {
     dispatcher::dispatch_once(&h.ctx)
         .await
@@ -126,7 +135,7 @@ async fn a_stalled_stage_is_retried_once_then_failed_as_infrastructure() {
 
 #[tokio::test]
 async fn a_held_or_live_tree_never_stalls() {
-    let h = Harness::new().await;
+    let h = watchdog_alone().await;
     h.enqueue("waiting on an approval").await;
     h.dispatch().await;
     let stage = the_only_running(&h).await;
@@ -150,7 +159,7 @@ async fn a_held_or_live_tree_never_stalls() {
 
 #[tokio::test]
 async fn without_the_engine_report_a_running_tree_stalls_after_the_fallback() {
-    let h = Harness::new().await;
+    let h = watchdog_alone().await;
     let item = h.enqueue("an older Aether").await;
     h.dispatch().await;
     let stage = the_only_running(&h).await;

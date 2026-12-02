@@ -31,5 +31,4 @@ id = "build"
 kind = "work"
 prompt = "build.md"
 allow_delegation = true
-timeout_minutes = 180
 nudge = "The strong tier at medium effort (the default); high for hard multi-file work. x_high only for a reasoning problem you can name that inspecting the code left unresolved: that the operator prefers strong models is not one. The lead chooses its reviewer at runtime within model policy. Its workers run on the balanced tier at medium, at most 2 at once ([pipeline.workers]), not on the lead's model: give `build.workers` only when the parts need another model or effort."

@@ -907,12 +907,12 @@ impl Target<'_> {
         super::model_catalog::delegates(plan, self.item)
     }
 
-    /// The stage contract, with its reviewers' models, its effective deadline `window`, the
+    /// The stage contract, with its reviewers' models, its item's deadline `window`, the hang guard, the
     /// run's own sections and, when the agent can delegate, the rules and model policy for that.
     fn instructions(
         &self,
         plan: &SpawnPlan,
-        window: deadline::Effective,
+        window: Option<deadline::Effective>,
         (workers, effort): (Option<&Narrowed>, EffortContract),
     ) -> String {
         assert!(!plan.instructions.is_empty(), "every stage has a contract");
@@ -920,11 +920,17 @@ impl Target<'_> {
         let policy = RepoEnv::new(self.repo.cloned())
             .map(|env| env.policy_in(self.config, &self.catalog.aliases()));
         let reviewers = reviewer_rules(plan, &policy, self, effort);
-        assert_eq!(
-            window.minutes, plan.timeout_minutes,
+        assert!(
+            window.is_none_or(|window| window.minutes == plan.timeout_minutes),
             "the plan holds its window"
         );
-        let deadline = contract::deadline_rule(plan.kind, plan.workspace, window);
+        let mut deadline = window
+            .map(|window| contract::deadline_rule(plan.kind, plan.workspace, window))
+            .unwrap_or_default();
+        let hang_minutes = self.config.limits.hang_minutes;
+        if hang_minutes > 0 {
+            deadline.push_str(&contract::hang_rule(hang_minutes));
+        }
         let contract = format!(
             "{}{reviewers}{deadline}{}",
             plan.instructions, self.sections
@@ -1054,37 +1060,25 @@ fn omit_oversized_references(request: &mut SpawnRequest) -> Result<(), ArchonErr
     Ok(())
 }
 
-/// Shorten `plan`'s window, starting at `now`, to end by the item's `item`
-/// deadline: its effective deadline. One already passed keeps the item's
-/// deadline, so the spawn is refused when claimed ([`ITEM_DEADLINE_PASSED`]).
+/// The deadline of `plan`'s agent starting at `now`: its item's `item`
+/// deadline, the only one a stage gets; the stage's own minutes stop
+/// nothing (the hang guard does). One already passed is kept, so the spawn
+/// is refused when claimed ([`ITEM_DEADLINE_PASSED`]).
 fn bound_by_item(
     plan: &mut SpawnPlan,
     item: Option<Timestamp>,
     now: Timestamp,
-) -> deadline::Effective {
-    let stage_minutes = plan.timeout_minutes;
+) -> Option<deadline::Effective> {
     assert!(
-        (1..=MAX_TIMEOUT_MINUTES).contains(&stage_minutes),
-        "pipeline validation bounds timeout_minutes, got {stage_minutes}"
+        (1..=MAX_TIMEOUT_MINUTES).contains(&plan.timeout_minutes),
+        "pipeline validation bounds timeout_minutes, got {}",
+        plan.timeout_minutes
     );
-    let window = deadline::effective(now, stage_minutes, item).unwrap_or_else(|| {
-        let at = item.expect("only an item deadline passes");
-        deadline::Effective {
-            at,
-            minutes: 1,
-            binds: deadline::Binds::Item,
-        }
-    });
-    assert!(
-        window.minutes <= stage_minutes,
-        "the item only shortens the window"
-    );
-    assert!(
-        item.is_none_or(|item| window.at <= item),
-        "never past the item's deadline"
-    );
-    plan.timeout_minutes = window.minutes;
-    window
+    let window = deadline::of_item(now, item)?;
+    assert_eq!(Some(window.at), item, "only the item's deadline binds");
+    // The forewarning's reserve is a share of the window the agent is told.
+    plan.timeout_minutes = window.minutes.min(MAX_TIMEOUT_MINUTES);
+    Some(window)
 }
 
 fn resolve_stage_timing(
@@ -1375,7 +1369,7 @@ fn build_request(
     plan: &SpawnPlan,
     (id, workers, effort): (&StageRunId, Option<&Narrowed>, EffortContract),
     budget: Option<f64>,
-    window: deadline::Effective,
+    window: Option<deadline::Effective>,
     retry: Option<usize>,
 ) -> SpawnRequest {
     let (run, item) = (target.run, target.item);
@@ -1390,7 +1384,11 @@ fn build_request(
             .is_none_or(|root| workspace.starts_with(root)),
         "a team run's agents work under its team directory"
     );
-    let until = window.at;
+    let until = window.map(|window| window.at);
+    assert!(
+        until == item.deadline || until.is_none(),
+        "only an item deadline binds"
+    );
     SpawnRequest {
         references: Vec::new(),
         host_context: Default::default(),
@@ -1410,7 +1408,7 @@ fn build_request(
         cost_budget_usd: budget,
         aether_cost_budget: None,
         cost_billing: None,
-        deadline: Some(until),
+        deadline: until,
         attach_run: run.aether_run.clone(),
         parent: None,
         network: None,

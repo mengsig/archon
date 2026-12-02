@@ -214,8 +214,8 @@ fn owed_text(item: &QueueItem, onto: &OntoPullRequest, owed: &KeptPost) -> Strin
     format!(
         "Review passed, post refused: {} passed {} at `{}`, but its required comment is not on \
          the pull request ({why}). Archon keeps the verdict and the prepared comment. To deliver \
-         it, allow the post in the engine's approval (its permission rules for `gh pr comment` \
-         on `{}`) and run `archon queue retry {}`: while the head is unchanged it posts the kept \
+         it, allow the post in the engine's approval (its permission rules for posting a pull \
+         request comment with `gh` on `{}`) and run `archon queue retry {}`: while the head is unchanged it posts the kept \
          comment without a new review. Or post it yourself: `get_stage` on the item's review \
          stage shows it.",
         item.id,

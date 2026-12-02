@@ -368,7 +368,8 @@ async fn resume_premature(
         return Ok(None);
     }
     assert_eq!(stage.run, run.id, "a stage settles into its own run");
-    let error = super::premature::failure(summary);
+    let unfinished = archon_pipeline::ship::says_unfinished(structured.as_ref());
+    let error = super::premature::failure(summary, unfinished);
     let ended = StageOutcome::Failed {
         error: error.clone(),
         infra: false,
@@ -415,12 +416,14 @@ pub(super) async fn settle_unresumed(
         unreachable!("an early end is a failure")
     };
     // The early end kept its lead's subtree for the resume: with none, it is stopped.
-    let owes_stop = descendants::owe(&mut *ctx.store.lock().await, ended, false)?;
+    let owes_stop = descendants::owe_unresumed(&mut *ctx.store.lock().await, ended)?;
     tracing::info!(stage = %id, lead = ?ended.aether_agent, owes_stop,
         "lead that ended early cannot go on; its end settles as sent and its tree is stopped");
+    // Unfinished work stays unfinished: the record repair tells the next lead to finish it.
+    let unfinished = super::premature::said_unfinished(error);
     let sent = StageOutcome::Completed {
         summary: error.clone(),
-        structured: None,
+        structured: unfinished.then(|| serde_json::json!({ "unfinished": true })),
     };
     let mut follow = Box::pin(persist(ctx, table, stage, run, &all, (sent, None))).await?;
     if owes_stop {

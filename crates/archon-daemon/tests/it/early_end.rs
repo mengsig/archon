@@ -367,6 +367,87 @@ async fn an_early_end_whose_lead_model_is_retired_takes_the_record_repair() {
     assert_ne!(lead_agent(&repair), lead, "a fresh lead");
 }
 
+/// A catalog of every model but the one the item's first lead, `stage`'s, runs.
+async fn retire_model_of(h: &Harness, stage: &StageRun) {
+    assert_eq!(stage.attempt, 1, "the first lead");
+    let retired = h.backend.requests()[0].choice.model.clone();
+    let catalog = common::catalog::default_models();
+    let listed = catalog.models().iter().map(|m| m.model.clone());
+    let left: Vec<_> = listed.filter(|model| *model != retired).collect();
+    assert!(!left.is_empty(), "another model is left to run the repair");
+    h.set_catalog(common::catalog::untiered(left)).await;
+}
+
+/// A `direct` item, dispatched: one leaf lead, no review, owes the ship record.
+async fn direct_item(h: &Harness) -> QueueItem {
+    common::delivery::add_origin(h);
+    let request = common::enqueue_request(
+        common::REPO_NAME,
+        "direct",
+        "a leaf change",
+        Default::default(),
+    );
+    let reply = (h
+        .cli(archon_core::protocol::Request::Enqueue(request))
+        .await)
+        .expect("enqueue");
+    let archon_core::protocol::Reply::Item(item) = reply else {
+        panic!("enqueue replies with the item: {reply:?}")
+    };
+    h.dispatch().await;
+    item
+}
+
+/// A leaf lead outlives its task only for its warm resume. When its model is retired
+/// before the resume, nothing else ends it: it is stopped before the repair starts.
+#[tokio::test]
+async fn an_unresumed_leaf_lead_is_stopped_before_its_repair() {
+    let h = Harness::new().await;
+    let item = direct_item(&h).await;
+    let first = h.running().await.remove(0);
+    let lead = lead_agent(&first);
+    let request = h.backend.requests().remove(0);
+    assert!(request.leaf && request.keep, "a leaf lead Aether keeps");
+    retire_model_of(&h, &first).await;
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+    h.dispatch().await;
+
+    assert!(
+        h.backend.cancelled().contains(&lead),
+        "the leaf lead is stopped"
+    );
+    assert!(h.state(&item.id).await.is_active(), "the item goes on");
+    let repair = h.running().await.remove(0);
+    assert_eq!(repair.attempt, 2, "the record repair is the next attempt");
+    assert_ne!(lead_agent(&repair), lead, "a fresh lead");
+}
+
+/// A lead hands in a record saying its work is unfinished, and its model is retired
+/// before the warm resume: the repair lead is told to finish the work, not that it is done.
+#[tokio::test]
+async fn an_unresumed_unfinished_early_end_tells_the_repair_to_finish_the_work() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let first = h.running().await.remove(0);
+    retire_model_of(&h, &first).await;
+    let unfinished = shipped_by(&h, &first, "half of it", json!({"unfinished": true})).await;
+    h.settle_running(|_| unfinished.clone()).await;
+    h.dispatch().await;
+    h.dispatch().await;
+
+    assert!(h.state(&item.id).await.is_active(), "the item goes on");
+    let repair = h.running().await.remove(0);
+    assert_eq!(repair.attempt, 2, "the record repair is the next attempt");
+    let requests = h.backend.requests();
+    let objective = &requests.last().expect("the repair").objective;
+    assert!(objective.contains("finish what is left"), "{objective}");
+    assert!(
+        !objective.contains("finished its work"),
+        "not a record-only repair: {objective}"
+    );
+}
+
 /// A reviewer the lead delegated before it ended early failed the head with a
 /// blocker. The warm resume goes on with the same attempt, so a record naming
 /// only the other reviewers' passes is refused: the blocker still stands.

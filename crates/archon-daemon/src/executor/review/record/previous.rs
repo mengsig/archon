@@ -70,11 +70,19 @@ fn findings_before(
     stage: &StageRun,
     same_run: bool,
 ) -> Result<Option<Prior>, ArchonError> {
+    // A warm resume's earlier run of its attempt: its reports go on in this stage's tally.
+    let resumed_from = |c: &StageRun| {
+        same_run
+            && c.attempt == stage.attempt
+            && c.aether_agent.is_some()
+            && c.aether_agent == stage.aether_agent
+    };
     let earlier = stages.iter().rev().filter(|candidate| {
         candidate.stage_id == stage.stage_id
             && candidate.fan_index == stage.fan_index
             && (!same_run || (candidate.started_at, &candidate.id) < (stage.started_at, &stage.id))
             && candidate.state.is_terminal()
+            && !resumed_from(candidate)
     });
     for candidate in earlier {
         assert_ne!(stage.id, candidate.id);

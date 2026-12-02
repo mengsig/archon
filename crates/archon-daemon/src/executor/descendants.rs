@@ -65,6 +65,23 @@ fn parse(key: &str, raw: &str) -> Result<OwedStop, ArchonError> {
 /// `woken` in place keeps its own life. Call it before storing the settle: a crash
 /// leaves a stop too many, not too few.
 pub(super) fn owe(store: &mut Store, settled: &StageRun, woken: bool) -> Result<bool, ArchonError> {
+    owe_stop(store, settled, woken, false)
+}
+
+/// Owe the stop of an early-ended lead no warm resume goes on in, with what it
+/// delegated: it outlived its task only for that resume, so even a leaf is stopped.
+pub(super) fn owe_unresumed(store: &mut Store, ended: &StageRun) -> Result<bool, ArchonError> {
+    assert!(ended.ended_early(), "only an early end awaited a resume");
+    assert!(ended.aether_agent.is_some(), "an early end had a lead");
+    owe_stop(store, ended, false, true)
+}
+
+fn owe_stop(
+    store: &mut Store,
+    settled: &StageRun,
+    woken: bool,
+    unresumed: bool,
+) -> Result<bool, ArchonError> {
     assert!(
         settled.state.is_terminal(),
         "only a settled stage owes a stop"
@@ -78,7 +95,7 @@ pub(super) fn owe(store: &mut Store, settled: &StageRun, woken: bool) -> Result<
         Err(ArchonError::NotFound(_)) => (false, false, false),
         Err(error) => return Err(error),
     };
-    if leaf {
+    if leaf && !(unresumed && outlives) {
         return Ok(false);
     }
     let owed = OwedStop {

@@ -70,9 +70,10 @@ fn findings_before(
     stage: &StageRun,
     same_run: bool,
 ) -> Result<Option<Prior>, ArchonError> {
-    // A warm resume's earlier run of its attempt: its reports go on in this stage's tally.
+    // The early end a warm resume goes on from: its reports go on in this stage's tally.
     let resumed_from = |c: &StageRun| {
         same_run
+            && c.ended_early()
             && c.attempt == stage.attempt
             && c.aether_agent.is_some()
             && c.aether_agent == stage.aether_agent

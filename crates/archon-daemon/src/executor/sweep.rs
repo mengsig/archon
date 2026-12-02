@@ -313,7 +313,14 @@ pub(super) async fn check_outcome(
 ) -> Result<FollowUp, ArchonError> {
     match ctx.backend.task_outcome(task).await {
         Ok(Some(outcome)) => settle::settle(ctx, stage, outcome).await,
-        Ok(None) => super::prose_turn::bound(ctx, stage).await,
+        Ok(None) => match super::prose_turn::bound(ctx, stage).await {
+            Ok(follow) => Ok(follow),
+            Err(error) => {
+                // A lead missed here is still caught by the stall watchdog or its deadline.
+                tracing::warn!(%stage, %task, %error, "could not check whether a new lead parked");
+                Ok(FollowUp::default())
+            }
+        },
         Err(error) => {
             // The event pump's reconciliation covers this task on reconnect.
             tracing::warn!(%stage, %task, %error, "could not check a new stage task");

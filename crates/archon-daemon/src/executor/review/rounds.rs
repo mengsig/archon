@@ -212,7 +212,9 @@ fn same_attempt_tally(
         .filter(led)
         .filter(|s| s.state.is_terminal())
         .max_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
-    let Some(before) = before else {
+    // Only an early end's warm resume goes on with its run; a lead woken after
+    // another end starts its own tally, held to what it delegates from here.
+    let Some(before) = before.filter(|before| before.ended_early()) else {
         return Ok(None);
     };
     assert!(

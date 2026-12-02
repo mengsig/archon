@@ -156,8 +156,8 @@ impl fmt::Display for Effort {
 /// How every agent Archon prompts sizes an effort, from the cheapest up. The
 /// orchestrator prompt and every stage contract carry it word for word.
 pub const EFFORT_RUBRIC: &str = "`low` for lookups, listing, formatting and mechanical edits, \
-never a review; `medium` for routine changes and reviews of ordinary, small or trivial diffs, \
-the least any reviewer runs at; `high` for non-trivial design, risky diffs and reviews of shared code; `x_high` \
+never a review; `medium` for routine changes and reviews of ordinary, small or trivial diffs; \
+`high` for non-trivial design, risky diffs and reviews of shared code; `x_high` \
 for hard reasoning, such as root-causing a regression, concurrency or security analysis, or \
 a fix that failed twice. Take the cheapest that fits.";
 

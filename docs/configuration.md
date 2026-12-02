@@ -87,7 +87,7 @@ name, or above the policy's cap.
 effort by one rubric. The orchestrator sizes each stage's effort, and every
 delegating contract each child's: `low` for lookups, listing, formatting and
 mechanical edits, never a review; `medium` for routine changes and reviews of
-ordinary, small or trivial diffs, the least any reviewer runs at; `high` for non-trivial design,
+ordinary, small or trivial diffs; `high` for non-trivial design,
 risky diffs and reviews of shared code; `x_high` for hard reasoning, such as root-causing a regression,
 concurrency or security analysis, or a fix that failed twice. A reviewer's
 effort moves with it, and the lead states the reason in one line. A stage the

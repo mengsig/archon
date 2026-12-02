@@ -2390,7 +2390,8 @@ effort rubric (`archon_core::model::EFFORT_RUBRIC`) sizes every effort Archon
 asks an agent to choose, word for word in the orchestrator prompt and in every
 stage contract that may delegate: `low` for lookups, listing, formatting and
 mechanical edits, never a review; `medium` for routine changes and reviews of
-ordinary, small or trivial diffs, the least any reviewer runs at; `high` for non-trivial design, risky diffs and reviews of shared code;
+ordinary, small or trivial diffs; `high` for non-trivial design, risky diffs
+and reviews of shared code;
 `x_high` for hard reasoning, such as root-causing a regression, concurrency or
 security analysis, or a fix that failed twice. Take the cheapest that fits.
 With it off (1.6.3's rules), the highest effort (`x_high`) is for a reasoning

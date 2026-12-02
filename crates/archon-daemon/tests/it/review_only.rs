@@ -638,7 +638,7 @@ async fn a_review_of_the_tail_against_a_retargeted_base_passes_nothing() {
 
 /// An item that `depends_on` the passed review, dispatched: its branch
 /// starts at the reviewed head, beneath which it is told to change nothing.
-async fn stacked_on(h: &Harness, review: &QueueItem, head: &str) -> QueueItem {
+pub(crate) async fn stacked_on(h: &Harness, review: &QueueItem, head: &str) -> QueueItem {
     let mut asked = enqueue_request("build on #200", "direct", ReviewLevel::None);
     asked.depends_on = vec![review.id.clone()];
     let item = enqueue(h, asked).await.expect("stacked");
@@ -655,7 +655,11 @@ async fn stacked_on(h: &Harness, review: &QueueItem, head: &str) -> QueueItem {
 }
 
 /// The stacked item's stage completes with `commit` having shaped its worktree.
-async fn settle_stacked(h: &Harness, item: &QueueItem, commit: impl FnOnce(&std::path::Path)) {
+pub(crate) async fn settle_stacked(
+    h: &Harness,
+    item: &QueueItem,
+    commit: impl FnOnce(&std::path::Path),
+) {
     let workspace = h.run(&item.id).await.workspace;
     commit(&workspace);
     let made = StageOutcome::Completed {
@@ -667,7 +671,7 @@ async fn settle_stacked(h: &Harness, item: &QueueItem, commit: impl FnOnce(&std:
 }
 
 /// One more commit in `workspace` under the repository's git identity.
-fn own_commit(workspace: &std::path::Path) {
+pub(crate) fn own_commit(workspace: &std::path::Path) {
     own_commit_named(workspace, "own.txt");
 }
 

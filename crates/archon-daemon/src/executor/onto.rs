@@ -126,24 +126,40 @@ fn reviewed_dependency_pass(
     for id in &item.dependencies {
         assert_ne!(id, &item.id, "no item depends on itself");
         let dependency = store.item(id)?;
-        let QueueState::Succeeded { run, .. } = &dependency.state else {
-            continue;
-        };
-        let Some(onto) = dependency.onto.filter(|o| o.review_only) else {
+        let Some(onto) = dependency.onto.as_deref().filter(|o| o.review_only) else {
             continue;
         };
         if dependency.repo != item.repo {
             continue;
         }
-        let stages = store.stage_runs(run)?;
-        if reviewed_head(&stages).as_deref() != Some(onto.head_sha.as_str()) {
-            continue;
-        }
-        if let Some(fork) = reviewed_fork(&stages) {
-            return Ok(Some(ReviewedPr { pr: *onto, fork }));
+        if let Some(fork) = passed_fork(store, &dependency, onto)? {
+            return Ok(Some(ReviewedPr {
+                pr: onto.clone(),
+                fork,
+            }));
         }
     }
     Ok(None)
+}
+
+/// Where the change `dependency`'s pass of its frozen head started: its
+/// settled pass, or while a retry delivers its kept post, the kept pass.
+fn passed_fork(
+    store: &Store,
+    dependency: &QueueItem,
+    onto: &OntoPullRequest,
+) -> Result<Option<String>, ArchonError> {
+    assert!(onto.review_only, "only a review item passes a pull request");
+    assert!(stack::is_commit_id(&onto.head_sha), "frozen at enqueue");
+    let QueueState::Succeeded { run, .. } = &dependency.state else {
+        let kept = super::review_post::standing_pass(store, dependency)?;
+        return Ok(kept.map(|(_, fork)| fork));
+    };
+    let stages = store.stage_runs(run)?;
+    if reviewed_head(&stages).as_deref() != Some(onto.head_sha.as_str()) {
+        return Ok(None);
+    }
+    Ok(reviewed_fork(&stages))
 }
 
 /// The reviewed pull request whose commits `item`'s branch carries beneath

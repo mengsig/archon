@@ -1,10 +1,14 @@
+//! A finished run's kept plan, and what a finish writes beside it.
+
 mod common;
 use archon_core::catalog::StageSummary;
 use archon_core::error::ArchonError;
-use archon_core::id::PipelineRunId;
+use archon_core::id::{NotificationId, PipelineRunId};
+use archon_core::notify::{FeedEntry, Notification, NotificationKind};
 use archon_core::protocol::RunPlan;
 use archon_core::queue::QueueState;
 use archon_core::run::{PipelineRun, RunState};
+use archon_queue::store::{FinishWrites, keys};
 use common::*;
 
 fn stage() -> StageSummary {
@@ -135,4 +139,101 @@ fn a_finish_of_no_run_keeps_nothing() {
     let refused = store.finish_run_with_plan(&cancelled(&run), Some(&plan), next, t(30));
     assert!(refused.is_err(), "no such run");
     assert_eq!(store.kept_run_plan(&run.id).unwrap(), None);
+}
+
+fn blocker(text: &str) -> FeedEntry {
+    FeedEntry::Notification(Notification {
+        id: NotificationId::new(),
+        kind: NotificationKind::Blocker,
+        text: text.into(),
+        item: None,
+        run: None,
+        at: t(3),
+    })
+}
+
+fn notice_texts(store: &archon_queue::Store) -> Vec<String> {
+    let feed = store.feed_after(0, usize::MAX).unwrap();
+    let texts = feed.into_iter().filter_map(|item| match item.entry {
+        FeedEntry::Notification(notice) => Some(notice.text),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// What a finish writes beside the run commits with it: keys set and
+/// deleted, and its notices in the feed.
+#[test]
+fn a_finish_commits_its_writes_with_the_run() {
+    let mut store = store();
+    let queued = store.insert_item(&item(None, "reviewed"), None).unwrap();
+    let run = start(&mut store, &queued.id);
+    let owed = format!("{}{}", keys::REVIEW_POST_PREFIX, queued.id);
+    store.kv_set("review_post:stale", "{}").unwrap();
+    let writes = FinishWrites {
+        set: vec![(owed.clone(), "{\"kept\": true}".into())],
+        delete: vec!["review_post:stale".into()],
+        notices: vec![blocker("post owed")],
+    };
+
+    let next = QueueState::Cancelled { reason: None };
+    let done = store
+        .finish_run_with_writes(&cancelled(&run), None, next, t(30), &writes)
+        .unwrap();
+
+    assert_eq!(done.notices.len(), 1, "{done:?}");
+    assert_eq!(
+        store.kv_get(&owed).unwrap().as_deref(),
+        Some("{\"kept\": true}")
+    );
+    assert_eq!(store.kv_get("review_post:stale").unwrap(), None);
+    assert_eq!(notice_texts(&store), ["post owed"]);
+}
+
+/// A finish the store refuses writes nothing beside the run either.
+#[test]
+fn a_refused_finish_writes_nothing_beside_it() {
+    let (mut store, _repo, items) = seeded(1);
+    let dispatching = store
+        .transition_item(&items[0].id, QueueState::Dispatching, t(2))
+        .unwrap();
+    let run = run_for(&dispatching);
+    store.insert_run(&run).unwrap();
+    store.kv_set("review_post:kept", "{}").unwrap();
+    let owed = format!("{}{}", keys::REVIEW_POST_PREFIX, items[0].id);
+    let writes = FinishWrites {
+        set: vec![(owed.clone(), "{}".into())],
+        delete: vec!["review_post:kept".into()],
+        notices: vec![blocker("post owed")],
+    };
+    let succeeded = PipelineRun {
+        state: RunState::Succeeded {
+            summary: "s".into(),
+        },
+        finished_at: Some(t(3)),
+        ..run.clone()
+    };
+    // dispatching -> succeeded is no edge: the item refuses after the writes.
+    let refused = QueueState::Succeeded {
+        run: run.id.clone(),
+        summary: "s".into(),
+    };
+
+    let error = store
+        .finish_run_with_writes(&succeeded, None, refused, t(3), &writes)
+        .unwrap_err();
+
+    assert!(
+        matches!(error, ArchonError::InvalidTransition(_)),
+        "{error:?}"
+    );
+    assert_eq!(store.kv_get(&owed).unwrap(), None, "rolled back");
+    assert_eq!(
+        store.kv_get("review_post:kept").unwrap().as_deref(),
+        Some("{}")
+    );
+    assert!(
+        notice_texts(&store).is_empty(),
+        "no notice of a refused finish"
+    );
 }

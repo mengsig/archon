@@ -715,6 +715,7 @@ fn reserve_each(
     assert_eq!(run.item, item.id, "the run is the item's");
     assert!(!plans.is_empty(), "a reservation has plans");
     let sections = run_sections(ctx, store, run, item, repo, plans[0].workspace)?;
+    let post = super::review_post::section(store, item)?;
     let experiments = experiments::item_dir(&ctx.paths, &item.id);
     let existing = store.stage_runs(&run.id)?;
     let catalog = store.model_catalog();
@@ -741,6 +742,7 @@ fn reserve_each(
             catalog: &catalog,
             governed: budget.is_some(),
             sections: &sections,
+            post: &post,
             experiments: &experiments,
             replacing: None,
         };
@@ -767,7 +769,7 @@ fn run_sections(
     let artifacts = ctx.paths.artifacts();
     let onto = match mode {
         WorkspaceMode::Worktree if item.onto.is_some() => {
-            super::onto::section(item.onto.as_deref()) + &super::review_post::section(store, item)?
+            super::onto::section(item.onto.as_deref())
         }
         WorkspaceMode::Worktree => {
             let reviewed = super::onto::reviewed_dependency(store, item)?;
@@ -905,6 +907,9 @@ struct Target<'a> {
     governed: bool,
     /// The contract's sections on the run itself ([`run_sections`]).
     sections: &'a str,
+    /// What a `review` item's lead, the agent that owes reviewers, is told of
+    /// its required post ([`super::review_post::section`]).
+    post: &'a str,
     /// The item's directory for reviewers' experiment copies.
     experiments: &'a Path,
     replacing: Option<&'a StageRun>,
@@ -941,8 +946,13 @@ impl Target<'_> {
         if hang_minutes > 0 {
             deadline.push_str(&contract::hang_rule(hang_minutes));
         }
+        let post = if plan.reviewers.is_some() {
+            self.post
+        } else {
+            ""
+        };
         let contract = format!(
-            "{}{reviewers}{deadline}{}",
+            "{}{reviewers}{deadline}{}{post}",
             plan.instructions, self.sections
         );
         if !self.delegates(plan) {
@@ -1597,6 +1607,7 @@ pub(super) fn reserve_replacement(
         .map(|id| store.repo(&resolve::repo_ref(id)))
         .transpose()?;
     let sections = run_sections(ctx, store, &run, &item, repo.as_ref(), plan.workspace)?;
+    let post = super::review_post::section(store, &item)?;
     let experiments = experiments::item_dir(&ctx.paths, &item.id);
     let target = Target {
         run: &run,
@@ -1614,6 +1625,7 @@ pub(super) fn reserve_replacement(
         catalog: &store.model_catalog(),
         governed: false,
         sections: &sections,
+        post: &post,
         experiments: &experiments,
         replacing: Some(failed),
     };

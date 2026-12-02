@@ -1249,7 +1249,7 @@ pub(super) async fn retry(
         let _table = ctx.runs.lock().await;
         let store = ctx.store.lock().await;
         let loaded = store.item(id)?;
-        check_retryable(&store, &loaded)?;
+        check_retryable(&store, &loaded, retry.fresh)?;
         if !replaces_plan {
             let mut read = current.model_plan;
             if let Some(catalog) = store.fresh_model_catalog() {
@@ -1359,7 +1359,11 @@ fn note_kept_repair(
 
 /// A finished item whose restack fix, which works on its branch, is not
 /// still to run.
-fn check_retryable(store: &archon_queue::Store, item: &QueueItem) -> Result<(), ArchonError> {
+fn check_retryable(
+    store: &archon_queue::Store,
+    item: &QueueItem,
+    fresh: bool,
+) -> Result<(), ArchonError> {
     if !item.state.is_terminal() && !item.state.is_model_pin_block() {
         return Err(ArchonError::InvalidTransition(format!(
             "only finished or model-blocked items are retried; {} is {}",
@@ -1383,14 +1387,17 @@ fn check_retryable(store: &archon_queue::Store, item: &QueueItem) -> Result<(), 
             item.id
         )));
     }
-    check_review_unstacked(store, item)
+    check_review_unstacked(store, item, fresh)
 }
 
 /// A succeeded `review` item that another item depends on keeps its pass:
 /// a stack on it ships the contributor's commits on the strength of that pass.
+/// Only a retry that delivers its kept post runs again; that pass stands for
+/// the dependents meanwhile.
 fn check_review_unstacked(
     store: &archon_queue::Store,
     item: &QueueItem,
+    fresh: bool,
 ) -> Result<(), ArchonError> {
     let reviewed = item.onto.as_deref().is_some_and(|onto| onto.review_only);
     if !reviewed || !matches!(item.state, QueueState::Succeeded { .. }) {
@@ -1401,6 +1408,9 @@ fn check_review_unstacked(
         return Ok(());
     };
     assert_ne!(dependent, &item.id, "no item depends on itself");
+    if executor::review_post::delivers_only(store, item, fresh)? {
+        return Ok(());
+    }
     Err(ArchonError::InvalidTransition(format!(
         "{} passed a review that {dependent} depends on, and a stack on it ships those \
          commits on the strength of that pass; queue a new `review` item onto the pull \
@@ -1441,7 +1451,7 @@ async fn reserve_fresh(
     let mark = {
         let _table = ctx.runs.lock().await;
         let store = ctx.store.lock().await;
-        check_retryable(&store, &store.item(id)?)?;
+        check_retryable(&store, &store.item(id)?, true)?;
         ctx.collecting.mark(id.clone()).ok_or_else(|| {
             ArchonError::Unavailable(format!(
                 "worktree gc or a stack teardown is working in the worktree of {id} right now; \

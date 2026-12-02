@@ -1241,26 +1241,31 @@ findings, the item fails with them, and `archon model-evidence --pipeline
 review` counts it in the lead's pass share.
 
 **Posting the review.** When the brief asks for the review as a pull
-request comment, the lead posts it, under the engine's own approval.
-Before it posts, it hands Archon its verdict and the prepared comment
-through `submit_verdict` (`"publication": {"state": "prepared", "body":
-…}`), and once Archon accepts the review, it keeps both with the frozen
-head. If the engine's approval, or any permission check, refuses the post,
-the lead completes with `"state": "refused"` and the reason the approval
-gave, rather than failing. The item succeeds with its pass on record, and
-Archon raises a blocker, "Review passed, post refused", with that reason
-and how to authorize the post: allow it in the engine's approval and run
-`archon queue retry <item>`, or post the comment yourself. A retry while
-the pull request's head is still the one the review passed carries that
-pass: its lead reviews nothing and only posts the kept comment. Once the
-head has moved, the retry is refused: queue a new `review` item to review
-the new head. A `--fresh` retry drops the kept
-review and reviews again. A run that fails after its `prepared` report keeps
-no pass. Each
-`prepared` report reads the pull request's head again just before the
-post: if it moved off the reviewed head, `submit_verdict` tells the lead
-not to post, and the kept review is dropped. Archon never posts the comment
-itself, so the approval boundary stays where it was.
+request comment, the lead posts it, under the engine's own approval. The
+comment names the reviewed head commit in full, so wherever it lands it
+says which commit passed. Before it posts, the lead hands Archon its
+verdict and the prepared comment through `submit_verdict`
+(`"publication": {"state": "prepared", "body": …}`). Once Archon has
+verified the review and read the pull request's head again, it keeps both
+with the frozen head, word for word; a report it cannot keep is refused
+before the post, so a refusal never costs the review. If the head moved
+off the reviewed head, `submit_verdict` tells the lead not to post, and the
+kept review is dropped. If the engine's approval, or any permission check,
+refuses the post, the lead completes with `"state": "refused"` and the
+reason the approval gave, rather than failing. The item succeeds with its
+pass on record, and its completion notice is a blocker, "Review passed,
+post refused", with that reason and how to authorize the post: allow it in
+the engine's approval and run `archon queue retry <item>`, or post the
+comment yourself, as the orchestrator's `get_stage` of the review stage
+shows it. A retry while the pull request's head is still the one the
+review passed carries that pass: its lead reviews nothing and only posts
+the kept comment, and items stacked on the review keep standing on the
+pass meanwhile. Once the head has moved, the retry is refused: queue a new
+`review` item to review the new head. A `--fresh` retry drops the kept
+review and reviews again. A run that fails keeps no pass its own reviewers
+made, and a retry whose lead reviews again and then fails drops the kept
+one. Archon never posts the comment itself, so the approval boundary stays
+where it was.
 
 `archon merge`, `/merge` and `request_merge` of that item then merge the
 pull request, under the usual confirmation or `grant_merge`, only:

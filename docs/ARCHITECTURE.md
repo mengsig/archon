@@ -3024,27 +3024,39 @@ A same-branch continuation carries forward the open IDs and records whether
 its first round resolved the preceding round's findings.
 
 A `review` item's required pull request comment is kept apart from its
-review (`executor/review_post.rs`). Its lead reports the post in
-`structured.publication` (`state` `prepared`, `posted` or `refused`, with
-`body` and the approval's `reason`). Once `submit_verdict` accepts the
-review, archond keeps the pass, the reviewed frozen head, the reviewers and
-the comment under the store key `review_post:<item>`; a `posted` report
-forgets it at settlement, after the gate has read it. A `prepared` report
-first reads the pull request's live head with `gh`: moved off the frozen
-head, `submit_verdict` refuses it, tells the lead not to post, and drops
-the kept post. When the run succeeds with the post `refused` (or still only
-`prepared`, or with no final `publication`), the item stays succeeded and
-archond raises a `Blocker` naming the reason and how to authorize the post.
-A run that does not succeed forgets a pass its own reviewers made; a run
-that only posts an earlier pass, naming its reviewers, leaves it kept. A
-`retry_item` reads the pull request's live head with `gh` first. Moved,
-it refuses the retry, which could only review the frozen head again: a new
-`review` item reviews the new head. A fresh retry
-drops it and reviews again. Otherwise it changes nothing until the
-retry is queued: unchanged, the kept post stays, the new lead is told to post it without reviewing, and that review
-item alone carries its earlier leads' reads, which then stand alone; a lead
-that delegates reviewers of its own is judged without them. Archon never
-posts the comment itself.
+review (`executor/review_post.rs`). Only the stage that holds the item's
+review reports the post, in `structured.publication` (`state` `prepared`,
+`posted` or `refused`, with the `body` verbatim and the approval's
+`reason`). A malformed report, or a body that is empty, longer than
+GitHub's 65,536 characters or does not name the reviewed head in full, is
+refused and nothing is kept, so nothing is posted that a refusal would
+lose. Once `submit_verdict` has verified the review, a `prepared` report
+reads the pull request's live head with `gh`: moved off the frozen head,
+`submit_verdict` refuses it, tells the lead not to post, and drops the kept
+post; an answer that gives no head is an error that keeps it. Otherwise
+archond keeps the pass, the frozen head, the fork, the verified reviewers,
+the stage and the comment under `review_post:<item>`, which history
+retention prunes with the item. Finishing the run writes what its final
+record leaves of the post, and the blocker for one still owed, in the
+transaction that settles the run. A succeeded run whose post is `refused`,
+only `prepared`, or has no final `publication` leaves the item succeeded;
+that `Blocker`, naming the reason and how to authorize the post, is the
+run's completion notice (no `Outcome` follows to resolve it), and the
+orchestrator's `item_finished` news leads with it. `get_stage` of the
+review stage shows the kept comment. A `posted` report forgets the kept
+post at settlement, after the gate has read it. A run that does not succeed
+forgets a pass its own reviewers made, and any kept pass once its lead
+delegated reviewers of its own (or Aether cannot say); a run that only
+posts an earlier pass leaves it kept. A `retry_item` reads the live head
+with `gh` first. Moved, it refuses the retry, which could only review the
+frozen head again: a new `review` item reviews the new head. A fresh retry
+drops the kept post and reviews again, so it is refused while another item
+depends on the review. Otherwise the kept post stays, and stands as the
+review's pass for the items stacked on it while the retry runs. The new
+lead is told to post it without reviewing, and is credited only with the
+reads of the kept run's verified reviewers, all of them, which then stand
+alone; a lead that delegates reviewers of its own is judged without them.
+Archon never posts the comment itself.
 
 A child of a live, owing lead delegated with role `reviewer` that
 completes with no verdict the gate reads (`executor/review/restate.rs`) is

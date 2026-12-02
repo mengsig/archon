@@ -6,14 +6,19 @@
 
 - A `review` item whose required pull request comment the engine's approval
   refused no longer fails and loses its passing verdict. Its lead hands
-  Archon the verdict and the prepared comment before posting; a refused post
-  completes with `"publication": {"state": "refused", "reason": …}`, the item
-  succeeds, and Archon raises a "Review passed, post refused" blocker naming
-  the reason and how to authorize the post. `archon queue retry` on an
-  unchanged pull request head posts the kept comment without a new review; on
-  a moved head the retry is refused, so a new `review` item reviews the new
-  head. A run that fails after its precheck
-  keeps no pass. Archon never posts the comment itself.
+  Archon the verdict and the prepared comment, which names the reviewed head,
+  before posting; Archon keeps them verbatim with the frozen head and refuses
+  a report it cannot keep. A refused post completes with `"publication":
+  {"state": "refused", "reason": …}`, the item succeeds, and its completion
+  notice is a "Review passed, post refused" blocker, written with the run,
+  naming the reason and how to authorize the post; the orchestrator hears
+  it too, and `get_stage` shows the kept comment. `archon queue retry` on an
+  unchanged pull request head posts the kept comment, credited only to the
+  kept pass's verified reviewers, without a new review, and items stacked on
+  the review keep its pass meanwhile; on a moved head the retry is refused,
+  so a new `review` item reviews the new head. A run that fails keeps no pass
+  its own reviewers made, nor one it reviewed again. Archon never posts the
+  comment itself.
 
 ### Changed
 

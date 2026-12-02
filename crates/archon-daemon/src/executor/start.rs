@@ -1201,7 +1201,7 @@ async fn finish_unstarted(
     };
     assert!(item.state.is_terminal(), "finished before it started");
     tracing::info!(item = %id, %reason, "item finished before it started");
-    finish::announce(ctx, &item, None, false, None).await?;
+    finish::announce(ctx, &item, None, finish::Told::default(), None).await?;
     ctx.dispatch.notify_one();
     Ok(())
 }
@@ -1236,6 +1236,10 @@ async fn fail_unstarted_locked(
         store.transition_item(id, failed, archon_core::now())?
     };
     tracing::warn!(item = %id, %error, "item failed to start");
-    finish::announce(ctx, &item, None, true, None).await?;
+    let told = finish::Told {
+        blocker: true,
+        owed: None,
+    };
+    finish::announce(ctx, &item, None, told, None).await?;
     Ok(FollowUp::poke())
 }

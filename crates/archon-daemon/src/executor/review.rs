@@ -313,9 +313,9 @@ async fn reviewers(
         Err(refusal) => return Ok(Err(refusal)),
     };
     let mut carried = carried_reads(ctx, run, stage, lead).await?;
-    if confirm::reviewers(lead, &beneath).next().is_some() && reviews_pr(ctx, run).await? {
-        // A review item's own reviewers read the pull request whole; a kept pass only stands alone.
-        carried = Carried::default();
+    if reviews_pr(ctx, run).await? {
+        let own = confirm::reviewers(lead, &beneath).next().is_some();
+        carried = kept_reads(&*ctx.store.lock().await, run, carried, own)?;
     }
     if carried.reads.is_empty()
         && let Some(refusal) = unrun_review(ctx, run, stage, &beneath, owed).await?
@@ -407,6 +407,59 @@ async fn carried_alone(
         reads: carried.reads.clone(),
         corrections: Vec::new(),
     }))
+}
+
+/// What a review item's run credits of the reads `carried` from earlier runs:
+/// only the kept pass's own verified reviewers, all of them, and nothing once
+/// the lead has reviewers of its `own`, which read the pull request whole.
+fn kept_reads(
+    store: &archon_queue::Store,
+    run: &PipelineRun,
+    carried: Carried,
+    own: bool,
+) -> Result<Carried, ArchonError> {
+    assert_eq!(
+        carried.reads.len(),
+        carried.reviewers.len(),
+        "one reviewer per read"
+    );
+    let kept = super::review_post::kept(store, &store.item(&run.item)?)?;
+    let Some(kept) = kept.filter(|_| !own && !carried.lost) else {
+        return Ok(Carried::default());
+    };
+    let (reads, reviewers): (Vec<Read>, Vec<Reviewer>) = carried
+        .reads
+        .into_iter()
+        .zip(carried.reviewers)
+        .filter(|((agent, _), _)| kept.reviewers.contains(agent))
+        .unzip();
+    let whole = kept
+        .reviewers
+        .iter()
+        .all(|agent| reads.iter().any(|(read, _)| read == agent));
+    if !whole {
+        tracing::warn!(run = %run.id, kept = ?kept.reviewers, "a kept pass's reviewers are not all readable; nothing is credited");
+        return Ok(Carried::default());
+    }
+    assert!(!reads.is_empty(), "a kept pass names its reviewers");
+    Ok(Carried {
+        reads,
+        reviewers,
+        lost: false,
+    })
+}
+
+/// Whether `lead` delegated reviewers of its own, as Aether lists them now.
+pub(super) async fn delegated_reviewers(
+    ctx: &DaemonContext,
+    lead: &AetherAgentId,
+) -> Result<bool, ArchonError> {
+    let beneath = ctx.backend.descendants(lead).await?;
+    assert!(
+        beneath.iter().all(|d| &d.agent != lead),
+        "a lead is not its own descendant"
+    );
+    Ok(confirm::reviewers(lead, &beneath).next().is_some())
 }
 
 /// Whether `run` is a `review` item's, which reads a frozen pull request.
@@ -966,7 +1019,7 @@ async fn lost_fail(
 /// The attempts of `stage` in the item's earlier runs on `run`'s branch and in its worktree,
 /// then the settled earlier attempts of `run` itself, whose lead is not `lead`: a passing
 /// review a cold retry's predecessor left on record still counts. A review item's frozen
-/// head carries none, unless Archon keeps its passed review for a post still owed.
+/// head carries only the run whose pass Archon keeps for a post still owed.
 fn earlier_stages(
     store: &archon_queue::Store,
     run: &PipelineRun,
@@ -975,9 +1028,8 @@ fn earlier_stages(
 ) -> Result<Vec<StageRun>, ArchonError> {
     assert_eq!(stage.run, run.id, "the stage is of the run");
     let item = store.item(&run.item)?;
-    let review_item = item.onto.as_ref().is_some_and(|onto| onto.review_only);
-    if review_item && super::review_post::kept(store, &item)?.is_none() {
-        return Ok(Vec::new());
+    if item.onto.as_ref().is_some_and(|onto| onto.review_only) {
+        return kept_source(store, run, stage, lead);
     }
     let same_branch =
         |r: &PipelineRun| r.id != run.id && r.branch == run.branch && r.workspace == run.workspace;
@@ -1005,6 +1057,41 @@ fn earlier_stages(
     assert!(
         stages[..carried_runs].iter().all(|s| s.run != run.id),
         "earlier runs come first, the stage's own run after them"
+    );
+    assert!(
+        stages.iter().all(|s| s.id != stage.id),
+        "the stage does not carry itself"
+    );
+    Ok(stages)
+}
+
+/// A review item's earlier attempts that carry: only the settled attempts of `stage` in the
+/// run whose pass Archon keeps for a post still owed, on the same branch, led by another lead.
+fn kept_source(
+    store: &archon_queue::Store,
+    run: &PipelineRun,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+) -> Result<Vec<StageRun>, ArchonError> {
+    let item = store.item(&run.item)?;
+    let Some(kept) = super::review_post::kept(store, &item)? else {
+        return Ok(Vec::new());
+    };
+    let source = store.run(&kept.run)?;
+    let elsewhere = source.branch != run.branch || source.workspace != run.workspace;
+    if source.id == run.id || elsewhere || kept.stage != stage.stage_id {
+        return Ok(Vec::new());
+    }
+    let mut stages: Vec<StageRun> = store
+        .stage_runs(&source.id)?
+        .into_iter()
+        .filter(|s| s.stage_id == stage.stage_id && s.state.is_terminal())
+        .filter(|s| s.aether_agent.as_ref().is_some_and(|a| a != lead))
+        .collect();
+    stages.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+    assert!(
+        stages.iter().all(|s| s.run == kept.run),
+        "only the kept pass's run"
     );
     assert!(
         stages.iter().all(|s| s.id != stage.id),

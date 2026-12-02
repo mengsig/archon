@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Enqueue links a new item to an earlier one as a near-duplicate
+  (`supersedes`) only when both are for the same repository and pipeline and
+  their briefs share at least 80% of their words, besides a near-identical
+  title. The enqueue result (MCP `enqueue`, `archon queue add`) now names the
+  matched item and why, and says the link is advice only, so a wrong match
+  can be ignored. Before, a similar title alone linked an unrelated item, and
+  the new one was cancelled as a duplicate.
 - A dependency is built on only when it delivered a branch of its own. One
   whose run shipped nothing (a no-change or measurement item) or delivered
   into another pull request (`onto`) is now only waited for: its dependent

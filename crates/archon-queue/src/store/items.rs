@@ -570,22 +570,49 @@ fn supersedes(conn: &Connection, item: &QueueItem) -> Result<Option<QueueItemId>
     };
     let title = item.title.trim().to_lowercase();
     assert!(!title.is_empty(), "new items have a title");
+    assert!(!item.pipeline.is_empty(), "new items name a pipeline");
     let mut stmt = conn
         .prepare(
-            "SELECT id, CASE WHEN json_valid(data) THEN json_extract(data, '$.title') END FROM items INDEXED BY items_by_duplicate_candidate WHERE repo = ?1 AND state != 'succeeded' ORDER BY seq DESC",
+            "SELECT id, CASE WHEN json_valid(data) THEN json_extract(data, '$.title') END, \
+                    CASE WHEN json_valid(data) THEN json_extract(data, '$.brief') END \
+             FROM items INDEXED BY items_by_duplicate_candidate \
+             WHERE repo = ?1 AND pipeline = ?2 AND state != 'succeeded' ORDER BY seq DESC",
         )
         .ctx("prepare near-duplicate lookup")?;
     let mut rows = stmt
-        .query([repo.as_str()])
+        .query([repo.as_str(), item.pipeline.as_str()])
         .ctx("find near-duplicate items")?;
     while let Some(row) = rows.next().ctx("read near-duplicate candidate")? {
-        let id: String = row.get(0).ctx("read candidate id")?;
         let prior: String = row.get(1).ctx("read candidate title")?;
-        if strsim::normalized_levenshtein(&title, &prior.trim().to_lowercase()) >= 0.9 {
+        if strsim::normalized_levenshtein(&title, &prior.trim().to_lowercase()) < 0.9 {
+            continue;
+        }
+        let brief: Option<String> = row.get(2).ctx("read candidate brief")?;
+        if same_substance(&item.brief, brief.as_deref().unwrap_or_default()) {
+            let id: String = row.get(0).ctx("read candidate id")?;
             return Ok(Some(QueueItemId::parse(&id)?));
         }
     }
     Ok(None)
+}
+
+/// Whether two briefs ask for the same work: at least 80% of their distinct
+/// words are shared. A similar title alone never links two items.
+fn same_substance(brief: &str, prior: &str) -> bool {
+    let words = |text: &str| -> std::collections::BTreeSet<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let (ours, theirs) = (words(brief), words(prior));
+    let union = ours.union(&theirs).count();
+    if union == 0 {
+        return true;
+    }
+    let shared = ours.intersection(&theirs).count();
+    assert!(shared <= union, "an intersection is within its union");
+    shared * 5 >= union * 4
 }
 
 /// `Running` names the item's live run; `Succeeded` and `Failed` name one

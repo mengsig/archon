@@ -43,6 +43,11 @@ you ─ archon chat ─▶ archond ──▶ Aether ──▶ orchestrator agent
    request as a backlog of items.
 3. For queued work it calls `enqueue` once per unit of work, choosing a
    repository, the pipeline that fits and a model and effort for each stage.
+   An item queued for the same repository and pipeline as an unfinished or
+   failed one, with a near-identical title and a brief sharing at least 80%
+   of its words, is linked as superseding it (`supersedes`); a similar title
+   alone links nothing. The enqueue result names the matched item and why.
+   The link is advice only: nothing is cancelled by it.
 4. `archond` dispatches items as capacity allows. It creates a git worktree
    for each item and runs the pipeline's stages as Aether agents.
 5. The pipeline enforces its own review and test gates and fix loops.

@@ -256,7 +256,7 @@ async fn without_child_preamble_a_delegating_lead_gets_none_and_children_their_n
 async fn with_child_preamble_a_long_request_is_cut_within_aethers_limit() {
     let h = Harness::new().await;
     h.add_pipeline(DELEGATING, DELEGATING_TOML);
-    let _aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
     // Short enough for a note, too long for a framed preamble.
     let brief = format!("{}é", "a".repeat(CHILD_BRIEF_LIMIT - 2));
     let item = item_in(&h, DELEGATING, &brief).await;
@@ -264,7 +264,9 @@ async fn with_child_preamble_a_long_request_is_cut_within_aethers_limit() {
     let preamble = request.child_preamble.expect("a preamble");
     assert!(preamble.len() <= CHILD_PREAMBLE_LIMIT, "{}", preamble.len());
     let workspace = h.run(&item.id).await.workspace;
-    let path = workspace.join(format!(".archon/reports/request-{}.txt", item.id));
+    let stage = h.running().await.remove(0);
+    let snapshot = format!(".archon/reports/request-{}.{}.txt", item.id, stage.id);
+    let path = workspace.join(snapshot);
     let start = preamble.find(BRIEF_BEGIN).expect("delimited") + BRIEF_BEGIN.len() + 1;
     let end = preamble.rfind(BRIEF_END).expect("delimited") - 1;
     let shown = &preamble[start..end];
@@ -281,6 +283,64 @@ async fn with_child_preamble_a_long_request_is_cut_within_aethers_limit() {
     );
     let whole = std::fs::read_to_string(&path).expect("the whole request is written");
     assert_eq!(whole, brief, "byte for byte");
+    // An amendment's note writes its own file; the preamble's snapshot stays.
+    let amended = amend(&h, &item, "Also keep the old flag.").await;
+    let lead = stage.aether_agent.expect("a lead");
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(
+        &aether,
+        Held::from([(worker.to_string(), ("worker", String::new()))]),
+    );
+    handle(&h, &created(&lead, &worker, 90)).await;
+    let [note] = notes_to(&h, &worker)
+        .try_into()
+        .expect("the amended request");
+    let noted = workspace.join(format!(".archon/reports/request-{}.txt", item.id));
+    assert!(
+        note.contains(&noted.display().to_string()),
+        "{}",
+        &note[note.len() - 300..]
+    );
+    assert_eq!(std::fs::read_to_string(&noted).unwrap(), amended.brief);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), brief, "unchanged");
+}
+
+/// Amend running item `item`'s brief with `text`, as a live steer does.
+async fn amend(h: &Harness, item: &QueueItem, text: &str) -> QueueItem {
+    let mut store = h.ctx.store.lock().await;
+    let mut item = store.item(&item.id).expect("the item");
+    let before = item.brief.clone();
+    item.amend_brief(text, archon_core::now()).expect("amended");
+    assert_ne!(item.brief, before, "the brief changed");
+    store.update_item(&item).expect("stored");
+    item
+}
+
+#[tokio::test]
+async fn with_child_preamble_a_child_after_an_amendment_gets_the_current_request() {
+    let h = Harness::new().await;
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    let item = item_in(&h, DELEGATING, "Fix the parser.").await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let amended = amend(&h, &item, "Also keep the old flag.").await;
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    let reviewer = h
+        .backend
+        .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
+    let held = |child: &AetherAgentId, role| (child.to_string(), (role, String::new()));
+    hold_children(
+        &aether,
+        Held::from([held(&worker, "worker"), held(&reviewer, "reviewer")]),
+    );
+    handle(&h, &created(&lead, &worker, 91)).await;
+    handle(&h, &created(&lead, &reviewer, 92)).await;
+    let block = format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}\n", amended.brief);
+    for child in [&worker, &reviewer] {
+        let [note] = notes_to(&h, child).try_into().expect("the current request");
+        assert!(note.contains(&block), "{note}");
+        assert_eq!(note.contains(REVIEWER_ORDER), child == &reviewer, "{note}");
+    }
 }
 
 #[tokio::test]

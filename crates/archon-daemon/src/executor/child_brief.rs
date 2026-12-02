@@ -39,19 +39,39 @@ fn delivered_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId)
     format!("{}{stage}/{child}", delivered_prefix(run))
 }
 
-/// Marks `lead` as created with its item's request as its `child_preamble`;
-/// under [`delivered_prefix`], so it goes with the run.
+/// Holds the request `lead` was created with as its `child_preamble`; under
+/// [`delivered_prefix`], so it goes with the run.
 fn preamble_key(run: &PipelineRunId, lead: &AetherAgentId) -> String {
     format!("{}preamble/{lead}", delivered_prefix(run))
 }
 
-/// The `child_preamble` stage `stage`'s lead is created with: its item's
-/// request, or `None` for an empty one. A cut request's whole text is written
-/// to the run's workspace first; failing that, children are told the command.
+/// Holds the request stage run `stage`'s frozen preamble carries, until its
+/// lead exists to be marked.
+fn frozen_key(run: &PipelineRunId, stage: &StageRunId) -> String {
+    format!("{}frozen/{stage}", delivered_prefix(run))
+}
+
+/// Record that `stage`'s create carries `brief` as its preamble.
+pub(super) fn freeze_preamble(
+    store: &mut Store,
+    stage: &StageRun,
+    brief: &str,
+) -> Result<(), ArchonError> {
+    assert!(!brief.trim().is_empty(), "an empty request is no preamble");
+    assert!(
+        stage.aether_agent.is_none(),
+        "frozen before the lead exists"
+    );
+    store.kv_set(&frozen_key(&stage.run, &stage.id), brief)
+}
+
+/// The `child_preamble` stage `stage`'s lead is created with and the request it
+/// carries, or `None` for an empty one. A cut request's whole text is written
+/// to its own file first; failing that, children are told the command.
 pub(super) async fn preamble_for(
     ctx: &DaemonContext,
     stage: &StageRun,
-) -> Result<Option<String>, ArchonError> {
+) -> Result<Option<(String, String)>, ArchonError> {
     assert_eq!(
         stage.state,
         StageState::Spawning,
@@ -68,15 +88,17 @@ pub(super) async fn preamble_for(
     let id = item.id.as_str();
     let whole = match child_brief::preamble_is_cut(id, &item.brief) {
         false => String::new(),
-        true => write_whole_request(&workspace, &item).unwrap_or_else(|error| {
+        // The stage run's own snapshot: no later stage or note rewrites it.
+        true => write_whole_request(&workspace, &item, stage.id.as_str()).unwrap_or_else(|error| {
             tracing::warn!(item = %item.id, %error, "whole request not written; children read it by command");
             queue_show(&item)
         }),
     };
-    Ok(Some(child_brief::child_preamble(id, &item.brief, &whole)))
+    let preamble = child_brief::child_preamble(id, &item.brief, &whole);
+    Ok(Some((preamble, item.brief)))
 }
 
-/// Record that `stage`'s lead `lead` was created with its request as its
+/// Record the request `stage`'s lead `lead` was created with as its
 /// `child_preamble`, before any child of it is briefed.
 pub(super) fn mark_preamble(
     store: &mut Store,
@@ -88,10 +110,14 @@ pub(super) fn mark_preamble(
         Some(lead),
         "the stage's own lead"
     );
-    store.kv_set(
-        &preamble_key(&stage.run, lead),
-        &archon_core::now().to_string(),
-    )
+    let frozen = frozen_key(&stage.run, &stage.id);
+    let brief = store.kv_get(&frozen)?.ok_or_else(|| {
+        ArchonError::Corrupt(format!(
+            "kv {frozen}: a frozen preamble's request is missing"
+        ))
+    })?;
+    store.kv_set(&preamble_key(&stage.run, lead), &brief)?;
+    store.kv_delete(&frozen)
 }
 
 fn pending_prefix(run: &PipelineRunId, lead: &AetherAgentId) -> String {
@@ -248,8 +274,12 @@ async fn deliver(
             return Ok(());
         }
         let run = store.run(&stage.run)?;
-        let preamble = store.kv_get(&preamble_key(&run.id, lead))?.is_some();
-        (store.item(&run.item)?, run.workspace, preamble)
+        let item = store.item(&run.item)?;
+        // An amended request is not the one the preamble carries: sent whole.
+        let preamble = store
+            .kv_get(&preamble_key(&run.id, lead))?
+            .is_some_and(|carried| carried == item.brief);
+        (item, run.workspace, preamble)
     };
     if item.brief.trim().is_empty() {
         return Ok(());
@@ -260,10 +290,7 @@ async fn deliver(
     };
     let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
     let note = match (preamble, reviewer) {
-        (true, false) => {
-            tracing::debug!(%child, item = %item.id, "child has the request as its preamble");
-            return Ok(());
-        }
+        (true, false) => return Ok(()),
         (true, true) => child_brief::reviewer_order_note(item.id.as_str()),
         (false, _) => {
             let whole = whole_request_at(ctx, stage, &item, &workspace).await?;
@@ -296,7 +323,7 @@ async fn whole_request_at(
     if !child_brief::is_cut(&item.brief) {
         return Ok(command);
     }
-    match write_whole_request(workspace, item) {
+    match write_whole_request(workspace, item, "txt") {
         Ok(path) => Ok(path),
         Err(error) => {
             let text = format!(
@@ -319,9 +346,17 @@ async fn whole_request_at(
     }
 }
 
-/// Write `item`'s whole request into `workspace`'s reports; its absolute path.
-fn write_whole_request(workspace: &std::path::Path, item: &QueueItem) -> std::io::Result<String> {
-    let name = format!("request-{}.txt", item.id);
+/// Write `item`'s whole request into `workspace`'s reports, as
+/// `request-<item>.<suffix>`; its absolute path.
+fn write_whole_request(
+    workspace: &std::path::Path,
+    item: &QueueItem,
+    suffix: &str,
+) -> std::io::Result<String> {
+    let name = match suffix {
+        "txt" => format!("request-{}.txt", item.id),
+        _ => format!("request-{}.{suffix}.txt", item.id),
+    };
     review::write_report(workspace, &name, &item.brief)?;
     let path = workspace.join(".archon/reports").join(&name);
     assert!(path.is_absolute(), "a child in any workspace can read it");

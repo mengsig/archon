@@ -2177,7 +2177,10 @@ async fn bind_pending(
         ));
     }
     spawn.request.host_context = host_context;
-    spawn.request.child_preamble = preamble;
+    if let Some((_, brief)) = &preamble {
+        super::child_brief::freeze_preamble(&mut store, stage, brief)?;
+    }
+    spawn.request.child_preamble = preamble.map(|(text, _)| text);
     (spawn.request.repository, spawn.request.repository_root) = node.repository.parts();
     spawn.request.parent = Some(node.agent);
     spawn.request.network = Some(node.network.narrower(default));

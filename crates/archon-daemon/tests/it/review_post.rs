@@ -2,7 +2,8 @@
 //! Archon its verdict and comment before it posts, a post the engine's approval
 //! refuses keeps the passed review and raises a blocker instead of failing the
 //! item, and a retry posts the kept comment without a new review while the
-//! pull request's head is unchanged. A moved head is reviewed again.
+//! pull request's head is unchanged. A moved head refuses the retry and drops
+//! the kept review: a new `review` item reviews the new head.
 
 use crate::common;
 use crate::review_only::{
@@ -219,42 +220,78 @@ async fn a_retry_on_an_unchanged_head_posts_the_kept_comment_without_a_new_revie
 }
 
 #[tokio::test]
-async fn a_retry_after_the_head_moved_drops_the_kept_review_and_reviews_again() {
-    let (h, gh, _head, item, reviewer) = refused_post().await;
+async fn a_retry_after_the_head_moved_is_refused_and_a_new_item_reviews_again() {
+    let (h, gh, head, item, _) = refused_post().await;
     let moved = push_after_review(&h, &gh);
-    let spawned = h.backend.requests().len();
 
-    h.cli(retry_with(&item, None)).await.expect("retried");
+    let refused = h.cli(retry_with(&item, None)).await;
+    let told = refused
+        .expect_err("a retry would review the old head")
+        .to_string();
+    assert!(
+        told.contains(&moved) && told.contains(&head) && told.contains("new `review` item"),
+        "{told}"
+    );
     assert!(
         kept(&h, &item).await.is_none(),
         "the kept review no longer holds"
     );
-    let notes = h.notices(NotificationKind::Progress).await;
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.contains(&moved) && n.contains("reviews")),
-        "{notes:?}"
-    );
-    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+
+    let spawned = h.backend.requests().len();
+    let again = review_item(&h, &moved, ReviewLevel::Standard).await;
+    assert_ne!(again.id, item.id);
     let told = &h.backend.requests()[spawned].instructions;
     assert!(told.contains("\n## Posting the review\n"), "{told}");
     assert!(!told.contains("\n## Kept review to post\n"), "{told}");
+}
 
-    let posted = json!({"state": "posted", "url": format!("{FORK_PR}#issuecomment-1")});
-    let claimed = StageOutcome::Completed {
-        summary: format!("Reviewed {FORK_PR}"),
-        structured: Some(record(&reviewer, posted)),
+#[tokio::test]
+async fn a_final_record_without_its_post_still_raises_the_blocker() {
+    let (h, _gh, head) = fork_pull_request().await;
+    let item = review_item(&h, &head, ReviewLevel::Standard).await;
+    let (lead, reviewer) = reviewed_by_one(&h, &item, &head).await;
+    let prepared = json!({"state": "prepared", "body": COMMENT});
+    submit(&h, &lead, record(&reviewer, prepared)).await;
+
+    let review = json!({"review": {"verdict": "pass", "reviewers": [reviewer.as_str()]}});
+    settle(&h, review).await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert_eq!(kept(&h, &item).await.expect("still owed")["body"], COMMENT);
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    let [told] = blockers.as_slice() else {
+        panic!("one blocker: {blockers:?}")
     };
-    h.settle_running(|_| claimed.clone()).await;
+    assert!(
+        told.contains("Review passed, post refused") && told.contains("did not post"),
+        "{told}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_run_forgets_the_pass_its_precheck_kept() {
+    let (h, _gh, head) = fork_pull_request().await;
+    let item = review_item(&h, &head, ReviewLevel::Standard).await;
+    let (lead, reviewer) = reviewed_by_one(&h, &item, &head).await;
+    let prepared = json!({"state": "prepared", "body": COMMENT});
+    submit(&h, &lead, record(&reviewer, prepared)).await;
+    assert!(kept(&h, &item).await.is_some(), "kept before the post");
+
+    let failed = StageOutcome::Failed {
+        error: "a blocking finding after all".to_owned(),
+        infra: false,
+    };
+    h.settle_running(|_| failed.clone()).await;
     h.dispatch().await;
-    let stages = latest_stages(&h, &item).await;
+
     let state = h.state(&item.id).await;
     assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
-    assert_eq!(
-        reviewed_head(&stages),
-        None,
-        "the earlier reviewer does not stand for this run"
+    assert!(
+        kept(&h, &item).await.is_none(),
+        "a failed review leaves no pass to post"
     );
 }
 

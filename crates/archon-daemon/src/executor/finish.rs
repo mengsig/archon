@@ -122,6 +122,9 @@ pub(super) async fn finish_run(
     table.gates.forget(&run.id);
     crate::feed::publish(ctx, finished.answers);
     crate::reports::close_stale_questions(ctx).await?;
+    if !matches!(item.state, QueueState::Succeeded { .. }) {
+        super::review_post::abandon(ctx, &run).await?;
+    }
     if let Some(repaired) = repair {
         let mut follow = repaired_follow_up(ctx, &run, &repaired).await?;
         follow.stacks.extend(stacks_of(ctx, &run).await?);

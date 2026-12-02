@@ -144,12 +144,14 @@ pub(crate) fn record(
         return Ok(None);
     }
     let earlier = load(store, &item.id)?.filter(|kept| kept.head == head);
+    // A run that only posts an earlier pass keeps the run whose reviewers passed it.
+    let passed_by = earlier.as_ref().map_or(&run.id, |kept| &kept.run).clone();
     let Some(body) = reported.body.or(earlier.map(|kept| kept.body)) else {
         return Ok(None);
     };
     assert!(!body.is_empty(), "a kept post has its comment");
     let kept = KeptPost {
-        run: run.id.clone(),
+        run: passed_by,
         head,
         reviewers,
         body,
@@ -183,9 +185,14 @@ pub(crate) async fn settle(
             .rev()
             .filter(|stage| stage.state == StageState::Completed)
             .find_map(|stage| stage.structured.as_ref().filter(|s| s.get(FIELD).is_some()));
-        match checked {
+        let recorded = match checked {
             Some(checked) => record(&mut store, run, Some(checked), true)?,
             None => None,
+        };
+        // A final record that omits its post still owes the one its precheck kept.
+        match recorded {
+            Some(recorded) => Some(recorded),
+            None => kept(&store, item)?,
         }
     };
     let Some(owed) = owed else {
@@ -200,6 +207,25 @@ pub(crate) async fn settle(
         Some(&run.id),
     )
     .await
+}
+
+/// After `run` of a review item ended without success: forget a pass its own
+/// reviewers made, which its final verdict or gate did not uphold.
+pub(crate) async fn abandon(ctx: &DaemonContext, run: &PipelineRun) -> Result<(), ArchonError> {
+    let mut store = ctx.store.lock().await;
+    let item = store.item(&run.item)?;
+    assert_eq!(item.id, run.item, "the run's own item");
+    assert!(
+        !matches!(item.state, QueueState::Succeeded { .. }),
+        "a passed review keeps its post"
+    );
+    let Some(kept) = load(&store, &item.id)? else {
+        return Ok(());
+    };
+    if kept.run == run.id {
+        forget(&mut store, &item.id)?;
+    }
+    Ok(())
 }
 
 /// The blocker that names a passed review's owed post and how to authorize it.
@@ -234,9 +260,10 @@ pub(crate) struct RetryPlan {
     pub drop: bool,
 }
 
-/// Before a retry of `item`, changing nothing: a kept post stays for a run
-/// that only posts it while the pull request's head is still the one its
-/// reviewers passed; a moved head or a `fresh` retry drops it.
+/// Before a retry of `item`: a kept post stays for a run that only posts it
+/// while the pull request's head is still the one its reviewers passed, and a
+/// `fresh` retry drops it. A moved head drops it and refuses the retry, which
+/// could only review the frozen head again.
 pub(crate) async fn plan_retry(
     ctx: &DaemonContext,
     item: &QueueItem,
@@ -249,6 +276,21 @@ pub(crate) async fn plan_retry(
         return Ok(None);
     };
     assert!(is_commit_id(&onto.head_sha), "frozen at enqueue");
+    assert!(
+        kept.head.eq_ignore_ascii_case(&onto.head_sha),
+        "kept for the frozen head"
+    );
+    let live = live_head(ctx, item, onto).await?;
+    let url = onto.pr.url();
+    if !kept.head.eq_ignore_ascii_case(&live) {
+        forget(&mut *ctx.store.lock().await, &item.id)?;
+        return Err(ArchonError::Invalid(format!(
+            "{url}'s head moved from `{}`, the head {} reviewed, to `{live}`: its kept review \
+             no longer holds and is dropped, and a retry would review only the old head. Queue \
+             a new `review` item onto {url} to review its new head",
+            kept.head, item.id
+        )));
+    }
     if fresh {
         let note = format!(
             "a fresh retry starts over on a new branch, which carries no earlier reviewer: \
@@ -257,23 +299,12 @@ pub(crate) async fn plan_retry(
         );
         return Ok(Some(RetryPlan { note, drop: true }));
     }
-    let live = live_head(ctx, item, onto).await?;
-    let url = onto.pr.url();
-    if kept.head.eq_ignore_ascii_case(&onto.head_sha) && kept.head.eq_ignore_ascii_case(&live) {
-        let note = format!(
-            "{url}'s head is still `{}`, which its review passed: this retry posts the kept \
-             comment without reviewing again",
-            kept.head
-        );
-        return Ok(Some(RetryPlan { note, drop: false }));
-    }
     let note = format!(
-        "{url}'s head moved from `{}` to `{live}`, so the kept review no longer holds: this \
-         retry reviews `{}` again; queue a new `review` item onto the pull request to review \
-         its new head",
-        kept.head, onto.head_sha
+        "{url}'s head is still `{}`, which its review passed: this retry posts the kept \
+         comment without reviewing again",
+        kept.head
     );
-    Ok(Some(RetryPlan { note, drop: true }))
+    Ok(Some(RetryPlan { note, drop: false }))
 }
 
 /// Forget `item`'s kept post, once a retry that reviews again is queued.

@@ -1253,8 +1253,10 @@ and how to authorize the post: allow it in the engine's approval and run
 `archon queue retry <item>`, or post the comment yourself. A retry while
 the pull request's head is still the one the review passed carries that
 pass: its lead reviews nothing and only posts the kept comment. Once the
-head has moved, or for a `--fresh` retry, the retry drops the kept review
-and reviews again; queue a new `review` item to review the new head. Each
+head has moved, the retry is refused and the kept review dropped: queue a
+new `review` item to review the new head. A `--fresh` retry drops the kept
+review and reviews again. A run that fails after its `prepared` report keeps
+no pass. Each
 `prepared` report reads the pull request's head again just before the
 post: if it moved off the reviewed head, `submit_verdict` tells the lead
 not to post, and the kept review is dropped. Archon never posts the comment

@@ -10,8 +10,10 @@
   completes with `"publication": {"state": "refused", "reason": …}`, the item
   succeeds, and Archon raises a "Review passed, post refused" blocker naming
   the reason and how to authorize the post. `archon queue retry` on an
-  unchanged pull request head posts the kept comment without a new review; a
-  moved head is reviewed again. Archon never posts the comment itself.
+  unchanged pull request head posts the kept comment without a new review; on
+  a moved head the retry is refused and the kept review dropped, so a new
+  `review` item reviews the new head. A run that fails after its precheck
+  keeps no pass. Archon never posts the comment itself.
 
 ### Changed
 

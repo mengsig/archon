@@ -3033,14 +3033,17 @@ forgets it at settlement, after the gate has read it. A `prepared` report
 first reads the pull request's live head with `gh`: moved off the frozen
 head, `submit_verdict` refuses it, tells the lead not to post, and drops
 the kept post. When the run succeeds with the post `refused` (or still only
-`prepared`), the item stays succeeded and archond raises a `Blocker`
-naming the reason and how to authorize the post. A non-fresh `retry_item`
-reads the pull request's live head with `gh` and changes nothing until the
+`prepared`, or with no final `publication`), the item stays succeeded and
+archond raises a `Blocker` naming the reason and how to authorize the post.
+A run that does not succeed forgets a pass its own reviewers made. A
+`retry_item` reads the pull request's live head with `gh` first. Moved,
+it drops the kept post and refuses the retry, which could only review the
+frozen head again: a new `review` item reviews the new head. A fresh retry
+drops it and reviews again. Otherwise it changes nothing until the
 retry is queued: unchanged, the kept post stays, the new lead is told to post it without reviewing, and that review
 item alone carries its earlier leads' reads, which then stand alone; a lead
-that delegates reviewers of its own is judged without them. Moved, the kept
-post is dropped and the retry reviews again, as with a fresh retry. Archon never posts the comment
-itself.
+that delegates reviewers of its own is judged without them. Archon never
+posts the comment itself.
 
 A child of a live, owing lead delegated with role `reviewer` that
 completes with no verdict the gate reads (`executor/review/restate.rs`) is

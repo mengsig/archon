@@ -705,32 +705,72 @@ async fn an_adaptive_lead_is_offered_builders_and_peer_messaging_unless_switched
         quiet.contains("\"builders\": {\"started\""),
         "still recorded"
     );
+    assert!(
+        quiet.contains("\"roster\": false, \"peer_messages\": null}"),
+        "the talk fields are fixed off: {quiet}"
+    );
     for gone in [
         "let builders talk",
         "roster message",
         "Never block on a peer",
         "list_peers",
+        "sent them a roster",
+        "sending each other",
     ] {
         assert!(!quiet.contains(gone), "{gone:?} offered when off: {quiet}");
     }
 }
 
-/// A `direct` agent that delegates only the reviewer it owes, with no worker
-/// policy, is offered no builders: its contract is unchanged.
+/// An adaptive lead the model policy leaves no permitted builder is told to
+/// build alone and still records that it started none.
 #[tokio::test]
-async fn a_direct_lead_owing_a_reviewer_is_offered_no_builders() {
-    let h = Harness::with_config(allowing(&[MODEL, REVIEW_MODEL])).await;
-    set_catalog(&h, &[(MODEL, Tier::Strong), (REVIEW_MODEL, Tier::Balanced)]).await;
-    let plan = plan_of(&[("implement", MODEL)]);
-    let lead = lead_of(&h, "direct", plan, ReviewLevel::Standard).await;
-    assert!(!lead.leaf, "it delegates its reviewer");
+async fn an_adaptive_lead_left_no_builder_still_records_none_started() {
+    let h = Harness::with_config(allowing(&[MODEL])).await;
+    set_catalog(&h, &[(MODEL, Tier::Strong)]).await;
+    let plan = plan_of(&[("build", MODEL)]);
+    let lead = lead_of(&h, "adaptive", plan, ReviewLevel::None).await;
+    let policy = lead.delegation_policy.clone().expect("a bounded lead");
+    assert!(policy.workers.is_empty(), "{policy:?}");
     let contract = &lead.instructions;
-    assert!(contract.contains("## Delegation"), "{contract}");
-    for gone in ["## Builders", "You run on `", "let builders talk"] {
-        assert!(
-            !contract.contains(gone),
-            "{gone:?} in direct's contract: {contract}"
-        );
+    for said in [
+        "## Builders",
+        "permits no builder",
+        "\"builders\": {\"started\": 0, \"roster\": false, \"peer_messages\": null}",
+    ] {
+        assert!(contract.contains(said), "missing {said:?} in {contract}");
+    }
+    assert!(!contract.contains("let builders talk"), "{contract}");
+}
+
+/// A `direct` agent is offered no builders, whether it delegates only the
+/// reviewer it owes or its plan pins `implement.workers`: direct declares none.
+#[tokio::test]
+async fn a_direct_lead_is_offered_no_builders_even_with_pinned_workers() {
+    for workers in [None, Some(FAST)] {
+        let h = Harness::with_config(allowing(&[MODEL, FAST, REVIEW_MODEL])).await;
+        let catalog = [
+            (MODEL, Tier::Strong),
+            (FAST, Tier::Fast),
+            (REVIEW_MODEL, Tier::Balanced),
+        ];
+        set_catalog(&h, &catalog).await;
+        let mut entries = vec![("implement", MODEL)];
+        entries.extend(workers.map(|fast| ("implement.workers", fast)));
+        let lead = lead_of(&h, "direct", plan_of(&entries), ReviewLevel::Standard).await;
+        assert!(!lead.leaf, "it delegates its reviewer");
+        let contract = &lead.instructions;
+        assert!(contract.contains("## Delegation"), "{contract}");
+        for gone in [
+            "## Builders",
+            "You run on `",
+            "let builders talk",
+            "\"builders\"",
+        ] {
+            assert!(
+                !contract.contains(gone),
+                "{gone:?} in direct's contract ({workers:?}): {contract}"
+            );
+        }
     }
 }
 

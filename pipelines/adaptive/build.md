@@ -121,8 +121,9 @@ again.
    tree, with every child finished or cancelled.
 
 Call `complete_task` with the `structured` data your contract requires: the
-ship record and, where reviewers were asked for, the review record naming the
-agent id of each reviewer the pass rests on. The `pr.summary` says what
+ship record, the builders record your Builders section names and, where
+reviewers were asked for, the review record naming the agent id of each
+reviewer the pass rests on. The `pr.summary` says what
 changed at a high level, before and now, in a few terse lines; the
 `evidence` shows it, before and after, captured on the final head (or says
 why nothing can be shown), as your contract's Summary and evidence section

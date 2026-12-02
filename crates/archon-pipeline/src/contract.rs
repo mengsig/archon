@@ -306,24 +306,36 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
     )
 }
 
-/// The Builders section of a lead that may start workers: the model it runs on,
-/// beside the workers' models, the record it keeps of its builders and,
-/// when `peer_messaging` (`[limits] peer_messaging`) is on, how it may let them talk.
-pub fn builder_rules(lead: &ModelChoice, tier: Option<Tier>, peer_messaging: bool) -> String {
+/// The Builders section of a work lead whose pipeline declares builders: the
+/// model it runs on, beside the workers' models, when `staffed` (its policy
+/// permits a worker); the record it keeps of its builders; and, when
+/// `peer_messaging` (`[limits] peer_messaging`) is on too, how it may let them talk.
+pub fn builder_rules(
+    lead: &ModelChoice,
+    tier: Option<Tier>,
+    staffed: bool,
+    peer_messaging: bool,
+) -> String {
     assert!(!lead.model.model.is_empty(), "a lead runs on a model");
+    let mut out = String::from("\n## Builders\n\n");
+    if !staffed {
+        out.push_str("- Your plan permits no builder: build the whole change yourself.\n");
+        out.push_str(&builder_record(false, false));
+        return out;
+    }
     let tier = tier.map_or_else(
         || "an unranked tier".to_owned(),
         |t| format!("the {t} tier"),
     );
-    let mut out = format!(
-        "\n## Builders\n\n\
-         - You run on `{}`, {tier}, at {} effort; your builders (every child but a \
+    out.push_str(&format!(
+        "- You run on `{}`, {tier}, at {} effort; your builders (every child but a \
          reviewer) run on the worker models this Delegation section allows. Weigh both \
          before you split: a weaker or cheaper model loses more to splitting, through \
          requirements that drift between parts and errors at integration.\n\
-         {BUILDER_BRIEF}{BUILDER_RECORD}",
+         {BUILDER_BRIEF}",
         lead.model, lead.effort
-    );
+    ));
+    out.push_str(&builder_record(true, peer_messaging));
     if peer_messaging {
         out.push_str(BUILDER_TALK);
         out.push_str(&indented(PEER_RULES));
@@ -338,12 +350,30 @@ requirements that bear on its part, the interfaces it builds against, and the pa
 it alone owns (`allowed_paths`).\n";
 
 /// What the lead records of its builders, so runs that split and runs that
-/// build alone can be compared.
-const BUILDER_RECORD: &str = "\
-- In `complete_task`'s `structured`, add `\"builders\": {\"started\": <builders you \
-started, 0 when you built alone>, \"roster\": <true if you sent them a roster>, \
-\"peer_messages\": <the messages builders report sending each other, or null>}`, and \
-say the same in one line of your summary.\n";
+/// build alone, with talk offered or not, can be compared; fixed values where
+/// a field cannot vary, so no record line mentions talk the lead was not offered.
+fn builder_record(staffed: bool, peer_messaging: bool) -> String {
+    assert!(
+        staffed || !peer_messaging,
+        "talk is offered only to a staffed lead"
+    );
+    let started = match staffed {
+        true => "<builders you started, 0 when you built alone>",
+        false => "0",
+    };
+    let (roster, peers) = match peer_messaging {
+        true => (
+            "<true if you sent them a roster>",
+            "<the messages builders report sending each other, or null>",
+        ),
+        false => ("false", "null"),
+    };
+    format!(
+        "- In `complete_task`'s `structured`, add `\"builders\": {{\"started\": {started}, \
+         \"roster\": {roster}, \"peer_messages\": {peers}}}`, and say the same in one line \
+         of your summary.\n"
+    )
+}
 
 /// The offer to let builders talk; whether they do is the lead's choice.
 const BUILDER_TALK: &str = "\
@@ -2366,7 +2396,7 @@ mod tests {
     /// peer messaging with the team's own rules unless the switch is off.
     #[test]
     fn builder_rules_state_the_lead_s_tier_and_offer_peer_messaging() {
-        let talk = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), true);
+        let talk = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), true, true);
         for said in [
             "## Builders",
             "You run on `claude-code/opus`, the strong tier, at medium effort",
@@ -2389,19 +2419,47 @@ mod tests {
             !talk.contains("Archon merges every role's branch"),
             "{talk}"
         );
-        let quiet = builder_rules(&lead(Effort::High), None, false);
+        let quiet = builder_rules(&lead(Effort::High), None, true, false);
         assert!(
             quiet.contains("an unranked tier, at high effort"),
             "{quiet}"
         );
         assert!(
-            quiet.contains("\"builders\": {\"started\""),
-            "still recorded"
+            quiet.contains("\"roster\": false, \"peer_messages\": null}"),
+            "still recorded, with the talk fields fixed off: {quiet}"
         );
-        for gone in ["talk", "roster message", "`send_message`", "list_peers"] {
+        assert_no_talk(&quiet);
+    }
+
+    /// A lead whose plan permits no builder is told to build alone and still
+    /// records that it started none.
+    #[test]
+    fn builder_rules_of_a_lead_with_no_permitted_builder_record_zero() {
+        let alone = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), false, false);
+        assert!(alone.contains("permits no builder"), "{alone}");
+        assert!(
+            alone.contains(
+                "\"builders\": {\"started\": 0, \"roster\": false, \"peer_messages\": null}"
+            ),
+            "{alone}"
+        );
+        assert!(!alone.contains("You run on"), "no split to weigh: {alone}");
+        assert_no_talk(&alone);
+    }
+
+    fn assert_no_talk(contract: &str) {
+        for gone in [
+            "talk",
+            "roster message",
+            "send_message",
+            "list_peers",
+            "peers",
+            "sending each other",
+            "sent them",
+        ] {
             assert!(
-                !quiet.contains(gone),
-                "{gone:?} offered with the switch off: {quiet}"
+                !contract.contains(gone),
+                "{gone:?} offered with the switch off: {contract}"
             );
         }
     }

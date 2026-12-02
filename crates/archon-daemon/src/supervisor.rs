@@ -2477,7 +2477,7 @@ mod tests {
     fn builtin_prompt_steers_stacks_and_groups_work_instead_of_restarting_it() {
         let prompt = unwrapped(&prompt());
         for said in [
-            "0, 1 or 3 reviewers in the three above (others fix theirs)",
+            "0, 1 or 3 reviewers in the two above (others fix theirs)",
             "`steer_item` blames no model; once a run delivers, only its `note` reaches it.",
             "One failed with `ESCALATE:` does not fit its pipeline: do not retry it; \
              `switch_pipeline` or `insert_stage` revives it on its branch.",

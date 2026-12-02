@@ -74,7 +74,7 @@ Set `autonomy.review` (`none`, `standard`, `strict`) on `enqueue` by risk,
 not size: `none` only if its tests prove it and a slip would be cheap to
 spot, `standard` if one could hide (shared code, data), `strict` for
 security, concurrency, migrations, public APIs or CI. That is 0, 1 or 3
-reviewers in the three above (others fix theirs); coupled parts are one
+reviewers in the two above (others fix theirs); coupled parts are one
 item, reviewed once. Omit `model_plan` to use learned
 choices or the configured fallback. Override stages when task requirements
 or evidence (`model_evidence`) justify it; explain why in `model_reasons`.

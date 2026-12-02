@@ -973,16 +973,17 @@ impl Target<'_> {
         format!("{contract}{rules}{workers}{builders}")
     }
 
-    /// The Builders section, for a work lead in a worktree whose worker policy
-    /// permits a worker; empty for any other agent, an unbounded lead included.
+    /// The Builders section, for a work lead in a worktree whose pipeline
+    /// declares builders; empty for any other agent, a `direct` one included.
     fn builder_rules(&self, plan: &SpawnPlan, workers: Option<&Narrowed>) -> String {
-        let staffed = workers.is_some_and(|narrowed| !narrowed.policy.workers.is_empty());
-        if !staffed || plan.kind != StageKind::Work || plan.workspace != WorkspaceMode::Worktree {
+        if !plan.offers_builders || plan.workspace != WorkspaceMode::Worktree {
             return String::new();
         }
+        assert_eq!(plan.kind, StageKind::Work, "only a work lead builds");
+        let staffed = workers.is_some_and(|narrowed| !narrowed.policy.workers.is_empty());
         let tier = self.catalog.tier_of(&plan.choice.model);
-        let peer_messaging = self.config.limits.peer_messaging;
-        contract::builder_rules(&plan.choice, tier, peer_messaging)
+        let peer_messaging = staffed && self.config.limits.peer_messaging;
+        contract::builder_rules(&plan.choice, tier, staffed, peer_messaging)
     }
 }
 

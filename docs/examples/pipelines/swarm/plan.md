@@ -44,7 +44,7 @@ must leave nothing to guess. Write no product code.
    change.
 6. If the change does not split into at least two parts with disjoint
    paths, or is small or ordinary enough for one author, do not force it:
-   fail with `ESCALATE:` and recommend `adaptive` or `direct`.
+   fail with `ESCALATE:` and recommend `adaptive` (its lead splits independent work itself) or `direct`.
 
 ## The plan file
 

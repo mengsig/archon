@@ -131,7 +131,7 @@ fn review_of(
     if let Some(asked) = patch.review.filter(|asked| *asked != review) {
         return Err(ArchonError::Invalid(format!(
             "pipeline {:?} runs review={review} in its own stages, not review={asked}; name \
-             one that takes a review level (`adaptive`, `direct`, `swarm`) instead, or leave \
+             one that takes a review level (`adaptive`, `direct`) instead, or leave \
              `--review` / `review` out: this pipeline's review is fixed and cannot be set per item",
             base.name(),
         )));
@@ -792,6 +792,13 @@ mod tests {
         Catalog::builtin().get(name).expect("built-in").clone()
     }
 
+    fn swarm_example() -> PipelineSpec {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/examples/pipelines/swarm");
+        archon_pipeline::catalog::load_dir(&dir, archon_core::catalog::PipelineSource::User)
+            .expect("the swarm example loads")
+    }
+
     fn policy() -> AutonomyPolicy {
         AutonomyPolicy::resolve(&Default::default(), None, None)
     }
@@ -831,7 +838,7 @@ mod tests {
         let err = knobs(&strict, &conflict, &policy())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("(`adaptive`, `direct`, `swarm`)"), "{err}");
+        assert!(err.contains("(`adaptive`, `direct`)"), "{err}");
     }
 
     #[test]
@@ -1111,7 +1118,7 @@ mod tests {
         );
     }
 
-    /// A swarm's planner and integrator default strong and its workers fast,
+    /// The swarm example's planner and integrator default strong and its workers fast,
     /// each falling back to the best permitted model below its tier.
     #[test]
     fn a_stage_tier_picks_that_stage_s_default_within_policy() {
@@ -1119,7 +1126,7 @@ mod tests {
         config.orchestrator.model = "claude-code/own".parse().unwrap();
         let catalog = tiered_catalog();
         let open = ModelPolicy::default();
-        let spec = builtin("swarm");
+        let spec = swarm_example();
         let tiers = TierScope::new(&config, &open, &catalog);
         let pinned = ModelChoice::pinned("codex/two-strong".parse().unwrap(), Effort::High);
         let mut plan = ModelPlan::default();

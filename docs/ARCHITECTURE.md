@@ -1942,7 +1942,7 @@ replays the same after a restart.
 `run_edits` table (`Store::append_run_edit`), numbered per run:
 `InsertStage`, `SwitchPipeline` and `AbortStage {stage, attempt, then}`
 from steers, and `AssignRoles {stage, roles, role_prompts}` from archond
-itself: when a planner stage passes, `executor::swarm` reads its committed
+itself: when a planner stage of a user pipeline passes, `executor::swarm` reads its committed
 swarm plan, checks it (`swarm::parse`, the agent caps) and records the
 roles it gives the team stage with `roles_from`, then has `decide` rebuild
 the driver from the store. An insert, a switch or an assignment carries
@@ -2548,8 +2548,9 @@ groups attempts by class and source for display; routing reads neither.
 
 **Workers.** Every stage takes the key `<stage>.workers` in `model_plan` and
 `model_reasons`: up to four `{model|tier, effort}` choices for the workers its
-lead delegates to, else the pipeline's `[pipeline.workers]` default; none in
-a pipeline that sets `alone = true`, whatever the key names. Archon
+lead delegates to, else the pipeline's `[pipeline.workers]` default (`adaptive`
+declares balanced tier, medium effort, at most 4 at once); none in a user
+pipeline that sets `alone = true`, whatever the key names. Archon
 sends it with the lead's `create_agent` as Aether's `config.delegation_policy`,
 exempting role `reviewer` and naming the reviewer models the contract names
 in `exempt_models`, so Aether's
@@ -3109,8 +3110,7 @@ literal `{{`.
 | Name | Stages | Nudges |
 | --- | --- | --- |
 | `direct` | implement (work, holds the review) | tier = balanced. The pipeline an item that names none runs. One agent implements a change one author can make and check, whatever its size, runs the affected checks, commits and returns the ship record; the cheapest path to a shipped change. Review level `none` unless the item asks (§8.2); the agent escalates what turns out risky. |
-| `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (work, strong, holds the review, goto build ×2) | tier = balanced, independent_reviewers. Only for a large request that splits into 3 or more independent parts with disjoint files: a planner writes the plan, cheap workers build the tasks in parallel and a strong lead integrates. Review level `standard` unless the item asks (§8.2). |
-| `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers. For a change where one lead that keeps its context through the whole change and its fixes saves restarts: it sizes and builds all of it with no workers (`alone = true`) and has the diff reviewed by as many reviewers as the item's review level asks. Review level `standard` unless the item asks (§8.2). |
+| `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers, `[pipeline.workers]` balanced/medium/at most 4. One lead that builds alone or splits large independent work, has it reviewed by as many reviewers as the item's review level asks, and Archon ships it: it builds itself by default and splits only a large change whose parts are independent, in disjoint files, with interfaces it can state first. Review level `standard` unless the item asks (§8.2). |
 | `refactor` | baseline/characterize → refactor → verify (test, all_pass, goto refactor ×3) → review (1, all_pass, goto refactor ×2) | tier = balanced, independent_reviewers. Structure-only changes; use `direct` for behaviour changes. |
 | `performance` | measure → optimize → verify (test, all_pass, goto optimize ×3) → review (1, all_pass, goto optimize ×2) | tier = strong, independent_reviewers. For a specific slow path with a measurable goal; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (fan_out 2, report) → report | Agents drive the product as a user would and report defects. workspace = worktree |
@@ -3123,7 +3123,7 @@ literal `{{`.
 | `errand` | errand (report) | workspace = scratch, requires_repo = false, tier = balanced. A small job answered in its summary and optionally as one self-contained Lavish page. No repository changes or outward side effects; read an attached checkout only, and run code on a throwaway copy in scratch. Other files are temporary and collected after `worktrees.gc_after` (default 7d; §13.2). |
 | `design-doc` | research → critique (1, all_pass, goto research ×2) → report (HTML design/RFC) | workspace = worktree, requires_repo = true, tier = strong, independent_reviewers. Before a large or ambiguous change; no product-code changes or shipping. Use `proposal: lavish` for design and implementation in one item. |
 
-The first five change a repository. Each declares `[pipeline.ship]`, so
+The first four change a repository. Each declares `[pipeline.ship]`, so
 archond delivers its change once the last stage passed (§8.7) and none has
 a ship agent: each takes the ship record from its last committing stage.
 The `propose` and change-report stages the autonomy knobs insert (§18.1)
@@ -3135,6 +3135,15 @@ use the shared prompts in `pipelines/_shared/`.
 Naming one fails with its replacement unless a user or repository pipeline
 of that name exists, and a run already going keeps its frozen pipeline
 (§6.6). `team-pr` lives on as `docs/examples/pipelines/team-pr/`.
+
+`swarm` was removed after that: enqueueing it with no user or repository
+pipeline of that name is refused with the message "swarm" was a built-in that
+Archon removed; use adaptive, whose lead splits large independent work itself,
+or docs/examples/pipelines/swarm as a user pipeline. An item queued on it
+before the upgrade fails at start with that reason and blocks nothing else.
+Its files are the example user pipeline `docs/examples/pipelines/swarm/`, which
+keeps the team-stage machinery (`kind = "team"`, `roles_from`,
+`.archon/swarm-plan.json`, roster messages) available to user pipelines.
 
 `direct` and `adaptive` have no review stage: the stage agent delegates the
 review, and the item's review level decides how many reviewers that is
@@ -3219,6 +3228,16 @@ states:
   pays to read whatever it is not told; and for a reviewer the exact base
   and head commits, the changed paths, the checks run with their results
   and the commit they ran on, the known risks and the repository guidance;
+- for a lead that may start workers, its own model and tier beside the worker
+  models allowed, and an offer, the lead's choice and never required, to let
+  its builders talk: it puts the Team coordination rules a team role gets into
+  each builder's instructions and sends each a roster message (role, agent id,
+  worktree and branch, owned paths) with Aether's `send_message`, which lets a
+  delegated agent message its parent's subtree; builders can also use
+  `list_peers`. The lead's `complete_task` structured data carries
+  `builders: {started, roster, peer_messages}` (`peer_messages` null when
+  unknown) and its summary says the same in one line. `[limits]
+  peer_messaging = false` omits the offer and the roster guidance;
 - the rules each child's `instructions` must carry. Aether copies nothing of
   a parent's instructions to a delegated child (§17), so the contract does
   not reach one: work only in the workspace it is given and never touch
@@ -3928,6 +3947,7 @@ count_estimated_cost = true    # budgets count API-equivalent estimates, e.g. Co
 infra_retries = 1
 min_free_gb = 10               # hold dispatch below this much free disk; 0 = off
 max_delegation_depth = 2       # delegations below a stage agent or the orchestrator; 1..=4
+peer_messaging = true          # false: a lead's contract omits the peer-messaging offer
 max_stage_timeout_minutes = 1440  # deprecated: bounds an item's stage_timeouts, which stop nothing; 1..=43200
 max_agent_messages = 20        # counted message_orchestrator calls per agent; questions exempt; 1..=200
 clarification_timeout_minutes = 30 # unanswered clarification fallback; 1..=43200

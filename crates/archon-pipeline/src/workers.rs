@@ -162,12 +162,21 @@ mod tests {
         assert_eq!(policy.max_parallel, Some(2));
     }
 
-    /// An adaptive lead builds alone, and a plan's `build.workers`, which
-    /// older plans name, still loads but grants no worker.
+    /// Adaptive with `alone = true`, as a user pipeline may declare it.
+    fn alone_adaptive() -> PipelineSpec {
+        let mut spec = builtin("adaptive");
+        spec.file.pipeline.alone = true;
+        spec.file.pipeline.workers = None;
+        spec.validate("adaptive")
+            .expect("an alone pipeline without workers");
+        spec
+    }
+
+    /// An `alone` lead builds alone, and a plan's `build.workers` still loads
+    /// but grants no worker.
     #[test]
-    fn an_adaptive_lead_works_alone_whatever_its_plan_names() {
-        let spec = builtin("adaptive");
-        assert!(spec.file.pipeline.alone && spec.file.pipeline.workers.is_none());
+    fn an_alone_lead_works_alone_whatever_its_plan_names() {
+        let spec = alone_adaptive();
         let build = spec.stage("build").unwrap();
         let alone = spec.worker_policy(build, &ModelPlan::default()).unwrap();
         assert_eq!(alone, WorkerPolicy::alone());
@@ -191,21 +200,34 @@ mod tests {
 
     #[test]
     fn an_alone_pipeline_with_a_worker_default_fails_validation() {
-        let mut spec = builtin("adaptive");
-        assert!(spec.validate("adaptive").is_ok());
+        let mut spec = alone_adaptive();
         spec.file.pipeline.workers = builtin("review").file.pipeline.workers;
         let error = spec.validate("adaptive").unwrap_err().to_string();
         assert!(error.contains("takes no [pipeline.workers]"), "{error}");
     }
 
+    /// The adaptive lead may split: its builders default to four balanced at
+    /// medium, and a plan's `build.workers` replaces that rather than being ignored.
     #[test]
-    fn swarm_workers_default_to_the_fast_tier() {
-        let spec = builtin("swarm");
-        let integrate = spec.stage("integrate").unwrap();
-        let policy = spec
-            .worker_policy(integrate, &ModelPlan::default())
-            .unwrap();
-        assert_eq!(policy.default_tier, Some(Tier::Fast));
+    fn adaptive_builders_default_to_four_balanced_at_medium() {
+        let spec = builtin("adaptive");
+        assert!(!spec.file.pipeline.alone);
+        let build = spec.stage("build").unwrap();
+        let policy = spec.worker_policy(build, &ModelPlan::default()).unwrap();
+        assert_eq!(
+            policy.workers,
+            [WorkerChoice::of_tier(Tier::Balanced, Effort::Medium)]
+        );
+        assert_eq!(policy.max_parallel, Some(4));
+        let mut plan = ModelPlan::default();
+        let named = ModelChoice::pinned("codex/terra".parse().unwrap(), Effort::Low);
+        plan.0.insert(workers_key("build"), vec![named.clone()]);
+        let planned = spec.worker_policy(build, &plan).unwrap();
+        assert_eq!(planned.workers, [WorkerChoice::from_plan(&named)]);
+        assert!(
+            !spec.ignores_plan_key("build.workers"),
+            "the plan's builders run"
+        );
     }
 
     #[test]

@@ -968,8 +968,21 @@ impl Target<'_> {
                 effort.sized(),
             ),
         };
+        let builders = self.builder_rules(plan, workers);
         let workers = workers.map(contract::worker_rule).unwrap_or_default();
-        format!("{contract}{rules}{workers}")
+        format!("{contract}{rules}{workers}{builders}")
+    }
+
+    /// The Builders section, for a work lead in a worktree that may start a
+    /// worker; empty for any other agent.
+    fn builder_rules(&self, plan: &SpawnPlan, workers: Option<&Narrowed>) -> String {
+        let alone = workers.is_some_and(|narrowed| narrowed.policy.workers.is_empty());
+        if alone || plan.kind != StageKind::Work || plan.workspace != WorkspaceMode::Worktree {
+            return String::new();
+        }
+        let tier = self.catalog.tier_of(&plan.choice.model);
+        let peer_messaging = self.config.limits.peer_messaging;
+        contract::builder_rules(&plan.choice, tier, peer_messaging)
     }
 }
 

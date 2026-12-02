@@ -669,10 +669,7 @@ fn every_pipeline_that_ships_forbids_attribution_in_the_pr_body() {
         }
     }
     shipping.sort();
-    assert_eq!(
-        shipping,
-        ["adaptive", "direct", "performance", "refactor", "swarm"]
-    );
+    assert_eq!(shipping, ["adaptive", "direct", "performance", "refactor"]);
 }
 
 #[test]
@@ -755,7 +752,7 @@ fn adaptive_declares_the_review_its_lead_holds_and_round_trips() {
         .collect();
     assert_eq!(
         holders,
-        ["adaptive", "direct", "review", "swarm"],
+        ["adaptive", "direct", "review"],
         "the rest gate their review"
     );
 }
@@ -769,7 +766,7 @@ fn review_holds_a_review_and_delivers_nothing() {
     assert!(spec.reviews_only(), "no ship, so a fork's head is allowed");
     assert!(!spec.delivers());
     assert_eq!(spec.ship_record_stage(), None);
-    for delivering in ["adaptive", "direct", "swarm", "refactor"] {
+    for delivering in ["adaptive", "direct", "refactor"] {
         let spec = catalog.get(delivering).unwrap();
         assert!(spec.delivers(), "{delivering}");
         assert!(!spec.reviews_only(), "{delivering}");
@@ -791,7 +788,7 @@ fn only_the_review_lead_records_its_verdict_and_its_prompt_says_so() {
         .review_duty(unreviewed.stage("review").unwrap())
         .unwrap();
     assert!(!duty.records_verdict, "at level none nothing is reviewed");
-    for building in ["adaptive", "direct", "swarm"] {
+    for building in ["adaptive", "direct"] {
         let spec = catalog.get(building).unwrap();
         let holder = spec
             .file
@@ -985,7 +982,8 @@ fn direct_escalates_on_risk_not_size() {
         prompt.contains("its blocking class and its one-reviewer re-review of only the fix"),
         "{prompt}"
     );
-    let integrate = &catalog.get("swarm").unwrap().prompts["integrate.md"];
+    let swarm = support::example("swarm");
+    let integrate = &swarm.prompts["integrate.md"];
     let integrate = integrate.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         integrate.contains("one new reviewer reads only the fix, given the open findings"),

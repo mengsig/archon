@@ -2383,15 +2383,17 @@ mod tests {
             "For a change, the cheapest that fits",
             "`direct`: one author can make and check it, whatever its size. One agent, then the \
              daemon ships.",
-            "`adaptive`: one lead builds the whole change and keeps its context through real \
-             fixes; it splits nothing.",
+            "`adaptive`: one lead that keeps its context through real fixes and decides \
+             itself whether to split large independent work among builders.",
             "Send work that names concurrency, locking, security or a migration here, never to \
              `direct`.",
             "Never bundle unrelated changes into it.",
-            "`swarm`: 3 or more independent parts in disjoint files, built at once by cheap \
-             workers; only it splits a change.",
             "only where they clearly fit",
         ];
+        assert!(
+            !prompt.contains("`swarm`"),
+            "swarm is no built-in: adaptive splits"
+        );
         let at: Vec<usize> = choice.iter().map(|s| prompt.find(s).unwrap()).collect();
         assert!(at.is_sorted(), "cheapest pipeline first: {at:?}");
         for said in [

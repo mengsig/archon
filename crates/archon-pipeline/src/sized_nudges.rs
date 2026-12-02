@@ -22,8 +22,10 @@ const SIZED_STAGE_NUDGES: [(&str, &str, &str); 3] = [
         "The strong tier at medium effort (the default); high for non-trivial design, hard \
          multi-file work or a risky diff; x_high for hard reasoning, such as root-causing a \
          regression, concurrency or security analysis, or a fix that failed twice: that the \
-         operator prefers strong models is not one. The lead builds the change itself and \
-         chooses its reviewer at runtime within model policy.",
+         operator prefers strong models is not one. The lead decides at runtime whether to \
+         split, and chooses its reviewer within model policy. Its builders run on the \
+         balanced tier at medium, at most 4 at once ([pipeline.workers]), not on the lead's \
+         model: give `build.workers` only when the parts need another model or effort.",
     ),
     (
         "code-audit",
@@ -140,10 +142,13 @@ mod tests {
         let build = nudge(&sized, "adaptive", "build");
         assert!(build.contains("x_high for hard reasoning, such as root-causing a regression"));
         assert!(
-            build.contains("The lead builds the change itself"),
-            "the lead works alone: {build}"
+            build.contains("The lead decides at runtime whether to split"),
+            "the lead chooses: {build}"
         );
-        assert!(!build.to_lowercase().contains("worker"), "{build}");
+        assert!(
+            build.contains("`build.workers`"),
+            "the builder guidance stays"
+        );
         let audit = nudge(&sized, "code-audit", "audit");
         assert!(
             audit.contains("x_high for a security or concurrency lens"),

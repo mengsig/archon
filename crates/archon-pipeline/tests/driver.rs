@@ -2698,9 +2698,11 @@ fn adaptive_never_ships_a_failed_or_blocked_build() {
     }
 }
 
-/// The `swarm` built-in, started: its plan stage is live.
+/// The `swarm` example pipeline, started: its plan stage is live.
 fn swarm_sim() -> Sim {
-    let mut sim = sim("swarm");
+    let spec = Arc::new(support::example("swarm"));
+    let plan = support::plan_for(&spec, &["claude-code/opus", "codex/astra"]);
+    let mut sim = Sim::new(spec, plan);
     assert_eq!(spawned(&sim.start()), slots(&[("plan", 1, 0)]));
     sim
 }

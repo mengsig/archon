@@ -5797,6 +5797,85 @@
       ],
       "type": "object"
     },
+    "DependencyLink": {
+      "description": "One dependency of an item, as `queue show` and `get_item` show it.",
+      "oneOf": [
+        {
+          "description": "The item builds on its code: its branch stacked on `branch`, the\ndependency's, and on its pull request in `pr` mode.",
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "closed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "kind": {
+              "const": "stacks",
+              "type": "string"
+            },
+            "merged": {
+              "default": false,
+              "description": "Merged or closed unmerged since: the item is for the base then.",
+              "type": "boolean"
+            },
+            "pull_request": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PullRequestRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "item",
+            "branch"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The item only waits for its result and starts from the base: it\ndelivered no branch of its own, is in another repository, or had\nmerged by the time the item started.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "kind": {
+              "const": "waits",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Decided when the item starts, from what the dependency delivered.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "kind": {
+              "const": "undecided",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "item"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "DesignAssetId": {
       "type": "string"
     },
@@ -9397,6 +9476,13 @@
           },
           "description": "How the cost of each stage run that delegated splits.",
           "type": "object"
+        },
+        "dependencies": {
+          "description": "Each of `item.dependencies`, in order: stacked on or only waited for.",
+          "items": {
+            "$ref": "#/$defs/DependencyLink"
+          },
+          "type": "array"
         },
         "gates": {
           "default": [],

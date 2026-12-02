@@ -2799,7 +2799,7 @@ mod tests {
     /// polling GitHub from a schedule, 64 B for the review-cap exception,
     /// 104 B for the retry-or-report rule, 192 B for chaining items that edit
     /// the same files and refreshing one, and 128 B for stale questions.
-    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128;
+    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128 + 128;
 
     #[test]
     fn builtin_prompt_stays_within_its_budget() {

@@ -398,6 +398,10 @@ async fn as_unrecorded(h: &Harness, child: &QueueItem) {
     store
         .kv_delete(&format!("stack_fork:{}", child.id))
         .unwrap();
+    for run in store.runs_for_item(&child.id).unwrap() {
+        let key = format!("stack_fork:{}@{}", child.id, run.branch);
+        store.kv_delete(&key).unwrap();
+    }
     for mut row in store.stack_parents(&child.id).unwrap() {
         row.parent_run = None;
         row.pull_request = None;
@@ -557,36 +561,6 @@ async fn an_unrecorded_stack_on_an_open_pull_request_refuses_local_delivery_on_r
     assert_eq!(newest_run(&h, &child).await.id, started, "no run started");
 }
 
-/// A stack recorded before forks kept their delivery, whose parent's branch
-/// last delivered locally, retries locally though an older pull request of
-/// that branch is still open: the newest delivery is what the branch carries.
-#[tokio::test]
-async fn an_unrecorded_stack_on_a_newer_local_delivery_retries_locally() {
-    let (h, _gh) = delivering().await;
-    let (parent, child) = stacked_child(&h).await;
-    as_unrecorded(&h, &child).await;
-    cancel(&h, &child).await;
-    ship_by(&h, ShipMode::Local).await;
-    {
-        let mut store = h.ctx.store.lock().await;
-        let mut local = store.runs_for_item(&parent.id).unwrap().remove(0);
-        local.id = archon_core::id::PipelineRunId::new();
-        local.started_at = archon_core::now();
-        local.shipped = true;
-        local.state = archon_core::run::RunState::Succeeded {
-            summary: "committed locally".into(),
-        };
-        store.insert_run(&local).unwrap();
-        store
-            .kv_set(&format!("run_ship:{}", local.id), "local")
-            .unwrap();
-    }
-
-    h.cli(retry(&child, false)).await.expect("retried");
-    h.dispatch().await;
-    running(&h, &child).await;
-}
-
 /// A retry on a branch carrying a parent's pull request ships locally once
 /// that pull request merged, though Archon never saw it merge: GitHub is
 /// asked about that very pull request, needing no listing, and its row settles.
@@ -647,7 +621,7 @@ async fn a_local_child_of_a_merge_its_local_base_lacks_is_refused() {
 }
 
 /// A branch a start abandoned before its run began, left at a commit the
-/// child's fork no longer makes, is forked anew from the parent it stacks on.
+/// child's fork no longer makes and other refs hold, is forked anew.
 #[tokio::test]
 async fn a_branch_an_abandoned_start_left_is_forked_anew() {
     let (h, _gh) = delivering().await;
@@ -658,17 +632,7 @@ async fn a_branch_an_abandoned_start_left_is_forked_anew() {
         h.ctx.config.worktrees.branch_prefix.clone(),
     );
     let branch = manager.branch_name(&child.id, &child.title, 0);
-    let stale = git(
-        &h.repo,
-        &[
-            "commit-tree",
-            "main^{tree}",
-            "-p",
-            "main",
-            "-m",
-            "Abandoned",
-        ],
-    );
+    let stale = git(&h.repo, &["rev-parse", "main"]);
     git(&h.repo, &["branch", &branch, &stale]);
 
     h.dispatch().await;

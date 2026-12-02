@@ -788,7 +788,8 @@ async fn fork_of(
         item.onto.is_none() || reviewed.is_none(),
         "an onto item stacks on nothing"
     );
-    let forked = parents(ctx, repo, item, target, (base.as_deref(), branch)).await?;
+    let from = (base.as_deref(), release.as_deref());
+    let forked = parents(ctx, repo, item, target, (from, branch)).await?;
     let (Forked::Recorded(listed) | Forked::New(listed)) = &forked;
     if let (None, Some(reviewed), Some(parent)) = (target, &reviewed, listed.first()) {
         return Err(ArchonError::Invalid(format!(
@@ -939,8 +940,8 @@ async fn add_worktree(
     Ok(workspace)
 }
 
-/// Delete `item`'s `branch` when no run ever ran on it: a start abandoned
-/// before its run began left it, forked as this start may no longer fork.
+/// Delete `item`'s `branch` when no run ever ran on it and other refs hold all
+/// of it: an abandoned start left it, forked as this start may no longer fork.
 async fn drop_abandoned_branch(
     ctx: &DaemonContext,
     repo: &Repo,
@@ -953,10 +954,15 @@ async fn drop_abandoned_branch(
     if runs.iter().any(|r| r.branch == branch) {
         return Ok(());
     }
-    let (path, branch) = (repo.path.clone(), branch.to_owned());
-    tokio::task::spawn_blocking(move || crate::worktree::delete_unused_branch(&path, &branch))
-        .await
-        .map_err(|e| ArchonError::io("branch cleanup task", std::io::Error::other(e)))?
+    let (path, name) = (repo.path.clone(), branch.to_owned());
+    let deleted =
+        tokio::task::spawn_blocking(move || crate::worktree::delete_redundant_branch(&path, &name))
+            .await
+            .map_err(|e| ArchonError::io("branch cleanup task", std::io::Error::other(e)))??;
+    if deleted {
+        tracing::info!(%item, %branch, "forking anew the branch an abandoned start left");
+    }
+    Ok(())
 }
 
 /// The parents `item`'s `branch`, for `base`, stacks on: the stack owner's
@@ -966,7 +972,7 @@ async fn parents(
     repo: &Repo,
     item: &QueueItem,
     target: Option<&StackFix>,
-    (base, branch): (Option<&str>, &str),
+    ((base, release), branch): ((Option<&str>, Option<&str>), &str),
 ) -> Result<Forked, ArchonError> {
     assert!(
         item.onto.is_none() || item.dependencies.is_empty(),
@@ -979,7 +985,7 @@ async fn parents(
             Ok(Forked::Recorded(owner))
         }
         (None, Some(_)) => Ok(Forked::New(Vec::new())),
-        (None, None) => super::restack::parents(ctx, item, repo, (base, branch)).await,
+        (None, None) => super::restack::parents(ctx, item, repo, (base, release, branch)).await,
     }
 }
 

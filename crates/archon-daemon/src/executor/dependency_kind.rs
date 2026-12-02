@@ -286,7 +286,7 @@ fn stacks(store: &Store, parent: &StackParent) -> Result<DependencyLink, ArchonE
 }
 
 /// The pull request a stack `parent` row forked from: as recorded with it,
-/// none after a local delivery, else as [`unrecorded_delivery`] finds it.
+/// none after a local delivery, else as [`unrecorded_carried`] finds it.
 pub(crate) fn pinned_pull_request(
     store: &Store,
     parent: &StackParent,
@@ -295,23 +295,29 @@ pub(crate) fn pinned_pull_request(
     match (&parent.pull_request, &parent.parent_run) {
         (Some(pr), _) => Ok(Some(pr.clone())),
         (None, Some(_)) => Ok(None),
-        (None, None) => Ok(unrecorded_delivery(store, parent)?.map(|(_, pr)| pr)),
+        (None, None) => match unrecorded_carried(store, parent, ShipMode::Pr)? {
+            Some(Delivered::PullRequest { pr, .. }) => Ok(Some(pr)),
+            _ => Ok(None),
+        },
     }
 }
 
 /// What a stack `parent` recorded before forks kept their delivery carried:
-/// the newest delivery its branch made, a pull request or a shipped run's
-/// local one, a run with no recorded mode read by `unrecorded`; `None` if none.
+/// the newest delivery its branch made before the child's branch forked, a
+/// pull request or a shipped run's local one, a run with no recorded mode read
+/// by `unrecorded`; `None` if none.
 pub(crate) fn unrecorded_carried(
     store: &Store,
     parent: &StackParent,
     unrecorded: ShipMode,
 ) -> Result<Option<Delivered>, ArchonError> {
     assert!(parent.parent_run.is_none(), "a row with no recorded run");
+    let forked = child_forked_at(store, &parent.item)?;
     let runs = store.runs_for_item(&parent.parent_item)?;
     for run in runs.into_iter().rev() {
         assert_eq!(run.item, parent.parent_item, "the parent's own run");
-        if run.branch != parent.parent_branch {
+        let after_fork = forked.is_some_and(|forked| run.started_at >= forked);
+        if run.branch != parent.parent_branch || after_fork {
             continue;
         }
         if let Some(recorded) = store.run_pull_request(&run.id)? {
@@ -328,25 +334,23 @@ pub(crate) fn unrecorded_carried(
     Ok(None)
 }
 
-/// The run and pull request of a stack `parent` recorded before forks kept
-/// their delivery: the newest run on its branch that delivered to one, so a
-/// retry that has none yet changes nothing.
-pub(crate) fn unrecorded_delivery(
+/// When `child`'s first run on the branch of its newest run started: when its
+/// stack rows were recorded; `None` before it ran on a branch.
+fn child_forked_at(
     store: &Store,
-    parent: &StackParent,
-) -> Result<Option<(PipelineRun, PullRequestRef)>, ArchonError> {
-    assert!(parent.parent_run.is_none(), "a row with no recorded run");
-    let runs = store.runs_for_item(&parent.parent_item)?;
-    for run in runs.into_iter().rev() {
-        assert_eq!(run.item, parent.parent_item, "the parent's own run");
-        if run.branch != parent.parent_branch {
-            continue;
-        }
-        if let Some(recorded) = store.run_pull_request(&run.id)? {
-            return Ok(Some((run, recorded.pr)));
-        }
-    }
-    Ok(None)
+    child: &QueueItemId,
+) -> Result<Option<archon_core::Timestamp>, ArchonError> {
+    let runs = store.runs_for_item(child)?;
+    assert!(
+        runs.iter().all(|r| &r.item == child),
+        "the child's own runs"
+    );
+    let Some(newest) = runs.iter().rev().find(|r| !r.branch.is_empty()) else {
+        return Ok(None);
+    };
+    let first = runs.iter().find(|r| r.branch == newest.branch);
+    assert!(first.is_some(), "the newest run is on its own branch");
+    Ok(first.map(|run| run.started_at))
 }
 
 /// The passed review `parent` whose reviewed head the item started from:

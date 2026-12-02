@@ -375,6 +375,35 @@ fn each_branch_s_fork_stays_until_its_item_is_pruned() {
     }
 }
 
+/// A fork recorded only under the item's key, before branch keys, stays
+/// readable by its branch once a fresh retry's new fork replaces it.
+#[test]
+fn a_fork_recorded_before_branch_keys_survives_the_next_fork() {
+    let (mut store, repo, _) = seeded(0);
+    let a = store.insert_item(&item(Some(&repo), "A"), None).unwrap();
+    let old = StackFork {
+        branch: "archon/a".into(),
+        review: None,
+    };
+    store.record_stack_fork(&a.id, &old, &[]).unwrap();
+    store
+        .kv_delete(&format!("stack_fork:{}@archon/a", a.id))
+        .unwrap();
+    let fresh = StackFork {
+        branch: "archon/a-fresh1".into(),
+        review: None,
+    };
+
+    store.record_stack_fork(&a.id, &fresh, &[]).unwrap();
+    assert_eq!(store.stack_fork(&a.id).unwrap().as_ref(), Some(&fresh));
+    let kept = store.branch_stack_fork(&a.id, "archon/a").unwrap();
+    assert_eq!(
+        kept,
+        Some(old),
+        "the older record moved to its branch's key"
+    );
+}
+
 #[test]
 fn an_item_gc_still_needs_stays_until_gc_is_done_with_it() {
     let mut store = store();

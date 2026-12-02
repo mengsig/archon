@@ -1140,36 +1140,6 @@ async fn a_read_only_item_after_a_passed_review_only_waits_for_it() {
     assert_eq!(detail.dependencies, vec![waits]);
 }
 
-/// A read-only item's run checked no branch out, so it is still shown only
-/// waiting for a passed review after its pipeline changes to a worktree one.
-#[tokio::test]
-async fn a_read_only_run_keeps_waiting_for_a_review_when_its_pipeline_changes() {
-    let (h, _gh, _head, review) = reviewed_fork().await;
-    let mut asked = enqueue_request("ask about #200", "ask", ReviewLevel::None);
-    asked.depends_on = vec![review.id.clone()];
-    let item = enqueue(&h, asked).await.expect("queued after the review");
-    h.dispatch().await;
-    assert_eq!(h.state(&item.id).await.kind(), "running");
-    assert_eq!(h.run(&item.id).await.branch, "", "a branchless run");
-    {
-        let mut store = h.ctx.store.lock().await;
-        let mut changed = store.item(&item.id).unwrap();
-        changed.pipeline = "direct".into();
-        store.update_item(&changed).expect("stored");
-    }
-
-    let shown = Request::GetItem {
-        item: item.id.clone(),
-    };
-    let Reply::ItemDetail(detail) = h.cli(shown).await.expect("get_item") else {
-        panic!("get_item replied no detail");
-    };
-    let waits = DependencyLink::Waits {
-        item: review.id.clone(),
-    };
-    assert_eq!(detail.dependencies, vec![waits]);
-}
-
 /// A passed review added after an item's branch stacked on a parent's pull
 /// request never supplied that fork: an ordinary retry keeps to the branch.
 #[tokio::test]

@@ -172,9 +172,30 @@ pub(super) fn write_fork(
     for parent in parents {
         write_parent(tx, parent)?;
     }
+    keep_older_fork(tx, item, &fork.branch)?;
     let json = to_json(fork, "stack fork")?;
     super::settings::kv_set(tx, &branch_fork_key(item, &fork.branch), &json)?;
     super::settings::kv_set(tx, &stack_fork_key(item), &json)
+}
+
+/// Keep, under its own branch's key, the fork a record from before branch
+/// keys holds for another branch than `branch`, which replaces it.
+fn keep_older_fork(
+    tx: &rusqlite::Connection,
+    item: &QueueItemId,
+    branch: &str,
+) -> Result<(), ArchonError> {
+    assert!(!tx.is_autocommit(), "written with the new fork");
+    let Some(raw) = super::settings::kv_get(tx, &stack_fork_key(item))? else {
+        return Ok(());
+    };
+    let older: StackFork = from_json(&raw, "stack fork")?;
+    assert!(!older.branch.is_empty(), "a fork names its branch");
+    let key = branch_fork_key(item, &older.branch);
+    if older.branch == branch || super::settings::kv_get(tx, &key)?.is_some() {
+        return Ok(());
+    }
+    super::settings::kv_set(tx, &key, &raw)
 }
 
 /// Where an item's branch started, recorded with its stack parents when a run

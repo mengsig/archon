@@ -3759,23 +3759,29 @@ That decision is the branch's fork: `Store::insert_run_forked` writes the
 parents (each with the run it forked from, that run's pull request, and a
 merge conflict left for the agent) and `stack_fork:<item>` (the branch, and
 the reviewed pull request the branch carries; `stack_fork:<item>@<branch>`
-keeps each branch's own after a fresh retry) in the transaction that
+keeps each branch's own after a fresh retry, an older record kept under
+its branch's key when a new one replaces it) in the transaction that
 inserts the run, so a start that fails records nothing and no run is ever
 recovered without its fork. Every later run on that branch keeps them, an
 empty set included, whatever the parents delivered since, and restacking
 follows the pull request each parent row recorded; a fresh retry's new
 branch decides anew, and a branch no run began on, left by an abandoned
-start, is deleted and forked again. A start on a recorded branch begins on
-the reviewed pull request its fork started on, never one added since. A
+start, is deleted and forked again when no worktree has it checked out and
+other refs hold all its commits; otherwise it is kept as it is. A start on a recorded branch begins on
+the reviewed pull request its fork started on, never one added since; a
+branch forked before forks were recorded only one it began on. A
 retry on the same branch is refused, as a new fork
 would be, when the repository's mode can no longer carry an open parent
 that branch carries; GitHub is asked about that very pull request when
-Archon has not seen it settle, and a settled one settles the row. A new
-local fork over a parent whose pull request merged is refused while the
-local base holds neither its head nor a squash or rebase of it. A branch
-forked before forks were recorded keeps
+Archon has not seen it settle, and a settled one settles the row;
+reconciliation never settles a row that carries a local delivery by a pull
+request of its branch. A new local fork over a parent whose pull request
+merged is refused while no ref it starts from or merges (its open parents'
+forks, else the base, made from the release branch when missing, else
+`HEAD`) holds that pull request's head as GitHub shows it, nor a squash or
+rebase of it. A branch forked before forks were recorded keeps
 the rows a run on it started with, none included, each held to the newest
-pull request its parent's branch delivered. `get_item`
+delivery its parent's branch made before the branch forked. `get_item`
 (`ItemDetail.dependencies`) shows each dependency
 of the current branch's fork as `stacks` (with its branch, the pull request
 it forked from, and whether it merged or closed) or `waits`; before a run
@@ -3789,8 +3795,9 @@ first stack parent's own fork carries. The delivery hold reads that record;
 for a branch forked before Archon recorded forks it walks only recorded stack
 parents, never an edge a dependency was only waited for on. A parent's
 older branch carries what its own fork recorded; one forked before forks
-were recorded counts only its item's own passed review dependency, never
-the stack of the item's newer branch. A refresh or restack fix is held by
+were recorded counts only its item's own passed review dependency, and only
+when its first run saved that review's head as its `base_commit`, never the
+stack of the item's newer branch. A refresh or restack fix is held by
 the fork of the branch it works on. A parent
 is open until its pull request merges or closes unmerged; one already
 settled at the fork is no stack parent. `stacks` persists each parent's

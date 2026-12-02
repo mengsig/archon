@@ -451,17 +451,35 @@ pub(crate) fn head(tree: &Path) -> Result<Head, ArchonError> {
     })
 }
 
-/// Delete `branch` in `repo` when it exists; git refuses one checked out.
-pub(crate) fn delete_unused_branch(repo: &Path, branch: &str) -> Result<(), ArchonError> {
+/// Delete `branch` in `repo` when no worktree has it checked out and other
+/// refs hold every commit of it, so no work is lost; whether it was deleted.
+pub(crate) fn delete_redundant_branch(repo: &Path, branch: &str) -> Result<bool, ArchonError> {
     let branch = check_branch(branch)?;
     assert!(repo.is_absolute(), "repository paths are canonical");
     if !branch_exists(repo, &branch)? {
-        return Ok(());
+        return Ok(false);
     }
-    tracing::info!(%branch, "deleting the branch of a start abandoned before its run");
+    let reference = format!("refs/heads/{branch}");
+    let trees = git(repo, &["worktree", "list", "--porcelain"])?;
+    if trees
+        .lines()
+        .any(|line| line.strip_prefix("branch ") == Some(reference.as_str()))
+    {
+        return Ok(false);
+    }
+    let args = [
+        "for-each-ref",
+        "--format=%(refname)",
+        "--contains",
+        reference.as_str(),
+    ];
+    let holders = git(repo, &args)?;
+    if !holders.lines().any(|held| held != reference) {
+        tracing::warn!(%branch, "kept: it holds commits no other ref holds");
+        return Ok(false);
+    }
     git(repo, &["branch", "-D", branch.as_str()])?;
-    debug_assert!(!branch_exists(repo, &branch)?, "git deleted it");
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn branch_exists(repo: &Path, branch: &str) -> Result<bool, ArchonError> {

@@ -235,7 +235,9 @@ acceptance when no permitted, connected model apart from every builder can
 judge it. Approved reference images need a vision model. Off, the strongest
 permitted model judges it, and readiness says `acceptance: not independent`,
 including a live design item's pinned judge when it shares a builder's model
-or vendor. Turning this setting on refuses these runs.
+or vendor. A builder is every work or team stage's agent and, for a lead that
+may delegate builders, every model its worker policy permitted them, a whole
+tier standing for its catalog models. Turning this setting on refuses these runs.
 
 ```toml
 [review]                       # reviewers with no explicit <stage>.review plan

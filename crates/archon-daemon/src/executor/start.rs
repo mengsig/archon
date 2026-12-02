@@ -278,7 +278,7 @@ async fn prepare(
         )));
     }
     env.policy_in(&ctx.config, &catalog.aliases())
-        .check_plan(&item.model_plan)?;
+        .check_plan(&spec.used_plan(&item.model_plan))?;
     let team = spec.file.stages.iter().any(|s| s.kind == StageKind::Team);
     let workspace = workspace(ctx, &env, item, header.workspace, team).await?;
     let added = workspace.added.clone();
@@ -392,6 +392,9 @@ async fn tiers_at_dispatch(
     let tiers =
         knobs::TierScope::new(&ctx.config, &policy, catalog).routed(route.by(routing.0, routing.1));
     let resolve = |key: &str, asked: &archon_core::model_tier::TierChoice| {
+        if spec.ignores_plan_key(key) {
+            return Ok(None);
+        }
         let floor = spec.tier_floor(key, asked.requested);
         let provider = asked.provider.as_deref();
         tiers.resolve((asked.requested, floor), provider).map(Some)

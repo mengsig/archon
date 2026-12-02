@@ -454,7 +454,8 @@ pub(crate) fn quota_hold(
     route: ProviderRoute<'_>,
 ) -> Option<QuotaHold> {
     assert!(route.quota.is_some(), "a quota hold needs a quota reading");
-    let tiered = plan.0.iter().flat_map(|(key, choices)| {
+    let used = plan.0.iter().filter(|(key, _)| !spec.ignores_plan_key(key));
+    let tiered = used.flat_map(|(key, choices)| {
         choices
             .iter()
             .filter_map(move |c| c.tier.as_ref().map(|tier| (key, tier)))
@@ -752,7 +753,7 @@ pub(crate) fn check_plan_reasons(
     plan: &ModelPlan,
     reasons: Option<&ModelReasons>,
 ) -> Result<(), ArchonError> {
-    for (key, choices) in &plan.0 {
+    for (key, choices) in spec.used_plan(plan).0.iter() {
         let top = choices.iter().map(|c| c.effort).max();
         if let (Some(top), Some(default)) = (top, spec.default_effort(key)) {
             check_effort_reason(key, top, default, reasons)?;

@@ -844,7 +844,7 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
         "An unresolved blocking finding, a failed check",
         "Advice left open fails nothing",
         "Archon delivers your commits as they are. Do not push.",
-        "the ship record and, where reviewers were asked for, the review record",
+        "the ship record, the builders record your Builders section names and, where reviewers were asked for, the review record",
     ] {
         assert!(build.contains(said), "build.md lacks {said:?}");
     }

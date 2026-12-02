@@ -705,9 +705,10 @@ async fn an_adaptive_lead_is_offered_builders_and_peer_messaging_unless_switched
         quiet.contains("\"builders\": {\"started\""),
         "still recorded"
     );
+    let record = "\"roster\": <true if you gave your builders each other's agent ids, else false>";
     assert!(
-        quiet.contains("\"roster\": false, \"peer_messages\": null}"),
-        "the talk fields are fixed off: {quiet}"
+        contract.contains(record) && quiet.contains(record),
+        "either arm reports what happened: {quiet}"
     );
     for gone in [
         "let builders talk",
@@ -732,7 +733,9 @@ async fn an_adaptive_lead_left_no_builder_still_records_none_started() {
     let policy = lead.delegation_policy.clone().expect("a bounded lead");
     assert!(policy.workers.is_empty(), "{policy:?}");
     let contract = &lead.instructions;
+    let own = format!("- You run on `{MODEL}`, the strong tier, at medium effort.");
     for said in [
+        own.as_str(),
         "## Builders",
         "permits no builder",
         "\"builders\": {\"started\": 0, \"roster\": false, \"peer_messages\": null}",

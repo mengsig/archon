@@ -42,6 +42,24 @@ impl PipelineSpec {
         self.file.pipeline.alone && self.workers_stage(key).is_some()
     }
 
+    /// `plan` without the keys this pipeline never uses, for the checks of what
+    /// its run uses: an ignored key is kept as stored, never resolved or held for.
+    pub fn used_plan(&self, plan: &ModelPlan) -> ModelPlan {
+        let used = ModelPlan(
+            plan.0
+                .iter()
+                .filter(|(key, _)| !self.ignores_plan_key(key))
+                .map(|(key, choices)| (key.clone(), choices.clone()))
+                .collect(),
+        );
+        assert!(used.0.len() <= plan.0.len(), "only keys are dropped");
+        assert!(
+            self.file.pipeline.alone || used.0.len() == plan.0.len(),
+            "only an alone pipeline ignores a key"
+        );
+        used
+    }
+
     /// The effort a workers key gets when its choice names none: the
     /// pipeline's worker default, else medium. `None`: not a workers key.
     pub(crate) fn workers_default_effort(&self, key: &str) -> Option<Effort> {

@@ -1181,6 +1181,12 @@ fn reserve_one(
     let id = StageRunId::new();
     let nth = retry.as_ref().map(|r| r.nth);
     let workers = delegation_policy(target, plan);
+    if let Some(narrowed) = workers.as_ref().filter(|n| !n.policy.workers.is_empty())
+        && plan.kind == StageKind::Work
+        && target.item.intent.is_some()
+    {
+        super::acceptance::record_builders(store, &id, &narrowed.policy, target.catalog)?;
+    }
     // Decided once, here: the request's words and the record of them agree.
     let effort = EffortContract::of(target.config.models.effort_sizing());
     let issued = (&id, workers.as_ref(), effort);

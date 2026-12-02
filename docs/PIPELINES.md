@@ -273,10 +273,12 @@ delegated agent message its parent's subtree, its peers included, and builders
 can also find peers with `list_peers`. The lead's `complete_task` structured
 data carries a `builders` record,
 `{"started": <n, 0 when alone>, "roster": <bool>, "peer_messages": <n reported by builders, or null when unknown>}`,
-and its summary says the same in one line. `[limits] peer_messaging = false`
-in Archon's global config omits the offer and the roster guidance (see
-[configuration](configuration.md#structural-limits)); workers may still be
-started.
+and its summary says the same in one line. A lead whose plan permits no
+builder is still told its own model and tier and records `started: 0`.
+`[limits] peer_messaging = false` in Archon's global config omits the offer and
+the roster guidance (see [configuration](configuration.md#structural-limits));
+workers may still be started, and the `builders` record asks for what happened
+in the same words either way, so both arms report alike.
 
 **When the stage ends.** Aether does not stop an agent's children when
 the agent completes or fails its task. Archon does: once a stage agent

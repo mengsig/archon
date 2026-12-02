@@ -26,7 +26,16 @@
   rules into each builder's instructions and sends each a roster message with
   Aether's `send_message`. The lead's `complete_task` structured data carries a
   `builders` record, `{"started", "roster", "peer_messages"}`, and its summary
-  says the same in one line.
+  says the same in one line. Its fields ask for what happened in the same
+  words whether talk was offered or not; a lead whose plan permits no builder is
+  still told its own model and tier and records none started.
+- Approved-intent acceptance counts as builders every model a delegating
+  lead's worker policy permitted its builders (kept per stage run, a whole tier
+  standing for its catalog models), so no delegated builder's model judges or is
+  recorded as independent.
+- A pipeline with `alone = true` never reads its `<stage>.workers` plan keys at
+  enqueue, steer, dispatch, effort-reason or quota checks: a denied or retired
+  model there, or an exhausted worker tier, no longer refuses or holds the item.
 - New global config key `[limits] peer_messaging` (default `true`, Archon's
   global `config.toml` only): a measurement switch. With `false` the lead's
   contract omits the peer-messaging offer and roster guidance, so talk on and

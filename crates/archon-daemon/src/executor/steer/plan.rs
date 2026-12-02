@@ -431,7 +431,9 @@ fn retune(
         item.model_plan.record_catalog(catalog);
     }
     item.model_plan
-        .check_request_policy(&asked.env.resolved_policy(ctx))?;
+        .check_used_policy(&asked.env.resolved_policy(ctx), |key| {
+            blueprint.spec.ignores_plan_key(key)
+        })?;
     for stage in at.live().filter(|stage| stage.stage_id == at.target) {
         let mut choice = retuned(stage.current_choice(), steer);
         // A model moved under an effort the daemon sized: the new engine may run no x_high.

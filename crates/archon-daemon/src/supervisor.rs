@@ -389,6 +389,7 @@ pub fn orchestrator_create_agent(
             leaf: false,
             delegation_policy: None,
             compaction_tokens: None,
+            child_preamble: None,
         }),
         approval: orchestrator_approval(config),
         run: None,

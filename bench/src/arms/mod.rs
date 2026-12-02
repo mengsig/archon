@@ -289,6 +289,7 @@ pub fn aether_request(input: &TrialInput<'_>, deadline: Timestamp) -> CreateAgen
             leaf: true,
             delegation_policy: None,
             compaction_tokens: None,
+            child_preamble: None,
         }),
         approval: Some(ApprovalPolicy::none()),
         run: None,

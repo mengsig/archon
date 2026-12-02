@@ -28,7 +28,58 @@ pub fn child_brief_note(item: &str, brief: &str, reviewer: bool, whole: &str) ->
     assert!(!brief.trim().is_empty(), "an empty request is not sent");
     assert!(!whole.contains('\n'), "the pointer is one line");
     let shown = &brief[..floor_char_boundary(brief, CHILD_BRIEF_LIMIT)];
-    let omitted = brief.len() - shown.len();
+    let note = render(item, (shown, brief.len() - shown.len()), reviewer, whole);
+    debug_assert!(note.len() <= CHILD_BRIEF_LIMIT + 1024 + whole.len() + item.len());
+    note
+}
+
+/// Most bytes Aether takes as an agent's `child_preamble`, framing included.
+pub const CHILD_PREAMBLE_LIMIT: usize = 16 * 1024;
+
+/// Whether item `item`'s request `brief`, framed as a preamble, is longer than
+/// [`CHILD_PREAMBLE_LIMIT`], so its whole text must be written to a file.
+pub fn preamble_is_cut(item: &str, brief: &str) -> bool {
+    render(item, (brief, 0), false, "").len() > CHILD_PREAMBLE_LIMIT
+}
+
+/// The `child_preamble` of item `item`'s stage lead: the worker's note, its
+/// request cut on a character boundary so the whole stays within
+/// [`CHILD_PREAMBLE_LIMIT`], with the bytes omitted and `whole` named.
+pub fn child_preamble(item: &str, brief: &str, whole: &str) -> String {
+    assert!(!item.trim().is_empty(), "a request belongs to an item");
+    assert!(!brief.trim().is_empty(), "an empty request is not sent");
+    assert!(!whole.contains('\n'), "the pointer is one line");
+    if !preamble_is_cut(item, brief) {
+        return render(item, (brief, 0), false, whole);
+    }
+    // Omitting every byte has the longest count line: an upper bound on framing.
+    let framing = render(item, ("", brief.len()), false, whole).len();
+    assert!(
+        framing < CHILD_PREAMBLE_LIMIT / 2,
+        "the framing leaves room for the request: {framing} bytes"
+    );
+    let shown = &brief[..floor_char_boundary(brief, CHILD_PREAMBLE_LIMIT - framing)];
+    let preamble = render(item, (shown, brief.len() - shown.len()), false, whole);
+    assert!(
+        preamble.len() <= CHILD_PREAMBLE_LIMIT,
+        "Aether refuses a longer one"
+    );
+    preamble
+}
+
+/// What a reviewer is still sent when the request reached it as its lead's
+/// preamble: the order alone, never the request a second time.
+pub fn reviewer_order_note(item: &str) -> String {
+    assert!(!item.trim().is_empty(), "an order belongs to an item");
+    format!(
+        "Archon: item {item}'s original request heads your instructions, between \
+         {BRIEF_BEGIN} and {BRIEF_END}.\n{REVIEWER_ORDER}\n"
+    )
+}
+
+/// The request's framing around `shown`, the part of it sent, noting the
+/// `omitted` bytes and `whole` when any are.
+fn render(item: &str, (shown, omitted): (&str, usize), reviewer: bool, whole: &str) -> String {
     let cut = match omitted {
         0 => String::new(),
         _ => format!(
@@ -39,15 +90,13 @@ pub fn child_brief_note(item: &str, brief: &str, reviewer: bool, whole: &str) ->
         true => format!("\n{REVIEWER_ORDER}\n"),
         false => String::new(),
     };
-    let note = format!(
+    format!(
         "Archon: the original request of item {item}, verbatim. Your parent's brief is its \
          summary; the request's explicit constraints (process, scope, \"no sub-agents\", \
          file or tool limits) bind your part of the work too, and you read the documents \
          it names yourself. Ask your parent where the two conflict.\n\n\
          {BRIEF_BEGIN}\n{shown}\n{BRIEF_END}\n{cut}{review}"
-    );
-    debug_assert!(note.len() <= CHILD_BRIEF_LIMIT + 1024 + whole.len() + item.len());
-    note
+    )
 }
 
 /// The largest index at most `limit` that starts a character of `text`.
@@ -135,5 +184,57 @@ mod tests {
         let note = child_brief_note("qi_edge", &brief, false, "/w/r.txt");
         assert_eq!(block_of(&note), brief);
         assert!(!note.contains("omitted"));
+    }
+
+    #[test]
+    fn a_preamble_carries_the_workers_note_whole() {
+        let brief = "Fix the parser.\nDo not use sub-agents.";
+        let preamble = child_preamble("qi_1", brief, "/w/r.txt");
+        assert_eq!(preamble, child_brief_note("qi_1", brief, false, "/w/r.txt"));
+        assert!(!preamble_is_cut("qi_1", brief));
+        assert!(
+            !preamble.contains(REVIEWER_ORDER),
+            "the order is a reviewer's note"
+        );
+    }
+
+    #[test]
+    fn a_long_request_is_cut_so_the_preamble_fits_aethers_limit() {
+        let whole = "/w/.archon/reports/request-qi_long.txt";
+        // The note's cut alone would overflow once framed; this one never does.
+        for brief in [
+            "a".repeat(CHILD_BRIEF_LIMIT),
+            format!(
+                "{}é{}",
+                "a".repeat(CHILD_PREAMBLE_LIMIT - 700),
+                "é".repeat(5000)
+            ),
+        ] {
+            assert!(preamble_is_cut("qi_long", &brief));
+            let preamble = child_preamble("qi_long", &brief, whole);
+            assert!(preamble.len() <= CHILD_PREAMBLE_LIMIT, "{}", preamble.len());
+            let shown = block_of(&preamble);
+            assert!(brief.starts_with(shown), "the part sent is verbatim");
+            assert!(shown.len() > CHILD_PREAMBLE_LIMIT - 1024, "{}", shown.len());
+            let omitted = brief.len() - shown.len();
+            let line = format!(
+                "\n{BRIEF_END}\nArchon: {omitted} bytes of the request are omitted here; \
+                 read it whole in {whole}\n"
+            );
+            assert!(
+                preamble.ends_with(&line),
+                "{}",
+                &preamble[preamble.len() - 300..]
+            );
+        }
+    }
+
+    #[test]
+    fn a_reviewer_order_note_never_repeats_the_request() {
+        let note = reviewer_order_note("qi_1");
+        assert!(note.contains(REVIEWER_ORDER), "{note}");
+        assert!(note.contains("qi_1"), "{note}");
+        let block = format!("{BRIEF_BEGIN}\n");
+        assert!(!note.contains(&block), "never the request's block: {note}");
     }
 }

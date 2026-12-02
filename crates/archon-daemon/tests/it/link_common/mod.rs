@@ -345,6 +345,7 @@ fn spawn_request(stage: &StageRun, workspace: &Path, node: Option<&str>) -> Spaw
         network: node.map(|_| NetworkPolicy::Allowed),
         keep: false,
         delegation_policy: None,
+        child_preamble: None,
     }
 }
 

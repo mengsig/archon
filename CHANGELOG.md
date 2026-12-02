@@ -75,6 +75,12 @@ arms are inconclusive.
 
 ### Changed
 
+- A stage lead that may delegate is created with its item's request as Aether's
+  `child_preamble` when Aether advertises it, so every child it delegates starts
+  with the request in its instructions. The text matches the note children got
+  before, cut to stay within Aether's 16 KiB limit. Those children no longer get
+  the request as a note; a reviewer is sent only its order to check each
+  requirement. An Aether without the feature keeps the note.
 - Update handover follow-ups. The updater no longer mistakes a status probe
   for another updater when it takes its lock. It retries an orchestrator
   replacement refused while archond's Aether link is down, for up to two

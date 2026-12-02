@@ -471,6 +471,10 @@ pub fn stage_create_agent(request: &SpawnRequest, network: NetworkPolicy) -> Cre
         !request.leaf || request.delegation_policy.is_none(),
         "only an agent that may delegate is sent a worker policy"
     );
+    assert!(
+        !request.leaf || request.child_preamble.is_none(),
+        "only an agent that may delegate is sent a child preamble"
+    );
     CreateAgent {
         references: request.references.clone(),
         role: request.role.clone(),
@@ -498,6 +502,7 @@ pub fn stage_create_agent(request: &SpawnRequest, network: NetworkPolicy) -> Cre
             leaf: request.leaf,
             delegation_policy: request.delegation_policy.clone(),
             compaction_tokens: None,
+            child_preamble: request.child_preamble.clone(),
         }),
         approval: Some(ApprovalPolicy::none()),
         run: request.attach_run.clone(),
@@ -553,6 +558,7 @@ pub fn run_node_create_agent(request: &RunNodeRequest) -> CreateAgent {
             leaf: false,
             delegation_policy: None,
             compaction_tokens: None,
+            child_preamble: None,
         }),
         approval: Some(ApprovalPolicy::none()),
         run: request.attach_run.clone(),
@@ -715,6 +721,12 @@ async fn spawn_with(
     {
         return Err(ArchonError::Unavailable(
             "Aether lacks references required by the frozen creation request".into(),
+        ));
+    }
+    // Created without it, the lead's children would get no request at all.
+    if request.child_preamble.is_some() && !client.welcome().supports_child_preamble() {
+        return Err(ArchonError::Unavailable(
+            "Aether lacks child_preamble required by the frozen creation request".into(),
         ));
     }
     let agent = client
@@ -1245,6 +1257,7 @@ mod tests {
             network: Some(NetworkPolicy::Denied),
             keep: false,
             delegation_policy: None,
+            child_preamble: None,
         }
     }
 

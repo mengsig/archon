@@ -114,6 +114,7 @@ fn full_create_agent() -> CreateAgent {
             leaf: true,
             delegation_policy: None,
             compaction_tokens: None,
+            child_preamble: None,
         }),
         approval: Some(ApprovalPolicy::none()),
         run: Some(run()),

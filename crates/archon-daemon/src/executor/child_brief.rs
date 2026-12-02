@@ -1,9 +1,10 @@
-//! Every child delegated beneath a running stage's lead is sent the item's
-//! request verbatim as an Archon note the moment Archon sees it created, so
-//! no requirement depends on the lead's summary of it. Aether builds the child
-//! itself, so the note follows its start rather than prefixing its objective;
-//! Aether folds it into the turn the child is in. Archon records each child
-//! the note reached, per stage run, and sends a recorded child nothing more.
+//! Every child delegated beneath a running stage's lead gets the item's
+//! request verbatim, so no requirement depends on the lead's summary of it.
+//! An Aether that advertises `child_preamble` prepends it to every child's
+//! instructions from the lead's creation on; a reviewer is then sent only its
+//! order. Against an older Aether the request follows each child's start as an
+//! Archon note. Archon records each child a note reached, per stage run, and
+//! sends a recorded child nothing more.
 
 use archon_aether::wire::Command;
 use archon_core::aether_ids::AetherAgentId;
@@ -36,6 +37,88 @@ pub(super) fn pending_run_prefix(run: &PipelineRunId) -> String {
 
 fn delivered_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId) -> String {
     format!("{}{stage}/{child}", delivered_prefix(run))
+}
+
+/// Holds the request `lead` was created with as its `child_preamble`; under
+/// [`delivered_prefix`], so it goes with the run.
+fn preamble_key(run: &PipelineRunId, lead: &AetherAgentId) -> String {
+    format!("{}preamble/{lead}", delivered_prefix(run))
+}
+
+/// Holds the request stage run `stage`'s frozen preamble carries, until its
+/// lead exists to be marked.
+fn frozen_key(run: &PipelineRunId, stage: &StageRunId) -> String {
+    format!("{}frozen/{stage}", delivered_prefix(run))
+}
+
+/// Record that `stage`'s create carries `brief` as its preamble.
+pub(super) fn freeze_preamble(
+    store: &mut Store,
+    stage: &StageRun,
+    brief: &str,
+) -> Result<(), ArchonError> {
+    assert!(!brief.trim().is_empty(), "an empty request is no preamble");
+    assert!(
+        stage.aether_agent.is_none(),
+        "frozen before the lead exists"
+    );
+    store.kv_set(&frozen_key(&stage.run, &stage.id), brief)
+}
+
+/// The `child_preamble` stage `stage`'s lead is created with and the request it
+/// carries, or `None` for an empty one. A cut request's whole text is written
+/// to its own file first; failing that, children are told the command.
+pub(super) async fn preamble_for(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+) -> Result<Option<(String, String)>, ArchonError> {
+    assert_eq!(
+        stage.state,
+        StageState::Spawning,
+        "frozen before the lead exists"
+    );
+    let (item, workspace) = {
+        let store = ctx.store.lock().await;
+        let run = store.run(&stage.run)?;
+        (store.item(&run.item)?, run.workspace)
+    };
+    if item.brief.trim().is_empty() {
+        return Ok(None);
+    }
+    let id = item.id.as_str();
+    let whole = match child_brief::preamble_is_cut(id, &item.brief) {
+        false => String::new(),
+        // The stage run's own snapshot: no later stage or note rewrites it.
+        true => write_whole_request(&workspace, &item, stage.id.as_str()).unwrap_or_else(|error| {
+            tracing::warn!(item = %item.id, %error, "whole request not written; children read it by command");
+            queue_show(&item)
+        }),
+    };
+    let preamble = child_brief::child_preamble(id, &item.brief, &whole);
+    Ok(Some((preamble, item.brief)))
+}
+
+/// Record the request `stage`'s lead `lead` was created with as its
+/// `child_preamble`, before any child of it is briefed. Idempotent: the frozen
+/// request stays until the run ends, so a replayed spawn reply marks it again.
+pub(super) fn mark_preamble(
+    store: &mut Store,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+) -> Result<(), ArchonError> {
+    assert_eq!(
+        stage.aether_agent.as_ref(),
+        Some(lead),
+        "the stage's own lead"
+    );
+    let frozen = frozen_key(&stage.run, &stage.id);
+    let Some(brief) = store.kv_get(&frozen)? else {
+        // The carried request is unknown, so its children get the full note.
+        tracing::warn!(stage = %stage.id, %lead, "preamble's request not recorded; children get the note");
+        return Ok(());
+    };
+    assert!(!brief.trim().is_empty(), "an empty request is no preamble");
+    store.kv_set(&preamble_key(&stage.run, lead), &brief)
 }
 
 fn pending_prefix(run: &PipelineRunId, lead: &AetherAgentId) -> String {
@@ -184,14 +267,20 @@ async fn deliver(
         Some(child),
         "a child is not its lead"
     );
+    let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
     let key = delivered_key(&stage.run, &stage.id, child);
-    let (item, workspace) = {
+    let (item, workspace, preamble) = {
         let store = ctx.store.lock().await;
         if store.kv_get(&key)?.is_some() {
             return Ok(());
         }
         let run = store.run(&stage.run)?;
-        (store.item(&run.item)?, run.workspace)
+        let item = store.item(&run.item)?;
+        // An amended request is not the one the preamble carries: sent whole.
+        let preamble = store
+            .kv_get(&preamble_key(&run.id, lead))?
+            .is_some_and(|carried| carried == item.brief);
+        (item, run.workspace, preamble)
     };
     if item.brief.trim().is_empty() {
         return Ok(());
@@ -201,8 +290,14 @@ async fn deliver(
         return Ok(());
     };
     let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
-    let whole = whole_request_at(ctx, stage, &item, &workspace).await?;
-    let note = child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole);
+    let note = match (preamble, reviewer) {
+        (true, false) => return Ok(()),
+        (true, true) => child_brief::reviewer_order_note(item.id.as_str()),
+        (false, _) => {
+            let whole = whole_request_at(ctx, stage, &item, &workspace).await?;
+            child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole)
+        }
+    };
     let note_key = format!("child-brief:{}:{child}", stage.id);
     match ctx.backend.send_note(child, &note, &note_key).await {
         Ok(()) => {
@@ -225,17 +320,12 @@ async fn whole_request_at(
     item: &QueueItem,
     workspace: &std::path::Path,
 ) -> Result<String, ArchonError> {
-    let command = format!("the output of `archon queue show {}`", item.id);
+    let command = queue_show(item);
     if !child_brief::is_cut(&item.brief) {
         return Ok(command);
     }
-    let name = format!("request-{}.txt", item.id);
-    match review::write_report(workspace, &name, &item.brief) {
-        Ok(()) => {
-            let path = workspace.join(".archon/reports").join(&name);
-            assert!(path.is_absolute(), "a child in any workspace can read it");
-            Ok(path.display().to_string())
-        }
+    match write_whole_request(workspace, item, "txt") {
+        Ok(path) => Ok(path),
         Err(error) => {
             let text = format!(
                 "Archon could not write item {}'s whole request to {} ({error}); children \
@@ -255,6 +345,28 @@ async fn whole_request_at(
             Ok(command)
         }
     }
+}
+
+/// Write `item`'s whole request into `workspace`'s reports, as
+/// `request-<item>.<suffix>`; its absolute path.
+fn write_whole_request(
+    workspace: &std::path::Path,
+    item: &QueueItem,
+    suffix: &str,
+) -> std::io::Result<String> {
+    let name = match suffix {
+        "txt" => format!("request-{}.txt", item.id),
+        _ => format!("request-{}.{suffix}.txt", item.id),
+    };
+    review::write_report(workspace, &name, &item.brief)?;
+    let path = workspace.join(".archon/reports").join(&name);
+    assert!(path.is_absolute(), "a child in any workspace can read it");
+    Ok(path.display().to_string())
+}
+
+/// The command that prints `item`'s whole request.
+fn queue_show(item: &QueueItem) -> String {
+    format!("the output of `archon queue show {}`", item.id)
 }
 
 /// A refused note: a safe skip only for a child Aether confirms ended or no
@@ -333,4 +445,67 @@ async fn child_role(
         .and_then(Value::as_str)
         .unwrap_or_default();
     Ok(Some(role.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archon_core::model::{Effort, ModelChoice};
+
+    fn stage(lead: &AetherAgentId) -> StageRun {
+        StageRun {
+            only_reviews: None,
+            id: StageRunId::new(),
+            run: PipelineRunId::new(),
+            stage_id: "implement".into(),
+            kind: None,
+            attempt: 1,
+            fan_index: 0,
+            choice: ModelChoice::pinned("claude-code/opus".parse().unwrap(), Effort::High),
+            model_segments: Vec::new(),
+            infrastructure_failure: false,
+            record_repair: None,
+            host_context: Default::default(),
+            aether_agent: Some(lead.clone()),
+            aether_task: None,
+            finished_at: None,
+            state: StageState::Running,
+            verdict: None,
+            verdict_note: None,
+            sizing: Default::default(),
+            restatement: None,
+            summary: None,
+            structured: None,
+            cost_usd: 0.0,
+            started_at: archon_core::now(),
+        }
+    }
+
+    #[test]
+    fn marking_a_preamble_is_idempotent_and_keeps_its_frozen_request() {
+        let mut store = Store::open_in_memory().unwrap();
+        let lead = AetherAgentId::parse(&format!("agt_{:026}", 7)).unwrap();
+        let stage = stage(&lead);
+        let frozen = frozen_key(&stage.run, &stage.id);
+        store.kv_set(&frozen, "Fix the parser.").unwrap();
+        for _ in 0..2 {
+            mark_preamble(&mut store, &stage, &lead).expect("a replay marks again");
+        }
+        let marked = store.kv_get(&preamble_key(&stage.run, &lead)).unwrap();
+        assert_eq!(marked.as_deref(), Some("Fix the parser."));
+        assert!(
+            store.kv_get(&frozen).unwrap().is_some(),
+            "kept for a replay"
+        );
+    }
+
+    #[test]
+    fn a_preamble_without_its_frozen_request_leaves_children_the_note() {
+        let mut store = Store::open_in_memory().unwrap();
+        let lead = AetherAgentId::parse(&format!("agt_{:026}", 8)).unwrap();
+        let stage = stage(&lead);
+        mark_preamble(&mut store, &stage, &lead).expect("no error to strand the stage");
+        let marked = store.kv_get(&preamble_key(&stage.run, &lead)).unwrap();
+        assert_eq!(marked, None, "unmarked: deliver sends the full note");
+    }
 }

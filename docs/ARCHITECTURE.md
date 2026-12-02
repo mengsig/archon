@@ -3755,13 +3755,18 @@ pull request while it ships locally, a local branch while it ships by pull
 request) refuses its start with what to do, so it never starts from a base
 without that change.
 
-That decision is the branch's fork: `Store::record_stack_fork` writes the
-parents (each with the run it forked from and that run's pull request) and
-`stack_fork:<item>` (the branch, and the reviewed pull request the branch
-carries) in one transaction as the run is inserted, so a start that fails
-records nothing. Every later run on that branch keeps them, an empty set
-included, whatever the parents delivered since; a fresh retry's new branch
-decides anew. `get_item` (`ItemDetail.dependencies`) shows each dependency
+That decision is the branch's fork: `Store::insert_run_forked` writes the
+parents (each with the run it forked from, that run's pull request, and a
+merge conflict left for the agent) and `stack_fork:<item>` (the branch, and
+the reviewed pull request the branch carries) in the transaction that
+inserts the run, so a start that fails records nothing and no run is ever
+recovered without its fork. Every later run on that branch keeps them, an
+empty set included, whatever the parents delivered since, and restacking
+follows the pull request each parent row recorded; a fresh retry's new
+branch decides anew. A retry on the same branch is refused, as a new fork
+would be, when the repository's mode can no longer carry an open parent
+that branch carries. A branch forked before forks were recorded keeps the
+rows a run on it started with, none included. `get_item` (`ItemDetail.dependencies`) shows each dependency
 of the current branch's fork as `stacks` (with its branch, the pull request
 it forked from, and whether it merged or closed) or `waits`; before a run
 started on the current branch, `undecided` for a dependency that may still

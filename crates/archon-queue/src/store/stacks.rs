@@ -110,36 +110,48 @@ impl Store {
         Ok(Some(fork))
     }
 
-    /// Record `fork`, the branch `item`'s starting run made, with the parents
-    /// it stacks on, none included: both replace an earlier branch's.
+    /// Record `fork` with the parents `item`'s branch stacks on, none included:
+    /// both replace an earlier branch's. A starting run records its own with
+    /// [`Store::insert_run_forked`].
     pub fn record_stack_fork(
         &mut self,
         item: &QueueItemId,
         fork: &StackFork,
         parents: &[StackParent],
     ) -> Result<(), ArchonError> {
-        assert!(!fork.branch.is_empty(), "a fork names its branch");
-        assert!(
-            parents.iter().all(|p| p.parent_branch != fork.branch),
-            "no branch stacks on itself"
-        );
         let tx = write_tx(&mut self.conn)?;
-        for (position, parent) in parents.iter().enumerate() {
-            assert_eq!(&parent.item, item);
-            assert_eq!(parent.position, position);
-            validate_parent(&tx, parent)?;
-        }
-        if let Some(review) = &fork.review {
-            validate_review(&tx, item, review)?;
-        }
-        tx.execute("DELETE FROM stacks WHERE item=?1", [item.as_str()])
-            .ctx("replace stack")?;
-        for parent in parents {
-            write_parent(&tx, parent)?;
-        }
-        super::settings::kv_set(&tx, &stack_fork_key(item), &to_json(fork, "stack fork")?)?;
+        write_fork(&tx, item, fork, parents)?;
         tx.commit().ctx("commit stack ancestry")
     }
+}
+
+/// Replace `item`'s stack rows and fork with `parents` and `fork` in the open transaction `tx`.
+pub(super) fn write_fork(
+    tx: &rusqlite::Connection,
+    item: &QueueItemId,
+    fork: &StackFork,
+    parents: &[StackParent],
+) -> Result<(), ArchonError> {
+    assert!(!tx.is_autocommit(), "written with what it records");
+    assert!(!fork.branch.is_empty(), "a fork names its branch");
+    assert!(
+        parents.iter().all(|p| p.parent_branch != fork.branch),
+        "no branch stacks on itself"
+    );
+    for (position, parent) in parents.iter().enumerate() {
+        assert_eq!(&parent.item, item);
+        assert_eq!(parent.position, position);
+        validate_parent(tx, parent)?;
+    }
+    if let Some(review) = &fork.review {
+        validate_review(tx, item, review)?;
+    }
+    tx.execute("DELETE FROM stacks WHERE item=?1", [item.as_str()])
+        .ctx("replace stack")?;
+    for parent in parents {
+        write_parent(tx, parent)?;
+    }
+    super::settings::kv_set(tx, &stack_fork_key(item), &to_json(fork, "stack fork")?)
 }
 
 /// Where an item's branch started, recorded with its stack parents when a run

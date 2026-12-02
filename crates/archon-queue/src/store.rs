@@ -85,6 +85,7 @@ use archon_core::steer::RunEdit;
 
 use crate::data_lock::DataLock;
 use crate::dispatch::DispatchSnapshot;
+use stacks::{StackFork, StackParent};
 
 pub use design::{FinishRecord, NewDesignNote, NewDesignSession, NoteChange, SessionPatch};
 pub use model_evidence::ModelEvidenceSnapshot;
@@ -524,7 +525,17 @@ impl Store {
     /// At most one non-terminal run per item, and only for a `dispatching`
     /// item of the same pipeline.
     pub fn insert_run(&mut self, run: &PipelineRun) -> Result<(), ArchonError> {
-        runs::insert(&mut self.conn, run)
+        runs::insert(&mut self.conn, run, None)
+    }
+    /// [`Store::insert_run`] for the first run on its branch, recording in the
+    /// same transaction the `fork` that branch made and the `parents` it stacks on.
+    pub fn insert_run_forked(
+        &mut self,
+        run: &PipelineRun,
+        fork: &StackFork,
+        parents: &[StackParent],
+    ) -> Result<(), ArchonError> {
+        runs::insert(&mut self.conn, run, Some((fork, parents)))
     }
     /// A finished run cannot change state again, and a live run finishes
     /// only through [`Store::finish_run`].

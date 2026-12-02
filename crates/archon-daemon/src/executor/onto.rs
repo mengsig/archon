@@ -211,15 +211,25 @@ pub(crate) fn reviewed_ancestry_pass(
     if item.onto.is_some() {
         return Ok(None);
     }
-    let owner = match store.stack_fix(&item.id)? {
-        Some(fix) => store.item(&fix.owner)?,
-        None => item.clone(),
-    };
-    assert!(owner.onto.is_none(), "a fix copies its owner's `onto`");
+    let owner = branch_owner(store, item.clone())?;
+    // An `onto` owner's branch starts on its pull request and has no dependency.
+    if owner.onto.is_some() {
+        return Ok(None);
+    }
     match store.stack_fork(&owner.id)? {
         Some(fork) => Ok(fork.review.map(ReviewedPr::from)),
         None => unrecorded_ancestry(store, &owner),
     }
+}
+
+/// The item whose branch `item` works on: a refresh or restack fix's owner,
+/// else `item` itself.
+fn branch_owner(store: &Store, item: QueueItem) -> Result<QueueItem, ArchonError> {
+    let Some(fix) = store.stack_fix(&item.id)? else {
+        return Ok(item);
+    };
+    assert_ne!(fix.owner, item.id, "a fix works for another item");
+    store.item(&fix.owner)
 }
 
 /// The review a new branch carries: the one it starts on (`reviewed`), else
@@ -249,9 +259,10 @@ pub(crate) fn carried_review(
 /// for a branch forked before forks were recorded, as its stack shows.
 fn parent_carries(store: &Store, parent: &StackParent) -> Result<Option<ReviewedPr>, ArchonError> {
     assert!(!parent.parent_branch.is_empty(), "a parent's branch");
-    match store.stack_fork(&parent.parent_item)? {
+    let owner = branch_owner(store, store.item(&parent.parent_item)?)?;
+    match store.stack_fork(&owner.id)? {
         Some(fork) if fork.branch == parent.parent_branch => Ok(fork.review.map(ReviewedPr::from)),
-        _ => unrecorded_ancestry(store, &store.item(&parent.parent_item)?),
+        _ => unrecorded_ancestry(store, &owner),
     }
 }
 
@@ -275,13 +286,14 @@ fn unrecorded_ancestry(store: &Store, item: &QueueItem) -> Result<Option<Reviewe
         }
         for parent in store.stack_parents(&next.id)? {
             assert_eq!(parent.item, next.id, "the walked item's parents");
-            match store.stack_fork(&parent.parent_item)? {
+            let owner = branch_owner(store, store.item(&parent.parent_item)?)?;
+            match store.stack_fork(&owner.id)? {
                 Some(fork) if fork.branch == parent.parent_branch => {
                     if let Some(carried) = fork.review {
                         return Ok(Some(carried.into()));
                     }
                 }
-                _ => pending.push(store.item(&parent.parent_item)?),
+                _ => pending.push(owner),
             }
         }
     }

@@ -440,8 +440,9 @@ fn delete_chosen(
 }
 
 /// The per-item `kv` families: an item's steers, steered stages and restack
-/// index entries, a run's applied mark, review, plan and leftover verdict
-/// restatements, and how a pull request only pruned runs delivered to ended. A reshaped run's outcome keeps saying so
+/// index entries, a run's applied mark, review, plan, kept base and ship
+/// mode, and leftover verdict restatements, and how a pull request only
+/// pruned runs delivered to ended. A reshaped run's outcome keeps saying so
 /// once its run edits are gone, as learning leaves reshaped runs out.
 fn prune_item_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
     tx.execute(
@@ -457,6 +458,8 @@ fn prune_item_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
                                           UNION SELECT 'shape:' || id FROM temp.prune_items
                                           UNION SELECT 'learning/applied/' || id FROM temp.prune_runs
                                           UNION SELECT 'run_review:' || id FROM temp.prune_runs
+                                          UNION SELECT 'run_base:' || id FROM temp.prune_runs
+                                          UNION SELECT 'run_ship:' || id FROM temp.prune_runs
                                           UNION SELECT ?1 || id FROM temp.prune_runs
                                           UNION SELECT ?2 || id FROM stage_runs
                                                 WHERE run IN (SELECT id FROM temp.prune_runs))",

@@ -12,7 +12,7 @@ use archon_core::protocol::{EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
 use archon_core::run::StageOutcome;
-use common::delivery::{FakeGh, add_origin, change, origin_of};
+use common::delivery::{FakeGh, add_origin, change, origin_of, record};
 use common::{Harness, PIPELINE, REPO_NAME, completed, git};
 use serde_json::{Value, json};
 
@@ -50,10 +50,10 @@ async fn enqueue_after(h: &Harness, title: &str, after: &[&QueueItem]) -> QueueI
     }
 }
 
-/// The running stage of `item` completes with the record `ship` writes in its
-/// worktree; the dispatcher then delivers it and starts what it unblocked.
+/// The running stage of `item`'s newest run completes with the record `ship`
+/// writes in its worktree; the dispatcher then delivers it and starts what it unblocked.
 async fn settle(h: &Harness, item: &QueueItem, ship: impl FnOnce(&std::path::Path) -> Value) {
-    let run = h.run(&item.id).await;
+    let run = newest_run(h, item).await;
     let stage = h
         .running()
         .await
@@ -391,6 +391,76 @@ async fn a_retried_parent_leaves_the_pull_request_its_child_stacked_on() {
     assert_eq!(number, Some(1), "the pull request it forked from");
 }
 
+/// Make `child`'s fork look as one made before forks were recorded: no fork
+/// record, and stack rows that name no producing run or pull request.
+async fn as_unrecorded(h: &Harness, child: &QueueItem) {
+    let mut store = h.ctx.store.lock().await;
+    store
+        .kv_delete(&format!("stack_fork:{}", child.id))
+        .unwrap();
+    for mut row in store.stack_parents(&child.id).unwrap() {
+        row.parent_run = None;
+        row.pull_request = None;
+        store.save_stack_parent(&row).unwrap();
+    }
+    assert_eq!(store.stack_fork(&child.id).unwrap(), None);
+}
+
+/// A stack recorded before forks kept their delivery still shows the pull
+/// request its parent delivered after that parent is retried on its branch.
+#[tokio::test]
+async fn a_retried_parent_leaves_the_pull_request_an_unrecorded_stack_shows() {
+    let (h, _gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    as_unrecorded(&h, &child).await;
+    h.cli(retry(&parent, false)).await.expect("retried");
+    h.dispatch().await;
+    let rerun = newest_run(&h, &parent).await;
+    let delivered = h.ctx.store.lock().await.run_pull_request(&rerun.id);
+    assert!(delivered.unwrap().is_none(), "nothing delivered yet");
+
+    let shown = links(&h, &child.id).await;
+    let [DependencyLink::Stacks { pull_request, .. }] = shown.as_slice() else {
+        panic!("still stacked on its parent: {shown:?}");
+    };
+    let number = pull_request.as_ref().map(|pr| pr.number);
+    assert_eq!(number, Some(1), "the pull request it forked from");
+}
+
+/// A branch that forked from the base before forks were recorded keeps
+/// stacking on nothing when retried, though its parent delivered since.
+#[tokio::test]
+async fn an_unrecorded_branch_that_stacked_on_nothing_keeps_to_it_on_retry() {
+    let (h, _gh) = delivering().await;
+    let parent = enqueue_after(&h, "Measure", &[]).await;
+    let child = enqueue_after(&h, "Act on it", &[&parent]).await;
+    h.dispatch().await;
+    settle(&h, &parent, no_change).await;
+    running(&h, &child).await;
+    let first = h.run(&child.id).await;
+    as_unrecorded(&h, &child).await;
+    cancel(&h, &child).await;
+    h.cli(retry(&parent, false)).await.expect("parent retried");
+    h.dispatch().await;
+    settle(&h, &parent, change).await;
+    succeeded(&h, &parent).await;
+
+    h.cli(retry(&child, false)).await.expect("child retried");
+    h.dispatch().await;
+    running(&h, &child).await;
+    let again = newest_run(&h, &child).await;
+    assert_eq!(
+        (&again.branch, &again.workspace),
+        (&first.branch, &first.workspace)
+    );
+    let stacked = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert!(stacked.is_empty(), "{stacked:?}");
+    assert!(
+        !again.workspace.join("change.txt").exists(),
+        "none merged in"
+    );
+}
+
 /// A queued fresh retry shows what its new branch will do, not what the old
 /// one did: undecided until it starts, then waiting for a parent whose pull
 /// request merged meanwhile, from the base.
@@ -441,6 +511,76 @@ async fn a_parent_s_open_pull_request_refuses_a_child_that_now_ships_locally() {
         stacked.is_empty(),
         "a refused start records no stack: {stacked:?}"
     );
+}
+
+/// A retry on a branch that forked from pull request #1 is refused once the
+/// repository ships locally, as a new fork would be: that branch carries
+/// the pull request's unmerged commits.
+#[tokio::test]
+async fn a_retry_on_a_branch_carrying_an_open_pull_request_refuses_local_delivery() {
+    let (h, _gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    let branch = h.run(&child.id).await.branch;
+    cancel(&h, &child).await;
+    ship_by(&h, ShipMode::Local).await;
+
+    h.cli(retry(&child, false)).await.expect("retried");
+    h.dispatch().await;
+    let QueueState::Failed { error, .. } = h.state(&child.id).await else {
+        panic!("refused: {:?}", h.state(&child.id).await);
+    };
+    assert!(error.contains("https://github.com/o/r/pull/1"), "{error}");
+    assert!(error.contains("now ships locally"), "{error}");
+    assert_eq!(
+        newest_run(&h, &child).await.branch,
+        branch,
+        "no run started"
+    );
+    let kept = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert_eq!(kept.len(), 1, "the branch's fork stays: {kept:?}");
+    assert_eq!(kept[0].parent_item, parent.id);
+}
+
+/// A ship that writes `text` to the one file every such parent edits.
+fn edit_shared(text: &'static str) -> impl FnOnce(&std::path::Path) -> Value {
+    move |workspace| {
+        std::fs::write(workspace.join("shared.txt"), text).expect("write");
+        git(workspace, &["add", "shared.txt"]);
+        git(
+            workspace,
+            &["commit", "--quiet", "-m", "Edit the shared file"],
+        );
+        record(workspace)
+    }
+}
+
+/// A child of two parents that edit the same line forks from the first and
+/// records the merge of the second that conflicted, so its agent is told to make it.
+#[tokio::test]
+async fn a_second_parent_that_conflicts_is_recorded_for_the_child_s_agent() {
+    let (h, _gh) = delivering().await;
+    let one = enqueue_after(&h, "One", &[]).await;
+    h.dispatch().await;
+    settle(&h, &one, edit_shared("one\n")).await;
+    succeeded(&h, &one).await;
+    let two = enqueue_after(&h, "Two", &[]).await;
+    h.dispatch().await;
+    settle(&h, &two, edit_shared("two\n")).await;
+    succeeded(&h, &two).await;
+
+    let child = enqueue_after(&h, "Child", &[&one, &two]).await;
+    h.dispatch().await;
+    running(&h, &child).await;
+    let stacked = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    let [first, second] = stacked.as_slice() else {
+        panic!("stacked on both: {stacked:?}");
+    };
+    assert_eq!(
+        (&first.parent_item, &second.parent_item),
+        (&one.id, &two.id)
+    );
+    assert_eq!(first.conflict, None, "forked from, not merged");
+    assert!(second.conflict.is_some(), "the merge left to the agent");
 }
 
 /// A parent that delivered locally is not passed over once the repository

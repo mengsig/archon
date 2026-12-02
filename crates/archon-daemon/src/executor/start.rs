@@ -815,15 +815,15 @@ async fn new_fork(
     Ok((parents, record))
 }
 
-/// Record the fork of the branch `run` starts on, when none started on it
-/// before: from now on every run on that branch keeps it.
-fn record_fork(
+/// Insert `run`, with the fork of its branch when none started on it before,
+/// in one transaction: from then on every run on that branch keeps the fork.
+fn insert_run(
     store: &mut archon_queue::Store,
     run: &PipelineRun,
     fork: Option<&NewFork>,
 ) -> Result<(), ArchonError> {
     let Some(NewFork { record, parents }) = fork else {
-        return Ok(());
+        return store.insert_run(run);
     };
     assert_eq!(
         record.branch, run.branch,
@@ -833,7 +833,7 @@ fn record_fork(
         parents.iter().all(|p| p.item == run.item),
         "the run's item's"
     );
-    store.record_stack_fork(&run.item, record, parents)
+    store.insert_run_forked(run, record, parents)
 }
 
 /// The item's worktree, added now or reused from an earlier run; a team
@@ -892,8 +892,16 @@ async fn add_worktree(
         "worktrees are added under the worktree root"
     );
     let mut workspace = worktree_workspace(tree, repo_path, cleanup_owner, team);
+    let mut parents = parents;
     if target.is_none() {
-        merge_stack(ctx, &source_repo, &workspace, &parents).await?;
+        merge_stack(
+            ctx,
+            &source_repo,
+            &workspace,
+            &mut parents,
+            record.is_none(),
+        )
+        .await?;
     }
     workspace.fork = record.map(|record| NewFork { record, parents });
     Ok(workspace)
@@ -1087,16 +1095,27 @@ async fn created_notice(
     super::finish::notify(ctx, NotificationKind::Decision, &text, Some(&item.id), None).await
 }
 
+/// Merge the parents `workspace` did not fork from. A conflict on a `recorded`
+/// fork's row is saved now; a new fork's is kept in `parents` for its launch.
 async fn merge_stack(
     ctx: &DaemonContext,
     repo: &Repo,
     workspace: &Workspace,
-    parents: &[StackParent],
+    parents: &mut [StackParent],
+    recorded: bool,
 ) -> Result<(), ArchonError> {
     assert!(workspace.path.starts_with(&ctx.paths.worktrees));
     assert!(!workspace.branch.is_empty());
-    let result =
+    let merged =
         super::restack::merge_others(ctx, repo, &workspace.path, &workspace.branch, parents).await;
+    let result = match merged {
+        Ok(Some(conflict)) if recorded => {
+            assert!(parents[conflict].conflict.is_some(), "marked by the merge");
+            ctx.store.lock().await.save_stack_parent(&parents[conflict])
+        }
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    };
     if let Err(error) = result {
         let error = match abandon_worktree(ctx, workspace.added.clone()).await {
             Ok(()) => error,
@@ -1219,7 +1238,7 @@ async fn launch(
         }
         recover::save_run_vars(&mut store, &run.id, &base_vars)?;
         super::proposal::save_start(&mut store, &run.id, &driver, &base_vars["task.brief"])?;
-        if let Err(error) = store.insert_run(&run) {
+        if let Err(error) = insert_run(&mut store, &run, fork.as_ref()) {
             drop(store);
             frozen::discard(&ctx.paths.data_dir, &run.id);
             abandon_worktree(ctx, added).await?;
@@ -1229,8 +1248,7 @@ async fn launch(
         let running = QueueState::Running {
             run: run.id.clone(),
         };
-        let started = record_fork(&mut store, &run, fork.as_ref())
-            .and_then(|()| store.transition_item(&run.item, running, archon_core::now()));
+        let started = store.transition_item(&run.item, running, archon_core::now());
         started.and_then(|item| super::steer::correct_shaped(&store, &run).map(|()| item))
     };
     // The run exists now, so only finish_run can settle the item.

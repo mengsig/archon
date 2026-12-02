@@ -84,20 +84,23 @@ pub(super) async fn parents(
     branch: &str,
 ) -> Result<Forked, ArchonError> {
     assert!(!branch.is_empty(), "a worktree branch");
-    {
+    let recorded = {
         let store = ctx.store.lock().await;
         let existing = store.stack_parents(&item.id)?;
         let kept = match store.stack_fork(&item.id)? {
             Some(fork) => fork.branch == branch,
-            // Stacked before forks were recorded: rows a run on this branch started with.
+            // Forked before forks were recorded: the rows, none included, that a
+            // run on this branch started with.
             None => {
                 let runs = store.runs_for_item(&item.id)?;
-                !existing.is_empty() && runs.iter().any(|r| r.branch == branch)
+                runs.iter().any(|r| r.branch == branch)
             }
         };
-        if kept {
-            return Ok(Forked::Recorded(existing));
-        }
+        kept.then_some(existing)
+    };
+    if let Some(existing) = recorded {
+        refuse_incompatible(ctx, item, repo, &existing).await?;
+        return Ok(Forked::Recorded(existing));
     }
     let mut pass = Pass::default();
     let mut parents = Vec::new();
@@ -115,6 +118,46 @@ pub(super) async fn parents(
         "no item stacks on itself"
     );
     Ok(Forked::New(parents))
+}
+
+/// Refuse a start on `item`'s recorded branch when an open parent it carries
+/// was delivered in a mode `repo` no longer ships by, as a new fork's would be.
+async fn refuse_incompatible(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    repo: &Repo,
+    parents: &[StackParent],
+) -> Result<(), ArchonError> {
+    assert!(parents.iter().all(|p| p.item == item.id), "the item's rows");
+    for parent in parents.iter().filter(|p| p.is_open()) {
+        // Stacked before the producing run was recorded: what it delivered is unknown.
+        let Some(run) = &parent.parent_run else {
+            continue;
+        };
+        let store = ctx.store.lock().await;
+        let refused = match (&parent.pull_request, repo.ship) {
+            (Some(pr), ShipMode::Local) => gh::settled(&store, pr)?.is_none(),
+            (None, ShipMode::Pr) => true,
+            _ => false,
+        };
+        if !refused {
+            continue;
+        }
+        let run = Box::new(store.run(run)?);
+        assert_eq!(run.item, parent.parent_item, "the parent's own run");
+        let delivered = match &parent.pull_request {
+            Some(pr) => Delivered::PullRequest {
+                run,
+                pr: pr.clone(),
+            },
+            None => Delivered::Local(run),
+        };
+        let refusal = (&parent.parent_item, &delivered);
+        return Err(super::dependency_kind::incompatible(
+            refusal, &item.id, repo.ship,
+        ));
+    }
+    Ok(())
 }
 
 /// Dependency `id` of `item` as a stack parent, by what its newest run
@@ -176,18 +219,25 @@ async fn new_parent(
     }))
 }
 
-/// The pull request of `parent`'s branch, by the one its newest run on that
-/// branch delivered to.
+/// The pull request of `parent`'s branch: the one its producing run delivered
+/// to, as the child forked from it, else its newest run on that branch's.
 async fn parent_pr(
     ctx: &DaemonContext,
     pass: &mut Pass,
     repo: &Repo,
     parent: &StackParent,
 ) -> Result<Pr, ArchonError> {
-    let runs = ctx.store.lock().await.runs_for_item(&parent.parent_item)?;
-    let delivered = runs.iter().rev().find(|r| r.branch == parent.parent_branch);
+    assert!(!parent.parent_branch.is_empty(), "a parent's branch");
+    let delivered = match &parent.parent_run {
+        Some(run) => Some(run.clone()),
+        None => {
+            let runs = ctx.store.lock().await.runs_for_item(&parent.parent_item)?;
+            let newest = runs.iter().rev().find(|r| r.branch == parent.parent_branch);
+            newest.map(|r| r.id.clone())
+        }
+    };
     let branch = &parent.parent_branch;
-    pull_request(ctx, pass, repo, branch, delivered.map(|r| &r.id)).await
+    pull_request(ctx, pass, repo, branch, delivered.as_ref()).await
 }
 
 /// The pull request of `branch` in `repo`, the one `run` delivered to when it
@@ -386,21 +436,24 @@ fn fast_forward_to_head(
 }
 
 /// Merge the parents a fresh worktree did not fork from into its branch;
-/// the first that conflicts is recorded, for the run's agent to merge.
+/// the first that conflicts is marked, and its index returned, for the run's agent to merge.
 pub(super) async fn merge_others(
     ctx: &DaemonContext,
     repo: &Repo,
     tree: &Path,
     branch: &str,
-    parents: &[StackParent],
-) -> Result<(), ArchonError> {
+    parents: &mut [StackParent],
+) -> Result<Option<usize>, ArchonError> {
     assert!(
         tree.starts_with(&ctx.paths.worktrees),
         "a worktree of archond's"
     );
     assert!(is_plain_branch(branch));
     let identity = RepoIdentity::merger(repo_identity::of(ctx, repo).await?.as_ref());
-    for parent in parents.iter().filter(|p| p.is_open()) {
+    for (index, parent) in parents.iter_mut().enumerate() {
+        if !parent.is_open() {
+            continue;
+        }
         let (data_dir, worktrees) = (ctx.paths.data_dir.clone(), ctx.paths.worktrees.clone());
         let (path, branch) = (repo.path.clone(), branch.to_owned());
         let (sha, identity) = (parent.parent_sha.clone(), identity.clone());
@@ -413,13 +466,11 @@ pub(super) async fn merge_others(
             ArchonError::io("merge additional stack parent", std::io::Error::other(e))
         })??;
         if let Some(conflicts) = conflicts {
-            let mut parent = parent.clone();
             parent.conflict = Some(conflicts);
-            ctx.store.lock().await.save_stack_parent(&parent)?;
-            break;
+            return Ok(Some(index));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Maintain every stacked item once; one that fails is its own blocker and

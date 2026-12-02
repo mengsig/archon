@@ -254,16 +254,7 @@ fn stacks(store: &Store, parent: &StackParent) -> Result<DependencyLink, ArchonE
     let pull_request = match (&parent.pull_request, &parent.parent_run) {
         (Some(pr), _) => Some(pr.clone()),
         (None, Some(_)) => None,
-        // Recorded before forks kept their delivery: the newest on the branch.
-        (None, None) => {
-            let runs = store.runs_for_item(&parent.parent_item)?;
-            let delivered = runs.iter().rev().find(|r| r.branch == parent.parent_branch);
-            let recorded = match delivered {
-                Some(run) => store.run_pull_request(&run.id)?,
-                None => None,
-            };
-            recorded.map(|recorded| recorded.pr)
-        }
+        (None, None) => unrecorded_pull_request(store, parent)?,
     };
     Ok(DependencyLink::Stacks {
         item: parent.parent_item.clone(),
@@ -272,6 +263,28 @@ fn stacks(store: &Store, parent: &StackParent) -> Result<DependencyLink, ArchonE
         merged: parent.merged,
         closed: parent.closed,
     })
+}
+
+/// The pull request of a stack `parent` recorded before forks kept their
+/// delivery: the newest one a run on its branch delivered to, so a retry
+/// that has none yet changes nothing.
+fn unrecorded_pull_request(
+    store: &Store,
+    parent: &StackParent,
+) -> Result<Option<PullRequestRef>, ArchonError> {
+    assert!(parent.parent_run.is_none(), "a row with no recorded run");
+    let runs = store.runs_for_item(&parent.parent_item)?;
+    for run in runs
+        .iter()
+        .rev()
+        .filter(|r| r.branch == parent.parent_branch)
+    {
+        assert_eq!(run.item, parent.parent_item, "the parent's own run");
+        if let Some(recorded) = store.run_pull_request(&run.id)? {
+            return Ok(Some(recorded.pr));
+        }
+    }
+    Ok(None)
 }
 
 /// The passed review `parent` whose reviewed head the item started from:

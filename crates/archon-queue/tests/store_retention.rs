@@ -170,7 +170,7 @@ fn old_settled_items_go_with_their_history_and_learning_and_budgets_stay() {
 /// A crash between a stage's settlement and its key's removal leaves a
 /// verdict restatement behind. Restatements and swarm carry records go with their run.
 #[test]
-fn a_pruned_run_takes_its_verdict_restatements_and_swarm_carry_records() {
+fn a_pruned_run_takes_its_verdict_restatements_swarm_carry_and_kept_run_records() {
     let mut store = store();
     let old = settled_item(&mut store, 1, 2.0, 30, 50);
     let recent = settled_item(&mut store, 2, 1.0, 31 * DAY, 31 * DAY);
@@ -180,10 +180,13 @@ fn a_pruned_run_takes_its_verdict_restatements_and_swarm_carry_records() {
         format!("verdict_restatement:{}:1:0:e2e", old_run.id),
         format!("verdict_restatement:{}:2:1:odd:stage", old_run.id),
         format!("swarm_carry:{}:build:2", old_run.id),
+        format!("run_base:{}", old_run.id),
+        format!("run_ship:{}", old_run.id),
     ];
     let stays = [
         format!("verdict_restatement:{}:1:0:e2e", recent_run.id),
         format!("swarm_carry:{}:build:2", recent_run.id),
+        format!("run_ship:{}", recent_run.id),
     ];
     for key in left.iter().chain(&stays) {
         store.kv_set(key, "{}").unwrap();

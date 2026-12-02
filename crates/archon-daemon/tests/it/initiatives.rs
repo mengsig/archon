@@ -137,14 +137,17 @@ async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
     }));
     h.ctx.store.lock().await.update_item(&onto).unwrap();
     h.dispatch().await;
+    // The pull request GitHub lists for the member is the one it is queued onto.
+    let branch = h.run(&first.id).await.branch;
+    common::initiative::list_as(&h, &branch, 100);
     for member in &detail.members {
         finish_item(&h, &member.id).await;
     }
     h.dispatch().await;
 
-    let branch = h.run(&first.id).await.branch;
     let all = prs(&h);
     let delivered_into = &all[&branch];
+    assert_eq!(delivered_into["url"], "https://github.com/o/r/pull/100");
     assert_eq!(
         delivered_into["body"], "Change details.",
         "{delivered_into}"

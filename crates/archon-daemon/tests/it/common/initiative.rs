@@ -38,6 +38,30 @@ pub fn prs(h: &Harness) -> Value {
     serde_json::from_str(&raw).unwrap()
 }
 
+/// GitHub lists `branch`'s pull request, an open draft with its owner's
+/// body, as #`number`, whatever it listed for the branch before.
+pub fn list_as(h: &Harness, branch: &str, number: u64) {
+    assert!(!branch.is_empty() && number > 0, "a branch's pull request");
+    let file = h.dir.path().join("prs.json");
+    let mut state = match std::fs::read_to_string(&file) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap(),
+        Err(_) => serde_json::json!({}),
+    };
+    state[branch] = serde_json::json!({
+        "url": format!("https://github.com/o/r/pull/{number}"),
+        "number": number,
+        "headRefName": branch,
+        "baseRefName": "main",
+        "state": "OPEN",
+        "body": "Change details.",
+        "title": "",
+        "isDraft": true,
+        "autoMerge": false,
+        "createdAt": "2026-10-15T09:01:00Z",
+    });
+    std::fs::write(file, serde_json::to_string(&state).unwrap()).unwrap();
+}
+
 pub fn set_pr(h: &Harness, branch: &str, field: &str, value: Value) {
     let mut state = prs(h);
     state[branch][field] = value;

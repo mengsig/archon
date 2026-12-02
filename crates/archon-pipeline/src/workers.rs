@@ -1,6 +1,7 @@
 //! What a delegating stage lead's workers run on: the item's `<stage>.workers`
-//! plan key, else the pipeline's `[pipeline.workers]` default. The daemon
-//! sends it to Aether as the lead's delegation policy.
+//! plan key, else the pipeline's `[pipeline.workers]` default, or none in a
+//! pipeline whose leads work alone. The daemon sends it to Aether as the
+//! lead's delegation policy.
 
 use archon_core::delegation::{
     MAX_PARALLEL_WORKERS, MAX_WORKER_CHOICES, WorkerChoice, WorkerPolicy,
@@ -35,6 +36,12 @@ impl PipelineSpec {
         self.stage(stage)
     }
 
+    /// Whether `key` is a workers key this pipeline never uses: its leads
+    /// work alone, so the choice is kept as stored and never resolved.
+    pub fn ignores_plan_key(&self, key: &str) -> bool {
+        self.file.pipeline.alone && self.workers_stage(key).is_some()
+    }
+
     /// The effort a workers key gets when its choice names none: the
     /// pipeline's worker default, else medium. `None`: not a workers key.
     pub(crate) fn workers_default_effort(&self, key: &str) -> Option<Effort> {
@@ -44,7 +51,15 @@ impl PipelineSpec {
     }
 
     pub(crate) fn validate_workers(&self) -> Result<(), ArchonError> {
-        let Some(default) = &self.file.pipeline.workers else {
+        let header = &self.file.pipeline;
+        if header.alone && header.workers.is_some() {
+            return Err(ArchonError::Pipeline(format!(
+                "pipeline {:?}: `alone = true` leads start no worker, so it takes no \
+                 [pipeline.workers]",
+                self.name()
+            )));
+        }
+        let Some(default) = &header.workers else {
             return Ok(());
         };
         let parallel = default.max_parallel;
@@ -62,12 +77,28 @@ impl PipelineSpec {
     /// What `stage`'s lead may delegate workers to under `plan`: the plan's
     /// `<stage>.workers` choices, else the pipeline default; `None` when
     /// neither names any, and Aether's own rule for unbounded leads stands.
-    /// An empty `<stage>.workers` list forbids workers: the lead works alone.
+    /// An empty `<stage>.workers` list forbids workers: the lead works alone,
+    /// as every lead of an `alone` pipeline does whatever its plan names.
     pub fn worker_policy(&self, stage: &StageSpec, plan: &ModelPlan) -> Option<WorkerPolicy> {
         assert!(self.stage(&stage.id).is_some(), "a stage of this pipeline");
         let default = self.file.pipeline.workers.as_ref();
         let parallel = default.and_then(|d| d.max_parallel);
-        let named = plan.choices_for(&archon_core::model::workers_key(&stage.id));
+        let key = archon_core::model::workers_key(&stage.id);
+        let named = plan.choices_for(&key);
+        if self.file.pipeline.alone {
+            assert!(
+                default.is_none(),
+                "validated: an alone pipeline has no workers"
+            );
+            if named.is_some_and(|choices| !choices.is_empty()) {
+                tracing::info!(
+                    pipeline = self.name(),
+                    key,
+                    "model_plan key ignored: this pipeline's lead works alone"
+                );
+            }
+            return Some(WorkerPolicy::alone());
+        }
         if named.is_some_and(<[_]>::is_empty) {
             return Some(WorkerPolicy::alone());
         }
@@ -118,10 +149,10 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_leads_default_to_two_balanced_workers_at_medium() {
-        let spec = builtin("adaptive");
-        let build = spec.stage("build").unwrap();
-        let policy = spec.worker_policy(build, &ModelPlan::default()).unwrap();
+    fn review_leads_default_to_two_balanced_workers_at_medium() {
+        let spec = builtin("review");
+        let review = spec.stage("review").unwrap();
+        let policy = spec.worker_policy(review, &ModelPlan::default()).unwrap();
         assert_eq!(
             policy.workers,
             [WorkerChoice::of_tier(Tier::Balanced, Effort::Medium)]
@@ -129,6 +160,42 @@ mod tests {
         assert_eq!(policy.default_tier, Some(Tier::Balanced));
         assert_eq!(policy.max_effort, Some(Effort::Medium));
         assert_eq!(policy.max_parallel, Some(2));
+    }
+
+    /// An adaptive lead builds alone, and a plan's `build.workers`, which
+    /// older plans name, still loads but grants no worker.
+    #[test]
+    fn an_adaptive_lead_works_alone_whatever_its_plan_names() {
+        let spec = builtin("adaptive");
+        assert!(spec.file.pipeline.alone && spec.file.pipeline.workers.is_none());
+        let build = spec.stage("build").unwrap();
+        let alone = spec.worker_policy(build, &ModelPlan::default()).unwrap();
+        assert_eq!(alone, WorkerPolicy::alone());
+        let mut plan = ModelPlan::default();
+        let named = ModelChoice::pinned("codex/terra".parse().unwrap(), Effort::Low);
+        plan.0.insert(workers_key("build"), vec![named]);
+        assert!(spec.check_plan_keys(&plan).is_ok(), "an old plan loads");
+        assert_eq!(
+            spec.worker_policy(build, &plan),
+            Some(WorkerPolicy::alone())
+        );
+        assert_eq!(spec.default_effort("build.workers"), Some(Effort::Medium));
+        assert!(spec.ignores_plan_key("build.workers"));
+        assert!(!spec.ignores_plan_key("build") && !spec.ignores_plan_key("build.review"));
+        let review = builtin("review");
+        assert!(
+            !review.ignores_plan_key("review.workers"),
+            "its workers run"
+        );
+    }
+
+    #[test]
+    fn an_alone_pipeline_with_a_worker_default_fails_validation() {
+        let mut spec = builtin("adaptive");
+        assert!(spec.validate("adaptive").is_ok());
+        spec.file.pipeline.workers = builtin("review").file.pipeline.workers;
+        let error = spec.validate("adaptive").unwrap_err().to_string();
+        assert!(error.contains("takes no [pipeline.workers]"), "{error}");
     }
 
     #[test]
@@ -143,24 +210,24 @@ mod tests {
 
     #[test]
     fn a_plan_s_workers_key_replaces_the_default_and_keeps_its_parallel_cap() {
-        let spec = builtin("adaptive");
-        let build = spec.stage("build").unwrap();
+        let spec = builtin("review");
+        let review = spec.stage("review").unwrap();
         let mut plan = ModelPlan::default();
         let named = ModelChoice::pinned("codex/terra".parse().unwrap(), Effort::Low);
-        plan.0.insert(workers_key("build"), vec![named.clone()]);
-        let policy = spec.worker_policy(build, &plan).unwrap();
+        plan.0.insert(workers_key("review"), vec![named.clone()]);
+        let policy = spec.worker_policy(review, &plan).unwrap();
         assert_eq!(policy.workers, [WorkerChoice::from_plan(&named)]);
         assert_eq!(policy.max_effort, Some(Effort::Low));
         assert_eq!(policy.max_parallel, Some(2));
-        assert_eq!(spec.default_effort("build.workers"), Some(Effort::Medium));
+        assert_eq!(spec.default_effort("review.workers"), Some(Effort::Medium));
     }
 
     #[test]
     fn an_empty_workers_key_forbids_workers() {
-        let spec = builtin("adaptive");
-        let build = spec.stage("build").unwrap();
+        let spec = builtin("review");
+        let build = spec.stage("review").unwrap();
         let mut plan = ModelPlan::default();
-        plan.0.insert(workers_key("build"), Vec::new());
+        plan.0.insert(workers_key("review"), Vec::new());
         assert!(spec.check_plan_keys(&plan).is_ok());
         let policy = spec.worker_policy(build, &plan).unwrap();
         assert!(policy.workers.is_empty());
@@ -210,10 +277,10 @@ mod tests {
 
     #[test]
     fn a_parallel_cap_out_of_range_fails_validation() {
-        let mut spec = builtin("adaptive");
+        let mut spec = builtin("review");
         spec.file.pipeline.workers.as_mut().unwrap().max_parallel = Some(0);
-        assert!(spec.validate("adaptive").is_err());
+        assert!(spec.validate("review").is_err());
         spec.file.pipeline.workers.as_mut().unwrap().max_parallel = Some(MAX_PARALLEL_WORKERS);
-        assert!(spec.validate("adaptive").is_ok());
+        assert!(spec.validate("review").is_ok());
     }
 }

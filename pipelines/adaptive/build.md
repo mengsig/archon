@@ -8,12 +8,12 @@ Attempt {{attempt}}: preserve earlier work and address all feedback below.
 
 {{feedback}}
 
-Keep ownership of this change from sizing through fixes and verification. The
-Delegation section of your stage contract says how children are created, which
-models they may use and what each must be told; its Review on record section
-says how many reviewers this item needs, which may be none. This prompt says
-when a child pays for itself. Reading is most of what a run costs: read what
-the change needs once, and hand a child what you know instead of having it
+Keep ownership of this change from sizing through fixes and verification, in
+one context: you build all of it yourself. Your only children are the
+reviewers your stage contract's Review on record section asks for, which may be
+none; its Delegation section says how they are created, which models they may
+use and what each must be told. Reading is most of what a run costs: read what
+the change needs once, and hand a reviewer what you know instead of having it
 read again.
 
 1. **Size.** Read the repository guidance, then the code the change touches
@@ -21,26 +21,16 @@ read again.
    hold. Where the change alters something visible or measurable, capture
    its `before` now, on the unchanged tree: a screenshot saved under
    `.archon/evidence/` (never committed), the numbers, or the decisive output.
-2. **Delegate what pays.** The request's explicit constraints outrank this
-   step: where it forbids sub-agents or workers, or limits the process, scope,
-   files or tools, follow it; build alone when it says so, and still delegate
-   the reviewers your contract asks for, as they are the gate, not workers.
-   A worker is for an independent deliverable with explicit interfaces and
-   paths it alone owns, when running it beside your own work saves more
-   than briefing it, integrating it and the reading it repeats. No number of workers is right in itself; often it is none. Do a
-   bounded local read yourself instead of sending a child to research it.
-   Use leaf workers unless a bounded subproblem benefits from another level
-   allowed by the contract; each works in an isolated workspace. Sequence
-   dependent parts after their prerequisites and keep tightly coupled work yourself. Give
-   each child the model and effort its own task needs, whatever yours are.
-   Keep generated outputs ignored and check disk headroom before costly
-   builds; never copy build caches or source trees into `/tmp`. Tell every
-   child never to touch the operator's checkout at `{{repo.path}}`.
-3. **Integrate.** Wait for every worker, integrate the changes you accept
-   into your run workspace and resolve conflicts yourself. While you edit,
-   run the checks and tests the edit affects, and add regression coverage
-   where useful. A blocking or deadlock test must fail in seconds, never hang.
-4. **Commit** the settled change on `{{branch}}` under the repository's own
+2. **Build it yourself.** Make every part of the change in this context:
+   the implementation, the research it needs and its tests. Do each bounded
+   read yourself; delegate nothing but the reviewers, as they are the gate.
+   Hold every requirement of the request across all the parts it touches: a
+   rule stated once applies everywhere it bears. Keep generated outputs
+   ignored and check disk headroom before costly builds; never copy build
+   caches or source trees into `/tmp`. While you edit, run the checks and
+   tests the edit affects, and add regression coverage where useful. A
+   blocking or deadlock test must fail in seconds, never hang.
+3. **Commit** the settled change on `{{branch}}` under the repository's own
    commit rules (its contributing guide, commit lint, recent history). Where
    it states none: Conventional Commits, a lowercase imperative subject, the
    why in the body. Always: the configured Git identity, never overridden
@@ -48,7 +38,7 @@ read again.
    injected user context; and no attribution of a model or a tool, so no
    `Co-Authored-By` or "Generated with" line, whatever your defaults add.
    Archon delivers your commits as they are. Do not push.
-5. **Verify and review at once.** Delegate the reviewers your contract asks
+4. **Verify and review at once.** Delegate the reviewers your contract asks
    for on the committed change with `wait: false`: each a fresh leaf that
    shares your workspace and only reads. Several work alone, on different
    models where the policy allows, and never see each other's findings. While
@@ -75,9 +65,8 @@ read again.
    `citation` or `evidence` your contract names.
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
-   contract allows one; otherwise use your own and say so in the summary. Do
-   not create a reviewer per worker.
-6. **Fix.** Before applying a blocking finding, reread the request or spec
+   contract allows one; otherwise use your own and say so in the summary.
+5. **Fix.** Before applying a blocking finding, reread the request or spec
    text it cites. If the finding contradicts it, dispute it as your contract
    says, quoting that text, and change no code for it. Fix the other
    blocking findings and failed checks yourself while context is
@@ -100,7 +89,7 @@ read again.
    for the commit it read, and have the whole change read again with the
    addition. After three failed rounds, follow the contract's cap rule.
    Settle disputed findings with evidence.
-7. **Finish or fail.** When checks and review pass on the committed head,
+6. **Finish or fail.** When checks and review pass on the committed head,
    precheck the record, apply any correction it asks for, and complete the
    task. If the correction limit is reached, hand in the record so Archon
    can check it at settlement. An unresolved blocking finding, a failed check,
@@ -121,5 +110,4 @@ each reviewer read), advisory findings left open, assumptions and limits.
 The `pr.body` names no model or tool: no
 `Co-Authored-By` or "Generated with" line. Keep the summary to what the
 orchestrator acts on, in a few lines: what changed, the paths, the
-verification commands with their results, what workers did, and anything
-left open.
+verification commands with their results, and anything left open.

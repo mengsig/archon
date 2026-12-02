@@ -213,12 +213,45 @@ pub fn delegation_rules(
     experiments: Option<&Path>,
     effort_sizing: bool,
 ) -> String {
-    assert!(!models.trim().is_empty(), "the policy is always stated");
     let workspaces = match mode {
         WorkspaceMode::Worktree | WorkspaceMode::Scratch => DELEGATE_WRITABLE,
         WorkspaceMode::RepoReadonly => DELEGATE_READ_ONLY,
     };
-    let depth = depth_rule(depth);
+    let opening = format!(
+        "- Aether's `delegate` hands a scoped part of this stage to a child agent. {}\n\
+         {REQUEST_OUTRANKS_WORKERS}\
+         {workspaces}",
+        depth_rule(depth)
+    );
+    delegation_section(&opening, models, experiments, effort_sizing)
+}
+
+/// [`delegation_rules`] for a lead whose policy permits no worker: it builds
+/// the change itself, and its only children are the reviewers it owes.
+pub fn reviewer_delegation_rules(
+    mode: WorkspaceMode,
+    models: &str,
+    experiments: Option<&Path>,
+    effort_sizing: bool,
+) -> String {
+    let workspaces = match mode {
+        WorkspaceMode::Worktree | WorkspaceMode::Scratch => DELEGATE_REVIEWER_READS,
+        WorkspaceMode::RepoReadonly => DELEGATE_READ_ONLY,
+    };
+    let opening = format!("{DELEGATE_REVIEWERS_ONLY}{workspaces}");
+    delegation_section(&opening, models, experiments, effort_sizing)
+}
+
+/// The Delegation section: `opening` says who the children are and where
+/// they work; the rest holds for every child.
+fn delegation_section(
+    opening: &str,
+    models: &str,
+    experiments: Option<&Path>,
+    effort_sizing: bool,
+) -> String {
+    assert!(!models.trim().is_empty(), "the policy is always stated");
+    assert!(opening.ends_with('\n'), "rule lines end with a newline");
     let bounds = review_bounds(experiments);
     let sizing = match effort_sizing {
         true => format!("- {SIZED_CHILDREN}, whatever yours is: {EFFORT_RUBRIC}\n"),
@@ -226,10 +259,7 @@ pub fn delegation_rules(
     };
     format!(
         "\n## Delegation\n\n\
-         - Aether's `delegate` hands a scoped part of this stage to a child agent. \
-         {depth}\n\
-         {REQUEST_OUTRANKS_WORKERS}\
-         {workspaces}\
+         {opening}\
          - Choose each child's model and effort within Archon's policy for this item: \
          {models}. Archon cancels a child outside it. Aether's `list_models` lists what \
          is connected, not what is allowed.\n\
@@ -255,11 +285,10 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
         .map(|note| format!(" Archon narrowed them: {note}."))
         .unwrap_or_default();
     if policy.workers.is_empty() {
-        // A plan that forbade workers narrowed nothing, so no note says why.
+        // Planned alone, nothing was narrowed: the reviewer-only Delegation
+        // section ([`reviewer_delegation_rules`]) already says so.
         if narrowed.note.is_none() {
-            return "- Workers (every child but a reviewer): no workers: you work alone; \
-                    delegate only the reviewers this contract asks for.\n"
-                .to_owned();
+            return String::new();
         }
         return format!(
             "- Workers (every child but a reviewer): none. Do the work yourself and \
@@ -365,6 +394,16 @@ objective.\n\
 - A reviewer's hand-off is the exact base and head commits, the changed paths, the \
 checks you ran with their results and the commit they ran on, the risks you know of, \
 and the repository guidance it must apply.\n";
+
+/// Who a lead that may start no worker delegates to.
+const DELEGATE_REVIEWERS_ONLY: &str = "\
+- Do this stage's own work yourself, in this one context. Aether's `delegate` starts \
+only the reviewers this contract asks for, which may be none, each with `leaf: true`; \
+Archon cancels any other child.\n";
+
+const DELEGATE_REVIEWER_READS: &str = "\
+- A reviewer shares your workspace and sees the change as it stands: it only reads, so \
+never pass `workspace_mode: \"isolated\"`.\n";
 
 const DELEGATE_READ_ONLY: &str = "\
 - Your workspace is READ-ONLY, and so is every child's: each one shares it and only \
@@ -1449,20 +1488,36 @@ installed on this machine, or the user's homes.\n";
 mod tests {
     use super::*;
 
+    /// A lead with no worker to start reads a Delegation section about its
+    /// reviewers alone: no worker, no isolated workspace, no integration.
     #[test]
-    fn a_lead_the_plan_forbids_workers_is_told_to_work_alone() {
+    fn a_lead_the_plan_forbids_workers_is_offered_only_its_reviewers() {
         use archon_core::delegation::{Narrowed, WorkerPolicy};
         let text = super::worker_rule(&Narrowed {
             policy: WorkerPolicy::alone(),
             note: None,
         });
+        assert_eq!(text, "", "the reviewer-only section says it");
+        for mode in [WorkspaceMode::Worktree, WorkspaceMode::RepoReadonly] {
+            let rules = reviewer_delegation_rules(mode, "a/one", None, true);
+            for said in [
+                "## Delegation",
+                "Do this stage's own work yourself, in this one context",
+                "starts only the reviewers this contract asks for, which may be none, each with \
+                 `leaf: true`; Archon cancels any other child",
+                "Archon sends each child the item's request verbatim",
+                "read only, with no edits, commits, stashes or branch switches",
+            ] {
+                assert!(rules.contains(said), "missing {said:?} in {rules}");
+            }
+            assert!(!rules.to_lowercase().contains("worker"), "{rules}");
+            assert!(!rules.contains("integrate_workspace"), "{rules}");
+        }
+        let writable = reviewer_delegation_rules(WorkspaceMode::Worktree, "a/one", None, false);
         assert!(
-            text.contains(
-                "no workers: you work alone; delegate only the reviewers this contract asks for"
-            ),
-            "{text}"
+            writable.contains("A reviewer shares your workspace"),
+            "{writable}"
         );
-        assert!(!text.contains("Archon narrowed"), "{text}");
     }
 
     fn stage(kind: StageKind, gate: Gate, fan_out: u32) -> StageSpec {
@@ -2210,26 +2265,28 @@ mod tests {
         ] {
             assert!(rules.contains(said), "missing {said:?} in {rules}");
         }
-        let alone = archon_core::delegation::Narrowed {
-            policy: archon_core::delegation::WorkerPolicy::alone(),
-            note: None,
-        };
-        assert!(worker_rule(&alone).contains("no workers: you work alone"));
+    }
+
+    /// The adaptive lead's prompt has it build everything itself and
+    /// delegate only its reviewers: it never mentions workers.
+    #[test]
+    fn the_adaptive_build_prompt_has_the_lead_build_alone() {
         let adaptive = crate::Catalog::builtin()
             .get("adaptive")
             .expect("built-in")
             .clone();
         let build = adaptive.prompts.get("build.md").expect("the build prompt");
-        let step = build
-            .find("**Delegate what pays.**")
-            .expect("the delegation step");
-        assert!(
-            build[step..].starts_with(
-                "**Delegate what pays.** The request's explicit constraints outrank this\n   step"
-            ),
-            "the request comes first in the delegation step"
-        );
-        assert!(build.contains("still delegate\n   the reviewers your contract asks for"));
+        for said in [
+            "you build all of it yourself",
+            "**Build it yourself.**",
+            "delegate nothing but the reviewers, as they are the gate",
+            "a\n   rule stated once applies everywhere it bears",
+            "Delegate the reviewers your contract asks\n   for",
+        ] {
+            assert!(build.contains(said), "missing {said:?} in {build}");
+        }
+        assert!(!build.to_lowercase().contains("worker"), "{build}");
+        assert!(!build.contains("integrate"), "{build}");
     }
 
     /// Dependency facts accompany the actual base prepared by the daemon.

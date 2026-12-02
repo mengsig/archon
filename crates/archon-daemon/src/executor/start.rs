@@ -185,7 +185,7 @@ async fn repair_claimed(
             tracing::info!(item = %id, %error, "item waits for a usable model");
             store.release_dispatching(id, archon_core::now())?;
             let when = archon_core::plan_origin::TierMove::Dispatch;
-            if let Some(reason) = crate::dispatcher::invalid_pin(&item, catalog, when) {
+            if let Some(reason) = crate::dispatcher::invalid_pin(&item, catalog, when, Some(spec)) {
                 let blocked =
                     QueueState::model_pin_block(&format!("{reason}; re-plan this item and retry"));
                 store.transition_item(id, blocked, archon_core::now())?;

@@ -114,9 +114,8 @@ Active operator directives (proceed requires clarifications=proceed; cite the ap
 
 ## Delegation
 
-- Aether's `delegate` hands a scoped part of this stage to a child agent. A child may delegate once more when its part splits further: tell it to pass `leaf: true` for its own children. Pass `leaf: true` yourself for a child that should not. Archon cancels an agent a third level down.
-- A request that forbids sub-agents or workers outranks the stage prompt: delegate no worker and build alone, but still delegate the reviewers this contract asks for, as they are the gate, not workers. An empty `<stage>.workers` plan key sets an item's worker cap to 0, and Archon enforces it.
-- A child that edits files gets its own copy: pass `workspace_mode: "isolated"`, then bring only the changes you accept into your workspace with `integrate_workspace`; nothing integrates by itself. A child that only reads (a reviewer, a researcher) shares your workspace and sees the change as it stands.
+- Do this stage's own work yourself, in this one context. Aether's `delegate` starts only the reviewers this contract asks for, which may be none, each with `leaf: true`; Archon cancels any other child.
+- A reviewer shares your workspace and sees the change as it stands: it only reads, so never pass `workspace_mode: "isolated"`.
 - Choose each child's model and effort within Archon's policy for this item: any model Aether lists; effort at most x_high. Archon cancels a child outside it. Aether's `list_models` lists what is connected, not what is allowed.
 - Wait for every child (`wait_for`) or cancel it (`cancel_agent`) before you finish: Archon cancels whatever still runs when your stage ends, and that work is lost. A child that finished cannot be asked again: for a second look, delegate a new one.
 - Archon sends each child the item's request verbatim as it starts, and tells a reviewer to check each requirement against the change: do not paste the request again, and drop no requirement from your brief.
@@ -131,4 +130,3 @@ Active operator directives (proceed requires clarifications=proceed; cite the ap
   - stop only processes it started, by recorded PID, process group or Compose project, and never kill by name or pattern;
   - read only, with no edits, commits, stashes or branch switches: for a reviewer always, and for every child when your own workspace is READ-ONLY.
 - Reviewers: read the code and run the checks the review needs. Run each ad-hoc experiment (mutant, probe, repro) in a `mktemp -d -p <root>/data/experiments/<item>` copy of tracked files only (no build outputs; delete it after) under one `timeout 30s` for all its repeats, `timeout 120s` when it compiles (`timeout 30s sh -c '…'` for loops and pipes); a timeout is inconclusive, never a finding or a detection on its own. Run the project's own build and tests normally, uncapped. No long hang proofs or background waits. Report incomplete checks; never pass without the evidence the review requires.
-- Workers (every child but a reviewer): none. Do the work yourself and delegate only the reviewers you owe. Archon narrowed them: no permitted worker model resolved (the model catalog places none of: the balanced tier at effort medium); the lead works alone.

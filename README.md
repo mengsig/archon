@@ -160,7 +160,7 @@ standing directives, Lavish, GitHub, questions and lessons.
 | Pipeline | Stages | Independent checking |
 | --- | --- | --- |
 | `direct` | one agent implements, checks and commits: a fix, a feature, tests, docs or an upgrade | as the item's level asks; none by default |
-| `adaptive` | one lead builds, delegates and integrates | as the item's level asks; one reviewer by default |
+| `adaptive` | one lead builds the whole change, keeping its context | as the item's level asks; one reviewer by default |
 | `swarm` | a strong planner splits the change into tasks, cheap workers build them in parallel, a strong lead integrates | as the item's level asks; one reviewer by default |
 | `refactor`, `performance` | baseline or measure → change → verify → review | a test gate and one reviewer |
 

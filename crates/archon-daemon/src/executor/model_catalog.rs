@@ -21,7 +21,9 @@ pub(crate) fn repair_item(
     let whole = RepairScope {
         spec,
         when: TierMove::Dispatch,
-        in_scope: &|key, _| key != archon_pipeline::acceptance::STAGE,
+        in_scope: &|key, _| {
+            key != archon_pipeline::acceptance::STAGE && !spec.ignores_plan_key(key)
+        },
     };
     repair_item_in(ctx, store, item, catalog, env, whole)
 }
@@ -170,6 +172,7 @@ pub(crate) fn repair_pending(
     let workers: std::collections::BTreeSet<String> = delegating
         .iter()
         .map(|plan| archon_core::model::workers_key(&plan.stage_id))
+        .filter(|key| !spec.ignores_plan_key(key))
         .collect();
     // The review key is repaired only while a pending stage names reviewers.
     let reviews = delegating.iter().any(|plan| names_reviewers(plan));

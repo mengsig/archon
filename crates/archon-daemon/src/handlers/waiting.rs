@@ -448,10 +448,13 @@ fn reserved_hold(
         return Ok(None);
     };
     let when = archon_core::plan_origin::TierMove::InRun;
-    Ok(Some(match dispatcher::invalid_pin(item, catalog, when) {
-        Some(pin) => (ModelHoldKind::InvalidPin, pin),
-        None => (ModelHoldKind::NoReplacement, refused.to_string()),
-    }))
+    let spec = dispatcher::item_spec(store, item)?;
+    Ok(Some(
+        match dispatcher::invalid_pin(item, catalog, when, spec.as_ref()) {
+            Some(pin) => (ModelHoldKind::InvalidPin, pin),
+            None => (ModelHoldKind::NoReplacement, refused.to_string()),
+        },
+    ))
 }
 
 #[cfg(test)]

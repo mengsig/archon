@@ -87,6 +87,7 @@ description = "Reproduce, fix, review twice, ship"   # required; shown to the or
 version = 1                  # required; the schema version, only 1 exists
 workspace = "worktree"       # worktree (default) | repo-readonly | scratch
 requires_repo = true         # default true; false lets items run without a repository
+alone = false                # default false; true: a delegating lead starts no worker, only its reviewers
 
 [pipeline.review]            # optional; see "A declared review"
 level = "standard"           # none | standard | strict: the level an item gets unless it asks
@@ -308,7 +309,10 @@ its own when the policy allows no other.
 A delegating lead's workers (every child but a reviewer) are bounded too.
 The pipeline declares their default, and an item's `model_plan` may replace
 it with up to four `{model|tier, effort}` choices under `<stage>.workers`
-(and say why in `model_reasons`, an effort above the default needing it):
+(and say why in `model_reasons`, an effort above the default needing it).
+A pipeline whose `[pipeline]` sets `alone = true` takes no `[pipeline.workers]`:
+its leads start no worker whatever `<stage>.workers` names, and their
+contract offers them only the reviewers they owe.
 
 ```toml
 [pipeline.workers]
@@ -1413,7 +1417,7 @@ back to the built-in.
 | Name | Stages | Nudges |
 | --- | --- | --- |
 | `direct` | implement | balanced tier; review level `none` unless the item asks. The pipeline an item runs when it names none. One agent implements, runs the affected tests, commits and returns the ship record. The cheapest path for a change one author can make and check, whatever its size; the agent escalates risky work. |
-| `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead chooses workers at runtime and has the integrated change reviewed by as many independent reviewers as the item's review level asks for. |
+| `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead builds the whole change in one context, with no workers, and has it reviewed by as many independent reviewers as the item's review level asks for. |
 | `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (strong, holds the review, back to build ×2) | review level `standard` unless the item asks. For a change that splits into 3 or more independent parts with disjoint files. |
 | `refactor` | baseline/characterize → refactor → verify (`all_pass`, back to refactor ×3) → review (1, `all_pass`, back to refactor ×2) | balanced tier, independent reviewer. Structure-only changes; use `direct` for behaviour changes. |
 | `performance` | measure → optimize → verify (`all_pass`, back to optimize ×3) → review (1, `all_pass`, back to optimize ×2) | strong tier, independent reviewer. For a specific slow path with a measurable goal, not speculative micro-optimization; use `direct` for ordinary changes. |
@@ -1458,16 +1462,16 @@ needs instead, before anything is committed. Size alone is no risk.
 ### `adaptive`
 
 Use `adaptive` for a repository change where one lead that keeps its
-context through fixes, or integrates parts that split, saves restarts. A
+context through the whole change and its fixes saves restarts. A
 change one author can make and check is cheaper in `direct`, with the
-review level its risk calls for. The lead sizes, implements, integrates,
-verifies and fixes the change. Its prompt has it spend where spending pays:
+review level its risk calls for. The lead sizes, implements, verifies and
+fixes the change itself, in one context:
 
-- **Workers.** A leaf child in an isolated workspace gets an independent
-  deliverable with its own paths, and only when running it in parallel
-  saves more than briefing it, integrating it and the reading it repeats.
-  Often that is no worker at all, and a bounded local read is never
-  delegated.
+- **No workers.** The pipeline sets `alone = true`: the lead delegates
+  only the reviewers it owes, and Archon cancels any other child. Workers
+  that each see one slice of a change drop the requirements that cut
+  across slices; a change that truly splits into independent parts
+  belongs in `swarm`. An item's `build.workers` still loads and is ignored.
 - **Commits first.** The lead commits the settled change under the
   repository's commit rules (Conventional Commits with a lowercase
   imperative subject where the repository states none), with the configured

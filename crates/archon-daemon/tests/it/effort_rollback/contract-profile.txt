@@ -114,7 +114,7 @@ Active operator directives (proceed requires clarifications=proceed; cite the ap
 
 ## Delegation
 
-- Build the whole change yourself, in this one context: its research, implementation and tests. Aether's `delegate` starts only the reviewers this contract asks for, which may be none, each with `leaf: true`; Archon cancels any other child.
+- Do this stage's own work yourself, in this one context. Aether's `delegate` starts only the reviewers this contract asks for, which may be none, each with `leaf: true`; Archon cancels any other child.
 - A reviewer shares your workspace and sees the change as it stands: it only reads, so never pass `workspace_mode: "isolated"`.
 - Choose each child's model and effort within Archon's policy for this item: any model Aether lists; effort at most x_high. Archon cancels a child outside it. Aether's `list_models` lists what is connected, not what is allowed.
 - Wait for every child (`wait_for`) or cancel it (`cancel_agent`) before you finish: Archon cancels whatever still runs when your stage ends, and that work is lost. A child that finished cannot be asked again: for a second look, delegate a new one.

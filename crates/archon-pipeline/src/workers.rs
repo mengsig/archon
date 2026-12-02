@@ -36,6 +36,12 @@ impl PipelineSpec {
         self.stage(stage)
     }
 
+    /// Whether `key` is a workers key this pipeline never uses: its leads
+    /// work alone, so the choice is kept as stored and never resolved.
+    pub fn ignores_plan_key(&self, key: &str) -> bool {
+        self.file.pipeline.alone && self.workers_stage(key).is_some()
+    }
+
     /// The effort a workers key gets when its choice names none: the
     /// pipeline's worker default, else medium. `None`: not a workers key.
     pub(crate) fn workers_default_effort(&self, key: &str) -> Option<Effort> {
@@ -174,6 +180,13 @@ mod tests {
             Some(WorkerPolicy::alone())
         );
         assert_eq!(spec.default_effort("build.workers"), Some(Effort::Medium));
+        assert!(spec.ignores_plan_key("build.workers"));
+        assert!(!spec.ignores_plan_key("build") && !spec.ignores_plan_key("build.review"));
+        let review = builtin("review");
+        assert!(
+            !review.ignores_plan_key("review.workers"),
+            "its workers run"
+        );
     }
 
     #[test]

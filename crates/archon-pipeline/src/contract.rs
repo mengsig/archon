@@ -397,9 +397,9 @@ and the repository guidance it must apply.\n";
 
 /// Who a lead that may start no worker delegates to.
 const DELEGATE_REVIEWERS_ONLY: &str = "\
-- Build the whole change yourself, in this one context: its research, implementation \
-and tests. Aether's `delegate` starts only the reviewers this contract asks for, which \
-may be none, each with `leaf: true`; Archon cancels any other child.\n";
+- Do this stage's own work yourself, in this one context. Aether's `delegate` starts \
+only the reviewers this contract asks for, which may be none, each with `leaf: true`; \
+Archon cancels any other child.\n";
 
 const DELEGATE_REVIEWER_READS: &str = "\
 - A reviewer shares your workspace and sees the change as it stands: it only reads, so \
@@ -1502,9 +1502,9 @@ mod tests {
             let rules = reviewer_delegation_rules(mode, "a/one", None, true);
             for said in [
                 "## Delegation",
-                "Build the whole change yourself, in this one context",
-                "starts only the reviewers this contract asks for, which may be none, each \
-                 with `leaf: true`; Archon cancels any other child",
+                "Do this stage's own work yourself, in this one context",
+                "starts only the reviewers this contract asks for, which may be none, each with \
+                 `leaf: true`; Archon cancels any other child",
                 "Archon sends each child the item's request verbatim",
                 "read only, with no edits, commits, stashes or branch switches",
             ] {

@@ -132,21 +132,21 @@ impl ModelReads<'_> {
         };
         let projected = self.as_run_reads(stored)?;
         let item = projected.as_ref().unwrap_or(stored);
-        if let Some(reason) = invalid_pin(item, self.catalog, TierMove::Dispatch) {
+        if !item.model_plan.needs_catalog_repair(&item.id, self.catalog) {
+            return Ok(None);
+        }
+        let spec = self.shaped_spec(item)?;
+        if let Some(reason) = invalid_pin(item, self.catalog, TierMove::Dispatch, spec.as_ref()) {
             return Ok(Some(ModelHold {
                 reason,
                 kind: ModelHoldKind::InvalidPin,
             }));
         }
-        if !item.model_plan.needs_catalog_repair(&item.id, self.catalog) {
-            return Ok(None);
-        }
-        let (Some(env), Some(spec)) = (self.env(item.repo.as_ref()), self.shaped_spec(item)?)
-        else {
+        let (Some(env), Some(spec)) = (self.env(item.repo.as_ref()), spec) else {
             return Ok(None);
         };
         hold_error(
-            (item, TierMove::Dispatch),
+            (item, TierMove::Dispatch, Some(&spec)),
             self.catalog,
             crate::executor::model_catalog::repair_item(
                 self.ctx,
@@ -220,7 +220,7 @@ impl ModelReads<'_> {
             return Ok(None);
         };
         hold_error(
-            (item, TierMove::InRun),
+            (item, TierMove::InRun, Some(driver.spec())),
             self.catalog,
             crate::executor::model_catalog::repair_pending(
                 self.ctx,
@@ -236,7 +236,7 @@ impl ModelReads<'_> {
 }
 
 fn hold_error<T>(
-    (item, when): (&QueueItem, TierMove),
+    (item, when, spec): (&QueueItem, TierMove, Option<&archon_pipeline::PipelineSpec>),
     catalog: &ModelCatalog,
     result: Result<T, ArchonError>,
 ) -> Result<Option<ModelHold>, ArchonError> {
@@ -246,7 +246,7 @@ fn hold_error<T>(
         Err(error) => {
             let kind = if catalog.not_ready_reason().is_some() {
                 ModelHoldKind::CatalogUnavailable
-            } else if invalid_pin(item, catalog, when).is_some() {
+            } else if invalid_pin(item, catalog, when, spec).is_some() {
                 ModelHoldKind::InvalidPin
             } else {
                 ModelHoldKind::NoReplacement
@@ -260,11 +260,13 @@ fn hold_error<T>(
 }
 
 /// The first choice of `item` the catalog refuses that the daemon may not
-/// replace at `when`: at dispatch a pinned tier's model resolves again.
+/// replace at `when`: at dispatch a pinned tier's model resolves again. A key
+/// the item's pipeline `spec` never uses holds nothing; `None` reads every key.
 pub(crate) fn invalid_pin(
     item: &QueueItem,
     catalog: &ModelCatalog,
     when: TierMove,
+    spec: Option<&archon_pipeline::PipelineSpec>,
 ) -> Option<String> {
     if catalog.not_ready_reason().is_some() {
         return None;
@@ -275,7 +277,8 @@ pub(crate) fn invalid_pin(
         .model_plan
         .0
         .iter()
-        .filter(|(key, _)| key.as_str() != archon_pipeline::acceptance::STAGE);
+        .filter(|(key, _)| key.as_str() != archon_pipeline::acceptance::STAGE)
+        .filter(|(key, _)| spec.is_none_or(|spec| !spec.ignores_plan_key(key)));
     for (key, choices) in executed {
         let slots = &origins[key];
         assert_eq!(choices.len(), slots.len(), "an origin per choice");
@@ -555,6 +558,29 @@ impl Envs {
                 (id.clone(), cap.unwrap_or(0))
             })
             .collect()
+    }
+}
+
+/// The pipeline `item` would run, as steered, its repository's config read
+/// afresh; `None` when it cannot be read, so every plan key counts.
+pub(crate) fn item_spec(
+    store: &archon_queue::Store,
+    item: &QueueItem,
+) -> Result<Option<archon_pipeline::PipelineSpec>, ArchonError> {
+    let repo = match item.repo.as_ref() {
+        Some(id) => Some(store.repo(&resolve::repo_ref(id))?),
+        None => None,
+    };
+    let Ok(env) = RepoEnv::new(repo) else {
+        return Ok(None);
+    };
+    let Ok((_, spec)) = crate::knobs::item_specs(&env, item) else {
+        return Ok(None);
+    };
+    match crate::executor::steer::shaped_in(store, item, spec) {
+        Ok(spec) => Ok(Some(spec)),
+        Err(error) if error.is_store() => Err(error),
+        Err(_) => Ok(None),
     }
 }
 

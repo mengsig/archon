@@ -10,7 +10,7 @@ mod engine_hold;
 mod snapshot;
 
 pub(crate) use disk_hold::{check as check_disk, read as read_disk};
-pub(crate) use snapshot::invalid_pin;
+pub(crate) use snapshot::{invalid_pin, item_spec};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -356,7 +356,8 @@ async fn block_invalid_models(
                 continue;
             }
             let when = archon_core::plan_origin::TierMove::Dispatch;
-            let Some(reason) = snapshot::invalid_pin(&item, catalog, when) else {
+            let spec = snapshot::item_spec(&store, &item)?;
+            let Some(reason) = snapshot::invalid_pin(&item, catalog, when, spec.as_ref()) else {
                 continue;
             };
             let reason = format!("{reason}; re-plan this item and retry");

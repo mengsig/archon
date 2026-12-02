@@ -583,10 +583,59 @@ async fn an_adaptive_lead_builds_alone_and_owes_only_its_reviewers() {
         assert!(contract.contains(owed), "{level:?}: {contract}");
         assert!(contract.contains("- Delegate every reviewer with role `reviewer`"));
         assert!(
-            contract.contains("Build the whole change yourself, in this one context"),
+            contract.contains("Do this stage's own work yourself, in this one context"),
             "{contract}"
         );
         assert!(!contract.to_lowercase().contains("worker"), "{contract}");
         assert!(!contract.contains("integrate_workspace"), "{contract}");
     }
+}
+
+/// A saved adaptive plan whose `build.workers` pin has left the catalog still
+/// dispatches: the pin is never used, so it is neither resolved nor repaired.
+#[tokio::test]
+async fn an_adaptive_lead_runs_though_its_ignored_worker_pin_left_the_catalog() {
+    const RETIRING: &str = "codex/retiring";
+    let h = Harness::new().await;
+    set_catalog(&h, &[(RETIRING, Tier::Balanced)]).await;
+    add_origin(&h);
+    let plan = plan_of(&[("build", MODEL), ("build.workers", RETIRING)]);
+    let item = h.enqueue_in("adaptive", "a change", plan).await.unwrap();
+    set_catalog(&h, &[(FAST, Tier::Fast)]).await;
+    h.dispatch().await;
+    let requests = h.backend.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the lead spawned: {:?}",
+        h.state(&item.id).await
+    );
+    let policy = requests[0]
+        .delegation_policy
+        .clone()
+        .expect("a bounded lead");
+    assert!(policy.workers.is_empty(), "{policy:?}");
+    let stored = h.item(&item.id).await.model_plan;
+    let kept = stored.plan().choices_for("build.workers").unwrap();
+    assert_eq!(kept[0].model.to_string(), RETIRING, "kept as stored");
+}
+
+/// Any lead left no worker reads the same neutral reviewer-only rules, which
+/// tell a lead of another pipeline nothing about building a change.
+#[tokio::test]
+async fn a_lead_left_no_worker_reads_neutral_reviewer_only_rules() {
+    let h = Harness::with_config(allowing(&[MODEL, REVIEW_MODEL])).await;
+    set_catalog(&h, &[]).await;
+    let plan = plan_of(&[("build", MODEL), ("build.review", REVIEW_MODEL)]);
+    let (_, lead) = build_lead(&h, plan).await;
+    let policy = lead.delegation_policy.clone().expect("a bounded lead");
+    assert!(policy.workers.is_empty(), "{policy:?}");
+    let contract = &lead.instructions;
+    assert!(
+        contract.contains("Do this stage's own work yourself, in this one context"),
+        "{contract}"
+    );
+    assert!(!contract.contains("Build the whole change"), "{contract}");
+    assert!(!contract.contains("integrate_workspace"), "{contract}");
+    assert!(worker_line(&lead).contains("): none. Do the work yourself"));
 }

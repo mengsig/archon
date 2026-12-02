@@ -174,7 +174,7 @@ async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
 }
 
 /// Pull requests the fixture cannot read are not an empty GitHub: seeding
-/// one stops there and leaves the file as it was.
+/// one stops there, naming the file, and leaves it as it was.
 #[tokio::test]
 async fn a_fixture_never_writes_over_pull_requests_it_cannot_read() {
     let h = Harness::new().await;
@@ -183,7 +183,9 @@ async fn a_fixture_never_writes_over_pull_requests_it_cannot_read() {
     for unread in unreadable {
         std::fs::write(&file, unread).unwrap();
         let seeding = std::panic::AssertUnwindSafe(|| common::initiative::list_as(&h, "run", 100));
-        assert!(std::panic::catch_unwind(seeding).is_err(), "{unread:?}");
+        let stopped = std::panic::catch_unwind(seeding).expect_err("it stops");
+        let said = stopped.downcast_ref::<String>().expect("a reason");
+        assert!(said.contains(file.to_str().unwrap()), "{unread:?}: {said}");
         assert_eq!(std::fs::read(&file).unwrap(), unread, "left as it was");
     }
     std::fs::remove_file(&file).unwrap();

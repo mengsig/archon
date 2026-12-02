@@ -50,7 +50,11 @@ pub fn list_as(h: &Harness, branch: &str, number: u64) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(error) => panic!("reading {}: {error}", file.display()),
     };
-    assert!(state.is_object(), "pull requests by branch: {state}");
+    let shown = file.display();
+    assert!(
+        state.is_object(),
+        "{shown} holds no pull requests by branch: {state}"
+    );
     state[branch] = serde_json::json!({
         "url": format!("https://github.com/o/r/pull/{number}"),
         "number": number,

@@ -799,20 +799,37 @@ fn named_reviewer_rules(
     if !effort_sizing {
         return floored_reviewer_rules(choices, cap);
     }
+    let efforts: Vec<Effort> = choices
+        .iter()
+        .map(|c| floored_reviewer_effort(c.effort, cap))
+        .collect();
+    let highest = efforts
+        .iter()
+        .copied()
+        .max()
+        .expect("a plan names reviewers");
     let models: Vec<String> = choices
         .iter()
-        .map(|c| {
-            let effort = floored_reviewer_effort(c.effort, cap);
-            format!("{} at effort {effort}", c.model)
-        })
+        .zip(&efforts)
+        .map(|(c, effort)| format!("{} at effort {effort}", c.model))
         .collect();
     format!(
         "- Delegate every reviewer with role `reviewer`, each on one of these models, \
-         taken in turn: {}. {} Archon cancels a child labelled `reviewer` on any other \
+         taken in turn: {}. {}{} Archon cancels a child labelled `reviewer` on any other \
          model as it spawns.\n",
         models.join("; "),
-        reviewer_effort_rule(cap)
+        reviewer_effort_rule(cap),
+        named_effort_least(highest)
     )
+}
+
+/// The sentence that keeps a reviewer's named effort above [`REVIEWER_EFFORT_FLOOR`]
+/// its least when the rubric sizes it, given the `highest` named: explicit effort wins.
+pub(crate) fn named_effort_least(highest: Effort) -> &'static str {
+    if highest <= REVIEWER_EFFORT_FLOOR {
+        return "";
+    }
+    " An effort above `medium` named here is that reviewer's least: the rubric only raises it."
 }
 
 /// The plan's reviewers with each effort a floor, never a ceiling, as the
@@ -2794,7 +2811,8 @@ mod tests {
             effort,
             tier: None,
         };
-        // A trivial diff may go below any default down to medium; no default is a step up.
+        // The rubric may raise any default; a named effort above medium is the least.
+        let least = "An effort above `medium` named here is that reviewer's least";
         for effort in [Medium, High, XHigh, Max] {
             let rules = named_reviewer_rules(&[choice(effort)], None, true);
             assert!(rules.contains(&format!(
@@ -2804,6 +2822,7 @@ mod tests {
             assert!(!rules.contains("`low`"), "{rules}");
             assert!(rules.contains(REASON_RULE), "{rules}");
             assert!(!rules.contains(&format!("{effort} or higher")), "{rules}");
+            assert_eq!(rules.contains(least), effort > Medium, "{rules}");
         }
         // Mixed defaults with the highest at the cap: one ceiling, no contradiction.
         let mixed = named_reviewer_rules(&[choice(Low), choice(High)], Some(High), true);
@@ -2813,6 +2832,10 @@ mod tests {
         );
         assert!(mixed.contains("`high` for a risky diff or shared code; never above high"));
         assert!(!mixed.contains("x_high"), "{mixed}");
+        assert!(mixed.contains(least), "{mixed}");
+        let read = stated_reviewers(&mixed).expect("the named reviewers stay readable");
+        assert_eq!(read.len(), 2, "{mixed}");
+        assert_eq!(stated_effort_contract(&mixed), Some(EffortContract::Rubric));
     }
 
     /// The bench's smoke preset allows one model: a reviewer must run on it,

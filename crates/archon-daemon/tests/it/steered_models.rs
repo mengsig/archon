@@ -670,5 +670,9 @@ async fn a_low_effort_lead_delegates_reviewers_at_medium_or_higher() {
             high.contains(&named),
             "{pipeline}: an explicit high stays: {high}"
         );
+        assert!(
+            high.contains("An effort above `medium` named here is that reviewer's least"),
+            "{pipeline}: the rubric never lowers an explicit high: {high}"
+        );
     }
 }

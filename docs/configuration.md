@@ -78,8 +78,10 @@ never sent to look for a model the policy would refuse. `default_effort`
 (default `medium`) is each reviewer's default, which the lead may raise by the
 effort rubric below but never lower: every reviewer runs at `medium` or higher,
 whatever the lead's own effort, unless the model policy caps efforts at `low`. In an
-explicit `<stage>.review` plan each effort is a default too: archond cancels a
-reviewer only on a model the plan does not name, or above the policy's cap.
+explicit `<stage>.review` plan each effort is a default too, and one above
+`medium` (or a `default_effort` above it) is that reviewer's least, which the
+rubric only raises: archond cancels a reviewer only on a model the plan does not
+name, or above the policy's cap.
 
 `[models] effort_sizing` (default `true` since 1.6.4, global only) sizes every
 effort by one rubric. The orchestrator sizes each stage's effort, and every

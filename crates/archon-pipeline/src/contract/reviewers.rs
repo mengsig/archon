@@ -84,7 +84,8 @@ fn profile_effort(
             "the default respects the cap"
         );
         let rule = super::reviewer_effort_rule(cap);
-        return (effort.to_string(), format!(" {rule}"));
+        let least = super::named_effort_least(effort);
+        return (effort.to_string(), format!(" {rule}{least}"));
     }
     assert!(
         effort >= Effort::Medium || cap.is_some(),
@@ -498,6 +499,7 @@ mod tests {
         assert!(at(false).contains("claude-code/sonnet at effort high up to x_high"));
         assert!(at(false).contains("Each effort is a floor, never a ceiling"));
         assert!(at(true).contains("claude-code/sonnet at effort high. That effort is the default"));
+        assert!(at(true).contains("An effort above `medium` named here is that reviewer's least"));
     }
 
     /// Every form of the profile's reviewer rule tells the effort rule it was
@@ -579,6 +581,21 @@ mod tests {
         let capped = ModelPolicy::from_lists(&[], &[], Some(Effort::Medium));
         let sized = governed_reviewer_rules(None, &own, &capped, (&high, &catalog()), false, true);
         assert!(sized.contains("effort medium. That effort is"), "{sized}");
+        let least = "An effort above `medium` named here is that reviewer's least";
+        assert!(
+            !sized.contains(least),
+            "a cap at medium leaves no higher least: {sized}"
+        );
+        let open_high =
+            governed_reviewer_rules(None, &own, &open, (&high, &catalog()), false, true);
+        assert!(
+            open_high.contains("effort high. That effort is"),
+            "{open_high}"
+        );
+        assert!(
+            open_high.contains(least),
+            "an explicit high wins: {open_high}"
+        );
     }
 
     fn assert_no_lookup_instruction(rules: &str) {

@@ -35,7 +35,7 @@ async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
         &lead,
         &first["commit"],
         None,
-        json!([{"title": "an invalid input panics", "path": "change.txt", "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"}]),
+        json!([{"title": "an invalid input panics", "path": "change.txt", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]),
     );
     handle(&h, &failed).await;
     let id = format!("{}:1", failed.agent.as_ref().unwrap());
@@ -174,7 +174,7 @@ async fn assert_rejects_fix(case: RejectedFix) {
         &first["commit"],
         None,
         json!([
-            {"title": "an invalid input panics", "path": "change.txt", "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"}
+            {"title": "an invalid input panics", "path": "change.txt", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}
         ]),
     );
     handle(&h, &failed).await;
@@ -228,7 +228,7 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
         &lead,
         &first["commit"],
         None,
-        json!([{"title": "lock held across await", "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"}]),
+        json!([{"title": "lock held across await", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]),
     );
     let first_id = format!("{}:1", whole.agent.as_ref().unwrap());
     handle(&h, &whole).await;
@@ -241,8 +241,8 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
             "verdict": "fail", "head": second["commit"], "base": first["commit"],
             "resolved_findings": [first_id],
             "findings": [
-                {"title": "the fix releases the lock twice", "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"},
-                {"title": "no test for the lock timeout", "blocking": true, "category": "test-gap", "evidence": "a failing test", "probe": "cargo test"}
+                {"title": "the fix releases the lock twice", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}},
+                {"title": "no test for the lock timeout", "blocking": true, "category": "test-gap", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}
             ]
         }),
     );
@@ -270,7 +270,7 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
             "verdict": "fail", "head": third["commit"], "base": second["commit"],
             "resolved_findings": [defect_id],
             "findings": [
-                {"title": "no test for a poisoned lock", "blocking": true, "category": "Test-Gap", "evidence": "a failing test", "probe": "cargo test"}
+                {"title": "no test for a poisoned lock", "blocking": true, "category": "Test-Gap", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}
             ]
         }),
     );
@@ -315,7 +315,7 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
         &lead,
         &first["commit"],
         None,
-        json!([{"title": "no test for concurrent writers", "blocking": true, "category": "test-gap", "evidence": "a failing test", "probe": "cargo test"}]),
+        json!([{"title": "no test for concurrent writers", "blocking": true, "category": "test-gap", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]),
     );
     let first_id = format!("{}:1", whole.agent.as_ref().unwrap());
     handle(&h, &whole).await;
@@ -332,8 +332,8 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
         json!({
             "verdict": "fail", "head": second["commit"], "base": first["commit"],
             "findings": [
-                {"title": "deadlock when both writers retry", "blocking": true, "category": "defect", "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"},
-                {"title": "writers test still missing", "blocking": true, "category": "test-gap", "id": first_id, "evidence": "a failing test", "probe": "cargo test"}
+                {"title": "deadlock when both writers retry", "blocking": true, "category": "defect", "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}},
+                {"title": "writers test still missing", "blocking": true, "category": "test-gap", "id": first_id, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}
             ]
         }),
     );
@@ -589,7 +589,7 @@ async fn a_capping_fail_no_event_counted_is_found_by_the_sweep() {
     let mut base = Value::Null;
     for title in ["first defect", "second defect"] {
         let head = change(&workspace)["commit"].clone();
-        let blocker = json!([{"title": title, "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"}]);
+        let blocker = json!([{"title": title, "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
         let earlier = (!base.is_null()).then_some(&base);
         handle(&h, &fail(&h, &lead, &head, earlier, blocker)).await;
         base = head;
@@ -597,7 +597,7 @@ async fn a_capping_fail_no_event_counted_is_found_by_the_sweep() {
     let third = change(&workspace)["commit"].clone();
     let verdict = json!({
         "verdict": "fail", "head": third, "base": base,
-        "findings": [{"title": "third defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"}]
+        "findings": [{"title": "third defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]
     });
     let parent = lead.aether_agent.as_ref().unwrap();
     let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
@@ -834,7 +834,7 @@ async fn fail_two_rounds(h: &Harness, lead: &StageRun) -> Value {
     let mut base = Value::Null;
     for title in ["first defect", "second defect"] {
         let head = change(&workspace)["commit"].clone();
-        let blocker = json!([{"title": title, "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"}]);
+        let blocker = json!([{"title": title, "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
         let earlier = (!base.is_null()).then_some(&base);
         handle(h, &fail(h, lead, &head, earlier, blocker)).await;
         base = head;
@@ -871,7 +871,7 @@ async fn an_unrecorded_resume_reads_a_cited_reviewer_first_whatever_the_event_or
     let (h, lead) = unrecorded_resume().await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace)["commit"].clone();
-    let blocker = json!([{"title": "first defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"}]);
+    let blocker = json!([{"title": "first defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     let earlier = fail(&h, &lead, &first, None, blocker);
     let earlier_id = format!("{}:1", earlier.agent.as_ref().unwrap());
     let second = change(&workspace)["commit"].clone();
@@ -880,7 +880,7 @@ async fn an_unrecorded_resume_reads_a_cited_reviewer_first_whatever_the_event_or
         &lead,
         json!({"verdict": "fail", "head": second, "base": first,
             "resolved_findings": [earlier_id],
-            "findings": [{"title": "no test", "blocking": true, "category": "test-gap", "evidence": "a failing test", "probe": "cargo test"}]}),
+            "findings": [{"title": "no test", "blocking": true, "category": "test-gap", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]}),
     );
 
     assert!(pump::handle_fleet_event(&h.ctx, &later).await.is_err());
@@ -899,7 +899,7 @@ async fn an_unrecorded_resume_counts_a_reviewer_its_event_found_live() {
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let head = change(&workspace)["commit"].clone();
     let verdict = json!({"verdict": "fail", "head": head, "base": base,
-        "findings": [{"title": "third defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"}]});
+        "findings": [{"title": "third defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]});
     let parent = lead.aether_agent.as_ref().unwrap();
     let child = h.backend.delegate(parent, REVIEW_MODEL);
     h.backend.settle_delegated_task(&child, verdict.clone());
@@ -936,7 +936,7 @@ async fn third_fail(h: &Harness, lead: &StageRun, base: &Value, role: &str) -> A
     let head = change(&workspace)["commit"].clone();
     let verdict = json!({
         "verdict": "fail", "head": head, "base": base,
-        "findings": [{"title": "third defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"}]
+        "findings": [{"title": "third defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]
     });
     let parent = lead.aether_agent.as_ref().unwrap();
     let child = h.backend.delegate_as(parent, REVIEW_MODEL, role);
@@ -1016,7 +1016,7 @@ async fn a_sub_cap_fail_only_the_sweep_reads_still_tells_the_lead() {
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let head = change(&workspace)["commit"].clone();
-    let blocker = json!([{"title": "first defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "evidence": "a failing test", "probe": "cargo test"}]);
+    let blocker = json!([{"title": "first defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     let missed = fail(&h, &lead, &head, None, blocker);
     let id = format!("{}:1", missed.agent.unwrap());
     h.backend

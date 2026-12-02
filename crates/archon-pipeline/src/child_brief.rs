@@ -15,8 +15,8 @@ pub const REVIEWER_ORDER: &str = "As a reviewer: read the request and list the b
     requires or clearly implies, including ordering and precedence, boundaries and windows, \
     invariants that hold when an operation is rejected, interface and return shapes, and \
     formats. Write and run your own small probes of the change for each, and report every \
-    behaviour the change misses as a finding that quotes the request in `citation` (or, for a \
-    crash, data loss or security hole, gives `evidence`) and gives the probe in `probe`: `{\"command\", \"expected\", \"observed\"}`, a command your \
+    behaviour the change misses as a finding that quotes the request in `citation` and gives \
+    the probe in `probe`: `{\"command\", \"expected\", \"observed\"}`, all filled, a command your \
     parent can rerun. Only such a finding blocks: mark one you cannot reproduce, or the \
     request does not require, `\"blocking\": false`, a follow-up.";
 

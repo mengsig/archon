@@ -3118,7 +3118,7 @@ async fn a_reviewer_still_running_keeps_earlier_ones_from_anchoring() {
 /// is blocking or a follow-up.
 fn fail_on(built: &StageOutcome, blocking: bool) -> serde_json::Value {
     let mut fail = verdict_on(built, "fail");
-    fail["findings"] = serde_json::json!([{"title": "drops the tail", "blocking": blocking, "evidence": "a failing test", "probe": "cargo test"}]);
+    fail["findings"] = serde_json::json!([{"title": "drops the tail", "blocking": blocking, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     fail
 }
 
@@ -4026,7 +4026,7 @@ fn round_fail(n: usize) -> serde_json::Value {
         "severity": "high",
         "title": format!("finding {n}"),
         "failure_scenario": format!("input {n} panics"),
-        "evidence": "a failing test", "probe": "cargo test",
+        "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"},
     });
     serde_json::json!({
         "verdict": "fail",
@@ -4714,7 +4714,7 @@ async fn a_restart_in_the_middle_of_a_round_counts_it_once() {
     let (findings, reviewers) = error
         .split_once("The reviewers' results (")
         .expect("the escalation names the reviewers");
-    let finding = format!("finding 3 (evidence: a failing test) [{third}:1]");
+    let finding = format!("finding 3 (citation: the request) [{third}:1]");
     assert_eq!(
         findings.matches(&finding).count(),
         1,

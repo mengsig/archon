@@ -32,8 +32,8 @@ struct Fixed {
 async fn failed_then_fixed(h: &Harness, lead: &StageRun, workspace: &Path) -> Fixed {
     let failed_head = change(workspace)["commit"].clone();
     let findings = json!([
-        {"title": "missing null check", "blocking": true, "failure_scenario": "a null input panics", "evidence": "a failing test", "probe": "cargo test"},
-        {"title": "lock held across await", "blocking": true, "failure_scenario": "two callers deadlock", "evidence": "a failing test", "probe": "cargo test"}
+        {"title": "missing null check", "blocking": true, "failure_scenario": "a null input panics", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}},
+        {"title": "lock held across await", "blocking": true, "failure_scenario": "two callers deadlock", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}
     ]);
     let event = fail(h, lead, &failed_head, None, findings);
     handle(h, &event).await;
@@ -285,7 +285,7 @@ async fn a_chain_of_delta_reviews_settles_each_blocker_where_it_was_confirmed() 
     let fixed = failed_then_fixed(&h, &lead, &workspace).await;
     let [one, two] = fixed.ids.clone();
     let still = json!([{"id": two, "title": "lock still held", "blocking": true,
-        "failure_scenario": "two callers still deadlock", "evidence": "a failing test", "probe": "cargo test"}]);
+        "failure_scenario": "two callers still deadlock", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     let second_head = fixed.shipped["commit"].clone();
     let relisting = json!({"verdict": "fail", "base": fixed.failed_head, "head": second_head,
         "findings": still, "resolved_findings": [one]});
@@ -326,7 +326,8 @@ async fn failed_then_disputed(
 ) -> (Value, String, AetherAgentId, Value) {
     let failed_head = change(workspace)["commit"].clone();
     let findings = json!([{"title": "unknown ids should answer 404", "blocking": true,
-        "citation": "the request: \"answer 404 for an unknown id\"", "probe": "curl -i /x"}]);
+        "citation": "the request: \"answer 404 for an unknown id\"",
+        "probe": {"command": "curl -i /x", "expected": "404", "observed": "400"}}]);
     let event = fail(h, lead, &failed_head, None, findings);
     handle(h, &event).await;
     let first = event.agent.unwrap();
@@ -388,8 +389,8 @@ async fn a_disputed_blocker_the_next_reviewer_upholds_keeps_the_change_from_ship
     assert!(error.contains(&id), "{error}");
 }
 
-/// A fail whose only blocker cites nothing is malformed: it counts for no round
-/// and blocks nothing, so a whole-change pass of the same head ships.
+/// A fail whose only blocker cites nothing is recorded as a follow-up: it blocks
+/// nothing, so a whole-change pass of the same head ships.
 #[tokio::test]
 async fn an_uncited_blocker_blocks_nothing() {
     let h = Harness::new().await;

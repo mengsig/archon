@@ -1009,6 +1009,19 @@ fn own_reviewer_rules(instructions: &str) -> impl Iterator<Item = &str> {
         .filter(|line| line.starts_with(REVIEWER_RULE))
 }
 
+/// Whether contract `instructions` state the reviewer floor in their own reviewer rule, as
+/// each sized or fallback rule rendered since [`REVIEWER_EFFORT_FLOOR`] does; older ones do not.
+pub fn states_reviewer_floor(instructions: &str) -> bool {
+    let stated =
+        |line: &str| line.contains("; never below `") || line.contains(", whatever your own.");
+    let floored = own_reviewer_rules(instructions).any(stated);
+    assert!(
+        !floored || instructions.contains(REVIEWER_RULE),
+        "only a reviewer rule states the floor"
+    );
+    floored
+}
+
 /// The reviewers contract `instructions` names, as rendered here, each at
 /// its stated effort: empty when its rule leaves them to the model policy,
 /// `None` when it states no reviewer rule or one this cannot read.
@@ -1117,12 +1130,10 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 `mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
 tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
-`false`: only blocking ones fail. A blocker quotes the request, or a spec or doc line with its \
-path, in `citation`; a crash, failing test, data loss or security hole may give `evidence` \
-instead: a test name, command output or code line. Archon refuses a blocker with neither. \
-A new blocker also gives `probe`, `{\"command\", \"expected\", \"observed\"}`: a probe \
-you can rerun that shows the violation (a surviving mutant for a missing test). Archon records \
-a blocker without one as a follow-up. Tell each reviewer to list the behaviour the request \
+`false`: only blocking ones fail. A new blocker quotes the request, or a spec or doc line \
+with its path, in `citation`, and gives `probe`, `{\"command\", \"expected\", \"observed\"}` \
+all filled: a probe you can rerun that shows the violation (a surviving mutant for a missing \
+test). Archon records a new blocker lacking either as a follow-up. Tell each reviewer to list the behaviour the request \
 requires or clearly implies (ordering and precedence, boundaries, invariants of rejected \
 operations, interface shapes, formats) and to probe the change for each itself. A re-reviewer marks a missing or weak test it finds \
 anew `\"category\": \"test-gap\"`: a follow-up. List the rest as follow-ups in your summary";
@@ -1901,9 +1912,8 @@ mod tests {
                     "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
                 ),
                 "marks a missing or weak test it finds anew `\"category\": \"test-gap\"`: a follow-up",
-                "A blocker quotes the request, or a spec or doc line with its path, in `citation`",
-                "may give `evidence` instead: a test name, command output or code line",
-                "Archon refuses a blocker with neither",
+                "A new blocker quotes the request, or a spec or doc line with its path, in `citation`",
+                "Archon records a new blocker lacking either as a follow-up",
                 "if the request or spec refutes it, change no code",
                 "or gives it `\"status\": \"withdrawn\"` in `resolved_findings`",
                 "Give delta reviewers the request verbatim and each cited text",
@@ -2824,6 +2834,14 @@ mod tests {
             assert!(!rules.contains(&format!("{effort} or higher")), "{rules}");
             assert_eq!(rules.contains(least), effort > Medium, "{rules}");
         }
+        let sized = named_reviewer_rules(&[choice(Low)], None, true);
+        assert!(states_reviewer_floor(&sized), "{sized}");
+        let fallback =
+            fallback_reviewer_rules(&"codex/m".parse().unwrap(), &ModelPolicy::default());
+        assert!(states_reviewer_floor(&fallback), "{fallback}");
+        let before_the_floor =
+            format!("{REVIEWER_RULE}: codex/m at effort low. That effort is the default.\n");
+        assert!(!states_reviewer_floor(&before_the_floor));
         // Mixed defaults with the highest at the cap: one ceiling, no contradiction.
         let mixed = named_reviewer_rules(&[choice(Low), choice(High)], Some(High), true);
         assert!(

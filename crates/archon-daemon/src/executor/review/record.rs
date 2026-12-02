@@ -135,6 +135,8 @@ impl Report {
 pub(super) struct RecordedIds {
     handed_on: BTreeSet<String>,
     reported: Vec<(String, Vec<String>)>,
+    /// Those of them recorded blocking: a re-review upholds only these without a new probe.
+    blocking: BTreeSet<String>,
     fails: Vec<ReadFail>,
     created: BTreeMap<String, usize>,
 }
@@ -146,6 +148,19 @@ struct ReadFail {
     agent: String,
     head: String,
     seen: Option<usize>,
+}
+
+/// The IDs of `findings` recorded blocking.
+fn blocking_ids<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeSet<String> {
+    let ids: BTreeSet<String> = (findings.into_iter())
+        .filter(|finding| finding.blocking)
+        .map(|finding| finding.id.clone())
+        .collect();
+    assert!(
+        ids.iter().all(|id| !id.is_empty()),
+        "a recorded finding has an ID"
+    );
+    ids
 }
 
 impl RecordedIds {
@@ -188,9 +203,10 @@ impl RecordedIds {
                 prior.is_empty(),
                 "prior findings are kept with a first report"
             );
-            let handed_on = prior_findings(store, stage)?.into_iter().map(|f| f.id);
+            let handed_on = prior_findings(store, stage)?;
             return Ok(Self {
-                handed_on: handed_on.collect(),
+                blocking: blocking_ids(&handed_on),
+                handed_on: handed_on.into_iter().map(|f| f.id).collect(),
                 reported: Vec::new(),
                 fails: Vec::new(),
                 created,
@@ -209,9 +225,15 @@ impl RecordedIds {
                 Some(ReadFail { agent, head, seen })
             })
             .collect();
+        let blocking = blocking_ids(rounds.findings.values());
+        assert!(
+            blocking_ids(prior).is_subset(&blocking),
+            "a handed-on blocker stays recorded blocking"
+        );
         Ok(Self {
             handed_on: prior.iter().map(|f| f.id.clone()).collect(),
             reported,
+            blocking,
             fails,
             created,
         })
@@ -268,9 +290,13 @@ impl RecordedIds {
             failed_heads.iter().all(|head| !head.is_empty()),
             "a fail names its head"
         );
+        let blockers = (self.for_reviewer(agent).into_iter())
+            .filter(|id| self.blocking.contains(id))
+            .collect();
         PriorRounds {
             after_a_fail,
             failed_heads,
+            blockers,
         }
     }
 
@@ -631,6 +657,7 @@ mod tests {
                 .iter()
                 .map(|&(by, n)| (by.to_owned(), ids(by, n)))
                 .collect(),
+            blocking: BTreeSet::new(),
             fails: Vec::new(),
             created: created
                 .iter()
@@ -663,6 +690,32 @@ mod tests {
 
     /// A reviewer delegated after a fail was read comes after it, whatever
     /// head it reads; one created before that read is its parallel peer.
+    /// Only an earlier ID recorded blocking is one a re-review upholds without a new
+    /// probe: a follow-up's ID, re-listed blocking, must prove itself as a new blocker does.
+    #[test]
+    fn a_re_review_upholds_without_a_probe_only_ids_recorded_blocking() {
+        let mut ids = recorded(
+            &["agt_prior:1"],
+            &[("agt_first", 2)],
+            &["agt_first", "agt_second"],
+        );
+        ids.blocking = ["agt_prior:1", "agt_first:2", "agt_second:1"]
+            .map(String::from)
+            .into();
+        let rounds = ids.rounds_before("agt_second");
+        let upheld: Vec<&str> = rounds.blockers.iter().map(String::as_str).collect();
+        assert_eq!(
+            upheld,
+            ["agt_first:2", "agt_prior:1"],
+            "never its own nor a follow-up"
+        );
+        assert!(
+            ids.rounds_before("agt_first")
+                .blockers
+                .contains("agt_prior:1")
+        );
+    }
+
     #[test]
     fn the_rounds_before_a_read_are_the_fails_read_before_it_was_delegated() {
         let created = ["agt_first", "agt_peer", "agt_next"];

@@ -42,9 +42,9 @@ const REVIEWER_ROLE: &str = "reviewer";
 const SHAPE: &str = "End by calling `complete_task` with `structured` set to \
 {\"verdict\": \"pass\" or \"fail\", \"head\": \"<full commit you read>\", \"base\": \"<commit the diff starts at>\", \
 \"findings\": [...]}, each finding marked \"blocking\": true or false, and each blocking one with \
-\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) or \"evidence\" \
-(a test name, command output or code line), and \"probe\" ({\"command\", \"expected\", \"observed\"}, \
-one your parent can rerun; without it the finding is a follow-up). If your tools cannot run, the verdict \
+\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) and \"probe\" \
+({\"command\", \"expected\", \"observed\"}, all filled, one your parent can rerun; a new finding \
+lacking either is a follow-up). If your tools cannot run, the verdict \
 is \"unable\" with a \"reason\", never a fail. If you cannot call it, \
 your final message is that JSON object alone: no `complete_task` word, no YAML, nothing before or after it.";
 

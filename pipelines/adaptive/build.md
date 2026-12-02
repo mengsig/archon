@@ -62,7 +62,7 @@ read again.
    security or an invariant is at stake, or the brief asks for depth. Require the
    verdict your contract shows, on the head it read, with actionable
    findings (path, issue, impact, remedy), each blocking one with the
-   `citation` or `evidence` and the rerunnable `probe` your contract names.
+   `citation` and the rerunnable `probe` your contract names.
    Tell it to list the behaviour the request requires or clearly implies
    and to probe the change for each itself.
    Pass on your contract's bounds for reviewers and its blocking class:

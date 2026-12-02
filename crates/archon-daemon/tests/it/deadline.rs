@@ -49,7 +49,7 @@ pub(crate) async fn stop_at_deadline(h: &Harness, stage: &StageRun, wakeable: bo
 
 /// Run one item, with a deadline a day off, up to its first stage's agent
 /// stopped at its deadline and woken.
-async fn woken_at_deadline(h: &Harness) -> (StageRun, StageRun) {
+pub(crate) async fn woken_at_deadline(h: &Harness) -> (StageRun, StageRun) {
     let mut request = common::enqueue_request(
         common::REPO_NAME,
         common::PIPELINE,

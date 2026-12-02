@@ -293,3 +293,60 @@ async fn a_stage_stopped_at_an_old_deadline_keeps_its_items_deadline() {
     sweep(&h).await;
     assert_eq!(h.running().await[0].id, woken.id, "it goes on");
 }
+
+/// The ten-minute wrap-up wake an older archond granted, as it stored it, or
+/// as the sweep stores it once `lifted` to its item's deadline.
+async fn an_old_wrap_up_wake(h: &Harness, lifted: bool) -> (StageRun, Timestamp) {
+    let (_, woken) = crate::deadline::woken_at_deadline(h).await;
+    let key = format!("spawn_request:{}", woken.id);
+    let raw = h.kv(&key).await.expect("a stored spawn");
+    let spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    assert_eq!(spawn["deadline_wake"], true, "a wrap-up wake");
+    let item: Timestamp = serde_json::from_value(spawn["item_deadline"].clone()).expect("item's");
+    let ends = match lifted {
+        true => item,
+        false => archon_core::now() + chrono::Duration::minutes(9),
+    };
+    reserved_before_the_guard(h, &woken, ends, Some(item)).await;
+    (woken, item)
+}
+
+/// Aether stops it at that obsolete deadline before the lift: it is woken
+/// again to go on, the earlier timeout spending no wake of this archond's.
+#[tokio::test]
+async fn an_old_wrap_up_wake_stopped_before_the_lift_goes_on() {
+    let h = Harness::new().await;
+    let (wake, item) = an_old_wrap_up_wake(&h, false).await;
+    crate::deadline::stop_at_deadline(&h, &wake, true).await;
+
+    let settled = h.ctx.store.lock().await.stage_run(&wake.id).unwrap();
+    assert_eq!(settled.state, StageState::TimedOut, "replaced, not final");
+    let again = h.running().await.remove(0);
+    assert_eq!(again.aether_agent, wake.aether_agent, "the same agent");
+    assert_eq!(h.backend.woken().len(), 2, "woken again");
+    let told = h.backend.resumed_with(&again);
+    assert!(told.contains("no longer exists"), "{told}");
+    let held = common::stored_deadline(&h, &again).await;
+    assert_eq!(held, Some(item), "the item's deadline, not a short wake");
+}
+
+/// Lifted (as the sweep stores it), it is no last run: an infrastructure
+/// failure is retried.
+#[tokio::test]
+async fn an_old_wrap_up_wake_keeps_its_infrastructure_retries() {
+    let h = Harness::new().await;
+    let (wake, _) = an_old_wrap_up_wake(&h, true).await;
+
+    h.settle_running(|_| archon_core::run::StageOutcome::Failed {
+        error: "engine died".into(),
+        infra: true,
+    })
+    .await;
+    h.dispatch().await;
+    let settled = h.ctx.store.lock().await.stage_run(&wake.id).unwrap();
+    assert!(
+        matches!(settled.state, StageState::Failed { .. }),
+        "{settled:?}"
+    );
+    assert_eq!(h.running().await.len(), 1, "retried");
+}

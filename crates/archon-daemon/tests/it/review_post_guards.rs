@@ -296,12 +296,12 @@ requires_repo = true
 
 [pipeline.review]
 level = "standard"
-stage = "review"
+stage = "implement"
 
 [[stage]]
-id = "review"
+id = "implement"
 kind = "work"
-prompt = "review.md"
+prompt = "implement.md"
 allow_delegation = true
 timeout_minutes = 30
 

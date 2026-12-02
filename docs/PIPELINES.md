@@ -1030,7 +1030,8 @@ attempt reported. It is a digest of at most 1,200 characters per stage and
 4,000 in all, nearest stages first when that runs out. A stage your prompt
 already shows through `{{previous.<id>.summary}}` is not repeated there.
 A team stage with `roles_from` gets none: its workers see their own task
-only, so the plan's and their peers' reports stay out, and so does a
+and the item's request, never another task, so the plan's and their peers'
+reports stay out, and so does a
 proposal's direction, which the planner carries into the tasks. Workers
 that are sent back see the integrator's retry feedback. A failure without
 structured slots supplies feedback through the legacy `REDISPATCH:` header.
@@ -1579,9 +1580,10 @@ are coupled, `direct` or `adaptive` costs less.
 2. `build` (team, `roles_from = "plan"`, tier `fast`) runs one worker per
    task, each in its own worktree and branch forked from the run branch. A worker's prompt holds its own task, the paths it owns, the
    interfaces it provides and consumes, every interface of the plan and
-   its acceptance commands, never another task's objective. After them
-   comes the item's whole request, marked as reference: the worker builds
-   only its task and follows a rule of the request that touches its part.
+   its acceptance commands, never another task's objective. Just before
+   that role section comes the item's whole request, marked as reference:
+   the worker builds only its task and follows a rule of the request that
+   touches its part.
    Archon sends each worker the team roster so that peers can settle an
    interface question with Aether's `send_message`, and a worker that sees
    a requirement of the request a peer's part must meet tells that peer

@@ -2388,8 +2388,9 @@ mod tests {
             "Send work that names concurrency, locking, security or a migration here, never to \
              `direct`.",
             "Never bundle unrelated changes into it.",
-            "`swarm`: 3 or more independent parts in disjoint files, built at once by cheap \
-             workers; only it splits a change.",
+            "`swarm`: only a large request of independent parts in disjoint files,",
+            "only it splits a change.",
+            "Never for a small, ordinary or multi-module one.",
             "only where they clearly fit",
         ];
         let at: Vec<usize> = choice.iter().map(|s| prompt.find(s).unwrap()).collect();
@@ -2797,7 +2798,7 @@ mod tests {
     /// polling GitHub from a schedule, 64 B for the review-cap exception,
     /// 104 B for the retry-or-report rule, 192 B for chaining items that edit
     /// the same files and refreshing one, and 128 B for stale questions.
-    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128;
+    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128 + 128;
 
     #[test]
     fn builtin_prompt_stays_within_its_budget() {

@@ -429,3 +429,33 @@ async fn an_unprobed_blocker_is_recorded_as_a_follow_up() {
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }
+
+/// A lead issued its contract before blockers needed a probe keeps that rule (A10):
+/// its reviewer's cited blocker without a probe still fails the head, which never ships.
+#[tokio::test]
+async fn a_lead_issued_the_rule_before_probes_keeps_its_unprobed_blocker() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let key = format!("spawn_request:{}", lead.id);
+    {
+        let store = h.ctx.store.lock().await;
+        let mut saved: Value = serde_json::from_str(&store.kv_get(&key).unwrap().unwrap()).unwrap();
+        let issued = saved["request"]["instructions"].as_str().unwrap().replace(
+            archon_pipeline::contract::PROBE_RULE,
+            "Archon refuses a blocker with neither.",
+        );
+        saved["request"]["instructions"] = json!(issued);
+        store.kv_set(&key, &saved.to_string()).unwrap();
+    }
+    let workspace = h.run(&item.id).await.workspace;
+    let shipped = change(&workspace);
+    let cited = json!([{"title": "should answer 404", "blocking": true,
+        "citation": "the request: \"answer 404 for an unknown id\"", "evidence": "test_404 failed"}]);
+    let event = fail(&h, &lead, &shipped["commit"], None, cited);
+    handle(&h, &event).await;
+    let reviewer = event.agent.unwrap();
+    lead_completes(&h, &shipped, &[&reviewer]).await;
+    let state = h.state(&item.id).await;
+    assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}

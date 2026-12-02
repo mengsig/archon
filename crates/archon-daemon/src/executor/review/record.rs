@@ -7,6 +7,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageRun, Verdict as StageVerdict, summary_json};
+use archon_pipeline::contract;
 use archon_pipeline::review::{PriorRounds, ReviewFinding, Verdict};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
@@ -137,6 +138,8 @@ pub(super) struct RecordedIds {
     reported: Vec<(String, Vec<String>)>,
     /// Those of them recorded blocking: a re-review upholds only these without a new probe.
     blocking: BTreeSet<String>,
+    /// The stage's lead was issued its contract before blockers needed a probe.
+    issued_before_probes: bool,
     fails: Vec<ReadFail>,
     created: BTreeMap<String, usize>,
 }
@@ -148,6 +151,16 @@ struct ReadFail {
     agent: String,
     head: String,
     seen: Option<usize>,
+}
+
+/// Whether `stage`'s lead holds a contract issued before blockers needed a probe; a
+/// stage with no stored spawn holds the rules rendered now.
+fn issued_before_probes(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
+    let spawn = crate::executor::issuing_spawn(store, &stage.id)?;
+    let instructions = spawn
+        .as_ref()
+        .map(|spawn| spawn.request.instructions.as_str());
+    Ok(instructions.is_some_and(contract::issued_before_probes))
 }
 
 /// The IDs of `findings` recorded blocking.
@@ -195,6 +208,7 @@ impl RecordedIds {
         );
         // Places among the lead's own children, the places a report's `seen` counts.
         let children = lead.map(|lead| super::own_children(lead, beneath));
+        let issued_before_probes = issued_before_probes(store, stage)?;
         let created = (children.unwrap_or_default().iter().enumerate())
             .map(|(at, agent)| (agent.to_string(), at))
             .collect();
@@ -210,6 +224,7 @@ impl RecordedIds {
                 reported: Vec::new(),
                 fails: Vec::new(),
                 created,
+                issued_before_probes,
             });
         }
         let rounds = Rounds::new(stage, reports, prior.to_vec(), 1);
@@ -236,6 +251,7 @@ impl RecordedIds {
             blocking,
             fails,
             created,
+            issued_before_probes,
         })
     }
 
@@ -297,6 +313,7 @@ impl RecordedIds {
             after_a_fail,
             failed_heads,
             blockers,
+            issued_before_probes: self.issued_before_probes,
         }
     }
 
@@ -658,6 +675,7 @@ mod tests {
                 .map(|&(by, n)| (by.to_owned(), ids(by, n)))
                 .collect(),
             blocking: BTreeSet::new(),
+            issued_before_probes: false,
             fails: Vec::new(),
             created: created
                 .iter()

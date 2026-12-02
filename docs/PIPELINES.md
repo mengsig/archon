@@ -1519,11 +1519,13 @@ fixes the change itself, in one context:
   fail whose blockers are all new, none a test gap and
   none with a `failure_scenario` (the input and the wrong result or
   crash) is refused and counts for no round; one blocker that stands
-  keeps the whole fail. In every round a blocking finding cites what it
-  rests on: `citation`, a verbatim quote of the request or a spec or doc
-  line with its path, or for a crash, failing test, data loss or security
-  hole `evidence`, a test name, command output or code line. A fail with an
-  uncited blocker is refused as malformed and counts for no round. The lead
+  keeps the whole fail. A new blocking finding quotes the request or a spec
+  or doc line with its path in `citation` and gives a full `probe`; one
+  lacking either is recorded as a follow-up before any other check, and a
+  finding too malformed to describe is refused and counts for no round. A
+  lead issued a contract from before probes keeps its rule: a blocker cites
+  or gives `evidence` (a test name, command output or code line), and one
+  with neither is refused as malformed. The lead
   rereads the cited text before fixing; a finding the request or spec
   refutes it disputes, quoting that text, instead of changing code, and the
   next reviewer upholds it with a citation or withdraws it with

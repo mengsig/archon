@@ -6,7 +6,7 @@ use archon_core::model_tier::ModelCatalog;
 use archon_core::ports::{AgentUpdate, Descendant};
 use archon_core::quota::QuotaView;
 use archon_core::run::StageRun;
-use archon_pipeline::contract::provider_reports_cost;
+use archon_pipeline::contract::{self, provider_reports_cost};
 
 use super::{Replacement, Wait, bounded, save_wait};
 use crate::context::DaemonContext;
@@ -205,8 +205,14 @@ fn named_choices(spawn: &StoredSpawn, reviewer: &Descendant) -> Vec<ModelChoice>
     };
     if let Some(mut choices) = spawn.named_reviewers() {
         let floor = spawn.issued_effort_contract() == Some(EffortContract::Floor);
+        // A contract stating a named effort above medium as its reviewer's least keeps it.
+        let least = spawn
+            .request
+            .instructions
+            .contains(contract::NAMED_EFFORT_LEAST);
         for choice in &mut choices {
-            choice.effort = if floor {
+            let kept = floor || (least && choice.effort > contract::REVIEWER_EFFORT_FLOOR);
+            choice.effort = if kept {
                 effort.max(choice.effort)
             } else {
                 effort

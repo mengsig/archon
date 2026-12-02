@@ -829,8 +829,13 @@ pub(crate) fn named_effort_least(highest: Effort) -> &'static str {
     if highest <= REVIEWER_EFFORT_FLOOR {
         return "";
     }
-    " An effort above `medium` named here is that reviewer's least: the rubric only raises it."
+    NAMED_EFFORT_LEAST
 }
+
+/// What [`named_effort_least`] states: a contract issued with it holds a named effort above
+/// `medium` as that reviewer's least, wherever the reviewer is replaced.
+pub const NAMED_EFFORT_LEAST: &str =
+    " An effort above `medium` named here is that reviewer's least: the rubric only raises it.";
 
 /// The plan's reviewers with each effort a floor, never a ceiling, as the
 /// watchdog enforces unless `[models] effort_sizing` is on.
@@ -1009,17 +1014,19 @@ fn own_reviewer_rules(instructions: &str) -> impl Iterator<Item = &str> {
         .filter(|line| line.starts_with(REVIEWER_RULE))
 }
 
-/// Whether contract `instructions` state the reviewer floor in their own reviewer rule, as
-/// each sized or fallback rule rendered since [`REVIEWER_EFFORT_FLOOR`] does; older ones do not.
-pub fn states_reviewer_floor(instructions: &str) -> bool {
-    let stated =
-        |line: &str| line.contains("; never below `") || line.contains(", whatever your own.");
-    let floored = own_reviewer_rules(instructions).any(stated);
-    assert!(
-        !floored || instructions.contains(REVIEWER_RULE),
-        "only a reviewer rule states the floor"
-    );
-    floored
+/// The sentence of every contract issued since blockers need a probe.
+pub const PROBE_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
+
+/// The sentence a contract issued before [`PROBE_RULE`] stated in its review section.
+const CITATION_RULE: &str = "Archon refuses a blocker with neither.";
+
+/// Whether contract `instructions` were issued with a review section from before
+/// [`PROBE_RULE`]: their lead keeps that rule, so no blocker is demoted for want of a probe (A10).
+pub fn issued_before_probes(instructions: &str) -> bool {
+    let before = instructions.contains(CITATION_RULE);
+    let since = instructions.contains(PROBE_RULE);
+    assert!(!(before && since), "a contract states one blocker rule");
+    before
 }
 
 /// The reviewers contract `instructions` names, as rendered here, each at
@@ -1920,6 +1927,8 @@ mod tests {
             ] {
                 assert!(text.contains(said), "missing {said:?} in {text}");
             }
+            assert!(text.contains(PROBE_RULE) && !issued_before_probes(&text));
+            assert!(issued_before_probes(&format!("x. {CITATION_RULE} y")));
             assert!(!text.contains("one new whole-change read at the new head"));
         }
         let delegation = delegation_rules(WorkspaceMode::Worktree, "a/one", 1, None, false);
@@ -2834,14 +2843,6 @@ mod tests {
             assert!(!rules.contains(&format!("{effort} or higher")), "{rules}");
             assert_eq!(rules.contains(least), effort > Medium, "{rules}");
         }
-        let sized = named_reviewer_rules(&[choice(Low)], None, true);
-        assert!(states_reviewer_floor(&sized), "{sized}");
-        let fallback =
-            fallback_reviewer_rules(&"codex/m".parse().unwrap(), &ModelPolicy::default());
-        assert!(states_reviewer_floor(&fallback), "{fallback}");
-        let before_the_floor =
-            format!("{REVIEWER_RULE}: codex/m at effort low. That effort is the default.\n");
-        assert!(!states_reviewer_floor(&before_the_floor));
         // Mixed defaults with the highest at the cap: one ceiling, no contradiction.
         let mixed = named_reviewer_rules(&[choice(Low), choice(High)], Some(High), true);
         assert!(

@@ -2875,15 +2875,19 @@ answers that fail's IDs, a fail whose
 blockers are all new, none a test gap, and none states a `failure_scenario`
 (the input and the wrong result or crash) is refused as no verdict and
 counts for no round. A later round thus fails only on an open finding or a
-concrete new failure. In any round, a blocking finding, an earlier ID listed
-again included, gives `citation` (a short verbatim quote of the request, or a
-spec or doc line with its path) or, for a defect that needs no spec (a crash,
-failing test, data loss or security hole), `evidence` (a test name, command
-output or code line). A fail listing a blocker with neither is refused as
-malformed, at the reviewer's `submit_verdict` and at the gate, and counts for
-no round, so a reviewer's own opinion of the expected behaviour never starts
-a fix (`uncited_blocker` in `review.rs`). A finding's recorded description
-ends with what it cites (`(citation: …)` or `(evidence: …)`), so every list
+concrete new failure. In any round, a new blocking finding gives `citation`
+(a short verbatim quote of the request, or a spec or doc line with its path)
+and `probe` (`{"command", "expected", "observed"}`, all filled). Before any
+other check, at the reviewer's `submit_verdict` and at the gate, one lacking
+either is marked `"blocking": false`, a follow-up, never a refused record
+(`is_unproven_blocker` in `review.rs`), so a reviewer's own opinion of the
+expected behaviour never starts a fix. An ID recorded blocking that a
+re-review lists again needs no new probe, but still `citation` or `evidence`.
+A lead whose contract was issued before probes (`issued_before_probes`) keeps
+its rule: a blocker gives `citation` or `evidence`, and one with neither is
+refused as malformed and counts for no round (`uncited_blocker`). A finding's
+recorded description ends with what it cites and its probe (`(citation: …;
+probe: …)` or `(evidence: …)`), so every list
 of open findings Archon hands a lead, live, resumed or for a capped
 confirmation, carries the cited text. Each report keeps `seen`, how many children the lead
 had when its task settled by Aether's event order (`created_before_settled`),

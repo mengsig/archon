@@ -20,8 +20,9 @@
   either as a non-blocking follow-up before any other check, never as a
   refused record, so a `fail` whose blockers all lack one passes with them as
   follow-ups. Only an earlier finding recorded blocking that a re-review upholds
-  needs no new probe. The watchdog cancels a reviewer below the effort its
-  contract gives it.
+  needs no new probe. A lead issued its contract before this change keeps the
+  rule it was issued. A recorded finding's description carries its probe, so
+  every handoff can rerun it.
 - The orchestrator prompt reserves `swarm` for large requests whose independent
   parts are specified by interfaces (a frontend and a backend), never for small,
   ordinary or multi-module changes, which one lead builds with full context, so

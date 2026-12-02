@@ -20,7 +20,6 @@ use archon_core::model::{Effort, EffortContract, ModelChoice, ModelRef};
 use archon_core::notify::NotificationKind;
 use archon_core::policy::ModelPolicy;
 use archon_core::protocol::RepoRef;
-use archon_pipeline::contract::{self, floored_reviewer_effort};
 use archon_queue::Store;
 use serde_json::Value;
 
@@ -287,12 +286,7 @@ async fn violation(
     let policy = item_policy(ctx, item, aliases).await?;
     let lead = contract_reviewers::lead_spawn(ctx, parent).await?;
     // The reviewers the lead's contract named, never the plan's now (A10).
-    let instructions = lead
-        .as_ref()
-        .map_or("", |spawn| spawn.request.instructions.as_str());
-    let floored = contract::states_reviewer_floor(instructions);
     let named = lead.as_ref().and_then(StoredSpawn::named_reviewers);
-    let named = named.map(|named| at_stated_efforts(named, instructions));
     let Some(named) = named.map(|named| canonical_reviewers(named, aliases)) else {
         if let Some(refusal) = policy_violation(ctx, agent, model, &policy).await? {
             return Ok(Some(refusal));
@@ -300,10 +294,6 @@ async fn violation(
         let Some(held) = held_by_aether(ctx, agent).await? else {
             return Ok(None);
         };
-        let floor = floored.then_some(policy.max_effort);
-        if let Some(refusal) = floor.and_then(|cap| below_reviewer_floor(&held, cap)) {
-            return Ok(Some(refusal));
-        }
         if let Some(refusal) =
             contract_reviewers::violation(ctx, parent, (model, aliases), &held).await?
         {
@@ -329,7 +319,7 @@ async fn violation(
     };
     // The rule the lead was issued, never the one in force now (A10).
     let issued = lead.as_ref().and_then(StoredSpawn::issued_effort_contract);
-    if let Some(refusal) = reviewer_refusal(&named, model, &held, (issued, floored)) {
+    if let Some(refusal) = reviewer_refusal(&named, model, &held, issued) {
         return Ok(Some(refusal));
     }
     if let Some(refusal) = contract_reviewers::round_violation(ctx, parent, agent, &held).await? {
@@ -372,33 +362,16 @@ async fn policy_violation(
     Ok(policy_refusal(policy, model, &held).map(|refusal| refusal.to_string()))
 }
 
-/// `named` with each effort raised to the one the lead's contract `instructions` state
-/// for it, rendered from the same plan in order: a contract since the reviewer floor
-/// states each floored, one before it the plan's own (A10).
-fn at_stated_efforts(mut named: Vec<ModelChoice>, instructions: &str) -> Vec<ModelChoice> {
-    let Some(stated) = contract::stated_reviewers(instructions) else {
-        return named;
-    };
-    if stated.len() != named.len() {
-        return named;
-    }
-    for (choice, said) in named.iter_mut().zip(&stated) {
-        choice.effort = choice.effort.max(said.effort);
-    }
-    assert_eq!(named.len(), stated.len(), "each reviewer keeps its place");
-    named
-}
-
 /// Why a reviewer child breaks the plan's reviewers under the effort rule
 /// its lead was `issued`: under floors it runs on no model the plan names,
-/// or below that model's effort. Under the rubric, or a rule nothing recorded,
-/// the model is held, and a readable effort to its model's least only where the
-/// contract states the reviewer floor (`floored`). Any other role is not held.
+/// or below that model's effort. Under the rubric, or a rule nothing
+/// recorded, only the model is held; the lead sizes the effort, the model
+/// policy's `max_effort` alone bounding it. Any other role is not held.
 fn reviewer_refusal(
     named: &[ModelChoice],
     model: &ModelRef,
     held: &Value,
-    (issued, floored): (Option<EffortContract>, bool),
+    issued: Option<EffortContract>,
 ) -> Option<String> {
     let role = held.get("role").and_then(Value::as_str).unwrap_or_default();
     if !role.eq_ignore_ascii_case("reviewer") {
@@ -407,54 +380,18 @@ fn reviewer_refusal(
     if issued == Some(EffortContract::Floor) {
         return floored_reviewer_refusal(named, model, held);
     }
-    if !named.iter().any(|c| c.model == *model) {
-        let listed: Vec<String> = named
-            .iter()
-            .map(|c| format!("{} (default effort {})", c.model, c.effort))
-            .collect();
-        return Some(format!(
-            "reviewer on {model} breaks the item's reviewer plan; reviewers run on: {}; \
-             delegate it again on one of them",
-            listed.join(", ")
-        ));
-    }
-    let (true, ChildEffort::Known(effort)) = (floored, child_effort(held)) else {
-        return None;
-    };
-    let on_model = named.iter().filter(|c| c.model == *model);
-    let least = on_model
-        .map(|c| c.effort)
-        .min()
-        .expect("the model is on the plan");
-    (effort < least).then(|| {
-        format!(
-            "reviewer on {model} at effort {effort} is below {least}, the least its contract \
-             gives it; delegate it again at {least} or higher"
-        )
-    })
-}
-
-/// Why a reviewer child runs below the least effort every reviewer runs at:
-/// `medium`, or the policy's `cap` below it. One whose effort is unread is not held.
-fn below_reviewer_floor(held: &Value, cap: Option<Effort>) -> Option<String> {
-    let role = held.get("role").and_then(Value::as_str).unwrap_or_default();
-    if !role.eq_ignore_ascii_case("reviewer") {
+    if named.iter().any(|c| c.model == *model) {
         return None;
     }
-    let ChildEffort::Known(effort) = child_effort(held) else {
-        return None;
-    };
-    let floor = floored_reviewer_effort(Effort::Low, cap);
-    assert!(
-        cap.is_none_or(|cap| floor <= cap),
-        "the floor is within the cap"
-    );
-    (effort < floor).then(|| {
-        format!(
-            "reviewer at effort {effort} is below {floor}, the least any reviewer runs at; \
-             delegate it again at {floor} or higher"
-        )
-    })
+    let listed: Vec<String> = named
+        .iter()
+        .map(|c| format!("{} (default effort {})", c.model, c.effort))
+        .collect();
+    Some(format!(
+        "reviewer on {model} breaks the item's reviewer plan; reviewers run on: {}; \
+         delegate it again on one of them",
+        listed.join(", ")
+    ))
 }
 
 /// 1.4.12's rule: a reviewer runs on a planned model at that model's effort or
@@ -864,7 +801,7 @@ mod reviewer_tests {
         }];
         let reviewer = |effort| json!({"role": "reviewer", "config": {"effort": effort}});
         let refusal = |model: &ModelRef, held: &Value| {
-            reviewer_refusal(&named, model, held, (Some(EffortContract::Floor), true))
+            reviewer_refusal(&named, model, held, Some(EffortContract::Floor))
         };
         assert!(refusal(&model, &reviewer("medium")).is_none());
         assert!(refusal(&model, &reviewer("high")).is_none());
@@ -895,83 +832,17 @@ mod reviewer_tests {
             Some(EffortContract::Floor),
             Some(EffortContract::Rubric),
         ] {
-            let refusal =
-                reviewer_refusal(&[], &model, &reviewer, (issued, true)).expect("no plan");
+            let refusal = reviewer_refusal(&[], &model, &reviewer, issued).expect("no plan");
             assert!(
                 refusal.contains("breaks the item's reviewer plan"),
                 "{refusal}"
             );
         }
-        assert!(reviewer_refusal(&[], &model, &json!({"role": "worker"}), (None, true)).is_none());
+        assert!(reviewer_refusal(&[], &model, &json!({"role": "worker"}), None).is_none());
     }
 
-    /// A contract since the reviewer floor states a `low` plan's reviewer at `medium`, so it
-    /// is held there under either rule; a contract before it holds the plan's own (A10).
-    #[test]
-    fn a_low_planned_reviewer_is_held_to_the_effort_its_contract_states() {
-        let model: ModelRef = "claude-code/claude-haiku-5-5".parse().unwrap();
-        let plan = vec![ModelChoice {
-            model: model.clone(),
-            effort: Effort::Low,
-            tier: None,
-        }];
-        let stated = |effort: &str, rule: &str| {
-            format!(
-                "- Delegate every reviewer with role `reviewer`, each on one of these models, taken in turn: {model} at effort {effort}. {rule}\n"
-            )
-        };
-        let sized = stated(
-            "medium",
-            "That effort is the default; never below `medium`, even for a trivial diff.",
-        );
-        let named = at_stated_efforts(plan.clone(), &sized);
-        assert_eq!(
-            named[0].effort,
-            Effort::Medium,
-            "raised to the stated least"
-        );
-        let reviewer = |effort| json!({"role": "reviewer", "config": {"effort": effort}});
-        for issued in [
-            Some(EffortContract::Floor),
-            Some(EffortContract::Rubric),
-            None,
-        ] {
-            let refusal = |held: &Value| reviewer_refusal(&named, &model, held, (issued, true));
-            let below = refusal(&reviewer("low")).expect("below the floor");
-            assert!(below.contains("at effort low is below"), "{below}");
-            assert!(refusal(&reviewer("medium")).is_none());
-        }
-        let old = stated(
-            "low",
-            "That effort is the default, for a diff the rubric leaves open.",
-        );
-        assert!(!contract::states_reviewer_floor(&old));
-        let named = at_stated_efforts(plan, &old);
-        let issued = (Some(EffortContract::Rubric), false);
-        let low = reviewer_refusal(&named, &model, &reviewer("low"), issued);
-        assert!(
-            low.is_none(),
-            "a contract before the floor lets its low reviewer run"
-        );
-    }
-
-    /// With no reviewer plan, every reviewer still runs at `medium` or higher.
-    #[test]
-    fn an_unplanned_reviewer_is_held_to_the_floor() {
-        let held = |role, effort| json!({"role": role, "config": {"effort": effort}});
-        let below = below_reviewer_floor(&held("reviewer", "low"), None).expect("below");
-        assert!(
-            below.contains("below medium, the least any reviewer runs at"),
-            "{below}"
-        );
-        assert!(below_reviewer_floor(&held("reviewer", "medium"), None).is_none());
-        assert!(below_reviewer_floor(&held("reviewer", "low"), Some(Effort::Low)).is_none());
-        assert!(below_reviewer_floor(&held("worker", "low"), None).is_none());
-        assert!(below_reviewer_floor(&json!({"role": "reviewer"}), None).is_none());
-    }
-
-    /// `[models] effort_sizing` lets the lead size a reviewer's effort above the
-    /// least its contract gives it: its model is held to the plan.
+    /// `[models] effort_sizing` lets the lead size a reviewer's effort: only
+    /// its model is held to the plan.
     #[test]
     fn sized_reviewers_are_held_to_their_model_at_any_effort() {
         let model: ModelRef = "claude-code/claude-haiku-5-5".parse().unwrap();
@@ -983,19 +854,14 @@ mod reviewer_tests {
         let reviewer = |effort| json!({"role": "reviewer", "config": {"effort": effort}});
         // A lead issued no recorded rule is held to no stricter one than the rubric.
         for issued in [Some(EffortContract::Rubric), None] {
-            let refusal = |model: &ModelRef, held: &Value| {
-                reviewer_refusal(&named, model, held, (issued, true))
-            };
-            for effort in ["medium", "high", "x_high", "max"] {
+            let refusal =
+                |model: &ModelRef, held: &Value| reviewer_refusal(&named, model, held, issued);
+            for effort in ["low", "medium", "high", "x_high", "max"] {
                 assert!(
                     refusal(&model, &reviewer(effort)).is_none(),
                     "a {effort} reviewer on the plan's model runs under {issued:?}"
                 );
             }
-            assert!(
-                refusal(&model, &reviewer("low")).is_some(),
-                "below the floor"
-            );
             assert!(refusal(&model, &json!({"role":"reviewer"})).is_none());
             let other = "codex/gpt-6-luna".parse().unwrap();
             let off_plan = refusal(&other, &reviewer("high")).expect("off the plan");

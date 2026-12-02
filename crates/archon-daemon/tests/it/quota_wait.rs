@@ -171,10 +171,15 @@ async fn due_review_with_an_alternate(h: &Harness) -> (StageRun, AetherAgentId) 
 }
 
 async fn due_review(h: &Harness, alternates: &[&str]) -> (StageRun, AetherAgentId) {
+    let at_medium: Vec<(&str, Effort)> = alternates.iter().map(|m| (*m, Effort::Medium)).collect();
+    due_review_at(h, &at_medium).await
+}
+
+async fn due_review_at(h: &Harness, alternates: &[(&str, Effort)]) -> (StageRun, AetherAgentId) {
     let lead = common::choice("codex/small", Effort::Medium);
-    let reviewers = std::iter::once(common::REVIEW_MODEL)
+    let reviewers = std::iter::once((common::REVIEW_MODEL, Effort::Medium))
         .chain(alternates.iter().copied())
-        .map(|model| common::choice(model, Effort::Medium))
+        .map(|(model, effort)| common::choice(model, effort))
         .collect();
     let plan = ModelPlan(
         [
@@ -269,6 +274,21 @@ async fn a_replacement_completes_the_same_task_and_passes_the_gate() {
             .unwrap()
             .is_some()
     );
+}
+
+/// An alternate the plan names above `medium` keeps that effort as its least when it
+/// replaces a `medium` reviewer: the contract states it so under effort sizing.
+#[tokio::test]
+async fn a_replacement_keeps_the_alternates_higher_named_effort() {
+    let h = Harness::new().await;
+    let (stage, reviewer) = due_review_at(&h, &[(ALTERNATE_MODEL, Effort::High)]).await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    sweep(&h).await;
+    sweep(&h).await;
+    let after = h.backend.descendants(lead).await.unwrap();
+    assert_eq!(after[0].agent, reviewer);
+    assert_eq!(after[0].model.to_string(), ALTERNATE_MODEL);
+    assert_eq!(after[0].effort, Some(Effort::High), "{:?}", after[0]);
 }
 
 #[tokio::test]

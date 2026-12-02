@@ -195,6 +195,14 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         .remove("blocking");
     let unclassified = refusal(submit(verdict.clone()).await.unwrap());
     assert_eq!(unclassified, why);
+    // Without its probe the blocker is a follow-up, so the live check accepts the pass.
+    let mut unproven = verdict.clone();
+    unproven["findings"][0]["blocking"] = json!(true);
+    unproven["findings"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("probe");
+    assert!(matches!(submit(unproven).await.unwrap(), Ok(Reply::Ok)));
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(
         submit(verdict.clone()).await.unwrap(),

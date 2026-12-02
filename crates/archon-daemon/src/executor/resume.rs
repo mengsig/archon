@@ -775,8 +775,10 @@ pub(super) fn wakes(store: &Store, slot: &[&StageRun]) -> Result<(bool, usize), 
             Err(ArchonError::NotFound(_)) => continue,
             Err(error) => return Err(error),
         };
-        // A wake after a failed engine login is not the slot's one infrastructure wake.
-        let woken = spawn.woken && !spawn.login_wake;
+        // A wake after a failed engine login or a timeout is not the slot's one
+        // infrastructure wake; an older archond marked a timeout's as a deadline wake.
+        let after_timeout = spawn.timeout_wake || spawn.deadline_wake;
+        let woken = spawn.woken && !spawn.login_wake && !after_timeout;
         tried |= woken;
         took += usize::from(woken && spawn.resume.is_some());
     }

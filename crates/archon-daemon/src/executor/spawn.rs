@@ -99,6 +99,10 @@ pub(crate) struct StoredSpawn {
     /// short one of its own: refused, the stage times out, with no fresh agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deadline_wake: bool,
+    /// The wake replaces a timeout, at a stage deadline old or new, so it is
+    /// not the slot's one infrastructure wake.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timeout_wake: bool,
     /// The agent was told its stage deadline nears; it is told once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deadline_warned: bool,
@@ -297,6 +301,8 @@ pub(super) struct Retry {
     pub engine_login: bool,
     /// It resumes a live lead that ended early (`StoredSpawn::premature_resume`).
     pub premature: bool,
+    /// It replaces a timeout (`StoredSpawn::timeout_wake`).
+    pub timeout: bool,
 }
 
 /// Move the deadline in stage run `id`'s stored request to `until`, as
@@ -1177,6 +1183,7 @@ fn reserve_one(
         login_wake: false,
         not_before: None,
         deadline_wake: false,
+        timeout_wake: false,
         deadline_warned: false,
         premature_resume: false,
         outlives_task: plan.outlives_task,
@@ -1222,15 +1229,9 @@ fn bind_takeover(
         !retry_login || not_before.is_none(),
         "a login retry waits on its engine, not a clock"
     );
-    if let Some(extension) = extension {
-        assert!(not_before.is_none(), "a deadline wake waits for nothing");
-        assert!(
-            extension > chrono::Duration::zero(),
-            "an extension lies ahead"
-        );
-        spawn.request.deadline = Some(deadline::bounded(now + extension, spawn.item_deadline));
-    }
+    extend(spawn, extension, not_before, now);
     let premature = retry.as_ref().is_some_and(|r| r.premature);
+    let timeout = retry.as_ref().is_some_and(|r| r.timeout);
     let wake = retry.and_then(|r| r.wake);
     assert!(!premature || wake.is_some(), "a warm resume keeps its lead");
     // A lead that ended early is live and parked: it is told to go on, not woken.
@@ -1256,7 +1257,27 @@ fn bind_takeover(
     spawn.login_wake = retry_login;
     spawn.not_before = not_before;
     spawn.deadline_wake = extension.is_some();
+    spawn.timeout_wake = timeout && woken;
     Ok(())
+}
+
+/// Give a deadline wake's `spawn` its own deadline, `extension` from `now`,
+/// never past its item's; any other spawn keeps its own.
+fn extend(
+    spawn: &mut StoredSpawn,
+    extension: Option<chrono::Duration>,
+    not_before: Option<Timestamp>,
+    now: Timestamp,
+) {
+    let Some(extension) = extension else {
+        return;
+    };
+    assert!(not_before.is_none(), "a deadline wake waits for nothing");
+    assert!(
+        extension > chrono::Duration::zero(),
+        "an extension lies ahead"
+    );
+    spawn.request.deadline = Some(deadline::bounded(now + extension, spawn.item_deadline));
 }
 
 fn record_reserved_stage(

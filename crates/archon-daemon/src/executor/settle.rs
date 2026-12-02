@@ -1086,6 +1086,7 @@ async fn respawn(
         extension,
         engine_login: kind == RetryKind::EngineLogin,
         premature,
+        timeout: kind == RetryKind::Timeout,
     };
     let replaced = replace(ctx, table, run, all, &failed, reserved, refusal).await?;
     let Some((replacement, woken)) = replaced else {
@@ -1238,14 +1239,19 @@ async fn slot_retry(
         !obsolete || kind == RetryKind::Timeout,
         "only a stage deadline is obsolete"
     );
-    let earlier = slot
+    let earlier: Vec<&StageRun> = slot
         .iter()
-        .filter(|s| s.id != failed.id && !create_model_refusal(s));
-    let replaced = earlier
+        .copied()
+        .filter(|s| s.id != failed.id && !create_model_refusal(s))
         .filter(|s| RetryKind::of_replaced(s, planner) == kind)
-        .count();
+        .collect();
+    let replaced = earlier.len();
     if kind == RetryKind::Timeout {
-        let replaced = if obsolete { 0 } else { replaced };
+        // An obsolete stage deadline counts none: every earlier run ran to one too.
+        let replaced = match obsolete {
+            true => 0,
+            false => guarded_timeouts(&*ctx.store.lock().await, &earlier)?,
+        };
         let wake = (replaced < kind.limit(ctx)).then(|| resume::wake_at_deadline(failed));
         return Ok((1 + replaced, wake.flatten()));
     }
@@ -1272,6 +1278,26 @@ async fn slot_retry(
         false => resume::wake_for(failed, error),
     };
     Ok((retry, wake))
+}
+
+/// How many of the `timed_out` runs ran to a deadline this archond set: one
+/// an older archond reserved timed out at a stage deadline that no longer
+/// exists, so it spends no timeout retry. A pruned spawn counts as this one's.
+fn guarded_timeouts(
+    store: &archon_queue::Store,
+    timed_out: &[&StageRun],
+) -> Result<usize, ArchonError> {
+    let mut guarded = 0;
+    for stage in timed_out {
+        assert_eq!(stage.state, StageState::TimedOut, "only timeouts count");
+        guarded += match spawn::load_spawn(store, &stage.id) {
+            Ok(stored) => usize::from(stored.hang_guarded),
+            Err(ArchonError::NotFound(_)) => 1,
+            Err(error) => return Err(error),
+        };
+    }
+    assert!(guarded <= timed_out.len(), "a subset of the timeouts");
+    Ok(guarded)
 }
 
 /// Whether a watched path has less free than a disk-full hold waits for,
@@ -1584,6 +1610,7 @@ async fn replace_model_slot(
         extension: None,
         engine_login: false,
         premature: false,
+        timeout: false,
     };
     match replace(ctx, table, run, all, &failed, retry, None).await {
         Ok(Some((id, _))) => Ok(FollowUp {

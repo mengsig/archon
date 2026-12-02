@@ -263,11 +263,10 @@ async fn an_agent_stopped_at_an_old_stage_deadline_is_woken_to_go_on() {
     assert_eq!(common::stored_deadline(&h, &woken).await, None, "no limit");
 }
 
-/// The same stop on an item with a deadline: the woken stage, marked as this
-/// archond's, holds the item's deadline, never a ten-minute one.
-#[tokio::test]
-async fn a_stage_stopped_at_an_old_deadline_keeps_its_items_deadline() {
-    let h = Harness::new().await;
+/// An item with a deadline a day off, its first stage reserved by an older
+/// archond and stopped at that one's stage deadline before the lift; returns
+/// the stage, its wake and the item's deadline.
+async fn woken_past_an_old_deadline(h: &Harness) -> (StageRun, StageRun, Timestamp) {
     let mut request = common::enqueue_request(
         common::REPO_NAME,
         common::PIPELINE,
@@ -280,13 +279,21 @@ async fn a_stage_stopped_at_an_old_deadline_keeps_its_items_deadline() {
         .expect("enqueued");
     h.dispatch().await;
     let stage = h.running().await.remove(0);
-    let item = common::stored_deadline(&h, &stage).await.expect("item's");
+    let item = common::stored_deadline(h, &stage).await.expect("item's");
     let earlier = archon_core::now() - chrono::Duration::minutes(1);
-    reserved_before_the_guard(&h, &stage, earlier, Some(item)).await;
-    crate::deadline::stop_at_deadline(&h, &stage, true).await;
-
+    reserved_before_the_guard(h, &stage, earlier, Some(item)).await;
+    crate::deadline::stop_at_deadline(h, &stage, true).await;
     let woken = h.running().await.remove(0);
     assert_eq!(woken.aether_agent, stage.aether_agent, "the same agent");
+    (stage, woken, item)
+}
+
+/// The same stop on an item with a deadline: the woken stage, marked as this
+/// archond's, holds the item's deadline, never a ten-minute one.
+#[tokio::test]
+async fn a_stage_stopped_at_an_old_deadline_keeps_its_items_deadline() {
+    let h = Harness::new().await;
+    let (_, woken, item) = woken_past_an_old_deadline(&h).await;
     let held = common::stored_deadline(&h, &woken).await;
     assert_eq!(held, Some(item), "the item's deadline, not a short wake");
     h.backend.set_pulse(&lead(&woken), ALIVE);
@@ -497,4 +504,55 @@ async fn a_hung_lead_that_cannot_be_woken_keeps_the_cause_in_its_error() {
     assert!(error.starts_with(said), "{error}");
     assert!(error.contains("its agent was not woken"), "{error}");
     assert!(error.contains("agent is archived"), "the cause: {error}");
+}
+
+/// Woken past an old stage deadline, then stopped at a deadline this archond
+/// set: the old timeout spends no timeout retry, so it gets its wrap-up wake.
+#[tokio::test]
+async fn a_timeout_after_the_migration_wake_still_gets_its_wrap_up_wake() {
+    let h = Harness::new().await;
+    let (stage, woken, _) = woken_past_an_old_deadline(&h).await;
+    crate::deadline::stop_at_deadline(&h, &woken, true).await;
+
+    let settled = h.ctx.store.lock().await.stage_run(&woken.id).unwrap();
+    assert_eq!(settled.state, StageState::TimedOut, "{settled:?}");
+    let mut running = h.running().await;
+    assert_eq!(running.len(), 1, "woken to wrap up: {running:?}");
+    let wrap_up = running.remove(0);
+    assert_eq!(wrap_up.aether_agent, stage.aether_agent, "the same agent");
+    assert_eq!(h.backend.woken().len(), 2, "woken twice");
+    let raw = h.kv(&format!("spawn_request:{}", wrap_up.id)).await;
+    let spawn: serde_json::Value = serde_json::from_str(&raw.expect("stored")).expect("json");
+    assert_eq!(spawn["deadline_wake"], true, "a wrap-up wake: {spawn}");
+}
+
+/// An older archond's wrap-up wake stopped before the lift and woken to go on
+/// keeps the slot's infrastructure wake: neither timeout wake took it.
+#[tokio::test]
+async fn an_infrastructure_failure_after_the_migration_wake_wakes_the_agent() {
+    let h = Harness::new().await;
+    let (wake, _) = an_old_wrap_up_wake(&h, false).await;
+    crate::deadline::stop_at_deadline(&h, &wake, true).await;
+    let again = h.running().await.remove(0);
+    assert_eq!(h.backend.woken().len(), 2, "woken past the old deadline");
+
+    h.backend.fail_agent(&lead(&again));
+    h.settle_running(|_| archon_core::run::StageOutcome::Failed {
+        error: "engine died".into(),
+        infra: true,
+    })
+    .await;
+    h.dispatch().await;
+    let settled = h.ctx.store.lock().await.stage_run(&again.id).unwrap();
+    assert!(
+        matches!(settled.state, StageState::Failed { .. }),
+        "{settled:?}"
+    );
+    let running = h.running().await;
+    assert_eq!(running.len(), 1, "retried: {running:?}");
+    assert_eq!(
+        running[0].aether_agent, again.aether_agent,
+        "woken in place"
+    );
+    assert_eq!(h.backend.woken().len(), 3, "the infrastructure wake");
 }

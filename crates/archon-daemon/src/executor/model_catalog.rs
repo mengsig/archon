@@ -524,6 +524,7 @@ mod tests {
                     .unwrap()
                     .with_reviewers(vec![old.model.clone()]),
             ),
+            offers_builders: false,
             reports_requirements: false,
             record_repair: archon_core::run::RecordRepair::Open,
             only_reviews: false,
@@ -558,6 +559,7 @@ mod tests {
             resume: None,
             reviewers: None,
             workers: None,
+            offers_builders: false,
             reports_requirements: false,
             record_repair: archon_core::run::RecordRepair::Open,
             only_reviews: false,

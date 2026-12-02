@@ -366,16 +366,34 @@ impl PlannedPlan {
         &self,
         policy: &crate::policy::ModelPolicy,
     ) -> Result<(), ArchonError> {
+        self.check_used_policy(policy, |_| false)
+    }
+
+    /// [`Self::check_request_policy`] of every key but those `ignored`: keys
+    /// the item's pipeline never uses, kept as stored.
+    pub fn check_used_policy(
+        &self,
+        policy: &crate::policy::ModelPolicy,
+        ignored: impl Fn(&str) -> bool,
+    ) -> Result<(), ArchonError> {
+        let used = ModelPlan(
+            self.model_plan
+                .0
+                .iter()
+                .filter(|(key, _)| !ignored(key))
+                .map(|(key, choices)| (key.clone(), choices.clone()))
+                .collect(),
+        );
         if matches!(
             self.catalog_check.as_deref(),
             Some(CatalogCheck::Deferred { .. })
         ) {
-            for choice in self.model_plan.0.values().flatten() {
+            for choice in used.0.values().flatten() {
                 policy.check_pending_model(choice)?;
             }
             Ok(())
         } else {
-            policy.check_plan(&self.model_plan)
+            policy.check_plan(&used)
         }
     }
 

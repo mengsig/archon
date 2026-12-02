@@ -1602,12 +1602,13 @@ pub(super) async fn resolve_tiers(
     let route = item.by(weights.as_ref(), quota.as_ref());
     let tiers = knobs::TierScope::new(&ctx.config, &policy, &catalog).routed(route);
     let plan = knobs::resolve_tiers(spec, draft, tiers, carried)?;
+    let used = spec.used_plan(&plan);
     if catalog.not_ready_reason().is_some() {
-        for choice in plan.0.values().flatten() {
+        for choice in used.0.values().flatten() {
             policy.check_pending_model(choice)?;
         }
     } else {
-        policy.check_plan(&plan)?;
+        policy.check_plan(&used)?;
     }
     Ok(plan)
 }
@@ -1680,7 +1681,7 @@ pub(crate) fn check_plan(
         }
     }
     spec.check_plan_keys(plan)?;
-    plan.check_request_policy(&env.resolved_policy(ctx))
+    plan.check_used_policy(&env.resolved_policy(ctx), |key| spec.ignores_plan_key(key))
 }
 
 /// Each stage timeout names a stage of `spec` and stays within

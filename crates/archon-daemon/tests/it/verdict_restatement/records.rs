@@ -950,3 +950,44 @@ async fn a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted() {
     assert!(told.contains("2 correction(s) left"), "{told}");
     assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
 }
+
+/// The cold lead after an early end claims no review for the head the earlier
+/// lead's reviewers passed: the precheck names that review to record, rather
+/// than asking for a new one.
+#[tokio::test]
+async fn a_cold_lead_claiming_no_review_is_told_the_carried_reviewers() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let (cold, reviewers, head) = crate::early_end::cold_after_two_early_ends(&h).await;
+    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
+    let unreviewed = unshipped(&workspace);
+    assert_eq!(unreviewed["commit"], head, "the head is unchanged");
+
+    let why = refusal(precheck(&h, &cold, unreviewed).await);
+    assert!(why.contains("Set `structured.review` to"), "{why}");
+    for reviewer in &reviewers {
+        assert!(why.contains(reviewer.as_str()), "{reviewer}: {why}");
+    }
+}
+
+/// The cold lead names a reviewer no earlier lead delegated beside the carried
+/// ones: its pass rests on no review Archon holds, so it is refused and told
+/// the carried review to name instead.
+#[tokio::test]
+async fn a_cold_lead_naming_an_uncarried_reviewer_is_told_the_carried_review() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let (cold, reviewers, _) = crate::early_end::cold_after_two_early_ends(&h).await;
+    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
+    let stray = "agt_00000000000000000000000009";
+    let mut named = unshipped(&workspace);
+    named["review"] = json!({"verdict": "pass", "reviewers": [reviewers[0].as_str(), stray]});
+
+    let why = refusal(precheck(&h, &cold, named).await);
+    assert!(why.contains("Set `structured.review` to"), "{why}");
+    let offered = why.split("Set `structured.review` to").nth(1).unwrap();
+    assert!(!offered.contains(stray), "{why}");
+    for reviewer in &reviewers {
+        assert!(offered.contains(reviewer.as_str()), "{reviewer}: {why}");
+    }
+}

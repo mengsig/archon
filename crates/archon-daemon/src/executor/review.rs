@@ -319,7 +319,11 @@ async fn reviewers(
         return Ok(Err(refusal));
     }
     if !carried.reads.is_empty() && confirm::reviewers(lead, &beneath).next().is_none() {
-        return carried_alone(ctx, run, &carried, owed, shipped).await;
+        let found = carried_alone(ctx, run, &carried, owed, shipped).await?;
+        return Ok(match named_uncarried(selection, &carried) {
+            Some(refusal) => Err(review_rewrite(found, refusal)),
+            None => found,
+        });
     }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
     // With earlier runs' reads on record, a delta reviewer may be all this run names.
@@ -405,6 +409,33 @@ async fn carried_alone(
     }))
 }
 
+/// Why a record naming reviewers is refused when only the `carried` reads stand: it
+/// names one no carried read is by, so its pass rests on no review Archon holds.
+fn named_uncarried(selection: Selection<'_>, carried: &Carried) -> Option<Refusal> {
+    let Selection::Named(named) = selection else {
+        return None;
+    };
+    assert!(!carried.reads.is_empty(), "only carried reads stand");
+    let is_carried = |agent: &str| carried.reads.iter().any(|(by, _)| by == agent);
+    let stray: Vec<&str> = (named.iter().map(String::as_str))
+        .filter(|agent| !is_carried(agent))
+        .collect();
+    if stray.is_empty() {
+        return None;
+    }
+    let listed: Vec<&str> = carried.reads.iter().map(|(by, _)| by.as_str()).collect();
+    assert!(!listed.is_empty(), "the carried reviewers are named");
+    Some(Refusal::new(
+        format!(
+            "the record names {}, which reviewed nothing this lead may carry: only the earlier \
+             leads' reviewers {} stand for this change",
+            stray.join(", "),
+            listed.join(", ")
+        ),
+        Remedy::Rewrite,
+    ))
+}
+
 fn review_rewrite(found: Finding, original: Refusal) -> Refusal {
     let Ok(found) = found else {
         return original;
@@ -456,18 +487,47 @@ async fn verify_choice(
     conclude(ctx, (lead_of(stage)?, beneath), carried, chosen, checked).await
 }
 
+/// Why a record that claims no review is refused before it is sent: no review
+/// ran, or the earlier leads' reviews it may carry stand, and it names them.
 pub(super) async fn missing_review_precheck(
     ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
     owed: u32,
 ) -> Result<Option<Refusal>, ArchonError> {
+    assert_eq!(
+        stage.run, run.id,
+        "a stage's review is checked with its own run"
+    );
     let lead = lead_of(stage)?;
     let beneath = match lead_descendants(ctx, lead).await? {
         Ok(beneath) => beneath,
         Err(refusal) => return Ok(Some(refusal)),
     };
-    unrun_review(ctx, run, stage, &beneath, owed).await
+    let carried = carried_reads(ctx, run, stage, lead).await?;
+    if carried.reads.is_empty() {
+        return unrun_review(ctx, run, stage, &beneath, owed).await;
+    }
+    if confirm::reviewers(lead, &beneath).next().is_some() {
+        return Ok(None);
+    }
+    // A cold repair keeps the review its predecessors left: it is told their IDs.
+    let found = match carried_alone(ctx, run, &carried, owed, None).await? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Some(refusal)),
+    };
+    let unclaimed = "the record claims no review, though the earlier leads' review";
+    let why = match found.submission() {
+        Some(review) => format!(
+            "{unclaimed} at {} stands for this change. Set `structured.review` to `{review}`",
+            found.head
+        ),
+        None => format!(
+            "{unclaimed} at {} stands for this change: name its reviewers",
+            found.head
+        ),
+    };
+    Ok(Some(Refusal::new(why, Remedy::Rewrite)))
 }
 
 fn lead_of(stage: &StageRun) -> Result<&AetherAgentId, ArchonError> {
@@ -988,10 +1048,10 @@ fn earlier_stages(
         .stage_runs(&run.id)?
         .into_iter()
         .filter(|s| s.stage_id == stage.stage_id && s.id != stage.id)
-        .filter(|s| s.state.is_terminal() && s.started_at < stage.started_at)
+        .filter(|s| s.state.is_terminal() && run_order(s) < run_order(stage))
         .filter(|s| s.aether_agent.as_ref().is_some_and(|a| a != lead))
         .collect();
-    own.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+    own.sort_by(|a, b| run_order(a).cmp(&run_order(b)));
     stages.extend(own);
     assert!(
         stages[..carried_runs].iter().all(|s| s.run != run.id),
@@ -1002,6 +1062,12 @@ fn earlier_stages(
         "the stage does not carry itself"
     );
     Ok(stages)
+}
+
+/// Where a stage run falls among its run's own: attempts first, then start time, and on
+/// a tie in that, creation order, which its ID keeps.
+fn run_order(stage: &StageRun) -> (u32, archon_core::Timestamp, &archon_core::id::StageRunId) {
+    (stage.attempt, stage.started_at, &stage.id)
 }
 
 /// The fails of `stage`'s attempt by its reviewers other than the `picked` ones, or why one

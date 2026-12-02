@@ -94,6 +94,26 @@ impl PipelineSpec {
     }
 }
 
+/// Refuse a reviewer of `plan` the policy denies or puts over its maximum
+/// effort, as [`PipelineSpec::check_reviewer_plan`] does for a stored key;
+/// for a caller that holds no pipeline, such as an update of other fields.
+pub fn check_reviewer_policy(
+    plan: &ModelPlan,
+    (policy, reach): (&ModelPolicy, PolicyReach),
+) -> Result<(), ArchonError> {
+    let keys = plan
+        .0
+        .iter()
+        .filter(|(key, _)| key.ends_with(REVIEWERS_KEY_SUFFIX));
+    for (key, choices) in keys {
+        assert!(!key.is_empty(), "a plan key names its stage");
+        for (index, choice) in choices.iter().enumerate() {
+            check_reviewer_choice(key, index, choice, (policy, reach))?;
+        }
+    }
+    Ok(())
+}
+
 /// Reviewer `index` of `key` is a model the policy allows, at an effort
 /// within its maximum, which a reviewer must be delegated at.
 fn check_reviewer_choice(

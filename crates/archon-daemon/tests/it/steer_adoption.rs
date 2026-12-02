@@ -5,12 +5,13 @@
 use crate::reviewer_plan::{BALANCED, FAST, draft, enqueue, harness};
 
 use archon_core::config::Config;
+use archon_core::error::ArchonError;
 use archon_core::model::Effort;
 use archon_core::protocol::{
     Adoption, ClientFeatures, ItemPatch, PlanAdoption, Reply, Request, client_feature,
 };
 use archon_core::queue::{QueueItem, QueueState};
-use archon_core::steer::Steer;
+use archon_core::steer::{Steer, Then};
 use common::Harness;
 use serde_json::json;
 
@@ -131,4 +132,87 @@ async fn a_client_that_did_not_ask_for_adoption_gets_the_item_alone() {
     assert_eq!(old.adapt_reply(reply.clone()), Reply::ItemBudgetsOff(item));
     let current = ClientFeatures::declared(&[client_feature::STEER_ADOPTION.to_owned()]);
     assert_eq!(current.adapt_reply(reply.clone()), reply);
+}
+
+fn lower_effort() -> Steer {
+    Steer {
+        effort: Some(Effort::Low),
+        ..Steer::default()
+    }
+}
+
+async fn steer(h: &Harness, item: &QueueItem, asked: Steer) -> (QueueItem, Vec<PlanAdoption>) {
+    let request = Request::SteerItem {
+        item: item.id.clone(),
+        steer: asked,
+    };
+    steered(h.cli(request).await.expect("steered"))
+}
+
+#[tokio::test]
+async fn a_retune_aether_refuses_applies_from_the_next_attempt() {
+    let h = harness(Config::default()).await;
+    let item = implementing(&h).await;
+    h.backend.fail_next_update(ArchonError::Invalid(
+        "aether: model not allowed here".into(),
+    ));
+    let (_, adoption) = steer(&h, &item, lower_effort()).await;
+    assert_eq!(adoption, [adopted("implement", Adoption::NextAttempt)]);
+    let detail = match h
+        .cli(Request::GetItem {
+            item: item.id.clone(),
+        })
+        .await
+    {
+        Ok(Reply::ItemDetail(detail)) => detail,
+        other => panic!("get_item replied {other:?}"),
+    };
+    let last = detail.steers.last().expect("the refusal is recorded");
+    assert!(
+        last.what.contains("Aether refused the live retune"),
+        "{}",
+        last.what
+    );
+    assert!(
+        last.what.contains("applies from the next attempt"),
+        "{}",
+        last.what
+    );
+}
+
+#[tokio::test]
+async fn a_retune_of_an_attempt_the_steer_stops_applies_from_the_next_attempt() {
+    let h = harness(Config::default()).await;
+    let item = implementing(&h).await;
+    let asked = Steer {
+        abort: Some(Then::Retry),
+        ..lower_effort()
+    };
+    let (_, adoption) = steer(&h, &item, asked).await;
+    assert_eq!(adoption, [adopted("implement", Adoption::NextAttempt)]);
+    assert!(
+        h.backend.updates().is_empty(),
+        "the stopped agent is not retuned"
+    );
+}
+
+#[tokio::test]
+async fn a_stage_a_steer_inserts_is_planned_for_its_first_attempt() {
+    use crate::effort_sizing;
+    let h = effort_sizing::harness(effort_sizing::raising()).await;
+    let live = effort_sizing::enqueue(&h, "Add a button", &[]).await;
+    h.dispatch().await;
+    let request = Request::SteerItem {
+        item: live.id.clone(),
+        steer: effort_sizing::insert_verify(),
+    };
+    let (stored, adoption) = steered(h.orchestrator(request).await.expect("steered"));
+    assert!(
+        stored.model_plan.0.contains_key("verify"),
+        "the stage is planned"
+    );
+    assert!(
+        adoption.contains(&adopted("verify", Adoption::NextAttempt)),
+        "{adoption:?}"
+    );
 }

@@ -114,12 +114,34 @@ async fn steer_running_then_update(
     let Some((steered, revised)) = steer_and_update(ctx, &asked, id, patch).await? else {
         return Ok(None);
     };
-    let adoption = steered.adoption;
+    let adoption = after_update(steered.clone(), &revised);
     let steered = items::item_reply(ctx, steered.item, steer.budget_usd.is_some()).await;
     Ok(Some(with_adoption(
         budgets_off_of(steered, revised),
         adoption,
     )))
+}
+
+/// The steer's adoption, with each key the update after it changed again
+/// (a resize of the stages not yet started) applying from the next attempt.
+fn after_update(steered: Steered, reply: &Reply) -> Vec<PlanAdoption> {
+    let updated = match reply {
+        Reply::Item(item) | Reply::ItemBudgetsOff(item) => item,
+        Reply::ItemSteered { item, .. } | Reply::EnqueueAdvised { item, .. } => &**item,
+        _ => return steered.adoption,
+    };
+    assert_eq!(
+        updated.id, steered.item.id,
+        "the update of the steered item"
+    );
+    let mut adoption = steered.adoption;
+    let (before, after) = (steered.item.model_plan.plan(), updated.model_plan.plan());
+    for later in live::adoptions(before, after, &[]) {
+        if !adoption.iter().any(|a| a.key == later.key) {
+            adoption.push(later);
+        }
+    }
+    adoption
 }
 
 /// `reply`, an item's, saying when each plan key a steer of its live run
@@ -169,6 +191,8 @@ async fn steer_and_update(
     assert_eq!(&steered.item.id, id, "the item that was steered");
     // The steer is stored whether or not the update was, so its work is owed.
     live::follow_steer(ctx, id, follow).await;
+    let mut steered = steered;
+    live::confirm_adoption(ctx, &mut steered, asked.by).await?;
     ctx.dispatch.notify_one();
     let revised = match stored? {
         items::SteeredUpdate::Stored(stored) => items::finish_update(ctx, id, *stored).await,
@@ -242,10 +266,7 @@ async fn steer_as(
         let state = ctx.store.lock().await.item(id)?.state;
         let steered = match state {
             QueueState::Running { .. } => live::steer_run(ctx, asked, id).await?,
-            _ => steer_waiting(ctx, asked, id).await?.map(|item| Steered {
-                item,
-                adoption: Vec::new(),
-            }),
+            _ => steer_waiting(ctx, asked, id).await?.map(Steered::waiting),
         };
         if let Some(steered) = steered {
             assert_eq!(&steered.item.id, id, "the item that was steered");
@@ -305,12 +326,14 @@ pub(super) async fn update(
         // As 1.6.3: the note is delivered before the rest of the patch is stored.
         let steered = live::steer_run(ctx, &asked, id).await?.ok_or_else(ended)?;
         let reply = items::update(ctx, id, patch, by.into()).await?;
-        return Ok(with_adoption(reply, steered.adoption));
+        let adoption = after_update(steered, &reply);
+        return Ok(with_adoption(reply, adoption));
     }
     // Boxed: the handlers' dispatch future holds this one inline.
     let both = Box::pin(steer_and_update(ctx, &asked, id, patch)).await?;
     let (steered, reply) = both.ok_or_else(ended)?;
-    Ok(with_adoption(reply, steered.adoption))
+    let adoption = after_update(steered, &reply);
+    Ok(with_adoption(reply, adoption))
 }
 
 /// The model plan `patch` gives a running item, taken out of the patch with
@@ -334,7 +357,10 @@ async fn running_plan(
     let reasons = patch.model_reasons.take();
     let route = crate::knobs::ItemRoute::new(&item);
     let asked = (plan, reasons.as_ref());
-    let given = items::resolve_draft(ctx, (env, route), &spec, asked, (by.into(), None)).await?;
+    // A steer that removed the review holder lowered the item's review, not the frozen spec's.
+    let reviewed = items::at_review_level(spec.clone(), item.autonomy.review);
+    let given =
+        items::resolve_draft(ctx, (env, route), &reviewed, asked, (by.into(), None)).await?;
     let plan = items::filled_plan(ctx, route, env, &spec, &spec, given, None).await?;
     items::check_plan(ctx, env, &spec, &plan)?;
     items::check_reasons(&spec, reasons.as_ref())?;

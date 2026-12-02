@@ -7,14 +7,19 @@
 - A reviewer plan (`<stage>.review`) is checked where it enters the queue.
   `enqueue` and `update_item` refuse a key whose stage does not hold the
   pipeline's review or delegates no reviewers at the item's review level.
-  `enqueue`, `update_item`, `steer_item` and dispatch refuse a reviewer whose
-  model the policy denies or whose effort is over `max_effort`. The error names
-  the key, the reviewer, its model and effort, and the rule; before, such a
-  plan was taken and the lead learned of it only at delegation.
+  `enqueue`, `update_item` (also one that leaves the plan as it is),
+  `steer_item` (also a live note) and dispatch refuse a reviewer whose model
+  the policy denies or whose effort is over `max_effort`. The error names the
+  key, the reviewer, its model and effort, and the rule, also when the
+  reviewer's model or tier does not resolve; before, such a plan was taken
+  and the lead learned of it only at delegation.
 - A steer or `update_item` that changes a running item's model plan replies
-  `ItemSteered` (protocol feature `steer_adoption`) and records, per changed
-  key, whether the running attempt adopts it now or it applies from the next
-  attempt (`<stage>.review` and `<stage>.workers` keys always wait).
+  `ItemSteered` (protocol feature `steer_adoption`) and records, per key the
+  whole request changed, whether the running attempt adopts it now or it
+  applies from the next attempt. A retune Aether refuses, or of an attempt the
+  steer stops, applies from the next attempt; `<stage>.review` and
+  `<stage>.workers` keys always wait, and a kept agent whose reviewers or
+  worker policy changed is replaced rather than resumed.
   `archon queue steer`, `queue show` and the MCP tools print it. Clients that
   did not declare the feature get the item reply as before.
 

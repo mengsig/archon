@@ -2010,12 +2010,16 @@ above. While an item is dispatching both are refused.
 
 **Adoption.** A steer or `update_item` that changes a running item's model
 plan replies `ItemSteered` (feature `steer_adoption`): the item, and for each
-changed plan key whether the running attempt adopts it `now` (a live stage
-run of that slot is retuned) or from the `next_attempt` (a key whose stage is
-not running, and every `<stage>.review` and `<stage>.workers` key, which the
-lead's contract and delegation policy fixed at spawn). The steer record's
-`what` says the same, so `archon queue steer`, `queue show` and the MCP tools
-show it. A client that did not declare `steer_adoption` gets `Item` or
+plan key the whole request changed (the steer, a stage it inserted, a resize
+of the stages not started, and the update after it) whether the running
+attempt adopts it `now` or from the `next_attempt`. `now` means a live stage
+run of that key, not stopped by the same steer, is retuned and Aether took the
+update, or it is still owed and retried; one Aether refused for good is
+`next_attempt`, and a second steer record says so. Every `<stage>.review` and
+`<stage>.workers` key is `next_attempt`: the lead's contract and delegation
+policy were fixed at spawn, so a kept agent whose reviewers or worker policy
+changed is replaced, not resumed (§6.7). The steer record's `what` says the
+same, so `archon queue steer`, `queue show` and the MCP tools show it. A client that did not declare `steer_adoption` gets `Item` or
 `ItemBudgetsOff` as before.
 
 **Audit.** Every steer is a `SteerRecord {at, by, what, note}` kept with
@@ -2079,7 +2083,8 @@ stage are created as before, a fresh agent per attempt.
   `## Feedback to address` and the digest of the last attempt (§6.5), when
   the kept one cannot go on: Aether no longer holds it live, Aether refuses
   the deadline or the message, the attempt plans another model or effort
-  than the kept agent runs now (a live retune counts), the stage is
+  than the kept agent runs now (a live retune counts), other reviewers or
+  another worker delegation policy than the kept agent was created with, the stage is
   re-entered without findings (a steer's `goto`), or the resumed attempt
   was lost to an infrastructure failure. The kept agent
   is stopped before the fresh one is created, so the fresh one has the
@@ -2600,9 +2605,13 @@ A reviewer plan no stage can use is refused before a run is spent on it
 (`PipelineSpec::check_reviewer_plan`). `enqueue` and `update_item` refuse a
 `<stage>.review` key they name when the pipeline declares no review, when
 another stage holds it, or when the item's review level has its stage delegate
-no reviewers (level `none`). `enqueue`, `update_item`, `steer_item` and
+no reviewers (level `none`). `enqueue`, `update_item` (one that
+leaves the plan as it is included), `steer_item` (a live note included) and
 dispatch also refuse a stored or named reviewer whose model the item's policy
-denies or whose effort is over its `max_effort`. Under 1.6.3's rule a planned
+denies or whose effort is over its `max_effort`; a new plan that replaces it is
+taken. A live `update_item` checks a reviewer key it names at the item's review
+level, which a steer that removed the review's holder lowered. A reviewer whose
+model or tier does not resolve in the catalog is refused naming its key and slot. Under 1.6.3's rule a planned
 effort is the reviewer's floor, so a floor over the cap is refused too. The
 error names the key, the reviewer's number, its model and effort, and the
 policy rule it breaks. A stored key whose stage has since stopped delegating

@@ -239,3 +239,179 @@ async fn dispatch_refuses_a_reviewer_plan_the_policy_denied_after_enqueue() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn a_live_note_is_refused_while_a_stored_reviewer_is_denied() {
+    let h = harness(Config::default()).await;
+    let item = enqueue(&h, reviewed_plan(FAST, "low"), "review=standard")
+        .await
+        .expect("enqueued");
+    h.dispatch().await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Running { .. }
+    ));
+    h.repo_config(&format!("[models]\ndeny = [\"{FAST}\"]\n"));
+
+    let steer = Steer {
+        note: Some("keep the old layout".into()),
+        ..Steer::default()
+    };
+    let request = Request::SteerItem {
+        item: item.id.clone(),
+        steer,
+    };
+    let error = h.cli(request).await.unwrap_err().to_string();
+    assert!(
+        error.contains("model_plan \"implement.review\": reviewer 1"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("model {FAST} is not allowed")),
+        "{error}"
+    );
+    assert!(
+        !h.item(&item.id).await.brief.contains("keep the old layout"),
+        "nothing changed"
+    );
+}
+
+#[tokio::test]
+async fn an_update_keeping_a_denied_reviewer_is_refused_until_the_plan_replaces_it() {
+    let h = harness(Config::default()).await;
+    h.cli(pause()).await.expect("pause");
+    let item = enqueue(&h, reviewed_plan(FAST, "low"), "review=standard")
+        .await
+        .expect("enqueued");
+    h.repo_config(&format!("[models]\ndeny = [\"{FAST}\"]\n"));
+
+    let retitled = ItemPatch {
+        title: Some("a retitled change".into()),
+        ..ItemPatch::default()
+    };
+    let error = update(&h, &item, retitled).await.unwrap_err();
+    assert!(
+        error.contains("\"implement.review\": reviewer 1"),
+        "{error}"
+    );
+    assert!(error.contains("is not allowed"), "{error}");
+    assert_eq!(
+        h.item(&item.id).await.title,
+        "a reviewed change",
+        "nothing stored"
+    );
+
+    let replaced = ItemPatch {
+        model_plan: Some(reviewed_plan(BALANCED, "low")),
+        ..ItemPatch::default()
+    };
+    let updated = update(&h, &item, replaced)
+        .await
+        .expect("a plan that fixes it");
+    assert_eq!(
+        updated.model_plan.0["implement.review"][0]
+            .model
+            .to_string(),
+        BALANCED
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_reviewer_model_is_refused_naming_its_slot() {
+    let h = harness(Config::default()).await;
+    let unknown = "claude-code/no-such-model";
+    let error = enqueue(&h, reviewed_plan(unknown, "low"), "review=standard")
+        .await
+        .unwrap_err();
+    assert!(error.contains(unknown), "{error}");
+    assert!(
+        error.contains("in model_plan \"implement.review\", reviewer 1"),
+        "{error}"
+    );
+}
+
+const PLANNED_THEN_REVIEWED: &str = r#"[pipeline]
+name = "planned-then-reviewed"
+description = "A plan, then the change that holds the review, then a pass"
+version = 1
+workspace = "worktree"
+requires_repo = true
+
+[pipeline.review]
+level = "standard"
+stage = "implement"
+
+[[stage]]
+id = "plan"
+kind = "work"
+prompt = "implement.md"
+timeout_minutes = 60
+
+[[stage]]
+id = "implement"
+kind = "work"
+prompt = "implement.md"
+timeout_minutes = 60
+
+[[stage]]
+id = "polish"
+kind = "work"
+prompt = "implement.md"
+timeout_minutes = 60
+"#;
+
+fn three_stage_plan(review: Option<&str>) -> ModelPlanDraft {
+    let mut plan = json!({
+        "plan": [{"model": BALANCED, "effort": "medium"}],
+        "implement": [{"model": BALANCED, "effort": "medium"}],
+        "polish": [{"model": BALANCED, "effort": "medium"}],
+    });
+    if let Some(model) = review {
+        plan["implement.review"] = json!([{"model": model, "effort": "low"}]);
+    }
+    draft(plan)
+}
+
+#[tokio::test]
+async fn a_running_update_cannot_name_reviewers_for_a_holder_a_steer_removed() {
+    let h = harness(Config::default()).await;
+    h.add_pipeline("planned-then-reviewed", PLANNED_THEN_REVIEWED);
+    let asked = request(
+        "planned-then-reviewed",
+        three_stage_plan(None),
+        "review=standard",
+    );
+    let item = match h.cli(Request::Enqueue(asked)).await {
+        Ok(Reply::Item(item)) => item,
+        other => panic!("enqueue replied {other:?}"),
+    };
+    h.dispatch().await;
+    assert_eq!(h.running().await[0].stage_id, "plan");
+    let skip = Steer {
+        stage: Some("implement".into()),
+        abort: Some(archon_core::steer::Then::Skip),
+        ..Steer::default()
+    };
+    let request = Request::SteerItem {
+        item: item.id.clone(),
+        steer: skip,
+    };
+    h.cli(request).await.expect("the holder is removed");
+    let review = h.item(&item.id).await.autonomy.review;
+    assert_eq!(review, archon_core::autonomy::ReviewLevel::None);
+
+    let named = ItemPatch {
+        model_plan: Some(three_stage_plan(Some(BALANCED))),
+        ..ItemPatch::default()
+    };
+    let request = Request::UpdateItem {
+        item: item.id.clone(),
+        patch: named,
+    };
+    let error = h.cli(request).await.unwrap_err().to_string();
+    assert!(error.contains("\"implement.review\""), "{error}");
+    assert!(
+        error.contains("delegates no reviewers at review level none"),
+        "{error}"
+    );
+}

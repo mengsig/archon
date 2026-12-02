@@ -7,7 +7,9 @@ use archon_core::delegation::WorkerPolicy;
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::initiative::InitiativeState;
-use archon_core::model::{Effort, ModelPlan, ModelPlanDraft, ModelReasons, check_reason_lengths};
+use archon_core::model::{
+    Effort, ModelPlan, ModelPlanDraft, ModelReasons, REVIEWERS_KEY_SUFFIX, check_reason_lengths,
+};
 use archon_core::notify::NotificationKind;
 use archon_core::plan_origin::{Authority, CatalogCheck, PlanSource, PlanWriter, PlannedPlan};
 use archon_core::protocol::{EnqueueRequest, ItemDetail, ItemPatch, ItemQuery, Reply};
@@ -772,6 +774,9 @@ async fn check_update_plan(
     let replaces_plan = patch.model_plan.is_some();
     let budget_changes =
         patch.budget_usd.is_some() || replaces_plan || review != current.autonomy.review;
+    if !replaces_plan {
+        check_kept_reviewers(ctx, current).await?;
+    }
     if !budget_changes && patch.model_reasons.is_none() && patch.stage_timeouts.is_empty() {
         return Ok(None);
     }
@@ -799,6 +804,23 @@ async fn check_update_plan(
     check_reasons(&spec, patch.model_reasons.as_ref())?;
     check_stage_timeouts(ctx, &spec, &patch.stage_timeouts)?;
     Ok(plan)
+}
+
+/// The reviewers an update keeps are still within the item's model policy,
+/// which may have narrowed since they were planned; a new plan replaces them.
+async fn check_kept_reviewers(ctx: &DaemonContext, current: &QueueItem) -> Result<(), ArchonError> {
+    let plan = &current.model_plan;
+    let reviewers = plan.0.keys().any(|key| key.ends_with(REVIEWERS_KEY_SUFFIX));
+    if !reviewers {
+        return Ok(());
+    }
+    let env = RepoEnv::load(ctx, current.repo.as_ref()).await?;
+    let policy = env.resolved_policy(ctx);
+    let reach = match plan.catalog_check.as_deref() {
+        Some(CatalogCheck::Deferred { .. }) => PolicyReach::Pending,
+        _ => PolicyReach::Full,
+    };
+    archon_pipeline::reviewer_plan::check_reviewer_policy(plan, (&policy, reach))
 }
 
 /// An update as stored, with what is owed after the run table is let go.
@@ -1675,7 +1697,7 @@ pub(super) async fn filled_plan(
 
 /// `spec` as it runs at review `level`, as [`archon_pipeline::autonomy::augment`]
 /// sets it from an item's knobs.
-fn at_review_level(
+pub(crate) fn at_review_level(
     mut spec: PipelineSpec,
     level: archon_core::autonomy::ReviewLevel,
 ) -> PipelineSpec {

@@ -9,12 +9,14 @@ mod owed;
 mod plan;
 mod shape;
 
+use std::collections::BTreeSet;
+
 use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::{NotificationId, QueueItemId, StageRunId};
 use archon_core::model::ModelReasons;
 use archon_core::plan_origin::PlannedPlan;
-use archon_core::protocol::PlanAdoption;
+use archon_core::protocol::{Adoption, PlanAdoption};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
 use archon_core::steer::{RunEdit, Steer, SteerRecord, SteeredBy};
@@ -33,6 +35,7 @@ pub(crate) use shape::{Current, Sources, kept_shape};
 pub(crate) use shape::{correct_shaped, reshape, shaped, shaped_in, switched_to};
 
 use owed::Delivery;
+pub(crate) use plan::adoptions;
 use plan::{Change, Tune};
 
 /// The least Aether is told an agent may still spend: zero would lift its cap.
@@ -73,6 +76,19 @@ pub(crate) fn note_message(note: &str, by: SteeredBy) -> String {
 pub(crate) struct Steered {
     pub item: QueueItem,
     pub adoption: Vec<PlanAdoption>,
+    /// The live retunes a `Now` adoption rests on, until delivery confirms them.
+    pub retuned: Vec<plan::Retuned>,
+}
+
+impl Steered {
+    /// An item steered with no live run: nothing is adopted now.
+    pub(crate) fn waiting(item: QueueItem) -> Self {
+        Self {
+            item,
+            adoption: Vec::new(),
+            retuned: Vec::new(),
+        }
+    }
 }
 
 /// Steer the live run of item `id`. `None` when the item has no live run
@@ -86,11 +102,62 @@ pub(crate) async fn steer_run(
         let mut table = ctx.runs.lock().await;
         steer_stored(ctx, &mut table, asked, id).await?
     };
-    let Some((follow, steered)) = stored else {
+    let Some((follow, mut steered)) = stored else {
         return Ok(None);
     };
     follow_steer(ctx, id, follow).await;
+    confirm_adoption(ctx, &mut steered, asked.by).await?;
     Ok(Some(steered))
+}
+
+/// After delivery, turn each `Now` adoption whose every live retune Aether
+/// refused for good (the old choice kept, nothing owed) to the next attempt,
+/// and say so in the item's history. A retune still owed is retried, so stays.
+pub(crate) async fn confirm_adoption(
+    ctx: &DaemonContext,
+    steered: &mut Steered,
+    by: SteeredBy,
+) -> Result<(), ArchonError> {
+    if steered.retuned.is_empty() {
+        return Ok(());
+    }
+    let mut store = ctx.store.lock().await;
+    let owing = owed::owed(&store)?;
+    let mut took = BTreeSet::new();
+    for retune in &steered.retuned {
+        let stage = store.stage_run(&retune.stage)?;
+        assert_eq!(stage.stage_id, retune.key, "a retune of its own key");
+        let now = stage.current_choice();
+        let adopted = (&now.model, now.effort) == (&retune.choice.model, retune.choice.effort);
+        if adopted || owing.contains(&retune.stage) {
+            took.insert(retune.key.clone());
+        }
+    }
+    let refused = steered
+        .adoption
+        .iter_mut()
+        .filter(|a| a.adoption == Adoption::Now && !took.contains(&a.key));
+    let mut what = Vec::new();
+    for adopted in refused {
+        adopted.adoption = Adoption::NextAttempt;
+        what.push(format!(
+            "Aether refused the live retune; {}",
+            adopted.text()
+        ));
+    }
+    if what.is_empty() {
+        return Ok(());
+    }
+    let QueueState::Running { run } = &steered.item.state else {
+        return Ok(());
+    };
+    let record = SteerRecord {
+        at: archon_core::now(),
+        by,
+        what: what.join("; "),
+        note: None,
+    };
+    audit::record(&mut store, &steered.item.id, Some(run), record)
 }
 
 /// Store the steer of item `id`'s live run with the caller's run table, and
@@ -114,10 +181,16 @@ pub(crate) async fn steer_stored(
     let delivering = super::ship::delivering(table, &*ctx.store.lock().await, &run.id)?;
     let change = plan::plan(ctx, asked, &run, &stages, per_item_cap, delivering).await?;
     let adoption = change.adoption.clone();
+    let retuned = change.retuned.clone();
     let follow = apply(ctx, table, run, change, asked.by).await?;
     let item = ctx.store.lock().await.item(id)?;
     assert_eq!(&item.id, id, "the store returns the item asked for");
-    Ok(Some((follow, Steered { item, adoption })))
+    let steered = Steered {
+        item,
+        adoption,
+        retuned,
+    };
+    Ok(Some((follow, steered)))
 }
 
 /// A boxed future whose type nests too deep for the compiler to check it

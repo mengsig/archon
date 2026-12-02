@@ -318,8 +318,10 @@ stage = "build"
 A `model_plan` (and `model_reasons`) may name the reviewers with the key
 `<stage>.review`, here `build.review`: up to three `{model, effort}` entries, the
 reviewers taking them in turn. Delegate with role exactly `reviewer`
-(case-insensitive): Archon cancels such a child on any other model, a higher
-effort, or missing or unrecognised effort. Without the key the
+(case-insensitive): Archon cancels such a child on any other model and, under
+1.6.3's floor rule (`effort_sizing = false`), below the planned effort or with
+missing or unrecognised effort; under the rubric the planned effort is the
+reviewer's default. The model policy's `max_effort` is the only ceiling. Without the key the
 lead is told to use a model the item's policy allows other than its own, or
 its own when the policy allows no other.
 Archon refuses the key at `enqueue` and `update_item` when the named stage

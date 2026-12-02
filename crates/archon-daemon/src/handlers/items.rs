@@ -1240,8 +1240,6 @@ pub(super) async fn retry(
     check_reasons(&spec, retry.model_reasons.as_ref())?;
     check_stage_timeouts(ctx, &spec, &retry.stage_timeouts)?;
     check_runs_here(ctx, &env, &spec).await?;
-    // Checked first, as a retry that sees a moved head drops its kept review.
-    check_retryable(&*ctx.store.lock().await, &current)?;
     let review_plan = executor::review_post::plan_retry(ctx, &current, retry.fresh).await?;
     let reserved = match retry.fresh {
         true => Some(reserve_fresh(ctx, fresh_repo(&env, &spec)?, id).await?),

@@ -2,8 +2,8 @@
 //! Archon its verdict and comment before it posts, a post the engine's approval
 //! refuses keeps the passed review and raises a blocker instead of failing the
 //! item, and a retry posts the kept comment without a new review while the
-//! pull request's head is unchanged. A moved head refuses the retry and drops
-//! the kept review: a new `review` item reviews the new head.
+//! pull request's head is unchanged. A moved head refuses the retry: a new
+//! `review` item reviews the new head.
 
 use crate::common;
 use crate::review_only::{
@@ -86,8 +86,9 @@ async fn reviewed_by_one(h: &Harness, item: &QueueItem, head: &str) -> (StageRun
     let reviewer = h
         .backend
         .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
-    let workspace = h.run(&item.id).await.workspace;
-    let base = git(&workspace, &["merge-base", "HEAD", "origin/main"]);
+    let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
+    let newest = runs.iter().max_by_key(|run| run.started_at).expect("a run");
+    let base = git(&newest.workspace, &["merge-base", "HEAD", "origin/main"]);
     let verdict = json!({"verdict": "pass", "head": head, "base": base, "findings": []});
     h.backend.complete_delegated(&reviewer, verdict);
     (lead, reviewer)
@@ -232,10 +233,8 @@ async fn a_retry_after_the_head_moved_is_refused_and_a_new_item_reviews_again() 
         told.contains(&moved) && told.contains(&head) && told.contains("new `review` item"),
         "{told}"
     );
-    assert!(
-        kept(&h, &item).await.is_none(),
-        "the kept review no longer holds"
-    );
+    let again = h.cli(retry_with(&item, None)).await;
+    again.expect_err("still refused: the old head is never reviewed again");
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 
@@ -292,6 +291,29 @@ async fn a_failed_run_forgets_the_pass_its_precheck_kept() {
     assert!(
         kept(&h, &item).await.is_none(),
         "a failed review leaves no pass to post"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_that_reviews_again_and_fails_keeps_no_pass() {
+    let (h, _gh, head, item, _) = refused_post().await;
+    h.cli(retry_with(&item, None)).await.expect("retried");
+    h.dispatch().await;
+
+    // This lead reviews again with a reviewer of its own and a new comment, then fails.
+    let (lead, reviewer) = reviewed_by_one(&h, &item, &head).await;
+    let prepared = json!({"state": "prepared", "body": "a new comment"});
+    submit(&h, &lead, record(&reviewer, prepared)).await;
+    let failed = StageOutcome::Failed {
+        error: "a blocking finding after all".to_owned(),
+        infra: false,
+    };
+    h.settle_running(|_| failed.clone()).await;
+    h.dispatch().await;
+
+    assert!(
+        kept(&h, &item).await.is_none(),
+        "the failed run's own pass is not kept"
     );
 }
 

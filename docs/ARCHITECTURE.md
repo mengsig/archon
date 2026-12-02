@@ -3035,10 +3035,11 @@ head, `submit_verdict` refuses it, tells the lead not to post, and drops
 the kept post. When the run succeeds with the post `refused` (or still only
 `prepared`, or with no final `publication`), the item stays succeeded and
 archond raises a `Blocker` naming the reason and how to authorize the post.
-A run that does not succeed forgets a pass its own reviewers made. A
+A run that does not succeed forgets a pass its own reviewers made; a run
+that only posts an earlier pass, naming its reviewers, leaves it kept. A
 `retry_item` reads the pull request's live head with `gh` first. Moved,
-it drops the kept post and refuses the retry, which could only review the
-frozen head again: a new `review` item reviews the new head. A fresh retry
+it refuses the retry, which could only review the frozen head again: a new
+`review` item reviews the new head. A fresh retry
 drops it and reviews again. Otherwise it changes nothing until the
 retry is queued: unchanged, the kept post stays, the new lead is told to post it without reviewing, and that review
 item alone carries its earlier leads' reads, which then stand alone; a lead

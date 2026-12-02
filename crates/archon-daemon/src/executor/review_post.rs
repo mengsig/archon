@@ -144,9 +144,12 @@ pub(crate) fn record(
         return Ok(None);
     }
     let earlier = load(store, &item.id)?.filter(|kept| kept.head == head);
-    // A run that only posts an earlier pass keeps the run whose reviewers passed it.
-    let passed_by = earlier.as_ref().map_or(&run.id, |kept| &kept.run).clone();
-    let Some(body) = reported.body.or(earlier.map(|kept| kept.body)) else {
+    // A run that only posts an earlier pass, naming its reviewers, keeps its run and comment.
+    let (passed_by, body) = match earlier {
+        Some(earlier) if earlier.reviewers == reviewers => (earlier.run, Some(earlier.body)),
+        _ => (run.id.clone(), reported.body),
+    };
+    let Some(body) = body else {
         return Ok(None);
     };
     assert!(!body.is_empty(), "a kept post has its comment");
@@ -262,8 +265,8 @@ pub(crate) struct RetryPlan {
 
 /// Before a retry of `item`: a kept post stays for a run that only posts it
 /// while the pull request's head is still the one its reviewers passed, and a
-/// `fresh` retry drops it. A moved head drops it and refuses the retry, which
-/// could only review the frozen head again.
+/// `fresh` retry drops it. A moved head refuses the retry, which could only
+/// review the frozen head again, and keeps refusing it while the post is kept.
 pub(crate) async fn plan_retry(
     ctx: &DaemonContext,
     item: &QueueItem,
@@ -283,11 +286,10 @@ pub(crate) async fn plan_retry(
     let live = live_head(ctx, item, onto).await?;
     let url = onto.pr.url();
     if !kept.head.eq_ignore_ascii_case(&live) {
-        forget(&mut *ctx.store.lock().await, &item.id)?;
         return Err(ArchonError::Invalid(format!(
             "{url}'s head moved from `{}`, the head {} reviewed, to `{live}`: its kept review \
-             no longer holds and is dropped, and a retry would review only the old head. Queue \
-             a new `review` item onto {url} to review its new head",
+             no longer holds, and a retry would review only the old head. Queue a new `review` \
+             item onto {url} to review its new head",
             kept.head, item.id
         )));
     }

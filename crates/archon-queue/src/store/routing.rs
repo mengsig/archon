@@ -80,11 +80,13 @@ impl Store {
         Ok(stored)
     }
 
-    /// Apply a retry's item changes and queue it without changing its route.
+    /// Apply a retry's item changes and queue it without changing its route,
+    /// deleting the `dropped` kv keys in the same transaction.
     pub fn requeue_item(
         &mut self,
         item: &QueueItem,
         at: Timestamp,
+        dropped: &[String],
     ) -> Result<QueueItem, ArchonError> {
         let min_uses = self.learning_config()?.retire_min_uses;
         let tx = write_tx(&mut self.conn)?;
@@ -93,6 +95,9 @@ impl Store {
         let queued = items::requeue_in(&tx, &item.id, at, min_uses)?;
         assert_eq!(queued.id, item.id);
         assert_eq!(queued.state, QueueState::Queued);
+        for key in dropped {
+            settings::kv_delete(&tx, key)?;
+        }
         tx.commit().ctx("commit item retry")?;
         Ok(queued)
     }

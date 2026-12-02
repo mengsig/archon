@@ -77,7 +77,9 @@ enum Change {
     Unchanged,
 }
 
-fn key(item: &QueueItemId) -> String {
+/// Where `item`'s kept post is stored, for a caller that drops it in a
+/// transaction of its own.
+pub(crate) fn key(item: &QueueItemId) -> String {
     format!("{REVIEW_POST_PREFIX}{item}")
 }
 
@@ -108,7 +110,16 @@ fn reported(structured: Option<&Value>) -> Result<Option<Reported>, String> {
         Some(Value::String(body)) => Some(body.clone()),
         Some(other) => return Err(format!("`publication.body` is not text ({other}): {shape}")),
     };
-    let reason = fields.get("reason").and_then(Value::as_str).map(str::trim);
+    let reason = match fields.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(reason)) => Some(reason.trim()),
+        Some(other) => {
+            return Err(format!(
+                "`publication.reason` is not text ({other}): give the approval's reason word \
+                 for word, as a string. {shape}"
+            ));
+        }
+    };
     let reason = reason.filter(|reason| !reason.is_empty());
     Ok(Some(Reported {
         state,
@@ -207,8 +218,9 @@ fn change(
             onto.head_sha
         ));
     }
+    let reviewers = reviewer_set(reviewers);
     let same = earlier.filter(|kept| kept.head == head && kept.stage == stage.stage_id);
-    let credited = same.filter(|kept| kept.reviewers == reviewers);
+    let credited = same.filter(|kept| reviewer_set(kept.reviewers.clone()) == reviewers);
     let ours = same.filter(|kept| kept.run == stage.run);
     let body = chosen_body(reported.body, credited, ours, &head)?;
     assert!(!reviewers.is_empty(), "a verified pass names its reviewers");
@@ -222,6 +234,17 @@ fn change(
         state: reported.state,
         reason: reported.reason,
     })))
+}
+
+/// `agents` in one order, each once, so a pass's reviewers compare as a set.
+pub(crate) fn reviewer_set(mut agents: Vec<String>) -> Vec<String> {
+    agents.sort_unstable();
+    agents.dedup();
+    assert!(
+        agents.windows(2).all(|pair| pair[0] < pair[1]),
+        "sorted and unique"
+    );
+    agents
 }
 
 /// The comment to keep for `head`: the one reported, or the one kept beside
@@ -257,6 +280,27 @@ fn chosen_body(
         "a credited pass posts its kept comment"
     );
     Ok(body)
+}
+
+/// Refuse a `publication` in `structured` from a stage of `run` that does not
+/// `hold_review` of a `review` item, whichever check its submission takes.
+pub(crate) fn refuse_unowned(
+    store: &Store,
+    run: &PipelineRun,
+    structured: Option<&Value>,
+    holds_review: bool,
+) -> Result<(), ArchonError> {
+    if holds_review || structured.is_none_or(|s| s.get(FIELD).is_none()) {
+        return Ok(());
+    }
+    let item = store.item(&run.item)?;
+    assert_eq!(item.id, run.item, "the run's own item");
+    if reviewed_pr(&item).is_none() {
+        return Ok(());
+    }
+    Err(ArchonError::Invalid(format!(
+        "only the stage that holds this item's review reports its post: drop `{FIELD}`"
+    )))
 }
 
 /// Keep what `stage`'s lead reports of its post in `checked`, a record whose
@@ -316,14 +360,13 @@ pub(crate) async fn before_finish(
     };
     assert!(is_commit_id(&earlier.head), "kept for a full commit id");
     let stages = ctx.store.lock().await.stage_runs(&run.id)?;
-    let leads = stages.iter().filter(|s| s.stage_id == earlier.stage);
     let mut reviewed_again = false;
-    for lead in leads.filter_map(|s| s.aether_agent.as_ref()) {
-        match super::review::delegated_reviewers(ctx, lead).await {
+    for stage in stages.iter().filter(|s| s.stage_id == earlier.stage) {
+        match super::review::delegated_reviewers(ctx, stage).await {
             Ok(delegated) => reviewed_again |= delegated,
             Err(error) => {
                 // Unknown counts as reviewed again: dropping the pass only costs a new review.
-                tracing::warn!(%lead, %error, "a failed retry's reviewers are unknown; its kept pass is dropped");
+                tracing::warn!(stage = %stage.id, %error, "a failed retry's reviewers are unknown; its kept pass is dropped");
                 reviewed_again = true;
             }
         }
@@ -355,17 +398,19 @@ pub(crate) fn finishing(
         }
         return Ok((writes, None));
     }
-    let (owed, refused) = settled_post(store, run, onto, earlier)?;
+    let (owed, unread) = settled_post(store, run, onto, earlier)?;
     match &owed {
         Some(owed) => writes
             .set
             .push((key(&item.id), serde_json::to_string(owed)?)),
         None => writes.delete.push(key(&item.id)),
     }
-    let Some(owed) = owed else {
-        return Ok((writes, None));
+    // A final report that cannot be read never passes for a routine success.
+    let text = match (&owed, unread.as_deref()) {
+        (Some(owed), unread) => owed_text(&item, onto, owed, unread),
+        (None, Some(unread)) => unread_text(&item, onto, unread),
+        (None, None) => return Ok((writes, None)),
     };
-    let text = owed_text(&item, onto, &owed, refused.as_deref());
     let notice = super::finish::notification(
         NotificationKind::Blocker,
         &text,
@@ -440,6 +485,22 @@ fn owed_text(
         item.id,
         item.id,
         owed.stage
+    )
+}
+
+/// The blocker for a passed review whose final report of its post could not
+/// be read, with no comment kept to post.
+fn unread_text(item: &QueueItem, onto: &OntoPullRequest, unread: &str) -> String {
+    assert!(is_commit_id(&onto.head_sha), "frozen at enqueue");
+    assert!(!unread.is_empty(), "says what could not be read");
+    format!(
+        "Review passed, post refused or unconfirmed: {} passed {} at `{}`, but its final report \
+         of the required comment could not be read ({unread}), and Archon keeps no comment to \
+         post. Check the pull request: if the comment is missing, post it yourself or queue a \
+         new `review` item onto it.",
+        item.id,
+        onto.pr.url(),
+        onto.head_sha
     )
 }
 
@@ -572,27 +633,27 @@ async fn live_head(
 
 /// Why the comment `structured` is about to post must not be posted: the pull
 /// request's head moved off the frozen head its review read. Checked when a
-/// lead reports a `prepared` post, after its record was verified and just
-/// before it posts; a moved head also drops any kept post, so no later run
-/// posts it either.
+/// review item's lead reports a `prepared` post, after its record was verified
+/// and just before it posts. The caller drops the kept post once it has
+/// confirmed, under the store lock, that the stage still holds the run.
 pub(crate) async fn moved_before_post(
     ctx: &DaemonContext,
     run: &PipelineRun,
     structured: Option<&Value>,
 ) -> Result<Option<String>, ArchonError> {
+    let item = ctx.store.lock().await.item(&run.item)?;
+    assert_eq!(item.id, run.item, "the run's own item");
+    let Some(onto) = reviewed_pr(&item) else {
+        return Ok(None);
+    };
     let prepared = reported(structured).map_err(ArchonError::Invalid)?;
     if prepared.is_none_or(|r| r.state != PostState::Prepared) {
         return Ok(None);
     }
-    let item = ctx.store.lock().await.item(&run.item)?;
-    let Some(onto) = reviewed_pr(&item) else {
-        return Ok(None);
-    };
     let live = live_head(ctx, &item, onto).await?;
     if live.eq_ignore_ascii_case(&onto.head_sha) {
         return Ok(None);
     }
-    forget(&mut *ctx.store.lock().await, &item.id)?;
     Ok(Some(format!(
         "{} moved from `{}`, the head this review read, to `{live}`: do not post this review. \
          Call `fail_task` saying the pull request moved; queue a new `review` item for its new \
@@ -623,14 +684,15 @@ pub(crate) fn shown(
 }
 
 /// What a review item's lead is told of its post: how to report it, or the
-/// kept verdict and comment that a run on an unchanged head only posts.
-pub(crate) fn section(store: &Store, item: &QueueItem) -> Result<String, ArchonError> {
+/// kept verdict and comment that a run on an unchanged head only posts, and
+/// whether it only delivers that, so it is told of no review to run.
+pub(crate) fn section(store: &Store, item: &QueueItem) -> Result<(String, bool), ArchonError> {
     let Some(onto) = reviewed_pr(item) else {
-        return Ok(String::new());
+        return Ok((String::new(), false));
     };
     Ok(match kept(store, item)? {
-        Some(kept) => kept_section(onto, &kept),
-        None => report_section(onto),
+        Some(kept) => (kept_section(onto, &kept), true),
+        None => (report_section(onto), false),
     })
 }
 
@@ -666,8 +728,9 @@ fn kept_section(onto: &OntoPullRequest, kept: &KeptPost) -> String {
     format!(
         "\n## Kept review to post\n\nAn earlier run of this item passed this head `{}`; its \
          comment was not posted. Archon keeps that verdict and stands by it while the head is \
-         unchanged: do not review again and delegate no reviewer. A reviewer of your own \
-         reviews again, and if this run then fails, the kept pass is dropped. Right before \
+         unchanged, credited to its own reviewers: do not review again and delegate no \
+         reviewer. A reviewer of your own reviews again, and if this run then fails, the kept \
+         pass is dropped. Right before \
          posting, call `submit_verdict` with `structured.review` set to `{review}` and \
          `\"publication\": {{\"state\": \"prepared\"}}`: Archon reads the pull request's head, \
          and if it moved it refuses and tells you not to post. Otherwise post the comment below \
@@ -723,6 +786,7 @@ mod tests {
             json!({"publication": {"state": "maybe"}}),
             json!({"publication": "prepared"}),
             json!({"publication": {"state": "prepared", "body": 7}}),
+            json!({"publication": {"state": "refused", "body": "b", "reason": {"why": "no"}}}),
         ] {
             let read = reported(Some(&malformed));
             assert!(read.is_err(), "{malformed}: {read:?}");

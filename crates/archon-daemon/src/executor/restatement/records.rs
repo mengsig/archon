@@ -20,10 +20,7 @@ impl RecordCheck {
         let head = corrections::head_of(&self.run.workspace).await?;
         let (refusal, checked) = self.verify(ctx, sent).await?;
         // Read after verification, the last wait before the lead posts.
-        if let Some(moved) = review_post::moved_before_post(ctx, &self.run, sent.structured).await?
-        {
-            return Err(ArchonError::Invalid(moved));
-        }
+        let moved = review_post::moved_before_post(ctx, &self.run, sent.structured).await?;
         let table = ctx.runs.lock().await;
         let mut store = ctx.store.lock().await;
         let Some(stage) = held_stage(&store, agent)?.filter(|stage| stage.id == self.stage.id)
@@ -36,6 +33,11 @@ impl RecordCheck {
             return Err(ArchonError::Unavailable(
                 "the stage contract changed during precheck; submit again".into(),
             ));
+        }
+        if let Some(moved) = moved {
+            // The stage still holds the run, so its pass is the one the moved head voids.
+            review_post::forget(&mut store, &self.run.item)?;
+            return Err(ArchonError::Invalid(moved));
         }
         let kept = corrections::load(&store, &stage)?;
         let claims = corrections::claimed(sent.structured);

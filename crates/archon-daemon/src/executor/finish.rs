@@ -99,9 +99,13 @@ pub(super) async fn finish_run(
         {
             store.kv_delete(&key)?;
         }
-        run.finish(state, now)?;
         // The kept review post and its blocker commit with the run, so a crash leaves neither half done.
         let (writes, owed) = super::review_post::finishing(&store, &run, succeeded, known)?;
+        if let (Some(owed), RunState::Succeeded { summary }) = (&owed, &mut state) {
+            // The item's own summary leads with it, so every report of the finish carries it.
+            *summary = format!("{owed}\n{summary}");
+        }
+        run.finish(state, now)?;
         let mut finished =
             store.finish_run_with_writes(&run, plan.as_ref(), item_state(&run), now, &writes)?;
         finished.answers.append(&mut finished.notices);
@@ -451,7 +455,7 @@ pub(super) struct Told<'a> {
     /// The operator must act.
     pub blocker: bool,
     /// The blocker of a passed review whose required post is still owed,
-    /// already in the feed: the orchestrator's news leads with it.
+    /// already in the feed and leading the item's summary.
     pub owed: Option<&'a str>,
 }
 
@@ -496,10 +500,6 @@ pub(super) async fn announce(
         }
     };
     let needs_operator = told.blocker || told.owed.is_some() || failed_blocked(item);
-    let summary = match told.owed {
-        Some(owed) => format!("{owed}\n{summary}"),
-        None => summary,
-    };
     let run = run.map(|r| &r.id);
     let kind = if needs_operator {
         NotificationKind::Blocker

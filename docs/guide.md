@@ -1258,14 +1258,18 @@ post refused", with that reason and how to authorize the post: allow it in
 the engine's approval and run `archon queue retry <item>`, or post the
 comment yourself, as the orchestrator's `get_stage` of the review stage
 shows it. A retry while the pull request's head is still the one the
-review passed carries that pass: its lead reviews nothing and only posts
-the kept comment, and items stacked on the review keep standing on the
+review passed carries that pass: its lead is given no review to run and
+only posts the kept comment, credited to the earlier reviewers from
+Archon's own records, and items stacked on the review keep standing on the
 pass meanwhile. Once the head has moved, the retry is refused: queue a new
 `review` item to review the new head. A `--fresh` retry drops the kept
-review and reviews again. A run that fails keeps no pass its own reviewers
-made, and a retry whose lead reviews again and then fails drops the kept
-one. Archon never posts the comment itself, so the approval boundary stays
-where it was.
+review and reviews again, so it is refused while another item depends on
+the review. A run that fails keeps no pass its own reviewers made, and a
+retry whose lead reviews again and then fails drops the kept one. If the
+lead's final report of the post cannot be read, the item still succeeds
+but its completion notice is a "Review passed, post refused or
+unconfirmed" blocker: check the pull request for the comment. Archon never
+posts the comment itself, so the approval boundary stays where it was.
 
 `archon merge`, `/merge` and `request_merge` of that item then merge the
 pull request, under the usual confirmation or `grant_merge`, only:

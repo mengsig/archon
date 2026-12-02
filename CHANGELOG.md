@@ -12,13 +12,18 @@
   {"state": "refused", "reason": …}`, the item succeeds, and its completion
   notice is a "Review passed, post refused" blocker, written with the run,
   naming the reason and how to authorize the post; the orchestrator hears
-  it too, and `get_stage` shows the kept comment. `archon queue retry` on an
-  unchanged pull request head posts the kept comment, credited only to the
-  kept pass's verified reviewers, without a new review, and items stacked on
-  the review keep its pass meanwhile; on a moved head the retry is refused,
-  so a new `review` item reviews the new head. A run that fails keeps no pass
-  its own reviewers made, nor one it reviewed again. Archon never posts the
-  comment itself.
+  it too, as the item's summary leads with it, and `get_stage` shows the
+  kept comment. A final report of the post that cannot be read raises a
+  "post refused or unconfirmed" blocker instead of passing as a routine
+  success. `archon queue retry` on an unchanged pull request head posts the
+  kept comment without a new review: its lead is given no review to run, and
+  is credited, from Archon's own records of the kept pass rather than from
+  Aether, with that pass's verified reviewers in any order. Items stacked on
+  the review keep its pass meanwhile, and a `--fresh` retry, which drops the
+  pass as it queues, is refused while they depend on it; on a moved head the
+  retry is refused, so a new `review` item reviews the new head. A run that
+  fails keeps no pass its own reviewers made, nor one it reviewed again.
+  Archon never posts the comment itself.
 
 ### Changed
 

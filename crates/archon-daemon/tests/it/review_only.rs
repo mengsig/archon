@@ -103,7 +103,7 @@ pub(crate) fn contributor_commit(h: &Harness, file: &str, text: &str) -> String 
     git(&fork, &["rev-parse", "HEAD"])
 }
 
-fn enqueue_request(title: &str, pipeline: &str, review: ReviewLevel) -> EnqueueRequest {
+pub(crate) fn enqueue_request(title: &str, pipeline: &str, review: ReviewLevel) -> EnqueueRequest {
     EnqueueRequest {
         intent: None,
         onto: None,
@@ -128,7 +128,10 @@ fn enqueue_request(title: &str, pipeline: &str, review: ReviewLevel) -> EnqueueR
     }
 }
 
-async fn enqueue(h: &Harness, request: EnqueueRequest) -> Result<QueueItem, ArchonError> {
+pub(crate) async fn enqueue(
+    h: &Harness,
+    request: EnqueueRequest,
+) -> Result<QueueItem, ArchonError> {
     match h.cli(Request::Enqueue(request)).await? {
         Reply::Item(item) => Ok(item),
         other => panic!("enqueue replied {other:?}"),

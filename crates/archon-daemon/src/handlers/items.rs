@@ -1281,14 +1281,18 @@ pub(super) async fn retry(
         if item != loaded {
             item.updated_at = now.max(item.updated_at);
         }
-        let mut queued = store.requeue_item(&item, now).map_err(|error| match kept {
-            Some(kept) => error.with_detail(&format!("the retry was not queued, but: {kept}")),
-            None => error,
-        })?;
+        // Dropped with the requeue, so no fresh retry is ever told to deliver the old pass.
+        let dropped: Vec<String> = match review_plan.as_ref().is_some_and(|plan| plan.drop) {
+            true => vec![executor::review_post::key(id)],
+            false => Vec::new(),
+        };
+        let mut queued = store
+            .requeue_item(&item, now, &dropped)
+            .map_err(|error| match kept {
+                Some(kept) => error.with_detail(&format!("the retry was not queued, but: {kept}")),
+                None => error,
+            })?;
         note_kept_repair(ctx, &mut store, &mut queued, &repaired)?;
-        if review_plan.as_ref().is_some_and(|plan| plan.drop) {
-            executor::review_post::forget(&mut store, id)?;
-        }
         (queued, fresh.map(|f| f.note))
     };
     // Queued under the table: dispatch starts it once the mark goes.
@@ -1390,17 +1394,21 @@ fn check_retryable(
     check_review_unstacked(store, item, fresh)
 }
 
-/// A succeeded `review` item that another item depends on keeps its pass:
-/// a stack on it ships the contributor's commits on the strength of that pass.
-/// Only a retry that delivers its kept post runs again; that pass stands for
-/// the dependents meanwhile.
+/// A `review` item whose pass stands, settled or kept for its post, keeps it
+/// while another item depends on it: a stack on it ships the contributor's
+/// commits on the strength of that pass. Only a retry that delivers its kept
+/// post runs again; that pass stands for the dependents meanwhile.
 fn check_review_unstacked(
     store: &archon_queue::Store,
     item: &QueueItem,
     fresh: bool,
 ) -> Result<(), ArchonError> {
     let reviewed = item.onto.as_deref().is_some_and(|onto| onto.review_only);
-    if !reviewed || !matches!(item.state, QueueState::Succeeded { .. }) {
+    if !reviewed {
+        return Ok(());
+    }
+    let settled = matches!(item.state, QueueState::Succeeded { .. });
+    if !settled && executor::review_post::kept(store, item)?.is_none() {
         return Ok(());
     }
     let dependents = store.dependents(&item.id)?;

@@ -147,9 +147,11 @@ fn standing(
         });
     };
     let contract = contract(table, &stage)?;
+    let run = store.run(&stage.run)?;
+    let holds_review = contract.owed.review.is_some();
+    super::review_post::refuse_unowned(store, &run, sent.structured, holds_review)?;
     if contract.owed.requires_records() && records_can_pass(store, &stage, sent, contract.verdict)?
     {
-        let run = store.run(&stage.run)?;
         if run.state.is_terminal() {
             return Ok(Standing::Refused);
         }

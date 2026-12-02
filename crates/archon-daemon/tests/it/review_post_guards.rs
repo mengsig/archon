@@ -1,23 +1,30 @@
 //! What guards a kept review post: the comment names the head it reviewed
 //! and is kept verbatim within GitHub's limit, a malformed report is refused,
-//! only the stage holding the review reports a post, a retry is credited only
-//! with the kept pass's own reviewers, a stack keeps reading the pass while a
-//! retry delivers it, a retry that reviews again and fails drops it, an
-//! unreadable head keeps it, and `get_stage` shows it.
+//! only the stage holding the review reports a post and another item's own
+//! `publication` is left alone, a retry is credited only with the kept pass's
+//! own reviewers, a stack keeps reading the pass while a retry delivers it, a
+//! retry that reviews again and fails drops it, an unreadable head or a late
+//! report keeps it, an unreadable final report raises a blocker, and
+//! `get_stage` shows it.
 
 use crate::common;
+use crate::executor::adaptive_item;
 use crate::review_only::{
-    fork_pull_request, own_commit, retry_with, review_item, settle_stacked, shown_pr, stacked_on,
+    enqueue, enqueue_request, fork_pull_request, own_commit, retry_with, review_item,
+    settle_stacked, shown_pr, stacked_on,
 };
 use crate::review_post::{
-    REASON, comment, kept, record, refused_post, reviewed_by_one, submit, try_submit,
+    REASON, comment, kept, latest_stages, push_after_review, record, refused_post, reviewed_by_one,
+    settle, submit, try_submit,
 };
 
 use archon_core::autonomy::ReviewLevel;
+use archon_core::notify::NotificationKind;
 use archon_core::protocol::{Reply, Request, StageQuery};
+use archon_core::pull_request::OntoTarget;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::StageOutcome;
-use common::delivery::origin_of;
+use common::delivery::{origin_of, reviewed_by};
 use common::{Harness, REVIEW_MODEL, git};
 use serde_json::{Value, json};
 
@@ -76,6 +83,10 @@ async fn a_malformed_or_bodiless_report_is_refused_before_the_post() {
         ),
         (json!({"state": "prepared", "body": 7}), "is not text"),
         (json!("prepared"), "`publication` is"),
+        (
+            json!({"state": "refused", "body": comment(&head), "reason": {"why": "no"}}),
+            "`publication.reason` is not text",
+        ),
     ] {
         let told = try_submit(&h, &lead, record(&reviewer, report.clone())).await;
         let told = told.expect_err("unsaved, so not posted").to_string();
@@ -172,6 +183,15 @@ async fn a_stack_keeps_reading_the_pass_while_a_retry_delivers_it() {
         "the stack still stands on the kept pass: {state:?}"
     );
     assert_eq!(kept(&h, &review).await.expect("still owed")["fork"], fork);
+
+    fail_lead(&h, "the engine stopped before the post").await;
+    let refused = h.cli(fresh_retry(&review)).await;
+    let refused = refused.expect_err("the kept pass still stands for the stack");
+    assert!(
+        refused.to_string().contains(&stacked.id.to_string()),
+        "{refused}"
+    );
+    assert!(kept(&h, &review).await.is_some(), "kept for the stack");
 }
 
 #[tokio::test]
@@ -263,4 +283,122 @@ async fn get_stage_shows_the_kept_post_beside_its_review_stage() {
         "{text}"
     );
     assert!(text.contains(&comment(&head)), "{text}");
+}
+
+/// A review whose lead holds the review, then a gated check stage that holds
+/// none: only the lead's stage reports the post.
+const GATED_REVIEW: &str = r#"[pipeline]
+name = "gated-review"
+description = "a lead reviews a pull request, then a gated check reads it"
+version = 1
+workspace = "worktree"
+requires_repo = true
+
+[pipeline.review]
+level = "standard"
+stage = "review"
+
+[[stage]]
+id = "review"
+kind = "work"
+prompt = "review.md"
+allow_delegation = true
+timeout_minutes = 30
+
+[[stage]]
+id = "check"
+kind = "review"
+prompt = "review.md"
+gate = "all_pass"
+timeout_minutes = 30
+"#;
+
+#[tokio::test]
+async fn a_verdict_stage_that_holds_no_review_reports_no_post() {
+    let (h, _gh, head) = fork_pull_request().await;
+    h.add_pipeline("gated-review", GATED_REVIEW);
+    let mut asked = enqueue_request("review #200", "gated-review", ReviewLevel::Standard);
+    asked.onto = Some(OntoTarget::Pr(200));
+    let item = enqueue(&h, asked).await.expect("a review of #200");
+    h.dispatch().await;
+    let (_, reviewer) = reviewed_by_one(&h, &item, &head).await;
+    settle(
+        &h,
+        json!({"review": {"verdict": "pass", "reviewers": [reviewer.as_str()]}}),
+    )
+    .await;
+
+    let check = h.running().await.remove(0);
+    assert_eq!(check.stage_id, "check", "{check:?}");
+    let post = json!({"state": "prepared", "body": comment(&head)});
+    let verdict = json!({"verdict": "pass", "head": head, "findings": [], "publication": post});
+    let refused = try_submit(&h, &check, verdict).await;
+
+    let refused = refused.expect_err("the check holds no review").to_string();
+    assert!(refused.contains("only the stage that holds"), "{refused}");
+    assert!(kept(&h, &item).await.is_none(), "nothing kept");
+}
+
+#[tokio::test]
+async fn another_item_s_own_publication_is_left_alone() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let reviewer = h
+        .backend
+        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    let built = reviewed_by(&h, &lead, "built", std::slice::from_ref(&reviewer)).await;
+    let StageOutcome::Completed {
+        structured: Some(mut structured),
+        ..
+    } = built
+    else {
+        panic!("a completed change")
+    };
+
+    structured["publication"] = json!("release notes for the blog");
+    let accepted = try_submit(&h, &lead, structured).await;
+
+    accepted.expect("a `publication` of its own is no review post");
+    assert!(kept(&h, &item).await.is_none(), "nothing kept");
+}
+
+#[tokio::test]
+async fn a_late_report_from_a_settled_lead_keeps_the_pass() {
+    let (h, gh, _head, item, reviewer) = refused_post().await;
+    let settled = latest_stages(&h, &item).await.remove(0);
+    push_after_review(&h, &gh);
+
+    let late = record(&reviewer, json!({"state": "prepared"}));
+    let refused = try_submit(&h, &settled, late).await;
+
+    refused.expect_err("its run has settled");
+    let key = format!("review_post:{}", item.id);
+    assert!(
+        h.kv(&key).await.is_some(),
+        "only a stage that still holds its run drops the pass"
+    );
+}
+
+#[tokio::test]
+async fn a_final_report_archon_cannot_read_raises_a_blocker() {
+    let (h, _gh, head) = fork_pull_request().await;
+    let item = review_item(&h, &head, ReviewLevel::Standard).await;
+    let (_, reviewer) = reviewed_by_one(&h, &item, &head).await;
+
+    let bodiless = json!({"state": "refused", "reason": REASON});
+    settle(&h, record(&reviewer, bodiless)).await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert!(kept(&h, &item).await.is_none(), "no comment to keep");
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    let [told] = blockers.as_slice() else {
+        panic!("one blocker, never a routine success: {blockers:?}")
+    };
+    assert!(
+        told.contains("Review passed, post refused or unconfirmed") && told.contains(&head),
+        "{told}"
+    );
+    assert!(told.contains("could not be read"), "{told}");
 }

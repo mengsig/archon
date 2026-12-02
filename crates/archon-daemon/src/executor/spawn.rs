@@ -715,7 +715,7 @@ fn reserve_each(
     assert_eq!(run.item, item.id, "the run is the item's");
     assert!(!plans.is_empty(), "a reservation has plans");
     let sections = run_sections(ctx, store, run, item, repo, plans[0].workspace)?;
-    let post = super::review_post::section(store, item)?;
+    let (post, delivers) = super::review_post::section(store, item)?;
     let experiments = experiments::item_dir(&ctx.paths, &item.id);
     let existing = store.stage_runs(&run.id)?;
     let catalog = store.model_catalog();
@@ -743,6 +743,7 @@ fn reserve_each(
             governed: budget.is_some(),
             sections: &sections,
             post: &post,
+            delivers,
             experiments: &experiments,
             replacing: None,
         };
@@ -910,6 +911,8 @@ struct Target<'a> {
     /// What a `review` item's lead, the agent that owes reviewers, is told of
     /// its required post ([`super::review_post::section`]).
     post: &'a str,
+    /// The lead only delivers a kept pass, so it is given no review to run.
+    delivers: bool,
     /// The item's directory for reviewers' experiment copies.
     experiments: &'a Path,
     replacing: Option<&'a StageRun>,
@@ -934,7 +937,17 @@ impl Target<'_> {
         // An unreadable policy refuses this spawn when it is issued (`claim`).
         let policy = RepoEnv::new(self.repo.cloned())
             .map(|env| env.policy_in(self.config, &self.catalog.aliases()));
-        let reviewers = reviewer_rules(plan, &policy, self, effort);
+        // A lead that only delivers a kept pass is told of no review to run.
+        let delivering = (self.delivers && plan.reviewers.is_some())
+            .then(|| contract::without_review_rules(&plan.instructions))
+            .flatten();
+        let (own, reviewers) = match &delivering {
+            Some(own) => (own.as_str(), String::new()),
+            None => (
+                plan.instructions.as_str(),
+                reviewer_rules(plan, &policy, self, effort),
+            ),
+        };
         assert!(
             window.is_none_or(|window| window.minutes >= plan.timeout_minutes),
             "the plan's minutes never exceed its window"
@@ -951,10 +964,7 @@ impl Target<'_> {
         } else {
             ""
         };
-        let contract = format!(
-            "{}{reviewers}{deadline}{}{post}",
-            plan.instructions, self.sections
-        );
+        let contract = format!("{own}{reviewers}{deadline}{}{post}", self.sections);
         if !self.delegates(plan) {
             return contract;
         }
@@ -1607,7 +1617,7 @@ pub(super) fn reserve_replacement(
         .map(|id| store.repo(&resolve::repo_ref(id)))
         .transpose()?;
     let sections = run_sections(ctx, store, &run, &item, repo.as_ref(), plan.workspace)?;
-    let post = super::review_post::section(store, &item)?;
+    let (post, delivers) = super::review_post::section(store, &item)?;
     let experiments = experiments::item_dir(&ctx.paths, &item.id);
     let target = Target {
         run: &run,
@@ -1626,6 +1636,7 @@ pub(super) fn reserve_replacement(
         governed: false,
         sections: &sections,
         post: &post,
+        delivers,
         experiments: &experiments,
         replacing: Some(failed),
     };

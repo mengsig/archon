@@ -237,3 +237,34 @@ fn a_refused_finish_writes_nothing_beside_it() {
         "no notice of a refused finish"
     );
 }
+
+/// A retry's requeue drops the keys it names in its own transaction: a
+/// requeue the store refuses drops none, and one it commits drops them all.
+#[test]
+fn a_requeue_drops_its_keys_with_it_or_not_at_all() {
+    let mut store = store();
+    let queued = store.insert_item(&item(None, "retried"), None).unwrap();
+    let run = start(&mut store, &queued.id);
+    let kept = format!("{}{}", keys::REVIEW_POST_PREFIX, queued.id);
+    store.kv_set(&kept, "{}").unwrap();
+    let dropped = [kept.clone()];
+
+    let running = store.item(&queued.id).unwrap();
+    let refused = store.requeue_item(&running, t(20), &dropped);
+    refused.expect_err("a running item is not queued again");
+    assert_eq!(
+        store.kv_get(&kept).unwrap().as_deref(),
+        Some("{}"),
+        "rolled back"
+    );
+
+    let next = QueueState::Cancelled { reason: None };
+    let done = store.finish_run_with_plan(&cancelled(&run), None, next, t(30));
+    let requeued = store.requeue_item(&done.unwrap().item, t(40), &dropped);
+    assert_eq!(requeued.unwrap().state, QueueState::Queued);
+    assert_eq!(
+        store.kv_get(&kept).unwrap(),
+        None,
+        "dropped with the requeue"
+    );
+}

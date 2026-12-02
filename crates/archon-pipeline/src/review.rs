@@ -252,7 +252,7 @@ impl Verdict {
         Self::refuse_ungrounded(stated, later, earlier)?;
         let blocked = Said::findings_dispute(summary, reclassified.as_ref(), &follow_up);
         // Structured findings left no blocker, so one only its summary lists needs restating.
-        let unread = unproven > 0 || (later && !blocked);
+        let unread = unproven > 0 || later;
         if unread && read.blocking == Some(0) && summary_blocker(summary, &follow_up) {
             return Err(format!("{SUMMARY_ONLY_BLOCKER}: {VERDICT_HOWTO}"));
         }
@@ -601,12 +601,11 @@ fn as_classified(structured: &Value, rounds: &PriorRounds) -> Value {
     if !rounds.issued_before_probes {
         demote_unproven_blockers(&mut read, &rounds.blockers);
     }
-    let head = read
-        .get("head")
-        .and_then(Value::as_str)
-        .filter(|h| !h.is_empty());
+    // The gate reads a head in any case as one commit: a parallel read of it is one round.
+    let head = read.get("head").and_then(Value::as_str).map(str::trim);
+    let head = head.filter(|h| !h.is_empty()).map(str::to_ascii_lowercase);
     let later =
-        head.is_some_and(|head| rounds.precede(head)) || answers_earlier(&read, &rounds.blockers);
+        head.is_some_and(|head| rounds.precede(&head)) || answers_earlier(&read, &rounds.blockers);
     if later {
         demote_new_test_gaps(&mut read);
     }
@@ -1670,6 +1669,17 @@ mod tests {
             pass_with_open_blockers(&mixed, &PriorRounds::default()),
             "a first read's gap blocks"
         );
+        let parallel = PriorRounds {
+            failed_heads: [HEAD.to_ascii_lowercase()].into(),
+            ..PriorRounds::default()
+        };
+        let upper = json!({"verdict": "pass", "head": HEAD.to_ascii_uppercase(),
+            "findings": mixed["findings"].clone()});
+        assert!(
+            pass_with_open_blockers(&upper, &parallel),
+            "one head in any case"
+        );
+        assert!(!could_settle_as_read(&upper, &parallel));
         let advisory_fail = json!({"verdict": "fail", "head": HEAD,
             "findings": [{"description": "rename x", "severity": "minor"}]});
         assert!(!could_settle(&advisory_fail), "a fail settles nothing");
@@ -2196,9 +2206,12 @@ mod tests {
         assert!(!read.pass, "its own findings held follow-ups alone");
 
         let gapped = fail(json!([gap]));
-        let read =
-            Verdict::read_result(&fenced(json!([defect])), Some(&gapped), &earlier()).unwrap();
-        assert!(!read.pass, "the summary's JSON lists a real blocker");
+        let refused = Verdict::read_result(&fenced(json!([defect])), Some(&gapped), &earlier());
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.starts_with(SUMMARY_ONLY_BLOCKER),
+            "a real blocker: {refused}"
+        );
         assert!(
             Verdict::read_result("", Some(&gapped), &earlier())
                 .unwrap()
@@ -2407,6 +2420,21 @@ mod tests {
         let defect = json!({"title": "Zero accepted", "citation": "reject zero", "probe": probe,
             "failure_scenario": "0 is stored"});
         let fail = json!({"verdict": "fail", "head": HEAD, "findings": [gap]});
+        let marked = json!({"verdict": "fail", "findings": [{"blocking": true, "title": "x",
+            "citation": "reject zero", "probe": probe, "failure_scenario": "0 is stored"}]});
+        let (none, after) = (
+            BTreeSet::new(),
+            PriorRounds {
+                after_a_fail: true,
+                ..PriorRounds::default()
+            },
+        );
+        let summary = format!("{marked}\nVERDICT: FAIL");
+        let read = Verdict::read_result_settling(&summary, Some(&fail), (&none, &after), &none);
+        assert!(
+            read.unwrap_err().starts_with(SUMMARY_ONLY_BLOCKER),
+            "a marked one too"
+        );
         let summary = format!(
             "{}\nVERDICT: FAIL",
             json!({"verdict": "fail", "findings": [defect]})

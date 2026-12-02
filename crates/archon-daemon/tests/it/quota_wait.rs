@@ -189,6 +189,13 @@ async fn due_review_at(h: &Harness, alternates: &[(&str, Effort)]) -> (StageRun,
         .into(),
     );
     let mut request = common::enqueue_request(common::REPO_NAME, "adaptive", "review quota", plan);
+    if alternates
+        .iter()
+        .any(|(_, effort)| *effort > Effort::Medium)
+    {
+        let reason = ("build.review".to_owned(), "a hard review".to_owned());
+        request.model_reasons = Some([reason].into());
+    }
     request.autonomy = AutonomyPatch {
         review: Some(ReviewLevel::Standard),
         ..Default::default()

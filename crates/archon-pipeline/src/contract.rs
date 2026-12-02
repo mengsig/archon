@@ -1017,11 +1017,24 @@ fn own_reviewer_rules(instructions: &str) -> impl Iterator<Item = &str> {
 /// The sentence of every contract issued since blockers need a probe.
 pub const PROBE_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
 
-/// Whether contract `instructions` were issued before [`PROBE_RULE`]: every review section
-/// rendered since states it, so a lead whose contract lacks it keeps the rule it was issued,
-/// and no blocker is demoted for want of a probe (A10).
+/// The sentence a contract issued before [`PROBE_RULE`] stated in its review section.
+const CITATION_RULE: &str = "Archon refuses a blocker with neither.";
+
+/// Whether contract `instructions` were issued before [`PROBE_RULE`] (A10): they state
+/// neither rule, or the old one first. The review section precedes quoted lessons, so the
+/// first rule stated is the one issued; its lead keeps it, and no blocker is demoted.
 pub fn issued_before_probes(instructions: &str) -> bool {
-    !instructions.contains(PROBE_RULE)
+    let probe = instructions.find(PROBE_RULE);
+    let citation = instructions.find(CITATION_RULE);
+    assert!(
+        probe.is_none() || probe != citation,
+        "the rules are distinct sentences"
+    );
+    match (probe, citation) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(probe), Some(citation)) => citation < probe,
+    }
 }
 
 /// The reviewers contract `instructions` names, as rendered here, each at
@@ -1934,6 +1947,11 @@ mod tests {
             assert!(
                 !issued_before_probes(&quoted),
                 "a quoted old rule is no old contract"
+            );
+            let legacy = format!("## Review\n{CITATION_RULE}\n## Lessons\n{PROBE_RULE}");
+            assert!(
+                issued_before_probes(&legacy),
+                "a quoted new rule is no new contract"
             );
             assert!(!text.contains("one new whole-change read at the new head"));
         }

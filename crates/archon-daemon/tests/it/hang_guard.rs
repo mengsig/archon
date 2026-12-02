@@ -240,3 +240,24 @@ async fn the_watchdog_spares_a_check_still_running_on_an_unreported_engine() {
         "past the 45 min fallback, spared"
     );
 }
+
+/// Aether stops an older archond's stage at its stage deadline before the
+/// lift: the agent is woken to go on, with no deadline and no wrap-up asked.
+#[tokio::test]
+async fn an_agent_stopped_at_an_old_stage_deadline_is_woken_to_go_on() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "stopped before the lift").await;
+    let earlier = archon_core::now() - chrono::Duration::minutes(1);
+    reserved_before_the_guard(&h, &stage, earlier, None).await;
+    crate::deadline::stop_at_deadline(&h, &stage, true).await;
+
+    let woken = h.running().await.remove(0);
+    assert_eq!(
+        woken.aether_agent, stage.aether_agent,
+        "the same agent goes on"
+    );
+    let told = h.backend.resumed_with(&woken);
+    assert!(told.contains("no longer exists"), "{told}");
+    assert!(!told.contains("commit what works now"), "{told}");
+    assert_eq!(common::stored_deadline(&h, &woken).await, None, "no limit");
+}

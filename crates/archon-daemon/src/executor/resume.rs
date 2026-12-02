@@ -824,6 +824,24 @@ pub(super) fn wake_at_deadline(failed: &StageRun) -> Option<KeptAgent> {
     })
 }
 
+/// `kept`, woken at its stage deadline, told instead to go on: the limit
+/// that stopped it was an older archond's, and stages now have none.
+pub(super) fn past_an_obsolete_limit(mut kept: KeptAgent) -> KeptAgent {
+    assert_eq!(kept.message, deadline_note(), "only a deadline wake");
+    kept.message = "An older Archon stopped you at a stage time limit that no longer exists: \
+         stages now have none, and Archon stops one only when none of its agents shows progress \
+         for a while. Archon woke you to continue. Your worktree and history stand: pick up \
+         where you left off. That stop ended your task, so do not call `complete_task`; end \
+         your turn with the final message your instructions ask for, its fenced `json` block \
+         included."
+        .to_owned();
+    assert!(
+        !kept.message.contains("commit what works now"),
+        "no wrap-up asked"
+    );
+    kept
+}
+
 /// What an agent woken at its stage deadline is told; [`with_deadline`] adds
 /// when Archon now stops it.
 fn deadline_note() -> String {

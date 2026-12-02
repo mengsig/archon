@@ -1023,6 +1023,21 @@ pub(super) async fn deadline_stopped(
     settle_locked(ctx, &mut table, id, outcome).await
 }
 
+/// Whether stage `id`'s spawn was reserved by an archond before the hang
+/// guard, so the stage deadline Aether stopped it at no longer exists.
+async fn set_before_the_hang_guard(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+) -> Result<bool, ArchonError> {
+    let store = ctx.store.lock().await;
+    match spawn::load_spawn(&store, id) {
+        Ok(stored) => Ok(!stored.hang_guarded),
+        // A spawn pruned since cannot say; its wake keeps the short extension.
+        Err(ArchonError::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Reserve the replacement of `stage`'s slot, which ended with `outcome` on
 /// `error`, as the retry of `kind` it is; `None` when the slot has none left.
 /// A run that took a deadline wake is the slot's last: what ends it is final,
@@ -1070,8 +1085,14 @@ async fn respawn(
     let waits = passing_cause(kind, error);
     let not_before =
         waits.map(|_| archon_core::now() + chrono::Duration::minutes(TRANSIENT_WAIT_MINUTES));
-    let extension =
-        (kind == RetryKind::Timeout).then(|| chrono::Duration::minutes(DEADLINE_WAKE_MINUTES));
+    // A stage deadline an older archond set is gone: its wake goes on, unlimited.
+    let obsolete = kind == RetryKind::Timeout && set_before_the_hang_guard(ctx, &stage.id).await?;
+    let wake = match obsolete {
+        true => wake.map(resume::past_an_obsolete_limit),
+        false => wake,
+    };
+    let extension = (kind == RetryKind::Timeout && !obsolete)
+        .then(|| chrono::Duration::minutes(DEADLINE_WAKE_MINUTES));
     let premature = kind == RetryKind::Premature;
     let reserved = spawn::Retry {
         nth: slot.len(),

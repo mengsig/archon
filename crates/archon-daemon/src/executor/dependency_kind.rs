@@ -2,6 +2,7 @@
 //! waits for its result, decided from what the dependency's newest run
 //! recorded delivering (ARCHITECTURE §8.8), never from a failed lookup.
 
+use archon_core::catalog::StageKind;
 use archon_core::dependency::DependencyLink;
 use archon_core::error::ArchonError;
 use archon_core::queue::{QueueItem, QueueState};
@@ -53,35 +54,22 @@ pub(crate) fn delivered(
     }
 }
 
-/// Whether a `local` run's record said no change was needed and nothing was
-/// delivered: a ship agent's commit or a delivery without a record still is.
+/// Whether a `local` run that archond shipped delivered nothing: a stage
+/// claimed no change and archond recorded no `local_commit`. A ship agent's
+/// run, or one whose stage kinds went unrecorded, delivered its branch.
 fn shipped_no_change(store: &Store, run: &PipelineRun) -> Result<bool, ArchonError> {
     assert!(run.shipped, "only a shipped run is asked about");
     let stages = store.stage_runs(&run.id)?;
     assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
     let completed = || stages.iter().filter(|s| s.state == StageState::Completed);
+    let shipped_by_daemon = completed().all(|s| s.kind.is_some_and(|k| k != StageKind::Ship));
     let committed = completed().any(|s| {
         let data = s.structured.as_ref();
         data.is_some_and(|d| d.get(LOCAL_COMMIT_KEY).is_some())
     });
     let unchanged = completed()
         .any(|s| archon_pipeline::ship::no_change_reason(s.structured.as_ref()).is_some());
-    Ok(unchanged && !committed)
-}
-
-/// Whether a dependent of `parent` builds on its code: its newest run
-/// delivered a branch of its own in its repository.
-pub(crate) fn builds_on(store: &Store, parent: &QueueItem) -> Result<bool, ArchonError> {
-    let Some(repo) = &parent.repo else {
-        return Ok(false);
-    };
-    let ship = store.repo(&crate::resolve::repo_ref(repo))?.ship;
-    let delivered = delivered(store, parent, ship)?;
-    assert!(
-        matches!(delivered, Delivered::Nothing) || parent.onto.is_none() || ship == ShipMode::Local,
-        "a pull request `onto` delivered no branch of its own"
-    );
-    Ok(matches!(delivered, Delivered::Branch(_)))
+    Ok(shipped_by_daemon && unchanged && !committed)
 }
 
 /// How `item` relates to each of its dependencies, in order: the stack

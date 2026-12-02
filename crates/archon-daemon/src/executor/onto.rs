@@ -163,10 +163,12 @@ fn reviewed_dependency_pass(
 
 /// The reviewed pull request whose commits `item`'s branch carries beneath
 /// its own: its [`reviewed_dependency`], else one an item it stacks on
-/// carries, at any depth. A dependency is crossed when it was recorded as a
-/// stack parent or delivered a branch of its own; one only waited for carries
-/// nothing in. Its delivery is held to that review as a direct stack's is.
-/// `None` for an `onto` item or with none in its stack.
+/// carries, at any depth. The item crosses only the stack parents its own
+/// fork recorded, so one it only waited for carries nothing in; items further
+/// down cross every dependency, as a retry since may have replaced their
+/// records but not the commits the item carries. Its delivery is held to that
+/// review as a direct stack's is. `None` for an `onto` item or with none in
+/// its stack.
 pub(crate) fn reviewed_ancestry(
     store: &Store,
     item: &QueueItem,
@@ -182,9 +184,9 @@ pub(crate) fn reviewed_ancestry_pass(
     if item.onto.is_some() {
         return Ok(None);
     }
-    let mut pending = vec![item.clone()];
+    let mut pending = vec![(item.clone(), true)];
     let mut seen = std::collections::HashSet::new();
-    while let Some(next) = pending.pop() {
+    while let Some((next, own_fork)) = pending.pop() {
         assert!(next.onto.is_none(), "only items without `onto` are walked");
         if !seen.insert(next.id.clone()) {
             continue;
@@ -200,15 +202,21 @@ pub(crate) fn reviewed_ancestry_pass(
             Some(fix) => store.item(&fix.owner)?,
             None => next,
         };
-        pending.extend(carried_dependencies(store, &owner)?);
+        let carried = carried_dependencies(store, &owner, own_fork)?;
+        pending.extend(carried.into_iter().map(|dependency| (dependency, false)));
     }
     Ok(None)
 }
 
 /// The same-repository dependencies without `onto` whose commits `owner`'s
-/// branch may carry: its recorded stack parents, whatever their newest run
-/// is now (a retry does not move a fork made), and any that delivered a branch.
-fn carried_dependencies(store: &Store, owner: &QueueItem) -> Result<Vec<QueueItem>, ArchonError> {
+/// branch may carry. For the item walked from (`own_fork`), only its recorded
+/// stack parents, whatever their newest run is now: a retry does not move a
+/// fork made, and one it only waited for carries nothing in. Deeper, every one.
+fn carried_dependencies(
+    store: &Store,
+    owner: &QueueItem,
+    own_fork: bool,
+) -> Result<Vec<QueueItem>, ArchonError> {
     let stacked = store.stack_parents(&owner.id)?;
     assert!(
         stacked.iter().all(|p| p.item == owner.id),
@@ -220,12 +228,15 @@ fn carried_dependencies(store: &Store, owner: &QueueItem) -> Result<Vec<QueueIte
         if dependency.onto.is_some() || dependency.repo != owner.repo {
             continue;
         }
-        let forked_from = stacked.iter().any(|p| &p.parent_item == id);
-        if forked_from || super::dependency_kind::builds_on(store, &dependency)? {
+        if !own_fork || stacked.iter().any(|p| &p.parent_item == id) {
             carried.push(dependency);
         }
     }
     assert!(carried.len() <= owner.dependencies.len());
+    assert!(
+        carried.iter().all(|d| d.id != owner.id),
+        "no item carries itself"
+    );
     Ok(carried)
 }
 

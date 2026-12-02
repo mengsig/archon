@@ -217,7 +217,8 @@ async fn a_parent_merged_before_its_child_starts_is_not_stacked_on() {
 }
 
 /// In a `local` repository a parent whose own ship stage committed its branch
-/// recorded no `local_commit`, yet delivered that branch: it is stacked on.
+/// recorded no `local_commit`, yet delivered that branch: it is stacked on,
+/// though an earlier stage of it said no change was needed.
 #[tokio::test]
 async fn a_local_parent_shipped_by_its_own_ship_stage_is_stacked_on() {
     let h = Harness::new().await;
@@ -239,7 +240,11 @@ async fn a_local_parent_shipped_by_its_own_ship_stage_is_stacked_on() {
     h.dispatch().await;
     let parent_run = h.run(&parent.id).await;
     change(&parent_run.workspace);
-    h.settle_running(|_| completed("implemented")).await;
+    let claimed = StageOutcome::Completed {
+        summary: "implemented".into(),
+        structured: Some(json!({"no_change": {"reason": "nothing of its own to change"}})),
+    };
+    h.settle_running(|_| claimed.clone()).await;
     h.dispatch().await;
     h.settle_running(|_| common::verdict(true)).await;
     h.dispatch().await;

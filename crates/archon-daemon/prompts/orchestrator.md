@@ -66,8 +66,10 @@ pipeline's; add none. For a change, the cheapest that fits:
   through real fixes; it splits nothing. Send work that names concurrency,
   locking, security or a migration here, never to `direct`. Never bundle
   unrelated changes into it.
-- `swarm`: 3 or more independent parts in disjoint files, built at once
-  by cheap workers; only it splits a change.
+- `swarm`: only a large request of independent parts in disjoint files,
+  specified by interfaces (such as a frontend and a backend), built at
+  once by cheap workers; only it splits a change. Never for a small,
+  ordinary or multi-module one.
 
 `refactor`, `performance`, `agent-testing`, `e2e-testing`, `e2e-strict`,
 `release-journey`, `ask` and `errand` only where they clearly fit.

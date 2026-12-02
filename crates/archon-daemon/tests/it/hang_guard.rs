@@ -168,6 +168,11 @@ async fn reserved_before_the_guard(
     let mut spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
     assert_eq!(spawn["hang_guarded"], true, "this archond marks its own");
     spawn["hang_guarded"] = false.into();
+    // An older archond wrote no timeout_wake: its wrap-up wake says only deadline_wake.
+    spawn
+        .as_object_mut()
+        .expect("an object")
+        .remove("timeout_wake");
     spawn["request"]["deadline"] = serde_json::to_value(at).expect("timestamp");
     spawn["item_deadline"] = serde_json::to_value(item).expect("timestamp");
     let mut store = h.ctx.store.lock().await;
@@ -310,6 +315,10 @@ async fn an_old_wrap_up_wake(h: &Harness, lifted: bool) -> (StageRun, Timestamp)
     let raw = h.kv(&key).await.expect("a stored spawn");
     let spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
     assert_eq!(spawn["deadline_wake"], true, "a wrap-up wake");
+    assert_eq!(
+        spawn["timeout_wake"], true,
+        "this archond marks a timeout's wake"
+    );
     let item: Timestamp = serde_json::from_value(spawn["item_deadline"].clone()).expect("item's");
     let ends = match lifted {
         true => item,

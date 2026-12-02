@@ -18,7 +18,6 @@ notes = "Structure-only change (rename, extract, split module, replace pattern),
 id = "baseline"
 kind = "work"
 prompt = "baseline.md"
-timeout_minutes = 120
 effort = "high"
 nudge = "The strong tier at high effort; characterize current behaviour before changing structure."
 
@@ -26,7 +25,6 @@ nudge = "The strong tier at high effort; characterize current behaviour before c
 id = "refactor"
 kind = "work"
 prompt = "refactor.md"
-timeout_minutes = 120
 effort = "high"
 nudge = "The strong tier at high effort; keep changes small and behaviour intact."
 
@@ -35,7 +33,6 @@ id = "verify"
 kind = "test"
 prompt = "verify.md"
 gate = "all_pass"
-timeout_minutes = 90
 effort = "high"
 nudge = "The balanced tier at high effort; independently check behaviour and public-surface preservation."
 on_fail = { goto = "refactor", max_loops = 3 }
@@ -45,6 +42,5 @@ id = "review"
 kind = "review"
 prompt = "review.md"
 gate = "all_pass"
-timeout_minutes = 90
 nudge = "Prefer a strong-tier reviewer that discovers independently of the refactorer."
 on_fail = { goto = "refactor", max_loops = 2 }

@@ -13,4 +13,3 @@ notes = "Read-only research; step up to the strong tier for deep architectural q
 id = "answer"
 kind = "work"
 prompt = "answer.md"
-timeout_minutes = 45

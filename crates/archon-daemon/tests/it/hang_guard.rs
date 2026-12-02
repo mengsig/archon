@@ -1,0 +1,567 @@
+//! The stage hang guard: a stage has no wall-clock limit and is stopped only
+//! when no agent of its tree shows progress for `limits.hang_minutes`.
+
+use crate::common;
+
+use archon_core::Timestamp;
+use archon_core::aether_ids::AetherAgentId;
+use archon_core::config::Config;
+use archon_core::error::ArchonError;
+use archon_core::id::QueueItemId;
+use archon_core::notify::NotificationKind;
+use archon_core::ports::{OpenToolCall, TreePulse};
+use archon_core::run::{StageRun, StageState};
+use archon_daemon::dispatcher;
+use common::{Harness, MODEL};
+
+/// A tree whose engine lives and runs, so the stall watchdog sees nothing
+/// wrong: only the hang guard can stop it.
+const ALIVE: TreePulse = TreePulse {
+    engine_alive: Some(true),
+    last_event_at: None,
+    held: false,
+    held_for_cause: false,
+    inspection: false,
+    running: true,
+    quota_blocked: false,
+};
+
+fn lead(stage: &StageRun) -> AetherAgentId {
+    stage
+        .aether_agent
+        .clone()
+        .expect("a running stage has an agent")
+}
+
+/// `agent`'s last fleet event, of type `kind`, `minutes` ago.
+fn heard(h: &Harness, agent: &AetherAgentId, kind: &str, minutes: i64) {
+    let then = archon_core::now() - chrono::Duration::minutes(minutes);
+    h.ctx.activity.saw_event(agent, kind, then);
+}
+
+async fn sweep(h: &Harness) {
+    dispatcher::dispatch_once(&h.ctx)
+        .await
+        .expect("dispatch pass");
+}
+
+/// The one running stage of a fresh item, its tree alive and running.
+async fn started(h: &Harness, title: &str) -> (QueueItemId, StageRun) {
+    let item = h.enqueue(title).await;
+    h.dispatch().await;
+    let mut running = h.running().await;
+    assert_eq!(running.len(), 1, "{running:?}");
+    let stage = running.remove(0);
+    h.backend.set_pulse(&lead(&stage), ALIVE);
+    (item.id, stage)
+}
+
+#[tokio::test]
+async fn a_tree_still_working_past_its_old_timeout_is_never_stopped() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "a long build").await;
+    let request = h.backend.requests().pop().expect("a spawn");
+    assert_eq!(
+        request.deadline, None,
+        "the pipeline's 30 min sets no deadline"
+    );
+    let child = h.backend.delegate(&lead(&stage), MODEL);
+
+    // Hours past the pipeline's old `timeout_minutes = 30`, a helper works on.
+    for minutes in [600, 400, 200] {
+        heard(&h, &lead(&stage), "agent.turn_completed", minutes);
+        heard(&h, &child, "agent.usage_updated", 5);
+        sweep(&h).await;
+        let running = h.running().await;
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert_eq!(running[0].id, stage.id, "a working tree is never stopped");
+    }
+}
+
+#[tokio::test]
+async fn a_silent_stage_is_stopped_with_its_last_activity_and_retried() {
+    let h = Harness::new().await;
+    let (item, first) = started(&h, "went quiet").await;
+    heard(&h, &lead(&first), "agent.turn_completed", 31);
+    sweep(&h).await;
+
+    let retry = h.running().await.remove(0);
+    assert_ne!(retry.id, first.id, "a hang is retried like a stall");
+    let failed = h.stages(&item).await.remove(0);
+    let StageState::Failed { error } = &failed.state else {
+        panic!("the silent stage fails: {:?}", failed.state);
+    };
+    let said = format!(
+        "agent stalled: stopped by the hang guard after no progress for 31 min \
+         (limits.hang_minutes = 30); last activity: `agent.turn_completed` from {}",
+        lead(&first)
+    );
+    assert!(error.starts_with(&said), "{error}");
+    assert!(failed.infrastructure_failure);
+    let progress = h.notices(NotificationKind::Progress).await;
+    assert!(
+        progress
+            .iter()
+            .any(|p| p.contains("stopped by the hang guard") && p.contains("retrying (1 of 1)")),
+        "the feed says why: {progress:?}"
+    );
+}
+
+/// A foreground check counts as progress up to its own limit.
+#[tokio::test]
+async fn a_long_check_still_running_is_progress() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "runs make ci").await;
+    let agent = lead(&stage);
+    let then = archon_core::now() - chrono::Duration::minutes(45);
+    let call = OpenToolCall {
+        id: "call_ci".into(),
+        name: "Bash".into(),
+        command: Some("make ci".into()),
+        requested_at: then,
+        last_event_at: then,
+    };
+    h.backend.set_open_call(&agent, call);
+    heard(&h, &agent, "agent.usage_updated", 45);
+    sweep(&h).await;
+    assert_eq!(h.running().await[0].id, stage.id, "make ci may take 60 min");
+}
+
+/// Aether's own newest event of the tree is progress too.
+#[tokio::test]
+async fn an_event_aether_heard_is_progress() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "heard by Aether").await;
+    let recent = archon_core::now() - chrono::Duration::minutes(3);
+    let pulse = TreePulse {
+        last_event_at: Some(recent),
+        ..ALIVE
+    };
+    h.backend.set_pulse(&lead(&stage), pulse);
+    heard(&h, &lead(&stage), "agent.turn_completed", 90);
+    sweep(&h).await;
+    assert_eq!(h.running().await[0].id, stage.id);
+}
+
+#[tokio::test]
+async fn hang_minutes_zero_turns_the_guard_off() {
+    let mut config = Config::default();
+    config.limits.hang_minutes = 0;
+    config.review.auto_repair = false;
+    let h = Harness::with_config(config).await;
+    let (_, stage) = started(&h, "unguarded").await;
+    heard(&h, &lead(&stage), "agent.turn_completed", 600);
+    sweep(&h).await;
+    assert_eq!(h.running().await[0].id, stage.id, "nothing stops it");
+}
+
+/// Store `stage`'s spawn as an archond before the hang guard reserved it:
+/// a stage deadline `at`, with `item` its item's.
+async fn reserved_before_the_guard(
+    h: &Harness,
+    stage: &StageRun,
+    at: Timestamp,
+    item: Option<Timestamp>,
+) {
+    let key = format!("spawn_request:{}", stage.id);
+    let raw = h.kv(&key).await.expect("a stored spawn");
+    let mut spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    assert_eq!(spawn["hang_guarded"], true, "this archond marks its own");
+    spawn["hang_guarded"] = false.into();
+    // An older archond wrote no timeout_wake: its wrap-up wake says only deadline_wake.
+    spawn
+        .as_object_mut()
+        .expect("an object")
+        .remove("timeout_wake");
+    spawn["request"]["deadline"] = serde_json::to_value(at).expect("timestamp");
+    spawn["item_deadline"] = serde_json::to_value(item).expect("timestamp");
+    let mut store = h.ctx.store.lock().await;
+    store.kv_set(&key, &spawn.to_string()).expect("kv");
+}
+
+/// A stage an older archond spawned keeps its stage deadline in store and in
+/// Aether: it is lifted, to its item's deadline or past any, never enforced.
+#[tokio::test]
+async fn an_old_stage_deadline_is_lifted_not_enforced() {
+    let day = archon_core::now() + chrono::Duration::days(1);
+    // An item deadline minutes off also nears: the lift comes before its hold.
+    let soon = archon_core::now() + chrono::Duration::minutes(5);
+    for item in [None, Some(day), Some(soon)] {
+        let h = Harness::new().await;
+        let (_, stage) = started(&h, "spawned before the upgrade").await;
+        let passed = archon_core::now() - chrono::Duration::minutes(15);
+        reserved_before_the_guard(&h, &stage, passed, item).await;
+        heard(&h, &lead(&stage), "agent.usage_updated", 1);
+        sweep(&h).await;
+
+        assert_eq!(
+            h.running().await[0].id,
+            stage.id,
+            "still working, not timed out"
+        );
+        let lifted = common::stored_deadline(&h, &stage).await.expect("lifted");
+        match item {
+            Some(item) => assert_eq!(lifted, item, "to the item's deadline"),
+            None => assert!(
+                lifted > archon_core::now() + chrono::Duration::days(6),
+                "{lifted}"
+            ),
+        }
+        let raised = h.backend.updates();
+        assert!(
+            raised
+                .iter()
+                .any(|(to, u)| *to == lead(&stage) && u.deadline == Some(lifted)),
+            "Aether's deadline is lifted too: {raised:?}"
+        );
+    }
+}
+
+/// With no engine report, the stall watchdog's fallback spares a tree whose
+/// foreground check still runs within its own limit.
+#[tokio::test]
+async fn the_watchdog_spares_a_check_still_running_on_an_unreported_engine() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "make ci on an older Aether").await;
+    let agent = lead(&stage);
+    let unreported = TreePulse {
+        engine_alive: None,
+        ..ALIVE
+    };
+    h.backend.set_pulse(&agent, unreported);
+    let then = archon_core::now() - chrono::Duration::minutes(50);
+    let call = OpenToolCall {
+        id: "call_ci".into(),
+        name: "Bash".into(),
+        command: Some("make ci".into()),
+        requested_at: then,
+        last_event_at: then,
+    };
+    h.backend.set_open_call(&agent, call);
+    heard(&h, &agent, "agent.usage_updated", 50);
+    sweep(&h).await;
+    assert_eq!(
+        h.running().await[0].id,
+        stage.id,
+        "past the 45 min fallback, spared"
+    );
+}
+
+/// Aether stops an older archond's stage at its stage deadline before the
+/// lift: the agent is woken to go on, with no deadline and no wrap-up asked.
+#[tokio::test]
+async fn an_agent_stopped_at_an_old_stage_deadline_is_woken_to_go_on() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "stopped before the lift").await;
+    let earlier = archon_core::now() - chrono::Duration::minutes(1);
+    reserved_before_the_guard(&h, &stage, earlier, None).await;
+    crate::deadline::stop_at_deadline(&h, &stage, true).await;
+
+    let woken = h.running().await.remove(0);
+    assert_eq!(
+        woken.aether_agent, stage.aether_agent,
+        "the same agent goes on"
+    );
+    let told = h.backend.resumed_with(&woken);
+    assert!(told.contains("no longer exists"), "{told}");
+    assert!(!told.contains("commit what works now"), "{told}");
+    assert_eq!(common::stored_deadline(&h, &woken).await, None, "no limit");
+}
+
+/// An item with a deadline a day off, its first stage reserved by an older
+/// archond and stopped at that one's stage deadline before the lift; returns
+/// the stage, its wake and the item's deadline.
+async fn woken_past_an_old_deadline(h: &Harness) -> (StageRun, StageRun, Timestamp) {
+    let mut request = common::enqueue_request(
+        common::REPO_NAME,
+        common::PIPELINE,
+        "stopped before the lift, with an item deadline",
+        common::plan(),
+    );
+    request.deadline = Some(archon_core::now() + chrono::Duration::days(1));
+    h.cli(archon_core::protocol::Request::Enqueue(request))
+        .await
+        .expect("enqueued");
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    let item = common::stored_deadline(h, &stage).await.expect("item's");
+    let earlier = archon_core::now() - chrono::Duration::minutes(1);
+    reserved_before_the_guard(h, &stage, earlier, Some(item)).await;
+    crate::deadline::stop_at_deadline(h, &stage, true).await;
+    let woken = h.running().await.remove(0);
+    assert_eq!(woken.aether_agent, stage.aether_agent, "the same agent");
+    (stage, woken, item)
+}
+
+/// The same stop on an item with a deadline: the woken stage, marked as this
+/// archond's, holds the item's deadline, never a ten-minute one.
+#[tokio::test]
+async fn a_stage_stopped_at_an_old_deadline_keeps_its_items_deadline() {
+    let h = Harness::new().await;
+    let (_, woken, item) = woken_past_an_old_deadline(&h).await;
+    let held = common::stored_deadline(&h, &woken).await;
+    assert_eq!(held, Some(item), "the item's deadline, not a short wake");
+    h.backend.set_pulse(&lead(&woken), ALIVE);
+    heard(&h, &lead(&woken), "agent.usage_updated", 1);
+    sweep(&h).await;
+    assert_eq!(h.running().await[0].id, woken.id, "it goes on");
+}
+
+/// The ten-minute wrap-up wake an older archond granted, as it stored it, or
+/// as the sweep stores it once `lifted` to its item's deadline.
+async fn an_old_wrap_up_wake(h: &Harness, lifted: bool) -> (StageRun, Timestamp) {
+    let (_, woken) = crate::deadline::woken_at_deadline(h).await;
+    let key = format!("spawn_request:{}", woken.id);
+    let raw = h.kv(&key).await.expect("a stored spawn");
+    let spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    assert_eq!(spawn["deadline_wake"], true, "a wrap-up wake");
+    assert_eq!(
+        spawn["timeout_wake"], true,
+        "this archond marks a timeout's wake"
+    );
+    let item: Timestamp = serde_json::from_value(spawn["item_deadline"].clone()).expect("item's");
+    let ends = match lifted {
+        true => item,
+        false => archon_core::now() + chrono::Duration::minutes(9),
+    };
+    reserved_before_the_guard(h, &woken, ends, Some(item)).await;
+    (woken, item)
+}
+
+/// Aether stops it at that obsolete deadline before the lift: it is woken
+/// again to go on, the earlier timeout spending no wake of this archond's.
+#[tokio::test]
+async fn an_old_wrap_up_wake_stopped_before_the_lift_goes_on() {
+    let h = Harness::new().await;
+    let (wake, item) = an_old_wrap_up_wake(&h, false).await;
+    crate::deadline::stop_at_deadline(&h, &wake, true).await;
+
+    let settled = h.ctx.store.lock().await.stage_run(&wake.id).unwrap();
+    assert_eq!(settled.state, StageState::TimedOut, "replaced, not final");
+    let again = h.running().await.remove(0);
+    assert_eq!(again.aether_agent, wake.aether_agent, "the same agent");
+    assert_eq!(h.backend.woken().len(), 2, "woken again");
+    let told = h.backend.resumed_with(&again);
+    assert!(told.contains("no longer exists"), "{told}");
+    let held = common::stored_deadline(&h, &again).await;
+    assert_eq!(held, Some(item), "the item's deadline, not a short wake");
+}
+
+/// Lifted (as the sweep stores it), it is no last run: an infrastructure
+/// failure is retried.
+#[tokio::test]
+async fn an_old_wrap_up_wake_keeps_its_infrastructure_retries() {
+    let h = Harness::new().await;
+    let (wake, _) = an_old_wrap_up_wake(&h, true).await;
+
+    h.settle_running(|_| archon_core::run::StageOutcome::Failed {
+        error: "engine died".into(),
+        infra: true,
+    })
+    .await;
+    h.dispatch().await;
+    let settled = h.ctx.store.lock().await.stage_run(&wake.id).unwrap();
+    assert!(
+        matches!(settled.state, StageState::Failed { .. }),
+        "{settled:?}"
+    );
+    assert_eq!(h.running().await.len(), 1, "retried");
+}
+
+/// A Bash call `command` opened `minutes` ago, with nothing since.
+fn bash_call(command: &str, minutes: i64) -> OpenToolCall {
+    let then = archon_core::now() - chrono::Duration::minutes(minutes);
+    OpenToolCall {
+        id: format!("call_{minutes}"),
+        name: "Bash".into(),
+        command: Some(command.into()),
+        requested_at: then,
+        last_event_at: then,
+    }
+}
+
+/// A running stage whose lead sits `minutes` in one call while its engine
+/// lives and Aether renews its lease, which is no output.
+async fn hung_lead(h: &Harness, minutes: i64) -> (QueueItemId, StageRun) {
+    let (item, stage) = started(h, "hung in a call").await;
+    let agent = lead(&stage);
+    let renewed = TreePulse {
+        last_event_at: Some(archon_core::now()),
+        ..ALIVE
+    };
+    h.backend.set_pulse(&agent, renewed);
+    h.backend
+        .set_open_call(&agent, bash_call("sleep 99999", minutes));
+    heard(h, &agent, "tool.call_started", minutes);
+    (item, stage)
+}
+
+/// Mark `stage`'s lead as interrupted for a hung call `minutes` ago.
+async fn interrupted_before(h: &Harness, stage: &StageRun, minutes: i64) {
+    let at = (archon_core::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+    let mark = format!("hung_tool:{}", stage.id);
+    h.ctx.store.lock().await.kv_set(&mark, &at).expect("kv");
+}
+
+/// The watchdog's 20 min stops no tree whose engines are dead: the hang guard
+/// does, after its window, with its own reason.
+#[tokio::test]
+async fn a_dead_engine_tree_waits_the_window_then_stops_as_a_hang() {
+    for (minutes, stopped) in [(25, false), (31, true)] {
+        let h = Harness::new().await;
+        let (item, stage) = started(&h, "its engine died").await;
+        let dead = TreePulse {
+            engine_alive: Some(false),
+            ..ALIVE
+        };
+        h.backend.set_pulse(&lead(&stage), dead);
+        heard(&h, &lead(&stage), "agent.turn_completed", minutes);
+        sweep(&h).await;
+        let first = h.stages(&item).await.remove(0);
+        if !stopped {
+            assert_eq!(
+                first.state,
+                StageState::Running,
+                "{minutes} min: inside the window"
+            );
+            continue;
+        }
+        let StageState::Failed { error } = &first.state else {
+            panic!("past the window it stops: {:?}", first.state);
+        };
+        let said = "agent stalled: stopped by the hang guard after no progress for 31 min";
+        assert!(error.starts_with(said), "{error}");
+    }
+}
+
+/// A call quiet past the watchdog's 20 min but within the window is progress:
+/// never interrupted, nor stopped after an earlier interrupt.
+#[tokio::test]
+async fn a_call_quiet_within_the_window_is_neither_interrupted_nor_stopped() {
+    for marked in [false, true] {
+        let h = Harness::new().await;
+        let (_, stage) = hung_lead(&h, 25).await;
+        if marked {
+            interrupted_before(&h, &stage, 25).await;
+        }
+        sweep(&h).await;
+        assert!(h.backend.interrupts().is_empty(), "marked {marked}");
+        assert_eq!(h.running().await[0].id, stage.id, "marked {marked}");
+    }
+}
+
+/// A helper's call open within its limit is progress of the tree.
+#[tokio::test]
+async fn a_helpers_open_call_spares_a_lead_hung_past_the_window() {
+    let h = Harness::new().await;
+    let (_, stage) = hung_lead(&h, 35).await;
+    let child = h.backend.delegate(&lead(&stage), MODEL);
+    h.backend.set_open_call(&child, bash_call("cargo build", 5));
+    sweep(&h).await;
+    assert!(h.backend.interrupts().is_empty(), "the helper works");
+    assert_eq!(h.running().await[0].id, stage.id);
+}
+
+/// Past the window the lead is interrupted once to recover; hung again, the
+/// stage stops as a hang naming the window and the last activity.
+#[tokio::test]
+async fn a_lead_hung_past_the_window_is_interrupted_then_stopped_as_a_hang() {
+    let h = Harness::new().await;
+    let (item, stage) = hung_lead(&h, 31).await;
+    let agent = lead(&stage);
+    sweep(&h).await;
+    assert_eq!(h.backend.interrupts(), vec![agent.clone()], "woken once");
+    assert_eq!(h.running().await[0].id, stage.id, "the same agent goes on");
+
+    interrupted_before(&h, &stage, 31).await;
+    h.backend
+        .set_open_call(&agent, bash_call("sleep 99999", 31));
+    heard(&h, &agent, "tool.call_started", 31);
+    sweep(&h).await;
+    assert_eq!(h.backend.interrupts().len(), 1, "a stop, not another wake");
+    let failed = h.stages(&item).await.remove(0);
+    let StageState::Failed { error } = &failed.state else {
+        panic!("hung again, it stops: {:?}", failed.state);
+    };
+    let said = format!(
+        "agent stalled: stopped by the hang guard after no progress for 31 min \
+         (limits.hang_minutes = 30); last activity: `tool.call_started` from {agent}"
+    );
+    assert!(error.starts_with(&said), "{error}");
+    assert!(
+        error.contains("; tool call Bash"),
+        "the hang it saw: {error}"
+    );
+    assert!(error.contains("hung again for 31 min"), "{error}");
+}
+
+/// A lead interrupted past the window that cannot be woken stops as a hang,
+/// its error keeping the failed wake and its cause.
+#[tokio::test]
+async fn a_hung_lead_that_cannot_be_woken_keeps_the_cause_in_its_error() {
+    let h = Harness::new().await;
+    let (item, stage) = hung_lead(&h, 31).await;
+    h.backend
+        .fail_next_message(ArchonError::Invalid("agent is archived".into()));
+    sweep(&h).await;
+    assert_eq!(h.backend.interrupts(), vec![lead(&stage)], "interrupted");
+    let failed = h.stages(&item).await.remove(0);
+    let StageState::Failed { error } = &failed.state else {
+        panic!("an unwoken lead stops: {:?}", failed.state);
+    };
+    let said = "agent stalled: stopped by the hang guard after no progress for 31 min";
+    assert!(error.starts_with(said), "{error}");
+    assert!(error.contains("its agent was not woken"), "{error}");
+    assert!(error.contains("agent is archived"), "the cause: {error}");
+}
+
+/// Woken past an old stage deadline, then stopped at a deadline this archond
+/// set: the old timeout spends no timeout retry, so it gets its wrap-up wake.
+#[tokio::test]
+async fn a_timeout_after_the_migration_wake_still_gets_its_wrap_up_wake() {
+    let h = Harness::new().await;
+    let (stage, woken, _) = woken_past_an_old_deadline(&h).await;
+    crate::deadline::stop_at_deadline(&h, &woken, true).await;
+
+    let settled = h.ctx.store.lock().await.stage_run(&woken.id).unwrap();
+    assert_eq!(settled.state, StageState::TimedOut, "{settled:?}");
+    let mut running = h.running().await;
+    assert_eq!(running.len(), 1, "woken to wrap up: {running:?}");
+    let wrap_up = running.remove(0);
+    assert_eq!(wrap_up.aether_agent, stage.aether_agent, "the same agent");
+    assert_eq!(h.backend.woken().len(), 2, "woken twice");
+    let raw = h.kv(&format!("spawn_request:{}", wrap_up.id)).await;
+    let spawn: serde_json::Value = serde_json::from_str(&raw.expect("stored")).expect("json");
+    assert_eq!(spawn["deadline_wake"], true, "a wrap-up wake: {spawn}");
+}
+
+/// An older archond's wrap-up wake stopped before the lift and woken to go on
+/// keeps the slot's infrastructure wake: neither timeout wake took it.
+#[tokio::test]
+async fn an_infrastructure_failure_after_the_migration_wake_wakes_the_agent() {
+    let h = Harness::new().await;
+    let (wake, _) = an_old_wrap_up_wake(&h, false).await;
+    crate::deadline::stop_at_deadline(&h, &wake, true).await;
+    let again = h.running().await.remove(0);
+    assert_eq!(h.backend.woken().len(), 2, "woken past the old deadline");
+
+    h.backend.fail_agent(&lead(&again));
+    h.settle_running(|_| archon_core::run::StageOutcome::Failed {
+        error: "engine died".into(),
+        infra: true,
+    })
+    .await;
+    h.dispatch().await;
+    let settled = h.ctx.store.lock().await.stage_run(&again.id).unwrap();
+    assert!(
+        matches!(settled.state, StageState::Failed { .. }),
+        "{settled:?}"
+    );
+    let running = h.running().await;
+    assert_eq!(running.len(), 1, "retried: {running:?}");
+    assert_eq!(
+        running[0].aether_agent, again.aether_agent,
+        "woken in place"
+    );
+    assert_eq!(h.backend.woken().len(), 3, "the infrastructure wake");
+}

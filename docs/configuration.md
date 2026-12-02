@@ -319,10 +319,11 @@ budget_usd_per_item = 0.0      # one item may spend this much; 0 = no cap
 budget_usd_total = 0.0         # all spend ever; 0 = no cap
 count_estimated_cost = true    # API-equivalent estimates (such as Codex usage) count toward budgets
 infra_retries = 1              # retries after an infrastructure failure, per stage run; the first wakes the failed agent in place
-stall_minutes = 20             # stage watchdog: minutes a `running` agent tree may go without an event or live engine; 0 = off
+stall_minutes = 20             # stage watchdog: minutes a `running` agent tree may go without an event or live engine; with the hang guard on it stops nothing itself; 0 = off
 stall_fallback_minutes = 45    # the same silence when Aether does not report `engine_alive` (older Aether)
-hung_tool_minutes = 20         # a stage lead's tool call open this long with no event of the agent: interrupt and wake it once, then stop the stage; 0 = off (stall_minutes = 0 turns it off too)
+hung_tool_minutes = 20         # a stage lead's tool call open this long with no event of the agent: interrupt and wake it once, then stop the stage (with the hang guard on, only once the tree also showed no progress for hang_minutes); 0 = off (stall_minutes = 0 turns it off too)
 hung_check_minutes = 60        # the same for a known long check (`make ci`, `cargo test`, ...); never less than hung_tool_minutes
+hang_minutes = 30              # stage hang guard: stop a stage none of whose agents showed progress this long; 0 = off
 # [limits.per_pipeline] sets the most runs of one pipeline at once (see above)
 
 [autonomy]                     # the knobs, their defaults and the ceiling
@@ -575,9 +576,9 @@ go past:
 ```toml
 [limits]
 max_delegation_depth = 2         # 1..=4
-max_stage_timeout_minutes = 1440 # 1..=43200
-learned_stage_timeouts = false
-refresh_stage_timeout_minutes = 30 # 1..=43200
+max_stage_timeout_minutes = 1440 # 1..=43200; deprecated, stops nothing
+learned_stage_timeouts = false   # deprecated, stops nothing
+refresh_stage_timeout_minutes = 30 # 1..=43200; deprecated, stops nothing
 max_agent_messages = 20          # 1..=200; questions are exempt
 clarification_timeout_minutes = 30 # 1..=43200
 initiative_members = 16          # 1..=64
@@ -589,19 +590,34 @@ initiative_contract_bytes = 2048 # 1..=16384
   every child a leaf. Every level adds agents that run outside
   `max_parallel_agents`. The orchestrator's prompt and each delegating
   stage's contract state the configured depth.
-- `max_stage_timeout_minutes`: the longest per-stage timeout an item may
-  ask for with `stage_timeouts` at `enqueue`, `update_item`, `steer_item` or `retry_item` (`--stage-timeout` on `archon queue add|steer|retry`). A pipeline's
-  own `timeout_minutes` is not capped by it.
-- `learned_stage_timeouts` caps a new attempt's configured timeout at three
-  times its learned p90 when enabled. The cap is rounded up to
-  minutes with a 30-minute floor. `archon settings` shows whether it is enabled
-  and where that value comes from. `run_plan` reports reductions as
-  `settings[].learned_timeouts`, by fan-out slot, with the p90 used. The configured
-  value still sets the timeout when fewer than ten samples exist.
-- `refresh_stage_timeout_minutes`: each stage's timeout in a refresh
-  (`refresh_item`, `archon queue refresh`) whose request names none, instead
-  of the owner's or the pipeline's: a refresh only merges a fresh base, so it
-  gets a short bound. Capped by `max_stage_timeout_minutes`.
+- Stages have no wall-clock time limit. The **hang guard**
+  (`hang_minutes`, above) stops a stage only when no agent of its tree, its
+  lead or any agent it delegated to at any depth, has shown progress for
+  that long. Progress is any Aether event archond's fleet stream hears of
+  those agents: an agent created, a turn completed, a usage update (model
+  output), a question, a task or an agent changing state; delivered mail
+  does not count. A tool call still open counts as progress up to its own limit
+  (`hung_tool_minutes`, `hung_check_minutes` for a known long check), and a
+  tree waiting on the operator (a gate or question) or held by Aether (an
+  approval, a quota, an inspection) is never stopped. The stage watchdog
+  (`stall_minutes`, `hung_tool_minutes`) stops nothing on its own while the
+  guard is on: a lead hung in a call is interrupted and woken once its tree
+  has shown no progress for the window, and if it hangs again the guard
+  stops the stage. A stop fails the stage
+  with `agent stalled: stopped by the hang guard after no progress for N
+  min (limits.hang_minutes = W); last activity: ...`, an infrastructure
+  failure `infra_retries` retries and `archon queue retry` can retry. A
+  restart of archond starts every tree's watch over. Stage minutes stay
+  visible in `get_item` and `timing_report`; an item's own `deadline`, set at
+  enqueue, still binds.
+- Deprecated, still accepted so old configs load, and enforcing nothing:
+  `max_stage_timeout_minutes` (bounds the `stage_timeouts` an item may give
+  at `enqueue`, `update_item`, `steer_item` or `retry_item`),
+  `learned_stage_timeouts` (shortens the expected minutes from three times a
+  learned p90; `run_plan` still reports them as `settings[].learned_timeouts`)
+  and `refresh_stage_timeout_minutes` (a refresh stage's expected minutes).
+  A pipeline stage's `timeout_minutes` and an item's `stage_timeouts` are
+  expected durations, shown in plans, never deadlines.
 - `clarification_timeout_minutes`: how long a stage holds work dependent on an
   unanswered question before recording its fallback and proceeding. An active
   operator directive with `clarifications=proceed` records the choice at once,

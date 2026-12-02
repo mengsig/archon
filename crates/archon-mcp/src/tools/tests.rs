@@ -186,7 +186,7 @@ fn adaptive_samples() -> Vec<(&'static str, Value)> {
         ),
         (
             "steer_item",
-            json!({"item": qi(), "stage_timeouts": {"implement": 180}, "note": "Use the v2 client.", "stage": "implement", "model": "codex/astra", "effort": "high", "budget_usd": 12.5, "extend_minutes": 30, "abort_stage": true, "then": "goto", "goto": "review", "insert_stage": {"stage": "review", "from": "refactor", "after": "implement"}, "autonomy": {"merge": "auto"}, "idempotency_key": "steer-1"}),
+            json!({"item": qi(), "stage_timeouts": {"implement": 180}, "note": "Use the v2 client.", "stage": "implement", "model": "codex/astra", "effort": "high", "budget_usd": 12.5, "abort_stage": true, "then": "goto", "goto": "review", "insert_stage": {"stage": "review", "from": "refactor", "after": "implement"}, "autonomy": {"merge": "auto"}, "idempotency_key": "steer-1"}),
         ),
         (
             "steer_item",
@@ -399,10 +399,15 @@ fn samples_map_every_declared_argument_and_never_operator_only_requests() {
         assert_eq!(request.is_read_only(), declared, "{tool} built {request:?}");
         exercised.extend(keys.into_iter().map(|k| (tool, k)));
     }
+    // A retired argument is declared only to be refused with why.
+    let retired = [("steer_item", "extend_minutes".to_owned())];
     for definition in definitions() {
         for property in definition.properties() {
             let key = (definition.name, property.to_owned());
-            assert!(exercised.contains(&key), "no sample uses {key:?}");
+            assert!(
+                exercised.contains(&key) || retired.contains(&key),
+                "no sample uses {key:?}"
+            );
         }
     }
 }
@@ -714,6 +719,8 @@ fn argument_errors_name_the_argument_and_the_fix() {
 
 #[test]
 fn semantic_checks_refuse_what_the_schema_cannot_express() {
+    let extend = refusal("steer_item", json!({"item": qi(), "extend_minutes": 30}));
+    assert!(extend.contains("extend_minutes is retired"), "{extend}");
     let nothing = refusal("update_item", json!({"item": qi()}));
     assert!(nothing.contains("nothing to change"), "{nothing}");
     let global_name = refusal("pause", json!({"scope": "global", "name": "web"}));

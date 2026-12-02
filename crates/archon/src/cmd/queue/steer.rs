@@ -170,8 +170,6 @@ mod tests {
             "xhigh",
             "--budget-usd",
             "40",
-            "--extend",
-            "30",
             "--insert",
             "verify",
             "--from",
@@ -187,7 +185,7 @@ mod tests {
             "claude-code/claude-opus-5-5"
         );
         assert_eq!(all.effort, Some(archon_core::model::Effort::XHigh));
-        assert_eq!((all.budget_usd, all.extend_minutes), (Some(40.0), Some(30)));
+        assert_eq!((all.budget_usd, all.extend_minutes), (Some(40.0), None));
         let insert = InsertStage {
             stage: "verify".into(),
             from: Some("deep-review".into()),

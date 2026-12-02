@@ -173,6 +173,70 @@ async fn raise_each(
     Ok(())
 }
 
+/// The deadline the sweep enforces for `spawn` at `now`, and the one Aether's
+/// is to be lifted to. Only an item's deadline stops a stage: without one,
+/// nothing is enforced and a park is lifted a day before it lapses; an
+/// older archond's stage deadline is lifted to the item's, which is enforced.
+pub(super) fn deadline_of(
+    spawn: &spawn::StoredSpawn,
+    now: Timestamp,
+) -> (Option<Timestamp>, Option<Timestamp>) {
+    let Some(stored) = spawn.request.deadline else {
+        return (None, None);
+    };
+    let Some(item) = spawn.item_deadline else {
+        let horizon = resume::parked_until().expect("a park has a horizon");
+        assert!(horizon > now, "the park's horizon lies ahead");
+        let lapses = stored < horizon - chrono::Duration::days(1);
+        return (None, lapses.then_some(horizon));
+    };
+    if spawn.hang_guarded {
+        // A wake or a hold moves it, never past the item's.
+        return (Some(stored), None);
+    }
+    assert!(stored <= item, "an item's deadline bounds its stage's");
+    (Some(item), (stored < item && item > now).then_some(item))
+}
+
+/// Lift the deadline Aether holds for each of the `unbound` running stages
+/// to the one paired with it ([`lifted_to`]): one an archond before the hang
+/// guard set, or a park nearing its end. Each is read at most once a
+/// minute; one unanswered is lifted next sweep.
+pub(super) async fn lift(
+    ctx: &DaemonContext,
+    unbound: &[(StageRun, Timestamp)],
+    now: Timestamp,
+) -> Result<(), ArchonError> {
+    for (stage, until) in unbound {
+        let until = *until;
+        assert_eq!(
+            stage.state,
+            StageState::Running,
+            "only a running stage is lifted"
+        );
+        let Some(lead) = stage.aether_agent.as_ref() else {
+            continue;
+        };
+        if !ctx.activity.may_read_deadline(lead, now) {
+            continue;
+        }
+        assert!(until > now, "a lifted deadline lies ahead");
+        let _steering = ctx.coordination.steering.hold(&stage.id).await;
+        match raise(ctx, lead, until).await {
+            Ok(true) => {
+                spawn::move_deadline(&mut *ctx.store.lock().await, &stage.id, until)?;
+                tracing::info!(stage = %stage.id, deadline = %until, "stage deadline no item binds lifted");
+            }
+            Ok(false) => {}
+            Err(error) if resume::unanswered(&error) => {
+                tracing::info!(%lead, %error, "deadline lift unanswered; tried again next sweep");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Hold the deadlines of the `nearing` stages Aether holds, each read at
 /// most once a minute, and return the `expired` ones it says it does not
 /// hold; one it did not answer for waits for the next sweep.

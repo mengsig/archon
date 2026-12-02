@@ -207,15 +207,20 @@ async fn a_steer_merges_bounded_timeouts_for_future_spawns() {
     assert_eq!(h.item(&queued.id).await.stage_timeouts["implement"], 180);
 }
 
+/// A deprecated `stage_timeouts` override is kept but sets no deadline: only
+/// the hang guard stops a stage.
 #[tokio::test]
-async fn an_override_is_the_spawned_agents_deadline() {
+async fn an_override_sets_the_spawned_agent_no_deadline() {
     let h = Harness::new().await;
     item(&h, with_timeouts(&[("implement", 180)])).await;
     h.dispatch().await;
-    let stage = h.running().await.remove(0);
-    assert_eq!(
-        h.backend.requests()[0].deadline,
-        Some(stage.started_at + chrono::Duration::minutes(180))
+    assert_eq!(h.running().await.len(), 1, "the stage runs");
+    let request = &h.backend.requests()[0];
+    assert_eq!(request.deadline, None);
+    assert!(
+        !request.instructions.contains("180 minutes"),
+        "{}",
+        request.instructions
     );
 }
 
@@ -361,10 +366,7 @@ async fn a_running_runs_timeout_steer_applies_to_the_next_spawn() {
             .iter()
             .find(|r| r.idempotency_key == review.id.as_str())
             .expect("this review's spawn");
-        assert_eq!(
-            request.deadline,
-            Some(review.started_at + chrono::Duration::minutes(75))
-        );
+        assert_eq!(request.deadline, None, "a timeout steer sets no deadline");
     }
 }
 

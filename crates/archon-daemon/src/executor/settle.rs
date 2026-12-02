@@ -1042,8 +1042,8 @@ async fn respawn(
         ),
         "a {kind:?} retry replaces a matching outcome, not {outcome:?}"
     );
-    let last =
-        kind != RetryKind::EngineLogin && took_deadline_wake(&*ctx.store.lock().await, stage)?;
+    let marks = deadline_marks(&*ctx.store.lock().await, stage)?;
+    let last = kind != RetryKind::EngineLogin && marks.last_run;
     if run.state.is_terminal() || last {
         return Ok(None);
     }
@@ -1058,7 +1058,9 @@ async fn respawn(
     let mut failed = settled_stage(stage.clone(), outcome.clone(), archon_core::now());
     // Not the model's failure, and it marks the agent as one a wake may take.
     failed.infrastructure_failure |= kind == RetryKind::Timeout;
-    let (retry, wake) = slot_retry(ctx, &failed, &slot, kind, planner, error).await?;
+    // A stage deadline an older archond set is gone: its wake goes on, unlimited.
+    let obsolete = kind == RetryKind::Timeout && marks.before_the_hang_guard;
+    let (retry, wake) = slot_retry(ctx, &failed, &slot, (kind, obsolete), planner, error).await?;
     let limit = kind.limit(ctx);
     // A timed-out agent goes on only woken: a fresh one could not finish either.
     // An early end without its resume is the stage's own, which settles as sent.
@@ -1070,8 +1072,12 @@ async fn respawn(
     let waits = passing_cause(kind, error);
     let not_before =
         waits.map(|_| archon_core::now() + chrono::Duration::minutes(TRANSIENT_WAIT_MINUTES));
-    let extension =
-        (kind == RetryKind::Timeout).then(|| chrono::Duration::minutes(DEADLINE_WAKE_MINUTES));
+    let wake = match obsolete {
+        true => wake.map(resume::past_an_obsolete_limit),
+        false => wake,
+    };
+    let extension = (kind == RetryKind::Timeout && !obsolete)
+        .then(|| chrono::Duration::minutes(DEADLINE_WAKE_MINUTES));
     let premature = kind == RetryKind::Premature;
     let reserved = spawn::Retry {
         nth: slot.len(),
@@ -1080,6 +1086,7 @@ async fn respawn(
         extension,
         engine_login: kind == RetryKind::EngineLogin,
         premature,
+        timeout: kind == RetryKind::Timeout,
     };
     let replaced = replace(ctx, table, run, all, &failed, reserved, refusal).await?;
     let Some((replacement, woken)) = replaced else {
@@ -1111,13 +1118,39 @@ async fn respawn(
     }))
 }
 
-/// Whether `stage` ran on an agent woken at its stage deadline.
-fn took_deadline_wake(store: &archon_queue::Store, stage: &StageRun) -> Result<bool, ArchonError> {
-    match spawn::load_spawn(store, &stage.id) {
-        Ok(spawn) => Ok(spawn.deadline_wake),
-        Err(ArchonError::NotFound(_)) => Ok(false),
-        Err(error) => Err(error),
-    }
+/// What `stage`'s stored spawn says of the deadline it ran to.
+#[derive(Debug, Default, Clone, Copy)]
+struct DeadlineMarks {
+    /// It ran a deadline wake this archond granted: what ends it is final.
+    last_run: bool,
+    /// An archond before the hang guard reserved it: its stage deadline,
+    /// and a wrap-up wake that older one granted, no longer exist.
+    before_the_hang_guard: bool,
+}
+
+fn deadline_marks(
+    store: &archon_queue::Store,
+    stage: &StageRun,
+) -> Result<DeadlineMarks, ArchonError> {
+    let stored = match spawn::load_spawn(store, &stage.id) {
+        Ok(stored) => stored,
+        // A spawn pruned since cannot say; it is taken as this archond's.
+        Err(ArchonError::NotFound(_)) => return Ok(DeadlineMarks::default()),
+        Err(error) => return Err(error),
+    };
+    let marks = DeadlineMarks {
+        last_run: stored.deadline_wake && stored.hang_guarded,
+        before_the_hang_guard: !stored.hang_guarded,
+    };
+    assert!(
+        !stored.deadline_wake || stored.request.deadline.is_some(),
+        "a deadline wake runs to a deadline"
+    );
+    assert!(
+        !marks.last_run || !marks.before_the_hang_guard,
+        "an older archond's wrap-up wake is not final"
+    );
+    Ok(marks)
 }
 
 /// The cause that clears with time an infrastructure failure's `error`
@@ -1188,11 +1221,13 @@ fn retry_text(
 /// The number of the retry `failed`'s replacement would be among the `slot`'s
 /// retries of `kind`, and the agent it wakes. A replacement that woke its agent
 /// spent no retry; one is tried per slot, while a cold retry would be allowed.
+/// An `obsolete` timeout, at a stage deadline an older archond set, counts none:
+/// every earlier run of its slot ran to such a deadline too.
 async fn slot_retry(
     ctx: &DaemonContext,
     failed: &StageRun,
     slot: &[&StageRun],
-    kind: RetryKind,
+    (kind, obsolete): (RetryKind, bool),
     planner: bool,
     error: &str,
 ) -> Result<(usize, Option<spawn::KeptAgent>), ArchonError> {
@@ -1200,13 +1235,23 @@ async fn slot_retry(
         slot.iter().any(|s| s.id == failed.id),
         "the slot holds the failure"
     );
-    let earlier = slot
+    assert!(
+        !obsolete || kind == RetryKind::Timeout,
+        "only a stage deadline is obsolete"
+    );
+    let earlier: Vec<&StageRun> = slot
         .iter()
-        .filter(|s| s.id != failed.id && !create_model_refusal(s));
-    let replaced = earlier
+        .copied()
+        .filter(|s| s.id != failed.id && !create_model_refusal(s))
         .filter(|s| RetryKind::of_replaced(s, planner) == kind)
-        .count();
+        .collect();
+    let replaced = earlier.len();
     if kind == RetryKind::Timeout {
+        // An obsolete stage deadline counts none: every earlier run ran to one too.
+        let replaced = match obsolete {
+            true => 0,
+            false => guarded_timeouts(&*ctx.store.lock().await, &earlier)?,
+        };
         let wake = (replaced < kind.limit(ctx)).then(|| resume::wake_at_deadline(failed));
         return Ok((1 + replaced, wake.flatten()));
     }
@@ -1233,6 +1278,26 @@ async fn slot_retry(
         false => resume::wake_for(failed, error),
     };
     Ok((retry, wake))
+}
+
+/// How many of the `timed_out` runs ran to a deadline this archond set: one
+/// an older archond reserved timed out at a stage deadline that no longer
+/// exists, so it spends no timeout retry. A pruned spawn counts as this one's.
+fn guarded_timeouts(
+    store: &archon_queue::Store,
+    timed_out: &[&StageRun],
+) -> Result<usize, ArchonError> {
+    let mut guarded = 0;
+    for stage in timed_out {
+        assert_eq!(stage.state, StageState::TimedOut, "only timeouts count");
+        guarded += match spawn::load_spawn(store, &stage.id) {
+            Ok(stored) => usize::from(stored.hang_guarded),
+            Err(ArchonError::NotFound(_)) => 1,
+            Err(error) => return Err(error),
+        };
+    }
+    assert!(guarded <= timed_out.len(), "a subset of the timeouts");
+    Ok(guarded)
 }
 
 /// Whether a watched path has less free than a disk-full hold waits for,
@@ -1545,6 +1610,7 @@ async fn replace_model_slot(
         extension: None,
         engine_login: false,
         premature: false,
+        timeout: false,
     };
     match replace(ctx, table, run, all, &failed, retry, None).await {
         Ok(Some((id, _))) => Ok(FollowUp {

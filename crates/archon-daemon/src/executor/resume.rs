@@ -377,9 +377,11 @@ pub(super) async fn hand_over(
         let store = ctx.store.lock().await;
         regranted_cap(&store, stage, agent, request.cost_budget_usd)?
     };
+    // Without an item deadline the stage has none: lift the park's own limit.
+    let deadline = request.deadline.or_else(parked_until);
     let update = AgentUpdate {
         choice: retune,
-        deadline: request.deadline,
+        deadline,
         cost_budget_usd,
     };
     let handed = match ctx.backend.update_agent(agent, update).await {
@@ -773,8 +775,10 @@ pub(super) fn wakes(store: &Store, slot: &[&StageRun]) -> Result<(bool, usize), 
             Err(ArchonError::NotFound(_)) => continue,
             Err(error) => return Err(error),
         };
-        // A wake after a failed engine login is not the slot's one infrastructure wake.
-        let woken = spawn.woken && !spawn.login_wake;
+        // A wake after a failed engine login or a timeout is not the slot's one
+        // infrastructure wake; an older archond marked a timeout's as a deadline wake.
+        let after_timeout = spawn.timeout_wake || spawn.deadline_wake;
+        let woken = spawn.woken && !spawn.login_wake && !after_timeout;
         tried |= woken;
         took += usize::from(woken && spawn.resume.is_some());
     }
@@ -820,6 +824,24 @@ pub(super) fn wake_at_deadline(failed: &StageRun) -> Option<KeptAgent> {
         asked_record: None,
         notes: Vec::new(),
     })
+}
+
+/// `kept`, woken at its stage deadline, told instead to go on: the limit
+/// that stopped it was an older archond's, and stages now have none.
+pub(super) fn past_an_obsolete_limit(mut kept: KeptAgent) -> KeptAgent {
+    assert_eq!(kept.message, deadline_note(), "only a deadline wake");
+    kept.message = "An older Archon stopped you at a stage time limit that no longer exists: \
+         stages now have none, and Archon stops one only when none of its agents shows progress \
+         for a while. Archon woke you to continue. Your worktree and history stand: pick up \
+         where you left off. That stop ended your task, so do not call `complete_task`; end \
+         your turn with the final message your instructions ask for, its fenced `json` block \
+         included."
+        .to_owned();
+    assert!(
+        !kept.message.contains("commit what works now"),
+        "no wrap-up asked"
+    );
+    kept
 }
 
 /// What an agent woken at its stage deadline is told; [`with_deadline`] adds
@@ -923,12 +945,17 @@ pub(super) async fn settle_kept(ctx: &DaemonContext, kept: Kept) -> Result<Follo
     Ok(FollowUp::default())
 }
 
+/// The deadline a parked agent, or one resumed with no item deadline, is
+/// given: far enough ahead never to stop work that still progresses.
+pub(super) fn parked_until() -> Option<Timestamp> {
+    Some(archon_core::now() + chrono::Duration::days(PARKED_DAYS))
+}
+
 /// Move the agent's deadline past the reviews it now waits for. One that
 /// cannot be parked ends at its stage deadline and is replaced: slower only.
 async fn park(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), ArchonError> {
-    let until = archon_core::now() + chrono::Duration::days(PARKED_DAYS);
     let update = AgentUpdate {
-        deadline: Some(until),
+        deadline: parked_until(),
         ..AgentUpdate::default()
     };
     if let Err(error) = ctx.backend.update_agent(agent, update).await {

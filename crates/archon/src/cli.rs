@@ -916,8 +916,8 @@ pub struct QueueSteerArgs {
     /// The item's new budget in USD.
     #[arg(long, value_name = "USD", allow_negative_numbers = true)]
     pub budget_usd: Option<f64>,
-    /// Minutes added to the deadline of the stage running now.
-    #[arg(long, value_name = "MINUTES", value_parser = parse_extend_minutes)]
+    /// Retired: stages have no deadline to extend (see `[limits] hang_minutes`).
+    #[arg(long, hide = true, value_name = "MINUTES", value_parser = parse_extend_minutes)]
     pub extend: Option<u32>,
     /// A stage's timeout in minutes, as STAGE=MINUTES; repeat for several.
     #[arg(long, value_name = "STAGE=MINUTES", value_parser = parse_stage_timeout)]
@@ -948,15 +948,9 @@ pub struct QueueSteerArgs {
     pub switch: Option<String>,
 }
 
-/// `--extend` as whole minutes, with one message for every bad value.
-fn parse_extend_minutes(text: &str) -> Result<u32, String> {
-    let max = archon_core::steer::MAX_EXTEND_MINUTES;
-    match text.trim().parse::<u32>() {
-        Ok(minutes) if (1..=max).contains(&minutes) => Ok(minutes),
-        _ => Err(format!(
-            "{text:?} is not an extension of 1 to {max} minutes"
-        )),
-    }
+/// `--extend`, retired: refused with why, whatever its value.
+fn parse_extend_minutes(_text: &str) -> Result<u32, String> {
+    Err(archon_core::steer::EXTEND_RETIRED.to_owned())
 }
 
 /// `STAGE=MINUTES`; the stage and the limit are checked by archond.

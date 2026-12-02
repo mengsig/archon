@@ -72,7 +72,10 @@ fn linear_pipeline_runs_each_stage_once_and_succeeds() {
         plan.instructions.contains("/archon/worktrees/demo/w1"),
         "contract names the workspace"
     );
-    assert_eq!(plan.timeout_minutes, 180);
+    assert_eq!(
+        plan.timeout_minutes, 120,
+        "the default: a stage has no limit"
+    );
 
     let next = sim.settle(
         "implement",
@@ -653,7 +656,7 @@ fn errand_completes_with_text_or_a_page_with_and_without_a_repository() {
             assert_eq!(plan.prompt.contains("/src/demo"), with_repo);
             assert!(plan.instructions.contains(WORKSPACE));
             assert!(plan.instructions.contains("\"reports\""));
-            assert_eq!(plan.timeout_minutes, 45);
+            assert_eq!(plan.timeout_minutes, 120);
 
             let reports: Vec<&str> = if with_page { vec![REPORT] } else { Vec::new() };
             let done = sim.settle(

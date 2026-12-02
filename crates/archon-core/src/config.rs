@@ -39,6 +39,8 @@ pub const DEFAULT_STALL_FALLBACK_MINUTES: u32 = 45;
 pub const DEFAULT_HUNG_TOOL_MINUTES: u32 = 20;
 /// `limits.hung_check_minutes` by default.
 pub const DEFAULT_HUNG_CHECK_MINUTES: u32 = 60;
+/// `limits.hang_minutes` by default: the stage hang guard's window.
+pub const DEFAULT_HANG_MINUTES: u32 = 30;
 /// `limits.refresh_stage_timeout_minutes` by default.
 pub const DEFAULT_REFRESH_STAGE_TIMEOUT_MINUTES: u32 = 30;
 
@@ -697,19 +699,23 @@ pub struct LimitsConfig {
     /// Automatic re-spawns after infrastructure failures, per stage run.
     pub infra_retries: u32,
     /// Minutes of Aether silence, with an agent `running` and no engine
-    /// alive, after which a running stage is treated as stalled; 0 turns the
-    /// stage watchdog off.
+    /// alive, after which a running stage is treated as stalled (left to the
+    /// hang guard when `hang_minutes` is on); 0 turns the stage watchdog off.
     pub stall_minutes: u32,
     /// Minutes of silence that stall a stage when Aether does not report
     /// whether the engine is alive (an Aether older than the watchdog).
     pub stall_fallback_minutes: u32,
     /// Minutes a stage agent's tool call may stay open with no outcome or
-    /// other event before its turn is interrupted; 0 turns that check off,
+    /// other event before its turn is interrupted (with the hang guard on, once
+    /// the tree also showed no progress for its window); 0 turns that check off,
     /// as does `stall_minutes = 0`.
     pub hung_tool_minutes: u32,
     /// The same while the open call is a known long check (`make ci`,
     /// `cargo test`, ...); never shorter than `hung_tool_minutes`.
     pub hung_check_minutes: u32,
+    /// The stage hang guard: minutes with no progress (no Aether event of
+    /// any agent of the stage's tree) before Archon stops the stage; 0 = off.
+    pub hang_minutes: u32,
     /// Dispatch holds while the data dir or worktree root has less free
     /// space than this, in GiB; 0 disables the hold (ARCHITECTURE §7.3).
     pub min_free_gb: u64,
@@ -722,12 +728,14 @@ pub struct LimitsConfig {
     pub per_pipeline: BTreeMap<String, u32>,
     /// Most delegations below a stage agent or the orchestrator (§7.4).
     pub max_delegation_depth: u32,
-    /// Longest per-stage timeout an item may ask for (`stage_timeouts`).
+    /// Deprecated: bounds the `stage_timeouts` an item may ask for, which no
+    /// longer stop a stage; the hang guard (`hang_minutes`) does.
     pub max_stage_timeout_minutes: u32,
-    /// Shorten new stage deadlines when enough timing history is available.
+    /// Deprecated: shortens the expected stage minutes from timing history;
+    /// nothing is stopped by them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub learned_stage_timeouts: Option<bool>,
-    /// Each stage's timeout in a refresh the request gives none for.
+    /// Deprecated: each refresh stage's expected minutes; never enforced.
     pub refresh_stage_timeout_minutes: u32,
     /// Messages one agent may send the orchestrator, and one run node's
     /// inbox may relay, over its lifetime.
@@ -755,6 +763,7 @@ impl Default for LimitsConfig {
             stall_fallback_minutes: DEFAULT_STALL_FALLBACK_MINUTES,
             hung_tool_minutes: DEFAULT_HUNG_TOOL_MINUTES,
             hung_check_minutes: DEFAULT_HUNG_CHECK_MINUTES,
+            hang_minutes: DEFAULT_HANG_MINUTES,
             min_free_gb: 10,
             max_load_per_cpu: None,
             min_available_memory_gb: None,
@@ -835,6 +844,7 @@ impl LimitsConfig {
             ("stall_fallback_minutes", self.stall_fallback_minutes),
             ("hung_tool_minutes", self.hung_tool_minutes),
             ("hung_check_minutes", self.hung_check_minutes),
+            ("hang_minutes", self.hang_minutes),
         ] {
             if value > STAGE_TIMEOUT_CEILING_MINUTES {
                 return Err(ArchonError::Config(format!(
@@ -2128,6 +2138,28 @@ mod tests {
         let dedicated: Config = toml::from_str("[aether]\nsocket = \"/run/a.sock\"").unwrap();
         assert!(matches!(dedicated.validate(), Err(ArchonError::Config(_))));
         assert!(toml::from_str::<Config>("[aether]\nmode = \"global\"").is_err());
+    }
+
+    /// A config written for stage time limits still loads: its deprecated
+    /// keys parse and the hang guard takes its default window.
+    #[test]
+    fn an_old_config_with_stage_time_limits_still_loads() {
+        let old = "[limits]\nmax_stage_timeout_minutes = 240\n\
+                   learned_stage_timeouts = true\nrefresh_stage_timeout_minutes = 90";
+        let config: Config = toml::from_str(old).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.limits.max_stage_timeout_minutes, 240);
+        assert_eq!(config.limits.hang_minutes, DEFAULT_HANG_MINUTES);
+        let off: Config = toml::from_str("[limits]\nhang_minutes = 0").unwrap();
+        off.validate().unwrap();
+        let over: Config = toml::from_str("[limits]\nhang_minutes = 43201").unwrap();
+        let Err(ArchonError::Config(error)) = over.validate() else {
+            panic!("a window past the ceiling was accepted");
+        };
+        assert!(
+            error.contains("limits.hang_minutes must be at most"),
+            "{error}"
+        );
     }
 
     #[test]

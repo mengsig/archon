@@ -27,7 +27,6 @@ const BRIEF_VARIABLE: &str = "task.brief";
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Tune {
     pub choice: Option<ModelChoice>,
-    pub extend_minutes: Option<u32>,
     /// Dollars added to (or taken from) what the agent may still spend.
     pub budget_delta: Option<f64>,
 }
@@ -158,7 +157,6 @@ pub(super) async fn plan(
             plan.checked_request_catalog(catalog, carried.as_ref())?;
     }
     rebudget(&mut change, asked.steer, &at, per_item_cap);
-    extend(&mut change, asked.steer, &at)?;
     abort(ctx, asked, &mut change, &at)?;
     resize(
         ctx,
@@ -477,34 +475,6 @@ fn rebudget(change: &mut Change, steer: &Steer, at: &At<'_>, per_item_cap: f64) 
         let tune = change.live.entry(stage.id.clone()).or_default();
         tune.budget_delta = Some((budget - before) / sharing);
     }
-}
-
-/// More time for every stage run working now.
-fn extend(change: &mut Change, steer: &Steer, at: &At<'_>) -> Result<(), ArchonError> {
-    let Some(minutes) = steer.extend_minutes else {
-        return Ok(());
-    };
-    assert!(minutes > 0, "checked by Steer");
-    let mut extended = 0;
-    for stage in at.live() {
-        change
-            .live
-            .entry(stage.id.clone())
-            .or_default()
-            .extend_minutes = Some(minutes);
-        extended += 1;
-    }
-    if extended == 0 {
-        return Err(ArchonError::InvalidTransition(format!(
-            "no stage of {} is working right now, so there is no deadline to extend",
-            at.run.item
-        )));
-    }
-    change.what.push(format!(
-        "gave stage `{}` {minutes} more minute(s)",
-        at.run.state.live_stage().expect("a live run is at a stage")
-    ));
-    Ok(())
 }
 
 /// The attempt of the target stage an abort ends: the running one, or 0 for

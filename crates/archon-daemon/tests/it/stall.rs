@@ -48,6 +48,15 @@ fn went_silent(h: &Harness, agent: &AetherAgentId, minutes: i64) {
     h.ctx.activity.saw(agent, then);
 }
 
+/// A harness with the hang guard off, so only the stall watchdog judges.
+async fn watchdog_alone() -> Harness {
+    let mut config = archon_core::config::Config::default();
+    config.review.auto_repair = false;
+    config.learning.explore_rate = 0.0;
+    config.limits.hang_minutes = 0;
+    Harness::with_config(config).await
+}
+
 async fn sweep(h: &Harness) {
     dispatcher::dispatch_once(&h.ctx)
         .await
@@ -62,7 +71,7 @@ async fn the_only_running(h: &Harness) -> StageRun {
 
 #[tokio::test]
 async fn a_stalled_stage_is_retried_once_then_failed_as_infrastructure() {
-    let h = Harness::new().await;
+    let h = watchdog_alone().await;
     let item = h.enqueue("stuck after a database lock").await;
     h.dispatch().await;
     let first = the_only_running(&h).await;
@@ -126,7 +135,7 @@ async fn a_stalled_stage_is_retried_once_then_failed_as_infrastructure() {
 
 #[tokio::test]
 async fn a_held_or_live_tree_never_stalls() {
-    let h = Harness::new().await;
+    let h = watchdog_alone().await;
     h.enqueue("waiting on an approval").await;
     h.dispatch().await;
     let stage = the_only_running(&h).await;
@@ -150,7 +159,7 @@ async fn a_held_or_live_tree_never_stalls() {
 
 #[tokio::test]
 async fn without_the_engine_report_a_running_tree_stalls_after_the_fallback() {
-    let h = Harness::new().await;
+    let h = watchdog_alone().await;
     let item = h.enqueue("an older Aether").await;
     h.dispatch().await;
     let stage = the_only_running(&h).await;
@@ -366,7 +375,7 @@ async fn cancelled_event(h: &Harness, stage: &StageRun) {
 
 #[tokio::test]
 async fn the_cancels_own_event_settling_first_still_retries_the_stall() {
-    let h = Harness::new().await;
+    let h = watchdog_alone().await;
     let item = h.enqueue("cancel event before its reply").await;
     h.dispatch().await;
     let first = the_only_running(&h).await;
@@ -563,7 +572,7 @@ async fn an_expired_stage_whose_pulse_is_unanswered_waits_for_the_next_read() {
 /// must not take the watchdog's read, or a stall would wait for the timeout.
 #[tokio::test]
 async fn a_stalled_stage_near_its_deadline_still_stalls() {
-    let h = Harness::new().await;
+    let h = watchdog_alone().await;
     let item = h.enqueue("stuck just before its deadline").await;
     h.dispatch().await;
     let first = the_only_running(&h).await;
@@ -653,7 +662,7 @@ const STUCK: &str = "git status --short; git rev-parse HEAD HEAD^{tree}; kill 12
 /// lived and Aether renewed its lease; the watchdog never fired.
 #[tokio::test]
 async fn a_lead_hung_in_a_tool_call_is_woken_once_then_its_stage_retried() {
-    let h = Harness::new().await;
+    let h = watchdog_alone().await;
     let item = h.enqueue("hung in a bash call").await;
     h.dispatch().await;
     let stage = the_only_running(&h).await;
@@ -771,7 +780,7 @@ async fn a_long_foreground_check_is_not_cut_before_its_own_limit() {
 /// and the run counts as woken once, so this hang stops it.
 #[tokio::test]
 async fn a_corrupt_hung_call_mark_stops_only_its_own_stage() {
-    let h = Harness::new().await;
+    let h = watchdog_alone().await;
     let item = h.enqueue("hung with a bad mark").await;
     h.dispatch().await;
     let stage = the_only_running(&h).await;
@@ -802,7 +811,7 @@ async fn a_corrupt_hung_call_mark_stops_only_its_own_stage() {
 /// The wake follows the mark: were the mark's write to fail, nothing woke.
 #[tokio::test]
 async fn the_hung_call_mark_is_written_before_the_agent_is_interrupted() {
-    let h = Harness::new().await;
+    let h = watchdog_alone().await;
     h.enqueue("hung in a bash call").await;
     h.dispatch().await;
     let stage = the_only_running(&h).await;

@@ -106,7 +106,7 @@ kind = "review"              # required; propose | work | team | review | test |
 prompt = "review.md"         # required; a file directly in this directory
 fan_out = 2                  # default 1; parallel agents, 1..=16 (a team's is its roles)
 gate = "all_pass"            # default none; none | all_pass | majority | any
-timeout_minutes = 60         # default 120, 1..=43200 (30 days); Archon cancels the agent after this
+timeout_minutes = 60         # deprecated, stops nothing: default 120, 1..=43200 (30 days); the hang guard stops a stage
 effort = "medium"            # default medium; what a model_plan gets without an effort, above it needs a model_reasons entry
 min_tier = "strong"          # default: the tier asked for; the lowest tier a weighted provider may offer here
 tier = "strong"              # default: the pipeline's default choice; this stage's tier when the plan names no model
@@ -197,18 +197,17 @@ once is set by `[limits]` instead.
 - `workspace = "worktree"` requires `requires_repo = true`.
 - `[pipeline.review]`, when present, names a `work` stage. Its `level` is
   `none`, `standard` or `strict`.
-- `timeout_minutes` is between 1 and 43200 (30 days). The stage agent's
-  deadline is exactly that long after it starts: a larger value is refused,
-  never shortened. An item may override it per stage with `stage_timeouts`
-  (`enqueue`, `update_item`, `steer_item`) within `[limits] max_stage_timeout_minutes`.
-  The agent's contract names the deadline that applies, so give a stage
-  that builds and tests room for both. An item `deadline` (its caller's wall
-  limit, ARCHITECTURE "Item deadline") shortens a stage whose window would end
-  later: the contract then names the item's deadline and says it binds.
-  Either way it reserves the window's last fifth, at least 10 minutes and
-  never over half of it, for final verification, review and hand-off: no new
-  work starts then, and time running out never makes unverified work pass.
-  The daemon's deadline warning comes as that reserve begins.
+- `timeout_minutes` is deprecated and stops nothing; it still parses, between
+  1 and 43200 (30 days), so older pipeline files load, as does an item's
+  `stage_timeouts` (`enqueue`, `update_item`, `steer_item`). A stage has no
+  wall-clock limit: Archon's hang guard (`[limits] hang_minutes`, 30 by
+  default, see configuration.md) stops it only when none of its agents has
+  shown progress for that long, and the contract says so in its "Hang
+  guard" section. An item `deadline` (its caller's wall limit, ARCHITECTURE
+  "Item deadline") still binds: the contract then names it, and reserves
+  the window's last fifth, at least 10 minutes and never over half of it,
+  for final verification, review and hand-off; the daemon's deadline
+  warning comes as that reserve begins.
 - Every `{{placeholder}}` in a prompt is a known variable (see below). The
   `team.*` variables are only allowed in a team stage's prompt.
 
@@ -1307,14 +1306,12 @@ notes = "For bug reports with a clear symptom. A failing test is committed befor
 id = "reproduce"
 kind = "work"
 prompt = "reproduce.md"
-timeout_minutes = 60
 nudge = "A careful model at medium effort; it only writes a test."
 
 [[stage]]
 id = "fix"
 kind = "work"
 prompt = "fix.md"
-timeout_minutes = 120
 nudge = "A strong coding model at high effort."
 
 [[stage]]
@@ -1323,7 +1320,6 @@ kind = "review"
 prompt = "review.md"
 fan_out = 2
 gate = "all_pass"
-timeout_minutes = 60
 nudge = "Two reviewers on different models when the allowlist permits."
 on_fail = { goto = "fix", max_loops = 2 }
 ```
@@ -1775,7 +1771,6 @@ kind = "team"
 prompt = "build.md"
 roles = ["api", "web", "mobile"]
 role_prompts = { mobile = "Own apps/mobile/ only; call the API as the plan specifies." }
-timeout_minutes = 150
 ```
 
 `archon pipelines check` in the repository then lists it. Keep

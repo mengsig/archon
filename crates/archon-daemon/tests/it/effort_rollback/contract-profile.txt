@@ -93,10 +93,9 @@ Use `"fail"` with findings for failures. The `verdict` is exactly `"pass"` or `"
 - When nothing meaningful can be shown (a pure refactor, docs), give `"evidence": {"none": "<why>"}` instead: the pull request says "No before/after evidence: <why>". An entry Archon cannot show is named with why.
 - Delegate every reviewer with role `reviewer`, on claude-code/claude-sonnet-5 at effort medium up to x_high, and high up to x_high when you rate the change's risk medium or high: Archon's cached catalog places no allowed model by tier, and the model policy (any model Aether lists; effort at most x_high) permits it.
 
-## Deadline
+## Hang guard
 
-- Archon stops you and every agent you delegated to at <deadline>, 180 minutes after your start, and the stage fails. If your task has you commit, commit each working step as you go, so a retry builds on it. Finish with time to spare.
-- Keep the last 36 minutes, from <reserve> UTC, for final verification, review and hand-off: start no new work then, and give no child a task that cannot end before it. Finish verifying, commit what works and report. Time running out never makes unverified work pass: name what is unverified or unfinished.
+- Archon sets this stage no time limit: take the time the work needs. It stops you and every agent you delegated to only when none of you shows progress (a turn, model output, a tool call or its result, a child's task changing) for 30 minutes, and the stage fails. A foreground check still running counts as progress up to its own limit; never wait on nothing. If your task has you commit, commit each working step as you go, so a retry builds on it.
 
 ## Build cache
 

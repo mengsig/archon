@@ -70,7 +70,10 @@ fn assert_implementer(h: &Harness, run: &PipelineRun, title: &str) {
         implement.name, "implement",
         "the run node's row carries the item and its title"
     );
-    assert!(implement.leaf && implement.deadline.is_some());
+    assert!(
+        implement.leaf && implement.deadline.is_none(),
+        "no item deadline, none"
+    );
     assert_run_node(h, run, title);
     assert_eq!(implement.parent, Some(h.backend.node_ids()[0].clone()));
 }
@@ -775,7 +778,10 @@ async fn an_infra_failure_wakes_the_failed_agent_before_a_fresh_one() {
         told.contains("failed for an infrastructure reason: engine died"),
         "{told}"
     );
-    assert!(told.contains("Archon now stops you"), "{told}");
+    assert!(
+        !told.contains("Archon now stops you"),
+        "no deadline: {told}"
+    );
     let notices = h.notices(NotificationKind::Progress).await;
     assert!(
         notices
@@ -969,7 +975,7 @@ async fn a_woken_agent_that_fails_again_gets_the_cold_retry() {
 
 /// An infrastructure failure that names a cause which clears with time, a
 /// provider's rate limit, is retried only once a wait is over, and the wait
-/// does not come out of the agent's working time. A refused login holds its
+/// spends no deadline: a stage has none. A refused login holds its
 /// engine instead (`engine_login.rs`).
 #[tokio::test]
 async fn an_infra_failure_from_a_rate_limit_waits_before_its_retry() {
@@ -1017,11 +1023,9 @@ async fn an_infra_failure_from_a_rate_limit_waits_before_its_retry() {
         .unwrap()
         .unwrap();
     assert_eq!(recorded.parse::<Timestamp>().unwrap(), until);
-    let deadline: Timestamp = serde_json::from_value(spawn["request"]["deadline"].clone()).unwrap();
-    let left = deadline - until;
     assert!(
-        left > chrono::Duration::minutes(29),
-        "its working time stands: {left}"
+        spawn["request"]["deadline"].is_null(),
+        "the wait spends no deadline: {spawn}"
     );
 
     assert_eq!(spawn["woken"], true, "the wake is stored with the hold");
@@ -1143,10 +1147,10 @@ async fn an_issued_spawn_signals_whoever_waits_for_its_record() {
     assert!(signalled.is_ok(), "nothing signalled the record");
 }
 
-/// The operator's week-long e2e stages: the agent's deadline is a week
-/// after its start, not a day.
+/// A pipeline's deprecated `timeout_minutes` still parses but sets the agent
+/// no deadline: the hang guard alone stops a stage.
 #[tokio::test]
-async fn a_week_long_timeout_gives_the_agent_a_week_long_deadline() {
+async fn a_stage_timeout_gives_the_agent_no_deadline() {
     let h = Harness::new().await;
     let path = h.repo.join(".archon/pipelines").join(common::PIPELINE);
     let toml = std::fs::read_to_string(path.join("pipeline.toml")).expect("pipeline");
@@ -1157,24 +1161,21 @@ async fn a_week_long_timeout_gives_the_agent_a_week_long_deadline() {
     h.enqueue("long e2e").await;
     h.dispatch().await;
 
-    let stage = h.running().await.remove(0);
     let requests = h.backend.requests();
     assert_eq!(requests.len(), 1);
-    let week = chrono::Duration::days(7);
-    assert_eq!(requests[0].deadline, Some(stage.started_at + week));
-    let until = (stage.started_at + week).format("%Y-%m-%d %H:%M UTC");
-    let told = format!("at {until}, 10080 minutes after your start");
+    assert_eq!(requests[0].deadline, None);
+    let told = &requests[0].instructions;
     assert!(
-        requests[0].instructions.contains(&told),
-        "{}",
-        requests[0].instructions
+        told.contains("Archon sets this stage no time limit"),
+        "{told}"
     );
+    assert!(!told.contains("minutes after your start"), "{told}");
 }
 
-/// An item's `stage_timeouts` set after a first run reach the agent's
-/// deadline when `retry_item` starts the next one.
+/// An item's deprecated `stage_timeouts` set after a first run are still
+/// accepted, but give the agent `retry_item` starts no deadline.
 #[tokio::test]
-async fn an_item_timeout_set_before_a_retry_is_the_retried_agents_deadline() {
+async fn an_item_timeout_set_before_a_retry_gives_the_retried_agent_no_deadline() {
     use archon_core::protocol::ItemPatch;
 
     let h = Harness::new().await;
@@ -1207,15 +1208,14 @@ async fn an_item_timeout_set_before_a_retry_is_the_retried_agents_deadline() {
     .expect("retry");
     h.dispatch().await;
 
-    let stage = h.running().await.remove(0);
+    assert_eq!(h.running().await.len(), 1, "the retry runs");
     let retried = h.backend.requests().pop().expect("the retried spawn");
-    let wanted = stage.started_at + chrono::Duration::minutes(150);
-    assert_eq!(retried.deadline, Some(wanted));
-    let told = "150 minutes after your start, and the stage fails. If your task has you commit";
+    assert_eq!(retried.deadline, None);
+    let told = &retried.instructions;
+    assert!(!told.contains("150 minutes"), "{told}");
     assert!(
-        retried.instructions.contains(told),
-        "{}",
-        retried.instructions
+        told.contains("Archon sets this stage no time limit"),
+        "{told}"
     );
 }
 

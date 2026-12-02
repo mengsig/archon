@@ -24,6 +24,7 @@ pub(super) fn steer_item(args: &mut Args) -> Result<Request, ToolError> {
         model: args.optional("model")?,
         effort: args.optional("effort")?,
         budget_usd: args.optional_budget("budget_usd")?,
+        // Retired: parsed so `Steer::check` refuses it with why.
         extend_minutes: args.optional("extend_minutes")?,
         stage_timeouts: args.optional("stage_timeouts")?.unwrap_or_default(),
         abort,

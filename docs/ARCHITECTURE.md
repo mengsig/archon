@@ -462,7 +462,7 @@ carries each agent's `parent`.
            "leaf":true,                                // false when stage.allow_delegation or tools = yolo
            "long_lived":false,                         // true for the agent kept through a fix loop (§6.7)
            "cost_budget":<remaining item budget, a team slot's share of it (§13.1), or omitted>,
-           "deadline":"<now + stage.timeout_minutes>",
+           "deadline":"<the item's deadline, or omitted: a stage has no limit of its own>",
            "tools":{"mode":"except","names":["mcp__archon__enqueue", "…every archon tool…",  // yolo: only the mutating ones
                                              "create_schedule", "update_schedule", "list_schedules",  // §18.4
                                              "notify", "refresh_provider_usage"]}},  // Aether's own
@@ -509,7 +509,7 @@ carries each agent's `parent`.
   id (from the `agent.created` event or `get_task.run`).
 - Stage agents are headless, so `approval` gates nothing. Under the
   operator's `approval = "ask"` a gated tool call would otherwise wait for
-  nobody until the stage deadline.
+  nobody until the hang guard stopped it.
 - Isolation: Archon creates its own git worktree (§13) and passes it as
   `workspace_root`. Aether's isolated-worktree mode exists only in the
   agent-side `delegate` tool, not in `create_agent`.
@@ -1648,6 +1648,38 @@ in a new worktree off the base branch (§13).
   not the slot's one infrastructure wake. A slot is woken so up to 48
   times; past that the failure is final. Such failures are no model
   evidence: `model_evidence` leaves them out.
+- **Stage hang guard.** A stage has no wall-clock limit: `timeout_minutes`,
+  `stage_timeouts`, `[limits] max_stage_timeout_minutes`,
+  `learned_stage_timeouts` and `refresh_stage_timeout_minutes` still parse
+  but stop nothing, and `steer_item`'s `extend_minutes` is refused with why.
+  Each sweep stops a `running` stage none of whose agents (the lead or any
+  live agent beneath it) has shown progress for `limits.hang_minutes`
+  (default 30; 0 turns it off). Progress is any event archond's `fleet`
+  stream (§4.6) hears of those agents, delivered mail aside: an agent
+  created, a turn completed, a usage update (model output), a question, a
+  task or an agent changing state, and Aether's own newest event of the
+  tree. A tool call still open, read from Aether
+  for each agent of the tree, is progress up to its own
+  limit (`hung_tool_minutes`, or `hung_check_minutes` for a known long
+  check), and a tree with an operator gate or question open, or that Aether
+  holds (an approval, a quota or credentials block, an inspection), is not
+  judged. The guard reads the lead's tree at most once a minute, and only
+  once the lead itself was silent for the window. The stop is a stall: the
+  stage fails `infra` with "agent stalled: stopped by the hang guard after
+  no progress for N min (limits.hang_minutes = W); last activity: `<event
+  type>` from <agent> at <time>", which the feed and the item's outcome
+  show and `limits.infra_retries` retries. Stage minutes stay visible in
+  `get_item` and `timing_report`. While the guard is on, the watchdog below
+  stops nothing on its own: a tree it finds stalled is left to the guard,
+  and a lead it finds hung in a call is interrupted and woken only once the
+  call is quiet past the window too, archond's stream has heard nothing of
+  the tree for the window and no other call of it is open within its
+  limit (Aether's `last_event_at` is not asked: lease renewals advance it).
+  Hung again, the stage stops with the guard's reason above. Only an item's `deadline` stops a stage on
+  time. A stage deadline an archond before the guard stored is never
+  enforced: the sweep lifts it, in Aether and in store, to the item's
+  deadline, or with none to the park's seven-day horizon; a park with no
+  item deadline is lifted again a day before it would lapse.
 - **Stage watchdog.** Each sweep checks every `running` stage's agent tree.
   A tree is stalled when Aether holds one of its agents `running`, none of
   its engines is alive, and no Aether event of the tree (archond's stream or
@@ -1868,7 +1900,7 @@ refused (§11). `Steer::check` refuses one that changes nothing.
 | `note` | Amends the brief (`## Amendment (<UTC time>)`) and the run's `task.brief`, so every prompt rendered from then on has it. Every live stage agent is sent it, and so is every live agent beneath one: an operator's note as their relayed message, headed "Archon relays the operator's steer", an orchestrator's as Archon's note. | Amends the brief. |
 | `model`, `effort` (+ `stage`) | Changes every choice of the stage in the item's plan, checked against the model policy (§7.4), and patches the stage's live agents. `stage` defaults to the running stage. | Changes the plan; `stage` is required. |
 | `budget_usd` | Sets the item's cap. A live agent that carries a cap of its own gets the difference, a team's roles each their share; a live agent beneath it whose cap is lower is raised to the same. | Sets the item's cap. |
-| `extend_minutes` | Moves the deadline of every stage run working now, and of every live agent beneath its stage agent whose deadline is earlier. | Refused. |
+| `extend_minutes` | Retired: refused with why, since a stage has no time limit to extend (§6.3). | Refused. |
 | `abort` (`then`: `retry`, `skip`, `goto`) | Ends the running attempt of `stage` as cancelled without judging it; the run then retries the stage, goes past it, or goes to the named stage. On a stage that has not started, only `skip`: the run passes the stage over when it reaches it. | Refused. |
 | `insert_stage {stage, from?, after?}` | Puts a copy of stage `stage` of pipeline `from` (the item's own when left out) among the stages that have not started: after `after`, or before the first of them. | The same, for every later run. A failed item is queued again (below). |
 | `switch_pipeline` | Replaces the stages that have not started with what the named pipeline runs after the stages both share. | The same, for every later run. A failed item is queued again. |
@@ -2290,9 +2322,9 @@ ended (§6.3), caps or pause changed, a gc mark gone, a (re)connect to
 Aether, and new spend while a total or daily budget is set. Each of these
 pokes the dispatcher itself, so the `dispatcher.tick_secs` (default 15)
 timer is a net and not a clock: nothing in the path from enqueue to shipped
-waits for it. What it does carry is time-based: stage deadlines, the retry
-of a `create_agent` Aether refused as unavailable, and the grace periods of
-§6.3.
+waits for it. What it does carry is time-based: the hang guard, item
+deadlines, the retry of a `create_agent` Aether refused as unavailable, and
+the grace periods of §6.3.
 
 Spend changes a plan only by reaching `budget_usd_total` or
 `budget_usd_daily` (`admission_hold`), so with neither set a usage update is
@@ -2552,21 +2584,20 @@ change's risk medium or high, within the policy's `max_effort`. With effort
 sizing on it names its `default_effort` (default `medium`; `low` is honoured)
 as such a reviewer's default, sized to the diff the same way.
 
-**Stage timeouts.** `enqueue`, `update_item` and `steer_item` take `stage_timeouts`, a
-`{"<stage-id>": minutes}` map for the item: each stage it names runs with that
-deadline instead of the pipeline's `timeout_minutes`, within
-`[limits] max_stage_timeout_minutes` (default 1440). Updates and steers merge the map
-and it applies from the next stage spawned; `steer_item`'s `extend_minutes` still
-moves the deadline of stages running now. `get_item` shows the map.
+**Stage timeouts (deprecated).** `enqueue`, `update_item` and `steer_item` take
+`stage_timeouts`, a `{"<stage-id>": minutes}` map for the item, within
+`[limits] max_stage_timeout_minutes` (default 1440). It records each stage's
+expected minutes in place of the pipeline's `timeout_minutes` and stops nothing:
+the hang guard (§6.3) does. Updates and steers merge the map; `get_item` shows
+it. `steer_item`'s `extend_minutes` is retired and refused with why.
 
 **Item deadline.** `enqueue` and `update_item` take `deadline`, an RFC 3339 time
 ahead: the caller's wall limit for the whole item (`archon queue add --deadline`,
-or `--timeout 4h` resolved once at enqueue). Each stage agent's deadline is the
-earlier of its stage's window and the item's deadline, frozen when it is
-reserved; that deadline is the one Aether enforces, the sweep warns against and
-the contract names, saying when the item's binds. Nothing moves a stage deadline
-past it: a deadline wake, a hold, a steer's `extend_minutes` and a delayed retry
-are all capped at it. A stage that would start at or after it is not spawned:
+or `--timeout 4h` resolved once at enqueue). It is the only
+deadline a stage agent gets, frozen when it is reserved: the one Aether
+enforces, the sweep warns against and the contract names. Nothing moves a stage
+deadline past it: a deadline wake, a hold and a delayed retry are all capped
+at it. A stage that would start at or after it is not spawned:
 it fails `item deadline passed`, and the item with it. Only `update_item` changes
 the deadline, from the next stage spawned.
 
@@ -2659,7 +2690,6 @@ kind = "work"                        # propose | work | team | review | test | s
 prompt = "implement.md"              # file in this directory
 fan_out = 1                          # >1 only for review/test/report kinds; a team's is len(roles)
 gate = "none"                        # none | all_pass | majority | any
-timeout_minutes = 120
 allow_delegation = false             # true lets the stage agent delegate under tools = guarded too (§18.4)
 nudge = "Needs strong coding ability."
 
@@ -2692,8 +2722,8 @@ Validation rules (load-time errors):
   `on_fail.when = "environment_finding"`, on a gated stage that is no team,
   limits the loop to a verdict read as `fail` with an environment finding
   (§6.4).
-- `timeout_minutes` is between 1 and 43200 (30 days). It is the stage
-  agent's `deadline` as written: a larger value is refused, never clamped.
+- `timeout_minutes` (deprecated) is between 1 and 43200 (30 days). It
+  still parses but sets no deadline: the hang guard (§6.3) stops a stage.
 - `fan_out` is between 1 and 16. A value above 1 is refused for `work` and
   `ship` stages, because they would write to one worktree concurrently.
 - Gated stages must be of kind `review`, `test` or `report`, and `review`
@@ -3150,14 +3180,14 @@ A team stage's contract names the agent's role and the other roles, keeps
 it to its own worktree and role, and asks it to commit on its branch
 without pushing: only commits are merged.
 
-Every stage agent's contract also gets a `## Deadline` section, written
-when the daemon builds the spawn request: the time its deadline falls
-(the stage's `timeout_minutes`, or the item's `stage_timeouts` entry, after
-its start), that Archon then stops it and everything it delegated, and,
-for a `work` or `team` stage in a worktree, that if its task has it commit
-it commits each working step, so a retry builds on it; a stage whose
-prompt says not to commit keeps to that. A kept agent resumed for a fix (§6.7) gets its new
-deadline after the findings.
+Every stage agent's contract also gets a `## Hang guard` section, written
+when the daemon builds the spawn request: Archon sets the stage no time
+limit and stops it, and everything it delegated, only when none of them
+shows progress for `[limits] hang_minutes`, and, if its task has it commit,
+it commits each working step, so a retry builds on it. An item with a
+`deadline` adds a `## Deadline` section naming that time, which Archon
+never extends. A kept agent resumed for a fix (§6.7) is told that deadline,
+when its item has one, after the findings.
 
 A stage agent that can delegate also gets a `## Delegation` section. The
 daemon writes it when it builds the spawn request, from what the agent can
@@ -3897,7 +3927,7 @@ count_estimated_cost = true    # budgets count API-equivalent estimates, e.g. Co
 infra_retries = 1
 min_free_gb = 10               # hold dispatch below this much free disk; 0 = off
 max_delegation_depth = 2       # delegations below a stage agent or the orchestrator; 1..=4
-max_stage_timeout_minutes = 1440  # longest per-stage timeout an item may ask for; 1..=43200
+max_stage_timeout_minutes = 1440  # deprecated: bounds an item's stage_timeouts, which stop nothing; 1..=43200
 max_agent_messages = 20        # counted message_orchestrator calls per agent; questions exempt; 1..=200
 clarification_timeout_minutes = 30 # unanswered clarification fallback; 1..=43200
 initiative_members = 16        # 1..=64

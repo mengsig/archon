@@ -1,6 +1,7 @@
-//! A stage agent's effective deadline: the earlier of its stage's own window
-//! and the item's `deadline`, the wall limit its caller gave at enqueue.
-//! Nothing here extends either limit; it only picks the earlier one.
+//! A stage agent's effective deadline. Stages have no wall-clock limit of
+//! their own (a hang guard stops one that shows no progress); the only
+//! deadline an agent is given is its item's `deadline`, the wall limit its
+//! caller gave at enqueue. Nothing here extends it.
 
 use crate::Timestamp;
 
@@ -12,7 +13,8 @@ pub const RESERVE_PERCENT: u32 = 20;
 /// Which limit an effective deadline comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binds {
-    /// The stage's own window (its timeout, perhaps shortened by history).
+    /// The stage's own window: no longer given, but a contract stored with
+    /// one may still be restated.
     Stage,
     /// The item's deadline, earlier than the stage's window would end.
     Item,
@@ -34,30 +36,21 @@ impl Effective {
     }
 }
 
-/// The effective deadline of a stage starting at `now` with a window of
-/// `stage_minutes`, under the item's `item` deadline; `None` once it passed.
-pub fn effective(now: Timestamp, stage_minutes: u32, item: Option<Timestamp>) -> Option<Effective> {
-    assert!(stage_minutes >= 1, "validated stages have a timeout");
-    let stage_at = now + chrono::Duration::minutes(i64::from(stage_minutes));
-    let Some(item_at) = item.filter(|at| *at < stage_at) else {
-        return Some(Effective {
-            at: stage_at,
-            minutes: stage_minutes,
-            binds: Binds::Stage,
-        });
-    };
-    if item_at <= now {
-        return None;
-    }
-    let seconds = (item_at - now).num_seconds().max(1);
+/// The deadline of a stage starting at `now` under its item's `item`
+/// deadline: `None` without one, and a one-minute window at `item` once it
+/// passed, which the spawn's claim then refuses.
+pub fn of_item(now: Timestamp, item: Option<Timestamp>) -> Option<Effective> {
+    let at = item?;
+    let seconds = (at - now).num_seconds().max(1);
     // Rounded up: a window that ends within a minute is still a minute.
-    let minutes = u32::try_from((seconds + 59) / 60).expect("shorter than the stage window");
+    let minutes = u32::try_from((seconds + 59) / 60).unwrap_or(u32::MAX);
+    assert!(minutes >= 1, "a window has at least a minute");
     assert!(
-        (1..=stage_minutes).contains(&minutes),
-        "an item deadline only shortens the window"
+        at > now || minutes == 1,
+        "a passed deadline leaves a minute"
     );
     Some(Effective {
-        at: item_at,
+        at,
         minutes,
         binds: Binds::Item,
     })
@@ -93,38 +86,17 @@ mod tests {
     }
 
     #[test]
-    fn without_an_item_deadline_the_stage_window_binds() {
+    fn only_an_item_deadline_gives_a_stage_one() {
         let now = at("2026-11-28T12:00:00Z");
-        let effective = effective(now, 180, None).unwrap();
-        assert_eq!(effective.at, at("2026-11-28T15:00:00Z"));
-        assert_eq!((effective.minutes, effective.binds), (180, Binds::Stage));
-    }
-
-    #[test]
-    fn an_item_deadline_before_the_stage_window_ends_binds() {
-        let now = at("2026-11-28T12:00:00Z");
-        let item = at("2026-11-28T12:45:30Z");
-        let effective = effective(now, 180, Some(item)).unwrap();
-        assert_eq!(effective.at, item, "never later than the caller's limit");
-        assert_eq!((effective.minutes, effective.binds), (46, Binds::Item));
-    }
-
-    #[test]
-    fn a_stage_window_shorter_than_the_item_deadline_binds() {
-        let now = at("2026-11-28T12:00:00Z");
-        let item = at("2026-11-28T18:00:00Z");
-        let effective = effective(now, 60, Some(item)).unwrap();
-        assert_eq!(effective.at, at("2026-11-28T13:00:00Z"));
-        assert_eq!((effective.minutes, effective.binds), (60, Binds::Stage));
-    }
-
-    #[test]
-    fn a_passed_item_deadline_leaves_no_window() {
-        let now = at("2026-11-28T12:00:00Z");
-        assert_eq!(effective(now, 60, Some(now)), None);
-        assert_eq!(effective(now, 60, Some(at("2026-11-28T11:00:00Z"))), None);
-        let soon = effective(now, 60, Some(at("2026-11-28T12:00:20Z"))).unwrap();
-        assert_eq!(soon.minutes, 1, "seconds left are still a minute");
+        assert_eq!(of_item(now, None), None, "no stage window of its own");
+        let item = at("2026-11-29T12:00:30Z");
+        let window = of_item(now, Some(item)).unwrap();
+        assert_eq!(
+            (window.at, window.minutes, window.binds),
+            (item, 1441, Binds::Item)
+        );
+        let passed = of_item(now, Some(at("2026-11-28T11:00:00Z"))).unwrap();
+        assert_eq!(passed.minutes, 1, "a passed deadline is refused at claim");
     }
 
     #[test]

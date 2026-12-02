@@ -82,7 +82,7 @@ impl Limits {
         Some(Self { tool, check })
     }
 
-    fn of_call(&self, call: &OpenToolCall) -> Duration {
+    pub(super) fn of_call(&self, call: &OpenToolCall) -> Duration {
         match call.command.as_deref().is_some_and(is_long_check) {
             true => self.check,
             false => self.tool,

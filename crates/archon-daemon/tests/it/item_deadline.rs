@@ -73,9 +73,10 @@ async fn a_stage_is_stopped_told_and_warned_by_an_earlier_item_deadline() {
     assert!(warned[0].contains("your item's deadline"), "{}", warned[0]);
 }
 
-/// An item deadline later than the stage's window changes nothing.
+/// However far off, an item's deadline is its stage's only one: a stage has
+/// no window of its own to end first.
 #[tokio::test]
-async fn a_later_item_deadline_leaves_the_stage_window_and_its_words() {
+async fn a_distant_item_deadline_is_the_stages_only_deadline() {
     let h = Harness::new().await;
     let deadline = archon_core::now() + chrono::Duration::days(2);
     enqueued_by(&h, "long wall", deadline).await;
@@ -86,9 +87,9 @@ async fn a_later_item_deadline_leaves_the_stage_window_and_its_words() {
     let stored = common::stored_deadline(&h, &stage)
         .await
         .expect("a deadline");
-    assert!(stored < deadline, "the stage's own window ends first");
+    assert_eq!(stored, deadline, "the item's deadline binds");
     assert_eq!(request.deadline, Some(stored));
-    assert!(!request.instructions.contains("item's own deadline"));
+    assert!(request.instructions.contains("item's own deadline"));
     h.dispatch().await;
     assert!(warnings(&h).is_empty(), "far from either deadline");
 }
@@ -159,8 +160,8 @@ async fn a_passed_deadline_is_refused_at_enqueue_and_update() {
     assert_eq!(h.item(&item.id).await.deadline, Some(later));
 }
 
-/// A steer's extension stops at the item's deadline: the caller's limit is
-/// never lifted, so a stage the item binds keeps its deadline.
+/// A steer's retired extension is refused: the caller's limit is never
+/// lifted, so a stage the item binds keeps its deadline.
 #[tokio::test]
 async fn a_steer_never_extends_a_stage_past_its_item_deadline() {
     let h = Harness::new().await;
@@ -178,17 +179,13 @@ async fn a_steer_never_extends_a_stage_past_its_item_deadline() {
         item: item.id.clone(),
         steer,
     };
-    h.cli(request).await.expect("steered");
-    assert_eq!(common::stored_deadline(&h, &stage).await, Some(deadline));
-    let raised = h
-        .backend
-        .updates()
-        .into_iter()
-        .filter_map(|(_, u)| u.deadline);
+    let refused = h.cli(request).await.expect_err("extension is retired");
     assert!(
-        raised.into_iter().all(|at| at <= deadline),
-        "never past the item's"
+        refused.to_string().contains("extend_minutes is retired"),
+        "{refused}"
     );
+    assert_eq!(common::stored_deadline(&h, &stage).await, Some(deadline));
+    assert!(h.backend.updates().is_empty(), "nothing raised");
 }
 
 /// Pass the item's deadline of `item` and of its spawning stage's stored

@@ -21666,6 +21666,7 @@
           ]
         },
         "extend_minutes": {
+          "description": "Retired: stages have no deadline to extend; still parsed so an old\nclient hears why ([`EXTEND_RETIRED`]).",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -21713,7 +21714,7 @@
             "minimum": 0,
             "type": "integer"
           },
-          "description": "Timeout overrides for stages spawned after this steer.",
+          "description": "Deprecated: expected minutes for stages spawned after this steer;\nthey stop nothing (the hang guard does).",
           "type": "object"
         },
         "switch_pipeline": {

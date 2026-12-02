@@ -13,7 +13,6 @@ notes = "The product-journey gate for release preparation and user-facing change
 id = "setup"
 kind = "work"
 prompt = "setup.md"
-timeout_minutes = 120
 
 [[stage]]
 id = "journeys"
@@ -21,12 +20,10 @@ kind = "test"
 prompt = "journeys.md"
 gate = "all_pass"
 scenarios = "strict"
-timeout_minutes = 180
 on_fail = { goto = "setup", max_loops = 1, when = "environment_finding" }
 
 [[stage]]
 id = "report"
 kind = "report"
 prompt = "report.md"
-timeout_minutes = 45
 nudge = "Write HTML plus screenshots under .archon/reports/ and list them in structured.reports."

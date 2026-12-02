@@ -1,6 +1,6 @@
 //! Queue items: enqueue, inspect, update, cancel and retry (§6.1, §7.4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::catalog::{StageKind, WorkspaceMode};
 use archon_core::delegation::WorkerPolicy;
@@ -9,7 +9,7 @@ use archon_core::id::QueueItemId;
 use archon_core::initiative::InitiativeState;
 use archon_core::model::{Effort, ModelPlan, ModelPlanDraft, ModelReasons, check_reason_lengths};
 use archon_core::notify::NotificationKind;
-use archon_core::plan_origin::{Authority, PlanSource, PlanWriter, PlannedPlan};
+use archon_core::plan_origin::{Authority, CatalogCheck, PlanSource, PlanWriter, PlannedPlan};
 use archon_core::protocol::{EnqueueRequest, ItemDetail, ItemPatch, ItemQuery, Reply};
 use archon_core::pull_request::{OntoPullRequest, OntoTarget};
 use archon_core::queue::{
@@ -17,6 +17,7 @@ use archon_core::queue::{
 };
 use archon_core::repo::{Repo, ShipMode};
 use archon_pipeline::PipelineSpec;
+use archon_pipeline::reviewer_plan::{PolicyReach, ReviewerCheck};
 use archon_pipeline::spec::MIN_ROLES;
 use archon_queue::store::Asked;
 
@@ -776,6 +777,8 @@ async fn check_update_plan(
     }
     let mut plan = None;
     let (env, base, spec) = item_pipeline(ctx, current).await?;
+    // The patch may set the review level its reviewer plan is checked at.
+    let spec = at_review_level(spec, review);
     if let Some(draft) = patch.model_plan.take() {
         let route = ItemRoute::new(current);
         let reasons = patch.model_reasons.as_ref();
@@ -1601,7 +1604,17 @@ pub(super) async fn resolve_tiers(
     let quota = crate::quota::current(ctx, weights.as_ref()).await;
     let route = item.by(weights.as_ref(), quota.as_ref());
     let tiers = knobs::TierScope::new(&ctx.config, &policy, &catalog).routed(route);
+    let named: BTreeSet<String> = draft.0.keys().cloned().collect();
     let plan = knobs::resolve_tiers(spec, draft, tiers, carried)?;
+    let reach = match catalog.not_ready_reason() {
+        Some(_) => PolicyReach::Pending,
+        None => PolicyReach::Full,
+    };
+    let check = |key: &str| match named.contains(key) {
+        true => ReviewerCheck::Named,
+        false => ReviewerCheck::Stored,
+    };
+    spec.check_reviewer_plan(&plan, (&policy, reach), check)?;
     let used = spec.used_plan(&plan);
     if catalog.not_ready_reason().is_some() {
         for choice in used.0.values().flatten() {
@@ -1660,6 +1673,25 @@ pub(super) async fn filled_plan(
         .checked_request_catalog(&catalog, carried)
 }
 
+/// `spec` as it runs at review `level`, as [`archon_pipeline::autonomy::augment`]
+/// sets it from an item's knobs.
+fn at_review_level(
+    mut spec: PipelineSpec,
+    level: archon_core::autonomy::ReviewLevel,
+) -> PipelineSpec {
+    if let Some(declared) = &mut spec.file.pipeline.review {
+        declared.level = level;
+    }
+    debug_assert!(
+        spec.file
+            .pipeline
+            .review
+            .as_ref()
+            .is_none_or(|r| r.level == level)
+    );
+    spec
+}
+
 /// Every stage has 1 to `choice_limit` choices, no unknown stage is named, and
 /// every choice passes the effective model policy.
 pub(crate) fn check_plan(
@@ -1680,8 +1712,14 @@ pub(crate) fn check_plan(
             )));
         }
     }
+    let policy = env.resolved_policy(ctx);
+    let reach = match plan.catalog_check.as_deref() {
+        Some(CatalogCheck::Deferred { .. }) => PolicyReach::Pending,
+        _ => PolicyReach::Full,
+    };
+    spec.check_reviewer_plan(plan, (&policy, reach), |_| ReviewerCheck::Stored)?;
     spec.check_plan_keys(plan)?;
-    plan.check_used_policy(&env.resolved_policy(ctx), |key| spec.ignores_plan_key(key))
+    plan.check_used_policy(&policy, |key| spec.ignores_plan_key(key))
 }
 
 /// Each stage timeout names a stage of `spec` and stays within

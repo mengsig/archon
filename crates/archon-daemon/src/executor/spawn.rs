@@ -767,7 +767,7 @@ fn run_sections(
     let artifacts = ctx.paths.artifacts();
     let onto = match mode {
         WorkspaceMode::Worktree if item.onto.is_some() => {
-            super::onto::section(item.onto.as_deref())
+            super::onto::section(item.onto.as_deref()) + &super::review_post::section(store, item)?
         }
         WorkspaceMode::Worktree => {
             let reviewed = super::onto::reviewed_dependency(store, item)?;

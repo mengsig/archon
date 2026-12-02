@@ -1,0 +1,238 @@
+//! A `review` item whose brief asks for a pull request comment: the lead hands
+//! Archon its verdict and comment before it posts, a post the engine's approval
+//! refuses keeps the passed review and raises a blocker instead of failing the
+//! item, and a retry posts the kept comment without a new review while the
+//! pull request's head is unchanged. A moved head is reviewed again.
+
+use crate::common;
+use crate::review_only::{
+    FORK_PR, contributor_commit, fork_pull_request, retry_with, review_item, shown_pr,
+};
+
+use archon_core::aether_ids::AetherAgentId;
+use archon_core::autonomy::ReviewLevel;
+use archon_core::id::RequestId;
+use archon_core::notify::NotificationKind;
+use archon_core::protocol::{ClientKind, Reply, Request};
+use archon_core::queue::{QueueItem, QueueState};
+use archon_core::run::{StageOutcome, StageRun, StageState};
+use archon_daemon::handlers;
+use common::delivery::{FakeGh, origin_of};
+use common::{Harness, REVIEW_MODEL, git};
+use serde_json::{Value, json};
+
+const COMMENT: &str = "PASS: no blocking findings. ```rust\nfn ok() {}\n```";
+const REASON: &str = "auto mode: posting to a public pull request needs a human";
+
+fn kept_key(item: &QueueItem) -> String {
+    format!("review_post:{}", item.id)
+}
+
+async fn kept(h: &Harness, item: &QueueItem) -> Option<Value> {
+    let raw = h.kv(&kept_key(item)).await?;
+    Some(serde_json::from_str(&raw).expect("a kept post is JSON"))
+}
+
+/// `structured` as `archon mcp` forwards the lead's `submit_verdict` call.
+async fn submit(h: &Harness, lead: &StageRun, structured: Value) -> Reply {
+    let agent: &AetherAgentId = lead.aether_agent.as_ref().expect("a running lead");
+    let request = Request::SubmitVerdict {
+        summary: format!("Reviewed {FORK_PR}"),
+        structured: Some(structured),
+        restating: false,
+        caller: Some(agent.clone()),
+    };
+    let tracked = Request::Tracked {
+        request_id: RequestId::new(),
+        idempotency_key: None,
+        request: Box::new(request),
+    };
+    let request = Request::ForAgent {
+        caller: agent.clone(),
+        request: Box::new(tracked),
+    };
+    let reply = handlers::handle(&h.ctx, ClientKind::ArchonMcp, request).await;
+    reply.expect("the lead's record is accepted")
+}
+
+fn record(reviewer: &AetherAgentId, publication: Value) -> Value {
+    json!({
+        "review": {"verdict": "pass", "reviewers": [reviewer.as_str()]},
+        "publication": publication,
+    })
+}
+
+/// The running lead's one reviewer passes `head` from the pull request's fork point.
+async fn reviewed_by_one(h: &Harness, item: &QueueItem, head: &str) -> (StageRun, AetherAgentId) {
+    let lead = h.running().await.remove(0);
+    let reviewer = h
+        .backend
+        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    let workspace = h.run(&item.id).await.workspace;
+    let base = git(&workspace, &["merge-base", "HEAD", "origin/main"]);
+    let verdict = json!({"verdict": "pass", "head": head, "base": base, "findings": []});
+    h.backend.complete_delegated(&reviewer, verdict);
+    (lead, reviewer)
+}
+
+async fn settle(h: &Harness, structured: Value) {
+    let done = StageOutcome::Completed {
+        summary: format!("Reviewed {FORK_PR}"),
+        structured: Some(structured),
+    };
+    let settled = h.settle_running(|_| done.clone()).await;
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    h.dispatch().await;
+}
+
+/// A review of #200 that passed `head` and whose post the approval refused.
+async fn refused_post() -> (Harness, FakeGh, String, QueueItem, AetherAgentId) {
+    let (h, gh, head) = fork_pull_request().await;
+    let item = review_item(&h, &head, ReviewLevel::Standard).await;
+    let told = &h.backend.requests()[0].instructions;
+    assert!(told.contains("\n## Posting the review\n"), "{told}");
+    let (lead, reviewer) = reviewed_by_one(&h, &item, &head).await;
+
+    let prepared = json!({"state": "prepared", "body": COMMENT});
+    submit(&h, &lead, record(&reviewer, prepared)).await;
+    let before = kept(&h, &item).await.expect("kept before the post");
+    assert_eq!(
+        (before["state"].as_str(), before["head"].as_str()),
+        (Some("prepared"), Some(head.as_str()))
+    );
+    assert_eq!(before["body"], COMMENT);
+
+    let refused = json!({"state": "refused", "body": COMMENT, "reason": REASON});
+    settle(&h, record(&reviewer, refused)).await;
+    (h, gh, head, item, reviewer)
+}
+
+/// The stages of `item`'s newest run.
+async fn latest_stages(h: &Harness, item: &QueueItem) -> Vec<StageRun> {
+    let store = h.ctx.store.lock().await;
+    let runs = store.runs_for_item(&item.id).unwrap();
+    let newest = runs.iter().max_by_key(|run| run.started_at).expect("a run");
+    store.stage_runs(&newest.id).unwrap()
+}
+
+fn reviewed_head(stages: &[StageRun]) -> Option<String> {
+    let mut passed = stages
+        .iter()
+        .rev()
+        .filter(|s| s.state == StageState::Completed);
+    passed.find_map(|s| archon_pipeline::review::reviewed_head(s.structured.as_ref()))
+}
+
+#[tokio::test]
+async fn a_refused_post_keeps_the_passed_review_and_raises_a_blocker() {
+    let (h, _gh, head, item, _) = refused_post().await;
+
+    let state = h.state(&item.id).await;
+    assert!(
+        matches!(state, QueueState::Succeeded { .. }),
+        "not failed: {state:?}"
+    );
+    assert_eq!(reviewed_head(&h.stages(&item.id).await), Some(head.clone()));
+    let kept = kept(&h, &item)
+        .await
+        .expect("the verdict and comment are kept");
+    assert_eq!(kept["state"], "refused");
+    assert_eq!(
+        (kept["reason"].as_str(), kept["body"].as_str()),
+        (Some(REASON), Some(COMMENT))
+    );
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    let [told] = blockers.as_slice() else {
+        panic!("one blocker: {blockers:?}")
+    };
+    assert!(
+        told.contains("Review passed, post refused") && told.contains(REASON),
+        "{told}"
+    );
+    assert!(
+        told.contains(&format!("archon queue retry {}", item.id)),
+        "{told}"
+    );
+    assert!(told.contains(&head), "{told}");
+}
+
+#[tokio::test]
+async fn a_retry_on_an_unchanged_head_posts_the_kept_comment_without_a_new_review() {
+    let (h, _gh, head, item, reviewer) = refused_post().await;
+    let spawned = h.backend.requests().len();
+
+    h.cli(retry_with(&item, None)).await.expect("retried");
+    h.dispatch().await;
+    let told = &h.backend.requests()[spawned].instructions;
+    assert!(
+        told.contains("\n## Kept review to post\n") && told.contains(COMMENT),
+        "{told}"
+    );
+    assert!(told.contains(reviewer.as_str()), "{told}");
+    assert!(!told.contains("\n## Posting the review\n"), "{told}");
+
+    // The new lead delegates no reviewer: it names the earlier one and posts.
+    let posted = json!({"state": "posted", "url": format!("{FORK_PR}#issuecomment-1")});
+    settle(&h, record(&reviewer, posted)).await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    let stages = latest_stages(&h, &item).await;
+    assert_eq!(
+        reviewed_head(&stages),
+        Some(head),
+        "the kept pass stands for the head"
+    );
+    assert!(
+        kept(&h, &item).await.is_none(),
+        "a posted comment is no longer owed"
+    );
+    assert_eq!(
+        h.notices(NotificationKind::Blocker).await.len(),
+        1,
+        "no new blocker"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_after_the_head_moved_drops_the_kept_review_and_reviews_again() {
+    let (h, gh, _head, item, reviewer) = refused_post().await;
+    let moved = contributor_commit(&h, "later.txt", "pushed after the review\n");
+    let base = git(&origin_of(&h), &["rev-parse", "main"]);
+    gh.headed(200, &shown_pr(&moved, &base));
+    gh.show(&moved, "MERGEABLE", json!([]));
+    let spawned = h.backend.requests().len();
+
+    h.cli(retry_with(&item, None)).await.expect("retried");
+    assert!(
+        kept(&h, &item).await.is_none(),
+        "the kept review no longer holds"
+    );
+    let notes = h.notices(NotificationKind::Progress).await;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&moved) && n.contains("reviews")),
+        "{notes:?}"
+    );
+    h.dispatch().await;
+    let told = &h.backend.requests()[spawned].instructions;
+    assert!(told.contains("\n## Posting the review\n"), "{told}");
+    assert!(!told.contains("\n## Kept review to post\n"), "{told}");
+
+    let posted = json!({"state": "posted", "url": format!("{FORK_PR}#issuecomment-1")});
+    let claimed = StageOutcome::Completed {
+        summary: format!("Reviewed {FORK_PR}"),
+        structured: Some(record(&reviewer, posted)),
+    };
+    h.settle_running(|_| claimed.clone()).await;
+    h.dispatch().await;
+    let stages = latest_stages(&h, &item).await;
+    let state = h.state(&item.id).await;
+    assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert_eq!(
+        reviewed_head(&stages),
+        None,
+        "the earlier reviewer does not stand for this run"
+    );
+}

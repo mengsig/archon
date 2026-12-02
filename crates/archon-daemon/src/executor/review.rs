@@ -312,7 +312,11 @@ async fn reviewers(
         Ok(beneath) => beneath,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let carried = carried_reads(ctx, run, stage, lead).await?;
+    let mut carried = carried_reads(ctx, run, stage, lead).await?;
+    if confirm::reviewers(lead, &beneath).next().is_some() && reviews_pr(ctx, run).await? {
+        // A review item's own reviewers read the pull request whole; a kept pass only stands alone.
+        carried = Carried::default();
+    }
     if carried.reads.is_empty()
         && let Some(refusal) = unrun_review(ctx, run, stage, &beneath, owed).await?
     {
@@ -378,8 +382,8 @@ async fn carried_alone(
     // Read as named: every carried read is one of this review's, so none anchors another.
     let read = (carried.reads.clone(), Vec::new(), Some(Vec::new()));
     let checked = holding(ctx, run, read, &[], owed).await?;
-    let (held, head) = match beside_tree(&run.workspace, checked, shipped).await? {
-        Checked::Held(held, head, _) => (held, head),
+    let (held, head, fork) = match beside_tree(&run.workspace, checked, shipped).await? {
+        Checked::Held(held, head, fork) => (held, head, fork),
         Checked::Refused(why) => return Ok(Err(Refusal::work(why))),
         Checked::Owed(why) => return Ok(Err(Refusal::new(why, Remedy::FinalReview))),
         Checked::Misrecorded(why) => return Ok(Err(Refusal::new(why, Remedy::Rewrite))),
@@ -397,12 +401,19 @@ async fn carried_alone(
             .map(|i| carried.reviewers[i].clone())
             .collect(),
         head,
-        fork: None,
+        fork,
         implicit: held.implicit,
         inferred: held.inferred,
         reads: carried.reads.clone(),
         corrections: Vec::new(),
     }))
+}
+
+/// Whether `run` is a `review` item's, which reads a frozen pull request.
+async fn reviews_pr(ctx: &DaemonContext, run: &PipelineRun) -> Result<bool, ArchonError> {
+    let item = ctx.store.lock().await.item(&run.item)?;
+    assert_eq!(item.id, run.item, "the run's own item");
+    Ok(item.onto.is_some_and(|onto| onto.review_only))
 }
 
 fn review_rewrite(found: Finding, original: Refusal) -> Refusal {
@@ -955,7 +966,7 @@ async fn lost_fail(
 /// The attempts of `stage` in the item's earlier runs on `run`'s branch and in its worktree,
 /// then the settled earlier attempts of `run` itself, whose lead is not `lead`: a passing
 /// review a cold retry's predecessor left on record still counts. A review item's frozen
-/// head carries none.
+/// head carries none, unless Archon keeps its passed review for a post still owed.
 fn earlier_stages(
     store: &archon_queue::Store,
     run: &PipelineRun,
@@ -963,11 +974,9 @@ fn earlier_stages(
     lead: &AetherAgentId,
 ) -> Result<Vec<StageRun>, ArchonError> {
     assert_eq!(stage.run, run.id, "the stage is of the run");
-    if store
-        .item(&run.item)?
-        .onto
-        .is_some_and(|onto| onto.review_only)
-    {
+    let item = store.item(&run.item)?;
+    let review_item = item.onto.as_ref().is_some_and(|onto| onto.review_only);
+    if review_item && super::review_post::kept(store, &item)?.is_none() {
         return Ok(Vec::new());
     }
     let same_branch =
@@ -1806,7 +1815,7 @@ async fn holding(
     {
         return Ok(Checked::Refused(why));
     }
-    // A review item reads a frozen pull request whole: `earlier_leads` carries it nothing.
+    // A review item reads a frozen pull request whole: a pass kept for its post stands alone.
     assert!(
         resolved.reviewed_pr.is_none() || carried.is_empty(),
         "a review item carries nothing"

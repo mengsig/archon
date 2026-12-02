@@ -1240,6 +1240,10 @@ pub(super) async fn retry(
     check_reasons(&spec, retry.model_reasons.as_ref())?;
     check_stage_timeouts(ctx, &spec, &retry.stage_timeouts)?;
     check_runs_here(ctx, &env, &spec).await?;
+    let review_note = match retry.fresh {
+        true => None,
+        false => executor::review_post::on_retry(ctx, &current, env.repo.as_ref()).await?,
+    };
     let reserved = match retry.fresh {
         true => Some(reserve_fresh(ctx, fresh_repo(&env, &spec)?, id).await?),
         false => None,
@@ -1289,7 +1293,7 @@ pub(super) async fn retry(
     };
     // Queued under the table: dispatch starts it once the mark goes.
     drop(reserved);
-    if let Some(note) = &fresh_note {
+    for note in fresh_note.iter().chain(&review_note) {
         post_note(ctx, id, note).await;
     }
     if let Some(text) = &retry.brief_append {

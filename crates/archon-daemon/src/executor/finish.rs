@@ -128,6 +128,9 @@ pub(super) async fn finish_run(
         return Ok(follow);
     }
     assert!(item.state.is_terminal(), "finish_run settles the item");
+    if matches!(item.state, QueueState::Succeeded { .. }) {
+        super::review_post::settle(ctx, &run, &item).await?;
+    }
     let pr_url = pr_url(ctx, &run).await?;
     announce(ctx, &item, Some(&run), blocker, pr_url).await?;
     let mut follow = FollowUp::poke();

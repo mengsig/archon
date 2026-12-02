@@ -979,6 +979,8 @@ struct FakeState {
     inbox_waits: BTreeSet<AetherAgentId>,
     /// Every stage agent waits on its inbox alone, as one parked before its spawn was bound.
     every_agent_waits_on_inbox: bool,
+    /// The next `waits_on_inbox` calls fail with these errors, in order.
+    inbox_wait_failures: VecDeque<ArchonError>,
     /// The pulse an agent reports once it was read this many more times.
     pulses_after_reads: BTreeMap<AetherAgentId, (usize, TreePulse)>,
     /// What `open_tool_call` reports of an agent until its turn is interrupted.
@@ -1389,6 +1391,11 @@ impl FakeBackend {
             true => drop(state.inbox_waits.insert(agent.clone())),
             false => drop(state.inbox_waits.remove(agent)),
         }
+    }
+
+    /// The next `waits_on_inbox` calls fail with these errors, in order.
+    pub fn fail_next_waits_on_inbox(&self, error: ArchonError) {
+        self.state().inbox_wait_failures.push_back(error);
     }
 
     /// Every stage agent, spawned or yet to be, waits on its inbox alone from now on.
@@ -2128,7 +2135,10 @@ impl AgentBackend for FakeBackend {
     }
 
     async fn waits_on_inbox(&self, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
-        let state = self.state();
+        let mut state = self.state();
+        if let Some(error) = state.inbox_wait_failures.pop_front() {
+            return Err(error);
+        }
         if !state.knows(agent) {
             return Ok(None);
         }

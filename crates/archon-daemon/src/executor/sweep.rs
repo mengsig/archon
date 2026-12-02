@@ -314,12 +314,13 @@ pub(super) async fn check_outcome(
     match ctx.backend.task_outcome(task).await {
         Ok(Some(outcome)) => settle::settle(ctx, stage, outcome).await,
         Ok(None) => match super::prose_turn::bound(ctx, stage).await {
-            Ok(follow) => Ok(follow),
-            Err(error) => {
-                // A lead missed here is still caught by the stall watchdog or its deadline.
-                tracing::warn!(%stage, %task, %error, "could not check whether a new lead parked");
+            Err(error) if !error.is_store() && !matches!(error, ArchonError::Corrupt(_)) => {
+                // Aether did not answer: the sweep checks this task again after a backoff.
+                let failures = settle::schedule_retry(&mut *ctx.runs.lock().await, stage);
+                tracing::warn!(%stage, %task, %error, failures, "could not check whether a new lead parked");
                 Ok(FollowUp::default())
             }
+            checked => checked,
         },
         Err(error) => {
             // The event pump's reconciliation covers this task on reconnect.

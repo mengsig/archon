@@ -7,6 +7,7 @@ use crate::common;
 
 use archon_aether::AetherEvent;
 use archon_aether::events::EventKind;
+use archon_core::error::ArchonError;
 use archon_core::ports::{DescendantState, TreePulse};
 use archon_core::run::{StageRun, StageState};
 use archon_daemon::pump;
@@ -217,4 +218,37 @@ async fn a_lead_parked_before_its_spawn_was_bound_is_reminded() {
     let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
     assert_eq!(stored.state, StageState::Running, "a reminded lead goes on");
     assert_eq!(reminders(&h, &lead).len(), 1, "still one reminder");
+}
+
+/// Aether failed to say whether a just-bound lead parked: the sweep asks again
+/// after a backoff and reminds it then, so the lead is not left parked.
+#[tokio::test]
+async fn a_lead_whose_wait_went_unread_once_bound_is_checked_again() {
+    let h = Harness::new().await;
+    h.backend.set_event_watermark(40);
+    h.backend.every_agent_waits_on_inbox();
+    h.backend
+        .fail_next_waits_on_inbox(ArchonError::Aether("aether did not answer".into()));
+    strict_item(&h).await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0);
+    assert!(
+        reminders(&h, &lead).is_empty(),
+        "nothing read, nothing reminded"
+    );
+    assert_eq!(h.kv(&format!("prose_turn:{}", lead.id)).await, None);
+
+    {
+        let mut table = h.ctx.runs.lock().await;
+        let retry = table
+            .settle_retries
+            .get_mut(&lead.id)
+            .expect("a check owed again");
+        // Due now rather than after its backoff.
+        retry.not_before = std::time::Instant::now();
+    }
+    h.dispatch().await;
+    assert_eq!(reminders(&h, &lead).len(), 1, "reminded on the retry");
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert_eq!(stored.state, StageState::Running, "a reminded lead goes on");
 }

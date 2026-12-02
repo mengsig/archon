@@ -76,6 +76,10 @@ pub(super) async fn bound(
     let Some(agent) = ctx.store.lock().await.stage_run(stage)?.aether_agent else {
         return Ok(FollowUp::default());
     };
+    if ctx.store.lock().await.kv_get(&key(stage))?.is_some() {
+        // Its event was read after all: that reminder, or the stop after it, stands.
+        return Ok(FollowUp::default());
+    }
     let Some(parked) = parked(ctx, &agent).await? else {
         return Ok(FollowUp::default());
     };
@@ -84,10 +88,6 @@ pub(super) async fn bound(
         parked.aether_task.is_some(),
         "a parked lead has its own task"
     );
-    if ctx.store.lock().await.kv_get(&key(stage))?.is_some() {
-        // Its event was read after all: that reminder, or the stop after it, stands.
-        return Ok(FollowUp::default());
-    }
     let Some(seq) = ctx.backend.event_watermark().await? else {
         // A backend with no event log sent no event to lose.
         return Ok(FollowUp::default());

@@ -1499,7 +1499,12 @@ impl Tally {
     /// This attempt's tally as a warm resume of it goes on: what it read stays read and
     /// its fails stand, while its waits start over. `None` when it never knew its earlier children.
     fn going_on(self, fresh: bool) -> Option<Tally> {
-        let earlier = if fresh { Vec::new() } else { self.earlier? };
+        // Children a wake in place set aside stay set aside; a fresh lead holds no other.
+        let earlier = match self.earlier {
+            Some(earlier) => earlier,
+            None if fresh => Vec::new(),
+            None => return None,
+        };
         assert!(
             self.fails.iter().all(|f| !earlier.contains(&f.agent)),
             "an earlier attempt's child adds no round to this one"
@@ -1702,6 +1707,35 @@ mod tests {
             findings: findings.iter().map(|t| (*t).to_owned()).collect(),
         }
     }
+    /// A run woken in place set an infra-failed run's reviewer aside; when it then ends
+    /// early, its warm resume keeps that reviewer set aside, so it is never read twice.
+    #[test]
+    fn a_warm_resume_keeps_the_children_a_wake_in_place_set_aside() {
+        let woken = Tally {
+            fails: vec![fail("aaaaaaa1", &["a"])],
+            read: vec!["agt_aaaaaaa1_1".into()],
+            earlier: Some(vec!["agt_old".into()]),
+            ..Tally::default()
+        };
+        let going_on = woken.going_on(true).expect("a woken run knew its children");
+        assert_eq!(going_on.earlier, Some(vec!["agt_old".to_owned()]));
+        assert_eq!(going_on.fails.len(), 1, "its fail stands");
+        assert_eq!(going_on.read, vec!["agt_aaaaaaa1_1".to_owned()]);
+
+        let spawned = Tally::default()
+            .going_on(true)
+            .expect("a fresh lead's tally");
+        assert_eq!(
+            spawned.earlier,
+            Some(Vec::new()),
+            "a fresh lead holds no other"
+        );
+        assert!(
+            Tally::default().going_on(false).is_none(),
+            "an unknown past stays unknown"
+        );
+    }
+
     #[test]
     fn parallel_reviewers_of_one_head_are_one_round() {
         let fails = [

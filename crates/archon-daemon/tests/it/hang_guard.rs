@@ -350,3 +350,125 @@ async fn an_old_wrap_up_wake_keeps_its_infrastructure_retries() {
     );
     assert_eq!(h.running().await.len(), 1, "retried");
 }
+
+/// A Bash call `command` opened `minutes` ago, with nothing since.
+fn bash_call(command: &str, minutes: i64) -> OpenToolCall {
+    let then = archon_core::now() - chrono::Duration::minutes(minutes);
+    OpenToolCall {
+        id: format!("call_{minutes}"),
+        name: "Bash".into(),
+        command: Some(command.into()),
+        requested_at: then,
+        last_event_at: then,
+    }
+}
+
+/// A running stage whose lead sits `minutes` in one call while its engine
+/// lives and Aether renews its lease, which is no output.
+async fn hung_lead(h: &Harness, minutes: i64) -> (QueueItemId, StageRun) {
+    let (item, stage) = started(h, "hung in a call").await;
+    let agent = lead(&stage);
+    let renewed = TreePulse {
+        last_event_at: Some(archon_core::now()),
+        ..ALIVE
+    };
+    h.backend.set_pulse(&agent, renewed);
+    h.backend
+        .set_open_call(&agent, bash_call("sleep 99999", minutes));
+    heard(h, &agent, "tool.call_started", minutes);
+    (item, stage)
+}
+
+/// Mark `stage`'s lead as interrupted for a hung call `minutes` ago.
+async fn interrupted_before(h: &Harness, stage: &StageRun, minutes: i64) {
+    let at = (archon_core::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+    let mark = format!("hung_tool:{}", stage.id);
+    h.ctx.store.lock().await.kv_set(&mark, &at).expect("kv");
+}
+
+/// The watchdog's 20 min stops no tree whose engines are dead: the hang guard
+/// does, after its window, with its own reason.
+#[tokio::test]
+async fn a_dead_engine_tree_waits_the_window_then_stops_as_a_hang() {
+    for (minutes, stopped) in [(25, false), (31, true)] {
+        let h = Harness::new().await;
+        let (item, stage) = started(&h, "its engine died").await;
+        let dead = TreePulse {
+            engine_alive: Some(false),
+            ..ALIVE
+        };
+        h.backend.set_pulse(&lead(&stage), dead);
+        heard(&h, &lead(&stage), "agent.turn_completed", minutes);
+        sweep(&h).await;
+        let first = h.stages(&item).await.remove(0);
+        if !stopped {
+            assert_eq!(
+                first.state,
+                StageState::Running,
+                "{minutes} min: inside the window"
+            );
+            continue;
+        }
+        let StageState::Failed { error } = &first.state else {
+            panic!("past the window it stops: {:?}", first.state);
+        };
+        let said = "agent stalled: stopped by the hang guard after no progress for 31 min";
+        assert!(error.starts_with(said), "{error}");
+    }
+}
+
+/// A call quiet past the watchdog's 20 min but within the window is progress:
+/// never interrupted, nor stopped after an earlier interrupt.
+#[tokio::test]
+async fn a_call_quiet_within_the_window_is_neither_interrupted_nor_stopped() {
+    for marked in [false, true] {
+        let h = Harness::new().await;
+        let (_, stage) = hung_lead(&h, 25).await;
+        if marked {
+            interrupted_before(&h, &stage, 25).await;
+        }
+        sweep(&h).await;
+        assert!(h.backend.interrupts().is_empty(), "marked {marked}");
+        assert_eq!(h.running().await[0].id, stage.id, "marked {marked}");
+    }
+}
+
+/// A helper's call open within its limit is progress of the tree.
+#[tokio::test]
+async fn a_helpers_open_call_spares_a_lead_hung_past_the_window() {
+    let h = Harness::new().await;
+    let (_, stage) = hung_lead(&h, 35).await;
+    let child = h.backend.delegate(&lead(&stage), MODEL);
+    h.backend.set_open_call(&child, bash_call("cargo build", 5));
+    sweep(&h).await;
+    assert!(h.backend.interrupts().is_empty(), "the helper works");
+    assert_eq!(h.running().await[0].id, stage.id);
+}
+
+/// Past the window the lead is interrupted once to recover; hung again, the
+/// stage stops as a hang naming the window and the last activity.
+#[tokio::test]
+async fn a_lead_hung_past_the_window_is_interrupted_then_stopped_as_a_hang() {
+    let h = Harness::new().await;
+    let (item, stage) = hung_lead(&h, 31).await;
+    let agent = lead(&stage);
+    sweep(&h).await;
+    assert_eq!(h.backend.interrupts(), vec![agent.clone()], "woken once");
+    assert_eq!(h.running().await[0].id, stage.id, "the same agent goes on");
+
+    interrupted_before(&h, &stage, 31).await;
+    h.backend
+        .set_open_call(&agent, bash_call("sleep 99999", 31));
+    heard(&h, &agent, "tool.call_started", 31);
+    sweep(&h).await;
+    assert_eq!(h.backend.interrupts().len(), 1, "a stop, not another wake");
+    let failed = h.stages(&item).await.remove(0);
+    let StageState::Failed { error } = &failed.state else {
+        panic!("hung again, it stops: {:?}", failed.state);
+    };
+    let said = format!(
+        "agent stalled: stopped by the hang guard after no progress for 31 min \
+         (limits.hang_minutes = 30); last activity: `tool.call_started` from {agent}"
+    );
+    assert!(error.starts_with(&said), "{error}");
+}

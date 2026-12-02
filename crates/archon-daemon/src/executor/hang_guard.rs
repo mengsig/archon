@@ -111,16 +111,29 @@ async fn live_beneath(
     Ok(beneath)
 }
 
-/// Whether an agent of `lead`'s tree has a tool call open within its limit:
-/// the stall watchdog asks before it stops a silent tree.
-pub(super) async fn calls_in_progress(
+/// The failure a stop for `hung`, the lead's call quiet past its own limit,
+/// carries once the tree also shows no progress for the window: the call quiet
+/// past [`Guard::call_limit`], nothing heard of the tree on the fleet stream and
+/// no other call open within its limit; `None` while it shows some. Aether's
+/// newest event is not asked: its lease renewals are no output.
+pub(super) async fn hung_past_window(
     ctx: &DaemonContext,
     guard: &Guard,
     lead: &AetherAgentId,
+    hung: &hung::Hung,
     now: Timestamp,
-) -> Result<bool, ArchonError> {
+) -> Result<Option<String>, ArchonError> {
+    assert!(hung.silent >= hung.limit, "only a hang past its limit");
+    if hung.silent < guard.call_limit(&hung.call) {
+        return Ok(None);
+    }
     let beneath = live_beneath(ctx, lead).await?;
-    any_call_in_progress(ctx, guard, lead, &beneath, now).await
+    let heard = ctx.activity.last_heard(lead, &beneath, now);
+    let quiet = since(now, heard.at);
+    if quiet < guard.window || any_call_in_progress(ctx, guard, lead, &beneath, now).await? {
+        return Ok(None);
+    }
+    Ok(Some(reason(quiet, guard.window, &heard)))
 }
 
 async fn any_call_in_progress(

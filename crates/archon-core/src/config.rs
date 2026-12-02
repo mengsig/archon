@@ -699,14 +699,15 @@ pub struct LimitsConfig {
     /// Automatic re-spawns after infrastructure failures, per stage run.
     pub infra_retries: u32,
     /// Minutes of Aether silence, with an agent `running` and no engine
-    /// alive, after which a running stage is treated as stalled; 0 turns the
-    /// stage watchdog off.
+    /// alive, after which a running stage is treated as stalled (left to the
+    /// hang guard when `hang_minutes` is on); 0 turns the stage watchdog off.
     pub stall_minutes: u32,
     /// Minutes of silence that stall a stage when Aether does not report
     /// whether the engine is alive (an Aether older than the watchdog).
     pub stall_fallback_minutes: u32,
     /// Minutes a stage agent's tool call may stay open with no outcome or
-    /// other event before its turn is interrupted; 0 turns that check off,
+    /// other event before its turn is interrupted (with the hang guard on, once
+    /// the tree also showed no progress for its window); 0 turns that check off,
     /// as does `stall_minutes = 0`.
     pub hung_tool_minutes: u32,
     /// The same while the open call is a known long check (`make ci`,

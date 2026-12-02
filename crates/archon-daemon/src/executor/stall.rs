@@ -410,12 +410,9 @@ pub(super) async fn scan(
             Some(policy) => judge_stage(ctx, policy, lead, waits, interruptible, now).await?,
             None => Verdict::Healthy,
         };
-        let verdict = spare_open_calls(ctx, verdict, guard.as_ref(), lead, now).await?;
-        let stop = match (verdict, &guard) {
-            (Verdict::Healthy, Some(guard)) if !waits => {
-                hang_guard::check(ctx, guard, stage, lead, now).await?
-            }
-            (verdict, _) => act_on(ctx, stage, lead, verdict, now).await?,
+        let stop = match &guard {
+            Some(guard) => guarded(ctx, guard, stage, verdict, waits, now).await?,
+            None => act_on(ctx, stage, lead, verdict, now).await?,
         };
         if let Some(reason) = stop {
             stalled.push((stage.id.clone(), reason));
@@ -424,23 +421,39 @@ pub(super) async fn scan(
     Ok(stalled)
 }
 
-/// `verdict`, but `Healthy` for a stall whose tree has a tool call open
-/// within its limit: an engine of the tree may be unreported, not dead.
-async fn spare_open_calls(
+/// The failure `stage` settles with for the watchdog's `verdict` under the
+/// hang guard, which alone stops a tree for silence: a stalled tree is its to
+/// judge, and a hung call is acted on only once the tree shows no progress for
+/// its window, a stop then naming the window and the last activity.
+async fn guarded(
     ctx: &DaemonContext,
+    guard: &hang_guard::Guard,
+    stage: &StageRun,
     verdict: Verdict,
-    guard: Option<&hang_guard::Guard>,
-    lead: &AetherAgentId,
+    waits: bool,
     now: Timestamp,
-) -> Result<Verdict, ArchonError> {
-    let (Verdict::Stalled { .. }, Some(guard)) = (&verdict, guard) else {
-        return Ok(verdict);
-    };
-    if hang_guard::calls_in_progress(ctx, guard, lead, now).await? {
-        tracing::info!(%lead, "silent tree spared: a tool call is open within its limit");
-        return Ok(Verdict::Healthy);
+) -> Result<Option<String>, ArchonError> {
+    let lead = stage
+        .aether_agent
+        .as_ref()
+        .expect("a scanned stage has a lead");
+    assert!(!guard.window.is_zero(), "a guard that is on has a window");
+    match verdict {
+        Verdict::Healthy | Verdict::Stalled { .. } if waits => Ok(None),
+        Verdict::Healthy | Verdict::Stalled { .. } => {
+            hang_guard::check(ctx, guard, stage, lead, now).await
+        }
+        Verdict::Hung(hung) => {
+            let Some(hang) = hang_guard::hung_past_window(ctx, guard, lead, &hung, now).await?
+            else {
+                return Ok(None);
+            };
+            // An interrupt recovers the stage; only a stop settles it, as a hang.
+            let stop = hung::act(ctx, stage, lead, &hung, now).await?;
+            Ok(stop.map(|_| hang))
+        }
+        verdict => act_on(ctx, stage, lead, verdict, now).await,
     }
-    Ok(verdict)
 }
 
 /// How long the activity book must keep an event for the watchdog and the

@@ -1669,8 +1669,13 @@ in a new worktree off the base branch (§13).
   no progress for N min (limits.hang_minutes = W); last activity: `<event
   type>` from <agent> at <time>", which the feed and the item's outcome
   show and `limits.infra_retries` retries. Stage minutes stay visible in
-  `get_item` and `timing_report`. The watchdog below spares a silent tree
-  while such a call is open. Only an item's `deadline` stops a stage on
+  `get_item` and `timing_report`. While the guard is on, the watchdog below
+  stops nothing on its own: a tree it finds stalled is left to the guard,
+  and a lead it finds hung in a call is interrupted and woken only once the
+  call is quiet past the window too, archond's stream has heard nothing of
+  the tree for the window and no other call of it is open within its
+  limit (Aether's `last_event_at` is not asked: lease renewals advance it).
+  Hung again, the stage stops with the guard's reason above. Only an item's `deadline` stops a stage on
   time. A stage deadline an archond before the guard stored is never
   enforced: the sweep lifts it, in Aether and in store, to the item's
   deadline, or with none to the park's seven-day horizon; a park with no

@@ -319,9 +319,9 @@ budget_usd_per_item = 0.0      # one item may spend this much; 0 = no cap
 budget_usd_total = 0.0         # all spend ever; 0 = no cap
 count_estimated_cost = true    # API-equivalent estimates (such as Codex usage) count toward budgets
 infra_retries = 1              # retries after an infrastructure failure, per stage run; the first wakes the failed agent in place
-stall_minutes = 20             # stage watchdog: minutes a `running` agent tree may go without an event or live engine; 0 = off
+stall_minutes = 20             # stage watchdog: minutes a `running` agent tree may go without an event or live engine; with the hang guard on it stops nothing itself; 0 = off
 stall_fallback_minutes = 45    # the same silence when Aether does not report `engine_alive` (older Aether)
-hung_tool_minutes = 20         # a stage lead's tool call open this long with no event of the agent: interrupt and wake it once, then stop the stage; 0 = off (stall_minutes = 0 turns it off too)
+hung_tool_minutes = 20         # a stage lead's tool call open this long with no event of the agent: interrupt and wake it once, then stop the stage (with the hang guard on, only once the tree also showed no progress for hang_minutes); 0 = off (stall_minutes = 0 turns it off too)
 hung_check_minutes = 60        # the same for a known long check (`make ci`, `cargo test`, ...); never less than hung_tool_minutes
 hang_minutes = 30              # stage hang guard: stop a stage none of whose agents showed progress this long; 0 = off
 # [limits.per_pipeline] sets the most runs of one pipeline at once (see above)
@@ -599,7 +599,11 @@ initiative_contract_bytes = 2048 # 1..=16384
   does not count. A tool call still open counts as progress up to its own limit
   (`hung_tool_minutes`, `hung_check_minutes` for a known long check), and a
   tree waiting on the operator (a gate or question) or held by Aether (an
-  approval, a quota, an inspection) is never stopped. A stop fails the stage
+  approval, a quota, an inspection) is never stopped. The stage watchdog
+  (`stall_minutes`, `hung_tool_minutes`) stops nothing on its own while the
+  guard is on: a lead hung in a call is interrupted and woken once its tree
+  has shown no progress for the window, and if it hangs again the guard
+  stops the stage. A stop fails the stage
   with `agent stalled: stopped by the hang guard after no progress for N
   min (limits.hang_minutes = W); last activity: ...`, an infrastructure
   failure `infra_retries` retries and `archon queue retry` can retry. A

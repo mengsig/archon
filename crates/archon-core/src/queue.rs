@@ -286,9 +286,10 @@ impl QueueItem {
         let prior = self.supersedes.as_ref()?;
         assert_ne!(prior, &self.id, "an item never supersedes itself");
         Some(format!(
-            "supersedes {prior}: it is queued for the same repository and pipeline with a \
-             near-identical title and brief. The link is advice only and nothing was cancelled; \
-             if the work differs, keep both and ignore it"
+            "supersedes {prior}: enqueue took it for a near-duplicate, which takes the same \
+             repository and pipeline, a near-identical title and a brief sharing most of its \
+             words (a link replayed from before that rule matched the title alone). The link is \
+             advice only and nothing was cancelled; if the work differs, keep both and ignore it"
         ))
     }
 

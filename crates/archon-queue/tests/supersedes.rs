@@ -50,6 +50,15 @@ fn a_matching_title_without_the_same_brief_or_pipeline_links_nothing() {
     let elsewhere = store.insert_item(&elsewhere, None).unwrap();
     assert_eq!(elsewhere.supersedes, None, "another pipeline");
 
+    for (n, brief) in ["🚀", "🐛"].into_iter().enumerate() {
+        let mut wordless = item(Some(&repo), "Ship it");
+        wordless.brief = brief.into();
+        let wordless = store.insert_item(&wordless, None).unwrap();
+        if n == 1 {
+            assert_eq!(wordless.supersedes, None, "briefs without words");
+        }
+    }
+
     let mut reworded = item(Some(&repo), "Fix the delivery follow-ups.");
     reworded.brief = "Reroute the running work when its target pull request merges".into();
     let reworded = store.insert_item(&reworded, None).unwrap();

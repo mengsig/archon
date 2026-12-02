@@ -596,8 +596,8 @@ fn supersedes(conn: &Connection, item: &QueueItem) -> Result<Option<QueueItemId>
     Ok(None)
 }
 
-/// Whether two briefs ask for the same work: at least 80% of their distinct
-/// words are shared. A similar title alone never links two items.
+/// Whether two briefs ask for the same work: they share a word, and at least
+/// 80% of their distinct words. A similar title alone never links two items.
 fn same_substance(brief: &str, prior: &str) -> bool {
     let words = |text: &str| -> std::collections::BTreeSet<String> {
         text.split(|c: char| !c.is_alphanumeric())
@@ -607,12 +607,10 @@ fn same_substance(brief: &str, prior: &str) -> bool {
     };
     let (ours, theirs) = (words(brief), words(prior));
     let union = ours.union(&theirs).count();
-    if union == 0 {
-        return true;
-    }
     let shared = ours.intersection(&theirs).count();
     assert!(shared <= union, "an intersection is within its union");
-    shared * 5 >= union * 4
+    // Briefs without words share no substance either.
+    shared > 0 && shared * 5 >= union * 4
 }
 
 /// `Running` names the item's live run; `Succeeded` and `Failed` name one

@@ -901,6 +901,12 @@ fn enqueue_and_get_item_show_the_superseded_item() {
             text.contains("same repository and pipeline") && text.contains("nothing was cancelled");
         assert_eq!(explained, tool == "enqueue", "{text}");
     }
+    let budgets_off = render("enqueue", &Reply::ItemBudgetsOff(queued.clone()));
+    assert!(
+        budgets_off.contains(&format!("supersedes {prior}: enqueue took it"))
+            && budgets_off.contains("nothing was cancelled"),
+        "{budgets_off}"
+    );
 }
 
 #[test]

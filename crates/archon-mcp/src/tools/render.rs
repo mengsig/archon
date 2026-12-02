@@ -62,9 +62,10 @@ pub(super) fn reply(tool: &str, reply: &Reply) -> String {
             supersession(tool, item)
         ),
         Reply::ItemBudgetsOff(item) => format!(
-            "{}{}\nNote: {}",
+            "{}{}{}\nNote: {}",
             verb(tool),
             item_line(item, CLIP_CHARS),
+            supersession(tool, item),
             archon_core::protocol::BUDGETS_OFF_NOTE
         ),
         Reply::EnqueueAdvised {

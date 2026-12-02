@@ -111,6 +111,15 @@ async fn ship_low(h: &Harness, item: &QueueItem) -> String {
     checked
 }
 
+/// The `commit` on the item's ship record, which a merge request takes for
+/// the one its review read.
+async fn recorded_commit(h: &Harness, item: &QueueItem) -> Value {
+    let stages = h.stages(&item.id).await;
+    let mut records = stages.iter().filter_map(|stage| stage.structured.as_ref());
+    let record = records.find(|record| record.get("pr_url").is_some());
+    record.expect("a record naming its pull request")["commit"].clone()
+}
+
 async fn setup() -> (Harness, FakeGh, std::path::PathBuf, String) {
     let h = Harness::new().await;
     add_origin(&h);
@@ -345,4 +354,144 @@ async fn a_change_onto_a_pull_request_closed_unmerged_mid_run_stops_with_a_block
         "the commits stay"
     );
     assert_eq!(gh.count("pr create"), 0, "no pull request opened");
+}
+
+/// The new pull request is opened by name in the repository #100 merged in,
+/// and the record keeps the commit its review read, not the merge pushed.
+#[tokio::test]
+async fn a_rerouted_delivery_opens_by_name_and_keeps_the_reviewed_commit_on_record() {
+    let (h, gh, clone, _head) = setup().await;
+    let item = running_onto(&h).await;
+    squash_merge(&clone);
+    gh.finish_queued(Some("someone"));
+
+    let checked = ship_low(&h, &item).await;
+
+    assert!(
+        matches!(h.state(&item.id).await, QueueState::Succeeded { .. }),
+        "{:?}",
+        h.state(&item.id).await
+    );
+    let create = gh.calls().into_iter().find(|c| c.starts_with("pr create"));
+    let create = create.expect("a pull request of its own");
+    assert!(create.ends_with("--body-file - --repo o/r"), "{create}");
+    let run = h.run(&item.id).await;
+    let delivered = pushed(&origin_of(&h), &run.branch).expect("pushed");
+    assert_ne!(delivered, checked, "a merge of the checked commit");
+    assert_eq!(recorded_commit(&h, &item).await, json!(checked));
+}
+
+/// `gh` set to work on another repository than the one #100 merged in is
+/// found out before anything is pushed and before `gh` opens or changes
+/// anything there.
+#[tokio::test]
+async fn a_reroute_stops_before_any_push_when_gh_works_on_another_repository() {
+    let (h, gh, clone, _head) = setup().await;
+    let item = running_onto(&h).await;
+    squash_merge(&clone);
+    gh.finish_queued(Some("someone"));
+    gh.select("fork/r");
+
+    let checked = ship_low(&h, &item).await;
+
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the item stops: {:?}", h.state(&item.id).await);
+    };
+    assert!(
+        error.contains("BLOCKED: `gh` in this repository works on fork/r, not on o/r"),
+        "{error}"
+    );
+    let run = h.run(&item.id).await;
+    assert_eq!(pushed(&origin_of(&h), &run.branch), None, "nothing pushed");
+    for changing in ["pr create", "pr edit", "label create"] {
+        assert_eq!(
+            gh.count(changing),
+            0,
+            "no `gh {changing}`: {:?}",
+            gh.calls()
+        );
+    }
+    assert_eq!(git(&h.repo, &["rev-parse", &run.branch]), checked);
+    assert!(
+        h.item(&item.id).await.onto.is_some(),
+        "still queued onto it"
+    );
+}
+
+/// A pull request `gh` lists for the run branch in another repository is
+/// refused before it is retargeted, labelled or recorded.
+#[tokio::test]
+async fn a_pull_request_found_in_another_repository_is_refused_before_it_is_changed() {
+    let (h, gh, clone, _head) = setup().await;
+    let item = running_onto(&h).await;
+    squash_merge(&clone);
+    gh.finish_queued(Some("someone"));
+    let run = h.run(&item.id).await;
+    // Open onto another base, so taking it would retarget it.
+    gh.open(&run.branch, "release");
+    gh.list_in("fork/r");
+
+    ship_low(&h, &item).await;
+
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the item stops: {:?}", h.state(&item.id).await);
+    };
+    assert!(
+        error.contains("BLOCKED: `gh` gave https://github.com/fork/r/pull/7 for this change")
+            && error.contains("which is not in o/r"),
+        "{error}"
+    );
+    for changing in ["pr create", "pr edit", "label create"] {
+        assert_eq!(
+            gh.count(changing),
+            0,
+            "no `gh {changing}`: {:?}",
+            gh.calls()
+        );
+    }
+    assert!(
+        h.item(&item.id).await.onto.is_some(),
+        "still queued onto it"
+    );
+}
+
+/// A delivery pushes the branch's head, which may be a later commit of the
+/// recorded tree than the one a review read: the record keeps naming the
+/// reviewed one, which a merge request trusts.
+#[tokio::test]
+async fn a_delivery_never_replaces_the_commit_its_record_names() {
+    let h = Harness::new().await;
+    add_origin(&h);
+    let gh = FakeGh::install(&h);
+    let item = h
+        .enqueue_in("direct", "a change", ModelPlan::default())
+        .await
+        .expect("enqueue");
+    h.dispatch().await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let structured = common::delivery::change(&run.workspace);
+    let reviewed = structured["commit"].clone();
+    let empty = ["commit", "--quiet", "--allow-empty", "-m", "Say more"];
+    git(&run.workspace, &empty);
+    let head = git(&run.workspace, &["rev-parse", "HEAD"]);
+    assert_ne!(json!(head), reviewed, "a later commit of the same tree");
+    let outcome = archon_core::run::StageOutcome::Completed {
+        summary: "Changed it; cargo test passes".into(),
+        structured: Some(structured),
+    };
+    let agent = stage.aether_agent.clone().expect("an agent");
+    archon_daemon::executor::stage_settled(&h.ctx, &agent, outcome)
+        .await
+        .expect("stage settles");
+    h.dispatch().await;
+
+    assert!(
+        matches!(h.state(&item.id).await, QueueState::Succeeded { .. }),
+        "{:?}",
+        h.state(&item.id).await
+    );
+    assert_eq!(pushed(&origin_of(&h), &run.branch), Some(head));
+    assert_eq!(gh.count("pr create"), 1);
+    assert_eq!(recorded_commit(&h, &item).await, reviewed);
 }

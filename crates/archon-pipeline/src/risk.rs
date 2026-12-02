@@ -9,7 +9,7 @@ use archon_core::risk::RiskLevel;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use section::{DiffStat, Evidence, FileStat, section};
+pub use section::{DiffStat, Evidence, FileStat, decided_in, section};
 
 /// The longest evidence kept from one agent, in characters.
 const MAX_WHY_CHARS: usize = 3_000;

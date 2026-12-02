@@ -17,6 +17,8 @@ pub const FAKE_LOGIN: &str = "devfake";
 
 /// A `gh` keeping a file per head branch's pull request and logging calls
 /// and the `GH_TOKEN` and `GH_HOST` each had; it knows [`FAKE_LOGIN`]'s token;
+/// `selected` names the repository `gh` works on instead of `o/r`, and
+/// `listed-in` the one `pr list --head` shows its pull requests in.
 /// `fail-<command>` fails it once, `lose-create-reply` loses a create's reply,
 /// `checks` and `annotations` are what `pr checks` and the annotations API say.
 /// `pr view` shows the `view-*` files; a merge at that head marks it merged.
@@ -116,8 +118,10 @@ case "$1 $2" in
     pr="$(slot "$4")"
     [ -f "$pr" ] || { printf '[]'; exit 0; }
     read -r number base head < "$pr"
-    printf '[{"url":"https://github.com/o/r/pull/%s","number":%s,"headRefName":"%s","state":"OPEN","baseRefName":"%s"}]' \
-        "$number" "$number" "$head" "$base"
+    listed=o/r
+    [ -f "$state/listed-in" ] && listed=$(cat "$state/listed-in")
+    printf '[{"url":"https://github.com/%s/pull/%s","number":%s,"headRefName":"%s","state":"OPEN","baseRefName":"%s"}]' \
+        "$listed" "$number" "$number" "$head" "$base"
     ;;
 "pr create")
     [ "$3 $5 $7 $9 ${10}" = "--base --head --title --body-file -" ] || exit 2
@@ -149,7 +153,9 @@ case "$1 $2" in
     ;;
 "repo view")
     [ -f "$state/checks-after-repo-view" ] && mv "$state/checks-after-repo-view" "$state/view-checks"
-    printf '{"squashMergeAllowed":true,"mergeCommitAllowed":true,"rebaseMergeAllowed":false,"viewerPermission":"WRITE"}'
+    selected=o/r
+    [ -f "$state/selected" ] && selected=$(cat "$state/selected")
+    printf '{"nameWithOwner":"%s","squashMergeAllowed":true,"mergeCommitAllowed":true,"rebaseMergeAllowed":false,"viewerPermission":"WRITE"}' "$selected"
     ;;
 "pr view")
     [ "$4 $5" = "--json state,isDraft,headRefOid,baseRefName,mergeable,statusCheckRollup,mergedBy,autoMergeRequest,createdAt,mergedAt" ] || exit 2
@@ -260,6 +266,17 @@ impl FakeGh {
     /// lookup that follows are lost.
     pub fn lose_next_create_reply(&self) {
         std::fs::write(self.state.join("lose-create-reply"), "").expect("marker");
+    }
+
+    /// `gh` works on the repository `name` (`owner/name`) from now on, as
+    /// after a `gh repo set-default` elsewhere, instead of `o/r`.
+    pub fn select(&self, name: &str) {
+        std::fs::write(self.state.join("selected"), name).expect("repository");
+    }
+
+    /// `gh pr list --head` shows what it finds as the repository `name`'s.
+    pub fn list_in(&self, name: &str) {
+        std::fs::write(self.state.join("listed-in"), name).expect("repository");
     }
 
     /// A pull request open already for `branch`, onto `base`.

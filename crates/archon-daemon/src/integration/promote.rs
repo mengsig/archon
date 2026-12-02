@@ -250,6 +250,7 @@ async fn open_pull_request(
         title: &title,
         body: &promoted.body,
         draft: false,
+        within: None,
     };
     let binary = &ctx.config.github.binary;
     let url = match remote::pull_request(binary, &watch.repo, request).await? {

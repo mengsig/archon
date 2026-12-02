@@ -183,11 +183,15 @@ impl Merging<'_> {
     /// [`merged_over`], blocking. Merge commits are written but no branch
     /// moves: the push moves `origin`'s run branch.
     fn over(&self, checked: &str) -> Result<Result<String, String>, ArchonError> {
-        assert_eq!(
-            stack::sha(self.repo, self.branch)?,
-            checked,
-            "the branch is at the checked commit"
-        );
+        assert!(stack::is_commit_id(checked), "the checked commit");
+        let now = stack::sha(self.repo, self.branch)?;
+        if now != checked {
+            // Every merge below is of `checked` itself; the branch is not read again.
+            return Err(ArchonError::Unavailable(format!(
+                "`{}` moved from the checked commit {checked} to {now} before it was merged",
+                self.branch
+            )));
+        }
         let base_head = self.base.1;
         let merged = match self.pushed_merge(checked)? {
             // Proven the same as a fresh merge over a commit the base holds.
@@ -226,20 +230,14 @@ impl Merging<'_> {
             stack::contains(self.repo, landing.commit(), at)?,
             "the landing is a commit of the base"
         );
-        let over = (dep, &[][..], &landing);
-        let landed = match landed::merge(self.shadow, self.repo, self.branch, over, self.identity)?
-        {
-            Merge::Merged { from, to } if from == checked => to,
-            Merge::Contained if stack::sha(self.repo, self.branch)? == checked => {
-                checked.to_owned()
+        let (ours, over) = ((self.branch, checked), (dep, &[][..], &landing));
+        // Of `checked` itself, whatever the branch names by now.
+        let landed = match landed::merge_at(self.shadow, self.repo, ours, over, self.identity)? {
+            Merge::Merged { from, to } => {
+                assert_eq!(from, checked, "the checked commit was merged");
+                to
             }
-            // The branch moved off the checked commit meanwhile.
-            Merge::Merged { .. } | Merge::Contained => {
-                return Err(ArchonError::Unavailable(format!(
-                    "`{}` moved off the checked commit {checked} while it was merged",
-                    self.branch
-                )));
-            }
+            Merge::Contained => checked.to_owned(),
             Merge::Conflict(files) => return Ok(Err(self.conflict(&files))),
         };
         self.plain(&landed, at)
@@ -288,22 +286,42 @@ impl Merging<'_> {
         };
         let mut below = checked.to_owned();
         for (link, second) in &links {
-            // Each try merged what it had over the base as it then stood.
-            let made = match below == checked {
-                true => self.fresh(checked, second)?,
-                false => self.plain(&below, second)?,
-            };
-            let same = match made {
-                Ok(made) => stack::tree_of(self.repo, &made)? == stack::tree_of(self.repo, link)?,
-                Err(_) => false,
-            };
-            if !same {
+            if !self.remade(checked, &below, (link, second))? {
                 return Ok(None);
             }
             below = link.clone();
         }
         assert_eq!(below, head, "every link up to the tip is verified");
         Ok(Some(head))
+    }
+
+    /// Whether `link`, a merge of the base commit `second` into `below`, is
+    /// the merge a try makes of them: making it again gives a new merge
+    /// commit of those two parents with `link`'s tree. A try that merges
+    /// nothing, as when one holds the other, made no such link.
+    fn remade(
+        &self,
+        checked: &str,
+        below: &str,
+        (link, second): (&str, &str),
+    ) -> Result<bool, ArchonError> {
+        assert!(
+            stack::is_commit_id(link) && stack::is_commit_id(second),
+            "commit ids"
+        );
+        // Each try merged what it had over the base as it then stood.
+        let made = match below == checked {
+            true => self.fresh(checked, second)?,
+            false => self.plain(below, second)?,
+        };
+        let Ok(made) = made else {
+            return Ok(false);
+        };
+        if made == below || parents_of(self.repo, &made)? != [below, second] {
+            return Ok(false);
+        }
+        assert!(stack::is_commit_id(&made), "a merge names its commit");
+        Ok(stack::tree_of(self.repo, &made)? == stack::tree_of(self.repo, link)?)
     }
 
     /// The merges from `checked` up to `tip`, oldest first, with the base
@@ -471,3 +489,7 @@ fn retargeted(onto: &OntoPullRequest, branch: &str, base: &str) -> String {
         onto.base_ref,
     )
 }
+
+#[cfg(test)]
+#[path = "rerouted_tests.rs"]
+mod tests;

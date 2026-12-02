@@ -354,42 +354,16 @@ fn advance_to_delivered(
         )));
     }
     let shadow = crate::worktree::shadow::Shadow::of(data_dir, repo)?;
-    match stack::advance(&shadow, repo, worktrees, branch, &local, commit) {
-        Ok(()) => Ok(()),
-        Err(ArchonError::Invalid(why)) => finish_advance(repo, (branch, &local, commit), why),
-        Err(error) => Err(error),
-    }
-}
-
-/// Finish an advance of `branch` from `local` to `commit` a crash cut short
-/// after its worktree took `commit`'s files; `Err(why)` for any other state.
-fn finish_advance(
-    repo: &Path,
-    (branch, local, commit): (&str, &str, &str),
-    why: String,
-) -> Result<(), ArchonError> {
-    use crate::worktree::daemon_git::DaemonGit;
-    let reference = format!("refs/heads/{branch}");
-    let Some(tree) = crate::worktree::stack::checked_out(repo, &reference)? else {
-        return Err(ArchonError::Invalid(why));
+    let why = match stack::advance(&shadow, repo, worktrees, branch, &local, commit) {
+        Ok(()) => return Ok(()),
+        Err(ArchonError::Invalid(why)) => why,
+        Err(error) => return Err(error),
     };
-    assert!(tree.is_absolute(), "git lists absolute worktree paths");
-    // Index and files both at `commit`: only the branch has yet to move.
-    let at_commit = DaemonGit::sealed_in(&tree)
-        .args(["diff-index", "--quiet", commit, "--"])
-        .output()?;
-    if !at_commit.status.success() {
-        return Err(ArchonError::Invalid(why));
+    // A crash may have come between moving the worktree and moving the branch.
+    match stack::finish_advance(&shadow, repo, worktrees, (branch, &local, commit))? {
+        true => Ok(()),
+        false => Err(ArchonError::Invalid(why)),
     }
-    let update = [
-        "update-ref",
-        "-m",
-        "archon: reroute",
-        &reference,
-        commit,
-        local,
-    ];
-    DaemonGit::sealed_in(repo).args(update).text().map(drop)
 }
 
 /// Drop `onto` from `item`, which delivered a pull request of its own after
@@ -591,14 +565,15 @@ async fn open_for_delivery(
         body
     };
     let body = archon_pipeline::pr_body(&body, run.item.as_str(), repo.attribution);
+    let bound = opening.rerouted.map(|rerouted| rerouted.onto);
     let request = remote::Request {
         branch: &run.branch,
         base,
         title: &plan.record.title,
         body: &body,
         draft: opening.draft,
+        within: bound.map(|onto| onto.pr.repository.as_str()),
     };
-    let bound = opening.rerouted.map(|rerouted| rerouted.onto);
     let pr = match deliver_pr(ctx, run, repo, (&commit, bound), request).await? {
         Ok(pr) => pr,
         Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
@@ -635,11 +610,16 @@ async fn label_rerouted(
     let before = risk::level_of(binary, repo, &merged).await?;
     labelling.outcome.pinned = true;
     labelling.assessment = labelling.assessment.rerouted(&merged, before);
-    let level = labelling.assessment.level;
-    let report = risk::label(ctx, repo, Some(&claimed.run.item), url, labelling).await?;
-    risk::shows(binary, repo, url, (level, &merged)).await?;
+    let decided = labelling.assessment.clone();
+    assert!(
+        before.is_none_or(|before| decided.level >= before),
+        "never lower than the merged pull request"
+    );
+    let labelled = risk::labelled(ctx, repo, Some(&claimed.run.item), url, labelling).await?;
+    let written = labelled.body.as_deref();
+    risk::shows(binary, repo, url, (&decided, &merged), written).await?;
     // The run summary records the reroute after the report its first line starts.
-    Ok(format!("{report}\n\n{}", rerouted.note))
+    Ok(format!("{}\n\n{}", labelled.note, rerouted.note))
 }
 
 /// Push the checked commit into the existing pull request `onto` names, by
@@ -955,6 +935,17 @@ async fn deliver_pr(
         Err(error) => return Err(error),
     }
     let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
+    assert_eq!(
+        request.within,
+        bound.map(|onto| onto.pr.repository.as_str()),
+        "a bound delivery opens where it pushes"
+    );
+    // Before the push and anything `gh` creates or changes.
+    if let Some(within) = request.within
+        && let Some(refusal) = remote::selects_elsewhere(gh, repo, within).await?
+    {
+        return Ok(Err(refusal));
+    }
     let push = remote::Push {
         branch: &run.branch,
         commit,
@@ -967,7 +958,8 @@ async fn deliver_pr(
         Ok(pr) => pr,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if let Some(refusal) = bound.and_then(|onto| outside(onto, &pr.url)) {
+    let foreign = |within| remote::outside(within, &pr.url);
+    if let Some(refusal) = request.within.and_then(foreign) {
         return Ok(Err(refusal));
     }
     match initiative_ship::record(ctx, run, &pr.url).await {
@@ -975,24 +967,6 @@ async fn deliver_pr(
         Err(ArchonError::Invalid(why)) => Ok(Err(why)),
         Err(error) => Err(error),
     }
-}
-
-/// Why the pull request at `url` is not taken for a change rerouted from
-/// `onto`: `gh` found or opened it in another repository than `onto`'s.
-fn outside(onto: &OntoPullRequest, url: &str) -> Option<String> {
-    assert!(!onto.pr.repository.is_empty(), "frozen at enqueue");
-    let prefix = format!("https://github.com/{}/pull/", onto.pr.repository);
-    let ours = url.len() > prefix.len() && url[..prefix.len()].eq_ignore_ascii_case(&prefix);
-    (!ours).then(|| {
-        format!(
-            "BLOCKED: `gh` gave {url} for this change, which is not in {}, the repository {} \
-             merged in; it was neither labelled nor recorded. Point `gh repo set-default` at {} \
-             and retry the item",
-            onto.pr.repository,
-            onto.pr.url(),
-            onto.pr.repository
-        )
-    })
 }
 
 /// Whether the run's ship mode pushes and opens a pull request (`pr`) or
@@ -1082,12 +1056,10 @@ fn persist(
         let mut data = data
             .and_then(|d| d.as_object().cloned())
             .unwrap_or_default();
+        // `commit` stays the one its review read: a merge request carries the
+        // review over to a head pushed since only as it proves (§18.6).
         match pr_url {
-            Some(url) => {
-                // What was pushed: a reroute delivers a merge of the checked commit.
-                data.insert("commit".into(), commit.clone().into());
-                data.insert("pr_url".into(), url.clone().into())
-            }
+            Some(url) => data.insert("pr_url".into(), url.clone().into()),
             None => data.insert(LOCAL_COMMIT_KEY.into(), commit.clone().into()),
         };
         stage.structured = Some(data.into());

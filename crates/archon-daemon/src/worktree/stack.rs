@@ -202,17 +202,9 @@ pub(crate) fn advance(
     );
     let reference = format!("refs/heads/{branch}");
     let update = ["update-ref", "-m", "archon: restack", &reference, to, from];
-    let Some(tree) = checked_out(repo, &reference)? else {
+    let Some(tree) = owned_worktree(repo, owned, branch)? else {
         return DaemonGit::sealed_in(repo).args(update).text().map(drop);
     };
-    let owned = std::fs::canonicalize(owned)
-        .map_err(|e| ArchonError::io(format!("resolving {}", owned.display()), e))?;
-    if !tree.starts_with(&owned) {
-        return Err(ArchonError::Invalid(format!(
-            "`{branch}` is checked out in {}, which is no worktree of archond's",
-            tree.display()
-        )));
-    }
     let index = clean::index_of(&tree)?;
     if !clean::is_clean(shadow, &tree, &index, from)? {
         return Err(ArchonError::Invalid(format!(
@@ -233,8 +225,54 @@ pub(crate) fn advance(
     }
 }
 
+/// Finish an [`advance`] of `branch` from `from` to `to` that stopped once
+/// its worktree, one under `owned`, held `to` in both index and files: only
+/// the branch is moved. `false`, with nothing done, in any other state.
+pub(crate) fn finish_advance(
+    shadow: &Shadow,
+    repo: &Path,
+    owned: &Path,
+    (branch, from, to): (&str, &str, &str),
+) -> Result<bool, ArchonError> {
+    assert!(is_commit_id(from) && is_commit_id(to), "commit ids");
+    assert!(
+        contains(repo, from, to)?,
+        "a merge moves its branch forward"
+    );
+    let Some(tree) = owned_worktree(repo, owned, branch)? else {
+        return Ok(false);
+    };
+    let index = clean::index_of(&tree)?;
+    if !clean::is_clean(shadow, &tree, &index, to)? {
+        return Ok(false);
+    }
+    let reference = format!("refs/heads/{branch}");
+    let update = ["update-ref", "-m", "archon: reroute", &reference, to, from];
+    DaemonGit::sealed_in(repo).args(update).text()?;
+    Ok(true)
+}
+
+/// The worktree of `repo` with `branch` checked out, if one has; `Err` when
+/// it is not under `owned`, where archond keeps every worktree it may move.
+fn owned_worktree(repo: &Path, owned: &Path, branch: &str) -> Result<Option<PathBuf>, ArchonError> {
+    let Some(tree) = checked_out(repo, &format!("refs/heads/{branch}"))? else {
+        return Ok(None);
+    };
+    assert!(tree.is_absolute(), "git lists absolute worktree paths");
+    let owned = std::fs::canonicalize(owned)
+        .map_err(|e| ArchonError::io(format!("resolving {}", owned.display()), e))?;
+    assert!(owned.is_absolute(), "a canonical path");
+    if !tree.starts_with(&owned) {
+        return Err(ArchonError::Invalid(format!(
+            "`{branch}` is checked out in {}, which is no worktree of archond's",
+            tree.display()
+        )));
+    }
+    Ok(Some(tree))
+}
+
 /// The canonical worktree of `repo` with `reference` checked out, if one has.
-pub(crate) fn checked_out(repo: &Path, reference: &str) -> Result<Option<PathBuf>, ArchonError> {
+fn checked_out(repo: &Path, reference: &str) -> Result<Option<PathBuf>, ArchonError> {
     assert!(reference.starts_with("refs/heads/"), "a branch");
     let listed = DaemonGit::sealed_in(repo)
         .args(["worktree", "list", "--porcelain", "-z"])
@@ -863,6 +901,10 @@ fn path_str(path: &Path) -> Result<&str, ArchonError> {
     path.to_str()
         .ok_or_else(|| ArchonError::Invalid(format!("{} is not UTF-8", path.display())))
 }
+
+#[cfg(test)]
+#[path = "stack_advance_tests.rs"]
+mod advance_tests;
 
 #[cfg(test)]
 mod tests {

@@ -3558,8 +3558,11 @@ table and delivers it off every lock:
    merged one's base, as in steps 3 and 4. It and its screenshots are
    pushed only to `origin` as `insteadOf` rewrites it (a push-only
    `pushInsteadOf` is not followed), only when that is the repository
-   holding the merged one, and a pull request `gh` finds or opens in any
-   other repository is a `BLOCKED:` error before it is labelled. A push refused because the pull request merged
+   holding the merged one. `gh` must work on that repository (`gh repo
+   view`) before anything is pushed; the pull request is opened there by
+   name (`--repo`), and one `gh` finds or opens in any other repository is
+   a `BLOCKED:` error before it is retargeted, labelled or recorded. A push
+   refused because the pull request merged
    meanwhile is tried again, and the retry takes this path. It must have
    merged at the frozen head and into the base it targeted when queued,
    and the base (fetched from `origin`) must hold that head or a squash or
@@ -3576,15 +3579,25 @@ table and delivers it off every lock:
    passed on the checked tree only; with none, the merge is not checked
    again, as a refresh's merge done in place is not, and the pull request
    says so. Merges earlier tries pushed are built on only when each, from
-   the oldest, has exactly the tree that try's merge over the base commit
-   it names would have. The body is the usual one, led by a line naming the merged
+   the oldest, is the merge a try makes again of the commit below it and
+   the base commit it names: a new merge commit of those two parents with
+   the same tree. A link whose try would have merged nothing, one side
+   holding the other, is none. The body is the usual one, led by a line
+   naming the merged
    pull request; the risk section names it too, and the level never goes
    below its label. Delivery fails for another try until GitHub shows that
-   label, and that level and sentence inside Archon's risk section. Once
-   the outcome is persisted (the record stage's `commit` is the delivered
-   merge), the run branch moves to that merge and the item's `onto` is
-   dropped, again on a replay or a restart should a crash come between: it is an ordinary item with its own pull request for
-   refresh, merge, dependents and initiatives.
+   label and exactly the body this delivery wrote, whose risk section
+   opens with that level and Archon's own line deciding it, which names
+   the merged pull request; a body edited since, or one only quoting that
+   line, does not count. Once the outcome is persisted, the run branch
+   moves to that merge and the item's `onto` is dropped, again on a replay
+   or a restart should a crash come between: it is an ordinary item with
+   its own pull request for refresh, merge, dependents and initiatives.
+   The branch moves only with a clean worktree under archond's worktrees
+   directory; one a crash left holding the merge in both index and files
+   has just its branch moved. The record stage's `commit` stays the
+   checked commit its review read: a merge request carries that review to
+   the delivered merge only as far as §18.6 proves it.
 5. **Persist, then finish.** The `ShipOutcome` is written to `kv`
    `ship:<run>`, a pull request's URL to the record stage run's
    `structured.pr_url` and its identity (host, repository, number) to

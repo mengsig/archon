@@ -127,9 +127,18 @@ const PROMPTS: [(&str, &str); 3] = [
 ];
 
 pub async fn connect_aether_for_delegations(h: &Harness) -> archon_aether::fake::FakeAether {
+    connect_aether_featuring(h, &[]).await
+}
+
+/// [`connect_aether_for_delegations`] to an Aether that advertises `features`.
+pub async fn connect_aether_featuring(
+    h: &Harness,
+    features: &[&str],
+) -> archon_aether::fake::FakeAether {
     let fake = archon_aether::fake::FakeAether::start(&h.dir.path().join("aetherd.sock"))
         .await
         .expect("fake aetherd binds");
+    fake.set_features(features.iter().map(|f| (*f).to_owned()).collect());
     let catalog = h.ctx.store.lock().await.model_catalog();
     let catalog = if catalog.unavailable_reason().is_some() {
         catalog::default_models()

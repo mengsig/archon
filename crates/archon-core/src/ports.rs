@@ -113,6 +113,11 @@ pub struct SpawnRequest {
     /// none, so its keyed retry sends the frame Aether first saw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_policy: Option<crate::delegation::WorkerPolicy>,
+    /// The item's request, sent as Aether's `config.child_preamble` so every
+    /// child the agent delegates starts with it. Frozen when the stage binds,
+    /// and only for an Aether that advertises it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_preamble: Option<String>,
 }
 
 /// Heads the text of a delivery an archond before 1.6.8 left owed: it recorded no

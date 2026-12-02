@@ -1440,6 +1440,7 @@ fn build_request(
         network: None,
         keep: plan.keep || plan.outlives_task,
         delegation_policy: workers.map(|narrowed| narrowed.policy.clone()),
+        child_preamble: None,
     }
 }
 
@@ -2164,13 +2165,19 @@ async fn bind_pending(
         .backend
         .host_context(ctx.config.aether.host_context.for_model(model))
         .await?;
+    let preamble =
+        match !spawn.request.leaf && ctx.aether.client()?.welcome().supports_child_preamble() {
+            true => super::child_brief::preamble_for(ctx, stage).await?,
+            false => None,
+        };
     let mut store = ctx.store.lock().await;
-    if still_checked(ctx, &store, checked)? != read_on {
+    if still_checked(ctx, &store, checked)? != read_on || ctx.aether.generation()? != read_on {
         return Err(ArchonError::Unavailable(
             "aether reconnected while the stage was bound to its run; it is bound again".into(),
         ));
     }
     spawn.request.host_context = host_context;
+    spawn.request.child_preamble = preamble;
     (spawn.request.repository, spawn.request.repository_root) = node.repository.parts();
     spawn.request.parent = Some(node.agent);
     spawn.request.network = Some(node.network.narrower(default));
@@ -2641,6 +2648,14 @@ async fn spawned_ok(
     current.aether_agent = Some(spawned.agent);
     current.aether_task = Some(spawned.task.clone());
     current.state = StageState::Running;
+    if load_spawn(&store, &stage.id)?
+        .request
+        .child_preamble
+        .is_some()
+    {
+        let lead = current.aether_agent.as_ref().expect("just bound");
+        super::child_brief::mark_preamble(&mut store, &current, lead)?;
+    }
     let mut run = store.run(&stage.run)?;
     if run.state.is_terminal() {
         // Its node's retirement owes the archives once every agent stopped.

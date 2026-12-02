@@ -377,6 +377,16 @@ lead refuses that too). Each work stage's contract puts
 the request's explicit constraints (process, scope, "no sub-agents", file or
 tool limits) above the stage's default process.
 
+When Aether advertises the `child_preamble` feature, a lead that may delegate
+is created with that same text, framed alike, as its `config.child_preamble`.
+Aether prepends it, delimited, to the instructions of every child the lead
+delegates and of their descendants, so each starts with the request rather than
+receiving it later. Aether refuses a preamble over 16 KiB, so here the cut
+leaves room for the framing and keeps the whole within it, with the same
+omitted-bytes line and request file. Such a lead's children get no note with
+the request; a `reviewer` is sent only its order to check each requirement.
+Against an Aether without the feature, every child gets the note as above.
+
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,
 and the stage delegates that many independent reviewers:

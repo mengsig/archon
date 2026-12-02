@@ -1,9 +1,10 @@
-//! Every child delegated beneath a running stage's lead is sent the item's
-//! request verbatim as an Archon note the moment Archon sees it created, so
-//! no requirement depends on the lead's summary of it. Aether builds the child
-//! itself, so the note follows its start rather than prefixing its objective;
-//! Aether folds it into the turn the child is in. Archon records each child
-//! the note reached, per stage run, and sends a recorded child nothing more.
+//! Every child delegated beneath a running stage's lead gets the item's
+//! request verbatim, so no requirement depends on the lead's summary of it.
+//! An Aether that advertises `child_preamble` prepends it to every child's
+//! instructions from the lead's creation on; a reviewer is then sent only its
+//! order. Against an older Aether the request follows each child's start as an
+//! Archon note. Archon records each child a note reached, per stage run, and
+//! sends a recorded child nothing more.
 
 use archon_aether::wire::Command;
 use archon_core::aether_ids::AetherAgentId;
@@ -36,6 +37,61 @@ pub(super) fn pending_run_prefix(run: &PipelineRunId) -> String {
 
 fn delivered_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId) -> String {
     format!("{}{stage}/{child}", delivered_prefix(run))
+}
+
+/// Marks `lead` as created with its item's request as its `child_preamble`;
+/// under [`delivered_prefix`], so it goes with the run.
+fn preamble_key(run: &PipelineRunId, lead: &AetherAgentId) -> String {
+    format!("{}preamble/{lead}", delivered_prefix(run))
+}
+
+/// The `child_preamble` stage `stage`'s lead is created with: its item's
+/// request, or `None` for an empty one. A cut request's whole text is written
+/// to the run's workspace first; failing that, children are told the command.
+pub(super) async fn preamble_for(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+) -> Result<Option<String>, ArchonError> {
+    assert_eq!(
+        stage.state,
+        StageState::Spawning,
+        "frozen before the lead exists"
+    );
+    let (item, workspace) = {
+        let store = ctx.store.lock().await;
+        let run = store.run(&stage.run)?;
+        (store.item(&run.item)?, run.workspace)
+    };
+    if item.brief.trim().is_empty() {
+        return Ok(None);
+    }
+    let id = item.id.as_str();
+    let whole = match child_brief::preamble_is_cut(id, &item.brief) {
+        false => String::new(),
+        true => write_whole_request(&workspace, &item).unwrap_or_else(|error| {
+            tracing::warn!(item = %item.id, %error, "whole request not written; children read it by command");
+            queue_show(&item)
+        }),
+    };
+    Ok(Some(child_brief::child_preamble(id, &item.brief, &whole)))
+}
+
+/// Record that `stage`'s lead `lead` was created with its request as its
+/// `child_preamble`, before any child of it is briefed.
+pub(super) fn mark_preamble(
+    store: &mut Store,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+) -> Result<(), ArchonError> {
+    assert_eq!(
+        stage.aether_agent.as_ref(),
+        Some(lead),
+        "the stage's own lead"
+    );
+    store.kv_set(
+        &preamble_key(&stage.run, lead),
+        &archon_core::now().to_string(),
+    )
 }
 
 fn pending_prefix(run: &PipelineRunId, lead: &AetherAgentId) -> String {
@@ -184,14 +240,16 @@ async fn deliver(
         Some(child),
         "a child is not its lead"
     );
+    let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
     let key = delivered_key(&stage.run, &stage.id, child);
-    let (item, workspace) = {
+    let (item, workspace, preamble) = {
         let store = ctx.store.lock().await;
         if store.kv_get(&key)?.is_some() {
             return Ok(());
         }
         let run = store.run(&stage.run)?;
-        (store.item(&run.item)?, run.workspace)
+        let preamble = store.kv_get(&preamble_key(&run.id, lead))?.is_some();
+        (store.item(&run.item)?, run.workspace, preamble)
     };
     if item.brief.trim().is_empty() {
         return Ok(());
@@ -201,8 +259,17 @@ async fn deliver(
         return Ok(());
     };
     let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
-    let whole = whole_request_at(ctx, stage, &item, &workspace).await?;
-    let note = child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole);
+    let note = match (preamble, reviewer) {
+        (true, false) => {
+            tracing::debug!(%child, item = %item.id, "child has the request as its preamble");
+            return Ok(());
+        }
+        (true, true) => child_brief::reviewer_order_note(item.id.as_str()),
+        (false, _) => {
+            let whole = whole_request_at(ctx, stage, &item, &workspace).await?;
+            child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole)
+        }
+    };
     let note_key = format!("child-brief:{}:{child}", stage.id);
     match ctx.backend.send_note(child, &note, &note_key).await {
         Ok(()) => {
@@ -225,17 +292,12 @@ async fn whole_request_at(
     item: &QueueItem,
     workspace: &std::path::Path,
 ) -> Result<String, ArchonError> {
-    let command = format!("the output of `archon queue show {}`", item.id);
+    let command = queue_show(item);
     if !child_brief::is_cut(&item.brief) {
         return Ok(command);
     }
-    let name = format!("request-{}.txt", item.id);
-    match review::write_report(workspace, &name, &item.brief) {
-        Ok(()) => {
-            let path = workspace.join(".archon/reports").join(&name);
-            assert!(path.is_absolute(), "a child in any workspace can read it");
-            Ok(path.display().to_string())
-        }
+    match write_whole_request(workspace, item) {
+        Ok(path) => Ok(path),
         Err(error) => {
             let text = format!(
                 "Archon could not write item {}'s whole request to {} ({error}); children \
@@ -255,6 +317,20 @@ async fn whole_request_at(
             Ok(command)
         }
     }
+}
+
+/// Write `item`'s whole request into `workspace`'s reports; its absolute path.
+fn write_whole_request(workspace: &std::path::Path, item: &QueueItem) -> std::io::Result<String> {
+    let name = format!("request-{}.txt", item.id);
+    review::write_report(workspace, &name, &item.brief)?;
+    let path = workspace.join(".archon/reports").join(&name);
+    assert!(path.is_absolute(), "a child in any workspace can read it");
+    Ok(path.display().to_string())
+}
+
+/// The command that prints `item`'s whole request.
+fn queue_show(item: &QueueItem) -> String {
+    format!("the output of `archon queue show {}`", item.id)
 }
 
 /// A refused note: a safe skip only for a child Aether confirms ended or no

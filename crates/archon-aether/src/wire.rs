@@ -51,6 +51,8 @@ pub const SUBTREE_UPDATE_FEATURE: &str = "subtree_update";
 pub const HISTORY_EXPIRED_FEATURE: &str = "history_expired";
 /// `create_agent` honours `config.compaction_tokens` (Aether 1.4.2).
 pub const COMPACTION_TOKENS_FEATURE: &str = "compaction_tokens";
+/// Aether prepends an agent's `config.child_preamble` to every child it delegates.
+pub const CHILD_PREAMBLE_FEATURE: &str = "child_preamble";
 /// What every aetherd's refusal says about expired history, with or without
 /// the `history_expired` code: `...within sequence range 1..=2; ...`.
 const HISTORY_EXPIRED_TEXT: &str = "event history expired within sequence range ";
@@ -316,6 +318,12 @@ impl Welcome {
             .any(|feature| feature == REPOSITORY_ROOT_FEATURE)
     }
 
+    pub fn supports_child_preamble(&self) -> bool {
+        self.features
+            .iter()
+            .any(|feature| feature == CHILD_PREAMBLE_FEATURE)
+    }
+
     pub fn supports_storage(&self) -> bool {
         self.features
             .iter()
@@ -456,6 +464,10 @@ pub struct AgentConfig {
     /// that lists [`COMPACTION_TOKENS_FEATURE`], as an older one ignores it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_tokens: Option<u32>,
+    /// Text Aether prepends to every child's instructions; send it only to an
+    /// aetherd that lists [`CHILD_PREAMBLE_FEATURE`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_preamble: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -973,11 +973,11 @@ impl Target<'_> {
         format!("{contract}{rules}{workers}{builders}")
     }
 
-    /// The Builders section, for a work lead in a worktree that may start a
-    /// worker; empty for any other agent.
+    /// The Builders section, for a work lead in a worktree whose worker policy
+    /// permits a worker; empty for any other agent, an unbounded lead included.
     fn builder_rules(&self, plan: &SpawnPlan, workers: Option<&Narrowed>) -> String {
-        let alone = workers.is_some_and(|narrowed| narrowed.policy.workers.is_empty());
-        if alone || plan.kind != StageKind::Work || plan.workspace != WorkspaceMode::Worktree {
+        let staffed = workers.is_some_and(|narrowed| !narrowed.policy.workers.is_empty());
+        if !staffed || plan.kind != StageKind::Work || plan.workspace != WorkspaceMode::Worktree {
             return String::new();
         }
         let tier = self.catalog.tier_of(&plan.choice.model);

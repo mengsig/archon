@@ -687,7 +687,19 @@ async fn an_adaptive_lead_is_offered_builders_and_peer_messaging_unless_switched
         assert!(contract.contains(said), "missing {said:?} in {contract}");
     }
     assert!(contract.find("- Workers (") < contract.find("## Builders"));
-    let quiet = adaptive_contract(false).await.instructions;
+    let off = adaptive_contract(false).await;
+    let objective = &off.objective;
+    assert!(
+        objective.contains("Build it yourself by default"),
+        "{objective}"
+    );
+    for gone in ["talk", "roster", "send_message", "peer"] {
+        assert!(
+            !objective.contains(gone),
+            "{gone:?} in the prompt: {objective}"
+        );
+    }
+    let quiet = off.instructions;
     assert!(quiet.contains(&own), "{quiet}");
     assert!(
         quiet.contains("\"builders\": {\"started\""),
@@ -697,8 +709,28 @@ async fn an_adaptive_lead_is_offered_builders_and_peer_messaging_unless_switched
         "let builders talk",
         "roster message",
         "Never block on a peer",
+        "list_peers",
     ] {
         assert!(!quiet.contains(gone), "{gone:?} offered when off: {quiet}");
+    }
+}
+
+/// A `direct` agent that delegates only the reviewer it owes, with no worker
+/// policy, is offered no builders: its contract is unchanged.
+#[tokio::test]
+async fn a_direct_lead_owing_a_reviewer_is_offered_no_builders() {
+    let h = Harness::with_config(allowing(&[MODEL, REVIEW_MODEL])).await;
+    set_catalog(&h, &[(MODEL, Tier::Strong), (REVIEW_MODEL, Tier::Balanced)]).await;
+    let plan = plan_of(&[("implement", MODEL)]);
+    let lead = lead_of(&h, "direct", plan, ReviewLevel::Standard).await;
+    assert!(!lead.leaf, "it delegates its reviewer");
+    let contract = &lead.instructions;
+    assert!(contract.contains("## Delegation"), "{contract}");
+    for gone in ["## Builders", "You run on `", "let builders talk"] {
+        assert!(
+            !contract.contains(gone),
+            "{gone:?} in direct's contract: {contract}"
+        );
     }
 }
 

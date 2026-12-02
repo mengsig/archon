@@ -2347,10 +2347,14 @@ mod tests {
             "2 to\n   8 parts",
             "copy every cross-cutting\n   requirement into the brief of each part",
             "only after its prerequisite is integrated",
-            "Whether builders talk to each other is your choice",
+            "Tell each builder what your contract's Builders section asks for",
             "a rule\n   stated once applies everywhere it bears",
         ] {
             assert!(build.contains(said), "missing {said:?} in {build}");
+        }
+        // Only the contract offers talk, so `[limits] peer_messaging` switches it whole.
+        for gone in ["talk", "roster", "send_message", "peer"] {
+            assert!(!build.contains(gone), "{gone:?} in the prompt: {build}");
         }
     }
 

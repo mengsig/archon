@@ -1796,19 +1796,18 @@ fn adaptive_keeps_one_build_lead_and_archond_ships_its_reviewed_change() {
     assert_eq!(lead.workspace, WorkspaceMode::Worktree);
     assert!(!lead.prompt.contains("{{"));
     // Archon adds the rules for children where it decides who delegates.
-    assert!(
-        lead.prompt
-            .contains("its Delegation section says how they are created")
-    );
+    assert!(lead.prompt.contains("Its Delegation and Builders"));
+    assert!(lead.prompt.contains("say how children are created"));
     assert!(
         lead.prompt
             .contains("Do not touch the operator's checkout at `")
     );
-    assert_eq!(
-        lead.workers,
-        Some(archon_core::delegation::WorkerPolicy::alone()),
-        "the lead builds alone; its reviewers are its only children"
+    let builders = lead.workers.as_ref().expect("the lead may start builders");
+    assert!(
+        !builders.workers.is_empty(),
+        "the lead may split: {builders:?}"
     );
+    assert_eq!(builders.max_parallel, Some(4));
     assert!(lead.instructions.contains("## Review on record"));
     assert!(
         lead.instructions

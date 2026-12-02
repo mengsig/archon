@@ -32,10 +32,6 @@
   contract omits the peer-messaging offer and roster guidance, so talk on and
   off can be compared without a separate pipeline.
 
-- The orchestrator prompt reserves `swarm` for large requests whose independent
-  parts are specified by interfaces (a frontend and a backend), never for small,
-  ordinary or multi-module changes, which one lead builds with full context, so
-  simple work costs close to a single agent.
 - A reviewer's `resolved_findings` entry confirms a finding by structure only:
   the ID string, or an object with that `id` and an optional `status`
   (`"resolved"` or absent confirms, `"open"` does not, any other value is

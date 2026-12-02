@@ -811,17 +811,19 @@ fn only_the_review_lead_records_its_verdict_and_its_prompt_says_so() {
 }
 
 /// What `adaptive` tells its lead decides what a run costs and what is
-/// delivered: the lead builds alone, delegates its reviewers and records
-/// what archond ships.
+/// delivered: the lead builds alone unless large independent work pays to
+/// split, delegates its reviewers and records what archond ships.
 #[test]
-fn adaptive_builds_alone_and_records_what_ships() {
+fn adaptive_builds_alone_by_default_and_records_what_ships() {
     let catalog = Catalog::builtin();
     let spec = catalog.get("adaptive").unwrap();
     let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let build = flat(&spec.prompts["build.md"]);
     for said in [
-        "Make every part of the change in this context",
-        "Do each bounded read yourself; delegate nothing but the reviewers",
+        "Build it yourself by default",
+        "When in doubt, do not split",
+        "Keep tightly coupled work, and anything that touches a shared invariant, yourself",
+        "copy every cross-cutting requirement into the brief of each part it affects",
         "no `Co-Authored-By` or \"Generated with\" line",
         "Delegate the reviewers your contract asks for on the committed change with `wait: false`",
         "never see each other's findings",
@@ -854,7 +856,7 @@ fn adaptive_builds_alone_and_records_what_ships() {
     assert!(!build.contains("edit nothing until all are back"));
     assert!(
         !build.to_lowercase().contains("worker"),
-        "the lead builds alone"
+        "the prompt names builders, as the contract does"
     );
     assert!(
         !build.contains("at most two"),

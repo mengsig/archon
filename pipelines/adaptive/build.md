@@ -45,10 +45,9 @@ again.
    types, error cases) before the builders start; copy every cross-cutting
    requirement into the brief of each part it affects; and start a part
    that depends on another only after its prerequisite is integrated.
-   Whether builders talk to each other is your choice: your contract's
-   Builders section says how to let them. Wait for every builder, integrate
-   the changes you accept, resolve conflicts, and check the whole against
-   the request yourself. Keep generated outputs ignored and check disk
+   Tell each builder what your contract's Builders section asks for. Wait
+   for every builder, integrate the changes you accept, resolve conflicts,
+   and check the whole against the request yourself. Keep generated outputs ignored and check disk
    headroom before costly builds; never copy build caches or source trees
    into `/tmp`. While you edit, run the checks and tests the edit affects,
    and add regression coverage where useful. A blocking or deadlock test

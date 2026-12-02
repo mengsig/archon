@@ -47,11 +47,11 @@ again.
    that depends on another only after its prerequisite is integrated.
    Tell each builder what your contract's Builders section asks for. Wait
    for every builder, integrate the changes you accept, resolve conflicts,
-   and check the whole against the request yourself. Keep generated outputs ignored and check disk
-   headroom before costly builds; never copy build caches or source trees
-   into `/tmp`. While you edit, run the checks and tests the edit affects,
-   and add regression coverage where useful. A blocking or deadlock test
-   must fail in seconds, never hang.
+   and check the whole against the request yourself. Keep generated
+   outputs ignored and check disk headroom before costly builds; never copy
+   build caches or source trees into `/tmp`. While you edit, run the checks
+   and tests the edit affects, and add regression coverage where useful. A
+   blocking or deadlock test must fail in seconds, never hang.
 3. **Commit** the settled change on `{{branch}}` under the repository's own
    commit rules (its contributing guide, commit lint, recent history). Where
    it states none: Conventional Commits, a lowercase imperative subject, the

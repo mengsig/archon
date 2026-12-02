@@ -1657,7 +1657,8 @@ in a new worktree off the base branch (§13).
   (default 30; 0 turns it off). Progress is any event archond's `fleet`
   stream (§4.6) hears of those agents, delivered mail aside: an agent
   created, a turn completed, a usage update (model output), a question, a
-  task or an agent changing state. A tool call still open, read from Aether
+  task or an agent changing state, and Aether's own newest event of the
+  tree. A tool call still open, read from Aether
   for each agent of the tree, is progress up to its own
   limit (`hung_tool_minutes`, or `hung_check_minutes` for a known long
   check), and a tree with an operator gate or question open, or that Aether
@@ -1668,7 +1669,12 @@ in a new worktree off the base branch (§13).
   no progress for N min (limits.hang_minutes = W); last activity: `<event
   type>` from <agent> at <time>", which the feed and the item's outcome
   show and `limits.infra_retries` retries. Stage minutes stay visible in
-  `get_item` and `timing_report`.
+  `get_item` and `timing_report`. The watchdog below spares a tree it finds
+  silent without an engine report while such a call is open. Only an item's
+  `deadline` stops a stage on time: a deadline no item binds (one an
+  archond before the guard stored, or a park's) is never enforced by the
+  sweep, and is lifted in Aether to the park's seven-day horizon before it
+  comes within six days.
 - **Stage watchdog.** Each sweep checks every `running` stage's agent tree.
   A tree is stalled when Aether holds one of its agents `running`, none of
   its engines is alive, and no Aether event of the tree (archond's stream or

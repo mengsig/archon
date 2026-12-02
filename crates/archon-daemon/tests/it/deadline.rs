@@ -47,9 +47,19 @@ pub(crate) async fn stop_at_deadline(h: &Harness, stage: &StageRun, wakeable: bo
     h.dispatch().await;
 }
 
-/// Run one item up to its first stage's agent stopped at its deadline and woken.
+/// Run one item, with a deadline a day off, up to its first stage's agent
+/// stopped at its deadline and woken.
 async fn woken_at_deadline(h: &Harness) -> (StageRun, StageRun) {
-    h.enqueue("ran out of time").await;
+    let mut request = common::enqueue_request(
+        common::REPO_NAME,
+        common::PIPELINE,
+        "ran out of time",
+        common::plan(),
+    );
+    request.deadline = Some(archon_core::now() + chrono::Duration::days(1));
+    h.cli(archon_core::protocol::Request::Enqueue(request))
+        .await
+        .expect("enqueued");
     h.dispatch().await;
     let first = h.running().await.remove(0);
     stop_at_deadline(h, &first, true).await;

@@ -26,6 +26,7 @@ pub(super) fn steer_item() -> ToolDefinition {
                 "effort": super::effort(),
                 "budget_usd": {"type": "number", "exclusiveMinimum": 0, "description": "The item's new dollar cap."},
                 "stage_timeouts": super::stage_timeouts(),
+                "extend_minutes": {"type": "integer", "description": "Retired: stages have no time limit to extend, so it is refused with why."},
                 "abort_stage": {"type": "boolean", "description": "Stop the stage's agents now, then do `then`. With `then: skip` on a stage that has not started, removes it."},
                 "then": {"type": "string", "enum": ["retry", "skip", "goto"], "description": "After abort_stage; retry when omitted."},
                 "goto": {"type": "string", "minLength": 1, "description": "Stage `then: goto` continues at."},

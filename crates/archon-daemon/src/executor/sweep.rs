@@ -58,6 +58,7 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
     };
     clear_settled_blockers(ctx).await?;
     follow.time_out = held::sweep(ctx, stages.expired, &stages.nearing, now).await?;
+    held::lift(ctx, &stages.unbound, now).await?;
     forewarn::sweep(ctx, &stages.running, now).await?;
     let stalled = settle_stalled(ctx, &stages.running, now, &mut follow).await;
     run_follow_up(ctx, follow).await?;
@@ -123,6 +124,8 @@ struct LiveStages {
     running: Vec<StageRun>,
     expired: Vec<StageRun>,
     nearing: Vec<StageRun>,
+    /// Running with a deadline no item binds, which Aether is to lift.
+    unbound: Vec<StageRun>,
     waiting_on_review: BTreeSet<StageRunId>,
 }
 
@@ -171,7 +174,18 @@ fn scan_stages(
             follow.resumed.push(stage.id.clone());
         }
         let spawn = stored_spawn(store, &stage)?;
-        let deadline = spawn.as_ref().and_then(|spawn| spawn.request.deadline);
+        let stored = spawn.as_ref().and_then(|spawn| spawn.request.deadline);
+        let bound = spawn
+            .as_ref()
+            .is_some_and(|spawn| spawn.item_deadline.is_some());
+        // Only an item's deadline stops a stage; any other is lifted, never enforced.
+        let deadline = stored.filter(|_| bound);
+        if stage.state == StageState::Running
+            && !bound
+            && stored.is_some_and(|d| held::lapses(d, now))
+        {
+            stages.unbound.push(stage.clone());
+        }
         if stage.state == StageState::Running
             && let Some(spawn) = spawn
             && let Err(error) = super::stage_timing::report_overrun(ctx, store, &stage, spawn, now)

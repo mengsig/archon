@@ -921,8 +921,8 @@ impl Target<'_> {
             .map(|env| env.policy_in(self.config, &self.catalog.aliases()));
         let reviewers = reviewer_rules(plan, &policy, self, effort);
         assert!(
-            window.is_none_or(|window| window.minutes == plan.timeout_minutes),
-            "the plan holds its window"
+            window.is_none_or(|window| window.minutes >= plan.timeout_minutes),
+            "the plan's minutes never exceed its window"
         );
         let mut deadline = window
             .map(|window| contract::deadline_rule(plan.kind, plan.workspace, window))

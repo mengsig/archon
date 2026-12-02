@@ -927,7 +927,7 @@ pub(super) async fn settle_kept(ctx: &DaemonContext, kept: Kept) -> Result<Follo
 
 /// The deadline a parked agent, or one resumed with no item deadline, is
 /// given: far enough ahead never to stop work that still progresses.
-fn parked_until() -> Option<Timestamp> {
+pub(super) fn parked_until() -> Option<Timestamp> {
     Some(archon_core::now() + chrono::Duration::days(PARKED_DAYS))
 }
 

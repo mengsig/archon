@@ -173,6 +173,53 @@ async fn raise_each(
     Ok(())
 }
 
+/// Whether `deadline`, which no item binds, falls more than a day short of
+/// the park's horizon at `now`: it is lifted before it can stop a stage.
+pub(super) fn lapses(deadline: Timestamp, now: Timestamp) -> bool {
+    let horizon = resume::parked_until().expect("a park has a horizon");
+    assert!(horizon > now, "the park's horizon lies ahead");
+    deadline < horizon - chrono::Duration::days(1)
+}
+
+/// Lift the deadline Aether holds for each of the `unbound` running stages,
+/// which no item deadline binds, to the park's horizon: one an archond
+/// before the hang guard set, or a park nearing its end. Each is read at
+/// most once a minute; one unanswered is lifted next sweep.
+pub(super) async fn lift(
+    ctx: &DaemonContext,
+    unbound: &[StageRun],
+    now: Timestamp,
+) -> Result<(), ArchonError> {
+    for stage in unbound {
+        assert_eq!(
+            stage.state,
+            StageState::Running,
+            "only a running stage is lifted"
+        );
+        let Some(lead) = stage.aether_agent.as_ref() else {
+            continue;
+        };
+        if !ctx.activity.may_read_deadline(lead, now) {
+            continue;
+        }
+        let until = resume::parked_until().expect("a park has a horizon");
+        assert!(until > now, "a lifted deadline lies ahead");
+        let _steering = ctx.coordination.steering.hold(&stage.id).await;
+        match raise(ctx, lead, until).await {
+            Ok(true) => {
+                spawn::move_deadline(&mut *ctx.store.lock().await, &stage.id, until)?;
+                tracing::info!(stage = %stage.id, deadline = %until, "stage deadline no item binds lifted");
+            }
+            Ok(false) => {}
+            Err(error) if resume::unanswered(&error) => {
+                tracing::info!(%lead, %error, "deadline lift unanswered; tried again next sweep");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Hold the deadlines of the `nearing` stages Aether holds, each read at
 /// most once a minute, and return the `expired` ones it says it does not
 /// hold; one it did not answer for waits for the next sweep.

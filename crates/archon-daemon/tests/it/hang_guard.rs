@@ -152,3 +152,73 @@ async fn hang_minutes_zero_turns_the_guard_off() {
     sweep(&h).await;
     assert_eq!(h.running().await[0].id, stage.id, "nothing stops it");
 }
+
+/// A stage an archond before the hang guard spawned keeps its old stage
+/// deadline in store and in Aether: it is lifted, never enforced.
+#[tokio::test]
+async fn an_old_stage_deadline_is_lifted_not_enforced() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "spawned before the upgrade").await;
+    let passed = archon_core::now() - chrono::Duration::minutes(15);
+    let key = format!("spawn_request:{}", stage.id);
+    let raw = h.kv(&key).await.expect("a stored spawn");
+    let mut spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    assert!(
+        spawn["item_deadline"].is_null(),
+        "no item deadline binds it"
+    );
+    spawn["request"]["deadline"] = serde_json::to_value(passed).expect("timestamp");
+    let mut store = h.ctx.store.lock().await;
+    store.kv_set(&key, &spawn.to_string()).expect("kv");
+    drop(store);
+    heard(&h, &lead(&stage), "agent.usage_updated", 1);
+    sweep(&h).await;
+
+    assert_eq!(
+        h.running().await[0].id,
+        stage.id,
+        "still working, not timed out"
+    );
+    let lifted = common::stored_deadline(&h, &stage).await.expect("lifted");
+    assert!(
+        lifted > archon_core::now() + chrono::Duration::days(6),
+        "{lifted}"
+    );
+    let raised = h.backend.updates();
+    assert!(
+        raised
+            .iter()
+            .any(|(to, u)| *to == lead(&stage) && u.deadline == Some(lifted)),
+        "Aether's deadline is lifted too: {raised:?}"
+    );
+}
+
+/// With no engine report, the stall watchdog's fallback spares a tree whose
+/// foreground check still runs within its own limit.
+#[tokio::test]
+async fn the_watchdog_spares_a_check_still_running_on_an_unreported_engine() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "make ci on an older Aether").await;
+    let agent = lead(&stage);
+    let unreported = TreePulse {
+        engine_alive: None,
+        ..ALIVE
+    };
+    h.backend.set_pulse(&agent, unreported);
+    let then = archon_core::now() - chrono::Duration::minutes(50);
+    let call = OpenToolCall {
+        id: "call_ci".into(),
+        name: "Bash".into(),
+        command: Some("make ci".into()),
+        requested_at: then,
+        last_event_at: then,
+    };
+    h.backend.set_open_call(&agent, call);
+    heard(&h, &agent, "agent.usage_updated", 50);
+    sweep(&h).await;
+    assert_eq!(
+        h.running().await[0].id,
+        stage.id,
+        "past the 45 min fallback, spared"
+    );
+}

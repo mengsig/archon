@@ -2362,12 +2362,17 @@ pub async fn set_deadline(h: &Harness, stage: &StageRun, at: Timestamp) {
     write_deadline(&mut *h.ctx.store.lock().await, &stage.id, at);
 }
 
-/// Set the deadline in stage run `id`'s stored request to `at`, as a steer does.
+/// Set the deadline in stage run `id`'s stored request to `at`. Only an item's
+/// deadline stops a stage, so one without gets an item deadline a month off.
 pub fn write_deadline(store: &mut Store, id: &StageRunId, at: Timestamp) {
     let key = format!("spawn_request:{id}");
     let raw = store.kv_get(&key).expect("kv").expect("stored spawn");
     let mut spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
     spawn["request"]["deadline"] = serde_json::to_value(at).expect("timestamp");
+    if spawn["item_deadline"].is_null() {
+        let far = at.max(archon_core::now()) + chrono::Duration::days(30);
+        spawn["item_deadline"] = serde_json::to_value(far).expect("timestamp");
+    }
     store.kv_set(&key, &spawn.to_string()).expect("kv set");
 }
 

@@ -95,21 +95,23 @@ impl Activity {
         beneath: &[AetherAgentId],
         now: Timestamp,
     ) -> Heard {
-        let at = self.newest(lead, beneath, now);
-        let book = self.agents.lock().expect("activity lock");
-        let agent = std::iter::once(lead)
+        assert!(!beneath.contains(lead), "a lead is not beneath itself");
+        // One hold of the book: an event recorded meanwhile cannot split who from when.
+        let mut book = self.agents.lock().expect("activity lock");
+        book.entry(lead.clone()).or_insert(now);
+        let (agent, at) = std::iter::once(lead)
             .chain(beneath)
-            .find(|agent| book.get(*agent) == Some(&at))
-            .expect("the newest event is some agent's of the tree")
-            .clone();
-        drop(book);
-        let kind = self
-            .last_kind
-            .lock()
-            .expect("activity lock")
-            .get(&agent)
-            .cloned();
-        Heard { agent, at, kind }
+            .filter_map(|agent| book.get(agent).map(|at| (agent, *at)))
+            .max_by_key(|(_, at)| *at)
+            .expect("the lead is in the book");
+        let kinds = self.last_kind.lock().expect("activity lock");
+        let kind = kinds.get(agent).cloned();
+        drop((kinds, book));
+        Heard {
+            agent: agent.clone(),
+            at,
+            kind,
+        }
     }
 
     /// Forget what was heard or read before `cutoff`: an entry that old
@@ -408,6 +410,7 @@ pub(super) async fn scan(
             Some(policy) => judge_stage(ctx, policy, lead, waits, interruptible, now).await?,
             None => Verdict::Healthy,
         };
+        let verdict = spare_open_calls(ctx, verdict, guard.as_ref(), lead, now).await?;
         let stop = match (verdict, &guard) {
             (Verdict::Healthy, Some(guard)) if !waits => {
                 hang_guard::check(ctx, guard, stage, lead, now).await?
@@ -419,6 +422,32 @@ pub(super) async fn scan(
         }
     }
     Ok(stalled)
+}
+
+/// `verdict`, but `Healthy` for a stall of an unreported engine whose tree
+/// has a tool call open within its limit; a dead engine's call cannot progress.
+async fn spare_open_calls(
+    ctx: &DaemonContext,
+    verdict: Verdict,
+    guard: Option<&hang_guard::Guard>,
+    lead: &AetherAgentId,
+    now: Timestamp,
+) -> Result<Verdict, ArchonError> {
+    let (
+        Verdict::Stalled {
+            engine_known: false,
+            ..
+        },
+        Some(guard),
+    ) = (&verdict, guard)
+    else {
+        return Ok(verdict);
+    };
+    if hang_guard::calls_in_progress(ctx, guard, lead, now).await? {
+        tracing::info!(%lead, "silent tree spared: a tool call is open within its limit");
+        return Ok(Verdict::Healthy);
+    }
+    Ok(verdict)
 }
 
 /// How long the activity book must keep an event for the watchdog and the

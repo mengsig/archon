@@ -82,6 +82,23 @@ pub(super) async fn check(
     if !ctx.activity.may_read_hang(lead, now) {
         return Ok(None);
     }
+    let beneath = live_beneath(ctx, lead).await?;
+    let heard = ctx.activity.last_heard(lead, &beneath, now);
+    let quiet = since(now, heard.at);
+    if quiet < guard.window || vouched_for(ctx, guard, lead, now).await? {
+        return Ok(None);
+    }
+    if any_call_in_progress(ctx, guard, lead, &beneath, now).await? {
+        return Ok(None);
+    }
+    Ok(Some(reason(quiet, guard.window, &heard)))
+}
+
+/// The live agents beneath `lead`.
+async fn live_beneath(
+    ctx: &DaemonContext,
+    lead: &AetherAgentId,
+) -> Result<Vec<AetherAgentId>, ArchonError> {
     let beneath: Vec<AetherAgentId> = ctx
         .backend
         .descendants(lead)
@@ -90,18 +107,35 @@ pub(super) async fn check(
         .filter(|d| d.state == DescendantState::Live)
         .map(|d| d.agent)
         .collect();
-    let heard = ctx.activity.last_heard(lead, &beneath, now);
-    let quiet = since(now, heard.at);
-    if quiet < guard.window || vouched_for(ctx, guard, lead, now).await? {
-        return Ok(None);
-    }
-    let tree = std::iter::once(lead).chain(&beneath);
-    for agent in tree {
+    assert!(!beneath.contains(lead), "a lead is not beneath itself");
+    Ok(beneath)
+}
+
+/// Whether an agent of `lead`'s tree has a tool call open within its limit:
+/// the stall watchdog asks before it stops a silent tree.
+pub(super) async fn calls_in_progress(
+    ctx: &DaemonContext,
+    guard: &Guard,
+    lead: &AetherAgentId,
+    now: Timestamp,
+) -> Result<bool, ArchonError> {
+    let beneath = live_beneath(ctx, lead).await?;
+    any_call_in_progress(ctx, guard, lead, &beneath, now).await
+}
+
+async fn any_call_in_progress(
+    ctx: &DaemonContext,
+    guard: &Guard,
+    lead: &AetherAgentId,
+    beneath: &[AetherAgentId],
+    now: Timestamp,
+) -> Result<bool, ArchonError> {
+    for agent in std::iter::once(lead).chain(beneath) {
         if open_call_in_progress(ctx, guard, agent, now).await? {
-            return Ok(None);
+            return Ok(true);
         }
     }
-    Ok(Some(reason(quiet, guard.window, &heard)))
+    Ok(false)
 }
 
 /// Whether Aether vouches for `lead`'s tree: it holds it, so silence is

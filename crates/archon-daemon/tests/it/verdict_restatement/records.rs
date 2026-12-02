@@ -991,3 +991,25 @@ async fn a_cold_lead_naming_an_uncarried_reviewer_is_told_the_carried_review() {
         assert!(offered.contains(reviewer.as_str()), "{reviewer}: {why}");
     }
 }
+
+/// The cold lead names no reviewer, or one carried reviewer twice, for a pass
+/// only the carried review holds: each is refused and told the carried review.
+#[tokio::test]
+async fn a_cold_lead_naming_no_carried_reviewer_or_one_twice_is_told_the_carried_review() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let (cold, reviewers, _) = crate::early_end::cold_after_two_early_ends(&h).await;
+    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
+    let first = reviewers[0].as_str();
+    let wrong_lists = [json!([]), json!([first, first, first])];
+    for listed in wrong_lists {
+        let mut named = unshipped(&workspace);
+        named["review"] = json!({"verdict": "pass", "reviewers": listed});
+        let why = refusal(precheck(&h, &cold, named).await);
+        let offered = why.split("Set `structured.review` to").nth(1);
+        let offered = offered.unwrap_or_else(|| panic!("{listed}: {why}"));
+        for reviewer in &reviewers {
+            assert!(offered.contains(reviewer.as_str()), "{reviewer}: {why}");
+        }
+    }
+}

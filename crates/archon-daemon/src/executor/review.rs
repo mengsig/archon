@@ -76,7 +76,24 @@ impl Found {
             "a verified review counts reviewers"
         );
         let agents: Vec<_> = self.reads.iter().map(|(agent, _)| agent).collect();
-        (agents.len() <= MAX_NAMED_REVIEWERS)
+        if agents.len() <= MAX_NAMED_REVIEWERS {
+            return Some(serde_json::json!({"verdict": "pass", "reviewers": agents}));
+        }
+        self.rested_on()
+    }
+
+    /// With more reads than a record may name, the submission of only the reviewers
+    /// the review rests on, each one of its reads; `None` when those are too many too.
+    fn rested_on(&self) -> Option<serde_json::Value> {
+        let read = |agent: &str| self.reads.iter().any(|(by, _)| by == agent);
+        let mut agents: Vec<&str> = (self.reviewers.iter())
+            .map(|reviewer| reviewer.agent.as_str())
+            .filter(|agent| read(agent))
+            .collect();
+        agents.sort_unstable();
+        agents.dedup();
+        assert!(agents.iter().all(|agent| read(agent)), "each is a reader");
+        (!agents.is_empty() && agents.len() <= MAX_NAMED_REVIEWERS)
             .then(|| serde_json::json!({"verdict": "pass", "reviewers": agents}))
     }
 }
@@ -320,7 +337,7 @@ async fn reviewers(
     }
     if !carried.reads.is_empty() && confirm::reviewers(lead, &beneath).next().is_none() {
         let found = carried_alone(ctx, run, &carried, owed, shipped).await?;
-        return Ok(match named_uncarried(selection, &carried) {
+        return Ok(match named_uncarried(selection, &carried, owed) {
             Some(refusal) => Err(review_rewrite(found, refusal)),
             None => found,
         });
@@ -410,30 +427,46 @@ async fn carried_alone(
 }
 
 /// Why a record naming reviewers is refused when only the `carried` reads stand: it
-/// names one no carried read is by, so its pass rests on no review Archon holds.
-fn named_uncarried(selection: Selection<'_>, carried: &Carried) -> Option<Refusal> {
+/// names none, one twice, fewer than `owed`, or one no carried read is by.
+fn named_uncarried(selection: Selection<'_>, carried: &Carried, owed: u32) -> Option<Refusal> {
     let Selection::Named(named) = selection else {
         return None;
     };
     assert!(!carried.reads.is_empty(), "only carried reads stand");
+    assert!(owed >= 1, "only an owed review is checked");
+    let rewrite = |why: String| Some(Refusal::new(why, Remedy::Rewrite));
+    if named.is_empty() {
+        return rewrite("`review.reviewers` names no reviewer agent".into());
+    }
+    if let Some(twice) = (named.iter().enumerate()).find(|(at, agent)| named[..*at].contains(agent))
+    {
+        return rewrite(format!("it names reviewer {} twice", twice.1));
+    }
     let is_carried = |agent: &str| carried.reads.iter().any(|(by, _)| by == agent);
     let stray: Vec<&str> = (named.iter().map(String::as_str))
         .filter(|agent| !is_carried(agent))
         .collect();
-    if stray.is_empty() {
-        return None;
-    }
     let listed: Vec<&str> = carried.reads.iter().map(|(by, _)| by.as_str()).collect();
     assert!(!listed.is_empty(), "the carried reviewers are named");
-    Some(Refusal::new(
-        format!(
+    if !stray.is_empty() {
+        return rewrite(format!(
             "the record names {}, which reviewed nothing this lead may carry: only the earlier \
              leads' reviewers {} stand for this change",
             stray.join(", "),
             listed.join(", ")
-        ),
-        Remedy::Rewrite,
-    ))
+        ));
+    }
+    let mut distinct = listed;
+    distinct.sort_unstable();
+    distinct.dedup();
+    let needed = (owed as usize).min(distinct.len());
+    (named.len() < needed).then(|| {
+        let why = format!(
+            "it names {} reviewer(s), and the earlier leads' review it carries rests on {needed}",
+            named.len()
+        );
+        Refusal::new(why, Remedy::Rewrite)
+    })
 }
 
 fn review_rewrite(found: Finding, original: Refusal) -> Refusal {
@@ -522,10 +555,18 @@ pub(super) async fn missing_review_precheck(
             "{unclaimed} at {} stands for this change. Set `structured.review` to `{review}`",
             found.head
         ),
-        None => format!(
-            "{unclaimed} at {} stands for this change: name its reviewers",
-            found.head
-        ),
+        None => {
+            let mut agents: Vec<&str> = found.reads.iter().map(|(by, _)| by.as_str()).collect();
+            agents.sort_unstable();
+            agents.dedup();
+            agents.truncate(MAX_NAMED_REVIEWERS);
+            format!(
+                "{unclaimed} at {} stands for this change: set `structured.review` to a pass \
+                 naming {owed} to {MAX_NAMED_REVIEWERS} of its reviewers, from {}",
+                found.head,
+                agents.join(", ")
+            )
+        }
     };
     Ok(Some(Refusal::new(why, Remedy::Rewrite)))
 }
@@ -2465,6 +2506,78 @@ mod tests {
             started_at: archon_core::now(),
             finished_at: None,
         }
+    }
+
+    fn pass_on(head: &str) -> Verdict {
+        Verdict {
+            pass: true,
+            head: head.into(),
+            base: None,
+            findings: Some(0),
+            blocking: Some(0),
+            blocking_findings: Vec::new(),
+            listed_findings: Vec::new(),
+            resolved_findings: Vec::new(),
+        }
+    }
+
+    /// Read by more reviewers than a record may name, a review submits only the
+    /// readers it rests on, and nothing when even those are too many to name.
+    #[test]
+    fn a_review_read_by_more_than_a_record_names_submits_the_readers_it_rests_on() {
+        let name = |n: usize| format!("agt_{n:02}");
+        let reviewer = |agent: String| Reviewer {
+            model: "a/review".into(),
+            agent,
+        };
+        let reads: Vec<Read> = (0..MAX_NAMED_REVIEWERS + 3)
+            .map(|n| (name(n), pass_on("abc")))
+            .collect();
+        let mut found = Found {
+            reviewers: vec![reviewer(name(3)), reviewer(name(1)), reviewer(name(3))],
+            head: "abc".into(),
+            fork: None,
+            implicit: Vec::new(),
+            reads,
+            corrections: Vec::new(),
+            inferred: InferredResolutions::new(),
+        };
+        let submitted = found.submission().expect("its own readers fit a record");
+        assert_eq!(
+            submitted["reviewers"],
+            serde_json::json!([name(1), name(3)])
+        );
+        found.reviewers = (0..=MAX_NAMED_REVIEWERS)
+            .map(|n| reviewer(name(n)))
+            .collect();
+        assert!(found.submission().is_none(), "too many to name at all");
+    }
+
+    /// Runs that started at one instant still fall in order: by attempt, then by
+    /// creation, which their IDs keep, whatever order they are listed in.
+    #[test]
+    fn runs_started_at_one_instant_order_by_attempt_then_creation() {
+        let run = PipelineRunId::new();
+        let mut retry = attempt(&run, 2, "agt_c");
+        let mut first = attempt(&run, 1, "agt_a");
+        let mut resumed = attempt(&run, 1, "agt_a");
+        let at = first.started_at;
+        for stage in [&mut retry, &mut first, &mut resumed] {
+            stage.started_at = at;
+        }
+        assert!(retry.id < first.id, "the retry was created first");
+        assert!(
+            run_order(&first) < run_order(&resumed),
+            "creation breaks the tie"
+        );
+        assert!(
+            run_order(&resumed) < run_order(&retry),
+            "the attempt comes first"
+        );
+        let mut listed = [&retry, &resumed, &first];
+        listed.sort_by(|a, b| run_order(a).cmp(&run_order(b)));
+        let ids: Vec<_> = listed.iter().map(|s| &s.id).collect();
+        assert_eq!(ids, [&first.id, &resumed.id, &retry.id]);
     }
 
     /// A kept agent's earlier attempt delegated too, so no earlier reviewer

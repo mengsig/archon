@@ -815,16 +815,17 @@ fn only_the_review_lead_records_its_verdict_and_its_prompt_says_so() {
 }
 
 /// What `adaptive` tells its lead decides what a run costs and what is
-/// delivered: the lead prices each child and records what archond ships.
+/// delivered: the lead builds alone, delegates its reviewers and records
+/// what archond ships.
 #[test]
-fn adaptive_prices_what_it_delegates_and_records_what_ships() {
+fn adaptive_builds_alone_and_records_what_ships() {
     let catalog = Catalog::builtin();
     let spec = catalog.get("adaptive").unwrap();
     let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let build = flat(&spec.prompts["build.md"]);
     for said in [
-        "saves more than briefing it, integrating it and the reading it repeats",
-        "Do a bounded local read yourself",
+        "Make every part of the change in this context",
+        "Do each bounded read yourself; delegate nothing but the reviewers",
         "no `Co-Authored-By` or \"Generated with\" line",
         "Delegate the reviewers your contract asks for on the committed change with `wait: false`",
         "never see each other's findings",
@@ -841,7 +842,6 @@ fn adaptive_prices_what_it_delegates_and_records_what_ships() {
         "reread the request or spec text it cites",
         "with no other requested or documented behaviour changed",
         "Pass on your contract's bounds for reviewers and its blocking class",
-        "Use leaf workers unless a bounded subproblem benefits from another level allowed by the contract",
         "Settle disputed findings with evidence",
         "An unresolved blocking finding, a failed check",
         "Advice left open fails nothing",
@@ -857,8 +857,8 @@ fn adaptive_prices_what_it_delegates_and_records_what_ships() {
     );
     assert!(!build.contains("edit nothing until all are back"));
     assert!(
-        !build.contains("Each worker is a leaf"),
-        "another level may pay"
+        !build.to_lowercase().contains("worker"),
+        "the lead builds alone"
     );
     assert!(
         !build.contains("at most two"),

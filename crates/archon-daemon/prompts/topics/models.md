@@ -26,7 +26,9 @@ provider: pin its model only when the operator asks for it.
   (`get_item` shows it), never the lead's own model by default. Name
   `<stage>.workers` choices only when the parts need another tier or effort;
   a cheaper tier than the lead is the usual choice. An empty list
-  (`"build.workers": []`) forbids that lead any worker, enforced at
-  delegation: set it when a brief says no sub-agents.
+  (`"integrate.workers": []`) forbids that lead any worker, enforced at
+  delegation: set it when a brief says no sub-agents. An `adaptive` lead
+  builds alone and delegates only its reviewers: Archon ignores any
+  `build.workers` there.
 - `model_evidence` groups attempts by stage, tier and effort as well as by
   model; prefer what it shows over these rules of thumb.

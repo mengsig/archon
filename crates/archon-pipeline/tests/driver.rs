@@ -1798,11 +1798,16 @@ fn adaptive_keeps_one_build_lead_and_archond_ships_its_reviewed_change() {
     // Archon adds the rules for children where it decides who delegates.
     assert!(
         lead.prompt
-            .contains("Delegation section of your stage contract")
+            .contains("its Delegation section says how they are created")
     );
     assert!(
         lead.prompt
-            .contains("never to touch the operator's checkout at `")
+            .contains("Do not touch the operator's checkout at `")
+    );
+    assert_eq!(
+        lead.workers,
+        Some(archon_core::delegation::WorkerPolicy::alone()),
+        "the lead builds alone; its reviewers are its only children"
     );
     assert!(lead.instructions.contains("## Review on record"));
     assert!(

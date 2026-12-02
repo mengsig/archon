@@ -11,10 +11,11 @@
 //! for a passed review, and for the request outranking the stage's process with
 //! every child sent it, and for the hang guard that replaced the stage deadline
 //! (its contract section, and the shipped pipelines' `timeout_minutes` left to
-//! their default). These changes apply with and without effort sizing.
-//! One input differs since: dispatch holds an item while the catalog lists no
-//! model, so the harness lists some, and the contracts' worker line reads as
-//! 1.6.3 worded it for such a catalog ("places none of", not "is empty").
+//! their default), and for the adaptive lead that builds alone (its catalog
+//! text and its reviewer-only Delegation section, with no worker line). These
+//! changes apply with and without effort sizing. One input differs since:
+//! dispatch holds an item while the catalog lists no model, so the harness
+//! lists some.
 use std::path::{Path, PathBuf};
 
 use crate::common::{self, Harness, MODEL, REVIEW_MODEL, choice};

@@ -952,14 +952,22 @@ impl Target<'_> {
             Ok(policy) => policy.describe(),
             Err(error) => format!("none: the repository's model policy cannot be read ({error})"),
         };
-        let depth = self.config.limits.max_delegation_depth;
-        let rules = contract::delegation_rules(
-            plan.workspace,
-            &models,
-            depth,
-            Some(self.experiments),
-            effort.sized(),
-        );
+        let experiments = Some(self.experiments);
+        let rules = match workers.is_some_and(|narrowed| narrowed.policy.workers.is_empty()) {
+            true => contract::reviewer_delegation_rules(
+                plan.workspace,
+                &models,
+                experiments,
+                effort.sized(),
+            ),
+            false => contract::delegation_rules(
+                plan.workspace,
+                &models,
+                self.config.limits.max_delegation_depth,
+                experiments,
+                effort.sized(),
+            ),
+        };
         let workers = workers.map(contract::worker_rule).unwrap_or_default();
         format!("{contract}{rules}{workers}")
     }

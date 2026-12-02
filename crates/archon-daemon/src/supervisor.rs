@@ -2383,13 +2383,13 @@ mod tests {
             "For a change, the cheapest that fits",
             "`direct`: one author can make and check it, whatever its size. One agent, then the \
              daemon ships.",
-            "`adaptive`: one lead that keeps its context through real fixes, or integrates parts \
-             that split.",
+            "`adaptive`: one lead builds the whole change and keeps its context through real \
+             fixes; it splits nothing.",
             "Send work that names concurrency, locking, security or a migration here, never to \
              `direct`.",
             "Never bundle unrelated changes into it.",
             "`swarm`: 3 or more independent parts in disjoint files, built at once by cheap \
-             workers.",
+             workers; only it splits a change.",
             "only where they clearly fit",
         ];
         let at: Vec<usize> = choice.iter().map(|s| prompt.find(s).unwrap()).collect();

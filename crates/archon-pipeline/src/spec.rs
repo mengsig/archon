@@ -67,6 +67,10 @@ pub struct PipelineHeader {
     /// item's plan names no `<stage>.workers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<crate::workers::WorkersDefault>,
+    /// Set when every delegating lead builds the whole change itself: its
+    /// only children are the reviewers it owes, whatever `<stage>.workers` names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alone: bool,
 }
 
 fn default_true() -> bool {

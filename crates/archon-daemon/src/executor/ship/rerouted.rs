@@ -1,11 +1,11 @@
 //! An `onto` item whose pull request left GitHub's open state before its
-//! change shipped. Merged at the head the item was queued onto, the change
-//! still counts: it is merged over the base that pull request merged into, as
-//! GitHub names it now, and delivered in a pull request of its own from the
-//! run branch. Closed unmerged, merged at another head, or landed in a way no
-//! tree or patch proves, the delivery stops with a blocker. Nothing is forced,
-//! the merged pull request's branch is never pushed to, and the run branch
-//! keeps every commit.
+//! change shipped. Merged at the head and into the base the item was queued
+//! onto, the change still counts: it is merged over that base and delivered in
+//! a pull request of its own from the run branch. Closed unmerged, merged at
+//! another head or into another base, or landed in a way no tree or patch
+//! proves, the delivery stops with a blocker. Nothing is forced, the merged
+//! pull request's branch is never pushed to, and the run branch keeps every
+//! commit.
 //!
 //! As in `super::remote`, an inner `Err(String)` is a refusal no retry
 //! changes; the outer error is a failure worth trying again.
@@ -23,7 +23,7 @@ use crate::context::DaemonContext;
 use crate::worktree::daemon_git::DaemonGit;
 use crate::worktree::landed;
 use crate::worktree::shadow::Shadow;
-use crate::worktree::stack::{self, Identity};
+use crate::worktree::stack::{self, Identity, Merge};
 
 /// Where `onto`'s pull request stands on GitHub now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +103,7 @@ pub(super) fn note(onto: &OntoPullRequest, base: &str) -> String {
 /// The commit to deliver for the `checked` head of `branch`, whose `onto` pull
 /// request merged into `base` at `head`: `checked` merged over `origin`'s
 /// `base`, where that holds the frozen head or a proven squash or rebase of
-/// it. A merge an earlier try pushed is built on once proven the same.
+/// it. A chain of merges earlier tries pushed is built on once proven the same.
 pub(super) async fn merged_over(
     ctx: &DaemonContext,
     repo: &Repo,
@@ -115,7 +115,12 @@ pub(super) async fn merged_over(
     if head != onto.head_sha {
         return Ok(Err(moved(onto, branch, (base, head))));
     }
+    if base != onto.base_ref {
+        return Ok(Err(retargeted(onto, branch, base)));
+    }
     let identity = RepoIdentity::merger(repo_identity::of(ctx, repo).await?.as_ref());
+    // The fast check passed on the checked tree only.
+    let gated = super::super::fast_check::trusted(repo)?.is_some();
     let (data_dir, path) = (ctx.paths.data_dir.clone(), repo.path.clone());
     let at = (branch.to_owned(), checked.to_owned());
     let (onto, base) = (onto.clone(), base.to_owned());
@@ -130,8 +135,15 @@ pub(super) async fn merged_over(
             repo: &path,
             onto: &onto,
             base: (&base, &base_head),
+            branch: &at.0,
+            identity: &identity,
         };
-        merging.over(&at.0, &at.1, &identity)
+        match merging.over(&at.1)? {
+            Ok(to) if gated && stack::tree_of(&path, &to)? != stack::tree_of(&path, &at.1)? => {
+                Ok(Err(unchecked(&onto, &at.0, &base)))
+            }
+            merged => Ok(merged),
+        }
     })
     .await
     .map_err(|e| ArchonError::io("the reroute merge task", std::io::Error::other(e)))?
@@ -153,117 +165,151 @@ fn foreign_origin(
     existing::bound_to(shadow, &url, onto, false)
 }
 
-/// One merge of a checked change over `origin`'s `base` (name and head),
-/// which `onto` merged into.
+/// How many merges earlier tries may have stacked on the checked commit.
+const MAX_PUSHED_MERGES: usize = 16;
+
+/// One merge of `branch`'s checked change over `origin`'s `base` (name and
+/// head), which `onto` merged into, as `identity`.
 struct Merging<'a> {
     shadow: &'a Shadow,
     repo: &'a Path,
     onto: &'a OntoPullRequest,
     base: (&'a str, &'a str),
+    branch: &'a str,
+    identity: &'a Identity,
 }
 
 impl Merging<'_> {
-    /// [`merged_over`], blocking. The merge commit is written but no branch
-    /// moves: its push moves `origin`'s run branch.
-    fn over(
-        &self,
-        branch: &str,
-        checked: &str,
-        identity: &Identity,
-    ) -> Result<Result<String, String>, ArchonError> {
+    /// [`merged_over`], blocking. Merge commits are written but no branch
+    /// moves: the push moves `origin`'s run branch.
+    fn over(&self, checked: &str) -> Result<Result<String, String>, ArchonError> {
         assert_eq!(
-            stack::sha(self.repo, branch)?,
+            stack::sha(self.repo, self.branch)?,
             checked,
             "the branch is at the checked commit"
         );
         let base_head = self.base.1;
-        let pushed = self.pushed_merge(branch, checked)?;
-        let start = pushed.as_deref().unwrap_or(checked);
-        // Either holding the other leaves nothing to merge.
-        if stack::contains(self.repo, start, base_head)?
-            || stack::contains(self.repo, base_head, start)?
-        {
-            return Ok(Ok(start.to_owned()));
+        let merged = match self.pushed_merge(checked)? {
+            // Proven the same as a fresh merge over a commit the base holds.
+            Some(pushed) => self.plain(&pushed, base_head)?,
+            None => self.fresh(checked, base_head)?,
+        };
+        if let Ok(to) = &merged {
+            assert!(
+                stack::contains(self.repo, checked, to)?,
+                "the merge keeps every commit"
+            );
         }
-        let tree = match pushed.is_some() {
-            // The pushed merge holds the base it merged, so they fork there.
-            true => Tree::from(stack::merge_tree(self.shadow, None, start, base_head)?),
-            false => self.first_tree(checked, base_head)?,
-        };
-        let tree = match tree {
-            Tree::Merged(tree) => tree,
-            Tree::Conflict(files) => return Ok(Err(self.conflict(branch, &files))),
-            Tree::Unproven => return Ok(Err(self.unproven())),
-        };
-        let message = format!(
-            "Merge `{}` into {branch}\n\n{} merged into `{}` before this change shipped.",
-            self.base.0,
-            self.onto.pr.url(),
-            self.base.0
-        );
-        let to = stack::commit_merge(self.shadow, &tree, (start, base_head), &message, identity)?;
-        assert!(
-            stack::contains(self.repo, checked, &to)?,
-            "the merge keeps every commit"
-        );
-        Ok(Ok(to))
+        Ok(merged)
     }
 
-    /// The tree of `checked` merged over `at`, a commit of the base: over
-    /// their merge base when `at` holds the frozen head, over the frozen head
-    /// when `at` holds a proven squash or rebase of it.
-    fn first_tree(&self, checked: &str, at: &str) -> Result<Tree, ArchonError> {
+    /// `checked` merged over `at`, a commit of the base, once `at` is proven
+    /// to hold the frozen head or its landing: over a squash or rebase as if
+    /// the change forked there, then over what `at` added since.
+    fn fresh(&self, checked: &str, at: &str) -> Result<Result<String, String>, ArchonError> {
         let dep = self.onto.head_sha.as_str();
         assert!(
             stack::contains(self.repo, dep, checked)?,
             "the change starts at the frozen head"
         );
         if stack::contains(self.repo, dep, at)? {
-            return Ok(Tree::from(stack::merge_tree(
-                self.shadow,
-                None,
-                checked,
-                at,
-            )?));
+            return self.plain(checked, at);
         }
-        if landed::find(self.shadow, self.repo, dep, at)?.is_none() {
-            return Ok(Tree::Unproven);
-        }
-        // What `at` changed since the frozen head, the head's own change aside.
-        Ok(Tree::from(stack::merge_tree(
-            self.shadow,
-            Some(dep),
-            checked,
-            at,
-        )?))
+        let Some(landing) = landed::find(self.shadow, self.repo, dep, at)? else {
+            return Ok(Err(self.unproven()));
+        };
+        assert!(
+            stack::contains(self.repo, landing.commit(), at)?,
+            "the landing is a commit of the base"
+        );
+        let over = (dep, &[][..], &landing);
+        let landed = match landed::merge(self.shadow, self.repo, self.branch, over, self.identity)?
+        {
+            Merge::Contained => checked.to_owned(),
+            Merge::Merged { to, .. } => to,
+            Merge::Conflict(files) => return Ok(Err(self.conflict(&files))),
+        };
+        self.plain(&landed, at)
     }
 
-    /// A merge of `checked` an earlier try pushed to `origin`'s `branch`, kept
-    /// only when it is exactly the merge [`Self::first_tree`] makes over a
-    /// commit the base holds. `None` when there is none such.
-    fn pushed_merge(&self, branch: &str, checked: &str) -> Result<Option<String>, ArchonError> {
+    /// `from` merged over `at` at their merge base, or `from` itself when
+    /// either holds the other.
+    fn plain(&self, from: &str, at: &str) -> Result<Result<String, String>, ArchonError> {
+        assert!(
+            stack::is_commit_id(from) && stack::is_commit_id(at),
+            "commit ids"
+        );
+        if stack::contains(self.repo, at, from)? || stack::contains(self.repo, from, at)? {
+            return Ok(Ok(from.to_owned()));
+        }
+        let tree = match stack::merge_tree(self.shadow, None, from, at)? {
+            Ok(tree) => tree,
+            Err(files) => return Ok(Err(self.conflict(&files))),
+        };
+        let (branch, base) = (self.branch, self.base.0);
+        let message = format!(
+            "Merge `{base}` into {branch}\n\n{} merged into `{base}` before this change shipped.",
+            self.onto.pr.url(),
+        );
+        let to = stack::commit_merge(self.shadow, &tree, (from, at), &message, self.identity)?;
+        assert_ne!(to, from, "a merge is a new commit");
+        Ok(Ok(to))
+    }
+
+    /// The merges of `checked` earlier tries pushed to `origin`'s branch,
+    /// kept only when their tip has exactly the tree [`Self::fresh`] makes
+    /// over the newest base commit they merged. `None` when there are none.
+    fn pushed_merge(&self, checked: &str) -> Result<Option<String>, ArchonError> {
         let Some(url) = stack::origin_url(self.repo)? else {
             return Ok(None);
         };
-        let Some(head) = stack::remote_head(self.shadow, &url, branch)? else {
+        let Some(head) = stack::remote_head(self.shadow, &url, self.branch)? else {
             return Ok(None);
         };
         if head == checked {
             return Ok(None);
         }
-        stack::fetch(self.shadow, self.repo, branch, &head)?;
-        let parents = parents_of(self.repo, &head)?;
-        let [first, second] = parents.as_slice() else {
+        stack::fetch(self.shadow, self.repo, self.branch, &head)?;
+        let Some(newest) = self.merged_base(&head, checked)? else {
             return Ok(None);
         };
-        if first != checked || !stack::contains(self.repo, second, self.base.1)? {
-            return Ok(None);
-        }
-        let same = match self.first_tree(checked, second)? {
-            Tree::Merged(tree) => tree == stack::tree_of(self.repo, &head)?,
-            Tree::Conflict(_) | Tree::Unproven => false,
+        let same = match self.fresh(checked, &newest)? {
+            Ok(fresh) => stack::tree_of(self.repo, &fresh)? == stack::tree_of(self.repo, &head)?,
+            Err(_) => false,
         };
         Ok(same.then_some(head))
+    }
+
+    /// The newest base commit a chain of merges from `checked` up to `tip`
+    /// merged: every link a two-parent merge, its first parent the link
+    /// below, its second a commit the tip's own second parent holds, which
+    /// the base holds. `None` for any other history.
+    fn merged_base(&self, tip: &str, checked: &str) -> Result<Option<String>, ArchonError> {
+        let mut seconds = Vec::new();
+        let mut at = tip.to_owned();
+        while at != checked {
+            if seconds.len() == MAX_PUSHED_MERGES {
+                return Ok(None);
+            }
+            let parents = parents_of(self.repo, &at)?;
+            let [first, second] = parents.as_slice() else {
+                return Ok(None);
+            };
+            seconds.push(second.clone());
+            at = first.clone();
+        }
+        let Some(newest) = seconds.first().cloned() else {
+            return Ok(None);
+        };
+        if !stack::contains(self.repo, &newest, self.base.1)? {
+            return Ok(None);
+        }
+        for second in &seconds {
+            if !stack::contains(self.repo, second, &newest)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(newest))
     }
 
     /// Why the change is not merged: the base holds neither the frozen head
@@ -273,17 +319,17 @@ impl Merging<'_> {
         format!(
             "BLOCKED: {} merged into `{base}` before this change shipped, but `{base}` holds \
              neither its head {} nor a squash or rebase of it Archon can prove, so the change was \
-             not merged over it and nothing was pushed. Merge `origin/{base}` into the item's \
-             branch by hand and retry the item, or queue the work again without `onto`",
+             not merged over it and nothing was pushed. Queue the work again without `onto` \
+             (a retry stops here again)",
             onto.pr.url(),
             onto.head_sha
         )
     }
 
     /// Why the change is not delivered: merging it over the base conflicts.
-    fn conflict(&self, branch: &str, files: &str) -> String {
+    fn conflict(&self, files: &str) -> String {
         assert!(!files.is_empty(), "a conflict names its files");
-        let base = self.base.0;
+        let (branch, base) = (self.branch, self.base.0);
         format!(
             "BLOCKED: {} merged into `{base}` before this change shipped, and merging `{branch}` \
              over `{base}` conflicts in:\n{files}\nNothing was pushed and the commits stay on \
@@ -291,24 +337,6 @@ impl Merging<'_> {
              the item; or queue the work again without `onto`",
             self.onto.pr.url()
         )
-    }
-}
-
-/// A merge's tree, or why there is none.
-enum Tree {
-    Merged(String),
-    /// The conflicting files, one per line.
-    Conflict(String),
-    /// The base holds no landing of the frozen head a tree or patch proves.
-    Unproven,
-}
-
-impl From<Result<String, String>> for Tree {
-    fn from(merged: Result<String, String>) -> Self {
-        match merged {
-            Ok(tree) => Self::Merged(tree),
-            Err(files) => Self::Conflict(files),
-        }
     }
 }
 
@@ -342,10 +370,36 @@ fn moved(onto: &OntoPullRequest, branch: &str, (base, head): (&str, &str)) -> St
     format!(
         "BLOCKED: {} merged into `{base}` at head {head}, not at {}, the head this change was \
          queued onto, so merging the change over what landed could bring back what that pull \
-         request dropped; nothing was pushed and the commits stay on `{branch}`. Merge \
-         `origin/{base}` into `{branch}` by hand and retry the item, or queue the work again \
-         without `onto`",
+         request dropped; nothing was pushed and the commits stay on `{branch}`. Queue the work \
+         again without `onto` (a retry stops here again)",
         onto.pr.url(),
         onto.head_sha,
+    )
+}
+
+/// Why the change is not delivered: merging it over `base` changed its tree,
+/// which the repository's fast check has not passed on.
+fn unchecked(onto: &OntoPullRequest, branch: &str, base: &str) -> String {
+    assert!(!base.is_empty(), "a merged pull request has a base");
+    format!(
+        "BLOCKED: {} merged into `{base}` before this change shipped, and merging `{branch}` \
+         over `{base}` changes its files beyond what the repository's fast check passed on, so \
+         nothing was pushed and the commits stay on `{branch}`. Queue the work again without \
+         `onto`: its run starts from `{base}` and is checked as it ships",
+        onto.pr.url(),
+    )
+}
+
+/// Why the change is not delivered: `onto`'s pull request merged into `base`,
+/// not into the branch it targeted when the change was queued.
+fn retargeted(onto: &OntoPullRequest, branch: &str, base: &str) -> String {
+    assert_ne!(base, onto.base_ref, "only a retargeted pull request");
+    format!(
+        "BLOCKED: {} merged into `{base}`, but it targeted `{}` when this change was queued \
+         onto it, and the item's refresh and merge follow that branch; nothing was pushed and \
+         the commits stay on `{branch}`. Queue the work again without `onto` (a retry stops \
+         here again)",
+        onto.pr.url(),
+        onto.base_ref,
     )
 }

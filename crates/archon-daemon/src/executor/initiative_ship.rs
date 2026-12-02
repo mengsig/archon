@@ -356,8 +356,12 @@ async fn member_prs(
             item: member.id.clone(),
             repo: store.repo(&crate::resolve::repo_ref(repo))?,
             branch: run.branch,
+            // A member whose onto pull request merged owns the one it delivered.
+            onto: member
+                .onto
+                .as_deref()
+                .is_some_and(|onto| onto.pr.url() == url),
             url,
-            onto: member.onto.is_some(),
         });
     }
     assert!(prs.len() <= detail.members.len());

@@ -8,6 +8,7 @@
 //! the pull request GitHub lists. An auto-merge it owes is recorded first.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -109,7 +110,10 @@ pub(in crate::executor) async fn deliver(
     };
     let gate = claimed.gate.take();
     let delivered = match claimed.recorded.clone() {
-        Some(outcome) => Ok(Carried::Done(outcome, None)),
+        // A crash may have come between persisting a reroute and adopting it.
+        Some(outcome) => adopt_reroute(ctx, &claimed, &outcome)
+            .await
+            .map(|()| Carried::Done(outcome, None)),
         None => fresh(ctx, &claimed, gate).await,
     };
     let Claimed { plan, run, .. } = claimed;
@@ -254,19 +258,72 @@ async fn fresh(
         }
     }
     persist(&mut store, run, plan, &outcome, observed.as_deref())?;
-    if let (
+    store.kv_delete(&retry_key(&run.id))?;
+    drop(store);
+    adopt_reroute(ctx, claimed, &outcome).await?;
+    Ok(Carried::Done(outcome, None))
+}
+
+/// Settle a persisted delivery of an `onto` item in a pull request of its
+/// own: its run branch moves to the delivered merge and the item drops
+/// `onto`. Repeating it changes nothing; any other outcome needs nothing.
+async fn adopt_reroute(
+    ctx: &DaemonContext,
+    claimed: &Claimed,
+    outcome: &ShipOutcome,
+) -> Result<(), ArchonError> {
+    let (
         Some(onto),
         ShipOutcome::Shipped {
             updated: false,
-            pr_url: Some(_),
+            pr_url: Some(url),
+            commit,
             ..
         },
-    ) = (claimed.onto.as_deref(), &outcome)
-    {
-        forget_onto(&mut store, &run.item, onto)?;
+    ) = (claimed.onto.as_deref(), outcome)
+    else {
+        return Ok(());
+    };
+    assert_ne!(*url, onto.pr.url(), "a pull request of its own");
+    let repo = claimed.repo.as_ref().ok_or_else(|| {
+        ArchonError::Corrupt(format!(
+            "run {} delivered {url} but its repository is no longer registered",
+            claimed.run.id
+        ))
+    })?;
+    let (data_dir, path) = (ctx.paths.data_dir.clone(), repo.path.clone());
+    let worktrees = ctx.paths.worktrees.clone();
+    let (branch, commit) = (claimed.run.branch.clone(), commit.clone());
+    tokio::task::spawn_blocking(move || {
+        advance_to_delivered(&data_dir, &path, &worktrees, (&branch, &commit))
+    })
+    .await
+    .map_err(|e| ArchonError::io("the run branch update", std::io::Error::other(e)))??;
+    let mut store = ctx.store.lock().await;
+    forget_onto(&mut store, &claimed.run.item, onto)
+}
+
+/// Move the local run `branch`, and its worktree under `worktrees`, to the
+/// delivered `commit`, which holds it; nothing when it is there already.
+fn advance_to_delivered(
+    data_dir: &Path,
+    repo: &Path,
+    worktrees: &Path,
+    (branch, commit): (&str, &str),
+) -> Result<(), ArchonError> {
+    use crate::worktree::stack;
+    assert!(stack::is_commit_id(commit), "a delivered commit");
+    let local = stack::sha(repo, branch)?;
+    if local == commit {
+        return Ok(());
     }
-    store.kv_delete(&retry_key(&run.id))?;
-    Ok(Carried::Done(outcome, None))
+    if !stack::contains(repo, &local, commit)? {
+        return Err(ArchonError::Protocol(format!(
+            "`{branch}` is at {local}, which the delivered {commit} does not hold"
+        )));
+    }
+    let shadow = crate::worktree::shadow::Shadow::of(data_dir, repo)?;
+    stack::advance(&shadow, repo, worktrees, branch, &local, commit)
 }
 
 /// Drop `onto` from `item`, which delivered a pull request of its own after
@@ -278,11 +335,10 @@ fn forget_onto(
 ) -> Result<(), ArchonError> {
     assert!(!onto.review_only, "a review item delivers nothing");
     let mut now = store.item(item)?;
-    assert_eq!(
-        now.onto.as_deref(),
-        Some(onto),
-        "the onto it was delivered for"
-    );
+    let Some(current) = now.onto.as_deref() else {
+        return Ok(());
+    };
+    assert_eq!(current, onto, "the onto it was delivered for");
     tracing::info!(%item, merged = %onto.pr.url(), "rerouted; the item no longer delivers onto it");
     now.onto = None;
     now.updated_at = archon_core::now();
@@ -552,13 +608,38 @@ async fn into_existing(
             };
             (outcome, Some(Box::new(pr)))
         }
-        Err(error) => (ShipOutcome::Failed { error }, None),
+        Err(error) => {
+            merged_meanwhile(ctx, repo, onto, &error).await?;
+            (ShipOutcome::Failed { error }, None)
+        }
     };
     assert!(
         !matches!(&outcome, ShipOutcome::Shipped { pr_url: Some(url), .. } if *url != onto.pr.url()),
         "only the frozen pull request is updated"
     );
     Ok(Carried::Done(outcome, observed))
+}
+
+/// `Err` to try again when `onto`'s pull request merged while `refusal`
+/// stopped the push into it, as its deleted branch does: the retry reroutes.
+async fn merged_meanwhile(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    onto: &OntoPullRequest,
+    refusal: &str,
+) -> Result<(), ArchonError> {
+    assert!(!refusal.is_empty(), "a refusal says why");
+    if onto.review_only || onto.is_fork() {
+        return Ok(());
+    }
+    match rerouted::destination(ctx, repo, onto).await? {
+        Ok(Destination::Merged { .. }) => Err(ArchonError::Unavailable(format!(
+            "{} merged while this change was pushed into it ({refusal}); trying again \
+             delivers the change in a pull request of its own",
+            onto.pr.url()
+        ))),
+        Ok(Destination::Open | Destination::Closed) | Err(_) => Ok(()),
+    }
 }
 
 /// What a pull request is labelled by: the risk level `claimed`'s plan

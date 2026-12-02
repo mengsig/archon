@@ -250,7 +250,8 @@ pub(super) async fn level_of(
 }
 
 /// Fails, for another try, unless GitHub shows the pull request at `url`
-/// labelled `level` or higher with Archon's risk section naming `merged`.
+/// labelled `level` or higher, with Archon's risk section at `level` saying
+/// the change was meant for `merged`.
 pub(super) async fn shows(
     binary: &Path,
     repo: &Repo,
@@ -262,7 +263,11 @@ pub(super) async fn shows(
         ArchonError::Unavailable(format!("{url} could not be read after labelling: {why}"))
     })?;
     let labelled = highest_label(&shown.labels).is_some_and(|shown| shown >= level);
-    let noted = shown.body.contains("<!-- archon-risk -->") && shown.body.contains(merged);
+    let heading = format!("## Risk: {level}");
+    let meant = format!("The change was meant for {merged},");
+    let noted = archon_pipeline::layout::risk_section(&shown.body).is_some_and(|section| {
+        section.lines().any(|line| line.trim() == heading) && section.contains(&meant)
+    });
     if labelled && noted {
         return Ok(());
     }

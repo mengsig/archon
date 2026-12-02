@@ -408,6 +408,17 @@ pub(crate) fn push(
     push_with(shadow, url, (branch, commit), (None, false), token)
 }
 
+/// [`push`] that goes where [`pinned_url`] says, as a push checked against
+/// that URL must: a push-only `pushInsteadOf` sends it nowhere else.
+pub(crate) fn push_pinned(
+    shadow: &Shadow,
+    url: &str,
+    (branch, commit): (&str, &str),
+    token: Option<&Token>,
+) -> Result<Ran, ArchonError> {
+    push_with(shadow, url, (branch, commit), (None, true), token)
+}
+
 /// Where the screenshots a delivery shows are pushed, one ref per upload.
 pub(crate) const EVIDENCE_REFS: &str = "refs/archon/evidence/";
 

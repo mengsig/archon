@@ -3555,22 +3555,32 @@ table and delivers it off every lock:
    unmerged, delivery stops with a `BLOCKED:` error and pushes nothing.
    Merged, nothing is pushed to its head branch: the checked commit is
    delivered as a pull request of its own from the run branch into the
-   base GitHub names for the merged one now, as in steps 3 and 4, and only
-   when `origin` is the repository holding it. It must have merged at the
-   frozen head, and the base (fetched from `origin`) must hold that head
-   or a squash or rebase of it a tree or patch proves (§8.8); anything
-   else is a `BLOCKED:` error. The checked commit is merged (never
-   rebased) over the base's current head, over their merge base or, for a
-   squash or rebase, over the frozen head, so a conflict with anything the
-   base gained since is a `BLOCKED:` error too. The merge is not checked
-   again, as a refresh's merge done in place is not; the pull request says
-   so. A merge an earlier try pushed is built on only when it is exactly
-   that merge over a commit the base holds. The body is the usual one,
-   led by a line naming the merged pull request; the risk section names
-   it too, and the level never goes below its label. Delivery fails for
-   another try until GitHub shows that label and section. Once shipped,
-   the item's `onto` is dropped: it is an ordinary item with its own pull
-   request for refresh, merge, dependents and initiatives.
+   merged one's base, as in steps 3 and 4, pushed only where git sends it
+   for `origin` (`pushInsteadOf` included) and only when that is the
+   repository holding it. A push refused because the pull request merged
+   meanwhile is tried again, and the retry takes this path. It must have
+   merged at the frozen head and into the base it targeted when queued,
+   and the base (fetched from `origin`) must hold that head or a squash or
+   rebase of it a tree or patch proves (§8.8); anything else is a
+   `BLOCKED:` error, decided before any shortcut. The checked commit is
+   merged (never rebased): over the base's current head at their merge
+   base when it holds the frozen head; over a squash or rebase as a
+   refresh merges a child over its parent's landing (§8.8), then over what
+   the base gained since. A conflict is a `BLOCKED:` error. When the
+   repository has a trusted fast check and the merge changes the checked
+   tree, delivery stops with a `BLOCKED:` error too, since that check
+   passed on the checked tree only; with none, the merge is not checked
+   again, as a refresh's merge done in place is not, and the pull request
+   says so. Merges earlier tries pushed are built on only when each is a
+   merge of a base commit and the newest has exactly the tree that merge
+   would have. The body is the usual one, led by a line naming the merged
+   pull request; the risk section names it too, and the level never goes
+   below its label. Delivery fails for another try until GitHub shows that
+   label, and that level and sentence inside Archon's risk section. Once
+   the outcome is persisted, the run branch moves to the delivered merge
+   and the item's `onto` is dropped (again on a replay, should a crash
+   come between): it is an ordinary item with its own pull request for
+   refresh, merge, dependents and initiatives.
 5. **Persist, then finish.** The `ShipOutcome` is written to `kv`
    `ship:<run>`, a pull request's URL to the record stage run's
    `structured.pr_url` and its identity (host, repository, number) to

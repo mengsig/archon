@@ -80,6 +80,19 @@ pub fn compose(body: &str, top: &[&str], bottom: &[&str]) -> String {
     composed
 }
 
+/// The text of the first risk section Archon wrote in `body`, markers
+/// included; `None` when it holds none.
+pub fn risk_section(body: &str) -> Option<&str> {
+    let (from, to) = owned_span(body, RISK_START, RISK_END)?;
+    assert!(from < to && to <= body.len(), "a span of the body");
+    let section = &body[from..to];
+    assert!(
+        section.contains(RISK_START),
+        "it opens with the start marker"
+    );
+    Some(section)
+}
+
 /// `body` without any section Archon wrote, the rest as it was.
 fn without_owned(body: &str) -> String {
     let mut rest = body.to_owned();

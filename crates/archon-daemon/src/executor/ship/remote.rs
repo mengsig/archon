@@ -86,7 +86,11 @@ fn push_now(
     {
         return Ok(Err(refusal));
     }
-    let pushed = stack::push(&shadow, &url, branch, commit, token.as_ref())?;
+    let pushed = match bound {
+        // Where `bound_to` checked it goes.
+        Some(_) => stack::push_pinned(&shadow, &url, (branch, commit), token.as_ref())?,
+        None => stack::push(&shadow, &url, branch, commit, token.as_ref())?,
+    };
     if pushed.status.success() {
         return Ok(Ok(()));
     }

@@ -2724,6 +2724,62 @@ fn assign_tasks(sim: &mut Sim, tasks: &[&str]) {
     );
 }
 
+/// A swarm worker gets its own task, owned paths and interfaces, the peer
+/// guidance, and the item's whole request as reference; never a peer's task.
+#[test]
+fn a_swarm_worker_gets_its_task_and_the_whole_request() {
+    let mut sim = swarm_sim();
+    let task = |id: &str, path: &str, provides: serde_json::Value, consumes: &[&str]| {
+        serde_json::json!({"id": id, "objective": format!("Build the {id} part."),
+            "paths": [path], "provides": provides, "consumes": consumes,
+            "acceptance": [format!("cargo test -p {id}")]})
+    };
+    let serve = serde_json::json!([{"name": "serve", "signature": "pub fn serve() -> Port"}]);
+    let plan = serde_json::json!({"version": 1, "summary": "api serves, ui calls.",
+        "checks": ["cargo check"],
+        "tasks": [task("api", "crates/api", serve, &[]),
+                  task("ui", "crates/ui", serde_json::json!([]), &["serve"])]});
+    let plan = archon_pipeline::swarm::parse(&plan.to_string(), |_| Ok(false)).expect("valid");
+    let spec =
+        archon_pipeline::reshape::apply(&sim.spec, &plan.assignment("build")).expect("assignable");
+    let models = sim.plan.clone();
+    assert!(sim.reshape(spec, models).is_empty(), "the planner is live");
+    let build = sim.settle("plan", 0, Agent::Done("api, ui"));
+    assert_eq!(spawned(&build), slots(&[("build", 1, 0), ("build", 1, 1)]));
+    let request = "## The whole request, for context\n\n";
+    for (worker, (own, other)) in spawn_plans(&build)
+        .iter()
+        .zip([("api", "ui"), ("ui", "api")])
+    {
+        let prompt = &worker.prompt;
+        let expected = [
+            format!("You build task `{own}`"),
+            format!("Build the {own} part."),
+            "### Paths you own\n\nChange files only here".to_owned(),
+            format!("- `crates/{own}`"),
+            "pub fn serve() -> Port".to_owned(),
+            "team roster".to_owned(),
+            "tell that peer once, then carry\n   on without waiting".to_owned(),
+            format!("{request}This is the item's request verbatim."),
+            "The widget breaks on empty input.".to_owned(),
+        ];
+        for text in expected {
+            assert!(prompt.contains(&text), "{own} lacks {text:?}:\n{prompt}");
+        }
+        assert_eq!(prompt.matches(request).count(), 1, "{prompt}");
+        assert!(
+            !prompt.contains(&format!("Build the {other} part.")),
+            "{prompt}"
+        );
+        let roster = "Archon sends you one roster message";
+        assert!(
+            worker.instructions.contains(roster),
+            "{}",
+            worker.instructions
+        );
+    }
+}
+
 #[test]
 fn a_swarm_plan_that_assigns_no_roles_fails_the_run_at_the_team() {
     let mut sim = swarm_sim();

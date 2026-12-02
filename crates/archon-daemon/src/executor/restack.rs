@@ -236,7 +236,8 @@ async fn merged_head(
 async fn unlanded_in(
     ctx: &DaemonContext,
     repo: &Repo,
-    ((base, release), parents): ((Option<&str>, Option<&str>), &[(String, String)]),
+    (base, release): (Option<&str>, Option<&str>),
+    parents: &[(String, String)],
     head: &str,
 ) -> Result<Option<String>, ArchonError> {
     assert_eq!(repo.ship, ShipMode::Local, "only a local fork");
@@ -317,7 +318,7 @@ async fn refuse_unlanded(
         .collect();
     for (id, pr) in merged {
         let head = merged_head(ctx, repo, pr).await?;
-        let Some(start) = unlanded_in(ctx, repo, (base, &forks), &head).await? else {
+        let Some(start) = unlanded_in(ctx, repo, base, &forks, &head).await? else {
             continue;
         };
         return Err(ArchonError::Invalid(format!(

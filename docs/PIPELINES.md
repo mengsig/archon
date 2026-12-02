@@ -1030,7 +1030,8 @@ attempt reported. It is a digest of at most 1,200 characters per stage and
 4,000 in all, nearest stages first when that runs out. A stage your prompt
 already shows through `{{previous.<id>.summary}}` is not repeated there.
 A team stage with `roles_from` gets none: its workers see their own task
-only, so the plan's and their peers' reports stay out, and so does a
+and the item's request, never another task, so the plan's and their peers'
+reports stay out, and so does a
 proposal's direction, which the planner carries into the tasks. Workers
 that are sent back see the integrator's retry feedback. A failure without
 structured slots supplies feedback through the legacy `REDISPATCH:` header.
@@ -1418,7 +1419,7 @@ back to the built-in.
 | --- | --- | --- |
 | `direct` | implement | balanced tier; review level `none` unless the item asks. The pipeline an item runs when it names none. One agent implements, runs the affected tests, commits and returns the ship record. The cheapest path for a change one author can make and check, whatever its size; the agent escalates risky work. |
 | `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead builds the whole change in one context, with no workers, and has it reviewed by as many independent reviewers as the item's review level asks for. |
-| `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (strong, holds the review, back to build ×2) | review level `standard` unless the item asks. For a change that splits into 3 or more independent parts with disjoint files. |
+| `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (strong, holds the review, back to build ×2) | review level `standard` unless the item asks. Only for a large request that splits into 3 or more independent parts with disjoint files. |
 | `refactor` | baseline/characterize → refactor → verify (`all_pass`, back to refactor ×3) → review (1, `all_pass`, back to refactor ×2) | balanced tier, independent reviewer. Structure-only changes; use `direct` for behaviour changes. |
 | `performance` | measure → optimize → verify (`all_pass`, back to optimize ×3) → review (1, `all_pass`, back to optimize ×2) | strong tier, independent reviewer. For a specific slow path with a measurable goal, not speculative micro-optimization; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (2 exploratory testers) → report (HTML) | balanced tier, independent testers |
@@ -1559,8 +1560,10 @@ requested report revision returns to `build`.
 
 ### `swarm`
 
-Use `swarm` for a change that splits into three or more parts that can be
-built at the same time, each in files no other part touches. A strong
+Use `swarm` only for a large request that splits into three or more
+independent parts (such as a frontend, a backend and the API between
+them) that can be built at the same time, each in files no other part
+touches; never for a small or ordinary one. A strong
 planner settles the design and writes precise tasks; cheap workers build
 them in parallel; a strong lead integrates, has the change reviewed and
 hands it in for shipping. For a change one author can make, or whose parts
@@ -1577,10 +1580,15 @@ are coupled, `direct` or `adaptive` costs less.
 2. `build` (team, `roles_from = "plan"`, tier `fast`) runs one worker per
    task, each in its own worktree and branch forked from the run branch. A worker's prompt holds its own task, the paths it owns, the
    interfaces it provides and consumes, every interface of the plan and
-   its acceptance commands, never the brief or another task's objective.
+   its acceptance commands, never another task's objective. Just before
+   that role section comes the item's whole request, marked as reference:
+   the worker builds only its task and follows a rule of the request that
+   touches its part.
    Archon sends each worker the team roster so that peers can settle an
-   interface question with Aether's `send_message`; an Aether without
-   messaging leaves workers to work alone from the plan. Archon merges
+   interface question with Aether's `send_message`, and a worker that sees
+   a requirement of the request a peer's part must meet tells that peer
+   once, without waiting; an Aether without messaging leaves workers to
+   work alone from the plan. Archon merges
    the workers' branches in plan order.
 3. `integrate` (work, tier `strong`) runs every task's acceptance
    commands, the plan's checks and the repository's fast checks on the
@@ -1622,8 +1630,8 @@ archon queue add --title 'Add the export command' --pipeline swarm \
 
 In chat, say it in words: "Queue this as a swarm: split it into
 independent parts, have cheap workers build them in parallel, and
-integrate and review it." The orchestrator picks `swarm` when a change
-splits into three or more independent parts in disjoint files, and
+integrate and review it." The orchestrator picks `swarm` when a large
+change splits into three or more independent parts in disjoint files, and
 `direct` or `adaptive` otherwise. Watch the run with `archon queue show <id>`:
 `plan` first, then one `build` worker per task, then `integrate`.
 

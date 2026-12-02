@@ -555,10 +555,9 @@ fn every_builtin_validates_and_keeps_its_promises() {
         for stage in stages {
             let text = &spec.prompts[&stage.prompt];
             let names = template::placeholders(text).expect("parses");
-            // A swarm worker gets its task and the shared interfaces only.
-            assert_eq!(
+            // Every stage, a swarm worker's included, gets the request.
+            assert!(
                 names.iter().any(|n| n == "task.brief"),
-                stage.roles_from.is_none(),
                 "{}/{}: brief",
                 builtin.name,
                 stage.id

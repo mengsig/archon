@@ -1,6 +1,6 @@
 [pipeline]
 name = "swarm"
-description = "A strong planner splits the change into 2 to 8 tasks, cheap workers build them in parallel, one lead integrates, has it reviewed and Archon ships it"
+description = "For a large request whose parts are independent (such as a frontend and a backend): a strong planner splits it into 2 to 8 tasks, cheap workers build them in parallel, one lead integrates, has it reviewed and Archon ships it"
 version = 1
 workspace = "worktree"
 requires_repo = true
@@ -23,7 +23,7 @@ effort = "medium"
 [nudges]
 tier = "balanced"
 independent_reviewers = true
-notes = "For a change that splits into 3 or more independent parts with disjoint files and interfaces a planner can state exactly: a strong planner writes the plan, one cheap worker per task builds it in parallel, and a strong lead integrates, re-dispatches failed tasks at most twice and owes the item's review. A change one author can make, or parts too coupled to split, belongs in direct or adaptive."
+notes = "Only for a large request that splits into 3 or more independent parts (such as a frontend, a backend and their API) with disjoint files and interfaces a planner can state exactly: a strong planner writes the plan, one cheap worker per task builds it in parallel with the whole request as reference and may message its peers, and a strong lead integrates, re-dispatches failed tasks at most twice and owes the item's review. Never for a small or ordinary request: a change one author can make, or parts too coupled to split, belongs in direct or adaptive."
 
 [[stage]]
 id = "plan"

@@ -46,20 +46,26 @@
   left, and a second one fails the run.
 - A lead that ended early and cannot be resumed, because it is gone or because
   the catalog now refuses its model, has its whole tree stopped before the
-  record repair starts. Before, reviewers it delegated kept running beside the
-  fresh lead, and a resume onto a refused model was not handled.
+  record repair starts, the lead too when it delegated nothing. Before,
+  reviewers it delegated kept running beside the fresh lead, and a resume onto
+  a refused model was not handled. If its result said `"unfinished": true`, the
+  repair is told to finish the work.
 - A reviewer's blocking fail read before a lead's early end still stands after
   the warm resume. Before, the resumed lead could ship on its other reviewers'
   passes by leaving that reviewer out of its record.
-- When only earlier leads' reviews stand for a change, a record naming a
-  reviewer none of them delegated is refused, and the refusal gives the review
-  to record. A cold repair lead that claims no review is told the carried
-  reviewers' IDs instead of being asked for a new review. Earlier attempts of a
+- When only earlier leads' reviews stand for a change, a record that names a
+  reviewer none of them delegated, names no reviewer, or names one twice is
+  refused, and the refusal gives the review to record. A cold repair lead that
+  claims no review is told the carried reviewers' IDs instead of being asked
+  for a new review. Earlier attempts of a
   stage are ordered by attempt, then start time, then creation, so a tie in
   start time no longer drops or reorders them.
 - A long-lived lead that ends a turn with its task open and nothing it
   delegated still running is reminded once, then stopped with a reason. Before,
-  it stayed parked until the stall watchdog or its deadline caught it.
+  it stayed parked until the stall watchdog or its deadline caught it. Archon
+  acts only while Aether still shows the lead waiting on its inbox alone,
+  reminds a lead that parked before its spawn was recorded, and retries a stop
+  whose cancel failed.
 
 ## 1.7.0
 

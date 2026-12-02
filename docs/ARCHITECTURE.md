@@ -2101,8 +2101,10 @@ counts as a round, and still stands against a record that leaves its reviewer
 out. The slot gets this once: a second early end, or one the lead cannot be
 told of (`Issued::NotResumed`, also when the catalog now refuses the lead's
 model), settles as sent and takes the record repair with a fresh agent. An
-unresumed lead's whole tree is stopped first (`descendants::owe`), and the
-repair waits for that stop. Any other end of such a lead ends its agent with
+unresumed lead's whole tree is stopped first (`descendants::owe_unresumed`),
+the lead too when it delegated nothing, and the repair waits for that stop. An
+early end whose result said `"unfinished": true` stays unfinished, so its repair
+is told to finish the work. Any other end of such a lead ends its agent with
 its attempt.
 
 A result that says `"unfinished": true` never passes a gate or ships, whatever
@@ -2112,10 +2114,14 @@ the run.
 
 A long-lived lead that ends a turn with its task open, nothing it delegated
 still running and no question or gate holding it, waits on an inbox nobody
-writes to. On Aether's `agent.waiting` for the inbox alone, Archon reminds it
-once (`prose_turn`); the next such wait stops the stage. It fails with an error
-that starts "The lead ended its turn without its stage result", and the gate
-decides the retry.
+writes to. On Aether's `agent.waiting` for the inbox alone, Archon reads the
+lead again (`waits_on_inbox`) and, only while Aether still shows it waiting on
+its inbox alone, reminds it once (`prose_turn`); the next such wait stops the
+stage. A lead that parked before its spawn was bound to its stage is reminded
+once bound, at the event log's head. The stop is marked before its cancel, so
+the sweep retries a cancel that failed. The stage fails with an error that
+starts "The lead ended its turn without its stage result", and the gate decides
+the retry.
 
 ## 7. Scheduling, caps and budgets
 

@@ -343,6 +343,38 @@ fn a_cycle_through_a_stack_and_an_edited_dependency_goes_whole() {
     );
 }
 
+/// A fresh retry's new branch records its own fork beside the old one, whose
+/// record stays readable by branch until the item is pruned.
+#[test]
+fn each_branch_s_fork_stays_until_its_item_is_pruned() {
+    let (mut store, repo, _) = seeded(0);
+    let a = store.insert_item(&item(Some(&repo), "A"), None).unwrap();
+    let old = StackFork {
+        branch: "archon/a".into(),
+        review: None,
+    };
+    let fresh = StackFork {
+        branch: "archon/a-fresh1".into(),
+        review: None,
+    };
+    store.record_stack_fork(&a.id, &old, &[]).unwrap();
+    store.record_stack_fork(&a.id, &fresh, &[]).unwrap();
+    assert_eq!(store.stack_fork(&a.id).unwrap().as_ref(), Some(&fresh));
+    let kept = store.branch_stack_fork(&a.id, "archon/a").unwrap();
+    assert_eq!(kept, Some(old), "the old branch's own fork");
+    let never = store.branch_stack_fork(&a.id, "archon/a-fresh2").unwrap();
+    assert_eq!(never, None, "no run started on it");
+    let cancelled = QueueState::Cancelled { reason: None };
+    store.transition_item(&a.id, cancelled, t(20)).unwrap();
+
+    let pruned = store.prune_history(cutoff(), 1, |_, _| false).unwrap();
+    assert_eq!(pruned.items, 1);
+    for branch in ["archon/a", "archon/a-fresh1"] {
+        let left = store.branch_stack_fork(&a.id, branch).unwrap();
+        assert_eq!(left, None, "{branch}'s fork goes with its item");
+    }
+}
+
 #[test]
 fn an_item_gc_still_needs_stays_until_gc_is_done_with_it() {
     let mut store = store();

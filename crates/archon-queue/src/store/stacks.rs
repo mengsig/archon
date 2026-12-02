@@ -110,6 +110,27 @@ impl Store {
         Ok(Some(fork))
     }
 
+    /// The fork recorded when a run first started on `item`'s `branch`, kept
+    /// after a fresh retry's new branch records its own; `None` before.
+    pub fn branch_stack_fork(
+        &self,
+        item: &QueueItemId,
+        branch: &str,
+    ) -> Result<Option<StackFork>, ArchonError> {
+        assert!(!branch.is_empty(), "a branch has a name");
+        let fork = match self.kv_get(&branch_fork_key(item, branch))? {
+            Some(raw) => Some(from_json::<StackFork>(&raw, "stack fork")?),
+            None => self.stack_fork(item)?.filter(|fork| fork.branch == branch),
+        };
+        if fork.as_ref().is_some_and(|fork| fork.branch != branch) {
+            return Err(ArchonError::Corrupt(format!(
+                "kv {}: another branch's fork",
+                branch_fork_key(item, branch)
+            )));
+        }
+        Ok(fork)
+    }
+
     /// Record `fork` with the parents `item`'s branch stacks on, none included:
     /// both replace an earlier branch's. A starting run records its own with
     /// [`Store::insert_run_forked`].
@@ -151,7 +172,9 @@ pub(super) fn write_fork(
     for parent in parents {
         write_parent(tx, parent)?;
     }
-    super::settings::kv_set(tx, &stack_fork_key(item), &to_json(fork, "stack fork")?)
+    let json = to_json(fork, "stack fork")?;
+    super::settings::kv_set(tx, &branch_fork_key(item, &fork.branch), &json)?;
+    super::settings::kv_set(tx, &stack_fork_key(item), &json)
 }
 
 /// Where an item's branch started, recorded with its stack parents when a run
@@ -182,6 +205,11 @@ pub struct CarriedReview {
 
 fn stack_fork_key(item: &QueueItemId) -> String {
     format!("stack_fork:{item}")
+}
+
+/// The key of `item`'s `branch`'s own fork; an item id holds no `@`.
+fn branch_fork_key(item: &QueueItemId, branch: &str) -> String {
+    format!("stack_fork:{item}@{branch}")
 }
 
 /// A review a fork of `item` carries: a review item's frozen pull request,

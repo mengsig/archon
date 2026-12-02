@@ -133,14 +133,19 @@ pub(crate) fn incompatible(
 
 /// How `item` relates to each of its dependencies, in order. Once a run
 /// started on `branch`, the item's current one, as that branch's fork
-/// recorded; before, as far as each dependency's delivery and the item's
-/// pipeline `workspace` (`None` when unknown) decide it now.
+/// recorded, and only waits after a branchless run; before, as far as each
+/// dependency's delivery and the item's pipeline `workspace` (`None` when
+/// unknown) decide it now.
 pub(crate) fn links(
     store: &Store,
     item: &QueueItem,
     (branch, workspace): (&str, Option<WorkspaceMode>),
 ) -> Result<Vec<DependencyLink>, ArchonError> {
     assert!(!branch.is_empty(), "an item's branch has a name");
+    if ran_branchless(store, item)? {
+        let waits = item.dependencies.iter().cloned();
+        return Ok(waits.map(|id| DependencyLink::Waits { item: id }).collect());
+    }
     let started_on = match store.stack_fork(&item.id)? {
         Some(fork) if fork.branch == branch => {
             Some(fork.review.filter(|r| r.direct).map(|r| r.item))
@@ -166,6 +171,18 @@ pub(crate) fn links(
             .all(|(l, id)| l.item() == id)
     );
     Ok(links)
+}
+
+/// Whether `item`'s current run, its live one or a finished item's last,
+/// checked out no branch: a read-only or scratch run built on no dependency.
+fn ran_branchless(store: &Store, item: &QueueItem) -> Result<bool, ArchonError> {
+    let runs = store.runs_for_item(&item.id)?;
+    assert!(runs.iter().all(|r| r.item == item.id), "the item's runs");
+    let Some(newest) = runs.last() else {
+        return Ok(false);
+    };
+    let current = !newest.state.is_terminal() || item.state.is_terminal();
+    Ok(current && newest.branch.is_empty())
 }
 
 fn ran_on(store: &Store, item: &QueueItem, branch: &str) -> Result<bool, ArchonError> {
@@ -280,6 +297,29 @@ pub(crate) fn pinned_pull_request(
         (None, Some(_)) => Ok(None),
         (None, None) => Ok(unrecorded_delivery(store, parent)?.map(|(_, pr)| pr)),
     }
+}
+
+/// What a stack `parent` recorded before forks kept their delivery carried:
+/// the pull request [`unrecorded_delivery`] finds, else its branch when that
+/// branch's newest shipped run delivered locally, a run with no recorded mode
+/// read by `unrecorded`; `None` when neither is known.
+pub(crate) fn unrecorded_carried(
+    store: &Store,
+    parent: &StackParent,
+    unrecorded: ShipMode,
+) -> Result<Option<Delivered>, ArchonError> {
+    if let Some((run, pr)) = unrecorded_delivery(store, parent)? {
+        let run = Box::new(run);
+        return Ok(Some(Delivered::PullRequest { run, pr }));
+    }
+    let runs = store.runs_for_item(&parent.parent_item)?;
+    let on_branch = |r: &PipelineRun| r.branch == parent.parent_branch && r.shipped;
+    let Some(run) = runs.into_iter().rev().find(on_branch) else {
+        return Ok(None);
+    };
+    assert_eq!(run.item, parent.parent_item, "the parent's own run");
+    let local = delivered_locally(store, &run, unrecorded)?;
+    Ok(local.then(|| Delivered::Local(Box::new(run))))
 }
 
 /// The run and pull request of a stack `parent` recorded before forks kept

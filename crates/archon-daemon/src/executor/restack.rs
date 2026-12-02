@@ -82,7 +82,7 @@ pub(super) async fn parents(
     ctx: &DaemonContext,
     item: &QueueItem,
     repo: &Repo,
-    branch: &str,
+    (base, branch): (Option<&str>, &str),
 ) -> Result<Forked, ArchonError> {
     assert!(!branch.is_empty(), "a worktree branch");
     let recorded = {
@@ -99,14 +99,15 @@ pub(super) async fn parents(
         };
         kept.then_some(existing)
     };
-    let mut pass = Pass::default();
-    if let Some(existing) = recorded {
-        refuse_incompatible(ctx, &mut pass, (item, repo), &existing).await?;
+    if let Some(mut existing) = recorded {
+        refuse_incompatible(ctx, (item, repo), &mut existing).await?;
         return Ok(Forked::Recorded(existing));
     }
+    let mut pass = Pass::default();
     let mut parents = Vec::new();
     for id in &item.dependencies {
-        if let Some(parent) = new_parent(ctx, &mut pass, (item, repo), id).await? {
+        let forking = (item, repo, base);
+        if let Some(parent) = new_parent(ctx, &mut pass, forking, id).await? {
             parents.push(StackParent {
                 position: parents.len(),
                 ..parent
@@ -123,18 +124,21 @@ pub(super) async fn parents(
 
 /// Refuse a start on `item`'s recorded branch when an open parent it carries
 /// was delivered in a mode `repo` no longer ships by, as a new fork's would be.
+/// A carried pull request seen settled now settles its row.
 async fn refuse_incompatible(
     ctx: &DaemonContext,
-    pass: &mut Pass,
     (item, repo): (&QueueItem, &Repo),
-    parents: &[StackParent],
+    parents: &mut [StackParent],
 ) -> Result<(), ArchonError> {
     assert!(parents.iter().all(|p| p.item == item.id), "the item's rows");
-    for parent in parents.iter().filter(|p| p.is_open()) {
-        let carried = carried_delivery(&*ctx.store.lock().await, parent)?;
+    for parent in parents.iter_mut().filter(|p| p.is_open()) {
+        let carried = carried_delivery(&*ctx.store.lock().await, parent, repo.ship)?;
         let refused = match (&carried, repo.ship) {
             (Some(Delivered::PullRequest { pr, .. }), ShipMode::Local) => {
-                !pr_settled(ctx, pass, repo, pr).await?
+                match pr_settled(ctx, repo, pr).await? {
+                    Some(merged) => settle_row(ctx, parent, merged).await?,
+                    None => true,
+                }
             }
             (Some(Delivered::Local(_)), ShipMode::Pr) => true,
             _ => false,
@@ -148,20 +152,32 @@ async fn refuse_incompatible(
     Ok(())
 }
 
+/// Record that stack `parent`'s pull request `merged` or closed unmerged, as
+/// reconciliation would: open no more. Always `false`, nothing to refuse.
+async fn settle_row(
+    ctx: &DaemonContext,
+    parent: &mut StackParent,
+    merged: bool,
+) -> Result<bool, ArchonError> {
+    assert!(parent.is_open(), "only an open row settles");
+    parent.merged = merged;
+    parent.closed = !merged;
+    ctx.store.lock().await.save_stack_parent(parent)?;
+    assert!(!parent.is_open(), "settled for good");
+    Ok(false)
+}
+
 /// What open stack `parent` delivered when its child forked: its pinned run
-/// and pull request, else, for a row recorded before forks kept them, the
-/// newest run on its branch that delivered to one; `None` when unknown.
+/// and pull request, else, for a row recorded before forks kept them, what
+/// [`unrecorded_carried`](super::dependency_kind::unrecorded_carried) finds.
 fn carried_delivery(
     store: &archon_queue::Store,
     parent: &StackParent,
+    ship: ShipMode,
 ) -> Result<Option<Delivered>, ArchonError> {
     assert!(parent.is_open(), "only an open parent is carried");
     let Some(id) = &parent.parent_run else {
-        let found = super::dependency_kind::unrecorded_delivery(store, parent)?;
-        return Ok(found.map(|(run, pr)| Delivered::PullRequest {
-            run: Box::new(run),
-            pr,
-        }));
+        return super::dependency_kind::unrecorded_carried(store, parent, ship);
     };
     let run = Box::new(store.run(id)?);
     if run.item != parent.parent_item {
@@ -179,25 +195,89 @@ fn carried_delivery(
     }))
 }
 
-/// Whether `pr` merged or closed: as recorded, else as GitHub shows it now,
-/// recorded once it has.
+/// `Some(merged)` once `pr` merged or closed unmerged: as recorded, else as
+/// GitHub shows that very pull request now, recorded once it settled.
 async fn pr_settled(
     ctx: &DaemonContext,
-    pass: &mut Pass,
     repo: &Repo,
     pr: &PullRequestRef,
-) -> Result<bool, ArchonError> {
+) -> Result<Option<bool>, ArchonError> {
     assert!(pr.number > 0, "a pull request GitHub numbered");
-    if gh::settled(&*ctx.store.lock().await, pr)?.is_some() {
-        return Ok(true);
+    if let Some(state) = gh::settled(&*ctx.store.lock().await, pr)? {
+        return Ok(Some(state == "MERGED"));
     }
-    let shown = pass.by_number(&ctx.config.github.binary, repo, pr).await?;
+    let shown = gh::view_number(&ctx.config.github.binary, repo, pr).await?;
     assert_eq!(shown.identity(), *pr, "the pull request asked about");
     if shown.is_open() {
-        return Ok(false);
+        return Ok(None);
     }
     gh::settle(&mut *ctx.store.lock().await, &shown)?;
-    Ok(true)
+    Ok(Some(shown.state == "MERGED"))
+}
+
+/// The local base a merged parent's `branch` has not reached: `base`, else
+/// the branch `repo` has checked out. `None` once it holds that branch's
+/// head, as a commit or squash- or rebase-merged.
+async fn unlanded_base(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    base: Option<&str>,
+    branch: &str,
+) -> Result<Option<String>, ArchonError> {
+    assert_eq!(
+        repo.ship,
+        ShipMode::Local,
+        "only a local fork reads the local base"
+    );
+    assert!(is_plain_branch(branch), "a delivered branch");
+    let (data_dir, path) = (ctx.paths.data_dir.clone(), repo.path.clone());
+    let (base, branch) = (base.map(str::to_owned), branch.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let base = match base {
+            Some(base) => base,
+            None => match crate::worktree::head(&path)? {
+                crate::worktree::Head::Branch(branch) => branch,
+                _ => {
+                    return Err(ArchonError::Invalid(
+                        "stacking from a detached repository requires a base branch".into(),
+                    ));
+                }
+            },
+        };
+        let (head, dep) = (stack::sha(&path, &base)?, stack::sha(&path, &branch)?);
+        if stack::contains(&path, &dep, &head)? {
+            return Ok(None);
+        }
+        let shadow = Shadow::of(&data_dir, &path)?;
+        let landed = landed::find(&shadow, &path, &dep, &head)?.is_some();
+        Ok((!landed).then_some(base))
+    })
+    .await
+    .map_err(|e| ArchonError::io("local base task", std::io::Error::other(e)))?
+}
+
+/// Refuse `item`'s new local fork while the local base lacks the pull request
+/// `pr` of parent `id`'s `run` that `merged`: the item would start without it.
+async fn refuse_unlanded(
+    ctx: &DaemonContext,
+    (repo, base): (&Repo, Option<&str>),
+    (id, run, pr): (&QueueItemId, &PipelineRun, &PullRequestRef),
+    merged: bool,
+    item: &QueueItemId,
+) -> Result<(), ArchonError> {
+    assert_eq!(&run.item, id, "the parent's own run");
+    assert_ne!(id, item, "no item depends on itself");
+    if !merged {
+        return Ok(());
+    }
+    let Some(base) = unlanded_base(ctx, repo, base, &run.branch).await? else {
+        return Ok(());
+    };
+    Err(ArchonError::Invalid(format!(
+        "{id}'s pull request {} merged, but the local `{base}` does not hold it yet, so {item} \
+         would start without it: update `{base}` from GitHub, then retry {item}",
+        pr.url()
+    )))
 }
 
 /// Dependency `id` of `item` as a stack parent, by what its newest run
@@ -205,7 +285,7 @@ async fn pr_settled(
 async fn new_parent(
     ctx: &DaemonContext,
     pass: &mut Pass,
-    (item, repo): (&QueueItem, &Repo),
+    (item, repo, base): (&QueueItem, &Repo, Option<&str>),
     id: &QueueItemId,
 ) -> Result<Option<StackParent>, ArchonError> {
     let delivered = {
@@ -216,9 +296,10 @@ async fn new_parent(
         }
         super::dependency_kind::delivered(&store, &parent, repo.ship)?
     };
-    if let (Delivered::PullRequest { pr, .. }, ShipMode::Local) = (&delivered, repo.ship)
-        && pr_settled(ctx, pass, repo, pr).await?
+    if let (Delivered::PullRequest { run, pr }, ShipMode::Local) = (&delivered, repo.ship)
+        && let Some(merged) = pr_settled(ctx, repo, pr).await?
     {
+        refuse_unlanded(ctx, (repo, base), (id, run, pr), merged, &item.id).await?;
         return Ok(None);
     }
     let (run, pr) = match (delivered, repo.ship) {

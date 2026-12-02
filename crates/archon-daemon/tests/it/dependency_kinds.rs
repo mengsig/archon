@@ -558,7 +558,8 @@ async fn an_unrecorded_stack_on_an_open_pull_request_refuses_local_delivery_on_r
 }
 
 /// A retry on a branch carrying a parent's pull request ships locally once
-/// that pull request merged, though Archon never saw it merge: GitHub is asked.
+/// that pull request merged, though Archon never saw it merge: GitHub is
+/// asked about that very pull request, needing no listing, and its row settles.
 #[tokio::test]
 async fn a_retry_on_a_branch_whose_parent_merged_unseen_ships_locally() {
     let (h, gh) = delivering().await;
@@ -567,6 +568,7 @@ async fn a_retry_on_a_branch_whose_parent_merged_unseen_ships_locally() {
     cancel(&h, &child).await;
     ship_by(&h, ShipMode::Local).await;
     gh.merge_unseen(1, &h.run(&parent.id).await.branch);
+    gh.fail_next("pr list", "no git remotes found");
 
     h.cli(retry(&child, false)).await.expect("retried");
     h.dispatch().await;
@@ -587,6 +589,67 @@ async fn a_retry_on_a_branch_whose_parent_merged_unseen_ships_locally() {
         Some("MERGED"),
         "recorded once asked"
     );
+    let kept = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert!(kept[0].merged && !kept[0].is_open(), "settled: {kept:?}");
+}
+
+/// A new local child of a parent whose pull request merged on GitHub is
+/// refused while the local base lacks that merge: it would start without it.
+#[tokio::test]
+async fn a_local_child_of_a_merge_its_local_base_lacks_is_refused() {
+    let (h, gh) = delivering().await;
+    let parent = enqueue_after(&h, "Parent", &[]).await;
+    h.dispatch().await;
+    settle(&h, &parent, change).await;
+    succeeded(&h, &parent).await;
+    ship_by(&h, ShipMode::Local).await;
+    gh.merge_unseen(1, &h.run(&parent.id).await.branch);
+
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    h.dispatch().await;
+    let QueueState::Failed { error, .. } = h.state(&child.id).await else {
+        panic!("refused: {:?}", h.state(&child.id).await);
+    };
+    assert!(error.contains("does not hold it yet"), "{error}");
+    assert!(error.contains("https://github.com/o/r/pull/1"), "{error}");
+    let runs = h.ctx.store.lock().await.runs_for_item(&child.id).unwrap();
+    assert!(runs.is_empty(), "no run started: {runs:?}");
+}
+
+/// A branch a start abandoned before its run began, left at a commit the
+/// child's fork no longer makes, is forked anew from the parent it stacks on.
+#[tokio::test]
+async fn a_branch_an_abandoned_start_left_is_forked_anew() {
+    let (h, _gh) = delivering().await;
+    let parent = enqueue_after(&h, "Parent", &[]).await;
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    let manager = archon_daemon::worktree::WorktreeManager::new(
+        h.ctx.paths.worktrees.clone(),
+        h.ctx.config.worktrees.branch_prefix.clone(),
+    );
+    let branch = manager.branch_name(&child.id, &child.title, 0);
+    let stale = git(
+        &h.repo,
+        &[
+            "commit-tree",
+            "main^{tree}",
+            "-p",
+            "main",
+            "-m",
+            "Abandoned",
+        ],
+    );
+    git(&h.repo, &["branch", &branch, &stale]);
+
+    h.dispatch().await;
+    settle(&h, &parent, change).await;
+    succeeded(&h, &parent).await;
+    running(&h, &child).await;
+    let started = newest_run(&h, &child).await;
+    assert_eq!(started.branch, branch, "the branch the start left");
+    let parent_head = git(&h.repo, &["rev-parse", &h.run(&parent.id).await.branch]);
+    let head = git(&started.workspace, &["rev-parse", "HEAD"]);
+    assert_eq!(head, parent_head, "forked from the parent, not {stale}");
 }
 
 /// A ship that writes `text` to the one file every such parent edits.

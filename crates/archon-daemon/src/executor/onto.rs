@@ -108,6 +108,30 @@ pub(crate) fn reviewed_dependency(
     Ok(reviewed_dependency_pass(store, item)?.map(|reviewed| reviewed.pr))
 }
 
+/// The reviewed pull request a start of `item` on `branch` begins on: the one
+/// that branch's recorded fork started on, else [`reviewed_dependency_pass`]'s.
+/// A refresh or restack fix answers for its owner's branch.
+pub(crate) fn branch_start_review(
+    store: &Store,
+    item: &QueueItem,
+    branch: &str,
+) -> Result<Option<ReviewedPr>, ArchonError> {
+    assert!(!branch.is_empty(), "a worktree branch has a name");
+    let owner = match store.stack_fix(&item.id)? {
+        Some(fix) => {
+            assert_eq!(fix.branch, branch, "a fix works on its owner's branch");
+            fix.owner
+        }
+        None => item.id.clone(),
+    };
+    match store.branch_stack_fork(&owner, branch)? {
+        Some(fork) if item.onto.is_none() => {
+            Ok(fork.review.filter(|r| r.direct).map(ReviewedPr::from))
+        }
+        _ => reviewed_dependency_pass(store, item),
+    }
+}
+
 /// The passed review item among `item`'s dependencies whose head it starts
 /// from: the one [`reviewed_dependency`] names.
 pub(crate) fn reviewed_dependency_item(
@@ -211,14 +235,18 @@ pub(crate) fn reviewed_ancestry_pass(
     if item.onto.is_some() {
         return Ok(None);
     }
+    let fix = store.stack_fix(&item.id)?;
     let owner = branch_owner(store, item.clone())?;
     // An `onto` owner's branch starts on its pull request and has no dependency.
     if owner.onto.is_some() {
         return Ok(None);
     }
-    match store.stack_fork(&owner.id)? {
-        Some(fork) => Ok(fork.review.map(ReviewedPr::from)),
-        None => unrecorded_ancestry(store, &owner, None),
+    // A fix works on the branch it was made for, whatever its owner started since.
+    let branch = fix.as_ref().map(|fix| fix.branch.as_str());
+    match (store.stack_fork(&owner.id)?, branch) {
+        (Some(fork), Some(branch)) => recorded_carries(store, &owner, fork, branch),
+        (Some(fork), None) => Ok(fork.review.map(ReviewedPr::from)),
+        (None, branch) => unrecorded_ancestry(store, &owner, branch),
     }
 }
 
@@ -266,9 +294,9 @@ fn parent_carries(store: &Store, parent: &StackParent) -> Result<Option<Reviewed
     }
 }
 
-/// The review `owner`'s `branch` carries by the fork recorded for its newest
-/// branch: that fork's for that branch. An older branch's stack went unrecorded,
-/// so only `owner`'s own passed review dependency, never a newer stack, is known.
+/// The review `owner`'s `branch` carries, `fork` being its newest branch's:
+/// as the fork recorded for that branch. A branch forked before forks were
+/// recorded is known only by `owner`'s own passed review dependency.
 fn recorded_carries(
     store: &Store,
     owner: &QueueItem,
@@ -280,7 +308,10 @@ fn recorded_carries(
     if fork.branch == branch {
         return Ok(fork.review.map(ReviewedPr::from));
     }
-    reviewed_dependency_pass(store, owner)
+    match store.branch_stack_fork(&owner.id, branch)? {
+        Some(older) => Ok(older.review.map(ReviewedPr::from)),
+        None => reviewed_dependency_pass(store, owner),
+    }
 }
 
 /// The review `item`'s `branch` (`None`: its newest), forked before Archon
@@ -295,7 +326,8 @@ fn unrecorded_ancestry(
     let mut pending = vec![(item.clone(), branch.map(str::to_owned))];
     let mut seen = std::collections::HashSet::new();
     while let Some((next, branch)) = pending.pop() {
-        if next.onto.is_some() || !seen.insert(next.id.clone()) {
+        // Each of an item's branches is its own ancestry.
+        if next.onto.is_some() || !seen.insert((next.id.clone(), branch.clone())) {
             continue;
         }
         if let Some(reviewed) = reviewed_dependency_pass(store, &next)? {

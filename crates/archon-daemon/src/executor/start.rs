@@ -566,7 +566,10 @@ async fn change_base(
 ) -> Result<String, ArchonError> {
     let (fix, reviewed) = {
         let store = ctx.store.lock().await;
-        let reviewed = super::onto::reviewed_dependency(&store, item)?;
+        let reviewed = match workspace.branch.as_str() {
+            "" => super::onto::reviewed_dependency(&store, item)?,
+            branch => super::onto::branch_start_review(&store, item, branch)?.map(|r| r.pr),
+        };
         (store.stack_fix(&item.id)?, reviewed)
     };
     let Some(refresh) = fix.and_then(|fix| fix.refresh) else {
@@ -658,7 +661,7 @@ async fn workspace(
         "validated: team pipelines use worktrees"
     );
     let tiers = env.tiers()?;
-    let reviewed = super::onto::reviewed_dependency_pass(&*ctx.store.lock().await, item)?;
+    let reviewed = start_review(ctx, env, item, mode).await?;
     // An `onto` item's change, or one stacked on a reviewed pull request, is
     // for that pull request's base.
     let onto_base = item.onto.as_deref().or(reviewed.as_ref().map(|r| &r.pr));
@@ -705,6 +708,45 @@ async fn workspace(
     }
 }
 
+/// The reviewed pull request `item`'s start begins on: in a worktree, as the
+/// fork of the branch it starts on recorded it, else as a dependency passed now.
+async fn start_review(
+    ctx: &DaemonContext,
+    env: &RepoEnv,
+    item: &QueueItem,
+    mode: WorkspaceMode,
+) -> Result<Option<ReviewedPr>, ArchonError> {
+    let store = ctx.store.lock().await;
+    if mode != WorkspaceMode::Worktree || env.repo.is_none() {
+        return super::onto::reviewed_dependency_pass(&store, item);
+    }
+    let target = store.stack_fix(&item.id)?;
+    let branch = worktree_branch(&manager(ctx), item, target.as_ref());
+    super::onto::branch_start_review(&store, item, &branch)
+}
+
+/// The branch a worktree start of `item` works on: a stack fix `target`'s
+/// owner's, else the item's own for its count of fresh retries.
+fn worktree_branch(
+    manager: &WorktreeManager,
+    item: &QueueItem,
+    target: Option<&StackFix>,
+) -> String {
+    let branch = match target {
+        Some(fix) => fix.branch.clone(),
+        None => manager.branch_name(&item.id, &item.title, item.fresh_retries),
+    };
+    assert!(!branch.is_empty(), "a worktree branch has a name");
+    branch
+}
+
+fn manager(ctx: &DaemonContext) -> WorktreeManager {
+    WorktreeManager::new(
+        ctx.paths.worktrees.clone(),
+        ctx.config.worktrees.branch_prefix.clone(),
+    )
+}
+
 /// Where a new worktree's branch starts.
 struct Start {
     base: Option<String>,
@@ -746,7 +788,7 @@ async fn fork_of(
         item.onto.is_none() || reviewed.is_none(),
         "an onto item stacks on nothing"
     );
-    let forked = parents(ctx, repo, item, target, branch).await?;
+    let forked = parents(ctx, repo, item, target, (base.as_deref(), branch)).await?;
     let (Forked::Recorded(listed) | Forked::New(listed)) = &forked;
     if let (None, Some(reviewed), Some(parent)) = (target, &reviewed, listed.first()) {
         return Err(ArchonError::Invalid(format!(
@@ -850,19 +892,16 @@ async fn add_worktree(
     from: Start,
     team: bool,
 ) -> Result<Workspace, ArchonError> {
-    let manager = WorktreeManager::new(
-        ctx.paths.worktrees.clone(),
-        ctx.config.worktrees.branch_prefix.clone(),
-    );
+    let manager = manager(ctx);
     let target = ctx.store.lock().await.stack_fix(&item.id)?;
-    let branch = target
-        .as_ref()
-        .map(|t| t.branch.clone())
-        .unwrap_or_else(|| manager.branch_name(&item.id, &item.title, item.fresh_retries));
+    let branch = worktree_branch(&manager, item, target.as_ref());
+    if target.is_none() {
+        drop_abandoned_branch(ctx, repo, &item.id, &branch).await?;
+    }
     let Fork {
         fork,
         base,
-        parents,
+        mut parents,
         record,
     } = fork_of(ctx, repo, item, (from, target.as_ref()), &branch).await?;
     let start = fork.clone().or_else(|| base.clone());
@@ -892,29 +931,42 @@ async fn add_worktree(
         "worktrees are added under the worktree root"
     );
     let mut workspace = worktree_workspace(tree, repo_path, cleanup_owner, team);
-    let mut parents = parents;
+    let recorded = record.is_none();
     if target.is_none() {
-        merge_stack(
-            ctx,
-            &source_repo,
-            &workspace,
-            &mut parents,
-            record.is_none(),
-        )
-        .await?;
+        merge_stack(ctx, &source_repo, &workspace, &mut parents, recorded).await?;
     }
     workspace.fork = record.map(|record| NewFork { record, parents });
     Ok(workspace)
 }
 
-/// The parents `item`'s `branch` stacks on: the stack owner's for a stack
-/// fix `target`, none for an `onto` item, else its unmerged dependencies'.
+/// Delete `item`'s `branch` when no run ever ran on it: a start abandoned
+/// before its run began left it, forked as this start may no longer fork.
+async fn drop_abandoned_branch(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    item: &QueueItemId,
+    branch: &str,
+) -> Result<(), ArchonError> {
+    assert!(!branch.is_empty(), "a worktree branch has a name");
+    let runs = ctx.store.lock().await.runs_for_item(item)?;
+    assert!(runs.iter().all(|r| &r.item == item), "the item's own runs");
+    if runs.iter().any(|r| r.branch == branch) {
+        return Ok(());
+    }
+    let (path, branch) = (repo.path.clone(), branch.to_owned());
+    tokio::task::spawn_blocking(move || crate::worktree::delete_unused_branch(&path, &branch))
+        .await
+        .map_err(|e| ArchonError::io("branch cleanup task", std::io::Error::other(e)))?
+}
+
+/// The parents `item`'s `branch`, for `base`, stacks on: the stack owner's
+/// for a stack fix `target`, none for an `onto` item, else its unmerged dependencies'.
 async fn parents(
     ctx: &DaemonContext,
     repo: &Repo,
     item: &QueueItem,
     target: Option<&StackFix>,
-    branch: &str,
+    (base, branch): (Option<&str>, &str),
 ) -> Result<Forked, ArchonError> {
     assert!(
         item.onto.is_none() || item.dependencies.is_empty(),
@@ -927,7 +979,7 @@ async fn parents(
             Ok(Forked::Recorded(owner))
         }
         (None, Some(_)) => Ok(Forked::New(Vec::new())),
-        (None, None) => super::restack::parents(ctx, item, repo, branch).await,
+        (None, None) => super::restack::parents(ctx, item, repo, (base, branch)).await,
     }
 }
 
@@ -1171,10 +1223,7 @@ async fn add_snapshot(
             item.id
         )));
     }
-    let manager = WorktreeManager::new(
-        ctx.paths.worktrees.clone(),
-        ctx.config.worktrees.branch_prefix.clone(),
-    );
+    let manager = manager(ctx);
     let (repo_path, name, item_id) = (repo.path.clone(), repo.name.clone(), item.id.clone());
     let snapshot =
         tokio::task::spawn_blocking(move || manager.create_snapshot(&repo_path, &name, &item_id))

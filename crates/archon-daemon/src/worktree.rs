@@ -451,6 +451,19 @@ pub(crate) fn head(tree: &Path) -> Result<Head, ArchonError> {
     })
 }
 
+/// Delete `branch` in `repo` when it exists; git refuses one checked out.
+pub(crate) fn delete_unused_branch(repo: &Path, branch: &str) -> Result<(), ArchonError> {
+    let branch = check_branch(branch)?;
+    assert!(repo.is_absolute(), "repository paths are canonical");
+    if !branch_exists(repo, &branch)? {
+        return Ok(());
+    }
+    tracing::info!(%branch, "deleting the branch of a start abandoned before its run");
+    git(repo, &["branch", "-D", branch.as_str()])?;
+    debug_assert!(!branch_exists(repo, &branch)?, "git deleted it");
+    Ok(())
+}
+
 pub(crate) fn branch_exists(repo: &Path, branch: &str) -> Result<bool, ArchonError> {
     let reference = format!("refs/heads/{branch}");
     let output = git_output(repo, &["show-ref", "--verify", "--quiet", &reference])?;

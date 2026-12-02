@@ -261,3 +261,35 @@ async fn an_agent_stopped_at_an_old_stage_deadline_is_woken_to_go_on() {
     assert!(!told.contains("commit what works now"), "{told}");
     assert_eq!(common::stored_deadline(&h, &woken).await, None, "no limit");
 }
+
+/// The same stop on an item with a deadline: the woken stage, marked as this
+/// archond's, holds the item's deadline, never a ten-minute one.
+#[tokio::test]
+async fn a_stage_stopped_at_an_old_deadline_keeps_its_items_deadline() {
+    let h = Harness::new().await;
+    let mut request = common::enqueue_request(
+        common::REPO_NAME,
+        common::PIPELINE,
+        "stopped before the lift, with an item deadline",
+        common::plan(),
+    );
+    request.deadline = Some(archon_core::now() + chrono::Duration::days(1));
+    h.cli(archon_core::protocol::Request::Enqueue(request))
+        .await
+        .expect("enqueued");
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    let item = common::stored_deadline(&h, &stage).await.expect("item's");
+    let earlier = archon_core::now() - chrono::Duration::minutes(1);
+    reserved_before_the_guard(&h, &stage, earlier, Some(item)).await;
+    crate::deadline::stop_at_deadline(&h, &stage, true).await;
+
+    let woken = h.running().await.remove(0);
+    assert_eq!(woken.aether_agent, stage.aether_agent, "the same agent");
+    let held = common::stored_deadline(&h, &woken).await;
+    assert_eq!(held, Some(item), "the item's deadline, not a short wake");
+    h.backend.set_pulse(&lead(&woken), ALIVE);
+    heard(&h, &lead(&woken), "agent.usage_updated", 1);
+    sweep(&h).await;
+    assert_eq!(h.running().await[0].id, woken.id, "it goes on");
+}

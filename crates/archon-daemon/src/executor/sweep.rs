@@ -124,8 +124,9 @@ struct LiveStages {
     running: Vec<StageRun>,
     expired: Vec<StageRun>,
     nearing: Vec<StageRun>,
-    /// Running with a deadline no item binds, which Aether is to lift.
-    unbound: Vec<StageRun>,
+    /// Running with a deadline earlier than its item's, which Aether is to
+    /// lift to the deadline paired with it.
+    unbound: Vec<(StageRun, Timestamp)>,
     waiting_on_review: BTreeSet<StageRunId>,
 }
 
@@ -174,17 +175,13 @@ fn scan_stages(
             follow.resumed.push(stage.id.clone());
         }
         let spawn = stored_spawn(store, &stage)?;
-        let stored = spawn.as_ref().and_then(|spawn| spawn.request.deadline);
-        let bound = spawn
+        let (deadline, lift) = spawn
             .as_ref()
-            .is_some_and(|spawn| spawn.item_deadline.is_some());
-        // Only an item's deadline stops a stage; any other is lifted, never enforced.
-        let deadline = stored.filter(|_| bound);
+            .map_or((None, None), |spawn| held::deadline_of(spawn, now));
         if stage.state == StageState::Running
-            && !bound
-            && stored.is_some_and(|d| held::lapses(d, now))
+            && let Some(until) = lift
         {
-            stages.unbound.push(stage.clone());
+            stages.unbound.push((stage.clone(), until));
         }
         if stage.state == StageState::Running
             && let Some(spawn) = spawn

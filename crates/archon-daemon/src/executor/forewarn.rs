@@ -95,7 +95,7 @@ fn owed(
         Err(error) => return Err(error),
     };
     // Only an item's deadline stops a stage: a park's or an older archond's is lifted.
-    let Some(deadline) = stored.item_deadline.and(stored.request.deadline) else {
+    let Some(deadline) = super::held::deadline_of(&stored, now).0 else {
         return Ok(None);
     };
     if stored.deadline_warned || stored.deadline_wake || stored.timeout_minutes == 0 {

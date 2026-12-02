@@ -173,24 +173,42 @@ async fn raise_each(
     Ok(())
 }
 
-/// Whether `deadline`, which no item binds, falls more than a day short of
-/// the park's horizon at `now`: it is lifted before it can stop a stage.
-pub(super) fn lapses(deadline: Timestamp, now: Timestamp) -> bool {
-    let horizon = resume::parked_until().expect("a park has a horizon");
-    assert!(horizon > now, "the park's horizon lies ahead");
-    deadline < horizon - chrono::Duration::days(1)
+/// The deadline the sweep enforces for `spawn` at `now`, and the one Aether's
+/// is to be lifted to. Only an item's deadline stops a stage: without one,
+/// nothing is enforced and a park is lifted a day before it lapses; an
+/// older archond's stage deadline is lifted to the item's, which is enforced.
+pub(super) fn deadline_of(
+    spawn: &spawn::StoredSpawn,
+    now: Timestamp,
+) -> (Option<Timestamp>, Option<Timestamp>) {
+    let Some(stored) = spawn.request.deadline else {
+        return (None, None);
+    };
+    let Some(item) = spawn.item_deadline else {
+        let horizon = resume::parked_until().expect("a park has a horizon");
+        assert!(horizon > now, "the park's horizon lies ahead");
+        let lapses = stored < horizon - chrono::Duration::days(1);
+        return (None, lapses.then_some(horizon));
+    };
+    if spawn.hang_guarded {
+        // A wake or a hold moves it, never past the item's.
+        return (Some(stored), None);
+    }
+    assert!(stored <= item, "an item's deadline bounds its stage's");
+    (Some(item), (stored < item && item > now).then_some(item))
 }
 
-/// Lift the deadline Aether holds for each of the `unbound` running stages,
-/// which no item deadline binds, to the park's horizon: one an archond
-/// before the hang guard set, or a park nearing its end. Each is read at
-/// most once a minute; one unanswered is lifted next sweep.
+/// Lift the deadline Aether holds for each of the `unbound` running stages
+/// to the one paired with it ([`lifted_to`]): one an archond before the hang
+/// guard set, or a park nearing its end. Each is read at most once a
+/// minute; one unanswered is lifted next sweep.
 pub(super) async fn lift(
     ctx: &DaemonContext,
-    unbound: &[StageRun],
+    unbound: &[(StageRun, Timestamp)],
     now: Timestamp,
 ) -> Result<(), ArchonError> {
-    for stage in unbound {
+    for (stage, until) in unbound {
+        let until = *until;
         assert_eq!(
             stage.state,
             StageState::Running,
@@ -202,7 +220,6 @@ pub(super) async fn lift(
         if !ctx.activity.may_read_deadline(lead, now) {
             continue;
         }
-        let until = resume::parked_until().expect("a park has a horizon");
         assert!(until > now, "a lifted deadline lies ahead");
         let _steering = ctx.coordination.steering.hold(&stage.id).await;
         match raise(ctx, lead, until).await {

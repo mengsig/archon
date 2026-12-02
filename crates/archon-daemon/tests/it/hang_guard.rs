@@ -3,6 +3,7 @@
 
 use crate::common;
 
+use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::config::Config;
 use archon_core::id::QueueItemId;
@@ -153,44 +154,59 @@ async fn hang_minutes_zero_turns_the_guard_off() {
     assert_eq!(h.running().await[0].id, stage.id, "nothing stops it");
 }
 
-/// A stage an archond before the hang guard spawned keeps its old stage
-/// deadline in store and in Aether: it is lifted, never enforced.
-#[tokio::test]
-async fn an_old_stage_deadline_is_lifted_not_enforced() {
-    let h = Harness::new().await;
-    let (_, stage) = started(&h, "spawned before the upgrade").await;
-    let passed = archon_core::now() - chrono::Duration::minutes(15);
+/// Store `stage`'s spawn as an archond before the hang guard reserved it:
+/// a stage deadline `at`, with `item` its item's.
+async fn reserved_before_the_guard(
+    h: &Harness,
+    stage: &StageRun,
+    at: Timestamp,
+    item: Option<Timestamp>,
+) {
     let key = format!("spawn_request:{}", stage.id);
     let raw = h.kv(&key).await.expect("a stored spawn");
     let mut spawn: serde_json::Value = serde_json::from_str(&raw).expect("json");
-    assert!(
-        spawn["item_deadline"].is_null(),
-        "no item deadline binds it"
-    );
-    spawn["request"]["deadline"] = serde_json::to_value(passed).expect("timestamp");
+    assert_eq!(spawn["hang_guarded"], true, "this archond marks its own");
+    spawn["hang_guarded"] = false.into();
+    spawn["request"]["deadline"] = serde_json::to_value(at).expect("timestamp");
+    spawn["item_deadline"] = serde_json::to_value(item).expect("timestamp");
     let mut store = h.ctx.store.lock().await;
     store.kv_set(&key, &spawn.to_string()).expect("kv");
-    drop(store);
-    heard(&h, &lead(&stage), "agent.usage_updated", 1);
-    sweep(&h).await;
+}
 
-    assert_eq!(
-        h.running().await[0].id,
-        stage.id,
-        "still working, not timed out"
-    );
-    let lifted = common::stored_deadline(&h, &stage).await.expect("lifted");
-    assert!(
-        lifted > archon_core::now() + chrono::Duration::days(6),
-        "{lifted}"
-    );
-    let raised = h.backend.updates();
-    assert!(
-        raised
-            .iter()
-            .any(|(to, u)| *to == lead(&stage) && u.deadline == Some(lifted)),
-        "Aether's deadline is lifted too: {raised:?}"
-    );
+/// A stage an older archond spawned keeps its stage deadline in store and in
+/// Aether: it is lifted, to its item's deadline or past any, never enforced.
+#[tokio::test]
+async fn an_old_stage_deadline_is_lifted_not_enforced() {
+    let day = archon_core::now() + chrono::Duration::days(1);
+    for item in [None, Some(day)] {
+        let h = Harness::new().await;
+        let (_, stage) = started(&h, "spawned before the upgrade").await;
+        let passed = archon_core::now() - chrono::Duration::minutes(15);
+        reserved_before_the_guard(&h, &stage, passed, item).await;
+        heard(&h, &lead(&stage), "agent.usage_updated", 1);
+        sweep(&h).await;
+
+        assert_eq!(
+            h.running().await[0].id,
+            stage.id,
+            "still working, not timed out"
+        );
+        let lifted = common::stored_deadline(&h, &stage).await.expect("lifted");
+        match item {
+            Some(item) => assert_eq!(lifted, item, "to the item's deadline"),
+            None => assert!(
+                lifted > archon_core::now() + chrono::Duration::days(6),
+                "{lifted}"
+            ),
+        }
+        let raised = h.backend.updates();
+        assert!(
+            raised
+                .iter()
+                .any(|(to, u)| *to == lead(&stage) && u.deadline == Some(lifted)),
+            "Aether's deadline is lifted too: {raised:?}"
+        );
+    }
 }
 
 /// With no engine report, the stall watchdog's fallback spares a tree whose

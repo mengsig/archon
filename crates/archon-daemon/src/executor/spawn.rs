@@ -131,6 +131,10 @@ pub(crate) struct StoredSpawn {
     /// `request.deadline` (a wake, a hold, a steer, a delayed retry) passes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_deadline: Option<Timestamp>,
+    /// Reserved by an archond with the hang guard, whose `request.deadline`
+    /// only an item's deadline sets; an older one's stage deadline is lifted.
+    #[serde(default)]
+    pub hang_guarded: bool,
 }
 
 impl StoredSpawn {
@@ -1181,6 +1185,7 @@ fn reserve_one(
         wake_retune,
         review_findings: None,
         item_deadline: target.item.deadline,
+        hang_guarded: true,
     };
     bind_takeover(store, &target.run.id, plan, &mut spawn, now, retry)?;
     let note = workers.and_then(|narrowed| narrowed.note);

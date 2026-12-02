@@ -424,8 +424,8 @@ pub(super) async fn scan(
     Ok(stalled)
 }
 
-/// `verdict`, but `Healthy` for a stall of an unreported engine whose tree
-/// has a tool call open within its limit; a dead engine's call cannot progress.
+/// `verdict`, but `Healthy` for a stall whose tree has a tool call open
+/// within its limit: an engine of the tree may be unreported, not dead.
 async fn spare_open_calls(
     ctx: &DaemonContext,
     verdict: Verdict,
@@ -433,14 +433,7 @@ async fn spare_open_calls(
     lead: &AetherAgentId,
     now: Timestamp,
 ) -> Result<Verdict, ArchonError> {
-    let (
-        Verdict::Stalled {
-            engine_known: false,
-            ..
-        },
-        Some(guard),
-    ) = (&verdict, guard)
-    else {
+    let (Verdict::Stalled { .. }, Some(guard)) = (&verdict, guard) else {
         return Ok(verdict);
     };
     if hang_guard::calls_in_progress(ctx, guard, lead, now).await? {

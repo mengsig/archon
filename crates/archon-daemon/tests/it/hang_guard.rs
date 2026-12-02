@@ -178,7 +178,9 @@ async fn reserved_before_the_guard(
 #[tokio::test]
 async fn an_old_stage_deadline_is_lifted_not_enforced() {
     let day = archon_core::now() + chrono::Duration::days(1);
-    for item in [None, Some(day)] {
+    // An item deadline minutes off also nears: the lift comes before its hold.
+    let soon = archon_core::now() + chrono::Duration::minutes(5);
+    for item in [None, Some(day), Some(soon)] {
         let h = Harness::new().await;
         let (_, stage) = started(&h, "spawned before the upgrade").await;
         let passed = archon_core::now() - chrono::Duration::minutes(15);

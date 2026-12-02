@@ -57,8 +57,9 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
         stages
     };
     clear_settled_blockers(ctx).await?;
-    follow.time_out = held::sweep(ctx, stages.expired, &stages.nearing, now).await?;
+    // Lifted first: a hold of a near deadline would take the same once-a-minute read.
     held::lift(ctx, &stages.unbound, now).await?;
+    follow.time_out = held::sweep(ctx, stages.expired, &stages.nearing, now).await?;
     forewarn::sweep(ctx, &stages.running, now).await?;
     let stalled = settle_stalled(ctx, &stages.running, now, &mut follow).await;
     run_follow_up(ctx, follow).await?;

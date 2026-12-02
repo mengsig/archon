@@ -2901,6 +2901,10 @@ pub struct StageRunView {
     pub aether_agent: Option<AetherAgentId>,
     /// The stage's output, only when a stage was asked for.
     pub output: Option<TextPage>,
+    /// What Archon could not do for the stage run, such as reach a child
+    /// with its item's request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Characters `offset..offset + text.chars().count()` of a longer text.
@@ -3598,6 +3602,7 @@ mod tests {
             delegation: None,
             aether_agent: None,
             output: Some(TextPage::of("summary: findings", 9, 500)),
+            warnings: Vec::new(),
         };
         let reply = Reply::StageDetail(Box::new(StageDetail {
             item: query.item.clone(),

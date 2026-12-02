@@ -27,6 +27,7 @@ pub(super) fn detail(detail: &StageDetail) -> String {
     );
     for (view, retry) in detail.stages.iter().zip(retries(&detail.stages)) {
         let _ = write!(text, "\n\n## {}", view_line(view, retry));
+        push_warnings(&mut text, view);
         if let Some(output) = &view.output {
             text.push('\n');
             text.push_str(&output.text);
@@ -53,6 +54,20 @@ fn listing(text: &mut String, stages: &[StageRunView]) {
     );
     for (view, retry) in stages.iter().zip(retries(stages)) {
         let _ = write!(text, "\n- {}", view_line(view, retry));
+        push_warnings(text, view);
+    }
+}
+
+/// One indented entry for each thing Archon could not do for the stage run;
+/// a line within one, such as from an error Aether quoted, is indented under it.
+fn push_warnings(text: &mut String, view: &StageRunView) {
+    for warning in &view.warnings {
+        assert!(!warning.trim().is_empty(), "a warning says something");
+        let _ = write!(
+            text,
+            "\n  warning: {}",
+            warning.trim().replace('\n', "\n    ")
+        );
     }
 }
 

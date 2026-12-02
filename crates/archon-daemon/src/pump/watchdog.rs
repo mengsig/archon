@@ -100,25 +100,42 @@ pub(super) async fn agent_created(
         store.record_delegation_event(agent, parent, model, event.seq)?;
         run.is_some()
     };
-    if belongs_to_run {
-        // First, so the request reaches the child early in its first turn.
-        executor::brief_new_child(ctx, agent, parent).await?;
-        record_effort(ctx, agent, parent, model).await?;
-        executor::lift_new_child(ctx, agent, parent).await?;
-    }
-    if already_checked(ctx, agent).await? {
+    // Admitted first: a child the policy refuses is never sent the request.
+    let allowed = admitted(ctx, (agent, parent), (model, &aliases), item).await?;
+    if !allowed || !belongs_to_run {
         return Ok(());
+    }
+    // Next, so the request reaches the child early in its first turn.
+    executor::brief_new_child(ctx, agent, parent).await?;
+    record_effort(ctx, agent, parent, model).await?;
+    executor::lift_new_child(ctx, agent, parent).await
+}
+
+/// Whether the new child `agent` of `parent` may go on: a replay's first
+/// verdict, else the policy's on its depth and `model`. A refused one is cancelled.
+async fn admitted(
+    ctx: &DaemonContext,
+    (agent, parent): (&AetherAgentId, &AetherAgentId),
+    (model, aliases): (&ModelRef, &Aliases),
+    item: Option<QueueItemId>,
+) -> Result<bool, ArchonError> {
+    assert_ne!(agent, parent, "an agent is not its own parent");
+    if let Some(verdict) = verdict(ctx, agent).await? {
+        return Ok(verdict);
     }
     let depth = adopt(ctx, agent, parent, item.as_ref()).await?;
     let most = ctx.config.limits.max_delegation_depth;
     let refusal = match depth_refusal(depth, most, item.is_none()) {
         Some(refusal) => Some(refusal),
-        None => violation(ctx, (agent, parent), (model, &aliases), item.as_ref()).await?,
+        None => violation(ctx, (agent, parent), (model, aliases), item.as_ref()).await?,
     };
-    match refusal {
-        Some(refusal) => cancel_child(ctx, agent, model, item, &refusal).await,
-        None => ctx.store.lock().await.kv_delete(&unchecked_key(agent)),
-    }
+    let Some(refusal) = refusal else {
+        ctx.store.lock().await.kv_delete(&unchecked_key(agent))?;
+        return Ok(true);
+    };
+    assert!(!refusal.trim().is_empty(), "a refusal names its reason");
+    cancel_child(ctx, agent, model, item, &refusal).await?;
+    Ok(false)
 }
 
 /// The catalog's aliases, each to its canonical id, as one read of them holds them.
@@ -196,17 +213,21 @@ async fn parent_item(
     Ok(orchestrator.then_some(None))
 }
 
-/// Stage agents were checked when Archon spawned them; a replayed
-/// `agent.created` finds its first verdict. A child still `unchecked` has
-/// none yet: its check failed with Aether unreachable and is retried.
-async fn already_checked(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<bool, ArchonError> {
+/// The first verdict a replayed `agent.created` finds: refused for a child
+/// cancelled, allowed for a stage agent (checked when Archon spawned it) or a
+/// child whose check ended. `None` for one still `unchecked`: its check failed
+/// with Aether unreachable and is retried.
+async fn verdict(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
     let store = ctx.store.lock().await;
-    if store.stage_run_by_agent(agent)?.is_some() || store.kv_get(&cancelled_key(agent))?.is_some()
-    {
-        return Ok(true);
+    if store.kv_get(&cancelled_key(agent))?.is_some() {
+        return Ok(Some(false));
+    }
+    if store.stage_run_by_agent(agent)?.is_some() {
+        return Ok(Some(true));
     }
     let owned = store.kv_get(&child_key(agent))?.is_some();
-    Ok(owned && store.kv_get(&unchecked_key(agent))?.is_none())
+    let checked = owned && store.kv_get(&unchecked_key(agent))?.is_none();
+    Ok(checked.then_some(true))
 }
 
 /// Record the child of `parent` as Archon's, pending its verdict. Returns how

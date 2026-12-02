@@ -1,7 +1,11 @@
 //! A child delegated beneath a running stage's lead is sent its item's request
 //! verbatim the moment Archon sees it created, once per child and stage run.
 
+mod create;
+mod delivery;
+
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::common;
@@ -13,7 +17,7 @@ use archon_aether::wire::CHILD_PREAMBLE_FEATURE;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::notify::{FeedEntry, NotificationKind};
-use archon_core::protocol::{Reply, Request};
+use archon_core::protocol::{Reply, Request, StageQuery};
 use archon_core::queue::QueueItem;
 use archon_daemon::{dispatcher, executor, pump};
 use archon_pipeline::child_brief::{
@@ -22,6 +26,7 @@ use archon_pipeline::child_brief::{
 };
 use common::Harness;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// What the fake Aether holds of each child: its role and its instructions.
 type Held = HashMap<String, (&'static str, String)>;
@@ -63,6 +68,40 @@ fn notes_to(h: &Harness, agent: &AetherAgentId) -> Vec<String> {
     notes
         .filter(|(to, _)| to == agent)
         .map(|(_, note)| note)
+        .collect()
+}
+
+fn held(child: &AetherAgentId, role: &'static str) -> (String, (&'static str, String)) {
+    (child.to_string(), (role, String::new()))
+}
+
+/// Where item `item`'s whole request `brief` is written in `workspace`: a file
+/// named by its content, so no amendment rewrites what a child was pointed at.
+fn request_file(workspace: &Path, item: &QueueItem, brief: &str) -> PathBuf {
+    let digest: String = (Sha256::digest(brief.as_bytes()).iter().take(8))
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let name = format!("request-{}-{digest}.txt", item.id);
+    workspace.join(".archon/reports").join(name)
+}
+
+/// Every warning `get_stage` shows on the stage runs of item `item`'s run.
+async fn stage_warnings(h: &Harness, item: &QueueItem) -> Vec<String> {
+    let query = StageQuery {
+        item: item.id.clone(),
+        run: None,
+        stage: None,
+        attempt: None,
+        slot: None,
+        offset: 0,
+        limit: None,
+    };
+    let Reply::StageDetail(detail) = h.cli(Request::GetStage(query)).await.expect("get_stage")
+    else {
+        panic!("get_stage replies with the stage detail");
+    };
+    (detail.stages.into_iter())
+        .flat_map(|stage| stage.warnings)
         .collect()
 }
 
@@ -246,9 +285,8 @@ async fn without_child_preamble_a_delegating_lead_gets_none_and_children_their_n
     hold_children(&aether, held);
     handle(&h, &created(&lead, &worker, 80)).await;
     let [note] = notes_to(&h, &worker).try_into().expect("one note");
-    let whole = format!("the output of `archon queue show {}`", item.id);
     let expected =
-        archon_pipeline::child_brief::child_brief_note(item.id.as_str(), brief, false, &whole);
+        archon_pipeline::child_brief::child_brief_note(item.id.as_str(), brief, false, "");
     assert_eq!(note, expected, "#549's note, unchanged");
 }
 
@@ -265,8 +303,7 @@ async fn with_child_preamble_a_long_request_is_cut_within_aethers_limit() {
     assert!(preamble.len() <= CHILD_PREAMBLE_LIMIT, "{}", preamble.len());
     let workspace = h.run(&item.id).await.workspace;
     let stage = h.running().await.remove(0);
-    let snapshot = format!(".archon/reports/request-{}.{}.txt", item.id, stage.id);
-    let path = workspace.join(snapshot);
+    let path = request_file(&workspace, &item, &brief);
     let start = preamble.find(BRIEF_BEGIN).expect("delimited") + BRIEF_BEGIN.len() + 1;
     let end = preamble.rfind(BRIEF_END).expect("delimited") - 1;
     let shown = &preamble[start..end];
@@ -283,7 +320,7 @@ async fn with_child_preamble_a_long_request_is_cut_within_aethers_limit() {
     );
     let whole = std::fs::read_to_string(&path).expect("the whole request is written");
     assert_eq!(whole, brief, "byte for byte");
-    // An amendment's note writes its own file; the preamble's snapshot stays.
+    // An amendment's note writes its own file; the preamble's stays.
     let amended = amend(&h, &item, "Also keep the old flag.").await;
     let lead = stage.aether_agent.expect("a lead");
     let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
@@ -295,7 +332,8 @@ async fn with_child_preamble_a_long_request_is_cut_within_aethers_limit() {
     let [note] = notes_to(&h, &worker)
         .try_into()
         .expect("the amended request");
-    let noted = workspace.join(format!(".archon/reports/request-{}.txt", item.id));
+    let noted = request_file(&workspace, &item, &amended.brief);
+    assert_ne!(noted, path, "each request has a file of its own");
     assert!(
         note.contains(&noted.display().to_string()),
         "{}",
@@ -365,7 +403,7 @@ async fn a_request_past_the_bound_is_cut_with_the_path_of_its_whole_text() {
     assert!(note.contains(&format!("{BRIEF_BEGIN}\n{shown}\n{BRIEF_END}\n")));
     let omitted = brief.len() - shown.len();
     let workspace = h.run(&item.id).await.workspace;
-    let path = workspace.join(format!(".archon/reports/request-{}.txt", item.id));
+    let path = request_file(&workspace, &item, &brief);
     let line = format!(
         "Archon: {omitted} bytes of the request are omitted here; read it whole in {}\n",
         path.display()
@@ -415,6 +453,17 @@ async fn a_refusal_is_skipped_only_for_an_ended_child_and_otherwise_warns_the_le
     assert!(
         !warnings.iter().any(|w| w.contains(ended.as_str())),
         "ended: skipped"
+    );
+    // `get_stage` shows each refusal too, beside the stage it hit.
+    let shown = stage_warnings(&h, &item).await;
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    for child in [&live, &unknown] {
+        let about = |w: &&String| w.contains(child.as_str()) && w.contains("payload refused");
+        assert!(shown.iter().any(|w| about(&w)), "{child}: {shown:?}");
+    }
+    assert!(
+        !shown.iter().any(|w| w.contains(ended.as_str())),
+        "{shown:?}"
     );
     // A refused note is not delivery: the next event sends it.
     handle(&h, &created(&lead, &live, 40)).await;

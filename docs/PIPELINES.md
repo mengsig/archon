@@ -363,23 +363,34 @@ absent key keeps the pipeline default.
 
 A lead's brief to a child is its own summary of the request, so Archon also
 sends every child delegated beneath a running stage the item's request
-verbatim, as an Archon note the moment it sees the child created (Aether folds
-it into the child's running turn). The note puts the brief's exact bytes between
-`<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>` lines.
-Past 16 KiB it is cut on a character boundary, followed by one line giving the
-bytes omitted and the path of `.archon/reports/request-<item>.txt` in the run's
-worktree, which holds it whole. A child with role `reviewer` is also told to
-check each stated requirement against the change; children read the documents
-the brief names themselves. Archon records, per stage run, each child the note
-reached and sends a recorded child nothing more; it never reads a child's
-instructions to guess whether it holds the brief. A child created before
-Archon records its stage's spawn reply is noted as pending and briefed once
-the stage runs; a delivery that fails then is retried every dispatch pass. A note Aether refuses is
-skipped only for a child Aether reports ended or no longer knows; for any other,
-the stage's lead is warned to pass the request on itself (the operator, when the
-lead refuses that too). Each work stage's contract puts
-the request's explicit constraints (process, scope, "no sub-agents", file or
-tool limits) above the stage's default process.
+verbatim, as an Archon note once it sees the child created and the delegation
+policy admits it (Aether folds it into the child's running turn); a child the
+policy refuses is cancelled and sent nothing. The note puts the brief's exact
+bytes between `<<<ARCHON ITEM REQUEST: BEGIN>>>` and
+`<<<ARCHON ITEM REQUEST: END>>>` lines. Past 16 KiB it is cut on a character
+boundary, followed by one line giving the bytes omitted and the path of
+`.archon/reports/request-<item>-<digest>.txt` in the run's worktree, which
+holds it whole. The file is named by the request's content (the first 16 hex
+digits of its SHA-256), so no amendment rewrites the text a child was pointed
+at, and a path holding a control character is quoted with it escaped, so the
+pointer stays one line. When that file cannot be written no note is sent: the
+stage's lead is warned to pass the request on itself, and the child is briefed
+by a later pass. A child with role `reviewer` is also told to check each
+stated requirement against the change; children read the documents the brief
+names themselves. Each note goes out under an idempotency key of its own text,
+so an amended request is never taken for a note sent before. Archon records,
+per stage run, each child the note reached and sends a recorded child nothing
+more; it never reads a child's instructions to guess whether it holds the
+brief. Every admitted child's brief stays pending in the store until it is
+settled, whatever became of the event that announced it: a child created
+before Archon records its stage's spawn reply is briefed once the stage runs,
+and a delivery that fails is retried every dispatch pass without holding back
+any other child. A note Aether refuses is skipped only for a child Aether
+reports ended or no longer knows; for any other, the stage's lead is warned to
+pass the request on itself (the operator, when the lead refuses that too).
+Each such warning is also shown beneath its stage run by `get_stage`. Each
+work stage's contract puts the request's explicit constraints (process, scope,
+"no sub-agents", file or tool limits) above the stage's default process.
 
 When Aether advertises the `child_preamble` feature, a lead that may delegate
 is created with that same text, framed alike, as its `config.child_preamble`.
@@ -387,13 +398,22 @@ Aether prepends it, delimited, to the instructions of every child the lead
 delegates and of their descendants, so each starts with the request rather than
 receiving it later. Aether refuses a preamble over 16 KiB, so here the cut
 leaves room for the framing and keeps the whole within it, with the same
-omitted-bytes line; the whole text is the stage run's own snapshot,
-`.archon/reports/request-<item>.<stage run>.txt`, which nothing rewrites. Such a
-lead's children get no note with the request; a `reviewer` is sent only its
-order to check each requirement. Once the item's brief is amended, a child
-created after it gets the current request as the note above, since its
-preamble holds the earlier one. Against an Aether without the feature, every
-child gets the note as above.
+omitted-bytes line naming the same content-named file; while that file cannot
+be written, the lead is not created, and its create is retried as a failed one
+is, rather than point at the item as later amended. Such a lead's children get
+no note with the request; a `reviewer` is sent only its order to check each
+requirement. Once the item's brief is amended, a child created after it gets
+the current request as the note above, since its preamble holds the earlier
+one. Against an Aether without the feature, every child gets the note as
+above, a preamble lead's too: such an Aether prepends no preamble.
+
+A lead's create is frozen with its preamble and replayed unchanged. When the
+Aether it goes out to lacks the feature, as after a downgrade, Archon recovers
+the lead an earlier try of that create left, with its preamble; sends the
+create without the preamble, under the same key, only when no try of it ever
+left Archon; and otherwise holds the stage, which `get_stage` shows, until the
+earlier create lands or an Aether with the feature takes it again. A changed
+create never goes out beside one that may still land.
 
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,

@@ -33,6 +33,7 @@ fn view(slot: u32, output: Option<TextPage>) -> StageRunView {
         delegation: None,
         aether_agent: None,
         output,
+        warnings: Vec::new(),
     }
 }
 
@@ -187,6 +188,44 @@ fn the_listing_names_each_stage_run_and_how_to_read_one() {
         &Reply::StageDetail(Box::new(detail(None, vec![]))),
     );
     assert!(empty.ends_with(": no stage has run yet."), "{empty}");
+}
+
+/// What Archon could not do for a stage run, such as reach a child with its
+/// item's request, shows beneath it in the listing and in the stage's detail.
+#[test]
+fn a_stage_runs_warnings_show_beneath_it() {
+    let warned = StageRunView {
+        warnings: vec!["agent agt_child refused the item's request".into()],
+        ..view(1, Some(TextPage::of("done", 0, 100)))
+    };
+    let line = "slot 1: codex/gpt-6-sol high [completed] verdict fail, cost $0.25\n  \
+                warning: agent agt_child refused the item's request";
+    let unwarned = StageRunView {
+        output: None,
+        ..warned.clone()
+    };
+    let listing = detail(None, vec![view(0, None), unwarned]);
+    let text = render("get_stage", &Reply::StageDetail(Box::new(listing)));
+    assert!(text.contains(line), "{text}");
+    assert_eq!(
+        text.matches("warning:").count(),
+        1,
+        "only the warned one: {text}"
+    );
+    let one = detail(Some("review"), vec![warned]);
+    let text = render("get_stage", &Reply::StageDetail(Box::new(one)));
+    assert!(text.contains(&format!("{line}\ndone")), "{text}");
+    // A line break Aether quoted stays inside its warning's entry.
+    let quoted = StageRunView {
+        warnings: vec!["refused (aether: no\nsuch agent)".into()],
+        ..view(2, None)
+    };
+    let listing = detail(None, vec![quoted]);
+    let text = render("get_stage", &Reply::StageDetail(Box::new(listing)));
+    assert!(
+        text.contains("\n  warning: refused (aether: no\n    such agent)"),
+        "{text}"
+    );
 }
 
 /// A stage that delegated says how its cost splits, in the listing and in

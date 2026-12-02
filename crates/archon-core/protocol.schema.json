@@ -21287,6 +21287,13 @@
               "type": "null"
             }
           ]
+        },
+        "warnings": {
+          "description": "What Archon could not do for the stage run, such as reach a child\nwith its item's request.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [

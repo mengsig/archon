@@ -1,0 +1,208 @@
+//! What reaches a child, and when: only once the policy admits it, under a
+//! key of the note's own text, pointing at a file named by the request's
+//! content on one line, and retried until it lands without holding back the
+//! children beside it.
+
+use archon_pipeline::child_brief::one_line;
+
+use super::*;
+
+/// A request too long for a note, so the note points at its file.
+fn long_brief() -> String {
+    format!("{}tail", "a".repeat(CHILD_BRIEF_LIMIT))
+}
+
+/// One dispatch pass that must fail, as when a child's brief is retried.
+async fn failing_pass(h: &Harness) -> ArchonError {
+    executor::coordination::reconcile(&h.ctx)
+        .await
+        .expect("coordination");
+    let pass = dispatcher::dispatch_once(&h.ctx).await;
+    pass.expect_err("the pass reports the brief that failed")
+}
+
+#[tokio::test]
+async fn a_request_file_that_cannot_be_written_holds_the_note_and_warns() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let brief = long_brief();
+    let item = item_with_brief(&h, &brief).await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let workspace = h.run(&item.id).await.workspace;
+    let reports = workspace.join(".archon/reports");
+    let aside = workspace.join(".archon/reports-aside");
+    std::fs::create_dir_all(workspace.join(".archon")).unwrap();
+    if reports.exists() {
+        std::fs::rename(&reports, &aside).unwrap();
+    }
+    std::fs::write(&reports, "not a directory").unwrap();
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    handle(&h, &created(&lead, &worker, 30)).await;
+    assert!(notes_to(&h, &worker).is_empty(), "no note without its file");
+    let error = failing_pass(&h).await;
+    assert!(matches!(error, ArchonError::Io { .. }), "{error:?}");
+    let [warning] = notes_to(&h, &lead).try_into().expect("warned once");
+    assert!(warning.contains("could not write"), "{warning}");
+    assert!(warning.contains(item.id.as_str()), "{warning}");
+    assert!(!warning.contains("queue show"), "no mutable fallback");
+    assert_eq!(stage_warnings(&h, &item).await, vec![warning]);
+    // Once the file can be written, the next pass sends the note.
+    std::fs::remove_file(&reports).unwrap();
+    if aside.exists() {
+        std::fs::rename(&aside, &reports).unwrap();
+    }
+    h.dispatch().await;
+    let [note] = notes_to(&h, &worker).try_into().expect("sent at last");
+    let path = request_file(&workspace, &item, &brief);
+    assert!(note.ends_with(&format!("read it whole in {}\n", path.display())));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), brief);
+    assert_eq!(notes_to(&h, &lead).len(), 1, "no second warning");
+}
+
+#[tokio::test]
+async fn a_workspace_path_with_a_newline_is_named_on_one_line() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let brief = long_brief();
+    let item = item_with_brief(&h, &brief).await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let workspace = h.dir.path().join("work\nspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut run = h.run(&item.id).await;
+    run.workspace = workspace.clone();
+    h.ctx.store.lock().await.update_run(&run).unwrap();
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    handle(&h, &created(&lead, &worker, 31)).await;
+    let [note] = notes_to(&h, &worker).try_into().expect("one note");
+    let path = request_file(&workspace, &item, &brief);
+    let line = one_line(&path.display().to_string());
+    assert!(line.starts_with('"') && !line.contains('\n'), "{line}");
+    assert!(
+        note.ends_with(&format!("read it whole in {line}\n")),
+        "{note}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), brief);
+}
+
+#[tokio::test]
+async fn an_amended_request_after_a_lost_reply_goes_out_under_its_own_key() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = item_with_brief(&h, "Fix the parser.").await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    // Aether delivers the note, but its reply is lost; then the item is amended.
+    h.backend.lose_next_message_reply();
+    handle(&h, &created(&lead, &worker, 32)).await;
+    let amended = amend(&h, &item, "Also keep the old flag.").await;
+    for _ in 0..2 {
+        h.dispatch().await;
+    }
+    let notes = notes_to(&h, &worker);
+    let [first, second] = notes.try_into().expect("both requests, once each");
+    assert!(first.contains(&format!("{BRIEF_BEGIN}\n{}\n", item.brief)));
+    assert!(!first.contains("old flag"), "the request as first sent");
+    assert!(second.contains(&format!("{BRIEF_BEGIN}\n{}\n", amended.brief)));
+    assert!(notes_to(&h, &lead).is_empty(), "no refusal to warn of");
+    assert!(stage_warnings(&h, &item).await.is_empty());
+}
+
+/// A model `[models] deny` refuses.
+const DENIED: &str = "claude-code/claude-haiku-4-5";
+
+/// `parent` created `child` on `model`, as Aether reports it.
+fn created_on(parent: &AetherAgentId, child: &AetherAgentId, model: &str, seq: u64) -> AetherEvent {
+    let mut event = created(parent, child, seq);
+    event.kind = EventKind::AgentCreated {
+        model: model.parse().expect("model"),
+        name: "child".into(),
+    };
+    event
+}
+
+#[tokio::test]
+async fn a_child_the_policy_refuses_is_cancelled_without_the_request() {
+    let mut config = archon_core::config::Config::default();
+    config.review.auto_repair = false;
+    config.learning.explore_rate = 0.0;
+    config.models.deny = vec![DENIED.parse().expect("model")];
+    let h = Harness::with_config(config).await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    aether.set_default("cancel", Scripted::ok());
+    h.enqueue("an off-policy child").await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    let denied = h.backend.delegate_as(&lead, DENIED, "worker");
+    let children = [held(&worker, "worker"), held(&denied, "worker")];
+    hold_children(&aether, Held::from(children));
+    handle(&h, &created(&lead, &worker, 33)).await;
+    let event = created_on(&lead, &denied, DENIED, 34);
+    handle(&h, &event).await;
+    handle(&h, &event).await;
+    let cancels = aether.received_named("cancel");
+    let [cancel] = cancels.try_into().expect("cancelled once");
+    assert_eq!(cancel["agent"], json!(denied.as_str()));
+    assert!(notes_to(&h, &denied).is_empty(), "refused before any note");
+    assert_eq!(
+        notes_to(&h, &worker).len(),
+        1,
+        "an admitted child is briefed"
+    );
+}
+
+#[tokio::test]
+async fn an_admitted_child_whose_note_keeps_failing_is_briefed_by_a_later_pass() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = h.enqueue("unanswered notes").await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    h.backend.fail_messages_to(&worker, 10);
+    // The event is handled, and its cursor may move on: the brief is kept.
+    let event = created(&lead, &worker, 36);
+    handle(&h, &event).await;
+    handle(&h, &event).await;
+    assert!(notes_to(&h, &worker).is_empty(), "every try failed");
+    assert!(aether.received_named("cancel").is_empty(), "admitted");
+    h.backend.fail_messages_to(&worker, 0);
+    h.dispatch().await;
+    let [note] = notes_to(&h, &worker).try_into().expect("sent by the pass");
+    assert!(note.contains(&format!("{BRIEF_BEGIN}\n{}\n", item.brief)));
+}
+
+#[tokio::test]
+async fn an_early_child_that_keeps_failing_never_holds_back_its_sibling() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    h.backend.lose_next_reply();
+    h.enqueue("early children").await;
+    h.dispatch().await;
+    assert!(h.running().await.is_empty(), "the stage is not bound yet");
+    let lead = AetherAgentId::parse(&format!("agt_{:04}", 1)).expect("agent id");
+    let node = h.backend.requests()[0].parent.clone().expect("a run node");
+    handle(&h, &created(&node, &lead, 60)).await;
+    // Briefed in the order they were created: the failing one first.
+    let failing = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    let healthy = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    let children = [held(&failing, "worker"), held(&healthy, "worker")];
+    hold_children(&aether, Held::from(children));
+    handle(&h, &created(&lead, &failing, 61)).await;
+    handle(&h, &created(&lead, &healthy, 62)).await;
+    h.backend.fail_messages_to(&failing, 10);
+    let error = failing_pass(&h).await;
+    assert!(matches!(error, ArchonError::Protocol(_)), "{error:?}");
+    assert_eq!(h.running().await.len(), 1, "the stage runs");
+    assert!(notes_to(&h, &failing).is_empty(), "every try failed");
+    assert_eq!(notes_to(&h, &healthy).len(), 1, "briefed in that pass");
+    h.backend.fail_messages_to(&failing, 0);
+    h.dispatch().await;
+    for child in [&failing, &healthy] {
+        assert_eq!(notes_to(&h, child).len(), 1, "{child}: once each");
+    }
+}

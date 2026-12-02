@@ -1771,13 +1771,21 @@ async fn issue_claimed(ctx: &DaemonContext, id: &StageRunId) -> Result<FollowUp,
         Ok(()) => Some(resume_or_spawn(ctx, &stage, spawn).await),
         Err(refusal) => Some(Err(refusal)),
     };
-    let mut table = ctx.runs.lock().await;
-    let was_claimed = table.in_flight.remove(id);
-    assert!(was_claimed, "stage run {id} was issued without a claim");
-    match result {
-        Some(result) => record(ctx, &mut table, &stage, result).await,
-        None => cancel_unsent(ctx, &mut table, &stage).await,
+    let started = matches!(result, Some(Ok(Issued::Spawned(_) | Issued::Resumed(_))));
+    let follow = {
+        let mut table = ctx.runs.lock().await;
+        let was_claimed = table.in_flight.remove(id);
+        assert!(was_claimed, "stage run {id} was issued without a claim");
+        match result {
+            Some(result) => record(ctx, &mut table, &stage, result).await,
+            None => cancel_unsent(ctx, &mut table, &stage).await,
+        }
+    };
+    // Outside the run table: each child's brief may wait on Aether.
+    if started && follow.is_ok() {
+        super::child_brief::brief_early_children(ctx, &stage.id).await;
     }
+    follow
 }
 
 /// Whether the agent reviews, or is told how its reviewers work: a review
@@ -2091,6 +2099,12 @@ async fn spawn_bound(
                 .into(),
         ));
     }
+    if spawn.request.child_preamble.is_some()
+        && let Some(landed) =
+            super::child_brief::settle_preamble(ctx, stage, &mut spawn, connection).await?
+    {
+        return Ok(Issued::Spawned(landed));
+    }
     let checked = CheckedOn {
         connection,
         network_default,
@@ -2382,14 +2396,12 @@ async fn record(
             let agent = spawned.agent.clone();
             let follow = spawned_ok(ctx, stage, spawned).await?;
             design_started(ctx, stage, &agent).await;
-            super::child_brief::brief_early_children(ctx, &stage.id).await;
             return Ok(follow);
         }
         Ok(Issued::Resumed(agent)) => {
             table.spawn_errors.remove(&stage.id);
             let follow = resume::resumed_ok(ctx, stage, agent.clone()).await?;
             design_started(ctx, stage, &agent).await;
-            super::child_brief::brief_early_children(ctx, &stage.id).await;
             return Ok(follow);
         }
         Ok(Issued::CatalogRefused(refusal)) => {

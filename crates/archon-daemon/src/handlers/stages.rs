@@ -33,17 +33,20 @@ pub(super) async fn get(ctx: &DaemonContext, query: &StageQuery) -> Result<Reply
     let mut costed = Vec::with_capacity(picked.len());
     for mut stage in picked {
         let delegation = charge(&store, &mut stage, estimates)?;
-        costed.push((stage, delegation));
+        let warnings = crate::executor::stage_note::warnings(&store, &stage.id)?;
+        costed.push((stage, delegation, warnings));
     }
     drop(store);
     assert!(
-        costed.iter().all(|(s, _)| s.run == run.id),
+        costed.iter().all(|(s, _, _)| s.run == run.id),
         "stage runs belong to their run"
     );
     let page = query.stage.as_ref().map(|_| query.page_chars());
     let stages = costed
         .into_iter()
-        .map(|(stage, delegation)| view(stage, delegation, query.offset, page))
+        .map(|(stage, delegation, warnings)| {
+            view(stage, (delegation, warnings), query.offset, page)
+        })
         .collect();
     Ok(Reply::StageDetail(Box::new(StageDetail {
         item: item.id,
@@ -254,11 +257,11 @@ fn delegates(
     Ok(agents)
 }
 
-/// A stage run for the reply; `page` characters of its output when a stage
-/// was asked for.
+/// A stage run for the reply, with its delegation and warnings; `page`
+/// characters of its output when a stage was asked for.
 fn view(
     stage: StageRun,
-    delegation: Option<StageDelegation>,
+    (delegation, warnings): (Option<StageDelegation>, Vec<String>),
     offset: usize,
     page: Option<usize>,
 ) -> StageRunView {
@@ -275,6 +278,7 @@ fn view(
         delegation,
         aether_agent: stage.aether_agent,
         output,
+        warnings,
     }
 }
 

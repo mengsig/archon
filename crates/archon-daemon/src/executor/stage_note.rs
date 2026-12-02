@@ -1,5 +1,7 @@
 //! A note Archon records on a stage run as it spawns, shown by `get_item`:
 //! such as a lead whose planned workers the model policy left it none of.
+//! Warnings Archon records on a stage run while it runs, such as a child its
+//! item's request could not reach, are shown by `get_stage`.
 
 use std::collections::BTreeMap;
 
@@ -9,6 +11,7 @@ use archon_core::run::StageRun;
 use archon_queue::Store;
 
 const KEY_PREFIX: &str = "stage_note:";
+const WARNING_PREFIX: &str = "stage_warning/";
 
 pub(crate) fn key(stage: &StageRunId) -> String {
     format!("{KEY_PREFIX}{stage}")
@@ -30,12 +33,61 @@ pub(crate) fn read(
     Ok(notes)
 }
 
-/// Delete the notes of stage runs the store no longer holds; returns how many.
+fn warning_prefix(stage: &StageRunId) -> String {
+    format!("{WARNING_PREFIX}{stage}/")
+}
+
+/// Record `text` as stage run `stage`'s warning about `purpose`, replacing an
+/// earlier one about it; whether none was recorded before.
+pub(crate) fn warn(
+    store: &mut Store,
+    stage: &StageRunId,
+    purpose: &str,
+    text: &str,
+) -> Result<bool, ArchonError> {
+    assert!(!text.trim().is_empty(), "a warning says what went wrong");
+    assert!(
+        !purpose.is_empty() && !purpose.contains('/'),
+        "a purpose is one key segment: {purpose:?}"
+    );
+    let key = format!("{}{purpose}", warning_prefix(stage));
+    let first = store.kv_get(&key)?.is_none();
+    store.kv_set(&key, text)?;
+    Ok(first)
+}
+
+/// Stage run `stage`'s warnings, ordered by purpose.
+pub(crate) fn warnings(store: &Store, stage: &StageRunId) -> Result<Vec<String>, ArchonError> {
+    let prefix = warning_prefix(stage);
+    let found = store.kv_prefix(&prefix)?;
+    assert!(
+        found.iter().all(|(key, _)| key.len() > prefix.len()),
+        "each warning names its purpose"
+    );
+    Ok(found.into_iter().map(|(_, text)| text).collect())
+}
+
+/// Delete the notes and warnings of stage runs the store no longer holds;
+/// returns how many.
 pub(crate) fn prune_orphans(store: &mut Store) -> Result<usize, ArchonError> {
+    let notes = prune_prefix(store, KEY_PREFIX, |raw| raw)?;
+    let warnings = prune_prefix(store, WARNING_PREFIX, |raw| {
+        raw.split('/').next().unwrap_or(raw)
+    })?;
+    Ok(notes + warnings)
+}
+
+/// Delete each key under `prefix` whose stage run, read from the rest of the
+/// key by `stage_of`, the store no longer holds.
+fn prune_prefix(
+    store: &mut Store,
+    prefix: &str,
+    stage_of: impl Fn(&str) -> &str,
+) -> Result<usize, ArchonError> {
     let mut pruned = 0;
-    for (key, _) in store.kv_prefix(KEY_PREFIX)? {
-        let raw = key.strip_prefix(KEY_PREFIX).expect("ranged by prefix");
-        let id = StageRunId::parse(raw)
+    for (key, _) in store.kv_prefix(prefix)? {
+        let rest = key.strip_prefix(prefix).expect("ranged by prefix");
+        let id = StageRunId::parse(stage_of(rest))
             .map_err(|e| ArchonError::Corrupt(format!("stage note key {key}: {e}")))?;
         match store.stage_run(&id) {
             Ok(_) => continue,

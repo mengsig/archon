@@ -37,6 +37,25 @@
   delegated, and an empty `<stage>.workers` plan key sets the item's worker cap
   to 0 ([#549](https://github.com/mengsig/archon/pull/549)).
 
+### Fixed
+
+- A lead's create frozen with its item's request as `child_preamble` no longer
+  stalls once Aether lacks the feature: the lead an earlier try left is
+  recovered with its preamble, a create that never left Archon goes out
+  without it under the same key, and one that may still land holds the stage,
+  shown by `get_stage`, instead of a second create beside it. While Aether
+  lacks the feature, a preamble lead's children are sent the request as a note.
+- A child is sent the item's request only once the delegation policy admits
+  it, and its brief stays pending until settled, so neither the event that
+  announced it nor a sibling whose brief keeps failing loses it. Early
+  children are briefed outside the run table's lock.
+- A cut request's pointer names a file keyed by the request's content, never
+  the item as later amended, and stays one line when the workspace path holds
+  a newline. Each note's idempotency key includes its text, so an amended
+  request after a lost reply is delivered rather than refused, and a refused
+  note or an unwritable request file is shown beneath its stage by
+  `get_stage`.
+
 ## 1.7.0
 
 Released 2026-12-02.

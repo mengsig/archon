@@ -67,6 +67,21 @@ pub fn child_preamble(item: &str, brief: &str, whole: &str) -> String {
     preamble
 }
 
+/// `reference`, such as a file path, as the one line a note's pointer must be:
+/// unchanged, or quoted with its control characters escaped when it has any.
+pub fn one_line(reference: &str) -> String {
+    assert!(!reference.is_empty(), "a reference names something");
+    if !reference.chars().any(char::is_control) {
+        return reference.to_owned();
+    }
+    let quoted = format!("{reference:?}");
+    assert!(
+        !quoted.chars().any(char::is_control),
+        "every control character is escaped"
+    );
+    quoted
+}
+
 /// What a reviewer is still sent when the request reached it as its lead's
 /// preamble: the order alone, never the request a second time.
 pub fn reviewer_order_note(item: &str) -> String {
@@ -227,6 +242,22 @@ mod tests {
                 &preamble[preamble.len() - 300..]
             );
         }
+    }
+
+    #[test]
+    fn a_reference_with_a_newline_is_quoted_onto_one_line() {
+        assert_eq!(one_line("/w/r.txt"), "/w/r.txt", "a plain path is kept");
+        let path = "/w/a\nb\r\tc\u{1b}/r.txt";
+        let line = one_line(path);
+        assert_eq!(line, r#""/w/a\nb\r\tc\u{1b}/r.txt""#);
+        let brief = "x".repeat(CHILD_PREAMBLE_LIMIT);
+        let preamble = child_preamble("qi_nl", &brief, &line);
+        assert!(preamble.ends_with(&format!("read it whole in {line}\n")));
+        let note = child_brief_note("qi_nl", &"y".repeat(CHILD_BRIEF_LIMIT + 1), false, &line);
+        assert!(
+            note.ends_with(&format!("read it whole in {line}\n")),
+            "{note}"
+        );
     }
 
     #[test]

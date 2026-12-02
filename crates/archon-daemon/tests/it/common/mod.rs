@@ -864,6 +864,8 @@ impl FakeState {
 #[derive(Default)]
 struct FakeState {
     host_context_supported: bool,
+    /// Aether lacks `child_preamble`: a create carrying one is refused unsent.
+    lacks_child_preamble: bool,
     /// The last Aether event sequence a kept agent's spend window opens after.
     event_watermark: Option<u64>,
     /// Aether's `[network] default` is `denied`; `allowed`, as Aether
@@ -959,6 +961,10 @@ struct FakeState {
     /// The images each keyed message carried (the latest call's).
     attachments: BTreeMap<String, Vec<archon_core::attachment::ImageAttachment>>,
     message_failures: VecDeque<ArchonError>,
+    /// How many more `send_message` calls to each agent fail unanswered.
+    message_failures_to: BTreeMap<AetherAgentId, u32>,
+    /// The next this many deliveries are made but their replies lost.
+    lost_message_replies: u32,
     /// Agents a stage agent delegated to, as Aether holds them.
     delegated: Vec<Descendant>,
     /// Their creations and task settlements in Aether's event order.
@@ -994,6 +1000,31 @@ struct FakeState {
 }
 
 impl FakeState {
+    /// Create the agent `request` asks for under its key.
+    fn create(&mut self, request: SpawnRequest) -> SpawnedAgent {
+        assert!(
+            !self.by_key.contains_key(&request.idempotency_key),
+            "one agent per key"
+        );
+        self.next += 1;
+        let n = self.next;
+        let run = request
+            .attach_run
+            .clone()
+            .or_else(|| self.node_run(request.parent.as_ref()?))
+            .unwrap_or_else(|| AetherRunId::parse(&format!("run_{n:04}")).expect("run id"));
+        let spawned = SpawnedAgent {
+            agent: AetherAgentId::parse(&format!("agt_{n:04}")).expect("agent id"),
+            task: AetherTaskId::parse(&format!("tsk_{n:04}")).expect("task id"),
+            run,
+        };
+        self.by_key
+            .insert(request.idempotency_key.clone(), spawned.clone());
+        self.recorded
+            .insert(request.idempotency_key.clone(), request);
+        spawned
+    }
+
     fn knows(&self, agent: &AetherAgentId) -> bool {
         self.is_stage_agent(agent) || self.is_node(agent) || self.orchestrators.contains(agent)
     }
@@ -1118,6 +1149,23 @@ impl FakeBackend {
     /// (`Unavailable`), like Aether acting before the daemon crashed.
     pub fn lose_next_reply(&self) {
         self.state().lost_replies += 1;
+    }
+
+    /// Aether commits `request`, a create Archon sent whose call failed, only
+    /// now: its agent exists, though no reply ever reached Archon.
+    pub fn land(&self, request: &SpawnRequest) -> SpawnedAgent {
+        let mut state = self.state();
+        assert!(
+            state.requests.contains(request),
+            "only a create Archon sent lands"
+        );
+        state.create(request.clone())
+    }
+
+    /// Whether Aether has `child_preamble`; without it a create carrying one
+    /// is refused before it is sent, as the Aether backend refuses it.
+    pub fn set_child_preamble_supported(&self, supported: bool) {
+        self.state().lacks_child_preamble = !supported;
     }
 
     /// Every `spawn` call, including repeats and refused ones.
@@ -1422,6 +1470,16 @@ impl FakeBackend {
     /// The next `send_message` calls fail with these errors, in order.
     pub fn fail_next_message(&self, error: ArchonError) {
         self.state().message_failures.push_back(error);
+    }
+
+    /// The next `times` `send_message` calls to `to` go unanswered (`Protocol`).
+    pub fn fail_messages_to(&self, to: &AetherAgentId, times: u32) {
+        self.state().message_failures_to.insert(to.clone(), times);
+    }
+
+    /// The next `send_message` is delivered but its reply lost (`Unavailable`).
+    pub fn lose_next_message_reply(&self) {
+        self.state().lost_message_replies += 1;
     }
 
     /// Hold the next `send_message` to `agent` until the returned gate gets a
@@ -1806,6 +1864,11 @@ impl AgentBackend for FakeBackend {
         }
         let mut state = self.state();
         state.requests.push(request.clone());
+        if state.lacks_child_preamble && request.child_preamble.is_some() {
+            return Err(ArchonError::Unavailable(
+                "Aether lacks child_preamble required by the frozen creation request".into(),
+            ));
+        }
         if let Some(error) = state.failures.pop_front() {
             return Err(error);
         }
@@ -1822,24 +1885,7 @@ impl AgentBackend for FakeBackend {
         {
             return Err(widens(parent));
         }
-        state.next += 1;
-        let n = state.next;
-        let run = request
-            .attach_run
-            .clone()
-            .or_else(|| state.node_run(request.parent.as_ref()?))
-            .unwrap_or_else(|| AetherRunId::parse(&format!("run_{n:04}")).expect("run id"));
-        let spawned = SpawnedAgent {
-            agent: AetherAgentId::parse(&format!("agt_{n:04}")).expect("agent id"),
-            task: AetherTaskId::parse(&format!("tsk_{n:04}")).expect("task id"),
-            run,
-        };
-        state
-            .by_key
-            .insert(request.idempotency_key.clone(), spawned.clone());
-        state
-            .recorded
-            .insert(request.idempotency_key.clone(), request);
+        let spawned = state.create(request);
         if state.lost_replies > 0 {
             state.lost_replies -= 1;
             return Err(ArchonError::Unavailable("reply lost".into()));
@@ -2299,6 +2345,14 @@ impl AgentBackend for FakeBackend {
         state
             .attachments
             .insert(idempotency_key.to_owned(), attachments.to_vec());
+        if let Some(left) = state
+            .message_failures_to
+            .get_mut(to)
+            .filter(|left| **left > 0)
+        {
+            *left -= 1;
+            return Err(ArchonError::Protocol("aether: connection reset".into()));
+        }
         if let Some(error) = state.message_failures.pop_front() {
             return Err(error);
         }
@@ -2326,6 +2380,10 @@ impl AgentBackend for FakeBackend {
                 }
                 // A new message starts a new turn: the last answer is history.
                 state.answers.remove(to);
+                if state.lost_message_replies > 0 {
+                    state.lost_message_replies -= 1;
+                    return Err(ArchonError::Unavailable("aether: reply lost".into()));
+                }
                 Ok(())
             }
         }

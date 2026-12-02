@@ -1,0 +1,98 @@
+//! A lead's create carrying its frozen preamble, about to go out to an Aether
+//! that lacks `child_preamble`. That Aether would drop the preamble, and a
+//! create changed to fit it either conflicts with the original under its key
+//! or lands beside it. So a lead the original create left is recovered with
+//! its frozen request; a create without the preamble goes out only when the
+//! original provably never did; and otherwise the stage waits, warned.
+
+use archon_core::error::ArchonError;
+use archon_core::ports::SpawnedAgent;
+use archon_core::run::{StageRun, StageState};
+
+use super::{frozen_key, unsent_key};
+use crate::context::DaemonContext;
+use crate::executor::spawn::{self, ParentBinding, StoredSpawn};
+use crate::executor::stage_note;
+
+/// Settle stage `stage`'s create carrying its frozen preamble before it goes
+/// out on Aether connection `connection`: `Some` lead the original create
+/// left, or `None` with `spawn` as it may be sent. A create that may already
+/// have reached Aether is never sent changed.
+pub(in crate::executor) async fn settle_preamble(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    spawn: &mut StoredSpawn,
+    connection: u64,
+) -> Result<Option<SpawnedAgent>, ArchonError> {
+    assert!(
+        spawn.request.child_preamble.is_some(),
+        "only a create with a preamble"
+    );
+    assert_eq!(
+        spawn.parent,
+        ParentBinding::Bound,
+        "bound before it is sent"
+    );
+    let unsent = unsent_key(&stage.run, &stage.id);
+    let client = ctx.aether.client_on(connection)?;
+    if client.welcome().supports_child_preamble() {
+        // From here on the create may reach Aether.
+        ctx.store.lock().await.kv_delete(&unsent)?;
+        return Ok(None);
+    }
+    if ctx.store.lock().await.kv_get(&unsent)?.is_some() {
+        downgrade(ctx, stage, spawn).await?;
+        return Ok(None);
+    }
+    if let Some(landed) = ctx.backend.find_spawn(&spawn.request).await? {
+        tracing::info!(stage = %stage.id, agent = %landed.agent, "the lead's create with its preamble landed; recovered");
+        return Ok(Some(landed));
+    }
+    hold(ctx, stage).await
+}
+
+/// Drop the preamble from a create Aether never saw, so it goes out under its
+/// key on an Aether without the feature; each child then gets a note instead.
+async fn downgrade(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    spawn: &mut StoredSpawn,
+) -> Result<(), ArchonError> {
+    assert_eq!(
+        stage.state,
+        StageState::Spawning,
+        "only a create downgrades"
+    );
+    spawn.request.child_preamble = None;
+    let mut store = ctx.store.lock().await;
+    spawn::save_spawn(&mut store, &stage.id, spawn)?;
+    // No lead carries the frozen request, so none is marked with it.
+    store.kv_delete(&frozen_key(&stage.run, &stage.id))?;
+    store.kv_delete(&unsent_key(&stage.run, &stage.id))?;
+    let text = "Aether lacks child_preamble, so this stage's lead was created without the \
+                item's request as its children's preamble; Archon sends each child the request \
+                as a note instead.";
+    stage_note::warn(&mut store, &stage.id, "created-without-preamble", text)?;
+    tracing::warn!(stage = %stage.id, "Aether lacks child_preamble; the unsent create goes out without it");
+    Ok(())
+}
+
+/// The create carrying the preamble may have reached an Aether that had the
+/// feature and may still land: no other is sent. Recorded on the stage, then
+/// retried under its key.
+async fn hold(ctx: &DaemonContext, stage: &StageRun) -> Result<Option<SpawnedAgent>, ArchonError> {
+    assert_eq!(stage.state, StageState::Spawning, "only a create waits");
+    let text = "Archon held this stage's create: Aether lacked child_preamble, and the create \
+                carrying it may already have reached an Aether that had it. No other lead is \
+                created until that one lands or an Aether with child_preamble takes the \
+                create again.";
+    let first = stage_note::warn(&mut *ctx.store.lock().await, &stage.id, "create-held", text)?;
+    if first {
+        tracing::warn!(stage = %stage.id, "create with a preamble held: Aether lacks child_preamble");
+    }
+    Err(ArchonError::Unavailable(
+        "Aether lacks child_preamble, and the lead's create carrying it may still land; it is \
+         retried under its key"
+            .into(),
+    ))
+}

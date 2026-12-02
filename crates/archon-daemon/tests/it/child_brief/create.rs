@@ -1,0 +1,215 @@
+//! A lead's create carrying its preamble, retried against an Aether that lost
+//! `child_preamble`: the lead it left is recovered with its frozen request, a
+//! create Aether never saw goes out without it, and one that may still land
+//! holds the stage, warned, until it does. While Aether lacks the feature, a
+//! lead's children are sent the request whatever the lead was created with.
+
+use archon_aether::client::AetherClient;
+use archon_core::run::StageState;
+
+use super::*;
+
+/// Link to `aether` anew, with or without `child_preamble`; the backend
+/// creates as an Aether so linked does.
+async fn reconnect(h: &Harness, aether: &FakeAether, preamble: bool) {
+    let features = match preamble {
+        true => vec![CHILD_PREAMBLE_FEATURE.to_owned()],
+        false => Vec::new(),
+    };
+    aether.set_features(features);
+    h.backend.set_child_preamble_supported(preamble);
+    let client = AetherClient::connect(&aether.endpoint())
+        .await
+        .expect("reconnects");
+    h.ctx
+        .aether
+        .replace(Some(Arc::new(client)))
+        .expect("linked");
+}
+
+/// A worker and a reviewer `lead` delegates: the worker is sent nothing, as
+/// the lead's preamble carries `item`'s request, and the reviewer its order.
+async fn assert_briefed_by_preamble(
+    h: &Harness,
+    aether: &FakeAether,
+    item: &QueueItem,
+    lead: &AetherAgentId,
+) {
+    let worker = h.backend.delegate_as(lead, common::REVIEW_MODEL, "worker");
+    let reviewer = h
+        .backend
+        .delegate_as(lead, common::REVIEW_MODEL, "reviewer");
+    let children = [held(&worker, "worker"), held(&reviewer, "reviewer")];
+    hold_children(aether, Held::from(children));
+    handle(h, &created(lead, &worker, 100)).await;
+    handle(h, &created(lead, &reviewer, 101)).await;
+    assert!(notes_to(h, &worker).is_empty(), "the preamble carries it");
+    let [order] = notes_to(h, &reviewer).try_into().expect("the order alone");
+    assert_eq!(order, reviewer_order_note(item.id.as_str()));
+}
+
+/// A worker `lead` delegates while Aether lacks `child_preamble`: that Aether
+/// prepends no preamble, so the worker is sent `item`'s request as a note.
+async fn assert_briefed_by_note(
+    h: &Harness,
+    aether: &FakeAether,
+    item: &QueueItem,
+    lead: &AetherAgentId,
+) {
+    let worker = h.backend.delegate_as(lead, common::REVIEW_MODEL, "worker");
+    hold_children(aether, Held::from([held(&worker, "worker")]));
+    handle(h, &created(lead, &worker, 90)).await;
+    let [note] = notes_to(h, &worker).try_into().expect("the request");
+    let block = format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}\n", item.brief);
+    assert!(note.contains(&block), "{note}");
+}
+
+#[tokio::test]
+async fn a_lead_whose_create_landed_is_recovered_with_its_preamble_after_aether_lost_it() {
+    let h = Harness::new().await;
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    h.backend.lose_next_reply();
+    let item = item_in(&h, DELEGATING, "Fix the parser.").await;
+    let [sent] = h.backend.requests().try_into().expect("one create");
+    assert!(sent.child_preamble.is_some(), "sent with its preamble");
+    assert!(h.running().await.is_empty(), "its reply was lost");
+    reconnect(&h, &aether, false).await;
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    let lead = stage.aether_agent.expect("a lead");
+    assert_eq!(
+        h.backend.created_for(&sent.idempotency_key),
+        Some(lead.clone())
+    );
+    assert_eq!(h.backend.requests(), vec![sent], "no other create was sent");
+    assert_briefed_by_note(&h, &aether, &item, &lead).await;
+    // Its frozen request is kept: once Aether prepends it again, it carries it.
+    reconnect(&h, &aether, true).await;
+    assert_briefed_by_preamble(&h, &aether, &item, &lead).await;
+    assert!(
+        stage_warnings(&h, &item).await.is_empty(),
+        "nothing went wrong"
+    );
+}
+
+#[tokio::test]
+async fn a_create_that_may_still_land_holds_its_stage_until_it_does() {
+    let h = Harness::new().await;
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    // The call fails while Aether may yet commit the create.
+    h.backend
+        .fail_next(ArchonError::Unavailable("aether: connection reset".into()));
+    let item = item_in(&h, DELEGATING, "Fix the parser.").await;
+    let [sent] = h.backend.requests().try_into().expect("one create");
+    assert!(sent.child_preamble.is_some(), "sent with its preamble");
+    assert_eq!(h.backend.created(), 0, "not committed yet");
+    reconnect(&h, &aether, false).await;
+    for _ in 0..2 {
+        h.dispatch().await;
+        let requests = h.backend.requests();
+        assert_eq!(
+            requests,
+            vec![sent.clone()],
+            "no create beside one that may land"
+        );
+        assert_eq!(h.stages(&item.id).await[0].state, StageState::Spawning);
+    }
+    let [warning] = stage_warnings(&h, &item)
+        .await
+        .try_into()
+        .expect("held, once");
+    assert!(warning.contains("held this stage's create"), "{warning}");
+    assert!(warning.contains("child_preamble"), "{warning}");
+    // The create lands at last, as Aether committed it.
+    let landed = h.backend.land(&sent);
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    let lead = stage.aether_agent.expect("a lead");
+    assert_eq!(lead, landed.agent, "the lead it left");
+    assert_eq!(h.backend.requests(), vec![sent], "still no other create");
+    assert_briefed_by_note(&h, &aether, &item, &lead).await;
+    reconnect(&h, &aether, true).await;
+    assert_briefed_by_preamble(&h, &aether, &item, &lead).await;
+}
+
+#[tokio::test]
+async fn a_create_aether_never_saw_goes_out_under_its_key_without_the_preamble() {
+    let h = Harness::new().await;
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    aether.set_features(Vec::new());
+    let featureless = AetherClient::connect(&aether.endpoint())
+        .await
+        .expect("connects");
+    aether.set_features(vec![CHILD_PREAMBLE_FEATURE.to_owned()]);
+    // Aether restarts without the feature once the stage is bound, before its
+    // create goes out: the last host-context lookup comes after the binding.
+    let (ctx, backend) = (h.ctx.clone(), h.backend.clone());
+    h.backend.on_host_context(3, move || {
+        backend.set_child_preamble_supported(false);
+        ctx.aether
+            .replace(Some(Arc::new(featureless)))
+            .expect("reconnected");
+        let connection = ctx.aether.generation().expect("a generation");
+        let store = ctx.store.try_lock().expect("no store lock is held");
+        store.record_model_catalog(store.model_catalog(), archon_core::now(), Some(connection));
+    });
+    let item = item_in(&h, DELEGATING, "Fix the parser.").await;
+    let stage = h.running().await.remove(0);
+    let [sent] = h.backend.requests().try_into().expect("one create");
+    assert_eq!(sent.child_preamble, None, "sent without the lost preamble");
+    let raw = h.kv(&format!("spawn_request:{}", stage.id)).await.unwrap();
+    let stored: Value = serde_json::from_str(&raw).expect("the stored create");
+    assert_eq!(
+        stored["request"]["idempotency_key"],
+        json!(sent.idempotency_key)
+    );
+    assert!(stored["request"]["child_preamble"].is_null(), "{stored}");
+    let [warning] = stage_warnings(&h, &item).await.try_into().expect("warned");
+    assert!(warning.contains("created without"), "{warning}");
+    // Each child gets the request as a note instead.
+    let lead = stage.aether_agent.expect("a lead");
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    handle(&h, &created(&lead, &worker, 110)).await;
+    let [note] = notes_to(&h, &worker).try_into().expect("the request");
+    assert!(note.contains(&format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}\n", item.brief)));
+}
+
+#[tokio::test]
+async fn a_retried_create_keeps_the_preamble_it_froze_across_an_amendment() {
+    let h = Harness::new().await;
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    h.backend
+        .fail_next(ArchonError::Unavailable("aether: connection reset".into()));
+    let item = item_in(&h, DELEGATING, "Fix the parser.").await;
+    let amended = amend(&h, &item, "Also keep the old flag.").await;
+    h.dispatch().await;
+    let [first, retry] = h.backend.requests().try_into().expect("a retry");
+    assert_eq!(retry, first, "the frozen create, repeated as it was sent");
+    let preamble = first.child_preamble.expect("a preamble");
+    assert!(preamble.contains("Fix the parser."), "{preamble}");
+    assert!(
+        !preamble.contains("old flag"),
+        "frozen before the amendment"
+    );
+    // Its children get the request as amended, which the preamble lacks.
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    let reviewer = h
+        .backend
+        .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
+    let children = [held(&worker, "worker"), held(&reviewer, "reviewer")];
+    hold_children(&aether, Held::from(children));
+    handle(&h, &created(&lead, &worker, 120)).await;
+    handle(&h, &created(&lead, &reviewer, 121)).await;
+    let block = format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}\n", amended.brief);
+    for child in [&worker, &reviewer] {
+        let [note] = notes_to(&h, child).try_into().expect("the current request");
+        assert!(note.contains(&block), "{note}");
+        assert_eq!(note.contains(REVIEWER_ORDER), child == &reviewer, "{note}");
+    }
+}

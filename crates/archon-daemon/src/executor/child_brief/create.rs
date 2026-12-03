@@ -41,8 +41,15 @@ pub(in crate::executor) async fn settle_preamble(
     let never_sent = ctx.store.lock().await.kv_get(&unsent)?.is_some();
     let replayable = never_sent || effective == spawn.request.host_context;
     if client.welcome().supports_child_preamble() && replayable {
+        let mut store = ctx.store.lock().await;
+        if never_sent && effective != spawn.request.host_context {
+            // Saved while still unsent: once sent, only the saved create is replayed.
+            spawn.request.host_context = effective;
+            spawn::save_spawn(&mut store, &stage.id, spawn)?;
+        }
         // From here on the create may reach Aether, on this connection first.
-        record_sent_on(&mut *ctx.store.lock().await, stage, connection)?;
+        record_sent_on(&mut store, stage, connection)?;
+        assert_eq!(spawn.request.host_context, effective, "sent as saved");
         return Ok(None);
     }
     if never_sent {

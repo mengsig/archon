@@ -54,13 +54,13 @@ fn warning_prefix(stage: &StageRunId) -> String {
 
 fn warning_key(stage: &StageRunId, purpose: &str) -> String {
     assert!(
-        !purpose.is_empty() && !purpose.contains(['/', '#']),
-        "a purpose is one key segment, with no digest: {purpose:?}"
+        !purpose.is_empty() && !purpose.contains('/'),
+        "a purpose is one key segment: {purpose:?}"
     );
     format!("{}{purpose}", warning_prefix(stage))
 }
 
-/// `kind`'s key for `text` about `purpose`, its digest after a `#`.
+/// `kind`'s key for `text` about `purpose`, its digest after the last `#`.
 fn text_key(kind: &str, stage: &StageRunId, (purpose, text): (&str, &str)) -> String {
     assert!(!text.trim().is_empty(), "a keyed text says something");
     format!("{}#{}", legacy_key(kind, stage, purpose), digest(text))
@@ -85,11 +85,13 @@ pub(crate) fn is_told(
     stage: &StageRunId,
     (purpose, text): (&str, &str),
 ) -> Result<bool, ArchonError> {
-    let receipt = store.kv_get(&text_key(TOLD_PREFIX, stage, (purpose, text)))?;
-    assert!(
-        receipt.as_deref().is_none_or(|told| told == text),
-        "a receipt holds the text its digest names"
-    );
+    let key = text_key(TOLD_PREFIX, stage, (purpose, text));
+    let receipt = store.kv_get(&key)?;
+    if receipt.as_deref().is_some_and(|told| told != text) {
+        return Err(ArchonError::Corrupt(format!(
+            "kv {key}: a receipt of another text than its digest names"
+        )));
+    }
     let legacy = store.kv_get(&legacy_key(TOLD_PREFIX, stage, purpose))?;
     Ok(receipt.is_some() || legacy.as_deref() == Some(text))
 }
@@ -118,7 +120,8 @@ pub(crate) fn owed_warnings(
 ) -> Result<Vec<(StageRunId, String, String)>, ArchonError> {
     let mut owed = rows_under(store, DUE_PREFIX)?;
     for (stage, purpose, text) in &mut owed {
-        let Some((bare, named)) = purpose.split_once('#') else {
+        // A purpose may hold `#` itself; an earlier build's row has no digest.
+        let Some((bare, named)) = purpose.rsplit_once('#').filter(|(_, d)| is_digest(d)) else {
             continue;
         };
         if named != digest(text) || bare.is_empty() {
@@ -128,8 +131,13 @@ pub(crate) fn owed_warnings(
         }
         purpose.truncate(bare.len());
     }
-    assert!(owed.iter().all(|(_, purpose, _)| !purpose.contains('#')));
+    assert!(owed.iter().all(|(_, purpose, _)| !purpose.is_empty()));
     Ok(owed)
+}
+
+/// Whether `raw` has a [`digest`]'s shape: 16 lowercase hex digits.
+fn is_digest(raw: &str) -> bool {
+    raw.len() == 16 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Every operator notice an earlier build owed and never posted, as
@@ -347,6 +355,30 @@ mod tests {
             (purpose.as_str(), text.as_str()),
             ("refused:a", "Child a refused again.")
         );
+    }
+
+    #[test]
+    fn a_purpose_holding_a_hash_round_trips() {
+        let mut store = Store::open_in_memory().unwrap();
+        let stage = StageRunId::new();
+        let warning = ("refused:agt_worker#2", "Child agt_worker#2 refused.");
+        warn_owed(&mut store, &stage, warning.0, warning.1).unwrap();
+        let [(_, purpose, text)] = owed_warnings(&store).unwrap().try_into().expect("one owed");
+        assert_eq!((purpose.as_str(), text.as_str()), warning);
+        settle_warning(&mut store, &stage, warning, true).unwrap();
+        assert!(owed_warnings(&store).unwrap().is_empty(), "settled");
+        assert!(is_told(&store, &stage, warning).unwrap(), "receipted");
+    }
+
+    #[test]
+    fn a_receipt_of_another_text_is_corrupt_not_a_panic() {
+        let mut store = Store::open_in_memory().unwrap();
+        let stage = StageRunId::new();
+        let warning = ("refused:a", "Child a refused.");
+        let key = text_key(TOLD_PREFIX, &stage, warning);
+        store.kv_set(&key, "Another text.").unwrap();
+        let error = is_told(&store, &stage, warning).unwrap_err();
+        assert!(matches!(error, ArchonError::Corrupt(_)), "{error}");
     }
 
     #[test]

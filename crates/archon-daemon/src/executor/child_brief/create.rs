@@ -9,7 +9,7 @@ use archon_core::error::ArchonError;
 use archon_core::ports::SpawnedAgent;
 use archon_core::run::{StageRun, StageState};
 
-use super::{frozen_key, unsent_key};
+use super::{frozen_key, record_sent_on, unsent_key};
 use crate::context::DaemonContext;
 use crate::executor::spawn::{self, ParentBinding, StoredSpawn};
 use crate::executor::stage_note;
@@ -36,8 +36,8 @@ pub(in crate::executor) async fn settle_preamble(
     let unsent = unsent_key(&stage.run, &stage.id);
     let client = ctx.aether.client_on(connection)?;
     if client.welcome().supports_child_preamble() {
-        // From here on the create may reach Aether.
-        ctx.store.lock().await.kv_delete(&unsent)?;
+        // From here on the create may reach Aether, on this connection first.
+        record_sent_on(&mut *ctx.store.lock().await, stage, connection)?;
         return Ok(None);
     }
     if ctx.store.lock().await.kv_get(&unsent)?.is_some() {

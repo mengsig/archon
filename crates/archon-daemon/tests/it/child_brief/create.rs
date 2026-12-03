@@ -2,8 +2,8 @@
 //! `child_preamble`: the lead it left is recovered, a create Aether never saw
 //! goes out without it, and one that may still land holds the stage, warned,
 //! until it does. A child is trusted to carry its lead's preamble only while
-//! Archon reaches the Aether process the lead was marked on, with the feature;
-//! any other child is sent the request as a note.
+//! Archon holds the connection its lead's create went out and was answered
+//! on, to an Aether with the feature; any other child is sent the note.
 
 use archon_aether::client::AetherClient;
 use archon_core::run::StageState;
@@ -170,13 +170,40 @@ async fn a_child_whose_note_failed_on_aether_without_the_feature_gets_it_after_a
 }
 
 #[tokio::test]
-async fn a_child_first_seen_after_an_aether_restart_gets_the_note() {
+async fn a_child_first_seen_after_a_reconnect_alike_in_every_welcome_field_gets_the_note() {
     let h = Harness::new().await;
     let (aether, item, lead) = preamble_lead(&h).await;
-    // Created while Aether ran an older build, its event first handled once
-    // Aether runs one with the feature again: no preamble is known to head it.
-    aether.set_instance_id("fake-instance-restarted");
+    // Aether restarted, as the same build, store and pid, after an older
+    // build in between created the child: its welcome names nothing new.
+    let welcome = h.ctx.aether.client().unwrap().welcome().clone();
     reconnect(&h, &aether, true).await;
+    let again = h.ctx.aether.client().unwrap().welcome().clone();
+    assert_eq!(
+        (&again.instance_id, again.pid, &again.daemon_version),
+        (&welcome.instance_id, welcome.pid, &welcome.daemon_version)
+    );
+    assert_briefed_by_note(&h, &aether, &item, &lead).await;
+}
+
+#[tokio::test]
+async fn a_lead_recovered_on_a_later_aether_with_the_feature_leaves_its_children_the_note() {
+    let h = Harness::new().await;
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    h.backend.lose_next_reply();
+    let item = item_in(&h, DELEGATING, "Fix the parser.").await;
+    let [sent] = h.backend.requests().try_into().expect("one create");
+    assert!(sent.child_preamble.is_some(), "sent with its preamble");
+    assert!(h.running().await.is_empty(), "its reply was lost");
+    // The lead may have delegated on an Aether without the feature since;
+    // its create is answered on one that has it.
+    reconnect(&h, &aether, true).await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    assert_eq!(
+        h.backend.created_for(&sent.idempotency_key),
+        Some(lead.clone())
+    );
     assert_briefed_by_note(&h, &aether, &item, &lead).await;
 }
 

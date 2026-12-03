@@ -16,8 +16,9 @@ pub(super) use create::settle_preamble;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::OnceLock;
 
-use archon_aether::wire::{Command, Welcome};
+use archon_aether::wire::Command;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
@@ -61,10 +62,16 @@ fn preamble_key(run: &PipelineRunId, lead: &AetherAgentId) -> String {
     format!("{}preamble/{lead}", delivered_prefix(run))
 }
 
-/// Holds the Aether process `lead` was marked on: only while Archon still
-/// reaches that process is a child of the lead known to carry its preamble.
+/// Holds the connection `lead` was marked on: only while Archon still holds
+/// that connection is a child of the lead known to carry its preamble.
 fn preamble_aether_key(run: &PipelineRunId, lead: &AetherAgentId) -> String {
     format!("{}preamble_aether/{lead}", delivered_prefix(run))
+}
+
+/// Holds the connection stage run `stage`'s create with its preamble first went
+/// out on, written before it leaves Archon; a later connection never replaces it.
+fn sent_on_key(run: &PipelineRunId, stage: &StageRunId) -> String {
+    format!("{}sent_on/{stage}", delivered_prefix(run))
 }
 
 /// Holds the note `child` of stage run `stage` is sent, frozen at its first
@@ -73,18 +80,41 @@ fn note_store_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId
     format!("{}note/{stage}/{child}", delivered_prefix(run))
 }
 
-/// The Aether process a connection reaches, as its welcome names it. Another
-/// value means Aether restarted, perhaps through a build lacking the feature.
-pub(super) fn aether_identity(welcome: &Welcome) -> String {
-    assert!(!welcome.instance_id.is_empty(), "Aether names its store");
-    assert!(welcome.pid > 0, "Aether names its process");
-    format!(
-        "{}:{}:{}:{}",
-        welcome.instance_id,
-        welcome.pid,
-        welcome.daemon_version,
-        welcome.supports_child_preamble()
-    )
+/// Link connection `generation` of this archond, named so that no other
+/// connection, after any reconnect or restart of Aether or Archon, has it.
+/// Aether restarting, perhaps into a build without the feature, drops the
+/// connection, so a value still current proves the same Aether process.
+pub(super) fn connection_identity(generation: u64) -> String {
+    static INCARNATION: OnceLock<String> = OnceLock::new();
+    let incarnation = INCARNATION.get_or_init(|| ulid::Ulid::generate().to_string());
+    assert!(!incarnation.is_empty(), "this archond names itself");
+    format!("{incarnation}:{generation}")
+}
+
+/// The identity of the connection Archon holds now, `None` when its Aether
+/// lacks the feature; `Unavailable` while the link is down.
+pub(super) fn current_connection(ctx: &DaemonContext) -> Result<Option<String>, ArchonError> {
+    let client = ctx.aether.client()?;
+    let generation = ctx.aether.generation()?;
+    let supported = client.welcome().supports_child_preamble();
+    Ok(supported.then(|| connection_identity(generation)))
+}
+
+/// Record that stage run `stage`'s create with its preamble is about to go out
+/// on connection `generation`; the first connection recorded is kept.
+pub(super) fn record_sent_on(
+    store: &mut Store,
+    stage: &StageRun,
+    generation: u64,
+) -> Result<(), ArchonError> {
+    assert_eq!(stage.state, StageState::Spawning, "only a create is sent");
+    let (sent_on, unsent) = (
+        sent_on_key(&stage.run, &stage.id),
+        unsent_key(&stage.run, &stage.id),
+    );
+    let first = store.kv_get(&sent_on)?;
+    let connection = first.unwrap_or_else(|| connection_identity(generation));
+    store.kv_update(&[(&sent_on, &connection)], &[&unsent])
 }
 
 /// Holds the request stage run `stage`'s frozen preamble carries, until its
@@ -160,14 +190,15 @@ pub(super) async fn preamble_for(
 }
 
 /// Record the request `stage`'s lead `lead` was created with as its
-/// `child_preamble`, and `aether`, the process it was marked on, before any
-/// child of it is briefed. Idempotent: the frozen request stays until the run
-/// ends, and a replayed spawn reply keeps the process first marked.
+/// `child_preamble` before any child of it is briefed, if `current`, the
+/// connection whose reply bound the lead, is the one its create first went
+/// out on. Otherwise Aether may have restarted between, so it is left
+/// unmarked and every child gets the note. Idempotent across replays.
 pub(super) fn mark_preamble(
     store: &mut Store,
     stage: &StageRun,
     lead: &AetherAgentId,
-    aether: Option<&str>,
+    current: Option<&str>,
 ) -> Result<(), ArchonError> {
     assert_eq!(
         stage.aether_agent.as_ref(),
@@ -181,15 +212,15 @@ pub(super) fn mark_preamble(
         return Ok(());
     };
     assert!(!brief.trim().is_empty(), "an empty request is no preamble");
-    let Some(aether) = aether else {
-        // No process to vouch for, so no child is known to carry it.
-        tracing::warn!(stage = %stage.id, %lead, "Aether unknown as the lead was marked; children get the note");
+    let sent_on = store.kv_get(&sent_on_key(&stage.run, &stage.id))?;
+    let Some(connection) = sent_on.filter(|sent_on| Some(sent_on.as_str()) == current) else {
+        // Children may predate this connection, so none is known to carry it.
+        tracing::warn!(stage = %stage.id, %lead, "lead bound on another connection than its create; children get the note");
         return Ok(());
     };
     let process = preamble_aether_key(&stage.run, lead);
-    let aether = store.kv_get(&process)?.unwrap_or_else(|| aether.to_owned());
     let carried = preamble_key(&stage.run, lead);
-    store.kv_update(&[(&carried, &brief), (&process, &aether)], &[])
+    store.kv_update(&[(&carried, &brief), (&process, &connection)], &[])
 }
 
 /// Queue `child`, just delegated by `parent` and admitted by the policy, for
@@ -458,8 +489,8 @@ async fn compose(
 
 /// Whether a child of `stage`'s lead is known to start with `item`'s request
 /// as its lead's preamble: one carrying the current request, marked on the
-/// Aether process Archon still reaches, which has the feature. Anything else,
-/// such as an Aether restarted since, perhaps on an older build, gets the note.
+/// connection Archon still holds, to an Aether with the feature. Anything else,
+/// such as a child seen after any reconnect or restart, gets the note.
 async fn carries_preamble(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -478,10 +509,8 @@ async fn carries_preamble(
     if carried.as_deref() != Some(item.brief.as_str()) {
         return Ok(false);
     }
-    let client = ctx.aether.client()?;
-    let welcome = client.welcome();
-    let same = marked_on.as_deref() == Some(aether_identity(welcome).as_str());
-    Ok(same && welcome.supports_child_preamble())
+    let current = current_connection(ctx)?;
+    Ok(marked_on.is_some() && marked_on == current)
 }
 
 /// Send `child` `note`, its frozen note, under the one key every attempt for
@@ -688,16 +717,23 @@ mod tests {
         let stage = stage(&lead);
         let frozen = frozen_key(&stage.run, &stage.id);
         store.kv_set(&frozen, "Fix the parser.").unwrap();
-        for aether in ["fake:1:1.0:true", "fake:2:1.0:true"] {
-            mark_preamble(&mut store, &stage, &lead, Some(aether)).expect("a replay marks again");
+        let sent_on = connection_identity(1);
+        store
+            .kv_set(&sent_on_key(&stage.run, &stage.id), &sent_on)
+            .unwrap();
+        for _ in 0..2 {
+            mark_preamble(&mut store, &stage, &lead, Some(&sent_on)).expect("a replay marks again");
         }
+        // A replay bound on a later connection leaves the first mark alone.
+        let later = connection_identity(2);
+        mark_preamble(&mut store, &stage, &lead, Some(&later)).expect("no error");
         let marked = store.kv_get(&preamble_key(&stage.run, &lead)).unwrap();
         assert_eq!(marked.as_deref(), Some("Fix the parser."));
         let process = store.kv_get(&preamble_aether_key(&stage.run, &lead));
         assert_eq!(
-            process.unwrap().as_deref(),
-            Some("fake:1:1.0:true"),
-            "the process first marked"
+            process.unwrap(),
+            Some(sent_on),
+            "the connection it went out on"
         );
         assert!(
             store.kv_get(&frozen).unwrap().is_some(),
@@ -710,22 +746,43 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let lead = AetherAgentId::parse(&format!("agt_{:026}", 8)).unwrap();
         let stage = stage(&lead);
-        mark_preamble(&mut store, &stage, &lead, Some("fake:1:1.0:true"))
+        let sent_on = connection_identity(1);
+        store
+            .kv_set(&sent_on_key(&stage.run, &stage.id), &sent_on)
+            .unwrap();
+        mark_preamble(&mut store, &stage, &lead, Some(&sent_on))
             .expect("no error to strand the stage");
         let marked = store.kv_get(&preamble_key(&stage.run, &lead)).unwrap();
         assert_eq!(marked, None, "unmarked: deliver sends the full note");
     }
 
     #[test]
-    fn a_preamble_marked_on_no_known_aether_leaves_children_the_note() {
+    fn a_lead_bound_on_another_connection_than_its_create_leaves_children_the_note() {
         let mut store = Store::open_in_memory().unwrap();
         let lead = AetherAgentId::parse(&format!("agt_{:026}", 9)).unwrap();
         let stage = stage(&lead);
         store
             .kv_set(&frozen_key(&stage.run, &stage.id), "Fix the parser.")
             .unwrap();
-        mark_preamble(&mut store, &stage, &lead, None).expect("no error to strand the stage");
+        let sent_on = sent_on_key(&stage.run, &stage.id);
+        // A create no record says went out, then one recovered after a reconnect.
+        mark_preamble(&mut store, &stage, &lead, Some(&connection_identity(3))).unwrap();
+        store.kv_set(&sent_on, &connection_identity(1)).unwrap();
+        for current in [None, Some(connection_identity(3))] {
+            mark_preamble(&mut store, &stage, &lead, current.as_deref())
+                .expect("no error to strand the stage");
+        }
         let marked = store.kv_get(&preamble_key(&stage.run, &lead)).unwrap();
         assert_eq!(marked, None, "unmarked: deliver sends the full note");
+    }
+
+    #[test]
+    fn a_connection_is_named_apart_from_every_other() {
+        let (first, again) = (connection_identity(1), connection_identity(1));
+        assert_eq!(first, again, "one connection, one name");
+        assert_ne!(first, connection_identity(2), "a reconnect is another");
+        // Another archond, even on the same Aether, names its connection 1 apart.
+        let incarnation = first.strip_suffix(":1").expect("its generation last");
+        assert_eq!(ulid::Ulid::from_string(incarnation).map(|_| ()), Ok(()));
     }
 }

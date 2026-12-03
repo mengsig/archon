@@ -11,6 +11,7 @@
 //! count as whole-change reviewers while the branch holds every head they read;
 //! a carried fail, anchored or not, stands as one of this attempt would.
 
+mod cut;
 mod fixes;
 mod unconfirmed;
 
@@ -578,8 +579,8 @@ pub(super) fn one_read_settles(
     Ok(counted(history, &with_final, head, owed)?.is_ok())
 }
 
-/// The readers a record of at most `limit` names keeps of `placed`, or `None`: those `ranked`
-/// leaves out, then its last, are left out one at a time while the rest make the review.
+/// The readers a record of at most `limit` names keeps of `placed`, or `None`.
+/// Prefer removing unranked and lower-ranked names while the review still holds.
 pub(super) fn cut_to(
     history: &mut impl Ancestry,
     placed: &[Placed],
@@ -605,6 +606,11 @@ pub(super) fn cut_to(
         // those left out stand beside the names.
         tried.retain(|(at, _)| !placed[*at].superseded);
         kept = left_out_in_turn(history, placed, (head, owed), &tried, limit)?;
+    }
+    // If every rewritten read fits beside a head pass, the other reads still count as carried.
+    if kept.is_none() && rewritten >= limit {
+        let preferred = tried.iter().rev().map(|(at, _)| *at);
+        kept = cut::standalone(history, placed, (head, owed), preferred, limit)?;
     }
     let Some(kept) = kept else {
         return Ok(None);
@@ -2426,6 +2432,56 @@ mod tests {
         assert!(
             held(&named, "c2", 2).is_ok(),
             "the cut makes the review alone"
+        );
+    }
+
+    #[test]
+    fn a_cut_can_replace_a_ranked_fail_and_its_answers_with_a_whole_pass() {
+        let fail = claiming(
+            read("agt_f", false, "c1", None),
+            &[("race", None), ("leak", None)],
+            &[],
+        );
+        let placed = [
+            gone("agt_x", true, "b1"),
+            gone("agt_y", true, "b1"),
+            gone("agt_z", true, "b1"),
+            read("agt_h", true, "c2", None),
+            fail,
+            claiming(read("agt_a", true, "c2", Some("c1")), &[], &["agt_f:1"]),
+            claiming(read("agt_b", true, "c2", Some("c1")), &[], &["agt_f:2"]),
+            read("agt_p", true, "c1", None),
+        ];
+        let ranked = agents(&["agt_h", "agt_f", "agt_p", "agt_a", "agt_b"]);
+        assert!(held(&placed, "c2", 2).is_ok());
+        let cut = cut_to(&mut Line, &placed, ("c2", 2), &ranked, 2).unwrap();
+        assert_eq!(cut, Some(agents(&["agt_h", "agt_p"])));
+        assert!(held(&[placed[3].clone(), placed[7].clone()], "c2", 2).is_ok());
+        let impossible = cut_to(&mut Line, &placed[..7], ("c2", 2), &ranked, 3).unwrap();
+        assert_eq!(impossible, None);
+    }
+
+    #[test]
+    fn a_cut_cannot_shorten_a_delta_chain_by_naming_interchangeable_reads() {
+        let mut placed = (0..12)
+            .map(|i| gone(&format!("agt_old{i}"), true, "b1"))
+            .collect::<Vec<_>>();
+        placed.push(read("agt_whole", true, "c00", None));
+        for step in 1..=12 {
+            let (base, head) = (format!("c{:02}", step - 1), format!("c{step:02}"));
+            for copy in 0..3 {
+                placed.push(read(
+                    &format!("agt_{step}_{copy}"),
+                    true,
+                    &head,
+                    Some(&base),
+                ));
+            }
+        }
+        assert!(held(&placed, "c12", 1).is_ok());
+        assert_eq!(
+            cut_to(&mut Line, &placed, ("c12", 1), &[], 12).unwrap(),
+            None
         );
     }
 

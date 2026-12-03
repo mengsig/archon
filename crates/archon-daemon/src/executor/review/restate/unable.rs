@@ -213,8 +213,8 @@ fn preserve_closure(
     let Some(by) = &earlier.replaced_by else {
         return;
     };
-    let legacy = earlier.before_settlement.is_none();
-    if !legacy && observed.iter().any(|case| case.agent == by) {
+    let legacy_snapshot = !measured && earlier.before_settlement.is_none();
+    if !legacy_snapshot && observed.iter().any(|case| case.agent == by) {
         return;
     }
     let current = list.last_mut().expect("the failure was replayed");
@@ -228,7 +228,7 @@ fn preserve_closure(
     {
         return;
     }
-    if legacy && !measured {
+    if legacy_snapshot {
         // Pruning can shift snapshot positions. Carry the original boundary until measured.
         current.seen = earlier.seen;
         current.before_settlement = None;
@@ -361,5 +361,32 @@ mod tests {
         assert!(record_readable(&mut list, "agt_a2", 1));
         assert_eq!(record_legacy(&mut list, "agt_r", (2, 3)), Told::Retry);
         assert_eq!(record_legacy(&mut list, "agt_r2", (3, 4)), Told::Stop);
+    }
+
+    #[test]
+    fn measured_replay_counts_a_missed_failure_before_a_legacy_reader() {
+        let mut list = Vec::new();
+        assert_eq!(record_legacy(&mut list, "agt_a", (0, 1)), Told::Retry);
+        assert!(record_readable(&mut list, "agt_c", 2));
+        let order = [(0, "agt_a"), (1, "agt_b"), (2, "agt_c")];
+        let observed = [
+            Observation {
+                agent: "agt_a",
+                at: 0,
+                unavailable_at: Some(SettlementBoundary::Measured(1)),
+            },
+            Observation {
+                agent: "agt_b",
+                at: 1,
+                unavailable_at: Some(SettlementBoundary::Measured(2)),
+            },
+            Observation {
+                agent: "agt_c",
+                at: 2,
+                unavailable_at: None,
+            },
+        ];
+        assert!(reconcile(&mut list, &observed, &order));
+        assert_eq!(exhausted_by(&list), Some("agt_b"));
     }
 }

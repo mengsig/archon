@@ -34,12 +34,22 @@
   retry <item> --fresh`, whose new branch forks from the dependencies as
   they are now and records it. A stack row kept from before this release
   names no delivery, so restacking no longer merges, settles or retargets
-  by whichever pull request GitHub lists for the parent's branch: it raises
-  the same blocker once and leaves the item as delivered. `queue show` and
+  by whichever pull request GitHub lists for the parent's branch, nor
+  merges the item over the landing of a parent such a row already shows
+  merged: it raises the same blocker once and leaves the item as delivered,
+  and `archon queue refresh` of the item is refused the same way before
+  anything is merged in place. `queue show` and
   `get_item` mark such a dependency `unrecorded`. An item with no
   dependency in its repository is retried on its branch as before.
+- A refresh or restack fix works only on the branch its item works on now.
+  One that finished before its item was retried `--fresh` is refused when
+  retried: the stack Archon records is the new branch's, not the one the
+  fix worked on. The refusal says to refresh the item or retry it fresh.
 - A start never adopts or deletes a branch of the item's name that no run
   started on: it is refused, saying to delete the branch or retry `--fresh`.
+  A new branch is made at the commit Archon read for its base, given to git
+  as that commit, so a base that moves meanwhile cannot leave the branch
+  elsewhere than recorded.
   A start that gives up removes only the branch it created, and only while
   it still names the commit the start made it at or its own merges moved it
   to: a branch another writer committed to in between is kept.

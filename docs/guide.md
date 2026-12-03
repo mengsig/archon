@@ -1188,12 +1188,15 @@ such a branch is refused when the item has a dependency in its repository,
 and so is its delivery when a `review` item is among what it may build on.
 A refresh or restack fix of such a branch is refused like the retry, and a
 delivered item stacked on a parent from then is no longer restacked or
-retargeted: Archon raises one blocker for it and leaves it as delivered.
+retargeted: Archon raises one blocker for it and leaves it as delivered,
+and `archon queue refresh` of it is refused.
 All say to run `archon queue retry <item> --fresh`, which forks a new
 branch from the dependencies as they are now and records it. Until then
 `queue show` says of such a dependency that whether the branch builds on
 its code was never recorded. An item with no dependency in its repository
-is retried on its branch as before. A branch of the item's name that no run
+is retried on its branch as before. A refresh or restack fix that finished
+before its item was retried `--fresh` worked on the branch the item left,
+and is refused when retried: refresh the item again instead. A branch of the item's name that no run
 started on (an interrupted start can leave one) is likewise never adopted
 or deleted: the start is refused until you delete it, with its worktree, or
 retry `--fresh`. With `ship = local`, an item queued after a dependency

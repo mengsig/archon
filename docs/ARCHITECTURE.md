@@ -3782,8 +3782,11 @@ whose it is: the start is refused, saying to delete the branch or retry
 worktree it added, then deletes the branch only while it still names the
 commit the start knows it at (`worktree::delete_created_branch`, one
 compare-and-delete), so an ordinary retry forks it again. That commit is
-never read back from the branch: it is the one the base named just before
-the branch was made (`Worktree.forked`), moved on only by the start's own
+never read back from the branch, nor left to git to read from the base's
+name: the base is resolved once and `git worktree add -b` is given that
+commit as its start point (`worktree::create_at`; `Worktree.forked`, while
+`Worktree.base` keeps the name), so a base that moves meanwhile cannot
+leave the branch elsewhere than recorded. It is moved on only by the start's own
 merges of the other parents (`restack::owned_after`), each a
 compare-and-swap from the commit it merged over. A merge that found another
 writer's commit there ends what the start knows, and the branch is kept. A
@@ -3798,6 +3801,16 @@ as GitHub shows it, or a squash or rebase of it. The head is fetched from
 `origin` by `refs/pull/<n>/head` when the repository lacks the object.
 Otherwise the start is refused, and the branch it created removed.
 
+An item's stack rows are those of the branch it forked last: a new fork
+replaces them in the transaction that records it, while each branch keeps
+its own fork record. So a fix starts only on the branch of its owner's
+newest run, and recorded rows are read only for the branch the item forked
+last (`restack::fix_parents`, `restack::recorded_rows`). A finished refresh
+or restack fix retried after its owner was retried fresh is refused
+(`provenance::left_branch`), saying to refresh the owner or retry it fresh,
+rather than started on the branch the owner left under the rows of its new
+one.
+
 Recorded or refused (`executor/provenance.rs`): a branch a run started on
 that has no `stack_fork` record was forked before forks were recorded, and
 nothing durable says which dependencies' commits it holds. Archon does not
@@ -3807,11 +3820,16 @@ retry <item> --fresh`, unless the item has no stack row and no
 same-repository dependency: then it built on nothing and is retried with
 no parents. A refresh or restack fix starts under the same checks as its
 owner would on that branch (`restack::fix_parents`), so it is refused the
-same way. An open stack row kept from then pins no producing run, and the
+same way. A stack row kept from then pins no producing run, and the
 pull request GitHub lists for its parent's branch now may be a later one:
-reconciliation refuses the item before it settles, merges or retargets
-anything (`restack::update_parents`), raising that blocker once, and a
-refresh request for it is refused with the same advice. Where the review
+reconciliation refuses the item before it settles or merges anything while
+such a row is open, or shows a merged parent whose landing is still to be
+merged over (`restack::refuse_unpinned`), and before it edits a pull
+request's base (`restack::retarget`), raising that blocker once. Such a row
+with nothing left to do, its parent landed or closed, raises nothing. A
+refresh request is refused with the same advice before anything is merged
+in place, when a row pins no run or the branch is unrecorded and may have
+built on something (`provenance::require_proven`). Where the review
 such a branch carries is asked for (the delivery hold, a refresh, a
 restack, a child stacked on it), the answer is none only when no `review`
 item is reachable through the same-repository dependencies and stack rows

@@ -2,6 +2,10 @@
 //! reviewers its record names must make that pass themselves: the reader of the final
 //! head is among them, and they are no more than a record names.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::protocol::Reply;
 use archon_core::queue::QueueState;
@@ -11,15 +15,57 @@ use serde_json::{Value, json};
 
 use super::records::{precheck, refusal};
 use super::settle;
-use crate::capped_retry::strict_item;
-use crate::common::Harness;
+use crate::capped_retry::{lead_agent, strict_item};
 use crate::common::delivery::{pass_by, record as unshipped};
+use crate::common::{Harness, REVIEW_MODEL, git};
 use crate::early_end::{
-    cold_after_a_fix_one_reviewer_read, cold_after_an_amend_and_a_fix_many_read,
-    cold_after_an_amend_and_a_standing_fail,
+    cold_after_a_fail_the_next_commit_s_reader_answered, cold_after_a_fix_one_reviewer_read,
+    cold_after_an_amend_and_a_fix_many_read, cold_after_an_amend_and_a_standing_fail,
+    cold_after_fixes_each_read_from_the_one_before, cold_after_reads_of_a_fix_from_the_merge_base,
 };
 
 const SUMMARY: &str = "Shipped the reviewed head.";
+
+/// What Archon logs each time the carried reads it judged make a review.
+const STANDS: &str = "earlier leads' reviews stand for an unchanged head";
+
+/// A log writer that moves `workspace` back to the commit `to` once, when [`STANDS`] is logged.
+struct MoveBack {
+    workspace: PathBuf,
+    to: String,
+    moved: Arc<AtomicBool>,
+}
+
+impl std::io::Write for MoveBack {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        let stands = String::from_utf8_lossy(line).contains(STANDS);
+        if stands && !self.moved.swap(true, Ordering::SeqCst) {
+            git(&self.workspace, &["reset", "--quiet", "--hard", &self.to]);
+        }
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// While the guard lives, the first judgement of the carried reads on this thread moves
+/// `workspace` back to `to`: for a record naming some of them, before its names are judged.
+fn moving_back_once_judged(workspace: &Path, to: &str) -> tracing::subscriber::DefaultGuard {
+    let moved = Arc::new(AtomicBool::new(false));
+    let (workspace, to) = (workspace.to_owned(), to.to_owned());
+    let writer = move || MoveBack {
+        workspace: workspace.clone(),
+        to: to.clone(),
+        moved: Arc::clone(&moved),
+    };
+    let logged = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(writer);
+    tracing::subscriber::set_default(logged.finish())
+}
 
 /// The review a refusal tells the lead to record, and the reviewers it names.
 fn offered(told: &str) -> (Value, Vec<String>) {
@@ -217,4 +263,128 @@ async fn an_offer_cut_to_a_record_s_limit_keeps_the_reads_the_head_s_pass_starts
         anchors.iter().all(|one| by.contains(&one.to_string())),
         "{by:?}"
     );
+}
+
+/// One reviewer passed a head whole and eleven the fix after it as a delta; two more read
+/// the fix from the merge base, a whole-change read that names a base, and their IDs sort
+/// last. Beside a pass since amended away, the level's three whole-change readers lead the
+/// offer, which is accepted.
+#[tokio::test]
+async fn an_offer_counts_a_read_from_the_merge_base_as_a_whole_change_one() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let (cold, whole) = cold_after_reads_of_a_fix_from_the_merge_base(&h).await;
+    let mut unreviewed = naming(&h, &cold, &[]).await;
+    unreviewed.as_object_mut().unwrap().remove("review");
+
+    let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
+    let (review, names) = offered(&told);
+    assert_eq!(names.len(), MAX_NAMED_REVIEWERS, "{told}");
+    let named = |agent: &AetherAgentId| names.iter().any(|name| name == agent.as_str());
+    assert!(whole.iter().all(named), "every whole-change reader: {told}");
+    let from_fork = whole[1..].iter().any(|one| names[0] == one.as_str());
+    assert!(from_fork, "a whole pass of the head leads: {told}");
+
+    unreviewed["review"] = json!(review);
+    let accepted = precheck(&h, &cold, unreviewed.clone()).await;
+    assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");
+    settle(&h, SUMMARY, unreviewed).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    let by = recorded(&h, &cold).await;
+    assert!(
+        whole.iter().all(|one| by.contains(&one.to_string())),
+        "{by:?}"
+    );
+}
+
+/// Three reviewers passed the first head whole and a fourth failed it; a fifth passed the
+/// next commit, which changes no file, so the record's tree tells the two heads apart no
+/// more. The worktree moves back once the whole history is judged: the three names are
+/// still judged at the head the history was, which none of them read.
+#[tokio::test]
+async fn names_are_judged_at_the_head_the_history_was_judged_at_though_the_worktree_moved() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let (cold, passing, first) = cold_after_a_fail_the_next_commit_s_reader_answered(&h).await;
+    let short = naming(&h, &cold, &passing).await;
+    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
+    let judged = git(&workspace, &["rev-parse", "HEAD"]);
+    assert_ne!(judged, first, "the history is judged past the fail");
+
+    let moving = moving_back_once_judged(&workspace, &first);
+    let told = refusal(precheck(&h, &cold, short).await);
+    drop(moving);
+    let now = git(&workspace, &["rev-parse", "HEAD"]);
+    assert_eq!(now, first, "the worktree moved between the two judgements");
+    let at = format!("do not identify the verified review at {judged}");
+    assert!(told.contains(&at), "the names are judged there too: {told}");
+    let (_, names) = offered(&told);
+    assert_eq!(names.len(), 5, "the fail and its answer are named: {told}");
+    let state = h.state(&item.id).await;
+    assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+/// Sixteen reviewers read a change whose every fix one read from the commit before: no
+/// twelve make the review alone. Beside the carried reads, one new whole-change review
+/// of the head does, as the refusal says, and the record naming it is accepted.
+#[tokio::test]
+async fn a_review_no_record_names_is_told_the_one_new_read_that_settles_it() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let cold = cold_after_fixes_each_read_from_the_one_before(&h, 13, false).await;
+    let mut unreviewed = naming(&h, &cold, &[]).await;
+    unreviewed.as_object_mut().unwrap().remove("review");
+
+    let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
+    assert!(told.contains("do not make it alone"), "{told}");
+    assert!(
+        told.contains("For one whole-change review of this head"),
+        "{told}"
+    );
+    let own = [h.backend.delegate(&lead_agent(&cold), REVIEW_MODEL)];
+    let head = unreviewed["commit"].clone();
+    let pass = json!({"verdict": "pass", "head": head, "findings": []});
+    h.backend.complete_delegated(&own[0], pass);
+    unreviewed["review"] = pass_by(&own)["review"].clone();
+    let accepted = precheck(&h, &cold, unreviewed.clone()).await;
+    assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");
+    settle(&h, SUMMARY, unreviewed).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+/// The same change beside a pass since amended away, which leaves a new lead's review no
+/// carried read to count: one new read is refused, so the refusal asks for the level's three.
+#[tokio::test]
+async fn a_review_no_record_names_beside_an_amended_away_read_is_told_the_level_s_reads() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let cold = cold_after_fixes_each_read_from_the_one_before(&h, 13, true).await;
+    let mut unreviewed = naming(&h, &cold, &[]).await;
+    unreviewed.as_object_mut().unwrap().remove("review");
+
+    let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
+    assert!(told.contains("do not make it alone"), "{told}");
+    assert!(
+        told.contains("For 3 whole-change review(s) of this head"),
+        "{told}"
+    );
+    let own: Vec<AetherAgentId> = (0..3)
+        .map(|_| h.backend.delegate(&lead_agent(&cold), REVIEW_MODEL))
+        .collect();
+    let head = unreviewed["commit"].clone();
+    for reviewer in &own {
+        let pass = json!({"verdict": "pass", "head": head, "findings": []});
+        h.backend.complete_delegated(reviewer, pass);
+    }
+    unreviewed["review"] = pass_by(&own[..1])["review"].clone();
+    let one = refusal(precheck(&h, &cold, unreviewed.clone()).await);
+    assert!(one.contains("review level needs 3"), "{one}");
+    unreviewed["review"] = pass_by(&own)["review"].clone();
+    let accepted = precheck(&h, &cold, unreviewed.clone()).await;
+    assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");
+    settle(&h, SUMMARY, unreviewed).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }

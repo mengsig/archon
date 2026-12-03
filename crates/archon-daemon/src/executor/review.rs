@@ -63,6 +63,8 @@ struct Found {
     implicit: Vec<String>,
     /// What every reviewer read returned, fails included.
     reads: Vec<Read>,
+    /// The readers the branch places as whole-change ones, whatever base each gave.
+    whole: Vec<String>,
     /// The reviewer ids Archon resolved other than as the lead named them.
     corrections: Vec<String>,
     inferred: InferredResolutions,
@@ -101,6 +103,12 @@ impl Found {
         rested
     }
 
+    /// Whether the branch places `agent`'s read as one of the whole change: a base at
+    /// or behind where the change starts reads all of it.
+    fn reads_whole(&self, agent: &str) -> bool {
+        self.whole.iter().any(|whole| whole == agent)
+    }
+
     /// A pass of the head among `rested`, a whole-change one if any, then the passes each
     /// delta starts from, back to a whole-change read: what a cut record keeps first.
     fn anchored_pass<'a>(&'a self, rested: &[&'a str]) -> Vec<&'a str> {
@@ -114,13 +122,15 @@ impl Found {
             let of = passes
                 .iter()
                 .filter(|(_, read)| rounds::same_commit(commit, &read.head));
-            of.min_by_key(|(_, read)| read.base.is_some()).copied()
+            of.min_by_key(|(agent, _)| !self.reads_whole(agent))
+                .copied()
         };
         let mut kept: Vec<&str> = Vec::new();
         let mut next = pass_of(&self.head);
         while let Some((agent, read)) = next.filter(|(agent, _)| !kept.contains(&agent.as_str())) {
             kept.push(agent);
-            next = read.base.as_deref().and_then(pass_of);
+            let from = read.base.as_deref().filter(|_| !self.reads_whole(agent));
+            next = from.and_then(pass_of);
         }
         assert!(kept.len() <= passes.len(), "each pass is kept once");
         kept
@@ -135,7 +145,7 @@ impl Found {
         let read = self.reads.iter().find(|(by, _)| by == agent);
         let (_, read) = read.expect("a reviewer to name is a reader");
         let after = match (
-            read.base.is_none(),
+            self.reads_whole(agent),
             rounds::same_commit(&self.head, &read.head),
         ) {
             (true, _) => 0,
@@ -437,11 +447,12 @@ async fn carried_only(
     assert!(!carried.reads.is_empty(), "only carried reads stand alone");
     assert!(owed >= 1, "only an owed review is checked");
     let Selection::Named(named) = selection else {
-        return carried_alone(ctx, run, carried, None, owed, shipped).await;
+        return carried_alone(ctx, run, carried, (None, None), owed, shipped).await;
     };
     let misnamed = named_uncarried(named, carried, owed);
     // Every carried read is judged first: the names a record leaves out set no fail aside.
-    let whole = match carried_alone(ctx, run, carried, None, owed, shipped.clone()).await? {
+    let every = carried_alone(ctx, run, carried, (None, None), owed, shipped.clone());
+    let whole = match every.await? {
         Ok(whole) => whole,
         Err(stands) => return Ok(Err(misnamed.unwrap_or(stands))),
     };
@@ -449,14 +460,16 @@ async fn carried_only(
         if carried.reads.iter().all(|(by, _)| named.contains(by)) {
             return Ok(Ok(whole));
         }
-        let alone = carried_alone(ctx, run, carried, Some(named), owed, shipped);
-        if let Ok(found) = alone.await? {
+        // Judged at the head the history was: a worktree moved since sets no read aside.
+        let names = (Some(named), Some(whole.head.as_str()));
+        if let Ok(found) = carried_alone(ctx, run, carried, names, owed, shipped).await? {
+            assert_eq!(found.head, whole.head, "one head is verified");
             return Ok(Ok(found));
         }
     }
     // What the names do not make, the carried reads together do: the lead is told whom to name.
     let Some(review) = carried_offer(ctx, run, carried, &whole, owed).await? else {
-        return Ok(Err(unnameable(ctx, run, &whole).await?));
+        return Ok(Err(unnameable(ctx, run, carried, &whole, owed).await?));
     };
     let how = misnamed.map_or_else(String::new, |refusal| format!(": {}", refusal.why));
     let why = format!(
@@ -469,11 +482,12 @@ async fn carried_only(
 
 /// The review the reads `carried` from earlier leads make alone, for a lead that delegated
 /// no reviewer. The `named` ones must make it beside the rest; `None` reads all as named.
+/// Judged at the head `at` when an earlier step of the check found one, else the worktree's.
 async fn carried_alone(
     ctx: &DaemonContext,
     run: &PipelineRun,
     carried: &Carried,
-    named: Option<&[String]>,
+    (named, at): (Option<&[String]>, Option<&str>),
     owed: u32,
     shipped: Option<String>,
 ) -> Result<Finding, ArchonError> {
@@ -491,7 +505,7 @@ async fn carried_alone(
         |at: &[usize]| -> Vec<Read> { at.iter().map(|i| carried.reads[*i].clone()).collect() };
     // Read as named, so none anchors another; one left unnamed stands as a carried read does.
     let read = (reads_at(&mine), Vec::new(), Some(Vec::new()));
-    let checked = holding(ctx, run, read, &reads_at(&beside), owed).await?;
+    let checked = holding(ctx, run, read, &reads_at(&beside), (owed, at)).await?;
     let (held, head) = match beside_tree(&run.workspace, checked, shipped).await? {
         Checked::Held(held, head, _) => (held, head),
         Checked::Refused(why) => return Ok(Err(Refusal::work(why))),
@@ -499,6 +513,10 @@ async fn carried_alone(
         Checked::Misrecorded(why) => return Ok(Err(Refusal::new(why, Remedy::Rewrite))),
         Checked::Unanchored(_) => unreachable!("carried reads are judged without anchors"),
     };
+    assert!(
+        at.is_none_or(|pinned| pinned == head),
+        "a pinned check is judged at its pin"
+    );
     tracing::info!(%head, reads = carried.reads.len(), named = mine.len(), "earlier leads' reviews stand for an unchanged head");
     Ok(Ok(carried_found(carried, &mine, held, head)))
 }
@@ -517,6 +535,7 @@ fn carried_found(carried: &Carried, named: &[usize], held: Held, head: String) -
         at.expect("a counted carried read is one of those carried")
     });
     let reviewers = counted.into_iter().chain(unnamed);
+    let named_whole = held.whole.iter().map(|i| &carried.reads[named[*i]].0);
     Found {
         reviewers: reviewers.map(|i| carried.reviewers[i].clone()).collect(),
         head,
@@ -524,6 +543,7 @@ fn carried_found(carried: &Carried, named: &[usize], held: Held, head: String) -
         implicit: held.implicit,
         inferred: held.inferred,
         reads: carried.reads.clone(),
+        whole: named_whole.chain(&held.carried).cloned().collect(),
         corrections: Vec::new(),
     }
 }
@@ -547,7 +567,8 @@ async fn carried_offer(
     );
     let leaves_out = names.len() < carried.reads.len();
     if leaves_out {
-        let alone = carried_alone(ctx, run, carried, Some(&names), owed, None).await?;
+        let offer = (Some(names.as_slice()), Some(whole.head.as_str()));
+        let alone = carried_alone(ctx, run, carried, offer, owed, None).await?;
         if let Err(short) = alone {
             tracing::warn!(head = %whole.head, why = %short.why, "no nameable part of the carried review makes it alone");
             return Ok(None);
@@ -559,18 +580,24 @@ async fn carried_offer(
 }
 
 /// Why no record names the carried review `whole`: more reviewers read it than a record
-/// holds, and those Archon would name do not make it alone. One read of the head does.
+/// holds, and those Archon would name do not make it alone. Says what the lead's own do.
 async fn unnameable(
     ctx: &DaemonContext,
     run: &PipelineRun,
+    carried: &Carried,
     whole: &Found,
+    owed: u32,
 ) -> Result<Refusal, ArchonError> {
     assert!(
         whole.reads.len() > MAX_NAMED_REVIEWERS,
         "fewer readers are all named"
     );
     assert!(is_commit_id(&whole.head), "the review is held to a commit");
-    let needed = "one whole-change review of this head".to_owned();
+    // Else as many as the level owes: a lead's own whole reads of the head judge it afresh.
+    let needed = match one_new_read_settles(ctx, run, carried, whole, owed).await? {
+        true => "one whole-change review of this head".to_owned(),
+        false => format!("{owed} whole-change review(s) of this head"),
+    };
     let step = whole_review_of_head(ctx, run, needed).await?;
     let why = format!(
         "the earlier leads' review at {} was read by {} reviewers, more than a record names, \
@@ -579,6 +606,40 @@ async fn unnameable(
         whole.reads.len()
     );
     Ok(Refusal::new(why, Remedy::FinalReview))
+}
+
+/// The agent of the hypothetical read [`one_new_read_settles`] judges; no Aether agent has it.
+const NEW_READ: &str = "archon-new-read";
+
+/// Whether one new whole-change pass of `whole`'s head makes the review when its lead names
+/// it beside the `carried` reads: judged as a lead's own reviewer is, by a reader none has.
+async fn one_new_read_settles(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    carried: &Carried,
+    whole: &Found,
+    owed: u32,
+) -> Result<bool, ArchonError> {
+    assert!(is_commit_id(&whole.head), "the new read is of a commit");
+    let by_an_agent = |(by, _): &Read| by != NEW_READ;
+    assert!(
+        carried.reads.iter().all(by_an_agent),
+        "no carried read is the hypothetical one"
+    );
+    let pass = Verdict {
+        pass: true,
+        head: whole.head.clone(),
+        base: None,
+        findings: None,
+        blocking: None,
+        blocking_findings: Vec::new(),
+        listed_findings: Vec::new(),
+        resolved_findings: Vec::new(),
+    };
+    let read = (vec![(NEW_READ.to_owned(), pass)], Vec::new(), None);
+    let at = (owed, Some(whole.head.as_str()));
+    let checked = holding(ctx, run, read, &carried.reads, at).await?;
+    Ok(matches!(checked, Checked::Held(..)))
 }
 
 /// Why a record's `named` reviewers are refused when only the `carried` reads stand: none,
@@ -939,7 +1000,7 @@ async fn check_chosen(
     let check_with = |earlier: Option<Vec<Read>>, carrying: bool| {
         let read = (verdicts.clone(), left_out.clone(), earlier);
         let carried: &[Read] = if carrying { &carried.reads } else { &[] };
-        holding(ctx, run, read, carried, owed)
+        holding(ctx, run, read, carried, (owed, None))
     };
     // A run whose own whole reviews read the final head judges it afresh.
     if !carried.reads.is_empty() && picked.len() >= owed as usize {
@@ -1358,6 +1419,11 @@ async fn found(
 ) -> Result<Found, ArchonError> {
     assert!(!held.passes.is_empty(), "a review that holds has a pass");
     assert!(is_commit_id(&head), "held to a full commit id");
+    assert!(
+        held.whole.iter().all(|i| *i < reads.len()),
+        "a named read is placed by its index among those read"
+    );
+    let whole: Vec<String> = (held.whole.iter().map(|i| reads[*i].0.clone())).collect();
     let mut counted: Vec<usize> = held.passes.into_iter().chain(held.answered).collect();
     counted.sort_unstable();
     counted.dedup();
@@ -1392,6 +1458,7 @@ async fn found(
         implicit: held.implicit,
         inferred: held.inferred,
         reads,
+        whole,
         corrections,
     })
 }
@@ -2037,12 +2104,13 @@ fn holds_fail_commits<'a>(
 
 /// Whether the named `verdicts`, beside the `left_out` fails, hold for the branch holding any
 /// `shipped` tree. `earlier` reads may anchor delta reads; `None` asks first if any is needed.
+/// The branch ends at the commit `at`, or where the worktree stands when none is given.
 async fn holding(
     ctx: &DaemonContext,
     run: &PipelineRun,
     (verdicts, left_out, earlier): (Vec<Read>, Vec<Read>, Option<Vec<Read>>),
     carried: &[Read],
-    owed: u32,
+    (owed, at): (u32, Option<&str>),
 ) -> Result<Checked, ArchonError> {
     assert!(!verdicts.is_empty(), "a named reviewer was read");
     assert!(
@@ -2065,7 +2133,7 @@ async fn holding(
         resolved.reviewed_pr.is_none() || carried.is_empty(),
         "a review item carries nothing"
     );
-    let carried = carried.to_vec();
+    let (carried, at) = (carried.to_vec(), at.map(str::to_owned));
     let workspace = run.workspace.clone();
     let checked = tokio::task::spawn_blocking(move || {
         let base = Base {
@@ -2083,6 +2151,7 @@ async fn holding(
             reviewed_pr: resolved.reviewed_pr.as_ref(),
             owed,
             anchors_named: earlier.is_none(),
+            at: at.as_deref(),
         };
         let checked = on_branch(&workspace, base, read, expect)?;
         Ok(match checked {
@@ -2252,6 +2321,8 @@ struct Expected<'a> {
     /// Whether a named delta nothing named anchors is refused as unanchored, to be
     /// checked again with the lead's earlier reviewers.
     anchors_named: bool,
+    /// The head an earlier step of this check judged: this one is held to it too.
+    at: Option<&'a str>,
 }
 
 /// The verdicts `read`, placed on the branch in `workspace` and judged there.
@@ -2264,7 +2335,11 @@ fn on_branch(
     assert!(!read.named.is_empty(), "a named reviewer was read");
     assert!(expect.owed >= 1, "only an owed review is checked");
     let mut history = History::new(workspace);
-    let (head, placed) = match coverage::place(&mut history, base, read)? {
+    let placed = match expect.at {
+        Some(head) => coverage::place_at(&mut history, base, read, head.to_owned())?,
+        None => coverage::place(&mut history, base, read)?,
+    };
+    let (head, placed) = match placed {
         Ok(placed) => placed,
         Err(why) => return Ok(Checked::Refused(why)),
     };
@@ -2696,6 +2771,7 @@ mod tests {
             fork: None,
             implicit: Vec::new(),
             reads,
+            whole: (0..=last).map(name).collect(),
             corrections: Vec::new(),
             inferred: InferredResolutions::new(),
         };
@@ -2736,6 +2812,7 @@ mod tests {
             fork: None,
             implicit: Vec::new(),
             reads: (0..=last).map(|n| (name(n), read(n))).collect(),
+            whole: vec![name(0), name(1)],
             corrections: Vec::new(),
             inferred: InferredResolutions::new(),
         };
@@ -2744,6 +2821,48 @@ mod tests {
         assert_eq!(ordered[..3], first, "the pass, its start, the whole reads");
         let rest: Vec<String> = (3..=last).map(name).collect();
         assert_eq!(ordered[3..], rest, "then the head's other readers");
+    }
+
+    /// A read from where the change starts is a whole-change one, though it names a base.
+    /// Sorting after eleven deltas of the head, two such reads still lead a cut record.
+    #[test]
+    fn a_cut_review_ranks_a_read_from_the_change_s_start_as_a_whole_change_one() {
+        let name = |n: usize| format!("agt_{n:02}");
+        let last = MAX_NAMED_REVIEWERS + 1;
+        let from = |base: &str| Verdict {
+            base: Some(base.into()),
+            ..pass_on("abc")
+        };
+        // One read the first head whole, eleven the fix after it, two the head from the fork.
+        let read = |n: usize| match n {
+            0 => pass_on("old"),
+            n if n + 2 > last => from("fork"),
+            _ => from("old"),
+        };
+        let reviewer = |n: usize| Reviewer {
+            model: "a/review".into(),
+            agent: name(n),
+        };
+        let found = Found {
+            reviewers: (0..=last).map(reviewer).collect(),
+            head: "abc".into(),
+            fork: None,
+            implicit: Vec::new(),
+            reads: (0..=last).map(|n| (name(n), read(n))).collect(),
+            whole: vec![name(0), name(last - 1), name(last)],
+            corrections: Vec::new(),
+            inferred: InferredResolutions::new(),
+        };
+        let ordered = found.nameable();
+        assert_eq!(ordered.len(), last + 1, "every reader it rests on");
+        let first: Vec<String> = vec![name(last - 1), name(0), name(last)];
+        assert_eq!(
+            ordered[..3],
+            first,
+            "the head's whole pass, then the others"
+        );
+        let deltas: Vec<String> = (1..last - 1).map(name).collect();
+        assert_eq!(ordered[3..], deltas, "the deltas come after, cut first");
     }
 
     /// Runs that started at one instant still fall in order: by attempt, then by

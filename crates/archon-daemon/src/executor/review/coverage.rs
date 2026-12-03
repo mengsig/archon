@@ -160,10 +160,22 @@ pub(super) fn place(
     base: Base,
     verdicts: Verdicts,
 ) -> Result<Result<(String, Vec<Placed>), String>, ArchonError> {
-    let dir = history.dir;
-    let Some(head) = worktree::commit_id(dir, "HEAD")? else {
+    let Some(head) = worktree::commit_id(history.dir, "HEAD")? else {
         return Ok(Err("the run's workspace has no commit to review".into()));
     };
+    place_at(history, base, verdicts, head)
+}
+
+/// [`place`] with the branch read as ending at `head`, wherever the worktree stands now:
+/// a review judged in steps holds each step to the head the first one found.
+pub(super) fn place_at(
+    history: &mut History,
+    base: Base,
+    verdicts: Verdicts,
+    head: String,
+) -> Result<Result<(String, Vec<Placed>), String>, ArchonError> {
+    assert!(is_commit_id(&head), "reads are placed on a full commit id");
+    let dir = history.dir;
     let forks = fork_points(dir, base, &head)?;
     let Verdicts { named, .. } = verdicts;
     let mut placed = Vec::with_capacity(named.len() + verdicts.earlier.len());
@@ -434,6 +446,8 @@ pub(super) struct Held {
     pub carried: Vec<String>,
     pub implicit: Vec<String>,
     pub inferred: BTreeMap<String, String>,
+    /// The named reads the branch places as whole-change ones, whatever base each gave.
+    pub whole: Vec<usize>,
 }
 
 /// The `placed` passes that hold for the branch at `head`, or why the
@@ -475,10 +489,25 @@ pub(super) fn counted(
     let at =
         |picked: Vec<usize>| -> Vec<usize> { picked.into_iter().map(|i| in_play[i]).collect() };
     let (passes, answered, carried) = (at(passes), at(answered), at(carried));
-    let whole_at_head = passes
-        .iter()
-        .filter(|i| placed[**i].base.is_none() && placed[**i].head == head)
-        .count();
+    let counted = (passes, answered, carried);
+    Ok(Ok(held_by(
+        placed,
+        head,
+        counted,
+        implicit,
+        blockers.inferred,
+    )))
+}
+
+/// The review the `passes`, `answered` fails and `carried` reads among `placed` make at
+/// `head`, each by its index there, with the readers Archon added and the fixes it inferred.
+fn held_by(
+    placed: &[Placed],
+    head: &str,
+    (passes, answered, carried): (Vec<usize>, Vec<usize>, Vec<usize>),
+    implicit: Vec<String>,
+    inferred: BTreeMap<String, String>,
+) -> Held {
     assert!(
         passes.iter().chain(&answered).all(|i| placed[*i].named),
         "only a named read counts toward the review"
@@ -493,15 +522,21 @@ pub(super) fn counted(
             .all(|i| placed[*i].carried && placed[*i].base.is_none()),
         "only a carried whole-change read counts beside the named ones"
     );
-    let carried = carried.into_iter().map(|i| placed[i].agent.clone());
-    Ok(Ok(Held {
+    let whole_at_head = passes
+        .iter()
+        .filter(|i| placed[**i].base.is_none() && placed[**i].head == head)
+        .count();
+    let reads_whole = |read: &Placed| read.named && !read.superseded && read.base.is_none();
+    let whole = (0..placed.len()).filter(|i| reads_whole(&placed[*i]));
+    Held {
         passes,
         whole_at_head,
         answered,
-        carried: carried.collect(),
+        carried: (carried.iter().map(|i| placed[*i].agent.clone())).collect(),
         implicit,
-        inferred: blockers.inferred,
-    }))
+        inferred,
+        whole: whole.collect(),
+    }
 }
 
 /// The agent of the hypothetical read [`one_read_settles`] adds; no Aether agent has it.
@@ -2249,6 +2284,77 @@ mod tests {
         base.merged_from = None;
         let (_, placed) = place(&mut history, base, alone(&named)).unwrap().unwrap();
         assert_eq!(placed[0].base.as_deref(), Some(from.as_str()));
+    }
+
+    /// What `agent` told of the change at `head`, read from `base` or whole.
+    fn told(agent: &str, pass: bool, head: &str, base: Option<&str>) -> (String, Verdict) {
+        let verdict = Verdict {
+            pass,
+            head: head.to_owned(),
+            base: base.map(str::to_owned),
+            findings: None,
+            blocking: None,
+            blocking_findings: Vec::new(),
+            listed_findings: Vec::new(),
+            resolved_findings: Vec::new(),
+        };
+        (agent.to_owned(), verdict)
+    }
+
+    /// A review judged in two steps reads one head. Three pass the first commit whole, a
+    /// fourth fails it and a fifth passes the fix. With the worktree moved back between the
+    /// steps, the three names stand there alone: placed at the first step's head, they do not.
+    #[test]
+    fn reads_placed_at_an_earlier_step_s_head_do_not_follow_a_worktree_moved_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        git(&repo, &["init", "-q", "--initial-branch=main"]);
+        commit(&repo, "base.txt");
+        git(&repo, &["checkout", "-q", "-b", "run"]);
+        let (first, fixed) = (commit(&repo, "change.txt"), commit(&repo, "fix.txt"));
+        let passed = ["agt_a", "agt_b", "agt_c"].map(|by| told(by, true, &first, None));
+        let after = [
+            told("agt_f", false, &first, None),
+            told("agt_g", true, &fixed, Some(&first)),
+        ];
+        let every: Vec<(String, Verdict)> = passed.iter().chain(&after).cloned().collect();
+        let base = Base {
+            branch: "main",
+            onto_head: None,
+            merged_from: None,
+        };
+        let mut history = History::new(&repo);
+        let (judged, placed) = place(&mut history, base, alone(&every)).unwrap().unwrap();
+        assert_eq!(judged, fixed, "the history is judged at the fix");
+        let whole = counted(&mut history, &placed, &judged, 3).unwrap();
+        assert!(whole.is_ok(), "the fix's pass answers the fail: {whole:?}");
+
+        git(&repo, &["reset", "-q", "--hard", &first]);
+        let named = || Verdicts {
+            named: &passed,
+            earlier: &[],
+            left_out: &[],
+            carried: &after,
+        };
+        let mut moved = History::new(&repo);
+        let (head, placed) = place(&mut moved, base, named()).unwrap().unwrap();
+        assert_eq!(
+            head, first,
+            "read afresh, the branch ends where it was moved"
+        );
+        let unpinned = counted(&mut moved, &placed, &head, 3).unwrap();
+        assert!(
+            unpinned.is_ok(),
+            "there the fix's read is gone and takes the fail with it: {unpinned:?}"
+        );
+        let pinned = place_at(&mut moved, base, named(), judged.clone());
+        let (head, placed) = pinned.unwrap().unwrap();
+        assert_eq!(head, fixed, "the second step keeps the first's head");
+        let refused = counted(&mut moved, &placed, &head, 3).unwrap().unwrap_err();
+        assert!(
+            refused.contains("passed the branch head"),
+            "no name read the fix: {refused}"
+        );
     }
 
     /// A delta from its own head read nothing, so it neither counts nor anchors.

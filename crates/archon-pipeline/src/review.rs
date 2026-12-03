@@ -6,8 +6,8 @@ mod resolved;
 use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::run::{
-    BlockerMentions, LineKind, Verdict as Said, markdown_lines, strip_label, summary_json,
-    wrapped_summary,
+    BlockerMentions, LineKind, Verdict as Said, is_review_finding_id, markdown_lines, strip_label,
+    summary_json, wrapped_summary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1185,17 +1185,7 @@ fn demote_new_test_gaps(data: &mut Value) {
 }
 
 fn finding_id(value: &Value) -> Option<&str> {
-    let id = value.as_str()?;
-    let (agent, ordinal) = id.split_once(':')?;
-    let suffix = agent.strip_prefix("agt_")?;
-    let valid_agent = !suffix.is_empty()
-        && suffix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    let valid_ordinal = !ordinal.starts_with('0')
-        && ordinal.parse::<std::num::NonZeroUsize>().is_ok()
-        && ordinal.bytes().all(|b| b.is_ascii_digit());
-    (valid_agent && valid_ordinal).then_some(id)
+    value.as_str().filter(|id| is_review_finding_id(id))
 }
 
 fn validate_findings(list: Option<&Vec<Value>>) -> Result<(), String> {

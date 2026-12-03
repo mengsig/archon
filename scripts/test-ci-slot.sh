@@ -84,9 +84,30 @@ fi
 CI_HOST_SLOTS=1 "$shell" "$slot" timeout 30 "$shell" -c "touch '$testdir/held'; until [ -e '$testdir/release' ]; do sleep 0.1; done" &
 holder=$!
 await_file "$testdir/held"
-CI_HOST_SLOTS=2 "$shell" "$slot" true 2>"$testdir/second.err"
+CI_HOST_SLOTS=2 timeout 5 "$shell" "$slot" true 2>"$testdir/second.err" || fail "CI_HOST_SLOTS did not supply the free second slot"
 [ ! -s "$testdir/second.err" ] || fail "a free second slot waited: $(cat "$testdir/second.err")"
 CI_HOST_SLOTS=0 "$shell" "$slot" true
+
+policy="$testdir/heavy-ci/slots"
+printf '2\n' > "$policy"
+CI_HOST_SLOTS=1 timeout 5 "$shell" "$slot" true 2>"$testdir/policy.err" || fail "host policy did not supply the free second slot"
+printf '%s\n' 'ci-slot: host policy is 2 slots; ignoring CI_HOST_SLOTS=1' > "$testdir/policy.expected"
+cmp -s "$testdir/policy.expected" "$testdir/policy.err" || fail "unexpected policy warning: $(cat "$testdir/policy.err")"
+
+printf '2' > "$policy"
+env -u CI_HOST_SLOTS timeout 5 "$shell" "$slot" true 2>"$testdir/policy.err" || fail "host policy without a final newline did not supply the free second slot"
+[ ! -s "$testdir/policy.err" ] || fail "host policy warned with no environment override"
+CI_HOST_SLOTS=2 timeout 5 "$shell" "$slot" true 2>"$testdir/policy.err" || fail "matching host policy failed"
+[ ! -s "$testdir/policy.err" ] || fail "host policy warned with a matching environment value"
+
+for invalid in '' two 0 02 9223372036854775808 '2\n\n' '2\n3' '2\000'; do
+    printf '%b' "$invalid" > "$policy"
+    status=0
+    CI_HOST_SLOTS=2 timeout 5 "$shell" "$slot" true 2>"$testdir/policy.err" || status=$?
+    [ "$status" -eq 2 ] || fail "invalid host policy '$invalid' returned $status"
+    grep -Fq "$policy" "$testdir/policy.err" || fail "invalid host policy error did not name $policy"
+done
+rm "$policy"
 
 # The first waiter exercises the wrapper's default of one slot.
 # shellcheck disable=SC2016

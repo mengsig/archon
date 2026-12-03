@@ -49,7 +49,8 @@ pub const FIX_REVIEW_ORDER: &str = "Fix review. Read the delta from the last rev
     the same failure still existed before the fix. Check that the fix did not introduce, \
     reintroduce, or worsen the failure. Mark a proven pre-existing non-serious issue \
     as a follow-up. When the comparison is inconclusive, keep the blocker even if a \
-    probe is unavailable.";
+    probe is unavailable. Give the reasons in the structured findings and dispositions. Use a bare \
+    verdict in the summary. Ambiguous prose holds a pass.";
 
 /// The order a reviewer child is told: the one its lead's contract was issued with, so
 /// what it marks blocking is what the gate holds that lead to.

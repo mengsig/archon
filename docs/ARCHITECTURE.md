@@ -3096,7 +3096,10 @@ When the latest reviewed base differs from the first head, the comparison
 also needs the matching line at that base. A mandated blocker or one with
 missing or inconclusive evidence stays blocking. The gate counts the
 classified findings individually, so follow-ups in a mixed list add no
-blockers.
+blockers. The delta gate checks prose on both sides of the verdict and
+outside its JSON record. A positive blocker count, an explicit remaining
+blocker, or ambiguous prose disputes a pass even when every open ID is
+confirmed. Only the structured record can establish settlement.
 Archon assigns each new finding an ID from its reviewer agent and ordinal.
 An anchored pass may settle an omitted disposition when the reviewed delta
 includes a retained, non-merge commit with that ID's `Review-Fix` trailer
@@ -3458,11 +3461,11 @@ A field that is exactly `approve_with_nonblocking_finding(s)` or
 `pass_disputed` and the head checks still hold it; a `VERDICT:` line or
 prose with those words is not read as one.
 
-One exception, for a reviewer's result only (§8.2): its prose's `blocker`,
+Outside the stricter fix-review order in §8.2, a reviewer's prose words `blocker`,
 `blockers` and `blocking` take nothing back when its `structured` result has
 `verdict` `"pass"`, lists no finding but `"blocking": false` ones, and names in
 `resolved_findings` every blocking finding ID open before that reviewer. Every
-other check of the prose holds, and a stage's own verdict is read as above.
+other check of the prose holds. A stage's own verdict follows the rules above.
 
 The open IDs are one set (`executor/review.rs`, `open_ids`): the gate's own
 open list (`coverage::note_blockers`, which defines what is open) over the

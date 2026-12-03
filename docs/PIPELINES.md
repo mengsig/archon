@@ -1573,7 +1573,10 @@ and has it reviewed:
   non-serious issue becomes a follow-up. An inconclusive comparison keeps
   the blocker, even without a probe. A newly requested test alone is a
   follow-up. The gate judges each finding in a mixed list and fails the
-  round if a blocker remains.
+  round if a blocker remains. Put the explanation in the structured record
+  and use a bare verdict in the summary. A positive blocker count, an open
+  blocker, or ambiguous prose anywhere in the report holds a pass. A note
+  about a completed fix needs confirmation in `resolved_findings`.
 - **Already-issued contracts.** A lead issued its contract before the two
   orders keeps its original reviewer instructions and evidence rules on
   both reads. Under the probe rule a new blocker missing a citation or a

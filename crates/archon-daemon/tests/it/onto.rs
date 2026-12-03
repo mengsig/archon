@@ -300,6 +300,69 @@ async fn a_replay_returns_the_frozen_item_after_its_pull_request_merged() {
 }
 
 #[tokio::test]
+async fn keyed_enqueue_replays_after_adoption_clears_the_destination() {
+    let (h, gh, head) = setup().await;
+    gh.show(100, &head, json!({}));
+    let mut keyed = request("onto 100", Some(OntoTarget::Pr(100)), &[]);
+    keyed.idempotency_key = Some("rerouted".into());
+    let Reply::Item(mut adopted) = h.cli(Request::Enqueue(keyed.clone())).await.unwrap() else {
+        panic!("enqueue replied no item");
+    };
+    let original = adopted.onto.take().expect("enqueued onto the pull request");
+    adopted.title = "edited after enqueue".into();
+    h.ctx.store.lock().await.update_item(&adopted).unwrap();
+    let remembered = h
+        .ctx
+        .store
+        .lock()
+        .await
+        .enqueue_replay("rerouted", keyed.onto.as_ref())
+        .unwrap()
+        .expect("the key is still owned");
+    assert_eq!(remembered.onto.as_ref(), Some(original.as_ref()));
+    gh.show(100, &head, json!({"state": "MERGED"}));
+    let before = gh.calls();
+
+    assert_adopted_replay(&h, &keyed, &adopted).await;
+
+    // An older adoption kept the requested target but discarded its resolved PR.
+    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE items SET request = json_remove(request, '$.frozen_onto') WHERE id = ?1",
+            [adopted.id.as_str()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert_adopted_replay(&h, &keyed, &adopted).await;
+    assert_eq!(before, gh.calls(), "neither replay queries GitHub");
+}
+
+async fn assert_adopted_replay(h: &Harness, keyed: &EnqueueRequest, adopted: &QueueItem) {
+    let Reply::Item(again) = h.cli(Request::Enqueue(keyed.clone())).await.unwrap() else {
+        panic!("replay replied no item");
+    };
+    assert_eq!(
+        &again, adopted,
+        "the first item with its current destination"
+    );
+    let mut retitled = keyed.clone();
+    retitled.title.clone_from(&adopted.title);
+    let mut other_pr = keyed.clone();
+    other_pr.onto = Some(OntoTarget::Pr(101));
+    let mut untargeted = keyed.clone();
+    untargeted.onto = None;
+    for changed in [retitled, other_pr, untargeted] {
+        let refused = h.cli(Request::Enqueue(changed)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("used for a different request"),
+            "{refused}"
+        );
+    }
+    assert_eq!(item_count(h).await, 1);
+}
+
+#[tokio::test]
 async fn onto_is_refused_for_a_pipeline_without_a_worktree() {
     let (h, gh, head) = setup().await;
     gh.show(100, &head, json!({}));

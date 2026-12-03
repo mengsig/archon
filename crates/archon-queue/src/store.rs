@@ -30,7 +30,7 @@ mod graph;
 mod handoffs;
 pub mod initiatives;
 mod items;
-pub use items::{Asked, PlanFieldCount};
+pub use items::{Asked, EnqueueReplay, PlanFieldCount};
 mod lessons;
 mod merges;
 mod model_evidence;
@@ -414,6 +414,14 @@ impl Store {
             self.canonicalize_items(std::slice::from_mut(stored));
         }
         Ok(stored)
+    }
+    /// The original target and legacy plan for a keyed replay. Refuses a different target.
+    pub fn enqueue_replay(
+        &self,
+        key: &str,
+        target: Option<&OntoTarget>,
+    ) -> Result<Option<EnqueueReplay>, ArchonError> {
+        items::enqueue_replay(&self.conn, key, target)
     }
     /// The plan a fingerprint from before `asked_plan` filled for idempotency
     /// `key`, which a replay of it is matched by (see `items::legacy_plan`).

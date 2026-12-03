@@ -57,7 +57,6 @@ pub(super) async fn enqueue_item(
     mut req: EnqueueRequest,
     by: Authority,
 ) -> Result<QueueItem, ArchonError> {
-    req.intent = resolve_intent(ctx, req.intent.as_ref(), req.onto.as_ref()).await?;
     check_enqueue(&req.title, &req.brief, &req.tags, req.budget_usd)?;
     let (env, mut resolved) = enqueue_context(ctx, &req).await?;
     let key = req
@@ -65,7 +64,21 @@ pub(super) async fn enqueue_item(
         .as_deref()
         .filter(|k| !k.trim().is_empty());
     let target = (req.onto.as_ref(), !req.depends_on.is_empty());
-    let onto = enqueue_onto(ctx, &env, &resolved.spec, target, key).await?;
+    let mut replay = match key {
+        Some(key) => ctx
+            .store
+            .lock()
+            .await
+            .enqueue_replay(key, target.0)?
+            .map(|r| (key, r)),
+        None => None,
+    };
+    req.intent = resolve_intent(ctx, req.intent.as_ref(), req.onto.as_ref()).await?;
+    let onto = match &mut replay {
+        Some((_, replay)) => replay.onto.take(),
+        None if local_onto(&env, target.0).is_some() => None,
+        None => freeze_onto(ctx, &env, &resolved.spec, target.0, target.1).await?,
+    };
     req.intent = resolve_pull_request_intent(ctx, req.intent.as_ref(), onto.as_ref()).await?;
     if req.intent.is_some()
         || matches!(
@@ -80,30 +93,12 @@ pub(super) async fn enqueue_item(
         model_plan: req.model_plan.clone(),
     };
     let mut item = unplanned_item(&req, (&env, &resolved), onto);
-    let mut legacy = None;
-    if let Some(key) = key {
-        let local = local_onto(&env, target.0);
-        let replay = ctx.store.lock().await;
-        if let Some(stored) = replay.replayed_enqueue(&item, key, (&asked, local))? {
-            return Ok(stored);
-        }
-        legacy = replay.legacy_replay_plan(key)?;
+    let legacy = replay.as_ref().and_then(|(_, r)| r.legacy_plan.as_ref());
+    if replay.is_none() || legacy.is_some() {
+        plan_enqueued(ctx, &req, (&env, &resolved), &mut item, by, legacy).await?;
     }
-    crate::learned::prepare_routing(ctx, &item.id, &resolved, &req.tags).await?;
-    let unrouted = ItemRoute {
-        id: &item.id,
-        held: None,
-    };
-    item.routed_provider = routed_provider(ctx, &env, unrouted).await?;
-    let route = ItemRoute {
-        held: item.routed_provider.as_deref(),
-        ..unrouted
-    };
-    let scope = (&env, &resolved);
-    let (plan, replays) = keyed_plan(ctx, &req, scope, (route, by), legacy.as_ref()).await?;
-    item.model_plan = plan;
-    if let (Some(key), true) = (key, replays) {
-        return legacy_replay(ctx, (&env, target.0), &item, (key, &asked)).await;
+    if let Some((key, replay)) = replay {
+        return required_replay(ctx, target.0, &item, (key, &asked), &replay.item).await;
     }
     let stored = store_enqueued(ctx, (&env, &resolved.spec), target, &item, (key, &asked)).await?;
     assert!(
@@ -289,24 +284,6 @@ async fn enqueue_context(
     Ok((env, resolved))
 }
 
-/// The `onto` record of an enqueue asking for `target`, with or without
-/// dependencies: the one its idempotency `key` already froze, else frozen now.
-async fn enqueue_onto(
-    ctx: &DaemonContext,
-    env: &RepoEnv,
-    spec: &PipelineSpec,
-    (target, has_dependencies): (Option<&OntoTarget>, bool),
-    key: Option<&str>,
-) -> Result<Option<OntoPullRequest>, ArchonError> {
-    if local_onto(env, target).is_some() {
-        return Ok(None);
-    }
-    if let Some(frozen) = replayed_onto(ctx, key, target).await? {
-        return Ok(Some(frozen));
-    }
-    freeze_onto(ctx, env, spec, target, has_dependencies).await
-}
-
 /// The `onto` target of an enqueue into a `ship = local` repository: with no
 /// pull request to deliver into, the item works on the target item's branch.
 fn local_onto<'a>(env: &RepoEnv, target: Option<&'a OntoTarget>) -> Option<&'a OntoTarget> {
@@ -341,28 +318,39 @@ async fn store_enqueued(
     executor::onto::local::enqueue(ctx, repo, item, target, (key, asked)).await
 }
 
-/// The plan `req` gets, and whether it replays `legacy`, the plan a fingerprint
-/// from before `asked_plan` stored: its models skip the catalog check only when
-/// the whole filled plan is that one; any other plan is checked as any enqueue.
-async fn keyed_plan(
+/// Route and fill a new item, or compare a legacy fingerprint using its original filled plan.
+async fn plan_enqueued(
     ctx: &DaemonContext,
     req: &EnqueueRequest,
-    scope: (&RepoEnv, &knobs::Resolved),
-    (route, by): (ItemRoute<'_>, Authority),
+    (env, resolved): (&RepoEnv, &knobs::Resolved),
+    item: &mut QueueItem,
+    by: Authority,
     legacy: Option<&ModelPlan>,
-) -> Result<(PlannedPlan, bool), ArchonError> {
-    let Some(stored) = legacy else {
-        return Ok((
-            enqueue_plan(ctx, req, scope, (route, by), None).await?,
-            false,
-        ));
+) -> Result<(), ArchonError> {
+    assert!(
+        item.model_plan.plan().0.is_empty(),
+        "planning an unfilled item"
+    );
+    assert!(item.routed_provider.is_none(), "routing a new item");
+    crate::learned::prepare_routing(ctx, &item.id, resolved, &req.tags).await?;
+    let unrouted = ItemRoute {
+        id: &item.id,
+        held: None,
     };
-    let carried = enqueue_plan(ctx, req, scope, (route, by), Some(stored)).await?;
-    if same_plan(ctx, carried.plan(), stored).await? {
-        return Ok((carried, true));
+    item.routed_provider = routed_provider(ctx, env, unrouted).await?;
+    let route = ItemRoute {
+        held: item.routed_provider.as_deref(),
+        ..unrouted
+    };
+    let scope = (env, resolved);
+    let mut plan = enqueue_plan(ctx, req, scope, (route, by), legacy).await?;
+    if let Some(stored) = legacy
+        && !same_plan(ctx, plan.plan(), stored).await?
+    {
+        plan = enqueue_plan(ctx, req, scope, (route, by), None).await?;
     }
-    let checked = enqueue_plan(ctx, req, scope, (route, by), None).await?;
-    Ok((checked, false))
+    item.model_plan = plan;
+    Ok(())
 }
 
 /// Whether `filled` is the plan a fingerprint from before `asked_plan` stored,
@@ -385,52 +373,27 @@ async fn same_plan(
     Ok(canonical(filled) == canonical(stored))
 }
 
-/// The item a fingerprint from before `asked_plan` keeps under `key`, matched by
-/// `item`'s filled plan. Never an insert: that plan skipped the catalog check
-/// for the models the fingerprint holds, so it is only compared.
-async fn legacy_replay(
+/// Compare the full enqueue fingerprint and return the item with its current destination.
+async fn required_replay(
     ctx: &DaemonContext,
-    (env, target): (&RepoEnv, Option<&OntoTarget>),
+    target: Option<&OntoTarget>,
     item: &QueueItem,
     (key, asked): (&str, &Asked),
+    first: &QueueItemId,
 ) -> Result<QueueItem, ArchonError> {
-    assert!(
-        !item.model_plan.plan().0.is_empty(),
-        "matched by its filled plan"
-    );
-    let local = local_onto(env, target);
+    let target = target.filter(|_| item.onto.is_none());
     let stored = ctx
         .store
         .lock()
         .await
-        .replayed_enqueue(item, key, (asked, local))?;
-    let stored = stored.ok_or_else(|| {
+        .replayed_enqueue(item, key, (asked, target))?;
+    let stored = stored.filter(|stored| &stored.id == first).ok_or_else(|| {
         ArchonError::Unavailable(format!(
             "idempotency key {key:?} was released while its request was checked; send it again"
         ))
     })?;
     assert_ne!(stored.id, item.id, "a replay returns the earlier item");
     Ok(stored)
-}
-
-/// The `onto` record an earlier enqueue with idempotency `key` froze for
-/// `target`, so a replay returns that item even once the pull request moved on.
-async fn replayed_onto(
-    ctx: &DaemonContext,
-    key: Option<&str>,
-    target: Option<&OntoTarget>,
-) -> Result<Option<OntoPullRequest>, ArchonError> {
-    let (Some(key), Some(target)) = (key, target) else {
-        return Ok(None);
-    };
-    let Some(first) = ctx.store.lock().await.item_by_key(key)? else {
-        return Ok(None);
-    };
-    // Another target is no replay: freezing it and the store refuse the key.
-    Ok(first
-        .onto
-        .filter(|onto| onto.target == *target)
-        .map(|onto| *onto))
 }
 
 /// The pull request `target` names, frozen; `None` without a target. An

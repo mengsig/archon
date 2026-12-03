@@ -11,7 +11,9 @@
   request's; the item then counts as an ordinary item with that pull
   request. One closed unmerged, retargeted, merged at another head, or whose
   merge conflicts (or changes files a configured fast check has not passed)
-  stops with a `BLOCKED:` error and pushes nothing. Before, delivery pushed
+  stops with a `BLOCKED:` error. If it closes after the push, the blocker
+  identifies the commit already on the branch. A dirty local worktree
+  delays adoption without losing the delivery receipt on restart. Before, delivery pushed
   to the merged pull request's branch and failed, so the work had to be
   queued again from the base by hand.
 - Enqueue links a new item to an earlier one as a near-duplicate

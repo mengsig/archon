@@ -6,6 +6,7 @@
 
 use crate::common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use archon_core::model::ModelPlan;
@@ -90,12 +91,22 @@ async fn running_onto(h: &Harness) -> QueueItem {
 /// completes; the dispatcher then delivers it. Returns the committed head.
 async fn ship_low(h: &Harness, item: &QueueItem) -> String {
     let run = h.run(&item.id).await;
+    let checked = commit_followup(&run.workspace);
+    ship_committed(h, item).await;
+    checked
+}
+
+fn commit_followup(tree: &Path) -> String {
+    std::fs::write(tree.join("other.txt"), "other\n").unwrap();
+    git(tree, &["add", "other.txt"]);
+    git(tree, &["commit", "--quiet", "-m", "Follow up"]);
+    git(tree, &["rev-parse", "HEAD"])
+}
+
+async fn ship_committed(h: &Harness, item: &QueueItem) {
+    let run = h.run(&item.id).await;
     let stage = h.running().await.remove(0);
     assert_eq!(stage.run, run.id, "the item's stage runs");
-    std::fs::write(run.workspace.join("other.txt"), "other\n").unwrap();
-    git(&run.workspace, &["add", "other.txt"]);
-    git(&run.workspace, &["commit", "--quiet", "-m", "Follow up"]);
-    let checked = git(&run.workspace, &["rev-parse", "HEAD"]);
     let mut structured = record(&run.workspace);
     structured["risk"] = json!({"level": "low", "why": "One new file."});
     structured["pr"]["summary"] = json!("made the follow-up. before: none, now: one file.");
@@ -108,7 +119,6 @@ async fn ship_low(h: &Harness, item: &QueueItem) -> String {
         .await
         .expect("stage settles");
     h.dispatch().await;
-    checked
 }
 
 /// The `commit` on the item's ship record, which a merge request takes for
@@ -167,6 +177,20 @@ async fn a_change_onto_a_pull_request_merged_mid_run_ships_in_a_new_one_over_the
         create.contains(&format!("--base main --head {}", run.branch)),
         "{create}"
     );
+    assert_rerouted_description(&gh);
+    assert_eq!(
+        git(&h.repo, &["rev-parse", &run.branch]),
+        delivered,
+        "the run branch is what was delivered"
+    );
+    let stored = h.item(&item.id).await;
+    assert_eq!(
+        stored.onto, None,
+        "an ordinary item with a pull request of its own now"
+    );
+}
+
+fn assert_rerouted_description(gh: &FakeGh) {
     let (labels, body) = gh.pr_labels(1);
     assert_eq!(labels, ["risk: medium"], "{body}");
     assert!(
@@ -185,16 +209,166 @@ async fn a_change_onto_a_pull_request_merged_mid_run_ships_in_a_new_one_over_the
         body.contains("<!-- archon-risk -->\n## Risk: medium"),
         "{body}"
     );
-    assert_eq!(
-        git(&h.repo, &["rev-parse", &run.branch]),
-        delivered,
-        "the run branch is what was delivered"
+}
+
+/// Interpose on one call in the test's private fake to change state at a precise
+/// point in delivery. The original fake still answers every call.
+fn intercept_gh(h: &Harness, before: &str, file: &Path) {
+    let binary = &h.ctx.config.github.binary;
+    let dir = binary.parent().unwrap();
+    std::fs::rename(binary, dir.join("original-gh")).unwrap();
+    std::fs::write(dir.join("intercept-path"), file.to_str().unwrap()).unwrap();
+    let wrapper = format!(
+        "#!/bin/sh\nset -eu\ndir=$(dirname \"$0\")\ntarget=$(cat \"$dir/intercept-path\")\n{before}\nexec \"$dir/original-gh\" \"$@\"\n"
     );
-    let stored = h.item(&item.id).await;
-    assert_eq!(
-        stored.onto, None,
-        "an ordinary item with a pull request of its own now"
+    std::fs::write(binary, wrapper).unwrap();
+    std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn retry_adoption_after_restart(h: &mut Harness, run: &archon_core::run::PipelineRun) {
+    let key = format!("ship_retry:{}", run.id);
+    assert!(h.kv(&key).await.is_some(), "local settlement is waiting");
+    let due = json!({ "failures": 4, "next_at": "2000-01-01T00:00:00Z" });
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &due.to_string())
+        .unwrap();
+    h.restart();
+    archon_daemon::executor::recover(&h.ctx).await.unwrap();
+    h.dispatch().await;
+}
+
+#[tokio::test]
+async fn restart_and_exhausted_delivery_retries_keep_the_receipt_until_local_adoption() {
+    let (mut h, gh, clone, _head) = setup().await;
+    let item = running_onto(&h).await;
+    let run = h.run(&item.id).await;
+    squash_merge(&clone);
+    gh.finish_queued(Some("owner"));
+    let dirtied = run.workspace.join("other.txt");
+    intercept_gh(
+        &h,
+        r#"if [ "$1 $2" = 'pr edit' ] && [ "${4:-}" = '--body-file' ]; then
+            echo 'unsaved work' > "$target"
+        fi"#,
+        &dirtied,
     );
+    let checked = ship_low(&h, &item).await;
+
+    let key = format!("ship:{}", run.id);
+    let receipt = h.kv(&key).await.expect("remote delivery persisted");
+    let saved: Value = serde_json::from_str(&receipt).unwrap();
+    let delivered = pushed(&origin_of(&h), &run.branch).expect("run branch pushed");
+    assert_eq!(saved["outcome"], "shipped");
+    assert_eq!(saved["commit"], delivered);
+    assert_eq!(saved["pr_url"], "https://github.com/o/r/pull/1");
+    retry_adoption_after_restart(&mut h, &run).await;
+    assert_eq!(h.kv(&key).await.as_deref(), Some(receipt.as_str()));
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Running { .. }
+    ));
+    assert_eq!(git(&h.repo, &["rev-parse", &run.branch]), checked);
+    assert_eq!(std::fs::read_to_string(&dirtied).unwrap(), "unsaved work\n");
+
+    git(&run.workspace, &["restore", "--", "other.txt"]);
+    retry_adoption_after_restart(&mut h, &run).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    assert_eq!(git(&h.repo, &["rev-parse", &run.branch]), delivered);
+    assert!(h.item(&item.id).await.onto.is_none());
+    assert_eq!(gh.count("pr create"), 1, "only local adoption retried");
+}
+
+#[tokio::test]
+async fn a_pr_closed_during_push_confirmation_records_that_the_branch_received_the_commit() {
+    let (h, gh, _clone, head) = setup().await;
+    let item = running_onto(&h).await;
+    let origin = origin_of(&h);
+    let before = format!(
+        r#"if [ "$1 $2" = 'pr view' ] && [ "$(git --git-dir="$target" rev-parse feature)" != '{head}' ]; then
+               touch "$dir/gh-state/closed"
+           fi"#
+    );
+    intercept_gh(&h, &before, &origin);
+
+    let checked = ship_low(&h, &item).await;
+
+    assert_eq!(
+        pushed(&origin, "feature").as_deref(),
+        Some(checked.as_str())
+    );
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("closed PR must block delivery");
+    };
+    assert!(
+        error.contains(&format!("BLOCKED: {PR} closed without merging")),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("push of {checked} to `feature` had succeeded")),
+        "{error}"
+    );
+    assert_eq!(gh.count("pr create"), 0);
+}
+
+#[tokio::test]
+async fn a_merged_pr_at_the_checked_head_must_still_have_the_frozen_base() {
+    let (h, gh, _clone, head) = setup().await;
+    let item = running_onto(&h).await;
+    let run = h.run(&item.id).await;
+    let checked = commit_followup(&run.workspace);
+    let mut pr = shown(&checked);
+    pr["baseRefName"] = json!("release");
+    gh.headed(100, &pr);
+    gh.finish_queued(Some("owner"));
+
+    ship_committed(&h, &item).await;
+
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the matching head cannot prove delivery into the right base");
+    };
+    assert!(
+        error.contains("BLOCKED:") && error.contains("merged into `release`"),
+        "{error}"
+    );
+    assert_eq!(pushed(&origin_of(&h), "feature"), Some(head));
+    assert_eq!(pushed(&origin_of(&h), &run.branch), None);
+}
+
+#[tokio::test]
+async fn rerouted_risk_counts_only_changes_the_fetched_base_does_not_already_hold() {
+    let (h, gh, clone, _head) = setup().await;
+    let item = running_onto(&h).await;
+    let run = h.run(&item.id).await;
+    squash_merge(&clone);
+    for tree in [&clone, &run.workspace] {
+        std::fs::write(tree.join("already-on-main"), "same\n").unwrap();
+        git(tree, &["add", "already-on-main"]);
+        git(
+            tree,
+            &["commit", "--quiet", "-m", "Independent identical addition"],
+        );
+    }
+    git(&clone, &["push", "--quiet", "origin", "HEAD:main"]);
+    gh.finish_queued(Some("owner"));
+
+    ship_low(&h, &item).await;
+
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    let (_, body) = gh.pr_labels(1);
+    assert!(
+        body.contains("Diff: 1 file(s), +1 −0, against `main`."),
+        "{body}"
+    );
+    assert!(body.contains("Files: `other.txt`."), "{body}");
 }
 
 /// GitHub merges `feature` into `main` with a merge commit; when

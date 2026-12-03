@@ -79,7 +79,7 @@ pub(super) fn closed(onto: &OntoPullRequest, branch: &str) -> String {
     assert!(!branch.is_empty(), "a run has a branch");
     format!(
         "BLOCKED: {} was closed without being merged before this change shipped, so there is \
-         no pull request to deliver it into and nothing was pushed. Its commits stay on `{branch}`. \
+         no pull request to deliver it into. This attempt did not push. Its commits stay on `{branch}`. \
          Reopen {} and retry the item, or queue the work again without `onto`",
         onto.pr.url(),
         onto.pr.url()
@@ -109,15 +109,13 @@ pub(super) async fn merged_over(
     repo: &Repo,
     (branch, checked): (&str, &str),
     (onto, (base, head)): (&OntoPullRequest, (&str, &str)),
-) -> Result<Result<String, String>, ArchonError> {
+) -> Result<Result<super::checks::Checked, String>, ArchonError> {
     assert!(stack::is_commit_id(checked), "the checked commit");
     assert!(stack::is_commit_id(&onto.head_sha), "frozen at enqueue");
     if head != onto.head_sha {
         return Ok(Err(moved(onto, branch, (base, head))));
     }
-    if base != onto.base_ref {
-        return Ok(Err(retargeted(onto, branch, base)));
-    }
+    assert_eq!(base, onto.base_ref, "the merge used the frozen base");
     let identity = RepoIdentity::merger(repo_identity::of(ctx, repo).await?.as_ref());
     // The fast check passed on the checked tree only.
     let gated = super::super::fast_check::trusted(repo)?.is_some();
@@ -138,12 +136,21 @@ pub(super) async fn merged_over(
             branch: &at.0,
             identity: &identity,
         };
-        match merging.over(&at.1)? {
-            Ok(to) if gated && stack::tree_of(&path, &to)? != stack::tree_of(&path, &at.1)? => {
-                Ok(Err(unchecked(&onto, &at.0, &base)))
-            }
-            merged => Ok(merged),
+        let commit = match merging.over(&at.1)? {
+            Ok(commit) => commit,
+            Err(blocked) => return Ok(Err(blocked)),
+        };
+        if !stack::contains(&path, &base_head, &commit)? {
+            return Ok(Err(format!(
+                "BLOCKED: the rerouted head {commit} does not contain the fetched `{base}` at {base_head}. \
+                 No new pull request can be delivered from this head"
+            )));
         }
+        if gated && stack::tree_of(&path, &commit)? != stack::tree_of(&path, &at.1)? {
+            return Ok(Err(unchecked(&onto, &at.0, &base)));
+        }
+        let diff = super::checks::diff_stat(&path, &base_head, &commit)?;
+        Ok(Ok(super::checks::Checked { commit, diff: Some(diff) }))
     })
     .await
     .map_err(|e| ArchonError::io("the reroute merge task", std::io::Error::other(e)))?
@@ -478,11 +485,11 @@ fn unchecked(onto: &OntoPullRequest, branch: &str, base: &str) -> String {
 
 /// Why the change is not delivered: `onto`'s pull request merged into `base`,
 /// not into the branch it targeted when the change was queued.
-fn retargeted(onto: &OntoPullRequest, branch: &str, base: &str) -> String {
+pub(super) fn retargeted(onto: &OntoPullRequest, branch: &str, base: &str) -> String {
     assert_ne!(base, onto.base_ref, "only a retargeted pull request");
     format!(
         "BLOCKED: {} merged into `{base}`, but it targeted `{}` when this change was queued \
-         onto it, and the item's refresh and merge follow that branch; nothing was pushed and \
+         onto it. Delivery stopped at the base check; no further push was made and \
          the commits stay on `{branch}`. Queue the work again without `onto` (a retry stops \
          here again)",
         onto.pr.url(),

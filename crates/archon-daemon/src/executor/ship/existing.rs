@@ -74,10 +74,27 @@ pub(super) async fn deliver(
         Err(error) => return Err(error),
     };
     let _held = ctx.coordination.onto.hold(&onto.pr).await;
-    still_open(binary, repo, onto).await?;
+    if let Err(blocked) = still_open(binary, repo, onto).await? {
+        return Ok(Err(blocked));
+    }
     let data_dir = &ctx.paths.data_dir;
     if let Err(refusal) = fast_forward(data_dir, &repo.path, onto, commit, token).await? {
-        return Ok(Err(refusal));
+        return match super::rerouted::destination(ctx, repo, onto).await? {
+            Ok(super::rerouted::Destination::Merged { .. }) => {
+                Err(ArchonError::Unavailable(format!(
+                    "{} merged during the push ({refusal}); retrying delivery",
+                    onto.pr.url()
+                )))
+            }
+            Ok(super::rerouted::Destination::Closed) => Ok(Err(format!(
+                "BLOCKED: {} closed without merging. The push of {commit} was not confirmed: {refusal}",
+                onto.pr.url()
+            ))),
+            Err(blocked) => Ok(Err(format!(
+                "{blocked}. Push of {commit} was not confirmed: {refusal}"
+            ))),
+            Ok(super::rerouted::Destination::Open) => Ok(Err(refusal)),
+        };
     }
     confirm(binary, repo, onto, commit).await
 }
@@ -271,6 +288,13 @@ async fn confirm(
             onto.head_ref
         )));
     }
+    if viewed.pr.state == "CLOSED" {
+        return Ok(Err(format!(
+            "BLOCKED: {url} closed without merging. The push of {commit} to `{}` had succeeded \
+             before confirmation. Reopen the pull request or queue the work again without `onto`",
+            onto.head_ref
+        )));
+    }
     if !viewed.pr.is_open() || viewed.pr.head_ref_name != onto.head_ref {
         return Ok(Err(format!(
             "pushed {commit} to `{}`, but {url} is {} with head `{}` now, so it does not carry \
@@ -299,12 +323,22 @@ async fn confirm(
 
 /// Fails, for another try to deliver anew, unless `onto`'s pull request is
 /// still open: it may have merged while this delivery waited for its lock.
-async fn still_open(binary: &Path, repo: &Repo, onto: &OntoPullRequest) -> Result<(), ArchonError> {
+async fn still_open(
+    binary: &Path,
+    repo: &Repo,
+    onto: &OntoPullRequest,
+) -> Result<Result<(), String>, ArchonError> {
     let url = onto.pr.url();
     let viewed = gh::view_headed(binary, repo, &url).await?;
     assert_eq!(viewed.pr.identity(), onto.pr, "checked by view_headed");
+    if viewed.pr.state == "CLOSED" {
+        return Ok(Err(format!(
+            "BLOCKED: {url} closed without merging before the push; this attempt did not push. \
+             Reopen the pull request or queue the work again without `onto`"
+        )));
+    }
     if viewed.pr.is_open() {
-        return Ok(());
+        return Ok(Ok(()));
     }
     Err(ArchonError::Unavailable(format!(
         "{url} is {} now, no longer open as when this delivery began; it is tried again",

@@ -3552,7 +3552,9 @@ table and delivers it off every lock:
    Before any push, `gh pr view` reads that pull request's state
    (`ship::rerouted`), and again under the per-pull-request lock; one
    found merged there or after the push is a failure tried again. Closed
-   unmerged, delivery stops with a `BLOCKED:` error and pushes nothing.
+   unmerged, delivery stops with a `BLOCKED:` error. If the branch had
+   already received the commit when confirmation saw the closure, the error
+   names that commit and branch.
    Merged, nothing is pushed to its head branch: the checked commit is
    delivered as a pull request of its own from the run branch into the
    merged one's base, as in steps 3 and 4. It and its screenshots are
@@ -3588,13 +3590,16 @@ table and delivers it off every lock:
    holding the other, is none. The body is the usual one, led by a line
    naming the merged
    pull request; the risk section names it too, and the level never goes
-   below its label. Delivery fails for another try until GitHub shows that
+   below its label. Its diff counts only what changed from the fetched base
+   commit to the delivered head. Delivery fails for another try until GitHub shows that
    label and exactly the body this delivery wrote, whose risk section
    opens with that level and Archon's own line deciding it, which names
    the merged pull request; a body edited since, or one only quoting that
    line, does not count. Once the outcome is persisted, the run branch
    moves to that merge and the item's `onto` is dropped, again on a replay
-   or a restart should a crash come between: it is an ordinary item with
+   or a restart should a crash come between. A failed local update keeps
+   the shipped receipt and retries the local step with backoff. Once the
+   update succeeds, it is an ordinary item with
    its own pull request for refresh, merge, dependents and initiatives.
    The branch moves only with a clean worktree under archond's worktrees
    directory; one a crash left holding the merge in both index and files

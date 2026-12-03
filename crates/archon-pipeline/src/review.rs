@@ -333,6 +333,15 @@ impl Verdict {
     /// `follow_up` or advisory one not. The fix hand-off holds every proven blocker stated.
     fn with_summary_findings(mut self, summary: &str, follow_up: &dyn Fn(&Value) -> bool) -> Self {
         assert!(!self.pass, "only a fail hands blockers on");
+        let blocker_lines = |listed: &[ReviewFinding]| -> Vec<String> {
+            let blockers = listed.iter().filter(|f| f.blocking);
+            blockers.map(|f| f.description.clone()).collect()
+        };
+        assert_eq!(
+            self.blocking_findings,
+            blocker_lines(&self.listed_findings),
+            "each handoff line is a listed blocker's"
+        );
         let json = summary_json(summary);
         let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
         let stated: Vec<Value> = [json, inner]
@@ -346,6 +355,7 @@ impl Verdict {
             let blocks = !Said::is_advisory(finding) && !follow_up(finding);
             self.hold(ReviewFinding::from_value(finding), blocks);
         }
+        self.blocking_findings = blocker_lines(&self.listed_findings);
         let listed = &self.listed_findings;
         // As in a single result, an ID it lists again is open, never resolved.
         let held = |id: &String| listed.iter().any(|f| f.id.as_ref() == Some(id));
@@ -367,33 +377,48 @@ impl Verdict {
         self
     }
 
-    /// List `read` unless the same finding is listed: one with its ID, or, where either
-    /// gives none, its wording. Then the listed one takes an ID only `read` gives and, when
-    /// `read` blocks where it did not, `read`'s proven wording: one finding is handed on once.
+    /// List `read` as one finding with the listed ones that are the same: those with its
+    /// ID and unnamed ones with its wording, or, when `read` names none, the first with its
+    /// wording. The one kept is a listed blocker, else `read` when it blocks (its proven
+    /// wording), else the first listed, and it takes any ID given: one finding, handed on once.
     fn hold(&mut self, mut read: ReviewFinding, blocks: bool) {
+        read.blocking = blocks;
+        let named = read.id.is_some();
         let same = |held: &ReviewFinding| match (&held.id, &read.id) {
             (Some(listed), Some(stated)) => listed == stated,
             _ => held.description == read.description,
         };
-        read.blocking = blocks;
-        let Some(held) = self.listed_findings.iter_mut().find(|held| same(held)) else {
-            if blocks {
-                self.blocking_findings.push(read.description.clone());
-            }
+        let Some(at) = self.listed_findings.iter().position(|held| same(held)) else {
             self.listed_findings.push(read);
             return;
         };
-        if blocks && !held.blocking {
-            read.id = held.id.take().or(read.id);
-            self.blocking_findings.push(read.description.clone());
-            *held = read;
-        } else if held.id.is_none() {
-            held.id = read.id;
+        let (mut matched, mut kept) = (Vec::new(), Vec::new());
+        for held in std::mem::take(&mut self.listed_findings) {
+            match same(&held) && (named || matched.is_empty()) {
+                true => matched.push(held),
+                false => kept.push(held),
+            }
         }
+        let id = read
+            .id
+            .clone()
+            .or_else(|| matched.iter().find_map(|held| held.id.clone()));
+        let mut merged = match matched.iter().position(|held| held.blocking) {
+            Some(blocker) => matched.swap_remove(blocker),
+            None if blocks => read,
+            None => matched.swap_remove(0),
+        };
+        merged.id = id;
         assert!(
-            held.blocking || !blocks,
+            merged.blocking || !blocks,
             "a stated blocker is held blocking"
         );
+        // Every entry before the first match stays, so the merged one keeps its place.
+        kept.insert(at, merged);
+        self.listed_findings = kept;
+        let id = &self.listed_findings[at].id;
+        let listing = self.listed_findings.iter().filter(|f| &f.id == id).count();
+        assert!(!named || listing == 1, "a stated ID is listed once");
     }
 
     /// A re-review reads a test gap it finds anew as a follow-up, so a fail
@@ -2663,6 +2688,17 @@ mod tests {
         let read = read.unwrap();
         assert_eq!(read.listed_findings.len(), 2, "{read:?}");
         assert!(read.resolved_findings.is_empty(), "{read:?}");
+
+        // A named summary blocker that is a listed advisory by ID and an unnamed listed
+        // blocker by wording is one finding, whichever is listed first.
+        for findings in [json!([lost, advisory]), json!([advisory, lost])] {
+            let both = json!({"verdict": "fail", "head": HEAD, "findings": findings});
+            let read = first_read(&fenced(json!([proven])), Some(&both)).unwrap();
+            assert_eq!(read.listed_findings.len(), 1, "{read:?}");
+            assert_eq!(read.listed_findings[0].id.as_deref(), Some("agt_prior:1"));
+            assert_eq!(read.blocking_findings, [described(&lost)], "{read:?}");
+            assert_eq!((read.findings, read.blocking), (Some(1), Some(1)));
+        }
 
         // An ID the summary holds open is not also resolved by the structured result.
         let split = json!({"verdict": "fail", "head": HEAD, "findings": [lost],

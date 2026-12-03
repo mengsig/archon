@@ -7,7 +7,7 @@ use std::sync::Arc;
 use archon_core::error::ArchonError;
 use archon_core::id::PipelineRunId;
 use archon_core::queue::{QueueItem, QueueState};
-use archon_core::run::{PipelineRun, RECOVERY_STAGE, StageRun};
+use archon_core::run::{PipelineRun, RECOVERY_STAGE, StageRun, StageState};
 use archon_core::steer::{RunEdit, Then};
 use archon_pipeline::autonomy::OperatorGates;
 use archon_pipeline::{PipelineSpec, RunDriver};
@@ -229,6 +229,26 @@ pub(super) async fn recover(ctx: &DaemonContext) -> Result<FollowUp, ArchonError
         poke: true,
         ..FollowUp::default()
     })
+}
+
+/// Owe every bound lead with a task a look at whether it parked. A check owed after a
+/// failed read lived in memory only, and the lead's park event may be spent.
+pub(super) async fn owe_park_checks(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let mut table = ctx.runs.lock().await;
+    assert!(
+        table.park_checks.is_empty(),
+        "recovery starts with no check owed"
+    );
+    let live = ctx.store.lock().await.live_stage_runs()?;
+    let now = std::time::Instant::now();
+    for stage in live {
+        assert!(!stage.state.is_terminal(), "a live stage run is unsettled");
+        let bound = stage.aether_agent.is_some() && stage.aether_task.is_some();
+        if bound && stage.state == StageState::Running {
+            table.park_checks.insert(stage.id, now);
+        }
+    }
+    Ok(())
 }
 
 /// A cleanup sweep over stored records that runs before any run is recovered:

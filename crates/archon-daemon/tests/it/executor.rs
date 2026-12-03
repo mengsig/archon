@@ -3512,6 +3512,47 @@ async fn a_build_whose_first_settle_failed_with_io_keeps_its_verdict_at_the_dead
     assert!(delivered(&h, &item).await, "the verdict ships");
 }
 
+/// The sweep's check read a finished task, and its settlement failed on a lookup
+/// Aether garbled. The completion event is spent, so the sweep reads the task again.
+#[tokio::test]
+async fn a_settlement_a_due_check_could_not_finish_is_made_again_by_the_sweep() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let built = reviewed(&h, "Verified").await;
+    let task = lead.aether_task.clone().expect("a running stage's task");
+    h.backend.settle_task(&task, built);
+    let now = std::time::Instant::now();
+    (h.ctx.runs.lock().await)
+        .park_checks
+        .insert(lead.id.clone(), now);
+    h.backend
+        .fail_next_descendants(ArchonError::Protocol("a garbled child list".into()));
+
+    let pass = dispatcher::dispatch_once(&h.ctx).await;
+    assert!(matches!(pass, Err(ArchonError::Protocol(_))), "{pass:?}");
+    assert_eq!(h.running().await.len(), 1, "the build is still live");
+    let asked = h.backend.outcome_reads(&task);
+    h.dispatch().await;
+    assert_eq!(h.backend.outcome_reads(&task), asked, "not before its wait");
+    {
+        let mut table = h.ctx.runs.lock().await;
+        let held = table.settle_retries.contains_key(&lead.id);
+        assert!(!held, "the settlement recorded no retry of its own");
+        let due = table.park_checks.get_mut(&lead.id);
+        *due.expect("so its check stays owed") = std::time::Instant::now();
+    }
+    h.dispatch().await;
+    let swept = h.stages(&item.id).await.remove(0);
+    assert_eq!(
+        swept.state,
+        StageState::Completed,
+        "settled with no new event"
+    );
+    let owed = (h.ctx.runs.lock().await).park_checks.contains_key(&lead.id);
+    assert!(!owed, "a settled stage owes no check");
+}
+
 /// A lead that says it reviewed, without the record, ends the item at
 /// `build`: an unreviewed change is not delivered, whatever its ship record.
 #[tokio::test]

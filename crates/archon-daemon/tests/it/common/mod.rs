@@ -1002,6 +1002,8 @@ struct FakeState {
     every_agent_waits_on_inbox: bool,
     /// The next `waits_on_inbox` calls fail with these errors, in order.
     inbox_wait_failures: VecDeque<ArchonError>,
+    /// How many more `waits_on_inbox` reads show an agent waiting before it stops.
+    inbox_wait_reads_left: BTreeMap<AetherAgentId, usize>,
     /// The pulse an agent reports once it was read this many more times.
     pulses_after_reads: BTreeMap<AetherAgentId, (usize, TreePulse)>,
     /// What `open_tool_call` reports of an agent until its turn is interrupted.
@@ -1423,6 +1425,15 @@ impl FakeBackend {
     /// The next `waits_on_inbox` calls fail with these errors, in order.
     pub fn fail_next_waits_on_inbox(&self, error: ArchonError) {
         self.state().inbox_wait_failures.push_back(error);
+    }
+
+    /// `agent` waits on its inbox for `reads` more `waits_on_inbox` reads and then no
+    /// more, as when a message makes it ready between two of them.
+    pub fn stop_waiting_on_inbox_after_reads(&self, agent: &AetherAgentId, reads: usize) {
+        assert!(reads >= 1, "the current wait is read at least once");
+        let mut state = self.state();
+        assert!(state.inbox_waits.contains(agent), "only a wait ends");
+        state.inbox_wait_reads_left.insert(agent.clone(), reads);
     }
 
     /// Every stage agent, spawned or yet to be, waits on its inbox alone from now on.
@@ -2170,9 +2181,18 @@ impl AgentBackend for FakeBackend {
             return Ok(None);
         }
         let stage_agent = state.is_stage_agent(agent);
-        Ok(Some(
-            state.inbox_waits.contains(agent) || (stage_agent && state.every_agent_waits_on_inbox),
-        ))
+        let waits =
+            state.inbox_waits.contains(agent) || (stage_agent && state.every_agent_waits_on_inbox);
+        let left = state.inbox_wait_reads_left.get_mut(agent);
+        let spent = left.is_some_and(|left| {
+            *left -= 1;
+            *left == 0
+        });
+        if spent {
+            state.inbox_wait_reads_left.remove(agent);
+            state.inbox_waits.remove(agent);
+        }
+        Ok(Some(waits))
     }
 
     async fn pulse(&self, agent: &AetherAgentId) -> Result<Option<TreePulse>, ArchonError> {

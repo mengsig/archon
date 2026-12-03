@@ -160,8 +160,8 @@ async fn remind(
     Ok(FollowUp::default())
 }
 
-/// Whether Aether still shows `agent`'s tree at rest: a result that reached its inbox
-/// since its turn ended has it running again, so only then is the stop sure.
+/// Whether Aether still shows `agent` parked. A result that reached its inbox since its
+/// turn ended has its tree running or the lead ready: only a lead seen waiting is stopped.
 async fn still_parked(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<bool, ArchonError> {
     let Some(pulse) = ctx.backend.pulse(agent).await? else {
         // Aether no longer knows it: the stall watchdog settles that stage.
@@ -171,7 +171,10 @@ async fn still_parked(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<bool
         tracing::debug!(%agent, running = pulse.running, held = pulse.held, "lead's tree is not at rest; no stop");
         return Ok(false);
     }
-    Ok(true)
+    // A tree at rest also holds a lead a message just made ready: its wait is read last.
+    let waits = ctx.backend.waits_on_inbox(agent).await?;
+    tracing::debug!(%agent, ?waits, "lead's tree is at rest; its own wait decides the stop");
+    Ok(waits == Some(true))
 }
 
 /// The running stage `agent` leads, when it is parked: its task is open, nothing

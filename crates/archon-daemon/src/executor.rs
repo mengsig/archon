@@ -604,6 +604,7 @@ pub async fn decide_gate(
 /// is left to the caller, which decides between standby and an exit.
 pub async fn recover(ctx: &DaemonContext) -> Result<(), ArchonError> {
     let follow = recover::recover(ctx).await?;
+    recover::owe_park_checks(ctx).await?;
     run_follow_up(ctx, follow).await?;
     ctx.recovery.finish();
     Ok(())

@@ -13,7 +13,7 @@ use archon_core::error::ArchonError;
 use archon_core::ports::{DescendantState, TreePulse};
 use archon_core::run::{StageRun, StageState};
 use archon_daemon::executor::SettleRetry;
-use archon_daemon::{dispatcher, pump};
+use archon_daemon::{dispatcher, executor, pump};
 use common::{Harness, REVIEW_MODEL};
 
 /// How the error of a stage stopped for parking twice starts.
@@ -172,6 +172,29 @@ async fn an_old_idle_event_for_a_lead_no_longer_parked_stops_nothing() {
     assert!(h.backend.cancelled().is_empty(), "nothing is stopped");
     let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
     assert_eq!(stored.state, StageState::Running, "the lead goes on");
+
+    parks(&h, &lead, 13).await;
+    h.dispatch().await;
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert!(failed_error(&stored).starts_with(STOPPED));
+}
+
+/// A message makes the lead ready between the check that it parked again and the last
+/// look before its stop. A tree at rest shows a ready lead too, so nothing is stopped.
+#[tokio::test]
+async fn a_lead_made_ready_during_its_second_park_s_checks_is_not_stopped() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let lead = h.running().await.remove(0);
+    parks(&h, &lead, 10).await;
+    assert_eq!(reminders(&h, &lead).len(), 1, "one reminder");
+    h.backend
+        .stop_waiting_on_inbox_after_reads(&lead_agent(&lead), 1);
+    waiting_event(&h, &lead, 12).await;
+    h.dispatch().await;
+    assert!(h.backend.cancelled().is_empty(), "a ready lead goes on");
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert_eq!(stored.state, StageState::Running, "its stage still runs");
 
     parks(&h, &lead, 13).await;
     h.dispatch().await;
@@ -490,6 +513,32 @@ async fn a_lead_whose_task_went_unread_once_bound_is_checked_again() {
     }
     h.dispatch().await;
     assert_eq!(reminders(&h, &lead).len(), 1, "reminded on the retry");
+    let checked = h.ctx.runs.lock().await.park_checks.contains_key(&lead.id);
+    assert!(!checked, "a check that read Aether is done");
+}
+
+/// archond restarts between a failed read of a just-bound lead's task and the check
+/// owed for it, which lived in memory: recovery owes it again, and the lead is reminded.
+#[tokio::test]
+async fn a_park_check_owed_at_a_restart_is_made_after_recovery() {
+    let mut h = Harness::new().await;
+    h.backend.set_event_watermark(40);
+    h.backend.every_agent_waits_on_inbox();
+    h.backend
+        .fail_next_outcome(ArchonError::Aether("aether did not answer".into()));
+    strict_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let task = lead.aether_task.clone().expect("a lead's task");
+    assert!(reminders(&h, &lead).is_empty(), "nothing read");
+    assert_eq!(h.backend.outcome_reads(&task), 1, "asked once");
+
+    h.restart();
+    executor::recover(&h.ctx).await.expect("recovery");
+    let owed = h.ctx.runs.lock().await.park_checks.get(&lead.id).copied();
+    assert!(owed.is_some_and(|due| due <= Instant::now()), "owed again");
+    h.dispatch().await;
+    assert!(h.backend.outcome_reads(&task) > 1, "the task is read again");
+    assert_eq!(reminders(&h, &lead).len(), 1, "reminded after the restart");
     let checked = h.ctx.runs.lock().await.park_checks.contains_key(&lead.id);
     assert!(!checked, "a check that read Aether is done");
 }

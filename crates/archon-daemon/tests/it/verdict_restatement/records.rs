@@ -14,7 +14,11 @@ use crate::executor::adaptive_item;
 
 const SUMMARY: &str = "Built and reviewed.";
 
-async fn precheck(h: &Harness, lead: &StageRun, record: Value) -> Result<Reply, ArchonError> {
+pub(super) async fn precheck(
+    h: &Harness,
+    lead: &StageRun,
+    record: Value,
+) -> Result<Reply, ArchonError> {
     let agent = lead
         .aether_agent
         .as_ref()
@@ -40,7 +44,7 @@ fn record(outcome: StageOutcome) -> Value {
     record
 }
 
-fn refusal(reply: Result<Reply, ArchonError>) -> String {
+pub(super) fn refusal(reply: Result<Reply, ArchonError>) -> String {
     match reply {
         Err(ArchonError::Invalid(why)) => why,
         other => panic!("expected a record refusal, got {other:?}"),

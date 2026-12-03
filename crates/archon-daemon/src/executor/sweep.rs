@@ -319,9 +319,10 @@ pub(super) async fn check_outcome(
 ) -> Result<FollowUp, ArchonError> {
     match ctx.backend.task_outcome(task).await {
         Ok(Some(outcome)) => {
-            // A task with its result is no parked lead: its settlement keeps its own retry.
-            ctx.runs.lock().await.park_checks.remove(stage);
-            settle::settle(ctx, stage, outcome).await
+            let settled = settle::settle(ctx, stage, outcome).await;
+            let unanswered = settled.as_ref().is_err_and(park_check_retries);
+            leave_check_to_settlement(ctx, stage, unanswered).await;
+            settled
         }
         Ok(None) => check_parked(ctx, stage, task).await,
         Err(error) => {
@@ -357,6 +358,18 @@ async fn check_parked(
 /// a failing store or a corrupt mark stops its caller as it does anywhere else.
 fn park_check_retries(error: &ArchonError) -> bool {
     !error.is_store() && !matches!(error, ArchonError::Corrupt(_))
+}
+
+/// A task with its result is no parked lead: its check goes, as its settlement keeps its
+/// own retry. One Aether left `unanswered` with no retry recorded is read again instead.
+async fn leave_check_to_settlement(ctx: &DaemonContext, stage: &StageRunId, unanswered: bool) {
+    let mut table = ctx.runs.lock().await;
+    if unanswered && !table.settle_retries.contains_key(stage) {
+        let due = Instant::now() + PARK_CHECK_RETRY;
+        table.park_checks.insert(stage.clone(), due);
+        return;
+    }
+    table.park_checks.remove(stage);
 }
 
 /// Have the sweep check `stage`'s task and parked lead again after [`PARK_CHECK_RETRY`].

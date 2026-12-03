@@ -6,7 +6,7 @@ use crate::capped_retry::{lead_agent, strict_item};
 use crate::common;
 
 use archon_core::aether_ids::AetherAgentId;
-use archon_core::ports::DescendantState;
+use archon_core::ports::{AgentBackend, DescendantState};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_daemon::executor;
@@ -61,6 +61,37 @@ pub(crate) async fn cold_after_two_early_ends(
     assert_eq!(cold.attempt, 2, "the cold retry is the next attempt");
     assert_ne!(lead_agent(&cold), lead_agent(&first), "a fresh lead");
     (cold, reviewers, head)
+}
+
+/// The first lead's `earlier` reviewers pass one head whole and one more passes the fix
+/// after it, then both early ends: the cold lead, the earlier reviewers and the last.
+pub(crate) async fn cold_after_a_fix_one_reviewer_read(
+    h: &Harness,
+    earlier: usize,
+) -> (StageRun, Vec<AetherAgentId>, AetherAgentId) {
+    let first = h.running().await.remove(0);
+    let agent = lead_agent(&first);
+    let reviewers: Vec<AetherAgentId> = (0..earlier)
+        .map(|_| h.backend.delegate(&agent, REVIEW_MODEL))
+        .collect();
+    let built = shipped_by(h, &first, "the reviewed head", json!({})).await;
+    for reviewer in &reviewers {
+        h.backend
+            .complete_delegated(reviewer, verdict_on(&built, "pass"));
+    }
+    let fixed = shipped_by(h, &first, "the fix", json!({})).await;
+    let last = h.backend.delegate(&agent, REVIEW_MODEL);
+    let mut delta = verdict_on(&fixed, "pass");
+    delta["base"] = verdict_on(&built, "pass")["head"].clone();
+    h.backend.complete_delegated(&last, delta);
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+    resumed_ends(h, &agent, prose_only()).await;
+    let cold = h.running().await.remove(0);
+    assert_eq!(cold.attempt, 2, "the cold retry is the next attempt");
+    let sorts_last = reviewers.iter().all(|one| one.as_str() < last.as_str());
+    assert!(sorts_last, "the fix's reader sorts after the others");
+    (cold, reviewers, last)
 }
 
 fn recorded_reviewers(structured: &Value) -> Vec<String> {
@@ -420,6 +451,35 @@ async fn an_unresumed_leaf_lead_is_stopped_before_its_repair() {
     assert!(h.state(&item.id).await.is_active(), "the item goes on");
     let repair = h.running().await.remove(0);
     assert_eq!(repair.attempt, 2, "the record repair is the next attempt");
+    assert_ne!(lead_agent(&repair), lead, "a fresh lead");
+}
+
+/// Aether accepts the cancel of an unresumed leaf lead while that lead still runs:
+/// the repair shares its worktree, so it starts only once the lead has ended.
+#[tokio::test]
+async fn a_repair_waits_for_an_unresumed_leaf_lead_that_is_slow_to_end() {
+    let h = Harness::new().await;
+    direct_item(&h).await;
+    let first = h.running().await.remove(0);
+    let lead = lead_agent(&first);
+    retire_model_of(&h, &first).await;
+    h.backend.cancel_slowly(&lead);
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+    h.dispatch().await;
+
+    let key = format!("descendant_stop:{}", first.id);
+    assert!(h.backend.cancelled().contains(&lead), "its cancel is taken");
+    assert!(h.backend.is_live(&lead).await.unwrap(), "yet it still runs");
+    assert!(h.kv(&key).await.is_some(), "so its stop stays owed");
+    assert!(h.running().await.is_empty(), "no repair beside it");
+    assert_eq!(h.backend.requests().len(), 1, "no fresh agent yet");
+
+    h.backend.kill(&lead);
+    h.dispatch().await;
+    assert!(h.kv(&key).await.is_none(), "the stop is done once it ended");
+    let repair = h.running().await.remove(0);
+    assert_eq!(repair.attempt, 2, "the record repair follows");
     assert_ne!(lead_agent(&repair), lead, "a fresh lead");
 }
 

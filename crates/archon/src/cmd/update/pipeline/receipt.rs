@@ -1,12 +1,15 @@
 //! What the updater a command started reports to that command alone: the
 //! job it drove, as it ended, whatever job later replaces the shared record.
 
-use std::fs::OpenOptions;
-use std::io::{ErrorKind, Write as _};
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use anyhow::Context as _;
 use archon_core::update_progress::Phase;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 use tempfile::TempPath;
 
 use super::state::State;
@@ -51,14 +54,37 @@ pub(super) fn write(data: &Path, receipt: &Path, job: &State) -> anyhow::Result<
         "only a job that ended is reported"
     );
     let bytes = serde_json::to_vec(job)?;
-    // Never created here: only the command that waits for it makes one.
-    let mut file = match OpenOptions::new().write(true).truncate(true).open(receipt) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).with_context(|| format!("opening {}", receipt.display())),
+    let Some(mut file) = open_made(receipt)? else {
+        return Ok(());
     };
-    file.write_all(&bytes)
+    file.set_len(0)
+        .and_then(|()| file.write_all(&bytes))
         .with_context(|| format!("writing {}", receipt.display()))
+}
+
+/// `receipt` opened to write, only while it is the lone, private file its
+/// command made: never through a link. `None` once that command removed it.
+fn open_made(receipt: &Path) -> anyhow::Result<Option<File>> {
+    // Not blocking: a FIFO put in its place must not hold the updater open.
+    let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match rustix::fs::open(receipt, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(errno) => {
+            return Err(io::Error::from(errno))
+                .with_context(|| format!("opening {}", receipt.display()));
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("inspecting {}", receipt.display()))?;
+    let owner = rustix::process::geteuid().as_raw();
+    anyhow::ensure!(
+        meta.file_type().is_file() && meta.nlink() == 1 && meta.uid() == owner,
+        "{} is not the private receipt a command made for this updater; it is left unwritten",
+        receipt.display()
+    );
+    Ok(Some(file))
 }
 
 /// That `receipt` is one a command made in `data`, the private directory
@@ -106,6 +132,25 @@ mod tests {
             !path.exists(),
             "a receipt nobody waits for is not made again"
         );
+    }
+
+    #[test]
+    fn a_receipt_replaced_by_a_link_is_never_written_through() {
+        let data = tempfile::tempdir().unwrap();
+        let job = ended(data.path());
+        let sentinel = data.path().join("config.toml");
+        std::fs::write(&sentinel, "kept").unwrap();
+        let receipt = create(data.path()).unwrap();
+        std::fs::remove_file(&receipt).unwrap();
+        std::os::unix::fs::symlink(&sentinel, &receipt).unwrap();
+        let refused = write(data.path(), &receipt, &job).unwrap_err();
+        assert!(format!("{refused:#}").contains("opening"), "{refused:#}");
+
+        std::fs::remove_file(&receipt).unwrap();
+        std::fs::hard_link(&sentinel, &receipt).unwrap();
+        let refused = write(data.path(), &receipt, &job).unwrap_err().to_string();
+        assert!(refused.contains("is not the private receipt"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "kept");
     }
 
     #[test]

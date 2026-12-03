@@ -13,9 +13,25 @@ use super::super::{Version, installed_archon, reported_version};
 use super::state::State;
 use crate::cli::UpdateArgs;
 
+/// The directory, under a data directory, that holds kept updaters, one
+/// directory per release.
+const ROOT: &str = "update-worker";
+
 /// Where kept updaters live, one directory per release.
 fn root(data: &Path) -> PathBuf {
-    data.join("update-worker")
+    data.join(ROOT)
+}
+
+/// The data directory `exe` was kept under; `None` when `exe` is no kept
+/// updater. Read from `exe`'s own location, whatever this command's
+/// `ARCHON_DATA_DIR`: `<data>/update-worker/<release>/archon`.
+fn kept_under(exe: &Path) -> Option<&Path> {
+    assert!(exe.is_absolute(), "the running archon is resolved");
+    let release = exe.parent()?;
+    let root = release.parent()?;
+    let named = release.file_name()?.to_str()?;
+    let kept = root.file_name()? == ROOT && named.parse::<Version>().is_ok();
+    kept.then(|| root.parent()).flatten()
 }
 
 /// The installation an update works on, and the program that runs its worker.
@@ -48,12 +64,26 @@ impl Installation {
 }
 
 /// The installation whose pending job keeps `exe`; `None` when `exe` is not
-/// a kept updater. One that no pending job keeps, or that is asked for
-/// another release, is refused: it never installs anything of its own.
+/// a kept updater. One run for another instance's data, that no pending job
+/// keeps, or that is asked for another release is refused: it never
+/// installs anything of its own.
 fn kept_for(data: &Path, exe: &Path, args: &UpdateArgs) -> anyhow::Result<Option<PathBuf>> {
-    if !is_kept(data, exe)? {
+    let Some(owner) = kept_under(exe) else {
         return Ok(None);
-    }
+    };
+    let same = match data.canonicalize() {
+        Ok(data) => data == owner,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(error).with_context(|| format!("resolving {}", data.display())),
+    };
+    anyhow::ensure!(
+        same,
+        "{} was kept to finish the update of the Archon whose data is in {}, not {}; run it with \
+         that instance's ARCHON_DATA_DIR, ARCHON_CONFIG_DIR and ARCHON_SOCKET",
+        exe.display(),
+        owner.display(),
+        data.display()
+    );
     let job = State::load(data)?
         .filter(|job| job.progress.phase != Phase::Done && job.recovery.as_deref() == Some(exe))
         .with_context(|| {
@@ -79,22 +109,11 @@ fn kept_for(data: &Path, exe: &Path, args: &UpdateArgs) -> anyhow::Result<Option
     Ok(Some(job.archon))
 }
 
-/// Whether `exe` is an updater kept under `data`.
-fn is_kept(data: &Path, exe: &Path) -> anyhow::Result<bool> {
-    assert!(exe.is_absolute(), "the running archon is resolved");
-    match root(data).canonicalize() {
-        Ok(root) => Ok(exe.starts_with(root)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("resolving {}", root(data).display())),
-    }
-}
-
 /// A kept updater is no installation: it finishes the job that keeps it
 /// with `update --yes`, and never installs a release into its directory.
 pub(in crate::cmd::update) fn refuse_as_installation(exe: &Path) -> anyhow::Result<()> {
-    let data = std::path::absolute(archon_core::paths::data_dir())?;
     anyhow::ensure!(
-        !is_kept(&data, exe)?,
+        kept_under(exe).is_none(),
         "{} was kept only to finish a pending update with `update --yes`; install releases with the installed `archon`",
         exe.display()
     );
@@ -207,8 +226,6 @@ mod tests {
         let exe = root(&data).join("1.7.0/archon");
         let installed = data.join("bin/archon");
         let args = UpdateArgs::everything();
-        assert!(kept_for(&data, &exe, &args).unwrap().is_none(), "none kept");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         assert!(
             kept_for(&data, &installed, &args).unwrap().is_none(),
             "the installed archon is no kept updater"
@@ -234,15 +251,47 @@ mod tests {
     }
 
     #[test]
-    fn only_a_program_under_the_kept_directory_is_a_kept_updater() {
+    fn a_kept_updater_run_for_another_instance_refuses_before_any_job() {
         let data = tempfile::tempdir().unwrap();
         let data = data.path().canonicalize().unwrap();
         let exe = root(&data).join("1.7.0/archon");
-        assert!(!is_kept(&data, &exe).unwrap(), "nothing is kept yet");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        assert!(is_kept(&data, &exe).unwrap());
-        assert!(!is_kept(&data, &data.join("bin/archon")).unwrap());
-        assert!(!is_kept(&data, &data.join("update-worker-other/archon")).unwrap());
+        pending(&data, "v1.6.0", Some(exe.clone()));
+        let elsewhere = tempfile::tempdir().unwrap();
+        let args = UpdateArgs::everything();
+        for other in [elsewhere.path().to_owned(), elsewhere.path().join("unmade")] {
+            let refused = kept_for(&other, &exe, &args).unwrap_err().to_string();
+            assert!(
+                refused.contains(&format!(
+                    "was kept to finish the update of the Archon whose data is in {}",
+                    data.display()
+                )),
+                "{refused}"
+            );
+        }
+        let refused = refuse_as_installation(&exe).unwrap_err().to_string();
+        assert!(
+            refused.contains("was kept only to finish a pending update"),
+            "{refused}"
+        );
+        assert!(
+            State::load(elsewhere.path()).unwrap().is_none(),
+            "no job opened"
+        );
+    }
+
+    #[test]
+    fn only_a_program_in_a_release_directory_of_the_kept_root_is_a_kept_updater() {
+        let data = Path::new("/d");
+        let exe = root(data).join("1.7.0/archon");
+        assert_eq!(kept_under(&exe), Some(data));
+        for installed in [
+            "/d/bin/archon",
+            "/d/update-worker-other/1.7.0/archon",
+            "/home/op/update-worker/bin/archon",
+            "/update-worker/archon",
+        ] {
+            assert_eq!(kept_under(Path::new(installed)), None, "{installed}");
+        }
     }
 
     #[test]

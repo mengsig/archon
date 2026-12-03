@@ -1244,11 +1244,11 @@ fn stopped_downgrade(installed: &Installed) -> (PathBuf, Snapshot) {
     (kept, record)
 }
 
-#[test]
-fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_latest() {
-    let installed = Installed::new();
-    let (kept, record) = stopped_downgrade(&installed);
-    for (args, refusal) in [
+/// The kept updater refuses all but resuming its job: an install of its
+/// own, another release, and another instance's data.
+fn assert_kept_refuses_other_work(installed: &Installed, kept: &Path) {
+    let elsewhere = installed.path("other-data");
+    let refusals = [
         (
             vec!["update", "--no-restart"],
             "was kept only to finish a pending update",
@@ -1257,11 +1257,31 @@ fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_late
             vec!["update", "--yes", "--version", "v9.9.9"],
             "only finishes the pending update to 0.9.0",
         ),
-    ] {
-        let refused = installed.command(&kept, &args).output().unwrap();
+        (
+            vec!["update", "--yes"],
+            "was kept to finish the update of the Archon whose data is in",
+        ),
+    ];
+    for (run, (args, refusal)) in refusals.into_iter().enumerate() {
+        let mut command = installed.command(kept, &args);
+        if run == 2 {
+            command.env("ARCHON_DATA_DIR", &elsewhere);
+        }
+        let refused = command.output().unwrap();
         assert!(!refused.status.success(), "{args:?}: {refused:?}");
         assert!(text(&refused.stderr).contains(refusal), "{refused:?}");
     }
+    assert!(
+        !update_progress::path(&elsewhere).exists(),
+        "no job was opened for the other instance"
+    );
+}
+
+#[test]
+fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_latest() {
+    let installed = Installed::new();
+    let (kept, record) = stopped_downgrade(&installed);
+    assert_kept_refuses_other_work(&installed, &kept);
 
     let ready = aether_script(16, 17).replace("*) exit 64", "update) echo done ;;\n*) exit 64");
     write_script(&installed.path("tools/aether"), &ready);

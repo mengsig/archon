@@ -977,7 +977,7 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn read(store: &Store, leads: &BTreeSet<AetherAgentId>) -> Result<Self, ArchonError> {
+    fn read(store: &Store, leads: &BTreeSet<&AetherAgentId>) -> Result<Self, ArchonError> {
         Ok(Self {
             askers: crate::clarifications::waiting_askers(store, leads)?,
             runs: store.open_gates()?.into_iter().map(|g| g.run).collect(),

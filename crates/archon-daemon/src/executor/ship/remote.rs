@@ -47,7 +47,20 @@ pub(super) struct Push<'a> {
 /// credential lookup then stands between its last check and `git push`.
 pub(super) struct Prepared {
     url: String,
+    effective: Option<String>,
     token: Option<Token>,
+}
+
+impl Prepared {
+    fn target(&self) -> stack::PushUrl<'_> {
+        match self.effective.as_deref() {
+            Some(effective) => stack::PushUrl::Resolved {
+                origin: &self.url,
+                effective,
+            },
+            None => stack::PushUrl::Origin(&self.url),
+        }
+    }
 }
 
 /// The destination and credentials of a push to `repo`'s `origin`, as the
@@ -67,7 +80,11 @@ pub(super) async fn prepare(
         let url = push_target(&path, token.as_ref())?;
         let named = !matches!(&url, Ok(url) if url.is_empty());
         assert!(named, "a push destination is a URL");
-        Ok(url.map(|url| Prepared { url, token }))
+        Ok(url.map(|url| Prepared {
+            url,
+            effective: None,
+            token,
+        }))
     });
     prepared
         .await
@@ -127,21 +144,20 @@ fn push_now(
     } = push;
     let shadow = Shadow::of(&ctx.paths.data_dir, repo)?;
     if let Some(onto) = bound {
-        prepared.url = match super::existing::bound_destination(
+        prepared.effective = match super::existing::bound_destination(
             &shadow,
             &prepared.url,
             onto,
             prepared.token.is_some(),
         )? {
-            Ok(url) => url,
+            Ok(url) => Some(url),
             Err(refusal) => return Ok(Err(refusal)),
         };
     }
     let pushed = stack::push_unless(
         &shadow,
-        &prepared.url,
+        prepared.target(),
         (branch, commit),
-        bound.is_some(),
         prepared.token.as_ref(),
         || check(ctx),
     )?;
@@ -192,9 +208,14 @@ pub(super) async fn push_evidence(
 ) -> Result<Result<String, String>, ArchonError> {
     assert!(stack::is_commit_id(commit), "an evidence commit");
     assert!(target.starts_with(stack::EVIDENCE_REFS), "an evidence ref");
-    let pinned = rerouted.is_some();
-    let Prepared { url, token } = match rerouted {
-        Some(prepared) => prepared,
+    let prepared = match rerouted {
+        Some(prepared) => {
+            assert!(
+                prepared.effective.is_some(),
+                "a reroute used a verified destination"
+            );
+            prepared
+        }
         None => match prepare(binary, repo).await? {
             Ok(prepared) => prepared,
             Err(refusal) => return Ok(Err(refusal)),
@@ -205,17 +226,18 @@ pub(super) async fn push_evidence(
     let pushed = tokio::task::spawn_blocking(move || {
         let shadow = Shadow::of(&data_dir, &path)?;
         let to = (commit.as_str(), target.as_str());
-        let ran = stack::push_evidence(&shadow, &url, to, pinned, token.as_ref())?;
+        let ran = stack::push_evidence(&shadow, prepared.target(), to, prepared.token.as_ref())?;
         let said = format!(
             "{} {}",
             ran.stderr_text(),
             String::from_utf8_lossy(&ran.stdout)
         );
-        let said = token
+        let said = prepared
+            .token
             .as_ref()
             .map_or_else(|| said.clone(), |t| t.redact(&said));
         Ok(match ran.status.success() {
-            true => Ok(url),
+            true => Ok(prepared.effective.unwrap_or(prepared.url)),
             false => Err(format!("`origin` did not take `{target}`: {}", said.trim())),
         })
     });

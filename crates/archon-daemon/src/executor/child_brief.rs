@@ -502,8 +502,43 @@ async fn deliver(
         };
         let whole = whole_request_at(ctx, stage, &original, &workspace).await?;
         assert!(note.note.contains(&whole), "the note names its file");
+    } else {
+        check_legacy_pointer(ctx, child, stage, (&item, &workspace), &note.note).await?;
     }
     send(ctx, child, (&item, stage), &note.note).await
+}
+
+/// Check that a note an earlier build froze without its request names a file
+/// that is there, writing it again from the item when it names the item's;
+/// otherwise the child stays pending, shown by `get_stage`.
+async fn check_legacy_pointer(
+    ctx: &DaemonContext,
+    child: &AetherAgentId,
+    stage: &StageRun,
+    (item, workspace): (&QueueItem, &Path),
+    note: &str,
+) -> Result<(), ArchonError> {
+    assert!(!note.trim().is_empty(), "a frozen note says something");
+    let Some(path) = child_brief::pointed_file(note) else {
+        return Ok(());
+    };
+    assert!(!path.contains('\n'), "a pointer is one line");
+    if Path::new(path).is_file() {
+        return Ok(());
+    }
+    if whole_request_at(ctx, stage, item, workspace).await? == path {
+        return Ok(());
+    }
+    let text = format!(
+        "Archon has not sent child {child} its item's request: the note an earlier build \
+         froze for it names {path}, which is gone, and the item's request is no longer the \
+         one it held. Give the child the request yourself."
+    );
+    let purpose = format!("request-missing:{child}");
+    stage_note::warn(&mut *ctx.store.lock().await, &stage.id, &purpose, &text)?;
+    Err(ArchonError::Unavailable(format!(
+        "child {child}'s frozen note names a missing request file {path}"
+    )))
 }
 
 /// Freeze `composed` under `key` unless an earlier or concurrent attempt

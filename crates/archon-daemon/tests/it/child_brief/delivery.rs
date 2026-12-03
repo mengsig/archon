@@ -257,6 +257,74 @@ async fn a_warning_the_lead_never_answers_is_still_shown_by_get_stage() {
     assert_eq!(notes_to(&h, &live).len(), 1, "the retried child briefed");
 }
 
+/// Rewrite every note frozen for `item`'s run as the plain text an earlier
+/// build froze, without the request it was composed from.
+async fn freeze_as_plain(h: &Harness, item: &QueueItem) {
+    let prefix = format!("child_brief/{}/note/", h.run(&item.id).await.id);
+    let mut store = h.ctx.store.lock().await;
+    let frozen = store.kv_prefix(&prefix).unwrap();
+    assert!(!frozen.is_empty(), "a note was frozen");
+    for (key, raw) in frozen.into_iter().filter(|(_, raw)| raw.starts_with('{')) {
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        store.kv_set(&key, json["note"].as_str().unwrap()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_plain_frozen_note_is_sent_only_while_its_request_file_is_there() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let brief = long_brief();
+    let item = item_with_brief(&h, &brief).await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let workspace = h.run(&item.id).await.workspace;
+    let (kept, stale) = (
+        h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker"),
+        h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker"),
+    );
+    hold_children(
+        &aether,
+        Held::from([held(&kept, "worker"), held(&stale, "worker")]),
+    );
+    h.backend.fail_messages_to(&kept, 1);
+    h.backend.fail_messages_to(&stale, 1);
+    handle(&h, &created(&lead, &kept, 39)).await;
+    handle(&h, &created(&lead, &stale, 40)).await;
+    freeze_as_plain(&h, &item).await;
+    let path = request_file(&workspace, &item, &brief);
+    std::fs::remove_file(&path).expect("the file the frozen notes name");
+    // Unamended, the item's request is the one the file held: written again.
+    h.dispatch().await;
+    let [note] = notes_to(&h, &kept)
+        .try_into()
+        .expect("kept is sent its note");
+    assert!(note.ends_with(&format!("read it whole in {}\n", path.display())));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), brief);
+    assert_eq!(notes_to(&h, &stale).len(), 1, "stale was sent with kept");
+    let late = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&late, "worker")]));
+    h.backend.fail_messages_to(&late, 1);
+    handle(&h, &created(&lead, &late, 41)).await;
+    freeze_as_plain(&h, &item).await;
+    // The file gone once the request is amended: nothing can write it again.
+    std::fs::remove_file(&path).expect("written again for late's note");
+    amend(&h, &item, "Also keep the old flag.").await;
+    let error = failing_pass(&h).await;
+    assert!(
+        error.to_string().contains("missing request file"),
+        "{error}"
+    );
+    assert!(
+        notes_to(&h, &late).is_empty(),
+        "never pointed at a missing file"
+    );
+    let shown = stage_warnings(&h, &item).await;
+    assert!(
+        shown.iter().any(|w| w.contains(&format!("child {late}"))),
+        "{shown:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_retry_of_a_frozen_note_writes_its_request_file_again() {
     let h = Harness::new().await;

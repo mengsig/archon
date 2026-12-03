@@ -94,6 +94,14 @@ pub fn one_line(reference: &str) -> String {
     quoted
 }
 
+/// The file a cut note or preamble names as holding its whole request, as
+/// written there; `None` when nothing was cut.
+pub fn pointed_file(note: &str) -> Option<&str> {
+    let (_, rest) = note.rsplit_once("bytes of the request are omitted here; read it whole in ")?;
+    let path = rest.split('\n').next().expect("split yields one part");
+    (!path.is_empty()).then_some(path)
+}
+
 /// What a reviewer is still sent when the request reached it as its lead's
 /// preamble: the order alone, never the request a second time.
 pub fn reviewer_order_note(item: &str) -> String {
@@ -145,6 +153,15 @@ fn floor_char_boundary(text: &str, limit: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_note_names_the_file_it_points_at() {
+        let brief = "a ".repeat(CHILD_BRIEF_LIMIT);
+        let note = child_brief_note("qi_long", &brief, false, "/w/r.txt");
+        assert_eq!(pointed_file(&note), Some("/w/r.txt"));
+        let whole = child_brief_note("qi_short", "Fix it.", false, "/w/r.txt");
+        assert_eq!(pointed_file(&whole), None, "nothing cut, nothing named");
+    }
 
     fn block_of(note: &str) -> &str {
         let start = note.find(BRIEF_BEGIN).unwrap() + BRIEF_BEGIN.len() + 1;

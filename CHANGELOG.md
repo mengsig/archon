@@ -123,7 +123,8 @@
   it stayed parked until the stall watchdog or its deadline caught it. Archon
   acts only while Aether still shows the lead waiting on its inbox alone,
   reminds a lead that parked before its spawn was recorded, and retries a stop
-  whose cancel failed.
+  whose cancel failed. The park event and that later check never both remind a
+  lead, so the reminder is sent once and the next park is always seen.
 
 ### Removed
 

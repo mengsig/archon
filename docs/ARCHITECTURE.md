@@ -2138,10 +2138,14 @@ writes to. On Aether's `agent.waiting` for the inbox alone, Archon reads the
 lead again (`waits_on_inbox`) and, only while Aether still shows it waiting on
 its inbox alone, reminds it once (`prose_turn`); the next such wait stops the
 stage. A lead that parked before its spawn was bound to its stage is reminded
-once bound, at the event log's head. The stop is marked before its cancel, so
-the sweep retries a cancel that failed. The stage fails with an error that
-starts "The lead ended its turn without its stage result", and the gate decides
-the retry.
+once bound, at the event log's head. The park event and that check look at a
+stage's lead one at a time (`RunTable::park_looks`): whichever comes first
+reminds and records the event it acted on, and the other finds the reminder, so
+a lead is reminded once and its next park is always a later event. A check
+Aether did not answer is made again after 30 seconds, and dropped once the task
+has its result. The stop is marked before its cancel, so the sweep retries a
+cancel that failed. The stage fails with an error that starts "The lead ended
+its turn without its stage result", and the gate decides the retry.
 
 ## 7. Scheduling, caps and budgets
 

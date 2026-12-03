@@ -2004,6 +2004,23 @@
           "type": "object"
         },
         {
+          "description": "Observe an item for queue wait without marking it viewed.",
+          "properties": {
+            "cmd": {
+              "const": "get_item_status",
+              "type": "string"
+            },
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            }
+          },
+          "required": [
+            "cmd",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Current lifecycle of delegated descendants of this item's recorded stage agents.",
           "properties": {
             "cmd": {
@@ -15290,6 +15307,37 @@
         {
           "properties": {
             "data": {
+              "properties": {
+                "failed_dependency": {
+                  "description": "The failed or cancelled dependency that prevents the item from finishing.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "item": {
+                  "$ref": "#/$defs/QueueItem"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "type": "object"
+            },
+            "reply": {
+              "const": "item_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/ItemAgentStates"
             },
             "reply": {
@@ -17320,6 +17368,23 @@
           "properties": {
             "cmd": {
               "const": "get_item",
+              "type": "string"
+            },
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            }
+          },
+          "required": [
+            "cmd",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Observe an item for queue wait without marking it viewed.",
+          "properties": {
+            "cmd": {
+              "const": "get_item_status",
               "type": "string"
             },
             "item": {

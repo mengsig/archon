@@ -376,3 +376,26 @@ async fn a_held_lean_create_goes_out_unchanged_once_aether_has_both_again() {
     let stage = h.running().await.remove(0);
     assert_eq!(stage.host_context, HostContext::Lean);
 }
+
+/// Aether gets `child_preamble` back but not lean: the create that may have
+/// gone out lean is not sent full under its key, but held until it lands.
+#[tokio::test]
+async fn a_held_lean_create_stays_held_when_only_child_preamble_returns() {
+    let h = Harness::with_config(lean_harness_config()).await;
+    let (aether, item, sent) = lean_create_held(&h).await;
+    reconnect(&h, &aether, true).await;
+    h.dispatch().await;
+    assert_eq!(h.backend.requests(), vec![sent.clone()], "still held");
+    let stage = h.stages(&item.id).await.remove(0);
+    assert_eq!(stage.state, StageState::Spawning);
+    let raw = h.kv(&format!("spawn_request:{}", stage.id)).await.unwrap();
+    let stored: Value = serde_json::from_str(&raw).expect("the stored create");
+    assert_eq!(stored["request"]["host_context"], "lean", "never rewritten");
+
+    let landed = h.backend.land(&sent);
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    assert_eq!(stage.aether_agent, Some(landed.agent), "the lead it left");
+    assert_eq!(stage.host_context, HostContext::Lean, "as it was created");
+    assert_eq!(h.backend.requests(), vec![sent], "no other create");
+}

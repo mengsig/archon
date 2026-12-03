@@ -436,8 +436,14 @@ async fn a_warning_owed_when_archond_stopped_reaches_the_lead_or_else_the_operat
             "settled"
         );
     }
-    assert!(store.kv_get(&key("_told", "refused:a")).unwrap().is_some());
-    assert_eq!(store.kv_get(&key("_told", "refused:b")).unwrap(), None);
+    assert!(store.kv_prefix(&key("_due", "")).unwrap().is_empty());
+    let receipts = store.kv_prefix(&key("_told", "")).unwrap();
+    let [(receipt, told)] = receipts.try_into().expect("a told alone");
+    assert!(
+        receipt.starts_with(&key("_told", "refused:a#")),
+        "{receipt}"
+    );
+    assert_eq!(told, texts[0].1);
     assert_eq!(item.id, store.run(&stage.run).unwrap().item);
 }
 
@@ -484,10 +490,14 @@ async fn warnings_an_earlier_build_left_reach_whom_it_owed_them() {
         .collect();
     assert_eq!(posted, vec![notice], "the operator told once, as owed");
     for purpose in ["refused:c", "refused:d"] {
-        assert_eq!(store.kv_get(&key("_due", purpose)).unwrap(), None);
         assert_eq!(store.kv_get(&key("_owed", purpose)).unwrap(), None);
     }
-    assert!(store.kv_get(&key("_told", "refused:d")).unwrap().is_some());
+    assert!(
+        store.kv_prefix(&key("_due", "")).unwrap().is_empty(),
+        "settled"
+    );
+    let d_told = store.kv_prefix(&key("_told", "refused:d#")).unwrap();
+    assert_eq!(d_told.len(), 1, "the notice receipted: {d_told:?}");
 }
 
 #[tokio::test]

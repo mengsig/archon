@@ -2103,7 +2103,8 @@ async fn spawn_bound(
     // would record the wrong context, or resend it changed under its key.
     if spawn.request.child_preamble.is_some()
         && let Some(landed) =
-            super::child_brief::settle_preamble(ctx, stage, &mut spawn, connection).await?
+            super::child_brief::settle_preamble(ctx, stage, &mut spawn, (connection, effective))
+                .await?
     {
         let created_with = spawn.request.host_context;
         record_host_context(&mut *ctx.store.lock().await, &stage.id, created_with)?;

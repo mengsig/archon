@@ -409,7 +409,8 @@ lead is asked, so `get_stage` shows it whatever becomes of the lead's note.
 Every dispatch pass delivers each warning still owed, to the lead or, once
 the lead refuses it, to the operator, and settles it only once delivered, so
 it reaches one of them at least once, even after a restart. The operator is
-told each text a warning comes to hold, not only its first. Each
+told each text a warning comes to hold, not only its first, and each text
+stays owed, keyed by its digest, until it is delivered. Each
 work stage's contract puts the request's explicit constraints (process, scope,
 "no sub-agents", file or tool limits) above the stage's default process.
 
@@ -442,7 +443,8 @@ create without the preamble, under the same key, only when no try of it ever
 left Archon; and otherwise holds the stage, which `get_stage` shows, until the
 earlier create lands or an Aether with the feature takes it again. That
 Aether lacking lean host context too changes neither: the held create keeps
-its frozen context, and a lead it left is recorded with it. A changed
+its frozen context, a lead it left is recorded with it, and it stays held
+until an Aether with both features takes it. A changed
 create never goes out beside one that may still land; the one exception is
 older than this hold: when the catalog no longer lists the frozen create's
 model, its stage is replaced as for any such create.

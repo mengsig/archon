@@ -548,7 +548,8 @@ fn note_stage(
     child: &AetherAgentId,
 ) -> Result<StageRunId, ArchonError> {
     let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
-    let mut same_lead: Vec<StageRun> = store.stage_runs(&stage.run)?;
+    // Strict: a stage run left unreadable may hold the key, so the child waits.
+    let mut same_lead: Vec<StageRun> = store.stage_runs_strict(&stage.run)?;
     same_lead.retain(|other| other.aether_agent.as_ref() == Some(lead));
     assert!(
         same_lead.iter().any(|other| other.id == stage.id),
@@ -706,7 +707,7 @@ const DIGEST_HEX: usize = 16;
 
 /// The first 16 hex digits of `text`'s SHA-256, enough to tell apart every
 /// version of one item's request or note.
-fn digest(text: &str) -> String {
+pub(in crate::executor) fn digest(text: &str) -> String {
     let hex: String = Sha256::digest(text.as_bytes())
         .iter()
         .take(DIGEST_HEX / 2)

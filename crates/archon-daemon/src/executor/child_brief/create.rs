@@ -3,8 +3,10 @@
 //! create changed to fit it either conflicts with the original under its key
 //! or lands beside it. So a lead the original create left is recovered with
 //! its frozen request; a create without the preamble goes out only when the
-//! original provably never did; and otherwise the stage waits, warned.
+//! original provably never did; and otherwise the stage waits, warned. A
+//! create that may have gone out lean is held alike while Aether lacks lean.
 
+use archon_core::config::HostContext;
 use archon_core::error::ArchonError;
 use archon_core::ports::SpawnedAgent;
 use archon_core::run::{StageRun, StageState};
@@ -15,14 +17,15 @@ use crate::executor::spawn::{self, ParentBinding, StoredSpawn};
 use crate::executor::stage_note;
 
 /// Settle stage `stage`'s create carrying its frozen preamble before it goes
-/// out on Aether connection `connection`: `Some` lead the original create
-/// left, or `None` with `spawn` as it may be sent. A create that may already
-/// have reached Aether is never sent changed.
+/// out on Aether connection `connection`, which gives it host context
+/// `effective`: `Some` lead the original create left, or `None` with `spawn`
+/// as it may be sent. A create that may already have reached Aether is never
+/// sent changed.
 pub(in crate::executor) async fn settle_preamble(
     ctx: &DaemonContext,
     stage: &StageRun,
     spawn: &mut StoredSpawn,
-    connection: u64,
+    (connection, effective): (u64, HostContext),
 ) -> Result<Option<SpawnedAgent>, ArchonError> {
     assert!(
         spawn.request.child_preamble.is_some(),
@@ -35,12 +38,14 @@ pub(in crate::executor) async fn settle_preamble(
     );
     let unsent = unsent_key(&stage.run, &stage.id);
     let client = ctx.aether.client_on(connection)?;
-    if client.welcome().supports_child_preamble() {
+    let never_sent = ctx.store.lock().await.kv_get(&unsent)?.is_some();
+    let replayable = never_sent || effective == spawn.request.host_context;
+    if client.welcome().supports_child_preamble() && replayable {
         // From here on the create may reach Aether, on this connection first.
         record_sent_on(&mut *ctx.store.lock().await, stage, connection)?;
         return Ok(None);
     }
-    if ctx.store.lock().await.kv_get(&unsent)?.is_some() {
+    if never_sent {
         downgrade(ctx, stage, spawn).await?;
         return Ok(None);
     }
@@ -82,17 +87,17 @@ async fn downgrade(
 /// retried under its key.
 async fn hold(ctx: &DaemonContext, stage: &StageRun) -> Result<Option<SpawnedAgent>, ArchonError> {
     assert_eq!(stage.state, StageState::Spawning, "only a create waits");
-    let text = "Archon held this stage's create: Aether lacked child_preamble, and the create \
-                carrying it may already have reached an Aether that had it. No other lead is \
-                created until that one lands or an Aether with child_preamble takes the \
-                create again.";
+    let text = "Archon held this stage's create: Aether lacked child_preamble or the lean host \
+                context it was frozen with, and the create carrying them may already have \
+                reached an Aether that had both. No other lead is created until that one lands \
+                or an Aether with both takes the create again.";
     let first = stage_note::warn(&mut *ctx.store.lock().await, &stage.id, "create-held", text)?;
     if first {
-        tracing::warn!(stage = %stage.id, "create with a preamble held: Aether lacks child_preamble");
+        tracing::warn!(stage = %stage.id, "create with a preamble held: Aether lacks a feature it was frozen with");
     }
     Err(ArchonError::Unavailable(
-        "Aether lacks child_preamble, and the lead's create carrying it may still land; it is \
-         retried under its key"
+        "Aether lacks child_preamble or lean host context, and the lead's create carrying them \
+         may still land; it is retried under its key"
             .into(),
     ))
 }

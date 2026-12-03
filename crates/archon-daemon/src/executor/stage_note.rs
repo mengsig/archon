@@ -10,14 +10,18 @@ use archon_core::id::StageRunId;
 use archon_core::run::StageRun;
 use archon_queue::Store;
 
+use super::child_brief::digest;
+
 const KEY_PREFIX: &str = "stage_note:";
 const WARNING_PREFIX: &str = "stage_warning/";
-/// Receipts of the operator notices sent for stage warnings, by purpose, each
-/// holding the text the operator was told.
+/// Receipts of the operator notices sent for stage warnings, by purpose and
+/// a digest of the text told, each holding that text; an earlier build's by
+/// purpose alone.
 const TOLD_PREFIX: &str = "stage_warning_told/";
 /// Operator notices an earlier build owed for stage warnings, each its text.
 const OWED_PREFIX: &str = "stage_warning_owed/";
-/// Stage warnings due to their lead, or else the operator, each holding its text.
+/// Stage warnings due to their lead, or else the operator, by purpose and a
+/// digest of the text, each holding it; an earlier build's by purpose alone.
 const DUE_PREFIX: &str = "stage_warning_due/";
 /// Set once the lead warnings an earlier build recorded are made due again.
 const LEGACY_REPLAYED: &str = "stage_warning_legacy_replayed";
@@ -50,28 +54,28 @@ fn warning_prefix(stage: &StageRunId) -> String {
 
 fn warning_key(stage: &StageRunId, purpose: &str) -> String {
     assert!(
-        !purpose.is_empty() && !purpose.contains('/'),
-        "a purpose is one key segment: {purpose:?}"
+        !purpose.is_empty() && !purpose.contains(['/', '#']),
+        "a purpose is one key segment, with no digest: {purpose:?}"
     );
     format!("{}{purpose}", warning_prefix(stage))
 }
 
-fn told_key(stage: &StageRunId, purpose: &str) -> String {
+/// `kind`'s key for `text` about `purpose`, its digest after a `#`.
+fn text_key(kind: &str, stage: &StageRunId, (purpose, text): (&str, &str)) -> String {
+    assert!(!text.trim().is_empty(), "a keyed text says something");
+    format!("{}#{}", legacy_key(kind, stage, purpose), digest(text))
+}
+
+/// `kind`'s key about `purpose` alone, as an earlier build wrote it.
+fn legacy_key(kind: &str, stage: &StageRunId, purpose: &str) -> String {
+    assert!(kind.ends_with('/'), "a kind is a key prefix: {kind:?}");
     let warning = warning_key(stage, purpose);
     let rest = warning.strip_prefix(WARNING_PREFIX).expect("a warning key");
-    format!("{TOLD_PREFIX}{rest}")
+    format!("{kind}{rest}")
 }
 
 fn owed_key(stage: &StageRunId, purpose: &str) -> String {
-    let warning = warning_key(stage, purpose);
-    let rest = warning.strip_prefix(WARNING_PREFIX).expect("a warning key");
-    format!("{OWED_PREFIX}{rest}")
-}
-
-fn due_key(stage: &StageRunId, purpose: &str) -> String {
-    let warning = warning_key(stage, purpose);
-    let rest = warning.strip_prefix(WARNING_PREFIX).expect("a warning key");
-    format!("{DUE_PREFIX}{rest}")
+    legacy_key(OWED_PREFIX, stage, purpose)
 }
 
 /// Whether the operator was told `text`, stage run `stage`'s warning about
@@ -81,14 +85,19 @@ pub(crate) fn is_told(
     stage: &StageRunId,
     (purpose, text): (&str, &str),
 ) -> Result<bool, ArchonError> {
-    assert!(!text.trim().is_empty(), "a told text says something");
-    let receipt = store.kv_get(&told_key(stage, purpose))?;
-    Ok(receipt.as_deref() == Some(text))
+    let receipt = store.kv_get(&text_key(TOLD_PREFIX, stage, (purpose, text)))?;
+    assert!(
+        receipt.as_deref().is_none_or(|told| told == text),
+        "a receipt holds the text its digest names"
+    );
+    let legacy = store.kv_get(&legacy_key(TOLD_PREFIX, stage, purpose))?;
+    Ok(receipt.is_some() || legacy.as_deref() == Some(text))
 }
 
 /// Record `text` as stage run `stage`'s warning about `purpose` and as owed
 /// to its lead, in one write: until [`settle_warning`], every dispatch pass
-/// delivers it again, to the lead or else the operator, so none is lost.
+/// delivers it again, to the lead or else the operator, so none is lost. An
+/// earlier text owed for the purpose stays owed beside it.
 pub(crate) fn warn_owed(
     store: &mut Store,
     stage: &StageRunId,
@@ -96,7 +105,8 @@ pub(crate) fn warn_owed(
     text: &str,
 ) -> Result<(), ArchonError> {
     assert!(!text.trim().is_empty(), "a warning says what went wrong");
-    let (warning, due) = (warning_key(stage, purpose), due_key(stage, purpose));
+    let warning = warning_key(stage, purpose);
+    let due = text_key(DUE_PREFIX, stage, (purpose, text));
     store.kv_update(&[(warning.as_str(), text), (due.as_str(), text)], &[])?;
     assert!(store.kv_get(&due)?.is_some(), "owed until settled");
     Ok(())
@@ -106,7 +116,20 @@ pub(crate) fn warn_owed(
 pub(crate) fn owed_warnings(
     store: &Store,
 ) -> Result<Vec<(StageRunId, String, String)>, ArchonError> {
-    rows_under(store, DUE_PREFIX)
+    let mut owed = rows_under(store, DUE_PREFIX)?;
+    for (stage, purpose, text) in &mut owed {
+        let Some((bare, named)) = purpose.split_once('#') else {
+            continue;
+        };
+        if named != digest(text) || bare.is_empty() {
+            return Err(ArchonError::Corrupt(format!(
+                "kv {DUE_PREFIX}{stage}/{purpose}: its digest does not name its text"
+            )));
+        }
+        purpose.truncate(bare.len());
+    }
+    assert!(owed.iter().all(|(_, purpose, _)| !purpose.contains('#')));
+    Ok(owed)
 }
 
 /// Every operator notice an earlier build owed and never posted, as
@@ -125,8 +148,8 @@ pub(crate) fn settle_legacy_notice(
     stage: &StageRunId,
     (purpose, notice): (&str, &str),
 ) -> Result<(), ArchonError> {
-    assert!(!notice.trim().is_empty(), "a told notice says something");
-    let (told, owed) = (told_key(stage, purpose), owed_key(stage, purpose));
+    let told = text_key(TOLD_PREFIX, stage, (purpose, notice));
+    let owed = owed_key(stage, purpose);
     store.kv_update(&[(told.as_str(), notice)], &[owed.as_str()])?;
     assert!(store.kv_get(&owed)?.is_none(), "settled");
     Ok(())
@@ -144,10 +167,12 @@ pub(crate) fn replay_legacy_warnings(store: &mut Store) -> Result<usize, ArchonE
         if !LEAD_PURPOSES.iter().any(|lead| purpose.starts_with(lead)) {
             continue;
         }
-        let due_now = due_key(&stage, &purpose);
+        let due_now = text_key(DUE_PREFIX, &stage, (&purpose, &text));
         let tracked = [
-            told_key(&stage, &purpose),
+            legacy_key(TOLD_PREFIX, &stage, &purpose),
+            text_key(TOLD_PREFIX, &stage, (&purpose, &text)),
             owed_key(&stage, &purpose),
+            legacy_key(DUE_PREFIX, &stage, &purpose),
             due_now.clone(),
         ];
         let mut untracked = true;
@@ -188,8 +213,8 @@ fn rows_under(
 }
 
 /// Settle stage run `stage`'s owed warning `text` about `purpose`, delivered
-/// to its lead or, with `told`, to the operator. Idempotent; a newer text
-/// owed for the purpose meanwhile stays owed, as it was not delivered.
+/// to its lead or, with `told`, to the operator. Idempotent; another text
+/// owed for the purpose stays owed, as it was not delivered.
 pub(crate) fn settle_warning(
     store: &mut Store,
     stage: &StageRunId,
@@ -200,22 +225,23 @@ pub(crate) fn settle_warning(
         !text.trim().is_empty(),
         "a delivered warning says something"
     );
-    let (receipt, owed) = (told_key(stage, purpose), due_key(stage, purpose));
-    let still_owed = store.kv_get(&owed)?;
-    let delete: &[&str] = match still_owed.as_deref() {
-        Some(other) if other != text => &[],
-        _ => &[owed.as_str()],
-    };
+    let receipt = text_key(TOLD_PREFIX, stage, (purpose, text));
+    let owed = text_key(DUE_PREFIX, stage, (purpose, text));
+    let legacy = legacy_key(DUE_PREFIX, stage, purpose);
+    let mut delete = vec![owed.as_str()];
+    if store.kv_get(&legacy)?.as_deref() == Some(text) {
+        delete.push(legacy.as_str());
+    }
     let set: &[(&str, &str)] = match told {
         true => &[(receipt.as_str(), text)],
         false => &[],
     };
-    store.kv_update(set, delete)?;
-    let left = store.kv_get(&owed)?;
+    store.kv_update(set, &delete)?;
     assert!(
-        left.as_deref() != Some(text),
+        store.kv_get(&owed)?.is_none(),
         "the delivered text is settled"
     );
+    assert!(store.kv_get(&legacy)?.as_deref() != Some(text));
     Ok(())
 }
 
@@ -314,9 +340,24 @@ mod tests {
         let stage = StageRunId::new();
         warn_owed(&mut store, &stage, "refused:a", "Child a refused.").unwrap();
         warn_owed(&mut store, &stage, "refused:a", "Child a refused again.").unwrap();
+        assert_eq!(owed_warnings(&store).unwrap().len(), 2, "both owed");
         settle_warning(&mut store, &stage, ("refused:a", "Child a refused."), false).unwrap();
-        let [(_, _, text)] = owed_warnings(&store).unwrap().try_into().expect("one owed");
-        assert_eq!(text, "Child a refused again.");
+        let [(_, purpose, text)] = owed_warnings(&store).unwrap().try_into().expect("one owed");
+        assert_eq!(
+            (purpose.as_str(), text.as_str()),
+            ("refused:a", "Child a refused again.")
+        );
+    }
+
+    #[test]
+    fn a_due_row_whose_digest_does_not_name_its_text_is_corrupt() {
+        let mut store = Store::open_in_memory().unwrap();
+        let stage = StageRunId::new();
+        warn_owed(&mut store, &stage, "refused:a", "Child a refused.").unwrap();
+        let key = text_key(DUE_PREFIX, &stage, ("refused:a", "Child a refused."));
+        store.kv_set(&key, "Another text.").unwrap();
+        let error = owed_warnings(&store).unwrap_err();
+        assert!(matches!(error, ArchonError::Corrupt(_)), "{error}");
     }
 
     #[test]

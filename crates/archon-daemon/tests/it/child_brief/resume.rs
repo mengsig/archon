@@ -52,3 +52,52 @@ async fn a_note_whose_reply_was_lost_keeps_its_key_across_a_warm_resume() {
         "nothing refused"
     );
 }
+
+/// The stage run that froze a child's note is unreadable when the resumed
+/// lead's pass retries it: the child waits, never sent under a new key.
+#[tokio::test]
+async fn a_pending_note_waits_while_an_earlier_stage_run_of_its_lead_is_unreadable() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = strict_item(&h).await;
+    let first = h.running().await.remove(0);
+    let lead = first.aether_agent.clone().expect("a lead");
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    h.backend.lose_next_message_reply();
+    handle(&h, &created(&lead, &worker, 40)).await;
+    // Any retry as the lead resumes goes unanswered, so the child stays pending.
+    h.backend.fail_messages_to(&worker, 1);
+    h.settle_running(|_| early_end()).await;
+    executor::coordination::reconcile(&h.ctx)
+        .await
+        .expect("coordination");
+    if let Err(error) = dispatcher::dispatch_once(&h.ctx).await {
+        assert!(matches!(error, ArchonError::Protocol(_)), "{error}");
+    }
+    let resumed = h.running().await.remove(0);
+    assert_eq!(resumed.aether_agent.as_ref(), Some(&lead), "the same lead");
+    h.backend.fail_messages_to(&worker, 0);
+    let pending = format!("child_brief_pending/{}/{lead}/{worker}", first.run);
+    assert!(h.kv(&pending).await.is_some(), "still pending");
+
+    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+    db.execute(
+        "UPDATE stage_runs SET data = '{' WHERE id = ?1",
+        [first.id.as_str()],
+    )
+    .unwrap();
+    drop(db);
+    // The pass reports the unreadable row; what matters is what it sent.
+    let pass = dispatcher::dispatch_once(&h.ctx).await;
+    let fresh = format!("child-brief:{}:{worker}", resumed.id);
+    let calls = h.backend.message_calls();
+    assert!(
+        !calls.contains(&fresh),
+        "never a new key: {calls:?} ({pass:?})"
+    );
+    assert!(h.kv(&pending).await.is_some(), "the child still waits");
+    let running = h.running().await;
+    assert!(running.iter().any(|s| s.id == resumed.id), "{pass:?}");
+    assert!(notes_to(&h, &worker).len() <= 1, "never two notes");
+}

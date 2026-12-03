@@ -49,7 +49,8 @@
   answered on; any child seen after a reconnect or restart, or under a lead
   recovered later or created by an earlier build's create, is sent the
   request as a note. A held or recovered lean create keeps its lean host
-  context when that Aether lacks lean too.
+  context when that Aether lacks lean too, and stays held while it does,
+  even once `child_preamble` is back.
 - Archon sends a child the item's request only once the delegation policy
   admits it, and its brief stays pending until settled, so neither the event
   that announced it nor a sibling whose brief keeps failing loses it. A pending
@@ -71,7 +72,8 @@
   is recorded beneath its stage, shown by `get_stage`, and as owed before
   the lead is told. Each dispatch pass delivers a warning still owed to the
   lead or, once the lead refuses it, to the operator, so none is lost when
-  archond stops partway; the operator is told each new text a warning holds.
+  archond stops partway; the operator is told each new text a warning holds,
+  and each text owed stays owed until it is delivered itself.
 
 ## 1.7.0
 

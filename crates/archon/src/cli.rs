@@ -362,7 +362,18 @@ pub enum Command {
     Update(UpdateArgs),
     /// Run a confirmed update in the detached updater session.
     #[command(name = "_update-worker", hide = true)]
-    UpdateWorker(UpdateArgs),
+    UpdateWorker(WorkerArgs),
+}
+
+/// What the detached updater is told by the command that starts it.
+#[derive(Debug, Args)]
+pub struct WorkerArgs {
+    #[command(flatten)]
+    pub update: UpdateArgs,
+    /// The empty file in the data directory where this updater reports its
+    /// job, as it ended, to the command that started it.
+    #[arg(long, value_name = "PATH")]
+    pub receipt: std::path::PathBuf,
 }
 
 #[derive(Debug, clap::Subcommand)]

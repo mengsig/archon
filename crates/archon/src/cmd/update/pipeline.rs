@@ -2,6 +2,7 @@
 
 mod attach;
 mod handover;
+mod receipt;
 mod recheck;
 mod recovery;
 mod state;
@@ -18,7 +19,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use archon_client::Principal;
 use archon_core::config::{AetherMode, Config};
-use archon_core::update_progress::{self, Phase};
+use archon_core::update_progress::{self, Phase, Snapshot};
+use tempfile::TempPath;
 use tokio::process::Child;
 use tokio::sync::watch;
 
@@ -26,7 +28,7 @@ use self::attach::Wanted;
 use self::recovery::Installation;
 use self::state::State;
 use super::{Interrupts, Place, Requirement, Source, Step, Version, location};
-use crate::cli::UpdateArgs;
+use crate::cli::{UpdateArgs, WorkerArgs};
 
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(250);
@@ -61,8 +63,7 @@ pub(super) async fn launch(
         };
         match followed {
             Followed::Own(success) => {
-                observer.publish(&data, false)?;
-                return run.result(&data, &wanted, success, json);
+                return run.result(&data, &wanted, &mut observer, success, json);
             }
             Followed::Attached { job, last } => return attached(&wanted, &job, last, json),
             Followed::Ended => {}
@@ -100,11 +101,11 @@ fn attached(
     }
 }
 
-/// This command's own detached updater, the process its job records as
-/// its worker, and where its output and its record stood when it started.
+/// This command's own detached updater, the receipt it reports its job
+/// in, and where its output and the shared record stood when it started.
 struct Run {
     child: Child,
-    worker: u32,
+    receipt: TempPath,
     log: File,
     from: u64,
     before: Option<(String, usize)>,
@@ -115,66 +116,66 @@ impl Run {
         let (log, from) = updater_log(data)?;
         let before =
             update_progress::read(data)?.map(|snapshot| (snapshot.id, snapshot.lines.len()));
-        let child = spawn(args, worker, data, &log)?;
-        let worker = child
-            .id()
-            .context("the detached updater has a process id")?;
+        let receipt = receipt::create(data)?;
+        let child = spawn(args, worker, data, &log, &receipt)?;
         Ok(Self {
             child,
-            worker,
+            receipt,
             log,
             from,
             before,
         })
     }
 
-    /// The outcome of the updater this command started: its record, or
-    /// its output when it ended without one. Success is the record of the
-    /// job that updater held, done on the release this command asked for.
+    /// The outcome of the updater this command started: the job it
+    /// reported, or its output when it reported none. Success is that job
+    /// done on the release this command asked for, whatever job the shared
+    /// record names by now.
     fn result(
-        mut self,
+        self,
         data: &Path,
         wanted: &Wanted,
+        observer: &mut Observer,
         success: bool,
         json: bool,
     ) -> anyhow::Result<ExitCode> {
-        let state = State::load(data)?;
-        let finished = state.as_ref().is_some_and(|state| {
-            let position = (state.progress.id.clone(), state.progress.lines.len());
-            self.before.as_ref() != Some(&position)
-                && (state.progress.phase == Phase::Done || state.progress.error.is_some())
-        });
-        if !success && !finished {
-            self.log.seek(SeekFrom::Start(self.from))?;
-            let mut detail = String::new();
-            self.log.take(16_384).read_to_string(&mut detail)?;
-            let resume = state.as_ref().map_or("archon update --yes", |state| {
-                state.progress.resume_command()
-            });
-            anyhow::bail!(
-                "the updater stopped before recording a result. {} Its full output is in {}. Resume with `{resume}`.",
-                detail.trim(),
-                update_progress::log_path(data).display()
-            );
-        }
-        let state = state.context("the updater did not write a result")?;
+        let Some(job) = receipt::read(&self.receipt)? else {
+            observer.publish(data, false)?;
+            return Err(self.stopped(data)?);
+        };
+        observer.show(&job.progress, false);
+        anyhow::ensure!(
+            !success || job.progress.phase == Phase::Done,
+            "the updater exited successfully but reported job {} unfinished; check `archon status`",
+            job.progress.id
+        );
         if json {
-            crate::connect::print_json(&state.report())?;
+            crate::connect::print_json(&job.report())?;
         }
         if !success {
             return Ok(ExitCode::FAILURE);
         }
-        anyhow::ensure!(
-            state.worker == Some(self.worker),
-            "the updater this command started ended, but the update record is job {}, held by \
-             another updater; check `archon status`",
-            state.progress.id
-        );
-        if let Err(reason) = wanted.completed(&state) {
+        if let Err(reason) = wanted.completed(&job) {
             eprintln!("archon: {reason}");
             return Ok(ExitCode::FAILURE);
         }
         Ok(ExitCode::SUCCESS)
+    }
+
+    /// Why the updater ended before it reported a job: its own output.
+    fn stopped(mut self, data: &Path) -> anyhow::Result<anyhow::Error> {
+        self.log.seek(SeekFrom::Start(self.from))?;
+        let mut detail = String::new();
+        self.log.take(16_384).read_to_string(&mut detail)?;
+        let state = State::load(data)?;
+        let resume = state.as_ref().map_or("archon update --yes", |state| {
+            state.progress.resume_command()
+        });
+        Ok(anyhow::anyhow!(
+            "the updater stopped before recording a result. {} Its full output is in {}. Resume with `{resume}`.",
+            detail.trim(),
+            update_progress::log_path(data).display()
+        ))
     }
 }
 
@@ -204,16 +205,28 @@ fn authorize() -> anyhow::Result<()> {
     crate::cmd::daemon::refuse_mixed_locations("update")
 }
 
-fn spawn(args: &UpdateArgs, worker: &Path, data: &Path, log: &File) -> anyhow::Result<Child> {
+fn spawn(
+    args: &UpdateArgs,
+    worker: &Path,
+    data: &Path,
+    log: &File,
+    receipt: &Path,
+) -> anyhow::Result<Child> {
     assert!(
         worker.is_absolute() && data.is_absolute(),
         "the updater has resolved paths"
+    );
+    assert!(
+        receipt.starts_with(data),
+        "the receipt is private to the update's data"
     );
     let config = std::path::absolute(archon_core::paths::config_dir())?;
     let socket = std::path::absolute(archon_client::default_socket())?;
     let mut command = archon_core::daemon_env::detached_command(worker)?;
     command
         .args(["_update-worker", "--yes", "--wait", &args.wait.to_string()])
+        .arg("--receipt")
+        .arg(receipt)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log.try_clone()?)
@@ -262,6 +275,8 @@ impl Observer {
         let mut interval = tokio::time::interval(POLL);
         loop {
             tokio::select! {
+                // Its exit first: the shared record may already be a later job's.
+                biased;
                 status = child.wait() => {
                     let status = status.context("waiting for the detached updater")?;
                     return match status.code() {
@@ -299,9 +314,16 @@ impl Observer {
     }
 
     fn publish(&mut self, data: &Path, heartbeat: bool) -> anyhow::Result<()> {
-        let Some(snapshot) = update_progress::read(data)? else {
-            return Ok(());
-        };
+        if let Some(snapshot) = update_progress::read(data)? {
+            self.show(&snapshot, heartbeat);
+        }
+        Ok(())
+    }
+
+    /// The lines of `snapshot` not yet shown, and while it runs, a
+    /// heartbeat when nothing was said for a while.
+    fn show(&mut self, snapshot: &Snapshot, heartbeat: bool) {
+        assert!(!snapshot.id.is_empty(), "a shown job has an id");
         let seen = self
             .cursor
             .as_ref()
@@ -316,11 +338,14 @@ impl Observer {
             eprintln!("archon: {}", snapshot.describe());
             self.spoken = Instant::now();
         }
-        Ok(())
     }
 }
 
-pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
+pub(super) async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
+    let WorkerArgs {
+        update: args,
+        receipt,
+    } = args;
     anyhow::ensure!(args.yes, "the updater requires a confirmed update");
     authorize()?;
     let session = rustix::process::setsid().context("starting the updater's own session")?;
@@ -347,14 +372,18 @@ pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
     let _installation = location::lock_install(dir)?;
     let config = Config::load_default().context("loading the updater's configuration")?;
     let mut state = open_job(&data, &installation, &args, &config)?;
-    if let Err(error) = drive(&mut state, &data, &config).await {
-        let running = handover::inventory(&state, &config).await;
-        state.progress.error = Some(format!("{error:#}. {running}"));
-        state.note(state.progress.describe());
-        state.save(&data).context("recording the update failure")?;
-        return Ok(ExitCode::FAILURE);
-    }
-    Ok(ExitCode::SUCCESS)
+    let code = match drive(&mut state, &data, &config).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let running = handover::inventory(&state, &config).await;
+            state.progress.error = Some(format!("{error:#}. {running}"));
+            state.note(state.progress.describe());
+            state.save(&data).context("recording the update failure")?;
+            ExitCode::FAILURE
+        }
+    };
+    receipt::write(&data, &receipt, &state)?;
+    Ok(code)
 }
 
 /// The job this worker drives, recorded as held by it. A job that keeps no

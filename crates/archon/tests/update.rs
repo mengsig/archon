@@ -219,12 +219,16 @@ fn launch_offering_an_update(installed: &Installed, terminal: &Terminal) -> Sess
 
 /// Send `signal` to a running update and return how it ended.
 fn end_with(update: Child, signal: &str) -> Output {
+    send(&update, signal);
+    update.wait_with_output().unwrap()
+}
+
+fn send(child: &Child, signal: &str) {
     let sent = Command::new("kill")
-        .args([format!("-{signal}"), update.id().to_string()])
+        .args([format!("-{signal}"), child.id().to_string()])
         .status()
         .unwrap();
     assert!(sent.success(), "kill -{signal} failed: {sent}");
-    update.wait_with_output().unwrap()
 }
 
 /// The output of `child`, which must exit within `limit`; killed otherwise.
@@ -1428,6 +1432,63 @@ fn a_command_never_follows_a_finished_record_while_another_updater_holds_the_loc
     let record = update_progress::read(&data).unwrap().unwrap();
     assert_ne!(record.id, finished, "the command ran a job of its own");
     assert_eq!(record.phase, Phase::Done, "{record:?}");
+}
+
+#[test]
+fn a_command_resumed_after_another_job_replaced_the_record_reports_its_own() {
+    let installed = Installed::new();
+    publish(
+        &installed.releases(),
+        &format!("v{CURRENT}"),
+        &target(),
+        &archon_script(CURRENT),
+        true,
+    );
+    blocking_aether(&installed);
+    let update = || {
+        installed
+            .command(&installed.archon(), &["update", "--yes", "--json"])
+            .env("AETHER_BACKGROUND_JOB", "proc_TEST")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = update();
+    let data = installed.path("data");
+    wait_until(
+        || installed.path("data/aether-calls").is_file(),
+        "the update never reached Aether",
+    );
+    // The command stops; the updater it started finishes on its own.
+    send(&first, "STOP");
+    std::fs::write(installed.path("data/release-aether"), "").unwrap();
+    wait_until(
+        || !update_progress::active(&data).unwrap(),
+        "the first updater never finished",
+    );
+    let own = update_progress::read(&data).unwrap().unwrap();
+    assert_eq!(own.phase, Phase::Done, "{own:?}");
+    let second = exit_within(update(), Duration::from_secs(20));
+    assert!(second.status.success(), "{second:?}");
+    let replaced = update_progress::read(&data).unwrap().unwrap();
+    assert_ne!(
+        replaced.id, own.id,
+        "the second command ran a job of its own"
+    );
+
+    send(&first, "CONT");
+    let out = exit_within(first, Duration::from_secs(20));
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["update"]["id"], own.id.as_str(), "{report}");
+    assert_eq!(report["update"]["phase"], "done", "{report}");
+    let said = text(&out.stderr);
+    assert_eq!(
+        said.matches("Update complete.").count(),
+        1,
+        "the command told only its own job: {said}"
+    );
 }
 
 fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> JoinHandle<()> {

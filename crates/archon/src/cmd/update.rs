@@ -21,7 +21,7 @@ use self::interrupt::{Interrupt, Interrupts};
 use self::release::{BINARIES, Source};
 use self::version::Version;
 use super::{emit, to_json};
-use crate::cli::UpdateArgs;
+use crate::cli::{UpdateArgs, WorkerArgs};
 use crate::connect::{archon_bin, connect_existing};
 use archon_core::config::Config;
 
@@ -109,7 +109,7 @@ pub async fn run(args: UpdateArgs, json: bool) -> anyhow::Result<ExitCode> {
     install_only(&args, json, &mut interrupts).await
 }
 
-pub async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
+pub async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
     pipeline::worker(args).await
 }
 

@@ -483,11 +483,11 @@ async fn carried_only(
     assert!(!carried.reads.is_empty(), "only carried reads stand alone");
     assert!(owed >= 1, "only an owed review is checked");
     let Selection::Named(named) = selection else {
-        return carried_alone(ctx, run, carried, (None, None), owed, shipped).await;
+        return carried_alone(ctx, run, carried, CarriedSelection::All { shipped }, owed).await;
     };
     let misnamed = named_uncarried(named, carried, owed);
     // Every carried read is judged first: the names a record leaves out set no fail aside.
-    let every = carried_alone(ctx, run, carried, (None, None), owed, shipped.clone());
+    let every = carried_alone(ctx, run, carried, CarriedSelection::All { shipped }, owed);
     let whole = match every.await? {
         Ok(whole) => whole,
         Err(stands) => return Ok(Err(misnamed.unwrap_or(stands))),
@@ -497,8 +497,11 @@ async fn carried_only(
             return Ok(Ok(whole));
         }
         // Judged at the head the history was: a worktree moved since sets no read aside.
-        let names = (Some(named), Some(whole.head.as_str()));
-        if let Ok(found) = carried_alone(ctx, run, carried, names, owed, shipped).await? {
+        let selection = CarriedSelection::Named {
+            reviewers: named,
+            head: &whole.head,
+        };
+        if let Ok(found) = carried_alone(ctx, run, carried, selection, owed).await? {
             assert_eq!(found.head, whole.head, "one head is verified");
             return Ok(Ok(found));
         }
@@ -516,16 +519,23 @@ async fn carried_only(
     Ok(Err(Refusal::new(why, Remedy::Rewrite)))
 }
 
-/// The review the reads `carried` from earlier leads make alone, for a lead that delegated
-/// no reviewer. The `named` ones must make it beside the rest; `None` reads all as named.
-/// Judged at the head `at` when an earlier step of the check found one, else the worktree's.
+enum CarriedSelection<'a> {
+    All {
+        shipped: Option<String>,
+    },
+    Named {
+        reviewers: &'a [String],
+        head: &'a str,
+    },
+}
+
+/// A subset is checked only after the full history and the submitted tree held at its head.
 async fn carried_alone(
     ctx: &DaemonContext,
     run: &PipelineRun,
     carried: &Carried,
-    (named, at): (Option<&[String]>, Option<&str>),
+    selection: CarriedSelection<'_>,
     owed: u32,
-    shipped: Option<String>,
 ) -> Result<Finding, ArchonError> {
     assert!(!carried.reads.is_empty(), "only carried reads stand alone");
     assert_eq!(
@@ -533,6 +543,10 @@ async fn carried_alone(
         carried.reviewers.len(),
         "each carried read names its reviewer"
     );
+    let (named, at, shipped) = match selection {
+        CarriedSelection::All { shipped } => (None, None, shipped),
+        CarriedSelection::Named { reviewers, head } => (Some(reviewers), Some(head), None),
+    };
     let is_named = |agent: &str| named.is_none_or(|names| names.iter().any(|name| name == agent));
     let (mine, beside): (Vec<usize>, Vec<usize>) =
         (0..carried.reads.len()).partition(|at| is_named(&carried.reads[*at].0));
@@ -609,8 +623,11 @@ async fn carried_offer(
     );
     let leaves_out = names.len() < carried.reads.len();
     if leaves_out {
-        let offer = (Some(names.as_slice()), Some(whole.head.as_str()));
-        let alone = carried_alone(ctx, run, carried, offer, owed, None).await?;
+        let offer = CarriedSelection::Named {
+            reviewers: &names,
+            head: &whole.head,
+        };
+        let alone = carried_alone(ctx, run, carried, offer, owed).await?;
         if let Err(short) = alone {
             tracing::warn!(head = %whole.head, why = %short.why, "no nameable part of the carried review makes it alone");
             return Ok(None);
@@ -690,7 +707,8 @@ async fn unnameable(
             Remedy::MissingReview,
         ),
     };
-    let step = whole_review_of_head(ctx, run, format!("{needed} of this head")).await?;
+    let needed = format!("{needed} of this head");
+    let step = whole_review_of_head(ctx, run, Some(&whole.head), needed).await?;
     let why = format!(
         "the earlier leads' review at {} was read by {} reviewers, more than a record names, \
          and Archon found no {MAX_NAMED_REVIEWERS} of them to name that make it. {step}",
@@ -857,7 +875,8 @@ pub(super) async fn missing_review_precheck(
         return Ok(None);
     }
     // A cold repair keeps the review its predecessors left: it is told their IDs.
-    let found = match carried_alone(ctx, run, &carried, (None, None), owed, None).await? {
+    let all = CarriedSelection::All { shipped: None };
+    let found = match carried_alone(ctx, run, &carried, all, owed).await? {
         Ok(found) => found,
         Err(refusal) => return Ok(Some(refusal)),
     };
@@ -2362,7 +2381,7 @@ async fn missing_review(
 ) -> Result<String, ArchonError> {
     assert!(owed > 0, "only required reviews need a recovery step");
     let needed = format!("{owed} whole-change review(s)");
-    let step = whole_review_of_head(ctx, run, needed).await?;
+    let step = whole_review_of_head(ctx, run, None, needed).await?;
     Ok(format!(
         "no review ran and this item's review level needs {owed}. {step}"
     ))
@@ -2373,22 +2392,24 @@ async fn missing_review(
 async fn whole_review_of_head(
     ctx: &DaemonContext,
     run: &PipelineRun,
+    reviewed_head: Option<&str>,
     needed: String,
 ) -> Result<String, ArchonError> {
     assert!(!needed.is_empty(), "the step says what it is for");
+    assert!(reviewed_head.is_none_or(is_commit_id));
     let resolved = resolved_base(ctx, run).await?;
     let workspace = run.workspace.clone();
+    let reviewed_head = reviewed_head.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        let Some(head) = worktree::commit_id(&workspace, "HEAD")? else {
+        let head = match reviewed_head {
+            Some(head) => Some(head),
+            None => worktree::commit_id(&workspace, "HEAD")?,
+        };
+        let Some(head) = head else {
             return Ok("Commit the change before delegating its review".to_owned());
         };
         let resolved = resolved.map_err(ArchonError::Invalid)?;
-        let base = Base {
-            branch: &resolved.branch,
-            onto_head: resolved.onto_head.as_deref(),
-            merged_from: resolved.merged_from.as_deref(),
-        };
-        whole_review_step(&workspace, base, &head, &needed)
+        whole_review_step(&workspace, resolved.base(), &head, &needed)
     })
     .await
     .map_err(|e| ArchonError::io("missing review scope", std::io::Error::other(e)))?

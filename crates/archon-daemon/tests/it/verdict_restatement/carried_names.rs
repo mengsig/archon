@@ -74,6 +74,29 @@ fn moving_back_once_armed(
     (tracing::subscriber::set_default(logged.finish()), armed)
 }
 
+/// Move the worktree between checking the carried history and building its correction.
+async fn refusal_while_head_moves(
+    h: &Harness,
+    cold: &StageRun,
+    record: &Value,
+    workspace: &Path,
+    to: &str,
+) -> (String, String) {
+    let initial = git(workspace, &["rev-parse", "HEAD"]);
+    assert_ne!(initial, to, "two distinct heads");
+    let (heard, armed) = moving_back_once_armed(workspace, to);
+    // Register the callsite before rebuilding its interest for this thread's subscriber.
+    let first = refusal(precheck(h, cold, record.clone()).await);
+    assert!(first.contains(&initial), "{first}");
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), initial, "unarmed");
+    tracing::callsite::rebuild_interest_cache();
+    armed.store(true, Ordering::SeqCst);
+    let told = refusal(precheck(h, cold, record.clone()).await);
+    drop(heard);
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), to, "{told}");
+    (first, told)
+}
+
 /// The review a refusal tells the lead to record, and the reviewers it names.
 fn offered(told: &str) -> (Value, Vec<String>) {
     let (_, rest) = told
@@ -376,19 +399,9 @@ async fn names_are_judged_at_the_head_the_history_was_judged_at_though_the_workt
     let judged = git(&workspace, &["rev-parse", "HEAD"]);
     assert_ne!(judged, first, "the history is judged past the fail");
 
-    let (heard, armed) = moving_back_once_armed(&workspace, &first);
-    // Tracing fixes whether a log is heard when any thread first meets it. Judged once, the
-    // log is met, and the rebuild then asks this thread's listener about it.
-    let unmoved = refusal(precheck(&h, &cold, short.clone()).await);
+    let (unmoved, told) = refusal_while_head_moves(&h, &cold, &short, &workspace, &first).await;
     let at = format!("do not identify the verified review at {judged}");
     assert!(unmoved.contains(&at), "the names make no review: {unmoved}");
-    assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), judged, "unarmed");
-    tracing::callsite::rebuild_interest_cache();
-    armed.store(true, Ordering::SeqCst);
-    let told = refusal(precheck(&h, &cold, short).await);
-    drop(heard);
-    let now = git(&workspace, &["rev-parse", "HEAD"]);
-    assert_eq!(now, first, "the worktree moved once judged: {told}");
     assert!(told.contains(&at), "the names are judged there too: {told}");
     let (_, names) = offered(&told);
     assert_eq!(names.len(), 5, "the fail and its answer are named: {told}");
@@ -435,7 +448,15 @@ async fn a_review_no_record_names_is_told_the_one_new_read_that_settles_it() {
     let mut unreviewed = naming(&h, &cold, &[]).await;
     unreviewed.as_object_mut().unwrap().remove("review");
 
-    let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
+    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
+    let judged = unreviewed["commit"].as_str().expect("the shipped commit");
+    let previous = git(&workspace, &["rev-parse", "HEAD^"]);
+    let (_, told) = refusal_while_head_moves(&h, &cold, &unreviewed, &workspace, &previous).await;
+    assert!(
+        told.contains(&format!(" {judged}`")),
+        "review the judged diff: {told}"
+    );
+    git(&workspace, &["reset", "--quiet", "--hard", judged]);
     assert!(told.contains("of them to name that make it"), "{told}");
     assert!(
         told.contains("For one whole-change review of this head"),

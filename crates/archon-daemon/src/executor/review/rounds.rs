@@ -242,6 +242,36 @@ pub(super) struct Tallied {
 pub(super) enum UncountedRead {
     NoFail,
     Unreadable(String),
+    Open {
+        head: String,
+        base: Option<String>,
+        ids: Vec<String>,
+    },
+}
+
+impl UncountedRead {
+    pub(super) fn open_verdict(&self) -> Option<Verdict> {
+        let Self::Open { head, base, ids } = self else {
+            return None;
+        };
+        assert!(!head.is_empty() && !ids.is_empty());
+        assert!(
+            ids.iter().all(|id| !id.is_empty()),
+            "each objection has an ID"
+        );
+        Some(Verdict {
+            pass: true,
+            head: head.clone(),
+            base: base.clone(),
+            scope_known: true,
+            findings: None,
+            blocking: None,
+            blocking_findings: Vec::new(),
+            listed_findings: Vec::new(),
+            resolved_findings: Vec::new(),
+            open_findings: Some(ids.clone()),
+        })
+    }
 }
 
 /// The settled children `stage`'s attempt read, each with the head of the fail it
@@ -1505,7 +1535,15 @@ impl Tally {
                 self.record_fail(name, verdict);
                 return;
             }
-            Ok(_) => UncountedRead::NoFail,
+            Ok(Some(verdict)) => match verdict.open_findings {
+                Some(ids) if !ids.is_empty() => UncountedRead::Open {
+                    head: verdict.head,
+                    base: verdict.base,
+                    ids,
+                },
+                _ => UncountedRead::NoFail,
+            },
+            Ok(None) => UncountedRead::NoFail,
             Err(why) => UncountedRead::Unreadable(why),
         };
         self.uncounted.insert(name, uncounted);
@@ -2025,7 +2063,7 @@ mod tests {
         };
         let failed = ReviewersRead {
             reported: false,
-            unreported_fails: vec!["agt_w".into()],
+            unreported: BTreeSet::from(["agt_w".into()]),
         };
         let as_worker = [listed("agt_w", "Worker"), listed("agt_r", "reviewer")];
         assert!(!failed.fail_stands(&as_worker), "a worker's own check");
@@ -2034,12 +2072,12 @@ mod tests {
         assert!(failed.fail_stands(&[]), "Aether forgot who made it");
         let two = ReviewersRead {
             reported: false,
-            unreported_fails: vec!["agt_w".into(), "agt_gone".into()],
+            unreported: BTreeSet::from(["agt_w".into(), "agt_gone".into()]),
         };
         assert!(two.fail_stands(&as_worker), "one fail stands for itself");
         let none = ReviewersRead {
             reported: false,
-            unreported_fails: Vec::new(),
+            unreported: BTreeSet::new(),
         };
         assert!(!none.fail_stands(&[]), "no fail, no review");
     }

@@ -3145,8 +3145,9 @@ includes a retained, non-merge commit with that ID's `Review-Fix` trailer
 that changes the recorded finding path. The fix must stay untouched through
 the delivered head, including when a later edit restores the fix's contents.
 An explicit `"status": "open"` vetoes inference, even on a covering pass with
-empty `findings`. The gate keeps explicit open IDs from omitted reviewers
-without counting their passes. Pathless findings and edits after a fix need
+empty `findings`. The gate keeps explicit open IDs from omitted children
+without counting their passes, including results without a reviewer report.
+Pathless findings and edits after a fix need
 explicit confirmation within review scope. Standard review's watchdog allows one
 active reviewer and refuses another on a head whose review already holds.
 The stage's `structured.review_rounds` records each review's verdict, model

@@ -579,6 +579,86 @@ async fn assert_explicit_open_stands(named: bool, forgotten: bool) {
 }
 
 #[tokio::test]
+async fn explicit_open_survives_a_legacy_pass_or_a_child_without_a_reviewer_report() {
+    for (legacy, forgotten) in [(true, false), (false, false), (false, true)] {
+        assert_open_without_report(legacy, forgotten).await;
+    }
+}
+
+async fn assert_open_without_report(legacy: bool, forgotten: bool) {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let fixed = failed_then_fixed_at(&h, &lead, &workspace, Some("change.txt")).await;
+    let [open, resolved] = &fixed.ids;
+    let mut verdict = confirming(&fixed, json!([resolved, {"id":open,"status":"open"}]));
+    verdict["base"] = Value::Null;
+    let omitted = if legacy {
+        legacy_open_pass(&h, &lead, verdict).await
+    } else {
+        let parent = lead.aether_agent.as_ref().unwrap();
+        let worker = h
+            .backend
+            .delegate_as(parent, crate::common::REVIEW_MODEL, "worker");
+        h.backend.complete_delegated(&worker, verdict);
+        archon_daemon::executor::reviewer_settled(&h.ctx, parent, &worker)
+            .await
+            .unwrap();
+        let tally = read_tally(&h, &lead).await;
+        assert!(
+            tally["reports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["agent"] != worker.as_str())
+        );
+        assert_eq!(
+            tally["uncounted"][worker.as_str()]["Open"]["ids"],
+            json!([open])
+        );
+        worker
+    };
+    let verdict = confirming(&fixed, json!([resolved]));
+    let pass = delta_review(&h, &lead, "Reviewed the fix delta.", verdict).await;
+    if forgotten {
+        h.backend.forget_delegated(&omitted);
+    }
+    restart(&mut h).await;
+    lead_completes(&h, &fixed.shipped, &[&fixed.first, &pass]).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("legacy={legacy}, forgotten={forgotten}: an explicit open ID must block delivery");
+    };
+    assert!(
+        error.contains(&format!("Open blocking finding IDs: {open}.")),
+        "{error}"
+    );
+}
+
+async fn legacy_open_pass(h: &Harness, lead: &StageRun, verdict: Value) -> AetherAgentId {
+    let agent = delta_review(h, lead, "Reviewed the whole change.", verdict).await;
+    let mut tally = read_tally(h, lead).await;
+    let report = tally["reports"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["agent"] == agent.as_str())
+        .unwrap();
+    assert!(report["base"].is_null());
+    assert!(report["open_findings"].is_array());
+    let fields = report.as_object_mut().unwrap();
+    for field in ["version", "seen", "open_findings"] {
+        fields.remove(field);
+    }
+    tally["uncounted"]
+        .as_object_mut()
+        .unwrap()
+        .remove(agent.as_str());
+    save_tally(h, lead, &tally).await;
+    agent
+}
+
+#[tokio::test]
 async fn a_forgotten_delta_fail_only_confirms_fixes_in_its_saved_scope() {
     for (forgotten, legacy, skips_fix) in [
         (false, false, true),

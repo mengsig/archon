@@ -1537,7 +1537,10 @@ async fn carried_read(
     );
     let unread = RecordedIds::default();
     let recorded = RecordedIds::reading(attempts, child.agent.as_str());
-    if let Some(saved) = recorded.and_then(|r| r.verdicts.get(child.agent.as_str())) {
+    if let Some(saved) = recorded
+        .and_then(|r| r.verdicts.get(child.agent.as_str()))
+        .filter(|v| has_dispositions(v))
+    {
         return Ok(Ok(saved.clone()));
     }
     let outcome = match result_of(ctx, child).await? {
@@ -1707,30 +1710,28 @@ async fn left_out_reads(
             reads.push((agent, tallied_fail(head, saved)));
             continue;
         }
-        let saved_pass = saved
+        let legacy_pass = saved
             .as_ref()
-            .is_some_and(|report| report.pass == Some(true));
-        if let Some(verdict) = saved.and_then(|report| report.verdict()) {
+            .is_some_and(|r| r.pass == Some(true) && r.open_findings.is_none());
+        let uncounted = tallied.uncounted.get(&agent);
+        let kept = saved
+            .and_then(|report| report.verdict())
+            .filter(has_dispositions)
+            .or_else(|| uncounted.and_then(rounds::UncountedRead::open_verdict));
+        if let Some(verdict) = kept {
             if keeps_review_open(&verdict) {
                 reads.push((agent, verdict));
             }
             continue;
         }
-        let uncounted = tallied.uncounted.get(&agent);
-        if saved_pass || matches!(uncounted, Some(rounds::UncountedRead::NoFail)) {
+        if !legacy_pass && matches!(uncounted, Some(rounds::UncountedRead::NoFail)) {
             continue;
         }
         let listed = beneath
             .iter()
             .find(|d| d.parent == *lead && d.agent.as_str() == agent && d.task.is_some());
         let Some(child) = listed else {
-            let why = match uncounted {
-                Some(rounds::UncountedRead::Unreadable(why)) => format!(
-                    "reviewer {agent} of this attempt, which the record leaves out, is no longer listed by Aether and {why}"
-                ),
-                _ => forgotten_unkept(&agent),
-            };
-            return Ok(Err(why));
+            return Ok(Err(forgotten_reviewer(&agent, uncounted)));
         };
         match omitted_verdict(ctx, child, recorded).await? {
             Ok(Some(verdict)) => reads.push((agent, verdict)),
@@ -1772,6 +1773,19 @@ async fn omitted_verdict(
         }
     };
     Ok(Ok(verdict))
+}
+
+fn has_dispositions(read: &Verdict) -> bool {
+    !read.pass || read.open_findings.is_some()
+}
+
+fn forgotten_reviewer(agent: &str, uncounted: Option<&rounds::UncountedRead>) -> String {
+    match uncounted {
+        Some(rounds::UncountedRead::Unreadable(why)) => format!(
+            "reviewer {agent} of this attempt, which the record leaves out, is no longer listed by Aether and {why}"
+        ),
+        _ => forgotten_unkept(agent),
+    }
 }
 
 fn keeps_review_open(read: &Verdict) -> bool {
@@ -2113,7 +2127,11 @@ async fn verdicts_of(
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(picked.len());
     for child in picked {
-        if let Some(saved) = recorded.verdicts.get(child.agent.as_str()) {
+        if let Some(saved) = recorded
+            .verdicts
+            .get(child.agent.as_str())
+            .filter(|v| has_dispositions(v))
+        {
             verdicts.push((child.agent.to_string(), saved.clone()));
             continue;
         }
@@ -2147,7 +2165,11 @@ async fn earlier_verdicts(
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
-        if let Some(saved) = recorded.verdicts.get(child.agent.as_str()) {
+        if let Some(saved) = recorded
+            .verdicts
+            .get(child.agent.as_str())
+            .filter(|v| has_dispositions(v))
+        {
             verdicts.push((child.agent.to_string(), saved.clone()));
             continue;
         }

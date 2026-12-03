@@ -28,19 +28,25 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 const WAIT: Duration = Duration::from_secs(5);
 
 #[tokio::test]
-async fn protocol_27_accepts_the_old_restart_default_at_the_socket() {
+async fn only_protocol_27_web_accepts_the_old_restart_default_at_the_socket() {
     use archon_core::ops::{MAX_DRAIN_SECS, UpgradeRequest};
 
     let h = Harness::new().await;
     let (listener, _lock) = server::bind(&h.ctx).expect("bind");
     let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
-    let welcome = first_reply(&h.ctx.paths.socket, ClientKind::ArchonCli, 27).await;
+    let socket = &h.ctx.paths.socket;
+    let refused = first_reply(socket, ClientKind::ArchonCli, 27)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Incompatible);
+    let welcome = first_reply(socket, ClientKind::ArchonWeb, 27).await;
     assert!(
         matches!(welcome, Ok(Reply::Welcome(ref welcome)) if
             welcome.features.iter().any(|feature| feature == feature::RESTART_AETHER_PLAN)),
         "the daemon advertises plan-aware steering: {welcome:?}"
     );
-    let mut old = Client::at_version(&h.ctx.paths.socket, ClientKind::ArchonCli, 27, &[]).await;
+    let mut old = Client::at_version(socket, ClientKind::ArchonWeb, 27, &[]).await;
+    let mut current = Client::hello(socket, ClientKind::ArchonCli).await;
     let restart = |drain_secs| {
         Request::Upgrade(UpgradeRequest {
             archon: None,
@@ -53,6 +59,11 @@ async fn protocol_27_accepts_the_old_restart_default_at_the_socket() {
     let mut feed = Vec::new();
     let invalid = old.call(restart(MAX_DRAIN_SECS + 1), &mut feed).await;
     assert!(matches!(invalid, Err(ref error) if error.code == ErrorCode::InvalidArgument));
+    let current_default = current.call(restart(1_800), &mut feed).await;
+    assert!(
+        matches!(current_default, Err(ref error) if error.code == ErrorCode::InvalidArgument),
+        "{current_default:?}"
+    );
     let old_default = old.call(restart(1_800), &mut feed).await;
     assert!(
         matches!(old_default, Ok(Reply::UpgradeStarted { .. })),

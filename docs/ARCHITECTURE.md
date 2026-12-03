@@ -3158,8 +3158,9 @@ A resolution credited to a reviewer from an earlier attempt retains that
 reviewer's ID in the finding history.
 The review tally versions the interpreted verdict, its base and explicit open
 IDs. A saved fail stands across upgrades whether Aether still lists the child.
-An older tally with unknown scope supplies no confirmation or whole-change
-coverage.
+The tally distinguishes unreadable results from readable results with no
+verdict. Pruning a child leaves any unreadable result owed. An older tally
+with unknown scope supplies no confirmation or whole-change coverage.
 
 A `review` item's required pull request comment is kept apart from its
 review (`executor/review_post.rs`). Only the stage that holds the item's

@@ -701,8 +701,14 @@ async fn an_upgraded_recorded_fail_stands_with_or_without_its_child() {
 }
 
 #[tokio::test]
-async fn an_unreadable_omitted_fail_blocks_a_named_whole_pass() {
-    let h = Harness::new().await;
+async fn an_unreadable_omitted_fail_blocks_a_named_whole_pass_even_after_pruning() {
+    for forgotten in [false, true] {
+        assert_unreadable_fail_stands(forgotten).await;
+    }
+}
+
+async fn assert_unreadable_fail_stands(forgotten: bool) {
+    let mut h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.run(&item.id).await.workspace;
@@ -714,17 +720,51 @@ async fn an_unreadable_omitted_fail_blocks_a_named_whole_pass() {
         .unwrap();
     h.backend
         .unreadable_delegated(&omitted, "internal: database is locked");
-
+    archon_daemon::executor::reviewer_settled(
+        &h.ctx,
+        lead.aether_agent.as_ref().unwrap(),
+        &omitted,
+    )
+    .await
+    .unwrap();
+    let tally = read_tally(&h, &lead).await;
+    assert!(
+        tally["uncounted"][omitted.as_str()]["Unreadable"]
+            .as_str()
+            .is_some_and(|why| why.contains("database is locked"))
+    );
+    if forgotten {
+        h.backend.forget_delegated(&omitted);
+    }
+    restart(&mut h).await;
     lead_completes(&h, &shipped, &[&pass]).await;
-
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-        panic!("an unreadable result must refuse delivery");
+        panic!("forgotten={forgotten}: an unreadable result must refuse delivery");
     };
     assert!(error.contains(omitted.as_str()), "{error}");
     assert!(
         error.contains("has a result Aether could not show"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn a_pruned_child_with_a_readable_non_verdict_leaves_no_fail() {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let shipped = change(&workspace);
+    let non_verdict = delta_review(&h, &lead, "Notes about how I reviewed.", json!({})).await;
+    let tally = read_tally(&h, &lead).await;
+    assert_eq!(tally["uncounted"][non_verdict.as_str()], "NoFail");
+    h.backend.forget_delegated(&non_verdict);
+    let verdict = json!({"verdict":"pass", "head":shipped["commit"], "findings":[]});
+    let pass = delta_review(&h, &lead, "Reviewed the whole change.", verdict).await;
+    restart(&mut h).await;
+    lead_completes(&h, &shipped, &[&pass]).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }
 
 #[tokio::test]

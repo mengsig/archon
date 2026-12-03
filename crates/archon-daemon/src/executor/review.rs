@@ -1446,7 +1446,7 @@ async fn carried_reads(
         "one reviewer per read"
     );
     if let Some(lost) = lost_fail(ctx, &stages, &carried.reads, &not_reviewers).await? {
-        tracing::warn!(stage = %stage.id, reviewer = %lost, "an earlier run's recorded fail is no longer readable, so nothing is carried");
+        tracing::warn!(stage = %stage.id, reviewer = %lost, "an earlier run's reviewer result is still unknown, so nothing is carried");
         return Ok(Carried {
             lost: true,
             ..Carried::default()
@@ -1591,9 +1591,8 @@ async fn recorded_by(
     Ok(attempts)
 }
 
-/// A reviewer whose fail an earlier attempt in `stages` recorded but whose verdict is not
-/// among the `carried` reads: carrying the rest would let that fail go unanswered. A fail
-/// of a child Aether still lists in another role, `not_reviewers`, was never a review.
+/// An earlier reviewer's missing fail or unreadable result prevents carrying the rest.
+/// A result of a child Aether lists under another role belongs to its own task.
 async fn lost_fail(
     ctx: &DaemonContext,
     stages: &[StageRun],
@@ -1608,15 +1607,19 @@ async fn lost_fail(
     );
     for earlier in stages {
         let tallied = rounds::attempt_children(ctx, &earlier.id).await?;
-        let mut failed = tallied
-            .children
-            .into_iter()
-            .filter(|(_, head)| head.is_some());
+        let mut failed = tallied.children.into_iter().filter(|(agent, head)| {
+            head.is_some()
+                || (!tallied.reports.contains_key(agent)
+                    && !matches!(
+                        tallied.uncounted.get(agent),
+                        Some(rounds::UncountedRead::NoFail)
+                    ))
+        });
         let unread = |agent: &String| {
             carried.iter().all(|(a, _)| a != agent) && !not_reviewers.contains(agent)
         };
         if let Some((agent, _)) = failed.find(|(agent, _)| unread(agent)) {
-            assert!(!agent.is_empty(), "a recorded fail names its reviewer");
+            assert!(!agent.is_empty(), "a tallied child names its agent");
             return Ok(Some(agent));
         }
     }
@@ -1704,35 +1707,35 @@ async fn left_out_reads(
             reads.push((agent, tallied_fail(head, saved)));
             continue;
         }
+        let saved_pass = saved
+            .as_ref()
+            .is_some_and(|report| report.pass == Some(true));
         if let Some(verdict) = saved.and_then(|report| report.verdict()) {
             if keeps_review_open(&verdict) {
                 reads.push((agent, verdict));
             }
             continue;
         }
+        let uncounted = tallied.uncounted.get(&agent);
+        if saved_pass || matches!(uncounted, Some(rounds::UncountedRead::NoFail)) {
+            continue;
+        }
         let listed = beneath
             .iter()
             .find(|d| d.parent == *lead && d.agent.as_str() == agent && d.task.is_some());
         let Some(child) = listed else {
-            if !tallied.every_fail_kept {
-                return Ok(Err(forgotten_unkept(&agent)));
-            }
-            continue;
+            let why = match uncounted {
+                Some(rounds::UncountedRead::Unreadable(why)) => format!(
+                    "reviewer {agent} of this attempt, which the record leaves out, is no longer listed by Aether and {why}"
+                ),
+                _ => forgotten_unkept(&agent),
+            };
+            return Ok(Err(why));
         };
-        // A fail Aether could not show may be the one that stands.
-        let outcome = match result_of(ctx, child).await? {
-            Ok(outcome) => outcome,
-            Err(why) => {
-                return Ok(Err(format!(
-                    "reviewer {agent} of this attempt, which the record leaves out, {why}"
-                )));
-            }
-        };
-        // Read for its fail alone, which no settled blocker changes.
-        match verdict_in(&outcome, &child.agent, recorded, &BTreeSet::new()) {
-            Ok(verdict) if keeps_review_open(&verdict) => reads.push((agent, verdict)),
-            Ok(_) => {}
-            Err(why) => tracing::debug!(%agent, %why, "a child with no verdict reviewed nothing"),
+        match omitted_verdict(ctx, child, recorded).await? {
+            Ok(Some(verdict)) => reads.push((agent, verdict)),
+            Ok(None) => {}
+            Err(why) => return Ok(Err(why)),
         }
     }
     assert!(
@@ -1740,6 +1743,35 @@ async fn left_out_reads(
         "only fails and open dispositions are judged beside the named reads"
     );
     Ok(Ok(reads))
+}
+
+async fn omitted_verdict(
+    ctx: &DaemonContext,
+    child: &Descendant,
+    recorded: &RecordedIds,
+) -> Result<Result<Option<Verdict>, String>, ArchonError> {
+    assert!(child.task.is_some(), "an omitted read names its task");
+    let agent = &child.agent;
+    let outcome = match result_of(ctx, child).await? {
+        Ok(outcome) => outcome,
+        Err(why) => {
+            return Ok(Err(format!(
+                "reviewer {agent} of this attempt, which the record leaves out, {why}"
+            )));
+        }
+    };
+    assert_ne!(
+        *agent, child.parent,
+        "an omitted review is a child of the lead"
+    );
+    let verdict = match verdict_in(&outcome, agent, recorded, &BTreeSet::new()) {
+        Ok(verdict) => keeps_review_open(&verdict).then_some(verdict),
+        Err(why) => {
+            tracing::debug!(%agent, %why, "a child with no verdict reviewed nothing");
+            None
+        }
+    };
+    Ok(Ok(verdict))
 }
 
 fn keeps_review_open(read: &Verdict) -> bool {

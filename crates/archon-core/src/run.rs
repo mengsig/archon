@@ -37,6 +37,9 @@ pub enum BlockerMentions {
     /// The result's structured verdict settled every earlier blocker by its ID, so
     /// `blocker`, `blockers` or `blocking` takes nothing back; every other check holds.
     Settled,
+    /// A delta confirms every open ID. A historical mention is allowed, but an
+    /// explicit report of a remaining blocker still withdraws the pass.
+    SettledDelta,
 }
 
 /// Finding severities that a passing verdict cannot carry.
@@ -555,11 +558,11 @@ fn holds_back_before(explanation: &str, next_line: &str, mentions: BlockerMentio
     words.iter().enumerate().any(|(at, word)| {
         let before = at.checked_sub(1).map_or("", |prev| words[prev].as_str());
         let after = words.get(at + 1).map_or("", String::as_str);
-        let settled = mentions == BlockerMentions::Settled && among(&MENTIONED_BLOCKERS, word);
+        let settled = mentions != BlockerMentions::Dispute && among(&MENTIONED_BLOCKERS, word);
         let blocker = among(&BLOCKERS, word) && !among(&DENIES, before) && !settled;
         let lacks = word == "no" && !among(&DENIABLE, after);
         among(&HOLDS_PASS, word) || blocker || lacks
-    }) || reports_problem(explanation, next_line)
+    }) || reports_problem(explanation, next_line, mentions)
 }
 
 /// Whether the summary after a pass's verdict line takes it back: anything

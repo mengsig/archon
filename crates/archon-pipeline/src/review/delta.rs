@@ -93,7 +93,7 @@ pub(super) fn read(
         fields.insert("head".into(), Value::from(head));
         let has_findings = !findings.is_empty();
         let verdict = judge(&mut data, findings, rounds)?;
-        if verdict.pass && summaries.into_iter().flatten().any(withdraws_pass) {
+        if verdict.pass && withdraws_pass(summaries, &verdict, open) {
             return Err(super::disputed_pass(summary));
         }
         if !has_findings && verdict.pass {
@@ -140,9 +140,26 @@ fn agreed_commit<'a>(label: &str, claims: &'a [Option<String>]) -> Result<&'a st
     Ok(longest)
 }
 
-fn withdraws_pass(summary: &str) -> bool {
-    Said::from_summary_reading(summary, BlockerMentions::Settled) == Some(Said::Unknown)
-        || Said::json_taken_back_reading(summary, BlockerMentions::Settled)
+fn withdraws_pass(
+    summaries: [Option<&str>; 2],
+    verdict: &Verdict,
+    open: &BTreeSet<String>,
+) -> bool {
+    let confirmed = verdict
+        .resolved_findings
+        .iter()
+        .filter(|id| open.contains(*id))
+        .count();
+    debug_assert!(verdict.pass && confirmed <= open.len());
+    let mentions = if confirmed > 0 && confirmed == open.len() {
+        BlockerMentions::SettledDelta
+    } else {
+        BlockerMentions::Dispute
+    };
+    summaries.into_iter().flatten().any(|summary| {
+        Said::from_summary_reading(summary, mentions) == Some(Said::Unknown)
+            || Said::json_taken_back_reading(summary, mentions)
+    })
 }
 
 type ResultSources<'a> = [Option<&'a Value>; 2];
@@ -588,6 +605,45 @@ mod tests {
                 "PASS. The blocker was fixed.\nDo not merge yet.",
             ] {
                 assert!(read(held).is_err(), "{held}");
+            }
+        }
+    }
+
+    #[test]
+    fn delta_lines_require_settled_ids_and_reject_remaining_blockers() {
+        let rounds = rounds();
+        let advisory = json!({"title": "Consider a shorter name", "blocking": false});
+        for structured_pass in [false, true] {
+            for confirmed in [false, true] {
+                let mut report = json!({"findings": [advisory]});
+                if structured_pass {
+                    report["verdict"] = json!("pass");
+                }
+                if confirmed {
+                    report["resolved_findings"] = json!([ID]);
+                }
+                let read = |tail: &str| {
+                    let summary = format!("head: {HEAD}\nbase: {BASE}\nVERDICT: PASS\n{tail}");
+                    Verdict::read_result_settling(
+                        &summary,
+                        Some(&report),
+                        (&rounds.blockers, &rounds),
+                        &rounds.blockers,
+                    )
+                };
+                assert!(read("One blocker remains.").is_err(), "{report}");
+                assert!(read("There is still one blocker.").is_err(), "{report}");
+                assert!(
+                    read("A blocking finding is still open.").is_err(),
+                    "{report}"
+                );
+                for settled in [
+                    "The blocker was fixed.",
+                    "Open blockers have been resolved.",
+                ] {
+                    assert_eq!(read(settled).is_ok_and(|v| v.pass), confirmed, "{report}");
+                }
+                assert!(read("No blockers remain.").unwrap().pass);
             }
         }
     }

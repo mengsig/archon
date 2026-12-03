@@ -1,7 +1,7 @@
 //! Prose after a pass that reports a problem the pass would deny:
 //! `Changes needed in X`, `Issues found: …`, `Still broken on Y`.
 
-use crate::run::DENIES;
+use crate::run::{BlockerMentions, DENIES};
 
 const PROBLEMS: [&str; 10] = [
     "issue", "issues", "problem", "problems", "bug", "bugs", "error", "errors", "defect", "defects",
@@ -120,7 +120,11 @@ const CLOSED: [&str; 5] = ["fixed", "resolved", "addressed", "corrected", "handl
 
 /// Whether `explanation` reports changes needed, issues found or remaining, or
 /// something still broken, unless denied before it or zeroed after (or on `next_line`).
-pub(crate) fn reports_problem(explanation: &str, next_line: &str) -> bool {
+pub(crate) fn reports_problem(
+    explanation: &str,
+    next_line: &str,
+    mentions: BlockerMentions,
+) -> bool {
     let tokens = |text: &str| -> Vec<Vec<Vec<String>>> {
         text.split(['.', ';', ':', '!', '?', '—', '–', '(', ')', '\n'])
             .map(|sentence| sentence.split(',').map(words_of).collect::<Vec<_>>())
@@ -150,7 +154,7 @@ pub(crate) fn reports_problem(explanation: &str, next_line: &str) -> bool {
     clauses.push(&peek);
     (0..evaluated).any(|at| {
         let words = as_strs(clauses[at]);
-        let Some(end) = clause_report(&words, carried[at]) else {
+        let Some(end) = clause_report(&words, carried[at], mentions) else {
             return false;
         };
         let next = as_strs(clauses[at + 1]);
@@ -194,17 +198,18 @@ fn closed(after: &[&str]) -> bool {
 }
 
 /// Where in `words` the first report ends (just past its verb), if any.
-fn clause_report(words: &[&str], carried: bool) -> Option<usize> {
+fn clause_report(words: &[&str], carried: bool, mentions: BlockerMentions) -> Option<usize> {
     let lead = words.iter().take_while(|w| is_modifier(w)).count();
     let carried = carried && !words[..lead].iter().any(|w| counts(w));
     let first = words.get(lead).copied().unwrap_or_default();
     let rest = words.get(lead + 1..).unwrap_or_default();
     let listed = words[..lead].iter().any(|w| LISTING.contains(w));
-    let opening = if PROBLEMS.contains(&first) && carried {
+    let problem = problem_at(words, lead, mentions);
+    let opening = if problem && carried {
         None
-    } else if PROBLEMS.contains(&first) && listed {
+    } else if problem && listed {
         Some(0)
-    } else if PROBLEMS.contains(&first) {
+    } else if problem {
         follows(rest, &[&FOUND, &REMAIN, &LINGER])
     } else if CHANGES.contains(&first) {
         follows(rest, &[&NEEDED, &REMAIN])
@@ -213,7 +218,7 @@ fn clause_report(words: &[&str], carried: bool) -> Option<usize> {
     };
     let end = opening
         .map(|end| lead + 1 + end)
-        .or_else(|| (0..words.len()).find_map(|at| report_at(words, at, carried)));
+        .or_else(|| (0..words.len()).find_map(|at| report_at(words, at, carried, mentions)));
     assert!(
         end.is_none_or(|end| end <= words.len()),
         "a report ends in its clause"
@@ -222,23 +227,33 @@ fn clause_report(words: &[&str], carried: bool) -> Option<usize> {
 }
 
 /// The end of the report the word at `at` starts, if no denial directly precedes it.
-fn report_at(words: &[&str], at: usize, carried: bool) -> Option<usize> {
+fn report_at(words: &[&str], at: usize, carried: bool, mentions: BlockerMentions) -> Option<usize> {
     let word = words[at];
     let rest = &words[at + 1..];
-    let end = if PROBLEMS.contains(&word) {
+    let problem = problem_at(words, at, mentions);
+    let end = if problem {
         let found: &[&str] = if starts_phrase(&words[..at]) {
             &FOUND
         } else {
             &[]
         };
-        follows(rest, &[found, &REMAIN, &LINGER])
+        follows(rest, &[found, &REMAIN, &LINGER]).or_else(|| {
+            if PROBLEMS.contains(&word) {
+                return None;
+            }
+            let predicate = words[..at]
+                .iter()
+                .rev()
+                .find(|w| !is_modifier(w) && !["the", "still", "currently", "now"].contains(w));
+            let present =
+                predicate.is_some_and(|w| ["is", "are"].contains(w) || REMAIN.contains(w));
+            present.then_some(0)
+        })
     } else if CHANGES.contains(&word) {
         follows(rest, &[&NEEDED, &REMAIN])
     } else if FOUND.contains(&word) {
         let lead = rest.iter().take_while(|w| is_modifier(w)).count();
-        rest.get(lead)
-            .filter(|w| PROBLEMS.contains(w))
-            .map(|_| lead + 1)
+        problem_at(words, at + 1 + lead, mentions).then_some(lead + 1)
     } else if STILL.contains(&word) {
         follows(rest, &[&BROKEN])
     } else if CHECKS.contains(&word) {
@@ -247,10 +262,24 @@ fn report_at(words: &[&str], at: usize, carried: bool) -> Option<usize> {
         None
     }?;
     assert!(at + 1 + end <= words.len(), "a report ends in its clause");
-    let carried = carried && PROBLEMS.contains(&word) && !words[..at].iter().any(|w| counts(w));
+    let carried = carried && problem && !words[..at].iter().any(|w| counts(w));
     let denied = denied_before(&words[..at], carried)
         || ((STILL.contains(&word) || CHECKS.contains(&word)) && subject_denied(&words[..at]));
     (!denied).then_some(at + 1 + end)
+}
+
+fn problem_at(words: &[&str], at: usize, mentions: BlockerMentions) -> bool {
+    let Some(word) = words.get(at) else {
+        return false;
+    };
+    let blocker = match *word {
+        "blocker" | "blockers" => true,
+        "finding" | "findings" => at > 0 && words[at - 1] == "blocking",
+        _ => return PROBLEMS.contains(word),
+    };
+    mentions == BlockerMentions::SettledDelta
+        && blocker
+        && follows(&words[at + 1..], &[&CLOSED]).is_none()
 }
 
 /// Words that end a clause's denial: what follows them is a new claim.

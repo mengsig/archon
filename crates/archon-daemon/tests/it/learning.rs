@@ -179,6 +179,14 @@ async fn routing_cohort(h: &Harness) -> PipelineRun {
     ] {
         samples_of(h, &common::choice(model, effort), cost, 5).await;
     }
+    let store = h.ctx.store.lock().await;
+    for mut outcome in store.outcomes(None).unwrap() {
+        let observation = &mut outcome.stages[0];
+        if observation.choice.effort == Effort::Medium {
+            observation.passed = Some(false);
+            store.record_outcome(&outcome).unwrap();
+        }
+    }
     cheap_run
 }
 
@@ -228,7 +236,9 @@ async fn learned_defaults_and_reports_apply_the_same_minima_and_caps() {
         archon_core::outcome::CorrectionCause::Quality,
     );
     let receipt = feedback_common::correct(&h, correction).await.unwrap();
-    assert_eq!(receipt.view.selected.unwrap().choice, expected);
+    let selected = receipt.view.selected.unwrap();
+    assert_eq!(selected.choice, expected);
+    assert_eq!((selected.passed, selected.runs), (0, 5));
     assert_eq!(
         receipt.view.corrected.unwrap().choice.model.to_string(),
         "codex/cheap"
@@ -251,6 +261,7 @@ async fn learned_defaults_and_reports_apply_the_same_minima_and_caps() {
         .find(|row| row.stage == "implement")
         .unwrap();
     assert_eq!(selected.choice, expected);
+    assert_eq!((selected.passed, selected.runs), (0, 5));
     assert_eq!(stats.pipelines[0].estimated_saving_usd, Some(0.0));
     assert_explicit_routing_override(&h).await;
 }
@@ -276,6 +287,26 @@ async fn routing_stats(h: &Harness) -> archon_core::lesson::LessonStats {
         panic!("stats");
     };
     *stats
+}
+
+#[tokio::test]
+async fn retry_without_a_replacement_plan_keeps_the_learned_explanation() {
+    let h = Harness::new().await;
+    samples(&h, "codex/cheap", 0.1, 5).await;
+    let item = h
+        .enqueue_with("learned choice", Default::default())
+        .await
+        .unwrap();
+    let before = h.ctx.store.lock().await.lesson_why(&item.id).unwrap();
+    assert!(before.routing["implement"].starts_with("codex/cheap low:"));
+    crate::effort_sizing::cancel(&h, &item.id).await;
+    let retried = crate::effort_sizing::retry(&h, &item.id).await.unwrap();
+    assert_eq!(
+        retried.model_plan.0["implement"],
+        item.model_plan.0["implement"]
+    );
+    let after = h.ctx.store.lock().await.lesson_why(&item.id).unwrap();
+    assert_eq!(after.routing, before.routing);
 }
 
 #[tokio::test]

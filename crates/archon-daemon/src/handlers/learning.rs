@@ -422,11 +422,6 @@ async fn view(
     let policy = env.resolved_policy(ctx);
     let limits =
         crate::learned::RoutingLimits::new(&ctx.config, &policy, env.max_default_tier(&ctx.config));
-    let catalog = env.catalog()?;
-    let stage = catalog
-        .get(&attribution.pipeline)
-        .ok()
-        .and_then(|spec| spec.stage(&feedback.stage));
     let as_of = archon_core::now();
     let query = RouteQuery {
         repo: attribution.repo.as_ref(),
@@ -438,8 +433,9 @@ async fn view(
     let corrected = feedback.penalized().map(|(_, choice)| choice);
     let (corrected, selected, frozen_explanation) = {
         let store = ctx.store.lock().await;
+        let stage = feedback_stage(&store, &env, &feedback)?;
         let (corrected, selected) =
-            crate::learned::standings(&store, &query, (limits, stage), corrected, as_of)?;
+            crate::learned::standings(&store, &query, (limits, stage.as_ref()), corrected, as_of)?;
         let enabled = store.learning_config()?.enabled;
         let frozen = frozen_explanation(&store, &feedback)?;
         (corrected, selected.filter(|_| enabled), frozen)
@@ -458,6 +454,30 @@ async fn view(
         memory,
         memory_error,
     })
+}
+
+fn feedback_stage(
+    store: &Store,
+    env: &RepoEnv,
+    feedback: &OperatorFeedback,
+) -> Result<Option<archon_pipeline::spec::StageSpec>, ArchonError> {
+    let item = match store.item(&feedback.item) {
+        Ok(item) => item,
+        Err(ArchonError::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    assert_eq!(item.id, feedback.item);
+    if item.pipeline != feedback.attribution.pipeline {
+        return Ok(None);
+    }
+    let spec = match crate::knobs::item_specs(env, &item) {
+        Ok((_, spec)) => spec,
+        Err(ArchonError::NotFound(_) | ArchonError::Pipeline(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let spec = crate::executor::steer::shaped_in(store, &item, spec)?;
+    assert_eq!(spec.name(), item.pipeline);
+    Ok(spec.stage(&feedback.stage).cloned())
 }
 
 /// The correction's repository; global defaults once it is no longer registered.

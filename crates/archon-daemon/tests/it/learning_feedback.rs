@@ -30,6 +30,29 @@ fn named(model: &str, runs: u32, passed: u32) -> Option<(String, u32, u32)> {
 }
 
 #[tokio::test]
+async fn feedback_looks_up_added_stages_in_the_items_effective_pipeline() {
+    let mut config = config(0.0);
+    config.autonomy.default.report = Some(archon_core::autonomy::ReportMode::WithPr);
+    let h = Harness::with_config(config).await;
+    let choice = model("cheap");
+    let now = archon_core::now();
+    let sample = [("report", &choice)];
+    let run = sample_with(&h, &sample, 0.2, now, None).await;
+    for _ in 1..5 {
+        sample_with(&h, &sample, 0.2, now, None).await;
+    }
+    let item = h
+        .enqueue_with("report default", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(item.model_plan.0["report"], [choice.clone()]);
+    let receipt = correct(&h, request(&run, "report", Scope)).await.unwrap();
+    let selected = receipt.view.selected.unwrap();
+    assert_eq!(selected.choice, choice);
+    assert_eq!((selected.passed, selected.runs), (5, 5));
+}
+
+#[tokio::test]
 async fn one_quality_correction_moves_the_default_once_and_undo_restores_it() {
     let mut h = Harness::with_config(config(0.0)).await;
     let cheap = two_choices(&h).await;

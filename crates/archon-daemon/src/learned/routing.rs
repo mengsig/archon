@@ -112,7 +112,7 @@ pub(crate) fn default_plan(
     limits.cap_plan(plan)
 }
 
-/// The learned choices for the stages `explicit` leaves out, kept for the
+/// The learned choices for the stages `prefilled` leaves out, kept for the
 /// item with the evidence behind each so `lessons why` can show it.
 pub(crate) fn plan_for_item(
     store: &Store,
@@ -120,7 +120,7 @@ pub(crate) fn plan_for_item(
     repo: Option<&RepoId>,
     spec: &PipelineSpec,
     limits: Limits<'_>,
-    (explicit, carried): (&ModelPlan, Option<&ModelPlan>),
+    (prefilled, kept_learned): (&ModelPlan, impl Fn(&str) -> bool),
 ) -> Result<ModelPlan, ArchonError> {
     if !store.learning_config()?.enabled {
         return Ok(ModelPlan::default());
@@ -141,7 +141,7 @@ pub(crate) fn plan_for_item(
         )?,
     };
     let mut effective = limits.cap_plan(plan.clone())?;
-    let reported = effective_reasons(&effective, &reasons, explicit, carried);
+    let reported = effective_reasons(&effective, &reasons, prefilled, kept_learned);
     store.save_learning_value(
         &saved_key,
         &serde_json::to_string(&(plan, reasons))
@@ -149,12 +149,12 @@ pub(crate) fn plan_for_item(
     )?;
     effective
         .0
-        .retain(|stage, _| !explicit.0.contains_key(stage));
+        .retain(|stage, _| !prefilled.0.contains_key(stage));
     assert!(
         effective
             .0
             .keys()
-            .all(|stage| !explicit.0.contains_key(stage))
+            .all(|stage| !prefilled.0.contains_key(stage))
     );
     store.save_learning_value(
         &key,
@@ -167,15 +167,15 @@ pub(crate) fn plan_for_item(
 fn effective_reasons(
     effective: &ModelPlan,
     reasons: &BTreeMap<String, String>,
-    explicit: &ModelPlan,
-    carried: Option<&ModelPlan>,
+    prefilled: &ModelPlan,
+    kept_learned: impl Fn(&str) -> bool,
 ) -> BTreeMap<String, String> {
     assert!(reasons.keys().all(|stage| effective.0.contains_key(stage)));
     let mut reported = BTreeMap::new();
     for (stage, choices) in &effective.0 {
         assert_eq!(choices.len(), 1, "one learned choice per stage");
-        if let Some(asked) = explicit.0.get(stage)
-            && (asked != choices || carried.is_none_or(|plan| !plan.0.contains_key(stage)))
+        if let Some(asked) = prefilled.0.get(stage)
+            && (asked != choices || !kept_learned(stage))
         {
             continue;
         }
@@ -183,7 +183,9 @@ fn effective_reasons(
         let detail = match reasons.get(stage) {
             Some(reason) if reason.starts_with(&prefix) => reason.clone(),
             Some(reason) => {
-                format!("{prefix} effective choice within current caps. Evidence: {reason}")
+                format!(
+                    "{prefix} effective choice within current caps. Historical route was {reason}"
+                )
             }
             None => format!(
                 "{prefix} reused the saved learned choice. Historical explanation unavailable."
@@ -414,19 +416,39 @@ pub(crate) fn pooled_routes(
         };
         let cohort = stage_evidence(store, &query, limits, stage, as_of)?;
         if let Some(chosen) = archon_queue::store::preferred_route(&cohort.routes) {
-            let mut route = chosen.route.clone();
-            route.choice.effort = limits.effective_effort(&route.choice);
+            let mut route = effective_route(chosen, &cohort, limits);
             route.repo = repo.cloned();
             routes.push(route);
         }
     }
-    assert!(routes.iter().all(|r| r.runs >= 5 && r.passed <= r.runs));
+    assert!(routes.iter().all(|r| r.passed <= r.runs));
     assert!(
         routes
             .iter()
             .all(|r| r.pipeline == spec.name() && spec.stage(&r.stage).is_some())
     );
     Ok(routes)
+}
+
+fn effective_route(
+    chosen: &RouteEvidence,
+    cohort: &CohortEvidence,
+    limits: Limits<'_>,
+) -> LearnedRoute {
+    let mut route = chosen.route.clone();
+    route.choice.effort = limits.effective_effort(&route.choice);
+    assert!(route.choice.effort <= chosen.route.choice.effort);
+    if route.choice.effort != chosen.route.choice.effort {
+        (route.runs, route.passed) = cohort
+            .routes
+            .iter()
+            .find(|observed| observed.route.choice == route.choice)
+            .map_or((0, 0), |observed| {
+                (observed.route.runs, observed.route.passed)
+            });
+    }
+    assert!(route.passed <= route.runs);
+    route
 }
 
 /// The corrected choice's samples in its cohort, read past the policy, and
@@ -438,10 +460,10 @@ pub(crate) fn standings(
     corrected: Option<&ModelChoice>,
     as_of: Timestamp,
 ) -> Result<(Option<ChoiceStanding>, Option<ChoiceStanding>), ArchonError> {
-    let standing = |e: &RouteEvidence| ChoiceStanding {
-        choice: e.route.choice.clone(),
-        runs: e.route.runs,
-        passed: e.route.passed,
+    let standing = |route: &LearnedRoute| ChoiceStanding {
+        choice: route.choice.clone(),
+        runs: route.runs,
+        passed: route.passed,
     };
     let corrected = match corrected {
         Some(choice) => {
@@ -449,22 +471,19 @@ pub(crate) fn standings(
             routes
                 .iter()
                 .find(|e| &e.route.choice == choice)
-                .map(standing)
+                .map(|e| standing(&e.route))
         }
         None => None,
     };
     let selected = if let Some(stage) = stage {
         let cohort = stage_evidence(store, query, limits, stage, as_of)?;
-        archon_queue::store::preferred_route(&cohort.routes).map(|e| {
-            let mut selected = standing(e);
-            selected.choice.effort = limits.effective_effort(&selected.choice);
-            selected
-        })
+        archon_queue::store::preferred_route(&cohort.routes)
+            .map(|e| standing(&effective_route(e, &cohort, limits)))
     } else {
         None
     };
     assert!(corrected.as_ref().is_none_or(|c| c.passed <= c.runs));
-    assert!(selected.as_ref().is_none_or(|s| s.runs >= 5));
+    assert!(selected.as_ref().is_none_or(|s| s.passed <= s.runs));
     Ok((corrected, selected))
 }
 
@@ -809,7 +828,8 @@ mod tests {
             store
                 .save_learning_value(&format!("learning/choices/{item}"), &raw)
                 .unwrap();
-            let pinned = plan_for_item(&store, &item, None, &spec, limits, (&asked, None)).unwrap();
+            let pinned =
+                plan_for_item(&store, &item, None, &spec, limits, (&asked, |_| false)).unwrap();
             assert_eq!(pinned.0.len(), 1);
             assert_eq!(pinned.0[stage], [strong.clone()]);
             assert!(!why().contains_key(second));
@@ -819,7 +839,7 @@ mod tests {
                 None,
                 &spec,
                 limits,
-                (&ModelPlan::default(), None),
+                (&ModelPlan::default(), |_| false),
             )
             .unwrap();
             assert_eq!(learned.0[second], [low.clone()]);

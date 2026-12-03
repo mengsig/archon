@@ -383,7 +383,8 @@ and any attempt racing it, sends that same text under the one idempotency key
 `child-brief:<stage run>:<child>` earlier builds used too, so Aether takes a
 repeat for the first and a child never gets two versions of the request. A
 child whose note was first tried before an amendment keeps the request as it
-was then, as a child briefed then does. A note an earlier build sent under
+was then, as a child briefed then does, and each retry writes that request's
+file again, so the pointer never names a file that went missing. A note an earlier build sent under
 that key with other text, such as an older file pointer, is refused as another
 message, and the lead is warned though the child holds that note. Archon records,
 per stage run, each child the note reached and sends a recorded child nothing
@@ -392,12 +393,17 @@ brief. Every admitted child's brief stays pending in the store until it is
 settled, whatever became of the event that announced it: a child created
 before Archon records its stage's spawn reply is briefed once the stage runs,
 and a delivery that fails is retried every dispatch pass without holding back
-any other child. A note Aether refuses is skipped only for a child Aether
+any other child. Archon briefs a child only on a record that the policy
+admitted it; a pending child an earlier archond recorded without one, as an
+interrupted adoption leaves it, is sent nothing, and `get_stage` says so. A
+note Aether refuses is skipped only for a child Aether
 reports ended or no longer knows; for any other, the stage's lead is warned to
 pass the request on itself (the operator, when the lead refuses that too).
 Each such warning is recorded beneath its stage run first, so `get_stage`
-shows it whatever becomes of the lead's note, and the operator is told at
-least once when the lead refuses it. Each
+shows it whatever becomes of the lead's note. When the lead refuses it, the
+operator's notice is recorded as owed before it is posted, and every dispatch
+pass posts any still owed, so it is posted at least once, even after a
+restart. Each
 work stage's contract puts the request's explicit constraints (process, scope,
 "no sub-agents", file or tool limits) above the stage's default process.
 
@@ -411,11 +417,12 @@ omitted-bytes line naming the same content-named file; while that file cannot
 be written, the lead is not created, and its create is retried as a failed one
 is, rather than point at the item as later amended. Such a lead's children get
 no note with the request; a `reviewer` is sent only its order to check each
-requirement. Archon counts on that only while it still reaches the Aether
-process it recorded the lead on, with the feature: a child seen after Aether
-restarted, perhaps through a build without the feature, gets the note above,
-since Archon cannot tell which process created it; at worst it holds the
-request twice. A workspace path so long that the pointer leaves the request no
+requirement. Archon counts on that only while it still holds the very
+connection to Aether, with the feature, that the lead's create first went out
+on and was answered on; Aether restarting drops that connection. A child seen
+after any reconnect or restart of Aether or Archon, or under a lead recovered
+on a later connection, gets the note above, since Archon cannot tell which
+Aether created it; at worst it holds the request twice. A workspace path so long that the pointer leaves the request no
 room in the preamble creates the lead without one, shown by `get_stage`, and
 its children get the note. Once the item's brief is amended, a child created after it gets
 the current request as the note above, since its preamble holds the earlier

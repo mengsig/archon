@@ -44,25 +44,29 @@
   recovered with its preamble, a create that never left Archon goes out
   without it under the same key, and one that may still land holds the stage,
   shown by `get_stage`, instead of a second create beside it. A child is
-  trusted to carry its lead's preamble only while Archon reaches the Aether
-  process the lead was recorded on, with the feature; any other child, such as
-  one created while Aether ran an older build, is sent the request as a note.
+  trusted to carry its lead's preamble only while Archon holds the connection,
+  to an Aether with the feature, that the lead's create went out and was
+  answered on; any child seen after a reconnect or restart, or under a lead
+  recovered later, is sent the request as a note.
 - Archon sends a child the item's request only once the delegation policy
   admits it, and its brief stays pending until settled, so neither the event
   that announced it nor a sibling whose brief keeps failing loses it. A pending
-  entry an earlier build queued before the check waits for it, and a refused
-  child's is dropped. A child's adoption is recorded in one transaction, so an
+  entry an earlier build queued before the check waits for it, a refused
+  child's is dropped, and one with no record of a passed check is dropped
+  unsent and shown by `get_stage`. A child's adoption is recorded in one transaction, so an
   interrupted one is checked again. Early children are briefed outside the run
   table's lock.
 - A child's note is frozen at its first attempt and every retry, or attempt
   racing it, repeats it under the key earlier builds used, so a child never
-  gets the request twice or an older version last.
+  gets the request twice or an older version last; each retry writes the
+  file the note points at again.
 - A cut request's pointer names a file keyed by the request's content, never
   the item as later amended, and stays one line when the workspace path holds
   a newline; a path too long for a preamble leaves the lead without one
   rather than stopping the stage. A refused note or an unwritable request file
   is recorded beneath its stage, shown by `get_stage`, before the lead is
-  told, and the operator is told at least once when the lead refuses it.
+  told. When the lead refuses it, the operator's notice is recorded as owed
+  and posted by the next dispatch pass if it was not, so it is never lost.
 
 ## 1.7.0
 

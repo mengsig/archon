@@ -1242,7 +1242,10 @@ pub(super) async fn retry(
     check_runs_here(ctx, &env, &spec).await?;
     let review_plan = executor::review_post::plan_retry(ctx, &current, retry.fresh).await?;
     let reserved = match retry.fresh {
-        true => Some(reserve_fresh(ctx, fresh_repo(&env, &spec)?, id).await?),
+        true => {
+            let repo = fresh_repo(&env, &spec)?;
+            Some(reserve_fresh(ctx, repo, id, review_plan.as_ref()).await?)
+        }
         false => None,
     };
     let (item, fresh_note) = {
@@ -1448,18 +1451,38 @@ struct Reserved {
     _mark: crate::gc::Mark,
 }
 
-/// Mark the item, still finished, then tear down the Compose stacks in its
-/// worktree outside the run table, as Docker may take minutes; before the
-/// move, as a stack's labels name the directory it ran in.
+/// Before a fresh retry touches anything of `item`: it may be retried, and
+/// the kept review is still the one `plan` weighed.
+fn check_fresh_retry(
+    store: &archon_queue::Store,
+    item: &QueueItem,
+    plan: Option<&executor::review_post::RetryPlan>,
+) -> Result<(), ArchonError> {
+    assert!(
+        plan.is_none_or(|plan| plan.drop),
+        "a fresh retry drops the review it weighed"
+    );
+    check_retryable(store, item, true)?;
+    let dropped = executor::review_post::confirm_retry(store, item, plan)?;
+    assert_eq!(dropped.is_empty(), plan.is_none(), "dropped as planned");
+    Ok(())
+}
+
+/// Mark the item, still finished and its review `plan` still fitting, then
+/// tear down the Compose stacks in its worktree outside the run table, as
+/// Docker may take minutes; before the move, as a stack's labels name the
+/// directory it ran in.
 async fn reserve_fresh(
     ctx: &DaemonContext,
     repo: Repo,
     id: &QueueItemId,
+    plan: Option<&executor::review_post::RetryPlan>,
 ) -> Result<Reserved, ArchonError> {
     let mark = {
         let _table = ctx.runs.lock().await;
         let store = ctx.store.lock().await;
-        check_retryable(&store, &store.item(id)?, true)?;
+        // A plan a finish outdated refuses the retry here, with nothing torn down.
+        check_fresh_retry(&store, &store.item(id)?, plan)?;
         ctx.collecting.mark(id.clone()).ok_or_else(|| {
             ArchonError::Unavailable(format!(
                 "worktree gc or a stack teardown is working in the worktree of {id} right now; \
@@ -1858,6 +1881,77 @@ mod tests {
                 .to_string()
                 .contains("changed while it was being retried")
         );
+    }
+
+    /// A cancelled `review` item of pull request #7, frozen at `head`.
+    fn cancelled_review(head: &str) -> QueueItem {
+        let pr = "https://github.com/o/r/pull/7";
+        let onto = archon_core::pull_request::OntoPullRequest {
+            target: archon_core::pull_request::OntoTarget::Pr(7),
+            pr: archon_core::pull_request::PullRequestRef::from_url(pr).expect("a pull request"),
+            node_id: None,
+            head_repository: "o/r".to_owned(),
+            head_ref: "patch".to_owned(),
+            base_ref: "main".to_owned(),
+            head_sha: head.to_owned(),
+            review_only: true,
+        };
+        QueueItem {
+            intent: None,
+            onto: Some(Box::new(onto)),
+            id: QueueItemId::new(),
+            repo: None,
+            pipeline: "review".to_owned(),
+            title: "review #7".to_owned(),
+            brief: "b".to_owned(),
+            priority: Default::default(),
+            dependencies: Vec::new(),
+            tags: Vec::new(),
+            model_plan: Default::default(),
+            model_reasons: None,
+            budget_usd: None,
+            stage_timeouts: Default::default(),
+            deadline: None,
+            autonomy: Default::default(),
+            origin: None,
+            supersedes: None,
+            fresh_retries: 0,
+            routed_provider: None,
+            provider_switch: None,
+            initiative: None,
+            risk: None,
+            state: QueueState::Cancelled { reason: None },
+            created_at: archon_core::now(),
+            updated_at: archon_core::now(),
+        }
+    }
+
+    #[test]
+    fn a_fresh_retry_whose_plan_went_stale_is_refused_before_it_reserves_anything() {
+        let mut store = archon_queue::Store::open_in_memory().unwrap();
+        let head = "a".repeat(40);
+        let item = cancelled_review(&head);
+        check_fresh_retry(&store, &item, None).expect("nothing kept, nothing planned");
+
+        // A finish keeps a pass after the retry planned for none.
+        let kept = executor::review_post::KeptPost {
+            run: archon_core::id::PipelineRunId::new(),
+            stage: "review".to_owned(),
+            head: head.clone(),
+            fork: None,
+            reviewers: vec!["agt_reviewer".to_owned()],
+            body: format!("PASS at {head}"),
+            state: executor::review_post::PostState::Refused,
+            reason: None,
+        };
+        let key = executor::review_post::key(&item.id);
+        let raw = serde_json::to_string(&kept).unwrap();
+        store.kv_set(&key, &raw).unwrap();
+        let stale = check_fresh_retry(&store, &item, None).unwrap_err();
+
+        assert!(matches!(stale, ArchonError::Unavailable(_)), "{stale:?}");
+        assert!(stale.to_string().contains("nothing was queued"), "{stale}");
+        assert_eq!(store.kv_get(&key).unwrap(), Some(raw), "untouched");
     }
 
     fn reasons(key: &str) -> ModelReasons {

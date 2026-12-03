@@ -76,7 +76,7 @@ impl RestartPlan {
 pub struct OpsState {
     port: Arc<dyn OpsPort>,
     poll: Duration,
-    /// Set while an upgrade holds dispatch; every dispatch snapshot reads it.
+    /// Set under the run-table lock to close admissions before counting work.
     draining: AtomicBool,
     job: Mutex<Job>,
     wake: Notify,
@@ -99,7 +99,7 @@ struct Job {
 
 #[derive(Debug, Clone, Copy)]
 struct PendingRestart {
-    keep_aether: bool,
+    restart_aether: bool,
     action: DrainAction,
 }
 
@@ -111,15 +111,16 @@ enum DrainAction {
 }
 
 impl Job {
-    fn queue(&mut self, request: UpgradeRequest, action: DrainAction) {
+    fn queue(&mut self, request: UpgradeRequest, action: DrainAction, restart_aether: bool) {
         assert!(
             self.pending.is_none() && self.queued.is_none(),
             "no restart is queued"
         );
         assert!(self.phase.is_none(), "only one restart runs at a time");
+        assert!(!request.keep_aether || !restart_aether, "keep-Aether holds");
         self.phase = Some(format!("{}: about to start", request.describe()));
         self.pending = Some(PendingRestart {
-            keep_aether: request.keep_aether,
+            restart_aether,
             action,
         });
         self.queued = Some(request);
@@ -175,23 +176,27 @@ pub(crate) async fn prepare_update(
     drain_secs: u64,
     requeue: bool,
 ) -> Result<String, ArchonError> {
-    if !owns_handover(ctx, &id)? {
-        return Err(ArchonError::Invalid(
-            "no local updater owns this handover".into(),
-        ));
-    }
+    let plan = local_handover(ctx, &id)?.ok_or_else(|| {
+        ArchonError::Invalid(
+            "no running updater has published this handover; resume with the installed `archon update --yes`"
+                .into(),
+        )
+    })?;
     let request = UpgradeRequest {
         archon: None,
         aether: None,
         drain_secs,
         requeue,
-        keep_aether: true,
+        keep_aether: !plan.restart_aetherd,
     };
     start_job(ctx, request, Some(id)).await
 }
 
-fn owns_handover(ctx: &DaemonContext, id: &str) -> Result<bool, ArchonError> {
-    archon_core::update_progress::owns_handover(&ctx.paths.data_dir, id)
+fn local_handover(
+    ctx: &DaemonContext,
+    id: &str,
+) -> Result<Option<archon_core::update_progress::Handover>, ArchonError> {
+    archon_core::update_progress::handover_plan(&ctx.paths.data_dir, id)
         .map_err(|error| ArchonError::io("checking the local update record", error))
 }
 
@@ -217,14 +222,19 @@ async fn start_job(
             "an upgrade is already under way: {phase}"
         )));
     }
-    // The local updater decides about aetherd itself.
-    let kept = kept_aether(ctx, request.keep_aether && handover.is_none());
-    job.queue(request, DrainAction::Wait);
+    let restart_aether = !request.keep_aether
+        && (handover.is_some() || ctx.config.aether.mode == AetherMode::Dedicated);
+    let aether = if handover.is_some() && restart_aether {
+        " The updater plans to restart Archon's aetherd."
+    } else {
+        kept_aether(ctx, request.keep_aether)
+    };
+    job.queue(request, DrainAction::Wait, restart_aether);
     job.handover = handover;
     drop(job);
     ctx.ops.wake.notify_one();
     Ok(format!(
-        "Accepted {what}; each step is reported in the feed, and `archon status` shows how far it is.{kept}"
+        "Accepted {what}; each step is reported in the feed, and `archon status` shows how far it is.{aether}"
     ))
 }
 
@@ -253,6 +263,7 @@ pub async fn steer(ctx: &DaemonContext, control: RestartControl) -> Result<Strin
             keep_aether,
         },
         DrainAction::Now,
+        !keep_aether && ctx.config.aether.mode == AetherMode::Dedicated,
     );
     drop(job);
     ctx.ops.wake.notify_one();
@@ -294,15 +305,13 @@ fn steer_pending(
             "the pending restart is being cancelled".into(),
         ));
     }
-    let kept = kept_aether(ctx, pending.keep_aether);
+    let kept = kept_aether(ctx, !pending.restart_aether);
     let (action, text) = match control {
         RestartControl::Cancel => (
             DrainAction::Cancel,
             "Cancelling the pending restart.".to_owned(),
         ),
-        RestartControl::Now { keep_aether: true }
-            if !pending.keep_aether && ctx.config.aether.mode == AetherMode::Dedicated =>
-        {
+        RestartControl::Now { keep_aether: true } if pending.restart_aether => {
             return Err(ArchonError::Invalid(
                 "the pending restart includes Archon's aetherd; use `archon daemon restart --now` to advance it".into()
             ));
@@ -436,7 +445,6 @@ async fn upgrade(ctx: &DaemonContext, request: &UpgradeRequest) -> Result<bool, 
         return cancelled(ctx).await;
     }
     let limit = Duration::from_secs(request.drain_secs);
-    ctx.ops.hold(ctx, true);
     match drain(ctx, &what, limit, request.requeue).await? {
         DrainResult::Ready => {}
         DrainResult::Cancelled => return cancelled(ctx).await,
@@ -485,18 +493,19 @@ fn drain_expired(what: &str, own: usize, request: &UpgradeRequest, handover: boo
 }
 
 async fn hand_off_to_updater(ctx: &DaemonContext, id: &str) -> Result<bool, ArchonError> {
-    if !owns_handover(ctx, id)? {
-        give_up(
-            ctx,
-            "The updater stopped before handover. Dispatch resumed. Run `archon update --yes`."
-                .into(),
-        )
-        .await?;
-        return Ok(false);
+    if local_handover(ctx, id)?.is_some() {
+        set_phase(ctx, "Stopping archond for the local updater".into()).await;
+        feed::system(ctx, "Handing over archond to the local updater.").await?;
+        if local_handover(ctx, id)?.is_some() {
+            return Ok(true);
+        }
     }
-    set_phase(ctx, "Stopping archond for the local updater".into()).await;
-    feed::system(ctx, "Handing over archond to the local updater.").await?;
-    Ok(true)
+    give_up(
+        ctx,
+        "The updater stopped before handover. Dispatch resumed. Run `archon update --yes`.".into(),
+    )
+    .await?;
+    Ok(false)
 }
 
 async fn cancellation_requested(ctx: &DaemonContext) -> bool {
@@ -598,12 +607,21 @@ async fn drain(
         !limit.is_zero(),
         "a drain waits at least a second unless steered"
     );
+    {
+        // Claims admitted before the hold are already visible in this table.
+        let _table = ctx.runs.lock().await;
+        assert!(!ctx.ops.draining(), "only one drain can hold admissions");
+        ctx.ops.hold(ctx, true);
+    }
     let deadline = Instant::now() + limit;
     let mut told = false;
     loop {
         let own = {
             let table = ctx.runs.lock().await;
-            table.in_flight.len() + table.merging.len() + table.shipping.len()
+            table.in_flight.len()
+                + table.merging.len()
+                + table.shipping.len()
+                + table.gates.running()
         };
         let left = deadline.saturating_duration_since(Instant::now());
         if let Some(result) = drain_step(ctx, what, own, left, requeue).await {
@@ -611,7 +629,7 @@ async fn drain(
         }
         if !told {
             feed::system(ctx, format!(
-                "Holding dispatch for {} archond spawns, merges or deliveries for up to {}s. \
+                "Holding dispatch for {} archond spawns, merges, deliveries or fast checks for up to {}s. \
                  Use `archon daemon restart --now` or `archon daemon restart --cancel` to steer it.",
                 own, limit.as_secs()
             )).await?;

@@ -133,17 +133,19 @@ store. Archon starts archond as soon as Aether answers and reports the
 backup or migration progress when Aether provides it. You can close the
 terminal while you wait.
 
-- While archond drains a spawn, merge or delivery, `archon daemon restart
-  --now` advances it and `archon daemon restart --cancel` returns dispatch
-  to normal.
+- While archond drains a spawn, merge, delivery or delivery fast check,
+  `archon daemon restart --now` advances it and
+  `archon daemon restart --cancel` returns dispatch to normal. During an
+  update, add `--keep-aether` to advance only if Aether stays running.
 - **"Dispatch resumed. To restart now"** The drain expired. Run the command
   in the blocker. During a release handover it is `archon update --yes
   --requeue`.
 - **"Update stopped at"** `archon status` shows the failed step and last
   observed components. Run `archon update --yes` to resume after addressing
-  the reported error. Before archond is stopped, `archon update --yes
-  --version <release>` switches to another release instead; `update.log` in
-  the data directory holds the updater's full output. After a pinned
+  the reported error. Before handover or after archond releases a
+  cancelled or expired drain, `archon update --yes --version <release>`
+  switches to another release. `update.log` in the data directory holds
+  the updater's full output. After a pinned
   downgrade the message names a kept copy of the updater instead
   (`<data>/update-worker/<version>/archon update --yes`): resume with it,
   since the older `archon` may not read the update's record.

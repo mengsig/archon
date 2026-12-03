@@ -50,7 +50,7 @@ pub(super) async fn reconcile(
         .into_iter()
         .filter(|p| p.merged && p.landed.is_none());
     for mut parent in pending {
-        if restack::held_for_review(ctx, item, &mut parent, child_head).await? {
+        if restack::held_for_review(ctx, (item, &run.branch), &mut parent, child_head).await? {
             continue;
         }
         let Some(base) = due_base(ctx, item).await? else {
@@ -80,7 +80,7 @@ pub(super) async fn reconcile(
             "only a merged parent lands"
         );
         parent.landed = Some(head);
-        ctx.store.lock().await.save_stack_parent(&parent)?;
+        restack::save_current(ctx, &run.branch, &parent).await?;
     }
     Ok(())
 }
@@ -99,7 +99,7 @@ pub(super) async fn for_refresh(
     assert!(item.onto.is_none(), "an onto item has no stack parents");
     let (parents, reviewed) = {
         let store = ctx.store.lock().await;
-        let reviewed = super::onto::reviewed_ancestry(&store, item)?;
+        let reviewed = super::onto::reviewed_ancestry(&store, item, &run.branch)?;
         (store.stack_parents(&item.id)?, reviewed)
     };
     if reviewed.is_some() {
@@ -140,7 +140,7 @@ pub(super) async fn for_refresh(
             }
         }
         parent.landed = Some(head);
-        ctx.store.lock().await.save_stack_parent(&parent)?;
+        restack::save_current(ctx, &run.branch, &parent).await?;
     }
     Ok(merged)
 }

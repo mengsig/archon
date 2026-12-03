@@ -726,7 +726,7 @@ fn reserve_each(
 ) -> Result<Vec<StageRunId>, ArchonError> {
     assert_eq!(run.item, item.id, "the run is the item's");
     assert!(!plans.is_empty(), "a reservation has plans");
-    let onto = onto_section(store, item, plans[0].workspace)?;
+    let onto = onto_section(store, item, run, plans[0].workspace)?;
     let sections = run_sections(ctx, store, run, item, repo, plans[0].workspace)?;
     let experiments = experiments::item_dir(&ctx.paths, &item.id);
     let existing = store.stage_runs(&run.id)?;
@@ -793,6 +793,7 @@ fn lead_told(
 fn onto_section(
     store: &Store,
     item: &QueueItem,
+    run: &PipelineRun,
     mode: WorkspaceMode,
 ) -> Result<String, ArchonError> {
     if mode != WorkspaceMode::Worktree {
@@ -801,7 +802,7 @@ fn onto_section(
     if item.onto.is_some() {
         return Ok(super::onto::section(item.onto.as_deref()));
     }
-    let reviewed = super::onto::reviewed_dependency(store, item)?;
+    let reviewed = super::onto::run_start_review(store, item, run)?;
     let stacked = super::onto::stacked_section(reviewed.as_ref());
     Ok(stacked + &super::onto::local::section(store, &item.id)?)
 }
@@ -1726,7 +1727,7 @@ pub(super) fn reserve_replacement(
         .as_ref()
         .map(|id| store.repo(&resolve::repo_ref(id)))
         .transpose()?;
-    let onto = onto_section(store, &item, plan.workspace)?;
+    let onto = onto_section(store, &item, &run, plan.workspace)?;
     let sections = run_sections(ctx, store, &run, &item, repo.as_ref(), plan.workspace)?;
     let told = lead_told(store, &run, plan)?;
     let experiments = experiments::item_dir(&ctx.paths, &item.id);

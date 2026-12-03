@@ -7,6 +7,7 @@ use archon_core::id::PipelineRunId;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{RunState, StageState};
 use archon_queue::Store;
+use archon_queue::store::stacks::{StackFork, StackParent};
 use common::*;
 
 fn all_states(run: &PipelineRunId) -> Vec<QueueState> {
@@ -635,4 +636,190 @@ fn releasing_a_claim_never_requeues_another_item_or_a_live_run() {
         store.item(&items[2].id).unwrap().state,
         QueueState::Dispatching
     );
+}
+
+/// A run that starts a new branch commits with that branch's fork: a fork the
+/// store refuses records no run, so no run is ever left without its ancestry.
+#[test]
+fn a_run_starting_a_branch_is_recorded_with_its_fork_or_not_at_all() {
+    let (mut store, repo, _) = seeded(0);
+    let parent = store
+        .insert_item(&item(Some(&repo), "Parent"), None)
+        .unwrap();
+    let stranger = store
+        .insert_item(&item(Some(&repo), "Unrelated"), None)
+        .unwrap();
+    let mut child = item(Some(&repo), "Child");
+    child.dependencies = vec![parent.id.clone()];
+    let child = store.insert_item(&child, None).unwrap();
+    let picked = store
+        .transition_item(&child.id, QueueState::Dispatching, t(2))
+        .unwrap();
+    let run = run_for(&picked);
+    let fork = StackFork {
+        branch: run.branch.clone(),
+        review: None,
+    };
+    let stacked = StackParent {
+        item: child.id.clone(),
+        parent_item: parent.id.clone(),
+        parent_branch: "archon/parent".into(),
+        parent_sha: "a".repeat(40),
+        position: 0,
+        repository_base: None,
+        merged: false,
+        closed: false,
+        conflict: Some("same.txt".into()),
+        needs_attention: None,
+        landed: None,
+        parent_run: Some(PipelineRunId::new()),
+        pull_request: None,
+    };
+    let not_a_dependency = StackParent {
+        parent_item: stranger.id.clone(),
+        ..stacked.clone()
+    };
+
+    let refused = store.insert_run_forked(&run, &fork, &[not_a_dependency]);
+    assert!(
+        matches!(refused, Err(ArchonError::Invalid(_))),
+        "{refused:?}"
+    );
+    assert!(store.runs_for_item(&child.id).unwrap().is_empty(), "no run");
+    assert_eq!(store.stack_fork(&child.id).unwrap(), None, "no fork");
+    store
+        .insert_run_forked(&run, &fork, std::slice::from_ref(&stacked))
+        .unwrap();
+    assert_eq!(store.runs_for_item(&child.id).unwrap(), vec![run]);
+    assert_eq!(store.stack_fork(&child.id).unwrap(), Some(fork));
+    assert_eq!(store.stack_parents(&child.id).unwrap(), vec![stacked]);
+}
+
+/// A settle read for the child's first branch, which a slow pull request
+/// lookup delays past a fresh fork, leaves the fresh fork's row as it is: it
+/// pins the parent's newer run, still open, so the new branch keeps stacking.
+#[test]
+fn a_stale_stack_settle_after_a_fresh_fork_leaves_the_new_row() {
+    let (mut store, repo, _) = seeded(0);
+    let parent = store
+        .insert_item(&item(Some(&repo), "Parent"), None)
+        .unwrap();
+    let mut child = item(Some(&repo), "Child");
+    child.dependencies = vec![parent.id.clone()];
+    let child = store.insert_item(&child, None).unwrap();
+    let row = |branch: &str, sha: char| StackParent {
+        item: child.id.clone(),
+        parent_item: parent.id.clone(),
+        parent_branch: branch.into(),
+        parent_sha: sha.to_string().repeat(40),
+        position: 0,
+        repository_base: None,
+        merged: false,
+        closed: false,
+        conflict: None,
+        needs_attention: None,
+        landed: None,
+        parent_run: Some(PipelineRunId::new()),
+        pull_request: None,
+    };
+    let fork = |branch: &str| StackFork {
+        branch: branch.into(),
+        review: None,
+    };
+    let first = row("archon/parent-1", 'a');
+    store
+        .record_stack_fork(
+            &child.id,
+            &fork("archon/child-1"),
+            std::slice::from_ref(&first),
+        )
+        .unwrap();
+    let mut read = store.stack_parents(&child.id).unwrap().remove(0);
+    assert_eq!(read, first, "the reconciliation reads the first fork's row");
+
+    let fresh = row("archon/parent-2", 'b');
+    store
+        .record_stack_fork(
+            &child.id,
+            &fork("archon/child-2"),
+            std::slice::from_ref(&fresh),
+        )
+        .unwrap();
+    read.merged = true;
+    assert!(!store.update_stack_parent("archon/child-1", &read).unwrap());
+    assert_eq!(store.stack_parents(&child.id).unwrap(), vec![fresh.clone()]);
+
+    let mut stale_run = fresh.clone();
+    stale_run.parent_run = first.parent_run.clone();
+    stale_run.merged = true;
+    assert!(
+        !store
+            .update_stack_parent("archon/child-2", &stale_run)
+            .unwrap()
+    );
+    assert_eq!(store.stack_parents(&child.id).unwrap(), vec![fresh.clone()]);
+
+    let mut settled = fresh.clone();
+    settled.merged = true;
+    assert!(
+        store
+            .update_stack_parent("archon/child-2", &settled)
+            .unwrap()
+    );
+    assert_eq!(store.stack_parents(&child.id).unwrap(), vec![settled]);
+}
+
+/// A landing write for a merged row of a branch forked before forks were
+/// recorded goes through until a fresh fork replaces the rows; after it, the
+/// stale write of the old branch leaves the fresh fork's open row as it is.
+#[test]
+fn a_stale_landing_write_after_a_fresh_fork_leaves_the_new_row() {
+    let (mut store, repo, _) = seeded(0);
+    let parent = store
+        .insert_item(&item(Some(&repo), "Parent"), None)
+        .unwrap();
+    let mut child = item(Some(&repo), "Child");
+    child.dependencies = vec![parent.id.clone()];
+    let child = store.insert_item(&child, None).unwrap();
+    let merged = StackParent {
+        item: child.id.clone(),
+        parent_item: parent.id.clone(),
+        parent_branch: "archon/parent".into(),
+        parent_sha: "a".repeat(40),
+        position: 0,
+        repository_base: None,
+        merged: true,
+        closed: false,
+        conflict: None,
+        needs_attention: None,
+        landed: None,
+        parent_run: None,
+        pull_request: None,
+    };
+    store.save_stack_parent(&merged).unwrap();
+    let mut landed = merged.clone();
+    landed.landed = Some("b".repeat(40));
+    assert!(store.update_stack_parent("archon/child", &landed).unwrap());
+    assert_eq!(
+        store.stack_parents(&child.id).unwrap(),
+        vec![landed.clone()]
+    );
+
+    let fresh = StackParent {
+        parent_sha: "c".repeat(40),
+        merged: false,
+        landed: None,
+        parent_run: Some(PipelineRunId::new()),
+        ..merged.clone()
+    };
+    let fork = StackFork {
+        branch: "archon/child-fresh".into(),
+        review: None,
+    };
+    store
+        .record_stack_fork(&child.id, &fork, std::slice::from_ref(&fresh))
+        .unwrap();
+    landed.landed = Some("d".repeat(40));
+    assert!(!store.update_stack_parent("archon/child", &landed).unwrap());
+    assert_eq!(store.stack_parents(&child.id).unwrap(), vec![fresh]);
 }

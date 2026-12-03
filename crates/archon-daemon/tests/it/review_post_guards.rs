@@ -28,7 +28,7 @@ use archon_core::protocol::{Reply, Request, StageQuery};
 use archon_core::pull_request::OntoTarget;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{RunState, StageOutcome, StageRun};
-use common::delivery::{FakeGh, origin_of, reviewed_by};
+use common::delivery::{FakeGh, origin_of, pushed, reviewed_by};
 use common::{Harness, REVIEW_MODEL, git};
 use serde_json::{Value, json};
 
@@ -291,6 +291,40 @@ async fn a_stack_ships_nothing_once_a_retry_lost_the_pass_it_stands_on() {
     settle_stacked(&h, &stacked, own_commit).await;
 
     refused_on_the_lost_pass(&h, &gh, &stacked, &review).await;
+}
+
+#[tokio::test]
+async fn a_recorded_fork_cannot_push_after_its_pass_is_withdrawn_during_delivery() {
+    let (h, gh, head, review, _) = refused_post().await;
+    let stacked = stacked_on(&h, &review, &head).await;
+    let branch = h.run(&stacked.id).await.branch;
+    let store = h.ctx.store.lock().await;
+    let fork = store
+        .branch_stack_fork(&stacked.id, &branch)
+        .unwrap()
+        .unwrap();
+    let carried = fork
+        .review
+        .expect("the branch records the review it carries");
+    assert_eq!(carried.item, review.id);
+    assert_eq!(carried.pr.head_sha, head);
+    drop(store);
+    let earlier = latest_stages(&h, &review).await.remove(0);
+
+    gh.hold("--json url,baseRefName,baseRefOid");
+    let withdraw = async {
+        gh.held().await;
+        succeed_with_no_review(&h, &review, &earlier).await;
+        gh.release();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(settle_stacked(&h, &stacked, own_commit), withdraw)
+    })
+    .await
+    .expect("delivery and pass withdrawal can acquire the store");
+
+    refused_on_the_lost_pass(&h, &gh, &stacked, &review).await;
+    assert_eq!(pushed(&origin_of(&h), &branch), None, "no branch pushed");
 }
 
 #[tokio::test]

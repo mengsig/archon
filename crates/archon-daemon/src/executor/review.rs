@@ -457,7 +457,7 @@ async fn kept_pass(
 
 /// Why the pass `kept` no longer covers what its comment says passed: `run`'s
 /// branch left its head, or the pull request no longer starts where its
-/// reviewers read from, so its diff carries commits none of them read.
+/// reviewers read from. Names the recovery that can review it again.
 async fn kept_pass_moved(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -481,9 +481,13 @@ async fn kept_pass_moved(
     );
     let fork = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved.fork,
+        // A retry keeps the frozen head and base branch, so none finds a start either.
         Err(why) => {
             return Ok(Some(format!(
-                "{why}, so the pass kept for `{}` no longer covers it. {again}",
+                "{why}, so the pass kept for `{}` no longer covers it. Post nothing and call \
+                 `fail_task` saying so. While that holds no retry of this item, fresh or not, \
+                 can review the pull request, as a retry keeps the head and base branch the \
+                 item was queued with: queue a new `review` item onto the pull request",
                 kept.head
             )));
         }

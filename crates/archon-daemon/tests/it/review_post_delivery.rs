@@ -7,7 +7,7 @@
 //! leads the item's own summary.
 
 use crate::common;
-use crate::review_only::{fork_pull_request, retry_with, review_item, rewrite_base};
+use crate::review_only::{fork_pull_request, retry_with, review_item, rewrite_base, shown_pr};
 use crate::review_post::{
     REASON, comment, kept, latest_stages, record, refused_post, reviewed_head, settle, submit,
     try_submit,
@@ -17,6 +17,7 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::autonomy::ReviewLevel;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{StageOutcome, StageRun, review_tally_key};
+use common::delivery::origin_of;
 use common::{Harness, REVIEW_MODEL, git};
 use serde_json::{Value, json};
 
@@ -254,11 +255,42 @@ async fn a_delivery_is_refused_once_the_base_no_longer_holds_the_reviewed_fork()
     let refused = refused
         .expect_err("the pull request carries commits no reviewer read")
         .to_string();
+    assert!(refused.contains("shares no history"), "{refused}");
     assert!(refused.contains("no longer covers"), "{refused}");
-    assert!(
-        refused.contains("Post nothing") && refused.contains("--fresh"),
-        "{refused}"
-    );
+    asks_for_a_new_review_item(&refused);
+}
+
+/// `refused` tells the lead to post nothing and names a new `review` item,
+/// not a retry that would read the same frozen base, as the way to review.
+fn asks_for_a_new_review_item(refused: &str) {
+    assert!(refused.contains("Post nothing"), "{refused}");
+    assert!(refused.contains("queue a new `review` item"), "{refused}");
+    assert!(!refused.contains("--fresh"), "{refused}");
+}
+
+/// A pull request retargeted to another base branch: a retry, fresh or not,
+/// still reads it against the branch the item froze, so none is advised.
+#[tokio::test]
+async fn a_delivery_to_a_retargeted_pull_request_asks_for_a_new_review_item() {
+    let (h, gh, head, item, reviewer) = refused_post().await;
+    retried(&h, &item).await;
+    let base = git(&origin_of(&h), &["rev-parse", "main"]);
+    let mut retargeted = shown_pr(&head, &base);
+    retargeted["baseRefName"] = json!("staged");
+    gh.headed(200, &retargeted);
+
+    let lead = h.running().await.remove(0);
+    let prepared = record(&reviewer, json!({"state": "prepared"}));
+    let refused = try_submit(&h, &lead, prepared).await;
+
+    let refused = refused
+        .expect_err("the pass read the change against another base branch")
+        .to_string();
+    assert!(refused.contains("now targets `staged`"), "{refused}");
+    assert!(refused.contains("no longer covers"), "{refused}");
+    asks_for_a_new_review_item(&refused);
+    let kept = kept(&h, &item).await.expect("a refused delivery keeps it");
+    assert_eq!(kept["body"], comment(&head));
 }
 
 #[tokio::test]
@@ -284,6 +316,9 @@ async fn a_delivery_is_refused_once_the_change_starts_elsewhere_than_its_review_
         .expect_err("the diff is wider than what was read")
         .to_string();
     assert!(refused.contains("commits none of them read"), "{refused}");
+    // The base branch is the frozen one and holds a start: a fresh retry reviews from it.
+    let fresh = format!("`archon queue retry {} --fresh` reviews", item.id);
+    assert!(refused.contains(&fresh), "{refused}");
     assert_eq!(h.kv(&key).await.as_deref(), Some(raw.as_str()), "unchanged");
 }
 

@@ -157,6 +157,14 @@ terminal while you wait.
 - **"another update, to …, is running"** `archon update --version` found an
   update to another release running. Follow it with `archon status`, then
   run your update again.
+- **"the updater this command followed (job …) stopped before it reported
+  how the job ended"** The updater was killed before it could report. Check
+  `archon status`; if the job is unfinished, resume it with `archon update
+  --yes`.
+- **"… is not the private receipt a command made for this updater"** The
+  file the command made for its updater's report was replaced, so the
+  updater left it unwritten. The command then says its updater stopped
+  before recording a result; `archon status` shows how the job ended.
 - **"the running updater did not record its job within 30s"** The update
   running was started by an older release's `archon`, which does not
   publish its job for another command to follow. Follow it with `archon

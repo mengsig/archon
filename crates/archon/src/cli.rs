@@ -374,6 +374,12 @@ pub struct WorkerArgs {
     /// job, as it ended, to the command that started it.
     #[arg(long, value_name = "PATH")]
     pub receipt: std::path::PathBuf,
+    /// The device of that file: the updater writes no other in its place.
+    #[arg(long, value_name = "DEV")]
+    pub receipt_dev: u64,
+    /// The inode of that file: the updater writes no other in its place.
+    #[arg(long, value_name = "INO")]
+    pub receipt_ino: u64,
 }
 
 #[derive(Debug, clap::Subcommand)]

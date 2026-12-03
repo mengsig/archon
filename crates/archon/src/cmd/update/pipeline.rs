@@ -20,7 +20,7 @@ use anyhow::Context as _;
 use archon_client::Principal;
 use archon_core::config::{AetherMode, Config};
 use archon_core::update_progress::{self, Phase, Snapshot};
-use tempfile::TempPath;
+use tempfile::NamedTempFile;
 use tokio::process::Child;
 use tokio::sync::watch;
 
@@ -106,7 +106,7 @@ fn attached(
 /// in, and where its output and the shared record stood when it started.
 struct Run {
     child: Child,
-    receipt: TempPath,
+    receipt: NamedTempFile,
     log: File,
     from: u64,
     before: Option<(String, usize)>,
@@ -117,8 +117,8 @@ impl Run {
         let (log, from) = updater_log(data)?;
         let before =
             update_progress::read(data)?.map(|snapshot| (snapshot.id, snapshot.lines.len()));
-        let receipt = receipt::create(data)?;
-        let child = spawn(args, worker, data, &log, &receipt)?;
+        let (receipt, made) = receipt::create(data)?;
+        let child = spawn(args, worker, data, &log, receipt.path(), made)?;
         Ok(Self {
             child,
             receipt,
@@ -210,6 +210,7 @@ fn spawn(
     data: &Path,
     log: &File,
     receipt: &Path,
+    made: receipt::FileId,
 ) -> anyhow::Result<Child> {
     assert!(
         worker.is_absolute() && data.is_absolute(),
@@ -226,6 +227,8 @@ fn spawn(
         .args(["_update-worker", "--yes", "--wait", &args.wait.to_string()])
         .arg("--receipt")
         .arg(receipt)
+        .args(["--receipt-dev", &made.dev.to_string()])
+        .args(["--receipt-ino", &made.ino.to_string()])
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log.try_clone()?)
@@ -357,7 +360,13 @@ pub(super) async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
     let WorkerArgs {
         update: args,
         receipt,
+        receipt_dev,
+        receipt_ino,
     } = args;
+    let made = receipt::FileId {
+        dev: receipt_dev,
+        ino: receipt_ino,
+    };
     anyhow::ensure!(args.yes, "the updater requires a confirmed update");
     authorize()?;
     let session = rustix::process::setsid().context("starting the updater's own session")?;
@@ -401,7 +410,7 @@ pub(super) async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
         state.progress.error = Some(format!("{error:#}. {running}"));
         state.note(state.progress.describe());
     }
-    report_end(&state, &data, &receipt, &mut published)?;
+    report_end(&state, &data, &receipt, made, &mut published)?;
     Ok(code)
 }
 
@@ -411,6 +420,7 @@ fn report_end(
     job: &State,
     data: &Path,
     receipt: &Path,
+    made: receipt::FileId,
     published: &mut update_progress::Publication,
 ) -> anyhow::Result<()> {
     let failed = job.progress.error.is_some();
@@ -422,7 +432,7 @@ fn report_end(
     if failed {
         errors.extend(job.save(data).context("recording the update failure").err());
     }
-    errors.extend(receipt::write(data, receipt, job).err());
+    errors.extend(receipt::write(data, receipt, made, job).err());
     let finished = serde_json::to_vec(job)
         .context("serializing the job's end")
         .and_then(|outcome| published.finish(&outcome).map_err(anyhow::Error::from))
@@ -672,7 +682,7 @@ mod tests {
         let args = UpdateArgs::everything();
         let mut job = State::open(data.path(), archon, &args, true, "1.6.7").unwrap();
         job.save(data.path()).unwrap();
-        let receipt = receipt::create(data.path()).unwrap();
+        let (receipt, made) = receipt::create(data.path()).unwrap();
         let mut published = update_progress::publish_job(data.path(), &job.progress.id).unwrap();
         let mut follower = update_progress::published_job(data.path())
             .unwrap()
@@ -682,8 +692,8 @@ mod tests {
         std::fs::remove_file(&record).unwrap();
         std::fs::create_dir_all(record.join("occupied")).unwrap();
 
-        let failed = report_end(&job, data.path(), &receipt, &mut published).unwrap_err();
-        let failed = format!("{failed:#}");
+        let failed = report_end(&job, data.path(), receipt.path(), made, &mut published);
+        let failed = format!("{:#}", failed.unwrap_err());
         assert!(
             failed.contains("recording the update failure")
                 && failed.contains("the download failed"),
@@ -708,12 +718,12 @@ mod tests {
         let unwritable = PathBuf::from(std::ffi::OsString::from_vec(b"/\xff/archon".to_vec()));
         let args = UpdateArgs::everything();
         let mut job = State::open(data.path(), unwritable, &args, true, "1.6.7").unwrap();
-        let receipt = receipt::create(data.path()).unwrap();
+        let (receipt, made) = receipt::create(data.path()).unwrap();
         let mut published = update_progress::publish_job(data.path(), &job.progress.id).unwrap();
         job.progress.error = Some("the download failed".into());
 
-        let failed = report_end(&job, data.path(), &receipt, &mut published).unwrap_err();
-        let failed = format!("{failed:#}");
+        let failed = report_end(&job, data.path(), receipt.path(), made, &mut published);
+        let failed = format!("{:#}", failed.unwrap_err());
         for cause in [
             "recording the update failure",
             "reporting the job's end to its followers",

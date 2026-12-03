@@ -125,7 +125,9 @@
     release's updater publishes no job, so after 30 seconds the command says
     to follow that update with `archon status`. The updater leaves the job,
     as it ended, in the file it published, so a command that resumes after a
-    later update replaced the record still reports the job it followed. A
+    later update replaced the record still reports the job it followed. When
+    the updater it followed was killed before it reported, the command says
+    so and names the resume, even when a later update finished that job. A
     `--version` command waits for an unpinned update to choose its release
     before it compares them, and a job recorded with an error never counts
     as done.
@@ -138,9 +140,11 @@
     receipt of the command's own, so a command that resumes after another
     update replaced the record still reports its own job, also with
     `--json`, and no longer fails because the record moved on. The updater
-    writes the receipt only while it is the command's own private file,
-    never through a link put in its place. When it cannot record its
-    failure, it still reports it, with both causes.
+    writes the receipt only while it is the very file the command made,
+    known by its inode, never through a link or into another file or a FIFO
+    put in its place; the command reads it from the file it holds open.
+    When the updater cannot record its failure, it still reports it, with
+    both causes.
   - Before each step after the release is installed, the updater checks
     again, under the install lock, that the installed archon is the release
     the update installed; before a step stops or starts a daemon, also that

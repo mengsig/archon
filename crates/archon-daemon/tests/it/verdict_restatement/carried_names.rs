@@ -30,17 +30,18 @@ const SUMMARY: &str = "Shipped the reviewed head.";
 /// What Archon logs each time the carried reads it judged make a review.
 const STANDS: &str = "earlier leads' reviews stand for an unchanged head";
 
-/// A log writer that moves `workspace` back to the commit `to` once, when [`STANDS`] is logged.
+/// A log writer that moves `workspace` back to the commit `to` when [`STANDS`] is logged
+/// while `armed`: once, as the move disarms it.
 struct MoveBack {
     workspace: PathBuf,
     to: String,
-    moved: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
 }
 
 impl std::io::Write for MoveBack {
     fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
         let stands = String::from_utf8_lossy(line).contains(STANDS);
-        if stands && !self.moved.swap(true, Ordering::SeqCst) {
+        if stands && self.armed.swap(false, Ordering::SeqCst) {
             git(&self.workspace, &["reset", "--quiet", "--hard", &self.to]);
         }
         Ok(line.len())
@@ -51,21 +52,24 @@ impl std::io::Write for MoveBack {
     }
 }
 
-/// While the guard lives, the first judgement of the carried reads on this thread moves
-/// `workspace` back to `to`: for a record naming some of them, before its names are judged.
-fn moving_back_once_judged(workspace: &Path, to: &str) -> tracing::subscriber::DefaultGuard {
-    let moved = Arc::new(AtomicBool::new(false));
-    let (workspace, to) = (workspace.to_owned(), to.to_owned());
+/// Hears this thread's logs while the guard lives. Once the flag is set, the next judgement
+/// of the carried reads moves `workspace` back to `to`, before a record's names are judged.
+fn moving_back_once_armed(
+    workspace: &Path,
+    to: &str,
+) -> (tracing::subscriber::DefaultGuard, Arc<AtomicBool>) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let (workspace, to, flag) = (workspace.to_owned(), to.to_owned(), Arc::clone(&armed));
     let writer = move || MoveBack {
         workspace: workspace.clone(),
         to: to.clone(),
-        moved: Arc::clone(&moved),
+        armed: Arc::clone(&flag),
     };
     let logged = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
         .with_writer(writer);
-    tracing::subscriber::set_default(logged.finish())
+    (tracing::subscriber::set_default(logged.finish()), armed)
 }
 
 /// The review a refusal tells the lead to record, and the reviewers it names.
@@ -313,14 +317,17 @@ async fn names_are_judged_at_the_head_the_history_was_judged_at_though_the_workt
     let judged = git(&workspace, &["rev-parse", "HEAD"]);
     assert_ne!(judged, first, "the history is judged past the fail");
 
-    // Judged once first: tracing fixes whether a log is heard when a thread first meets it,
-    // and only a subscriber set after that is asked again.
+    let (heard, armed) = moving_back_once_armed(&workspace, &first);
+    // Tracing fixes whether a log is heard when any thread first meets it. Judged once, the
+    // log is met, and the rebuild then asks this thread's listener about it.
     let unmoved = refusal(precheck(&h, &cold, short.clone()).await);
     let at = format!("do not identify the verified review at {judged}");
     assert!(unmoved.contains(&at), "the names make no review: {unmoved}");
-    let moving = moving_back_once_judged(&workspace, &first);
+    assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), judged, "unarmed");
+    tracing::callsite::rebuild_interest_cache();
+    armed.store(true, Ordering::SeqCst);
     let told = refusal(precheck(&h, &cold, short).await);
-    drop(moving);
+    drop(heard);
     let now = git(&workspace, &["rev-parse", "HEAD"]);
     assert_eq!(now, first, "the worktree moved once judged: {told}");
     assert!(told.contains(&at), "the names are judged there too: {told}");

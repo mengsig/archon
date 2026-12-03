@@ -118,16 +118,19 @@
   more than 12, or leaves out the reviewer that passed the final head is
   refused, and the refusal gives the review to record. A cold repair lead that
   claims no review is told which carried reviewers to record when up to 12 of
-  them make the pass, where it was always asked for a new review. A fail the
+  them make the pass; before, it was asked for a new review. A fail the
   record leaves out still stands, and the names are judged at the head the
   carried reads were, whatever the worktree holds by then. The review a
   refusal gives names at most 12 reviewers and is judged as a record naming
   them is, beside the reads it leaves out. Read by more than 12, the review
   is cut on the reads as the branch places them: the reviewers that count
   least are left out one at a time, each only while the rest still make the
-  pass, so a fail is never named without the read that answers it and a pass
-  of the final head keeps the shortest line of reads it starts from; a read
-  from where the change starts counts there as the whole-change read it is.
+  pass, so the read that answers a fail is kept wherever the fail would stand
+  without it, and a pass of the final head keeps the shortest line of reads it
+  starts from; a read from where the change starts counts there as the
+  whole-change read it is. A read of a commit since rewritten away is never
+  named to keep the others counting: after a rewrite the names make the pass
+  alone.
   When no such cut is found, the refusal asks for the new whole-change reviews
   of the head that make the pass: one, or as many as the level owes when a
   rewritten read keeps the carried ones from counting.

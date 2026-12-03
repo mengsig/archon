@@ -128,7 +128,10 @@ impl Found {
         while let Some(at) = next.pop_front() {
             let (agent, read) = passes[at];
             if self.reads_whole(agent) {
-                return chain_from_head(&passes, &toward_head, at);
+                let chain = chain_from_head(&passes, &toward_head, at);
+                let from_head = heads.iter().any(|head| passes[*head].0 == chain[0]);
+                assert!(from_head, "a chain starts at a pass of the head");
+                return chain;
             }
             let Some(base) = read.base.as_deref() else {
                 continue;
@@ -619,8 +622,7 @@ async fn carried_offer(
 }
 
 /// The carried readers a record's limit keeps of the review `whole`, read by more than it
-/// names: those `whole` ranks last are left out while the rest still make the review at its
-/// head, judged on the placed reads as a record naming them is. `None` when no cut is found.
+/// names: `coverage::cut_to` on the reads placed at its head. `None` when no cut is found.
 async fn carried_cut(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -2921,9 +2923,8 @@ mod tests {
         assert_eq!(ordered[3..], rest, "then the head's other readers");
     }
 
-    /// Two passes read the head: one after a line of deltas, each from the commit before,
-    /// and one from the first head, which a whole-change read passed. The chain a cut keeps
-    /// first is the short one, though the long one's reader sorts first.
+    /// Two passes read the head: one after a line of deltas, one from the first head, which
+    /// a whole-change read passed. A cut keeps the short chain, though the long sorts first.
     #[test]
     fn a_cut_review_follows_the_shortest_chain_from_a_pass_of_the_head() {
         let name = |n: usize| format!("agt_{n:02}");

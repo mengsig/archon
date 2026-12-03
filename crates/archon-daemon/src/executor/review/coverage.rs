@@ -578,9 +578,8 @@ pub(super) fn one_read_settles(
     Ok(counted(history, &with_final, head, owed)?.is_ok())
 }
 
-/// The readers a record of at most `limit` names keeps of `placed`, every one named: those
-/// `ranked` leaves out, then those it ranks last, are left out one at a time, each only
-/// while the rest still make the review at `head`. `None` when more than `limit` are needed.
+/// The readers a record of at most `limit` names keeps of `placed`, or `None`: those `ranked`
+/// leaves out, then its last, are left out one at a time while the rest make the review.
 pub(super) fn cut_to(
     history: &mut impl Ancestry,
     placed: &[Placed],
@@ -591,7 +590,15 @@ pub(super) fn cut_to(
     assert!(limit >= 1, "a record names a reviewer");
     let all_named = placed.iter().all(|read| read.named && !read.carried);
     assert!(all_named, "every reader is named before the cut");
+    if counted(history, placed, head, owed)?.is_err() {
+        return Ok(None);
+    }
+    // A read of a rewritten history is unranked: it goes first and is never named to keep
+    // the rest beside, so after a rewrite the names make the review alone.
     let rank = |at: &usize| ranked.iter().position(|agent| *agent == placed[*at].agent);
+    let mut rewritten = (0..placed.len()).filter(|at| placed[*at].superseded);
+    let unranked = rewritten.all(|at| rank(&at).is_none());
+    assert!(unranked, "a read of a rewritten history counts for nothing");
     let mut least_first: Vec<usize> = (0..placed.len()).collect();
     least_first.sort_by_key(|at| std::cmp::Reverse(rank(at).unwrap_or(usize::MAX)));
     let mut kept = vec![true; placed.len()];
@@ -2400,9 +2407,8 @@ mod tests {
         );
     }
 
-    /// A pass of the head that stands on a line of deltas needs every one of them named once
-    /// a read is of a rewritten history, so a record too short for the line names no review.
-    /// With no such read, the readers left out stand beside as carried reads.
+    /// A pass of the head on a line of deltas needs each of them named once a read of a
+    /// rewritten history is left out; with no such read, those left out stand beside.
     #[test]
     fn a_cut_names_no_review_when_the_head_s_pass_stands_on_more_than_a_record_holds() {
         let placed = [
@@ -2417,7 +2423,10 @@ mod tests {
         );
         let ranked = agents(&["agt_c", "agt_b", "agt_a"]);
         let rewritten = cut_to(&mut Line, &placed, ("c3", 1), &ranked, 2).unwrap();
-        assert_eq!(rewritten, None, "the line of three is needed whole");
+        assert_eq!(
+            rewritten, None,
+            "the rewritten read is not named to keep the line beside"
+        );
         let three = cut_to(&mut Line, &placed, ("c3", 1), &ranked, 3).unwrap();
         assert_eq!(three, Some(ranked.clone()), "the amended-away read goes");
 
@@ -2429,6 +2438,19 @@ mod tests {
             Some(agents(&["agt_c"])),
             "the head's pass is kept last"
         );
+    }
+
+    /// Reads that do not make the review together have no cut: within a record's limit or
+    /// not, a fail none of them answers stands.
+    #[test]
+    fn a_cut_is_made_only_of_reads_that_make_the_review_together() {
+        let fail = claiming(read("agt_f", false, "c1", None), &[("race", None)], &[]);
+        let placed = [read("agt_h", true, "c2", None), fail];
+        let open = held(&placed, "c2", 1).unwrap_err();
+        assert!(open.contains("agt_f:1"), "{open}");
+        let ranked = agents(&["agt_h", "agt_f"]);
+        let cut = cut_to(&mut Line, &placed, ("c2", 1), &ranked, 2).unwrap();
+        assert_eq!(cut, None, "no names make a review the reads do not");
     }
 
     /// A review judged in two steps reads one head. Three pass the first commit whole, a

@@ -509,6 +509,18 @@ fn wait_until(condition: impl Fn() -> bool, problem: &str) {
     }
 }
 
+/// Wait until the command writing its errors to `log` follows the running update.
+fn wait_until_attached(log: &Path) {
+    wait_until(
+        || {
+            std::fs::read_to_string(log)
+                .unwrap()
+                .contains("following its progress")
+        },
+        "the second command did not attach",
+    );
+}
+
 fn blocking_aether(installed: &Installed) {
     let script = aether_script(16, 17)
         .replace("aether 0.9.0", "aether 1.5.1")
@@ -564,14 +576,7 @@ fn ctrl_c_detaches_the_waiter_and_a_second_update_follows_the_same_job() {
     assert_status_during_update(&installed);
     let log_path = installed.path("attached.log");
     let second = update(true, std::fs::File::create(&log_path).unwrap().into());
-    wait_until(
-        || {
-            std::fs::read_to_string(&log_path)
-                .unwrap()
-                .contains("following its progress")
-        },
-        "the second command did not attach",
-    );
+    wait_until_attached(&log_path);
     std::fs::write(installed.path("data/release-aether"), "").unwrap();
     let out = exit_within(second, Duration::from_secs(8));
     assert!(out.status.success(), "{out:?}");
@@ -630,14 +635,7 @@ fn a_caller_pinning_another_release_never_attaches_to_the_running_update() {
         &format!("v{CURRENT}"),
         std::fs::File::create(&log_path).unwrap().into(),
     );
-    wait_until(
-        || {
-            std::fs::read_to_string(&log_path)
-                .unwrap()
-                .contains("following its progress")
-        },
-        "the caller pinning the running release did not attach",
-    );
+    wait_until_attached(&log_path);
     std::fs::write(installed.path("data/release-aether"), "").unwrap();
     for update in [first, same] {
         let out = exit_within(update, Duration::from_secs(20));

@@ -43,6 +43,8 @@ pub struct Activity {
     /// When each lead's tree was last read for a deadline it nears, apart
     /// from `looked` so that read never takes the watchdog's.
     deadline_looked: std::sync::Mutex<BTreeMap<AetherAgentId, Timestamp>>,
+    /// When each guarded stage last checked a pending child deadline cap.
+    cap_looked: std::sync::Mutex<BTreeMap<AetherAgentId, Timestamp>>,
     /// When each lead's tree was last read by the hang guard, apart again.
     hang_looked: std::sync::Mutex<BTreeMap<AetherAgentId, Timestamp>>,
 }
@@ -114,8 +116,7 @@ impl Activity {
         }
     }
 
-    /// Forget what was heard or read before `cutoff`: an entry that old
-    /// cannot keep any tree from stalling.
+    /// Forget old progress while retaining reads that still throttle a check.
     fn prune(&self, cutoff: Timestamp, leads: &BTreeSet<&AetherAgentId>) {
         let mut agents = self.agents.lock().expect("activity lock");
         agents.retain(|agent, at| *at >= cutoff || leads.contains(agent));
@@ -123,14 +124,18 @@ impl Activity {
         kinds.retain(|agent, _| agents.contains_key(agent));
         drop(kinds);
         drop(agents);
-        let mut looked = self.looked.lock().expect("activity lock");
-        looked.retain(|_, at| *at >= cutoff);
-        drop(looked);
-        let mut deadline_looked = self.deadline_looked.lock().expect("activity lock");
-        deadline_looked.retain(|_, at| *at >= cutoff);
-        drop(deadline_looked);
-        let mut hang_looked = self.hang_looked.lock().expect("activity lock");
-        hang_looked.retain(|_, at| *at >= cutoff);
+        let read_cutoff = cutoff - PULSE_EVERY;
+        for reads in [
+            &self.looked,
+            &self.deadline_looked,
+            &self.cap_looked,
+            &self.hang_looked,
+        ] {
+            reads
+                .lock()
+                .expect("activity lock")
+                .retain(|_, at| *at >= read_cutoff);
+        }
     }
 
     /// The newest event of `lead` and the agents `beneath` it. The first
@@ -160,6 +165,11 @@ impl Activity {
     /// [`Self::may_read`] for the read of a deadline `lead`'s stage nears.
     pub(super) fn may_read_deadline(&self, lead: &AetherAgentId, now: Timestamp) -> bool {
         may_look(&self.deadline_looked, lead, now)
+    }
+
+    /// A pending child cap has its own read so it cannot delay a held extension.
+    pub(super) fn may_read_cap(&self, lead: &AetherAgentId, now: Timestamp) -> bool {
+        may_look(&self.cap_looked, lead, now)
     }
 
     /// [`Self::may_read`] for the hang guard's read of `lead`'s tree.
@@ -1260,5 +1270,18 @@ mod tests {
             book.may_read(&lead, at(31)),
             "an event makes the read stale"
         );
+    }
+
+    #[test]
+    fn a_child_cap_has_its_own_read_even_when_the_watchdog_is_off() {
+        let book = Activity::default();
+        let lead = AetherAgentId::parse("agt_01M5PSP3TDHS01R20WX39T6P5W").unwrap();
+        let before = at(30);
+        let same_minute = before + chrono::Duration::seconds(30);
+        assert!(book.may_read_cap(&lead, before));
+        assert!(book.may_read_deadline(&lead, before));
+        book.prune(same_minute, &BTreeSet::new());
+        assert!(!book.may_read_cap(&lead, same_minute));
+        assert!(book.may_read_cap(&lead, at(31)));
     }
 }

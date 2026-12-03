@@ -1,6 +1,6 @@
 //! The tool call an agent's current turn left open, read from its newest
-//! events. The stage watchdog reads call state from Aether when a tree has
-//! gone quiet.
+//! events. When a tree goes quiet, the stall watchdog checks the lead's
+//! call, and the hang guard checks calls across the live tree.
 
 use std::collections::BTreeSet;
 

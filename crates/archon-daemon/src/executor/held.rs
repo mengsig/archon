@@ -202,9 +202,8 @@ fn park_lift(stored: Timestamp, now: Timestamp, legacy: bool) -> Option<Timestam
     (lapses || legacy).then(|| resume::parked_until(now).max(stored))
 }
 
-/// Lift deadlines an archond before the hang guard set, or parks nearing
-/// their end. Each is read at most once a
-/// minute; one unanswered is lifted next sweep.
+/// Lift legacy deadlines and expiring parks, and retry pending child caps.
+/// Each check is throttled to once a minute.
 pub(super) async fn lift(
     ctx: &DaemonContext,
     unbound: &[StageRun],
@@ -219,9 +218,6 @@ pub(super) async fn lift(
         let Some(lead) = stage.aether_agent.as_ref() else {
             continue;
         };
-        if !ctx.activity.may_read_deadline(lead, now) {
-            continue;
-        }
         match lift_one(ctx, stage, lead, now).await {
             Ok(()) => {}
             Err(error) if resume::unanswered(&error) => {
@@ -255,6 +251,14 @@ async fn lift_one(
     let cap = stored
         .item_deadline
         .filter(|_| !stored.hang_guarded || stored.deadline_cap_pending);
+    let readable = if stored.hang_guarded && cap.is_some() {
+        ctx.activity.may_read_cap(lead, now)
+    } else {
+        ctx.activity.may_read_deadline(lead, now)
+    };
+    if !readable {
+        return Ok(());
+    }
     let lift = until > now && stored.request.deadline != Some(until);
     if lift && !raise(ctx, lead, until).await? {
         return Ok(());

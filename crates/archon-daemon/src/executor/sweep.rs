@@ -61,7 +61,7 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
         stages
     };
     clear_settled_blockers(ctx).await?;
-    // Lifted first: a hold of a near deadline would take the same once-a-minute read.
+    // A legacy lift shares the deadline read and must run before a hold.
     held::lift(ctx, &stages.unbound, now).await?;
     follow.time_out = held::sweep(ctx, stages.expired, &stages.nearing, now).await?;
     forewarn::sweep(ctx, &stages.running, now).await?;

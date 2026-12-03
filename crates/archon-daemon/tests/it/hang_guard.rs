@@ -180,11 +180,12 @@ async fn only_assistant_transcript_entries_keep_a_quiet_tree_running() {
     for (role, text, working) in [
         ("assistant", "new output", true),
         ("assistant", "  ", false),
+        ("assistant", " \t\n ", false),
         ("user", "a message", false),
         ("system", "a message", false),
     ] {
         let h = Harness::new().await;
-        let (_, stage) = started(&h, "a child gets or generates a message").await;
+        let (item, stage) = started(&h, "a child gets or generates a message").await;
         let agent = lead(&stage);
         let child = h.backend.delegate(&agent, MODEL);
         heard(&h, &agent, "agent.turn_completed", 40);
@@ -203,6 +204,17 @@ async fn only_assistant_transcript_entries_keep_a_quiet_tree_running() {
         let still_running = h.running().await.iter().any(|run| run.id == stage.id);
         assert_eq!(still_running, working, "{role} {text:?}");
         assert_eq!(h.backend.cancelled().contains(&agent), !working, "{role}");
+        if !working {
+            let original = h
+                .stages(&item)
+                .await
+                .into_iter()
+                .find(|run| run.id == stage.id);
+            assert!(
+                original.is_some_and(|run| matches!(run.state, StageState::Failed { .. })),
+                "the original stage failed after {role} {text:?}"
+            );
+        }
     }
 }
 

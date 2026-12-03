@@ -523,7 +523,7 @@ at-least-once, so every handler is idempotent.
 | Subscription | Query | Handles |
 | --- | --- | --- |
 | `orchestrator` | `{agent: <orchestrator>, types:["agent.message","agent.turn_completed","custom","agent.started","question.asked","agent.failed","agent.cancelled","agent.completed","agent.restarted","agent.usage_updated","inbox.delivered","inbox.consumed","compaction.completed","compaction.native"]}` | Waking conversation reads (§12), questions, supervisor, adopting an Aether restart (§16), orchestrator spend, restating the directives after a compaction (§18.5). |
-| `fleet` | `{types:["agent.created","agent.started","task.completed","task.failed","task.cancelled","agent.failed","agent.cancelled","agent.completed","agent.turn_completed","agent.waiting","agent.message","agent.usage_updated","tool.requested","tool.started","tool.retried","tool.succeeded","tool.failed","tool.cancelled","tool.denied","tool.replayed","question.asked","inbox.delivered","inbox.consumed"]}` | Stage progress and completion, spend ledger, stage questions, model-policy watchdog, run-node inbox forwarding, authenticated relay provenance and unread-inbox health. A kept agent resumed for a fix answers with `agent.turn_completed` (§6.7); a lead whose `agent.waiting` is on its inbox alone may be parked with its task open (§6.7). A child's `agent.completed` also counts its lead's review (§8.2, review notes). An agent's end (`agent.completed`, `agent.failed`, `agent.cancelled`) also wakes the dispatcher, which stops what a settled stage agent delegated (§6.3). |
+| `fleet` | `{types:["agent.created","agent.started","task.completed","task.failed","task.cancelled","agent.failed","agent.cancelled","agent.completed","agent.turn_completed","agent.waiting","agent.message","agent.usage_updated","tool.requested","tool.started","tool.retried","tool.succeeded","tool.failed","tool.cancelled","tool.denied","tool.replayed","question.asked","inbox.delivered","inbox.consumed"]}` | Stage progress (§6.3), including tool events from descendants and nonblank assistant messages. Also handles stage completion, spend, questions, model policy, run-node inbox forwarding, authenticated relay provenance and unread-inbox health. A kept agent resumed for a fix answers with `agent.turn_completed` (§6.7); a lead whose `agent.waiting` is on its inbox alone may be parked with its task open (§6.7). A child's `agent.completed` also counts its lead's review (§8.2, review notes). An agent's end (`agent.completed`, `agent.failed`, `agent.cancelled`) also wakes the dispatcher, which stops what a settled stage agent delegated (§6.3). |
 
 When Aether records `turn_ended_after_tool_error` for the current orchestrator,
 Archon sends one keyed trigger with the failed tool and error. A second
@@ -1653,14 +1653,12 @@ in a new worktree off the base branch (§13).
   `stage_timeouts`, `[limits] max_stage_timeout_minutes`,
   `learned_stage_timeouts` and `refresh_stage_timeout_minutes` still parse
   but stop nothing, and `steer_item`'s `extend_minutes` is refused with why.
-  Each sweep stops a `running` stage none of whose agents (the lead or any
-  live agent beneath it) has shown progress for `limits.hang_minutes`
-  (default 30; 0 turns it off). Progress is any event archond's `fleet`
-  stream (§4.6) hears of those agents, delivered mail aside: an agent
-  created, a turn started or completed, a usage update (model output), a
-  question, a task or an agent changing state, or a tool call or result.
-  Lease renewals do not count. Archon rechecks the tree and its latest
-  progress before recording a stall and cancelling the lead.
+  Each sweep stops a `running` stage whose lead and descendants have shown
+  no progress for `limits.hang_minutes` (default 30; 0 turns it off). The
+  `fleet` stream (§4.6) records turn and tool events, usage, questions,
+  nonblank assistant messages, inbox consumption, and task and agent
+  state changes. Lease renewals do not count. Archon rechecks the tree and
+  its latest progress before recording a stall and cancelling the lead.
   A tool call still open, read from Aether
   for each agent of the tree, is progress up to its own
   limit (`hung_tool_minutes`, or `hung_check_minutes` for a known long
@@ -1683,7 +1681,9 @@ in a new worktree off the base branch (§13).
   without one to a seven-day Aether park. A lead stopped by an obsolete
   deadline wakes in place on its existing model and effort. Archon renews
   the park on resume and again when it has at most a day left, and stores
-  the resulting deadline for future sweeps.
+  the resulting deadline for future sweeps. Retrying a pending child
+  deadline cap leaves the lead eligible for a held extension on the same
+  sweep.
 - **Stage watchdog.** Each sweep checks every `running` stage's agent tree.
   A tree is stalled when Aether holds one of its agents `running`, none of
   its engines is alive, and the fleet stream heard no progress from the

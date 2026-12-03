@@ -8,6 +8,7 @@ use archon_aether::events::EventKind;
 use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::notify::NotificationKind;
+use archon_core::ports::TreePulse;
 use archon_core::queue::QueueState;
 use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_daemon::{dispatcher, executor, pump};
@@ -582,7 +583,7 @@ async fn a_nested_child_created_after_an_extension_gets_the_new_deadline() {
 }
 
 #[tokio::test]
-async fn a_refused_late_child_cap_remains_pending_after_its_creation_check() {
+async fn a_sweep_retries_a_refused_child_cap_and_extends_its_held_lead() {
     let h = Harness::new().await;
     let _aether = common::connect_aether_for_delegations(&h).await;
     let (stage, _, later) = extended(&h).await;
@@ -605,9 +606,27 @@ async fn a_refused_late_child_cap_remains_pending_after_its_creation_check() {
     let raw = h.kv(&key).await.expect("a stored spawn");
     let pending: serde_json::Value = serde_json::from_str(&raw).expect("spawn JSON");
     assert_eq!(pending["deadline_cap_pending"], true);
+
+    let soon = archon_core::now() + chrono::Duration::minutes(5);
+    common::set_deadline(&h, &stage, soon).await;
+    h.backend.set_pulse(
+        lead,
+        TreePulse {
+            held: true,
+            ..Default::default()
+        },
+    );
     sweep(&h).await;
+
     assert_eq!(deadlines_sent(&h, &child), [item]);
-    assert_eq!(common::stored_deadline(&h, &stage).await, Some(later));
+    let moved = common::stored_deadline(&h, &stage)
+        .await
+        .expect("a deadline");
+    assert!(
+        soon < moved && moved < item,
+        "{soon} -> {moved}, cap {item}"
+    );
+    assert_eq!(deadlines_sent(&h, lead), [moved]);
     let raw = h.kv(&key).await.expect("a stored spawn");
     let repaired: serde_json::Value = serde_json::from_str(&raw).expect("spawn JSON");
     assert!(repaired["deadline_cap_pending"].is_null());

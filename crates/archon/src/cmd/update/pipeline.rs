@@ -86,7 +86,8 @@ fn attached(
         .filter(|last| last.progress.id == job)
         .with_context(|| {
             format!(
-                "the update this command followed (job {job}) was replaced before it finished; check `archon status`"
+                "the updater this command followed (job {job}) stopped before it reported how the job \
+                 ended; check `archon status`, and resume with `archon update --yes` if it is unfinished"
             )
         })?;
     if json {
@@ -304,7 +305,7 @@ impl Observer {
             self.publish_of(data, &id)?;
             tokio::time::sleep(POLL).await;
         }
-        let last = attach::outcome(data, &mut published)?;
+        let last = attach::outcome(&mut published)?;
         if let Some(last) = &last {
             self.show(&last.progress, false);
         }

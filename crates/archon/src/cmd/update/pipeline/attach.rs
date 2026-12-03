@@ -165,15 +165,15 @@ pub(super) fn running(published: &Published) -> anyhow::Result<bool> {
         .with_context(|| format!("probing the updater of job {}", published.id()))
 }
 
-/// The followed job as its updater ended it; `None` when it ended without
-/// saying and the shared record names another job by now.
-pub(super) fn outcome(data: &Path, published: &mut Published) -> anyhow::Result<Option<State>> {
+/// The followed job as its updater ended it; `None` when that updater ended
+/// without saying, as when killed: a later resume of the job is not its end.
+pub(super) fn outcome(published: &mut Published) -> anyhow::Result<Option<State>> {
     let id = published.id().to_owned();
     let said = published
         .outcome()
         .with_context(|| format!("reading how job {id} ended"))?;
     let Some(said) = said else {
-        return Ok(State::load(data)?.filter(|last| last.progress.id == id));
+        return Ok(None);
     };
     let last: State =
         serde_json::from_str(&said).with_context(|| format!("reading how job {id} ended"))?;
@@ -339,7 +339,7 @@ mod tests {
         later.save(data.path()).unwrap();
         let next = update_progress::publish_job(data.path(), &later.progress.id).unwrap();
         until_ended(&followed);
-        let last = outcome(data.path(), &mut followed).unwrap().unwrap();
+        let last = outcome(&mut followed).unwrap().unwrap();
         assert_eq!(
             last.progress, first.progress,
             "its own job, not the later one"
@@ -347,10 +347,12 @@ mod tests {
 
         let (mut silent, _) = published(data.path()).unwrap().unwrap();
         drop(next);
-        another(data.path()).save(data.path()).unwrap();
+        let mut resumed = State::load(data.path()).unwrap().unwrap();
+        resumed.progress.phase = Phase::Done;
+        resumed.save(data.path()).unwrap();
         assert!(
-            outcome(data.path(), &mut silent).unwrap().is_none(),
-            "a killed updater's job, replaced since, has no end to read"
+            outcome(&mut silent).unwrap().is_none(),
+            "a killed updater has no end to read, though a resume of its job finished"
         );
     }
 

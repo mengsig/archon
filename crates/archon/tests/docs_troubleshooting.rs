@@ -251,6 +251,10 @@ const BLOCKERS: &[(&str, &str)] = &[
         "crates/archon-daemon/src/design/reports.rs",
         "Open it to show the agent what to change",
     ),
+    (
+        "crates/archon-daemon/src/executor/review_post.rs",
+        "Review passed, post refused",
+    ),
 ];
 
 /// Daemon files that name the kind without carrying a blocker text of their own.

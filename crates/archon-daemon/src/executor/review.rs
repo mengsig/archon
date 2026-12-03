@@ -425,6 +425,9 @@ async fn reviewers(
         Ok(beneath) => beneath,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    if let Some(kept) = kept_pass(ctx, (run, stage), (lead, &beneath), selection).await? {
+        return Ok(kept);
+    }
     let carried = carried_reads(ctx, run, stage, lead).await?;
     if carried.reads.is_empty()
         && let Some(refusal) = unrun_review(ctx, run, stage, &beneath, owed).await?
@@ -656,8 +659,8 @@ async fn carried_cut(
     assert!(is_commit_id(&whole.head), "the review is held to a commit");
     let resolved = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved,
-        Err(why) => {
-            tracing::warn!(head = %whole.head, %why, "no cut of the carried review without its base");
+        Err(none) => {
+            tracing::warn!(head = %whole.head, why = %none.why, "no cut of the carried review without its base");
             return Ok(None);
         }
     };
@@ -798,6 +801,227 @@ fn named_uncarried(named: &[String], carried: &Carried, owed: u32) -> Option<Ref
         );
         Refusal::new(why, Remedy::Rewrite)
     })
+}
+
+/// The pass Archon keeps for a `review` item's owed post, for a lead of a later
+/// run that reviewed nothing itself: credited from the verified record its
+/// source stage left in the store, never from Aether. `None` when no kept pass
+/// applies, so the run is judged by its own reviewers alone.
+async fn kept_pass(
+    ctx: &DaemonContext,
+    (run, stage): (&PipelineRun, &StageRun),
+    (lead, beneath): (&AetherAgentId, &[Descendant]),
+    selection: Selection<'_>,
+) -> Result<Option<Finding>, ArchonError> {
+    assert_eq!(stage.run, run.id, "the stage is of the run");
+    let deliverable =
+        super::review_post::deliverable(&*ctx.store.lock().await, run, &stage.stage_id)?;
+    let Some((kept, reviewers)) = deliverable else {
+        return Ok(None);
+    };
+    let reviewing = confirm::reviewers(lead, beneath).next().is_some()
+        || lead_tallied_fail(ctx, run, stage, beneath).await?;
+    if reviewing || replaced_lead_reviewed(ctx, run, stage).await? {
+        return Ok(None);
+    }
+    let kept_set = super::review_post::reviewer_set(kept.reviewers.clone());
+    if let Selection::Named(named) = selection
+        && super::review_post::reviewer_set(named.to_vec()) != kept_set
+    {
+        let review = serde_json::json!({"verdict": "pass", "reviewers": kept_set});
+        let why = format!(
+            "this run delivers the pass Archon keeps for `{}`: set `structured.review` to `{review}`",
+            kept.head
+        );
+        return Ok(Some(Err(Refusal::new(why, Remedy::Rewrite))));
+    }
+    if let Some(why) = kept_pass_moved(ctx, run, &kept).await? {
+        return Ok(Some(Err(Refusal::work(why))));
+    }
+    assert!(!reviewers.is_empty(), "a kept pass names its reviewers");
+    Ok(Some(Ok(Found {
+        reviewers,
+        head: kept.head,
+        fork: kept.fork,
+        implicit: Vec::new(),
+        reads: Vec::new(),
+        corrections: Vec::new(),
+        inferred: InferredResolutions::default(),
+    })))
+}
+
+/// Why the pass `kept` no longer covers what its comment says passed: `run`'s
+/// branch left its head, or the pull request no longer starts where its
+/// reviewers read from. Names the recovery that can review it again.
+async fn kept_pass_moved(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    kept: &super::review_post::KeptPost,
+) -> Result<Option<String>, ArchonError> {
+    assert!(is_commit_id(&kept.head), "kept for a full commit id");
+    let workspace = run.workspace.clone();
+    let branch = tokio::task::spawn_blocking(move || worktree::commit_id(&workspace, "HEAD"))
+        .await
+        .map_err(|e| ArchonError::io("branch head task", std::io::Error::other(e)))??;
+    if !branch.is_some_and(|branch| branch.eq_ignore_ascii_case(&kept.head)) {
+        return Ok(Some(format!(
+            "the branch moved off `{}`, the head the kept pass read",
+            kept.head
+        )));
+    }
+    let again = format!(
+        "Post nothing and call `fail_task` saying so; `archon queue retry {} --fresh` reviews \
+         the pull request again",
+        run.item
+    );
+    let fork = match resolved_base(ctx, run).await? {
+        Ok(resolved) => resolved.fork,
+        Err(none) => return Ok(Some(startless_pass(kept, &none))),
+    };
+    let (Some(read_from), Some(fork)) = (kept.fork.as_deref(), fork) else {
+        return Ok(Some(format!(
+            "Archon cannot tell where the change the pass kept for `{}` read starts, so it \
+             cannot stand for the pull request. {again}",
+            kept.head
+        )));
+    };
+    assert!(is_commit_id(&fork), "a trusted fork is a full commit id");
+    if fork.eq_ignore_ascii_case(read_from) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "the pull request's change now starts at `{fork}` on its base, not at `{read_from}`, \
+         where the reviewers of the pass kept for `{}` read from: it carries commits none of \
+         them read. {again}",
+        kept.head
+    )))
+}
+
+/// Why the pass `kept` cannot be delivered while its pull request has no start
+/// to review from, and what recovers it: a new `review` item after a retarget,
+/// else nothing until GitHub shows a base the head shares history with.
+fn startless_pass(kept: &super::review_post::KeptPost, none: &NoStart) -> String {
+    assert!(is_commit_id(&kept.head), "kept for a full commit id");
+    assert!(!none.why.is_empty(), "a refusal says why");
+    let recovery = match none.retargeted {
+        true => {
+            "No retry of this item, fresh or not, can review the pull request, as a retry \
+             keeps the base branch the item was queued with: queue a new `review` item onto \
+             the pull request, which reads it against the base branch it targets now"
+        }
+        false => {
+            "Nothing can review the pull request, by a retry of this item or a new `review` \
+             item, until GitHub shows a base commit that its head shares history with; retry \
+             this item once it does"
+        }
+    };
+    format!(
+        "{}, so the pass kept for `{}` no longer covers it. Post nothing and call `fail_task` \
+         saying so. {recovery}",
+        none.why, kept.head
+    )
+}
+
+/// Whether an attempt `stage`'s lead made in `run` tallied a fail that stands
+/// as a review. One by a worker `beneath` still lists is that worker's own check.
+async fn lead_tallied_fail(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    beneath: &[Descendant],
+) -> Result<bool, ArchonError> {
+    let store = ctx.store.lock().await;
+    let attempts = store.stage_runs(&run.id)?;
+    assert!(
+        attempts.iter().any(|attempt| attempt.id == stage.id),
+        "the stage is one of its run's"
+    );
+    let own = attempts.iter().filter(|attempt| {
+        attempt.stage_id == stage.stage_id && attempt.aether_agent == stage.aether_agent
+    });
+    for attempt in own {
+        assert_eq!(attempt.run, run.id, "the run's own stages");
+        if rounds::reviewers_read(&store, &attempt.id)?.fail_stands(beneath) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a lead that `stage` replaced in `run` had reviewers of its own. One
+/// whose reviewers cannot be listed counts as having had them: the run then
+/// reviews for itself, which costs a review and never credits a superseded pass.
+async fn replaced_lead_reviewed(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+) -> Result<bool, ArchonError> {
+    let attempts = ctx.store.lock().await.stage_runs(&run.id)?;
+    assert!(
+        attempts.iter().any(|attempt| attempt.id == stage.id),
+        "the stage is one of its run's"
+    );
+    let replaced = attempts.iter().filter(|attempt| {
+        attempt.stage_id == stage.stage_id
+            && attempt.id != stage.id
+            && attempt.aether_agent != stage.aether_agent
+    });
+    for attempt in replaced {
+        assert_eq!(attempt.run, run.id, "the run's own stages");
+        match delegated_reviewers(ctx, attempt).await {
+            Ok(false) => {}
+            Ok(true) => return Ok(true),
+            Err(error) if transient(&error) => return Err(error),
+            Err(error) => {
+                tracing::warn!(stage = %attempt.id, %error, "a replaced lead's reviewers are unknown; no kept pass is credited");
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an attempt of `run`'s stage `stage_id` read a verdict a reviewer of
+/// its own returned, as its review tally in the store kept it.
+pub(super) fn tallied_reviewer(
+    store: &archon_queue::Store,
+    run: &archon_core::id::PipelineRunId,
+    stage_id: &str,
+) -> Result<bool, ArchonError> {
+    let attempts = store.stage_runs(run)?;
+    assert!(
+        attempts.iter().all(|attempt| &attempt.run == run),
+        "the run's own stages"
+    );
+    for attempt in attempts.iter().filter(|a| a.stage_id == stage_id) {
+        if rounds::reviewers_read(store, &attempt.id)?.reported {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `stage`'s lead had reviewers of its own: as its attempt's review
+/// tally in the store kept them, or as Aether lists them now. A worker it
+/// delegated to is no reviewer, whatever its own check found.
+pub(super) async fn delegated_reviewers(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+) -> Result<bool, ArchonError> {
+    let read = rounds::reviewers_read(&*ctx.store.lock().await, &stage.id)?;
+    if read.reported {
+        return Ok(true);
+    }
+    let Some(lead) = stage.aether_agent.as_ref() else {
+        // No lead to list its children: a fail on record stands as a review.
+        return Ok(read.fail_stands(&[]));
+    };
+    let beneath = ctx.backend.descendants(lead).await?;
+    assert!(
+        beneath.iter().all(|d| &d.agent != lead),
+        "a lead is not its own descendant"
+    );
+    Ok(confirm::reviewers(lead, &beneath).next().is_some() || read.fail_stands(&beneath))
 }
 
 fn review_rewrite(found: Finding, original: Refusal) -> Refusal {
@@ -2238,7 +2462,7 @@ async fn holding(
     );
     let resolved = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved,
-        Err(why) => return Ok(Checked::Refused(why)),
+        Err(none) => return Ok(Checked::Refused(none.why)),
     };
     if resolved.fork.is_some()
         && let Some(why) = unbased_pass(&verdicts, earlier.as_deref())
@@ -2308,7 +2532,7 @@ async fn open_list(
 ) -> Result<Result<Vec<coverage::OpenBlocker>, String>, ArchonError> {
     let resolved = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved,
-        Err(why) => return Ok(Err(why)),
+        Err(none) => return Ok(Err(none.why)),
     };
     let workspace = run.workspace.clone();
     let open = tokio::task::spawn_blocking(move || {
@@ -2343,11 +2567,19 @@ impl Resolved {
     }
 }
 
+/// Why a reviewed pull request's change has no start to review from.
+struct NoStart {
+    why: String,
+    /// It targets another base branch than the one its item froze: only a new
+    /// `review` item reads it against that branch.
+    retargeted: bool,
+}
+
 /// The base `run`'s review reads from, or why a reviewed pull request's fork is not trusted.
 async fn resolved_base(
     ctx: &DaemonContext,
     run: &PipelineRun,
-) -> Result<Result<Resolved, String>, ArchonError> {
+) -> Result<Result<Resolved, NoStart>, ArchonError> {
     let ReviewBase {
         branch,
         onto_head,
@@ -2367,7 +2599,7 @@ async fn resolved_base(
     // No local ref names the start, nor a refresh's: only GitHub's base.
     let fork = match trusted_fork(ctx, run, repo, reviewed).await? {
         Ok(fork) => fork,
-        Err(why) => return Ok(Err(why)),
+        Err(none) => return Ok(Err(none)),
     };
     assert!(!fork.is_empty(), "a trusted fork names its commit");
     Ok(Ok(Resolved {
@@ -2413,7 +2645,7 @@ async fn whole_review_of_head(
         let Some(head) = head else {
             return Ok("Commit the change before delegating its review".to_owned());
         };
-        let resolved = resolved.map_err(ArchonError::Invalid)?;
+        let resolved = resolved.map_err(|none| ArchonError::Invalid(none.why))?;
         whole_review_step(&workspace, resolved.base(), &head, &needed)
     })
     .await
@@ -2640,7 +2872,7 @@ async fn trusted_fork(
     run: &PipelineRun,
     repo: Repo,
     reviewed: &OntoPullRequest,
-) -> Result<Result<String, String>, ArchonError> {
+) -> Result<Result<String, NoStart>, ArchonError> {
     assert!(
         reviewed.review_only,
         "only a review item reviews a pull request whole"
@@ -2648,18 +2880,21 @@ async fn trusted_fork(
     assert!(is_commit_id(&reviewed.head_sha), "frozen at enqueue");
     let url = reviewed.pr.url();
     let shown = super::gh::base_commit(&ctx.config.github.binary, &repo, &url).await?;
+    let none = |why: String, retargeted| NoStart { why, retargeted };
     if shown.branch != reviewed.base_ref {
         // A retarget can put the base inside the change and hide its start.
-        return Ok(Err(format!(
+        let why = format!(
             "{url} now targets `{}`, not `{}` as when it was queued: its change has no \
              start to review from",
             shown.branch, reviewed.base_ref
-        )));
+        );
+        return Ok(Err(none(why, true)));
     }
     let Some(base) = shown.commit else {
-        return Ok(Err(format!(
+        let why = format!(
             "GitHub shows no base commit for {url}: its change has no start to review from"
-        )));
+        );
+        return Ok(Err(none(why, false)));
     };
     let data_dir = ctx.paths.data_dir.clone();
     let (workspace, branch, head) = (
@@ -2675,11 +2910,12 @@ async fn trusted_fork(
     .await
     .map_err(|e| ArchonError::io("review fork task", std::io::Error::other(e)))??;
     let Some(fork) = fork else {
-        return Ok(Err(format!(
+        let why = format!(
             "{url}'s head {} shares no history with its base `{}` on GitHub: its change has \
              no start to review from",
             reviewed.head_sha, reviewed.base_ref
-        )));
+        );
+        return Ok(Err(none(why, false)));
     };
     assert!(is_commit_id(&fork), "merge-base prints a full commit id");
     Ok(Ok(fork))

@@ -1296,6 +1296,91 @@ fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_late
     );
 }
 
+/// An `aether` this build accepts, whose `update` succeeds.
+fn ready_aether(installed: &Installed) {
+    let ready = aether_script(16, 17)
+        .replace("aether 0.9.0", "aether 1.5.1")
+        .replace("*) exit 64", "update) echo done ;;\n*) exit 64");
+    write_script(&installed.path("tools/aether"), &ready);
+}
+
+#[test]
+fn a_pin_never_resumes_an_unpinned_update_that_keeps_a_newer_release() {
+    let installed = Installed::new();
+    publish(
+        &installed.releases(),
+        "v0.9.0",
+        &target(),
+        &archon_script("0.9.0"),
+        true,
+    );
+    ready_aether(&installed);
+    let first = installed.update(&["--yes"]);
+    assert!(first.status.success(), "{first:?}");
+    // The latest release is 0.9.0, so the unpinned update kept this build.
+    let job = reopen_at(&installed, "remote");
+
+    let pinned = installed.update(&["--yes", "--version", "v0.9.0"]);
+    assert!(!pinned.status.success(), "{pinned:?}");
+    assert!(
+        text(&pinned.stderr).contains(&format!("the pending update to {CURRENT} already reached")),
+        "{pinned:?}"
+    );
+    let record = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (record.phase, &record.id),
+        (Phase::Remote, &job),
+        "{record:?}"
+    );
+    assert_eq!(installed.version(), format!("archon {CURRENT}"));
+}
+
+#[test]
+fn a_command_never_follows_a_finished_record_while_another_updater_holds_the_lock() {
+    let installed = Installed::new();
+    publish(
+        &installed.releases(),
+        &format!("v{CURRENT}"),
+        &target(),
+        &archon_script(CURRENT),
+        true,
+    );
+    ready_aether(&installed);
+    let first = installed.update(&["--yes"]);
+    assert!(first.status.success(), "{first:?}");
+    let data = installed.path("data");
+    let path = update_progress::path(&data);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // A process that still answers, as an unreaped worker or a reused pid does.
+    record["worker"] = std::process::id().into();
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let finished = record["progress"]["id"].as_str().unwrap().to_owned();
+
+    // An updater that claimed the job and ends before it records one.
+    let claim = update_progress::claim(&data)
+        .unwrap()
+        .expect("no updater runs");
+    let log_path = installed.path("follower.log");
+    let follower = installed
+        .command(&installed.archon(), &["update", "--yes"])
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&log_path).unwrap())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    drop(claim);
+    let out = exit_within(follower, Duration::from_secs(30));
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!log.contains("following its progress"), "{log}");
+    assert!(out.status.success(), "{out:?}: {log}");
+    let record = update_progress::read(&data).unwrap().unwrap();
+    assert_ne!(record.id, finished, "the command ran a job of its own");
+    assert_eq!(record.phase, Phase::Done, "{record:?}");
+}
+
 fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> JoinHandle<()> {
     let listener = UnixListener::bind(installed.socket()).unwrap();
     listener.set_nonblocking(true).unwrap();

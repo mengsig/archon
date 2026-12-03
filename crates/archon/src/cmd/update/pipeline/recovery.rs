@@ -62,7 +62,7 @@ fn kept_for(data: &Path, exe: &Path, args: &UpdateArgs) -> anyhow::Result<Option
                 exe.display()
             )
         })?;
-    let pending = job.release_wanted()?;
+    let pending = job.installs()?;
     if let Some(asked) = args.version.as_deref() {
         let asked: Version = asked.parse()?;
         anyhow::ensure!(

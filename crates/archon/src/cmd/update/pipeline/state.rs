@@ -156,21 +156,24 @@ impl State {
         Ok(())
     }
 
-    /// The release this update installs: the one it selected, or the one asked for.
-    pub fn release_wanted(&self) -> anyhow::Result<Option<super::super::Version>> {
-        let named = self.release.as_deref().or(self.requested.as_deref());
+    /// The release this update leaves installed: its target once chosen,
+    /// else the one asked for; `None` while an unpinned update has not chosen.
+    /// An unpinned update that selected an older latest keeps the newer
+    /// installed release, so the selected release is never what it installs.
+    pub fn installs(&self) -> anyhow::Result<Option<super::super::Version>> {
+        let named = self.target.as_deref().or(self.requested.as_deref());
         named.map(str::parse).transpose()
     }
 
-    /// `Some` with the line that records the switch when `args` names another
-    /// release, which is allowed only before archond is stopped.
+    /// `Some` with the line that records the switch when `args` names a
+    /// release this update does not install, which is allowed only before
+    /// archond is stopped.
     fn switch_from(&self, args: &UpdateArgs) -> anyhow::Result<Option<String>> {
         let Some(requested) = &args.version else {
             return Ok(None);
         };
         let version: super::super::Version = requested.parse()?;
-        let saved = self.release.as_deref().or(self.requested.as_deref());
-        let pending = saved.and_then(|saved| saved.parse::<super::super::Version>().ok());
+        let pending = self.installs()?;
         if pending.as_ref() == Some(&version) {
             return Ok(None);
         }
@@ -338,6 +341,7 @@ mod tests {
         let args = UpdateArgs::everything();
         let mut state = State::open(data.path(), program.clone(), &args, true, "1.6.7").unwrap();
         state.release = Some("1.6.8".into());
+        state.target = state.release.clone();
         state.progress.phase = Phase::StartAether;
         state.save(data.path()).unwrap();
 
@@ -368,6 +372,46 @@ mod tests {
         let resumed = State::open(data.path(), program, &pinned, true, "1.6.7").unwrap();
         assert_eq!(resumed.progress.id, state.progress.id);
         assert_eq!(resumed.progress.phase, Phase::StartAether);
+    }
+
+    #[test]
+    fn a_pin_resumes_an_update_only_when_it_installs_the_pinned_release() {
+        let data = tempfile::tempdir().unwrap();
+        let program = data.path().join("archon");
+        let args = UpdateArgs::everything();
+        let mut ahead = State::open(data.path(), program.clone(), &args, true, "1.7.0").unwrap();
+        // The latest release is 1.6.0; the unpinned update keeps 1.7.0.
+        ahead.release = Some("1.6.0".into());
+        ahead.target = Some("1.7.0".into());
+        ahead.progress.phase = Phase::Remote;
+        ahead.save(data.path()).unwrap();
+        let pinned = UpdateArgs {
+            version: Some("v1.6.0".into()),
+            ..UpdateArgs::everything()
+        };
+        let refused = State::open(data.path(), program.clone(), &pinned, true, "1.7.0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("the pending update to 1.7.0 already reached")
+                && refused.contains("then choose 1.6.0"),
+            "{refused}"
+        );
+        let kept = UpdateArgs {
+            version: Some("v1.7.0".into()),
+            ..UpdateArgs::everything()
+        };
+        let resumed = State::open(data.path(), program.clone(), &kept, true, "1.7.0").unwrap();
+        assert_eq!(resumed.progress.id, ahead.progress.id);
+
+        ahead.progress.phase = Phase::UpdateAether;
+        ahead.save(data.path()).unwrap();
+        let switched = State::open(data.path(), program, &pinned, true, "1.7.0").unwrap();
+        assert_ne!(
+            switched.progress.id, ahead.progress.id,
+            "a new update starts"
+        );
+        assert_eq!(switched.requested.as_deref(), Some("v1.6.0"));
     }
 
     #[test]

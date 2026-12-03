@@ -42,7 +42,7 @@ impl Wanted {
         let Some(wanted) = &self.release else {
             return Ok(());
         };
-        let running = job.release_wanted()?;
+        let running = job.installs()?;
         let shown = running.as_ref().map_or_else(
             || "the latest release".to_owned(),
             |release| release.to_string(),
@@ -87,7 +87,7 @@ pub(super) async fn running_job(data: &Path) -> anyhow::Result<Option<State>> {
     assert!(data.is_absolute(), "the data directory is resolved");
     let deadline = Instant::now() + BIND_WAIT;
     while update_progress::active(data)? {
-        if let Some(job) = State::load(data)?.filter(held_by_live_worker) {
+        if let Some(job) = State::load(data)?.filter(in_flight) {
             return Ok(Some(job));
         }
         anyhow::ensure!(
@@ -100,9 +100,14 @@ pub(super) async fn running_job(data: &Path) -> anyhow::Result<Option<State>> {
     Ok(None)
 }
 
-/// A record whose worker still runs is the claimer's: one an earlier,
-/// ended updater left names a process that is gone.
-fn held_by_live_worker(job: &State) -> bool {
+/// A record the running updater may hold: unfinished, with no failure, and
+/// naming a worker that still runs. A live pid alone proves nothing (it may
+/// be a reused one, or an unreaped earlier worker), so a finished record is
+/// never the claimer's: its job is done, and its holder would have reopened it.
+fn in_flight(job: &State) -> bool {
+    if job.progress.phase == Phase::Done || job.progress.error.is_some() {
+        return false;
+    }
     let pid = job.worker.and_then(|pid| i32::try_from(pid).ok());
     pid.and_then(rustix::process::Pid::from_raw)
         .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
@@ -146,6 +151,13 @@ mod tests {
         let refused = wanted.check(&running).unwrap_err().to_string();
         assert!(refused.contains("to the latest release"), "{refused}");
         running.release = Some("1.6.9".into());
+        running.target = Some("1.7.0".into());
+        let ahead = wanted.check(&running).unwrap_err().to_string();
+        assert!(
+            ahead.contains("to 1.7.0, is running"),
+            "an unpinned update keeps a newer installed release: {ahead}"
+        );
+        running.target = Some("1.6.9".into());
         wanted.check(&running).unwrap();
         wanted.archon = data.path().join("elsewhere/archon");
         let refused = wanted.check(&running).unwrap_err().to_string();
@@ -172,18 +184,32 @@ mod tests {
     }
 
     #[test]
-    fn only_a_record_whose_worker_still_runs_is_bound() {
+    fn only_an_unfinished_record_whose_worker_still_runs_is_bound() {
         let data = tempfile::tempdir().unwrap();
         let (mut record, _) = job(data.path(), None);
-        assert!(
-            !held_by_live_worker(&record),
-            "an older record names no worker"
-        );
+        assert!(!in_flight(&record), "an older record names no worker");
         record.worker = Some(std::process::id());
-        assert!(held_by_live_worker(&record));
+        assert!(in_flight(&record));
         let mut ended = std::process::Command::new("true").spawn().unwrap();
         record.worker = Some(ended.id());
         assert!(ended.wait().unwrap().success());
-        assert!(!held_by_live_worker(&record), "a reaped worker is gone");
+        assert!(!in_flight(&record), "a reaped worker is gone");
+    }
+
+    #[test]
+    fn a_finished_record_is_never_bound_even_while_its_worker_lingers_unreaped() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut record, _) = job(data.path(), None);
+        let mut unreaped = std::process::Command::new("true").spawn().unwrap();
+        // Signalling an exited, unreaped child still succeeds, as for a live one.
+        std::thread::sleep(Duration::from_millis(200));
+        record.worker = Some(unreaped.id());
+        assert!(in_flight(&record), "its pid still answers");
+        record.progress.phase = Phase::Done;
+        assert!(!in_flight(&record), "a done job is no running one");
+        record.progress.phase = Phase::StopArchond;
+        record.progress.error = Some("archond did not answer".into());
+        assert!(!in_flight(&record), "a failed job is no running one");
+        assert!(unreaped.wait().unwrap().success());
     }
 }

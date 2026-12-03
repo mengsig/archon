@@ -62,7 +62,7 @@ pub(super) async fn launch(
         match followed {
             Followed::Own(success) => {
                 observer.publish(&data, false)?;
-                return run.result(&data, success, json);
+                return run.result(&data, &wanted, success, json);
             }
             Followed::Attached { job, last } => return attached(&wanted, &job, last, json),
             Followed::Ended => {}
@@ -100,10 +100,11 @@ fn attached(
     }
 }
 
-/// This command's own detached updater, and where its output and its
-/// record stood when it started.
+/// This command's own detached updater, the process its job records as
+/// its worker, and where its output and its record stood when it started.
 struct Run {
     child: Child,
+    worker: u32,
     log: File,
     from: u64,
     before: Option<(String, usize)>,
@@ -115,8 +116,12 @@ impl Run {
         let before =
             update_progress::read(data)?.map(|snapshot| (snapshot.id, snapshot.lines.len()));
         let child = spawn(args, worker, data, &log)?;
+        let worker = child
+            .id()
+            .context("the detached updater has a process id")?;
         Ok(Self {
             child,
+            worker,
             log,
             from,
             before,
@@ -124,8 +129,15 @@ impl Run {
     }
 
     /// The outcome of the updater this command started: its record, or
-    /// its output when it ended without one.
-    fn result(mut self, data: &Path, success: bool, json: bool) -> anyhow::Result<ExitCode> {
+    /// its output when it ended without one. Success is the record of the
+    /// job that updater held, done on the release this command asked for.
+    fn result(
+        mut self,
+        data: &Path,
+        wanted: &Wanted,
+        success: bool,
+        json: bool,
+    ) -> anyhow::Result<ExitCode> {
         let state = State::load(data)?;
         let finished = state.as_ref().is_some_and(|state| {
             let position = (state.progress.id.clone(), state.progress.lines.len());
@@ -149,11 +161,20 @@ impl Run {
         if json {
             crate::connect::print_json(&state.report())?;
         }
-        Ok(if success {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        })
+        if !success {
+            return Ok(ExitCode::FAILURE);
+        }
+        anyhow::ensure!(
+            state.worker == Some(self.worker),
+            "the updater this command started ended, but the update record is job {}, held by \
+             another updater; check `archon status`",
+            state.progress.id
+        );
+        if let Err(reason) = wanted.completed(&state) {
+            eprintln!("archon: {reason}");
+            return Ok(ExitCode::FAILURE);
+        }
+        Ok(ExitCode::SUCCESS)
     }
 }
 

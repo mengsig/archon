@@ -43,6 +43,11 @@ you ─ archon chat ─▶ archond ──▶ Aether ──▶ orchestrator agent
    request as a backlog of items.
 3. For queued work it calls `enqueue` once per unit of work, choosing a
    repository, the pipeline that fits and a model and effort for each stage.
+   An item queued for the same repository and pipeline as an unfinished or
+   failed one, with a near-identical title and a brief sharing at least 80%
+   of its words, is linked as superseding it (`supersedes`); a similar title
+   alone links nothing. The enqueue result names the matched item and why.
+   The link is advice only: nothing is cancelled by it.
 4. `archond` dispatches items as capacity allows. It creates a git worktree
    for each item and runs the pipeline's stages as Aether agents.
 5. The pipeline enforces its own review and test gates and fix loops.
@@ -1261,6 +1266,19 @@ and `pushInsteadOf` does not apply to it. A delivered `onto` item has no
 branch of its own on `origin`, so it is not refreshed and an item depending
 on it in the same repository does not start: queue that work `onto` the
 item instead.
+
+When the pull request is merged before the item ships, its work is kept:
+nothing is pushed to the merged branch, and the change is merged over the
+branch it merged into and opened as a pull request of its own from the
+item's branch, with the usual description, a line linking the merged pull
+request and a `risk:` label no lower than that pull request's. From then on
+the item is an ordinary one with that pull request, and its branch is the
+delivered merge. The item stops with a `BLOCKED:` error that keeps its
+commits on its branch and says what to do when the pull request was closed
+without being merged, retargeted to another base, merged at another head
+than the one the item was queued onto, or landed in a way Archon cannot
+prove; when the merge conflicts; or when it changes files and the
+repository has a fast check, which passed only on the unmerged change.
 
 ### Reviewing a contributor's pull request
 

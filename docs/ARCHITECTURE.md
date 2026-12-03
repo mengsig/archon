@@ -3817,6 +3817,71 @@ table and delivers it off every lock:
    its other members but never edits it or its draft state), and nothing
    is merged or owed auto-merge. The run ends with
    `SHIPPED: updated #<n> to <sha> (<url>)`.
+   Before any push, `gh pr view` reads that pull request's state
+   (`ship::rerouted`), and again under the per-pull-request lock; one
+   found merged there or after the push is a failure tried again. Closed
+   unmerged, delivery stops with a `BLOCKED:` error. If the branch had
+   already received the commit when confirmation saw the closure, the error
+   names that commit and branch.
+   Merged, nothing is pushed to its head branch: the checked commit is
+   delivered as a pull request of its own from the run branch into the
+   merged one's base, as in steps 3 and 4. It and its screenshots are
+   pushed only to `origin` as `insteadOf` rewrites it (a push-only
+   `pushInsteadOf` is not followed), only when that is the repository
+   holding the merged one, never a github.com repository of the same name
+   when the merged one is on another host. `gh` must work on that
+   repository, host, owner and name (`gh repo view`), before anything is
+   pushed; the pull request is opened there by name (`--repo
+   host/owner/name`), and one `gh` finds or opens in any other repository
+   or on another host is a `BLOCKED:` error before it is retargeted,
+   labelled or recorded. The listing must confirm the run branch, head repository
+   and exact pushed commit, including after creation. The base must match
+   after creating or retargeting the pull request. A push
+   refused because the pull request merged
+   meanwhile is tried again, and the retry takes this path. It must have
+   merged at the frozen head and into the base it targeted when queued,
+   and the base (fetched from `origin`) must hold that head or a squash or
+   rebase of it a tree or patch proves (§8.8); anything else is a
+   `BLOCKED:` error, decided before any shortcut. The checked commit is
+   merged (never rebased): over the base's current head at their merge
+   base when it holds the frozen head; over a squash or rebase as a
+   refresh merges a child over its parent's landing (§8.8), then over what
+   the base gained since; a change that had merged base commits newer than
+   the frozen head is not merged over a landing but blocked. A conflict is
+   a `BLOCKED:` error. When the
+   repository has a trusted fast check and the merge changes the checked
+   tree, delivery stops with a `BLOCKED:` error too, since that check
+   passed on the checked tree only; with none, the merge is not checked
+   again, as a refresh's merge done in place is not, and the pull request
+   says so. Merges earlier tries pushed are built on only when each, from
+   the oldest, is the merge a try makes again of the commit below it and
+   the base commit it names: a new merge commit of those two parents with
+   the same tree. A link whose try would have merged nothing, one side
+   holding the other, is none. The body is the usual one, led by a line
+   naming the merged
+   pull request; a reused pull request keeps its owner’s text alongside the
+   recorded technical detail. If both cannot fit, the body update is blocked. The risk section names it too, and the level never goes
+   below its label. Its diff counts only what changed from the fetched base
+   commit to the delivered head. Delivery fails for another try until GitHub shows that
+   label and exactly the body this delivery wrote, whose risk section
+   opens with that level and Archon's own line deciding it, which names
+   the merged pull request; a body edited since, or one only quoting that
+   line, does not count. Once the outcome is persisted, the run branch
+   moves to that merge and the item's `onto` is dropped, again on a replay
+   or a restart should a crash come between. A failed local update keeps
+   the shipped receipt and retries the local step with backoff. Once the
+   update succeeds, it is an ordinary item with
+   its own pull request for refresh, merge, dependents and initiatives. A keyed
+   enqueue replay still matches the original request and returns the current item.
+   A replay uses the recorded intent even if the original PR link has since
+   disappeared. New fingerprints distinguish an explicitly named intent from
+   an inherited one. Older fingerprints compare the effective binding they stored.
+   The branch moves only with a clean worktree under archond's worktrees
+   directory; one a crash left holding the merge in both index and files
+   has just its branch moved. The record stage's `commit` is the checked
+   commit its review read, written as its full id whatever the stage's own
+   spelling: a merge request carries that review to the delivered merge
+   only as far as §18.6 proves it.
 5. **Persist, then finish.** The `ShipOutcome` is written to `kv`
    `ship:<run>`, a pull request's URL to the record stage run's
    `structured.pr_url` and its identity (host, repository, number) to
@@ -3975,7 +4040,9 @@ one with `git push origin :refs/archon/evidence/<item>/<commit>`.
 At delivery, `executor::ship::risk::label` reads the pull request's labels
 and body (`gh pr view --json labels,body`), creates whichever of the three
 labels the repository lacks (`gh label create` with a colour and the
-level's meaning), sets the one label and removes other `risk:` labels,
+level's meaning; it and `gh label list` name the pull request's own
+repository with `--repo host/owner/name`, so no other one `gh` selects by
+then gets them), sets the one label and removes other `risk:` labels,
 hosts the evidence's screenshots, and rewrites only its own sections of the
 body. The diff evidence is
 `git diff --numstat` of the run's commits against the base it shipped to.

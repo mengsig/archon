@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use archon_core::error::ArchonError;
-use archon_core::id::PipelineRunId;
+use archon_core::id::{PipelineRunId, QueueItemId};
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::repo::Repo;
 use archon_core::run::{PipelineRun, StageState};
@@ -301,6 +301,9 @@ async fn carry_out(
             Err(ArchonError::Invalid(why)) => return refused(why),
             Err(error) => return Err(error),
         }
+        if let Some(why) = pass_revoked(ctx, claimed).await? {
+            return refused(why);
+        }
         let shipped = ShipOutcome::Shipped {
             commit,
             pr_url: None,
@@ -341,7 +344,7 @@ async fn open_for_delivery(
         body: &body,
         draft,
     };
-    let pr = match deliver_pr(ctx, run, repo, &commit, request).await? {
+    let pr = match deliver_pr(ctx, claimed, repo, &commit, request).await? {
         Ok(pr) => pr,
         Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
     };
@@ -445,8 +448,7 @@ async fn prove(
 ) -> Result<Result<checks::Checked, String>, ArchonError> {
     let identity = repo_identity::of(ctx, repo).await?;
     let run = &claimed.run;
-    let stacked_pr = claimed.stacked_on.as_ref().map(|reviewed| &reviewed.pr);
-    let stacked = match stacked_since(ctx, repo, stacked_pr).await? {
+    let stacked = match stacked_since(ctx, repo, claimed.stacked_on.as_ref()).await? {
         Ok(stacked) => stacked,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -500,18 +502,23 @@ async fn prove(
 }
 
 /// The reviewed head the commits of an item `stacked` on a reviewed pull
-/// request must start after, once GitHub shows that pull request open, or
-/// merged, at it; `Err` refuses the delivery. `None` for an item stacked on none.
+/// request must start after, once its review still passes and GitHub shows
+/// that pull request open, or merged, at it; `Err` refuses the delivery.
+/// `None` for an item stacked on none.
 async fn stacked_since(
     ctx: &DaemonContext,
     repo: &Repo,
-    stacked: Option<&OntoPullRequest>,
+    stacked: Option<&super::super::onto::ReviewedPr>,
 ) -> Result<Result<Option<String>, String>, ArchonError> {
-    let Some(reviewed) = stacked else {
+    let Some(stacked) = stacked else {
         return Ok(Ok(None));
     };
+    let reviewed = &stacked.pr;
     assert!(reviewed.review_only, "stacked on a reviewed pull request");
     let url = reviewed.pr.url();
+    if let Some(review) = &stacked.lost {
+        return Ok(Err(lost_pass(reviewed, review)));
+    }
     let binary = &ctx.config.github.binary;
     let shown = super::super::gh::view_headed(binary, repo, &url).await?;
     // Merged at the reviewed head, its commits are still exactly those reviewed.
@@ -530,6 +537,94 @@ async fn stacked_since(
          that head. Queue a new review item of it, or queue this work again once it merged",
         reviewed.head_sha
     )))
+}
+
+/// Why an item stacked on `reviewed` ships nothing once `review`, the item
+/// that passed it, no longer holds that pass.
+fn lost_pass(reviewed: &OntoPullRequest, review: &QueueItemId) -> String {
+    assert!(reviewed.review_only, "stacked on a reviewed pull request");
+    assert!(
+        crate::worktree::stack::is_commit_id(&reviewed.head_sha),
+        "frozen at enqueue"
+    );
+    format!(
+        "this item is stacked on {} as reviewed at {}, but {review}, the review item that \
+         passed it, no longer holds that pass: a retry of it reviewed the pull request again \
+         and failed, dropped the review it kept, or succeeded with no review of its own. \
+         Archon ships another author's commits only as a review passed them. `archon queue \
+         retry {review}` reviews it again, or delivers a review it still keeps; retry this \
+         item once it passed",
+        reviewed.pr.url(),
+        reviewed.head_sha
+    )
+}
+
+/// Why the pass `proved` no longer carries a delivery checked on it, read again
+/// as `now`: lost, or replaced by a review of other commits. `None` while it holds.
+fn revoked(
+    proved: &super::super::onto::ReviewedPr,
+    now: Option<&super::super::onto::ReviewedPr>,
+) -> Option<String> {
+    assert!(proved.pr.review_only, "stacked on a reviewed pull request");
+    assert!(
+        proved.lost.is_none(),
+        "a lost pass is refused before a proof"
+    );
+    let same = now.filter(|now| now.pr == proved.pr);
+    if let Some(review) = same.and_then(|now| now.lost.as_ref()) {
+        return Some(lost_pass(&proved.pr, review));
+    }
+    if same.is_some_and(|now| now.fork == proved.fork) {
+        return None;
+    }
+    Some(format!(
+        "this item is stacked on {} as reviewed at {}, but the review it stands on changed \
+         while this delivery was checked, so those checks no longer cover what would ship. \
+         Nothing was pushed; retry this item",
+        proved.pr.pr.url(),
+        proved.pr.head_sha
+    ))
+}
+
+/// [`revoked`] for the item `stacked`, its pass read again from `store`: a
+/// finish may have dropped it at any moment after the claim proved it.
+fn revoked_now(
+    store: &Store,
+    stacked: &QueueItemId,
+    proved: &super::super::onto::ReviewedPr,
+) -> Result<Option<String>, ArchonError> {
+    let item = store.item(stacked)?;
+    assert_eq!(item.id, *stacked, "the stacked item's own row");
+    assert!(item.onto.is_none(), "an onto item stacks on nothing");
+    let now = super::super::onto::reviewed_ancestry_pass(store, &item)?;
+    Ok(revoked(proved, now.as_ref()))
+}
+
+/// [`revoked_now`] for `claimed` under the store lock, as the last step of a
+/// delivery that pushes nothing.
+async fn pass_revoked(
+    ctx: &DaemonContext,
+    claimed: &Claimed,
+) -> Result<Option<String>, ArchonError> {
+    let Some(proved) = claimed.stacked_on.as_ref() else {
+        return Ok(None);
+    };
+    let store = ctx.store.lock().await;
+    revoked_now(&store, &claimed.run.item, proved)
+}
+
+/// [`revoked_now`] for `claimed`, as its push asks when `git push` is about to
+/// start: under the store lock, taken by the push's own worker off the runtime.
+fn revoked_at_push(ctx: &DaemonContext, claimed: &Claimed) -> remote::Refused {
+    let Some(proved) = claimed.stacked_on.clone() else {
+        return Box::new(|| Ok(None));
+    };
+    assert!(proved.pr.review_only, "stacked on a reviewed pull request");
+    let (ctx, stacked) = (ctx.arc(), claimed.run.item.clone());
+    Box::new(move || {
+        let store = ctx.store.blocking_lock();
+        revoked_now(&store, &stacked, &proved)
+    })
 }
 
 /// Whether the run worktree holds no change, as a record stage claims when
@@ -627,15 +722,17 @@ fn gate_step(
     }))
 }
 
-/// Push `commit` once it holds the stack it is on, then find or open its
-/// pull request and settle the stack and initiative it belongs to.
+/// Push `commit` once it holds the stack it is on and the review it stands on
+/// still passes, then find or open its pull request and settle the stack and
+/// initiative it belongs to.
 async fn deliver_pr(
     ctx: &DaemonContext,
-    run: &PipelineRun,
+    claimed: &Claimed,
     repo: &Repo,
     commit: &str,
     request: remote::Request<'_>,
 ) -> Result<Result<super::super::gh::PullRequest, String>, ArchonError> {
+    let run = &claimed.run;
     assert_eq!(request.branch, run.branch, "the run branch is delivered");
     assert!(
         crate::worktree::stack::is_commit_id(commit),
@@ -647,7 +744,13 @@ async fn deliver_pr(
         Err(error) => return Err(error),
     }
     let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
-    if let Err(refusal) = remote::push(gh, data_dir, repo, &run.branch, commit).await? {
+    let prepared = match remote::prepare(gh, repo).await? {
+        Ok(prepared) => prepared,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    // The push asks last, as its git starts: a pass a finish dropped ships nothing.
+    let (pushed, lost) = ((run.branch.as_str(), commit), revoked_at_push(ctx, claimed));
+    if let Err(refusal) = remote::push(data_dir, repo, prepared, pushed, lost).await? {
         return Ok(Err(refusal));
     }
     let pr = match remote::pull_request_with_times(gh, repo, request).await? {
@@ -977,6 +1080,48 @@ mod tests {
     fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         let owned = |(k, v): &(&str, &str)| ((*k).to_owned(), (*v).to_owned());
         pairs.iter().map(owned).collect()
+    }
+
+    /// Pull request #7 as a review passed it, from `fork` to its frozen head.
+    fn reviewed(fork: char, lost: Option<&QueueItemId>) -> crate::executor::onto::ReviewedPr {
+        let url = "https://github.com/o/r/pull/7";
+        let pr = OntoPullRequest {
+            target: archon_core::pull_request::OntoTarget::Pr(7),
+            pr: archon_core::pull_request::PullRequestRef::from_url(url).expect("a pull request"),
+            node_id: None,
+            head_repository: "o/r".to_owned(),
+            head_ref: "patch".to_owned(),
+            base_ref: "main".to_owned(),
+            head_sha: "a".repeat(40),
+            review_only: true,
+        };
+        crate::executor::onto::ReviewedPr {
+            pr,
+            fork: fork.to_string().repeat(40),
+            lost: lost.cloned(),
+        }
+    }
+
+    #[test]
+    fn a_pass_read_again_before_the_push_refuses_once_it_is_lost_or_replaced() {
+        let proved = reviewed('b', None);
+        assert_eq!(
+            revoked(&proved, Some(&reviewed('b', None))),
+            None,
+            "it holds"
+        );
+
+        let review = QueueItemId::new();
+        let lost = revoked(&proved, Some(&reviewed('b', Some(&review))));
+        let lost = lost.expect("a finish dropped the pass while the proofs ran");
+        assert!(lost.contains("no longer holds that pass"), "{lost}");
+        assert!(lost.contains(review.as_str()), "{lost}");
+
+        let moved = revoked(&proved, Some(&reviewed('c', None)));
+        let moved = moved.expect("a new review read other commits");
+        assert!(moved.contains("Nothing was pushed"), "{moved}");
+        let gone = revoked(&proved, None).expect("no review stands under the stack");
+        assert!(gone.contains("Nothing was pushed"), "{gone}");
     }
 
     #[test]

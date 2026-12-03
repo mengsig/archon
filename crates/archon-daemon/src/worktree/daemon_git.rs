@@ -405,7 +405,17 @@ impl DaemonGit {
     }
 
     /// Run it with no input, killing it and all it started at the limit.
-    pub(crate) fn output(mut self) -> Result<Ran, ArchonError> {
+    pub(crate) fn output(self) -> Result<Ran, ArchonError> {
+        let ran = self.output_unless(|| Ok(None))?;
+        Ok(ran.expect("a command nothing can refuse"))
+    }
+
+    /// [`Self::output`], unless `refused` gives a reason, the inner `Err`. It is
+    /// asked with the command ready: only starting the process follows its answer.
+    pub(crate) fn output_unless(
+        mut self,
+        refused: impl FnOnce() -> Result<Option<String>, ArchonError>,
+    ) -> Result<Result<Ran, String>, ArchonError> {
         assert!(!self.shown.is_empty(), "a git command needs arguments");
         let what = format!("git {}", self.shown.join(" "));
         // Before any git that reads the repository's config runs a hook. The
@@ -422,6 +432,10 @@ impl DaemonGit {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        if let Some(why) = refused()? {
+            assert!(!why.trim().is_empty(), "a refusal says why");
+            return Ok(Err(why));
+        }
         let mut child = self.command.spawn().map_err(|e| {
             ArchonError::io(format!("running {what} in {}", self.place.display()), e)
         })?;
@@ -436,13 +450,13 @@ impl DaemonGit {
                 self.limit.as_secs()
             )));
         };
-        Ok(Ran {
+        Ok(Ok(Ran {
             status,
             stdout,
             stderr,
             what,
             place: self.place,
-        })
+        }))
     }
 }
 

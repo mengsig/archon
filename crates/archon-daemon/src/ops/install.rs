@@ -98,9 +98,8 @@ pub fn plan(
     })
 }
 
-/// `<program> update` for the installer's binary. archond owns the restart
-/// that follows, so archon only installs: with `[update] auto_update` a bare
-/// `archon update` would start a handover of its own beside archond's job.
+/// `<program> update` for the installer's binary. archond owns the restart, so
+/// archon only installs: a bare `archon update` may start a handover of its own.
 fn installer_args(program: Program, version: Option<&str>) -> Vec<String> {
     let mut args = vec!["update".to_owned()];
     if program == Program::Archon {

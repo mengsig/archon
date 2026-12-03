@@ -1,6 +1,5 @@
-//! A copy of the updater that wrote a job's record, kept while the job
-//! installs an older release whose `archon` may not read that record; the
-//! job resumes with the copy until it is done.
+//! A copy of the updater that wrote a job's record, kept to resume the job
+//! while it installs an older release whose `archon` may not read that record.
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -28,9 +27,8 @@ fn root(data: &Path) -> PathBuf {
 /// installation at a path of the same shape has none.
 const MARKER: &str = "kept-for";
 
-/// The data directory `exe` was kept under; `None` when `exe` is no kept
-/// updater. Read from `exe`'s own location and the marker kept beside it,
-/// whatever this command's `ARCHON_DATA_DIR`: `<data>/update-worker/<release>/archon`.
+/// The data directory `exe` was kept under, from its own place and marker,
+/// whatever `ARCHON_DATA_DIR` says; `None` when `exe` is no kept updater.
 fn kept_under(exe: &Path) -> anyhow::Result<Option<PathBuf>> {
     let Some(data) = kept_shape(exe) else {
         return Ok(None);
@@ -90,10 +88,8 @@ impl Installation {
     }
 }
 
-/// The installation whose pending job keeps `exe`; `None` when `exe` is not
-/// a kept updater. One run for another instance's data, that no pending job
-/// keeps, or that is asked for another release is refused: it never
-/// installs anything of its own.
+/// The installation whose pending job keeps `exe`, or `None`. Any other run of a
+/// kept updater is refused: it never installs anything of its own.
 fn kept_for(data: &Path, exe: &Path, args: &UpdateArgs) -> anyhow::Result<Option<PathBuf>> {
     let Some(owner) = kept_under(exe)? else {
         return Ok(None);

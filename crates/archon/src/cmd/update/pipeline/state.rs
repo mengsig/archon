@@ -151,18 +151,15 @@ impl State {
         Ok(())
     }
 
-    /// The release this update leaves installed: its target once chosen,
-    /// else the one asked for; `None` while an unpinned update has not chosen.
-    /// An unpinned update that selected an older latest keeps the newer
-    /// installed release, so the selected release is never what it installs.
+    /// The release this update leaves installed: its target once chosen (never
+    /// an older latest), else the one asked for; `None` while still choosing.
     pub fn installs(&self) -> anyhow::Result<Option<super::super::Version>> {
         let named = self.target.as_deref().or(self.requested.as_deref());
         named.map(str::parse).transpose()
     }
 
-    /// `Some` with the line that records the switch when `args` names a
-    /// release this update does not install, which is allowed only before
-    /// archond is stopped.
+    /// `Some` with the line recording the switch when `args` names a release this
+    /// update does not install, allowed only before archond is stopped.
     fn switch_from(&self, args: &UpdateArgs) -> anyhow::Result<Option<String>> {
         let Some(requested) = &args.version else {
             return Ok(None);

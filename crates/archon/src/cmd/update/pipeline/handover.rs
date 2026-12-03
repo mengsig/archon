@@ -27,9 +27,8 @@ const POLL: Duration = Duration::from_millis(500);
 const LINK_RETRY: Duration = Duration::from_secs(120);
 const LINK_RETRY_EVERY: Duration = Duration::from_secs(3);
 
-/// Update Aether, then check that the installed binary serves what the
-/// installed Archon needs, before either daemon stops. A failed `aether
-/// update` is kept in the record and stops nothing when that binary fits.
+/// Update Aether, then check, before either daemon stops, that the installed
+/// binary serves the installed Archon; a failed update is noted when it does.
 pub(super) async fn update_aether(state: &mut State, instance: &Instance) -> anyhow::Result<()> {
     let program = super::super::super::doctor::find_program(Path::new(AETHER_PROGRAM))
         .context("no `aether` was found on PATH to update")?;

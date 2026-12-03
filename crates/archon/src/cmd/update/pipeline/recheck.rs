@@ -7,9 +7,8 @@ use super::super::{Version, aether, reported_version};
 use super::handover;
 use super::state::{AetherBuild, State};
 
-/// That the installed archon is still the release this job installed, and
-/// the installed Aether a build that serves it: still the build it checked,
-/// or, before the handover is planned, one that changed but serves it.
+/// That the installed archon is still this job's release, and the installed Aether
+/// the build it checked, or, before the handover is planned, any that serves it.
 pub(super) async fn installed(state: &mut State) -> anyhow::Result<()> {
     archon(state).await?;
     aether(state).await

@@ -127,10 +127,8 @@ impl Run {
         })
     }
 
-    /// The outcome of the updater this command started: the job it
-    /// reported, or its output when it reported none. Success is that job
-    /// done on the release this command asked for, whatever job the shared
-    /// record names by now.
+    /// The job the updater this command started reported, or its output when it
+    /// reported none; whatever job the shared record names by now.
     fn result(
         self,
         data: &Path,

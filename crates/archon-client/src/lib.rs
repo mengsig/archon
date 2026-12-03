@@ -134,9 +134,8 @@ impl ArchonClient {
         Self::handshake_on(open(socket).await?, kind).await
     }
 
-    /// Keep the kernel's socket peer PID even if the handshake is refused.
-    /// `Err` only when no daemon accepted the connection; a daemon that
-    /// accepted it and then failed the handshake is an [`Accepted`].
+    /// Keep the kernel's socket peer PID even if the handshake is refused: `Err`
+    /// only when no daemon accepted; a failed handshake is an [`Accepted`].
     pub async fn connect_with_peer_pid(
         socket: &Path,
         kind: ClientKind,

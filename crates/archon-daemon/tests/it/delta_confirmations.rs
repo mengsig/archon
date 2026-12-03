@@ -716,10 +716,16 @@ async fn assert_retry_uses_last_reviewed_head(
         json!({"verdict": "pass", "base": base, "head": delivered["commit"], "findings": []});
     let reviewer = delta_review(h, retry, "Reviewed the next delta.", verdict).await;
     let tally = read_tally(h, retry).await;
-    let reason = tally["uncounted"][reviewer.as_str()]["Unreadable"].as_str();
+    assert_eq!(tally["uncounted"][reviewer.as_str()], "NoFail");
+    let notes = h.backend.notes();
+    let rejection = format!("cannot count reviewer {reviewer}");
     assert!(
-        reason.is_some_and(|reason| reason.contains("fix-review prose")),
-        "{tally}"
+        notes
+            .iter()
+            .any(|(lead, note)| Some(lead) == retry.aether_agent.as_ref()
+                && note.contains(&rejection)
+                && note.contains("fix-review prose")),
+        "{notes:?}"
     );
 }
 

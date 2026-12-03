@@ -30,16 +30,11 @@ Attempt {{attempt}}: build on what the branch already holds.
    with" line.
 6. When review is required, delegate with `wait: false` on committed changes:
    the base (`{{base_commit}}`) and head commits,
-   changed paths, the checks you ran and the verdict your contract shows,
-   each reviewer at medium effort or higher whatever your own, told to
-   read the whole change, probe the requested behaviour, and return every finding
-   in one verdict. Apply your contract's command bounds and blocking class.
-   For a fix, send one reviewer the fix mandate with the open IDs and what each
-   requires, the original request for reference, and the first head for paired
-   evidence. Use the contract's fix review order. Any missing whole-change
-   review starts from the merge base.
-   Dispute, as your contract says, a blocker the text it cites refutes; give
-   the re-reviewer the quote that supports the dispute.
+   changed paths, checks and the verdict shape. Use medium effort or higher.
+   Have a whole-change reviewer probe the request and return every finding.
+   For a fix, use the contract's delta order, open IDs and requirements, original
+   request, and first head for paired evidence. Dispute a blocker with the
+   text that refutes it. Start a missing whole-change read at the merge base.
 
 Finish with `complete_task`: the `structured` data your contract requires,
 `pr.summary` and `evidence` included, and a summary of a few lines: what changed, the checks and their results,

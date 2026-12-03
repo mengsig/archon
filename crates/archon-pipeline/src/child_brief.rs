@@ -38,14 +38,14 @@ pub const FIX_REVIEW_SCOPE: &str = "Archon review scope: fix delta";
 pub const FIX_REVIEW_ORDER: &str = "Fix review. Read the delta from the last reviewed head \
     and check each finding in the fix mandate. Return verified IDs in `resolved_findings` \
     and list any still open with its `id`. Use the original request for reference when \
-    checking the fixes and their effects. For each new would-be blocker state its \
-    `failure_scenario` and set `classification` to `regression` (cite changed lines in \
+    checking the fixes and their effects. For each new would-be blocker give the input and wrong \
+    result in `failure_scenario` and set `classification` to `regression` (cite changed lines in \
     `delta_lines`), `pre-existing`, or `serious-security-or-data-loss` (explain the impact). \
     Use the serious classification even for a pre-existing defect. For `pre-existing`, \
     show the same failure at the same location at the first failed head (first reviewed \
     head if none failed) and the delivered head. Give `paired_heads` as \
     {\"path\":\"<path>\",\"first\":{\"head\":\"<full SHA>\",\"line\":1,\"quote\":\"<code line>\"},\"delivered\":{\"head\":\"<full SHA>\",\"line\":1,\"quote\":\"<code line>\"}}. \
-    If the delta base differs from the first head, give a `base` entry there too to show \
+    Match the delivered evidence to the finding's location. If the delta base differs from the first head, give a `base` entry there too to show \
     the same failure still existed before the fix. Check that the fix did not introduce, \
     reintroduce, or worsen the failure. Mark a proven pre-existing non-serious issue \
     as a follow-up. When the comparison is inconclusive, keep the blocker even if a \

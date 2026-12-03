@@ -862,12 +862,10 @@ fn review_rules(duty: ReviewDuty) -> String {
         String::new()
     } else {
         let scope = crate::child_brief::FIX_REVIEW_SCOPE;
-        let order = crate::child_brief::FIX_REVIEW_ORDER;
         format!(
-            "\n- {FIX_REVIEW_RULE} Archon judges a delta verdict by its listed findings. \
-                 If a delta lists only follow-ups, include that read in your record and precheck \
-                 before ordering more fixes. Include the standalone line `{scope}` in each delta \
-                 reviewer's instructions, followed by this order:\n\n{order}\n"
+            "- {FIX_REVIEW_RULE} Include `{scope}` on its own line in the delegation. \
+             Archon sends the fix review order and judges the listed findings. Precheck a delta \
+             with only follow-ups before ordering more fixes.\n"
         )
     };
     let rules = format!(
@@ -2063,7 +2061,7 @@ mod tests {
                 "Carry omissions forward",
                 "On pass, precheck and complete",
                 FIX_REVIEW_RULE,
-                "When the comparison is inconclusive, keep the blocker even if a probe is unavailable",
+                crate::child_brief::FIX_REVIEW_SCOPE,
                 "If you cannot commit every fix, fail",
                 "As many as the review asks must have read the whole change",
                 "must have passed the branch head itself, whole or as a delta from a reviewed base",

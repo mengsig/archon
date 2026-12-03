@@ -476,7 +476,7 @@ impl Verdict {
         }
         // JSON that states no verdict (a test report) is evidence; the lines decide.
         if let Some(data) = json.clone().filter(|data| data.get("verdict").is_some()) {
-            let read = Self::read_json(data, summary, structured)?;
+            let read = Self::read(Some(&Self::json_fields(data, summary, structured)))?;
             read.claims_agree(summary, structured)?;
             return match Said::from_summary(summary) {
                 None => Ok(read),
@@ -501,11 +501,7 @@ impl Verdict {
     /// A verdict given as JSON in the summary. A commit or findings list it
     /// leaves out or null comes from a `structured` that gave no verdict, then
     /// a commit from the summary's `head:`/`base:` lines, as a `VERDICT:` line's would.
-    fn read_json(
-        mut given: Value,
-        summary: &str,
-        structured: Option<&Value>,
-    ) -> Result<Self, String> {
+    fn json_fields(mut given: Value, summary: &str, structured: Option<&Value>) -> Value {
         let fields = given.as_object_mut().expect("a JSON verdict is an object");
         let extra = structured.and_then(Value::as_object);
         assert!(
@@ -525,7 +521,7 @@ impl Verdict {
                 fields.insert(key.to_owned(), value);
             }
         }
-        Self::read(Some(&given))
+        given
     }
 
     /// A verdict given as a `VERDICT:` line: the commit it read comes from

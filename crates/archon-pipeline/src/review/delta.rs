@@ -1,14 +1,16 @@
 use super::{
     PriorRounds, Said, Value, Verdict, commit_of, finding_id, is_new_test_gap,
-    keep_recorded_probes, states_failure, summary_json, validate_findings,
+    keep_recorded_probes, labelled, states_failure, summary_json, validate_findings,
+    wrapped_summary,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeltaHistory {
     pub reviewed_heads: BTreeSet<String>,
     pub first_reviewed: Option<String>,
     pub first_failed: Option<String>,
+    pub latest_reviewed: Option<String>,
 }
 
 impl DeltaHistory {
@@ -20,15 +22,13 @@ impl DeltaHistory {
 
     pub fn record(&mut self, head: &str, failed: bool) {
         assert!(!head.is_empty(), "a review names a commit");
+        assert!(self.first_failed.is_none() || self.first_reviewed.is_some());
         self.first_reviewed.get_or_insert_with(|| head.to_owned());
         if failed {
             self.first_failed.get_or_insert_with(|| head.to_owned());
         }
+        self.latest_reviewed = Some(head.to_owned());
         self.reviewed_heads.insert(head.to_owned());
-        assert!(
-            self.comparison_head().is_some(),
-            "the first review is known"
-        );
     }
 }
 
@@ -38,65 +38,116 @@ pub(super) fn read(
     rounds: &PriorRounds,
 ) -> Option<Result<Verdict, String>> {
     let history = rounds.delta.as_ref()?;
-    let json;
-    let data = match structured.filter(|data| data.get("verdict").is_some()) {
-        Some(data) => data,
-        None => {
-            json = summary_json(summary)?;
-            &json
-        }
-    };
+    let json = summary_json(summary);
+    let data = primary_result(summary, structured, json.as_ref())?;
     let (head, base) = (commit_of(data.get("head"))?, commit_of(data.get("base"))?);
     if same_commit(&head, &base)
         || !history
             .reviewed_heads
             .iter()
+            .chain(&rounds.failed_heads)
             .any(|known| same_commit(known, &base))
     {
         return None;
     }
-    Some(judge(
-        summary,
-        data,
-        rounds,
-        (history.comparison_head(), &base, &head),
-    ))
+    let first = history.comparison_head().filter(|_| {
+        history
+            .latest_reviewed
+            .as_deref()
+            .is_some_and(|latest| same_commit(latest, &base))
+    });
+    let inner = wrapped_summary(summary);
+    let inner_json = inner.as_deref().and_then(summary_json);
+    let extras = [structured, json.as_ref(), inner_json.as_ref()];
+    Some(
+        judge(data, extras, rounds, (first, &base, &head)).and_then(|verdict| {
+            verdict.claims_agree(summary, structured)?;
+            if let Some(inner) = inner {
+                verdict.claims_agree(&inner, None)?;
+            }
+            Ok(verdict)
+        }),
+    )
+}
+
+fn primary_result(
+    summary: &str,
+    structured: Option<&Value>,
+    json: Option<&Value>,
+) -> Option<Value> {
+    if let Some(data) = structured.filter(|data| Said::as_worded(data).is_some()) {
+        return Some(data.clone());
+    }
+    if let Some(json) = json.filter(|data| data.get("verdict").is_some()) {
+        return Some(Verdict::json_fields(json.clone(), summary, structured));
+    }
+    let word = labelled(summary, "verdict")?;
+    let mut data = structured
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for label in ["head", "base"] {
+        if let Some(commit) = labelled(summary, label) {
+            data.insert(label.into(), Value::from(commit));
+        }
+    }
+    data.insert("verdict".into(), Value::from(word));
+    Some(Value::Object(data))
+}
+
+fn gathered_findings(primary: &Value, extras: [Option<&Value>; 3]) -> Result<Vec<Value>, String> {
+    let mut findings = Vec::new();
+    let mut seen = HashSet::new();
+    for data in std::iter::once(Some(primary)).chain(extras).flatten() {
+        let Some(list) = data.get("findings").filter(|list| !list.is_null()) else {
+            continue;
+        };
+        let list = list
+            .as_array()
+            .ok_or("a fix review gives `findings` as an array")?;
+        validate_findings(Some(list))?;
+        findings.extend(
+            list.iter()
+                .filter(|finding| !seen.contains(finding))
+                .cloned(),
+        );
+        seen.extend(list);
+    }
+    assert!(
+        seen.len() <= findings.len(),
+        "every distinct finding is kept"
+    );
+    Ok(findings)
 }
 
 fn judge(
-    summary: &str,
-    data: &Value,
+    mut data: Value,
+    extras: [Option<&Value>; 3],
     rounds: &PriorRounds,
     (first, base, head): (Option<&str>, &str, &str),
 ) -> Result<Verdict, String> {
-    if !matches!(Said::as_worded(data), Some(Said::Pass | Said::Fail)) {
+    if !matches!(Said::as_worded(&data), Some(Said::Pass | Said::Fail)) {
         return Err("a fix review gives `verdict` as `pass` or `fail`".to_owned());
     }
-    let mut data = data.clone();
-    keep_recorded_probes(&mut data, &rounds.probes);
+    let mut findings = gathered_findings(&data, extras)?;
     let fields = data.as_object_mut().expect("a verdict names its commits");
-    if let Some(list) = fields.get_mut("findings") {
-        let findings = list
-            .as_array_mut()
-            .ok_or("a fix review gives `findings` as an array")?;
-        validate_findings(Some(findings))?;
-        let mut blocked = false;
-        for finding in findings.iter_mut() {
-            let blocks = blocks(finding, rounds, (first, base, head));
-            if let Some(fields) = finding.as_object_mut() {
-                fields.insert("blocking".into(), Value::Bool(blocks));
-            }
-            blocked |= blocks;
+    let mut blocked = false;
+    for finding in &mut findings {
+        let blocks = blocks(finding, rounds, (first, base, head));
+        if let Some(fields) = finding.as_object_mut() {
+            fields.insert("blocking".into(), Value::Bool(blocks));
         }
-        if !findings.is_empty() {
-            fields.insert(
-                "verdict".into(),
-                Value::from(if blocked { "fail" } else { "pass" }),
-            );
-        }
+        blocked |= blocks;
     }
+    if !findings.is_empty() {
+        fields.insert(
+            "verdict".into(),
+            Value::from(if blocked { "fail" } else { "pass" }),
+        );
+        fields.insert("findings".into(), Value::Array(findings));
+    }
+    keep_recorded_probes(&mut data, &rounds.probes);
     let verdict = Verdict::read(Some(&data))?;
-    verdict.claims_agree(summary, Some(&data))?;
     assert_eq!(
         verdict.head, head,
         "classifying preserves the reviewed head"
@@ -143,27 +194,36 @@ fn paired(finding: &Value, (first, base, head): (Option<&str>, &str, &str)) -> b
     if location.is_some_and(|p| p.as_str() != Some(path)) {
         return false;
     }
-    let (Some(old), Some(delivered)) =
+    let (Some((_, old)), Some((line, delivered))) =
         (quote(pair, "first", first), quote(pair, "delivered", head))
     else {
         return false;
     };
-    old == delivered && (same_commit(first, base) || quote(pair, "base", base) == Some(old))
+    let same_line = finding
+        .get("line")
+        .is_none_or(|stated| stated.as_u64() == Some(line));
+    let same_at_base =
+        same_commit(first, base) || quote(pair, "base", base).is_some_and(|(_, code)| code == old);
+    same_line && old == delivered && same_at_base
 }
 
-fn quote<'a>(pair: &'a Value, key: &str, expected: &str) -> Option<&'a str> {
+fn quote<'a>(pair: &'a Value, key: &str, expected: &str) -> Option<(u64, &'a str)> {
     let location = pair.get(key)?;
     let cited = commit_of(location.get("head"))?;
     let line = location.get("line")?.as_u64()?;
-    if line == 0 || !matches!(cited.len(), 40 | 64) || !same_commit(&cited, expected) {
+    if line == 0 || !full_commit(&cited) || !same_commit(&cited, expected) {
         return None;
     }
-    let quote = location.get("quote")?.as_str()?.trim();
-    (!quote.is_empty() && !quote.contains('\n')).then_some(quote)
+    let quote = location.get("quote")?.as_str()?;
+    (!quote.trim().is_empty() && !quote.contains('\n')).then_some((line, quote))
 }
 
 fn same_commit(a: &str, b: &str) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    a == b || (!full_commit(a) && b.starts_with(a)) || (!full_commit(b) && a.starts_with(b))
+}
+
+fn full_commit(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64)
 }
 
 #[cfg(test)]
@@ -234,10 +294,83 @@ mod tests {
     }
 
     #[test]
+    fn alternate_and_split_results_keep_classified_blockers() {
+        let serious = json!({"title": "Saved values disappear", "blocking": true,
+            "classification": "serious-security-or-data-loss"});
+        let status = json!({"status": "fail", "base": BASE, "head": HEAD, "findings": [serious]});
+        let lines = format!("VERDICT: FAIL\nhead: {HEAD}\nbase: {BASE}");
+        let blank = json!({"verdict": "pass", "base": BASE, "head": HEAD, "findings": []});
+        let supplemental = json!({"findings": [serious]});
+        let mixed = json!({"verdict": "fail", "base": BASE, "head": HEAD,
+            "findings": [existing(), serious]})
+        .to_string();
+        let rounds = rounds();
+        for (summary, structured, total) in [
+            ("", &status, 1),
+            (lines.as_str(), &supplemental, 1),
+            ("", &blank, 0),
+            (mixed.as_str(), &blank, 2),
+            (mixed.as_str(), &supplemental, 2),
+        ] {
+            let read = Verdict::read_result_settling(
+                summary,
+                Some(structured),
+                (&rounds.blockers, &rounds),
+                &rounds.blockers,
+            )
+            .unwrap();
+            assert_eq!(read.pass, total == 0, "{summary}, {structured}");
+            assert_eq!(read.findings, Some(total));
+            assert_eq!(read.blocking, Some(usize::from(total > 0)));
+        }
+    }
+
+    #[test]
+    fn a_recorded_failed_base_keeps_the_blocker_without_settle_timing() {
+        let rounds = PriorRounds {
+            delta: Some(DeltaHistory::default()),
+            failed_heads: [BASE.to_owned()].into(),
+            ..PriorRounds::default()
+        };
+        let read = verdict(&rounds, vec![existing()]);
+        assert!(!read.pass);
+        assert_eq!(read.blocking, Some(1));
+    }
+
+    #[test]
+    fn an_older_delta_base_cannot_waive_a_defect_from_the_latest_fix() {
+        let mut issue = existing();
+        issue
+            .as_object_mut()
+            .unwrap()
+            .get_mut("paired_heads")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("base");
+        let submitted = json!({"verdict": "fail", "base": FIRST, "head": HEAD,
+            "findings": [issue]});
+        let rounds = rounds();
+        let read = Verdict::read_result_settling(
+            "",
+            Some(&submitted),
+            (&rounds.blockers, &rounds),
+            &rounds.blockers,
+        )
+        .unwrap();
+        assert!(!read.pass);
+        assert_eq!(read.blocking, Some(1));
+    }
+
+    #[test]
     fn incomplete_or_wrong_comparisons_leave_blockers_in_place() {
         for (pointer, bad) in [
             ("/paired_heads/base", Value::Null),
             ("/paired_heads/first/head", json!(BASE)),
+            (
+                "/paired_heads/first/head",
+                json!(format!("{FIRST}{}", "f".repeat(24))),
+            ),
             ("/paired_heads/delivered/head", json!(BASE)),
             ("/paired_heads/delivered/line", json!(0)),
             ("/paired_heads/delivered/quote", json!("list.get(0)")),
@@ -251,6 +384,10 @@ mod tests {
             assert!(!read.pass, "{pointer}");
             assert_eq!(read.blocking, Some(1), "{pointer}");
         }
+        let mut wrong_line = existing();
+        wrong_line["line"] = json!(55);
+        let read = verdict(&rounds(), vec![wrong_line]);
+        assert!(!read.pass && read.blocking == Some(1));
         let mut open = existing();
         open["id"] = json!(ID);
         let read = verdict(&rounds(), vec![open]);

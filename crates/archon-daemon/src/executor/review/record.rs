@@ -375,7 +375,8 @@ impl RecordedIds {
             .map(|r| r.head.clone())
             .collect();
         let delta = self.prior_delta.clone().map(|mut history| {
-            for read in before.iter().filter(|read| settled_before(read)) {
+            // Missing fleet timing does not erase a recorded base on a distinct head.
+            for read in before {
                 history.record(&read.head, read.failed);
             }
             history
@@ -837,6 +838,7 @@ mod tests {
     fn the_rounds_before_a_read_are_the_fails_read_before_it_was_delegated() {
         let created = ["agt_first", "agt_peer", "agt_next"];
         let mut ids = recorded(&[], &[("agt_first", 1)], &created);
+        ids.prior_delta = Some(DeltaHistory::default());
         let (agent, head) = ("agt_first".to_owned(), "abcdef1".to_owned());
         ids.reads.push(ReadHead {
             agent,
@@ -846,6 +848,7 @@ mod tests {
         });
         let peer = ids.rounds_before("agt_peer");
         assert_eq!(peer.failed_heads, BTreeSet::from(["abcdef1".to_owned()]));
+        assert!(peer.delta.unwrap().reviewed_heads.contains("abcdef1"));
         assert!(!peer.after_a_fail && !peer.precede("abcdef1234") && peer.precede("1234567"));
         let next = ids.rounds_before("agt_next");
         assert!(

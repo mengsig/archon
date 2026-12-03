@@ -329,7 +329,7 @@ async fn note_for(
     };
     assert!(note.contains(id), "the note names its item");
     assert!(
-        order.is_none_or(|order| note.contains(order.text())),
+        order.is_none_or(|order| note.contains(&order.text())),
         "a reviewer's note states its order"
     );
     Ok(Some(note))

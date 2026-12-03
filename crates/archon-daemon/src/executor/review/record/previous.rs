@@ -44,10 +44,14 @@ pub(super) struct Prior {
     head: Option<String>,
     pub(super) findings: Vec<Finding>,
     record: Value,
+    delta_history: Option<DeltaHistory>,
 }
 
 impl Prior {
     pub(super) fn history(&self) -> DeltaHistory {
+        if let Some(history) = &self.delta_history {
+            return history.clone();
+        }
         let saved = |key: &str| {
             self.record
                 .get(key)
@@ -146,11 +150,20 @@ fn read_prior(stage: &StageRun) -> Result<Option<Prior>, ArchonError> {
         .and_then(|r| r.get("head"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let delta_history: Option<DeltaHistory> = record
+        .get("delta_history")
+        .map(|history| serde_json::from_value(history.clone()))
+        .transpose()?;
+    let head = delta_history
+        .as_ref()
+        .and_then(|history| history.latest_reviewed.clone())
+        .or(head);
     Ok(Some(Prior {
         stage: stage.id.clone(),
         head,
         findings: found.into_values().collect(),
         record: record.clone(),
+        delta_history,
     }))
 }
 

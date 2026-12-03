@@ -131,7 +131,7 @@ fn summaries(fixed: &Fixed) -> (String, Value) {
     let [one, two] = &fixed.ids;
     let resolved = json!([{"id": one, "summary": "null check added"},
         {"id": two, "summary": "lock released before the await"}]);
-    let summary = "Verdict: PASS. Both blockers were fixed.".into();
+    let summary = "VERDICT: PASS".into();
     (summary, confirming(fixed, resolved))
 }
 
@@ -141,7 +141,7 @@ fn resolutions_with_checks(fixed: &Fixed) -> (String, Value) {
         {"id": two, "resolution": "released", "risk": "low"}]);
     let mut verdict = confirming(fixed, resolved);
     verdict["checks"] = json!(["cargo test -p archon-daemon: ok"]);
-    ("Reviewed the fix delta.".into(), verdict)
+    ("VERDICT: PASS".into(), verdict)
 }
 
 /// Only `status` is read: a note beside a `"resolved"` or absent status is not.
@@ -149,10 +149,7 @@ fn status_beside_notes(fixed: &Fixed) -> (String, Value) {
     let [one, two] = &fixed.ids;
     let resolved = json!([{"id": one, "status": "resolved", "summary": "was open"},
         {"id": two, "disposition": "reopened, then fixed"}]);
-    (
-        "Reviewed the fix delta.".into(),
-        confirming(fixed, resolved),
-    )
+    ("VERDICT: PASS".into(), confirming(fixed, resolved))
 }
 
 /// As one run's reviewer returned it: no `verdict` in `structured`, which a
@@ -162,7 +159,7 @@ fn no_structured_verdict(fixed: &Fixed) -> (String, Value) {
     verdict.as_object_mut().unwrap().remove("verdict");
     let (head, base) = (&verdict["head"], &verdict["base"]);
     let summary = format!(
-        "Both blockers are fixed.\nhead: {}\nbase: {}\nVERDICT: PASS",
+        "head: {}\nbase: {}\nVERDICT: PASS",
         head.as_str().unwrap(),
         base.as_str().unwrap()
     );
@@ -245,7 +242,7 @@ async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
         let first = json!({"id": fixed.ids[0], "summary": "null check added"});
         let mut structured = confirming(&fixed, json!([first]));
         second(open, &mut structured);
-        let delta = delta_review(&h, &lead, "Reviewed the fix delta.", structured).await;
+        let delta = delta_review(&h, &lead, "VERDICT: PASS", structured).await;
         lead_passes(&h, &fixed, &fixed.shipped, &[&fixed.first, &delta]).await;
         let QueueState::Failed { error, .. } = h.state(&item.id).await else {
             panic!("{name}: an unconfirmed blocker must keep the change from shipping")
@@ -278,7 +275,7 @@ async fn a_confirmation_that_skips_the_fix_keeps_the_change_from_shipping() {
     let mut structured = confirming(&fixed, json!(fixed.ids));
     structured["base"] = fixed.shipped["commit"].clone();
     structured["head"] = later["commit"].clone();
-    let delta = delta_review(&h, &lead, "Reviewed the last commit.", structured).await;
+    let delta = delta_review(&h, &lead, "VERDICT: PASS", structured).await;
     lead_passes(&h, &fixed, &later, &[&fixed.first, &delta]).await;
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
         panic!("a confirmation that skips the fix must keep the change from shipping")
@@ -319,7 +316,7 @@ async fn a_chain_of_delta_reviews_settles_each_blocker_where_it_was_confirmed() 
     let shipped = commit_fix(&workspace, "unlocked", &[two.clone(), relisted.clone()]);
     let confirm = json!({"verdict": "pass", "base": second_head, "head": shipped["commit"],
         "findings": [], "resolved_findings": [two, {"id": relisted}]});
-    let third = delta_review(&h, &lead, "Reviewed the second fix.", confirm).await;
+    let third = delta_review(&h, &lead, "VERDICT: PASS", confirm).await;
     lead_passes(&h, &fixed, &shipped, &[&fixed.first, &second, &third]).await;
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
@@ -381,7 +378,7 @@ async fn a_disputed_blocker_the_next_reviewer_withdraws_lets_the_change_ship() {
     let (failed_head, id, first, shipped) = failed_then_disputed(&h, &lead, &workspace).await;
     let withdrawn = json!({"verdict": "pass", "base": failed_head, "head": shipped["commit"],
         "findings": [], "resolved_findings": [{"id": id, "status": "withdrawn"}]});
-    let delta = delta_review(&h, &lead, "Withdrawn: the request asks for 400.", withdrawn).await;
+    let delta = delta_review(&h, &lead, "VERDICT: PASS", withdrawn).await;
     lead_completes(&h, &shipped, &[&first, &delta]).await;
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
@@ -495,7 +492,7 @@ async fn a_later_edit_or_revert_invalidates_inferred_closure_at_delivery() {
         let pass = delta_review(
             &h,
             &lead,
-            "Reviewed the fix.",
+            "VERDICT: PASS",
             confirming(&fixed, json!([other])),
         )
         .await;
@@ -515,7 +512,7 @@ async fn a_later_edit_or_revert_invalidates_inferred_closure_at_delivery() {
             verdict["resolved_findings"] = json!([edited]);
             verdict["base"] = fixed.failed_head.clone();
         }
-        let final_pass = delta_review(&h, &lead, "Reviewed the delivered change.", verdict).await;
+        let final_pass = delta_review(&h, &lead, "VERDICT: PASS", verdict).await;
         restart(&mut h).await;
         lead_completes(&h, &delivered, &[&fixed.first, &pass, &final_pass]).await;
         let state = h.state(&item.id).await;
@@ -565,7 +562,7 @@ async fn check_ship_head_after_review(explicit: bool) {
     } else {
         json!([fixed.ids[1]])
     };
-    let pass = delta_review(&h, &lead, "Reviewed the fix.", confirming(&fixed, resolved)).await;
+    let pass = delta_review(&h, &lead, "VERDICT: PASS", confirming(&fixed, resolved)).await;
     lead_completes(&h, &fixed.shipped, &[&fixed.first, &pass]).await;
     let state = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -610,12 +607,12 @@ async fn assert_explicit_open_stands(named: bool, forgotten: bool) {
     let fixed = failed_then_fixed_at(&h, &lead, &workspace, Some("change.txt")).await;
     let [open, resolved] = &fixed.ids;
     let verdict = confirming(&fixed, json!([resolved, {"id": open, "status": "open"}]));
-    let pass = delta_review(&h, &lead, "Reviewed the fix.", verdict).await;
+    let pass = delta_review(&h, &lead, "VERDICT: PASS", verdict).await;
     let picked = if named {
         pass.clone()
     } else {
         let verdict = confirming(&fixed, json!([resolved]));
-        delta_review(&h, &lead, "Also reviewed the fix.", verdict).await
+        delta_review(&h, &lead, "VERDICT: PASS", verdict).await
     };
     if forgotten {
         h.backend.forget_delegated(&pass);
@@ -660,10 +657,10 @@ async fn assert_cold_retry_keeps_open(worker: bool, forgotten: bool) {
     let omitted = if worker {
         worker_open_notice(&h, &lead, notice, open).await
     } else {
-        delta_review(&h, &lead, "One finding remains open.", notice).await
+        delta_review(&h, &lead, "VERDICT: PASS", notice).await
     };
     let verdict = confirming(&fixed, json!([closed]));
-    let pass = delta_review(&h, &lead, "Reviewed the tagged fix.", verdict).await;
+    let pass = delta_review(&h, &lead, "VERDICT: PASS", verdict).await;
     let named = [&fixed.first, &pass];
     lead_completes(&h, &fixed.shipped, &named).await;
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
@@ -692,6 +689,38 @@ async fn assert_cold_retry_keeps_open(worker: bool, forgotten: bool) {
     );
     lead_completes(&h, &fixed.shipped, &named).await;
     assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
+
+    restart(&mut h).await;
+    let (retry, prompt) = retry_prompt(&h, &item).await;
+    let head = fixed.shipped["commit"].as_str().unwrap();
+    assert!(
+        prompt.contains(&format!("The last review read `{head}`")),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(open) && !prompt.contains(closed),
+        "{prompt}"
+    );
+    assert_retry_uses_last_reviewed_head(&h, &retry, &workspace, head).await;
+}
+
+async fn assert_retry_uses_last_reviewed_head(
+    h: &Harness,
+    retry: &StageRun,
+    workspace: &Path,
+    base: &str,
+) {
+    let delivered = change(workspace);
+    assert_ne!(delivered["commit"], base);
+    let verdict =
+        json!({"verdict": "pass", "base": base, "head": delivered["commit"], "findings": []});
+    let reviewer = delta_review(h, retry, "Reviewed the next delta.", verdict).await;
+    let tally = read_tally(h, retry).await;
+    let reason = tally["uncounted"][reviewer.as_str()]["Unreadable"].as_str();
+    assert!(
+        reason.is_some_and(|reason| reason.contains("fix-review prose")),
+        "{tally}"
+    );
 }
 
 #[tokio::test]
@@ -765,7 +794,7 @@ async fn assert_open_without_report(legacy: bool, forgotten: bool) {
         worker_open_notice(&h, &lead, verdict, open).await
     };
     let verdict = confirming(&fixed, json!([resolved]));
-    let pass = delta_review(&h, &lead, "Reviewed the fix delta.", verdict).await;
+    let pass = delta_review(&h, &lead, "VERDICT: PASS", verdict).await;
     if forgotten {
         h.backend.forget_delegated(&omitted);
     }
@@ -910,12 +939,12 @@ async fn assert_scope_survives_pruning(forgotten: bool, legacy: bool, skips_fix:
         "resolved_findings": fixed.ids, "findings": [{"title": "new leak", "blocking": true,
         "citation": "the request", "failure_scenario": "file descriptors never close",
         "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]});
-    let middle_review = delta_review(&h, &lead, "Reviewed the delta.", verdict).await;
+    let middle_review = delta_review(&h, &lead, "VERDICT: FAIL", verdict).await;
     let id = format!("{middle_review}:1");
     let delivered = commit_fix(&workspace, "closed the file", std::slice::from_ref(&id));
     let verdict = json!({"verdict": "pass", "head": delivered["commit"],
         "findings": [], "resolved_findings": [id]});
-    let pass = delta_review(&h, &lead, "Reviewed the delivered change.", verdict).await;
+    let pass = delta_review(&h, &lead, "VERDICT: PASS", verdict).await;
     let mut tally = read_tally(&h, &lead).await;
     let saved = &mut tally["reports"][1];
     assert_eq!(saved["base"], *base);
@@ -1080,7 +1109,7 @@ async fn an_accepted_carried_resolution_stays_closed_on_the_next_retry() {
     let fixed = failed_then_fixed(&h, &lead, &workspace).await;
     let [one, two] = &fixed.ids;
     let verdict = confirming(&fixed, json!([one]));
-    let carried = delta_review(&h, &lead, "Confirmed one fix.", verdict).await;
+    let carried = delta_review(&h, &lead, "VERDICT: PASS", verdict).await;
     let delivered = change(&workspace);
     let verdict = json!({"verdict": "pass", "head": delivered["commit"], "findings": []});
     let pass = delta_review(&h, &lead, "Reviewed the head.", verdict).await;
@@ -1098,7 +1127,7 @@ async fn an_accepted_carried_resolution_stays_closed_on_the_next_retry() {
     let later = change(&workspace);
     let verdict = json!({"verdict":"pass", "base":delivered["commit"],
         "head":later["commit"], "findings":[]});
-    let pass = delta_review(&h, &next, "Reviewed the new delta.", verdict).await;
+    let pass = delta_review(&h, &next, "VERDICT: PASS", verdict).await;
     lead_completes(&h, &later, &[&pass]).await;
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
         panic!("the second attempt settles only one blocker");
@@ -1133,7 +1162,7 @@ async fn a_refused_precheck_keeps_its_open_ids_when_the_lead_fails() {
     let mut verdict = confirming(&fixed, json!(fixed.ids));
     verdict["base"] = fixed.shipped["commit"].clone();
     verdict["head"] = later["commit"].clone();
-    let delta = delta_review(&h, &lead, "Reviewed the last commit.", verdict).await;
+    let delta = delta_review(&h, &lead, "VERDICT: PASS", verdict).await;
     later["review"] = json!({"verdict": "pass", "reviewers": [fixed.first, delta]});
     let refused = crate::review_post::try_submit(&h, &lead, later)
         .await

@@ -923,6 +923,7 @@ pub(in crate::executor) fn attach(
         None => serde_json::Map::new(),
     };
     let mut record = serde_json::to_value(rounds)?;
+    record["delta_history"] = serde_json::to_value(&history)?;
     record["first_reviewed_head"] = serde_json::to_value(history.first_reviewed)?;
     record["first_failed_head"] = serde_json::to_value(history.first_failed)?;
     structured.insert("review_rounds".into(), record);

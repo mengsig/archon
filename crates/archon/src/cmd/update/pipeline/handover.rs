@@ -43,7 +43,16 @@ pub(super) async fn update_aether(state: &mut State, instance: &Instance) -> any
     let before = aether::version_line(&program, RPC).await?;
     let pin = aether::release_from_version_line(&before)? < minimum;
     let ran = run_aether_update(state, instance, &program, pin.then(|| minimum.tag())).await;
-    let served = aether::served_by(&program).await?;
+    let served = match (aether::served_by(&program).await, ran.as_ref()) {
+        (Ok(served), _) => served,
+        (Err(probe), Ok(())) => return Err(probe),
+        // Both causes are kept: the update's is the one that explains the stop.
+        (Err(probe), Err(update)) => {
+            return Err(probe.context(format!(
+                "{update:#}; then checking the installed Aether failed too"
+            )));
+        }
+    };
     let archon = format!("archon {}", state.target()?);
     let (compatible, verdict) = aether::verdict(&archon, needed, Some(&served));
     let after = served.version.clone();

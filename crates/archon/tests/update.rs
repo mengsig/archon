@@ -1727,6 +1727,33 @@ fn a_failed_aether_update_keeps_its_error_and_hands_over_onto_a_compatible_insta
 }
 
 #[test]
+fn a_failed_aether_update_and_a_failed_check_after_it_keep_both_causes() {
+    let installed = handover_with_aether(
+        16,
+        17,
+        "touch \"$0.updated\"; echo 'download failed: 502' >&2; exit 1",
+    );
+    let aether = installed.path("tools/aether");
+    let script = std::fs::read_to_string(&aether).unwrap().replace(
+        "schema) cat",
+        "schema) [ ! -f \"$0.updated\" ] || { echo 'schema failed: 500' >&2; exit 2; }\ncat",
+    );
+    write_script(&aether, &script);
+    let output = installed.update(&["--yes"]);
+    assert!(!output.status.success(), "{output:?}");
+    let record = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, Phase::UpdateAether, "{record:?}");
+    let error = record.error.unwrap();
+    assert!(
+        error.contains("download failed: 502") && error.contains("schema failed: 500"),
+        "{error}"
+    );
+    assert!(!installed.path("archond-started").exists());
+}
+
+#[test]
 fn an_aether_outside_the_release_protocols_stops_the_update_before_any_daemon() {
     for (min, max, update, problem) in [
         (18, 19, "echo done", "newer than archon 9.9.9 supports"),

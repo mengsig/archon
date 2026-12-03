@@ -16,7 +16,7 @@ pub(super) mod recovery;
 mod restate;
 mod rounds;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 
 use archon_core::aether_ids::AetherAgentId;
@@ -109,31 +109,42 @@ impl Found {
         self.whole.iter().any(|whole| whole == agent)
     }
 
-    /// A pass of the head among `rested`, a whole-change one if any, then the passes each
-    /// delta starts from, back to a whole-change read: what a cut record keeps first.
+    /// The fewest passes among `rested` that lead from a pass of the head back to a
+    /// whole-change read, each delta starting where the next read up to: a cut keeps them first.
     fn anchored_pass<'a>(&'a self, rested: &[&'a str]) -> Vec<&'a str> {
         assert!(!rested.is_empty(), "a review that holds rests on a reader");
         let read_by = |agent: &str| self.reads.iter().find(|(by, _)| by == agent);
         let passes: Vec<&Read> = (rested.iter().filter_map(|agent| read_by(agent)))
             .filter(|(_, read)| read.pass)
             .collect();
-        // The first of the passes of `commit`, a whole-change one before a delta.
-        let pass_of = |commit: &str| {
-            let of = passes
-                .iter()
-                .filter(|(_, read)| rounds::same_commit(commit, &read.head));
-            of.min_by_key(|(agent, _)| !self.reads_whole(agent))
-                .copied()
-        };
-        let mut kept: Vec<&str> = Vec::new();
-        let mut next = pass_of(&self.head);
-        while let Some((agent, read)) = next.filter(|(agent, _)| !kept.contains(&agent.as_str())) {
-            kept.push(agent);
-            let from = read.base.as_deref().filter(|_| !self.reads_whole(agent));
-            next = from.and_then(pass_of);
+        let of_head = |at: &usize| rounds::same_commit(&self.head, &passes[*at].1.head);
+        let mut heads: Vec<usize> = (0..passes.len()).filter(of_head).collect();
+        // A whole-change pass of the head stands on no other read, so it is tried first.
+        heads.sort_by_key(|at| !self.reads_whole(&passes[*at].0));
+        let mut met: Vec<bool> = (0..passes.len()).map(|at| heads.contains(&at)).collect();
+        let mut toward_head: Vec<Option<usize>> = vec![None; passes.len()];
+        let mut next: VecDeque<usize> = heads.iter().copied().collect();
+        // Breadth first: the first whole-change read met ends a shortest chain.
+        while let Some(at) = next.pop_front() {
+            let (agent, read) = passes[at];
+            if self.reads_whole(agent) {
+                return chain_from_head(&passes, &toward_head, at);
+            }
+            let Some(base) = read.base.as_deref() else {
+                continue;
+            };
+            let starts: Vec<usize> = (0..passes.len())
+                .filter(|from| !met[*from] && rounds::same_commit(base, &passes[*from].1.head))
+                .collect();
+            for from in starts {
+                met[from] = true;
+                toward_head[from] = Some(at);
+                next.push_back(from);
+            }
         }
-        assert!(kept.len() <= passes.len(), "each pass is kept once");
-        kept
+        // No chain ends at a whole-change read: a pass of the head leads the cut alone.
+        let alone = heads.first().map(|at| passes[*at].0.as_str());
+        alone.into_iter().collect()
     }
 
     /// Where `agent` stands in a cut record: the `anchored` pass of the head in its order,
@@ -154,6 +165,28 @@ impl Found {
         };
         anchored.len() + after
     }
+}
+
+/// The readers from a pass of the head to the read at `end`, each step given by
+/// `toward_head`: the pass of the head first, the read it stands on last.
+fn chain_from_head<'a>(
+    passes: &[&'a Read],
+    toward_head: &[Option<usize>],
+    end: usize,
+) -> Vec<&'a str> {
+    assert_eq!(passes.len(), toward_head.len(), "one step per pass");
+    let mut chain = vec![passes[end].0.as_str()];
+    let mut at = end;
+    while let Some(after) = toward_head[at] {
+        chain.push(passes[after].0.as_str());
+        at = after;
+        assert!(
+            chain.len() <= passes.len(),
+            "each pass is on the chain once"
+        );
+    }
+    chain.reverse();
+    chain
 }
 
 /// Finding ID to the reviewer whose passing read contained its committed fix.
@@ -2824,6 +2857,49 @@ mod tests {
         assert_eq!(ordered[..3], first, "the pass, its start, the whole reads");
         let rest: Vec<String> = (3..=last).map(name).collect();
         assert_eq!(ordered[3..], rest, "then the head's other readers");
+    }
+
+    /// Two passes read the head: one after a line of deltas, each from the commit before,
+    /// and one from the first head, which a whole-change read passed. The chain a cut keeps
+    /// first is the short one, though the long one's reader sorts first.
+    #[test]
+    fn a_cut_review_follows_the_shortest_chain_from_a_pass_of_the_head() {
+        let name = |n: usize| format!("agt_{n:02}");
+        let delta = |base: &str, head: &str| Verdict {
+            base: Some(base.into()),
+            ..pass_on(head)
+        };
+        let reads: Vec<Read> = vec![
+            (name(0), pass_on("c0")),
+            (name(1), delta("c0", "c1")),
+            (name(2), delta("c1", "c2")),
+            (name(3), delta("c2", "abc")),
+            (name(4), delta("c0", "abc")),
+        ];
+        let reviewer = |n: usize| Reviewer {
+            model: "a/review".into(),
+            agent: name(n),
+        };
+        let mut found = Found {
+            reviewers: (0..reads.len()).map(reviewer).collect(),
+            head: "abc".into(),
+            fork: None,
+            implicit: Vec::new(),
+            reads,
+            whole: vec![name(0)],
+            corrections: Vec::new(),
+            inferred: InferredResolutions::new(),
+        };
+        let names: Vec<String> = (0..5).map(name).collect();
+        let rested: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(found.anchored_pass(&rested), [name(4), name(0)]);
+        // Without the short route, the long one is followed back to the whole-change read.
+        found.reads.pop();
+        let long: Vec<String> = [3, 2, 1, 0].map(name).to_vec();
+        assert_eq!(found.anchored_pass(&rested[..4]), long);
+        // No whole-change read at its end: a pass of the head leads alone.
+        found.whole.clear();
+        assert_eq!(found.anchored_pass(&rested[..4]), [name(3)]);
     }
 
     /// A read from where the change starts is a whole-change one, though it names a base.

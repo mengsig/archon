@@ -632,6 +632,10 @@ mod tests {
                     )
                 };
                 assert!(read("One blocker remains.").is_err(), "{report}");
+                assert!(
+                    read("One blocker remains.\nNo regressions.").is_err(),
+                    "{report}"
+                );
                 assert!(read("There is still one blocker.").is_err(), "{report}");
                 assert!(
                     read("A blocking finding is still open.").is_err(),
@@ -640,6 +644,9 @@ mod tests {
                 for settled in [
                     "The blocker was fixed.",
                     "Open blockers have been resolved.",
+                    "Open blockers have all been resolved.",
+                    "Remaining blockers: none.",
+                    "Remaining blockers: no blockers.",
                 ] {
                     assert_eq!(read(settled).is_ok_and(|v| v.pass), confirmed, "{report}");
                 }

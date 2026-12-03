@@ -125,45 +125,56 @@ pub(crate) fn reports_problem(
     next_line: &str,
     mentions: BlockerMentions,
 ) -> bool {
-    let tokens = |text: &str| -> Vec<Vec<Vec<String>>> {
-        text.split(['.', ';', ':', '!', '?', '—', '–', '(', ')', '\n'])
-            .map(|sentence| sentence.split(',').map(words_of).collect::<Vec<_>>())
-            .filter(|sentence| sentence.iter().any(|clause| !clause.is_empty()))
+    let tokens = |text: &str| -> Vec<(Vec<Vec<String>>, bool)> {
+        text.split_inclusive(['.', ';', ':', '!', '?', '—', '–', '(', ')', '\n'])
+            .map(|sentence| {
+                (
+                    sentence.split(',').map(words_of).collect::<Vec<_>>(),
+                    sentence.ends_with(':'),
+                )
+            })
+            .filter(|(clauses, _)| clauses.iter().any(|clause| !clause.is_empty()))
             .collect()
     };
     let sentences = tokens(explanation);
     let peek: Vec<String> = tokens(next_line)
         .into_iter()
-        .flatten()
+        .flat_map(|(clauses, _)| clauses)
         .next()
         .unwrap_or_default();
     if sentences.is_empty() {
         return false;
     }
-    let mut clauses: Vec<&[String]> = Vec::new();
-    let mut carried: Vec<bool> = Vec::new();
-    for sentence in &sentences {
+    let mut clauses: Vec<(&[String], bool, bool)> = Vec::new();
+    for (sentence, introduces_count) in &sentences {
         let mut denying = false;
-        for clause in sentence {
-            carried.push(denying);
+        for (index, clause) in sentence.iter().enumerate() {
+            clauses.push((
+                clause,
+                denying,
+                *introduces_count && index + 1 == sentence.len(),
+            ));
             denying = denied_before(&as_strs(clause), denying);
-            clauses.push(clause);
         }
     }
     let evaluated = clauses.len();
-    clauses.push(&peek);
+    clauses.push((&peek, false, false));
     (0..evaluated).any(|at| {
-        let words = as_strs(clauses[at]);
-        let Some(end) = clause_report(&words, carried[at], mentions) else {
+        let (clause, carried, introduces_count) = clauses[at];
+        let words = as_strs(clause);
+        let Some(report) = clause_report(&words, carried, mentions) else {
             return false;
         };
-        let next = as_strs(clauses[at + 1]);
+        let end = report.end;
+        let next = as_strs(clauses[at + 1].0);
         let after = if end < words.len() {
             &words[end..]
-        } else {
+        } else if !report.blocker || introduces_count {
             &next[..]
+        } else {
+            &[]
         };
-        !zeroed(after) && !closed(&words[end..])
+        !report.zeroed(after) && !closed(&words[end..])
     })
 }
 
@@ -181,11 +192,37 @@ fn as_strs(words: &[String]) -> Vec<&str> {
     words.iter().map(String::as_str).collect()
 }
 
-/// Whether `after` a report names none of it (`none`, `0`) and says nothing was fixed.
-fn zeroed(after: &[&str]) -> bool {
-    let first = after.first();
-    first.is_some_and(|w| ZERO.contains(w) || DENIES.contains(w))
-        && !after.iter().any(|w| CLOSED.contains(w))
+struct ClauseReport {
+    end: usize,
+    blocker: bool,
+}
+
+impl ClauseReport {
+    fn zeroed(&self, after: &[&str]) -> bool {
+        let Some((count, rest)) = after.split_first() else {
+            return false;
+        };
+        if !(ZERO.contains(count) || DENIES.contains(count))
+            || rest.iter().any(|w| CLOSED.contains(w))
+        {
+            return false;
+        }
+        if !self.blocker || rest.is_empty() {
+            return true;
+        }
+        let qualifiers = rest
+            .iter()
+            .take_while(|w| ["of", "the", "open", "remaining"].contains(w))
+            .count();
+        let predicate = match &rest[qualifiers..] {
+            ["blocker" | "blockers", predicate @ ..]
+            | ["blocking", "finding" | "findings", predicate @ ..] => predicate,
+            predicate if ZERO.contains(count) => predicate,
+            _ => return false,
+        };
+        predicate.is_empty()
+            || follows(predicate, &[&FOUND, &REMAIN, &LINGER]) == Some(predicate.len())
+    }
 }
 
 /// Whether the report is closed in its own words (`found and fixed`).
@@ -198,7 +235,7 @@ fn closed(after: &[&str]) -> bool {
 }
 
 /// Where in `words` the first report ends (just past its verb), if any.
-fn clause_report(words: &[&str], carried: bool, mentions: BlockerMentions) -> Option<usize> {
+fn clause_report(words: &[&str], carried: bool, mentions: BlockerMentions) -> Option<ClauseReport> {
     let lead = words.iter().take_while(|w| is_modifier(w)).count();
     let carried = carried && !words[..lead].iter().any(|w| counts(w));
     let first = words.get(lead).copied().unwrap_or_default();
@@ -216,18 +253,26 @@ fn clause_report(words: &[&str], carried: bool, mentions: BlockerMentions) -> Op
     } else {
         None
     };
-    let end = opening
-        .map(|end| lead + 1 + end)
+    let report = opening
+        .map(|end| ClauseReport {
+            end: lead + 1 + end,
+            blocker: problem && !PROBLEMS.contains(&first),
+        })
         .or_else(|| (0..words.len()).find_map(|at| report_at(words, at, carried, mentions)));
     assert!(
-        end.is_none_or(|end| end <= words.len()),
+        report.as_ref().is_none_or(|r| r.end <= words.len()),
         "a report ends in its clause"
     );
-    end
+    report
 }
 
 /// The end of the report the word at `at` starts, if no denial directly precedes it.
-fn report_at(words: &[&str], at: usize, carried: bool, mentions: BlockerMentions) -> Option<usize> {
+fn report_at(
+    words: &[&str],
+    at: usize,
+    carried: bool,
+    mentions: BlockerMentions,
+) -> Option<ClauseReport> {
     let word = words[at];
     let rest = &words[at + 1..];
     let problem = problem_at(words, at, mentions);
@@ -265,7 +310,16 @@ fn report_at(words: &[&str], at: usize, carried: bool, mentions: BlockerMentions
     let carried = carried && problem && !words[..at].iter().any(|w| counts(w));
     let denied = denied_before(&words[..at], carried)
         || ((STILL.contains(&word) || CHECKS.contains(&word)) && subject_denied(&words[..at]));
-    (!denied).then_some(at + 1 + end)
+    let noun = if FOUND.contains(&word) {
+        words[at + end]
+    } else {
+        word
+    };
+    let blocker = (problem || FOUND.contains(&word)) && !PROBLEMS.contains(&noun);
+    (!denied).then_some(ClauseReport {
+        end: at + 1 + end,
+        blocker,
+    })
 }
 
 fn problem_at(words: &[&str], at: usize, mentions: BlockerMentions) -> bool {
@@ -277,9 +331,13 @@ fn problem_at(words: &[&str], at: usize, mentions: BlockerMentions) -> bool {
         "finding" | "findings" => at > 0 && words[at - 1] == "blocking",
         _ => return PROBLEMS.contains(word),
     };
-    mentions == BlockerMentions::SettledDelta
-        && blocker
-        && follows(&words[at + 1..], &[&CLOSED]).is_none()
+    if mentions != BlockerMentions::SettledDelta || !blocker {
+        return false;
+    }
+    let predicate = words[at + 1..]
+        .iter()
+        .find(|w| !FILLERS.contains(w) && !["all", "both", "each", "already"].contains(w));
+    !predicate.is_some_and(|w| CLOSED.contains(w))
 }
 
 /// Words that end a clause's denial: what follows them is a new claim.

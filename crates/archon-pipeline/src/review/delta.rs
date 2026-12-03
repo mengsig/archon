@@ -141,7 +141,7 @@ fn agreed_commit<'a>(label: &str, claims: &'a [Option<String>]) -> Result<&'a st
 }
 
 fn withdraws_pass(summary: &str) -> bool {
-    Said::from_summary(summary) == Some(Said::Unknown)
+    Said::from_summary_reading(summary, BlockerMentions::Settled) == Some(Said::Unknown)
         || Said::json_taken_back_reading(summary, BlockerMentions::Settled)
 }
 
@@ -162,7 +162,7 @@ fn primary_result<'a>(
             [Some(json), structured],
         ));
     }
-    let word = match Said::from_summary(summary)? {
+    let word = match Said::from_summary_reading(summary, BlockerMentions::Settled)? {
         Said::Pass => "pass",
         Said::Fail => "fail",
         Said::Unknown => return None,
@@ -196,28 +196,23 @@ impl FindingIdentity {
         }
     }
 
-    fn keys(&self) -> [Option<FindingKey>; 3] {
-        let description = Some(FindingKey::Description(self.description.clone()));
-        match &self.id {
-            Some(id) => [
-                Some(FindingKey::Named(id.clone(), self.description.clone())),
-                Some(FindingKey::Id(id.clone())),
-                description,
-            ],
-            None => [
-                Some(FindingKey::Unnamed(self.description.clone())),
-                description,
-                None,
-            ],
-        }
+    fn named_key(&self) -> Option<FindingKey> {
+        Some(FindingKey::Named(
+            self.id.clone()?,
+            self.description.clone(),
+        ))
     }
 
-    fn matches(&self) -> [Option<FindingKey>; 3] {
-        let mut keys = self.keys();
-        if self.id.is_some() {
-            keys[2] = Some(FindingKey::Unnamed(self.description.clone()));
-        }
-        keys
+    fn id_key(&self) -> Option<FindingKey> {
+        self.id.clone().map(FindingKey::Id)
+    }
+
+    fn unnamed_key(&self) -> FindingKey {
+        FindingKey::Unnamed(self.description.clone())
+    }
+
+    fn description_key(&self) -> FindingKey {
+        FindingKey::Description(self.description.clone())
     }
 }
 
@@ -226,7 +221,14 @@ type FindingIndex = HashMap<FindingKey, VecDeque<usize>>;
 fn finding_index(findings: &[Value]) -> FindingIndex {
     let mut index = FindingIndex::new();
     for (at, finding) in findings.iter().enumerate() {
-        for key in FindingIdentity::of(finding).keys().into_iter().flatten() {
+        let identity = FindingIdentity::of(finding);
+        let keys = [
+            identity.named_key(),
+            identity.id_key(),
+            identity.id.is_none().then(|| identity.unnamed_key()),
+            Some(identity.description_key()),
+        ];
+        for key in keys.into_iter().flatten() {
             index.entry(key).or_default().push_back(at);
         }
     }
@@ -234,23 +236,44 @@ fn finding_index(findings: &[Value]) -> FindingIndex {
     index
 }
 
-fn take_match(
-    index: &mut FindingIndex,
-    used: &mut [bool],
-    identity: &FindingIdentity,
-) -> Option<usize> {
-    for key in identity.matches().into_iter().flatten() {
-        let Some(positions) = index.get_mut(&key) else {
-            continue;
-        };
-        while let Some(at) = positions.pop_front() {
-            assert!(at < used.len(), "only earlier findings are indexed");
-            if !std::mem::replace(&mut used[at], true) {
-                return Some(at);
+fn finding_matches(earlier: &[Value], later: &[Value]) -> Vec<Option<usize>> {
+    if earlier.is_empty() || later.is_empty() {
+        return vec![None; later.len()];
+    }
+    let mut index = finding_index(earlier);
+    let mut used = vec![false; earlier.len()];
+    let identities: Vec<_> = later.iter().map(FindingIdentity::of).collect();
+    let mut matches = vec![None; later.len()];
+    let mut reserve = |key: fn(&FindingIdentity) -> Option<FindingKey>| {
+        for (slot, identity) in matches.iter_mut().zip(&identities) {
+            if slot.is_some() {
+                continue;
+            }
+            let Some(positions) = key(identity).and_then(|key| index.get_mut(&key)) else {
+                continue;
+            };
+            while let Some(at) = positions.pop_front() {
+                if !used[at] {
+                    used[at] = true;
+                    *slot = Some(at);
+                    break;
+                }
             }
         }
-    }
-    None
+    };
+
+    // Reserve stable IDs across the whole source before matching unnamed descriptions.
+    reserve(FindingIdentity::named_key);
+    reserve(FindingIdentity::id_key);
+    reserve(|i| i.id.is_some().then(|| i.unnamed_key()));
+    reserve(|i| i.id.is_none().then(|| i.unnamed_key()));
+    reserve(|i| i.id.is_none().then(|| i.description_key()));
+    debug_assert!(matches.iter().flatten().all(|at| *at < earlier.len()));
+    debug_assert_eq!(
+        matches.iter().flatten().count(),
+        used.iter().filter(|u| **u).count()
+    );
+    matches
 }
 
 fn gathered_findings(
@@ -266,17 +289,15 @@ fn gathered_findings(
             .as_array()
             .ok_or("a fix review gives `findings` as an array")?;
         validate_findings(Some(list))?;
-        let mut index = finding_index(&findings);
-        let mut used = vec![false; findings.len()];
-        for stated in list {
-            let identity = FindingIdentity::of(stated);
+        let matches = finding_matches(&findings, list);
+        for (stated, matched) in list.iter().zip(matches) {
             let blocks = classify(stated);
             let mut finding = match stated {
                 Value::String(title) => serde_json::json!({"title": title}),
                 _ => stated.clone(),
             };
             finding["blocking"] = Value::Bool(blocks);
-            if let Some(at) = take_match(&mut index, &mut used, &identity) {
+            if let Some(at) = matched {
                 keep_stronger(&mut findings[at], finding);
             } else {
                 findings.push(finding);
@@ -542,6 +563,36 @@ mod tests {
     }
 
     #[test]
+    fn delta_lines_allow_settled_mentions_and_preserve_withdrawals() {
+        let rounds = rounds();
+        let supplemental = json!({"resolved_findings": [ID], "findings": [existing()]});
+        let stated =
+            json!({"verdict": "pass", "resolved_findings": [ID], "findings": [existing()]});
+        for report in [&supplemental, &stated] {
+            let read = |line: &str| {
+                let summary = format!("head: {HEAD}\nbase: {BASE}\nVERDICT: {line}");
+                Verdict::read_result_settling(
+                    &summary,
+                    Some(report),
+                    (&rounds.blockers, &rounds),
+                    &rounds.blockers,
+                )
+            };
+            let pass = read("PASS. The blocker was fixed.").unwrap();
+            assert!(pass.pass);
+            assert_eq!(pass.blocking, Some(0));
+            assert_eq!(pass.resolved_findings, [ID]);
+            for held in [
+                "PASS. The blocker was not fixed.",
+                "PASS (if the blocker is fixed)",
+                "PASS. The blocker was fixed.\nDo not merge yet.",
+            ] {
+                assert!(read(held).is_err(), "{held}");
+            }
+        }
+    }
+
+    #[test]
     fn a_shared_prefix_cannot_anchor_an_unreviewed_full_base() {
         let unrelated = format!("{}{}", &BASE[..7], "f".repeat(33));
         let primary = json!({"verdict": "fail", "head": HEAD, "base": unrelated,
@@ -623,6 +674,36 @@ mod tests {
             assert_eq!(read.listed_findings[0].id.as_deref(), Some(ID));
             assert_eq!(read.listed_findings[0].description, "Check the list");
         }
+    }
+
+    #[test]
+    fn stable_ids_reserve_their_matches_before_descriptions() {
+        let rounds = rounds();
+        let primary = json!({"verdict": "fail", "head": HEAD, "base": BASE, "findings": [
+            {"id": ID, "title": "Check the list", "blocking": false},
+            {"id": "agt_first:2", "title": "Check the list", "blocking": false}
+        ]});
+        let summary = json!({"findings": [
+            {"title": "Check the list", "blocking": false},
+            {"id": ID, "title": "An item disappears", "classification": "regression"}
+        ]})
+        .to_string();
+        let read = Verdict::read_result_settling(
+            &summary,
+            Some(&primary),
+            (&rounds.blockers, &rounds),
+            &rounds.blockers,
+        )
+        .unwrap();
+        assert_eq!(read.findings, Some(2));
+        assert!(!read.pass && read.blocking == Some(1));
+        let [first, second] = read.listed_findings.as_slice() else {
+            panic!("two findings")
+        };
+        assert_eq!(first.id.as_deref(), Some(ID));
+        assert!(first.blocking && first.description == "An item disappears");
+        assert_eq!(second.id.as_deref(), Some("agt_first:2"));
+        assert!(!second.blocking && second.description == "Check the list");
     }
 
     #[test]

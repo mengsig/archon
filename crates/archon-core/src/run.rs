@@ -297,7 +297,7 @@ impl Verdict {
     }
 
     /// [`Self::from_summary`], with blocker `mentions` read as given.
-    fn from_summary_reading(text: &str, mentions: BlockerMentions) -> Option<Self> {
+    pub fn from_summary_reading(text: &str, mentions: BlockerMentions) -> Option<Self> {
         let (line, value) = last_verdict_line(text)?;
         let verdict = Self::from_word(value, mentions);
         let end = line.as_ptr() as usize - text.as_ptr() as usize + line.len();

@@ -31,6 +31,10 @@ pub(super) struct State {
     pub prior_generation: Option<u64>,
     pub wait: u64,
     pub requeue: bool,
+    /// The process of the updater that holds this job now, for commands
+    /// that attach to it; absent from older checkpoints.
+    #[serde(default)]
+    pub worker: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +107,7 @@ impl State {
             prior_generation: None,
             wait: args.wait,
             requeue: args.requeue,
+            worker: None,
         };
         if let Some(line) = switched {
             fresh.note(line);
@@ -117,6 +122,25 @@ impl State {
         socket: &Path,
         dedicated: bool,
     ) -> anyhow::Result<()> {
+        self.check_installation(archon, config, socket)?;
+        anyhow::ensure!(
+            self.dedicated == dedicated,
+            "[aether] mode changed during the update"
+        );
+        Ok(())
+    }
+
+    /// That this update is for the archon at `archon` with `config` and `socket`.
+    pub fn check_installation(
+        &self,
+        archon: &Path,
+        config: &Path,
+        socket: &Path,
+    ) -> anyhow::Result<()> {
+        assert!(
+            archon.is_absolute() && config.is_absolute() && socket.is_absolute(),
+            "an installation is named by resolved paths"
+        );
         anyhow::ensure!(
             self.archon == archon && self.config == config && self.socket == socket,
             "a pending update belongs to {}, config {}, socket {}; resume it there with `archon update --yes`",
@@ -124,11 +148,13 @@ impl State {
             self.config.display(),
             self.socket.display()
         );
-        anyhow::ensure!(
-            self.dedicated == dedicated,
-            "[aether] mode changed during the update"
-        );
         Ok(())
+    }
+
+    /// The release this update installs: the one it selected, or the one asked for.
+    pub fn release_wanted(&self) -> anyhow::Result<Option<super::super::Version>> {
+        let named = self.release.as_deref().or(self.requested.as_deref());
+        named.map(str::parse).transpose()
     }
 
     /// `Some` with the line that records the switch when `args` names another

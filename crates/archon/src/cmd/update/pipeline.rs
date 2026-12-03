@@ -1,5 +1,6 @@
 //! Drive and observe the update across both daemon lifetimes.
 
+mod attach;
 mod handover;
 mod state;
 
@@ -17,6 +18,7 @@ use archon_core::update_progress::{self, Phase};
 use tokio::process::Child;
 use tokio::sync::watch;
 
+use self::attach::Wanted;
 use self::state::State;
 use super::{Interrupts, Place, Requirement, Source, Step, Version, installed_archon, location};
 use crate::cli::UpdateArgs;
@@ -24,6 +26,9 @@ use crate::cli::UpdateArgs;
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(250);
 const ATTACH: u8 = 75;
+/// How often a command starts its own updater when the one it found ends
+/// before it could follow that one's job.
+const SPAWNS: usize = 3;
 
 pub(super) async fn launch(
     args: &UpdateArgs,
@@ -34,47 +39,114 @@ pub(super) async fn launch(
     authorize()?;
     let data = std::path::absolute(archon_core::paths::data_dir())?;
     crate::instance::create_private_dir(&data)?;
-    let (mut diagnostics, from) = updater_log(&data)?;
-    let before = update_progress::read(&data)?.map(|snapshot| (snapshot.id, snapshot.lines.len()));
-    let mut child = spawn(args, &archon, &data, &diagnostics)?;
-    let mut observer = Observer {
-        cursor: before.clone(),
-        spoken: Instant::now(),
-    };
-    let end = tokio::select! {
-        biased;
-        signal = interrupts.next() => {
-            eprintln!("archon: stopped following the update ({}) while it runs independently. Follow with `archon status`.", signal.name());
-            return Ok(ExitCode::from(signal.exit_code()));
+    let wanted = Wanted::new(args, &archon)?;
+    for _ in 0..SPAWNS {
+        let mut run = Run::start(args, &archon, &data)?;
+        let mut observer = Observer {
+            cursor: run.before.clone(),
+            spoken: Instant::now(),
+        };
+        let followed = tokio::select! {
+            biased;
+            signal = interrupts.next() => {
+                eprintln!("archon: stopped following the update ({}) while it runs independently. Follow with `archon status`.", signal.name());
+                return Ok(ExitCode::from(signal.exit_code()));
+            }
+            followed = observer.follow(&data, &mut run.child, &wanted) => followed?,
+        };
+        match followed {
+            Followed::Own(success) => {
+                observer.publish(&data, false)?;
+                return run.result(&data, success, json);
+            }
+            Followed::Attached { job, last } => return attached(&wanted, &job, last, json),
+            Followed::Ended => {}
         }
-        end = observer.follow(&data, &mut child) => end?,
-    };
-    observer.publish(&data, false)?;
-    let state = State::load(&data)?;
-    let finished = state.as_ref().is_some_and(|state| {
-        let position = (state.progress.id.clone(), state.progress.lines.len());
-        before.as_ref() != Some(&position)
-            && (state.progress.phase == Phase::Done || state.progress.error.is_some())
-    });
-    if !end && !finished {
-        diagnostics.seek(SeekFrom::Start(from))?;
-        let mut detail = String::new();
-        diagnostics.take(16_384).read_to_string(&mut detail)?;
-        anyhow::bail!(
-            "the updater stopped before recording a result. {} Its full output is in {}. Resume with `archon update --yes`.",
-            detail.trim(),
-            update_progress::log_path(&data).display()
-        );
     }
-    let state = state.context("the updater did not write a result")?;
+    anyhow::bail!(
+        "other updaters kept finishing before this one could start or follow a job; run `archon update --yes` again"
+    )
+}
+
+/// The report of a job another command started and this one followed.
+fn attached(
+    wanted: &Wanted,
+    job: &State,
+    last: Option<State>,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    let last = last
+        .filter(|last| last.progress.id == job.progress.id)
+        .with_context(|| {
+            format!(
+                "the update this command followed (job {}) was replaced before it finished; check `archon status`",
+                job.progress.id
+            )
+        })?;
     if json {
-        crate::connect::print_json(&state.report())?;
+        crate::connect::print_json(&last.report())?;
     }
-    Ok(if end {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    match wanted.completed(&last) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(reason) => {
+            eprintln!("archon: {reason}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// This command's own detached updater, and where its output and its
+/// record stood when it started.
+struct Run {
+    child: Child,
+    log: File,
+    from: u64,
+    before: Option<(String, usize)>,
+}
+
+impl Run {
+    fn start(args: &UpdateArgs, archon: &Path, data: &Path) -> anyhow::Result<Self> {
+        let (log, from) = updater_log(data)?;
+        let before =
+            update_progress::read(data)?.map(|snapshot| (snapshot.id, snapshot.lines.len()));
+        let child = spawn(args, archon, data, &log)?;
+        Ok(Self {
+            child,
+            log,
+            from,
+            before,
+        })
+    }
+
+    /// The outcome of the updater this command started: its record, or
+    /// its output when it ended without one.
+    fn result(mut self, data: &Path, success: bool, json: bool) -> anyhow::Result<ExitCode> {
+        let state = State::load(data)?;
+        let finished = state.as_ref().is_some_and(|state| {
+            let position = (state.progress.id.clone(), state.progress.lines.len());
+            self.before.as_ref() != Some(&position)
+                && (state.progress.phase == Phase::Done || state.progress.error.is_some())
+        });
+        if !success && !finished {
+            self.log.seek(SeekFrom::Start(self.from))?;
+            let mut detail = String::new();
+            self.log.take(16_384).read_to_string(&mut detail)?;
+            anyhow::bail!(
+                "the updater stopped before recording a result. {} Its full output is in {}. Resume with `archon update --yes`.",
+                detail.trim(),
+                update_progress::log_path(data).display()
+            );
+        }
+        let state = state.context("the updater did not write a result")?;
+        if json {
+            crate::connect::print_json(&state.report())?;
+        }
+        Ok(if success {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        })
+    }
 }
 
 /// The updater's own output, kept after this terminal closes, and where this run's begins.
@@ -137,16 +209,32 @@ struct Observer {
     spoken: Instant,
 }
 
+/// How following an update ended.
+enum Followed {
+    /// This command's own updater exited, successfully or not.
+    Own(bool),
+    /// Another command's updater, running this command's job, ended; `last`
+    /// is its record then.
+    Attached { job: State, last: Option<State> },
+    /// The running updater ended before this command could follow its job.
+    Ended,
+}
+
 impl Observer {
-    async fn follow(&mut self, data: &Path, child: &mut Child) -> anyhow::Result<bool> {
+    async fn follow(
+        &mut self,
+        data: &Path,
+        child: &mut Child,
+        wanted: &Wanted,
+    ) -> anyhow::Result<Followed> {
         let mut interval = tokio::time::interval(POLL);
         loop {
             tokio::select! {
                 status = child.wait() => {
                     let status = status.context("waiting for the detached updater")?;
                     return match status.code() {
-                        Some(code) if code == i32::from(ATTACH) => self.attach(data).await,
-                        _ => Ok(status.success()),
+                        Some(code) if code == i32::from(ATTACH) => self.attach(data, wanted).await,
+                        _ => Ok(Followed::Own(status.success())),
                     };
                 }
                 _ = interval.tick() => self.publish(data, true)?,
@@ -154,14 +242,25 @@ impl Observer {
         }
     }
 
-    async fn attach(&mut self, data: &Path) -> anyhow::Result<bool> {
-        eprintln!("archon: an updater is already running; following its progress.");
+    /// Follow the running updater's job to its end, once it is the one
+    /// this command asked for.
+    async fn attach(&mut self, data: &Path, wanted: &Wanted) -> anyhow::Result<Followed> {
+        let Some(job) = attach::running_job(data).await? else {
+            return Ok(Followed::Ended);
+        };
+        wanted.check(&job)?;
+        eprintln!(
+            "archon: an updater is already running job {}; following its progress.",
+            job.progress.id
+        );
         self.cursor = None;
         while update_progress::active(data)? {
             self.publish(data, true)?;
             tokio::time::sleep(POLL).await;
         }
-        Ok(update_progress::read(data)?.is_some_and(|snapshot| snapshot.phase == Phase::Done))
+        self.publish(data, false)?;
+        let last = State::load(data)?;
+        Ok(Followed::Attached { job, last })
     }
 
     fn publish(&mut self, data: &Path, heartbeat: bool) -> anyhow::Result<()> {
@@ -220,6 +319,8 @@ pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
         config.aether.mode == AetherMode::Dedicated,
         &installed,
     )?;
+    // A command that attaches follows the job only once its live holder recorded it.
+    state.worker = Some(std::process::id());
     state.save(&data)?;
     if let Err(error) = drive(&mut state, &data, &config).await {
         let running = handover::inventory(&state, &config).await;

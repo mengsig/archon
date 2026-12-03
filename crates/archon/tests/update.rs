@@ -580,6 +580,66 @@ fn ctrl_c_detaches_the_waiter_and_a_second_update_follows_the_same_job() {
     assert_eq!(version_requests, ["/latest/download/VERSION"]);
 }
 
+#[test]
+fn a_caller_pinning_another_release_never_attaches_to_the_running_update() {
+    let installed = Installed::new();
+    publish(
+        &installed.releases(),
+        &format!("v{CURRENT}"),
+        &target(),
+        &archon_script(CURRENT),
+        true,
+    );
+    publish(
+        &installed.releases(),
+        "v0.9.0",
+        &target(),
+        &archon_script("0.9.0"),
+        false,
+    );
+    blocking_aether(&installed);
+    let pinned = |version: &str| {
+        installed
+            .command(
+                &installed.archon(),
+                &["update", "--yes", "--version", version],
+            )
+            .env("AETHER_BACKGROUND_JOB", "proc_TEST")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = pinned(&format!("v{CURRENT}"));
+    let calls = installed.path("data/aether-calls");
+    wait_until(|| calls.is_file(), "the update never reached Aether");
+    let other = exit_within(pinned("v0.9.0"), Duration::from_secs(20));
+    assert!(!other.status.success(), "{other:?}");
+    let refused = text(&other.stderr);
+    assert!(
+        refused.contains(&format!("another update, to {CURRENT}, is running"))
+            && refused.contains("it does not install 0.9.0"),
+        "{refused}"
+    );
+    assert!(
+        archon_core::update_progress::active(&installed.path("data")).unwrap(),
+        "the refused caller left the running update alone"
+    );
+    let same = pinned(&format!("v{CURRENT}"));
+    std::fs::write(installed.path("data/release-aether"), "").unwrap();
+    for update in [first, same] {
+        let out = exit_within(update, Duration::from_secs(20));
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert_eq!(std::fs::read_to_string(calls).unwrap(), "update\n");
+    assert_eq!(installed.version(), format!("archon {CURRENT}"));
+    let requests = installed.server.requests();
+    assert!(
+        requests.iter().all(|path| !path.contains("v0.9.0")),
+        "nothing fetched the other release: {requests:?}"
+    );
+}
+
 fn assert_status_during_update(installed: &Installed) {
     let status = installed
         .command(&installed.archon(), &["--json", "status"])

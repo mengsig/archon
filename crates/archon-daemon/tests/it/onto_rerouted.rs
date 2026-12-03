@@ -17,6 +17,8 @@ use common::delivery::{FakeGh, add_origin, origin_of, pushed, record};
 use common::{Harness, REPO_NAME, git};
 use serde_json::{Value, json};
 
+mod identity;
+
 const PR: &str = "https://github.com/o/r/pull/100";
 
 /// `origin` gains `feature`, one commit past `main`, pushed from a clone

@@ -121,6 +121,22 @@ case "$1 $2" in
     read -r number base head < "$pr"
     listed=o/r
     [ -f "$state/listed-in" ] && listed=$(cat "$state/listed-in")
+    if [ "${10##*,}" = "headRepositoryOwner" ]; then
+        [ "${11} ${12}" = "--repo github.com/o/r" ] || exit 2
+        sha=$(git --git-dir="$(dirname "$0")/origin.git" rev-parse --verify "refs/heads/$head") || exit 1
+        python3 - "$state" "$listed" "$number" "$head" "$sha" "$base" <<'PY'
+import json, pathlib, sys
+state, listed, number, head, sha, base = sys.argv[1:]
+pr = dict(url=f"https://github.com/{listed}/pull/{number}", number=int(number),
+          headRefName=head, headRefOid=sha, baseRefName=base, state="OPEN",
+          headRepositoryOwner={"login": "o"}, headRepository={"name": "r"}, isCrossRepository=False)
+overrides = pathlib.Path(state, "listed-fields.json")
+if overrides.exists():
+    pr.update(json.loads(overrides.read_text()))
+print(json.dumps([pr]))
+PY
+        exit $?
+    fi
     printf '[{"url":"https://github.com/%s/pull/%s","number":%s,"headRefName":"%s","state":"OPEN","baseRefName":"%s"}]' \
         "$listed" "$number" "$number" "$head" "$base"
     ;;
@@ -278,6 +294,13 @@ impl FakeGh {
     /// `gh pr list --head` shows what it finds as the repository `name`'s.
     pub fn list_in(&self, name: &str) {
         std::fs::write(self.state.join("listed-in"), name).expect("repository");
+    }
+
+    /// Override selected fields in the listed rerouted PR, once its branch has an open PR.
+    pub fn list_with_fields(&self, fields: Value) {
+        assert!(fields.is_object(), "PR fields");
+        std::fs::write(self.state.join("listed-fields.json"), fields.to_string())
+            .expect("PR fields");
     }
 
     /// A pull request open already for `branch`, onto `base`.

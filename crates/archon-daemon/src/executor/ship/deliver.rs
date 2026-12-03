@@ -544,7 +544,7 @@ async fn open_for_delivery(
         title: &plan.record.title,
         body: &body,
         draft: opening.draft,
-        within: bound.map(|onto| &onto.pr),
+        within: bound.map(|onto| (&onto.pr, commit.as_str())),
     };
     let pr = match deliver_pr(ctx, run, repo, (&commit, bound), request).await? {
         Ok(pr) => pr,
@@ -884,11 +884,11 @@ async fn deliver_pr(
     let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
     assert_eq!(
         request.within,
-        bound.map(|onto| &onto.pr),
+        bound.map(|onto| (&onto.pr, commit)),
         "a bound delivery opens where it pushes"
     );
     // Before the push and anything `gh` creates or changes.
-    if let Some(within) = request.within
+    if let Some((within, _)) = request.within
         && let Some(refusal) = remote::selects_elsewhere(gh, repo, within).await?
     {
         return Ok(Err(refusal));
@@ -905,10 +905,6 @@ async fn deliver_pr(
         Ok(pr) => pr,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let foreign = |within| remote::outside(within, &pr.url);
-    if let Some(refusal) = request.within.and_then(foreign) {
-        return Ok(Err(refusal));
-    }
     match initiative_ship::record(ctx, run, &pr.url).await {
         Ok(()) => Ok(Ok(pr)),
         Err(ArchonError::Invalid(why)) => Ok(Err(why)),

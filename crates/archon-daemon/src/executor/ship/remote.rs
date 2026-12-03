@@ -28,9 +28,8 @@ pub(crate) struct Request<'a> {
     pub body: &'a str,
     /// Opened as a draft: a member of an atomic initiative, until all pass.
     pub draft: bool,
-    /// A pull request of the repository, host and all, it must be found or
-    /// opened in; `None` for whichever repository `gh` selects.
-    pub within: Option<&'a PullRequestRef>,
+    /// For a reroute, the original PR identifies the repository and the commit pins the head.
+    pub within: Option<(&'a PullRequestRef, &'a str)>,
 }
 
 /// What one delivery pushes: `commit` to `branch`, and, for a change first
@@ -254,22 +253,31 @@ pub(super) async fn pull_request_with_times(
         request.branch, request.base,
         "a change is for another branch"
     );
-    let found = match open_prs(binary, repo, request.branch).await? {
+    let found = match delivery_prs(binary, repo, request).await? {
         Ok(found) => found,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    // Before any of them is retargeted.
-    let foreign = |pr: &gh::PullRequest| outside(request.within?, &pr.url);
-    if let Some(refusal) = found.iter().find_map(foreign) {
-        return Ok(Err(refusal));
-    }
     match found.as_slice() {
         [] => create(binary, repo, request).await,
         [pr] => {
-            if pr.base_ref_name != request.base {
-                retarget(binary, repo, &pr.url, request.base).await?;
+            if pr.base_ref_name == request.base {
+                return Ok(Ok(pr.clone()));
             }
-            Ok(Ok(pr.clone()))
+            retarget(binary, repo, &pr.url, request.base).await?;
+            if request.within.is_none() {
+                return Ok(Ok(pr.clone()));
+            }
+            let after = match delivery_prs(binary, repo, request).await? {
+                Ok(after) => after,
+                Err(blocked) => return Ok(Err(blocked)),
+            };
+            match after.as_slice() {
+                [same] if same.url == pr.url => Ok(verified_base(same, request.base)),
+                _ => Ok(Err(format!(
+                    "BLOCKED: {} could not be confirmed after retargeting",
+                    pr.url
+                ))),
+            }
         }
         several => Ok(Err(format!(
             "GitHub lists {} open pull requests for `{}`; close all but one, then retry the item",
@@ -277,6 +285,80 @@ pub(super) async fn pull_request_with_times(
             request.branch
         ))),
     }
+}
+
+/// A rerouted delivery can only take a PR whose head is the branch and commit it pushed.
+async fn delivery_prs(
+    binary: &Path,
+    repo: &Repo,
+    request: Request<'_>,
+) -> Result<Result<Vec<gh::PullRequest>, String>, ArchonError> {
+    let branch = request.branch;
+    let Some((within, commit)) = request.within else {
+        return open_prs(binary, repo, branch).await;
+    };
+    assert!(stack::is_commit_id(commit), "pinned before the push");
+    let repository = repository_of(within);
+    let listed = match gh::open_headed_of_branch(binary, repo, branch, &repository).await {
+        Ok(listed) => listed,
+        Err(ArchonError::Invalid(blocked)) => return Ok(Err(blocked)),
+        Err(ArchonError::Protocol(why)) => {
+            return Ok(Err(format!(
+                "BLOCKED: cannot verify the pull request for `{branch}`: {why}"
+            )));
+        }
+        Err(ArchonError::Unavailable(why)) if why.to_lowercase().contains("unknown json field") => {
+            return Ok(Err(format!(
+                "BLOCKED: cannot verify the pull request for `{branch}`: {why}"
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+    if listed.len() > 1 {
+        return Ok(Err(format!(
+            "BLOCKED: GitHub lists {} open pull requests for `{branch}` in {repository}; close all but one and retry",
+            listed.len()
+        )));
+    }
+    let found = listed
+        .into_iter()
+        .map(|headed| verified_head(headed, within, branch, commit));
+    Ok(found.collect())
+}
+
+fn verified_head(
+    headed: gh::Headed,
+    within: &PullRequestRef,
+    branch: &str,
+    commit: &str,
+) -> Result<gh::PullRequest, String> {
+    let pr = &headed.pr;
+    assert!(pr.is_open(), "checked when listed");
+    assert_eq!(pr.head_ref_name, branch, "checked when listed");
+    if let Some(blocked) = outside(within, &pr.url) {
+        return Err(blocked);
+    }
+    let head_repo = headed.head_repository();
+    if headed.is_cross_repository
+        || !head_repo
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&within.repository))
+    {
+        return Err(format!(
+            "BLOCKED: GitHub did not confirm {} has its head branch `{branch}` in {} (reported head repository: {})",
+            pr.url,
+            repository_of(within),
+            head_repo.as_deref().unwrap_or("unknown")
+        ));
+    }
+    if pr.head_ref_oid.as_deref() != Some(commit) {
+        return Err(format!(
+            "BLOCKED: {} shows head {} for `{branch}`; the pushed commit was {commit}",
+            pr.url,
+            pr.head_ref_oid.as_deref().unwrap_or("unknown")
+        ));
+    }
+    Ok(headed.pr)
 }
 
 /// Open `request` and return its URL as GitHub then lists it. A refused
@@ -306,18 +388,22 @@ async fn create(
     if request.draft {
         args.push("--draft");
     }
-    let named = request.within.map(repository_of);
+    let named = request.within.map(|(within, _)| repository_of(within));
     if let Some(named) = &named {
         // Named, so no other repository `gh` selects by now is written to.
         args.extend(["--repo", named.as_str()]);
     }
     let created = gh::run(binary, repo, &args, Some(request.body)).await?;
-    let listed = match open_prs(binary, repo, request.branch).await? {
+    let listed = match delivery_prs(binary, repo, request).await? {
         Ok(listed) => listed,
         Err(refusal) => return Ok(Err(refusal)),
     };
     if let [pr] = listed.as_slice() {
-        return Ok(Ok(pr.clone()));
+        return Ok(if request.within.is_some() {
+            verified_base(pr, request.base)
+        } else {
+            Ok(pr.clone())
+        });
     }
     let said = created.detail();
     if let Some(blocked) = needs_operator("opening the pull request", &said) {
@@ -338,6 +424,18 @@ async fn create(
         listed.len(),
         request.branch
     )))
+}
+
+fn verified_base(pr: &gh::PullRequest, base: &str) -> Result<gh::PullRequest, String> {
+    assert!(pr.is_open(), "verified open on this listing");
+    assert!(!base.is_empty(), "the requested destination");
+    if pr.base_ref_name == base {
+        return Ok(pr.clone());
+    }
+    Err(format!(
+        "BLOCKED: {} targets `{}` after the change, but delivery requires `{base}`",
+        pr.url, pr.base_ref_name
+    ))
 }
 
 fn create_refusal(request: Request<'_>, said: &str) -> Option<String> {

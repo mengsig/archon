@@ -1478,6 +1478,13 @@ impl FakeBackend {
         self.state().open_calls.insert(agent.clone(), call);
     }
 
+    pub fn finish_open_call(&self, agent: &AetherAgentId) {
+        assert!(
+            self.state().open_calls.remove(agent).is_some(),
+            "the call was open"
+        );
+    }
+
     /// `is_live` reports the delegated `agent` live, as Aether does while it works.
     pub fn keep_live(&self, agent: &AetherAgentId) {
         let mut state = self.state();

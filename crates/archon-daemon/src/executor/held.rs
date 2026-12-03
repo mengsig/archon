@@ -143,7 +143,7 @@ async fn raise(
 
 /// Raise `lead`, then each live helper beneath it whose deadline is lower,
 /// for an Aether that cannot update a subtree: a held helper may be the one
-/// Aether holds. A helper that ended refuses; one with no deadline keeps none.
+/// Aether holds. Only an ended helper can refuse without delaying the raise.
 async fn raise_each(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
@@ -165,7 +165,11 @@ async fn raise_each(
             Ok(()) => {}
             Err(error) if resume::unanswered(&error) || error.is_store() => return Err(error),
             Err(refusal) => {
-                tracing::warn!(agent = %helper.agent, %refusal, "held helper's deadline not moved; it has most likely ended");
+                let stopped = ctx.backend.is_stopped(&helper.agent).await?;
+                tracing::warn!(agent = %helper.agent, %refusal, stopped, "helper deadline not raised");
+                if !stopped {
+                    return Err(refusal);
+                }
             }
         }
     }

@@ -1662,7 +1662,8 @@ in a new worktree off the base branch (§13).
   A tool call still open, read from Aether
   for each agent of the tree, is progress up to its own
   limit (`hung_tool_minutes`, or `hung_check_minutes` for a known long
-  check), and a tree with an operator gate or question open, or that Aether
+  check). Of its transcript messages, only nonblank assistant text refreshes
+  that timer. A tree with an operator gate or question open, or that Aether
   holds (an approval, a quota or credentials block, an inspection), is not
   judged. The guard reads the lead's tree at most once a minute, and only
   once the lead itself was silent for the window. The stop is a stall: the

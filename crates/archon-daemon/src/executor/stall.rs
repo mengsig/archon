@@ -395,9 +395,42 @@ impl Tree {
 }
 
 enum Check {
-    Hang(hang_guard::Guard),
+    Hang {
+        guard: hang_guard::Guard,
+        repeated: Option<RepeatedCall>,
+    },
     Watchdog,
     Inspection(Duration),
+}
+
+struct RepeatedCall {
+    id: String,
+    requested_at: Timestamp,
+}
+
+impl RepeatedCall {
+    async fn still_hung(
+        &self,
+        ctx: &DaemonContext,
+        lead: &AetherAgentId,
+        tree: &Tree,
+        guard: &hang_guard::Guard,
+        now: Timestamp,
+    ) -> Result<bool, ArchonError> {
+        assert!(!self.id.is_empty(), "the repeated call has an id");
+        let limits = guard.tool.expect("watchdog limits for a judged call");
+        let Some(pulse) = read_pulse(ctx, lead).await? else {
+            return Ok(false);
+        };
+        let heard = ctx.activity.newest(lead, &tree.beneath, now);
+        let reading = read_tree(now, heard, false, pulse);
+        let Verdict::Hung(hung) = judge_hung(ctx, &limits, lead, &reading).await? else {
+            return Ok(false);
+        };
+        Ok(hung.call.id == self.id
+            && hung.call.requested_at == self.requested_at
+            && hung.silent >= guard.window)
+    }
 }
 
 pub(super) struct Stop {
@@ -406,6 +439,28 @@ pub(super) struct Stop {
 }
 
 impl Stop {
+    fn for_call(stop: hung::Stop, hung: hung::Hung, guard: hang_guard::Guard) -> Self {
+        assert!(
+            hung.silent >= hung.limit,
+            "only overdue calls are judged hung"
+        );
+        let (reason, repeated) = match stop {
+            hung::Stop::Repeated(reason) => (
+                reason,
+                Some(RepeatedCall {
+                    id: hung.call.id,
+                    requested_at: hung.call.requested_at,
+                }),
+            ),
+            hung::Stop::Unwoken(reason) => (reason, None),
+        };
+        assert!(is_stall(&reason), "a hung-call stop is a stall");
+        Self {
+            reason,
+            check: Check::Hang { guard, repeated },
+        }
+    }
+
     fn inspection(reason: String, window: Duration) -> Self {
         assert!(is_stall(&reason), "failed recovery is a stall");
         assert!(!window.is_zero(), "recovery follows an enabled check");
@@ -428,34 +483,31 @@ impl Stop {
             .aether_agent
             .as_ref()
             .expect("a stalled stage has a lead");
+        if waits_on_answer(ctx, stage).await? {
+            return Ok(None);
+        }
         let tree = Tree::read(ctx, lead).await?;
         let now = archon_core::now().max(scanned_at);
-        let window = match self.check {
-            Check::Hang(guard) => {
+        let window = match &self.check {
+            Check::Hang { guard, repeated } => {
                 if hang_guard::vouched_for(ctx, lead).await?
-                    || hang_guard::any_call_in_progress(ctx, &guard, lead, &tree.descendants, now)
+                    || hang_guard::any_call_in_progress(ctx, guard, lead, &tree.descendants, now)
                         .await?
+                {
+                    return Ok(None);
+                }
+                if let Some(call) = repeated
+                    && !call.still_hung(ctx, lead, &tree, guard, now).await?
                 {
                     return Ok(None);
                 }
                 guard.window
             }
             Check::Watchdog => {
-                let Some(pulse) = read_pulse(ctx, lead).await? else {
+                let Some(window) = watchdog_window(ctx, lead, &tree, now).await? else {
                     return Ok(None);
                 };
-                let policy = Policy::of(&ctx.config.limits).expect("the watchdog found a stall");
-                let seen = ctx.activity.newest(lead, &tree.beneath, now);
-                let Verdict::Stalled { engine_known, .. } =
-                    judge(&policy, &read_tree(now, seen, false, pulse))
-                else {
-                    return Ok(None);
-                };
-                if engine_known {
-                    policy.silence
-                } else {
-                    policy.fallback
-                }
+                window
             }
             Check::Inspection(window) => {
                 let Some(pulse) = read_pulse(ctx, lead).await? else {
@@ -464,18 +516,42 @@ impl Stop {
                 if !pulse.inspection {
                     return Ok(None);
                 }
-                window
+                *window
             }
         };
-        if waits_on_answer(ctx, stage).await? {
-            return Ok(None);
-        }
         Ok(Some(Confirmation {
             lead: lead.clone(),
             beneath: tree.beneath,
             cutoff: now - chrono::Duration::from_std(window).expect("minutes fit a duration"),
         }))
     }
+}
+
+async fn watchdog_window(
+    ctx: &DaemonContext,
+    lead: &AetherAgentId,
+    tree: &Tree,
+    now: Timestamp,
+) -> Result<Option<Duration>, ArchonError> {
+    let policy = Policy::of(&ctx.config.limits).expect("the watchdog found a stall");
+    let Some(pulse) = read_pulse(ctx, lead).await? else {
+        return Ok(None);
+    };
+    let seen = ctx.activity.newest(lead, &tree.beneath, now);
+    let Verdict::Stalled {
+        silent,
+        engine_known,
+    } = judge(&policy, &read_tree(now, seen, false, pulse))
+    else {
+        return Ok(None);
+    };
+    let window = if engine_known {
+        policy.silence
+    } else {
+        policy.fallback
+    };
+    assert!(silent >= window, "a stall has passed its window");
+    Ok(Some(window))
 }
 
 pub(super) struct Confirmation {
@@ -571,7 +647,10 @@ async fn guarded(
             let reason = hang_guard::check(ctx, guard, stage, lead, now).await?;
             Ok(reason.map(|reason| Stop {
                 reason,
-                check: Check::Hang(*guard),
+                check: Check::Hang {
+                    guard: *guard,
+                    repeated: None,
+                },
             }))
         }
         Verdict::Hung(hung) => {
@@ -581,9 +660,10 @@ async fn guarded(
             };
             // An interrupt recovers the stage; only a stop settles it, as a hang.
             let stop = hung::act(ctx, stage, lead, &hung, now).await?;
-            Ok(stop.map(|why| Stop {
-                reason: hang_and_why(hang, &why),
-                check: Check::Hang(*guard),
+            Ok(stop.map(|stop| {
+                let mut stop = Stop::for_call(stop, hung, *guard);
+                stop.reason = hang_and_why(hang, &stop.reason);
+                stop
             }))
         }
         verdict => act_on(ctx, stage, lead, verdict, now).await,
@@ -653,10 +733,7 @@ async fn act_on(
                 window: limits.tool,
                 tool: Some(limits),
             };
-            Ok(stop.map(|reason| Stop {
-                reason,
-                check: Check::Hang(guard),
-            }))
+            Ok(stop.map(|stop| Stop::for_call(stop, hung, guard)))
         }
         Verdict::Healthy => Ok(None),
     }

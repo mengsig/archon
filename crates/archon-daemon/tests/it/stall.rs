@@ -680,6 +680,46 @@ fn open_call(id: &str, command: &str, minutes: i64) -> OpenToolCall {
 
 const STUCK: &str = "git status --short; git rev-parse HEAD HEAD^{tree}; kill 1227080";
 
+#[tokio::test]
+async fn a_repeat_hung_call_that_finishes_during_the_scan_does_not_cancel_the_lead() {
+    let h = watchdog_alone().await;
+    h.enqueue("second call finishes during the scan").await;
+    h.dispatch().await;
+    let stage = the_only_running(&h).await;
+    let agent = lead(&stage);
+    let interrupted_at = archon_core::now() - chrono::Duration::minutes(21);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(
+            &format!("hung_tool:{}", stage.id),
+            &interrupted_at.to_rfc3339(),
+        )
+        .unwrap();
+    h.backend.set_pulse(&agent, renewed());
+    h.backend
+        .set_open_call(&agent, open_call("call_2", STUCK, 21));
+    went_silent(&h, &agent, 21);
+
+    let (backend, finished) = (h.backend.clone(), agent.clone());
+    h.backend
+        .after_next_open_call(move || backend.finish_open_call(&finished));
+    sweep(&h).await;
+
+    assert!(
+        h.ctx
+            .backend
+            .open_tool_call(&agent)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(the_only_running(&h).await.id, stage.id);
+    assert!(h.backend.cancelled().is_empty());
+    assert!(h.kv(&format!("stall_intent:{}", stage.id)).await.is_none());
+}
+
 /// 2026-11-01: a stage agent sat 85 min in one Bash call while its engine
 /// lived and Aether renewed its lease; the watchdog never fired.
 #[tokio::test]

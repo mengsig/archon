@@ -326,6 +326,49 @@ async fn stored_spawn(h: &Harness, stage: &StageRun) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn legacy_migration_waits_for_a_live_helper_to_accept_its_deadline_raise() {
+    let mut h = Harness::new().await;
+    let (_, stage) = started(&h, "helper refuses an old deadline lift once").await;
+    let agent = lead(&stage);
+    let old = archon_core::now() + chrono::Duration::minutes(5);
+    let item = archon_core::now() + chrono::Duration::days(1);
+    let helper = h.backend.delegate(&agent, MODEL);
+    h.backend.keep_live(&helper);
+    h.backend.limit_delegated(&helper, old);
+    reserved_before_the_guard(&h, &stage, old, Some(item)).await;
+    let backend = h.backend.clone();
+    h.backend.on_next_update(move || {
+        backend.fail_next_update(ArchonError::Invalid("helper refused its raise once".into()));
+    });
+    sweep(&h).await;
+
+    assert_eq!(common::stored_deadline(&h, &stage).await, Some(old));
+    assert_ne!(stored_spawn(&h, &stage).await["hang_guarded"], true);
+    assert!(
+        h.backend
+            .updates()
+            .iter()
+            .any(|(to, u)| *to == agent && u.deadline == Some(item))
+    );
+    assert!(!h.backend.updates().iter().any(|(to, _)| *to == helper));
+
+    h.restart();
+    archon_daemon::executor::recover(&h.ctx)
+        .await
+        .expect("recover legacy row");
+    sweep(&h).await;
+    assert_eq!(h.running().await[0].id, stage.id);
+    assert!(
+        h.backend
+            .updates()
+            .iter()
+            .any(|(to, u)| *to == helper && u.deadline == Some(item))
+    );
+    assert_eq!(common::stored_deadline(&h, &stage).await, Some(item));
+    assert_eq!(stored_spawn(&h, &stage).await["hang_guarded"], true);
+}
+
+#[tokio::test]
 async fn a_legacy_deadline_past_its_item_is_migrated_to_the_item() {
     let h = Harness::new().await;
     let (_, stage) = started(&h, "a legacy deadline beyond its item").await;

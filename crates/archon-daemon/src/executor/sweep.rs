@@ -319,10 +319,14 @@ pub(super) async fn check_outcome(
 ) -> Result<FollowUp, ArchonError> {
     match ctx.backend.task_outcome(task).await {
         Ok(Some(outcome)) => {
-            let settled = settle::settle(ctx, stage, outcome).await;
-            let unanswered = settled.as_ref().is_err_and(park_check_retries);
+            let settled = settle::settle_or_leave(ctx, stage, outcome).await;
+            // Left to a settlement in flight, or failed on Aether: nothing says the stage ended.
+            let unanswered = match &settled {
+                Ok(left) => left.is_none(),
+                Err(error) => park_check_retries(error),
+            };
             leave_check_to_settlement(ctx, stage, unanswered).await;
-            settled
+            settled.map(Option::unwrap_or_default)
         }
         Ok(None) => check_parked(ctx, stage, task).await,
         Err(error) => {
@@ -361,7 +365,7 @@ fn park_check_retries(error: &ArchonError) -> bool {
 }
 
 /// A task with its result is no parked lead: its check goes, as its settlement keeps its
-/// own retry. One Aether left `unanswered` with no retry recorded is read again instead.
+/// own retry. One left `unanswered` with no retry recorded is read again instead.
 async fn leave_check_to_settlement(ctx: &DaemonContext, stage: &StageRunId, unanswered: bool) {
     let mut table = ctx.runs.lock().await;
     if unanswered && !table.settle_retries.contains_key(stage) {

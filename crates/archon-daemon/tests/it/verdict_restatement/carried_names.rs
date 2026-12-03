@@ -14,7 +14,10 @@ use super::settle;
 use crate::capped_retry::strict_item;
 use crate::common::Harness;
 use crate::common::delivery::{pass_by, record as unshipped};
-use crate::early_end::cold_after_a_fix_one_reviewer_read;
+use crate::early_end::{
+    cold_after_a_fix_one_reviewer_read, cold_after_an_amend_and_a_fix_many_read,
+    cold_after_an_amend_and_a_standing_fail,
+};
 
 const SUMMARY: &str = "Shipped the reviewed head.";
 
@@ -152,4 +155,66 @@ async fn a_record_claiming_no_review_is_offered_a_set_that_reads_the_final_head(
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
     let by = recorded(&h, &cold).await;
     assert!(by.iter().any(|name| name == last.as_str()), "{by:?}");
+}
+
+/// Three reviewers passed the head whole, a fourth failed it with a blocker, and a fifth
+/// passed a commit since amended away. A record naming the three sets no fail aside.
+#[tokio::test]
+async fn a_record_leaving_out_a_standing_fail_is_refused_beside_an_amended_away_read() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let (cold, passing, failed) = cold_after_an_amend_and_a_standing_fail(&h, 3).await;
+    let short = naming(&h, &cold, &passing).await;
+
+    let told = refusal(precheck(&h, &cold, short.clone()).await);
+    let stands = format!("{failed} failed the change");
+    assert!(told.contains(&stands), "the fail left out stands: {told}");
+    let offers = told.contains("Set `structured.review` to");
+    assert!(!offers, "no names make a review of a failed head: {told}");
+
+    settle(&h, SUMMARY, short).await;
+    let state = h.state(&item.id).await;
+    assert!(
+        !matches!(state, QueueState::Succeeded { .. }),
+        "a head a reviewer failed never ships: {state:?}"
+    );
+    let stored = h.ctx.store.lock().await.stage_run(&cold.id).unwrap();
+    let review = stored.structured.map(|record| record["review"].clone());
+    let unverified = review.is_none_or(|review| review.get("reviewer_agents").is_none());
+    assert!(unverified, "no review is recorded past {failed}");
+}
+
+/// Three reviewers passed a head whole, twelve passed the fix after it as a delta, and one
+/// passed a commit since amended away. The offered twelve keep the whole-change readers the
+/// deltas start from, so the offer makes the review alone and is accepted.
+#[tokio::test]
+async fn an_offer_cut_to_a_record_s_limit_keeps_the_reads_the_head_s_pass_starts_from() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let read = (3, MAX_NAMED_REVIEWERS);
+    let (cold, anchors, readers) = cold_after_an_amend_and_a_fix_many_read(&h, read).await;
+    let mut unreviewed = naming(&h, &cold, &[]).await;
+    unreviewed.as_object_mut().unwrap().remove("review");
+
+    let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
+    let (review, names) = offered(&told);
+    assert_eq!(names.len(), MAX_NAMED_REVIEWERS, "{told}");
+    let named = |agent: &AetherAgentId| names.iter().any(|name| name == agent.as_str());
+    assert!(readers.iter().any(named), "a reader of the head: {told}");
+    assert!(
+        anchors.iter().all(named),
+        "every whole-change reader: {told}"
+    );
+
+    unreviewed["review"] = json!(review);
+    let accepted = precheck(&h, &cold, unreviewed.clone()).await;
+    assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");
+    settle(&h, SUMMARY, unreviewed).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    let by = recorded(&h, &cold).await;
+    assert!(
+        anchors.iter().all(|one| by.contains(&one.to_string())),
+        "{by:?}"
+    );
 }

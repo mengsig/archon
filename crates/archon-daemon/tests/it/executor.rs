@@ -3553,6 +3553,71 @@ async fn a_settlement_a_due_check_could_not_finish_is_made_again_by_the_sweep() 
     assert!(!owed, "a settled stage owes no check");
 }
 
+/// Another settlement holds the stage's verification when the sweep's check reads the
+/// finished task, and then fails on a lookup Aether garbled. The check stays owed beside
+/// it, so the sweep settles the stage with no new event.
+#[tokio::test]
+async fn a_due_check_beside_a_settlement_in_flight_stays_owed_until_the_stage_settles() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let built = reviewed(&h, "Verified").await;
+    let task = lead.aether_task.clone().expect("a running stage's task");
+    h.backend.settle_task(&task, built.clone());
+    let gate = h.backend.hold_descendants_after(0);
+    let checks_before = h.backend.descendant_checks().len();
+    let (ctx, agent) = (h.ctx.clone(), lead_agent(&lead));
+    let settling = tokio::spawn(async move { executor::stage_settled(&ctx, &agent, built).await });
+    let held = async {
+        while h.backend.descendant_checks().len() <= checks_before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), held)
+        .await
+        .expect("the settlement in flight reads the lead's tree");
+    let now = std::time::Instant::now();
+    (h.ctx.runs.lock().await)
+        .park_checks
+        .insert(lead.id.clone(), now);
+
+    tokio::time::timeout(Duration::from_secs(10), h.dispatch())
+        .await
+        .expect("the pass does not wait for the settlement in flight");
+    let asked = h.backend.outcome_reads(&task);
+    assert!(asked > 0, "the due check read the finished task");
+    {
+        let table = h.ctx.runs.lock().await;
+        let held = table.settle_retries.contains_key(&lead.id);
+        assert!(!held, "no settlement recorded a retry");
+        let owed = table.park_checks.get(&lead.id).copied();
+        assert!(
+            owed.is_some_and(|due| due > now),
+            "the check waits beside the settlement in flight"
+        );
+    }
+    h.backend
+        .fail_next_descendants(ArchonError::Protocol("a garbled child list".into()));
+    gate.add_permits(1);
+    let first = settling.await.expect("the settlement in flight ends");
+    assert!(matches!(first, Err(ArchonError::Protocol(_))), "{first:?}");
+    assert_eq!(h.running().await.len(), 1, "the build is still live");
+    {
+        let mut table = h.ctx.runs.lock().await;
+        let due = table.park_checks.get_mut(&lead.id);
+        *due.expect("the check is still owed") = std::time::Instant::now();
+    }
+    h.dispatch().await;
+    let swept = h.stages(&item.id).await.remove(0);
+    assert_eq!(
+        swept.state,
+        StageState::Completed,
+        "settled with no new event"
+    );
+    let owed = (h.ctx.runs.lock().await).park_checks.contains_key(&lead.id);
+    assert!(!owed, "a settled stage owes no check");
+}
+
 /// A lead that says it reviewed, without the record, ends the item at
 /// `build`: an unreviewed change is not delivered, whatever its ship record.
 #[tokio::test]

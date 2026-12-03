@@ -40,18 +40,28 @@ pub(super) async fn settle(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<FollowUp, ArchonError> {
+    Ok(settle_or_leave(ctx, id, outcome).await?.unwrap_or_default())
+}
+
+/// [`settle`], saying `None` when this call settled nothing: another settlement holds
+/// `id`'s verification now, or the retry of an earlier one is not yet due.
+pub(super) async fn settle_or_leave(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    outcome: StageOutcome,
+) -> Result<Option<FollowUp>, ArchonError> {
     let _claim = if matches!(outcome, StageOutcome::Completed { .. })
         || handoff::reported(&outcome).is_some()
     {
         let Some(claim) = claim_verification(ctx, id).await else {
-            return Ok(FollowUp::default());
+            return Ok(None);
         };
         Some(claim)
     } else {
         None
     };
     let outcome = failure_at_review_cap(ctx, id, outcome).await?;
-    match settle_verified(ctx, id, outcome).await {
+    let settled = match settle_verified(ctx, id, outcome).await {
         Err(error) if super::gh::is_failure(&error) => {
             hold_for_retry(
                 ctx,
@@ -76,7 +86,8 @@ pub(super) async fn settle(
             }
             Ok(follow)
         }
-    }
+    };
+    settled.map(Some)
 }
 
 async fn failure_at_review_cap(

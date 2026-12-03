@@ -78,7 +78,7 @@ impl Found {
     }
 
     /// The readers to name for this review: all of them when a record holds them, else
-    /// the reviewers it rests on, those that passed its head first. A caller cuts these.
+    /// the reviewers it rests on, those a cut record needs first. A caller cuts these.
     fn nameable(&self) -> Vec<&str> {
         assert!(!self.reads.is_empty(), "a verified review has evidence");
         assert!(
@@ -89,19 +89,60 @@ impl Found {
         if readers.len() <= MAX_NAMED_REVIEWERS {
             return readers;
         }
-        let passed_head = |agent: &str| {
-            let read = self.reads.iter().find(|(by, _)| by == agent);
-            read.is_some_and(|(_, read)| read.pass && rounds::same_commit(&self.head, &read.head))
-        };
         let mut rested: Vec<&str> = (self.reviewers.iter())
             .map(|reviewer| reviewer.agent.as_str())
             .filter(|agent| readers.contains(agent))
             .collect();
         rested.sort_unstable();
         rested.dedup();
-        // Stable: a record cut to its limit keeps the readers of the head itself.
-        rested.sort_by_key(|agent| !passed_head(agent));
+        let anchored = self.anchored_pass(&rested);
+        // Stable: a record cut to its limit keeps a pass of the head and what it stands on.
+        rested.sort_by_key(|agent| self.rank(agent, &anchored));
         rested
+    }
+
+    /// A pass of the head among `rested`, a whole-change one if any, then the passes each
+    /// delta starts from, back to a whole-change read: what a cut record keeps first.
+    fn anchored_pass<'a>(&'a self, rested: &[&'a str]) -> Vec<&'a str> {
+        assert!(!rested.is_empty(), "a review that holds rests on a reader");
+        let read_by = |agent: &str| self.reads.iter().find(|(by, _)| by == agent);
+        let passes: Vec<&Read> = (rested.iter().filter_map(|agent| read_by(agent)))
+            .filter(|(_, read)| read.pass)
+            .collect();
+        // The first of the passes of `commit`, a whole-change one before a delta.
+        let pass_of = |commit: &str| {
+            let of = passes
+                .iter()
+                .filter(|(_, read)| rounds::same_commit(commit, &read.head));
+            of.min_by_key(|(_, read)| read.base.is_some()).copied()
+        };
+        let mut kept: Vec<&str> = Vec::new();
+        let mut next = pass_of(&self.head);
+        while let Some((agent, read)) = next.filter(|(agent, _)| !kept.contains(&agent.as_str())) {
+            kept.push(agent);
+            next = read.base.as_deref().and_then(pass_of);
+        }
+        assert!(kept.len() <= passes.len(), "each pass is kept once");
+        kept
+    }
+
+    /// Where `agent` stands in a cut record: the `anchored` pass of the head in its order,
+    /// then whole-change reads, then readers of earlier heads, then other passes of the head.
+    fn rank(&self, agent: &str, anchored: &[&str]) -> usize {
+        if let Some(at) = anchored.iter().position(|kept| *kept == agent) {
+            return at;
+        }
+        let read = self.reads.iter().find(|(by, _)| by == agent);
+        let (_, read) = read.expect("a reviewer to name is a reader");
+        let after = match (
+            read.base.is_none(),
+            rounds::same_commit(&self.head, &read.head),
+        ) {
+            (true, _) => 0,
+            (false, false) => 1,
+            (false, true) => 2,
+        };
+        anchored.len() + after
     }
 }
 
@@ -399,17 +440,21 @@ async fn carried_only(
         return carried_alone(ctx, run, carried, None, owed, shipped).await;
     };
     let misnamed = named_uncarried(named, carried, owed);
+    // Every carried read is judged first: the names a record leaves out set no fail aside.
+    let whole = match carried_alone(ctx, run, carried, None, owed, shipped.clone()).await? {
+        Ok(whole) => whole,
+        Err(stands) => return Ok(Err(misnamed.unwrap_or(stands))),
+    };
     if misnamed.is_none() {
-        let alone = carried_alone(ctx, run, carried, Some(named), owed, shipped.clone());
+        if carried.reads.iter().all(|(by, _)| named.contains(by)) {
+            return Ok(Ok(whole));
+        }
+        let alone = carried_alone(ctx, run, carried, Some(named), owed, shipped);
         if let Ok(found) = alone.await? {
             return Ok(Ok(found));
         }
     }
-    // What the names do not make, the carried reads together may: the lead is told whom to name.
-    let whole = match carried_alone(ctx, run, carried, None, owed, shipped).await? {
-        Ok(whole) => whole,
-        Err(stands) => return Ok(Err(misnamed.unwrap_or(stands))),
-    };
+    // What the names do not make, the carried reads together do: the lead is told whom to name.
     let Some(review) = carried_offer(ctx, run, carried, &whole, owed).await? else {
         return Ok(Err(unnameable(ctx, run, &whole).await?));
     };
@@ -528,8 +573,8 @@ async fn unnameable(
     let needed = "one whole-change review of this head".to_owned();
     let step = whole_review_of_head(ctx, run, needed).await?;
     let why = format!(
-        "the earlier leads' review at {} was read by {} reviewers, and no {MAX_NAMED_REVIEWERS} \
-         of them that a record may name make it alone. {step}",
+        "the earlier leads' review at {} was read by {} reviewers, more than a record names, \
+         and the {MAX_NAMED_REVIEWERS} Archon would name do not make it alone. {step}",
         whole.head,
         whole.reads.len()
     );
@@ -2665,6 +2710,40 @@ mod tests {
         assert_eq!(ordered[0], name(last), "the head's reader comes first");
         let others: Vec<String> = (0..last).map(name).collect();
         assert_eq!(ordered[1..], others, "then the others in order");
+    }
+
+    /// Cut to a record's limit, the names keep a pass of the head, then the pass its
+    /// delta starts from and the other whole-change reads, before the head's other readers.
+    #[test]
+    fn a_cut_review_names_the_head_s_pass_and_what_it_starts_from_first() {
+        let name = |n: usize| format!("agt_{n:02}");
+        let last = MAX_NAMED_REVIEWERS + 2;
+        // The first two read the first head whole; the rest read the fix after it.
+        let read = |n: usize| match n {
+            0 | 1 => pass_on("old"),
+            _ => Verdict {
+                base: Some("old".into()),
+                ..pass_on("abc")
+            },
+        };
+        let reviewer = |n: usize| Reviewer {
+            model: "a/review".into(),
+            agent: name(n),
+        };
+        let found = Found {
+            reviewers: (0..=last).map(reviewer).collect(),
+            head: "abc".into(),
+            fork: None,
+            implicit: Vec::new(),
+            reads: (0..=last).map(|n| (name(n), read(n))).collect(),
+            corrections: Vec::new(),
+            inferred: InferredResolutions::new(),
+        };
+        let ordered = found.nameable();
+        let first: Vec<String> = vec![name(2), name(0), name(1)];
+        assert_eq!(ordered[..3], first, "the pass, its start, the whole reads");
+        let rest: Vec<String> = (3..=last).map(name).collect();
+        assert_eq!(ordered[3..], rest, "then the head's other readers");
     }
 
     /// Runs that started at one instant still fall in order: by attempt, then by

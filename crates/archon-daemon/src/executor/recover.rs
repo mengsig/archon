@@ -231,24 +231,17 @@ pub(super) async fn recover(ctx: &DaemonContext) -> Result<FollowUp, ArchonError
     })
 }
 
-/// Owe every bound lead with a task a look at whether it parked. A check owed after a
-/// failed read lived in memory only, and the lead's park event may be spent.
-pub(super) async fn owe_park_checks(ctx: &DaemonContext) -> Result<(), ArchonError> {
-    let mut table = ctx.runs.lock().await;
-    assert!(
-        table.park_checks.is_empty(),
-        "recovery starts with no check owed"
-    );
-    let live = ctx.store.lock().await.live_stage_runs()?;
+/// Owe each bound, running lead of a resumed run a look at whether it parked. A check owed
+/// after a failed read lived in memory only, and the lead's park event may be spent.
+fn owe_park_checks(table: &mut RunTable, stages: &[StageRun]) {
     let now = std::time::Instant::now();
-    for stage in live {
-        assert!(!stage.state.is_terminal(), "a live stage run is unsettled");
-        let bound = stage.aether_agent.is_some() && stage.aether_task.is_some();
-        if bound && stage.state == StageState::Running {
-            table.park_checks.insert(stage.id, now);
+    let bound = |stage: &&StageRun| stage.aether_agent.is_some() && stage.aether_task.is_some();
+    // Only the rows its run's recovery read: a row of a finished run is never looked at.
+    for stage in stages.iter().filter(bound) {
+        if stage.state == StageState::Running {
+            table.park_checks.insert(stage.id.clone(), now);
         }
     }
-    Ok(())
 }
 
 /// A cleanup sweep over stored records that runs before any run is recovered:
@@ -424,8 +417,12 @@ async fn resume_isolated(
     let resumed =
         super::coordination::guarded(&subject, resume_run(ctx, table, run.clone(), stages));
     let error = match resumed.await {
-        Err(error) if !error.is_store() => error,
-        other => return other,
+        Ok(follow) => {
+            owe_park_checks(table, stages);
+            return Ok(follow);
+        }
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => error,
     };
     quarantine_run(ctx, &run, &error);
     let stage = run.state.live_stage().unwrap_or(RECOVERY_STAGE).to_owned();

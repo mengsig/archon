@@ -11,7 +11,8 @@ use archon_aether::AetherEvent;
 use archon_aether::events::EventKind;
 use archon_core::error::ArchonError;
 use archon_core::ports::{DescendantState, TreePulse};
-use archon_core::run::{StageRun, StageState};
+use archon_core::queue::QueueState;
+use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_daemon::executor::SettleRetry;
 use archon_daemon::{dispatcher, executor, pump};
 use common::{Harness, REVIEW_MODEL};
@@ -541,6 +542,54 @@ async fn a_park_check_owed_at_a_restart_is_made_after_recovery() {
     assert_eq!(reminders(&h, &lead).len(), 1, "reminded after the restart");
     let checked = h.ctx.runs.lock().await.park_checks.contains_key(&lead.id);
     assert!(!checked, "a check that read Aether is done");
+}
+
+/// A finished run left a stage row the store still lists as live, though its record says
+/// it ended. Recovery owes checks from the rows of the runs it resumes alone: it finishes,
+/// and the healthy run's bound lead is owed its check.
+#[tokio::test]
+async fn a_finished_run_s_stage_row_listed_as_live_does_not_stop_recovery() {
+    let mut h = Harness::new().await;
+    let finished = h.enqueue("finished").await;
+    h.dispatch().await;
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "ESCALATE: this needs a decision".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    let ended = h.state(&finished.id).await;
+    assert!(matches!(ended, QueueState::Failed { .. }), "{ended:?}");
+    h.enqueue("healthy").await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0);
+    assert!(lead.aether_task.is_some(), "a bound lead has its task");
+    let run = h.run(&finished.id).await;
+    let listed_live = "SELECT COUNT(*) FROM stage_runs WHERE run = ?1 AND terminal = 0";
+    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+    let damaged = db
+        .execute(
+            "UPDATE stage_runs SET terminal = 0 WHERE run = ?1",
+            [run.id.as_str()],
+        )
+        .unwrap();
+    assert!(damaged > 0, "the finished run has a stage row");
+    drop(db);
+
+    h.restart();
+    executor::recover(&h.ctx)
+        .await
+        .expect("recovery finishes beside the inconsistent row");
+    let owed = h.ctx.runs.lock().await.park_checks.get(&lead.id).copied();
+    assert!(
+        owed.is_some_and(|due| due <= Instant::now()),
+        "the healthy lead is owed its check"
+    );
+    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+    let still: i64 = db
+        .query_row(listed_live, [run.id.as_str()], |row| row.get(0))
+        .unwrap();
+    assert!(still > 0, "recovery met the row as it was damaged");
 }
 
 /// A reminder mark that is no event number is a corrupt record, not an answer

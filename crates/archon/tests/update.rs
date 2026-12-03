@@ -18,6 +18,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -909,6 +911,78 @@ fi
         .unwrap();
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["update"]["phase"], "orchestrator", "{status}");
+    assert_eq!(status["update"]["running"], false, "{status}");
+}
+
+/// An archond that accepts every connection and never answers its hello,
+/// until `stop` is set; then its socket is gone.
+fn silent_archond(installed: &Installed, stop: Arc<AtomicBool>) -> JoinHandle<usize> {
+    let socket = installed.socket();
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => held.push(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("accepting the updater: {error}"),
+            }
+        }
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        held.len()
+    })
+}
+
+#[test]
+fn an_archond_that_misses_its_hello_stops_the_update_resumably_before_any_plan() {
+    let installed = shared_handover_fixture_with(|installed| {
+        format!(
+            "[ \"$*\" != '--json daemon start' ] || : > '{}'\n",
+            installed.path("archond-started").display()
+        )
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let silent = silent_archond(&installed, stop.clone());
+    let update = installed
+        .command(
+            &installed.archon(),
+            &["update", "--yes", "--wait", "1", "--requeue"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = exit_within(update, Duration::from_secs(40));
+    stop.store(true, Ordering::SeqCst);
+    assert!(silent.join().unwrap() > 0, "the updater never connected");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        !installed.path("archond-started").exists(),
+        "a silent archond was taken for a stopped one: {output:?}"
+    );
+    let checkpoint = std::fs::read(update_progress::path(&installed.path("data"))).unwrap();
+    let checkpoint: serde_json::Value = serde_json::from_slice(&checkpoint).unwrap();
+    assert_eq!(
+        checkpoint["progress"]["phase"], "stop_archond",
+        "{checkpoint}"
+    );
+    assert!(
+        checkpoint["handover"].is_null(),
+        "a silent archond is not recorded as down: {checkpoint}"
+    );
+    let error = checkpoint["progress"]["error"].as_str().unwrap();
+    assert!(error.contains("did not complete its handshake"), "{error}");
+    // The release's archon is a stand-in; this build reads the record as it would.
+    let status = installed
+        .command(Path::new(BUILT), &["--json", "status"])
+        .output()
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["update"]["phase"], "stop_archond", "{status}");
     assert_eq!(status["update"]["running"], false, "{status}");
 }
 

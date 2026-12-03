@@ -171,31 +171,56 @@ async fn drain_and_stop(
         Err(error) => return Err(error.into()),
     }
     let deadline = Instant::now() + Duration::from_secs(state.wait) + START;
-    let pid = client.welcome().pid;
+    await_drained_stop(client.welcome().pid, deadline, &details).await
+}
+
+/// Follow a draining archond until nothing accepts its socket. One that
+/// accepts but misses the handshake is still stopping, so it is waited for.
+async fn await_drained_stop(
+    pid: u32,
+    deadline: Instant,
+    details: &watch::Sender<Option<String>>,
+) -> anyhow::Result<()> {
+    assert!(pid > 0, "the draining archond identified its process");
     loop {
-        let Connection::Ready(current) = connection().await? else {
-            return Ok(());
-        };
-        anyhow::ensure!(
-            current.welcome().pid == pid,
-            "another archond started during handover"
-        );
-        let reply = current
-            .request_within(Request::Status(Default::default()), RPC)
-            .await;
-        if let Ok(Reply::Status(status)) = reply {
-            let text = status
-                .upgrade
-                .context("archond released the drain without stopping; its feed has the reason")?;
-            details.send_replace(Some(text));
-        } else if let Err(error) = reply {
-            tracing::debug!(%error, "archond may be stopping");
+        match connection().await {
+            Ok(Connection::Ready(current)) => {
+                anyhow::ensure!(
+                    current.welcome().pid == pid,
+                    "another archond started during handover"
+                );
+                if let Some(text) = drain_progress(&current).await? {
+                    details.send_replace(Some(text));
+                }
+            }
+            Ok(Connection::Down | Connection::Mismatch(_)) => return Ok(()),
+            Err(error) => tracing::debug!(error = %format!("{error:#}"), "archond may be stopping"),
         }
         anyhow::ensure!(
             Instant::now() < deadline,
             "archond did not stop after its drain"
         );
         tokio::time::sleep(POLL).await;
+    }
+}
+
+/// What a draining archond reports of its upgrade; `None` when it did not answer.
+async fn drain_progress(client: &ArchonClient) -> anyhow::Result<Option<String>> {
+    let reply = client
+        .request_within(Request::Status(Default::default()), RPC)
+        .await;
+    match reply {
+        Ok(Reply::Status(status)) => {
+            let text = status
+                .upgrade
+                .context("archond released the drain without stopping; its feed has the reason")?;
+            Ok(Some(text))
+        }
+        Ok(other) => Err(crate::connect::unexpected(&other, "status")),
+        Err(error) => {
+            tracing::debug!(%error, "archond may be stopping");
+            Ok(None)
+        }
     }
 }
 
@@ -352,7 +377,7 @@ async fn running_aether(config: &Config, instance: &Instance) -> anyhow::Result<
 pub(super) async fn start_archond(state: &mut State) -> anyhow::Result<()> {
     let plan = handover_plan(state)?;
     if !plan.archond {
-        return Ok(());
+        return check_none_stale(state.target()?).await;
     }
     #[derive(serde::Deserialize)]
     struct Started {
@@ -374,6 +399,29 @@ pub(super) async fn start_archond(state: &mut State) -> anyhow::Result<()> {
     };
     state.note(format!("{action} archond {target} (pid {}).", welcome.pid));
     Ok(())
+}
+
+/// An update that found archond down starts none, so none may serve
+/// another release now: an unanswered handshake or an old one is an error.
+async fn check_none_stale(target: &str) -> anyhow::Result<()> {
+    assert!(!target.is_empty(), "the update verified its release");
+    match connection().await? {
+        Connection::Down => Ok(()),
+        Connection::Ready(client) => {
+            let welcome = client.welcome();
+            anyhow::ensure!(
+                welcome.daemon_version == target,
+                "archond {} (pid {}) is serving, but this update found archond down and installed {target}",
+                welcome.daemon_version,
+                welcome.pid
+            );
+            Ok(())
+        }
+        Connection::Mismatch(peer) => Err(anyhow::anyhow!(
+            "an archond on another protocol is serving, but this update found archond down and installed {target}: {}",
+            peer.error()
+        )),
+    }
 }
 
 pub(super) async fn orchestrator(

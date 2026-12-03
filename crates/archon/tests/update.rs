@@ -1002,6 +1002,18 @@ fn release_first_drain(installed: &Installed) -> JoinHandle<()> {
         drop((reader, writer));
         // The first updater takes inventory of the same still-running daemon.
         drop(welcome_update_client(&listener, true));
+        let (mut reader, mut writer) = welcome_update_client(&listener, true);
+        let status = read_frame(&mut reader);
+        assert!(matches!(status.request, Request::OrchestratorStatus));
+        reply(
+            &mut writer,
+            status.id,
+            Err(ErrorReply {
+                code: ErrorCode::NotFound,
+                message: "no orchestrator has been created".into(),
+            }),
+        );
+        drop((reader, writer));
         let second = accept_update_handover(&listener, &data);
         assert_ne!(first, second, "the new pin owns a separate handover");
         finish_update_handover(listener);

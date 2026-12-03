@@ -83,6 +83,10 @@ pub(super) fn samples() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
+            "enqueue",
+            json!({"title": "Fix login redirect", "brief": "Fix the redirect.", "request_excerpt": "Fix the login redirect without changing sign-out."}),
+        ),
+        (
             "update_item",
             json!({"item": qi(), "title": "Renamed", "priority": "low", "model_plan": plan(), "model_reasons": {"implement": "Apply supplied fix"}, "tags": [], "add_depends_on": [qi()], "budget_usd": 2.5, "stage_timeouts": {"implement": 90}, "deadline": "2026-12-01T18:00:00Z", "brief_append": "Do Y.", "autonomy": {"merge": "auto", "tools": "yolo"}, "idempotency_key": "lower-1"}),
         ),
@@ -172,8 +176,8 @@ fn adaptive_samples() -> Vec<(&'static str, Value)> {
         (
             "enqueue_initiative",
             json!({"title": "Rename the account field", "contract": "The field is `account_id`.", "atomic": true, "idempotency_key": "rename-1", "members": [
-                {"repo": "api", "brief": "Rename it in the API."},
-                {"repo": "web", "brief": "Follow the API.", "title": "Web rename", "pipeline": "direct", "after": [0], "model_plan": {"implement": [{"model": "codex/astra", "effort": "high"}]}}
+                {"repo": "api", "brief": "Rename it in the API.", "request_excerpt": "Rename the API field to account_id."},
+                {"repo": "web", "brief": "Follow the API.", "request_excerpt": "Update the web client to use account_id.", "title": "Web rename", "pipeline": "direct", "after": [0], "model_plan": {"implement": [{"model": "codex/astra", "effort": "high"}]}}
             ]}),
         ),
         (

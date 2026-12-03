@@ -248,7 +248,10 @@ fn holds_team_run(path: &Path) -> Result<bool, ArchonError> {
 }
 
 /// Add (or reuse) the worktree at `path` on `branch`, forking a new
-/// branch from `base`, which defaults to the repo's `HEAD` commit.
+/// branch from `base`, which defaults to the repo's `HEAD` commit. A kept
+/// branch (worktree removed by `archon gc`) is checked out again. A new one
+/// starts at the commit `base` names now, given to git as that commit: the
+/// name could move before git reads it. A base naming none is git's to refuse.
 fn create_at(
     shadow_home: &Path,
     repo_path: &Path,
@@ -276,11 +279,8 @@ fn create_at(
         .map_err(|e| ArchonError::io(format!("creating {}", parent.display()), e))?;
     forget_missing(repo_path, &path)?;
     let path_text = path_arg(&path)?;
-    // A kept branch (worktree removed by `archon gc`) is checked out again.
     // `-b` fails on a branch made meanwhile, so `forked` is this call's own.
     let existed = branch_exists(repo_path, &branch)?;
-    // A new branch starts at the commit its base names now, given to git as that
-    // commit: the name could move before git reads it. One naming none is git's to refuse.
     let start = match existed {
         true => None,
         false => commit_id(repo_path, &base)?,

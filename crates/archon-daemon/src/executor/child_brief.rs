@@ -83,11 +83,16 @@ fn note_store_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId
 }
 
 /// A child's note as first composed, with the request it was composed from
-/// when it points at that request's file, which every retry writes again.
+/// exactly when it points at that request's file, which every retry writes
+/// again; a note frozen without one points at no file.
 #[derive(Debug, Serialize, Deserialize)]
 struct FrozenNote {
     note: String,
     source: Option<String>,
+    /// Set when an earlier build froze the note as plain text: only then is
+    /// its framing read to learn whether it points at a file.
+    #[serde(skip)]
+    plain: bool,
 }
 
 /// Link connection `generation` of this archond, named so that no other
@@ -502,7 +507,7 @@ async fn deliver(
         };
         let whole = whole_request_at(ctx, stage, &original, &workspace).await?;
         assert!(note.note.contains(&whole), "the note names its file");
-    } else {
+    } else if note.plain {
         check_legacy_pointer(ctx, child, stage, (&item, &workspace), &note.note).await?;
     }
     send(ctx, child, (&item, stage), &note.note).await
@@ -519,9 +524,10 @@ async fn check_legacy_pointer(
     note: &str,
 ) -> Result<(), ArchonError> {
     assert!(!note.trim().is_empty(), "a frozen note says something");
-    let Some(path) = child_brief::pointed_file(note) else {
+    let Some(pointer) = child_brief::pointer(note) else {
         return Ok(());
     };
+    let path = pointer.file;
     assert!(!path.contains('\n'), "a pointer is one line");
     if Path::new(path).is_file() {
         return Ok(());
@@ -561,8 +567,11 @@ async fn freeze(
 /// the request was frozen with it wrote, points at no file to write again.
 fn thaw(key: &str, raw: &str) -> Result<FrozenNote, ArchonError> {
     if !raw.starts_with('{') && !raw.trim().is_empty() {
-        let note = raw.to_owned();
-        return Ok(FrozenNote { note, source: None });
+        return Ok(FrozenNote {
+            note: raw.to_owned(),
+            source: None,
+            plain: true,
+        });
     }
     let note: FrozenNote =
         serde_json::from_str(raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
@@ -600,7 +609,16 @@ async fn compose(
         }
     };
     assert!(!note.trim().is_empty(), "a note says something");
-    Ok(Some(FrozenNote { note, source }))
+    assert_eq!(
+        source.is_some(),
+        child_brief::pointer(&note).is_some(),
+        "the request is kept exactly when the note points at its file"
+    );
+    Ok(Some(FrozenNote {
+        note,
+        source,
+        plain: false,
+    }))
 }
 
 /// Whether a child of `stage`'s lead is known to start with `item`'s request
@@ -1012,11 +1030,14 @@ mod tests {
     fn a_plain_note_an_earlier_build_froze_thaws_without_a_source() {
         let thawed = thaw("k", "Read the request.").expect("a plain note");
         assert_eq!(
-            (thawed.note.as_str(), thawed.source),
-            ("Read the request.", None)
+            (thawed.note.as_str(), thawed.source, thawed.plain),
+            ("Read the request.", None, true)
         );
-        let frozen = r#"{"note":"n","source":"s"}"#;
-        assert_eq!(thaw("k", frozen).unwrap().source.as_deref(), Some("s"));
+        let frozen = thaw("k", r#"{"note":"n","source":"s"}"#).unwrap();
+        assert_eq!((frozen.source.as_deref(), frozen.plain), (Some("s"), false));
+        // A note this build froze says itself whether it points at a file.
+        let whole = thaw("k", r#"{"note":"n","source":null}"#).unwrap();
+        assert_eq!((whole.source, whole.plain), (None, false));
         assert!(matches!(thaw("k", " "), Err(ArchonError::Corrupt(_))));
     }
 }

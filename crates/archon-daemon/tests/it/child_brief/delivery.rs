@@ -259,7 +259,7 @@ async fn a_warning_the_lead_never_answers_is_still_shown_by_get_stage() {
 
 /// Rewrite every note frozen for `item`'s run as the plain text an earlier
 /// build froze, without the request it was composed from.
-async fn freeze_as_plain(h: &Harness, item: &QueueItem) {
+pub(super) async fn freeze_as_plain(h: &Harness, item: &QueueItem) {
     let prefix = format!("child_brief/{}/note/", h.run(&item.id).await.id);
     let mut store = h.ctx.store.lock().await;
     let frozen = store.kv_prefix(&prefix).unwrap();

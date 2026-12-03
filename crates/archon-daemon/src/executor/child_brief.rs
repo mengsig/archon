@@ -6,9 +6,10 @@
 //! Archon note. A child is briefed only once the policy admits it, and its
 //! brief stays pending in the store until it is settled, so neither the event
 //! that announced it nor a failing sibling loses it. A child's note is frozen
-//! at its first attempt and every retry repeats it under one key. Archon
-//! records each child a note reached, per stage run, and sends a recorded
-//! child nothing more.
+//! at its first attempt, before the file it points at is written, and every
+//! retry repeats it under one key, kept when its lead is resumed warm under a
+//! new stage run. Archon records each child a note reached, per stage run that
+//! froze its note, and sends a recorded child nothing more.
 
 mod create;
 mod plain;
@@ -293,37 +294,59 @@ fn queue(
     parent: &AetherAgentId,
     max_depth: u32,
 ) -> Result<Option<StageRun>, ArchonError> {
+    let Some((key, stage)) = placement(store, child, parent, max_depth)? else {
+        return Ok(None);
+    };
+    store.kv_set(&key, &archon_core::now().to_string())?;
+    if stage.is_none() {
+        tracing::info!(%child, %parent, "child created before its stage runs; briefed once it does");
+    }
+    Ok(stage.filter(|stage| stage.state == StageState::Running))
+}
+
+/// The `kv` key that holds `child`'s brief pending, written with the record
+/// that the policy admitted it, so a stop between the two never loses it.
+/// `None` when `parent` is under no stage lead.
+pub(crate) fn pending_brief_key(
+    store: &Store,
+    child: &AetherAgentId,
+    parent: &AetherAgentId,
+    max_depth: u32,
+) -> Result<Option<String>, ArchonError> {
+    let placed = placement(store, child, parent, max_depth)?;
+    Ok(placed.map(|(key, _)| key))
+}
+
+/// Where `child`, just delegated by `parent`, is pending: its key beneath the
+/// stage lead it is under, by the delegations Archon recorded, and that lead's
+/// stage once Archon recorded its spawn reply.
+fn placement(
+    store: &Store,
+    child: &AetherAgentId,
+    parent: &AetherAgentId,
+    max_depth: u32,
+) -> Result<Option<(String, Option<StageRun>)>, ArchonError> {
+    assert_ne!(child, parent, "an agent is not its own parent");
+    let key = |run: &PipelineRunId, lead: &AetherAgentId| {
+        assert_ne!(lead, child, "a child is not its lead");
+        format!("{}{child}", pending_prefix(run, lead))
+    };
     let mut at = parent.clone();
     // One hop per delegation level, and one more for a corrupted cycle.
     for _ in 0..=max_depth {
         if let Some(stage) = store.stage_run_by_agent(&at)? {
             assert_eq!(stage.aether_agent.as_ref(), Some(&at), "the stage's lead");
-            record_pending(store, &stage.run, &at, child)?;
-            return Ok((stage.state == StageState::Running).then_some(stage));
+            return Ok(Some((key(&stage.run, &at), Some(stage))));
         }
         let Some(up) = store.delegated_parent(&at)? else {
             // A stage agent Aether created before Archon recorded its spawn reply.
-            if let Some(run) = store.agent_run(&at)? {
-                record_pending(store, &run, &at, child)?;
-                tracing::info!(%child, lead = %at, "child created before its stage runs; briefed once it does");
-            }
-            return Ok(None);
+            let run = store.agent_run(&at)?;
+            return Ok(run.map(|run| (key(&run, &at), None)));
         };
         at = up;
     }
     tracing::warn!(%parent, "no stage lead found within the delegation depth");
     Ok(None)
-}
-
-fn record_pending(
-    store: &mut Store,
-    run: &PipelineRunId,
-    lead: &AetherAgentId,
-    child: &AetherAgentId,
-) -> Result<(), ArchonError> {
-    assert_ne!(lead, child, "a child is not its lead");
-    let key = format!("{}{child}", pending_prefix(run, lead));
-    store.kv_set(&key, &archon_core::now().to_string())
 }
 
 /// Brief every child pending beneath `stage`'s lead, now that it runs. A
@@ -475,33 +498,35 @@ async fn deliver(
         Some(child),
         "a child is not its lead"
     );
-    let frozen = note_store_key(&stage.run, &stage.id, child);
-    let (item, workspace, note) = {
+    let (item, workspace, keyed, note) = {
         let store = ctx.store.lock().await;
+        let keyed = note_stage(&store, stage, child)?;
         if store
-            .kv_get(&delivered_key(&stage.run, &stage.id, child))?
+            .kv_get(&delivered_key(&stage.run, &keyed, child))?
             .is_some()
         {
             return Ok(());
         }
         let run = store.run(&stage.run)?;
-        (
-            store.item(&run.item)?,
-            run.workspace,
-            store.kv_get(&frozen)?,
-        )
+        let frozen = note_store_key(&stage.run, &keyed, child);
+        let note = match store.kv_get(&frozen)? {
+            Some(raw) => Some(thaw(&frozen, &raw)?),
+            None => None,
+        };
+        (store.item(&run.item)?, run.workspace, keyed, note)
     };
-    let note = match note {
-        Some(raw) => thaw(&frozen, &raw)?,
+    let (keyed, note) = match note {
+        Some(note) => (keyed, note),
         None => {
             let Some(composed) = compose(ctx, child, stage, (&item, &workspace)).await? else {
                 return Ok(());
             };
-            freeze(ctx, &frozen, composed).await?
+            freeze(ctx, stage, child, composed).await?
         }
     };
     if let Some(source) = &note.source {
-        // The file the note points at may be gone since it was first written.
+        // Written after the note is frozen, and again on every retry, as the
+        // file may be gone since: a failed write keeps the child pending.
         let original = QueueItem {
             brief: source.clone(),
             ..item.clone()
@@ -511,23 +536,54 @@ async fn deliver(
     } else if note.plain {
         plain::check_pointer(ctx, child, stage, (&item, &workspace), &note.note).await?;
     }
-    send(ctx, child, (&item, stage), &note.note).await
+    send(ctx, child, (&item, stage), &keyed, &note.note).await
 }
 
-/// Freeze `composed` under `key` unless an earlier or concurrent attempt
-/// froze its own, which wins; the note to send either way.
+/// The stage run whose keys `child`'s note goes under: the earliest stage run
+/// of `stage`'s lead that froze or delivered one for it, else `stage` itself.
+/// A lead resumed warm runs under a new stage run and keeps its first note.
+fn note_stage(
+    store: &Store,
+    stage: &StageRun,
+    child: &AetherAgentId,
+) -> Result<StageRunId, ArchonError> {
+    let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
+    let mut same_lead: Vec<StageRun> = store.stage_runs(&stage.run)?;
+    same_lead.retain(|other| other.aether_agent.as_ref() == Some(lead));
+    assert!(
+        same_lead.iter().any(|other| other.id == stage.id),
+        "the stage is one of its lead's"
+    );
+    same_lead.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+    for earlier in same_lead {
+        let noted = note_store_key(&stage.run, &earlier.id, child);
+        let delivered = delivered_key(&stage.run, &earlier.id, child);
+        if store.kv_get(&noted)?.is_some() || store.kv_get(&delivered)?.is_some() {
+            return Ok(earlier.id);
+        }
+    }
+    Ok(stage.id.clone())
+}
+
+/// Freeze `composed` for `child` unless an earlier or concurrent attempt,
+/// under this or an earlier stage run of its lead, froze its own, which wins;
+/// the stage run its keys name and the note to send either way.
 async fn freeze(
     ctx: &DaemonContext,
-    key: &str,
+    stage: &StageRun,
+    child: &AetherAgentId,
     composed: FrozenNote,
-) -> Result<FrozenNote, ArchonError> {
+) -> Result<(StageRunId, FrozenNote), ArchonError> {
     assert!(!composed.note.trim().is_empty(), "a note says something");
     let mut store = ctx.store.lock().await;
-    if let Some(first) = store.kv_get(key)? {
-        return thaw(key, &first);
+    let keyed = note_stage(&store, stage, child)?;
+    let key = note_store_key(&stage.run, &keyed, child);
+    if let Some(first) = store.kv_get(&key)? {
+        return Ok((keyed, thaw(&key, &first)?));
     }
-    store.kv_set(key, &serde_json::to_string(&composed)?)?;
-    Ok(composed)
+    store.kv_set(&key, &serde_json::to_string(&composed)?)?;
+    assert!(store.kv_get(&key)?.is_some(), "frozen before it is sent");
+    Ok((keyed, composed))
 }
 
 /// The note frozen under `key`. A plain note, as a build of this change before
@@ -569,7 +625,8 @@ async fn compose(
         (true, false) => return Ok(None),
         (true, true) => (child_brief::reviewer_order_note(item.id.as_str()), None),
         (false, _) => {
-            let whole = whole_request_at(ctx, stage, item, workspace).await?;
+            // Only named here: the file is written once the note is frozen.
+            let whole = request_pointer(workspace, item);
             let note =
                 child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole);
             (note, (!whole.is_empty()).then(|| item.brief.clone()))
@@ -615,19 +672,21 @@ async fn carries_preamble(
 }
 
 /// Send `child` `note`, its frozen note, under the one key every attempt for
-/// it has used, earlier builds' included, so Aether takes a retry for the first.
+/// it has used, earlier builds' included, so Aether takes a retry for the
+/// first: that of `keyed`, the stage run that froze it.
 async fn send(
     ctx: &DaemonContext,
     child: &AetherAgentId,
     (item, stage): (&QueueItem, &StageRun),
+    keyed: &StageRunId,
     note: &str,
 ) -> Result<(), ArchonError> {
     assert!(!note.trim().is_empty(), "a note says something");
-    let key = note_key(&stage.id, child);
+    let key = note_key(keyed, child);
     match ctx.backend.send_note(child, note, &key).await {
         Ok(()) => {
             let now = archon_core::now().to_string();
-            let delivered = delivered_key(&stage.run, &stage.id, child);
+            let delivered = delivered_key(&stage.run, keyed, child);
             ctx.store.lock().await.kv_set(&delivered, &now)?;
             tracing::info!(%child, item = %item.id, "child sent its item's request");
             Ok(())
@@ -698,6 +757,18 @@ fn write_whole_request(workspace: &Path, item: &QueueItem) -> std::io::Result<St
     review::write_report(workspace, &name, &item.brief)?;
     let path = request_path(workspace, &item.id, &named);
     Ok(child_brief::one_line(&path.display().to_string()))
+}
+
+/// What a note cut from `item`'s request names as its whole request's file,
+/// on one line, without writing it; empty when the note is not cut.
+fn request_pointer(workspace: &Path, item: &QueueItem) -> String {
+    if !child_brief::is_cut(&item.brief) {
+        return String::new();
+    }
+    let path = request_path(workspace, &item.id, &digest(&item.brief));
+    let pointer = child_brief::one_line(&path.display().to_string());
+    assert!(!pointer.contains('\n'), "a pointer is one line");
+    pointer
 }
 
 /// The report file name of `item`'s whole request whose [`digest`] is `named`.
@@ -783,7 +854,7 @@ async fn deliver_warning(
         Err(refusal) => refusal,
     };
     tracing::warn!(%lead, %refusal, "the lead's request warning was refused");
-    if !stage_note::is_told(&*ctx.store.lock().await, &stage.id, purpose)? {
+    if !stage_note::is_told(&*ctx.store.lock().await, &stage.id, (purpose, text))? {
         let notice = format!("{text} The stage's lead {lead} refused this warning ({refusal}).");
         let (item, run) = (Some(item.clone()), Some(stage.run.clone()));
         feed::notify(ctx, NotificationKind::Decision, notice, item, run).await?;
@@ -872,11 +943,12 @@ async fn post_legacy_notice(
     notice: String,
 ) -> Result<(), ArchonError> {
     assert!(!notice.trim().is_empty(), "a notice says something");
-    if !stage_note::is_told(&*ctx.store.lock().await, &stage.id, purpose)? {
+    let told = (purpose, notice.as_str());
+    if !stage_note::is_told(&*ctx.store.lock().await, &stage.id, told)? {
         let (item, run) = (Some(item.clone()), Some(stage.run.clone()));
-        feed::notify(ctx, NotificationKind::Decision, notice, item, run).await?;
+        feed::notify(ctx, NotificationKind::Decision, notice.clone(), item, run).await?;
     }
-    stage_note::settle_legacy_notice(&mut *ctx.store.lock().await, &stage.id, purpose)
+    stage_note::settle_legacy_notice(&mut *ctx.store.lock().await, &stage.id, told)
 }
 
 /// `child`'s role, or `None` once Aether no longer knows it.

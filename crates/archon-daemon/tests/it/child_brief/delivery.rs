@@ -64,6 +64,40 @@ async fn a_request_file_that_cannot_be_written_holds_the_note_and_warns() {
 }
 
 #[tokio::test]
+async fn a_note_whose_first_file_write_failed_keeps_its_request_across_an_amendment() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let brief = long_brief();
+    let item = item_with_brief(&h, &brief).await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let workspace = h.run(&item.id).await.workspace;
+    let reports = workspace.join(".archon/reports");
+    let aside = workspace.join(".archon/reports-aside");
+    std::fs::create_dir_all(workspace.join(".archon")).unwrap();
+    if reports.exists() {
+        std::fs::rename(&reports, &aside).unwrap();
+    }
+    std::fs::write(&reports, "not a directory").unwrap();
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    handle(&h, &created(&lead, &worker, 35)).await;
+    assert!(notes_to(&h, &worker).is_empty(), "no note without its file");
+    // Amended before the reports can be written: the first attempt's request stands.
+    let amended = amend(&h, &item, "Also keep the old flag.").await;
+    std::fs::remove_file(&reports).unwrap();
+    if aside.exists() {
+        std::fs::rename(&aside, &reports).unwrap();
+    }
+    h.dispatch().await;
+    let [note] = notes_to(&h, &worker).try_into().expect("sent at last");
+    let path = request_file(&workspace, &item, &brief);
+    assert!(note.ends_with(&format!("read it whole in {}\n", path.display())));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), brief);
+    let amended_path = request_file(&workspace, &item, &amended.brief);
+    assert!(!amended_path.exists(), "the amended request is not sent");
+}
+
+#[tokio::test]
 async fn a_workspace_path_with_a_newline_is_named_on_one_line() {
     let h = Harness::new().await;
     let aether = common::connect_aether_for_delegations(&h).await;
@@ -454,6 +488,42 @@ async fn warnings_an_earlier_build_left_reach_whom_it_owed_them() {
         assert_eq!(store.kv_get(&key("_owed", purpose)).unwrap(), None);
     }
     assert!(store.kv_get(&key("_told", "refused:d")).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_changed_warning_reaches_the_operator_though_an_older_text_was_told() {
+    let h = Harness::new().await;
+    h.enqueue("changed warning").await;
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    let key = |kind: &str| format!("stage_warning{kind}/{}/request-file:x", stage.id);
+    let texts = [
+        "Could not write it (disk full).",
+        "Could not write it (read-only).",
+    ];
+    for text in texts {
+        // Owed, as a failed request-file write leaves it; the lead refuses it.
+        {
+            let mut store = h.ctx.store.lock().await;
+            store.kv_set(&key(""), text).unwrap();
+            store.kv_set(&key("_due"), text).unwrap();
+        }
+        h.backend
+            .fail_next_message(ArchonError::Invalid("aether: payload refused".into()));
+        h.dispatch().await;
+        assert_eq!(h.kv(&key("_due")).await, None, "settled");
+    }
+    let store = h.ctx.store.lock().await;
+    let posted: Vec<String> = (store.feed_after(0, 10_000).unwrap().into_iter())
+        .filter_map(|entry| match entry.entry {
+            FeedEntry::Notification(n) if n.kind == NotificationKind::Decision => Some(n.text),
+            _ => None,
+        })
+        .filter(|text| text.contains("refused this warning"))
+        .collect();
+    let [first, second] = posted.try_into().expect("each text told");
+    assert!(first.starts_with(texts[0]), "{first}");
+    assert!(second.starts_with(texts[1]), "{second}");
 }
 
 /// A model `[models] deny` refuses.

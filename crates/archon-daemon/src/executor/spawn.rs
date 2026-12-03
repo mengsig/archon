@@ -2092,19 +2092,24 @@ async fn spawn_bound(
         return Ok(refused);
     }
     let (network_default, default_on) = legacy_network_default(ctx, &spawn.request).await?;
-    let connection = settle_host_context(ctx, stage, &mut spawn, checked).await?;
+    let (effective, connection) = host_context_on(ctx, &spawn, checked).await?;
     if default_on.is_some_and(|read_on| read_on != connection) {
         return Err(ArchonError::Unavailable(
             "aether reconnected after the stage's network default was read; it is read again"
                 .into(),
         ));
     }
+    // Held or recovered against the create as frozen: a fallback saved first
+    // would record the wrong context, or resend it changed under its key.
     if spawn.request.child_preamble.is_some()
         && let Some(landed) =
             super::child_brief::settle_preamble(ctx, stage, &mut spawn, connection).await?
     {
+        let created_with = spawn.request.host_context;
+        record_host_context(&mut *ctx.store.lock().await, &stage.id, created_with)?;
         return Ok(Issued::Spawned(landed));
     }
+    settle_host_context(ctx, stage, &mut spawn, effective).await?;
     let checked = CheckedOn {
         connection,
         network_default,
@@ -2211,28 +2216,33 @@ async fn bind_pending(
     Ok(None)
 }
 
-/// Freeze the host context the create sends, then return the connection it
-/// may go out on: the one whose catalog `checked` still is (`still_checked`).
-async fn settle_host_context(
+/// The host context Aether gives the create, nothing saved yet, and the
+/// connection it may go out on: the one whose catalog `checked` still is.
+async fn host_context_on(
     ctx: &DaemonContext,
-    stage: &StageRun,
-    spawn: &mut StoredSpawn,
+    spawn: &StoredSpawn,
     checked: &archon_core::model_tier::ModelCatalog,
-) -> Result<u64, ArchonError> {
+) -> Result<(archon_core::config::HostContext, u64), ArchonError> {
     assert_eq!(
         spawn.parent,
         ParentBinding::Bound,
         "bound before its context"
     );
-    let effective = ctx
-        .backend
-        .host_context(
-            spawn
-                .request
-                .host_context
-                .for_model(&spawn.request.choice.model),
-        )
-        .await?;
+    let requested = spawn.request.host_context;
+    let model = &spawn.request.choice.model;
+    let effective = ctx.backend.host_context(requested.for_model(model)).await?;
+    let connection = still_checked(ctx, &*ctx.store.lock().await, checked)?;
+    Ok((effective, connection))
+}
+
+/// Record `effective`, the host context the create goes out with, on `stage`,
+/// saving its frozen request's fallback from an unsupported lean.
+async fn settle_host_context(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    spawn: &mut StoredSpawn,
+    effective: archon_core::config::HostContext,
+) -> Result<(), ArchonError> {
     let mut store = ctx.store.lock().await;
     record_host_context(&mut store, &stage.id, effective)?;
     if effective != spawn.request.host_context {
@@ -2240,7 +2250,8 @@ async fn settle_host_context(
         save_spawn(&mut store, &stage.id, spawn)?;
         tracing::warn!(stage = %stage.id, "lean host context unavailable for this engine or Aether; frozen stage request falls back to full");
     }
-    still_checked(ctx, &store, checked)
+    assert_eq!(spawn.request.host_context, effective, "sent as recorded");
+    Ok(())
 }
 
 /// A `spawning` stage of a finished run with no agent: its create was

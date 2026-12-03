@@ -4,6 +4,7 @@
 mod create;
 mod delivery;
 mod plain;
+mod resume;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

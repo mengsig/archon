@@ -12,7 +12,8 @@ use archon_queue::Store;
 
 const KEY_PREFIX: &str = "stage_note:";
 const WARNING_PREFIX: &str = "stage_warning/";
-/// Receipts of the operator notices sent for stage warnings, by purpose.
+/// Receipts of the operator notices sent for stage warnings, by purpose, each
+/// holding the text the operator was told.
 const TOLD_PREFIX: &str = "stage_warning_told/";
 /// Operator notices an earlier build owed for stage warnings, each its text.
 const OWED_PREFIX: &str = "stage_warning_owed/";
@@ -73,13 +74,16 @@ fn due_key(stage: &StageRunId, purpose: &str) -> String {
     format!("{DUE_PREFIX}{rest}")
 }
 
-/// Whether the operator was told of stage run `stage`'s warning about `purpose`.
+/// Whether the operator was told `text`, stage run `stage`'s warning about
+/// `purpose`: a receipt of another text for that purpose is not this one's.
 pub(crate) fn is_told(
     store: &Store,
     stage: &StageRunId,
-    purpose: &str,
+    (purpose, text): (&str, &str),
 ) -> Result<bool, ArchonError> {
-    Ok(store.kv_get(&told_key(stage, purpose))?.is_some())
+    assert!(!text.trim().is_empty(), "a told text says something");
+    let receipt = store.kv_get(&told_key(stage, purpose))?;
+    Ok(receipt.as_deref() == Some(text))
 }
 
 /// Record `text` as stage run `stage`'s warning about `purpose` and as owed
@@ -113,16 +117,17 @@ pub(crate) fn legacy_notices(
     rows_under(store, OWED_PREFIX)
 }
 
-/// Record that the operator was told of stage run `stage`'s warning about
-/// `purpose`, in one write with the legacy owed notice's removal. Idempotent.
+/// Record that the operator was told `notice`, about stage run `stage`'s
+/// warning about `purpose`, in one write with the legacy owed notice's
+/// removal. Idempotent.
 pub(crate) fn settle_legacy_notice(
     store: &mut Store,
     stage: &StageRunId,
-    purpose: &str,
+    (purpose, notice): (&str, &str),
 ) -> Result<(), ArchonError> {
+    assert!(!notice.trim().is_empty(), "a told notice says something");
     let (told, owed) = (told_key(stage, purpose), owed_key(stage, purpose));
-    let now = archon_core::now().to_string();
-    store.kv_update(&[(told.as_str(), now.as_str())], &[owed.as_str()])?;
+    store.kv_update(&[(told.as_str(), notice)], &[owed.as_str()])?;
     assert!(store.kv_get(&owed)?.is_none(), "settled");
     Ok(())
 }
@@ -201,9 +206,8 @@ pub(crate) fn settle_warning(
         Some(other) if other != text => &[],
         _ => &[owed.as_str()],
     };
-    let now = archon_core::now().to_string();
     let set: &[(&str, &str)] = match told {
-        true => &[(receipt.as_str(), now.as_str())],
+        true => &[(receipt.as_str(), text)],
         false => &[],
     };
     store.kv_update(set, delete)?;
@@ -297,7 +301,10 @@ mod tests {
             settle_warning(&mut store, &stage, warning, true).expect("no panic");
         }
         assert!(owed_warnings(&store).unwrap().is_empty(), "settled");
-        assert!(is_told(&store, &stage, "refused:a").unwrap(), "receipted");
+        assert!(is_told(&store, &stage, warning).unwrap(), "receipted");
+        // Another text for the purpose was never told, so its receipt is not this.
+        let changed = ("refused:a", "Child a refused once more.");
+        assert!(!is_told(&store, &stage, changed).unwrap(), "not this text");
         assert_eq!(warnings(&store, &stage).unwrap(), vec!["Child a refused."]);
     }
 

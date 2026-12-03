@@ -378,19 +378,24 @@ pointer stays one line. When that file cannot be written no note is sent: the
 stage's lead is warned to pass the request on itself, and the child is briefed
 by a later pass. A child with role `reviewer` is also told to check each
 stated requirement against the change; children read the documents the brief
-names themselves. A child's note is frozen at its first attempt: every retry,
-and any attempt racing it, sends that same text under the one idempotency key
+names themselves. A child's note is frozen at its first attempt, before the
+file it points at is first written: every retry, and any attempt racing it,
+sends that same text under the one idempotency key
 `child-brief:<stage run>:<child>` earlier builds used too, so Aether takes a
-repeat for the first and a child never gets two versions of the request. A
+repeat for the first and a child never gets two versions of the request. The
+stage run in the key is the one that froze the note: a lead resumed warm runs
+under a new stage run, and each child it delegated keeps its note and key. A
 child whose note was first tried before an amendment keeps the request as it
-was then, as a child briefed then does, and each retry writes that request's
-file again, so the pointer never names a file that went missing. A note an earlier build sent under
+was then, as a child briefed then does, even when that first try failed to
+write the file, and each retry writes that request's file again, so the
+pointer never names a file that went missing. A note an earlier build sent under
 that key with other text, such as an older file pointer, is refused as another
 message, and the lead is warned though the child holds that note. Archon records,
-per stage run, each child the note reached and sends a recorded child nothing
-more; it never reads a child's instructions to guess whether it holds the
+per stage run that froze its note, each child the note reached and sends a
+recorded child nothing more; it never reads a child's instructions to guess whether it holds the
 brief. Every admitted child's brief stays pending in the store until it is
-settled, whatever became of the event that announced it: a child created
+settled, whatever became of the event that announced it, written with the
+record that the policy admitted it: a child created
 before Archon records its stage's spawn reply is briefed once the stage runs,
 and a delivery that fails is retried every dispatch pass without holding back
 any other child. Archon briefs a child only on a record that the policy
@@ -403,7 +408,8 @@ Each such warning is recorded beneath its stage run, and as owed, before the
 lead is asked, so `get_stage` shows it whatever becomes of the lead's note.
 Every dispatch pass delivers each warning still owed, to the lead or, once
 the lead refuses it, to the operator, and settles it only once delivered, so
-it reaches one of them at least once, even after a restart. Each
+it reaches one of them at least once, even after a restart. The operator is
+told each text a warning comes to hold, not only its first. Each
 work stage's contract puts the request's explicit constraints (process, scope,
 "no sub-agents", file or tool limits) above the stage's default process.
 
@@ -434,7 +440,9 @@ Aether it goes out to lacks the feature, as after a downgrade, Archon recovers
 the lead an earlier try of that create left, with its preamble; sends the
 create without the preamble, under the same key, only when no try of it ever
 left Archon; and otherwise holds the stage, which `get_stage` shows, until the
-earlier create lands or an Aether with the feature takes it again. A changed
+earlier create lands or an Aether with the feature takes it again. That
+Aether lacking lean host context too changes neither: the held create keeps
+its frozen context, and a lead it left is recorded with it. A changed
 create never goes out beside one that may still land; the one exception is
 older than this hold: when the catalog no longer lists the frozen create's
 model, its stage is replaced as for any such create.

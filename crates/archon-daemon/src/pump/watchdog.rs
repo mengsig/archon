@@ -30,6 +30,8 @@ use crate::mirror::{self, Reach};
 use crate::triggers::{self, TriggerEvent};
 use crate::{executor, feed};
 
+#[cfg(test)]
+mod admission_tests;
 mod contract_reviewers;
 
 const CHILD_KEY_PREFIX: &str = "link_child_";
@@ -136,14 +138,37 @@ async fn admitted(
         None => violation(ctx, (agent, parent), (model, aliases), item.as_ref()).await?,
     };
     let Some(refusal) = refusal else {
-        let (admitted, unchecked) = (admitted_key(agent), unchecked_key(agent));
-        let mut store = ctx.store.lock().await;
-        store.kv_update(&[(admitted.as_str(), "1")], &[unchecked.as_str()])?;
+        commit_admission(&mut *ctx.store.lock().await, (agent, parent), most)?;
         return Ok(true);
     };
     assert!(!refusal.trim().is_empty(), "a refusal names its reason");
     cancel_child(ctx, agent, model, item, &refusal).await?;
     Ok(false)
+}
+
+/// Record that the policy admitted `agent`, a child of `parent`, and in the
+/// same write its brief as pending when it works under a run's stage lead:
+/// a stop before its event is handled further never loses the request.
+fn commit_admission(
+    store: &mut Store,
+    (agent, parent): (&AetherAgentId, &AetherAgentId),
+    max_depth: u32,
+) -> Result<(), ArchonError> {
+    let (admitted, unchecked) = (admitted_key(agent), unchecked_key(agent));
+    let pending = match store.agent_run(parent)? {
+        Some(_) => executor::pending_brief_key(store, agent, parent, max_depth)?,
+        None => None,
+    };
+    let now = archon_core::now().to_string();
+    let mut set = vec![(admitted.as_str(), "1")];
+    set.extend(pending.as_deref().map(|key| (key, now.as_str())));
+    store.kv_update(&set, &[unchecked.as_str()])?;
+    assert_eq!(
+        brief_admission(store, agent)?,
+        BriefAdmission::Admitted,
+        "admitted as recorded"
+    );
+    Ok(())
 }
 
 /// The catalog's aliases, each to its canonical id, as one read of them holds them.

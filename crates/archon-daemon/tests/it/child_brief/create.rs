@@ -6,6 +6,8 @@
 //! on, to an Aether with the feature; any other child is sent the note.
 
 use archon_aether::client::AetherClient;
+use archon_core::config::HostContext;
+use archon_core::ports::SpawnRequest;
 use archon_core::run::StageState;
 
 use super::*;
@@ -313,4 +315,64 @@ async fn a_retried_create_keeps_the_preamble_it_froze_across_an_amendment() {
         assert!(note.contains(&block), "{note}");
         assert_eq!(note.contains(REVIEWER_ORDER), child == &reviewer, "{note}");
     }
+}
+
+/// A lean lead's create, carrying its preamble, that may have reached Aether
+/// before Aether restarted as a build with neither `child_preamble` nor lean.
+async fn lean_create_held(h: &Harness) -> (FakeAether, QueueItem, SpawnRequest) {
+    h.backend.set_host_context_supported(true);
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(h, &[CHILD_PREAMBLE_FEATURE]).await;
+    h.backend
+        .fail_next(ArchonError::Unavailable("aether: connection reset".into()));
+    let item = item_in(h, DELEGATING, "Fix the parser.").await;
+    let [sent] = h.backend.requests().try_into().expect("one create");
+    assert!(sent.child_preamble.is_some(), "sent with its preamble");
+    assert_eq!(sent.host_context, HostContext::Lean, "sent lean");
+    h.backend.set_host_context_supported(false);
+    reconnect(h, &aether, false).await;
+    h.dispatch().await;
+    assert_eq!(h.backend.requests(), vec![sent.clone()], "held");
+    let stage = h.stages(&item.id).await.remove(0);
+    assert_eq!(stage.state, StageState::Spawning);
+    let raw = h.kv(&format!("spawn_request:{}", stage.id)).await.unwrap();
+    let stored: Value = serde_json::from_str(&raw).expect("the stored create");
+    assert_eq!(stored["request"]["host_context"], "lean", "kept as frozen");
+    assert!(!stored["request"]["child_preamble"].is_null(), "{stored}");
+    (aether, item, sent)
+}
+
+fn lean_harness_config() -> archon_core::config::Config {
+    let mut config = archon_core::config::Config::default();
+    config.review.auto_repair = false;
+    config.learning.explore_rate = 0.0;
+    config.aether.host_context = HostContext::Lean;
+    config
+}
+
+#[tokio::test]
+async fn a_held_lean_create_is_recovered_with_the_context_it_was_created_with() {
+    let h = Harness::with_config(lean_harness_config()).await;
+    let (_aether, item, sent) = lean_create_held(&h).await;
+    let landed = h.backend.land(&sent);
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    assert_eq!(stage.aether_agent, Some(landed.agent), "the lead it left");
+    assert_eq!(stage.host_context, HostContext::Lean, "as it was created");
+    assert_eq!(h.backend.requests(), vec![sent], "no other create");
+    assert_eq!(h.stages(&item.id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_held_lean_create_goes_out_unchanged_once_aether_has_both_again() {
+    let h = Harness::with_config(lean_harness_config()).await;
+    let (aether, _item, sent) = lean_create_held(&h).await;
+    h.backend.set_host_context_supported(true);
+    reconnect(&h, &aether, true).await;
+    h.dispatch().await;
+    let [first, retry] = h.backend.requests().try_into().expect("one retry");
+    assert_eq!(first, sent);
+    assert_eq!(retry, sent, "the frozen create, unchanged under its key");
+    let stage = h.running().await.remove(0);
+    assert_eq!(stage.host_context, HostContext::Lean);
 }

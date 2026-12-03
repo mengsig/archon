@@ -381,6 +381,10 @@ fn split_intent(h: &Harness) -> ApprovedIntent {
     let artifact_path = h.dir.path().join("whole-proposal.txt");
     let artifact = "Proposal for both work orders.";
     std::fs::write(&artifact_path, artifact).unwrap();
+    let sha256 = Sha256::digest(artifact)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     ApprovedIntent {
         id: "split".into(),
         version: 1,
@@ -391,7 +395,7 @@ fn split_intent(h: &Harness) -> ApprovedIntent {
         },
         artifacts: vec![IntentArtifact {
             path: artifact_path,
-            sha256: format!("{:x}", Sha256::digest(artifact)),
+            sha256,
         }],
         images: vec![parser, export],
         requirements: vec![

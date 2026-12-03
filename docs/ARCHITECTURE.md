@@ -3780,8 +3780,14 @@ neither adopted nor deleted, since nothing says what it was forked from or
 whose it is: the start is refused, saying to delete the branch or retry
 `--fresh`. A start that gives up after creating its branch removes the
 worktree it added, then deletes the branch only while it still names the
-commit the start left it at (`worktree::delete_created_branch`, one
-compare-and-delete), so an ordinary retry forks it again. A daemon stopped
+commit the start knows it at (`worktree::delete_created_branch`, one
+compare-and-delete), so an ordinary retry forks it again. That commit is
+never read back from the branch: it is the one the base named just before
+the branch was made (`Worktree.forked`), moved on only by the start's own
+merges of the other parents (`restack::owned_after`), each a
+compare-and-swap from the commit it merged over. A merge that found another
+writer's commit there ends what the start knows, and the branch is kept. A
+daemon stopped
 between creating a branch and recording its run leaves such a branch, with
 its worktree; the next start says so rather than guess.
 
@@ -3799,14 +3805,21 @@ reconstruct that from run times, saved bases or the item's current
 dependencies. A start on such a branch is refused, naming `archon queue
 retry <item> --fresh`, unless the item has no stack row and no
 same-repository dependency: then it built on nothing and is retried with
-no parents. Its stack rows stay and are restacked as before, by the pull
-request GitHub lists for each parent's branch. Where the review such a
-branch carries is asked for (the delivery hold, a refresh, a restack, a
-child stacked on it), the answer is none only when no `review` item is
-reachable through the same-repository dependencies and stack rows of its
-item and of every item below; otherwise the question is refused with the
-same advice. Delivery then fails for good with that blocker and pushes
-nothing, and an agent on the branch is told of no reviewed pull request.
+no parents. A refresh or restack fix starts under the same checks as its
+owner would on that branch (`restack::fix_parents`), so it is refused the
+same way. An open stack row kept from then pins no producing run, and the
+pull request GitHub lists for its parent's branch now may be a later one:
+reconciliation refuses the item before it settles, merges or retargets
+anything (`restack::update_parents`), raising that blocker once, and a
+refresh request for it is refused with the same advice. Where the review
+such a branch carries is asked for (the delivery hold, a refresh, a
+restack, a child stacked on it), the answer is none only when no `review`
+item is reachable through the same-repository dependencies and stack rows
+of its item and of every item below, a refresh or restack fix among them
+leading on to the item whose branch it worked on; otherwise the question
+is refused with the same advice. Delivery then fails for good with that
+blocker and pushes nothing, and an agent on the branch is told of no
+reviewed pull request.
 
 `get_item` (`ItemDetail.dependencies`) shows each dependency
 of the current branch's fork as `stacks` (with its branch, the pull request

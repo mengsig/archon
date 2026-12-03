@@ -285,6 +285,15 @@ impl FakeGh {
             .expect("pull request");
     }
 
+    /// The base of the open pull request of `branch`.
+    pub fn base_of(&self, branch: &str) -> String {
+        let file = format!("pr-{}", branch.replace('/', "_"));
+        let listed = std::fs::read_to_string(self.state.join(file)).expect("an open pull request");
+        let mut fields = listed.split_whitespace();
+        let (_number, base) = (fields.next(), fields.next());
+        base.expect("number, base and head").to_owned()
+    }
+
     /// What `gh pr view` shows of every pull request from now on: its head,
     /// `mergeable` (e.g. `MERGEABLE`) and its `statusCheckRollup`.
     pub fn show(&self, head: &str, mergeable: &str, checks: Value) {

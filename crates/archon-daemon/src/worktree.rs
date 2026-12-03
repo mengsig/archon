@@ -36,8 +36,9 @@ pub struct Worktree {
     pub base: String,
     /// Added by this call; `false` when an existing worktree was reused.
     pub added: bool,
-    /// The branch was created by this call, at `base`; `false` when it existed.
-    pub forked: bool,
+    /// The commit this call created the branch at, read before the branch was
+    /// made; `None` when the branch existed.
+    pub forked: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -277,12 +278,16 @@ fn create_at(
     let path_text = path_arg(&path)?;
     // A kept branch (worktree removed by `archon gc`) is checked out again.
     // `-b` fails on a branch made meanwhile, so `forked` is this call's own.
-    let forked = !branch_exists(repo_path, &branch)?;
-    let args: Vec<&str> = match forked {
-        false => vec![path_text, &branch],
-        true => vec!["-b", &branch, path_text, &base],
+    let existed = branch_exists(repo_path, &branch)?;
+    let args: Vec<&str> = match existed {
+        true => vec![path_text, &branch],
+        false => vec!["-b", &branch, path_text, &base],
     };
-    add_checked_out(shadow_home, repo_path, &path, &args)?;
+    let forked = add_checked_out(shadow_home, repo_path, &path, &args)?;
+    assert!(
+        !existed || forked.is_none(),
+        "a branch that was there is not made"
+    );
     debug_assert!(
         head(&path)?.is_branch(&branch),
         "git added it on the branch"
@@ -298,16 +303,17 @@ fn create_at(
 
 /// `git worktree add --no-checkout <args>` for `path`, then its files checked out through the
 /// shadow under `shadow_home`, so no hook or filter a repository or agent configured runs.
+/// Returns the commit a `-b` branch was made at, as its base stood just before.
 pub(crate) fn add_checked_out(
     shadow_home: &Path,
     repo_path: &Path,
     path: &Path,
     args: &[&str],
-) -> Result<(), ArchonError> {
+) -> Result<Option<String>, ArchonError> {
     assert!(shadow_home.is_absolute(), "the shadow's home is absolute");
     assert!(!path.exists(), "a worktree is added where nothing is");
     let shadow = shadow::Shadow::of(shadow_home, repo_path)?;
-    // Read before the add: only a branch still where `-b` makes it is taken back.
+    // Read before the add, never after: a later read could name another writer's commit.
     let created = match args {
         ["-b", branch, _, base] => commit_id(repo_path, base)?.map(|at| (*branch, at)),
         _ => None,
@@ -317,7 +323,7 @@ pub(crate) fn add_checked_out(
         .args(add)
         .text()?;
     let Err(error) = check_out(&shadow, path) else {
-        return Ok(());
+        return Ok(created.map(|(_, at)| at));
     };
     match undo_add(repo_path, path, created) {
         Ok(()) => Err(error),
@@ -417,7 +423,7 @@ fn reuse(path: &Path, branch: String, base: String) -> Result<Worktree, ArchonEr
         branch,
         base,
         added: false,
-        forked: false,
+        forked: None,
     })
 }
 
@@ -829,10 +835,11 @@ mod tests {
         let item = QueueItemId::parse("qi_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
         let branch = manager.branch_name(&item, "created", 0);
         let created = manager.create(&repo, "demo", &item, &branch, None).unwrap();
-        assert!(created.forked, "this call made the branch");
-        let left = commit_id(&created.path, "HEAD").unwrap().unwrap();
+        let made_at = created.forked.clone().expect("this call made the branch");
+        assert_eq!(commit_id(&repo, "main").unwrap(), Some(made_at.clone()));
         let again = manager.create(&repo, "demo", &item, &branch, None).unwrap();
-        assert!(!again.added && !again.forked, "the branch was there");
+        assert!(!again.added, "the worktree was there");
+        assert_eq!(again.forked, None, "the branch was there");
 
         let who = ["-c", "user.name=a", "-c", "user.email=a@example.invalid"];
         let commit = ["commit", "--quiet", "--allow-empty", "-m", "moved"];
@@ -842,10 +849,10 @@ mod tests {
             .text()
             .unwrap();
         let moved = commit_id(&repo, &branch).unwrap().unwrap();
-        assert_ne!(moved, left, "the branch moved on");
+        assert_ne!(moved, made_at, "another writer moved the branch on");
 
-        let refused = delete_created_branch(&repo, &branch, &left);
-        assert!(refused.is_err(), "not where its creator left it");
+        let refused = delete_created_branch(&repo, &branch, &made_at);
+        assert!(refused.is_err(), "not where its creator made it");
         assert_eq!(commit_id(&repo, &branch).unwrap(), Some(moved.clone()));
         delete_created_branch(&repo, &branch, &moved).unwrap();
         assert!(

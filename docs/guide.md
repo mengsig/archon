@@ -1186,7 +1186,10 @@ A branch a run started on under Archon 1.7.0 or earlier has no record of
 what it was forked from, and Archon does not guess. An ordinary retry on
 such a branch is refused when the item has a dependency in its repository,
 and so is its delivery when a `review` item is among what it may build on.
-Both say to run `archon queue retry <item> --fresh`, which forks a new
+A refresh or restack fix of such a branch is refused like the retry, and a
+delivered item stacked on a parent from then is no longer restacked or
+retargeted: Archon raises one blocker for it and leaves it as delivered.
+All say to run `archon queue retry <item> --fresh`, which forks a new
 branch from the dependencies as they are now and records it. Until then
 `queue show` says of such a dependency that whether the branch builds on
 its code was never recorded. An item with no dependency in its repository

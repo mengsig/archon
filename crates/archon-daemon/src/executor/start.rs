@@ -44,8 +44,9 @@ struct Prepared {
     fork: Option<NewFork>,
 }
 
-/// A branch this start created with its worktree, at the commit its own
-/// writes left it: an abandoned start deletes it only while it is still there.
+/// A branch this start created with its worktree, at the commit it made it
+/// at or its own merges moved it to since, never one read back from the
+/// branch: an abandoned start deletes it only while it is still there.
 #[derive(Debug, Clone)]
 struct CreatedBranch {
     name: String,
@@ -957,7 +958,7 @@ async fn add_worktree(
     if let (Some(_), Some(base)) = (&fork, base) {
         tree.base = base;
     }
-    let forked = tree.forked;
+    let forked = tree.forked.take();
     let workspace = worktree_workspace(tree, repo.path.clone(), owner, team);
     let Some(record) = record else {
         if target.is_none() {
@@ -996,29 +997,32 @@ async fn create_tree(
 }
 
 /// Finish `workspace` on a branch no run started on, to record `new` with its
-/// run: refused unless this start `forked` the branch, then merged with the
-/// parents it did not fork from and checked to hold each `merged` dependency.
-/// A refusal or failure takes the worktree and the branch it made back.
+/// run: refused unless this start made the branch, at `forked`, then merged
+/// with the parents it did not fork from and checked to hold each `merged`
+/// dependency. A refusal or failure takes the worktree back, and the branch
+/// while it is where this start's own writes left it.
 async fn start_new_branch(
     ctx: &DaemonContext,
     (repo, item): (&Repo, &QueueItem),
     mut workspace: Workspace,
     (mut new, merged): (NewFork, Vec<MergedParent>),
-    forked: bool,
+    forked: Option<String>,
 ) -> Result<Workspace, ArchonError> {
     assert_eq!(new.record.branch, workspace.branch, "this branch's fork");
     assert!(workspace.created.is_none(), "known to be created only here");
-    if !forked {
+    if forked.is_none() {
         let error = unowned_branch(&item.id, &workspace.branch);
         return Err(give_up(ctx, &workspace, error).await);
     }
     let (tree, branch) = (workspace.path.clone(), workspace.branch.clone());
-    let stacked = super::restack::merge_others(ctx, repo, &tree, &branch, &mut new.parents).await;
-    // Read after this start's last write to it, so only its own branch is deleted.
-    match created_branch(repo, &branch).await {
-        Ok(created) => workspace.created = Some(created),
-        Err(error) => return Err(give_up(ctx, &workspace, error).await),
-    }
+    let mut owned = forked;
+    let at = (tree.as_path(), branch.as_str());
+    let stacked = super::restack::merge_others(ctx, repo, at, &mut new.parents, &mut owned).await;
+    // `None` once a merge found another writer's commit there: that branch is kept.
+    workspace.created = owned.map(|tip| CreatedBranch {
+        name: branch.clone(),
+        tip,
+    });
     let checked = match stacked {
         Ok(_) => {
             let at = (&item.id, tree.as_path());
@@ -1031,20 +1035,6 @@ async fn start_new_branch(
     }
     workspace.fork = Some(new);
     Ok(workspace)
-}
-
-/// The branch `name` this start just created in `repo`, at the commit it names now.
-async fn created_branch(repo: &Repo, name: &str) -> Result<CreatedBranch, ArchonError> {
-    assert!(!name.is_empty(), "a worktree branch has a name");
-    let (path, branch) = (repo.path.clone(), name.to_owned());
-    let tip = tokio::task::spawn_blocking(move || stack::sha(&path, &branch))
-        .await
-        .map_err(|e| ArchonError::io("branch tip task", std::io::Error::other(e)))??;
-    assert!(stack::is_commit_id(&tip), "a branch names a commit");
-    Ok(CreatedBranch {
-        name: name.to_owned(),
-        tip,
-    })
 }
 
 /// Why a start on `branch`, which exists though no run of `item` started on
@@ -1069,7 +1059,9 @@ async fn give_up(ctx: &DaemonContext, workspace: &Workspace, error: ArchonError)
 }
 
 /// The parents `item`'s `branch` stacks on: the stack owner's for a stack fix
-/// `target`, else as [`restack::parents`](super::restack::parents) finds or keeps them.
+/// `target`, kept under the checks a start of the owner gets
+/// ([`restack::fix_parents`](super::restack::fix_parents)), else as
+/// [`restack::parents`](super::restack::parents) finds or keeps them.
 async fn parents(
     ctx: &DaemonContext,
     repo: &Repo,
@@ -1085,8 +1077,9 @@ async fn parents(
         return super::restack::parents(ctx, item, repo, branch).await;
     };
     assert_eq!(target.branch, branch, "a fix works on its owner's branch");
-    let owner = ctx.store.lock().await.stack_parents(&target.owner)?;
-    Ok(Forked::Recorded(owner))
+    assert_ne!(target.owner, item.id, "a fix works for another item");
+    let owner = ctx.store.lock().await.item(&target.owner)?;
+    super::restack::fix_parents(ctx, &owner, repo, branch).await
 }
 
 /// The frozen head of `onto`, fetched when missing, where a new branch of an
@@ -1264,8 +1257,8 @@ async fn merge_stack(
     assert!(workspace.path.starts_with(&ctx.paths.worktrees));
     assert!(!workspace.branch.is_empty());
     assert!(workspace.created.is_none(), "a branch with a run is kept");
-    let merged =
-        super::restack::merge_others(ctx, repo, &workspace.path, &workspace.branch, parents).await;
+    let at = (workspace.path.as_path(), workspace.branch.as_str());
+    let merged = super::restack::merge_others(ctx, repo, at, parents, &mut None).await;
     let result = match merged {
         Ok(Some(conflict)) => {
             assert!(parents[conflict].conflict.is_some(), "marked by the merge");

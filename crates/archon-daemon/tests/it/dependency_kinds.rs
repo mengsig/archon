@@ -8,11 +8,12 @@ use crate::common;
 use archon_core::dependency::DependencyLink;
 use archon_core::id::QueueItemId;
 use archon_core::model::ModelPlan;
+use archon_core::notify::NotificationKind;
 use archon_core::protocol::{Clearable, EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
 use archon_core::run::StageOutcome;
-use common::delivery::{FakeGh, add_origin, change, origin_of, record};
+use common::delivery::{FakeGh, add_origin, change, origin_of, pushed, record};
 use common::{Harness, PIPELINE, REPO_NAME, completed, git};
 use serde_json::{Value, json};
 
@@ -1002,4 +1003,87 @@ async fn mixed_parents_stack_on_the_delivered_one_and_wait_for_the_other() {
     let start = DependencyLink::starts_from(&shown).expect("a start");
     let on = format!("starts from PR #1 ({}, `{built_branch}`)", built.id);
     assert_eq!(start, on);
+}
+
+/// One more commit in the worktree `tree`, on the branch it has checked out.
+fn later_commit(tree: &std::path::Path) -> String {
+    std::fs::write(tree.join("later.txt"), "a later change\n").unwrap();
+    git(tree, &["add", "later.txt"]);
+    git(tree, &["commit", "--quiet", "-m", "A later change"]);
+    git(tree, &["rev-parse", "HEAD"])
+}
+
+/// Reconciliation leaves a delivered child alone while a stack row of its
+/// names no producing run: the pull request GitHub lists for the parent's
+/// branch now, here a later one, says nothing of what the child forked from.
+/// Nothing is merged, settled or retargeted, and a fresh retry is asked for.
+#[tokio::test]
+async fn reconciliation_refuses_a_stack_row_that_names_no_delivery() {
+    let (h, gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    settle(&h, &child, change).await;
+    succeeded(&h, &child).await;
+    as_unrecorded(&h, &child).await;
+    let (parent_run, child_run) = (h.run(&parent.id).await, h.run(&child.id).await);
+    let delivered = git(&h.repo, &["rev-parse", &child_run.branch]);
+    let rows = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert_eq!(gh.base_of(&child_run.branch), parent_run.branch);
+
+    // Pull request #1 merged; the parent's branch then moved on under a later one.
+    gh.merge_unseen(1, &parent_run.branch, &rows[0].parent_sha);
+    gh.open(&parent_run.branch, "main");
+    let moved = later_commit(&parent_run.workspace);
+    assert_ne!(moved, rows[0].parent_sha, "the parent's branch moved");
+    let asked = gh.calls().len();
+    archon_daemon::executor::coordination::reconcile(&h.ctx)
+        .await
+        .expect("the pass goes on to other items");
+
+    let now = git(&h.repo, &["rev-parse", &child_run.branch]);
+    assert_eq!(now, delivered, "nothing was merged into the child");
+    let on_origin = pushed(&origin_of(&h), &child_run.branch);
+    assert_eq!(on_origin, Some(delivered), "nothing was pushed");
+    let kept = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert_eq!(kept, rows, "its rows are as they were");
+    assert_eq!(gh.base_of(&child_run.branch), parent_run.branch);
+    let edits = gh.calls().split_off(asked);
+    assert!(!edits.iter().any(|c| c.starts_with("pr edit")), "{edits:?}");
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    let fresh = format!("archon queue retry {} --fresh", child.id);
+    assert!(blockers.iter().any(|b| b.contains(&fresh)), "{blockers:?}");
+}
+
+/// A restack fix of a branch forked before forks were recorded is refused at
+/// its start as a retry of its owner is: the owner's rows name no delivery,
+/// so the fix never works over a stack nothing proves, and says how to recover.
+#[tokio::test]
+async fn a_fix_of_an_unrecorded_branch_is_refused_as_its_owner_is() {
+    let (h, _gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    settle(&h, &child, change).await;
+    succeeded(&h, &child).await;
+    as_unrecorded(&h, &child).await;
+    let sha = git(&h.repo, &["rev-parse", &h.run(&parent.id).await.branch]);
+    let fix = {
+        let mut store = h.ctx.store.lock().await;
+        let owner = store.item(&child.id).unwrap();
+        let run = store.runs_for_item(&child.id).unwrap().pop().unwrap();
+        let stacked = store.stack_parents(&child.id).unwrap().remove(0);
+        assert_eq!(stacked.parent_run, None, "a row that names no delivery");
+        let fix = store.enqueue_stack_fix(&owner, &run, &stacked, &sha, "change.txt");
+        store.item(&fix.unwrap()).unwrap()
+    };
+    let spawned = h.backend.requests().len();
+
+    h.dispatch().await;
+    let error = refused(&h, &fix).await;
+    assert!(error.contains("forked before Archon recorded"), "{error}");
+    let fresh = format!("archon queue retry {} --fresh", child.id);
+    assert!(
+        error.contains(&fresh),
+        "names the owner's recovery: {error}"
+    );
+    let runs = h.ctx.store.lock().await.runs_for_item(&fix.id).unwrap();
+    assert!(runs.is_empty(), "no run of the fix started: {runs:?}");
+    assert_eq!(h.backend.requests().len(), spawned, "no agent was started");
 }

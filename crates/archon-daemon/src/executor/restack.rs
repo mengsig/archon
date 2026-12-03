@@ -92,20 +92,8 @@ pub(super) async fn parents(
     branch: &str,
 ) -> Result<Forked, ArchonError> {
     assert!(!branch.is_empty(), "a worktree branch");
-    let recorded = {
-        let store = ctx.store.lock().await;
-        match provenance::of(&store, &item.id, branch)? {
-            Provenance::Recorded(_) => Some(store.stack_parents(&item.id)?),
-            Provenance::Unforked => None,
-            Provenance::Unrecorded if provenance::builds_on_nothing(&store, item)? => {
-                Some(Vec::new())
-            }
-            Provenance::Unrecorded => return Err(provenance::unproven_stack(&item.id, branch)),
-        }
-    };
-    if let Some(mut existing) = recorded {
-        refuse_incompatible(ctx, (item, repo, branch), &mut existing).await?;
-        return Ok(Forked::Recorded(existing));
+    if let Some(kept) = kept_parents(ctx, item, repo, branch).await? {
+        return Ok(Forked::Recorded(kept));
     }
     let mut pass = Pass::default();
     let (mut parents, mut merged) = (Vec::new(), Vec::new());
@@ -124,6 +112,50 @@ pub(super) async fn parents(
         "no item stacks on itself"
     );
     Ok(Forked::New(parents, merged))
+}
+
+/// The parents a refresh or restack fix of `owner`'s `branch` works over: the
+/// owner's, kept under the checks a start of the owner on that branch gets.
+/// A branch no run of the owner started on is refused: a fix forks nothing.
+pub(super) async fn fix_parents(
+    ctx: &DaemonContext,
+    owner: &QueueItem,
+    repo: &Repo,
+    branch: &str,
+) -> Result<Forked, ArchonError> {
+    assert!(!branch.is_empty(), "a worktree branch");
+    let Some(kept) = kept_parents(ctx, owner, repo, branch).await? else {
+        return Err(ArchonError::Invalid(format!(
+            "no run of {} started on `{branch}`, so nothing records what a fix of it would work on",
+            owner.id
+        )));
+    };
+    assert!(kept.iter().all(|p| p.item == owner.id), "the owner's rows");
+    Ok(Forked::Recorded(kept))
+}
+
+/// The parents recorded for `item`'s `branch`, none included, checked as a
+/// start on it must be ([`refuse_incompatible`]); `None` when no run started
+/// on the branch yet. One forked before forks were recorded is refused unless
+/// it built on nothing.
+async fn kept_parents(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    repo: &Repo,
+    branch: &str,
+) -> Result<Option<Vec<StackParent>>, ArchonError> {
+    assert!(!branch.is_empty(), "a worktree branch");
+    let mut kept = {
+        let store = ctx.store.lock().await;
+        match provenance::of(&store, &item.id, branch)? {
+            Provenance::Recorded(_) => store.stack_parents(&item.id)?,
+            Provenance::Unforked => return Ok(None),
+            Provenance::Unrecorded if provenance::builds_on_nothing(&store, item)? => Vec::new(),
+            Provenance::Unrecorded => return Err(provenance::unproven_stack(&item.id, branch)),
+        }
+    };
+    refuse_incompatible(ctx, (item, repo, branch), &mut kept).await?;
+    Ok(Some(kept))
 }
 
 /// Refuse a start on `item`'s recorded `branch` when an open parent it carries
@@ -365,23 +397,24 @@ async fn new_parent(
 /// The pull request of `parent`'s branch: the one the child forked from as
 /// its row pins it; `None` when the child carries a local delivery of it,
 /// which no pull request settles. A row kept from before forks pinned them
-/// goes by the one GitHub lists for its branch, as it always did.
+/// names no delivery: the child, on `branch`, is refused, and never held to
+/// whichever pull request GitHub lists for the parent's branch now.
 async fn parent_pr(
     ctx: &DaemonContext,
     pass: &mut Pass,
     repo: &Repo,
     parent: &StackParent,
+    branch: &str,
 ) -> Result<Option<Pr>, ArchonError> {
     assert!(!parent.parent_branch.is_empty(), "a parent's branch");
     assert!(parent.is_open(), "only an open row is reconciled");
-    let carried = carried_delivery(&*ctx.store.lock().await, parent)?;
-    let pinned = match carried {
+    let pinned = match carried_delivery(&*ctx.store.lock().await, parent)? {
+        None => return Err(provenance::unproven_stack(&parent.item, branch)),
         // No pull request settles a local delivery: a start refuses it in pr mode.
-        Some(Delivered::Local(_)) => return Ok(None),
-        Some(Delivered::PullRequest { pr, .. }) => Some(pr),
-        Some(Delivered::Nothing) | None => None,
+        Some(Delivered::Local(_) | Delivered::Nothing) => return Ok(None),
+        Some(Delivered::PullRequest { pr, .. }) => pr,
     };
-    let pr = pull_request(ctx, pass, repo, &parent.parent_branch, pinned).await?;
+    let pr = pull_request(ctx, pass, repo, &parent.parent_branch, Some(pinned)).await?;
     Ok(Some(pr))
 }
 
@@ -490,25 +523,6 @@ async fn parent_sha(
     .map_err(|e| ArchonError::io("read stack parent", std::io::Error::other(e)))?
 }
 
-/// Merge `sha` into `branch` and move the branch forward, with the worktree
-/// under `worktrees` it is checked out in: the conflicting files, if any.
-fn merge_branch(
-    shadow: &Shadow,
-    repo: &Path,
-    worktrees: &Path,
-    branch: &str,
-    sha: &str,
-    identity: &Identity,
-) -> Result<Option<String>, ArchonError> {
-    assert!(is_plain_branch(branch), "a run branch");
-    assert!(stack::is_commit_id(sha), "a parent commit");
-    let incoming = Incoming::Commit(sha.to_owned());
-    match merge_and_advance(shadow, repo, worktrees, branch, &incoming, identity)? {
-        Merge::Conflict(files) => Ok(Some(files)),
-        Merge::Contained | Merge::Merged { .. } => Ok(None),
-    }
-}
-
 /// What a restack merges into a run branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Incoming {
@@ -579,12 +593,13 @@ fn fast_forward_to_head(
 
 /// Merge the parents a fresh worktree did not fork from into its branch;
 /// the first that conflicts is marked, and its index returned, for the run's agent to merge.
+/// `owned`, the commit a start made the branch at, follows its own merges ([`owned_after`]).
 pub(super) async fn merge_others(
     ctx: &DaemonContext,
     repo: &Repo,
-    tree: &Path,
-    branch: &str,
+    (tree, branch): (&Path, &str),
     parents: &mut [StackParent],
+    owned: &mut Option<String>,
 ) -> Result<Option<usize>, ArchonError> {
     assert!(
         tree.starts_with(&ctx.paths.worktrees),
@@ -596,23 +611,37 @@ pub(super) async fn merge_others(
         if !parent.is_open() {
             continue;
         }
+        assert!(stack::is_commit_id(&parent.parent_sha), "a parent commit");
         let (data_dir, worktrees) = (ctx.paths.data_dir.clone(), ctx.paths.worktrees.clone());
         let (path, branch) = (repo.path.clone(), branch.to_owned());
-        let (sha, identity) = (parent.parent_sha.clone(), identity.clone());
-        let conflicts = tokio::task::spawn_blocking(move || {
+        let (incoming, identity) = (
+            Incoming::Commit(parent.parent_sha.clone()),
+            identity.clone(),
+        );
+        let merge = tokio::task::spawn_blocking(move || {
             let shadow = Shadow::of(&data_dir, &path)?;
-            merge_branch(&shadow, &path, &worktrees, &branch, &sha, &identity)
+            merge_and_advance(&shadow, &path, &worktrees, &branch, &incoming, &identity)
         })
         .await
         .map_err(|e| {
             ArchonError::io("merge additional stack parent", std::io::Error::other(e))
         })??;
-        if let Some(conflicts) = conflicts {
+        *owned = owned_after(owned.take(), &merge);
+        if let Merge::Conflict(conflicts) = merge {
             parent.conflict = Some(conflicts);
             return Ok(Some(index));
         }
     }
     Ok(None)
+}
+
+/// The commit a start still knows its new branch at after `merge`: where its
+/// own merge moved it, and nowhere once a merge found another writer's commit.
+fn owned_after(owned: Option<String>, merge: &Merge) -> Option<String> {
+    match merge {
+        Merge::Merged { from, to } => owned.filter(|at| at == from).map(|_| to.clone()),
+        Merge::Contained | Merge::Conflict(_) => owned,
+    }
 }
 
 /// Maintain every stacked item once; one that fails is its own blocker and
@@ -682,11 +711,18 @@ async fn update_parents(
 ) -> Result<(), ArchonError> {
     assert_eq!(run.item, item.id);
     assert!(parents.iter().all(|p| p.item == item.id));
+    // Refused before any row is settled, merged or retargeted by: it names no delivery.
+    if parents
+        .iter()
+        .any(|p| p.is_open() && p.parent_run.is_none())
+    {
+        return Err(provenance::unproven_stack(&item.id, &run.branch));
+    }
     let can_merge = run.shipped && matches!(item.state, QueueState::Succeeded { .. });
     for mut parent in parents.into_iter().filter(StackParent::is_open) {
         let head = match repo.ship {
             ShipMode::Local => None,
-            ShipMode::Pr => match parent_pr(ctx, pass, repo, &parent).await? {
+            ShipMode::Pr => match parent_pr(ctx, pass, repo, &parent, &run.branch).await? {
                 None => continue,
                 Some(Pr::Settled { merged }) => {
                     parent.merged = merged;
@@ -983,4 +1019,71 @@ async fn retarget(
         gh::text(&ctx.config.github.binary, repo, &args).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=T", "-c", "user.email=t@archon.invalid"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// An empty commit over `parent`, on no branch.
+    fn commit_over(repo: &Path, parent: &str, message: &str) -> String {
+        let tree = git(repo, &["rev-parse", &format!("{parent}^{{tree}}")]);
+        git(repo, &["commit-tree", &tree, "-p", parent, "-m", message])
+    }
+
+    /// A new branch is this start's to delete only at a commit it made the
+    /// branch at or merged it to itself: its own merge is followed, and a
+    /// merge over a commit another writer made there first ends the claim.
+    #[test]
+    fn a_merge_over_another_writer_s_commit_ends_a_start_s_claim_to_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        git(&root, &["init", "--quiet", "-b", "main", "repo"]);
+        git(&repo, &["commit", "--quiet", "--allow-empty", "-m", "base"]);
+        let made_at = git(&repo, &["rev-parse", "HEAD"]);
+        let parent = Incoming::Commit(commit_over(&repo, &made_at, "a parent's change"));
+        let shadow = Shadow::of(&root.join("data"), &repo).unwrap();
+        let identity = Identity {
+            name: "Archon".into(),
+            email: "archon@localhost".into(),
+        };
+        let merged = |branch: &str| {
+            let worktrees = root.join("worktrees");
+            merge_and_advance(&shadow, &repo, &worktrees, branch, &parent, &identity).unwrap()
+        };
+
+        git(&repo, &["branch", "own", &made_at]);
+        let own = owned_after(Some(made_at.clone()), &merged("own"));
+        assert_eq!(own, Some(git(&repo, &["rev-parse", "own"])), "followed");
+        assert_eq!(owned_after(own.clone(), &Merge::Contained), own);
+
+        git(&repo, &["branch", "raced", &made_at]);
+        let foreign = commit_over(&repo, &made_at, "another writer's commit");
+        git(
+            &repo,
+            &["update-ref", "refs/heads/raced", &foreign, &made_at],
+        );
+        let over = merged("raced");
+        assert!(matches!(&over, Merge::Merged { from, .. } if *from == foreign));
+        assert_eq!(owned_after(Some(made_at.clone()), &over), None);
+        let tip = git(&repo, &["rev-parse", "raced"]);
+        let refused = crate::worktree::delete_created_branch(&repo, "raced", &made_at);
+        assert!(refused.is_err(), "not where this start made it");
+        assert_eq!(git(&repo, &["rev-parse", "raced"]), tip, "the branch stays");
+    }
 }

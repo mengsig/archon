@@ -58,7 +58,8 @@ impl WorktreeManager {
             .map_err(|e| ArchonError::io(format!("creating {}", item_dir.display()), e))?;
         forget_snapshot(repo_path, &path)?;
         let args = ["--detach", path_arg(&path)?, &commit];
-        add_checked_out(&self.shadow_home(), repo_path, &path, &args)?;
+        let made = add_checked_out(&self.shadow_home(), repo_path, &path, &args)?;
+        assert_eq!(made, None, "a detached snapshot makes no branch");
         debug_assert_eq!(head(&path)?, Head::Detached, "git added it detached");
         Ok(Snapshot { path, commit })
     }

@@ -166,6 +166,10 @@ async fn target(
         )));
     };
     if let Some(parent) = store.stack_parents(id)?.iter().find(|p| p.is_open()) {
+        // A row no run is pinned to names no delivery: restacking refuses it too.
+        if parent.parent_run.is_none() {
+            return Err(super::provenance::unproven_stack(id, &run.branch));
+        }
         return Err(ArchonError::Invalid(format!(
             "{id} is stacked on `{}`, which restacking merges in as it moves",
             parent.parent_branch

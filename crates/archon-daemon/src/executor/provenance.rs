@@ -15,7 +15,7 @@ use archon_queue::store::stacks::StackFork;
 #[derive(Debug)]
 pub(crate) enum Provenance {
     /// Recorded with the first run that started on the branch.
-    Recorded(StackFork),
+    Recorded(Box<StackFork>),
     /// A run started on it before forks were recorded: what it carries is unknown.
     Unrecorded,
     /// No run started on it yet: its fork is still to be decided.
@@ -31,7 +31,7 @@ pub(crate) fn of(
     assert!(!branch.is_empty(), "a branch has a name");
     if let Some(fork) = store.branch_stack_fork(owner, branch)? {
         assert_eq!(fork.branch, branch, "the fork of the branch asked about");
-        return Ok(Provenance::Recorded(fork));
+        return Ok(Provenance::Recorded(Box::new(fork)));
     }
     let runs = store.runs_for_item(owner)?;
     assert!(runs.iter().all(|r| &r.item == owner), "the item's own runs");
@@ -64,7 +64,8 @@ pub(crate) fn builds_on_nothing(store: &Store, item: &QueueItem) -> Result<bool,
 
 /// `Ok` once the records prove `owner`'s unrecorded `branch` carries no
 /// reviewed pull request: no review item is among its same-repository
-/// dependencies and stack parents, at any depth. Refused otherwise.
+/// dependencies and stack parents, at any depth, nor among those of the item
+/// whose branch a refresh or restack fix among them delivered on. Refused otherwise.
 pub(crate) fn prove_no_review(
     store: &Store,
     owner: &QueueItem,
@@ -80,7 +81,20 @@ pub(crate) fn prove_no_review(
         let rows = store.stack_parents(&next.id)?;
         assert!(rows.iter().all(|p| p.item == next.id), "the walked item's");
         let stacked = rows.into_iter().map(|p| p.parent_item);
-        for id in next.dependencies.iter().cloned().chain(stacked) {
+        // A refresh or restack fix delivered on its owner's branch, with all that carries.
+        let fixed = store.stack_fix(&next.id)?.map(|fix| fix.owner);
+        assert_ne!(
+            fixed.as_ref(),
+            Some(&next.id),
+            "a fix works for another item"
+        );
+        for id in next
+            .dependencies
+            .iter()
+            .cloned()
+            .chain(stacked)
+            .chain(fixed)
+        {
             let below = store.item(&id)?;
             if below.repo != owner.repo {
                 continue;
@@ -94,7 +108,8 @@ pub(crate) fn prove_no_review(
     Ok(())
 }
 
-/// Why a start of `item` on its unrecorded `branch` is refused.
+/// Why nothing is started, restacked or refreshed on `item`'s unrecorded
+/// `branch`, or over a stack row of it that names no delivery.
 pub(crate) fn unproven_stack(item: &QueueItemId, branch: &str) -> ArchonError {
     assert!(!branch.is_empty(), "a branch has a name");
     ArchonError::Invalid(format!(

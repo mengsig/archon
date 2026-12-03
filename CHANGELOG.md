@@ -26,17 +26,23 @@
   repository ships now, and a delivery the item can no longer carry refuses
   its start with what to do.
 - A branch a run started on before this release has no record of its fork,
-  and Archon no longer infers one. An ordinary retry on it is refused when
-  the item has a stack row or a dependency in its repository, and its
-  delivery, refresh or restack when a `review` item is among what it may
-  build on; each says to run `archon queue retry <item> --fresh`, whose new
-  branch forks from the dependencies as they are now and records it. `queue
-  show` and `get_item` mark such a dependency `unrecorded`. An item with no
+  and Archon no longer infers one. An ordinary retry on it, and a refresh or
+  restack fix of it, is refused when the item has a stack row or a
+  dependency in its repository, and its delivery when a `review` item is
+  among what it may build on, a refresh or restack fix among them counting
+  for the item whose branch it worked on; each says to run `archon queue
+  retry <item> --fresh`, whose new branch forks from the dependencies as
+  they are now and records it. A stack row kept from before this release
+  names no delivery, so restacking no longer merges, settles or retargets
+  by whichever pull request GitHub lists for the parent's branch: it raises
+  the same blocker once and leaves the item as delivered. `queue show` and
+  `get_item` mark such a dependency `unrecorded`. An item with no
   dependency in its repository is retried on its branch as before.
 - A start never adopts or deletes a branch of the item's name that no run
   started on: it is refused, saying to delete the branch or retry `--fresh`.
   A start that gives up removes only the branch it created, and only while
-  it still names the commit the start left it at.
+  it still names the commit the start made it at or its own merges moved it
+  to: a branch another writer committed to in between is kept.
 - With `ship = local`, an item queued after a dependency whose pull request
   merged starts only when the commit it checks out holds that merge (as a
   commit, squash or rebase; the head is fetched from `origin` when missing).

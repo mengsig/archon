@@ -1258,6 +1258,50 @@ async fn an_unrecorded_branch_after_a_review_is_refused_until_retried_fresh() {
     assert_eq!((&carried.item, carried.direct), (&review.id, true));
 }
 
+/// A refresh or restack fix delivers on its owner's branch, so what an
+/// unrecorded branch may build on is searched through a fix to that owner: a
+/// branch after a fix of a stack on a passed review is refused, where the
+/// fix's own dependencies and rows alone name no review.
+#[tokio::test]
+async fn an_unrecorded_branch_after_a_fix_of_a_reviewed_stack_is_refused() {
+    let (h, gh, head, review) = reviewed_fork().await;
+    let owner = stacked_on(&h, &review, &head).await;
+    settle_stacked(&h, &owner, own_commit).await;
+    let shipped = h.state(&owner.id).await;
+    assert!(
+        matches!(shipped, QueueState::Succeeded { .. }),
+        "{shipped:?}"
+    );
+    let asked = enqueue_request("refresh the stack", "direct", ReviewLevel::None);
+    let fix = enqueue(&h, asked).await.expect("queued");
+    h.dispatch().await;
+    settle_one_with(&h, &fix, no_change()).await;
+    let mut asked = enqueue_request("build after the refresh", "direct", ReviewLevel::None);
+    asked.depends_on = vec![fix.id.clone()];
+    let item = enqueue(&h, asked).await.expect("queued after the fix");
+    h.dispatch().await;
+    as_unrecorded(&h, &item).await;
+    // What a refresh of the owner records: it worked on the owner's branch.
+    let branch = h.run(&owner.id).await.branch;
+    let target = json!({"owner": owner.id.to_string(), "branch": branch, "team": false});
+    let key = format!("restack_target:{}", fix.id);
+    let mut store = h.ctx.store.lock().await;
+    store.kv_set(&key, &target.to_string()).unwrap();
+    let recorded = store.stack_fix(&fix.id).unwrap().expect("a fix");
+    assert_eq!(recorded.owner, owner.id, "the fix answers for the stack");
+    drop(store);
+
+    settle_one(&h, &item, own_commit).await;
+    let error = blocker(&h, &item).await;
+    assert!(error.contains("forked before Archon recorded"), "{error}");
+    let named = format!("review item {}", review.id);
+    assert!(error.contains(&named), "found through the fix: {error}");
+    let calls = gh.calls();
+    let created = calls.iter().filter(|c| c.starts_with("pr create"));
+    assert_eq!(created.count(), 1, "only the stack's own pull request");
+    nothing_pushed_to_the_fork(&h, &gh, &head);
+}
+
 /// Of two review items of one pull request, only the one that passed and
 /// whose head the item starts from is shown stacked on.
 #[tokio::test]

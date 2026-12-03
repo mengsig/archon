@@ -16,7 +16,7 @@ test-nextest:
 	cargo test --workspace --locked --doc
 build:     ; cargo build --workspace --locked
 install:   ; cargo install --locked --path crates/archon
-# `ci` holds one of the host-wide CI slots (scripts/ci-slot.sh, CI_HOST_SLOTS)
+# `ci` holds a host-wide slot (heavy-ci/slots, then CI_HOST_SLOTS)
 # while it runs the checks; `ci-checks` runs them without one.
 ci:        ; sh scripts/ci-slot.sh $(MAKE) --no-print-directory ci-checks
 ci-checks: fmt-check lint doc test

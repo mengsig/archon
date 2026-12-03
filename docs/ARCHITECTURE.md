@@ -523,7 +523,7 @@ at-least-once, so every handler is idempotent.
 | Subscription | Query | Handles |
 | --- | --- | --- |
 | `orchestrator` | `{agent: <orchestrator>, types:["agent.message","agent.turn_completed","custom","agent.started","question.asked","agent.failed","agent.cancelled","agent.completed","agent.restarted","agent.usage_updated","inbox.delivered","inbox.consumed","compaction.completed","compaction.native"]}` | Waking conversation reads (§12), questions, supervisor, adopting an Aether restart (§16), orchestrator spend, restating the directives after a compaction (§18.5). |
-| `fleet` | `{types:["agent.created","task.completed","task.failed","task.cancelled","agent.failed","agent.cancelled","agent.completed","agent.turn_completed","agent.waiting","agent.usage_updated","question.asked","inbox.delivered","inbox.consumed"]}` | Stage completion, spend ledger, stage questions, model-policy watchdog, run-node inbox forwarding, authenticated relay provenance and unread-inbox health. A kept agent resumed for a fix answers with `agent.turn_completed` (§6.7); a lead whose `agent.waiting` is on its inbox alone may be parked with its task open (§6.7). A child's `agent.completed` also counts its lead's review (§8.2, review notes). An agent's end (`agent.completed`, `agent.failed`, `agent.cancelled`) also wakes the dispatcher, which stops what a settled stage agent delegated (§6.3). |
+| `fleet` | `{types:["agent.created","agent.started","task.completed","task.failed","task.cancelled","agent.failed","agent.cancelled","agent.completed","agent.turn_completed","agent.waiting","agent.message","agent.usage_updated","tool.requested","tool.started","tool.retried","tool.succeeded","tool.failed","tool.cancelled","tool.denied","tool.replayed","question.asked","inbox.delivered","inbox.consumed"]}` | Stage progress (§6.3), including tool events from descendants and nonblank assistant messages. Also handles stage completion, spend, questions, model policy, run-node inbox forwarding, authenticated relay provenance and unread-inbox health. A kept agent resumed for a fix answers with `agent.turn_completed` (§6.7); a lead whose `agent.waiting` is on its inbox alone may be parked with its task open (§6.7). A child's `agent.completed` also counts its lead's review (§8.2, review notes). An agent's end (`agent.completed`, `agent.failed`, `agent.cancelled`) also wakes the dispatcher, which stops what a settled stage agent delegated (§6.3). |
 
 When Aether records `turn_ended_after_tool_error` for the current orchestrator,
 Archon sends one keyed trigger with the failed tool and error. A second
@@ -1653,16 +1653,17 @@ in a new worktree off the base branch (§13).
   `stage_timeouts`, `[limits] max_stage_timeout_minutes`,
   `learned_stage_timeouts` and `refresh_stage_timeout_minutes` still parse
   but stop nothing, and `steer_item`'s `extend_minutes` is refused with why.
-  Each sweep stops a `running` stage none of whose agents (the lead or any
-  live agent beneath it) has shown progress for `limits.hang_minutes`
-  (default 30; 0 turns it off). Progress is any event archond's `fleet`
-  stream (§4.6) hears of those agents, delivered mail aside: an agent
-  created, a turn completed, a usage update (model output), a question, a
-  task or an agent changing state, and Aether's own newest event of the
-  tree. A tool call still open, read from Aether
+  Each sweep stops a `running` stage whose lead and descendants have shown
+  no progress for `limits.hang_minutes` (default 30; 0 turns it off). The
+  `fleet` stream (§4.6) records turn and tool events, usage, questions,
+  nonblank assistant messages, inbox consumption, and task and agent
+  state changes. Lease renewals do not count. Archon rechecks the tree and
+  its latest progress before recording a stall and cancelling the lead.
+  A tool call still open, read from Aether
   for each agent of the tree, is progress up to its own
   limit (`hung_tool_minutes`, or `hung_check_minutes` for a known long
-  check), and a tree with an operator gate or question open, or that Aether
+  check). Of its transcript messages, only nonblank assistant text refreshes
+  that timer. A tree with an operator gate or question open, or that Aether
   holds (an approval, a quota or credentials block, an inspection), is not
   judged. The guard reads the lead's tree at most once a minute, and only
   once the lead itself was silent for the window. The stop is a stall: the
@@ -1677,14 +1678,17 @@ in a new worktree off the base branch (§13).
   the tree for the window and no other call of it is open within its
   limit (Aether's `last_event_at` is not asked: lease renewals advance it).
   Hung again, the stage stops with the guard's reason above. Only an item's `deadline` stops a stage on
-  time. A stage deadline an archond before the guard stored is never
-  enforced: the sweep lifts it, in Aether and in store, to the item's
-  deadline, or with none to the park's seven-day horizon; a park with no
-  item deadline is lifted again a day before it would lapse.
+  time. The sweep migrates legacy stage deadlines to the item's deadline, or
+  without one to a seven-day Aether park. A lead stopped by an obsolete
+  deadline wakes in place on its existing model and effort. Archon renews
+  the park on resume and again when it has at most a day left, and stores
+  the resulting deadline for future sweeps. Retrying a pending child
+  deadline cap leaves the lead eligible for a held extension on the same
+  sweep.
 - **Stage watchdog.** Each sweep checks every `running` stage's agent tree.
   A tree is stalled when Aether holds one of its agents `running`, none of
-  its engines is alive, and no Aether event of the tree (archond's stream or
-  Aether's `last_event_at`) came for `limits.stall_minutes` (default 20). An
+  its engines is alive, and the fleet stream heard no progress from the
+  tree for `limits.stall_minutes` (default 20). An
   Aether that does not report `engine_alive` cannot tell a turn in flight
   from a dead one, so its trees are judged by silence alone, for
   `limits.stall_fallback_minutes` (default 45). A tree is never stalled

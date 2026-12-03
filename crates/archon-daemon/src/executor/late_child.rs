@@ -4,28 +4,24 @@
 //! beneath the lead; one created from a row before the move landed would keep
 //! the old deadline and stop early, as would any agent it delegated before
 //! the event came. So when any agent of a running stage's tree gets a new
-//! child, every live agent beneath the lead is raised to the stage's stored
-//! deadline when Aether holds it lower.
+//! child, every live agent beneath the lead is reconciled with the stage's
+//! stored deadline and the item's cap.
 //!
 //! Every Archon deadline move of a stage stores it and sends it under the
-//! stage's steering lock, and the stored deadline only rises. The read of
-//! the stored deadline and Aether's, and each raise, run under that lock too,
-//! so together they are one compare-and-raise: no extension lands between.
+//! stage's steering lock. Reconciliation uses the same lock so no other
+//! deadline update lands between the read and the adjustments.
 
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
-use archon_core::ports::{AgentUpdate, Descendant, DescendantState};
+use archon_core::ports::{AgentUpdate, DescendantState};
 use archon_core::run::{StageRun, StageState};
 
-use super::{resume, spawn};
+use super::{held, resume, spawn};
 use crate::context::DaemonContext;
 
-/// Raise `child`, just delegated by `parent`, and every other live agent
-/// beneath the lead of the running stage `parent` belongs to, to that
-/// stage's stored deadline where Aether holds it lower. `Err` only while
-/// Aether does not answer or the store fails, so the event is handled again.
+/// Reconcile the deadlines of `child` and the stage tree it joined.
 pub(crate) async fn lift_new_child(
     ctx: &DaemonContext,
     child: &AetherAgentId,
@@ -38,28 +34,75 @@ pub(crate) async fn lift_new_child(
     let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
     assert_ne!(lead, child, "a new child is not its stage's lead");
     let _steering = ctx.coordination.steering.hold(&stage.id).await;
-    let stored = match spawn::load_spawn(&*ctx.store.lock().await, &stage.id) {
-        Ok(spawn) => spawn.request.deadline,
-        // A stage with no stored request has no deadline to raise to.
-        Err(ArchonError::NotFound(_)) => None,
-        Err(error) => return Err(error),
+    let Some(stored) = running_spawn(ctx, &stage.id).await? else {
+        return Ok(());
     };
-    let Some(stored) = stored.filter(|at| *at > archon_core::now()) else {
+    let now = archon_core::now();
+    let deadline = held::deadline_of(&stored, now)
+        .0
+        .or(stored.request.deadline);
+    let Some(deadline) = deadline.filter(|at| *at > now) else {
         return Ok(());
     };
     let beneath = ctx.backend.descendants(lead).await?;
-    let is_live = |d: &&Descendant| d.state == DescendantState::Live;
-    if !beneath.iter().filter(is_live).any(|d| d.agent == *child) {
+    if !beneath
+        .iter()
+        .any(|d| d.state == DescendantState::Live && d.agent == *child)
+    {
         return Ok(());
     }
-    // The child may have delegated before this event came: every live agent
-    // of the stage below its deadline is raised. One with none keeps none.
-    let lagging: Vec<&Descendant> = (beneath.iter().filter(is_live))
-        .filter(|d| d.deadline.is_some_and(|own| own < stored))
-        .collect();
-    for agent in lagging {
+    if stored
+        .item_deadline
+        .is_some_and(|item| beneath.iter().any(|d| held::over_item(d, item)))
+    {
+        owe_cap(ctx, &stage.id).await?;
+    }
+    for agent in beneath {
+        if agent.state != DescendantState::Live {
+            continue;
+        }
         assert!(agent.agent != *lead, "the lead is not beneath itself");
-        raise(ctx, &stage.id, &agent.agent, stored).await?;
+        let Some(own) = agent.deadline else {
+            continue;
+        };
+        let until = archon_core::deadline::bounded(own.max(deadline), stored.item_deadline);
+        if until != own {
+            move_deadline(ctx, &stage.id, &agent.agent, until).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn running_spawn(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+) -> Result<Option<spawn::StoredSpawn>, ArchonError> {
+    let store = ctx.store.lock().await;
+    if store.stage_run(id)?.state != StageState::Running {
+        return Ok(None);
+    }
+    match spawn::load_spawn(&store, id) {
+        Ok(spawn) => Ok(Some(spawn)),
+        Err(ArchonError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn owe_cap(ctx: &DaemonContext, stage: &StageRunId) -> Result<(), ArchonError> {
+    let mut store = ctx.store.lock().await;
+    let current = store.stage_run(stage)?;
+    assert_eq!(
+        &current.id, stage,
+        "the cap belongs to the stage holding the child"
+    );
+    if current.state != StageState::Running {
+        return Ok(());
+    }
+    let mut stored = spawn::load_spawn(&store, stage)?;
+    assert!(stored.item_deadline.is_some(), "the item imposes the cap");
+    if !stored.deadline_cap_pending {
+        stored.deadline_cap_pending = true;
+        spawn::save_spawn(&mut store, stage, &stored)?;
     }
     Ok(())
 }
@@ -87,29 +130,29 @@ async fn running_stage_of(
     Ok(None)
 }
 
-/// Move the live `agent` of `stage` up to `stored`. `Err` only while Aether
-/// does not answer or the store fails, so the event is handled again.
-async fn raise(
+async fn move_deadline(
     ctx: &DaemonContext,
     stage: &StageRunId,
     agent: &AetherAgentId,
-    stored: Timestamp,
+    until: Timestamp,
 ) -> Result<(), ArchonError> {
-    // Under the steering lock, and an agent cannot move another's deadline,
-    // so nothing raises it between the read and this update.
     let update = AgentUpdate {
-        deadline: Some(stored),
+        deadline: Some(until),
         ..AgentUpdate::default()
     };
     match ctx.backend.update_agent(agent, update).await {
         Ok(()) => {
-            tracing::info!(%stage, %agent, deadline = %stored, "late child raised to its stage's deadline");
+            tracing::info!(%stage, %agent, deadline = %until, "late child deadline reconciled");
             Ok(())
         }
         Err(error) if resume::unanswered(&error) || error.is_store() => Err(error),
         Err(refusal) => {
-            tracing::warn!(%agent, %refusal, "late child's deadline not raised; it has most likely ended");
-            Ok(())
+            if ctx.backend.is_stopped(agent).await? {
+                tracing::info!(%agent, %refusal, "late child ended before its deadline was reconciled");
+                Ok(())
+            } else {
+                Err(refusal)
+            }
         }
     }
 }

@@ -3,10 +3,10 @@
 //! has shown progress for `limits.hang_minutes`. Progress is any event of the
 //! tree's agents on archond's fleet stream (an agent created, a turn
 //! completed, a usage update as the model outputs, a question, a task or
-//! agent changing state), as the stage watchdog's
-//! [`Activity`](super::stall::Activity) book records it, or Aether's own
-//! newest event of the tree; delivered mail does not count. A tool call still open within its own limit (see `hung`),
-//! read from Aether, is progress too. A stop is a stall: an
+//! agent changing state, or tool work), as the stage watchdog's
+//! [`Activity`](super::stall::Activity) book records it. A tool call still
+//! open within its own limit (see `hung`), read from Aether, is progress too.
+//! A stop is a stall: an
 //! infrastructure failure `limits.infra_retries` retries.
 
 use std::time::Duration;
@@ -15,7 +15,7 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::config::LimitsConfig;
 use archon_core::error::ArchonError;
-use archon_core::ports::{DescendantState, OpenToolCall};
+use archon_core::ports::{Descendant, DescendantState, OpenToolCall};
 use archon_core::run::{StageRun, StageState};
 
 use super::hung;
@@ -82,33 +82,16 @@ pub(super) async fn check(
     if !ctx.activity.may_read_hang(lead, now) {
         return Ok(None);
     }
-    let beneath = live_beneath(ctx, lead).await?;
-    let heard = ctx.activity.last_heard(lead, &beneath, now);
+    let tree = stall::Tree::read(ctx, lead).await?;
+    let heard = ctx.activity.last_heard(lead, &tree.beneath, now);
     let quiet = since(now, heard.at);
-    if quiet < guard.window || vouched_for(ctx, guard, lead, now).await? {
+    if quiet < guard.window || vouched_for(ctx, lead).await? {
         return Ok(None);
     }
-    if any_call_in_progress(ctx, guard, lead, &beneath, now).await? {
+    if any_call_in_progress(ctx, guard, lead, &tree.descendants, now).await? {
         return Ok(None);
     }
     Ok(Some(reason(quiet, guard.window, &heard)))
-}
-
-/// The live agents beneath `lead`.
-async fn live_beneath(
-    ctx: &DaemonContext,
-    lead: &AetherAgentId,
-) -> Result<Vec<AetherAgentId>, ArchonError> {
-    let beneath: Vec<AetherAgentId> = ctx
-        .backend
-        .descendants(lead)
-        .await?
-        .into_iter()
-        .filter(|d| d.state == DescendantState::Live)
-        .map(|d| d.agent)
-        .collect();
-    assert!(!beneath.contains(lead), "a lead is not beneath itself");
-    Ok(beneath)
 }
 
 /// The failure a stop for `hung`, the lead's call quiet past its own limit,
@@ -127,23 +110,26 @@ pub(super) async fn hung_past_window(
     if hung.silent < guard.call_limit(&hung.call) {
         return Ok(None);
     }
-    let beneath = live_beneath(ctx, lead).await?;
-    let heard = ctx.activity.last_heard(lead, &beneath, now);
+    let tree = stall::Tree::read(ctx, lead).await?;
+    let heard = ctx.activity.last_heard(lead, &tree.beneath, now);
     let quiet = since(now, heard.at);
-    if quiet < guard.window || any_call_in_progress(ctx, guard, lead, &beneath, now).await? {
+    if quiet < guard.window
+        || any_call_in_progress(ctx, guard, lead, &tree.descendants, now).await?
+    {
         return Ok(None);
     }
     Ok(Some(reason(quiet, guard.window, &heard)))
 }
 
-async fn any_call_in_progress(
+pub(super) async fn any_call_in_progress(
     ctx: &DaemonContext,
     guard: &Guard,
     lead: &AetherAgentId,
-    beneath: &[AetherAgentId],
+    beneath: &[Descendant],
     now: Timestamp,
 ) -> Result<bool, ArchonError> {
-    for agent in std::iter::once(lead).chain(beneath) {
+    let live = beneath.iter().filter(|d| d.state == DescendantState::Live);
+    for agent in std::iter::once(lead).chain(live.map(|d| &d.agent)) {
         if open_call_in_progress(ctx, guard, agent, now).await? {
             return Ok(true);
         }
@@ -152,20 +138,13 @@ async fn any_call_in_progress(
 }
 
 /// Whether Aether vouches for `lead`'s tree: it holds it, so silence is
-/// expected, it heard the tree within the window, or it cannot say now.
-async fn vouched_for(
+/// expected, or it cannot say now. Its event clock includes lease renewals.
+pub(super) async fn vouched_for(
     ctx: &DaemonContext,
-    guard: &Guard,
     lead: &AetherAgentId,
-    now: Timestamp,
 ) -> Result<bool, ArchonError> {
     match ctx.backend.pulse(lead).await {
-        Ok(Some(pulse)) => {
-            let heard = pulse
-                .last_event_at
-                .is_some_and(|at| since(now, at) < guard.window);
-            Ok(pulse.held || pulse.inspection || heard)
-        }
+        Ok(Some(pulse)) => Ok(pulse.held || pulse.inspection),
         // Aether no longer knows the lead: its end settles the stage.
         Ok(None) => Ok(true),
         Err(ArchonError::Unavailable(why)) => {

@@ -579,9 +579,11 @@ async fn check_ship_head_after_review(explicit: bool) {
     })
     .await
     .expect("the fast check and delivery settle");
-    let actual = record(&run.workspace);
-    assert_eq!(actual["tree"], fixed.shipped["tree"]);
-    assert_ne!(actual["commit"], fixed.shipped["commit"]);
+    let branch = format!("refs/heads/{}", run.branch);
+    let actual = git(&h.repo, &["rev-parse", &branch]);
+    let tree = git(&h.repo, &["rev-parse", &format!("{branch}^{{tree}}")]);
+    assert_eq!(tree, fixed.shipped["tree"].as_str().unwrap());
+    assert_ne!(actual, fixed.shipped["commit"].as_str().unwrap());
     if explicit {
         assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
     } else {
@@ -868,16 +870,19 @@ async fn assert_legacy_fail_needs_confirmation(forgotten: bool) {
     assert_eq!(legacy.remove("open_findings").unwrap(), json!([open]));
     assert_eq!(legacy.remove("version").unwrap(), "1");
     save_tally(&h, &lead, &tally).await;
-    if forgotten {
-        h.backend.forget_delegated(&middle);
-    }
     std::fs::write(workspace.join("cleanup.txt"), "closed the file\n").unwrap();
     git(&workspace, &["add", "cleanup.txt"]);
     git(&workspace, &["commit", "-qm", "Fix the separate leak"]);
     let delivered = record(&workspace);
     let verdict = json!({"verdict": "pass", "head": delivered["commit"], "findings": [],
         "resolved_findings": [new]});
-    let pass = delta_review(&h, &lead, "Confirmed the new fix.", verdict).await;
+    let pass = delta_review(&h, &lead, "Reviewed the delivered change.", verdict).await;
+    assert_ne!(pass, middle);
+    let tally = read_tally(&h, &lead).await;
+    assert_eq!(tally["reports"][2]["resolved_findings"], json!([new]));
+    if forgotten {
+        h.backend.forget_delegated(&middle);
+    }
     restart(&mut h).await;
     lead_completes(&h, &delivered, &[&pass]).await;
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {

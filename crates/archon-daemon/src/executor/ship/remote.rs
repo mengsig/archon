@@ -369,10 +369,7 @@ async fn create(
     request: Request<'_>,
 ) -> Result<Result<gh::PullRequest, String>, ArchonError> {
     assert!(!request.branch.is_empty() && !request.base.is_empty());
-    assert_ne!(
-        request.branch, request.base,
-        "a pull request is for another branch"
-    );
+    assert_ne!(request.branch, request.base);
     let mut args = vec![
         "pr",
         "create",

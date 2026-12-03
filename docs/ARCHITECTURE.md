@@ -3566,7 +3566,9 @@ table and delivers it off every lock:
    pushed; the pull request is opened there by name (`--repo
    host/owner/name`), and one `gh` finds or opens in any other repository
    or on another host is a `BLOCKED:` error before it is retargeted,
-   labelled or recorded. A push
+   labelled or recorded. The listing must confirm the run branch, head repository
+   and exact pushed commit, including after creation. The base must match
+   after creating or retargeting the pull request. A push
    refused because the pull request merged
    meanwhile is tried again, and the retry takes this path. It must have
    merged at the frozen head and into the base it targeted when queued,
@@ -3589,7 +3591,8 @@ table and delivers it off every lock:
    the same tree. A link whose try would have merged nothing, one side
    holding the other, is none. The body is the usual one, led by a line
    naming the merged
-   pull request; the risk section names it too, and the level never goes
+   pull request; a reused pull request keeps its owner’s text alongside the
+   recorded technical detail. If both cannot fit, the body update is blocked. The risk section names it too, and the level never goes
    below its label. Its diff counts only what changed from the fetched base
    commit to the delivered head. Delivery fails for another try until GitHub shows that
    label and exactly the body this delivery wrote, whose risk section
@@ -3600,7 +3603,8 @@ table and delivers it off every lock:
    or a restart should a crash come between. A failed local update keeps
    the shipped receipt and retries the local step with backoff. Once the
    update succeeds, it is an ordinary item with
-   its own pull request for refresh, merge, dependents and initiatives.
+   its own pull request for refresh, merge, dependents and initiatives. A keyed
+   enqueue replay still matches the original request and returns the current item.
    The branch moves only with a clean worktree under archond's worktrees
    directory; one a crash left holding the merge in both index and files
    has just its branch moved. The record stage's `commit` is the checked

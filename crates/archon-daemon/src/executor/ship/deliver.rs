@@ -554,7 +554,15 @@ async fn open_for_delivery(
     let against = format!("`{base}`");
     let labelling = labelling(claimed, checked, against, false);
     let risk = match opening.rerouted {
-        Some(rerouted) => label_rerouted(ctx, claimed, repo, &url, (labelling, rerouted)).await?,
+        Some(rerouted) => {
+            match label_rerouted(ctx, claimed, repo, (&url, &body), (labelling, rerouted)).await {
+                Ok(risk) => risk,
+                Err(ArchonError::Invalid(error)) => {
+                    return Ok(Carried::Done(ShipOutcome::Failed { error }, None));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         None => risk::label(ctx, repo, Some(&run.item), &url, labelling).await?,
     };
     let outcome = ShipOutcome::Shipped {
@@ -573,7 +581,7 @@ async fn label_rerouted(
     ctx: &DaemonContext,
     claimed: &Claimed,
     repo: &Repo,
-    url: &str,
+    (url, body): (&str, &str),
     (mut labelling, rerouted): (risk::Labelling<'_>, &Rerouted<'_>),
 ) -> Result<String, ArchonError> {
     let binary = &ctx.config.github.binary;
@@ -587,7 +595,15 @@ async fn label_rerouted(
         before.is_none_or(|before| decided.level >= before),
         "never lower than the merged pull request"
     );
-    let labelled = risk::labelled(ctx, repo, Some(&claimed.run.item), url, labelling).await?;
+    let labelled = risk::labelled(
+        ctx,
+        repo,
+        Some(&claimed.run.item),
+        url,
+        labelling,
+        Some(body),
+    )
+    .await?;
     let written = labelled.body.as_deref();
     risk::shows(binary, repo, url, (&decided, &merged), written).await?;
     // The run summary records the reroute after the report its first line starts.

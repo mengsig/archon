@@ -86,7 +86,7 @@ pub(crate) async fn label(
     url: &str,
     labelling: Labelling<'_>,
 ) -> Result<String, ArchonError> {
-    Ok(labelled(ctx, repo, item, url, labelling).await?.note)
+    Ok(labelled(ctx, repo, item, url, labelling, None).await?.note)
 }
 
 /// [`label`], with the body it wrote besides the line it returns.
@@ -96,11 +96,14 @@ pub(super) async fn labelled(
     item: Option<&QueueItemId>,
     url: &str,
     labelling: Labelling<'_>,
+    rerouted_body: Option<&str>,
 ) -> Result<Labelled, ArchonError> {
     assert!(url.starts_with("https://"), "a pull request GitHub listed");
     assert!(!labelling.against.is_empty(), "the diff's base is named");
     let binary = &ctx.config.github.binary;
-    let shown = shown_to_accept(ctx, repo, item, url).await?;
+    // A rerouted record already includes acceptance checked for this delivery.
+    let refresh = item.filter(|_| rerouted_body.is_none());
+    let shown = shown_to_accept(ctx, repo, refresh, url).await?;
     let mut assessment = labelling.assessment.clone();
     if labelling.onto {
         let before = shown
@@ -128,8 +131,9 @@ pub(super) async fn labelled(
                 assessment: &assessment,
                 labelling: &labelling,
                 label: &label_note,
+                rerouted_body,
             };
-            write_sections(ctx, repo, url, &shown.body, sections).await
+            write_sections(ctx, repo, url, &shown.body, sections).await?
         }
         Err(why) => (
             Err(format!("the pull request could not be read: {why}")),
@@ -178,6 +182,7 @@ struct Sections<'a> {
     labelling: &'a Labelling<'a>,
     /// How setting the label went, in one sentence.
     label: &'a str,
+    rerouted_body: Option<&'a str>,
 }
 
 /// Upload the evidence's screenshots, then write `body` with Archon's
@@ -189,7 +194,7 @@ async fn write_sections(
     url: &str,
     body: &str,
     sections: Sections<'_>,
-) -> (Result<String, String>, usize, Option<String>) {
+) -> Result<(Result<String, String>, usize, Option<String>), ArchonError> {
     let outcome = sections.labelling.outcome;
     assert!(!outcome.by.is_empty(), "someone wrote the change");
     let hosted = evidence::host(
@@ -201,10 +206,58 @@ async fn write_sections(
     )
     .await;
     let unattached = hosted.values().filter(|link| link.is_err()).count();
-    let (text, full) = composed(body, &sections, &hosted);
+    let (text, full) = match sections.rerouted_body {
+        Some(recorded) => rerouted_description(body, recorded, url, |detail| {
+            composed(detail, &sections, &hosted)
+        })?,
+        None => composed(body, &sections, &hosted),
+    };
+    if sections.rerouted_body.is_some()
+        && (text.chars().count() > MAX_BODY_CHARS || !risk::decided_in(&text, sections.assessment))
+    {
+        return Err(ArchonError::Invalid(format!(
+            "BLOCKED: the required reroute sections of {url} cannot be shown within the \
+             {MAX_BODY_CHARS}-character body limit. Shorten the description and retry"
+        )));
+    }
     let written = write_body(&ctx.config.github.binary, repo, url, &text).await;
     assert!(unattached <= hosted.len(), "counted among the uploads");
-    (written.map(|()| text), unattached, full)
+    Ok((written.map(|()| text), unattached, full))
+}
+
+/// Keep a reused PR's own text alongside the canonical delivery record.
+fn rerouted_description(
+    shown: &str,
+    recorded: &str,
+    url: &str,
+    compose: impl Fn(&str) -> (String, Option<String>),
+) -> Result<(String, Option<String>), ArchonError> {
+    assert!(!recorded.trim().is_empty(), "a reroute has a record");
+    let current = compose(recorded);
+    let acceptance = recorded.contains("<!-- archon:acceptance -->");
+    let technical = |body: &str| layout::technical_text(body, acceptance);
+    let record = technical(recorded);
+    let prior = technical(shown);
+    assert!(
+        !record.is_empty(),
+        "the reroute note is part of the technical detail"
+    );
+    if prior.is_empty() || prior == record || prior == technical(&current.0) {
+        return Ok(current);
+    }
+    let owner = prior
+        .strip_prefix(&record)
+        .and_then(|suffix| suffix.strip_prefix("\n\n"))
+        .unwrap_or(&prior);
+    let combined = format!("{}\n\n{owner}", recorded.trim_end());
+    let result = compose(&combined);
+    if result.0.chars().count() > MAX_BODY_CHARS || technical(&result.0) != technical(&combined) {
+        return Err(ArchonError::Invalid(format!(
+            "BLOCKED: the recorded delivery and owner's text on {url} do not fit the \
+             {MAX_BODY_CHARS}-character pull request body. Shorten the description and retry"
+        )));
+    }
+    Ok(result)
 }
 
 /// `body` with the summary and evidence sections atop its own text and the
@@ -492,6 +545,25 @@ mod tests {
             label: "`risk: high` is set.",
         };
         layout::compose(own, &[], &[&risk::section(assessment, facts)])
+    }
+
+    #[test]
+    fn composing_a_reused_record_twice_keeps_one_copy_and_preserves_the_owner() {
+        let record = "Rerouted.\n\n## Technical detail\n\nThe recorded change.";
+        let acceptance = |text| acceptance_body(record, text);
+        let canonical = acceptance("Passed");
+        let compose = |detail: &str| (layout::compose(detail, &[], &[]), None);
+        let owner = "Owner's first line.\r\nOwner's second line.";
+        let render = |shown: &str| {
+            rerouted_description(shown, &canonical, "https://example.org/pr", compose)
+                .unwrap()
+                .0
+        };
+        let written = render(owner);
+        assert!(written.contains("Owner's first line.\nOwner's second line."));
+        assert_eq!(render(&written), written);
+        assert_eq!(render(&acceptance("Previous")), compose(&canonical).0);
+        assert_eq!(written.matches(record).count(), 1);
     }
 
     #[test]

@@ -373,6 +373,59 @@ async fn rerouted_risk_counts_only_changes_the_fetched_base_does_not_already_hol
     assert!(body.contains("Files: `other.txt`."), "{body}");
 }
 
+#[tokio::test]
+async fn a_reused_pr_keeps_its_owner_and_receives_the_full_rerouted_description() {
+    let (h, gh, clone, _head) = setup().await;
+    let item = running_onto(&h).await;
+    let run = h.run(&item.id).await;
+    squash_merge(&clone);
+    gh.finish_queued(Some("owner"));
+    gh.open(&run.branch, "release");
+    gh.label_pr(7, &[], "Owner's checklist.");
+
+    ship_low(&h, &item).await;
+
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert_eq!(gh.count("pr create"), 0);
+    let (_, body) = gh.pr_labels(7);
+    for required in [
+        "Owner's checklist.",
+        "Why, and how it was verified.",
+        "Rerouted:",
+        "## Technical detail",
+        "<!-- archon-summary -->",
+        "<!-- archon-evidence -->",
+        "<!-- archon-risk -->",
+    ] {
+        assert_eq!(body.matches(required).count(), 1, "{required}: {body}");
+    }
+    assert!(body.contains(PR), "{body}");
+}
+
+#[tokio::test]
+async fn a_reused_pr_that_cannot_fit_both_texts_keeps_the_existing_description() {
+    let (h, gh, clone, _head) = setup().await;
+    let item = running_onto(&h).await;
+    let run = h.run(&item.id).await;
+    squash_merge(&clone);
+    gh.finish_queued(Some("owner"));
+    gh.open(&run.branch, "main");
+    let owner = "x".repeat(archon_pipeline::layout::MAX_BODY_CHARS);
+    gh.label_pr(7, &[], &owner);
+
+    ship_low(&h, &item).await;
+
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("owner text would be lost");
+    };
+    assert!(
+        error.contains("BLOCKED:") && error.contains("owner's text"),
+        "{error}"
+    );
+    assert_eq!(gh.pr_labels(7).1, owner);
+}
+
 /// GitHub merges `feature` into `main` with a merge commit; when
 /// `conflicting`, `main` then changes `other.txt` too.
 fn merge_committed(clone: &Path, conflicting: bool) -> String {

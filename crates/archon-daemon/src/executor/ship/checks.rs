@@ -147,13 +147,9 @@ pub(super) fn check(
     if let Err(refusal) = unshippable_files(tree, &base)? {
         return Ok(Err(refusal));
     }
-    let diff = match diff_stat(tree, &base, &commit) {
-        Ok(diff) => Some(diff),
-        Err(error) => {
-            tracing::warn!(%error, "the delivered change's diff could not be read");
-            None
-        }
-    };
+    let diff = diff_stat(tree, &base, &commit)
+        .inspect_err(|error| tracing::warn!(%error, "delivery diff unavailable"))
+        .ok();
     Ok(Ok(Checked { commit, diff }))
 }
 

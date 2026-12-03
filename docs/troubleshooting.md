@@ -159,8 +159,13 @@ terminal while you wait.
   run your update again.
 - **"the updater this command followed (job …) stopped before it reported
   how the job ended"** The updater was killed before it could report. Check
-  `archon status`; if the job is unfinished, resume it with `archon update
-  --yes`.
+  `archon status`; if the job is unfinished, resume it with the command the
+  message names. That is the job's own resume, `archon update --yes` unless
+  a pinned downgrade kept its updater, and then the kept copy
+  (`<data>/update-worker/<version>/archon update --yes`): the installed older
+  `archon` may not read the update's record. When the job's record is gone or
+  unreadable, the message names the copy kept in the data directory, if one
+  is, and says why the record could not be read.
 - **"… is not the private receipt a command made for this updater"** The
   file the command made for its updater's report was replaced, so the
   updater left it unwritten. The command then says its updater stopped
@@ -172,7 +177,13 @@ terminal while you wait.
 - **"… already exists and holds no updater kept for this Archon"** A
   downgrade keeps its updater in `update-worker/<version>/` in the data
   directory, and that directory holds something it did not put there, such
-  as an installation. Move it away, then downgrade again.
+  as an installation. Move it away, then downgrade again. A downgrade that
+  was interrupted while it made the directory leaves nothing to move: the
+  next one clears what it left and makes it again.
+- **"clearing …, which an interrupted downgrade left"** `update-worker/claim`
+  in the data directory, where a downgrade prepares the directory of its
+  kept updater, holds something a downgrade never puts there. Remove it,
+  then downgrade again.
 - **"… is not a directory of its own, so no updater is kept in it"**
   `update-worker` in the data directory is a link or a file. Remove it, then
   downgrade again.

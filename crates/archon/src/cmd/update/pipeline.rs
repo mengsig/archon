@@ -65,7 +65,9 @@ pub(super) async fn launch(
             Followed::Own(success) => {
                 return run.result(&data, &wanted, &mut observer, success, json);
             }
-            Followed::Attached { job, last } => return attached(&wanted, &job, last, json),
+            Followed::Attached { job, last } => {
+                return attached(&data, &wanted, &job, last, json);
+            }
             Followed::Ended => {}
         }
     }
@@ -76,6 +78,7 @@ pub(super) async fn launch(
 
 /// The report of a job another command started and this one followed.
 fn attached(
+    data: &Path,
     wanted: &Wanted,
     job: &str,
     last: Option<Box<State>>,
@@ -87,7 +90,8 @@ fn attached(
         .with_context(|| {
             format!(
                 "the updater this command followed (job {job}) stopped before it reported how the job \
-                 ended; check `archon status`, and resume with `archon update --yes` if it is unfinished"
+                 ended; check `archon status`, and {}",
+                attach::resume_guidance(data, job)
             )
         })?;
     if json {

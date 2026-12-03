@@ -223,7 +223,11 @@ for any other data directory it refuses. The `kept-for` file beside it names
 the data directory the copy was kept for; only copies marked for this one are
 ever removed, and a linked `update-worker` is never followed. A downgrade
 keeps its copy only in a directory it made or marked itself, and stops
-before it installs when `update-worker/<version>/` holds anything else. The
+before it installs when `update-worker/<version>/` holds anything else. It
+prepares that directory, marker included, as `update-worker/claim` and then
+gives it its name, so a downgrade interrupted at any point can simply be run
+again. A command following a downgrade whose updater was killed names the
+copy to resume with as well. The
 older release's own `archon status` may suggest a plain `archon update --yes`; the copy's `status`
 (`<data>/update-worker/<version>/archon status`) names the copy. List
 `<data>/update-worker/` to find it.

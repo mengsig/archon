@@ -170,7 +170,12 @@
     `update-worker/`, or another instance's copies behind a linked
     `update-worker`. A downgrade keeps its copy only in a directory it made
     or marked, and stops before it installs when that place holds anything
-    else, an installation included.
+    else, an installation included. The directory takes its name with its
+    marker already in it, so a downgrade interrupted while it made the
+    directory can be run again instead of being refused. A command that
+    followed a downgrade whose updater was killed names the kept copy to
+    resume with, from the job's record or, without one, from the data
+    directory, never a plain `archon update --yes`.
   - `archon daemon upgrade --archon` runs `archon update --no-restart` for an
     installer's binary, so with `[update] auto_update` it no longer starts a
     handover of its own beside archond's restart.

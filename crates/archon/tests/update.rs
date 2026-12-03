@@ -581,6 +581,7 @@ fn blocking_aether(installed: &Installed) {
             "*) exit 64",
             r#"update)
     [ -z "${AETHER_BACKGROUND_JOB:-}" ] || exit 65
+    printf '%s\n' "$PPID" > "$ARCHON_DATA_DIR/updater-pid"
     printf 'update\n' >> "$ARCHON_DATA_DIR/aether-calls"
     for n in $(seq 100); do
         [ ! -f "$ARCHON_DATA_DIR/release-aether" ] || exit 0
@@ -1378,6 +1379,60 @@ fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_late
             .all(|path| path.starts_with("/download/v0.9.0/")),
         "the pinned job never asked for the latest release: {requests:?}"
     );
+}
+
+#[test]
+fn the_follower_of_a_killed_downgrade_names_the_kept_updater_to_resume_with() {
+    let installed = Installed::new();
+    publish_latest_and_older(&installed);
+    blocking_aether(&installed);
+    let data = installed.path("data");
+    let owner = installed
+        .command(
+            &installed.archon(),
+            &["update", "--yes", "--version", "v0.9.0"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until(
+        || data.join("aether-calls").is_file(),
+        "the downgrade never reached Aether",
+    );
+    assert_eq!(installed.version(), "archon 0.9.0", "the swap is done");
+    let kept = installed.path(&format!("data/update-worker/{CURRENT}/archon"));
+    let kept = kept.canonicalize().unwrap();
+    let log_path = installed.path("follower.log");
+    let follower = installed
+        .command(&kept, &["update", "--yes"])
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&log_path).unwrap())
+        .spawn()
+        .unwrap();
+    wait_until_attached(&log_path);
+
+    let updater = std::fs::read_to_string(data.join("updater-pid")).unwrap();
+    let killed = signal_pid(updater.trim().parse().unwrap(), "KILL").unwrap();
+    assert!(killed.success(), "kill -KILL {updater} failed: {killed}");
+    let out = exit_within(follower, Duration::from_secs(20));
+    // Ends the stand-in `aether update` the killed updater left running.
+    std::fs::write(data.join("release-aether"), "").unwrap();
+    let said = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}: {said}");
+    let resume = format!("resume with `{} update --yes`", kept.display());
+    assert!(
+        said.contains("stopped before it reported how the job ended") && said.contains(&resume),
+        "{said}"
+    );
+    assert!(
+        !said.contains("`archon update --yes`"),
+        "the installed 0.9.0 may not read the record: {said}"
+    );
+    let owned = exit_within(owner, Duration::from_secs(20));
+    let owned = text(&owned.stderr);
+    let resume = format!("Resume with `{} update --yes`", kept.display());
+    assert!(owned.contains(&resume), "{owned}");
 }
 
 /// An `aether` this build accepts, whose `update` succeeds.

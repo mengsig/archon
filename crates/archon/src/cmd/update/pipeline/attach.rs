@@ -9,6 +9,7 @@ use archon_core::update_progress::{self, Phase, Published};
 use tokio::time::Instant;
 
 use super::super::Version;
+use super::recovery;
 use super::state::State;
 use crate::cli::UpdateArgs;
 
@@ -189,6 +190,39 @@ pub(super) fn outcome(published: &mut Published) -> anyhow::Result<Option<State>
     Ok(Some(last))
 }
 
+/// How to resume `job` after the updater a command followed ended without
+/// reporting it: its pending record's command, else the updater kept for it.
+pub(super) fn resume_guidance(data: &Path, job: &str) -> String {
+    assert!(data.is_absolute(), "the data directory is resolved");
+    assert!(!job.is_empty(), "a followed job has an id");
+    let mut unread = Vec::new();
+    let recorded = match State::load(data) {
+        Ok(pending) => pending
+            .filter(|pending| pending.progress.id == job)
+            .map(|pending| pending.progress.resume_command().to_owned()),
+        Err(error) => {
+            unread.push(format!("{error:#}"));
+            None
+        }
+    };
+    // No record of this job to ask: an updater kept for a downgrade finishes it.
+    let command = recorded.or_else(|| match recovery::kept_resume(data) {
+        Ok(kept) => kept,
+        Err(error) => {
+            unread.push(format!("{error:#}"));
+            None
+        }
+    });
+    let command = command.as_deref().unwrap_or("archon update --yes");
+    if unread.is_empty() {
+        return format!("resume with `{command}` if it is unfinished");
+    }
+    format!(
+        "resume with `{command}` if it is unfinished (looking for its resume failed: {})",
+        unread.join("; ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +272,52 @@ mod tests {
         wanted.archon = data.path().join("elsewhere/archon");
         let refused = wanted.check(&running).unwrap_err().to_string();
         assert!(refused.contains("pending update belongs to"), "{refused}");
+    }
+
+    /// An updater kept under `data` as a downgrade keeps one, and its resume.
+    fn keep_updater(data: &Path) -> String {
+        let kept = data.join("update-worker/1.7.0");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("archon"), "").unwrap();
+        std::fs::write(kept.join("kept-for"), data.as_os_str().as_encoded_bytes()).unwrap();
+        format!("{} update --yes", kept.join("archon").display())
+    }
+
+    #[test]
+    fn an_unreported_job_is_resumed_with_its_records_command_or_the_kept_updater() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path().canonicalize().unwrap();
+        let hint = |command: &str| format!("resume with `{command}` if it is unfinished");
+        assert_eq!(resume_guidance(&data, "01J"), hint("archon update --yes"));
+
+        let (mut pending, _) = job(&data, Some("v1.6.0"));
+        pending.save(&data).unwrap();
+        let id = pending.progress.id.clone();
+        assert_eq!(resume_guidance(&data, &id), hint("archon update --yes"));
+        let kept = keep_updater(&data);
+        assert_eq!(
+            resume_guidance(&data, &id),
+            hint("archon update --yes"),
+            "the record of a job that kept none decides"
+        );
+        pending.progress.resume = Some("/kept/archon update --yes".into());
+        pending.save(&data).unwrap();
+        assert_eq!(
+            resume_guidance(&data, &id),
+            hint("/kept/archon update --yes")
+        );
+
+        assert_eq!(
+            resume_guidance(&data, "01J"),
+            hint(&kept),
+            "another job's record says nothing of this one"
+        );
+        std::fs::write(update_progress::path(&data), "{").unwrap();
+        let unread = resume_guidance(&data, &id);
+        assert!(
+            unread.starts_with(&hint(&kept)) && unread.contains("looking for its resume failed"),
+            "{unread}"
+        );
     }
 
     #[test]

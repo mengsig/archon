@@ -1,9 +1,9 @@
 //! A copy of the updater that wrote a job's record, kept to resume the job
 //! while it installs an older release whose `archon` may not read that record.
 
-use std::ffi::OsString;
-use std::io::ErrorKind;
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::fs::File;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
@@ -28,26 +28,30 @@ fn root(data: &Path) -> PathBuf {
 /// installation at a path of the same shape has none.
 const MARKER: &str = "kept-for";
 
+/// Under the kept updaters' root, the directory a claim marks before it takes
+/// a release's name: no release is named so, and no updater runs from it.
+const STAGING: &str = "claim";
+
 /// The data directory `exe` was kept under, from its own place and marker,
 /// whatever `ARCHON_DATA_DIR` says; `None` when `exe` is no kept updater.
 fn kept_under(exe: &Path) -> anyhow::Result<Option<PathBuf>> {
     let Some(data) = kept_shape(exe) else {
         return Ok(None);
     };
-    let marker = exe.with_file_name(MARKER);
-    let named = match std::fs::read(&marker) {
-        Ok(bytes) => PathBuf::from(OsString::from_vec(bytes)),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", marker.display())),
+    let release = exe.parent().context("locating the kept updater")?;
+    let marked = marker_names(release, data)
+        .with_context(|| format!("reading {}", release.join(MARKER).display()))?;
+    let Some(ours) = marked else {
+        return Ok(None);
     };
     anyhow::ensure!(
-        named == data,
-        "{} was kept for the data in {}, but lies in {}; run the installed `archon` instead",
+        ours,
+        "{} lies in {}, but was kept for the data of another directory; run the installed \
+         `archon` instead",
         exe.display(),
-        named.display(),
         data.display()
     );
-    Ok(Some(named))
+    Ok(Some(data.to_owned()))
 }
 
 /// The data directory of a program at a kept updater's place.
@@ -168,10 +172,6 @@ pub(super) async fn keep(
         .with_context(|| format!("resolving {}", data.display()))?;
     let dir = claim_kept_dir(&root(data), &current, &owner)?;
     refuse_installation_at(&dir, &state.archon)?;
-    // Marked first: a copy without its marker would run as an installation.
-    let marker = dir.join(MARKER);
-    std::fs::write(&marker, owner.as_os_str().as_bytes())
-        .with_context(|| format!("writing {}", marker.display()))?;
     let kept = dir.join(BINARIES[0]);
     // Copied closed, then renamed: a file still open for writing cannot run.
     let partial = tempfile::Builder::new()
@@ -196,13 +196,44 @@ pub(super) async fn keep(
         "Kept archon {current} at {} to finish this update: archon {target} may not read its record.",
         kept.display()
     ));
-    state.progress.resume = Some(format!("{} update --yes", shell_word(&kept)));
+    state.progress.resume = Some(resume_with(&kept));
     state.recovery = Some(kept);
     Ok(())
 }
 
-/// The directory to keep `release`'s updater in for the data in `owner`: made
-/// now, or already marked for it; never one that holds anything else.
+/// The command that finishes a job with the updater kept at `kept`.
+fn resume_with(kept: &Path) -> String {
+    assert!(kept.is_absolute(), "a kept updater is named whole");
+    format!("{} update --yes", shell_word(kept))
+}
+
+/// The command of the updater kept for the data in `data`, the newest when
+/// several are; `None` when none is kept. For a job whose record names none.
+pub(super) fn kept_resume(data: &Path) -> anyhow::Result<Option<String>> {
+    assert!(data.is_absolute(), "the data directory is resolved");
+    let root = root(data);
+    let dirs = kept_dirs(&root, data).with_context(|| format!("listing {}", root.display()))?;
+    let mut newest: Option<(Version, PathBuf)> = None;
+    for dir in dirs {
+        let kept = dir.join(BINARIES[0]);
+        let release = dir.file_name().and_then(|name| name.to_str());
+        let release: Version = release.context("naming a kept release")?.parse()?;
+        if kept.is_file() && newest.as_ref().is_none_or(|(held, _)| *held < release) {
+            newest = Some((release, kept));
+        }
+    }
+    let Some((_, kept)) = newest else {
+        return Ok(None);
+    };
+    let kept = kept
+        .canonicalize()
+        .with_context(|| format!("resolving {}", kept.display()))?;
+    Ok(Some(resume_with(&kept)))
+}
+
+/// The directory to keep `release`'s updater in for the data in `owner`: one
+/// already marked for it, or a new one that takes the name with its marker
+/// in it, so an interrupted claim leaves no unmarked directory to refuse.
 fn claim_kept_dir(root: &Path, release: &Version, owner: &Path) -> anyhow::Result<PathBuf> {
     assert!(owner.is_absolute(), "the owning data directory is resolved");
     crate::instance::create_private_dir(root)?;
@@ -214,18 +245,92 @@ fn claim_kept_dir(root: &Path, release: &Version, owner: &Path) -> anyhow::Resul
         root.display()
     );
     let dir = root.join(release.to_string());
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => return Ok(dir),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
+    let inspecting = || format!("inspecting {}", dir.display());
+    if kept_by(&dir, owner).with_context(inspecting)? {
+        return Ok(dir);
     }
-    let ours = kept_by(&dir, owner).with_context(|| format!("inspecting {}", dir.display()))?;
-    anyhow::ensure!(
-        ours,
-        "{} already exists and holds no updater kept for this Archon; move it away, then downgrade again",
-        dir.display()
+    let staged = stage_claim(root, owner)?;
+    // Takes the name only where nothing, or an empty directory, has it.
+    if let Err(error) = std::fs::rename(&staged, &dir) {
+        return Err(unclaimed(&staged, &dir, error));
+    }
+    assert!(
+        kept_by(&dir, owner).with_context(inspecting)?,
+        "a claimed directory carries its marker"
     );
     Ok(dir)
+}
+
+/// Why `staged` could not take the name `dir`: `error`, with what became of
+/// `staged`, which is discarded.
+fn unclaimed(staged: &Path, dir: &Path, error: std::io::Error) -> anyhow::Error {
+    assert_ne!(staged, dir, "a claim is staged beside the name it takes");
+    let taken = matches!(
+        error.kind(),
+        ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists | ErrorKind::NotADirectory
+    );
+    let reason = if taken {
+        anyhow::anyhow!(
+            "{} already exists and holds no updater kept for this Archon; move it away, then downgrade again",
+            dir.display()
+        )
+    } else {
+        anyhow::Error::from(error).context(format!("claiming {}", dir.display()))
+    };
+    match discard_claim(staged) {
+        Ok(()) => reason,
+        Err(left) => reason.context(format!("leaving {} behind ({left})", staged.display())),
+    }
+}
+
+/// A private directory under `root` that holds only the marker for `owner`,
+/// ready to take a release's name; what an interrupted claim left is cleared.
+fn stage_claim(root: &Path, owner: &Path) -> anyhow::Result<PathBuf> {
+    assert!(owner.is_absolute(), "the owning data directory is resolved");
+    let staged = root.join(STAGING);
+    discard_claim(&staged).with_context(|| {
+        format!(
+            "clearing {}, which an interrupted downgrade left; remove it, then downgrade again",
+            staged.display()
+        )
+    })?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staged)
+        .with_context(|| format!("creating {}", staged.display()))?;
+    let marker = staged.join(MARKER);
+    // Synced: the directory must not outlive a crash with half a marker.
+    File::create_new(&marker)
+        .and_then(|mut file| {
+            file.write_all(owner.as_os_str().as_bytes())?;
+            file.sync_all()
+        })
+        .with_context(|| format!("writing {}", marker.display()))?;
+    let marked =
+        marker_names(&staged, owner).with_context(|| format!("reading {}", marker.display()))?;
+    assert_eq!(marked, Some(true), "the staged claim names its owner");
+    Ok(staged)
+}
+
+/// Remove a staged claim: its marker, then the directory itself, which is
+/// left, with an error, when it holds anything a claim never puts there.
+fn discard_claim(staged: &Path) -> std::io::Result<()> {
+    assert!(
+        staged.file_name().is_some_and(|name| name == STAGING),
+        "only a staged claim is discarded"
+    );
+    match std::fs::symlink_metadata(staged) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(std::io::Error::other("it is not a directory")),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    match std::fs::remove_file(staged.join(MARKER)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::remove_dir(staged)
 }
 
 /// Refuse to keep an updater in `dir` when it holds the installation `archon`.
@@ -274,6 +379,10 @@ pub(super) fn retire(state: &mut State, data: &Path) {
         if let Err(error) = std::fs::remove_dir_all(&dir) {
             note_kept(state, &dir, &error);
         }
+    }
+    let staged = root.join(STAGING);
+    if let Err(error) = discard_claim(&staged) {
+        note_kept(state, &staged, &error);
     }
     match std::fs::remove_dir(&root) {
         Ok(()) => {}
@@ -324,17 +433,42 @@ fn kept_by(dir: &Path, owner: &Path) -> std::io::Result<bool> {
     if !release.is_some_and(|name| name.parse::<Version>().is_ok()) {
         return Ok(false);
     }
-    if !std::fs::symlink_metadata(dir)?.is_dir() {
-        return Ok(false);
-    }
-    let marker = dir.join(MARKER);
-    match std::fs::symlink_metadata(&marker) {
-        Ok(meta) if meta.is_file() => {}
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
         Ok(_) => return Ok(false),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     }
-    Ok(std::fs::read(&marker)? == owner.as_os_str().as_bytes())
+    Ok(marker_names(dir, owner)? == Some(true))
+}
+
+/// Whether the marker in `dir` names `owner`; `None` when `dir` has no marker
+/// file of its own. Read only as far as tells another name apart.
+fn marker_names(dir: &Path, owner: &Path) -> std::io::Result<Option<bool>> {
+    assert!(owner.is_absolute(), "the owning data directory is resolved");
+    let marker = dir.join(MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let file = File::open(&marker)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    names(file, owner.as_os_str().as_bytes()).map(Some)
+}
+
+/// Whether `marker` holds exactly `expected`, reading one byte past its
+/// length at most: enough to tell a longer name apart, whatever its size.
+fn names(marker: impl std::io::Read, expected: &[u8]) -> std::io::Result<bool> {
+    assert!(!expected.is_empty(), "a marker names a directory");
+    let limit = expected.len() + 1;
+    let mut named = Vec::with_capacity(limit);
+    marker.take(limit as u64).read_to_end(&mut named)?;
+    assert!(named.len() <= limit, "the marker is read bounded");
+    Ok(named == expected)
 }
 
 fn note_kept(state: &mut State, place: &Path, error: &std::io::Error) {
@@ -478,7 +612,7 @@ mod tests {
         std::fs::write(exe.with_file_name(MARKER), "/elsewhere").unwrap();
         let refused = kept_under(&exe).unwrap_err().to_string();
         assert!(
-            refused.contains("was kept for the data in /elsewhere"),
+            refused.contains("was kept for the data of another directory"),
             "a copy moved from where it was kept: {refused}"
         );
     }
@@ -491,8 +625,13 @@ mod tests {
         let mut job = pending(data.path(), "v1.6.0", Some(exe));
         job.progress.resume = Some("kept update --yes".into());
         let lines = job.progress.lines.len();
+        let owner = data.path().canonicalize().unwrap();
+        stage_claim(&root(data.path()), &owner).unwrap();
         retire(&mut job, data.path());
-        assert!(!root(data.path()).exists());
+        assert!(
+            !root(data.path()).exists(),
+            "the kept updater and the claim an interrupted downgrade staged went"
+        );
         assert!(job.recovery.is_none() && job.progress.resume.is_none());
         retire(&mut job, data.path());
         assert_eq!(
@@ -566,6 +705,9 @@ mod tests {
         assert_eq!(dir, root(&owner).join("1.7.0"));
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "a kept updater's directory is private");
+        assert!(kept_by(&dir, &owner).unwrap(), "it is claimed marked");
+        assert!(!root(&owner).join(STAGING).exists(), "nothing stays staged");
+        std::fs::remove_file(dir.join(MARKER)).unwrap();
         std::fs::write(dir.join("archon"), "someone's program").unwrap();
         let refused = claim_kept_dir(&root(&owner), &release, &owner).unwrap_err();
         assert!(
@@ -573,6 +715,10 @@ mod tests {
                 .to_string()
                 .contains("already exists and holds no updater kept for this Archon"),
             "{refused}"
+        );
+        assert!(
+            !dir.join(MARKER).exists() && !root(&owner).join(STAGING).exists(),
+            "a refused claim marks nothing and leaves nothing staged"
         );
         let elsewhere = tempfile::tempdir().unwrap();
         mark(&dir, elsewhere.path());
@@ -600,6 +746,130 @@ mod tests {
             std::fs::read(dir.join("archon")).unwrap(),
             b"someone's program"
         );
+    }
+
+    #[test]
+    fn a_claim_an_interrupted_downgrade_left_is_cleared_and_made_again() {
+        let release: Version = "1.7.0".parse().unwrap();
+        let leftovers: [fn(&Path); 4] = [
+            |root| std::fs::create_dir(root.join(STAGING)).unwrap(),
+            |root| {
+                std::fs::create_dir(root.join(STAGING)).unwrap();
+                std::fs::write(root.join(STAGING).join(MARKER), "/half a na").unwrap();
+            },
+            // What a claim that made the directory before its marker left.
+            |root| std::fs::create_dir(root.join("1.7.0")).unwrap(),
+            |root| {
+                let dir = claim_kept_dir(root, &"1.7.0".parse().unwrap(), root.parent().unwrap());
+                std::fs::write(dir.unwrap().join(".tmpAb12"), "half a copy").unwrap();
+            },
+        ];
+        for (case, leave) in leftovers.into_iter().enumerate() {
+            let data = tempfile::tempdir().unwrap();
+            let owner = data.path().canonicalize().unwrap();
+            std::fs::create_dir(root(&owner)).unwrap();
+            leave(&root(&owner));
+            let dir = claim_kept_dir(&root(&owner), &release, &owner)
+                .unwrap_or_else(|error| panic!("leftover {case}: {error:#}"));
+            assert_eq!(dir, root(&owner).join("1.7.0"), "leftover {case}");
+            assert!(kept_by(&dir, &owner).unwrap(), "leftover {case}");
+            assert!(!root(&owner).join(STAGING).exists(), "leftover {case}");
+        }
+    }
+
+    #[test]
+    fn a_staged_claim_holding_anything_else_is_left_and_named() {
+        let data = tempfile::tempdir().unwrap();
+        let owner = data.path().canonicalize().unwrap();
+        let release: Version = "1.7.0".parse().unwrap();
+        let staged = root(&owner).join(STAGING);
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("notes.txt"), "kept").unwrap();
+        let refused = claim_kept_dir(&root(&owner), &release, &owner).unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(
+            refused.contains("remove it, then downgrade again")
+                && refused.contains(&staged.display().to_string()),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(staged.join("notes.txt")).unwrap(), b"kept");
+        assert!(!root(&owner).join("1.7.0").exists(), "nothing was claimed");
+
+        let mut job = pending(&owner, "v1.6.0", None);
+        let lines = job.progress.lines.len();
+        retire(&mut job, &owner);
+        assert_eq!(std::fs::read(staged.join("notes.txt")).unwrap(), b"kept");
+        assert_eq!(job.progress.lines.len(), lines + 1, "what stays is noted");
+    }
+
+    /// A marker far longer than any name, counting what is read of it.
+    struct Endless(usize);
+
+    impl std::io::Read for Endless {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let served = buffer.len().min((1 << 20) - self.0);
+            buffer[..served].fill(b'/');
+            self.0 += served;
+            Ok(served)
+        }
+    }
+
+    #[test]
+    fn a_marker_is_read_one_byte_past_the_expected_name_at_most() {
+        let expected = b"/home/op/.local/share/archon";
+        assert!(names(&expected[..], expected).unwrap());
+        assert!(!names(&b"/home/op/.local/share/archon2"[..], expected).unwrap());
+        assert!(!names(&b"/home/op/.local/share"[..], expected).unwrap());
+        let mut endless = Endless(0);
+        assert!(!names(&mut endless, expected).unwrap());
+        assert_eq!(
+            endless.0,
+            expected.len() + 1,
+            "an unrelated marker is not read whole"
+        );
+
+        let data = tempfile::tempdir().unwrap();
+        let owner = data.path().canonicalize().unwrap();
+        assert_eq!(marker_names(&owner, &owner).unwrap(), None, "no marker");
+        std::fs::create_dir(owner.join(MARKER)).unwrap();
+        assert_eq!(marker_names(&owner, &owner).unwrap(), None, "no file");
+        std::fs::remove_dir(owner.join(MARKER)).unwrap();
+        let mut long = owner.as_os_str().as_bytes().to_vec();
+        std::fs::write(owner.join(MARKER), &long).unwrap();
+        assert_eq!(marker_names(&owner, &owner).unwrap(), Some(true));
+        long.resize(1 << 16, b'x');
+        std::fs::write(owner.join(MARKER), &long).unwrap();
+        assert_eq!(marker_names(&owner, &owner).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn the_resume_of_a_kept_updater_is_found_without_the_jobs_record() {
+        let data = tempfile::tempdir().unwrap();
+        let owner = data.path().canonicalize().unwrap();
+        assert_eq!(kept_resume(&owner).unwrap(), None, "nothing kept");
+        let exe = kept_at(&owner);
+        assert_eq!(
+            kept_resume(&owner).unwrap(),
+            None,
+            "a claim without its copy"
+        );
+        std::fs::write(&exe, "").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let foreign = root(&owner).join("1.9.0");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(foreign.join("archon"), "").unwrap();
+        mark(&foreign, elsewhere.path());
+        assert_eq!(
+            kept_resume(&owner).unwrap(),
+            Some(format!("{} update --yes", exe.display())),
+            "only the updater kept for this data"
+        );
+        let newer = root(&owner).join("1.8.0");
+        std::fs::create_dir(&newer).unwrap();
+        std::fs::write(newer.join("archon"), "").unwrap();
+        mark(&newer, &owner);
+        let resume = kept_resume(&owner).unwrap().unwrap();
+        assert!(resume.contains("/1.8.0/archon update --yes"), "{resume}");
     }
 
     #[tokio::test]

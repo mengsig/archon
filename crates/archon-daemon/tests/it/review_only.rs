@@ -12,7 +12,7 @@ use archon_core::dependency::DependencyLink;
 use archon_core::error::ArchonError;
 use archon_core::merge::{MergeAuthority, MergeRequest, MergeState};
 use archon_core::notify::NotificationKind;
-use archon_core::protocol::{EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
+use archon_core::protocol::{EnqueueRequest, ItemPatch, Reply, RepoPatch, RepoRef, Request};
 use archon_core::pull_request::OntoTarget;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::StageOutcome;
@@ -1078,6 +1078,228 @@ async fn an_item_that_only_waited_is_not_held_to_a_review_its_parent_built_on_la
         matches!(state, QueueState::Succeeded { .. }),
         "not held to #200's review: {state:?}"
     );
+}
+
+/// An item stacked on one that only waited for a stack on a review carries
+/// none of the reviewed commits, so its delivery is not held to that review:
+/// the ancestry is followed through recorded forks, never ordering edges.
+#[tokio::test]
+async fn a_stack_on_an_item_that_only_waited_for_a_review_stack_is_not_held_to_it() {
+    let (h, gh, head, review) = reviewed_fork().await;
+    let first = stacked_on(&h, &review, &head).await;
+    settle_one_with(&h, &first, no_change()).await;
+    let mut asked = enqueue_request("after the measurement", "direct", ReviewLevel::None);
+    asked.depends_on = vec![first.id.clone()];
+    let after = enqueue(&h, asked).await.expect("waits for it");
+    h.dispatch().await;
+    let base = git(&origin_of(&h), &["rev-parse", "main"]);
+    let workspace = h.run(&after.id).await.workspace;
+    assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), base);
+    settle_stacked(&h, &after, own_commit).await;
+    let state = h.state(&after.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+
+    let mut asked = enqueue_request("on top of it", "direct", ReviewLevel::None);
+    asked.depends_on = vec![after.id.clone()];
+    let top = enqueue(&h, asked).await.expect("stacked on it");
+    h.dispatch().await;
+    let shipped = pushed(&origin_of(&h), &h.run(&after.id).await.branch).expect("shipped");
+    let workspace = h.run(&top.id).await.workspace;
+    assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), shipped);
+    settle_stacked(&h, &top, |w| own_commit_named(w, "top.txt")).await;
+
+    let state = h.state(&top.id).await;
+    let QueueState::Succeeded { summary, .. } = &state else {
+        panic!("not held to #200's review: {state:?}");
+    };
+    assert!(
+        summary.contains("https://github.com/o/r/pull/2"),
+        "{summary}"
+    );
+    nothing_pushed_to_the_fork(&h, &gh, &head);
+}
+
+/// An item that checks no branch out only waits for a passed review: it
+/// never starts on the reviewed head, so it is not shown stacked on it.
+#[tokio::test]
+async fn a_read_only_item_after_a_passed_review_only_waits_for_it() {
+    let (h, _gh, _head, review) = reviewed_fork().await;
+    let mut asked = enqueue_request("ask about #200", "ask", ReviewLevel::None);
+    asked.depends_on = vec![review.id.clone()];
+    let item = enqueue(&h, asked).await.expect("queued after the review");
+
+    let shown = Request::GetItem {
+        item: item.id.clone(),
+    };
+    let Reply::ItemDetail(detail) = h.cli(shown).await.expect("get_item") else {
+        panic!("get_item replied no detail");
+    };
+    let waits = DependencyLink::Waits {
+        item: review.id.clone(),
+    };
+    assert_eq!(detail.dependencies, vec![waits]);
+}
+
+/// A passed review added after an item's branch stacked on a parent's pull
+/// request never supplied that fork: an ordinary retry keeps to the branch.
+#[tokio::test]
+async fn a_review_added_after_a_branch_stacked_leaves_its_fork() {
+    let (h, _gh, _head, review) = reviewed_fork().await;
+    let asked = enqueue_request("parent", "direct", ReviewLevel::None);
+    let parent = enqueue(&h, asked).await.expect("queued");
+    h.dispatch().await;
+    settle_stacked(&h, &parent, own_commit).await;
+    let state = h.state(&parent.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    let mut asked = enqueue_request("child", "direct", ReviewLevel::None);
+    asked.depends_on = vec![parent.id.clone()];
+    let child = enqueue(&h, asked).await.expect("stacked");
+    h.dispatch().await;
+    let started = h.run(&child.id).await;
+    let cancel = Request::CancelItem {
+        item: child.id.clone(),
+        reason: None,
+    };
+    h.cli(cancel).await.expect("cancelled");
+    let patch = ItemPatch {
+        add_depends_on: vec![review.id.clone()],
+        ..ItemPatch::default()
+    };
+    let update = Request::UpdateItem {
+        item: child.id.clone(),
+        patch,
+    };
+    h.cli(update).await.expect("a passed review added");
+
+    h.cli(retry(&child, false)).await.expect("retried");
+    h.dispatch().await;
+    let state = h.state(&child.id).await;
+    assert_eq!(state.kind(), "running", "{state:?}");
+    let again = newest_run(&h, &child).await;
+    assert_ne!(again.id, started.id, "a new run");
+    assert_eq!(again.branch, started.branch, "on the branch it forked");
+    // Its agent and `get_item` go by that fork too, not by the review added since.
+    let requests = h.backend.requests();
+    let told = &requests.last().expect("its stage was spawned").instructions;
+    let stacked = told.contains("## Stacked on a reviewed pull request");
+    assert!(!stacked, "its branch began on no review: {told}");
+    let shown = Request::GetItem {
+        item: child.id.clone(),
+    };
+    let Reply::ItemDetail(detail) = h.cli(shown).await.expect("get_item") else {
+        panic!("get_item replied no detail");
+    };
+    let [
+        DependencyLink::Stacks { item: on, .. },
+        DependencyLink::Waits { item: waited },
+    ] = detail.dependencies.as_slice()
+    else {
+        panic!("stacked on its parent only: {:?}", detail.dependencies);
+    };
+    assert_eq!((on, waited), (&parent.id, &review.id));
+}
+
+/// Forget what `item`'s branches recorded of their forks, as a branch forked
+/// before forks were recorded has it.
+async fn as_unrecorded(h: &Harness, item: &QueueItem) {
+    let mut store = h.ctx.store.lock().await;
+    let runs = store.runs_for_item(&item.id).unwrap();
+    assert!(!runs.is_empty(), "a run started on the branch");
+    let key = format!("stack_fork:{}", item.id);
+    store.kv_delete(&key).unwrap();
+    for run in &runs {
+        let key = format!("stack_fork:{}@{}", item.id, run.branch);
+        store.kv_delete(&key).unwrap();
+        let left = store.branch_stack_fork(&item.id, &run.branch).unwrap();
+        assert_eq!(left, None, "no record of `{}` is left", run.branch);
+    }
+}
+
+/// The blocker `item` failed with.
+async fn blocker(h: &Harness, item: &QueueItem) -> String {
+    match h.state(&item.id).await {
+        QueueState::Failed { error, .. } => error,
+        other => panic!("refused: {other:?}"),
+    }
+}
+
+/// A branch forked before forks were recorded, whose item depends on a passed
+/// review, is given no review Archon picks for it now: nothing proves whether
+/// it carries the reviewed commits. Its delivery and an ordinary retry are
+/// refused, saying so; a fresh retry starts on the reviewed head, recorded.
+#[tokio::test]
+async fn an_unrecorded_branch_after_a_review_is_refused_until_retried_fresh() {
+    let (h, gh, head, review) = reviewed_fork().await;
+    let item = stacked_on(&h, &review, &head).await;
+    let first = h.run(&item.id).await;
+    as_unrecorded(&h, &item).await;
+
+    settle_stacked(&h, &item, own_commit).await;
+    let error = blocker(&h, &item).await;
+    assert!(error.contains("forked before Archon recorded"), "{error}");
+    assert!(error.contains("--fresh"), "{error}");
+    assert!(!gh.calls().iter().any(|c| c.starts_with("pr create")));
+    nothing_pushed_to_the_fork(&h, &gh, &head);
+
+    h.cli(retry(&item, false)).await.expect("retried");
+    h.dispatch().await;
+    let error = blocker(&h, &item).await;
+    assert!(error.contains("forked before Archon recorded"), "{error}");
+    assert_eq!(newest_run(&h, &item).await.id, first.id, "no run started");
+
+    h.cli(retry(&item, true)).await.expect("retried fresh");
+    h.dispatch().await;
+    let fresh = newest_run(&h, &item).await;
+    assert_ne!(fresh.branch, first.branch, "a new branch");
+    assert_eq!(git(&fresh.workspace, &["rev-parse", "HEAD"]), head);
+    let store = h.ctx.store.lock().await;
+    let fork = store.branch_stack_fork(&item.id, &fresh.branch).unwrap();
+    let carried = fork.and_then(|fork| fork.review).expect("recorded");
+    assert_eq!((&carried.item, carried.direct), (&review.id, true));
+}
+
+/// A refresh or restack fix delivers on its owner's branch, so what an
+/// unrecorded branch may build on is searched through a fix to that owner: a
+/// branch after a fix of a stack on a passed review is refused, where the
+/// fix's own dependencies and rows alone name no review.
+#[tokio::test]
+async fn an_unrecorded_branch_after_a_fix_of_a_reviewed_stack_is_refused() {
+    let (h, gh, head, review) = reviewed_fork().await;
+    let owner = stacked_on(&h, &review, &head).await;
+    settle_stacked(&h, &owner, own_commit).await;
+    let shipped = h.state(&owner.id).await;
+    assert!(
+        matches!(shipped, QueueState::Succeeded { .. }),
+        "{shipped:?}"
+    );
+    let asked = enqueue_request("refresh the stack", "direct", ReviewLevel::None);
+    let fix = enqueue(&h, asked).await.expect("queued");
+    h.dispatch().await;
+    settle_one_with(&h, &fix, no_change()).await;
+    let mut asked = enqueue_request("build after the refresh", "direct", ReviewLevel::None);
+    asked.depends_on = vec![fix.id.clone()];
+    let item = enqueue(&h, asked).await.expect("queued after the fix");
+    h.dispatch().await;
+    as_unrecorded(&h, &item).await;
+    // What a refresh of the owner records: it worked on the owner's branch.
+    let branch = h.run(&owner.id).await.branch;
+    let target = json!({"owner": owner.id.to_string(), "branch": branch, "team": false});
+    let key = format!("restack_target:{}", fix.id);
+    let mut store = h.ctx.store.lock().await;
+    store.kv_set(&key, &target.to_string()).unwrap();
+    let recorded = store.stack_fix(&fix.id).unwrap().expect("a fix");
+    assert_eq!(recorded.owner, owner.id, "the fix answers for the stack");
+    drop(store);
+
+    settle_one(&h, &item, own_commit).await;
+    let error = blocker(&h, &item).await;
+    assert!(error.contains("forked before Archon recorded"), "{error}");
+    let named = format!("review item {}", review.id);
+    assert!(error.contains(&named), "found through the fix: {error}");
+    let calls = gh.calls();
+    let created = calls.iter().filter(|c| c.starts_with("pr create"));
+    assert_eq!(created.count(), 1, "only the stack's own pull request");
+    nothing_pushed_to_the_fork(&h, &gh, &head);
 }
 
 /// Of two review items of one pull request, only the one that passed and

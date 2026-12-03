@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 
 use archon_core::error::ArchonError;
 use archon_core::model::{Effort, ModelPlan};
-use archon_core::protocol::{EnqueueRequest, ItemPatch, Reply, RepoRef, Request};
+use archon_core::protocol::{EnqueueRequest, ItemPatch, Reply, RepoPatch, RepoRef, Request};
 use archon_core::pull_request::{OntoPullRequest, OntoTarget, PullRequestRef};
 use archon_core::queue::{QueueItem, QueueState};
+use archon_core::repo::ShipMode;
 use common::delivery::{
     add_origin, change, origin_of, pass_by, pushed, record, shipped_by, verdict_on,
 };
@@ -954,6 +955,39 @@ async fn a_delivered_onto_item_is_waited_for_not_stacked_on_nor_refreshed() {
     let stacked = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
     assert!(stacked.is_empty(), "{stacked:?}");
     assert!(!gh.calls().contains(&parent_branch), "{}", gh.calls());
+}
+
+/// Work queued onto an item that delivered into #100, once the repository
+/// ships locally, is delivered on that item's branch: the branch starts on
+/// that pull request, beneath no review, so no review holds the work.
+#[tokio::test]
+async fn local_work_onto_an_item_that_delivered_into_a_pull_request_is_delivered() {
+    let (h, gh, head) = setup().await;
+    gh.show(100, &head, json!({}));
+    gh.follow_origin(&origin_of(&h));
+    let (owner, _) = delivered_onto(&h, || {}).await;
+    let state = h.state(&owner.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    let patch = RepoPatch {
+        ship: Some(ShipMode::Local),
+        ..RepoPatch::default()
+    };
+    let repo = RepoRef(REPO_NAME.into());
+    h.cli(Request::RepoUpdate { repo, patch }).await.unwrap();
+
+    let mut asked = request("local fix", Some(OntoTarget::Item(owner.id.clone())), &[]);
+    asked.pipeline = Some("direct".into());
+    asked.model_plan = ModelPlan::default().into();
+    let Reply::Item(fix) = h.cli(Request::Enqueue(asked)).await.unwrap() else {
+        panic!("enqueue replied no item");
+    };
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    let outcome = shipped_by(&h, &stage, "Fixed it; cargo test passes", json!({})).await;
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+    let state = h.state(&fix.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }
 
 /// A pull request an `onto` item delivered into belongs to its owner and

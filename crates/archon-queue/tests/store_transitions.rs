@@ -7,6 +7,7 @@ use archon_core::id::PipelineRunId;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{RunState, StageState};
 use archon_queue::Store;
+use archon_queue::store::stacks::{StackFork, StackParent};
 use common::*;
 
 fn all_states(run: &PipelineRunId) -> Vec<QueueState> {
@@ -635,4 +636,61 @@ fn releasing_a_claim_never_requeues_another_item_or_a_live_run() {
         store.item(&items[2].id).unwrap().state,
         QueueState::Dispatching
     );
+}
+
+/// A run that starts a new branch commits with that branch's fork: a fork the
+/// store refuses records no run, so no run is ever left without its ancestry.
+#[test]
+fn a_run_starting_a_branch_is_recorded_with_its_fork_or_not_at_all() {
+    let (mut store, repo, _) = seeded(0);
+    let parent = store
+        .insert_item(&item(Some(&repo), "Parent"), None)
+        .unwrap();
+    let stranger = store
+        .insert_item(&item(Some(&repo), "Unrelated"), None)
+        .unwrap();
+    let mut child = item(Some(&repo), "Child");
+    child.dependencies = vec![parent.id.clone()];
+    let child = store.insert_item(&child, None).unwrap();
+    let picked = store
+        .transition_item(&child.id, QueueState::Dispatching, t(2))
+        .unwrap();
+    let run = run_for(&picked);
+    let fork = StackFork {
+        branch: run.branch.clone(),
+        review: None,
+    };
+    let stacked = StackParent {
+        item: child.id.clone(),
+        parent_item: parent.id.clone(),
+        parent_branch: "archon/parent".into(),
+        parent_sha: "a".repeat(40),
+        position: 0,
+        repository_base: None,
+        merged: false,
+        closed: false,
+        conflict: Some("same.txt".into()),
+        needs_attention: None,
+        landed: None,
+        parent_run: Some(PipelineRunId::new()),
+        pull_request: None,
+    };
+    let not_a_dependency = StackParent {
+        parent_item: stranger.id.clone(),
+        ..stacked.clone()
+    };
+
+    let refused = store.insert_run_forked(&run, &fork, &[not_a_dependency]);
+    assert!(
+        matches!(refused, Err(ArchonError::Invalid(_))),
+        "{refused:?}"
+    );
+    assert!(store.runs_for_item(&child.id).unwrap().is_empty(), "no run");
+    assert_eq!(store.stack_fork(&child.id).unwrap(), None, "no fork");
+    store
+        .insert_run_forked(&run, &fork, std::slice::from_ref(&stacked))
+        .unwrap();
+    assert_eq!(store.runs_for_item(&child.id).unwrap(), vec![run]);
+    assert_eq!(store.stack_fork(&child.id).unwrap(), Some(fork));
+    assert_eq!(store.stack_parents(&child.id).unwrap(), vec![stacked]);
 }

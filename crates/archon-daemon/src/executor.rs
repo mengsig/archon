@@ -48,6 +48,7 @@ mod pages;
 pub(crate) mod plan_view;
 mod premature;
 mod proposal;
+mod provenance;
 pub mod pull_requests;
 pub mod quota_wait;
 mod reap;

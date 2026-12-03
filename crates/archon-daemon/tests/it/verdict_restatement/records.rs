@@ -13,7 +13,11 @@ use crate::executor::adaptive_item;
 
 const SUMMARY: &str = "Built and reviewed.";
 
-async fn precheck(h: &Harness, lead: &StageRun, record: Value) -> Result<Reply, ArchonError> {
+pub(super) async fn precheck(
+    h: &Harness,
+    lead: &StageRun,
+    record: Value,
+) -> Result<Reply, ArchonError> {
     let agent = lead
         .aether_agent
         .as_ref()
@@ -39,7 +43,7 @@ fn record(outcome: StageOutcome) -> Value {
     record
 }
 
-fn refusal(reply: Result<Reply, ArchonError>) -> String {
+pub(super) fn refusal(reply: Result<Reply, ArchonError>) -> String {
     match reply {
         Err(ArchonError::Invalid(why)) => why,
         other => panic!("expected a record refusal, got {other:?}"),
@@ -962,4 +966,67 @@ async fn a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted() {
     assert!(told.contains("the ship record names tree"), "{told}");
     assert!(told.contains("2 correction(s) left"), "{told}");
     assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
+}
+
+/// The cold lead after an early end claims no review for the head the earlier
+/// lead's reviewers passed: the precheck names that review to record, rather
+/// than asking for a new one.
+#[tokio::test]
+async fn a_cold_lead_claiming_no_review_is_told_the_carried_reviewers() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let (cold, reviewers, head) = crate::early_end::cold_after_two_early_ends(&h).await;
+    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
+    let unreviewed = unshipped(&workspace);
+    assert_eq!(unreviewed["commit"], head, "the head is unchanged");
+
+    let why = refusal(precheck(&h, &cold, unreviewed).await);
+    assert!(why.contains("Set `structured.review` to"), "{why}");
+    for reviewer in &reviewers {
+        assert!(why.contains(reviewer.as_str()), "{reviewer}: {why}");
+    }
+}
+
+/// The cold lead names a reviewer no earlier lead delegated beside the carried
+/// ones: its pass rests on no review Archon holds, so it is refused and told
+/// the carried review to name instead.
+#[tokio::test]
+async fn a_cold_lead_naming_an_uncarried_reviewer_is_told_the_carried_review() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let (cold, reviewers, _) = crate::early_end::cold_after_two_early_ends(&h).await;
+    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
+    let stray = "agt_00000000000000000000000009";
+    let mut named = unshipped(&workspace);
+    named["review"] = json!({"verdict": "pass", "reviewers": [reviewers[0].as_str(), stray]});
+
+    let why = refusal(precheck(&h, &cold, named).await);
+    assert!(why.contains("Set `structured.review` to"), "{why}");
+    let offered = why.split("Set `structured.review` to").nth(1).unwrap();
+    assert!(!offered.contains(stray), "{why}");
+    for reviewer in &reviewers {
+        assert!(offered.contains(reviewer.as_str()), "{reviewer}: {why}");
+    }
+}
+
+/// The cold lead names no reviewer, or one carried reviewer twice, for a pass
+/// only the carried review holds: each is refused and told the carried review.
+#[tokio::test]
+async fn a_cold_lead_naming_no_carried_reviewer_or_one_twice_is_told_the_carried_review() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let (cold, reviewers, _) = crate::early_end::cold_after_two_early_ends(&h).await;
+    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
+    let first = reviewers[0].as_str();
+    let wrong_lists = [json!([]), json!([first, first, first])];
+    for listed in wrong_lists {
+        let mut named = unshipped(&workspace);
+        named["review"] = json!({"verdict": "pass", "reviewers": listed});
+        let why = refusal(precheck(&h, &cold, named).await);
+        let offered = why.split("Set `structured.review` to").nth(1);
+        let offered = offered.unwrap_or_else(|| panic!("{listed}: {why}"));
+        for reviewer in &reviewers {
+            assert!(offered.contains(reviewer.as_str()), "{reviewer}: {why}");
+        }
+    }
 }

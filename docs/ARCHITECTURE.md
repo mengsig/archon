@@ -523,7 +523,7 @@ at-least-once, so every handler is idempotent.
 | Subscription | Query | Handles |
 | --- | --- | --- |
 | `orchestrator` | `{agent: <orchestrator>, types:["agent.message","agent.turn_completed","custom","agent.started","question.asked","agent.failed","agent.cancelled","agent.completed","agent.restarted","agent.usage_updated","inbox.delivered","inbox.consumed","compaction.completed","compaction.native"]}` | Waking conversation reads (§12), questions, supervisor, adopting an Aether restart (§16), orchestrator spend, restating the directives after a compaction (§18.5). |
-| `fleet` | `{types:["agent.created","task.completed","task.failed","task.cancelled","agent.failed","agent.cancelled","agent.completed","agent.usage_updated","question.asked","inbox.delivered","inbox.consumed"]}` | Stage completion, spend ledger, stage questions, model-policy watchdog, run-node inbox forwarding, authenticated relay provenance and unread-inbox health. A child's `agent.completed` also counts its lead's review (§8.2, review notes). An agent's end (`agent.completed`, `agent.failed`, `agent.cancelled`) also wakes the dispatcher, which stops what a settled stage agent delegated (§6.3). |
+| `fleet` | `{types:["agent.created","task.completed","task.failed","task.cancelled","agent.failed","agent.cancelled","agent.completed","agent.turn_completed","agent.waiting","agent.usage_updated","question.asked","inbox.delivered","inbox.consumed"]}` | Stage completion, spend ledger, stage questions, model-policy watchdog, run-node inbox forwarding, authenticated relay provenance and unread-inbox health. A kept agent resumed for a fix answers with `agent.turn_completed` (§6.7); a lead whose `agent.waiting` is on its inbox alone may be parked with its task open (§6.7). A child's `agent.completed` also counts its lead's review (§8.2, review notes). An agent's end (`agent.completed`, `agent.failed`, `agent.cancelled`) also wakes the dispatcher, which stops what a settled stage agent delegated (§6.3). |
 
 When Aether records `turn_ended_after_tool_error` for the current orchestrator,
 Archon sends one keyed trigger with the failed tool and error. A second
@@ -1779,7 +1779,8 @@ in a new worktree off the base branch (§13).
   and the stages that waited issued. No answer or a transport error, to
   the `cancel` or to the listing, leaves it owed, for the next dispatcher
   pass or the next `archond`. A stop still unconfirmed 120 s after the
-  cancel posts one `Blocker` naming the agents that still run; the run
+  cancel posts one `Blocker` naming the agents that still run, the lead
+  among them when it is an unresumed lead still running (§6.7); the run
   keeps waiting and a `System` entry says when it goes on. Any other
   refusal of the `cancel` fails the run with a `Blocker`, and the run
   node's retirement then cancels the whole subtree. A leaf stage agent
@@ -2116,11 +2117,49 @@ one whose result holds neither `commit` nor `no_change` or sets
 recorded `failed` under `run::EARLY_END`, and a run of the same attempt
 takes the agent over, told to finish (`premature::continuation_note`). This
 spends no retry and stops nothing the lead delegated, so its reviewers'
-reads still count. The slot gets this once: a second early end, or one the
-lead cannot be told of (`Issued::NotResumed`), settles as sent and takes the
-record repair with a fresh agent. Any other end of such a lead ends its agent with its attempt.
-A long-lived lead that ends in prose without completing its task leaves the
-task open, so the stall watchdog or its deadline catches it instead.
+reads still count. The warm resume goes on with the attempt's review tally
+(`rounds::attempt_resumed`): a blocking fail read before the early end still
+counts as a round, and still stands against a record that leaves its reviewer
+out. The slot gets this once: a second early end, or one the lead cannot be
+told of (`Issued::NotResumed`, also when the catalog now refuses the lead's
+model), settles as sent and takes the record repair with a fresh agent. An
+unresumed lead's whole tree is stopped first (`descendants::owe_unresumed`),
+the lead too when it delegated nothing, and the repair waits for that stop.
+Aether's answer to the cancel does not mean the lead has ended, so the stop
+stays owed until Aether shows the lead itself in a final state
+(`descendants::root_still_runs`): no repair shares the worktree with a lead
+still running. An
+early end whose result said `"unfinished": true` stays unfinished, so its repair
+is told to finish the work. Any other end of such a lead ends its agent with
+its attempt.
+
+A result that says `"unfinished": true` never passes a gate or ships, whatever
+else it holds (`ship::says_unfinished`). The gate's record repair tells the next
+agent the work is unfinished and to finish what is left, and a second one fails
+the run.
+
+A long-lived lead that ends a turn with its task open, nothing it delegated
+still running and no question or gate holding it, waits on an inbox nobody
+writes to. On Aether's `agent.waiting` for the inbox alone, Archon reads the
+lead again (`waits_on_inbox`) and, only while Aether still shows it waiting on
+its inbox alone, reminds it once (`prose_turn`); the next such wait stops the
+stage. Before that stop Archon reads the lead's tree (`pulse`) and then, last,
+the lead's own wait again: a lead a message made ready meanwhile is not
+stopped. A lead that parked before its spawn was bound to its stage is reminded
+once bound, at the event log's head. The park event and that check look at a
+stage's lead one at a time (`RunTable::park_looks`): whichever comes first
+reminds and records the event it acted on, and the other finds the reminder, so
+a lead is reminded once and its next park is always a later event. A check
+Aether did not answer is made again after 30 seconds. One that finds the
+task's result leaves it to settlement, which keeps its own retry; when that
+settlement fails on Aether and records no retry, or another settlement of
+the stage is still in flight, the check stays owed and reads the task again.
+Owed checks live in memory, so start-up recovery owes one to every running
+lead bound to a task, from the stage rows of each run it resumes
+(`recover::owe_park_checks`). The
+stop is marked before its cancel, so the sweep retries a
+cancel that failed. The stage fails with an error that starts "The lead ended
+its turn without its stage result", and the gate decides the retry.
 
 ## 7. Scheduling, caps and budgets
 
@@ -3031,7 +3070,28 @@ as well; the contract says so. A carried
 fail stands as one of the run's own would, until a pass reads past it. A run
 whose own named reads make the level by themselves is judged without the
 carried ones, as on a fresh branch: that is how an accepted head ships. The
-record lists the carried reviewers after the named ones. An earlier review
+record lists the carried reviewers after the named ones. A lead that delegated
+no reviewer ships on the carried reads alone (`carried_only`): every carried
+read is judged first, so a fail the record leaves out still stands, and then
+the reviewers the record names, at most 12, must make the pass themselves
+beside the carried reads it leaves out, so one of them passed the final head.
+The full-history check pins the commit and checks its tree against the ship
+record. Both a named selection and a correction use that commit, including
+the diff Archon asks a new reviewer to read.
+
+If all carried readers fit in the record, a refusal offers their IDs.
+Otherwise `carried_cut` places the reads at the pinned commit. A read from
+the merge base counts as a whole-change read. The first candidate gives
+priority to a passing reader of the final head, its anchors, and whole-change
+readers. A reviewer can be omitted while the remaining names still pass
+coverage. Omitting a reader of a rewritten commit discards the unnamed
+evidence. Naming every such reader keeps the other carried evidence
+available. If removing readers in priority order cannot fit the record,
+Archon checks other combinations of reviewers for sufficient coverage.
+It verifies the resulting offer using the same named-review check as a
+submission. If no set fits, Archon checks whether one new whole-change
+pass would suffice. The refusal requests that review or the number of
+whole-change reviews the level requires. An earlier review
 Aether cannot return is logged and carries nothing; when it is a fail an
 earlier attempt's round tally recorded, nothing at all is carried, so that
 fail cannot go unanswered. Aether 1.4.1 and 1.4.2
@@ -6147,6 +6207,7 @@ range over its prefix, so a pass costs what is still stored.
 | `descendant_stop:<stage run>` | Not by this pass: the dispatcher deletes it once Aether has confirmed the stop (§6.3). |
 | `archive:<stage run>` | Not by this pass: the archive worker deletes it once Aether archived the stage agent's tree and its run's node retired. |
 | `steer_owed:<stage run>` | Not by this pass: the sweep deletes each step once Aether took it, and the rest when the stage run settled (§6.6). |
+| `prose_turn:<stage run>` | Not by this pass: the stall scan deletes it once its stage run settled. It holds the event sequence of the one reminder sent to a lead parked with its task open (§6.7). |
 | `orchestrator_gave_up`, `orchestrator_failures` | At once: the give-up rule that wrote them was replaced by the revival backoff, and nothing reads them. |
 
 The retention keeps what late events still need: a watched child's entry

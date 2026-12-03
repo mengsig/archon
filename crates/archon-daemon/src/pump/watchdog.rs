@@ -108,14 +108,17 @@ pub(super) async fn agent_created(
         store.record_delegation_event(agent, parent, model, event.seq)?;
         run.is_some()
     };
-    // Admitted first: a child the policy refuses is never sent the request.
+    // Capture effort while the child is live, even if admission cancels it.
+    if belongs_to_run {
+        record_effort(ctx, agent, parent, model).await?;
+    }
+    // Only admitted children receive the request.
     let allowed = admitted(ctx, (agent, parent), (model, &aliases), item).await?;
     if !allowed || !belongs_to_run {
         return Ok(());
     }
     // Next, so the request reaches the child early in its first turn.
     executor::brief_new_child(ctx, agent, parent).await?;
-    record_effort(ctx, agent, parent, model).await?;
     executor::lift_new_child(ctx, agent, parent).await
 }
 

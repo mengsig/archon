@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use archon_core::model::Effort;
 use archon_core::ports::AgentBackend;
 use archon_pipeline::child_brief::{child_brief_note, one_line};
 
@@ -556,7 +557,7 @@ async fn a_child_the_policy_refuses_is_cancelled_without_the_request() {
     let h = Harness::with_config(config).await;
     let aether = common::connect_aether_for_delegations(&h).await;
     aether.set_default("cancel", Scripted::ok());
-    h.enqueue("an off-policy child").await;
+    let item = h.enqueue("an off-policy child").await;
     h.dispatch().await;
     let lead = h.running().await.remove(0).aether_agent.expect("a lead");
     let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
@@ -575,6 +576,30 @@ async fn a_child_the_policy_refuses_is_cancelled_without_the_request() {
         notes_to(&h, &worker).len(),
         1,
         "an admitted child is briefed"
+    );
+
+    let query = StageQuery {
+        item: item.id,
+        run: None,
+        stage: None,
+        attempt: None,
+        slot: None,
+        offset: 0,
+        limit: None,
+    };
+    let Reply::StageDetail(detail) = h.cli(Request::GetStage(query)).await.expect("get_stage")
+    else {
+        panic!("get_stage replies with the stage detail");
+    };
+    let [stage] = detail.stages.as_slice() else {
+        panic!("one running stage");
+    };
+    assert!(matches!(stage.state, archon_core::run::StageState::Running));
+    let delegation = stage.delegation.as_ref().expect("recorded delegates");
+    let refused = delegation.agents.iter().find(|agent| agent.agent == denied);
+    assert_eq!(
+        refused.expect("refused child is listed").effort,
+        Some(Effort::Medium)
     );
 }
 

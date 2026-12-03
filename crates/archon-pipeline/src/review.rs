@@ -249,7 +249,7 @@ impl Verdict {
             return Err(format!("{SUMMARY_ONLY_BLOCKER}: {VERDICT_HOWTO}"));
         }
         if !(later || unproven > 0) || blocked || read.blocking != Some(0) {
-            return Ok(read);
+            return Ok(read.with_summary_blockers(summary, &follow_up));
         }
         // The same findings as stated: any blocker among them was demoted to a follow-up.
         let stated = Self::read_stated(summary, structured, summary_json(summary))?;
@@ -322,6 +322,52 @@ impl Verdict {
             "demoting keeps the verdict"
         );
         (false, structured.cloned(), json)
+    }
+
+    /// This fail with each blocker its summary's JSON, or a wrapped summary's, lists and it
+    /// does not hand on yet (by ID or wording) added, none a `follow_up`: the fix hand-off
+    /// holds every proven blocker the result states, wherever it states it.
+    fn with_summary_blockers(mut self, summary: &str, follow_up: &dyn Fn(&Value) -> bool) -> Self {
+        assert!(!self.pass, "only a fail hands blockers on");
+        let json = summary_json(summary);
+        let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
+        let stated: Vec<Value> = [json, inner]
+            .into_iter()
+            .flatten()
+            .filter_map(|data| data.get("findings")?.as_array().cloned())
+            .flatten()
+            .collect();
+        let listed = self.listed_findings.len();
+        for finding in stated
+            .iter()
+            .filter(|f| !Said::is_advisory(f) && !follow_up(f))
+        {
+            let read = ReviewFinding::from_value(finding);
+            let same = |held: &ReviewFinding| {
+                held.blocking
+                    && ((read.id.is_some() && held.id == read.id)
+                        || held.description == read.description)
+            };
+            if self.listed_findings.iter().any(same) {
+                continue;
+            }
+            self.blocking_findings.push(read.description.clone());
+            self.listed_findings.push(read);
+        }
+        if self.listed_findings.len() > listed {
+            self.findings = Some(self.listed_findings.len());
+            self.blocking = Some(self.blocking_findings.len());
+        }
+        assert_eq!(
+            self.listed_findings.len(),
+            self.findings.unwrap_or(0),
+            "one description per listed finding"
+        );
+        assert!(
+            self.blocking <= self.findings,
+            "blockers are among those listed"
+        );
+        self
     }
 
     /// A re-review reads a test gap it finds anew as a follow-up, so a fail
@@ -891,13 +937,33 @@ fn unproven_wherever_listed(stated: [Option<&Value>; 3], upheld: &BTreeSet<Strin
 /// The probe a recorded finding's `description` carries, as `probe_line` wrote it;
 /// `None` when it carries none.
 pub fn recorded_probe(description: &str) -> Option<Value> {
+    let (_, probe) = probe_at(description.strip_suffix(')')?)?;
+    Some(probe)
+}
+
+/// Where in a recorded description's `body`, its closing parenthesis cut, the probe
+/// `probe_line` wrote starts, and that probe.
+fn probe_at(body: &str) -> Option<(usize, Value)> {
     const MARK: &str = "probe: ";
-    let body = description.strip_suffix(')')?;
     // A title may hold the mark too: the probe is the first that reads to the end.
     body.match_indices(MARK).find_map(|(at, _)| {
         let probe = serde_json::from_str::<Value>(&body[at + MARK.len()..]).ok()?;
-        probed(Some(&probe)).then_some(probe)
+        probed(Some(&probe)).then_some((at, probe))
     })
+}
+
+/// The [`CITATION`] a recorded finding's `description` carries, as `grounds` wrote it
+/// before any probe; `None` when it rests on `evidence` or on nothing.
+pub fn recorded_citation(description: &str) -> Option<String> {
+    const MARK: &str = " (citation: ";
+    let body = description.strip_suffix(')')?;
+    let grounds = match probe_at(body) {
+        Some((at, _)) => body[..at].strip_suffix("; ")?,
+        None => body,
+    };
+    let text = &grounds[grounds.rfind(MARK)? + MARK.len()..];
+    assert!(!text.contains('\n'), "a description is one line");
+    Some(text.to_owned()).filter(|text| !text.trim().is_empty())
 }
 
 /// Give the blocker of `data` that continues each ID its recorded probe in `probes`,
@@ -2484,6 +2550,47 @@ mod tests {
         );
     }
 
+    /// A fail hands on every proven blocker it states: one only its summary's JSON lists
+    /// joins those its structured findings hold, once by ID or wording; an unproven one
+    /// follows up. First rounds and re-reviews alike.
+    #[test]
+    fn a_summary_only_blocker_joins_the_structured_ones() {
+        let probe = json!({"command": "cargo test", "expected": "ok", "observed": "FAILED"});
+        let lost = json!({"title": "Drops the tail", "blocking": true, "probe": probe,
+            "citation": "keep every line", "failure_scenario": "a 3-line file keeps 2"});
+        let racy = json!({"title": "Racy", "blocking": true, "citation": "no lost updates",
+            "probe": probe});
+        let unproven = json!({"title": "Maybe slow", "blocking": true});
+        let fenced = |findings: Value| {
+            let data = json!({"verdict": "fail", "head": HEAD, "findings": findings});
+            format!("```json\n{data}\n```")
+        };
+        let structured = json!({"verdict": "fail", "head": HEAD, "findings": [racy]});
+        let summary = fenced(json!([racy, lost, unproven]));
+        let read = first_read(&summary, Some(&structured)).unwrap();
+        let described = |finding: &Value| ReviewFinding::from_value(finding).description;
+        assert!(!read.pass, "{summary}");
+        assert_eq!(read.blocking_findings, [described(&racy), described(&lost)]);
+        assert_eq!((read.findings, read.blocking), (Some(2), Some(2)));
+
+        let upheld = json!({"title": "Still racy", "id": "agt_prior:1", "blocking": true,
+            "citation": "no lost updates"});
+        let reworded = json!({"title": "Racy, reworded", "id": "agt_prior:1",
+            "blocking": true, "citation": "no lost updates"});
+        let structured = json!({"verdict": "fail", "head": HEAD, "findings": [upheld]});
+        let summary = fenced(json!([reworded, lost]));
+        let read = Verdict::read_result(&summary, Some(&structured), &earlier()).unwrap();
+        assert_eq!(
+            read.blocking_findings,
+            [described(&upheld), described(&lost)]
+        );
+        assert_eq!(read.listed_findings[0].id.as_deref(), Some("agt_prior:1"));
+        assert_eq!(
+            read.listed_findings[1].id, None,
+            "a new blocker takes a new ID"
+        );
+    }
+
     /// A new blocker blocks only with a citation and a full probe; one lacking either is a
     /// follow-up, and only a finding too malformed to describe is refused.
     #[test]
@@ -2811,6 +2918,36 @@ mod tests {
         let read = Verdict::read_result_settling("", Some(&fail), (&ids, &rounds), &none);
         let read = read.unwrap().blocking_findings.remove(0);
         assert_eq!(recorded_probe(&read), Some(own), "{read}");
+    }
+
+    /// The request citation a recorded description rests on reads back beside its probe,
+    /// and none when it rests on evidence: a re-review on evidence alone cannot replace it.
+    #[test]
+    fn a_recorded_description_gives_back_its_citation() {
+        let probe = json!({"command": "cargo test (citation: x)", "expected": "ok",
+            "observed": "FAILED"});
+        let cited = json!({"verdict": "fail", "head": HEAD, "findings": [
+            {"title": "Racy", "path": "src/a.rs", "remedy": "lock it", "blocking": true,
+             "citation": {"path": "docs/spec.md", "quote": "no lost updates"}, "probe": probe}]});
+        let recorded = first_read("", Some(&cited))
+            .unwrap()
+            .blocking_findings
+            .remove(0);
+        let quoted = Some("docs/spec.md: no lost updates".to_owned());
+        assert_eq!(recorded_citation(&recorded), quoted, "{recorded}");
+        assert_eq!(recorded_probe(&recorded), Some(probe.clone()), "{recorded}");
+        let evidence = format!("Racy (evidence: line 9; probe: {probe})");
+        assert_eq!(
+            recorded_citation(&evidence),
+            None,
+            "evidence is no citation"
+        );
+        assert_eq!(recorded_citation("Racy (probe: none)"), None);
+        assert_eq!(
+            recorded_citation("Racy (citation: the request)").as_deref(),
+            Some("the request")
+        );
+        assert_eq!(recorded_citation("Racy (remedy: cite it)"), None);
     }
 
     /// A finding the lead disputed is upheld only with a citation, or withdrawn.

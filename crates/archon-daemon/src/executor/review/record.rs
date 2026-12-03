@@ -8,7 +8,9 @@ use archon_core::id::StageRunId;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageRun, Verdict as StageVerdict, summary_json};
 use archon_pipeline::contract;
-use archon_pipeline::review::{PriorRounds, ReviewFinding, Verdict, recorded_probe};
+use archon_pipeline::review::{
+    PriorRounds, ReviewFinding, Verdict, recorded_citation, recorded_probe,
+};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -653,10 +655,13 @@ fn record_finding(
     {
         prior.blocking |= finding.blocking;
         prior.resolved_in = None;
-        // A blocker's latest wording is the one handed on, unless it would drop the probe.
+        // A blocker's latest wording is the one handed on, unless it would drop the probe
+        // or the request citation it rests on.
         let drops_probe = recorded_probe(&prior.description).is_some()
             && recorded_probe(&finding.description).is_none();
-        if finding.blocking && !drops_probe {
+        let drops_citation = recorded_citation(&prior.description).is_some()
+            && recorded_citation(&finding.description).is_none();
+        if finding.blocking && !drops_probe && !drops_citation {
             prior.description = finding.description.clone();
         }
         return prior.id.clone();
@@ -904,6 +909,53 @@ mod tests {
         assert_eq!(
             slow_as, "slow yet (citation: c)",
             "its latest blocker wording"
+        );
+    }
+
+    /// An upheld blocker re-listed on evidence alone keeps the request citation and the probe
+    /// it was recorded with; a re-listing that cites the request again rewords it.
+    #[test]
+    fn an_evidence_only_relisting_keeps_the_recorded_citation() {
+        use archon_core::model::Effort;
+        use archon_core::run::StageState;
+        use serde_json::json;
+
+        let first = probe("1");
+        let mut reports = vec![
+            failed_read(
+                "agt_a",
+                "1",
+                json!([{"title": "racy", "blocking": true,
+                "citation": "no lost updates", "probe": first}]),
+            ),
+            failed_read(
+                "agt_b",
+                "2",
+                json!([{"title": "racy still", "id": "agt_a:1",
+                "blocking": true, "evidence": "src/a.rs:9", "probe": first}]),
+            ),
+        ];
+        let stage =
+            crate::executor::failure_class::tests::stage(StageState::Running, Effort::Medium);
+        let rounds = Rounds::new(&stage, &reports, Vec::new(), 1);
+        let racy = &rounds.findings["agt_a:1"].description;
+        assert_eq!(
+            racy,
+            &format!("racy (citation: no lost updates; probe: {first})")
+        );
+        assert_eq!(recorded_citation(racy).as_deref(), Some("no lost updates"));
+
+        reports.push(failed_read(
+            "agt_c",
+            "3",
+            json!([{"title": "racy yet",
+            "id": "agt_a:1", "blocking": true, "citation": "atomic writes", "probe": first}]),
+        ));
+        let rounds = Rounds::new(&stage, &reports, Vec::new(), 1);
+        let racy = &rounds.findings["agt_a:1"].description;
+        assert_eq!(
+            racy,
+            &format!("racy yet (citation: atomic writes; probe: {first})")
         );
     }
 

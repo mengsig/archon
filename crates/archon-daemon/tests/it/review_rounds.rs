@@ -820,6 +820,49 @@ async fn a_resumed_lead_is_handed_a_blockers_latest_wording_and_probe() {
     );
 }
 
+/// A resumed lead is handed the open findings under the blocker rule it was first issued:
+/// the probe demotion only when its own contract states it, not the one rendered now.
+#[tokio::test]
+async fn a_resumed_lead_is_handed_the_blocker_rule_it_was_issued() {
+    const DEMOTION: &str = "else Archon records it as a follow-up";
+    for legacy in [false, true] {
+        let h = Harness::new().await;
+        adaptive_item(&h).await;
+        let lead = h.running().await.remove(0);
+        if legacy {
+            let spawn = h.kv(&format!("spawn_request:{}", lead.id)).await;
+            let spawn: Value = serde_json::from_str(&spawn.expect("a stored spawn")).unwrap();
+            let issued = spawn["request"]["instructions"].as_str().unwrap();
+            let rule = archon_pipeline::contract::PROBE_RULE;
+            assert!(issued.contains(rule), "today's contract states it");
+            let before = json!(issued.replace(rule, "Archon refuses a blocker with neither."));
+            crate::link_common::amend_spawn_request(&h.ctx, &lead, "instructions", before).await;
+        }
+        let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+        let first = change(&workspace);
+        let found = json!([{"title": "missing null check", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+        handle(&h, &fail(&h, &lead, &first["commit"], None, found)).await;
+
+        h.backend.fail_agent(lead.aether_agent.as_ref().unwrap());
+        h.settle_running(|_| StageOutcome::Failed {
+            error: "engine died".into(),
+            infra: true,
+        })
+        .await;
+        h.dispatch().await;
+        let resumed = h.running().await.remove(0);
+        assert_ne!(lead.id, resumed.id);
+        let prompt = h.backend.resumed_with(&resumed);
+        assert!(prompt.contains("missing null check"), "{prompt}");
+        assert!(prompt.contains("gives `citation`"), "{prompt}");
+        assert_eq!(
+            prompt.contains(DEMOTION),
+            !legacy,
+            "legacy {legacy}: {prompt}"
+        );
+    }
+}
+
 /// A lead issued its contract before blockers needed a probe is told, for the reviewer
 /// that replaces an unreadable one, the shape that contract reads: a citation or evidence.
 #[tokio::test]

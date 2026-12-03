@@ -3553,6 +3553,19 @@ async fn a_settlement_a_due_check_could_not_finish_is_made_again_by_the_sweep() 
     assert!(!owed, "a settled stage owes no check");
 }
 
+/// Waits for a settlement in flight to read its lead's tree: one more `descendants` call
+/// than the `before` already made.
+async fn tree_read_past(h: &Harness, before: usize) {
+    let read = async {
+        while h.backend.descendant_checks().len() <= before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the settlement in flight reads the lead's tree");
+}
+
 /// Another settlement holds the stage's verification when the sweep's check reads the
 /// finished task, and then fails on a lookup Aether garbled. The check stays owed beside
 /// it, so the sweep settles the stage with no new event.
@@ -3562,20 +3575,16 @@ async fn a_due_check_beside_a_settlement_in_flight_stays_owed_until_the_stage_se
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
     let built = reviewed(&h, "Verified").await;
+    // Counted now: the settlement is held counting the review, and a sweep's own count,
+    // due once a minute, would wait for it.
+    h.dispatch().await;
     let task = lead.aether_task.clone().expect("a running stage's task");
     h.backend.settle_task(&task, built.clone());
     let gate = h.backend.hold_descendants_after(0);
     let checks_before = h.backend.descendant_checks().len();
     let (ctx, agent) = (h.ctx.clone(), lead_agent(&lead));
     let settling = tokio::spawn(async move { executor::stage_settled(&ctx, &agent, built).await });
-    let held = async {
-        while h.backend.descendant_checks().len() <= checks_before {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), held)
-        .await
-        .expect("the settlement in flight reads the lead's tree");
+    tree_read_past(&h, checks_before).await;
     let now = std::time::Instant::now();
     (h.ctx.runs.lock().await)
         .park_checks

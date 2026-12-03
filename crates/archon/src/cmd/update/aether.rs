@@ -150,8 +150,16 @@ pub async fn installed() -> anyhow::Result<Option<Served>> {
     let Some(aether) = find_program(Path::new(AETHER_PROGRAM)) else {
         return Ok(None);
     };
-    let version = version_line(&aether, PROBE_TIMEOUT).await?;
-    let schema = tools::run(&aether, &[OsStr::new("schema")], PROBE_TIMEOUT).await?;
+    let aether =
+        std::path::absolute(&aether).with_context(|| format!("resolving {}", aether.display()))?;
+    served_by(&aether).await.map(Some)
+}
+
+/// The version line and protocol range of the `aether` binary at `aether`.
+pub(super) async fn served_by(aether: &Path) -> anyhow::Result<Served> {
+    assert!(aether.is_absolute(), "{} is located", aether.display());
+    let version = version_line(aether, PROBE_TIMEOUT).await?;
+    let schema = tools::run(aether, &[OsStr::new("schema")], PROBE_TIMEOUT).await?;
     let schema: Schema = serde_json::from_slice(&schema.stdout)
         .with_context(|| format!("reading `{} schema`", aether.display()))?;
     anyhow::ensure!(
@@ -159,11 +167,11 @@ pub async fn installed() -> anyhow::Result<Option<Served>> {
         "`{} schema` names an empty protocol range",
         aether.display()
     );
-    Ok(Some(Served {
+    Ok(Served {
         version,
         min: schema.min_protocol_version,
         max: schema.protocol_version,
-    }))
+    })
 }
 
 /// Whether `served` and `needed` share a protocol, and one line saying so

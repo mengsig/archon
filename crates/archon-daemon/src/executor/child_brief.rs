@@ -281,17 +281,18 @@ async fn deliver(
             .kv_get(&preamble_key(&run.id, lead))?
             .is_some_and(|carried| carried == item.brief);
         // A reviewer is told the blocking rule its lead's review is read by.
-        let order = ReviewerOrder::issued(review::reviews_before_probes(&store, stage)?);
+        let order = review::reviewer_order(&store, stage)?;
         (item, run.workspace, preamble, order)
     };
     if item.brief.trim().is_empty() {
         return Ok(());
     }
-    let Some(role) = child_role(ctx, child).await? else {
+    let Some((role, instructions)) = child_role(ctx, child).await? else {
         tracing::info!(%child, "child ended before its request could be sent");
         return Ok(());
     };
     let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
+    let order = order.for_instructions(&instructions);
     let told = (preamble, reviewer.then_some(order));
     let Some(note) = note_for(ctx, stage, (&item, &workspace), told).await? else {
         return Ok(());
@@ -448,11 +449,11 @@ async fn warn_lead(
     Ok(())
 }
 
-/// `child`'s role, or `None` once Aether no longer knows it.
+/// `child`'s role and instructions, or `None` once Aether no longer knows it.
 async fn child_role(
     ctx: &DaemonContext,
     child: &AetherAgentId,
-) -> Result<Option<String>, ArchonError> {
+) -> Result<Option<(String, String)>, ArchonError> {
     let client = ctx.aether.client()?;
     let agent = match client
         .request(Command::GetAgent { id: child.clone() }, "agent")
@@ -467,7 +468,11 @@ async fn child_role(
         .get("role")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    Ok(Some(role.to_owned()))
+    let instructions = agent
+        .pointer("/config/instructions")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok(Some((role.to_owned(), instructions.to_owned())))
 }
 
 #[cfg(test)]

@@ -1,7 +1,10 @@
 //! The review a pipeline declares one of its stages holds (ARCHITECTURE §8.2): what its
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
+mod delta;
 mod resolved;
+
+pub use delta::DeltaHistory;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -205,6 +208,8 @@ pub struct PriorRounds {
     /// The probe recorded for each of `blockers` that has one: a re-listing that gives
     /// none of its own keeps it, so the lead's next handoff can still rerun it.
     pub probes: BTreeMap<String, Value>,
+    /// Reviewed commits before this read, only under a contract with a separate fix order.
+    pub delta: Option<DeltaHistory>,
 }
 
 impl PriorRounds {
@@ -258,6 +263,9 @@ impl Verdict {
     ) -> Result<Self, String> {
         if let Some(reason) = unable_to_run(summary, structured) {
             return Err(format!("{UNABLE_REFUSAL}: {reason}"));
+        }
+        if let Some(read) = delta::read(summary, structured, rounds, open) {
+            return read;
         }
         let Classified {
             later,
@@ -339,6 +347,9 @@ impl Verdict {
         (structured, json): (Option<&Value>, Option<Value>),
         (re_review, rounds): (bool, &PriorRounds),
     ) -> (bool, Option<Value>, Option<Value>) {
+        if rounds.delta.is_some() {
+            return (false, structured.cloned(), json);
+        }
         let (mut demoted, mut demoted_json) = (structured.cloned(), json.clone());
         for data in [demoted.as_mut(), demoted_json.as_mut()] {
             data.into_iter().for_each(demote_new_test_gaps);
@@ -495,7 +506,7 @@ impl Verdict {
         }
         // JSON that states no verdict (a test report) is evidence; the lines decide.
         if let Some(data) = json.clone().filter(|data| data.get("verdict").is_some()) {
-            let read = Self::read_json(data, summary, structured)?;
+            let read = Self::read(Some(&Self::json_fields(data, summary, structured)))?;
             read.claims_agree(summary, structured)?;
             return match Said::from_summary(summary) {
                 None => Ok(read),
@@ -520,11 +531,7 @@ impl Verdict {
     /// A verdict given as JSON in the summary. A commit or findings list it
     /// leaves out or null comes from a `structured` that gave no verdict, then
     /// a commit from the summary's `head:`/`base:` lines, as a `VERDICT:` line's would.
-    fn read_json(
-        mut given: Value,
-        summary: &str,
-        structured: Option<&Value>,
-    ) -> Result<Self, String> {
+    fn json_fields(mut given: Value, summary: &str, structured: Option<&Value>) -> Value {
         let fields = given.as_object_mut().expect("a JSON verdict is an object");
         let extra = structured.and_then(Value::as_object);
         assert!(
@@ -544,7 +551,7 @@ impl Verdict {
                 fields.insert(key.to_owned(), value);
             }
         }
-        Self::read(Some(&given))
+        given
     }
 
     /// A verdict given as a `VERDICT:` line: the commit it read comes from
@@ -770,6 +777,9 @@ impl Classified {
 /// `before` as the gate reads it: a blocker lacking a probe and a later round's new test
 /// gap are follow-ups.
 pub fn pass_with_open_blockers(summary: &str, structured: &Value, before: Before<'_>) -> bool {
+    if delta::read(summary, Some(structured), before.1, &BTreeSet::new()).is_some() {
+        return false;
+    }
     let read = Classified::of(summary, Some(structured), before).structured;
     let read = read.as_ref().expect("a given result stays given");
     Said::as_worded(read) == Some(Said::Pass)

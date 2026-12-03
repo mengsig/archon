@@ -826,6 +826,8 @@ async fn check_kept_reviewers(ctx: &DaemonContext, current: &QueueItem) -> Resul
 /// An update as stored, with what is owed after the run table is let go.
 pub(super) struct Stored {
     item: QueueItem,
+    /// Its model plan before the update, read in the lock that stored it.
+    before: ModelPlan,
     follow: Option<executor::FollowUp>,
     revision: Option<revise::Revision>,
     amendment: Option<String>,
@@ -848,10 +850,11 @@ async fn store_prepared(
         replaces_plan: prepared.replaces_plan,
         by: steered_by(prepared.by),
     };
-    let (item, follow) = store_update(ctx, table, id, update).await?;
+    let (item, before, follow) = store_update(ctx, table, id, update).await?;
     assert_eq!(&item.id, id, "the item updated");
     Ok(Stored {
         item,
+        before,
         follow,
         revision: prepared.revision,
         amendment,
@@ -874,7 +877,14 @@ pub(super) async fn finish_update(ctx: &DaemonContext, id: &QueueItemId, stored:
         executor::steer::follow_resized(ctx, id, follow).await;
     }
     ctx.dispatch.notify_one();
-    item_reply(ctx, stored.item, stored.set_budget).await
+    let running = matches!(stored.item.state, QueueState::Running { .. });
+    let adoption = match running {
+        // A running attempt keeps what an update changed; its next attempt takes it.
+        true => executor::steer::adoptions(&stored.before, stored.item.model_plan.plan(), &[]),
+        false => Vec::new(),
+    };
+    let reply = item_reply(ctx, stored.item, stored.set_budget).await;
+    super::steer::with_adoption(reply, adoption)
 }
 
 /// A checked update of an item, ready to store.
@@ -899,24 +909,31 @@ async fn store_update(
     table: &mut executor::RunTable,
     id: &QueueItemId,
     update: Update<'_>,
-) -> Result<(QueueItem, Option<executor::FollowUp>), ArchonError> {
-    let before = ctx.store.lock().await.item(id)?.model_plan;
-    let sized = before.sizing().is_some();
+) -> Result<(QueueItem, ModelPlan, Option<executor::FollowUp>), ArchonError> {
+    let sized = ctx
+        .store
+        .lock()
+        .await
+        .item(id)?
+        .model_plan
+        .sizing()
+        .is_some();
     let live = match update.resizing.filter(|_| sized) {
         Some(_) => executor::steer::resizable_run(ctx, table, id).await?,
         None => None,
     };
     let by = update.by;
-    let (item, resized) = {
+    let (item, before, resized) = {
         let mut store = ctx.store.lock().await;
+        let before = store.item(id)?.model_plan.plan().clone();
         let (item, resized) = write_update(ctx, (&mut store, table), id, update)?;
         assert!(!resized || sized, "only a sized plan is sized again");
         let live = live.as_ref().filter(|_| resized);
         if let Some(run) = live {
-            let plans = (before.plan(), item.model_plan.plan());
+            let plans = (&before, item.model_plan.plan());
             executor::steer::record_resized(&mut store, run, by, plans)?;
         }
-        (item, resized)
+        (item, before, resized)
     };
     let running = |run: &archon_core::run::PipelineRun| {
         item.state
@@ -925,10 +942,10 @@ async fn store_update(
             }
     };
     let Some(run) = live.filter(|run| resized && running(run)) else {
-        return Ok((item, None));
+        return Ok((item, before, None));
     };
     let follow = executor::steer::rebuild_resized(ctx, table, run, by).await?;
-    Ok((item, Some(follow)))
+    Ok((item, before, Some(follow)))
 }
 
 /// Patch item `id` as `update` says and store it, with the caller's locks.

@@ -53,6 +53,8 @@ pub(super) struct Change {
     pub adoption: Vec<PlanAdoption>,
     /// The live retunes a `Now` adoption rests on, confirmed after delivery.
     pub retuned: Vec<Retuned>,
+    /// The item's model plan as the steer found it, under the run table.
+    pub original: ModelPlan,
     /// The driver reads something the steer changed.
     pub rebuild: bool,
 }
@@ -70,6 +72,7 @@ impl Change {
             what: Vec::new(),
             adoption: Vec::new(),
             retuned: Vec::new(),
+            original: ModelPlan::default(),
             rebuild: false,
         }
     }
@@ -159,6 +162,7 @@ fn adopt(change: &mut Change, original: &ModelPlan, at: &At<'_>) {
     change.adoption = adoptions(original, after, &change.retuned);
     let texts: Vec<String> = change.adoption.iter().map(PlanAdoption::text).collect();
     change.what.extend(texts);
+    change.original = original.clone();
     debug_assert!(change.adoption.len() <= change.what.len());
 }
 

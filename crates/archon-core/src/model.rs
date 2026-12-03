@@ -406,6 +406,19 @@ pub struct ModelPlan(pub std::collections::BTreeMap<String, Vec<ModelChoice>>);
 /// reviewers a stage delegates; stage ids hold no `.`.
 pub const REVIEWERS_KEY_SUFFIX: &str = ".review";
 
+/// `error` naming reviewer `slot` of `key` when `key` is a reviewer plan, so
+/// a tier no model serves says which reviewer asked for it.
+pub fn in_reviewer_slot(
+    key: &str,
+    slot: usize,
+    error: crate::error::ArchonError,
+) -> crate::error::ArchonError {
+    if !key.ends_with(REVIEWERS_KEY_SUFFIX) {
+        return error;
+    }
+    error.with_detail(&format!("in model_plan {key:?}, reviewer {}", slot + 1))
+}
+
 /// The key naming the reviewers `stage` delegates.
 pub fn reviewers_key(stage: &str) -> String {
     format!("{stage}{REVIEWERS_KEY_SUFFIX}")

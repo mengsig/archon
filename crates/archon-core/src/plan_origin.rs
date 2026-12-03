@@ -1003,12 +1003,14 @@ impl PlanWriter {
         for (key, choices) in self.plan.0.iter_mut() {
             let slots = self.entries.get_mut(key).expect("an origin per entry");
             assert_eq!(slots.len(), choices.len(), "origins fit the plan");
-            for (choice, origin) in choices.iter_mut().zip(slots.iter_mut()) {
+            for (slot, (choice, origin)) in choices.iter_mut().zip(slots.iter_mut()).enumerate() {
                 let Some(asked) = &choice.tier else { continue };
                 if !origin.may_move(when) {
                     continue;
                 }
-                let Some((model, tier)) = resolve(key, asked)? else {
+                let resolved = resolve(key, asked)
+                    .map_err(|error| crate::model::in_reviewer_slot(key, slot, error));
+                let Some((model, tier)) = resolved? else {
                     continue;
                 };
                 debug_assert_eq!(tier.requested, asked.requested, "the tier asked for");

@@ -445,3 +445,56 @@ async fn a_reviewer_tier_no_provider_serves_is_refused_naming_its_slot() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn dispatch_names_the_reviewer_slot_of_a_tier_no_allowed_model_serves() {
+    let h = harness(Config::default()).await;
+    h.cli(pause()).await.expect("pause");
+    let provider = FAST.split('/').next().expect("a provider");
+    let plan = draft(json!({
+        "implement": [{"model": BALANCED, "effort": "medium"}],
+        "implement.review": [
+            {"model": BALANCED, "effort": "low"},
+            {"tier": "fast", "provider": provider, "effort": "low"},
+        ],
+    }));
+    let item = enqueue(&h, plan, "review=strict").await.expect("enqueued");
+    assert_eq!(
+        item.model_plan.0["implement.review"][1].model.to_string(),
+        FAST,
+        "the tier resolves to the fast model at enqueue"
+    );
+    h.repo_config(&format!("[models]\ndeny = [\"{FAST}\"]\n"));
+    h.cli(Request::Resume(PauseTarget::Global { hard: false }))
+        .await
+        .expect("resume");
+    h.dispatch().await;
+
+    let state = h.state(&item.id).await;
+    let QueueState::Failed { error, .. } = &state else {
+        panic!("the item fails at dispatch: {state:?}");
+    };
+    assert!(
+        error.contains("in model_plan \"implement.review\", reviewer 2"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_running_update_with_a_stageless_reviewer_key_is_refused() {
+    let h = harness(Config::default()).await;
+    let item = enqueue(&h, reviewed_plan(BALANCED, "low"), "review=standard")
+        .await
+        .expect("enqueued");
+    h.dispatch().await;
+    let plan = draft(json!({
+        "implement": [{"model": BALANCED, "effort": "medium"}],
+        ".review": [{"model": BALANCED, "effort": "low"}],
+    }));
+    let patch = ItemPatch {
+        model_plan: Some(plan),
+        ..ItemPatch::default()
+    };
+    let error = update(&h, &item, patch).await.unwrap_err();
+    assert!(error.contains("\".review\""), "{error}");
+}

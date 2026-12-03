@@ -10,7 +10,7 @@ use archon_core::config::Config;
 use archon_core::error::ArchonError;
 use archon_core::id::{QueueItemId, RepoId};
 use archon_core::model::{
-    Effort, ModelChoice, ModelPlan, ModelPlanDraft, ModelReasons, ModelRef, REVIEWERS_KEY_SUFFIX,
+    Effort, ModelChoice, ModelPlan, ModelPlanDraft, ModelReasons, ModelRef, in_reviewer_slot,
 };
 use archon_core::model_tier::{ModelCatalog, TierChoice};
 use archon_core::plan_origin::{PlanSource, PlanWriter};
@@ -752,15 +752,6 @@ pub(crate) fn resolve_tiers(
     }
     assert_eq!(plan.0.len(), stages, "every drafted key is resolved");
     Ok(plan)
-}
-
-/// `error` resolving plan key `key`, naming the reviewer plan key and slot
-/// when `key` is one, so the refusal says which reviewer it was.
-fn in_reviewer_slot(key: &str, slot: usize, error: ArchonError) -> ArchonError {
-    if !key.ends_with(REVIEWERS_KEY_SUFFIX) {
-        return error;
-    }
-    error.with_detail(&format!("in model_plan {key:?}, reviewer {}", slot + 1))
 }
 
 /// Each key of `plan` whose top effort is above its stage default has a

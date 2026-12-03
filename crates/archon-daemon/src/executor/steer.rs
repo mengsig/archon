@@ -78,12 +78,15 @@ pub(crate) struct Steered {
     pub adoption: Vec<PlanAdoption>,
     /// The live retunes a `Now` adoption rests on, until delivery confirms them.
     pub retuned: Vec<plan::Retuned>,
+    /// The model plan the steer found, read under the run table it changed it under.
+    pub original: ModelPlan,
 }
 
 impl Steered {
     /// An item steered with no live run: nothing is adopted now.
     pub(crate) fn waiting(item: QueueItem) -> Self {
         Self {
+            original: item.model_plan.plan().clone(),
             item,
             adoption: Vec::new(),
             retuned: Vec::new(),
@@ -195,6 +198,7 @@ pub(crate) async fn steer_stored(
     let change = plan::plan(ctx, asked, &run, &stages, per_item_cap, delivering).await?;
     let adoption = change.adoption.clone();
     let retuned = change.retuned.clone();
+    let original = change.original.clone();
     let follow = apply(ctx, table, run, change, asked.by).await?;
     let item = ctx.store.lock().await.item(id)?;
     assert_eq!(&item.id, id, "the store returns the item asked for");
@@ -202,6 +206,7 @@ pub(crate) async fn steer_stored(
         item,
         adoption,
         retuned,
+        original,
     };
     Ok(Some((follow, steered)))
 }

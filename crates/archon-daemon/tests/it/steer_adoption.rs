@@ -318,3 +318,111 @@ async fn an_update_after_a_steer_is_measured_from_the_plan_it_found() {
         "measured from the plan before this update"
     );
 }
+
+/// [`implementing`] with a $10 budget whose cap Aether enforces.
+async fn implementing_capped(h: &Harness) -> QueueItem {
+    let plan = draft(json!({
+        "implement": [{"model": BALANCED, "effort": "medium"}],
+        "implement.review": [{"model": BALANCED, "effort": "low"}],
+    }));
+    let item = enqueue(h, plan, "review=standard").await.expect("enqueued");
+    let patch = ItemPatch {
+        budget_usd: Some(10.0),
+        ..ItemPatch::default()
+    };
+    let request = Request::UpdateItem {
+        item: item.id.clone(),
+        patch,
+    };
+    h.cli(request).await.expect("a budget");
+    h.dispatch().await;
+    let stage = h.running().await.pop().expect("implement runs");
+    let key = format!("spawn_request:{}", stage.id);
+    let mut spawn: serde_json::Value =
+        serde_json::from_str(&h.kv(&key).await.expect("stored")).unwrap();
+    assert_eq!(spawn["request"]["cost_budget_usd"], 10.0);
+    spawn["request"]["aether_cost_budget"] = true.into();
+    let raw = spawn.to_string();
+    h.ctx.store.lock().await.kv_set(&key, &raw).unwrap();
+    item
+}
+
+#[tokio::test]
+async fn a_refused_retune_whose_budget_waits_still_applies_from_the_next_attempt() {
+    let h = harness(Config::default()).await;
+    let item = implementing_capped(&h).await;
+    h.backend.fail_next_update(ArchonError::Invalid(
+        "aether: model not allowed here".into(),
+    ));
+    h.backend
+        .fail_next_update(ArchonError::Unavailable("aether: link down".into()));
+    let asked = Steer {
+        budget_usd: Some(20.0),
+        ..lower_effort()
+    };
+    let (_, adoption) = steer(&h, &item, asked).await;
+    assert_eq!(
+        adoption,
+        [adopted("implement", Adoption::NextAttempt)],
+        "the owed budget does not keep the refused model"
+    );
+    let request = Request::SteerItem {
+        item: item.id.clone(),
+        steer: Steer {
+            note: Some("Keep going.".into()),
+            ..Steer::default()
+        },
+    };
+    h.cli(request).await.expect("a later note is delivered");
+    let models = h.backend.updates();
+    assert!(
+        models.iter().all(|(_, update)| update.choice.is_none()),
+        "the refused model is never asked for again: {models:?}"
+    );
+    assert!(
+        models
+            .iter()
+            .any(|(_, update)| update.cost_budget_usd.is_some()),
+        "the budget is retried and arrives: {models:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_update_does_not_claim_a_plan_change_made_while_it_waited() {
+    let h = harness(Config::default()).await;
+    let item = implementing(&h).await;
+    let patch = ItemPatch {
+        priority: Some(archon_core::queue::Priority::High),
+        ..ItemPatch::default()
+    };
+    let request = Request::UpdateItem {
+        item: item.id.clone(),
+        patch,
+    };
+    let table = h.ctx.runs.lock().await;
+    // As a catalog repair would, under the run table the update waits for.
+    let repair = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut stored = h.item(&item.id).await;
+        let reviewers = vec![common::choice(FAST, Effort::Low)];
+        let plan = stored.model_plan.legacy_mut();
+        plan.0.insert("implement.review".into(), reviewers);
+        h.ctx
+            .store
+            .lock()
+            .await
+            .update_item(&stored)
+            .expect("stored");
+        drop(table);
+    };
+    let (reply, ()) = tokio::join!(h.cli(request), repair);
+    let (updated, adoption) = steered(reply.expect("updated"));
+    assert_eq!(
+        updated.model_plan.0["implement.review"][0]
+            .model
+            .to_string(),
+        FAST,
+        "the repair is kept"
+    );
+    assert!(adoption.is_empty(), "not the update's change: {adoption:?}");
+}

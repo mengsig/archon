@@ -373,9 +373,8 @@ mod tests {
         }
     }
 
-    const BRIEF: &str = "Implement `retry_budget.py` according to `SPEC.md`. Preserve the \
-                         documented API, handle every specified error and boundary case, and \
-                         add focused tests.";
+    const BRIEF: &str = "Update `inventory.py` so the stock report includes empty shelves. \
+                         Cover the change in `test_inventory.py`.";
 
     #[test]
     fn behavior_alias_deserializes_and_serializes_canonically() {
@@ -386,8 +385,8 @@ mod tests {
 
     #[test]
     fn prose_requirements_or_paths_without_an_attached_image_are_no_inbox_ledger() {
-        let invented = inbox(BRIEF, &["Validate all arguments before any early return"]);
-        let excerpt = inbox(BRIEF, &["add focused tests"]);
+        let invented = inbox(BRIEF, &["Sort shelf labels alphabetically"]);
+        let excerpt = inbox(BRIEF, &["the stock report includes empty shelves"]);
         let listed = inbox(
             "Requirements:\n- The header stays blue",
             &["The header stays blue"],

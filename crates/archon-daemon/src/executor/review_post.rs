@@ -490,8 +490,7 @@ fn verified_review(stage: &StageRun) -> bool {
 }
 
 /// The newest review `stages`, one run's, verified, and whether the run went
-/// back on it: a later attempt of its stage ended with no verified pass, so
-/// the earlier attempt's pass settles nothing any more.
+/// back on it: a later attempt of its stage exists, so that pass settles nothing.
 fn newest_review(stages: &[StageRun]) -> Option<(&StageRun, bool)> {
     let verified = stages.iter().filter(|stage| verified_review(stage));
     let newest = verified.max_by_key(|stage| stage.attempt)?;
@@ -1170,6 +1169,8 @@ mod tests {
         let mut stage = crate::executor::failure_class::tests::stage(state, effort);
         (stage.run, stage.attempt) = (run.id.clone(), attempt);
         (stage.stage_id, stage.only_reviews) = ("review".to_owned(), Some(true));
+        // The store takes a settled stage only with the time it finished.
+        stage.finished_at = Some(archon_core::now());
         if !passed {
             return stage;
         }

@@ -101,13 +101,15 @@ fn design_resume_message(stage: &StageSpec, attempt: u32, feedback: &str) -> Str
 pub(crate) const RECORD_REPAIR_OPENING: &str = "Archon record repair:";
 
 /// The feedback of `stage` re-entered once after attempt `attempt` completed
-/// with a broken delivery record, which `report` quotes.
+/// with a broken delivery record, which `report` quotes; `unfinished` when
+/// that record said its work is not done.
 pub(crate) fn record_repair(
     stage: &StageSpec,
     attempt: u32,
     owed: Owed,
     report: &str,
     handoff: Option<&serde_json::Value>,
+    unfinished: bool,
 ) -> String {
     assert!(attempt >= 1, "attempts are 1-based");
     assert!(owed != Owed::default(), "only an owed record is repaired");
@@ -125,6 +127,30 @@ pub(crate) fn record_repair(
             id = stage.id,
         );
     }
+    let opening = match unfinished {
+        true => {
+            "handed in a result that says its work is unfinished (`\"unfinished\": true`), \
+             which never ships, so Archon gives it this one repair turn. The committed work on \
+             the branch stands: redo nothing that is done, finish what is left and verify it."
+        }
+        false => {
+            "finished its work, but the record it handed in is broken, so Archon gives it \
+             this one repair turn. The committed work on the branch stands: redo nothing that \
+             is done and change no code unless a reviewer finds a defect."
+        }
+    };
+    let (record, review) = repair_duties(owed);
+    format!(
+        "{RECORD_REPAIR_OPENING} attempt {attempt} of stage `{id}` {opening} End with the \
+         result your contract asks for, its `structured` object included.{record}{review} A \
+         second broken record fails the run.\n\n{report}",
+        id = stage.id,
+    )
+}
+
+/// What a repair turn's record must hold beyond its `structured` object: the
+/// ship record's hashes, and the review on record, as `owed` asks.
+fn repair_duties(owed: Owed) -> (&'static str, &'static str) {
     let record = match owed.ship_record {
         true => {
             " Read `git rev-parse HEAD` and `git rev-parse HEAD^{tree}` after your last \
@@ -146,15 +172,7 @@ pub(crate) fn record_repair(
         }
         false => "",
     };
-    format!(
-        "{RECORD_REPAIR_OPENING} attempt {attempt} of stage `{id}` finished its work, but \
-         the record it handed in is broken, so Archon gives it this one repair turn. The \
-         committed work on the branch stands: redo nothing that is done and change no code \
-         unless a reviewer finds a defect. End with the result your contract asks for, its \
-         `structured` object included.{record}{review} A second broken record fails the \
-         run.\n\n{report}",
-        id = stage.id,
-    )
+    (record, review)
 }
 
 /// The `{{feedback}}` a stage re-entered from an operator gate receives.

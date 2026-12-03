@@ -167,6 +167,7 @@ impl<'a> Trigger<'a> {
 /// Record the children `lead` holds as `stage` resumes it: they are earlier
 /// attempts', and every later one is this attempt's. Recorded once, before
 /// the lead is told to go on, so a repeated hand-over keeps the first list.
+/// A warm resume of the same attempt goes on with that attempt's tally instead.
 pub(in crate::executor) async fn attempt_resumed(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -178,6 +179,11 @@ pub(in crate::executor) async fn attempt_resumed(
         return Ok(());
     }
     assert!(tally.fails.is_empty(), "an attempt counts after it resumes");
+    let same_attempt = same_attempt_tally(&*ctx.store.lock().await, stage, lead)?;
+    if let Some(going_on) = same_attempt {
+        tracing::info!(stage = %stage.id, %lead, read = going_on.read.len(), "a warm resume keeps its attempt's reviews");
+        return save(ctx, &stage.id, &going_on).await;
+    }
     let beneath = ctx.backend.descendants(lead).await?;
     let earlier: Vec<String> = beneath
         .iter()
@@ -186,6 +192,43 @@ pub(in crate::executor) async fn attempt_resumed(
         .collect();
     tally.earlier = Some(earlier);
     save(ctx, &stage.id, &tally).await
+}
+
+/// The tally a warm resume of `stage`'s attempt goes on with: that of the attempt's last
+/// run on `lead`, whose children stay this attempt's. `None` when the attempt starts here.
+fn same_attempt_tally(
+    store: &archon_queue::Store,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+) -> Result<Option<Tally>, ArchonError> {
+    assert!(!stage.state.is_terminal(), "a resume starts a live run");
+    let runs = store.stage_runs(&stage.run)?;
+    let slot = |s: &&StageRun| {
+        s.stage_id == stage.stage_id && s.attempt == stage.attempt && s.fan_index == stage.fan_index
+    };
+    let led = |s: &&StageRun| s.id != stage.id && s.aether_agent.as_ref() == Some(lead);
+    let before = runs
+        .iter()
+        .filter(slot)
+        .filter(led)
+        .filter(|s| s.state.is_terminal())
+        .max_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+    // Only an early end's warm resume goes on with its run; a lead woken after
+    // another end starts its own tally, held to what it delegates from here.
+    let Some(before) = before.filter(|before| before.ended_early()) else {
+        return Ok(None);
+    };
+    assert!(
+        before.started_at <= stage.started_at,
+        "the attempt ran before its resume"
+    );
+    // A lead no other attempt of the stage ran holds only this attempt's children.
+    let fresh = !runs.iter().any(|s| {
+        s.stage_id == stage.stage_id
+            && s.attempt != stage.attempt
+            && s.aether_agent.as_ref() == Some(lead)
+    });
+    Ok(load_from(store, &before.id)?.going_on(fresh))
 }
 
 /// The settled children a stage attempt read, and whether its tally kept each fail's head.
@@ -1467,6 +1510,34 @@ impl Tally {
         });
     }
 
+    /// This attempt's tally as a warm resume of it goes on: what it read stays read and
+    /// its fails stand, while its waits start over. `None` when it never knew its earlier children.
+    fn going_on(self, fresh: bool) -> Option<Tally> {
+        // Children a wake in place set aside stay set aside; a fresh lead holds no other.
+        let earlier = match self.earlier {
+            Some(earlier) => earlier,
+            None if fresh => Vec::new(),
+            None => return None,
+        };
+        assert!(
+            self.fails.iter().all(|f| !earlier.contains(&f.agent)),
+            "an earlier attempt's child adds no round to this one"
+        );
+        Some(Tally {
+            fails: self.fails,
+            read: self.read,
+            earlier: Some(earlier),
+            other_fails: self.other_fails,
+            every_fail_kept: self.every_fail_kept,
+            reread: self.reread,
+            reports: self.reports,
+            prior_findings: self.prior_findings,
+            findings_notes: self.findings_notes,
+            untold: self.untold,
+            ..Tally::default()
+        })
+    }
+
     /// Whether child `agent` belongs to this attempt. A lead resumed before
     /// its children were recorded counts only the reviewers events name.
     fn attempt_holds(
@@ -1705,6 +1776,35 @@ mod tests {
             findings: findings.iter().map(|t| (*t).to_owned()).collect(),
         }
     }
+    /// A run woken in place set an infra-failed run's reviewer aside; when it then ends
+    /// early, its warm resume keeps that reviewer set aside, so it is never read twice.
+    #[test]
+    fn a_warm_resume_keeps_the_children_a_wake_in_place_set_aside() {
+        let woken = Tally {
+            fails: vec![fail("aaaaaaa1", &["a"])],
+            read: vec!["agt_aaaaaaa1_1".into()],
+            earlier: Some(vec!["agt_old".into()]),
+            ..Tally::default()
+        };
+        let going_on = woken.going_on(true).expect("a woken run knew its children");
+        assert_eq!(going_on.earlier, Some(vec!["agt_old".to_owned()]));
+        assert_eq!(going_on.fails.len(), 1, "its fail stands");
+        assert_eq!(going_on.read, vec!["agt_aaaaaaa1_1".to_owned()]);
+
+        let spawned = Tally::default()
+            .going_on(true)
+            .expect("a fresh lead's tally");
+        assert_eq!(
+            spawned.earlier,
+            Some(Vec::new()),
+            "a fresh lead holds no other"
+        );
+        assert!(
+            Tally::default().going_on(false).is_none(),
+            "an unknown past stays unknown"
+        );
+    }
+
     #[test]
     fn parallel_reviewers_of_one_head_are_one_round() {
         let fails = [

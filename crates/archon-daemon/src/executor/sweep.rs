@@ -23,6 +23,8 @@ use crate::context::DaemonContext;
 const DEADLINE_GRACE_SECS: i64 = 60;
 /// How often the review of a stage that waits on nothing is counted again.
 const REVIEW_RECOUNT_EVERY: Duration = Duration::from_secs(60);
+/// How long the sweep waits to check again whether a just-bound lead parked.
+const PARK_CHECK_RETRY: Duration = Duration::from_secs(30);
 
 /// One pass over every live stage run (ARCHITECTURE §6.3, §16).
 pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonError> {
@@ -32,9 +34,11 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
         let table = ctx.runs.lock().await;
         let due = ship::stalled(&table, Instant::now());
         let at = Instant::now();
+        let park_checks = table.park_checks.iter().filter(|(_, due)| **due <= at);
         let retry: Vec<StageRunId> = (table.settle_retries.iter())
             .filter(|(_, r)| r.not_before <= at)
             .map(|(id, _)| id.clone())
+            .chain(park_checks.map(|(id, _)| id.clone()))
             .collect();
         (table.in_flight.clone(), team::stalled(&table), due, retry)
     };
@@ -213,11 +217,13 @@ async fn clear_settled_blockers(ctx: &DaemonContext) -> Result<(), ArchonError> 
     table
         .settle_claims
         .retain(|_, claim| claim.strong_count() > 0);
+    table.park_looks.retain(|_, look| look.strong_count() > 0);
     let live: BTreeSet<_> = store
         .live_stage_runs()?
         .into_iter()
         .map(|stage| stage.id)
         .collect();
+    table.park_checks.retain(|id, _| live.contains(id));
     let mut finished: BTreeSet<_> = table
         .settle_retries
         .keys()
@@ -277,17 +283,17 @@ async fn settle_stalled(
     follow: &mut FollowUp,
 ) -> Result<(), ArchonError> {
     let mut first_error = None;
-    let escalations = stall::owed_escalations(&*ctx.store.lock().await, running)?;
+    let owed = stall::owed_stops(&*ctx.store.lock().await, running)?;
     let watched: Vec<StageRun> = running
         .iter()
-        .filter(|s| !escalations.iter().any(|(id, _)| *id == s.id))
+        .filter(|s| !owed.iter().any(|(id, _)| *id == s.id))
         .cloned()
         .collect();
-    for (stage, reason) in escalations {
+    for (stage, reason) in owed {
         match stop_marked(ctx, &stage, &reason).await {
             Ok(more) => follow.merge(more),
             Err(error) => {
-                tracing::error!(stage = %stage, %error, "stopping an escalated stage failed");
+                tracing::error!(stage = %stage, %error, "retrying a marked stop failed");
                 first_error.get_or_insert(error);
             }
         }
@@ -305,21 +311,75 @@ async fn settle_stalled(
 }
 
 /// A spawn whose task already settled (its event may predate the stage
-/// run knowing its agent).
+/// run knowing its agent), or whose lead parked before it was bound.
 pub(super) async fn check_outcome(
     ctx: &DaemonContext,
     stage: &StageRunId,
     task: &AetherTaskId,
 ) -> Result<FollowUp, ArchonError> {
     match ctx.backend.task_outcome(task).await {
-        Ok(Some(outcome)) => settle::settle(ctx, stage, outcome).await,
-        Ok(None) => Ok(FollowUp::default()),
+        Ok(Some(outcome)) => {
+            let settled = settle::settle_or_leave(ctx, stage, outcome).await;
+            // Left to a settlement in flight, or failed on Aether: nothing says the stage ended.
+            let unanswered = match &settled {
+                Ok(left) => left.is_none(),
+                Err(error) => park_check_retries(error),
+            };
+            leave_check_to_settlement(ctx, stage, unanswered).await;
+            settled.map(Option::unwrap_or_default)
+        }
+        Ok(None) => check_parked(ctx, stage, task).await,
         Err(error) => {
             // The event pump's reconciliation covers this task on reconnect.
             tracing::warn!(%stage, %task, %error, "could not check a new stage task");
+            check_parked_later(ctx, stage).await;
             Ok(FollowUp::default())
         }
     }
+}
+
+/// Remind the lead of a task with no result if it parked before its spawn was
+/// bound. A check Aether did not answer is made again after a wait.
+async fn check_parked(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    task: &AetherTaskId,
+) -> Result<FollowUp, ArchonError> {
+    match super::prose_turn::bound(ctx, stage).await {
+        Err(error) if park_check_retries(&error) => {
+            tracing::warn!(%stage, %task, %error, "could not check whether a new lead parked");
+            check_parked_later(ctx, stage).await;
+            Ok(FollowUp::default())
+        }
+        checked => {
+            ctx.runs.lock().await.park_checks.remove(stage);
+            checked
+        }
+    }
+}
+
+/// Whether a failed park check is made again: Aether may answer the next one, while
+/// a failing store or a corrupt mark stops its caller as it does anywhere else.
+fn park_check_retries(error: &ArchonError) -> bool {
+    !error.is_store() && !matches!(error, ArchonError::Corrupt(_))
+}
+
+/// A task with its result is no parked lead: its check goes, as its settlement keeps its
+/// own retry. One left `unanswered` with no retry recorded is read again instead.
+async fn leave_check_to_settlement(ctx: &DaemonContext, stage: &StageRunId, unanswered: bool) {
+    let mut table = ctx.runs.lock().await;
+    if unanswered && !table.settle_retries.contains_key(stage) {
+        let due = Instant::now() + PARK_CHECK_RETRY;
+        table.park_checks.insert(stage.clone(), due);
+        return;
+    }
+    table.park_checks.remove(stage);
+}
+
+/// Have the sweep check `stage`'s task and parked lead again after [`PARK_CHECK_RETRY`].
+async fn check_parked_later(ctx: &DaemonContext, stage: &StageRunId) {
+    let due = Instant::now() + PARK_CHECK_RETRY;
+    ctx.runs.lock().await.park_checks.insert(stage.clone(), due);
 }
 
 /// Stop every live stage agent of a finished run, then retire its run node
@@ -429,7 +489,7 @@ pub(super) async fn stop_review_loop(
 /// Marked first so the cancel's own events cannot settle it as cancelled,
 /// and under the run table, so a settle in flight sees the mark or the
 /// stage is already settled.
-async fn stop_marked(
+pub(super) async fn stop_marked(
     ctx: &DaemonContext,
     id: &StageRunId,
     reason: &str,
@@ -578,5 +638,30 @@ pub(super) async fn cancel_stray(
             Ok(FollowUp::default())
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_park_check_is_made_again_only_when_aether_did_not_answer() {
+        let unanswered = [
+            ArchonError::Aether("no answer".into()),
+            ArchonError::Unavailable("aether away".into()),
+            ArchonError::Protocol("garbled".into()),
+        ];
+        for error in unanswered {
+            assert!(park_check_retries(&error), "asked again: {error}");
+        }
+        let ours = [
+            ArchonError::Store("database is locked".into()),
+            ArchonError::DiskFull("set kv".into()),
+            ArchonError::Corrupt("kv prose_turn:x = \"y\"".into()),
+        ];
+        for error in ours {
+            assert!(!park_check_retries(&error), "the caller's: {error}");
+        }
     }
 }

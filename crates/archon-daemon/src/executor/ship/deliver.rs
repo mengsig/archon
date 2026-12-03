@@ -572,7 +572,7 @@ async fn open_for_delivery(
         draft: opening.draft,
         within: bound.map(|onto| (&onto.pr, commit.as_str())),
     };
-    let pr = match deliver_pr(ctx, claimed, repo, (&commit, bound), request).await? {
+    let (pr, destination) = match deliver_pr(ctx, claimed, repo, (&commit, bound), request).await? {
         Ok(pr) => pr,
         Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
     };
@@ -581,7 +581,8 @@ async fn open_for_delivery(
     let labelling = labelling(claimed, checked, against, false);
     let risk = match opening.rerouted {
         Some(rerouted) => {
-            match label_rerouted(ctx, claimed, repo, (&url, &body), (labelling, rerouted)).await {
+            let rerouted = (labelling, rerouted, destination);
+            match label_rerouted(ctx, claimed, repo, (&url, &body), rerouted).await {
                 Ok(risk) => risk,
                 Err(ArchonError::Invalid(error)) => {
                     return Ok(Carried::Done(ShipOutcome::Failed { error }, None));
@@ -608,13 +609,12 @@ async fn label_rerouted(
     claimed: &Claimed,
     repo: &Repo,
     (url, body): (&str, &str),
-    (mut labelling, rerouted): (risk::Labelling<'_>, &Rerouted<'_>),
+    (mut labelling, rerouted, destination): (risk::Labelling<'_>, &Rerouted<'_>, remote::Prepared),
 ) -> Result<String, ArchonError> {
     let binary = &ctx.config.github.binary;
     let merged = rerouted.onto.pr.url();
     assert_ne!(url, merged, "a pull request of its own");
     let before = risk::level_of(binary, repo, &merged).await?;
-    labelling.outcome.pinned = true;
     labelling.assessment = labelling.assessment.rerouted(&merged, before);
     let decided = labelling.assessment.clone();
     assert!(
@@ -627,7 +627,7 @@ async fn label_rerouted(
         Some(&claimed.run.item),
         url,
         labelling,
-        Some(body),
+        Some((body, destination)),
     )
     .await?;
     let written = labelled.body.as_deref();
@@ -707,7 +707,6 @@ fn labelling<'a>(
                 workspace: &claimed.run.workspace,
                 item: &claimed.run.item,
             }),
-            pinned: false,
         },
     }
 }
@@ -1008,7 +1007,7 @@ async fn deliver_pr(
     repo: &Repo,
     (commit, bound): (&str, Option<&OntoPullRequest>),
     request: remote::Request<'_>,
-) -> Result<Result<super::super::gh::PullRequest, String>, ArchonError> {
+) -> Result<Result<(gh::PullRequest, remote::Prepared), String>, ArchonError> {
     let run = &claimed.run;
     assert_eq!(request.branch, run.branch, "the run branch is delivered");
     assert!(
@@ -1041,15 +1040,17 @@ async fn deliver_pr(
         commit,
         bound,
     };
-    if let Err(refusal) = remote::push(ctx, repo, prepared, push, revoked_at_push(claimed)).await? {
-        return Ok(Err(refusal));
-    }
+    let destination =
+        match remote::push(ctx, repo, prepared, push, revoked_at_push(claimed)).await? {
+            Ok(destination) => destination,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
     let pr = match remote::pull_request_with_times(gh, repo, request).await? {
         Ok(pr) => pr,
         Err(refusal) => return Ok(Err(refusal)),
     };
     match initiative_ship::record(ctx, run, &pr.url).await {
-        Ok(()) => Ok(Ok(pr)),
+        Ok(()) => Ok(Ok((pr, destination))),
         Err(ArchonError::Invalid(why)) => Ok(Err(why)),
         Err(error) => Err(error),
     }

@@ -278,7 +278,6 @@ async fn open_pull_request(
             summary: Some(&summary),
             evidence: &evidence,
             source: None,
-            pinned: false,
         },
     };
     let risk = risk::label(ctx, &watch.repo, None, &url, labelling).await?;

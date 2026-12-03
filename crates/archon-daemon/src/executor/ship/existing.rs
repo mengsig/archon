@@ -359,21 +359,20 @@ async fn held_by(repo: &Path, head: &str, commit: &str) -> Result<bool, ArchonEr
         .map_err(|e| ArchonError::io("the ancestry task", std::io::Error::other(e)))?
 }
 
-/// Why nothing goes to `url`, `origin` read through its config with the
-/// operator's credentials or (`token`) a login's own URL: it is not provably
-/// the repository holding `onto`'s head. `None` when it is.
-pub(super) fn bound_to(
+/// The resolved URL, if it provably holds `onto`'s head, or a refusal.
+pub(super) fn bound_destination(
     shadow: &Shadow,
     url: &str,
     onto: &OntoPullRequest,
     token: bool,
-) -> Result<Option<String>, ArchonError> {
+) -> Result<Result<String, String>, ArchonError> {
     assert!(!url.is_empty(), "a checked origin URL");
     assert!(!onto.is_fork(), "Archon pushes to no fork");
-    if token {
-        return Ok(elsewhere(url, onto));
-    }
-    Ok(elsewhere(&stack::pinned_url(shadow, url)?, onto))
+    let resolved = match token {
+        true => url.to_owned(),
+        false => stack::pinned_url(shadow, url)?,
+    };
+    Ok(elsewhere(&resolved, onto).map_or(Ok(resolved), Err))
 }
 
 /// The one host [`github_slug`] reads an `origin` of.

@@ -49,9 +49,6 @@ pub(crate) struct Outcome<'a> {
     pub evidence: &'a shown::Evidence,
     /// Where its screenshot files are read from, if anywhere.
     pub source: Option<Source<'a>>,
-    /// Push the screenshots only where git sends `origin` before any
-    /// `pushInsteadOf`, as a rerouted delivery's checked push goes.
-    pub pinned: bool,
 }
 
 /// What `gh pr view` shows of a pull request's labels and body.
@@ -96,11 +93,12 @@ pub(super) async fn labelled(
     item: Option<&QueueItemId>,
     url: &str,
     labelling: Labelling<'_>,
-    rerouted_body: Option<&str>,
+    rerouted: Option<(&str, super::remote::Prepared)>,
 ) -> Result<Labelled, ArchonError> {
     assert!(url.starts_with("https://"), "a pull request GitHub listed");
     assert!(!labelling.against.is_empty(), "the diff's base is named");
     let binary = &ctx.config.github.binary;
+    let (rerouted_body, evidence_destination) = rerouted.unzip();
     // A rerouted record already includes acceptance checked for this delivery.
     let refresh = item.filter(|_| rerouted_body.is_none());
     let shown = shown_to_accept(ctx, repo, refresh, url).await?;
@@ -131,7 +129,7 @@ pub(super) async fn labelled(
                 label: &label_note,
                 rerouted_body,
             };
-            write_sections(ctx, repo, url, &shown.body, sections).await?
+            write_sections(ctx, repo, url, &shown.body, sections, evidence_destination).await?
         }
         Err(why) => (
             Err(format!("the pull request could not be read: {why}")),
@@ -192,13 +190,14 @@ async fn write_sections(
     url: &str,
     body: &str,
     sections: Sections<'_>,
+    evidence_destination: Option<super::remote::Prepared>,
 ) -> Result<(Result<String, String>, usize, Option<String>), ArchonError> {
     let outcome = sections.labelling.outcome;
     assert!(!outcome.by.is_empty(), "someone wrote the change");
     let hosted = evidence::host(
         ctx,
         repo,
-        (outcome.source, outcome.pinned),
+        (outcome.source, evidence_destination),
         url,
         outcome.evidence,
     )

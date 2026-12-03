@@ -106,12 +106,19 @@ fn commit_followup(tree: &Path) -> String {
 }
 
 async fn ship_committed(h: &Harness, item: &QueueItem) {
+    ship_committed_with(h, item, None).await;
+}
+
+async fn ship_committed_with(h: &Harness, item: &QueueItem, evidence: Option<Value>) {
     let run = h.run(&item.id).await;
     let stage = h.running().await.remove(0);
     assert_eq!(stage.run, run.id, "the item's stage runs");
     let mut structured = record(&run.workspace);
     structured["risk"] = json!({"level": "low", "why": "One new file."});
     structured["pr"]["summary"] = json!("made the follow-up. before: none, now: one file.");
+    if let Some(evidence) = evidence {
+        structured["evidence"] = evidence;
+    }
     let outcome = archon_core::run::StageOutcome::Completed {
         summary: "Changed it; cargo test passes".into(),
         structured: Some(structured),
@@ -240,6 +247,55 @@ async fn retry_adoption_after_restart(h: &mut Harness, run: &archon_core::run::P
     h.restart();
     archon_daemon::executor::recover(&h.ctx).await.unwrap();
     h.dispatch().await;
+}
+
+#[tokio::test]
+async fn reroute_evidence_uses_the_branch_destination_after_origin_changes() {
+    let (h, gh, clone, _head) = setup().await;
+    let item = running_onto(&h).await;
+    let run = h.run(&item.id).await;
+    squash_merge(&clone);
+    gh.finish_queued(Some("owner"));
+    let origin = origin_of(&h);
+    git(h.dir.path(), &["init", "--bare", "other.git"]);
+    let other = h.dir.path().join("other.git");
+    intercept_gh(
+        &h,
+        r#"if [ "$1 $2 $3 ${5:-}" = 'pr view https://github.com/o/r/pull/1 labels,body' ]; then
+            git -C "$target" remote set-url origin "$dir/other.git"
+        fi"#,
+        &h.repo,
+    );
+    let shot = run.workspace.join(".archon/evidence/after.png");
+    std::fs::create_dir_all(shot.parent().unwrap()).unwrap();
+    std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+    let evidence = json!([{
+        "kind": "screenshot",
+        "caption": "A screenshot",
+        "before": "https://example.invalid/before.png",
+        "after": ".archon/evidence/after.png"
+    }]);
+    commit_followup(&run.workspace);
+    ship_committed_with(&h, &item, Some(evidence)).await;
+
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    assert_eq!(
+        git(&h.repo, &["config", "--get", "remote.origin.url"]),
+        other.to_str().unwrap(),
+        "origin changed after the branch push"
+    );
+    let evidence_ref = format!("refs/archon/evidence/{}/", item.id);
+    let listed = |repo: &Path| {
+        git(
+            repo,
+            &["for-each-ref", "--format=%(refname)", &evidence_ref],
+        )
+    };
+    assert!(listed(&origin).starts_with(&evidence_ref));
+    assert!(listed(&other).is_empty());
 }
 
 #[tokio::test]
@@ -532,9 +588,34 @@ async fn a_rerouted_change_conflicting_with_the_base_s_later_commits_stops() {
         error.contains("BLOCKED:") && error.contains("conflicts in:\nother.txt"),
         "{error}"
     );
+    assert!(error.contains("Merge `origin/main`"), "{error}");
     let run = h.run(&item.id).await;
     assert_eq!(pushed(&origin_of(&h), &run.branch), None, "nothing pushed");
     assert_eq!(gh.count("pr create"), 0, "no pull request opened");
+}
+
+#[tokio::test]
+async fn a_squash_landing_conflict_tells_the_operator_to_requeue() {
+    let (h, gh, clone, _head) = setup().await;
+    let item = running_onto(&h).await;
+    squash_merge(&clone);
+    std::fs::write(clone.join("other.txt"), "theirs\n").unwrap();
+    git(&clone, &["add", "other.txt"]);
+    git(&clone, &["commit", "-m", "Their other"]);
+    git(&clone, &["push", "origin", "HEAD:main"]);
+    gh.finish_queued(Some("someone"));
+    ship_low(&h, &item).await;
+
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the reroute must stop at the conflict");
+    };
+    assert!(error.contains("conflicts in:\nother.txt"), "{error}");
+    assert!(
+        error.contains("Queue the work again without `onto`"),
+        "{error}"
+    );
+    assert!(!error.contains("Merge `origin/main`"), "{error}");
+    assert_eq!(gh.count("pr create"), 0);
 }
 
 #[tokio::test]

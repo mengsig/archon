@@ -169,7 +169,7 @@ fn foreign_origin(
         ));
     };
     assert!(!url.is_empty(), "checked by origin_url");
-    existing::bound_to(shadow, &url, onto, false)
+    Ok(existing::bound_destination(shadow, &url, onto, false)?.err())
 }
 
 /// How many merges earlier tries may have stacked on the checked commit.
@@ -245,7 +245,7 @@ impl Merging<'_> {
                 to
             }
             Merge::Contained => checked.to_owned(),
-            Merge::Conflict(files) => return Ok(Err(self.conflict(&files))),
+            Merge::Conflict(files) => return Ok(Err(self.conflict(&files)?)),
         };
         self.plain(&landed, at)
     }
@@ -262,7 +262,7 @@ impl Merging<'_> {
         }
         let tree = match stack::merge_tree(self.shadow, None, from, at)? {
             Ok(tree) => tree,
-            Err(files) => return Ok(Err(self.conflict(&files))),
+            Err(files) => return Ok(Err(self.conflict(&files)?)),
         };
         let (branch, base) = (self.branch, self.base.0);
         let message = format!(
@@ -420,16 +420,23 @@ impl Merging<'_> {
     }
 
     /// Why the change is not delivered: merging it over the base conflicts.
-    fn conflict(&self, files: &str) -> String {
+    fn conflict(&self, files: &str) -> Result<String, ArchonError> {
         assert!(!files.is_empty(), "a conflict names its files");
         let (branch, base) = (self.branch, self.base.0);
-        format!(
+        let recovery = if stack::contains(self.repo, &self.onto.head_sha, self.base.1)? {
+            format!(
+                "Merge `origin/{base}` into `{branch}` by hand and resolve it, then retry the item; \
+                 or queue the work again without `onto`"
+            )
+        } else {
+            "Queue the work again without `onto`".into()
+        };
+        Ok(format!(
             "BLOCKED: {} merged into `{base}` before this change shipped, and merging `{branch}` \
              over `{base}` conflicts in:\n{files}\nNothing was pushed and the commits stay on \
-             `{branch}`. Merge `origin/{base}` into `{branch}` by hand and resolve it, then retry \
-             the item; or queue the work again without `onto`",
+             `{branch}`. {recovery}",
             self.onto.pr.url()
-        )
+        ))
     }
 }
 

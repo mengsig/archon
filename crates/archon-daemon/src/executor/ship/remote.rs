@@ -82,14 +82,14 @@ pub(super) type PushCheck = Box<dyn for<'a> FnOnce(&'a DaemonContext) -> PushGua
 
 /// Push `commit`, the one the checks proved, to `branch` on `repo`'s `origin` as
 /// `prepared`, never forced, unless `check` refuses; what `origin`
-/// already has is a success, so a repeated delivery pushes once.
+/// already has is a success. Return the destination and credentials it used.
 pub(super) async fn push(
     ctx: &DaemonContext,
     repo: &Repo,
     prepared: Prepared,
     push: Push<'_>,
     check: PushCheck,
-) -> Result<Result<(), String>, ArchonError> {
+) -> Result<Result<Prepared, String>, ArchonError> {
     let Push {
         branch,
         commit,
@@ -117,27 +117,32 @@ fn push_now(
     ctx: &DaemonContext,
     repo: &Path,
     push: Push<'_>,
-    prepared: Prepared,
+    mut prepared: Prepared,
     check: PushCheck,
-) -> Result<Result<(), String>, ArchonError> {
+) -> Result<Result<Prepared, String>, ArchonError> {
     let Push {
         branch,
         commit,
         bound,
     } = push;
-    let Prepared { url, token } = prepared;
     let shadow = Shadow::of(&ctx.paths.data_dir, repo)?;
-    if let Some(onto) = bound
-        && let Some(refusal) = super::existing::bound_to(&shadow, &url, onto, token.is_some())?
-    {
-        return Ok(Err(refusal));
+    if let Some(onto) = bound {
+        prepared.url = match super::existing::bound_destination(
+            &shadow,
+            &prepared.url,
+            onto,
+            prepared.token.is_some(),
+        )? {
+            Ok(url) => url,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
     }
     let pushed = stack::push_unless(
         &shadow,
-        &url,
+        &prepared.url,
         (branch, commit),
         bound.is_some(),
-        token.as_ref(),
+        prepared.token.as_ref(),
         || check(ctx),
     )?;
     let pushed = match pushed {
@@ -145,9 +150,9 @@ fn push_now(
         Err(refusal) => return Ok(Err(refusal)),
     };
     if pushed.status.success() {
-        return Ok(Ok(()));
+        return Ok(Ok(prepared));
     }
-    let shown = |text: String| match &token {
+    let shown = |text: String| match &prepared.token {
         Some(token) => token.redact(&text),
         None => text,
     };
@@ -176,29 +181,28 @@ fn push_target(repo: &Path, token: Option<&Token>) -> Result<Result<String, Stri
 
 /// Push `commit`, the screenshots of a delivery, to `target` under
 /// [`stack::EVIDENCE_REFS`] on `repo`'s `origin`, as [`push`] would; the
-/// destination URL, or an inner `Err` saying why it was not taken. A
-/// `pinned` push goes only where [`stack::pinned_url`] says.
+/// destination URL, or an inner `Err` saying why it was not taken. A reroute
+/// reuses the resolved destination and credentials from its branch push.
 pub(super) async fn push_evidence(
     binary: &Path,
     data_dir: &Path,
     repo: &Repo,
     (commit, target): (&str, &str),
-    pinned: bool,
+    rerouted: Option<Prepared>,
 ) -> Result<Result<String, String>, ArchonError> {
     assert!(stack::is_commit_id(commit), "an evidence commit");
     assert!(target.starts_with(stack::EVIDENCE_REFS), "an evidence ref");
-    let token = match gh::token(binary, repo).await {
-        Ok(token) => token,
-        Err(ArchonError::Invalid(blocked)) => return Ok(Err(blocked)),
-        Err(error) => return Err(error),
+    let pinned = rerouted.is_some();
+    let Prepared { url, token } = match rerouted {
+        Some(prepared) => prepared,
+        None => match prepare(binary, repo).await? {
+            Ok(prepared) => prepared,
+            Err(refusal) => return Ok(Err(refusal)),
+        },
     };
     let (data_dir, path) = (data_dir.to_owned(), repo.path.clone());
     let (commit, target) = (commit.to_owned(), target.to_owned());
     let pushed = tokio::task::spawn_blocking(move || {
-        let url = match push_target(&path, token.as_ref())? {
-            Ok(url) => url,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
         let shadow = Shadow::of(&data_dir, &path)?;
         let to = (commit.as_str(), target.as_str());
         let ran = stack::push_evidence(&shadow, &url, to, pinned, token.as_ref())?;

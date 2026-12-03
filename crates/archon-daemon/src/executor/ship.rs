@@ -259,7 +259,6 @@ async fn label_agent_pr(
             summary: summary.as_deref(),
             evidence: &evidence,
             source: Some(source),
-            pinned: false,
         },
     };
     risk::label(ctx, repo, Some(&run.item), url, labelling).await

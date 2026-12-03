@@ -446,7 +446,7 @@ pub(crate) fn push(
     push_with(shadow, url, (branch, commit), (None, false), token)
 }
 
-/// [`push`] through [`Pinned`] when `pin`, unless `check` refuses.
+/// [`push`] to the already resolved `url` when `pin`, unless `check` refuses.
 /// The check's guard is held through the start of `git push`.
 pub(crate) fn push_unless<G>(
     shadow: &Shadow,
@@ -493,18 +493,15 @@ pub(crate) fn push_evidence(
     )
 }
 
-/// A remote [`push_from`] pushes through: `url` as its only URL and push URL,
-/// so git applies no `pushInsteadOf`, only the `insteadOf` [`pinned_url`] reports.
+/// A temporary remote with an explicit push URL to bypass `pushInsteadOf`.
 struct Pinned {
     /// New for each command, so no config file can set anything for it.
     name: String,
-    /// `-c` arguments defining it. No empty value resets the list first: git
-    /// before 2.46 keeps it as an entry, and the name is new so none is set.
-    args: Vec<String>,
+    settings: Vec<(String, String)>,
 }
 
 impl Pinned {
-    fn new(url: &str) -> Self {
+    fn new(url: &str, resolved: bool) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         assert!(!url.is_empty() && !url.contains('\n'), "a checked URL");
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -512,18 +509,19 @@ impl Pinned {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
         let name = format!("archon-pinned-{}-{n}-{nanos}", std::process::id());
-        let mut args = Vec::new();
+        // The unique alias rewrites once to the validated URL, even if another
+        // insteadOf rule is added for the original or resolved URL.
+        let (target, mut settings) = match resolved {
+            true => (
+                name.as_str(),
+                vec![(format!("url.{url}.insteadOf"), name.clone())],
+            ),
+            false => (url, Vec::new()),
+        };
         for key in ["url", "pushurl"] {
-            args.extend(["-c".to_owned(), format!("remote.{name}.{key}={url}")]);
+            settings.push((format!("remote.{name}.{key}"), target.to_owned()));
         }
-        Self { name, args }
-    }
-
-    /// Its `-c` arguments, then `command`.
-    fn before<'a>(&'a self, command: &[&'a str]) -> Vec<&'a str> {
-        let mut args: Vec<&str> = self.args.iter().map(String::as_str).collect();
-        args.extend(command);
-        args
+        Self { name, settings }
     }
 }
 
@@ -556,10 +554,13 @@ fn push_instead_of(shadow: &Shadow, url: &str) -> Result<Option<String>, ArchonE
 /// the operator's config in the same shadow: `url` after their `insteadOf`.
 pub(crate) fn pinned_url(shadow: &Shadow, url: &str) -> Result<String, ArchonError> {
     let url = check_url(url)?;
-    let pinned = Pinned::new(&url);
-    let args = pinned.before(&["ls-remote", "--get-url", &pinned.name]);
-    let resolved = shadow.git(None, Config::Operator)?.args(args).text()?;
-    one_url(resolved)
+    let pinned = Pinned::new(&url, false);
+    let resolved = shadow
+        .git(None, Config::Operator)?
+        .secret_config(&pinned.settings)
+        .args(["ls-remote", "--get-url", &pinned.name])
+        .text()?;
+    check_url(&one_url(resolved)?)
 }
 
 /// `resolved`, if it is the one URL `git ls-remote --get-url` prints.
@@ -585,8 +586,12 @@ pub(crate) fn push_from(
 ) -> Result<Ran, ArchonError> {
     assert!(is_commit_id(expected), "a lease names a commit");
     assert_ne!(expected, commit, "an update moves the branch");
+    let url = match token {
+        Some(_) => check_url(url)?,
+        None => pinned_url(shadow, url)?,
+    };
     let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
-    push_with(shadow, url, (branch, commit), (Some(&lease), true), token)
+    push_with(shadow, &url, (branch, commit), (Some(&lease), true), token)
 }
 
 /// [`push`], with `lease` the extra `--force-with-lease` argument, if any,
@@ -634,13 +639,11 @@ fn push_command(
     );
     let url = check_url(url)?;
     // The operator's `insteadOf` and `pushInsteadOf` may send the push to this machine.
-    let pushed_to = match token {
-        Some(_) => url.clone(),
-        // A pinned remote has an explicit push URL, which only `insteadOf`
-        // rewrites; a raw URL takes `pushInsteadOf` if one matches.
-        None => match (pin, push_instead_of(shadow, &url)?) {
-            (false, Some(rewritten)) => rewritten,
-            _ => pinned_url(shadow, &url)?,
+    let pushed_to = match (token, pin) {
+        (Some(_), _) | (None, true) => url.clone(),
+        (None, false) => match push_instead_of(shadow, &url)? {
+            Some(rewritten) => rewritten,
+            None => pinned_url(shadow, &url)?,
         },
     };
     // The push goes where `pushed_to` says, which an `insteadOf` may have
@@ -661,22 +664,23 @@ fn push_command(
         false => "git-receive-pack".to_owned(),
     };
     let receive_pack = format!("--receive-pack={receive_pack}");
-    let pinned = Pinned::new(&url);
+    let pinned = (pin && token.is_none()).then(|| Pinned::new(&url, true));
+    let remote = pinned.as_ref().map_or(url.as_str(), |p| p.name.as_str());
     let mut command = vec!["push", "--porcelain", "--no-verify", &receive_pack];
     command.extend(lease);
-    command.extend([if pin { &pinned.name } else { url.as_str() }, refspec]);
-    let args = match pin {
-        true => pinned.before(&command),
-        false => command,
-    };
+    command.extend([remote, refspec]);
     let Some(token) = token else {
         let git = shadow.git(None, Config::Operator)?.network();
-        return Ok(git.args(args));
+        let git = match &pinned {
+            Some(pinned) => git.secret_config(&pinned.settings),
+            None => git,
+        };
+        return Ok(git.args(command));
     };
     // No operator config: no credential helper, URL rewrite or proxy of theirs.
     assert!(url.starts_with("https://github.com/"), "only github.com");
     let git = shadow.git(None, Config::Sealed)?.network();
-    Ok(git.secret_config(&token.push_settings()).args(args))
+    Ok(git.secret_config(&token.push_settings()).args(command))
 }
 
 /// Make `sha`, the head of `branch` on `origin`, readable in `repo`. No ref
@@ -1139,11 +1143,11 @@ mod tests {
         let shadow = Shadow::of(&home.join("data"), &source).unwrap();
         let landed = || remote_head(&shadow, url, "proof").unwrap().is_some();
 
-        let unprepared = push_unless::<()>(&shadow, "", ("proof", &commit), None, || {
+        let unprepared = push_unless::<()>(&shadow, "", ("proof", &commit), false, None, || {
             panic!("asked before the push was prepared")
         });
         assert!(matches!(unprepared, Err(ArchonError::Invalid(_))));
-        let refused = push_unless::<()>(&shadow, url, ("proof", &commit), None, || {
+        let refused = push_unless::<()>(&shadow, url, ("proof", &commit), false, None, || {
             Ok(Err("the pass was lost".to_owned()))
         });
         assert_eq!(refused.unwrap().err().as_deref(), Some("the pass was lost"));
@@ -1278,5 +1282,39 @@ mod tests {
             "a receiver hook ran"
         );
         assert!(!injected.exists(), "a hook name ran as shell code");
+        assert_resolved_push_ignores_later_rewrites(&shadow, &home, github, (&other, ours));
+    }
+
+    fn assert_resolved_push_ignores_later_rewrites(
+        shadow: &Shadow,
+        home: &Path,
+        url: &str,
+        (other, commit): (&Path, &str),
+    ) {
+        let resolved = pinned_url(shadow, url).unwrap();
+        let checked = Path::new(&resolved);
+        let other_url = other.to_str().unwrap();
+        assert_ne!(resolved, other_url);
+        let rewrite =
+            format!("[url \"{other_url}\"]\n\tinsteadOf = {url}\n\tinsteadOf = {resolved}\n");
+        let pushed = push_unless(
+            shadow,
+            &resolved,
+            ("fixed-target", commit),
+            true,
+            None,
+            || {
+                // The last check runs after the command is built, before it starts.
+                std::fs::write(home.join("git/config"), rewrite).unwrap();
+                assert_eq!(pinned_url(shadow, url).unwrap(), other_url);
+                Ok(Ok(()))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(pushed.status.success(), "{pushed:?}");
+        let reference = "refs/heads/fixed-target";
+        assert_eq!(run_git(checked, &["rev-parse", reference]), commit);
+        assert!(run_git(other, &["for-each-ref", reference]).is_empty());
     }
 }

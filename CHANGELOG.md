@@ -118,9 +118,10 @@
   more than 12, or leaves out the reviewer that passed the final head is
   refused, and the refusal gives the review to record. A cold repair lead that
   claims no review is told the carried reviewers' IDs instead of being asked
-  for a new review. The review a refusal gives names at most 12 reviewers,
-  the readers of the final head first, and makes the pass by itself; when no
-  such set does, the refusal asks for one whole-change review of the head.
+  for a new review. A fail the record leaves out still stands. The review a
+  refusal gives names at most 12 reviewers, a reader of the final head and
+  the reviews its pass starts from first, and makes the pass by itself; when
+  that set does not, the refusal asks for one whole-change review of the head.
   Earlier attempts of a
   stage are ordered by attempt, then start time, then creation, so a tie in
   start time no longer drops or reorders them.
@@ -132,8 +133,8 @@
   whose cancel failed. The park event and that later check never both remind a
   lead, so the reminder is sent once and the next park is always seen. A lead
   that a message made ready while Archon checked is not stopped. A check still
-  owed when archond restarts, or whose settlement Aether did not answer, is
-  made again.
+  owed when archond restarts, whose settlement Aether did not answer, or made
+  while another settlement of the stage was in flight, is made again.
 
 ### Removed
 

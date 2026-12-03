@@ -2151,9 +2151,11 @@ reminds and records the event it acted on, and the other finds the reminder, so
 a lead is reminded once and its next park is always a later event. A check
 Aether did not answer is made again after 30 seconds. One that finds the
 task's result leaves it to settlement, which keeps its own retry; when that
-settlement fails on Aether and records no retry, the check stays owed and
-reads the task again. Owed checks live in memory, so start-up recovery owes
-one to every running lead bound to a task (`recover::owe_park_checks`). The
+settlement fails on Aether and records no retry, or another settlement of
+the stage is still in flight, the check stays owed and reads the task again.
+Owed checks live in memory, so start-up recovery owes one to every running
+lead bound to a task, from the stage rows of each run it resumes
+(`recover::owe_park_checks`). The
 stop is marked before its cancel, so the sweep retries a
 cancel that failed. The stage fails with an error that starts "The lead ended
 its turn without its stage result", and the gate decides the retry.
@@ -3032,13 +3034,15 @@ fail stands as one of the run's own would, until a pass reads past it. A run
 whose own named reads make the level by themselves is judged without the
 carried ones, as on a fresh branch: that is how an accepted head ships. The
 record lists the carried reviewers after the named ones. A lead that delegated
-no reviewer ships on the carried reads alone (`carried_only`): the reviewers
-its record names, at most 12, must make the pass themselves beside the carried
-reads it leaves out, so one of them passed the final head. A refusal gives the
-review to record: every carried reader when a record holds them, else up to 12
-of those the review rests on, readers of the final head first, checked to make
-the pass alone (`carried_offer`); when none does, one whole-change review of
-the head is owed. An earlier review
+no reviewer ships on the carried reads alone (`carried_only`): every carried
+read is judged first, so a fail the record leaves out still stands, and then
+the reviewers the record names, at most 12, must make the pass themselves
+beside the carried reads it leaves out, so one of them passed the final head.
+A refusal gives the review to record: every carried reader when a record
+holds them, else up to 12 of those the review rests on, starting with a pass
+of the final head, the passes its delta starts from and the whole-change
+reads, checked to make the pass alone (`carried_offer`); when that set does
+not, one whole-change review of the head is owed. An earlier review
 Aether cannot return is logged and carries nothing; when it is a fail an
 earlier attempt's round tally recorded, nothing at all is carried, so that
 fail cannot go unanswered. Aether 1.4.1 and 1.4.2

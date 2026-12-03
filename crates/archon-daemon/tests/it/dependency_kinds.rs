@@ -267,6 +267,47 @@ async fn a_local_parent_shipped_by_its_own_ship_stage_is_stacked_on() {
     assert_eq!((item, branch), (&parent.id, &parent_run.branch));
 }
 
+#[tokio::test]
+async fn a_pruned_ship_stage_without_a_delivery_mode_cannot_supply_a_fork() {
+    let (h, _gh) = delivering().await;
+    ship_by(&h, ShipMode::Local).await;
+    let parent = h.enqueue("Legacy local ship stage").await;
+    h.dispatch().await;
+    let run = h.run(&parent.id).await;
+    common::initiative::commit(&run.workspace, "parent.txt", "required change");
+    common::initiative::finish_item(&h, &parent.id).await;
+    {
+        let mut store = h.ctx.store.lock().await;
+        assert!(store.run(&run.id).unwrap().shipped);
+        assert!(store.run_pull_request(&run.id).unwrap().is_none());
+        store.kv_delete(&format!("run_ship:{}", run.id)).unwrap();
+        store.kv_delete(&format!("run_vars:{}", run.id)).unwrap();
+    }
+
+    for mode in [ShipMode::Pr, ShipMode::Local] {
+        ship_by(&h, mode).await;
+        let child = enqueue_after(&h, "Use the legacy delivery", &[&parent]).await;
+        let shown = links(&h, &child.id).await;
+        h.dispatch().await;
+        let QueueState::Failed { error, .. } = h.state(&child.id).await else {
+            panic!("started a child without proof of how its parent delivered");
+        };
+        assert!(
+            error.contains(&format!("archon queue retry {} --fresh", parent.id)),
+            "{error}"
+        );
+        let store = h.ctx.store.lock().await;
+        assert!(store.runs_for_item(&child.id).unwrap().is_empty());
+        assert!(store.stack_fork(&child.id).unwrap().is_none());
+        assert_eq!(
+            shown,
+            [DependencyLink::Undecided {
+                item: parent.id.clone()
+            }]
+        );
+    }
+}
+
 fn retry(item: &QueueItem, fresh: bool) -> Request {
     Request::RetryItem {
         item: item.id.clone(),

@@ -35,48 +35,29 @@ pub(crate) enum Delivered {
     Local(Box<PipelineRun>),
 }
 
-/// What `parent`'s newest run delivered: the pull request recorded for it,
-/// else its branch when it delivered locally. A run that recorded no ship
-/// mode, finished before Archon kept one, is taken to have shipped by
-/// `unrecorded`, the repository's mode now.
+/// What the newest run proves it delivered. A pruned run without a delivery
+/// record or retained mode leaves the answer unknown.
 pub(crate) fn delivered(
     store: &Store,
     parent: &QueueItem,
-    unrecorded: ShipMode,
-) -> Result<Delivered, ArchonError> {
+) -> Result<Option<Delivered>, ArchonError> {
     let Some(run) = store.runs_for_item(&parent.id)?.pop() else {
-        return Ok(Delivered::Nothing);
+        return Ok(Some(Delivered::Nothing));
     };
     assert_eq!(run.item, parent.id, "the parent's own run");
     if !run.shipped || !is_plain_branch(&run.branch) {
-        return Ok(Delivered::Nothing);
+        return Ok(Some(Delivered::Nothing));
     }
     if let Some(recorded) = store.run_pull_request(&run.id)? {
         assert!(recorded.pr.number > 0, "a pull request GitHub numbered");
-        return Ok(match parent.onto {
+        return Ok(Some(match parent.onto {
             Some(_) => Delivered::Nothing,
             None => Delivered::PullRequest {
                 run: Box::new(run),
                 pr: recorded.pr,
             },
-        });
+        }));
     }
-    Ok(match delivered_locally(store, &run, unrecorded)? {
-        true => Delivered::Local(Box::new(run)),
-        false => Delivered::Nothing,
-    })
-}
-
-/// Whether shipped `run`, which recorded no pull request, delivered its
-/// branch locally: archond recorded a `local_commit`, or no stage said no
-/// change was needed in a run archond shipped. A run that started to ship by
-/// pull request and recorded none delivered nothing.
-fn delivered_locally(
-    store: &Store,
-    run: &PipelineRun,
-    unrecorded: ShipMode,
-) -> Result<bool, ArchonError> {
-    assert!(run.shipped, "only a shipped run is asked about");
     let stages = store.stage_runs(&run.id)?;
     assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
     let completed = || stages.iter().filter(|s| s.state == StageState::Completed);
@@ -85,16 +66,19 @@ fn delivered_locally(
         data.is_some_and(|d| d.get(LOCAL_COMMIT_KEY).is_some())
     });
     if committed {
-        return Ok(true);
+        return Ok(Some(Delivered::Local(Box::new(run))));
     }
     let shipped_by_daemon = completed().all(|s| s.kind.is_some_and(|k| k != StageKind::Ship));
     let unchanged = completed()
         .any(|s| archon_pipeline::ship::no_change_reason(s.structured.as_ref()).is_some());
     if shipped_by_daemon && unchanged {
-        return Ok(false);
+        return Ok(Some(Delivered::Nothing));
     }
     let mode = super::recover::recorded_ship_mode(store, &run.id)?;
-    Ok(mode.unwrap_or(unrecorded) == ShipMode::Local)
+    Ok(mode.map(|mode| match mode {
+        ShipMode::Local => Delivered::Local(Box::new(run)),
+        ShipMode::Pr => Delivered::Nothing,
+    }))
 }
 
 /// Why `item`, shipping by `ship`, cannot build on what `parent` delivered:
@@ -237,35 +221,36 @@ fn unforked(
     workspace: Option<WorkspaceMode>,
 ) -> Result<Vec<DependencyLink>, ArchonError> {
     let worktree = workspace.is_none_or(|mode| mode == WorkspaceMode::Worktree);
-    let (ship, reviewed) = match (&item.repo, worktree) {
+    let (registered, reviewed) = match (&item.repo, worktree) {
         (Some(repo), true) => (
-            repo_ship(store, repo)?,
+            repo_registered(store, repo)?,
             super::onto::reviewed_dependency_item(store, item)?,
         ),
-        _ => (None, None),
+        _ => (false, None),
     };
     let mut links = Vec::with_capacity(item.dependencies.len());
     for id in &item.dependencies {
         let parent = store.item(id)?;
         assert_ne!(parent.id, item.id, "no item depends on itself");
-        let link = match ship.filter(|_| parent.repo == item.repo) {
-            _ if reviewed.as_ref() == Some(id) => reviewed_link(&parent),
-            Some(ship) => unstarted(store, &parent, ship)?,
-            None => DependencyLink::Waits { item: id.clone() },
+        let link = if reviewed.as_ref() == Some(id) {
+            reviewed_link(&parent)
+        } else if registered && parent.repo == item.repo {
+            unstarted(store, &parent)?
+        } else {
+            DependencyLink::Waits { item: id.clone() }
         };
         links.push(link);
     }
     Ok(links)
 }
 
-/// How the repository `repo` ships now; `None` once it is unregistered.
-fn repo_ship(store: &Store, repo: &RepoId) -> Result<Option<ShipMode>, ArchonError> {
+fn repo_registered(store: &Store, repo: &RepoId) -> Result<bool, ArchonError> {
     match store.repo(&crate::resolve::repo_ref(repo)) {
         Ok(found) => {
             assert_eq!(&found.id, repo, "the repository asked for");
-            Ok(Some(found.ship))
+            Ok(true)
         }
-        Err(ArchonError::NotFound(_)) => Ok(None),
+        Err(ArchonError::NotFound(_)) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -304,19 +289,15 @@ fn reviewed_link(parent: &QueueItem) -> DependencyLink {
 
 /// A same-repository `parent` of a worktree item not forked yet: waited for
 /// when it succeeded with nothing to build on, else decided at the start.
-fn unstarted(
-    store: &Store,
-    parent: &QueueItem,
-    ship: ShipMode,
-) -> Result<DependencyLink, ArchonError> {
+fn unstarted(store: &Store, parent: &QueueItem) -> Result<DependencyLink, ArchonError> {
     let item = parent.id.clone();
     let succeeded = matches!(parent.state, QueueState::Succeeded { .. });
     let review = parent.onto.as_deref().is_some_and(|onto| onto.review_only);
     if !succeeded || review {
         return Ok(DependencyLink::Undecided { item });
     }
-    Ok(match delivered(store, parent, ship)? {
-        Delivered::Nothing => DependencyLink::Waits { item },
-        Delivered::PullRequest { .. } | Delivered::Local(_) => DependencyLink::Undecided { item },
+    Ok(match delivered(store, parent)? {
+        Some(Delivered::Nothing) => DependencyLink::Waits { item },
+        _ => DependencyLink::Undecided { item },
     })
 }

@@ -3745,8 +3745,9 @@ repository ships now: a pull request recorded for the run
 (`run_pull_requests`) of an item with no `onto`, else its branch when it
 delivered locally (archond recorded a `local_commit`, or the run's recorded
 ship mode, `run_ship:<run>`, kept past its pruned variables, was `local` and
-it did not ship a `no_change` through archond). A run that finished before
-Archon kept its ship mode is read by the repository's mode now. A dependency
+it did not ship a `no_change` through archond). When a run's older variables
+were pruned and no delivery record settles the question, dispatch asks for
+a fresh retry of the producer before starting the dependent. A dependency
 that delivered nothing of its own (no ship, a `no_change` record, or commits
 pushed `onto` another pull request) is an ordering dependency only: the
 dependent forks from the base, and GitHub is not asked about the

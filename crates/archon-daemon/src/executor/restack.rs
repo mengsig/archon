@@ -369,7 +369,8 @@ async fn new_parent(
         if parent.repo != item.repo {
             return Ok(None);
         }
-        super::dependency_kind::delivered(&store, &parent, repo.ship)?
+        super::dependency_kind::delivered(&store, &parent)?
+            .ok_or_else(|| provenance::unproven_delivery(id, &item.id))?
     };
     if let (Delivered::PullRequest { pr, .. }, ShipMode::Local) = (&delivered, repo.ship)
         && let Some(landed) = pr_settled(ctx, repo, pr).await?

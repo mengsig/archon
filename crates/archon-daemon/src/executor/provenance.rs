@@ -144,6 +144,14 @@ pub(crate) fn unproven_stack(item: &QueueItemId, branch: &str) -> ArchonError {
     ))
 }
 
+pub(crate) fn unproven_delivery(parent: &QueueItemId, child: &QueueItemId) -> ArchonError {
+    assert_ne!(parent, child, "a dependency is another item");
+    ArchonError::Invalid(format!(
+        "The delivery mode of {parent}'s run was not retained. Retry the owner fresh \
+         (`archon queue retry {parent} --fresh`), then retry {child}"
+    ))
+}
+
 /// Refuse work targeting a different branch from the owner's.
 pub(crate) fn left_branch(item: &QueueItemId, branch: &str, now: &str) -> ArchonError {
     assert!(!branch.is_empty() && !now.is_empty(), "branches have names");

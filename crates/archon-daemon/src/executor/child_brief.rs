@@ -522,7 +522,13 @@ async fn freeze(
     Ok(composed)
 }
 
+/// The note frozen under `key`. A plain note, as a build of this change before
+/// the request was frozen with it wrote, points at no file to write again.
 fn thaw(key: &str, raw: &str) -> Result<FrozenNote, ArchonError> {
+    if !raw.starts_with('{') && !raw.trim().is_empty() {
+        let note = raw.to_owned();
+        return Ok(FrozenNote { note, source: None });
+    }
     let note: FrozenNote =
         serde_json::from_str(raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
     if note.note.trim().is_empty() || note.source.as_ref().is_some_and(|s| s.trim().is_empty()) {
@@ -897,5 +903,17 @@ mod tests {
         // Another archond, even on the same Aether, names its connection 1 apart.
         let incarnation = first.strip_suffix(":1").expect("its generation last");
         assert_eq!(ulid::Ulid::from_string(incarnation).map(|_| ()), Ok(()));
+    }
+
+    #[test]
+    fn a_plain_note_an_earlier_build_froze_thaws_without_a_source() {
+        let thawed = thaw("k", "Read the request.").expect("a plain note");
+        assert_eq!(
+            (thawed.note.as_str(), thawed.source),
+            ("Read the request.", None)
+        );
+        let frozen = r#"{"note":"n","source":"s"}"#;
+        assert_eq!(thaw("k", frozen).unwrap().source.as_deref(), Some("s"));
+        assert!(matches!(thaw("k", " "), Err(ArchonError::Corrupt(_))));
     }
 }

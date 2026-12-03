@@ -3,16 +3,18 @@ use std::path::Path;
 
 use archon_core::error::ArchonError;
 
-use crate::worktree::{daemon_git::DaemonGit, git, stack::is_commit_id};
+use crate::worktree::{daemon_git::DaemonGit, git, is_ancestor, stack::is_commit_id};
 
 pub(super) type FixPaths = BTreeMap<String, BTreeSet<Vec<u8>>>;
 
-/// Fix trailers are evidence only for commits whose changed paths are still at
-/// the fixed revision. A subsequent edit on those paths needs an explicit disposition.
-pub(super) fn retained(dir: &Path, after: &str, head: &str) -> Result<FixPaths, ArchonError> {
-    assert!(is_commit_id(after) && is_commit_id(head));
-    assert_ne!(after, head, "fix evidence is from a later revision");
-    let range = format!("{after}..{head}");
+/// Look for trailers in the reviewed delta and verify their paths through delivery.
+pub(super) fn retained(
+    dir: &Path,
+    (after, reviewed, delivered): (&str, &str, &str),
+) -> Result<FixPaths, ArchonError> {
+    assert!(is_commit_id(after) && is_commit_id(reviewed) && is_commit_id(delivered));
+    assert_ne!(after, reviewed, "fix evidence is from a later revision");
+    let range = format!("{after}..{reviewed}");
     let log = git(
         dir,
         &[
@@ -35,9 +37,13 @@ pub(super) fn retained(dir: &Path, after: &str, head: &str) -> Result<FixPaths, 
             continue;
         }
         let changed = paths(dir, &format!("{commit}^"), commit)?;
-        let overwritten = paths(dir, commit, head)?;
+        let overwritten = if commit == delivered {
+            BTreeSet::new()
+        } else {
+            edited_paths(dir, commit, delivered)?
+        };
         if net.is_none() {
-            net = Some(paths(dir, after, head)?);
+            net = Some(paths(dir, after, delivered)?);
         }
         if changed.is_empty()
             || !changed.is_disjoint(&overwritten)
@@ -67,7 +73,64 @@ fn paths(dir: &Path, from: &str, to: &str) -> Result<BTreeSet<Vec<u8>>, ArchonEr
         to,
         "--",
     ]);
-    let ran = diff.output()?;
+    read_paths(diff)
+}
+
+/// Any path touched after the fix, including edits whose final tree restores it.
+fn edited_paths(dir: &Path, after: &str, head: &str) -> Result<BTreeSet<Vec<u8>>, ArchonError> {
+    assert!(is_commit_id(after) && is_commit_id(head));
+    assert_ne!(after, head, "later edits follow the reviewed revision");
+    let range = format!("{after}..{head}");
+    let log = DaemonGit::sealed_in(dir).args([
+        "log",
+        "--full-history",
+        "--ancestry-path",
+        "--no-merges",
+        "--format=",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        &range,
+        "--",
+    ]);
+    let mut edited = read_paths(log)?;
+    let merges = git(
+        dir,
+        &[
+            "rev-list",
+            "--ancestry-path",
+            "--merges",
+            "--parents",
+            &range,
+            "--",
+        ],
+    )?;
+    for line in merges.lines() {
+        edited.extend(merge_edits(dir, line, after)?);
+    }
+    Ok(edited)
+}
+
+fn merge_edits(dir: &Path, line: &str, after: &str) -> Result<BTreeSet<Vec<u8>>, ArchonError> {
+    let mut commits = line.split_ascii_whitespace();
+    let merge = commits.next().expect("rev-list gives the merge commit");
+    assert!(is_commit_id(merge));
+    for parent in commits {
+        assert!(is_commit_id(parent));
+        // A merge that imports the fix unchanged has no edit relative to this parent.
+        if is_ancestor(dir, after, parent)? {
+            return paths(dir, parent, merge);
+        }
+    }
+    Err(ArchonError::Corrupt(format!(
+        "merge {merge} has no parent on the fix's ancestry from {after}"
+    )))
+}
+
+fn read_paths(command: DaemonGit) -> Result<BTreeSet<Vec<u8>>, ArchonError> {
+    let ran = command.output()?;
     if !ran.status.success() {
         return Err(ran.failure());
     }

@@ -314,12 +314,12 @@ async fn settle_verified(
         );
         // Only a pass the review gate held may later anchor a refresh's waiver.
         let completed = matches!(outcome, StageOutcome::Completed { .. });
-        if let Some(verified) = verified.as_ref().filter(|_| completed) {
+        if let Some(review) = verified.review.as_ref().filter(|_| completed) {
             assert!(
                 was_completed,
                 "only a completed stage holds a verified review"
             );
-            store.record_run_review(&current_run.id, &verified.review)?;
+            store.record_run_review(&current_run.id, review)?;
         }
         assert!(
             all.iter().any(|s| s.id == current_stage.id),
@@ -338,14 +338,13 @@ async fn settle_verified(
     }
     // Other verification failures are final stage outcomes, not infrastructure
     // failures from Aether: they must not enter the stage's retry path.
-    let inferred = verified.as_ref().map(|verified| &verified.inferred);
     Box::pin(persist(
         ctx,
         &mut table,
         stage,
         run,
         &all,
-        (outcome, inferred),
+        (outcome, verified.decisions.as_deref()),
     ))
     .await
 }
@@ -692,7 +691,10 @@ async fn persist(
     stage: StageRun,
     run: PipelineRun,
     all: &[StageRun],
-    (outcome, inferred): (StageOutcome, Option<&super::review::InferredResolutions>),
+    (outcome, decisions): (
+        StageOutcome,
+        Option<&archon_pipeline::review::BlockerDecisions>,
+    ),
 ) -> Result<FollowUp, ArchonError> {
     let design_end =
         (stage.kind == Some(archon_core::catalog::StageKind::Design)).then_some(match &outcome {
@@ -710,7 +712,7 @@ async fn persist(
         let mut store = ctx.store.lock().await;
         // A final restated verdict that is no pass stands over the result.
         let mut settled = restatement::bound(&store, settled)?;
-        let previous_review = super::review::attach_rounds(&store, &mut settled, inferred)?;
+        let previous_review = super::review::attach_rounds(&store, &mut settled, decisions)?;
         let kept = resume::after_settle(&store, &settled)?;
         let owes_stop = descendants::owe(&mut store, &settled, false)?;
         if let Some((stage, rounds)) = previous_review {

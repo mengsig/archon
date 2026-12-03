@@ -7,7 +7,7 @@ use std::path::Path;
 use archon_core::error::ArchonError;
 use archon_core::run::{PipelineRun, REVIEW_NOT_ON_RECORD, RecordRepair, StageOutcome, StageRun};
 use archon_pipeline::contract::RECORD_CORRECTIONS;
-use archon_pipeline::review::Claim;
+use archon_pipeline::review::{BlockerDecisions, Claim};
 use archon_pipeline::{Refusal, Remedy};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,14 @@ pub(super) const KEY_PREFIX: &str = "record_corrections:";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Corrections {
     heads: BTreeMap<String, AtHead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<RefusedReview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RefusedReview {
+    head: String,
+    decisions: BlockerDecisions,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +87,13 @@ impl Corrections {
         refusal: Refusal,
     ) -> (Self, String) {
         let mut next = prior.cloned().unwrap_or_default();
+        assert!(!head.is_empty(), "a refusal is tied to a head");
+        if let Some(decisions) = refusal.review_decisions {
+            next.review = Some(RefusedReview {
+                head: head.to_owned(),
+                decisions: *decisions,
+            });
+        }
         let at = next.heads.entry(head.to_owned()).or_default();
         assert!(at.spent.is_none(), "a spent head is never counted again");
         let counted = refusal.remedy == Remedy::Rewrite;
@@ -138,6 +153,26 @@ fn short(head: &str) -> &str {
 pub(super) fn load(store: &Store, stage: &StageRun) -> Result<Option<Corrections>, ArchonError> {
     let kept = store.kv_get(&Attempt::of(stage).key(KEY_PREFIX))?;
     Ok(kept.map(|raw| serde_json::from_str(&raw)).transpose()?)
+}
+
+/// The last refused precheck's open IDs still need settlement evidence.
+pub(in crate::executor) fn refused_review(
+    store: &Store,
+    stage: &StageRun,
+) -> Result<Option<BlockerDecisions>, ArchonError> {
+    assert!(
+        stage.state.is_terminal(),
+        "only settled history falls back to a precheck"
+    );
+    let Some(kept) = load(store, stage)?.and_then(|state| state.review) else {
+        return Ok(None);
+    };
+    assert!(!kept.head.is_empty(), "a refused review records its head");
+    // A failed lead can leave a different head or more reviews than its last precheck saw.
+    Ok(Some(BlockerDecisions {
+        open: kept.decisions.open,
+        resolved: BTreeMap::new(),
+    }))
 }
 
 pub(super) fn save(

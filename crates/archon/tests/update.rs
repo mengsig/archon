@@ -1198,6 +1198,20 @@ fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_late
         .unwrap()
         .unwrap();
     assert_eq!(record.phase, Phase::UpdateAether, "{record:?}");
+    for (args, refusal) in [
+        (
+            vec!["update", "--no-restart"],
+            "was kept only to finish a pending update",
+        ),
+        (
+            vec!["update", "--yes", "--version", "v9.9.9"],
+            "only finishes the pending update to 0.9.0",
+        ),
+    ] {
+        let refused = installed.command(&kept, &args).output().unwrap();
+        assert!(!refused.status.success(), "{args:?}: {refused:?}");
+        assert!(text(&refused.stderr).contains(refusal), "{refused:?}");
+    }
 
     let ready = aether_script(16, 17).replace("*) exit 64", "update) echo done ;;\n*) exit 64");
     write_script(&installed.path("tools/aether"), &ready);

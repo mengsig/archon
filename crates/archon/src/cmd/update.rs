@@ -297,6 +297,7 @@ impl Place {
 
 fn installed_archon() -> anyhow::Result<PathBuf> {
     let exe = archon_bin()?;
+    pipeline::refuse_as_installation(&exe)?;
     if let Some(refused) = location::refusal(&exe, location::cargo_bin_dir().as_deref()) {
         anyhow::bail!(refused);
     }

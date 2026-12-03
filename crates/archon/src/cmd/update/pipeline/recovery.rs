@@ -51,15 +51,7 @@ impl Installation {
 /// a kept updater. One that no pending job keeps, or that is asked for
 /// another release, is refused: it never installs anything of its own.
 fn kept_for(data: &Path, exe: &Path, args: &UpdateArgs) -> anyhow::Result<Option<PathBuf>> {
-    assert!(exe.is_absolute(), "the running archon is resolved");
-    let root = match root(data).canonicalize() {
-        Ok(root) => root,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("resolving {}", root(data).display()));
-        }
-    };
-    if !exe.starts_with(&root) {
+    if !is_kept(data, exe)? {
         return Ok(None);
     }
     let job = State::load(data)?
@@ -85,6 +77,28 @@ fn kept_for(data: &Path, exe: &Path, args: &UpdateArgs) -> anyhow::Result<Option
         "a job names its installation whole"
     );
     Ok(Some(job.archon))
+}
+
+/// Whether `exe` is an updater kept under `data`.
+fn is_kept(data: &Path, exe: &Path) -> anyhow::Result<bool> {
+    assert!(exe.is_absolute(), "the running archon is resolved");
+    match root(data).canonicalize() {
+        Ok(root) => Ok(exe.starts_with(root)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("resolving {}", root(data).display())),
+    }
+}
+
+/// A kept updater is no installation: it finishes the job that keeps it
+/// with `update --yes`, and never installs a release into its directory.
+pub(in crate::cmd::update) fn refuse_as_installation(exe: &Path) -> anyhow::Result<()> {
+    let data = std::path::absolute(archon_core::paths::data_dir())?;
+    anyhow::ensure!(
+        !is_kept(&data, exe)?,
+        "{} was kept only to finish a pending update with `update --yes`; install releases with the installed `archon`",
+        exe.display()
+    );
+    Ok(())
 }
 
 /// Keep this updater beside the job before the older `target` replaces
@@ -214,6 +228,18 @@ mod tests {
         job.save(&data).unwrap();
         let refused = kept_for(&data, &exe, &args).unwrap_err().to_string();
         assert!(refused.contains("no longer pending"), "{refused}");
+    }
+
+    #[test]
+    fn only_a_program_under_the_kept_directory_is_a_kept_updater() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path().canonicalize().unwrap();
+        let exe = root(&data).join("1.7.0/archon");
+        assert!(!is_kept(&data, &exe).unwrap(), "nothing is kept yet");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        assert!(is_kept(&data, &exe).unwrap());
+        assert!(!is_kept(&data, &data.join("bin/archon")).unwrap());
+        assert!(!is_kept(&data, &data.join("update-worker-other/archon")).unwrap());
     }
 
     #[test]

@@ -6,6 +6,8 @@ mod recheck;
 mod recovery;
 mod state;
 
+pub(super) use self::recovery::refuse_as_installation;
+
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -134,8 +136,11 @@ impl Run {
             self.log.seek(SeekFrom::Start(self.from))?;
             let mut detail = String::new();
             self.log.take(16_384).read_to_string(&mut detail)?;
+            let resume = state.as_ref().map_or("archon update --yes", |state| {
+                state.progress.resume_command()
+            });
             anyhow::bail!(
-                "the updater stopped before recording a result. {} Its full output is in {}. Resume with `archon update --yes`.",
+                "the updater stopped before recording a result. {} Its full output is in {}. Resume with `{resume}`.",
                 detail.trim(),
                 update_progress::log_path(data).display()
             );

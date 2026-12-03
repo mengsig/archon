@@ -377,12 +377,7 @@ async fn record_verified(
     if !found.implicit.is_empty() {
         tracing::info!(run = %run.id, implicit = ?found.implicit, "anchored named delta reviews on the lead's earlier reviewers");
     }
-    let inferred = found
-        .decisions
-        .resolved
-        .values()
-        .any(|resolution| resolution.inferred);
-    verified.review = Some(verified_review(run, &found.head, !inferred).await?);
+    verified.review = Some(verified_review(run, &found).await?);
     verified.decisions = Some(Box::new(found.decisions));
     review::record_check(structured, Some(Ok(found.reviewers)));
     review::record_reviewed_head(structured, &found.head);
@@ -399,11 +394,8 @@ async fn record_verified(
 
 /// The review a held pass verified: the branch `head` its passes were held to
 /// and that commit's tree in `run`'s workspace.
-async fn verified_review(
-    run: &PipelineRun,
-    head: &str,
-    allows_same_tree_commit: bool,
-) -> Result<RunReview, ArchonError> {
+async fn verified_review(run: &PipelineRun, found: &Found) -> Result<RunReview, ArchonError> {
+    let head = &found.head;
     assert!(is_commit_id(head), "a reviewed head is a full commit id");
     let (workspace, commit) = (run.workspace.clone(), head.to_ascii_lowercase());
     let tree = tokio::task::spawn_blocking(move || stack::tree_of(&workspace, &commit))
@@ -413,7 +405,7 @@ async fn verified_review(
     Ok(RunReview {
         head: head.to_ascii_lowercase(),
         tree: tree.to_ascii_lowercase(),
-        allows_same_tree_commit,
+        allows_same_tree_commit: found.decisions.resolved.values().all(|r| !r.inferred),
     })
 }
 
@@ -899,7 +891,7 @@ async fn kept_pass(
         return Ok(None);
     };
     let reviewing = confirm::reviewers(lead, beneath).next().is_some()
-        || lead_tallied_fail(ctx, run, stage, beneath).await?;
+        || lead_tallied_review(ctx, run, stage, beneath).await?;
     if reviewing || replaced_lead_reviewed(ctx, run, stage).await? {
         return Ok(None);
     }
@@ -1002,9 +994,8 @@ fn startless_pass(kept: &super::review_post::KeptPost, none: &NoStart) -> String
     )
 }
 
-/// Whether an attempt `stage`'s lead made in `run` tallied a fail that stands
-/// as a review. One by a worker `beneath` still lists is that worker's own check.
-async fn lead_tallied_fail(
+/// Whether this lead's attempts in the run already recorded review activity.
+async fn lead_tallied_review(
     ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
@@ -1021,7 +1012,8 @@ async fn lead_tallied_fail(
     });
     for attempt in own {
         assert_eq!(attempt.run, run.id, "the run's own stages");
-        if rounds::reviewers_read(&store, &attempt.id)?.fail_stands(beneath) {
+        let read = rounds::reviewers_read(&store, &attempt.id)?;
+        if read.reported || read.fail_stands(beneath) {
             return Ok(true);
         }
     }
@@ -1686,18 +1678,26 @@ async fn carry_objections(
         for (agent, head) in tallied.children {
             assert!(!agent.is_empty(), "a tallied child names its agent");
             let mut known = carried.reads.iter().chain(&carried.objections);
-            if not_reviewers.contains(&agent) || known.any(|(a, _)| a == &agent) {
+            if known.any(|(a, _)| a == &agent) {
+                continue;
+            }
+            let uncounted = tallied.uncounted.get(&agent);
+            if head.is_none()
+                && let Some(notice) = uncounted.and_then(rounds::UncountedRead::open_verdict)
+            {
+                carried.objections.push((agent, notice));
+                continue;
+            }
+            if not_reviewers.contains(&agent) {
                 continue;
             }
             if head.is_some() {
                 return Ok(Some(agent));
             }
             let report = tallied.reports.get(&agent);
-            let uncounted = tallied.uncounted.get(&agent);
             let saved = report
                 .and_then(record::Report::verdict)
-                .filter(has_dispositions)
-                .or_else(|| uncounted.and_then(rounds::UncountedRead::open_verdict));
+                .filter(has_dispositions);
             match saved {
                 Some(read) if read.pass && keeps_review_open(&read) => {
                     carried.objections.push((agent, read));

@@ -641,7 +641,13 @@ async fn assert_explicit_open_stands(named: bool, forgotten: bool) {
 }
 
 #[tokio::test]
-async fn a_pruned_open_notice_prevents_a_cold_retry_from_inheriting_a_trailer_resolution() {
+async fn a_cold_retry_keeps_saved_open_notices_beside_the_old_passes() {
+    for (worker, forgotten) in [(false, true), (true, false), (true, true)] {
+        assert_cold_retry_keeps_open(worker, forgotten).await;
+    }
+}
+
+async fn assert_cold_retry_keeps_open(worker: bool, forgotten: bool) {
     let mut h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
@@ -649,7 +655,11 @@ async fn a_pruned_open_notice_prevents_a_cold_retry_from_inheriting_a_trailer_re
     let fixed = failed_then_fixed_at(&h, &lead, &workspace, Some("change.txt")).await;
     let [open, closed] = &fixed.ids;
     let notice = confirming(&fixed, json!([closed, {"id": open, "status": "open"}]));
-    let omitted = delta_review(&h, &lead, "One finding remains open.", notice).await;
+    let omitted = if worker {
+        worker_open_notice(&h, &lead, notice, open).await
+    } else {
+        delta_review(&h, &lead, "One finding remains open.", notice).await
+    };
     let verdict = confirming(&fixed, json!([closed]));
     let pass = delta_review(&h, &lead, "Reviewed the tagged fix.", verdict).await;
     let named = [&fixed.first, &pass];
@@ -662,7 +672,9 @@ async fn a_pruned_open_notice_prevents_a_cold_retry_from_inheriting_a_trailer_re
         "{error}"
     );
 
-    h.backend.forget_delegated(&omitted);
+    if forgotten {
+        h.backend.forget_delegated(&omitted);
+    }
     restart(&mut h).await;
     let (retry, prompt) = retry_prompt(&h, &item).await;
     assert!(prompt.contains(open), "{prompt}");
@@ -670,7 +682,7 @@ async fn a_pruned_open_notice_prevents_a_cold_retry_from_inheriting_a_trailer_re
     result["review"] = json!({"verdict": "pass", "reviewers": named});
     let refusal = crate::review_post::try_submit(&h, &retry, result)
         .await
-        .expect_err("pruning cannot remove an objection")
+        .expect_err("the retry must judge the saved objection")
         .to_string();
     assert!(
         refusal.contains(&format!("Open blocking finding IDs: {open}.")),
@@ -748,27 +760,7 @@ async fn assert_open_without_report(legacy: bool, forgotten: bool) {
     let omitted = if legacy {
         legacy_open_pass(&h, &lead, verdict).await
     } else {
-        let parent = lead.aether_agent.as_ref().unwrap();
-        let worker = h
-            .backend
-            .delegate_as(parent, crate::common::REVIEW_MODEL, "worker");
-        h.backend.complete_delegated(&worker, verdict);
-        archon_daemon::executor::reviewer_settled(&h.ctx, parent, &worker)
-            .await
-            .unwrap();
-        let tally = read_tally(&h, &lead).await;
-        assert!(
-            tally["reports"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|r| r["agent"] != worker.as_str())
-        );
-        assert_eq!(
-            tally["uncounted"][worker.as_str()]["Open"]["ids"],
-            json!([open])
-        );
-        worker
+        worker_open_notice(&h, &lead, verdict, open).await
     };
     let verdict = confirming(&fixed, json!([resolved]));
     let pass = delta_review(&h, &lead, "Reviewed the fix delta.", verdict).await;
@@ -784,6 +776,35 @@ async fn assert_open_without_report(legacy: bool, forgotten: bool) {
         error.contains(&format!("Open blocking finding IDs: {open}.")),
         "{error}"
     );
+}
+
+async fn worker_open_notice(
+    h: &Harness,
+    lead: &StageRun,
+    verdict: Value,
+    open: &str,
+) -> AetherAgentId {
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let worker = h
+        .backend
+        .delegate_as(parent, crate::common::REVIEW_MODEL, "worker");
+    h.backend.complete_delegated(&worker, verdict);
+    archon_daemon::executor::reviewer_settled(&h.ctx, parent, &worker)
+        .await
+        .unwrap();
+    let tally = read_tally(h, lead).await;
+    assert!(
+        tally["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["agent"] != worker.as_str())
+    );
+    assert_eq!(
+        tally["uncounted"][worker.as_str()]["Open"]["ids"],
+        json!([open])
+    );
+    worker
 }
 
 async fn legacy_open_pass(h: &Harness, lead: &StageRun, verdict: Value) -> AetherAgentId {

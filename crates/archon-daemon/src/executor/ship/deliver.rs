@@ -509,7 +509,8 @@ fn checked_review_head(
         return Ok(checked);
     }
     Err(format!(
-        "the delivery head {} differs from the reviewed head {}. A matching tree cannot +         verify the history of a Review-Fix. Review the delivery head before shipping",
+        "the delivery head {} differs from the reviewed head {}. A matching tree cannot \
+         verify the history of a Review-Fix. Review the delivery head before shipping",
         checked.commit, review.head
     ))
 }

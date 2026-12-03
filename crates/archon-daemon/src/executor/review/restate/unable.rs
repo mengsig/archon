@@ -28,6 +28,9 @@ pub(super) struct Unable {
     agent: String,
     /// How many children its lead had when it settled; one created later replaces it.
     seen: usize,
+    /// Reviewers present at that boundary, whose identities survive changes in position.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before_settlement: Option<Vec<String>>,
     /// Whether it was itself a replacement, so the stage ends.
     ends: bool,
     /// The later reviewer, readable or not, that replaced it.
@@ -41,6 +44,8 @@ enum Stored {
     Chain {
         agent: String,
         seen: usize,
+        #[serde(default)]
+        before_settlement: Option<Vec<String>>,
         ends: bool,
         replaced_by: Option<String>,
     },
@@ -51,21 +56,35 @@ enum Stored {
 impl From<Stored> for Unable {
     /// An earlier archond kept no `seen`: any later failure replaces its entry and stops the stage.
     fn from(stored: Stored) -> Self {
-        let (agent, seen, ends, replaced_by) = match stored {
+        let (agent, seen, before_settlement, ends, replaced_by) = match stored {
             Stored::Chain {
                 agent,
                 seen,
+                before_settlement,
                 ends,
                 replaced_by,
-            } => (agent, seen, ends, replaced_by),
-            Stored::Agent(agent) | Stored::AgentOnModel(agent, _) => (agent, 0, false, None),
+            } => (agent, seen, before_settlement, ends, replaced_by),
+            Stored::Agent(agent) | Stored::AgentOnModel(agent, _) => (agent, 0, None, false, None),
         };
         Self {
             agent,
             seen,
+            before_settlement,
             ends,
             replaced_by,
         }
+    }
+}
+
+impl Unable {
+    fn can_be_replaced_by(&self, agent: &str, at: usize) -> bool {
+        self.replaced_by.is_none()
+            && self
+                .before_settlement
+                .as_ref()
+                .map_or(at >= self.seen, |before| {
+                    !before.iter().any(|known| known == agent)
+                })
     }
 }
 
@@ -86,9 +105,15 @@ pub(super) fn record_unable(
     list: &mut Vec<Unable>,
     agent: &str,
     (at, seen): (usize, usize),
+    before_settlement: Option<Vec<String>>,
 ) -> Told {
     assert!(at < seen, "the reviewer is among its lead's children");
     assert!(!agent.is_empty(), "a reviewer's agent id");
+    assert!(
+        before_settlement
+            .as_ref()
+            .is_none_or(|before| before.iter().any(|id| id == agent))
+    );
     if let Some(told) = list.iter().find(|u| u.agent == agent) {
         return if told.ends {
             Told::Stop
@@ -102,9 +127,7 @@ pub(super) fn record_unable(
         return Told::Gate;
     }
     let full = list.len() >= MAX_UNABLE;
-    let replaced = list
-        .iter_mut()
-        .find(|u| u.replaced_by.is_none() && at >= u.seen);
+    let replaced = list.iter_mut().find(|u| u.can_be_replaced_by(agent, at));
     let ends = full || replaced.is_some();
     if let Some(earlier) = replaced {
         earlier.replaced_by = Some(agent.to_owned());
@@ -112,6 +135,7 @@ pub(super) fn record_unable(
     list.push(Unable {
         agent: agent.to_owned(),
         seen,
+        before_settlement,
         ends,
         replaced_by: None,
     });
@@ -128,9 +152,22 @@ pub(super) struct Observation<'a> {
     pub unavailable_at: Option<SettlementBoundary>,
 }
 
+pub(super) fn reviewers_before(order: &[(usize, &str)], seen: usize) -> Vec<String> {
+    assert!(order.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    order
+        .iter()
+        .take_while(|(at, _)| *at < seen)
+        .map(|(_, id)| (*id).to_owned())
+        .collect()
+}
+
 /// Reclassify visible failures with all available predecessors, preserving earlier
 /// entries for children Aether can no longer show and any terminal decision.
-pub(super) fn reconcile(list: &mut Vec<Unable>, observed: &[Observation<'_>]) -> bool {
+pub(super) fn reconcile(
+    list: &mut Vec<Unable>,
+    observed: &[Observation<'_>],
+    order: &[(usize, &str)],
+) -> bool {
     assert!(observed.windows(2).all(|pair| pair[0].at < pair[1].at));
     if observed.is_empty() || exhausted(list) {
         return false;
@@ -148,10 +185,15 @@ pub(super) fn reconcile(list: &mut Vec<Unable>, observed: &[Observation<'_>]) ->
                     earlier.map_or(seen, |entry| seen.min(entry.seen).max(case.at + 1))
                 }
             };
-            if record_unable(list, case.agent, (case.at, seen)) == Told::Stop {
+            let measured = matches!(boundary, SettlementBoundary::Measured(_));
+            let before = earlier
+                .filter(|_| !measured)
+                .and_then(|entry| entry.before_settlement.clone())
+                .unwrap_or_else(|| reviewers_before(order, seen));
+            if record_unable(list, case.agent, (case.at, seen), Some(before)) == Told::Stop {
                 break;
             }
-            preserve_closure(list, (case.agent, seen), earlier, observed);
+            preserve_closure(list, (case.agent, measured), earlier, observed);
         } else {
             record_readable(list, case.agent, case.at);
         }
@@ -161,22 +203,27 @@ pub(super) fn reconcile(list: &mut Vec<Unable>, observed: &[Observation<'_>]) ->
 
 fn preserve_closure(
     list: &mut [Unable],
-    (agent, seen): (&str, usize),
+    (agent, measured): (&str, bool),
     earlier: Option<&Unable>,
     observed: &[Observation<'_>],
 ) {
     let Some(by) = earlier.and_then(|entry| entry.replaced_by.as_ref()) else {
         return;
     };
-    if observed
-        .iter()
-        .any(|case| case.agent == by && case.at >= seen)
-    {
+    if observed.iter().any(|case| case.agent == by) {
         return;
     }
     let current = list.last_mut().expect("the failure was replayed");
     assert_eq!(current.agent, agent);
     assert_ne!(current.agent, *by);
+    if measured
+        && current
+            .before_settlement
+            .as_ref()
+            .is_some_and(|before| before.contains(by))
+    {
+        return;
+    }
     current.replaced_by = Some(by.clone());
 }
 
@@ -190,10 +237,7 @@ pub(super) fn record_readable(list: &mut [Unable], agent: &str, at: usize) -> bo
     if replay || exhausted(list) {
         return false;
     }
-    let Some(earlier) = list
-        .iter_mut()
-        .find(|u| u.replaced_by.is_none() && at >= u.seen)
-    else {
+    let Some(earlier) = list.iter_mut().find(|u| u.can_be_replaced_by(agent, at)) else {
         return false;
     };
     earlier.replaced_by = by;
@@ -211,23 +255,27 @@ pub(super) fn record_readable(list: &mut [Unable], agent: &str, at: usize) -> bo
 mod tests {
     use super::*;
 
+    fn record_legacy(list: &mut Vec<Unable>, agent: &str, boundary: (usize, usize)) -> Told {
+        record_unable(list, agent, boundary, None)
+    }
+
     /// A lone reviewer's replacement that cannot run ends the stage, once.
     #[test]
     fn a_failed_replacement_ends_the_stage() {
         let mut list = Vec::new();
-        assert_eq!(record_unable(&mut list, "agt_a", (0, 1)), Told::Retry);
-        assert_eq!(record_unable(&mut list, "agt_a2", (1, 2)), Told::Stop);
+        assert_eq!(record_legacy(&mut list, "agt_a", (0, 1)), Told::Retry);
+        assert_eq!(record_legacy(&mut list, "agt_a2", (1, 2)), Told::Stop);
         assert_eq!(
-            record_unable(&mut list, "agt_a", (0, 2)),
+            record_legacy(&mut list, "agt_a", (0, 2)),
             Told::Gate,
             "an earlier retry no longer applies"
         );
         assert_eq!(
-            record_unable(&mut list, "agt_a2", (1, 2)),
+            record_legacy(&mut list, "agt_a2", (1, 2)),
             Told::Stop,
             "a replay"
         );
-        assert_eq!(record_unable(&mut list, "agt_x", (2, 3)), Told::Gate);
+        assert_eq!(record_legacy(&mut list, "agt_x", (2, 3)), Told::Gate);
     }
 
     /// Parallel reads that cannot run each get a replacement, and the first
@@ -235,9 +283,9 @@ mod tests {
     #[test]
     fn parallel_reads_each_get_one_replacement() {
         let mut list = Vec::new();
-        assert_eq!(record_unable(&mut list, "agt_a", (0, 2)), Told::Retry);
+        assert_eq!(record_legacy(&mut list, "agt_a", (0, 2)), Told::Retry);
         assert_eq!(
-            record_unable(&mut list, "agt_b", (1, 2)),
+            record_legacy(&mut list, "agt_b", (1, 2)),
             Told::Retry,
             "a peer"
         );
@@ -246,7 +294,7 @@ mod tests {
             !record_readable(&mut list, "agt_b2", 3),
             "a replay closes no other"
         );
-        assert_eq!(record_unable(&mut list, "agt_a2", (2, 4)), Told::Stop);
+        assert_eq!(record_legacy(&mut list, "agt_a2", (2, 4)), Told::Stop);
     }
 
     /// A full record lets no failure escape: each one past it stops the stage.
@@ -255,10 +303,10 @@ mod tests {
         let mut list = Vec::new();
         for at in 0..MAX_UNABLE {
             let agent = format!("agt_{at}");
-            let told = record_unable(&mut list, &agent, (at, MAX_UNABLE));
+            let told = record_legacy(&mut list, &agent, (at, MAX_UNABLE));
             assert_eq!(told, Told::Retry, "parallel reads");
         }
-        let told = record_unable(&mut list, "agt_r", (MAX_UNABLE, MAX_UNABLE + 1));
+        let told = record_legacy(&mut list, "agt_r", (MAX_UNABLE, MAX_UNABLE + 1));
         assert_eq!(told, Told::Stop, "a replacement that failed");
         assert_eq!(list.len(), MAX_UNABLE + 1, "the record keeps the stop");
         assert!(exhausted(&list));
@@ -268,10 +316,10 @@ mod tests {
     #[test]
     fn a_readable_verdict_after_a_stop_changes_nothing() {
         let mut list = Vec::new();
-        assert_eq!(record_unable(&mut list, "agt_a", (0, 1)), Told::Retry);
-        assert_eq!(record_unable(&mut list, "agt_a2", (1, 2)), Told::Stop);
+        assert_eq!(record_legacy(&mut list, "agt_a", (0, 1)), Told::Retry);
+        assert_eq!(record_legacy(&mut list, "agt_a2", (1, 2)), Told::Stop);
         assert!(!record_readable(&mut list, "agt_c", 2));
-        assert_eq!(record_unable(&mut list, "agt_d", (3, 4)), Told::Gate);
+        assert_eq!(record_legacy(&mut list, "agt_d", (3, 4)), Told::Gate);
     }
 
     /// An earlier archond's record reads as failures any later one replaces.
@@ -281,7 +329,7 @@ mod tests {
             let mut list: Vec<Unable> = serde_json::from_str(raw).unwrap();
             assert_eq!(list.len(), 1, "{raw}");
             assert_eq!(
-                record_unable(&mut list, "agt_b", (1, 2)),
+                record_legacy(&mut list, "agt_b", (1, 2)),
                 Told::Stop,
                 "{raw}"
             );
@@ -296,13 +344,13 @@ mod tests {
     #[test]
     fn a_readable_verdict_closes_only_the_failure_it_replaced() {
         let mut list = Vec::new();
-        assert_eq!(record_unable(&mut list, "agt_a", (0, 1)), Told::Retry);
+        assert_eq!(record_legacy(&mut list, "agt_a", (0, 1)), Told::Retry);
         assert!(
             !record_readable(&mut list, "agt_peer", 0),
             "read before it failed"
         );
         assert!(record_readable(&mut list, "agt_a2", 1));
-        assert_eq!(record_unable(&mut list, "agt_r", (2, 3)), Told::Retry);
-        assert_eq!(record_unable(&mut list, "agt_r2", (3, 4)), Told::Stop);
+        assert_eq!(record_legacy(&mut list, "agt_r", (2, 3)), Told::Retry);
+        assert_eq!(record_legacy(&mut list, "agt_r2", (3, 4)), Told::Stop);
     }
 }

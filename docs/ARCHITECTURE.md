@@ -3317,9 +3317,10 @@ reviewer dispatches, a passing settlement and a retry of that assignment.
 The stage's keyed stop note can follow an earlier retry note and stays owed
 until delivered or the stage ends. A readable reviewer closes its failure
 alone, and a parallel reviewer delegated before the failure gets its own
-replacement. Replay uses the visible children in creation order and keeps
-known settlement boundaries and closures when the underlying events or
-reader have been pruned. The record grants up to eight replacement
+replacement. The record holds the identities of the reviewers present at
+settlement, so pruning an earlier child cannot shift the boundary. Replay
+uses measured event order when available and keeps prior timing and closures
+when their evidence has been pruned. The record grants up to eight replacement
 opportunities and records the first further failure as exhaustion. An earlier archond's
 record (agents alone) reads as failures any later one replaces. That prefix
 ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a

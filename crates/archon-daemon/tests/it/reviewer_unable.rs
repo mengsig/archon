@@ -214,16 +214,62 @@ async fn dispatch_reads_a_single_failed_replacement_of_a_legacy_predecessor() {
 
 #[tokio::test]
 async fn a_recorded_boundary_survives_pruning_its_settlement_event() {
+    for prune_worker in [false, true] {
+        check_pruned_boundary(prune_worker).await;
+    }
+}
+
+async fn check_pruned_boundary(prune_worker: bool) {
     let mut h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let stage = h.running().await.remove(0);
     let parent = stage.aether_agent.as_ref().unwrap();
+    let worker = prune_worker.then(|| h.backend.delegate_as(parent, MODEL, "worker"));
     let first = unavailable_child(&h, parent);
     executor::reviewer_settled(&h.ctx, parent, &first)
         .await
         .unwrap();
     assert!(note_on(&h, parent, &first).contains("delegate one new reviewer"));
     h.backend.forget_settlement_order(&first);
+    if let Some(worker) = worker {
+        h.backend.forget_delegated(&worker);
+    }
+    unavailable_child(&h, parent);
+    reopen(&mut h, &stage).await;
+    finish_with_third_pass(&h, &item, &stage).await;
+}
+
+#[tokio::test]
+async fn measured_history_can_reopen_a_legacy_closure_by_a_parallel_reader() {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let unavailable = h.backend.delegate(parent, REVIEW_MODEL);
+    let parallel = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend
+        .complete_delegated(&unavailable, json!({"verdict": "unable", "reason": BWRAP}));
+    let key = format!("review_unable:{}", stage.id);
+    let legacy = json!([unavailable]);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &legacy.to_string())
+        .unwrap();
+    crate::common::delivery::reviewed_by(
+        &h,
+        &stage,
+        "Parallel review",
+        std::slice::from_ref(&parallel),
+    )
+    .await;
+    executor::reviewer_settled(&h.ctx, parent, &parallel)
+        .await
+        .unwrap();
+    let stored = h.ctx.store.lock().await.kv_get(&key).unwrap().unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored[0]["replaced_by"], parallel.as_str());
     unavailable_child(&h, parent);
     reopen(&mut h, &stage).await;
     finish_with_third_pass(&h, &item, &stage).await;

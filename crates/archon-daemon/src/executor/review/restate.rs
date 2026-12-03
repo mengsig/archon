@@ -27,7 +27,9 @@ use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::review::UNABLE_REFUSAL;
 use archon_queue::Store;
 
-use self::unable::{Observation, Told, Unable, reconcile, record_readable, record_unable};
+use self::unable::{
+    Observation, Told, Unable, reconcile, record_readable, record_unable, reviewers_before,
+};
 use super::admission::is_reviewer;
 use super::record::{RecordedIds, Report};
 use super::{
@@ -248,7 +250,9 @@ async fn keep_unable(
     }
     let mut list = unavailable(&store, stage)?;
     let recorded = list.len();
-    let told = record_unable(&mut list, reviewer.agent.as_str(), (at, seen));
+    let order = reviewer_order(&reviewer.parent, beneath);
+    let before = reviewers_before(&order, seen);
+    let told = record_unable(&mut list, reviewer.agent.as_str(), (at, seen), Some(before));
     if list.len() != recorded {
         keep_availability(&mut store, stage, &list)?;
     }
@@ -282,10 +286,25 @@ pub(super) async fn replay_availability(
     }
     let mut store = ctx.store.lock().await;
     let mut list = unavailable(&store, id)?;
-    if !store.stage_run(id)?.state.is_terminal() && reconcile(&mut list, &observed) {
+    let lead = stage
+        .aether_agent
+        .as_ref()
+        .expect("availability is checked for a lead");
+    let order = reviewer_order(lead, beneath);
+    if !store.stage_run(id)?.state.is_terminal() && reconcile(&mut list, &observed, &order) {
         keep_availability(&mut store, id, &list)?;
     }
     Ok(unable::exhausted(&list))
+}
+
+fn reviewer_order<'a>(lead: &AetherAgentId, beneath: &'a [Descendant]) -> Vec<(usize, &'a str)> {
+    beneath
+        .iter()
+        .filter(|child| child.parent == *lead)
+        .enumerate()
+        .filter(|(_, child)| is_reviewer(&child.role))
+        .map(|(at, child)| (at, child.agent.as_str()))
+        .collect()
 }
 
 async fn observe<'a>(

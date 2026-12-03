@@ -185,8 +185,9 @@ async fn a_failed_retry_that_delegated_only_a_worker_keeps_the_pass() {
 #[tokio::test]
 async fn a_delivery_is_refused_once_the_base_no_longer_holds_the_reviewed_fork() {
     let (h, gh, head, item, reviewer) = refused_post().await;
-    rewrite_base(&h, &gh, &head);
     retried(&h, &item).await;
+    // The base is rewritten while the delivering lead runs, before it posts.
+    rewrite_base(&h, &gh, &head);
 
     let lead = h.running().await.remove(0);
     let prepared = record(&reviewer, json!({"state": "prepared"}));

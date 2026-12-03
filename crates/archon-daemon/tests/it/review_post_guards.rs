@@ -439,7 +439,8 @@ timeout_minutes = 30
 async fn a_pipeline_that_declares_no_review_keeps_its_own_publication() {
     let (h, _gh, head) = fork_pull_request().await;
     h.add_pipeline("read-only", UNREVIEWED);
-    let mut asked = enqueue_request("read #200", "read-only", ReviewLevel::None);
+    // Its gated stage fixes the level: the pipeline declares no review a lead holds.
+    let mut asked = enqueue_request("read #200", "read-only", ReviewLevel::Standard);
     asked.onto = Some(OntoTarget::Pr(200));
     let item = enqueue(&h, asked).await.expect("a read of #200");
     assert!(item.onto.as_deref().is_some_and(|onto| onto.review_only));

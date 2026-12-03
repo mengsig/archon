@@ -6,9 +6,10 @@ use super::{
     wrapped_summary,
 };
 use archon_core::run::summary_json_and_prose;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeltaHistory {
     pub reviewed_heads: BTreeSet<String>,
     pub first_reviewed: Option<String>,

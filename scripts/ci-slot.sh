@@ -23,7 +23,7 @@ resolve_slots() {
     policy=$1
     if [ ! -e "$policy" ] && [ ! -L "$policy" ]; then
         policy_dir=${policy%/*}
-        if [ -d "$policy_dir" ] && { [ ! -x "$policy_dir" ] || [ ! -r "$policy_dir" ]; }; then
+        if [ -d "$policy_dir" ] && [ ! -x "$policy_dir" ]; then
             printf 'ci-slot: cannot check for host policy at %s\n' "$policy" >&2
             exit 2
         fi

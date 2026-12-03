@@ -223,6 +223,45 @@ pub(crate) async fn cold_after_reads_of_a_fix_from_the_merge_base(
     (cold, whole)
 }
 
+/// Three reviewers of the first lead passed its first head whole and a fourth failed it
+/// with a blocker; a fifth passed the commit after it, which changes no file, as the fix.
+/// Then both early ends: the cold lead, the three that passed and the first head.
+pub(crate) async fn cold_after_a_fail_the_next_commit_s_reader_answered(
+    h: &Harness,
+) -> (StageRun, Vec<AetherAgentId>, String) {
+    let first = h.running().await.remove(0);
+    let agent = lead_agent(&first);
+    let built = shipped_by(h, &first, "the reviewed head", json!({})).await;
+    let reviewed = verdict_on(&built, "pass")["head"].clone();
+    let passing: Vec<AetherAgentId> = (0..3)
+        .map(|_| h.backend.delegate(&agent, REVIEW_MODEL))
+        .collect();
+    for reviewer in &passing {
+        h.backend
+            .complete_delegated(reviewer, verdict_on(&built, "pass"));
+    }
+    let failed = h.backend.delegate(&agent, REVIEW_MODEL);
+    let blocker =
+        json!({"title": "drops the tail", "blocking": true, "evidence": "a failing test"});
+    let fail = json!({"verdict": "fail", "head": reviewed, "findings": [blocker]});
+    h.backend.complete_delegated(&failed, fail);
+    let workspace = h.ctx.store.lock().await.run(&first.run).unwrap().workspace;
+    let unchanged = ["commit", "--quiet", "--allow-empty", "-m", "Keep the tail"];
+    git(&workspace, &unchanged);
+    let fixed = git(&workspace, &["rev-parse", "HEAD"]);
+    let last = h.backend.delegate(&agent, REVIEW_MODEL);
+    let answer = json!({"verdict": "pass", "head": fixed, "base": reviewed, "findings": [],
+        "resolved_findings": [format!("{failed}:1")]});
+    h.backend.complete_delegated(&last, answer);
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+    resumed_ends(h, &agent, prose_only()).await;
+    let cold = h.running().await.remove(0);
+    assert_eq!(cold.attempt, 2, "the cold retry is the next attempt");
+    let reviewed = reviewed.as_str().expect("a commit id").to_owned();
+    (cold, passing, reviewed)
+}
+
 /// Three reviewers of the first lead passed its first head whole, then one reviewer passed
 /// each of `fixes` commits after it as a delta from the commit before; with `amended`, one
 /// more passed a commit since amended away. Then both early ends: the cold lead.

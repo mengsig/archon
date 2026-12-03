@@ -20,9 +20,9 @@ use crate::capped_retry::{lead_agent, reviewed_item, strict_item};
 use crate::common::delivery::{pass_by, record as unshipped};
 use crate::common::{Harness, REVIEW_MODEL, git};
 use crate::early_end::{
-    cold_after_a_fix_one_reviewer_read, cold_after_an_amend_and_a_fix_many_read,
-    cold_after_an_amend_and_a_standing_fail, cold_after_fixes_each_read_from_the_one_before,
-    cold_after_reads_of_a_fix_from_the_merge_base,
+    cold_after_a_fail_the_next_commit_s_reader_answered, cold_after_a_fix_one_reviewer_read,
+    cold_after_an_amend_and_a_fix_many_read, cold_after_an_amend_and_a_standing_fail,
+    cold_after_fixes_each_read_from_the_one_before, cold_after_reads_of_a_fix_from_the_merge_base,
 };
 
 const SUMMARY: &str = "Shipped the reviewed head.";
@@ -299,29 +299,33 @@ async fn an_offer_counts_a_read_from_the_merge_base_as_a_whole_change_one() {
     );
 }
 
-/// Three passed the first head whole and a fourth the fix after it. The worktree moves back
-/// once the history is judged: the names and the offer are judged at the head the history was.
+/// Three reviewers passed the first head whole and a fourth failed it; a fifth passed the
+/// next commit, which changes no file, so the record's tree tells the two heads apart no
+/// more. The worktree moves back once the whole history is judged: the three names are
+/// still judged at the head the history was, which none of them read.
 #[tokio::test]
 async fn names_are_judged_at_the_head_the_history_was_judged_at_though_the_worktree_moved() {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
-    let (cold, earlier, last) = cold_after_a_fix_one_reviewer_read(&h, 3).await;
-    let short = naming(&h, &cold, &earlier).await;
+    let (cold, passing, first) = cold_after_a_fail_the_next_commit_s_reader_answered(&h).await;
+    let short = naming(&h, &cold, &passing).await;
     let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
     let judged = git(&workspace, &["rev-parse", "HEAD"]);
-    let first = git(&workspace, &["rev-parse", "HEAD^"]);
-    assert_ne!(judged, first, "the fix follows the head the three read");
+    assert_ne!(judged, first, "the history is judged past the fail");
 
+    // Judged once first: tracing fixes whether a log is heard when a thread first meets it,
+    // and only a subscriber set after that is asked again.
+    let unmoved = refusal(precheck(&h, &cold, short.clone()).await);
+    let at = format!("do not identify the verified review at {judged}");
+    assert!(unmoved.contains(&at), "the names make no review: {unmoved}");
     let moving = moving_back_once_judged(&workspace, &first);
     let told = refusal(precheck(&h, &cold, short).await);
     drop(moving);
     let now = git(&workspace, &["rev-parse", "HEAD"]);
     assert_eq!(now, first, "the worktree moved once judged: {told}");
-    let at = format!("do not identify the verified review at {judged}");
     assert!(told.contains(&at), "the names are judged there too: {told}");
     let (_, names) = offered(&told);
-    assert_eq!(names.len(), 4, "the offer is judged there too: {told}");
-    assert!(names.iter().any(|name| name == last.as_str()), "{told}");
+    assert_eq!(names.len(), 5, "the fail and its answer are named: {told}");
     let state = h.state(&item.id).await;
     assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }

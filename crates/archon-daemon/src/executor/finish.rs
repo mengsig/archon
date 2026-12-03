@@ -2,6 +2,7 @@
 //! entries, the orchestrator trigger, and worktree cleanup.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use archon_core::catalog::{StageKind, is_snapshot_of};
 use archon_core::error::ArchonError;
@@ -75,12 +76,17 @@ pub(super) async fn finish_run(
     };
     Box::pin(delete_role_branches(ctx, &run)).await?;
     let plan = super::plan_view::finished(ctx, table, (&run, &state)).await?;
+    let succeeded = matches!(state, RunState::Succeeded { .. });
+    let known = super::review_post::before_finish(ctx, &run, succeeded).await?;
     let now = archon_core::now();
     let finished = {
         let mut store = ctx.store.lock().await;
         run.cost_usd = store.spend_for_run(&run.id, archon_core::cost::API_EQUIVALENT)?;
         run.shipped = match &proof {
-            ShippingProof::Daemon => true,
+            ShippingProof::Daemon => {
+                super::ship::retain_delivery(&mut store, &run.id)?;
+                true
+            }
             ShippingProof::Stage(id) => store
                 .stage_runs(&run.id)?
                 .iter()
@@ -97,9 +103,16 @@ pub(super) async fn finish_run(
         {
             store.kv_delete(&key)?;
         }
+        // The kept review post and its blocker commit with the run, so a crash leaves neither half done.
+        let (writes, owed) = super::review_post::finishing(&store, &run, succeeded, known)?;
+        if let (Some(owed), RunState::Succeeded { summary }) = (&owed, &mut state) {
+            // The item's own summary leads with it, so every report of the finish carries it.
+            *summary = format!("{owed}\n{summary}");
+        }
         run.finish(state, now)?;
         let mut finished =
-            store.finish_run_with_plan(&run, plan.as_ref(), item_state(&run), now)?;
+            store.finish_run_with_writes(&run, plan.as_ref(), item_state(&run), now, &writes)?;
+        finished.answers.append(&mut finished.notices);
         if let Some(planned) = &repair {
             match planned.requeue(&mut store) {
                 Ok(queued) => finished.item = queued,
@@ -109,8 +122,9 @@ pub(super) async fn finish_run(
                 }
             }
         }
-        finished
+        (finished, owed)
     };
+    let (finished, owed) = finished;
     crate::learned::finished(ctx, &run).await;
     let item = finished.item;
     frozen::discard(&ctx.paths.data_dir, &run.id);
@@ -129,7 +143,11 @@ pub(super) async fn finish_run(
     }
     assert!(item.state.is_terminal(), "finish_run settles the item");
     let pr_url = pr_url(ctx, &run).await?;
-    announce(ctx, &item, Some(&run), blocker, pr_url).await?;
+    let told = Told {
+        blocker,
+        owed: owed.as_deref(),
+    };
+    announce(ctx, &item, Some(&run), told, pr_url).await?;
     let mut follow = FollowUp::poke();
     follow.stop.push(run.id.clone());
     follow.stacks.extend(stacks_of(ctx, &run).await?);
@@ -375,14 +393,21 @@ async fn cleanup_for(
 /// for a snapshot, ended), or its start was abandoned (`when` says which).
 /// The worktree's build caches go first, so a stray untracked file that
 /// keeps the worktree (a change is never discarded) keeps only its source.
-/// A snapshot is removed with `--force` instead. Its stacks are the caller's
-/// to tear down first, off the run table.
+/// A snapshot is removed with `--force` instead. The caller tears down its
+/// stacks first, off the run table. An abandoned start may also take back the
+/// branch it created, after Git removes its worktree and while it holds the mark.
 pub(super) async fn remove_worktree(
     ctx: &DaemonContext,
     cleanup: Cleanup,
     when: &str,
-    mark: Option<crate::gc::Mark>,
+    mark: crate::gc::Mark,
+    branch: Option<(String, String)>,
 ) -> Result<(), ArchonError> {
+    assert!(
+        branch.is_none() || !cleanup.snapshot,
+        "a snapshot has no branch"
+    );
+    assert!(cleanup.worktree.starts_with(&ctx.paths.worktrees));
     let cache_dirs = ctx.config.worktrees.cache_dirs.clone();
     let manager = WorktreeManager::new(
         ctx.paths.worktrees.clone(),
@@ -391,18 +416,22 @@ pub(super) async fn remove_worktree(
     .with_cache_dirs(cache_dirs.clone());
     let data_dir = ctx.paths.data_dir.clone();
     let target = cleanup.worktree.clone();
-    let (reclaimed, removed) = tokio::task::spawn_blocking(move || {
+    let (reclaimed, removed, deleted) = tokio::task::spawn_blocking(move || {
         let _mark = mark;
         // A snapshot goes whole with `--force`, so its caches need no cleaning.
         if cleanup.snapshot {
             let removed = manager.remove_snapshot(&cleanup.repo_path, &cleanup.worktree);
-            return (Ok(None), removed);
+            return (Ok(None), removed, Ok(()));
         }
         let reclaimed = crate::gc::cache::reclaim_worktree(&cleanup.worktree, &cache_dirs);
-        (
-            reclaimed,
-            manager.remove(&data_dir, &cleanup.repo_path, &cleanup.worktree),
-        )
+        let removed = manager.remove(&data_dir, &cleanup.repo_path, &cleanup.worktree);
+        let deleted = match branch {
+            Some((name, tip)) if removed.is_ok() && !cleanup.worktree.exists() => {
+                crate::worktree::delete_created_branch(&cleanup.repo_path, &name, &tip)
+            }
+            _ => Ok(()),
+        };
+        (reclaimed, removed, deleted)
     })
     .await
     .map_err(|e| ArchonError::io("worktree removal task", std::io::Error::other(e)))?;
@@ -411,8 +440,20 @@ pub(super) async fn remove_worktree(
         if let Err(error) = reclaimed {
             tracing::debug!(worktree = %target.display(), %error, "caches not cleaned first");
         }
-        return Ok(());
+        return deleted;
     };
+    report_kept_worktree(ctx, &target, when, &error, reclaimed).await
+}
+
+async fn report_kept_worktree(
+    ctx: &DaemonContext,
+    target: &Path,
+    when: &str,
+    error: &ArchonError,
+    reclaimed: Result<Option<u64>, ArchonError>,
+) -> Result<(), ArchonError> {
+    assert!(target.starts_with(&ctx.paths.worktrees));
+    assert!(!when.is_empty(), "a removal report says when");
     tracing::warn!(worktree = %target.display(), %error, "worktree not removed");
     let caches = match reclaimed {
         Ok(Some(bytes)) => format!(" Its build caches were deleted ({}).", gib(bytes)),
@@ -431,8 +472,18 @@ pub(super) async fn remove_worktree(
             command_result: None,
         },
     )
-    .await?;
-    Ok(())
+    .await
+    .map(drop)
+}
+
+/// What a finished item's news tells beyond its outcome.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Told<'a> {
+    /// The operator must act.
+    pub blocker: bool,
+    /// The blocker of a passed review whose required post is still owed,
+    /// already in the feed and leading the item's summary.
+    pub owed: Option<&'a str>,
 }
 
 /// One `Blocker` when the operator must act, otherwise an `Outcome`, and the
@@ -442,12 +493,16 @@ pub(super) async fn announce(
     ctx: &DaemonContext,
     item: &QueueItem,
     run: Option<&PipelineRun>,
-    blocker: bool,
+    told: Told<'_>,
     pr_url: Option<String>,
 ) -> Result<(), ArchonError> {
     assert!(
         item.state.is_terminal(),
         "only finished items are announced"
+    );
+    assert!(
+        told.owed.is_none() || matches!(item.state, QueueState::Succeeded { .. }),
+        "only a passed review owes its post"
     );
     let acceptance =
         super::acceptance::readiness(ctx, item, crate::readers::ReadOn::Writer).await?;
@@ -460,18 +515,7 @@ pub(super) async fn announce(
     } else {
         outcome_text(item)
     };
-    let stages = match run {
-        Some(run) if !matches!(item.state, QueueState::Succeeded { .. }) => {
-            match ctx.store.lock().await.stage_runs(&run.id) {
-                Err(error) if !error.is_store() => {
-                    tracing::warn!(run = %run.id, %error, "stage rows unreadable; notice without them");
-                    Vec::new()
-                }
-                other => other?,
-            }
-        }
-        _ => Vec::new(),
-    };
+    let stages = notice_stages(ctx, item, run).await?;
     let advice = failure_advice(item, run, &stages);
     let notice = if matches!(item.state, QueueState::Failed { .. }) {
         failure_notice(item, run, &stages)
@@ -482,14 +526,17 @@ pub(super) async fn announce(
             None => clipped,
         }
     };
-    let needs_operator = blocker || failed_blocked(item);
+    let needs_operator = told.blocker || told.owed.is_some() || failed_blocked(item);
     let run = run.map(|r| &r.id);
     let kind = if needs_operator {
         NotificationKind::Blocker
     } else {
         NotificationKind::Outcome
     };
-    notify(ctx, kind, &notice, Some(&item.id), run).await?;
+    // The owed post's blocker, committed with the run, is its completion notice.
+    if told.owed.is_none() {
+        notify(ctx, kind, &notice, Some(&item.id), run).await?;
+    }
     crate::push::finished(ctx, item, needs_operator);
     ctx.coordination.changed.notify_one();
     if item.initiative.is_some() {
@@ -517,6 +564,26 @@ pub(super) async fn announce(
         ctx.mirrors.request_repo(repo);
     }
     tell_orchestrator(ctx, item, finished, needs_operator).await
+}
+
+/// The stage runs a failed item's notice reads; none for a success.
+async fn notice_stages(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    run: Option<&PipelineRun>,
+) -> Result<Vec<StageRun>, ArchonError> {
+    assert!(item.state.is_terminal(), "only a finished item is told");
+    let Some(run) = run.filter(|_| !matches!(item.state, QueueState::Succeeded { .. })) else {
+        return Ok(Vec::new());
+    };
+    assert_eq!(run.item, item.id, "the run is the item's");
+    match ctx.store.lock().await.stage_runs(&run.id) {
+        Err(error) if !error.is_store() => {
+            tracing::warn!(run = %run.id, %error, "stage rows unreadable; notice without them");
+            Ok(Vec::new())
+        }
+        other => other,
+    }
 }
 
 /// Hand `finished` to the orchestrator; a routine success waits up to [`MAX_SUCCESS_DEFER`]
@@ -899,7 +966,7 @@ pub(super) async fn cancel_item(
         .lock()
         .await
         .transition_item(id, next, archon_core::now())?;
-    announce(ctx, &item, None, false, None).await?;
+    announce(ctx, &item, None, Told::default(), None).await?;
     Ok(FollowUp::poke())
 }
 

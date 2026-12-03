@@ -9,11 +9,14 @@
 use std::path::Path;
 
 use archon_core::error::ArchonError;
+use archon_queue::Store;
 use serde::Deserialize;
+use tokio::sync::MutexGuard;
 
 use archon_core::repo::Repo;
 
 use super::super::gh::{self, needs_operator};
+use crate::context::DaemonContext;
 use crate::gh_account::{self, Token};
 use crate::worktree::shadow::Shadow;
 use crate::worktree::stack;
@@ -29,43 +32,81 @@ pub(crate) struct Request<'a> {
     pub draft: bool,
 }
 
-/// Push `commit`, the one the checks proved, to `branch` on `repo`'s `origin`, never
-/// forced, as the repository's GitHub login when it has one; what `origin` already
-/// has is a success, so a repeated delivery pushes once.
-pub(super) async fn push(
+/// Where a push to `origin` goes and as whom, read ahead of the push: no
+/// credential lookup then stands between its last check and `git push`.
+pub(super) struct Prepared {
+    url: String,
+    token: Option<Token>,
+}
+
+/// The destination and credentials of a push to `repo`'s `origin`, as the
+/// repository's GitHub login when it has one; an inner `Err` says why not.
+pub(super) async fn prepare(
     binary: &Path,
-    data_dir: &Path,
     repo: &Repo,
-    branch: &str,
-    commit: &str,
-) -> Result<Result<(), String>, ArchonError> {
-    assert!(!branch.is_empty(), "a run has a branch");
-    assert!(stack::is_commit_id(commit), "the checked commit is pushed");
+) -> Result<Result<Prepared, String>, ArchonError> {
+    assert!(repo.path.is_absolute(), "a registered repository");
     let token = match gh::token(binary, repo).await {
         Ok(token) => token,
         Err(ArchonError::Invalid(blocked)) => return Ok(Err(blocked)),
         Err(error) => return Err(error),
     };
-    let (data_dir, path) = (data_dir.to_owned(), repo.path.clone());
+    let path = repo.path.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let url = push_target(&path, token.as_ref())?;
+        let named = !matches!(&url, Ok(url) if url.is_empty());
+        assert!(named, "a push destination is a URL");
+        Ok(url.map(|url| Prepared { url, token }))
+    });
+    prepared
+        .await
+        .map_err(|e| ArchonError::io("preparing the push", std::io::Error::other(e)))?
+}
+
+type PushGuard<'a> = Result<Result<Option<MutexGuard<'a, Store>>, String>, ArchonError>;
+
+/// The blocking worker's last check. A successful check may hold the store
+/// lock until the Git process starts.
+pub(super) type PushCheck = Box<dyn for<'a> FnOnce(&'a DaemonContext) -> PushGuard<'a> + Send>;
+
+/// Push `commit`, the one the checks proved, to `branch` on `repo`'s `origin` as
+/// `prepared`, never forced, unless `check` refuses; what `origin`
+/// already has is a success, so a repeated delivery pushes once.
+pub(super) async fn push(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    prepared: Prepared,
+    (branch, commit): (&str, &str),
+    check: PushCheck,
+) -> Result<Result<(), String>, ArchonError> {
+    assert!(!branch.is_empty(), "a run has a branch");
+    assert!(stack::is_commit_id(commit), "the checked commit is pushed");
+    let (ctx, path) = (ctx.arc(), repo.path.clone());
     let (branch, commit) = (branch.to_owned(), commit.to_owned());
-    tokio::task::spawn_blocking(move || push_now(&data_dir, &path, &branch, &commit, token))
+    let pushing = move || {
+        let delivered = (branch.as_str(), commit.as_str());
+        push_now(&ctx, &path, delivered, prepared, check)
+    };
+    tokio::task::spawn_blocking(pushing)
         .await
         .map_err(|e| ArchonError::io("the push task", std::io::Error::other(e)))?
 }
 
 fn push_now(
-    data_dir: &Path,
+    ctx: &DaemonContext,
     repo: &Path,
-    branch: &str,
-    commit: &str,
-    token: Option<Token>,
+    (branch, commit): (&str, &str),
+    prepared: Prepared,
+    check: PushCheck,
 ) -> Result<Result<(), String>, ArchonError> {
-    let url = match push_target(repo, token.as_ref())? {
-        Ok(url) => url,
+    let Prepared { url, token } = prepared;
+    let shadow = Shadow::of(&ctx.paths.data_dir, repo)?;
+    let delivered = (branch, commit);
+    let pushed = match stack::push_unless(&shadow, &url, delivered, token.as_ref(), || check(ctx))?
+    {
+        Ok(pushed) => pushed,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let shadow = Shadow::of(data_dir, repo)?;
-    let pushed = stack::push(&shadow, &url, branch, commit, token.as_ref())?;
     if pushed.status.success() {
         return Ok(Ok(()));
     }

@@ -414,7 +414,9 @@ leaves room for the framing and keeps the whole within it, with the same
 omitted-bytes line; the whole text is the stage run's own snapshot,
 `.archon/reports/request-<item>.<stage run>.txt`, which nothing rewrites. Such a
 lead's children get no note with the request; a `reviewer` is sent only its
-order to check each requirement. Once the item's brief is amended, a child
+order to check each requirement. A lead whose contract was issued before
+blockers needed a probe has its reviewers sent the order of then, so they mark
+blocking what its review is read by. Once the item's brief is amended, a child
 created after it gets the current request as the note above, since its
 preamble holds the earlier one. Against an Aether without the feature, every
 child gets the note as above.
@@ -470,11 +472,21 @@ delta:
 Each finding is marked `"blocking": true` or `false`. Blocking findings are
 correctness bugs, security or safety issues, failing or missing tests for
 changed behaviour, and broken documented behaviour; a brief may narrow or
-extend the class. The rest are follow-ups the lead lists in its summary and
+extend the class. A new blocker quotes the request (or a spec or doc line) in
+`citation` and gives `probe`, `{"command", "expected", "observed"}` all
+filled: a probe of the reviewer's own that the lead can rerun to see the
+violation. Archon records a new blocker lacking either as a follow-up rather
+than refusing the result, and an earlier blocker a re-review upholds needs no
+new probe: the finding that lists its ID first keeps the probe recorded for it,
+and any other finding under that ID is a new one. The finding is handed on as its
+latest blocking listing words it, to a resumed lead as well. Every reviewer runs at `medium` effort or
+higher, whatever its lead's effort, and is told to list the behaviour the
+request requires or clearly implies and to probe the change for each. The rest are follow-ups the lead lists in its summary and
 `pr.body`: a `pass` beside follow-ups passes, and a `pass` with a finding
-marked `"blocking": true` is refused. A `fail` always fails, whatever its
-findings, but only its blocking ones (a finding with no mark among them)
-count as a review round.
+marked `"blocking": true` that cites and probes it is refused. A `fail` fails, but only its blocking
+ones (a finding with no mark among them) count as a review round; a `fail`
+whose blockers were all recorded as follow-ups for want of a citation or
+probe passes with them, as does a re-review's whose were all new test gaps.
 A `verdict` (or `result`, `status`) that is exactly
 `approve_with_nonblocking_finding(s)` or `pass_with_nonblocking_finding(s)`
 reads as `pass`, with every rule of a pass: it needs its `head`, and a
@@ -1220,9 +1232,11 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   `## Review on record` (see "A declared review").
 - **Every agent of a worktree item queued after others** (`depends_on`)
   gets a `## Dependencies` section with each dependency's branch and PR.
-  An unmerged dependency in the same repository becomes the real
-  `{{base_branch}}`: Archon forks from the first parent's branch, merges
-  other parents, and targets the parent branch when opening the PR.
+  An unmerged dependency in the same repository that delivered a branch of
+  its own becomes the real `{{base_branch}}`: Archon forks from the first
+  parent's branch, merges other parents, and targets the parent branch when
+  opening the PR. One that shipped nothing, or shipped `onto` another pull
+  request, is only waited for: the branch forks from the base.
   Review and diff against this base. Dependencies in other repositories
   give context without contributing a Git branch.
 - **Initiative members** get the shared contract (2 KiB at most by default,
@@ -1552,11 +1566,13 @@ and has it reviewed:
   fail whose blockers are all new, none a test gap and
   none with a `failure_scenario` (the input and the wrong result or
   crash) is refused and counts for no round; one blocker that stands
-  keeps the whole fail. In every round a blocking finding cites what it
-  rests on: `citation`, a verbatim quote of the request or a spec or doc
-  line with its path, or for a crash, failing test, data loss or security
-  hole `evidence`, a test name, command output or code line. A fail with an
-  uncited blocker is refused as malformed and counts for no round. The lead
+  keeps the whole fail. A new blocking finding quotes the request or a spec
+  or doc line with its path in `citation` and gives a full `probe`; one
+  lacking either is recorded as a follow-up before any other check, and a
+  finding too malformed to describe is refused and counts for no round. A
+  lead issued a contract from before probes keeps its rule: a blocker cites
+  or gives `evidence` (a test name, command output or code line), and one
+  with neither is refused as malformed. The lead
   rereads the cited text before fixing; a finding the request or spec
   refutes it disputes, quoting that text, instead of changing code, and the
   next reviewer upholds it with a citation or withdraws it with

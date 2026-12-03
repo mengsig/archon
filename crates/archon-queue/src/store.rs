@@ -85,6 +85,7 @@ use archon_core::steer::RunEdit;
 
 use crate::data_lock::DataLock;
 use crate::dispatch::DispatchSnapshot;
+use stacks::{StackFork, StackParent};
 
 pub use design::{FinishRecord, NewDesignNote, NewDesignSession, NoteChange, SessionPatch};
 pub use model_evidence::ModelEvidenceSnapshot;
@@ -111,6 +112,9 @@ pub mod keys {
     pub const CURSOR_NOTIFICATION_CENTER: &str = "notification_center_feed_cursor";
     /// Prefix: + question id → the notification whose answer was refused.
     pub const NOTIFICATION_CENTER_REFUSED: &str = "notification_center_refused:";
+    /// Prefix: + queue item id → a `review` item's passed review whose
+    /// required pull request comment is still owed; pruned with the item.
+    pub const REVIEW_POST_PREFIX: &str = "review_post:";
     /// Prefix: + queue item id → the JSON list of keys of the blockers posted for it.
     pub const NOTIFICATION_CENTER_BLOCKERS: &str = "notification_center_blockers:";
     /// `<item>`: the feed head when a view of the settled item last asked the
@@ -172,12 +176,23 @@ impl AgentHandoff {
     }
 }
 
-/// What [`Store::finish_run`] committed: the settled item, and the feed
-/// answers that closed the questions of the gates it withdrew.
+/// What [`Store::finish_run`] committed: the settled item, the feed
+/// answers that closed the questions of the gates it withdrew, and the
+/// notices [`FinishWrites`] added.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinishedRun {
     pub item: QueueItem,
     pub answers: Vec<FeedItem>,
+    pub notices: Vec<FeedItem>,
+}
+
+/// What a caller writes in the transaction that finishes a run, so none of it
+/// is left half done by a crash: `kv` keys set or deleted, and feed notices.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FinishWrites {
+    pub set: Vec<(String, String)>,
+    pub delete: Vec<String>,
+    pub notices: Vec<FeedEntry>,
 }
 
 /// What a store keeps in memory beside its connection.
@@ -524,7 +539,17 @@ impl Store {
     /// At most one non-terminal run per item, and only for a `dispatching`
     /// item of the same pipeline.
     pub fn insert_run(&mut self, run: &PipelineRun) -> Result<(), ArchonError> {
-        runs::insert(&mut self.conn, run)
+        runs::insert(&mut self.conn, run, None)
+    }
+    /// [`Store::insert_run`] for the first run on its branch, recording in the
+    /// same transaction the `fork` that branch made and the `parents` it stacks on.
+    pub fn insert_run_forked(
+        &mut self,
+        run: &PipelineRun,
+        fork: &StackFork,
+        parents: &[StackParent],
+    ) -> Result<(), ArchonError> {
+        runs::insert(&mut self.conn, run, Some((fork, parents)))
     }
     /// A finished run cannot change state again, and a live run finishes
     /// only through [`Store::finish_run`].
@@ -551,8 +576,24 @@ impl Store {
         next: QueueState,
         at: Timestamp,
     ) -> Result<FinishedRun, ArchonError> {
+        self.finish_run_with_writes(run, plan, next, at, &FinishWrites::default())
+    }
+
+    /// [`Store::finish_run_with_plan`] with `writes` in the same transaction.
+    pub fn finish_run_with_writes(
+        &mut self,
+        run: &PipelineRun,
+        plan: Option<&RunPlan>,
+        next: QueueState,
+        at: Timestamp,
+        writes: &FinishWrites,
+    ) -> Result<FinishedRun, ArchonError> {
+        let keys = writes.set.iter().map(|(key, _)| key).chain(&writes.delete);
+        for key in keys {
+            intent::check_public_key(key)?;
+        }
         let min_uses = self.learning_config()?.retire_min_uses;
-        runs::finish(&mut self.conn, run, plan, next, at, min_uses)
+        runs::finish(&mut self.conn, (run, plan), next, (at, min_uses), writes)
     }
     pub fn run(&self, id: &PipelineRunId) -> Result<PipelineRun, ArchonError> {
         runs::load(&self.conn, id)

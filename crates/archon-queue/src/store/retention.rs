@@ -439,10 +439,12 @@ fn delete_chosen(
     Ok(())
 }
 
-/// The per-item `kv` families: an item's steers, steered stages and restack
-/// index entries, a run's applied mark, review, plan and leftover verdict
-/// restatements, and how a pull request only pruned runs delivered to ended. A reshaped run's outcome keeps saying so
-/// once its run edits are gone, as learning leaves reshaped runs out.
+/// The per-item `kv` families: an item's steers, steered stages, kept review
+/// post and restack index entries, a run's applied mark, review, plan, kept
+/// base, ship mode and delivery, and leftover verdict restatements, and how
+/// a pull request only pruned runs delivered to ended. A reshaped run's
+/// outcome keeps saying so once its run edits are gone, as learning leaves
+/// reshaped runs out.
 fn prune_item_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
     tx.execute(
         "INSERT OR IGNORE INTO kv (key, value)
@@ -455,17 +457,22 @@ fn prune_item_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
         .execute(
             "DELETE FROM kv WHERE key IN (SELECT 'steers:' || id FROM temp.prune_items
                                           UNION SELECT 'shape:' || id FROM temp.prune_items
+                                          UNION SELECT ?3 || id FROM temp.prune_items
                                           UNION SELECT 'learning/applied/' || id FROM temp.prune_runs
                                           UNION SELECT 'run_review:' || id FROM temp.prune_runs
+                                          UNION SELECT 'run_base:' || id FROM temp.prune_runs
+                                          UNION SELECT 'run_ship:' || id FROM temp.prune_runs
+                                          UNION SELECT 'run_delivered:' || id FROM temp.prune_runs
                                           UNION SELECT ?1 || id FROM temp.prune_runs
                                           UNION SELECT ?2 || id FROM stage_runs
                                                 WHERE run IN (SELECT id FROM temp.prune_runs))",
             [
                 super::run_plans::PREFIX,
                 super::keys::STAGE_DEFERRED_UNTIL_PREFIX,
+                super::keys::REVIEW_POST_PREFIX,
             ],
         )
-        .ctx("prune steer histories, finished run plans and stage timing metadata")?;
+        .ctx("prune steer histories, kept review posts, finished run plans and stage timing metadata")?;
     let settled = tx
         .execute(
             "DELETE FROM kv WHERE key IN (
@@ -479,19 +486,7 @@ fn prune_item_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
             [],
         )
         .ctx("prune settled pull requests")?;
-    let restack = tx
-        .execute(
-            "DELETE FROM kv WHERE key IN (SELECT 'restack_target:' || id FROM temp.prune_items)",
-            [],
-        )
-        .ctx("prune restack targets")?;
-    let fixes = tx
-        .execute(
-            "DELETE FROM kv WHERE key >= 'restack_fix:' AND key < 'restack_fix;'
-             AND substr(key, 13, instr(substr(key, 13), ':') - 1) IN (SELECT id FROM temp.prune_items)",
-            [],
-        )
-        .ctx("prune restack fix indexes")?;
+    let stacks = prune_stack_kv(tx)?;
     // A crash between a stage run's settlement and its key's removal leaves one.
     let stage_records = tx
         .execute(
@@ -503,7 +498,36 @@ fn prune_item_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
             [],
         )
         .ctx("prune verdict restatements and carried swarm slots")?;
-    Ok(steers + settled + restack + fixes + stage_records)
+    Ok(steers + settled + stacks + stage_records)
+}
+
+/// The pruned items' stack records: restack targets and fix indexes, and the
+/// fork of each of their branches.
+fn prune_stack_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
+    assert!(!tx.is_autocommit(), "pruned with the items they belong to");
+    let restack = tx
+        .execute(
+            "DELETE FROM kv WHERE key IN (SELECT 'restack_target:' || id FROM temp.prune_items
+                                          UNION SELECT 'stack_fork:' || id FROM temp.prune_items)",
+            [],
+        )
+        .ctx("prune restack targets and stack forks")?;
+    let branch_forks = tx
+        .execute(
+            "DELETE FROM kv WHERE key >= 'stack_fork:' AND key < 'stack_fork;'
+             AND instr(key, '@') > 0
+             AND substr(key, 12, instr(key, '@') - 12) IN (SELECT id FROM temp.prune_items)",
+            [],
+        )
+        .ctx("prune branch stack forks")?;
+    let fixes = tx
+        .execute(
+            "DELETE FROM kv WHERE key >= 'restack_fix:' AND key < 'restack_fix;'
+             AND substr(key, 13, instr(substr(key, 13), ':') - 1) IN (SELECT id FROM temp.prune_items)",
+            [],
+        )
+        .ctx("prune restack fix indexes")?;
+    Ok(restack + branch_forks + fixes)
 }
 
 /// Operator confirmations whose question closed and was asked before the

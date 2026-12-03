@@ -14,7 +14,9 @@
 //! their default), and for the adaptive lead that builds alone (its catalog
 //! text and its reviewer-only Delegation section, with no worker line), and for
 //! the adaptive lead that decides whether to split (its catalog text, worker line
-//! and Builders section) with `swarm` retired as a built-in. These changes apply with and without effort sizing. One input differs since:
+//! and Builders section) with `swarm` retired as a built-in, and for reviewers
+//! held to medium effort or higher and blockers that give a probe. These
+//! changes apply with and without effort sizing. One input differs since:
 //! dispatch holds an item while the catalog lists no model, so the harness
 //! lists some.
 use std::path::{Path, PathBuf};

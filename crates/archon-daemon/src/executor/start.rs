@@ -17,8 +17,10 @@ use archon_core::run::{PipelineRun, RunState};
 use archon_pipeline::autonomy::OperatorGates;
 use archon_pipeline::reviewer_plan::{PolicyReach, ReviewerCheck};
 use archon_pipeline::{ApprovedProposal, PipelineSpec, RunDriver, RunVars};
-use archon_queue::store::stacks::{StackFix, StackParent};
+use archon_queue::store::stacks::{StackFix, StackFork, StackParent};
 
+use super::onto::ReviewedPr;
+use super::restack::{Forked, MergedParent};
 use super::{Cleanup, FollowUp, RunTable, finish, frozen, recover, settle};
 use crate::context::DaemonContext;
 use crate::knobs::{self, ItemRoute};
@@ -36,7 +38,34 @@ struct Prepared {
     driver: RunDriver,
     base_vars: BTreeMap<String, String>,
     /// The worktree this start added; no run row names it yet.
-    added: Option<Cleanup>,
+    added: Option<AddedWorktree>,
+    /// The branch this start created with it.
+    created: Option<CreatedBranch>,
+    /// The fork of a branch no run started on before, recorded with the run.
+    fork: Option<NewFork>,
+}
+
+/// A branch this start created with its worktree, at the commit it made it
+/// at or its own merges moved it to since, never one read back from the
+/// branch: an abandoned start deletes it only while it is still there.
+#[derive(Debug, Clone)]
+struct CreatedBranch {
+    name: String,
+    tip: String,
+}
+
+#[derive(Clone)]
+struct AddedWorktree {
+    cleanup: Cleanup,
+    /// The owner's retry count when this start chose the checkout.
+    fresh_retries: u32,
+}
+
+/// A new branch's fork and the parents it stacks on, none included: recorded
+/// only once a run starts on the branch, so a start that fails leaves none.
+struct NewFork {
+    record: StackFork,
+    parents: Vec<StackParent>,
 }
 
 /// Where a run works.
@@ -46,7 +75,9 @@ struct Workspace {
     team_root: Option<PathBuf>,
     branch: String,
     base: String,
-    added: Option<Cleanup>,
+    added: Option<AddedWorktree>,
+    created: Option<CreatedBranch>,
+    fork: Option<NewFork>,
 }
 
 pub(super) async fn start_item(
@@ -281,7 +312,7 @@ async fn prepare(
     check_dispatch_plan(ctx, &env, catalog, (&spec, item))?;
     let team = spec.file.stages.iter().any(|s| s.kind == StageKind::Team);
     let workspace = workspace(ctx, &env, item, header.workspace, team).await?;
-    let added = workspace.added.clone();
+    let made = (workspace.added.clone(), workspace.created.clone());
     let experiments = crate::experiments::item_dir(&ctx.paths, &item.id);
     let approved =
         super::proposal::approved_before(&*ctx.store.lock().await, item, &workspace.branch);
@@ -294,10 +325,7 @@ async fn prepare(
     });
     match assembled {
         Ok(prepared) => Ok(Some(prepared)),
-        Err(error) => {
-            abandon_worktree(ctx, added).await?;
-            Err(error)
-        }
+        Err(error) => Err(give_up(ctx, made, error).await),
     }
 }
 
@@ -491,6 +519,35 @@ fn without_retired_ship(item: &QueueItem, spec: &PipelineSpec) -> QueueItem {
     read
 }
 
+/// The variables every stage of `item`'s run starts with.
+fn run_vars(
+    item: &QueueItem,
+    env: &RepoEnv,
+    run_id: &PipelineRunId,
+    (workspace, base_commit): (&Workspace, &str),
+) -> BTreeMap<String, String> {
+    assert!(
+        workspace.base.is_empty() || !base_commit.is_empty(),
+        "a run with a base knows where it forked"
+    );
+    let repo = env.repo.as_ref();
+    RunVars {
+        task_title: &item.title,
+        task_brief: &item.brief,
+        repo_name: env.repo_name(),
+        repo_path: repo.map(|r| r.path.as_path()),
+        workspace: &workspace.path,
+        branch: &workspace.branch,
+        base_branch: &workspace.base,
+        base_commit,
+        ship_mode: repo.map_or(ShipMode::Local, |r| r.ship),
+        auto_merge: item.autonomy.merge == MergeMode::Auto,
+        run_id,
+        item_id: &item.id,
+    }
+    .to_map()
+}
+
 /// The run in `workspace` and its driver, which may still refuse the
 /// pipeline's plan, prompts or gates. Its reviewers experiment in `experiments`;
 /// it starts past the `approved` proposal of an earlier run, if any.
@@ -504,26 +561,7 @@ fn assemble(
 ) -> Result<Prepared, ArchonError> {
     assert!(!spec.file.stages.is_empty(), "pipelines have a first stage");
     assert!(workspace.path.is_absolute(), "run workspaces are absolute");
-    assert!(
-        workspace.base.is_empty() || !base_commit.is_empty(),
-        "a run with a base knows where it forked"
-    );
-    let repo = env.repo.as_ref();
-    let base_vars = RunVars {
-        task_title: &item.title,
-        task_brief: &item.brief,
-        repo_name: env.repo_name(),
-        repo_path: repo.map(|r| r.path.as_path()),
-        workspace: &workspace.path,
-        branch: &workspace.branch,
-        base_branch: &workspace.base,
-        base_commit,
-        ship_mode: repo.map_or(ShipMode::Local, |r| r.ship),
-        auto_merge: item.autonomy.merge == MergeMode::Auto,
-        run_id: &run_id,
-        item_id: &item.id,
-    }
-    .to_map();
+    let base_vars = run_vars(item, env, &run_id, (&workspace, base_commit));
     let gates = OperatorGates::for_run(&spec, &item.autonomy);
     let driver = RunDriver::new(
         spec.clone(),
@@ -559,6 +597,8 @@ fn assemble(
         driver,
         base_vars,
         added: workspace.added,
+        created: workspace.created,
+        fork: workspace.fork,
     })
 }
 
@@ -576,7 +616,15 @@ async fn change_base(
 ) -> Result<String, ArchonError> {
     let (fix, reviewed) = {
         let store = ctx.store.lock().await;
-        let reviewed = super::onto::reviewed_dependency(&store, item)?;
+        let reviewed = match (&workspace.fork, workspace.branch.as_str()) {
+            // A new branch starts on what its fork records with this run.
+            (Some(new), _) => {
+                let direct = new.record.review.clone().filter(|r| r.direct);
+                direct.map(|r| r.pr)
+            }
+            (None, "") => super::onto::reviewed_dependency(&store, item)?,
+            (None, branch) => super::onto::branch_start_review(&store, item, branch)?.map(|r| r.pr),
+        };
         (store.stack_fix(&item.id)?, reviewed)
     };
     let Some(refresh) = fix.and_then(|fix| fix.refresh) else {
@@ -668,10 +716,10 @@ async fn workspace(
         "validated: team pipelines use worktrees"
     );
     let tiers = env.tiers()?;
-    let reviewed = super::onto::reviewed_dependency(&*ctx.store.lock().await, item)?;
+    let reviewed = start_review(ctx, env, item, mode).await?;
     // An `onto` item's change, or one stacked on a reviewed pull request, is
     // for that pull request's base.
-    let onto_base = item.onto.as_deref().or(reviewed.as_ref());
+    let onto_base = item.onto.as_deref().or(reviewed.as_ref().map(|r| &r.pr));
     let onto_base = onto_base.map(|onto| onto.base_ref.clone());
     let base = onto_base.or_else(|| env.fork_base(&tiers));
     // Only an integration branch is created when it is missing.
@@ -709,9 +757,50 @@ async fn workspace(
                 branch: String::new(),
                 base: base.unwrap_or_default(),
                 added: None,
+                created: None,
+                fork: None,
             })
         }
     }
+}
+
+/// The reviewed pull request `item`'s start begins on: in a worktree, as the
+/// fork of the branch it starts on recorded it, else as a dependency passed now.
+async fn start_review(
+    ctx: &DaemonContext,
+    env: &RepoEnv,
+    item: &QueueItem,
+    mode: WorkspaceMode,
+) -> Result<Option<ReviewedPr>, ArchonError> {
+    let store = ctx.store.lock().await;
+    if mode != WorkspaceMode::Worktree || env.repo.is_none() {
+        return super::onto::reviewed_dependency_pass(&store, item);
+    }
+    let target = store.stack_fix(&item.id)?;
+    let branch = worktree_branch(&manager(ctx), item, target.as_ref());
+    super::onto::branch_start_review(&store, item, &branch)
+}
+
+/// The branch a worktree start of `item` works on: a stack fix `target`'s
+/// owner's, else the item's own for its count of fresh retries.
+fn worktree_branch(
+    manager: &WorktreeManager,
+    item: &QueueItem,
+    target: Option<&StackFix>,
+) -> String {
+    let branch = match target {
+        Some(fix) => fix.branch.clone(),
+        None => manager.branch_name(&item.id, &item.title, item.fresh_retries),
+    };
+    assert!(!branch.is_empty(), "a worktree branch has a name");
+    branch
+}
+
+fn manager(ctx: &DaemonContext) -> WorktreeManager {
+    WorktreeManager::new(
+        ctx.paths.worktrees.clone(),
+        ctx.config.worktrees.branch_prefix.clone(),
+    )
 }
 
 /// Where a new worktree's branch starts.
@@ -721,7 +810,7 @@ struct Start {
     release: Option<String>,
     /// The reviewed pull request a dependency passed, which the branch
     /// starts from instead of stacking on any parent.
-    reviewed: Option<OntoPullRequest>,
+    reviewed: Option<ReviewedPr>,
 }
 
 /// Where a new branch starts.
@@ -732,6 +821,10 @@ struct Fork {
     base: Option<String>,
     /// The unmerged parents it stacks on.
     parents: Vec<StackParent>,
+    /// What to record once a run starts on a branch none started on before.
+    record: Option<StackFork>,
+    /// The merged dependencies a new local branch's start must hold.
+    merged: Vec<MergedParent>,
 }
 
 /// Where `branch` of `item` starts: an `onto` item's frozen head, the head a
@@ -753,17 +846,21 @@ async fn fork_of(
         item.onto.is_none() || reviewed.is_none(),
         "an onto item stacks on nothing"
     );
-    let parents = parents(ctx, repo, item, target, base.as_deref()).await?;
-    if let (None, Some(reviewed), Some(parent)) = (target, &reviewed, parents.first()) {
-        return Err(ArchonError::Invalid(format!(
-            "{} starts from the head of {} a review passed, so it cannot also stack on the \
-             unmerged {}: queue it once that merged, or queue the two changes as one",
-            item.id,
-            reviewed.pr.url(),
-            parent.parent_item
-        )));
+    let forked = parents(ctx, repo, item, target, branch).await?;
+    let (Forked::Recorded(listed) | Forked::New(listed, _)) = &forked;
+    if target.is_none() {
+        refuse_stacked_review(item, reviewed.as_ref(), listed.first())?;
     }
-    let starts_at = item.onto.as_deref().or(reviewed.as_ref());
+    let (parents, record, merged) = match forked {
+        Forked::Recorded(parents) => (parents, None, Vec::new()),
+        Forked::New(parents, merged) => {
+            let new = (base.as_deref(), branch);
+            let (parents, record) =
+                new_fork(ctx, repo, item, new, reviewed.as_ref(), parents).await?;
+            (parents, Some(record), merged)
+        }
+    };
+    let starts_at = item.onto.as_deref().or(reviewed.as_ref().map(|r| &r.pr));
     let stacked_on = parents.iter().find(|p| p.is_open());
     let fork = match (target, starts_at, stacked_on, base.as_deref()) {
         (None, Some(onto), ..) => onto_fork(ctx, repo, onto, branch).await?,
@@ -781,7 +878,78 @@ async fn fork_of(
         fork,
         base,
         parents,
+        record,
+        merged,
     })
+}
+
+/// Refuse `item` a start on the head `reviewed` passed while it also stacks
+/// on an unmerged `parent`: its branch can begin on one of them only.
+fn refuse_stacked_review(
+    item: &QueueItem,
+    reviewed: Option<&ReviewedPr>,
+    parent: Option<&StackParent>,
+) -> Result<(), ArchonError> {
+    let (Some(reviewed), Some(parent)) = (reviewed, parent) else {
+        return Ok(());
+    };
+    assert_eq!(parent.item, item.id, "one of the item's own parents");
+    assert!(reviewed.pr.review_only, "a passed review's pull request");
+    Err(ArchonError::Invalid(format!(
+        "{} starts from the head of {} a review passed, so it cannot also stack on the \
+         unmerged {}: queue it once that merged, or queue the two changes as one",
+        item.id,
+        reviewed.pr.pr.url(),
+        parent.parent_item
+    )))
+}
+
+/// The record of `item`'s new `branch`: its `parents`, each naming the base
+/// the item's change is for once they all settle, and the review the
+/// branch carries, `reviewed` when it starts on that pull request's head.
+async fn new_fork(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    item: &QueueItem,
+    (base, branch): (Option<&str>, &str),
+    reviewed: Option<&ReviewedPr>,
+    mut parents: Vec<StackParent>,
+) -> Result<(Vec<StackParent>, StackFork), ArchonError> {
+    assert!(!branch.is_empty(), "a worktree branch");
+    super::restack::with_repository_base(repo, item, base, &mut parents).await?;
+    let review = super::onto::carried_review(&*ctx.store.lock().await, reviewed, &parents)?;
+    assert!(
+        review
+            .as_ref()
+            .is_none_or(|r| r.direct == reviewed.is_some()),
+        "a branch starts on a review only when it depends on it"
+    );
+    let record = StackFork {
+        branch: branch.to_owned(),
+        review,
+    };
+    Ok((parents, record))
+}
+
+/// Insert `run`, with the fork of its branch when none started on it before,
+/// in one transaction: from then on every run on that branch keeps the fork.
+fn insert_run(
+    store: &mut archon_queue::Store,
+    run: &PipelineRun,
+    fork: Option<&NewFork>,
+) -> Result<(), ArchonError> {
+    let Some(NewFork { record, parents }) = fork else {
+        return store.insert_run(run);
+    };
+    assert_eq!(
+        record.branch, run.branch,
+        "recorded for the branch it runs on"
+    );
+    assert!(
+        parents.iter().all(|p| p.item == run.item),
+        "the run's item's"
+    );
+    store.insert_run_forked(run, record, parents)
 }
 
 /// The item's worktree, added now or reused from an earlier run; a team
@@ -798,71 +966,164 @@ async fn add_worktree(
     from: Start,
     team: bool,
 ) -> Result<Workspace, ArchonError> {
-    let manager = WorktreeManager::new(
-        ctx.paths.worktrees.clone(),
-        ctx.config.worktrees.branch_prefix.clone(),
-    );
-    let target = ctx.store.lock().await.stack_fix(&item.id)?;
-    let branch = target
-        .as_ref()
-        .map(|t| t.branch.clone())
-        .unwrap_or_else(|| manager.branch_name(&item.id, &item.title, item.fresh_retries));
+    let (target, fresh_retries) = {
+        let store = ctx.store.lock().await;
+        let target = store.stack_fix(&item.id)?;
+        let fresh_retries = match &target {
+            Some(fix) => store.item(&fix.owner)?.fresh_retries,
+            None => item.fresh_retries,
+        };
+        (target, fresh_retries)
+    };
+    let branch = worktree_branch(&manager(ctx), item, target.as_ref());
     let Fork {
         fork,
         base,
-        parents,
+        mut parents,
+        record,
+        merged,
     } = fork_of(ctx, repo, item, (from, target.as_ref()), &branch).await?;
     let start = fork.clone().or_else(|| base.clone());
-    let item_id = target
+    let owner = target
         .as_ref()
-        .map(|t| t.owner.clone())
-        .unwrap_or_else(|| item.id.clone());
+        .map_or_else(|| item.id.clone(), |t| t.owner.clone());
     let team = target.as_ref().map_or(team, |t| t.team);
-    let cleanup_owner = item_id.clone();
-    let source_repo = repo.clone();
-    let repo = repo.clone();
-    let repo_path = repo.path.clone();
-    let mut tree = tokio::task::spawn_blocking(move || match team {
-        true => {
-            manager.create_team_run(&repo.path, &repo.name, &item_id, &branch, start.as_deref())
-        }
-        false => manager.create(&repo.path, &repo.name, &item_id, &branch, start.as_deref()),
-    })
-    .await
-    .map_err(|e| ArchonError::io("worktree creation task", std::io::Error::other(e)))??;
+    let mut tree = create_tree(ctx, repo, (&owner, &branch), start, team).await?;
     // Forked from `origin`'s commit, the change is still for the base branch by name.
     if let (Some(_), Some(base)) = (&fork, base) {
         tree.base = base;
     }
+    let forked = tree.forked.take();
+    let workspace = worktree_workspace(tree, repo.path.clone(), (owner, fresh_retries), team);
+    let Some(record) = record else {
+        if target.is_none() {
+            merge_stack(ctx, repo, &workspace, &mut parents).await?;
+        }
+        return Ok(workspace);
+    };
+    assert!(target.is_none(), "a fix works on a branch a run started on");
+    let new = NewFork { record, parents };
+    start_new_branch(ctx, (repo, item), workspace, (new, merged), forked).await
+}
+
+/// Add, or reuse from an earlier run, `owner`'s worktree on `branch`, which
+/// starts at `start` when this makes it.
+async fn create_tree(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    (owner, branch): (&QueueItemId, &str),
+    start: Option<String>,
+    team: bool,
+) -> Result<crate::worktree::Worktree, ArchonError> {
+    assert!(!branch.is_empty(), "a worktree branch has a name");
+    let manager = manager(ctx);
+    let (repo, owner, branch) = (repo.clone(), owner.clone(), branch.to_owned());
+    let tree = tokio::task::spawn_blocking(move || match team {
+        true => manager.create_team_run(&repo.path, &repo.name, &owner, &branch, start.as_deref()),
+        false => manager.create(&repo.path, &repo.name, &owner, &branch, start.as_deref()),
+    })
+    .await
+    .map_err(|e| ArchonError::io("worktree creation task", std::io::Error::other(e)))??;
     assert!(
         tree.path.starts_with(&ctx.paths.worktrees),
         "worktrees are added under the worktree root"
     );
-    let workspace = worktree_workspace(tree, repo_path, cleanup_owner, team);
-    if target.is_none() {
-        merge_stack(ctx, &source_repo, &workspace, &parents).await?;
+    Ok(tree)
+}
+
+/// Finish `workspace` on a branch no run started on, to record `new` with its
+/// run: refused unless this start made the branch, at `forked`, then merged
+/// with the parents it did not fork from and checked to hold each `merged`
+/// dependency. A refusal or failure takes the worktree back, and the branch
+/// while it is where this start's own writes left it.
+async fn start_new_branch(
+    ctx: &DaemonContext,
+    (repo, item): (&Repo, &QueueItem),
+    mut workspace: Workspace,
+    (mut new, merged): (NewFork, Vec<MergedParent>),
+    forked: Option<String>,
+) -> Result<Workspace, ArchonError> {
+    assert_eq!(new.record.branch, workspace.branch, "this branch's fork");
+    assert!(workspace.created.is_none(), "known to be created only here");
+    if forked.is_none() {
+        let error = unowned_branch(&item.id, &workspace.branch);
+        return Err(give_up(ctx, (workspace.added, workspace.created), error).await);
     }
+    let (tree, branch) = (workspace.path.clone(), workspace.branch.clone());
+    let mut owned = forked;
+    let at = (tree.as_path(), branch.as_str());
+    let stacked = super::restack::merge_others(ctx, repo, at, &mut new.parents, &mut owned).await;
+    // `None` once a merge found another writer's commit there: that branch is kept.
+    workspace.created = owned.map(|tip| CreatedBranch {
+        name: branch.clone(),
+        tip,
+    });
+    let checked = match stacked {
+        Ok(_) => {
+            let at = (&item.id, tree.as_path());
+            super::restack::require_landed(ctx, (repo, &workspace.base), at, &merged).await
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = checked {
+        return Err(give_up(ctx, (workspace.added, workspace.created), error).await);
+    }
+    workspace.fork = Some(new);
     Ok(workspace)
 }
 
-/// The parents `item`'s branch stacks on: the stack owner's for a stack fix
-/// `target`, none for an `onto` item, else its unmerged dependencies'.
+/// Why a start on `branch`, which exists though no run of `item` started on
+/// it, is refused: nothing records what it forked from, or that Archon made it.
+fn unowned_branch(item: &QueueItemId, branch: &str) -> ArchonError {
+    assert!(!branch.is_empty(), "a worktree branch has a name");
+    ArchonError::Invalid(format!(
+        "branch `{branch}` exists, but no run of {item} started on it, so nothing records what \
+         it was forked from (an interrupted start may have left it). Delete or rename the \
+         branch, with its worktree if one is left, or retry {item} with `--fresh` for a new one"
+    ))
+}
+
+/// `error`, once the start that hit it took back what it made;
+/// a cleanup that failed too is added to it, never shown in its place.
+async fn give_up(
+    ctx: &DaemonContext,
+    (added, created): (Option<AddedWorktree>, Option<CreatedBranch>),
+    error: ArchonError,
+) -> ArchonError {
+    match abandon_worktree(ctx, added, created).await {
+        Ok(()) => error,
+        Err(cleanup) => error.with_detail(&format!("worktree cleanup also failed: {cleanup}")),
+    }
+}
+
+/// The parents `item`'s `branch` stacks on: the stack owner's for a stack fix
+/// `target`, kept under the checks a start of the owner gets
+/// ([`restack::fix_parents`](super::restack::fix_parents)), else as
+/// [`restack::parents`](super::restack::parents) finds or keeps them.
 async fn parents(
     ctx: &DaemonContext,
     repo: &Repo,
     item: &QueueItem,
     target: Option<&StackFix>,
-    base: Option<&str>,
-) -> Result<Vec<StackParent>, ArchonError> {
+    branch: &str,
+) -> Result<Forked, ArchonError> {
     assert!(
         item.onto.is_none() || item.dependencies.is_empty(),
         "refused at enqueue: an `onto` item has no dependency"
     );
-    match (target, &item.onto) {
-        (Some(target), _) => ctx.store.lock().await.stack_parents(&target.owner),
-        (None, Some(_)) => Ok(Vec::new()),
-        (None, None) => super::restack::parents(ctx, item, repo, base).await,
+    let Some(target) = target else {
+        return super::restack::parents(ctx, item, repo, branch).await;
+    };
+    assert_eq!(target.branch, branch, "a fix works on its owner's branch");
+    assert_ne!(target.owner, item.id, "a fix works for another item");
+    let owner = ctx.store.lock().await.item(&target.owner)?;
+    // Where the owner's next start goes, by its count of fresh retries: a run
+    // need not have started there yet for the owner to have left `branch`.
+    let now = worktree_branch(&manager(ctx), &owner, None);
+    if now != branch {
+        return Err(super::provenance::left_branch(&owner.id, branch, &now));
     }
+    super::restack::fix_parents(ctx, &owner, repo, branch).await
 }
 
 /// The frozen head of `onto`, fetched when missing, where a new branch of an
@@ -1029,22 +1290,38 @@ async fn created_notice(
     super::finish::notify(ctx, NotificationKind::Decision, &text, Some(&item.id), None).await
 }
 
+/// Merge the parents `workspace`, on a branch a run started on before, did
+/// not fork from; a conflict is saved on its row now.
 async fn merge_stack(
     ctx: &DaemonContext,
     repo: &Repo,
     workspace: &Workspace,
-    parents: &[StackParent],
+    parents: &mut [StackParent],
 ) -> Result<(), ArchonError> {
     assert!(workspace.path.starts_with(&ctx.paths.worktrees));
     assert!(!workspace.branch.is_empty());
-    let result =
-        super::restack::merge_others(ctx, repo, &workspace.path, &workspace.branch, parents).await;
+    assert!(workspace.created.is_none(), "a branch with a run is kept");
+    let at = (workspace.path.as_path(), workspace.branch.as_str());
+    let merged = super::restack::merge_others(ctx, repo, at, parents, &mut None).await;
+    let result = match merged {
+        Ok(Some(conflict)) => {
+            assert!(parents[conflict].conflict.is_some(), "marked by the merge");
+            let row = &parents[conflict];
+            match ctx.store.lock().await.update_stack_parent(at.1, row) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(ArchonError::InvalidTransition(format!(
+                    "{}'s stack on `{}` changed while its run started; ask again",
+                    row.item, at.1
+                ))),
+                Err(error) => Err(error),
+            }
+        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
     if let Err(error) = result {
-        let error = match abandon_worktree(ctx, workspace.added.clone()).await {
-            Ok(()) => error,
-            Err(cleanup) => error.with_detail(&format!("worktree cleanup also failed: {cleanup}")),
-        };
-        return Err(error);
+        let made = (workspace.added.clone(), workspace.created.clone());
+        return Err(give_up(ctx, made, error).await);
     }
     Ok(())
 }
@@ -1052,16 +1329,19 @@ async fn merge_stack(
 fn worktree_workspace(
     tree: crate::worktree::Worktree,
     repo_path: PathBuf,
-    item: QueueItemId,
+    (item, fresh_retries): (QueueItemId, u32),
     team: bool,
 ) -> Workspace {
     assert!(tree.path.is_absolute());
     assert!(!tree.branch.is_empty());
-    let added = tree.added.then(|| Cleanup {
-        item,
-        repo_path,
-        worktree: tree.path.clone(),
-        snapshot: false,
+    let added = tree.added.then(|| AddedWorktree {
+        cleanup: Cleanup {
+            item,
+            repo_path,
+            worktree: tree.path.clone(),
+            snapshot: false,
+        },
+        fresh_retries,
     });
     let team_root = team.then(|| {
         let root = archon_pipeline::team::team_root(&tree.path);
@@ -1073,6 +1353,8 @@ fn worktree_workspace(
         branch: tree.branch,
         base: tree.base,
         added,
+        created: None,
+        fork: None,
     }
 }
 
@@ -1093,10 +1375,7 @@ async fn add_snapshot(
             item.id
         )));
     }
-    let manager = WorktreeManager::new(
-        ctx.paths.worktrees.clone(),
-        ctx.config.worktrees.branch_prefix.clone(),
-    );
+    let manager = manager(ctx);
     let (repo_path, name, item_id) = (repo.path.clone(), repo.name.clone(), item.id.clone());
     let snapshot =
         tokio::task::spawn_blocking(move || manager.create_snapshot(&repo_path, &name, &item_id))
@@ -1111,11 +1390,14 @@ async fn add_snapshot(
         "a snapshot is named for its item, so run end and gc know it"
     );
     tracing::info!(item = %item.id, snapshot = %snapshot.path.display(), commit = %snapshot.commit, "added a snapshot");
-    let added = Cleanup {
-        item: item.id.clone(),
-        repo_path: repo.path.clone(),
-        worktree: snapshot.path.clone(),
-        snapshot: true,
+    let added = AddedWorktree {
+        cleanup: Cleanup {
+            item: item.id.clone(),
+            repo_path: repo.path.clone(),
+            worktree: snapshot.path.clone(),
+            snapshot: true,
+        },
+        fresh_retries: item.fresh_retries,
     };
     Ok(Workspace {
         path: snapshot.path,
@@ -1123,6 +1405,8 @@ async fn add_snapshot(
         branch: String::new(),
         base: base.unwrap_or_default(),
         added: Some(added),
+        created: None,
+        fork: None,
     })
 }
 
@@ -1138,6 +1422,8 @@ async fn launch(
         mut driver,
         base_vars,
         added,
+        created,
+        fork,
     } = prepared;
     let inserted = {
         let mut store = ctx.store.lock().await;
@@ -1152,16 +1438,16 @@ async fn launch(
             frozen::discard(&ctx.paths.data_dir, &run.id);
             // A live run of the item works in the item's worktree.
             if !live {
-                abandon_worktree(ctx, added).await?;
+                abandon_worktree(ctx, added, created).await?;
             }
             return Ok(FollowUp::default());
         }
         recover::save_run_vars(&mut store, &run.id, &base_vars)?;
         super::proposal::save_start(&mut store, &run.id, &driver, &base_vars["task.brief"])?;
-        if let Err(error) = store.insert_run(&run) {
+        if let Err(error) = insert_run(&mut store, &run, fork.as_ref()) {
             drop(store);
             frozen::discard(&ctx.paths.data_dir, &run.id);
-            abandon_worktree(ctx, added).await?;
+            let error = give_up(ctx, (added, created), error).await;
             let message = format!("inserting its run failed: {error}");
             return fail_unstarted_locked(ctx, &run.item, &message).await;
         }
@@ -1183,19 +1469,41 @@ async fn launch(
 }
 
 /// Remove the worktree a start added before it gave up, since no run row
-/// leads `archon gc` to it. A reused worktree belongs to an earlier run of
-/// the item and is left alone. No agent ran in an added one, so it starts no
+/// leads `archon gc` to it, and then the branch it `created` there, so the
+/// next start forks anew. A reused worktree belongs to an earlier run of the
+/// item and is left alone. No agent ran in an added one, so it starts no
 /// stack, and no Docker call is made under the run table the start holds.
-async fn abandon_worktree(ctx: &DaemonContext, added: Option<Cleanup>) -> Result<(), ArchonError> {
-    let Some(tree) = added else {
+async fn abandon_worktree(
+    ctx: &DaemonContext,
+    added: Option<AddedWorktree>,
+    created: Option<CreatedBranch>,
+) -> Result<(), ArchonError> {
+    let Some(AddedWorktree {
+        cleanup: tree,
+        fresh_retries,
+    }) = added
+    else {
+        assert!(created.is_none(), "a branch is created with its worktree");
         return Ok(());
     };
     assert!(
         tree.worktree.starts_with(&ctx.paths.worktrees),
         "only Archon's own worktrees are abandoned"
     );
+    let mark = {
+        let store = ctx.store.lock().await;
+        if store.item(&tree.item)?.fresh_retries != fresh_retries {
+            return Ok(());
+        }
+        // Fresh retry takes the same mark under the store lock before moving a worktree.
+        let Some(mark) = ctx.collecting.mark(tree.item.clone()) else {
+            return Ok(());
+        };
+        mark
+    };
+    let branch = created.map(|branch| (branch.name, branch.tip));
     tracing::info!(worktree = %tree.worktree.display(), "removing the worktree of an abandoned start");
-    finish::remove_worktree(ctx, tree, ABANDONED, None).await
+    finish::remove_worktree(ctx, tree, ABANDONED, mark, branch).await
 }
 
 fn first_stage(run: &PipelineRun) -> String {
@@ -1224,7 +1532,7 @@ async fn finish_unstarted(
     };
     assert!(item.state.is_terminal(), "finished before it started");
     tracing::info!(item = %id, %reason, "item finished before it started");
-    finish::announce(ctx, &item, None, false, None).await?;
+    finish::announce(ctx, &item, None, finish::Told::default(), None).await?;
     ctx.dispatch.notify_one();
     Ok(())
 }
@@ -1259,6 +1567,10 @@ async fn fail_unstarted_locked(
         store.transition_item(id, failed, archon_core::now())?
     };
     tracing::warn!(item = %id, %error, "item failed to start");
-    finish::announce(ctx, &item, None, true, None).await?;
+    let told = finish::Told {
+        blocker: true,
+        owed: None,
+    };
+    finish::announce(ctx, &item, None, told, None).await?;
     Ok(FollowUp::poke())
 }

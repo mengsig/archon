@@ -27,8 +27,93 @@
   `archon queue steer`, `queue show` and the MCP tools print it. Clients that
   did not declare the feature get the item reply as before.
 
+### Fixed
+
+- A dependency is built on only when it delivered a branch of its own. One
+  whose run shipped nothing (a no-change or measurement item) or delivered
+  into another pull request (`onto`) is now only waited for: its dependent
+  starts from the base, with no pull request looked up. Before, the dependent
+  failed at start with a missing pull request (or was refused for an `onto`
+  parent), and every item after it was cancelled. A parent with its own
+  unmerged pull request, or with `ship = local` a branch it committed, is
+  stacked on as before. `queue show` and `get_item` now say of each
+  dependency whether the item stacks on its pull request (a passed review's
+  included) or waits for it.
+- Which dependencies an item stacks on is now recorded with the branch it
+  forked, and kept for every later run on that branch, none included: an
+  ordinary retry after a fresh one no longer drops the stack, and a retry of
+  a parent no longer hides the pull request its child forked from. A queued
+  fresh retry shows its new branch as undecided, and an item that checks no
+  branch out (`ask`, a scratch errand) only waits for a passed review. The
+  review a branch carries is recorded at its fork, so an item stacked on one
+  that only waited for a stack on a review is no longer held to that review.
+  A dependency is classified by how its own run delivered, not how the
+  repository ships now, and a delivery the item can no longer carry refuses
+  its start with what to do.
+- A branch a run started on before this release has no record of its fork,
+  and Archon no longer infers one. An ordinary retry on it, and a refresh or
+  restack fix of it, is refused when the item has a stack row or a
+  dependency in its repository, and its delivery when a `review` item is
+  among what it may build on, a refresh or restack fix among them counting
+  for the item whose branch it worked on; each says to run `archon queue
+  retry <item> --fresh`, whose new branch forks from the dependencies as
+  they are now and records it. A stack row kept from before this release
+  names no delivery, so restacking no longer merges, settles or retargets
+  by whichever pull request GitHub lists for the parent's branch, nor
+  merges the item over the landing of a parent such a row already shows
+  merged: it raises the same blocker once and leaves the item as delivered,
+  and `archon queue refresh` of the item is refused the same way before
+  anything is merged in place. `queue show` and
+  `get_item` mark such a dependency `unrecorded`. An item with no
+  dependency in its repository is retried on its branch as before.
+- A refresh or restack fix works only on the branch its item's next start
+  takes. One that finished before its item was retried `--fresh` is refused
+  when retried, also when the fresh retry was cancelled before it started:
+  the stack Archon records goes with the new branch, not the one the fix
+  worked on. The refusal says to retry the item, and to refresh it once it
+  has delivered. A changed `worktrees.branch_prefix` leaves branches the
+  same way.
+- A stacked pull request's base is changed only while the run that opened
+  it is still its item's last: the item is held against a new start from
+  the check until the edit is done.
+- A start never adopts or deletes a branch of the item's name that no run
+  started on: it is refused, saying to delete the branch or retry `--fresh`.
+  A new branch is made at the commit Archon read for its base, given to git
+  as that commit, so a base that moves meanwhile cannot leave the branch
+  elsewhere than recorded.
+  A start that gives up removes only the branch it created, and only while
+  it still names the commit the start made it at or its own merges moved it
+  to: a branch another writer committed to in between is kept.
+- With `ship = local`, an item queued after a dependency whose pull request
+  merged starts only when the commit it checks out holds that merge (as a
+  commit, squash or rebase; the head is fetched from `origin` when missing).
+  Otherwise the start is refused and says to update the base.
+
 ### Changed
 
+- Every reviewer a stage delegates (direct, adaptive, swarm integrate; whole
+  reads and re-reviews) runs at `medium` effort or higher, even when its lead
+  runs at `low` or the item's plan names a `low` reviewer; an explicit higher
+  review effort still wins (with effort sizing, a named or configured effort
+  above `medium` is that reviewer's least, which the rubric only raises), and
+  only a model policy capping efforts at `low` lowers it. The effort rubric no longer offers `low` for reviews. Existing
+  `model_plan` files load unchanged: a planned `low` reviewer is raised.
+- Reviewers are told to list the behaviour the request requires or clearly
+  implies (ordering and precedence, boundaries, invariants of rejected
+  operations, interface shapes, formats) and to probe the change for each
+  themselves. A new blocking finding quotes the request in `citation` and gives
+  `probe` (`{"command", "expected", "observed"}`, all filled), a probe the lead
+  can rerun that shows the violation. The gate records a new blocker lacking
+  either as a non-blocking follow-up before any other check, never as a
+  refused record, so a `fail` whose blockers all lack one passes with them as
+  follow-ups. Only an earlier finding recorded blocking that a re-review upholds
+  needs no new probe: the first finding to list its ID upholds it and keeps the
+  probe recorded for it, and another finding under that ID is a new one. A lead
+  issued its contract before this change keeps the rule it was issued, and its
+  reviewers, and the replacement of one that returned no verdict, are told that
+  rule. A recorded finding's description carries its probe, so every handoff can
+  rerun it: a re-review that words the blocker anew or replaces its probe rewords
+  the record, which a resumed lead is handed too.
 - `adaptive` is one build pipeline whose lead decides whether to build alone
   or split. Its description is now "One lead that builds alone or splits large
   independent work, has it reviewed, and Archon ships it". It no longer sets
@@ -94,6 +179,49 @@
   forbids sub-agents means building alone with the required reviewers still
   delegated, and an empty `<stage>.workers` plan key sets the item's worker cap
   to 0 ([#549](https://github.com/mengsig/archon/pull/549)).
+
+### Fixed
+
+- A `review` item whose required pull request comment the engine's approval
+  refused no longer fails and loses its passing verdict. Its lead hands
+  Archon the verdict and the prepared comment, which names the reviewed head,
+  before posting; Archon keeps them verbatim with the frozen head and refuses
+  a report it cannot keep. A refused post completes with `"publication":
+  {"state": "refused", "reason": …}`, the item succeeds, and its completion
+  notice is a "Review passed, post refused" blocker, written with the run,
+  naming the reason and how to authorize the post; the orchestrator hears
+  it too, as the item's summary leads with it, and `get_stage` shows the
+  kept comment. A final report of the post that cannot be read raises a
+  "post refused or unconfirmed" blocker instead of passing as a routine
+  success. `archon queue retry` on an unchanged pull request head posts the
+  kept comment without a new review: its lead is asked for the post alone,
+  with no review to run and no one to delegate, and is credited, from
+  Archon's own records of the kept pass rather than from Aether, with that
+  pass's verified reviewers in any order. The delivery is refused once the
+  pull request's base no longer starts its change where those reviewers read
+  from; a `--fresh` retry then reviews again, unless the pull request was
+  retargeted, which only a new `review` item can review, or GitHub shows
+  no base its head shares history with, which nothing can review until it
+  does. Items stacked on the review keep its pass meanwhile and ship
+  nothing once a retry lost it, however that retry ended and up to the
+  push itself, which looks at the pass last, with its credentials read and
+  its `git push` ready to start; a review that succeeded stands for them
+  only on a pass its own run verified and did not go back on in a later
+  attempt of its review stage,
+  and a retry of one that holds none is taken. A `--fresh`
+  retry, which drops the pass as it
+  queues, is refused while they depend on it; on a moved head the retry is
+  refused, so a new `review` item reviews the new head. A retry whose kept
+  review a finishing run changed after the retry weighed it is refused
+  with nothing queued, and a fresh one before it tears anything down. A
+  run that fails keeps no pass its own reviewers made, nor one it or a
+  lead it replaced reviewed again, and neither does a run that succeeds
+  past its skipped review stage; a worker the lead delegates is not
+  counted as a reviewer, nor its own failing check as a review. A lead
+  replaced in the run that kept the pass reviews again. `publication` is a
+  review post only in a pipeline that declares a review and delivers
+  nothing, and only from the stage holding that review, never from a
+  reviewer it delegated. Archon never posts the comment itself.
 
 ### Removed
 

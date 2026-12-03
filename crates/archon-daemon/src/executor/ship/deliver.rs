@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use archon_core::error::ArchonError;
-use archon_core::id::PipelineRunId;
+use archon_core::id::{PipelineRunId, QueueItemId};
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::repo::Repo;
 use archon_core::run::{PipelineRun, StageState};
@@ -31,6 +31,9 @@ use crate::resolve;
 
 /// `kv`: `ship:<run>` → the JSON [`ShipOutcome`].
 const SHIP_KEY_PREFIX: &str = "ship:";
+/// `kv`: `run_delivered:<run>` → `local` when archond's own delivery of the
+/// finished run left its branch, else `none`; kept past the pruned outcome.
+const DELIVERED_KEY_PREFIX: &str = "run_delivered:";
 /// `kv`: `ship_retry:<run>` → the JSON [`PersistedRetry`] of a failing delivery.
 const RETRY_KEY_PREFIX: &str = "ship_retry:";
 /// Deliveries tried before a failure another try might pass fails the run.
@@ -83,6 +86,9 @@ struct Claimed {
     /// The reviewed pull request the item is stacked on, if any, directly or
     /// through the items it stacks on: its branch holds that reviewed head.
     stacked_on: Option<super::super::onto::ReviewedPr>,
+    /// Why nothing proves which reviewed pull request the item's branch
+    /// carries, forked before forks were recorded: its delivery is refused.
+    unproven: Option<String>,
     vars: BTreeMap<String, String>,
     /// The outcome persisted already, if any.
     recorded: Option<ShipOutcome>,
@@ -178,10 +184,12 @@ async fn claim(
         .transpose()
         .map_err(|e| ArchonError::Corrupt(format!("delivery outcome of run {run_id}: {e}")))?;
     let item = store.item(&run.item)?;
+    let held = held_to(&store, &item, &run)?;
     let claimed = Claimed {
         plan,
         repo: repo_of(&store, &run)?,
-        stacked_on: super::super::onto::reviewed_ancestry_pass(&store, &item)?,
+        unproven: held.as_ref().err().cloned(),
+        stacked_on: held.ok().flatten(),
         onto: item.onto,
         vars: recover::load_run_vars(&store, run_id)?,
         recorded,
@@ -195,6 +203,21 @@ async fn claim(
     let unclaimed = table.shipping.insert(run_id.clone());
     assert!(unclaimed, "a run has one delivery in flight");
     Ok(Some(claimed))
+}
+
+/// The reviewed pull request `item`'s delivery is held to, or why nothing
+/// proves which one its branch carries: that refuses the delivery for good,
+/// where a failed lookup is an `Err` another try may pass.
+fn held_to(
+    store: &Store,
+    item: &archon_core::queue::QueueItem,
+    run: &PipelineRun,
+) -> Result<Result<Option<super::super::onto::ReviewedPr>, String>, ArchonError> {
+    match super::super::onto::reviewed_ancestry_pass(store, item, run) {
+        Ok(reviewed) => Ok(Ok(reviewed)),
+        Err(ArchonError::Invalid(unproven)) => Ok(Err(unproven)),
+        Err(error) => Err(error),
+    }
 }
 
 /// The repository of `run`'s item; `None` once it is unregistered.
@@ -267,6 +290,10 @@ async fn carry_out(
 ) -> Result<Carried, ArchonError> {
     let refused = |error: String| Ok(Carried::Done(ShipOutcome::Failed { error }, None));
     let run = &claimed.run;
+    if let Some(why) = &claimed.unproven {
+        assert!(claimed.stacked_on.is_none(), "unproven, so held to none");
+        return refused(why.clone());
+    }
     let Some(repo) = claimed.repo.clone() else {
         return refused("the item's repository is no longer registered with Archon".into());
     };
@@ -300,6 +327,9 @@ async fn carry_out(
             Ok(()) => {}
             Err(ArchonError::Invalid(why)) => return refused(why),
             Err(error) => return Err(error),
+        }
+        if let Some(why) = pass_revoked(ctx, claimed).await? {
+            return refused(why);
         }
         let shipped = ShipOutcome::Shipped {
             commit,
@@ -341,7 +371,7 @@ async fn open_for_delivery(
         body: &body,
         draft,
     };
-    let pr = match deliver_pr(ctx, run, repo, &commit, request).await? {
+    let pr = match deliver_pr(ctx, claimed, repo, &commit, request).await? {
         Ok(pr) => pr,
         Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
     };
@@ -445,8 +475,7 @@ async fn prove(
 ) -> Result<Result<checks::Checked, String>, ArchonError> {
     let identity = repo_identity::of(ctx, repo).await?;
     let run = &claimed.run;
-    let stacked_pr = claimed.stacked_on.as_ref().map(|reviewed| &reviewed.pr);
-    let stacked = match stacked_since(ctx, repo, stacked_pr).await? {
+    let stacked = match stacked_since(ctx, repo, claimed.stacked_on.as_ref()).await? {
         Ok(stacked) => stacked,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -500,18 +529,23 @@ async fn prove(
 }
 
 /// The reviewed head the commits of an item `stacked` on a reviewed pull
-/// request must start after, once GitHub shows that pull request open, or
-/// merged, at it; `Err` refuses the delivery. `None` for an item stacked on none.
+/// request must start after, once its review still passes and GitHub shows
+/// that pull request open, or merged, at it; `Err` refuses the delivery.
+/// `None` for an item stacked on none.
 async fn stacked_since(
     ctx: &DaemonContext,
     repo: &Repo,
-    stacked: Option<&OntoPullRequest>,
+    stacked: Option<&super::super::onto::ReviewedPr>,
 ) -> Result<Result<Option<String>, String>, ArchonError> {
-    let Some(reviewed) = stacked else {
+    let Some(stacked) = stacked else {
         return Ok(Ok(None));
     };
+    let reviewed = &stacked.pr;
     assert!(reviewed.review_only, "stacked on a reviewed pull request");
     let url = reviewed.pr.url();
+    if stacked.lost {
+        return Ok(Err(lost_pass(reviewed, &stacked.review)));
+    }
     let binary = &ctx.config.github.binary;
     let shown = super::super::gh::view_headed(binary, repo, &url).await?;
     // Merged at the reviewed head, its commits are still exactly those reviewed.
@@ -532,6 +566,93 @@ async fn stacked_since(
     )))
 }
 
+/// Why an item stacked on `reviewed` ships nothing once `review`, the item
+/// that passed it, no longer holds that pass.
+fn lost_pass(reviewed: &OntoPullRequest, review: &QueueItemId) -> String {
+    assert!(reviewed.review_only, "stacked on a reviewed pull request");
+    assert!(
+        crate::worktree::stack::is_commit_id(&reviewed.head_sha),
+        "frozen at enqueue"
+    );
+    format!(
+        "this item is stacked on {} as reviewed at {}, but {review}, the review item that \
+         passed it, no longer holds that pass: a retry of it reviewed the pull request again \
+         and failed, dropped the review it kept, or succeeded with no review of its own. \
+         Archon ships another author's commits only as a review passed them. `archon queue \
+         retry {review}` reviews it again, or delivers a review it still keeps; retry this \
+         item once it passed",
+        reviewed.pr.url(),
+        reviewed.head_sha
+    )
+}
+
+/// Why the pass `proved` no longer carries a delivery checked on it, read again
+/// as `now`: lost, or replaced by a review of other commits. `None` while it holds.
+fn revoked(
+    proved: &super::super::onto::ReviewedPr,
+    now: Option<&super::super::onto::ReviewedPr>,
+) -> Option<String> {
+    assert!(proved.pr.review_only, "stacked on a reviewed pull request");
+    assert!(!proved.lost, "a lost pass is refused before a proof");
+    let same = now.filter(|now| {
+        now.review == proved.review && now.pr == proved.pr && now.fork == proved.fork
+    });
+    if let Some(same) = same {
+        return same.lost.then(|| lost_pass(&proved.pr, &same.review));
+    }
+    Some(format!(
+        "this item is stacked on {} as reviewed at {}, but the review it stands on changed \
+         while this delivery was checked, so those checks no longer cover what would ship. \
+         Nothing was pushed; retry this item",
+        proved.pr.pr.url(),
+        proved.pr.head_sha
+    ))
+}
+
+/// [`revoked`] for the item `stacked`, its pass read again from `store`: a
+/// finish may have dropped it at any moment after the claim proved it.
+fn revoked_now(
+    store: &Store,
+    run: &PipelineRun,
+    proved: &super::super::onto::ReviewedPr,
+) -> Result<Option<String>, ArchonError> {
+    let item = store.item(&run.item)?;
+    assert!(!run.branch.is_empty(), "the stacked run has a branch");
+    assert!(item.onto.is_none(), "an onto item stacks on nothing");
+    let now = super::super::onto::reviewed_ancestry_pass(store, &item, run)?;
+    Ok(revoked(proved, now.as_ref()))
+}
+
+/// [`revoked_now`] for `claimed` under the store lock, as the last step of a
+/// delivery that pushes nothing.
+async fn pass_revoked(
+    ctx: &DaemonContext,
+    claimed: &Claimed,
+) -> Result<Option<String>, ArchonError> {
+    let Some(proved) = claimed.stacked_on.as_ref() else {
+        return Ok(None);
+    };
+    let store = ctx.store.lock().await;
+    revoked_now(&store, &claimed.run, proved)
+}
+
+/// [`revoked_now`] for `claimed`, as its push asks when `git push` is about to
+/// start: under the store lock, taken by the push's own worker off the runtime.
+fn revoked_at_push(claimed: &Claimed) -> remote::PushCheck {
+    let Some(proved) = claimed.stacked_on.clone() else {
+        return Box::new(|_| Ok(Ok(None)));
+    };
+    assert!(proved.pr.review_only, "stacked on a reviewed pull request");
+    let run = claimed.run.clone();
+    Box::new(move |ctx| {
+        let store = ctx.store.blocking_lock();
+        match revoked_now(&store, &run, &proved)? {
+            Some(why) => Ok(Err(why)),
+            None => Ok(Ok(Some(store))),
+        }
+    })
+}
+
 /// Whether the run worktree holds no change, as a record stage claims when
 /// it reports "no change needed"; `Err` says why the claim is false.
 pub(in crate::executor) async fn prove_unchanged(
@@ -545,7 +666,11 @@ pub(in crate::executor) async fn prove_unchanged(
         let base = base_of(&store, run, &vars)?;
         let forked = forked_from(&vars, &base);
         let item = store.item(&run.item)?;
-        let stacked = super::super::onto::reviewed_ancestry(&store, &item)?;
+        // Nothing proves where an unrecorded branch's own change starts.
+        let stacked = match held_to(&store, &item, run)? {
+            Ok(held) => held.map(|reviewed| reviewed.pr),
+            Err(unproven) => return Ok(Err(unproven)),
+        };
         let since = item.onto.map(|onto| onto.head_sha);
         (
             repo_of(&store, run)?,
@@ -627,15 +752,17 @@ fn gate_step(
     }))
 }
 
-/// Push `commit` once it holds the stack it is on, then find or open its
-/// pull request and settle the stack and initiative it belongs to.
+/// Push `commit` once it holds the stack it is on and the review it stands on
+/// still passes, then find or open its pull request and settle the stack and
+/// initiative it belongs to.
 async fn deliver_pr(
     ctx: &DaemonContext,
-    run: &PipelineRun,
+    claimed: &Claimed,
     repo: &Repo,
     commit: &str,
     request: remote::Request<'_>,
 ) -> Result<Result<super::super::gh::PullRequest, String>, ArchonError> {
+    let run = &claimed.run;
     assert_eq!(request.branch, run.branch, "the run branch is delivered");
     assert!(
         crate::worktree::stack::is_commit_id(commit),
@@ -646,8 +773,14 @@ async fn deliver_pr(
         Err(ArchonError::Invalid(why)) => return Ok(Err(why)),
         Err(error) => return Err(error),
     }
-    let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
-    if let Err(refusal) = remote::push(gh, data_dir, repo, &run.branch, commit).await? {
+    let gh = &ctx.config.github.binary;
+    let prepared = match remote::prepare(gh, repo).await? {
+        Ok(prepared) => prepared,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    // The push asks last, as its git starts: a pass a finish dropped ships nothing.
+    let (pushed, check) = ((run.branch.as_str(), commit), revoked_at_push(claimed));
+    if let Err(refusal) = remote::push(ctx, repo, prepared, pushed, check).await? {
         return Ok(Err(refusal));
     }
     let pr = match remote::pull_request_with_times(gh, repo, request).await? {
@@ -893,13 +1026,57 @@ pub(in crate::executor) fn replay(
     run: &PipelineRunId,
     driver: &mut RunDriver,
 ) -> Result<(), ArchonError> {
+    match recorded_outcome(store, run)? {
+        Some(outcome) => driver.record_ship(outcome),
+        None => Ok(()),
+    }
+}
+
+/// The delivery outcome archond persisted for `run`, while it is still kept.
+pub(in crate::executor) fn recorded_outcome(
+    store: &Store,
+    run: &PipelineRunId,
+) -> Result<Option<ShipOutcome>, ArchonError> {
     let key = ship_key(run);
     let Some(raw) = store.kv_get(&key)? else {
-        return Ok(());
+        return Ok(None);
     };
-    let outcome: ShipOutcome =
+    let outcome =
         serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
-    driver.record_ship(outcome)
+    Ok(Some(outcome))
+}
+
+/// Keep, as `run` finishes after archond delivered it, whether that delivery
+/// left the run's branch: its outcome is pruned soon after, and a dependent
+/// starting later must not read the agents' results instead.
+pub(in crate::executor) fn retain_delivery(
+    store: &mut Store,
+    run: &PipelineRunId,
+) -> Result<(), ArchonError> {
+    let outcome = recorded_outcome(store, run)?;
+    assert!(
+        !matches!(outcome, Some(ShipOutcome::Failed { .. })),
+        "a run whose delivery failed did not succeed"
+    );
+    let local = matches!(outcome, Some(ShipOutcome::Shipped { pr_url: None, .. }));
+    let kept = if local { "local" } else { "none" };
+    store.kv_set(&format!("{DELIVERED_KEY_PREFIX}{run}"), kept)
+}
+
+/// Whether archond's own delivery of finished `run` left its branch, as
+/// [`retain_delivery`] kept it; `None` for a run that finished before it did,
+/// or one a ship stage of its pipeline delivered.
+pub(in crate::executor) fn retained_delivery(
+    store: &Store,
+    run: &PipelineRunId,
+) -> Result<Option<bool>, ArchonError> {
+    let key = format!("{DELIVERED_KEY_PREFIX}{run}");
+    match store.kv_get(&key)?.as_deref() {
+        None => Ok(None),
+        Some("local") => Ok(Some(true)),
+        Some("none") => Ok(Some(false)),
+        Some(other) => Err(ArchonError::Corrupt(format!("kv {key}: {other:?}"))),
+    }
 }
 
 /// The commit `run` shipped, while its delivery outcome is still kept.
@@ -907,12 +1084,9 @@ pub(crate) fn shipped_commit(
     store: &Store,
     run: &PipelineRunId,
 ) -> Result<Option<String>, ArchonError> {
-    let key = ship_key(run);
-    let Some(raw) = store.kv_get(&key)? else {
+    let Some(outcome) = recorded_outcome(store, run)? else {
         return Ok(None);
     };
-    let outcome: ShipOutcome =
-        serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
     Ok(match outcome {
         ShipOutcome::Shipped { commit, .. } => {
             assert!(!commit.is_empty(), "a shipped outcome names its commit");
@@ -977,6 +1151,49 @@ mod tests {
     fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         let owned = |(k, v): &(&str, &str)| ((*k).to_owned(), (*v).to_owned());
         pairs.iter().map(owned).collect()
+    }
+
+    /// Pull request #7 as a review passed it, from `fork` to its frozen head.
+    fn reviewed(review: &QueueItemId, fork: char, lost: bool) -> crate::executor::onto::ReviewedPr {
+        let url = "https://github.com/o/r/pull/7";
+        let pr = OntoPullRequest {
+            target: archon_core::pull_request::OntoTarget::Pr(7),
+            pr: archon_core::pull_request::PullRequestRef::from_url(url).expect("a pull request"),
+            node_id: None,
+            head_repository: "o/r".to_owned(),
+            head_ref: "patch".to_owned(),
+            base_ref: "main".to_owned(),
+            head_sha: "a".repeat(40),
+            review_only: true,
+        };
+        crate::executor::onto::ReviewedPr {
+            review: review.clone(),
+            pr,
+            fork: fork.to_string().repeat(40),
+            lost,
+        }
+    }
+
+    #[test]
+    fn a_pass_read_again_before_the_push_refuses_once_it_is_lost_or_replaced() {
+        let review = QueueItemId::new();
+        let proved = reviewed(&review, 'b', false);
+        assert_eq!(
+            revoked(&proved, Some(&reviewed(&review, 'b', false))),
+            None,
+            "it holds"
+        );
+
+        let lost = revoked(&proved, Some(&reviewed(&review, 'b', true)));
+        let lost = lost.expect("a finish dropped the pass while the proofs ran");
+        assert!(lost.contains("no longer holds that pass"), "{lost}");
+        assert!(lost.contains(review.as_str()), "{lost}");
+
+        let moved = revoked(&proved, Some(&reviewed(&review, 'c', false)));
+        let moved = moved.expect("a new review read other commits");
+        assert!(moved.contains("Nothing was pushed"), "{moved}");
+        let gone = revoked(&proved, None).expect("no review stands under the stack");
+        assert!(gone.contains("Nothing was pushed"), "{gone}");
     }
 
     #[test]

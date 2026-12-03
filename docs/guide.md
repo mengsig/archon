@@ -1160,13 +1160,49 @@ both, as in `direct → adaptive`.
 
 ### Stacked changes
 
-An item that `depends_on` an unmerged item of its own repository stacks on it:
-its branch forks from the first unmerged parent's, and `archond` opens its
-pull request against that branch. One stacked on a passed `review` item
-starts from the head it passed instead (see
+An item that `depends_on` an unmerged item of its own repository stacks on it
+when that item delivered a branch of its own (its own pull request, or with
+`ship = local` its branch, unless it needed no change): its branch forks from the first unmerged
+parent's, and `archond` opens its pull request against that branch. A
+dependency that delivered no branch of its own, because it needed no change,
+shipped nothing (a measurement or report), or went into another pull request
+`onto`, is only waited for: the item starts from the base, nothing of the
+dependency's is merged in, and its delivery is not held to any review that
+dependency built on. `archon queue show` and `get_item` say of each
+dependency which it is ("stacks on PR #12 …" or "waits for qi_… …"), and
+once where the item starts. That is decided when a run first starts on the
+item's branch and kept for every later run on it; a fresh retry decides
+again. A parent that delivered by pull request while the repository now
+ships locally, or locally while it now ships by pull request, refuses the
+item's start and says what to do. Several
+open parents are fine: the item stacks on all of them. One stacked on a
+passed `review` item starts from the head it passed instead, and is shown
+stacked on that pull request (see
 [Reviewing a contributor's pull request](#reviewing-a-contributors-pull-request)).
 Other parents are merged in. A parent's merge retargets the child PR; later parent commits are merged
 forward. Conflicts create a fix item on the child branch, visible in the queue.
+
+A branch a run started on under Archon 1.7.0 or earlier has no record of
+what it was forked from, and Archon does not guess. An ordinary retry on
+such a branch is refused when the item has a dependency in its repository,
+and so is its delivery when a `review` item is among what it may build on.
+A refresh or restack fix of such a branch is refused like the retry, and a
+delivered item stacked on a parent from then is no longer restacked or
+retargeted: Archon raises one blocker for it and leaves it as delivered,
+and `archon queue refresh` of it is refused.
+All say to run `archon queue retry <item> --fresh`, which forks a new
+branch from the dependencies as they are now and records it. Until then
+`queue show` says of such a dependency that whether the branch builds on
+its code was never recorded. An item with no dependency in its repository
+is retried on its branch as before. A refresh or restack fix that finished
+before its item was retried `--fresh` worked on the branch the item left,
+and is refused when retried, also when the fresh retry never started: retry
+the item, and refresh it again once it has delivered. A branch of the item's name that no run
+started on (an interrupted start can leave one) is likewise never adopted
+or deleted: the start is refused until you delete it, with its worktree, or
+retry `--fresh`. With `ship = local`, an item queued after a dependency
+whose pull request merged starts only when the commit it checks out holds
+that merge; otherwise the start says to update the base and retry.
 
 A parent merged on GitHub as a squash or a rebase leaves the base holding its
 content under commits of its own, which a plain merge into the child would
@@ -1239,6 +1275,58 @@ its reviewers passed, which `queue show` and `get_item` show. A fail is a
 recorded verdict too: the lead completes with `VERDICT: FAIL` and its
 findings, the item fails with them, and `archon model-evidence --pipeline
 review` counts it in the lead's pass share.
+
+**Posting the review.** When the brief asks for the review as a pull
+request comment, the lead posts it, under the engine's own approval. The
+comment names the reviewed head commit in full, so wherever it lands it
+says which commit passed. Before it posts, the lead hands Archon its
+verdict and the prepared comment through `submit_verdict`
+(`"publication": {"state": "prepared", "body": …}`). Once Archon has
+verified the review and read the pull request's head again, it keeps both
+with the frozen head, word for word; a report it cannot keep is refused
+before the post, so a refusal never costs the review. If the head moved
+off the reviewed head, `submit_verdict` tells the lead not to post, and the
+kept review is dropped. If the engine's approval, or any permission check,
+refuses the post, the lead completes with `"state": "refused"` and the
+reason the approval gave, rather than failing. The item succeeds with its
+pass on record, and its completion notice is a blocker, "Review passed,
+post refused", with that reason and how to authorize the post: allow it in
+the engine's approval and run `archon queue retry <item>`, or post the
+comment yourself, as the orchestrator's `get_stage` of the review stage
+shows it. A retry while the pull request's head is still the one the
+review passed carries that pass: its lead is asked only to post the kept
+comment, with no review to run and no one to delegate, and is credited to
+the earlier reviewers from Archon's own records. Items stacked on the
+review keep standing on the pass meanwhile, and ship nothing if the retry
+loses it, until the review passes again. Once the head has moved, the
+retry is refused: queue a new `review` item to review the new head. If the
+pull request's base branch moved since, so its change no longer starts
+where the reviewers read from, the delivery is refused and the lead posts
+nothing: `archon queue retry <item> --fresh` reviews it again from the new
+start. If the pull request was retargeted to another base branch, no retry
+can review it, as a retry keeps the base branch the item was queued with:
+queue a new `review` item. If GitHub shows no base commit for it, or its
+head shares no history with its base, nothing can review it, by a retry or
+a new item, until GitHub shows a base its head shares history with; retry
+the item then. A `--fresh` retry drops the kept review and reviews again,
+so it is refused while another item depends on a pass the review holds. A
+retry is refused with nothing queued, to be run again, when a run finishing
+meanwhile kept, changed or dropped the review the retry had weighed; a
+finish that leaves that review as it was does not refuse it on that count.
+A `--fresh` retry is refused the same way while worktree gc or a stack
+teardown, as a finish runs one, still works in the item's worktree.
+A run that fails keeps no pass its own reviewers made, and a retry whose
+lead, or a lead replaced during it, reviews again and then fails drops the
+kept one, as does one that then succeeds past its skipped review stage; a
+review that succeeded stands for the items stacked on it only on a pass its
+own run verified and did not go back on (a later attempt of the review
+stage that ended without one outdates it, and the run keeps no post for
+it), and `archon queue retry` of one that holds none reviews it again. A worker the lead delegates is not a reviewer, and its own
+failing check is not a review. If the
+lead's final report of the post cannot be read, the item still succeeds
+but its completion notice is a "Review passed, post refused or
+unconfirmed" blocker: check the pull request for the comment. Archon never
+posts the comment itself, so the approval boundary stays where it was.
 
 `archon merge`, `/merge` and `request_merge` of that item then merge the
 pull request, under the usual confirmation or `grant_merge`, only:

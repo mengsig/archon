@@ -14,7 +14,7 @@ use archon_core::id::{PipelineRunId, StageRunId};
 use archon_core::notify::NotificationKind;
 use archon_core::queue::QueueItem;
 use archon_core::run::{StageRun, StageState};
-use archon_pipeline::child_brief;
+use archon_pipeline::child_brief::{self, ReviewerOrder};
 use archon_queue::Store;
 use serde_json::Value;
 
@@ -269,7 +269,7 @@ async fn deliver(
     );
     let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
     let key = delivered_key(&stage.run, &stage.id, child);
-    let (item, workspace, preamble) = {
+    let (item, workspace, preamble, order) = {
         let store = ctx.store.lock().await;
         if store.kv_get(&key)?.is_some() {
             return Ok(());
@@ -280,7 +280,9 @@ async fn deliver(
         let preamble = store
             .kv_get(&preamble_key(&run.id, lead))?
             .is_some_and(|carried| carried == item.brief);
-        (item, run.workspace, preamble)
+        // A reviewer is told the blocking rule its lead's review is read by.
+        let order = ReviewerOrder::issued(review::reviews_before_probes(&store, stage)?);
+        (item, run.workspace, preamble, order)
     };
     if item.brief.trim().is_empty() {
         return Ok(());
@@ -290,13 +292,9 @@ async fn deliver(
         return Ok(());
     };
     let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
-    let note = match (preamble, reviewer) {
-        (true, false) => return Ok(()),
-        (true, true) => child_brief::reviewer_order_note(item.id.as_str()),
-        (false, _) => {
-            let whole = whole_request_at(ctx, stage, &item, &workspace).await?;
-            child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole)
-        }
+    let told = (preamble, reviewer.then_some(order));
+    let Some(note) = note_for(ctx, stage, (&item, &workspace), told).await? else {
+        return Ok(());
     };
     let note_key = format!("child-brief:{}:{child}", stage.id);
     match ctx.backend.send_note(child, &note, &note_key).await {
@@ -309,6 +307,31 @@ async fn deliver(
         Err(error) if resume::unanswered(&error) || error.is_store() => Err(error),
         Err(refusal) => refused(ctx, child, (&item, stage), &refusal).await,
     }
+}
+
+/// The note a child of `stage` is sent: nothing for a worker its lead's `preamble` told,
+/// a reviewer's `order` alone beside one, else the request with that order beneath.
+async fn note_for(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (item, workspace): (&QueueItem, &std::path::Path),
+    (preamble, order): (bool, Option<ReviewerOrder>),
+) -> Result<Option<String>, ArchonError> {
+    let id = item.id.as_str();
+    let note = match (preamble, order) {
+        (true, None) => return Ok(None),
+        (true, Some(order)) => child_brief::reviewer_order_note(id, order),
+        (false, order) => {
+            let whole = whole_request_at(ctx, stage, item, workspace).await?;
+            child_brief::child_brief_note(id, &item.brief, order, &whole)
+        }
+    };
+    assert!(note.contains(id), "the note names its item");
+    assert!(
+        order.is_none_or(|order| note.contains(order.text())),
+        "a reviewer's note states its order"
+    );
+    Ok(Some(note))
 }
 
 /// Where a child reads `item`'s whole request when its note is cut: a file

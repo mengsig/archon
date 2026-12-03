@@ -3,7 +3,7 @@ use super::{
     is_new_test_gap, keep_recorded_probes, labelled_lines, states_failure, summary_json,
     validate_findings, wrapped_summary,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeltaHistory {
@@ -30,6 +30,24 @@ impl DeltaHistory {
         self.latest_reviewed = Some(head.to_owned());
         self.reviewed_heads.insert(head.to_owned());
     }
+
+    fn evidence_heads(
+        &self,
+        base: &str,
+        head: &str,
+        failed: &BTreeSet<String>,
+    ) -> Option<(&str, &str)> {
+        let first = self.comparison_head()?;
+        let latest = self.latest_reviewed.as_deref()?;
+        if ![first, latest, head].into_iter().all(full_commit) || !same_commit(latest, base) {
+            return None;
+        }
+        let review_heads = self.reviewed_heads.iter().chain(failed);
+        let unambiguous = review_heads
+            .filter(|known| same_commit(known, base))
+            .all(|known| same_commit(known, latest));
+        unambiguous.then_some((first, latest))
+    }
 }
 
 pub(super) fn read(
@@ -54,31 +72,30 @@ pub(super) fn read(
     }
     Some((|| {
         let base = agreed_commit("base", &bases)?;
+        if !reviewed.clone().any(|known| same_commit(known, base)) {
+            return Err("a fix review's reconciled base was not reviewed".to_owned());
+        }
         let heads = commit_claims("head", sources, summaries);
         let head = agreed_commit("head", &heads)?;
         if same_commit(base, head) {
             return Err("a fix review must name distinct base and head commits".to_owned());
         }
-        let latest = history.latest_reviewed.as_deref().filter(|latest| {
-            full_commit(latest)
-                && same_commit(latest, base)
-                && reviewed
-                    .clone()
-                    .all(|known| !same_commit(known, base) || same_commit(known, latest))
-        });
-        let first = history
-            .comparison_head()
-            .filter(|first| latest.is_some() && full_commit(first) && full_commit(head));
-        let mut data = primary_result(summary, structured, json.as_ref())
-            .ok_or("a fix review gives a readable pass or fail verdict")?;
-        let classify =
-            |finding: &Value| blocks(finding, rounds, (first, latest.unwrap_or(base), head));
-        let findings = gathered_findings(&data, sources, classify)?;
+        let evidence = history.evidence_heads(base, head, &rounds.failed_heads);
+        let (first, comparison_base) =
+            evidence.map_or((None, base), |(first, latest)| (Some(first), latest));
+        let (mut data, [primary, secondary]) =
+            primary_result(summary, structured, json.as_ref())
+                .ok_or("a fix review gives a readable pass or fail verdict")?;
+        let classify = |finding: &Value| blocks(finding, rounds, (first, comparison_base, head));
+        let findings = gathered_findings([primary, secondary, inner_json.as_ref()], classify)?;
         let fields = data.as_object_mut().expect("a review result is an object");
         fields.insert("base".into(), Value::from(base));
         fields.insert("head".into(), Value::from(head));
         let has_findings = !findings.is_empty();
         let verdict = judge(&mut data, findings, rounds)?;
+        if verdict.pass && summaries.into_iter().flatten().any(withdraws_pass) {
+            return Err(super::disputed_pass(summary));
+        }
         if !has_findings && verdict.pass {
             Verdict::refuse_disputed_pass(summary, Some(&data), &|_| false, open)?;
         }
@@ -123,18 +140,29 @@ fn agreed_commit<'a>(label: &str, claims: &'a [Option<String>]) -> Result<&'a st
     Ok(longest)
 }
 
-fn primary_result(
+fn withdraws_pass(summary: &str) -> bool {
+    Said::from_summary(summary) == Some(Said::Unknown)
+        || Said::json_taken_back_reading(summary, BlockerMentions::Settled)
+}
+
+type ResultSources<'a> = [Option<&'a Value>; 2];
+
+fn primary_result<'a>(
     summary: &str,
-    structured: Option<&Value>,
-    json: Option<&Value>,
-) -> Option<Value> {
+    structured: Option<&'a Value>,
+    json: Option<&'a Value>,
+) -> Option<(Value, ResultSources<'a>)> {
+    let structured_first = [structured, json];
     if let Some(data) = structured.filter(|data| Said::as_worded(data).is_some()) {
-        return Some(data.clone());
+        return Some((data.clone(), structured_first));
     }
     if let Some(json) = json.filter(|data| data.get("verdict").is_some()) {
-        return Some(Verdict::json_fields(json.clone(), summary, structured));
+        return Some((
+            Verdict::json_fields(json.clone(), summary, structured),
+            [Some(json), structured],
+        ));
     }
-    let word = match Said::from_summary_reading(summary, BlockerMentions::Settled)? {
+    let word = match Said::from_summary(summary)? {
         Said::Pass => "pass",
         Said::Fail => "fail",
         Said::Unknown => return None,
@@ -144,23 +172,93 @@ fn primary_result(
         .cloned()
         .unwrap_or_default();
     data.insert("verdict".into(), Value::from(word));
-    Some(Value::Object(data))
+    Some((Value::Object(data), structured_first))
 }
 
 #[derive(PartialEq, Eq, Hash)]
-enum FindingKey<'a> {
-    Id(&'a str),
+enum FindingKey {
+    Id(String),
+    Named(String, String),
     Unnamed(String),
+    Description(String),
+}
+
+struct FindingIdentity {
+    id: Option<String>,
+    description: String,
+}
+
+impl FindingIdentity {
+    fn of(finding: &Value) -> Self {
+        Self {
+            id: finding.get("id").and_then(finding_id).map(str::to_owned),
+            description: describe(finding).expect("a validated finding"),
+        }
+    }
+
+    fn keys(&self) -> [Option<FindingKey>; 3] {
+        let description = Some(FindingKey::Description(self.description.clone()));
+        match &self.id {
+            Some(id) => [
+                Some(FindingKey::Named(id.clone(), self.description.clone())),
+                Some(FindingKey::Id(id.clone())),
+                description,
+            ],
+            None => [
+                Some(FindingKey::Unnamed(self.description.clone())),
+                description,
+                None,
+            ],
+        }
+    }
+
+    fn matches(&self) -> [Option<FindingKey>; 3] {
+        let mut keys = self.keys();
+        if self.id.is_some() {
+            keys[2] = Some(FindingKey::Unnamed(self.description.clone()));
+        }
+        keys
+    }
+}
+
+type FindingIndex = HashMap<FindingKey, VecDeque<usize>>;
+
+fn finding_index(findings: &[Value]) -> FindingIndex {
+    let mut index = FindingIndex::new();
+    for (at, finding) in findings.iter().enumerate() {
+        for key in FindingIdentity::of(finding).keys().into_iter().flatten() {
+            index.entry(key).or_default().push_back(at);
+        }
+    }
+    assert!(index.values().all(|positions| !positions.is_empty()));
+    index
+}
+
+fn take_match(
+    index: &mut FindingIndex,
+    used: &mut [bool],
+    identity: &FindingIdentity,
+) -> Option<usize> {
+    for key in identity.matches().into_iter().flatten() {
+        let Some(positions) = index.get_mut(&key) else {
+            continue;
+        };
+        while let Some(at) = positions.pop_front() {
+            assert!(at < used.len(), "only earlier findings are indexed");
+            if !std::mem::replace(&mut used[at], true) {
+                return Some(at);
+            }
+        }
+    }
+    None
 }
 
 fn gathered_findings(
-    primary: &Value,
-    extras: [Option<&Value>; 3],
+    sources: [Option<&Value>; 3],
     classify: impl Fn(&Value) -> bool,
 ) -> Result<Vec<Value>, String> {
     let mut findings = Vec::new();
-    let mut earlier = HashMap::new();
-    for data in std::iter::once(Some(primary)).chain(extras).flatten() {
+    for data in sources.into_iter().flatten() {
         let Some(list) = data.get("findings").filter(|list| !list.is_null()) else {
             continue;
         };
@@ -168,33 +266,40 @@ fn gathered_findings(
             .as_array()
             .ok_or("a fix review gives `findings` as an array")?;
         validate_findings(Some(list))?;
-        let mut added = HashMap::new();
+        let mut index = finding_index(&findings);
+        let mut used = vec![false; findings.len()];
         for stated in list {
-            let key = match stated.get("id").and_then(finding_id) {
-                Some(id) => FindingKey::Id(id),
-                None => FindingKey::Unnamed(describe(stated).expect("a validated finding")),
-            };
+            let identity = FindingIdentity::of(stated);
             let blocks = classify(stated);
-            let mut finding = stated.clone();
-            if let Some(fields) = finding.as_object_mut() {
-                fields.insert("blocking".into(), Value::Bool(blocks));
+            let mut finding = match stated {
+                Value::String(title) => serde_json::json!({"title": title}),
+                _ => stated.clone(),
+            };
+            finding["blocking"] = Value::Bool(blocks);
+            if let Some(at) = take_match(&mut index, &mut used, &identity) {
+                keep_stronger(&mut findings[at], finding);
+            } else {
+                findings.push(finding);
             }
-            if let Some(&index) = earlier.get(&key) {
-                if blocks && Said::is_advisory(&findings[index]) {
-                    findings[index] = finding;
-                }
-                continue;
-            }
-            added.entry(key).or_insert(findings.len());
-            findings.push(finding);
         }
-        earlier.extend(added);
     }
-    assert!(
-        earlier.len() <= findings.len(),
-        "every distinct finding is kept"
-    );
     Ok(findings)
+}
+
+fn keep_stronger(earlier: &mut Value, later: Value) {
+    let id = [earlier.get("id"), later.get("id")]
+        .into_iter()
+        .flatten()
+        .find(|id| finding_id(id).is_some())
+        .cloned();
+    let blocks = !Said::is_advisory(earlier) || !Said::is_advisory(&later);
+    if Said::is_advisory(earlier) && !Said::is_advisory(&later) {
+        *earlier = later;
+    }
+    if let Some(id) = id {
+        earlier["id"] = id;
+    }
+    assert_eq!(!Said::is_advisory(earlier), blocks);
 }
 
 fn judge(data: &mut Value, findings: Vec<Value>, rounds: &PriorRounds) -> Result<Verdict, String> {
@@ -431,6 +536,25 @@ mod tests {
         }
         let lines = format!("head: {HEAD}\nbase: {BASE}\nVERDICT: PASS\nDo not merge yet.");
         assert!(read(&lines, None).is_err());
+        let mut advisory = primary;
+        advisory["findings"] = json!([{"title": "Consider clearer names", "blocking": false}]);
+        assert!(read(&lines, Some(&advisory)).is_err());
+    }
+
+    #[test]
+    fn a_shared_prefix_cannot_anchor_an_unreviewed_full_base() {
+        let unrelated = format!("{}{}", &BASE[..7], "f".repeat(33));
+        let primary = json!({"verdict": "fail", "head": HEAD, "base": unrelated,
+            "findings": [{"title": "Consider clearer names", "blocking": false}]});
+        let summary = json!({"head": HEAD, "base": &BASE[..7]}).to_string();
+        let rounds = rounds();
+        let read = Verdict::read_result_settling(
+            &summary,
+            Some(&primary),
+            (&rounds.blockers, &rounds),
+            &rounds.blockers,
+        );
+        assert!(read.unwrap_err().contains("base was not reviewed"));
     }
 
     #[test]
@@ -474,6 +598,31 @@ mod tests {
         assert_eq!(read.findings, Some(1));
         assert!(!read.pass && read.blocking == Some(1));
         assert_eq!(read.listed_findings[0].id.as_deref(), Some(ID));
+    }
+
+    #[test]
+    fn reconciliation_consumes_each_earlier_match_once_and_keeps_the_id() {
+        let rounds = rounds();
+        let first = json!({"verdict": "pass", "head": HEAD, "base": BASE,
+            "findings": [{"title": "Check the list", "blocking": false}]});
+        let first_named = json!({"verdict": "fail", "head": HEAD, "base": BASE, "findings": [
+            {"id": ID, "title": "Check the list", "blocking": false},
+            {"id": ID, "title": "The list loses an item", "classification": "regression"}
+        ]});
+        let summary = first_named.to_string();
+        for (text, structured) in [("", &first_named), (summary.as_str(), &first)] {
+            let read = Verdict::read_result_settling(
+                text,
+                Some(structured),
+                (&rounds.blockers, &rounds),
+                &rounds.blockers,
+            )
+            .unwrap();
+            assert_eq!(read.findings, Some(2));
+            assert_eq!(read.blocking, Some(1));
+            assert_eq!(read.listed_findings[0].id.as_deref(), Some(ID));
+            assert_eq!(read.listed_findings[0].description, "Check the list");
+        }
     }
 
     #[test]

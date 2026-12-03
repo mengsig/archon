@@ -27,47 +27,89 @@ const POLL: Duration = Duration::from_millis(500);
 const LINK_RETRY: Duration = Duration::from_secs(120);
 const LINK_RETRY_EVERY: Duration = Duration::from_secs(3);
 
+/// Update Aether, then check that the installed binary serves what the
+/// installed Archon needs, before either daemon stops. A failed `aether
+/// update` is kept in the record and stops nothing when that binary fits.
 pub(super) async fn update_aether(state: &mut State, instance: &Instance) -> anyhow::Result<()> {
     let program = super::super::super::doctor::find_program(Path::new(AETHER_PROGRAM))
         .context("no `aether` was found on PATH to update")?;
     let program = checked_program(&std::path::absolute(program)?)?;
-    let before = aether::version_line(&program, RPC).await?;
-    let installed = aether::release_from_version_line(&before)?;
-    let minimum: super::super::Version = state
-        .minimum_aether
+    let needed = requirement(state).await?;
+    let minimum: super::super::Version = needed
+        .minimum_version
         .as_deref()
         .context("the Archon release has no Aether requirement")?
         .parse()?;
-    let pin = minimum.tag();
-    let mut args = vec!["update", "--yes"];
-    if installed < minimum {
-        args.extend(["--version", &pin]);
+    let before = aether::version_line(&program, RPC).await?;
+    let pin = aether::release_from_version_line(&before)? < minimum;
+    let ran = run_aether_update(state, instance, &program, pin.then(|| minimum.tag())).await;
+    let served = aether::served_by(&program).await?;
+    let archon = format!("archon {}", state.target()?);
+    let (compatible, verdict) = aether::verdict(&archon, needed, Some(&served));
+    let after = served.version.clone();
+    let line = match (ran, compatible) {
+        (Ok(()), true) if before == after => {
+            format!("Aether is {after}; `aether update` changed nothing.")
+        }
+        (Ok(()), true) => format!("Updated Aether from {before} to {after}."),
+        (Err(error), true) => format!(
+            "`aether update` failed ({error:#}); the installed {after} serves {archon}, so the handover restarts onto it."
+        ),
+        (Ok(()), false) => anyhow::bail!("`aether update` left {after}. {verdict}"),
+        (Err(error), false) => return Err(error.context(verdict)),
+    };
+    state.aether = Some(AetherBuild {
+        program,
+        version: aether::release_from_version_line(&after)?.to_string(),
+    });
+    state.note(line);
+    Ok(())
+}
+
+/// The installed release's Aether protocols, asked of it for a checkpoint
+/// an older updater wrote without them.
+async fn requirement(state: &mut State) -> anyhow::Result<aether::Requirement> {
+    if state.requirement.is_none() {
+        let asked = aether::Requirement::of(&state.archon).await?;
+        state.minimum_aether = asked.minimum_version.clone();
+        state.requirement = Some(asked);
     }
+    let requirement = state
+        .requirement
+        .clone()
+        .context("the requirement was read")?;
+    assert!(
+        requirement.min <= requirement.max,
+        "a requirement is a protocol range"
+    );
+    Ok(requirement)
+}
+
+/// `aether update`, pinned to `pin` when the installed release is below it.
+async fn run_aether_update(
+    state: &State,
+    instance: &Instance,
+    program: &Path,
+    pin: Option<String>,
+) -> anyhow::Result<()> {
+    assert!(program.is_absolute(), "the Aether to update is located");
+    let mut args = vec!["update".to_owned(), "--yes".to_owned()];
+    args.extend(
+        pin.into_iter()
+            .flat_map(|pin| ["--version".to_owned(), pin]),
+    );
     let mut command = if state.dedicated {
-        instance.aether_command(&program, args)
+        instance.aether_command(program, &args)
     } else {
-        let mut command = std::process::Command::new(&program);
-        command.args(args);
+        let mut command = std::process::Command::new(program);
+        command.args(&args);
         command
     };
     command.env_remove("AETHER_REMOTE");
-    let output = tools::run_command(command.into(), Duration::from_secs(600)).await?;
+    let output = tools::run_command(command.into(), Duration::from_secs(600))
+        .await
+        .context("`aether update` failed")?;
     tracing::debug!(output = %String::from_utf8_lossy(&output.stdout), "aether update");
-    let after = aether::version_line(&program, RPC).await?;
-    let version = aether::release_from_version_line(&after)?;
-    anyhow::ensure!(
-        version >= minimum,
-        "`aether update` left {after}; this Archon needs Aether {minimum}"
-    );
-    state.aether = Some(AetherBuild {
-        program,
-        version: version.to_string(),
-    });
-    state.note(if before == after {
-        format!("Aether is {after}; `aether update` changed nothing.")
-    } else {
-        format!("Updated Aether from {before} to {after}.")
-    });
     Ok(())
 }
 

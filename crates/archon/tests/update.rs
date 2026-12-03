@@ -399,14 +399,13 @@ fn yes_updates_aether_and_restarts_nothing_when_archond_is_not_running() {
         &archon_script("9.9.9").replace("0.9.0", "1.5.1"),
         true,
     );
-    let updating = r#"#!/bin/sh
-case "$1" in
---version)
+    let updating = aether_script(16, 17).replace(
+        "--version) echo 'aether 0.9.0' ;;",
+        r#"--version)
     if [ -f "$0.updated" ]; then echo "aether 1.5.1"; else echo "aether 1.5.0"; fi ;;
-update) [ "$*" = "update --yes --version v1.5.1" ] || exit 65; touch "$0.updated" ;;
-*) exit 64 ;;
-esac"#;
-    write_script(&installed.path("tools/aether"), updating);
+update) [ "$*" = "update --yes --version v1.5.1" ] || exit 65; touch "$0.updated" ;;"#,
+    );
+    write_script(&installed.path("tools/aether"), &updating);
     let out = installed.update(&["--yes"]);
     let stdout = text(&out.stderr);
     assert!(out.status.success(), "{out:?}");
@@ -1215,7 +1214,8 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
         &archon_script(CURRENT),
         true,
     );
-    let old = aether_script(16, 17).replace("aether 0.9.0", "aether 1.5.1");
+    // The installed Aether cannot serve this archon, so its failed update stops the handover.
+    let old = aether_script(12, 13).replace("aether 0.9.0", "aether 1.5.1");
     write_script(&installed.path("tools/aether"), &old);
     let out = installed.update(&["--yes"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -1223,6 +1223,10 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
     assert!(
         first.contains("Update stopped at ‘Updating Aether’")
             && first.contains("archond is not listening."),
+        "{first}"
+    );
+    assert!(
+        first.contains("speaks protocol 12 to 13, too old"),
         "{first}"
     );
     assert!(
@@ -1240,7 +1244,9 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
     );
     let version_requests = installed.server.requests();
     assert_eq!(version_requests, ["/latest/download/VERSION"]);
-    let ready = old.replace("*) exit 64", "update) echo done ;;\n*) exit 64");
+    let ready = aether_script(16, 17)
+        .replace("aether 0.9.0", "aether 1.5.1")
+        .replace("*) exit 64", "update) echo done ;;\n*) exit 64");
     write_script(&installed.path("tools/aether"), &ready);
     let out = installed.update(&["--yes"]);
     assert!(out.status.success(), "{out:?}");
@@ -1253,6 +1259,78 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
     let state = archon_core::update_progress::read(&data).unwrap().unwrap();
     assert_eq!(state.phase, archon_core::update_progress::Phase::Done);
     assert!(state.error.is_none());
+}
+
+/// The handover fixture with an `aether` that serves `min` to `max` and
+/// answers `update` with `update`, and an archon that marks `daemon start`.
+fn handover_with_aether(min: u32, max: u32, update: &str) -> Installed {
+    let installed = shared_handover_fixture_with(|installed| {
+        format!(
+            "[ \"$*\" != '--json daemon start' ] || : > '{}'\n",
+            installed.path("archond-started").display()
+        )
+    });
+    let aether = aether_script(min, max).replace(
+        "*) exit 64",
+        &format!("update) {update} ;;\nmcp) echo done ;;\n*) exit 64"),
+    );
+    write_script(&installed.path("tools/aether"), &aether);
+    installed
+}
+
+#[test]
+fn a_failed_aether_update_keeps_its_error_and_hands_over_onto_a_compatible_install() {
+    let installed = handover_with_aether(16, 17, "echo 'download failed: 502' >&2; exit 1");
+    let daemon = old_compatible_archond(&installed, true);
+    let update = installed
+        .command(
+            &installed.archon(),
+            &["update", "--yes", "--wait", "1", "--requeue"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = exit_within(update, Duration::from_secs(20));
+    let served = daemon.join();
+    assert!(output.status.success(), "{output:?}");
+    served.unwrap();
+    let record = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, Phase::Done, "{record:?}");
+    let kept = record
+        .lines
+        .iter()
+        .find(|line| line.contains("`aether update` failed"))
+        .unwrap_or_else(|| panic!("the failure was not kept: {record:?}"));
+    assert!(kept.contains("download failed: 502"), "{kept}");
+    assert!(kept.contains("serves archon 9.9.9"), "{kept}");
+    let progress = text(&output.stderr);
+    assert!(progress.contains("Restarted archond 9.9.9"), "{progress}");
+}
+
+#[test]
+fn an_aether_outside_the_release_protocols_stops_the_update_before_any_daemon() {
+    for (min, max, update, problem) in [
+        (18, 19, "echo done", "newer than archon 9.9.9 supports"),
+        (12, 13, "exit 1", "too old"),
+    ] {
+        let installed = handover_with_aether(min, max, update);
+        let output = installed.update(&["--yes"]);
+        assert!(!output.status.success(), "{min}..{max}: {output:?}");
+        let record = update_progress::read(&installed.path("data"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, Phase::UpdateAether, "{record:?}");
+        let error = record.error.unwrap();
+        assert!(error.contains(problem), "{min}..{max}: {error}");
+        assert!(
+            error.contains("archon 9.9.9 needs protocol 14 to 17"),
+            "{error}"
+        );
+        assert!(!installed.path("archond-started").exists());
+    }
 }
 
 #[test]

@@ -8,6 +8,7 @@ use archon_core::update_progress::{self, Phase, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::super::Requirement;
 use crate::cli::UpdateArgs;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -22,6 +23,9 @@ pub(super) struct State {
     pub release: Option<String>,
     pub target: Option<String>,
     pub minimum_aether: Option<String>,
+    /// The installed release's Aether protocols; absent from older checkpoints.
+    #[serde(default)]
+    pub requirement: Option<Requirement>,
     pub aether: Option<AetherBuild>,
     pub handover: Option<Handover>,
     pub prior_generation: Option<u64>,
@@ -93,6 +97,7 @@ impl State {
             release: None,
             target: None,
             minimum_aether: None,
+            requirement: None,
             aether: None,
             handover: None,
             prior_generation: None,

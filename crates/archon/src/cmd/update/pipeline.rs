@@ -340,12 +340,15 @@ async fn release(state: &mut State, data: &Path) -> anyhow::Result<()> {
         let place = Place::new(dir.to_owned())?;
         let staged = super::stage_release(&source, target, place.staging.path()).await?;
         let requirement = Requirement::of(&staged.join(super::BINARIES[0])).await?;
-        state.minimum_aether = requirement.minimum_version;
+        state.minimum_aether = requirement.minimum_version.clone();
+        state.requirement = Some(requirement);
         state.save(data)?;
         location::replace(&staged, dir, super::BINARIES)?;
     }
-    if state.minimum_aether.is_none() {
-        state.minimum_aether = Requirement::of(&state.archon).await?.minimum_version;
+    if state.requirement.is_none() {
+        let requirement = Requirement::of(&state.archon).await?;
+        state.minimum_aether = requirement.minimum_version.clone();
+        state.requirement = Some(requirement);
     }
     let line = match step {
         Step::Upgrade | Step::Downgrade => {

@@ -43,18 +43,26 @@
   stalls once Aether lacks the feature: the lead an earlier try left is
   recovered with its preamble, a create that never left Archon goes out
   without it under the same key, and one that may still land holds the stage,
-  shown by `get_stage`, instead of a second create beside it. While Aether
-  lacks the feature, a preamble lead's children are sent the request as a note.
-- A child is sent the item's request only once the delegation policy admits
-  it, and its brief stays pending until settled, so neither the event that
-  announced it nor a sibling whose brief keeps failing loses it. Early
-  children are briefed outside the run table's lock.
+  shown by `get_stage`, instead of a second create beside it. A child is
+  trusted to carry its lead's preamble only while Archon reaches the Aether
+  process the lead was recorded on, with the feature; any other child, such as
+  one created while Aether ran an older build, is sent the request as a note.
+- Archon sends a child the item's request only once the delegation policy
+  admits it, and its brief stays pending until settled, so neither the event
+  that announced it nor a sibling whose brief keeps failing loses it. A pending
+  entry an earlier build queued before the check waits for it, and a refused
+  child's is dropped. A child's adoption is recorded in one transaction, so an
+  interrupted one is checked again. Early children are briefed outside the run
+  table's lock.
+- A child's note is frozen at its first attempt and every retry, or attempt
+  racing it, repeats it under the key earlier builds used, so a child never
+  gets the request twice or an older version last.
 - A cut request's pointer names a file keyed by the request's content, never
   the item as later amended, and stays one line when the workspace path holds
-  a newline. Each note's idempotency key includes its text, so an amended
-  request after a lost reply is delivered rather than refused, and a refused
-  note or an unwritable request file is shown beneath its stage by
-  `get_stage`.
+  a newline; a path too long for a preamble leaves the lead without one
+  rather than stopping the stage. A refused note or an unwritable request file
+  is recorded beneath its stage, shown by `get_stage`, before the lead is
+  told, and the operator is told at least once when the lead refuses it.
 
 ## 1.7.0
 

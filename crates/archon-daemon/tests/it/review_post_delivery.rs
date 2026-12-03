@@ -1,9 +1,10 @@
 //! How a retry delivers a kept review post: credited from the store whatever
 //! Aether still remembers and in whatever order its lead names the reviewers,
 //! asked for the post alone and told of no review to run, unhindered by a
-//! worker it delegates, refused once the pull request's base no longer starts
-//! where its reviewers read from, and dropped once a reviewer the retry
-//! tallied failed it. An owed post leads the item's own summary.
+//! worker it delegates or by that worker's own failing check, refused once
+//! the pull request's base no longer starts where its reviewers read from,
+//! and dropped once a reviewer the retry tallied failed it. An owed post
+//! leads the item's own summary.
 
 use crate::common;
 use crate::review_only::{fork_pull_request, retry_with, review_item, rewrite_base};
@@ -15,7 +16,7 @@ use crate::review_post::{
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::autonomy::ReviewLevel;
 use archon_core::queue::{QueueItem, QueueState};
-use archon_core::run::{StageOutcome, review_tally_key};
+use archon_core::run::{StageOutcome, StageRun, review_tally_key};
 use common::{Harness, REVIEW_MODEL, git};
 use serde_json::{Value, json};
 
@@ -179,6 +180,63 @@ async fn a_failed_retry_that_delegated_only_a_worker_keeps_the_pass() {
     h.dispatch().await;
 
     let kept = kept(&h, &item).await.expect("a worker reviewed nothing");
+    assert_eq!(kept["body"], comment(&head));
+}
+
+/// A worker `lead` delegated returns a failing check of `head`, which Archon
+/// tallies as a fail no reviewer reported.
+async fn worker_fails_its_check(h: &Harness, lead: &StageRun, head: &str) -> AetherAgentId {
+    let agent = lead.aether_agent.as_ref().expect("a running lead");
+    let worker = h.backend.delegate_as(agent, REVIEW_MODEL, "worker");
+    let finding =
+        json!({"title": "its own check failed", "blocking": true, "evidence": "a failing test"});
+    let failing = json!({"verdict": "fail", "head": head, "findings": [finding]});
+    h.backend.complete_delegated(&worker, failing);
+    archon_daemon::executor::reviewer_settled(&h.ctx, agent, &worker)
+        .await
+        .expect("the worker's result is read");
+    let tally = h.kv(&review_tally_key(&lead.id)).await;
+    let tally: Value = serde_json::from_str(&tally.expect("the attempt read its children"))
+        .expect("a tally is JSON");
+    let failed = format!("{}{}", tally["fails"], tally["other_fails"]);
+    assert!(
+        failed.contains(worker.as_str()),
+        "its fail is tallied: {tally}"
+    );
+    assert!(tally["reports"].is_null(), "no reviewer reported: {tally}");
+    worker
+}
+
+#[tokio::test]
+async fn a_worker_s_failing_check_leaves_the_kept_pass_to_deliver() {
+    let (h, _gh, head, item, reviewer) = refused_post().await;
+    retried(&h, &item).await;
+    let lead = h.running().await.remove(0);
+    worker_fails_its_check(&h, &lead, &head).await;
+
+    deliver(&h, &item, &[&reviewer]).await;
+
+    let stages = latest_stages(&h, &item).await;
+    assert_eq!(reviewed_head(&stages), Some(head), "the kept pass stands");
+}
+
+#[tokio::test]
+async fn a_failed_retry_keeps_the_pass_past_a_worker_s_failing_check() {
+    let (h, _gh, head, item, _) = refused_post().await;
+    retried(&h, &item).await;
+    let lead = h.running().await.remove(0);
+    worker_fails_its_check(&h, &lead, &head).await;
+
+    let failed = StageOutcome::Failed {
+        error: "the engine stopped before the post".to_owned(),
+        infra: false,
+    };
+    h.settle_running(|_| failed.clone()).await;
+    h.dispatch().await;
+
+    let kept = kept(&h, &item)
+        .await
+        .expect("a worker's check is no review");
     assert_eq!(kept["body"], comment(&head));
 }
 

@@ -424,7 +424,8 @@ async fn kept_pass(
     let Some((kept, reviewers)) = deliverable else {
         return Ok(None);
     };
-    let reviewing = confirm::reviewers(lead, beneath).next().is_some();
+    let reviewing = confirm::reviewers(lead, beneath).next().is_some()
+        || lead_tallied_fail(ctx, run, stage, beneath).await?;
     if reviewing || replaced_lead_reviewed(ctx, run, stage).await? {
         return Ok(None);
     }
@@ -506,6 +507,32 @@ async fn kept_pass_moved(
     )))
 }
 
+/// Whether an attempt `stage`'s lead made in `run` tallied a fail that stands
+/// as a review. One by a worker `beneath` still lists is that worker's own check.
+async fn lead_tallied_fail(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    beneath: &[Descendant],
+) -> Result<bool, ArchonError> {
+    let store = ctx.store.lock().await;
+    let attempts = store.stage_runs(&run.id)?;
+    assert!(
+        attempts.iter().any(|attempt| attempt.id == stage.id),
+        "the stage is one of its run's"
+    );
+    let own = attempts.iter().filter(|attempt| {
+        attempt.stage_id == stage.stage_id && attempt.aether_agent == stage.aether_agent
+    });
+    for attempt in own {
+        assert_eq!(attempt.run, run.id, "the run's own stages");
+        if rounds::reviewers_read(&store, &attempt.id)?.fail_stands(beneath) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a lead that `stage` replaced in `run` had reviewers of its own. One
 /// whose reviewers cannot be listed counts as having had them: the run then
 /// reviews for itself, which costs a review and never credits a superseded pass.
@@ -539,8 +566,8 @@ async fn replaced_lead_reviewed(
     Ok(false)
 }
 
-/// Whether an attempt of `run`'s stage `stage_id` read a reviewer of its own,
-/// as its review tally in the store kept it.
+/// Whether an attempt of `run`'s stage `stage_id` read a verdict a reviewer of
+/// its own returned, as its review tally in the store kept it.
 pub(super) fn tallied_reviewer(
     store: &archon_queue::Store,
     run: &archon_core::id::PipelineRunId,
@@ -552,7 +579,7 @@ pub(super) fn tallied_reviewer(
         "the run's own stages"
     );
     for attempt in attempts.iter().filter(|a| a.stage_id == stage_id) {
-        if rounds::read_a_reviewer(store, &attempt.id)? {
+        if rounds::reviewers_read(store, &attempt.id)?.reported {
             return Ok(true);
         }
     }
@@ -561,23 +588,25 @@ pub(super) fn tallied_reviewer(
 
 /// Whether `stage`'s lead had reviewers of its own: as its attempt's review
 /// tally in the store kept them, or as Aether lists them now. A worker it
-/// delegated to is no reviewer.
+/// delegated to is no reviewer, whatever its own check found.
 pub(super) async fn delegated_reviewers(
     ctx: &DaemonContext,
     stage: &StageRun,
 ) -> Result<bool, ArchonError> {
-    if rounds::read_a_reviewer(&*ctx.store.lock().await, &stage.id)? {
+    let read = rounds::reviewers_read(&*ctx.store.lock().await, &stage.id)?;
+    if read.reported {
         return Ok(true);
     }
     let Some(lead) = stage.aether_agent.as_ref() else {
-        return Ok(false);
+        // No lead to list its children: a fail on record stands as a review.
+        return Ok(read.fail_stands(&[]));
     };
     let beneath = ctx.backend.descendants(lead).await?;
     assert!(
         beneath.iter().all(|d| &d.agent != lead),
         "a lead is not its own descendant"
     );
-    Ok(confirm::reviewers(lead, &beneath).next().is_some())
+    Ok(confirm::reviewers(lead, &beneath).next().is_some() || read.fail_stands(&beneath))
 }
 
 fn review_rewrite(found: Finding, original: Refusal) -> Refusal {

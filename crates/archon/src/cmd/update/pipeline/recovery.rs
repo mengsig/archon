@@ -168,6 +168,7 @@ pub(super) async fn keep(
     );
     let dir = root(data).join(current.to_string());
     crate::instance::create_private_dir(&dir)?;
+    refuse_installation_at(&dir, &state.archon)?;
     let owner = data
         .canonicalize()
         .with_context(|| format!("resolving {}", data.display()))?;
@@ -204,9 +205,28 @@ pub(super) async fn keep(
     Ok(())
 }
 
-/// Remove every kept updater once the job needs none: when it is done, or
-/// when the job that opens keeps none. A copy that cannot be removed is
-/// noted, and harmless: no later job keeps it, so it refuses to run one.
+/// Refuse to keep an updater in `dir` when it holds the installation `archon`.
+fn refuse_installation_at(dir: &Path, archon: &Path) -> anyhow::Result<()> {
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("resolving {}", dir.display()))?;
+    let installed = archon
+        .parent()
+        .context("locating the installation directory")?;
+    let installed = installed
+        .canonicalize()
+        .with_context(|| format!("resolving {}", installed.display()))?;
+    anyhow::ensure!(
+        !installed.starts_with(&dir),
+        "Archon is installed in {}, where this update keeps its updater to finish a downgrade; \
+         install Archon elsewhere to downgrade it",
+        installed.display()
+    );
+    Ok(())
+}
+
+/// Remove every kept updater, known by its marker, once the job needs none; one
+/// that cannot be removed is noted, and harmless, as no later job keeps it.
 pub(super) fn retire(state: &mut State, data: &Path) {
     assert!(data.is_absolute(), "the data directory is resolved");
     state.recovery = None;
@@ -216,14 +236,57 @@ pub(super) fn retire(state: &mut State, data: &Path) {
         root.starts_with(data) && root != data,
         "only the kept updaters are removed"
     );
-    match std::fs::remove_dir_all(&root) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => state.note(format!(
-            "Could not remove the kept updaters in {} ({error}); delete them by hand.",
-            root.display()
-        )),
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => return note_kept(state, &root, &error),
+    };
+    let installed = state.archon.parent().map(resolved);
+    for entry in entries {
+        let dir = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => return note_kept(state, &root, &error),
+        };
+        let installation = installed
+            .as_ref()
+            .is_some_and(|it| it.starts_with(resolved(&dir)));
+        if installation || !marked(&dir) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            note_kept(state, &dir, &error);
+        }
     }
+    match std::fs::remove_dir(&root) {
+        Ok(()) => {}
+        // Left when it holds anything but kept updaters.
+        Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {}
+        Err(error) => note_kept(state, &root, &error),
+    }
+}
+
+/// `path` resolved, or as given when it cannot be, as when it is gone.
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+/// Whether `dir` is a real directory with a kept updater's marker in it;
+/// one that cannot be inspected is not, and so is left alone.
+fn marked(dir: &Path) -> bool {
+    let is = |path: &Path, file: bool| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            let kind = meta.file_type();
+            if file { kind.is_file() } else { kind.is_dir() }
+        })
+    };
+    is(dir, false) && is(&dir.join(MARKER), true)
+}
+
+fn note_kept(state: &mut State, place: &Path, error: &std::io::Error) {
+    state.note(format!(
+        "Could not remove the kept updaters in {} ({error}); delete them by hand.",
+        place.display()
+    ));
 }
 
 /// `path` as one word a POSIX shell reads back unchanged.
@@ -375,6 +438,53 @@ mod tests {
             lines,
             "nothing to remove is no failure"
         );
+    }
+
+    #[test]
+    fn retiring_leaves_what_no_marker_names_and_the_live_installation() {
+        let data = tempfile::tempdir().unwrap();
+        let installed = root(data.path()).join("1.6.0/archon");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, "an installation").unwrap();
+        std::fs::write(installed.with_file_name("notes.txt"), "kept").unwrap();
+        let exe = kept_at(data.path());
+        let mut job = pending(data.path(), "v1.6.0", Some(exe.clone()));
+        retire(&mut job, data.path());
+        assert!(!exe.parent().unwrap().exists(), "the kept updater went");
+        assert!(installed.is_file() && installed.with_file_name("notes.txt").is_file());
+
+        std::fs::write(
+            installed.with_file_name(MARKER),
+            data.path().as_os_str().as_bytes(),
+        )
+        .unwrap();
+        job.archon = installed.clone();
+        retire(&mut job, data.path());
+        assert!(
+            installed.is_file(),
+            "the live installation is never removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_updater_is_never_kept_over_the_installation() {
+        let data = tempfile::tempdir().unwrap();
+        let current = Version::current();
+        let installed = root(data.path()).join(current.to_string()).join("archon");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, "an installation").unwrap();
+        let mut job = pending(data.path(), "v0.0.1", None);
+        job.archon = installed.clone();
+        let older: Version = "0.0.1".parse().unwrap();
+        let refused = keep(&mut job, data.path(), &current, &older).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("install Archon elsewhere"), "{refused}");
+        assert!(
+            !installed.with_file_name(MARKER).exists(),
+            "it was not marked"
+        );
+        assert_eq!(std::fs::read(&installed).unwrap(), b"an installation");
+        assert!(job.recovery.is_none());
     }
 
     #[test]

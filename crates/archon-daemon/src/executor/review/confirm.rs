@@ -270,16 +270,27 @@ fn note(base: &str, head: &str, findings: &str, order: ReviewerOrder) -> String 
         "the read is a fixed delta"
     );
     let checks = match order {
-        ReviewerOrder::Initial | ReviewerOrder::FixDelta => {
+        ReviewerOrder::Initial { .. } | ReviewerOrder::FixDelta => {
             "Use your contract's fix review order, including the scope line and paired-head evidence."
         }
-        ReviewerOrder::Probes | ReviewerOrder::BeforeProbes => {
-            let grounds = if order == ReviewerOrder::BeforeProbes {
-                "a `citation` or `evidence`"
-            } else {
-                "a `citation` and a rerunnable `probe` (else a new one is a follow-up)"
-            };
-            return legacy_note(base, head, findings, grounds);
+        ReviewerOrder::BeforeProbes => {
+            return legacy_note(base, head, findings, "a `citation` or `evidence`");
+        }
+        ReviewerOrder::Probes => {
+            return legacy_note(
+                base,
+                head,
+                findings,
+                "a `citation` and a rerunnable `probe` (else a new one is a follow-up)",
+            );
+        }
+        ReviewerOrder::Inspection => {
+            return legacy_note(
+                base,
+                head,
+                findings,
+                "a `citation` and either a rerunnable `probe` or a code citation in `evidence` (else a new one is a follow-up)",
+            );
         }
     };
     format!(

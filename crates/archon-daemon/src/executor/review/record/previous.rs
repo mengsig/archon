@@ -219,7 +219,22 @@ fn handoff_rule(delegates_review: bool, issued: Option<&str>) -> String {
     let mut rule = HANDOFF_RULE.to_owned();
     if probes {
         rule.push(' ');
-        rule.push_str(PROBE_DEMOTION);
+        if issued.is_some_and(contract::admits_inspection) {
+            use archon_pipeline::child_brief::{
+                BLOCKER_CITATION, BLOCKER_PROBE, DEMOTION_RULE, INSPECTION_RULE,
+            };
+            rule.push_str(
+                &[
+                    BLOCKER_CITATION,
+                    BLOCKER_PROBE,
+                    INSPECTION_RULE,
+                    DEMOTION_RULE,
+                ]
+                .join(" "),
+            );
+        } else {
+            rule.push_str(PROBE_DEMOTION);
+        }
     }
     assert!(
         rule.starts_with("Return confirmed fixes"),

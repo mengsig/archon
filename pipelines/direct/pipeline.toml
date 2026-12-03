@@ -16,10 +16,10 @@ stage = "implement"
 
 [nudges]
 tier = "balanced"
-notes = "The cheapest path to a shipped change: one agent, and no review unless the item's review level asks for one. For any change one author can make and check, whatever its size: a fix, a feature, tests, docs, a dependency upgrade, a mechanical sweep. Raise the review level by risk; use adaptive when one lead must keep its context through a larger change and its fixes, and for work that names concurrency, locking, security or a migration."
+notes = "The cheapest path to a shipped change one author can make and check. The item's review level follows what the change can break and how serious or reversible its impact is. Use adaptive when resolving and verifying fixes calls for a lead who can coordinate them."
 
 [[stage]]
 id = "implement"
 kind = "work"
 prompt = "implement.md"
-nudge = "The balanced tier at medium effort, high for a larger or subtle change; low only for docs, config or another trivial edit. The agent escalates a change that turns out risky: concurrency, locking, security or a migration; re-queue that on adaptive."
+nudge = "The balanced tier at medium effort, high for a subtle change or serious impact; low only for docs, config or another trivial edit. If resolving and verifying fixes calls for a lead who can coordinate them, re-queue that on adaptive."

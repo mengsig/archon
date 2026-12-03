@@ -1101,7 +1101,10 @@ async fn findings_note(
     let (workspace, comparison) = {
         let store = ctx.store.lock().await;
         let workspace = store.run(&stage.run)?.workspace;
-        let comparison = if record::reviewer_order(&store, stage)? == ReviewerOrder::Initial {
+        let comparison = if matches!(
+            record::reviewer_order(&store, stage)?,
+            ReviewerOrder::Initial { .. }
+        ) {
             record::review_history(&store, stage, &tally.reports)?
                 .comparison_head()
                 .map(|head| format!(" Use `{head}` as the first head for paired evidence."))

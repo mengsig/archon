@@ -811,7 +811,7 @@ fn only_the_review_lead_records_its_verdict_and_its_prompt_says_so() {
 }
 
 /// What `adaptive` tells its lead decides what a run costs and what is
-/// delivered: the lead builds alone unless large independent work pays to
+/// delivered: the lead builds alone unless independent work pays to
 /// split, delegates its reviewers and records what archond ships.
 #[test]
 fn adaptive_builds_alone_by_default_and_records_what_ships() {
@@ -820,9 +820,9 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
     let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let build = flat(&spec.prompts["build.md"]);
     for said in [
-        "Build it yourself by default",
-        "When in doubt, do not split",
-        "Keep tightly coupled work, and anything that touches a shared invariant, yourself",
+        "Split when independent work can run in parallel with clear ownership, interfaces and end-to-end acceptance",
+        "Prefer one lead when shared context, integration or validation dominates",
+        "Check capacity and the capabilities of the agents available for this request",
         "copy every cross-cutting requirement into the brief of each part it affects",
         "no `Co-Authored-By` or \"Generated with\" line",
         "Delegate the reviewers your contract asks for on the committed change with `wait: false`",
@@ -831,16 +831,14 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
         "With no reviewer asked for, that run is the whole of this step",
         "never end your turn while a check runs",
         "the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`",
-        "never below one your contract names: medium for ordinary risk, high where the change's risk is medium or more",
-        "never below medium even when your own is lower",
-        "the rerunnable `probe` your contract names",
-        "list the behaviour the request requires or clearly implies",
+        "Size its effort to what the change could break and how serious or reversible that impact would be",
+        "Follow the effort policy in your contract",
+        "the evidence its review order requires",
         "never because a tree that passed was committed",
         "for any commit after a pass: Archon delivers only commits a passing reviewer read",
         "Only the first whole-change read takes as many reviewers as your contract asks",
         "(`base` the head the earlier reviews read), given the request verbatim",
         "each beside its fix or dispute and the text it cites",
-        "return every finding in one verdict",
         "Give the first head for paired evidence",
         "classify each new blocker",
         "reread the request or spec text it cites",
@@ -870,8 +868,10 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
     );
     assert!(!spec.prompts.contains_key("ship.md"), "no agent ships");
     let nudge = spec.stage("build").unwrap().nudge.as_deref().unwrap();
-    assert!(nudge.contains("at medium effort (the default); high for hard multi-file work"));
-    assert!(nudge.contains("x_high only for a reasoning problem you can name"));
+    assert!(nudge.contains(
+        "at medium effort (the default); raise effort when the impact or difficulty warrants it"
+    ));
+    assert!(nudge.contains("x_high only for a reasoning problem inspection leaves unresolved"));
 }
 
 /// The four levels a review may take, as every reviewer-delegating prompt
@@ -981,7 +981,7 @@ fn direct_escalates_on_risk_not_size() {
     let prompt = &catalog.get("direct").unwrap().prompts["implement.md"];
     let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!prompt.contains("few hundred lines"), "{prompt}");
-    assert!(prompt.contains("Size alone is no risk"), "{prompt}");
+    assert!(prompt.contains("change's potential impact"), "{prompt}");
     assert!(
         prompt.contains("the verdict your contract shows"),
         "{prompt}"
@@ -990,7 +990,7 @@ fn direct_escalates_on_risk_not_size() {
         prompt.contains("its blocking class and its one-reviewer re-review of only the fix"),
         "{prompt}"
     );
-    assert!(prompt.contains("probe the request and return every finding"));
+    assert!(prompt.contains("Use the whole-change review order and its evidence requirements"));
     assert!(prompt.contains(
         "open IDs and requirements, original request, and first head for paired evidence"
     ));
@@ -1235,15 +1235,11 @@ fn direct_routes_risky_work_to_adaptive() {
     let catalog = Catalog::builtin();
     let spec = catalog.get("direct").expect("direct loads");
     let notes = spec.file.nudges.notes.as_deref().expect("direct has notes");
-    assert!(notes.contains("use adaptive"), "{notes}");
-    assert!(notes.contains("concurrency, locking, security or a migration"));
+    assert!(notes.contains("Use adaptive"), "{notes}");
+    assert!(notes.contains("how serious or reversible its impact is"));
     let nudge = spec.stage("implement").unwrap().nudge.as_deref().unwrap();
     assert!(nudge.contains("re-queue that on adaptive"), "{nudge}");
     let prompt = &spec.prompts["implement.md"];
-    for risk in ["concurrency", "locking", "security", "a migration"] {
-        assert!(nudge.contains(risk), "nudge lacks {risk}");
-        assert!(prompt.contains(risk), "prompt lacks {risk}");
-    }
-    let prompt = &spec.prompts["implement.md"];
+    assert!(nudge.contains("resolving and verifying fixes"));
     assert!(prompt.contains("re-queue on adaptive"), "{prompt}");
 }

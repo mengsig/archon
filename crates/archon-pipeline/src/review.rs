@@ -95,6 +95,9 @@ pub struct ReviewFinding {
     /// The reviewer's `category`, lowercased; [`TEST_GAP`] marks a missing or weak test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// It gave a [`CITATION`] of its own: a re-listing without one keeps the recorded one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cited: bool,
 }
 
 /// The `category` of a finding that is a missing or weak test, not a defect.
@@ -145,6 +148,7 @@ impl ReviewFinding {
                 .and_then(Value::as_str)
                 .map(|c| c.trim().to_ascii_lowercase())
                 .filter(|c| !c.is_empty()),
+            cited: grounded(value.get(CITATION)),
         }
     }
 }
@@ -249,7 +253,7 @@ impl Verdict {
             return Err(format!("{SUMMARY_ONLY_BLOCKER}: {VERDICT_HOWTO}"));
         }
         if !(later || unproven > 0) || blocked || read.blocking != Some(0) {
-            return Ok(read.with_summary_blockers(summary, &follow_up));
+            return Ok(read.with_summary_findings(summary, &follow_up));
         }
         // The same findings as stated: any blocker among them was demoted to a follow-up.
         let stated = Self::read_stated(summary, structured, summary_json(summary))?;
@@ -324,10 +328,10 @@ impl Verdict {
         (false, structured.cloned(), json)
     }
 
-    /// This fail with each blocker its summary's JSON, or a wrapped summary's, lists and it
-    /// does not hand on yet (by ID or wording) added, none a `follow_up`: the fix hand-off
-    /// holds every proven blocker the result states, wherever it states it.
-    fn with_summary_blockers(mut self, summary: &str, follow_up: &dyn Fn(&Value) -> bool) -> Self {
+    /// This fail with each readable finding its summary's JSON, or a wrapped summary's,
+    /// lists and it does not hold yet (by ID or wording) added: a blocker as blocking, a
+    /// `follow_up` or advisory one not. The fix hand-off holds every proven blocker stated.
+    fn with_summary_findings(mut self, summary: &str, follow_up: &dyn Fn(&Value) -> bool) -> Self {
         assert!(!self.pass, "only a fail hands blockers on");
         let json = summary_json(summary);
         let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
@@ -336,38 +340,55 @@ impl Verdict {
             .flatten()
             .filter_map(|data| data.get("findings")?.as_array().cloned())
             .flatten()
+            .filter(|finding| describe(finding).is_some())
             .collect();
-        let listed = self.listed_findings.len();
-        for finding in stated
-            .iter()
-            .filter(|f| !Said::is_advisory(f) && !follow_up(f))
-        {
-            let read = ReviewFinding::from_value(finding);
-            let same = |held: &ReviewFinding| {
-                held.blocking
-                    && ((read.id.is_some() && held.id == read.id)
-                        || held.description == read.description)
-            };
-            if self.listed_findings.iter().any(same) {
-                continue;
-            }
-            self.blocking_findings.push(read.description.clone());
-            self.listed_findings.push(read);
+        for finding in &stated {
+            let blocks = !Said::is_advisory(finding) && !follow_up(finding);
+            self.hold(ReviewFinding::from_value(finding), blocks);
         }
-        if self.listed_findings.len() > listed {
-            self.findings = Some(self.listed_findings.len());
-            self.blocking = Some(self.blocking_findings.len());
+        let listed = &self.listed_findings;
+        // As in a single result, an ID it lists again is open, never resolved.
+        let held = |id: &String| listed.iter().any(|f| f.id.as_ref() == Some(id));
+        self.resolved_findings.retain(|id| !held(id));
+        if !listed.is_empty() {
+            self.findings = Some(listed.len());
+            self.blocking = Some(listed.iter().filter(|f| f.blocking).count());
         }
+        assert_eq!(
+            self.blocking.unwrap_or(0),
+            self.blocking_findings.len(),
+            "one handoff line per blocker"
+        );
         assert_eq!(
             self.listed_findings.len(),
             self.findings.unwrap_or(0),
             "one description per listed finding"
         );
-        assert!(
-            self.blocking <= self.findings,
-            "blockers are among those listed"
-        );
         self
+    }
+
+    /// List `read` unless a finding with its ID or wording is listed: then it only makes a
+    /// listed follow-up `blocks`, so one finding is never handed on twice.
+    fn hold(&mut self, mut read: ReviewFinding, blocks: bool) {
+        let same = |held: &ReviewFinding| {
+            (read.id.is_some() && held.id == read.id) || held.description == read.description
+        };
+        let Some(held) = self.listed_findings.iter_mut().find(|held| same(held)) else {
+            read.blocking = blocks;
+            if blocks {
+                self.blocking_findings.push(read.description.clone());
+            }
+            self.listed_findings.push(read);
+            return;
+        };
+        if blocks && !held.blocking {
+            held.blocking = true;
+            self.blocking_findings.push(held.description.clone());
+        }
+        assert!(
+            held.blocking || !blocks,
+            "a stated blocker is held blocking"
+        );
     }
 
     /// A re-review reads a test gap it finds anew as a follow-up, so a fail
@@ -953,7 +974,8 @@ fn probe_at(body: &str) -> Option<(usize, Value)> {
 }
 
 /// The [`CITATION`] a recorded finding's `description` carries, as `grounds` wrote it
-/// before any probe; `None` when it rests on `evidence` or on nothing.
+/// before any probe; `None` when it rests on `evidence` or on nothing. A title quoting
+/// the mark may read as one: only the overwrite guard reads it, which then keeps more.
 pub fn recorded_citation(description: &str) -> Option<String> {
     const MARK: &str = " (citation: ";
     let body = description.strip_suffix(')')?;
@@ -2571,7 +2593,18 @@ mod tests {
         let described = |finding: &Value| ReviewFinding::from_value(finding).description;
         assert!(!read.pass, "{summary}");
         assert_eq!(read.blocking_findings, [described(&racy), described(&lost)]);
-        assert_eq!((read.findings, read.blocking), (Some(2), Some(2)));
+        assert_eq!((read.findings, read.blocking), (Some(3), Some(2)));
+        let slow = &read.listed_findings[2];
+        assert_eq!(
+            (slow.description.as_str(), slow.blocking),
+            ("Maybe slow", false)
+        );
+
+        // A wrapped summary's unreadable entry is no finding; its real blocker joins once.
+        let wrapper = json!({"summary": fenced(json!([null, lost])), "structured": structured});
+        let read = first_read(&wrapper.to_string(), None).unwrap();
+        assert_eq!(read.blocking_findings, [described(&racy), described(&lost)]);
+        assert_eq!(read.findings, Some(2), "{read:?}");
 
         let upheld = json!({"title": "Still racy", "id": "agt_prior:1", "blocking": true,
             "citation": "no lost updates"});
@@ -2588,6 +2621,16 @@ mod tests {
         assert_eq!(
             read.listed_findings[1].id, None,
             "a new blocker takes a new ID"
+        );
+
+        // An ID the summary holds open is not also resolved by the structured result.
+        let split = json!({"verdict": "fail", "head": HEAD, "findings": [lost],
+            "resolved_findings": ["agt_prior:1", "agt_prior:2"]});
+        let read = Verdict::read_result(&summary, Some(&split), &earlier()).unwrap();
+        assert_eq!(read.resolved_findings, ["agt_prior:2"], "{read:?}");
+        assert_eq!(
+            read.blocking_findings,
+            [described(&lost), described(&reworded)]
         );
     }
 

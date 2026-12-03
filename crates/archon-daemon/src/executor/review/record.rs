@@ -659,8 +659,8 @@ fn record_finding(
         // or the request citation it rests on.
         let drops_probe = recorded_probe(&prior.description).is_some()
             && recorded_probe(&finding.description).is_none();
-        let drops_citation = recorded_citation(&prior.description).is_some()
-            && recorded_citation(&finding.description).is_none();
+        // Whether it cites comes from its own field: free text may read like a citation.
+        let drops_citation = recorded_citation(&prior.description).is_some() && !finding.cited;
         if finding.blocking && !drops_probe && !drops_citation {
             prior.description = finding.description.clone();
         }
@@ -944,6 +944,18 @@ mod tests {
             &format!("racy (citation: no lost updates; probe: {first})")
         );
         assert_eq!(recorded_citation(racy).as_deref(), Some("no lost updates"));
+
+        // A title that reads like a citation is none: only its own field cites.
+        reports.push(failed_read(
+            "agt_d",
+            "4",
+            json!([{"title": "wrong (citation: missing)", "id": "agt_a:1",
+                "blocking": true, "evidence": "line 9", "probe": first}]),
+        ));
+        let rounds = Rounds::new(&stage, &reports, Vec::new(), 1);
+        let kept = &rounds.findings["agt_a:1"].description;
+        assert_eq!(kept, racy, "the recorded citation stays");
+        reports.pop();
 
         reports.push(failed_read(
             "agt_c",

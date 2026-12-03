@@ -11,6 +11,8 @@ mod legacy;
 mod release;
 #[path = "common/terminal.rs"]
 mod terminal;
+#[path = "common/update_aether.rs"]
+mod update_aether;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::MetadataExt as _;
@@ -31,6 +33,7 @@ use archon_core::testing::write_script;
 use archon_core::update_progress::{self, Phase, Snapshot};
 use release::{ARCHIVE_MEMBERS, Server, aether_script, archive_members, archon_script, publish};
 use terminal::{Session, Terminal};
+use update_aether::UpdateAether;
 
 const BUILT: &str = env!("CARGO_BIN_EXE_archon");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -50,6 +53,7 @@ fn target() -> String {
 /// An installed archon, a release server, and an `aether` on PATH. Under
 /// the build's tmp directory, so installing the binary is a hard link.
 struct Installed {
+    aether: Option<UpdateAether>,
     home: tempfile::TempDir,
     /// In the system's temporary directory: a socket path has to be short.
     runtime: tempfile::TempDir,
@@ -64,6 +68,7 @@ impl Installed {
         }
         let server = Server::serve(&home.path().join("releases"));
         let installed = Self {
+            aether: None,
             home,
             runtime: tempfile::tempdir().unwrap(),
             server,
@@ -94,6 +99,10 @@ impl Installed {
         self.runtime.path().join("archond.sock")
     }
 
+    fn shared_aether_socket(&self) -> PathBuf {
+        self.runtime.path().join("shared-aether.sock")
+    }
+
     fn command(&self, program: &Path, args: &[&str]) -> Command {
         let path = std::env::var("PATH").unwrap();
         let mut command = Command::new(program);
@@ -104,6 +113,7 @@ impl Installed {
             .env("ARCHON_DATA_DIR", self.path("data"))
             .env("ARCHON_CONFIG_DIR", self.path("config"))
             .env("ARCHON_SOCKET", self.socket())
+            .env("AETHER_SOCKET", self.shared_aether_socket())
             .env("CARGO_HOME", self.path("cargo"))
             .env("HOME", self.home.path())
             // Never a default location of the operator's, even if a test's
@@ -274,6 +284,15 @@ fn exit_within(mut child: Child, limit: Duration) -> Output {
         std::thread::sleep(Duration::from_millis(20));
     }
     child.wait_with_output().unwrap()
+}
+
+fn checked_handover(mut command: Command) -> Output {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    exit_within(child, Duration::from_secs(20))
 }
 
 /// A stand-in `aether` that creates `asked` and then never answers.
@@ -715,7 +734,7 @@ fn shared_handover_fixture() -> Installed {
 /// The shared-mode handover fixture, its release's archon running `prelude`
 /// (given the install's paths) before it answers.
 fn shared_handover_fixture_with(prelude: impl Fn(&Installed) -> String) -> Installed {
-    let installed = Installed::new();
+    let mut installed = Installed::new();
     let first = format!("#!/bin/sh\n{}", prelude(&installed));
     let switching = archon_script("9.9.9").replacen("#!/bin/sh\n", &first, 1).replace(
         "*) echo",
@@ -726,8 +745,7 @@ fn shared_handover_fixture_with(prelude: impl Fn(&Installed) -> String) -> Insta
 *) echo"#,
     );
     publish(&installed.releases(), "v9.9.9", &target(), &switching, true);
-    let updating =
-        aether_script(16, 17).replace("*) exit 64", "update|mcp) echo done ;;\n*) exit 64");
+    let updating = aether_script(16, 17).replace("*) exit 64", "update) echo done ;;\n*) exit 64");
     write_script(&installed.path("tools/aether"), &updating);
     std::fs::create_dir(installed.path("config")).unwrap();
     std::fs::write(
@@ -735,7 +753,271 @@ fn shared_handover_fixture_with(prelude: impl Fn(&Installed) -> String) -> Insta
         "[aether]\nmode = \"shared\"\n",
     )
     .unwrap();
+    installed.aether = Some(UpdateAether::unix(&installed.shared_aether_socket(), false));
     installed
+}
+
+#[test]
+fn a_protocol_27_cli_sends_a_wait_that_the_earlier_daemon_accepts() {
+    let installed = Installed::new();
+    let listener = UnixListener::bind(installed.socket()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let (mut reader, mut writer) = welcome_update_client(&listener, false);
+        let frame = read_frame(&mut reader);
+        let Request::Upgrade(request) = frame.request else {
+            panic!("the earlier daemon only understands upgrade");
+        };
+        assert_eq!(request.drain_secs, 30);
+        assert!(
+            (1..=86_400).contains(&request.drain_secs),
+            "the old daemon's range"
+        );
+        assert!(!request.requeue && request.keep_aether);
+        reply(
+            &mut writer,
+            frame.id,
+            Ok(Reply::UpgradeStarted {
+                text: "Old daemon accepted.".into(),
+            }),
+        );
+    });
+    let output = installed
+        .command(&installed.archon(), &["daemon", "restart", "--keep-aether"])
+        .output()
+        .unwrap();
+    daemon.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(text(&output.stdout).contains("Old daemon accepted."));
+}
+
+#[test]
+fn an_earlier_daemon_cannot_advance_a_handover_that_may_restart_aether() {
+    let installed = Installed::new();
+    let listener = UnixListener::bind(installed.socket()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let released = [feature::UPDATE_HANDOVER, feature::RESTART_CONTROL];
+        let (mut reader, mut writer) = welcome_update_client_with_features(&listener, &released);
+        let frame = read_frame(&mut reader);
+        assert!(
+            matches!(&frame.request, Request::Upgrade(request) if request.keep_aether && request.requeue && request.drain_secs == 1),
+            "a released daemon would advance its updater's drain on a steer: {frame:?}"
+        );
+        reply(
+            &mut writer,
+            frame.id,
+            Err(ErrorReply {
+                code: ErrorCode::Unavailable,
+                message: "a local update owns the restart".into(),
+            }),
+        );
+    });
+    let output = checked_handover(installed.command(
+        &installed.archon(),
+        &["daemon", "restart", "--now", "--keep-aether"],
+    ));
+    daemon.join().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("a local update owns the restart"),
+        "{output:?}"
+    );
+    assert!(output.stdout.is_empty(), "the CLI made no keep promise");
+}
+
+#[test]
+fn update_refreshes_aether_that_survives_the_archon_swap() {
+    for (shared, planning_link_lost) in [(true, false), (false, false), (false, true)] {
+        let installed = shared_handover_fixture();
+        let config = installed.path("config/config.toml");
+        let aether = if shared {
+            let (server, address) = UpdateAether::tcp();
+            std::fs::write(&config, format!(
+                "[aether]\nmode = 'shared'\naddress = '{address}'\ntoken_env = 'ARCHON_TEST_AETHER_TOKEN'\n"
+            )).unwrap();
+            server
+        } else {
+            std::fs::write(&config, "[aether]\nmode = 'dedicated'\n").unwrap();
+            UpdateAether::unix(
+                &installed.socket().with_file_name("aetherd.sock"),
+                planning_link_lost,
+            )
+        };
+        let daemon = old_compatible_archond(&installed, true);
+        let mut command = installed.command(
+            &installed.archon(),
+            &["update", "--yes", "--wait", "1", "--requeue"],
+        );
+        command.env("ARCHON_TEST_AETHER_TOKEN", update_aether::TOKEN);
+        let output = checked_handover(command);
+        daemon.join().unwrap();
+        assert!(output.status.success(), "shared={shared}: {output:?}");
+        assert_eq!(
+            installed.aether.as_ref().unwrap().refresh_count(),
+            0,
+            "the decoy socket was untouched"
+        );
+        assert_eq!(
+            aether.refresh_count(),
+            1,
+            "the configured endpoint was refreshed"
+        );
+        if !shared {
+            assert!(text(&output.stderr).contains("Archon's aetherd 0.9.0 is listening."));
+            let bytes = std::fs::read(update_progress::path(&installed.path("data"))).unwrap();
+            let checkpoint: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                checkpoint["handover"]["restart_aetherd"],
+                planning_link_lost
+            );
+            assert_eq!(checkpoint["aether_started"], false, "Aether kept serving");
+        }
+    }
+}
+
+#[test]
+fn the_update_checks_live_status_after_an_unknown_replacement_reply() {
+    let installed = shared_handover_fixture_with(unknown_orchestrator_script);
+    let daemon = old_compatible_archond(&installed, true);
+    let output = checked_handover(installed.command(
+        &installed.archon(),
+        &["update", "--yes", "--wait", "1", "--requeue"],
+    ));
+    daemon.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        installed.path("observed-replacement-live").exists(),
+        "the update verified the replacement after an unknown response"
+    );
+    let progress = text(&output.stderr);
+    assert!(
+        progress.contains("Restarted and briefed orchestrator generation 2"),
+        "{progress}"
+    );
+}
+
+fn unknown_orchestrator_script(installed: &Installed) -> String {
+    format!(
+        r#"print_info() {{
+  printf '%s\n' "{{\"agent\":\"agt_TEST\",\"model\":\"openai/test\",\"effort\":\"low\",\"status\":\"$1\",\"restarts\":0,\"generation\":$2,\"freshness\":{{\"created_by\":\"9.9.9\",\"prompt_outdated\":false,\"tools_outdated\":false,\"new_lessons\":0}}}}"
+}}
+case "$*" in
+  '--json orchestrator restart')
+    [ -f '{verified}' ] || exit 65
+    [ ! -f '{requested}' ] || exit 64
+    touch '{requested}'
+    print_info 'unknown (aether disconnected)' 2
+    exit 0 ;;
+  '--json orchestrator status')
+    if [ -f '{requested}' ]; then
+      touch '{observed}'
+      print_info ready 2
+      exit 0
+    fi
+    if [ ! -f '{initial}' ]; then
+      touch '{initial}'
+      print_info 'unknown (aether disconnected)' 1
+      exit 0
+    fi
+    touch '{verified}'
+    print_info ready 1
+    exit 0 ;;
+esac
+"#,
+        requested = installed.path("requested-replacement").display(),
+        observed = installed.path("observed-replacement-live").display(),
+        initial = installed.path("initial-unknown").display(),
+        verified = installed.path("verified-original-live").display(),
+    )
+}
+
+#[test]
+fn a_released_drain_allows_another_pin_while_the_original_daemon_serves() {
+    let installed = shared_handover_fixture();
+    let aether = installed.path("tools/aether");
+    let script = std::fs::read_to_string(&aether).unwrap();
+    write_script(&aether, &script.replace("aether 0.9.0", "aether 1.5.1"));
+    let current = format!("v{CURRENT}");
+    publish(
+        &installed.releases(),
+        &current,
+        &target(),
+        &archon_script(CURRENT),
+        false,
+    );
+    let daemon = release_first_drain(&installed);
+
+    let update = |version| {
+        checked_handover(installed.command(
+            &installed.archon(),
+            &[
+                "update",
+                "--yes",
+                "--version",
+                version,
+                "--wait",
+                "1",
+                "--requeue",
+            ],
+        ))
+    };
+    let first = update(&current);
+    assert!(!first.status.success(), "{first:?}");
+    assert!(
+        text(&first.stderr).contains("archond released the drain without stopping"),
+        "{first:?}"
+    );
+    let state = || {
+        let bytes = std::fs::read(update_progress::path(&installed.path("data"))).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let released = state();
+    assert_eq!(released["progress"]["phase"], "stop_archond");
+    assert_eq!(released["shutdown"], "released");
+
+    let switched = update("v9.9.9");
+    assert!(switched.status.success(), "{switched:?}");
+    daemon.join().unwrap();
+    let replacement = state();
+    assert_ne!(replacement["progress"]["id"], released["progress"]["id"]);
+    assert_eq!(replacement["shutdown"], "committed");
+    assert_eq!(replacement["progress"]["phase"], "done");
+}
+
+fn release_first_drain(installed: &Installed) -> JoinHandle<()> {
+    let data = installed.path("data");
+    let listener = UnixListener::bind(installed.socket()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let first = accept_update_handover(&listener, &data);
+        let (mut reader, mut writer) = welcome_update_client(&listener, true);
+        let status = read_frame(&mut reader);
+        assert!(matches!(status.request, Request::Status(_)));
+        reply(
+            &mut writer,
+            status.id,
+            Ok(Reply::Status(Box::new(quiet_status()))),
+        );
+        drop((reader, writer));
+        // The first updater takes inventory of the same still-running daemon.
+        drop(welcome_update_client(&listener, true));
+        let (mut reader, mut writer) = welcome_update_client(&listener, true);
+        let status = read_frame(&mut reader);
+        assert!(matches!(status.request, Request::OrchestratorStatus));
+        reply(
+            &mut writer,
+            status.id,
+            Err(ErrorReply {
+                code: ErrorCode::NotFound,
+                message: "no orchestrator has been created".into(),
+            }),
+        );
+        drop((reader, writer));
+        let second = accept_update_handover(&listener, &data);
+        assert_ne!(first, second, "the new pin owns a separate handover");
+        finish_update_handover(listener);
+    })
 }
 
 #[test]
@@ -1716,77 +1998,99 @@ fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> Joi
     listener.set_nonblocking(true).unwrap();
     let data = installed.path("data");
     std::thread::spawn(move || {
+        if supports_handover {
+            accept_update_handover(&listener, &data);
+            return finish_update_handover(listener);
+        }
         let (mut reader, mut writer) = welcome_update_client(&listener, supports_handover);
         let mut frame = read_frame(&mut reader);
-        if supports_handover {
-            let Request::PrepareUpdate {
-                id,
-                drain_secs: 1,
-                requeue: true,
-            } = frame.request
-            else {
-                panic!(
-                    "missing prepare with requested drain policy: {:?}",
-                    frame.request
-                );
+        // A failed probe does not end the grace; it asks until no work is reported.
+        assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
+        reply(
+            &mut writer,
+            frame.id,
+            Err(ErrorReply {
+                code: ErrorCode::Internal,
+                message: "status is busy".into(),
+            }),
+        );
+        frame = read_frame(&mut reader);
+        for (active_runs, running_agents) in [(2, 1), (1, 1)] {
+            assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
+            let status = DaemonStatus {
+                active_runs,
+                running_agents,
+                ..quiet_status()
             };
-            let progress = update_progress::read(&data).unwrap().unwrap();
-            assert_eq!(
-                progress.id, id,
-                "the live checkpoint identifies the handoff"
-            );
-            assert_eq!(progress.phase, Phase::StopArchond);
-            reply(
-                &mut writer,
-                frame.id,
-                Ok(Reply::UpgradeStarted {
-                    text: "Test drain accepted".into(),
-                }),
-            );
-            let (mut reader, mut writer) = welcome_update_client(&listener, supports_handover);
-            drop(listener);
-            let frame = read_frame(&mut reader);
-            assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
-            reply(
-                &mut writer,
-                frame.id,
-                Err(ErrorReply {
-                    code: ErrorCode::Unavailable,
-                    message: "shutting down".into(),
-                }),
-            );
-        } else {
-            // A failed probe does not end the grace; it asks until no work is reported.
-            assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
-            reply(
-                &mut writer,
-                frame.id,
-                Err(ErrorReply {
-                    code: ErrorCode::Internal,
-                    message: "status is busy".into(),
-                }),
-            );
+            reply(&mut writer, frame.id, Ok(Reply::Status(Box::new(status))));
             frame = read_frame(&mut reader);
-            for (active_runs, running_agents) in [(2, 1), (1, 1)] {
-                assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
-                let status = DaemonStatus {
-                    active_runs,
-                    running_agents,
-                    ..quiet_status()
-                };
-                reply(&mut writer, frame.id, Ok(Reply::Status(Box::new(status))));
-                frame = read_frame(&mut reader);
-            }
-            assert!(matches!(frame.request, Request::Shutdown), "{frame:?}");
-            drop(listener);
-            reply(&mut writer, frame.id, Ok(Reply::Ok));
         }
+        assert!(matches!(frame.request, Request::Shutdown), "{frame:?}");
+        drop(listener);
+        reply(&mut writer, frame.id, Ok(Reply::Ok));
     })
+}
+
+fn accept_update_handover(listener: &UnixListener, data: &Path) -> String {
+    let (mut reader, mut writer) = welcome_update_client(listener, true);
+    let frame = read_frame(&mut reader);
+    let Request::PrepareUpdate {
+        id,
+        drain_secs: 1,
+        requeue: true,
+    } = frame.request
+    else {
+        panic!(
+            "missing prepare with requested drain policy: {:?}",
+            frame.request
+        );
+    };
+    let progress = update_progress::read(data).unwrap().unwrap();
+    assert_eq!(
+        progress.id, id,
+        "the live checkpoint identifies the handoff"
+    );
+    assert_eq!(progress.phase, Phase::StopArchond);
+    reply(
+        &mut writer,
+        frame.id,
+        Ok(Reply::UpgradeStarted {
+            text: "Test drain accepted".into(),
+        }),
+    );
+    id
+}
+
+fn finish_update_handover(listener: UnixListener) {
+    let (mut reader, mut writer) = welcome_update_client(&listener, true);
+    drop(listener);
+    let frame = read_frame(&mut reader);
+    assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
+    assert!(frame.id > 0);
+    reply(
+        &mut writer,
+        frame.id,
+        Err(ErrorReply {
+            code: ErrorCode::Unavailable,
+            message: "shutting down".into(),
+        }),
+    );
 }
 
 fn welcome_update_client(
     listener: &UnixListener,
     supports_handover: bool,
+) -> (BufReader<UnixStream>, UnixStream) {
+    if supports_handover {
+        welcome_update_client_with_features(listener, &[feature::UPDATE_HANDOVER])
+    } else {
+        welcome_update_client_with_features(listener, &[])
+    }
+}
+
+fn welcome_update_client_with_features(
+    listener: &UnixListener,
+    features: &[&str],
 ) -> (BufReader<UnixStream>, UnixStream) {
     let mut accepted = None;
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -1813,11 +2117,6 @@ fn welcome_update_client(
             ..
         }
     ));
-    let features = if supports_handover {
-        vec![feature::UPDATE_HANDOVER.to_owned()]
-    } else {
-        Vec::new()
-    };
     reply(
         &mut stream,
         hello.id,
@@ -1826,7 +2125,10 @@ fn welcome_update_client(
             daemon_version: "1.4.12".into(),
             pid: 4243,
             min_protocol_version: PROTOCOL_VERSION,
-            features,
+            features: features
+                .iter()
+                .map(|feature| (*feature).to_owned())
+                .collect(),
             device: None,
         })),
     );

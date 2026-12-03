@@ -173,8 +173,8 @@ pub(super) fn item_notes(reply: &Reply) {
         Reply::EnqueueAdvised { item, .. } | Reply::ItemSteered { item, .. } => item,
         _ => return,
     };
-    if let Some(prior) = &item.supersedes {
-        eprintln!("note: supersedes {prior}");
+    if let Some(note) = item.supersession_note() {
+        eprintln!("note: {note}");
     }
     if let Some(check) = &item.model_plan.catalog_check {
         eprintln!("note: {}", crate::wrap::sanitize_line(&check.to_string()));

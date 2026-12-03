@@ -99,6 +99,31 @@ fn commits_onto_a_pull_request_never_lower_its_label() {
 }
 
 #[test]
+fn a_change_rerouted_from_a_merged_pull_request_keeps_its_label() {
+    let proposal = Proposal::read(Some(&json!({"risk": {"level": "low", "why": "a typo"}})));
+    let low = Assessment::settle("implement", &proposal, None);
+    let url = "https://github.com/o/r/pull/7";
+    let kept = low.clone().rerouted(url, Some(RiskLevel::Medium));
+    assert_eq!(kept.level, RiskLevel::Medium);
+    assert!(
+        kept.decided.contains(url) && kept.decided.contains("`medium` stays"),
+        "{}",
+        kept.decided
+    );
+    for before in [None, Some(RiskLevel::Low)] {
+        let own = low.clone().rerouted(url, before);
+        assert_eq!(own.level, RiskLevel::Low, "{before:?}");
+        assert!(own.decided.contains(url), "named: {}", own.decided);
+    }
+    let high = Proposal::read(Some(
+        &json!({"risk": {"level": "high", "why": "ship code"}}),
+    ));
+    let high = Assessment::settle("implement", &high, None);
+    let kept = high.rerouted(url, Some(RiskLevel::Medium));
+    assert_eq!(kept.level, RiskLevel::High, "its own higher call stays");
+}
+
+#[test]
 fn the_highest_call_of_a_review_stage_counts() {
     let a = json!({"risk": {"level": "low", "why": "fine"}});
     let b = json!({"risk": {"level": "high", "why": "locks"}});
@@ -222,4 +247,47 @@ fn an_agent_s_marker_in_its_reasons_cannot_end_the_section() {
         text.contains("fine <! -- /archon-risk --> really"),
         "{text}"
     );
+}
+
+#[test]
+fn only_the_section_archon_wrote_at_the_foot_decides_a_reroute() {
+    let merged = "https://github.com/o/r/pull/100";
+    let rerouted = assessment(RiskLevel::Low).rerouted(merged, Some(RiskLevel::High));
+    let evidence = Evidence {
+        diff: None,
+        against: "`main`",
+        checks: &[],
+        review: None,
+        label: "set",
+    };
+    let written = section(&rerouted, evidence);
+    let body = crate::layout::compose("The change.", &[], &[&written]);
+    assert!(decided_in(&body, &rerouted), "{body}");
+
+    // An older section, of the change's own level, whose reasons quote the decision.
+    let mut quoting = assessment(RiskLevel::High);
+    quoting.why = format!("> **Why this level.** {}", rerouted.decided);
+    for quoted in [
+        quoting.why.clone(),
+        format!("```\n{written}\n```"),
+        format!("    {}", written.replace('\n', "\n    ")),
+    ] {
+        quoting.why = quoted;
+        let stale = section(&quoting, evidence);
+        let body = crate::layout::compose("The change.", &[], &[&stale]);
+        assert!(body.contains(&rerouted.decided), "it quotes the decision");
+        assert!(!decided_in(&body, &rerouted), "{body}");
+    }
+
+    // The same decision at a lower level, for another pull request, or cut short.
+    let lower = assessment(RiskLevel::Low).rerouted(merged, None);
+    assert!(!decided_in(&body, &lower));
+    let other = assessment(RiskLevel::Low).rerouted(&format!("{merged}0"), Some(RiskLevel::High));
+    assert!(!decided_in(&body, &other));
+    let cut = body.replace(", so `high` stays.", "");
+    assert!(!decided_in(&cut, &rerouted), "{cut}");
+    // A section after Archon's own, as someone editing the body could add.
+    let edited = format!("{}\n{}", body, section(&quoting, evidence));
+    assert!(!decided_in(&edited, &rerouted));
+    assert!(!decided_in("No section at all.", &rerouted));
 }

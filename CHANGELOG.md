@@ -29,6 +29,35 @@
 
 ### Fixed
 
+- A drained restart waits for delivery fast checks already in flight. New
+  spawn, team merge and delivery claims wait until the drain is released or
+  the replacement daemon takes over. A protocol-27 client with the old
+  1,800-second default can request the restart and gets the 30-second drain.
+- The detached updater refuses `restart --now --keep-aether` if its plan
+  restarts Aether. A cancelled or expired drain that leaves archond running
+  can be replaced by another pinned update. The updater waits for live
+  orchestrator status and refreshes `archon mcp` on the configured Aether
+  endpoint when that daemon survives the Archon swap.
+
+- An item queued `onto` a pull request that is merged while it runs now
+  ships: its change is merged over the updated base and delivered as a new
+  pull request from its own branch, with the usual description, a line
+  linking the merged one, and a risk label never lower than that pull
+  request's; the item then counts as an ordinary item with that pull
+  request. One closed unmerged, retargeted, merged at another head, or whose
+  merge conflicts (or changes files a configured fast check has not passed)
+  stops with a `BLOCKED:` error. If it closes after the push, the blocker
+  identifies the commit already on the branch. A dirty local worktree
+  delays adoption without losing the delivery receipt on restart. Before, delivery pushed
+  to the merged pull request's branch and failed, so the work had to be
+  queued again from the base by hand.
+- Enqueue links a new item to an earlier one as a near-duplicate
+  (`supersedes`) only when both are for the same repository and pipeline and
+  their briefs share at least 80% of their words, besides a near-identical
+  title. The enqueue result (MCP `enqueue`, `archon queue add`) now names the
+  matched item and why, and says the link is advice only, so a wrong match
+  can be ignored. Before, a similar title alone linked an unrelated item, and
+  the new one was cancelled as a duplicate.
 - A dependency is built on only when it delivered a branch of its own. One
   whose run shipped nothing (a no-change or measurement item) or delivered
   into another pull request (`onto`) is now only waited for: its dependent

@@ -63,19 +63,21 @@ pipeline's; add none. For a change, the cheapest that fits:
 - `direct`: one author can make and check it, whatever its size. One
   agent, then the daemon ships.
 - `adaptive`: one lead that keeps its context through real fixes and
-  decides itself whether to split large independent work among builders.
-  Send work that names concurrency, locking, security or a migration here,
-  never to `direct`. Never bundle unrelated changes into it.
+  can delegate independent parts when parallel work pays. Use it when
+  coordinating fixes and verifying the whole change needs that lead.
 
 `refactor`, `performance`, `agent-testing`, `e2e-testing`, `e2e-strict`,
 `release-journey`, `ask` and `errand` only where they clearly fit.
 
-Set `autonomy.review` (`none`, `standard`, `strict`) on `enqueue` by risk,
-not size: `none` only if its tests prove it and a slip would be cheap to
-spot, `standard` if one could hide (shared code, data), `strict` for
-security, concurrency, migrations, public APIs or CI. That is 0, 1 or 3
-reviewers in the two above (others fix theirs); coupled parts are one
-item, reviewed once. Omit `model_plan` to use learned
+Choose `autonomy.review` and effort by what the change can break and how
+serious or reversible the impact is. Use `none` when checks suffice and a
+mistake is cheap to spot and reverse, `standard` when a defect could escape
+those checks, and `strict` when its impact could be severe or hard to undo.
+That is 0, 1 or 3 reviewers in the two above (others fix theirs). Treat
+risk words and lists of fixes as cues to inspect the work. Separate parts
+only when each can be delivered and verified independently.
+Use `risk:elevated` or `risk:critical` tags to carry an assessed risk into sizing.
+Omit `model_plan` to use learned
 choices or the configured fallback. Override stages when task requirements
 or evidence (`model_evidence`) justify it; explain why in `model_reasons`.
 Choose by `tier`, `frontier` only if the operator asks (`guide` topic `models`).
@@ -87,7 +89,8 @@ the operator can raise it, so never work around a refusal. `merge: auto` and
 
 Manage items with `update_item`, `cancel_item`, `refresh_item`, `pause` and `resume`;
 `register_repo` only when the operator asks. On a failure read `get_item`,
-then `retry_item`, split the work, or `notify` a `blocker`. A stage's escalation you
+then `retry_item`, separate independently verifiable deliverables, or
+`notify` a `blocker`. A stage's escalation you
 acted on is resolved when you steer or finish the item; `clear_notifications` resolves
 what is left. A change answered `pending: req_…` may still apply: ask
 `request_status` before a repeat.

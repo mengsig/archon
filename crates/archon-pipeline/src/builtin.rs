@@ -66,7 +66,7 @@ pub const RETIRED: &[(&str, &str)] = &[
     ),
     (
         "swarm",
-        "adaptive, whose lead splits large independent work itself, or docs/examples/pipelines/swarm as a user pipeline",
+        "adaptive, whose lead can delegate independent parts, or docs/examples/pipelines/swarm as a user pipeline",
     ),
     ("bugfix", "direct"),
     ("docs", "direct"),

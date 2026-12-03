@@ -2374,8 +2374,7 @@ mod tests {
         }
     }
 
-    /// A lead at the highest effort and a second whole-diff review were most
-    /// of what a small change cost: neither is chosen without a named reason.
+    /// Routing and effort follow the work described in the rendered prompt.
     #[test]
     fn builtin_prompt_picks_the_cheapest_pipeline_and_effort_that_fit() {
         let prompt = unwrapped(&prompt());
@@ -2383,11 +2382,9 @@ mod tests {
             "For a change, the cheapest that fits",
             "`direct`: one author can make and check it, whatever its size. One agent, then the \
              daemon ships.",
-            "`adaptive`: one lead that keeps its context through real fixes and decides \
-             itself whether to split large independent work among builders.",
-            "Send work that names concurrency, locking, security or a migration here, never to \
-             `direct`.",
-            "Never bundle unrelated changes into it.",
+            "`adaptive`: one lead that keeps its context through real fixes and can delegate \
+             independent parts when parallel work pays.",
+            "coordinating fixes and verifying the whole change needs that lead.",
             "only where they clearly fit",
         ];
         assert!(
@@ -2452,14 +2449,14 @@ mod tests {
     fn builtin_prompt_sets_review_per_item_and_reviews_the_whole_once() {
         let prompt = unwrapped(&prompt());
         for said in [
-            "Set `autonomy.review` (`none`, `standard`, `strict`) on `enqueue` by risk, not size: \
-             `none` only if its tests prove it and a slip would be cheap to spot, `standard` if \
-             one could hide (shared code, data), `strict` for security, concurrency, \
-             migrations, public APIs or CI.",
-            "coupled parts are one item, reviewed once",
+            "Choose `autonomy.review` and effort by what the change can break and how \
+             serious or reversible the impact is.",
+            "`strict` when its impact could be severe or hard to undo.",
+            "Treat risk words and lists of fixes as cues to inspect the work.",
+            "Separate parts only when each can be delivered and verified independently.",
             "An item's gates are its pipeline's; add none.",
-            "On a failure read `get_item`, then `retry_item`, split the work, or `notify` a \
-             `blocker`.",
+            "On a failure read `get_item`, then `retry_item`, separate independently verifiable \
+             deliverables, or `notify` a `blocker`.",
         ] {
             assert!(prompt.contains(said), "missing {said:?}");
         }

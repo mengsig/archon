@@ -3590,11 +3590,12 @@ async fn a_due_check_beside_a_settlement_in_flight_stays_owed_until_the_stage_se
         .park_checks
         .insert(lead.id.clone(), now);
 
+    let asked = h.backend.outcome_reads(&task);
     tokio::time::timeout(Duration::from_secs(10), h.dispatch())
         .await
         .expect("the pass does not wait for the settlement in flight");
-    let asked = h.backend.outcome_reads(&task);
-    assert!(asked > 0, "the due check read the finished task");
+    let read = h.backend.outcome_reads(&task) > asked;
+    assert!(read, "the due check read the finished task");
     {
         let table = h.ctx.runs.lock().await;
         let held = table.settle_retries.contains_key(&lead.id);

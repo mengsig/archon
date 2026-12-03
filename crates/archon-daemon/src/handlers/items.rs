@@ -112,6 +112,7 @@ pub(super) async fn enqueue_item(
     if let (Some(key), true) = (key, replays) {
         return legacy_replay(ctx, (&env, target.0), &item, (key, &asked)).await;
     }
+    require_scope_source(by, req.request_excerpt.is_some() || req.intent.is_some())?;
     let stored = store_enqueued(ctx, (&env, &resolved.spec), target, &item, (key, &asked)).await?;
     assert!(
         stored.id == item.id || key.is_some(),
@@ -119,6 +120,15 @@ pub(super) async fn enqueue_item(
     );
     ctx.dispatch.notify_one();
     Ok(stored)
+}
+
+pub(super) fn require_scope_source(by: Authority, retained: bool) -> Result<(), ArchonError> {
+    if by == Authority::Orchestrator && !retained {
+        return Err(ArchonError::Invalid(
+            "an orchestrator enqueue needs request_excerpt with the exact relevant request text, or a bound approved intent".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The item `req` asks for, before routing and the model plan: what a

@@ -31,6 +31,7 @@ async fn delivering() -> (Harness, FakeGh) {
 /// Enqueue `title` into `direct`, which archond ships, after every item of `after`.
 async fn enqueue_after(h: &Harness, title: &str, after: &[&QueueItem]) -> QueueItem {
     let request = EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

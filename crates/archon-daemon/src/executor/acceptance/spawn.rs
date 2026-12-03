@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::context::DaemonContext;
 use crate::resolve::RepoEnv;
 use archon_core::autonomy::ProposalMode;
@@ -5,7 +7,7 @@ use archon_core::catalog::StageKind;
 use archon_core::delegation::WorkerPolicy;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
-use archon_core::intent::{ApprovedIntent, IntentSource, ReferenceImage};
+use archon_core::intent::{ApprovedIntent, IntentBinding, IntentSource, ReferenceImage};
 use archon_core::model::ModelRef;
 use archon_core::model_tier::ModelCatalog;
 use archon_core::plan_origin::{Authority, PlanSource};
@@ -13,6 +15,7 @@ use archon_core::ports::SpawnRequest;
 use archon_core::queue::QueueItem;
 use archon_core::reference::{Reference, ReferenceKind};
 use archon_core::run::{PipelineRun, StageRun, StageState};
+use archon_pipeline::child_brief::CHILD_PREAMBLE_LIMIT;
 use archon_pipeline::{SpawnPlan, acceptance::STAGE};
 use archon_queue::Store;
 
@@ -25,13 +28,12 @@ pub(in crate::executor) fn section(
         return Ok(String::new());
     };
     let binding = item.intent.as_deref().expect("intent found");
-    let record = materialize(&run.workspace, record)?;
-    let selected = record.selected_requirements(binding)?;
+    let record = materialize(&run.workspace, scope_to_binding(record, binding)?)?;
+    let ledger = ledger_text(item, run, &record)?;
     let mut text = format!(
-        "\n## Approved intent (binding acceptance)\n\nOperator's verbatim words:\n{}\n\nBinding: {}\nLedger: {}\nReference images (open every image): {}\n",
-        record.operator_words,
+        "\n## Approved intent (binding acceptance)\n\nBinding: {}\nLedger: {}\nReference images (open every image): {}\n",
         serde_json::to_string(binding)?,
-        serde_json::to_string_pretty(&selected)?,
+        ledger,
         serde_json::to_string_pretty(&record.images)?
     );
     text.push_str(&format!(
@@ -43,9 +45,30 @@ pub(in crate::executor) fn section(
         text.push_str(&format!("\nBuild evidence on record:\n{raw}\n"));
     }
     text.push_str(&super::deviations::section(store, run)?);
-    assert!(text.contains(&record.operator_words));
-    assert!(selected.iter().all(|r| text.contains(&r.id)));
+    assert!(!record.requirements.is_empty());
+    assert!(text.contains(&ledger));
     Ok(text)
+}
+
+fn ledger_text(
+    item: &QueueItem,
+    run: &PipelineRun,
+    record: &ApprovedIntent,
+) -> Result<String, ArchonError> {
+    assert_eq!(run.item, item.id);
+    let text = serde_json::to_string_pretty(&record.requirements)?;
+    assert!(record.requirements.iter().all(|r| text.contains(&r.id)));
+    if text.len() <= CHILD_PREAMBLE_LIMIT {
+        return Ok(text);
+    }
+    let path = crate::executor::child_brief::write_attachment(
+        &run.workspace,
+        item.id.as_str(),
+        item.scope.version(),
+        "approved-ledger",
+        &text,
+    )?;
+    Ok(format!("Read the complete selected ledger in {path}."))
 }
 
 /// Whether `stage_id` is the acceptance stage of a run no stage recorded build
@@ -73,8 +96,9 @@ pub(in crate::executor) fn attach(
     let Some(record) = super::intent(store, item)? else {
         return Ok(());
     };
+    let binding = item.intent.as_deref().expect("intent found");
+    let record = scope_to_binding(record, binding)?;
     if reports {
-        let binding = item.intent.as_deref().expect("intent found");
         let images =
             (item.autonomy.proposal == ProposalMode::Live).then_some(record.images.as_slice());
         let owed = results_owed(&record.selected_requirements(binding)?, images)?;
@@ -92,6 +116,25 @@ pub(in crate::executor) fn attach(
     assert!(request.references.iter().all(|r| r.path.is_file()));
     assert!(request.references.iter().all(|r| r.label.is_some()));
     Ok(())
+}
+
+fn scope_to_binding(
+    mut record: ApprovedIntent,
+    binding: &IntentBinding,
+) -> Result<ApprovedIntent, ArchonError> {
+    let selected = record.selected_requirements(binding)?;
+    if selected.len() == record.requirements.len() {
+        return Ok(record);
+    }
+    let requirements: Vec<_> = selected.into_iter().cloned().collect();
+    let images: BTreeSet<_> = requirements.iter().flat_map(|r| &r.images).collect();
+    record.images.retain(|image| images.contains(&image.id));
+    assert_eq!(record.images.len(), images.len());
+    assert_eq!(requirements.len(), binding.requirements.len());
+    record.requirements = requirements;
+    // Ledger-wide artifacts have no requirement association in a split binding.
+    record.artifacts.clear();
+    Ok(record)
 }
 
 // Aether v1.4.0 aether-core/src/reference.rs: MAX_REFERENCES and MAX_REFERENCE_IMAGES.

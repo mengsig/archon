@@ -738,7 +738,7 @@ fn enqueue() -> ToolDefinition {
                 "pipeline": {"type": "string", "description": "Default: `direct` if `autonomy.review` is set, else the repository's, else `direct`."},
                 "title": {"type": "string", "description": "One line; names the branch too."},
                 "brief": {"type": "string", "description": "Work order for stage agents: goal, context, constraints and acceptance criteria."},
-                "request_excerpt": {"type": "string", "description": "Verbatim source text for this item, including its boundaries. For split work use only the relevant words. Exclude unrelated conversation. Reviewers and children receive this text."},
+                "request_excerpt": {"type": "string", "description": "Verbatim source text for this item, including its boundaries. Required for orchestrator enqueues without approved intent. For split work use only the relevant words. Exclude unrelated conversation. Reviewers and children receive this text."},
                 "direction_open": {"type": "boolean", "description": "The central direction is open and taste-dependent: force proposal=lavish so the operator chooses before building."},
                 "priority": priority(),
                 "depends_on": string_list("Items (`qi_…`) that must succeed first, else this one is blocked. Its agents are told their branches and pull requests."),

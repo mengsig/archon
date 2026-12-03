@@ -13,7 +13,6 @@ pub(super) fn render(
     store: &Store,
     item: &QueueItem,
     workspace: &Path,
-    objective: Option<&mut String>,
 ) -> Result<String, ArchonError> {
     assert!(workspace.is_absolute());
     let (provenance, mut text) = source(store, item)?;
@@ -30,13 +29,17 @@ pub(super) fn render(
         provenance: &provenance,
         text: &text,
     };
-    let attachment = scope
-        .attachment_needed()
-        .then(|| attach(workspace, scope))
-        .transpose()?;
-    if let (Some(path), Some(objective)) = (&attachment, objective) {
-        reference_long_source(item, scope, objective, path);
-    }
+    let attachment = if scope.attachment_needed() {
+        Some(write_attachment(
+            workspace,
+            scope.item,
+            scope.version,
+            "request",
+            scope.text,
+        )?)
+    } else {
+        None
+    };
     let note = scope.render(attachment.as_deref());
     if note.len() > CHILD_PREAMBLE_LIMIT {
         return Err(ArchonError::Invalid(
@@ -45,28 +48,6 @@ pub(super) fn render(
     }
     assert!(note.contains(item.id.as_str()));
     Ok(note)
-}
-
-fn reference_long_source(
-    item: &QueueItem,
-    scope: ScopeNote<'_>,
-    objective: &mut String,
-    path: &str,
-) {
-    assert!(!path.is_empty());
-    assert_eq!(scope.version, item.scope.version());
-    if item.intent.is_some() && !matches!(item.scope.source, BriefSource::RequestExcerpt { .. }) {
-        return;
-    }
-    // A work order may already include the source via task.brief.
-    let original = item.scope.original(&item.brief).trim_end();
-    let original_scope = ScopeNote {
-        text: original,
-        ..scope
-    };
-    if original_scope.attachment_needed() && objective.contains(original) {
-        *objective = objective.replace(original, &format!("See the scope attachment at {path}."));
-    }
 }
 
 fn source(store: &Store, item: &QueueItem) -> Result<(String, String), ArchonError> {
@@ -109,13 +90,19 @@ fn source(store: &Store, item: &QueueItem) -> Result<(String, String), ArchonErr
     Ok((provenance, text))
 }
 
-fn attach(workspace: &Path, scope: ScopeNote<'_>) -> Result<String, ArchonError> {
-    assert!(!scope.text.trim().is_empty());
-    assert!(scope.attachment_needed());
-    let digest = review::report_digest(scope.text);
-    let name = format!("request-{}.v{}-{digest}.txt", scope.item, scope.version);
+pub(in crate::executor) fn write_attachment(
+    workspace: &Path,
+    item: &str,
+    version: usize,
+    kind: &str,
+    text: &str,
+) -> Result<String, ArchonError> {
+    assert!(!text.trim().is_empty());
+    assert!(version > 0);
+    let digest = review::report_digest(text);
+    let name = format!("{kind}-{item}.v{version}-{digest}.txt");
     let path = workspace.join(".archon/reports").join(&name);
-    review::write_report(workspace, &name, scope.text).map_err(|error| {
+    review::write_report(workspace, &name, text).map_err(|error| {
         ArchonError::io(format!("write scope attachment {}", path.display()), error)
     })?;
     Ok(format!("{path:?}"))

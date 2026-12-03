@@ -80,6 +80,7 @@ async fn prepare_member(
     )
     .await?;
     let intent = items::resolve_pull_request_intent(ctx, intent.as_ref(), onto.as_ref()).await?;
+    items::require_scope_source(by, member.request_excerpt.is_some() || intent.is_some())?;
     if intent.is_some()
         || matches!(
             resolved.autonomy.proposal,

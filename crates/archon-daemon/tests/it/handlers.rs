@@ -964,7 +964,7 @@ async fn an_item_asked_for_on_github_reports_back_to_its_thread() {
         serde_json::from_value(serde_json::json!({"repository": "Owner/Repo", "number": 12}))
             .unwrap();
     let request = EnqueueRequest {
-        request_excerpt: None,
+        request_excerpt: Some("Fix the flaky test.".into()),
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

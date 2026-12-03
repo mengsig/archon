@@ -13,7 +13,7 @@ use archon_aether::wire::CHILD_PREAMBLE_FEATURE;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::intent::{
-    ApprovedIntent, IntentBinding, IntentSource, Requirement, RequirementKind,
+    ApprovedIntent, IntentArtifact, IntentBinding, IntentSource, Requirement, RequirementKind,
 };
 use archon_core::notify::{FeedEntry, NotificationKind};
 use archon_core::protocol::{ItemPatch, Reply, Request};
@@ -27,6 +27,7 @@ use archon_pipeline::child_brief::{
 use archon_pipeline::contract::PROBE_RULE;
 use common::Harness;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// What the fake Aether holds of each child: its role and its instructions.
 type Held = HashMap<String, (&'static str, String)>;
@@ -247,6 +248,30 @@ async fn an_enqueue_replay_cannot_replace_the_source() {
 }
 
 #[tokio::test]
+async fn an_orchestrator_enqueue_requires_source_but_can_replay_an_earlier_key() {
+    let h = Harness::new().await;
+    let mut request = common::enqueue_request(
+        common::REPO_NAME,
+        common::PIPELINE,
+        "parser change",
+        common::plan(),
+    );
+    request.idempotency_key = Some("existing-work".into());
+    let denied = h
+        .orchestrator(Request::Enqueue(request.clone()))
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("request_excerpt"), "{denied}");
+    let Reply::Item(direct) = h.cli(Request::Enqueue(request.clone())).await.unwrap() else {
+        panic!("direct enqueue")
+    };
+    let Reply::Item(replayed) = h.orchestrator(Request::Enqueue(request)).await.unwrap() else {
+        panic!("replay")
+    };
+    assert_eq!(replayed.id, direct.id);
+}
+
+#[tokio::test]
 async fn a_review_stage_is_told_when_an_older_item_has_legacy_provenance() {
     let h = Harness::new().await;
     let item = h.enqueue("older parser fix").await;
@@ -281,7 +306,7 @@ async fn a_review_stage_is_told_when_an_older_item_has_legacy_provenance() {
 #[tokio::test]
 async fn a_child_gets_only_the_items_selected_approved_requirements() {
     let h = Harness::new().await;
-    let aether = common::connect_aether_for_delegations(&h).await;
+    let aether = common::connect_aether_featuring(&h, &["references"]).await;
     let mut plan = common::plan();
     plan.0.insert(
         "intent-acceptance".into(),
@@ -290,7 +315,7 @@ async fn a_child_gets_only_the_items_selected_approved_requirements() {
             archon_core::model::Effort::High,
         )],
     );
-    let intent = split_intent();
+    let intent = split_intent(&h);
     h.ctx
         .store
         .lock()
@@ -306,10 +331,11 @@ async fn a_child_gets_only_the_items_selected_approved_requirements() {
     });
     request.brief = "Fix the parser.".into();
     assert!(matches!(
-        h.cli(Request::Enqueue(request)).await.unwrap(),
+        h.orchestrator(Request::Enqueue(request)).await.unwrap(),
         Reply::Item(_)
     ));
     h.dispatch().await;
+    assert_split_stage(&h);
     let lead = h.running().await.remove(0).aether_agent.expect("a lead");
     let child = h
         .backend
@@ -326,14 +352,35 @@ async fn a_child_gets_only_the_items_selected_approved_requirements() {
     assert!(!note.contains("Retain the export column order."));
 }
 
-fn split_intent() -> ApprovedIntent {
-    let requirement = |id: &str, text: &str| Requirement {
+fn assert_split_stage(h: &Harness) {
+    let [stage] = h.backend.requests().try_into().expect("one stage");
+    assert!(stage.instructions.contains("inherit_references=true"));
+    for text in [&stage.instructions, &stage.objective] {
+        assert!(!text.contains("unrelated private chat"));
+        assert!(!text.contains("Retain the export column order."));
+        assert!(!text.contains("export_layout"));
+        assert!(!text.contains("whole-proposal.txt"));
+    }
+    let [image] = stage.references.try_into().expect("one scoped reference");
+    let image: archon_core::reference::Reference = image;
+    assert_eq!(image.label.as_deref(), Some("parser_layout"));
+}
+
+fn split_intent(h: &Harness) -> ApprovedIntent {
+    let requirement = |id: &str, text: &str, image: &str| Requirement {
         id: id.into(),
         text: text.into(),
         kind: RequirementKind::Behaviour,
-        images: Vec::new(),
+        images: vec![image.into()],
         owner: "proposal".into(),
     };
+    let mut parser = crate::intent_acceptance::record(h).images.remove(0);
+    parser.id = "parser_layout".into();
+    let mut export = parser.clone();
+    export.id = "export_layout".into();
+    let artifact_path = h.dir.path().join("whole-proposal.txt");
+    let artifact = "Proposal for both work orders.";
+    std::fs::write(&artifact_path, artifact).unwrap();
     ApprovedIntent {
         id: "split".into(),
         version: 1,
@@ -342,11 +389,18 @@ fn split_intent() -> ApprovedIntent {
             item: "parent".into(),
             gate: "proposal".into(),
         },
-        artifacts: Vec::new(),
-        images: Vec::new(),
+        artifacts: vec![IntentArtifact {
+            path: artifact_path,
+            sha256: format!("{:x}", Sha256::digest(artifact)),
+        }],
+        images: vec![parser, export],
         requirements: vec![
-            requirement("parser", "Keep the parser flag name exactly."),
-            requirement("export", "Retain the export column order."),
+            requirement(
+                "parser",
+                "Keep the parser flag name exactly.",
+                "parser_layout",
+            ),
+            requirement("export", "Retain the export column order.", "export_layout"),
         ],
     }
 }
@@ -519,9 +573,13 @@ async fn a_long_brief_without_an_excerpt_is_also_attached_instead_of_inlined() {
 }
 
 fn attachment_path(note: &str) -> std::path::PathBuf {
+    linked_attachment(note, "Read the complete request and any amendments in ")
+}
+
+fn linked_attachment(note: &str, instruction: &str) -> std::path::PathBuf {
     let line = note
         .lines()
-        .find_map(|line| line.strip_prefix("Read the complete request and any amendments in "))
+        .find_map(|line| line.split_once(instruction).map(|(_, path)| path))
         .expect("the note points to an attachment");
     let quoted = line.strip_suffix('.').expect("a complete line");
     std::path::PathBuf::from(serde_json::from_str::<String>(quoted).expect("quoted absolute path"))
@@ -650,6 +708,52 @@ async fn a_queued_brief_append_records_its_exact_text_at_the_next_version() {
     let [request] = h.backend.requests().try_into().expect("one lead");
     assert!(request.objective.contains(text));
     assert!(request.objective.contains("version 2"));
+}
+
+#[tokio::test]
+async fn large_amendments_use_attachments_in_fresh_work_orders_and_live_steers() {
+    let h = Harness::new().await;
+    let item = h.enqueue("parser update").await;
+    let queued = "Preserve the old flag.\n".repeat(1100);
+    let request = Request::UpdateItem {
+        item: item.id.clone(),
+        patch: ItemPatch {
+            brief_append: Some(queued.clone()),
+            ..ItemPatch::default()
+        },
+    };
+    h.cli(request).await.unwrap();
+    let work_order = h.item(&item.id).await.brief;
+    h.dispatch().await;
+    let [request] = h.backend.requests().try_into().expect("one lead");
+    assert!(!request.objective.contains("Preserve the old flag."));
+    let order_path = linked_attachment(&request.objective, "Read the work order in ");
+    assert_eq!(std::fs::read_to_string(order_path).unwrap(), work_order);
+    assert_eq!(
+        std::fs::read_to_string(attachment_path(&request.objective)).unwrap(),
+        format!(
+            "{}\n\n## Scope amendment (version 2)\n\n{queued}",
+            item.brief
+        )
+    );
+
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let child = h
+        .backend
+        .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
+    let live = "Retain the help text.\n".repeat(1100);
+    steer_scope(&h, &item, &live, 3).await;
+    let deliveries = h.backend.relayed();
+    for recipient in [&lead, &child] {
+        let (_, note) = deliveries
+            .iter()
+            .find(|(to, _)| to == recipient)
+            .expect("live amendment");
+        assert!(note.contains("scope version 3"));
+        assert!(!note.contains("Retain the help text."));
+        let path = linked_attachment(note, "Read the amendment in ");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), live);
+    }
 }
 
 #[tokio::test]

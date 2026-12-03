@@ -85,17 +85,22 @@ pub(super) fn takeover(
     }
     // Notes steered in while it was parked reached the reviewers, not it.
     let item = store.run(run)?.item;
+    let location = (&item, issuing.request.workspace.as_path());
     let notes = steer::notes_since(store, &item, parked_at)?
         .into_iter()
-        .map(|record| ParkedNote {
-            text: steer::note_message(
+        .map(|record| {
+            steer::note_message(
                 record.note.as_deref().expect("steer note"),
                 record.by,
                 record.scope_version,
-            ),
-            by: record.by,
+                location,
+            )
+            .map(|text| ParkedNote {
+                text,
+                by: record.by,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Takeover::Resume(KeptAgent {
         agent,
         message: message.clone(),

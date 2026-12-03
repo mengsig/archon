@@ -1250,7 +1250,7 @@ fn reserve_one(
     // Decided once, here: the request's words and the record of them agree.
     let effort = EffortContract::of(target.config.models.effort_sizing());
     let issued = (&id, workers.as_ref(), effort);
-    let mut request = build_request(target, plan, issued, budget, window, nth);
+    let mut request = build_request(target, plan, issued, budget, window, nth)?;
     let observes = super::acceptance::observes_requirements(store, target.run, &plan.stage_id)?;
     let intent = (target.references, plan.reports_requirements || observes);
     super::acceptance::attach(store, target.item, &mut request, intent)?;
@@ -1492,7 +1492,7 @@ fn build_request(
     budget: Option<f64>,
     window: Option<deadline::Effective>,
     retry: Option<usize>,
-) -> SpawnRequest {
+) -> Result<SpawnRequest, ArchonError> {
     let (run, item) = (target.run, target.item);
     assert!(run.workspace.is_absolute(), "run workspaces are absolute");
     let workspace = match &plan.team {
@@ -1510,14 +1510,16 @@ fn build_request(
         until == item.deadline || until.is_none(),
         "only an item deadline binds"
     );
-    SpawnRequest {
+    let objective =
+        super::child_brief::attach_work_order(item, &workspace, objective(target, plan))?;
+    Ok(SpawnRequest {
         references: Vec::new(),
         host_context: Default::default(),
         idempotency_key: id.as_str().to_owned(),
         role: format!("archon-stage:{}/{}", run.pipeline, plan.stage_id),
         // Every reserved spawn is bound to the run's node before it is sent.
         name: naming::stage_agent_name(naming::Placement::UnderRunNode, plan, retry),
-        objective: objective(target, plan),
+        objective,
         instructions: target.instructions(plan, window, (workers, effort)),
         choice: plan.choice.clone(),
         workspace,
@@ -1536,7 +1538,7 @@ fn build_request(
         keep: plan.keep || plan.outlives_task,
         delegation_policy: workers.map(|narrowed| narrowed.policy.clone()),
         child_preamble: None,
-    }
+    })
 }
 
 /// What the agent of `plan` is asked: its stage's prompt, or, for a lead that
@@ -2280,8 +2282,8 @@ async fn bind_pending(
         ));
     }
     spawn.request.host_context = host_context;
+    let scope = super::child_brief::for_spawn(&store, stage, &spawn.request.workspace)?;
     let objective = &mut spawn.request.objective;
-    let scope = super::child_brief::for_spawn(&store, stage, &spawn.request.workspace, objective)?;
     objective.push_str("\n\n");
     objective.push_str(&scope);
     if inherits_scope {

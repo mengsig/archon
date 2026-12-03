@@ -385,11 +385,12 @@ recorded, as nothing was narrowed. This is how an operator's "no sub-agents"
 constraint in a brief is enforced at delegation rather than left as prose; an
 absent key keeps the pipeline default.
 
-An enqueue can retain the exact words that govern the item in
-`request_excerpt` (`archon queue add --request-excerpt-file` on the CLI).
+Orchestrator enqueues bind the exact words that govern the item in
+`request_excerpt` or select a versioned approved intent. Direct submissions
+can use `archon queue add --request-excerpt-file` to supply a separate source.
 For split work, supply only the words that apply to that item. A bound
-approved intent supplies the selected requirements from its recorded version.
-Items without a separate source use their submitted brief. Items queued before
+approved intent supplies its selected requirements and their referenced images.
+Direct submissions can also use the brief as their source. Items queued before
 scope provenance was recorded are marked legacy. Each brief append or steer
 note adds an immutable version with the amendment's exact text.
 
@@ -398,6 +399,7 @@ Archon sends that scope to every delegated child. Inline text sits between
 `<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>`.
 When the framed text exceeds 16 KiB, the note points to the whole text in a
 read-only, versioned attachment in the run's `.archon/reports/` directory.
+Large work orders and live amendments also travel by attachment.
 Reviewers get the order to check the scope under the rules issued to their lead.
 
 With Aether's `child_preamble` feature, a delegating lead's create includes

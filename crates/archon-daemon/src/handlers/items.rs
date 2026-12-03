@@ -1250,6 +1250,8 @@ pub(super) async fn retry(
         let store = ctx.store.lock().await;
         let loaded = store.item(id)?;
         check_retryable(&store, &loaded, retry.fresh)?;
+        // Before anything moves: a pass a finish kept since the plan was made refuses the retry.
+        executor::review_post::confirm_retry(&store, &loaded, review_plan.as_ref())?;
         if !replaces_plan {
             let mut read = current.model_plan;
             if let Some(catalog) = store.fresh_model_catalog() {
@@ -1281,11 +1283,9 @@ pub(super) async fn retry(
         if item != loaded {
             item.updated_at = now.max(item.updated_at);
         }
-        // Dropped with the requeue, so no fresh retry is ever told to deliver the old pass.
-        let dropped: Vec<String> = match review_plan.as_ref().is_some_and(|plan| plan.drop) {
-            true => vec![executor::review_post::key(id)],
-            false => Vec::new(),
-        };
+        // Decided and dropped under the lock that queues it, so no fresh retry is ever told
+        // to deliver a pass, the one planned for or one a finish kept meanwhile.
+        let dropped = executor::review_post::confirm_retry(&store, &item, review_plan.as_ref())?;
         let mut queued = store
             .requeue_item(&item, now, &dropped)
             .map_err(|error| match kept {

@@ -1257,14 +1257,21 @@ post refused", with that reason and how to authorize the post: allow it in
 the engine's approval and run `archon queue retry <item>`, or post the
 comment yourself, as the orchestrator's `get_stage` of the review stage
 shows it. A retry while the pull request's head is still the one the
-review passed carries that pass: its lead is given no review to run and
-only posts the kept comment, credited to the earlier reviewers from
-Archon's own records, and items stacked on the review keep standing on the
-pass meanwhile. Once the head has moved, the retry is refused: queue a new
-`review` item to review the new head. A `--fresh` retry drops the kept
-review and reviews again, so it is refused while another item depends on
-the review. A run that fails keeps no pass its own reviewers made, and a
-retry whose lead reviews again and then fails drops the kept one. If the
+review passed carries that pass: its lead is asked only to post the kept
+comment, with no review to run and no one to delegate, and is credited to
+the earlier reviewers from Archon's own records. Items stacked on the
+review keep standing on the pass meanwhile, and ship nothing if the retry
+loses it, until the review passes again. Once the head has moved, the
+retry is refused: queue a new `review` item to review the new head. If the
+pull request's base was rewritten or retargeted since, so its change no
+longer starts where the reviewers read from, the delivery is refused and
+the lead posts nothing: `archon queue retry <item> --fresh` reviews it
+again. A `--fresh` retry drops the kept review and reviews again, so it is
+refused while another item depends on the review. A retry that meets a run
+finishing at the same moment is refused with nothing queued: run it again.
+A run that fails keeps no pass its own reviewers made, and a retry whose
+lead, or a lead replaced during it, reviews again and then fails drops the
+kept one; a worker the lead delegates is not a reviewer. If the
 lead's final report of the post cannot be read, the item still succeeds
 but its completion notice is a "Review passed, post refused or
 unconfirmed" blocker: check the pull request for the comment. Archon never

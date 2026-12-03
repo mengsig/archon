@@ -1475,6 +1475,25 @@ async fn load(ctx: &DaemonContext, stage: &StageRunId) -> Result<Tally, ArchonEr
     load_from(&*ctx.store.lock().await, stage)
 }
 
+/// Whether the attempt of `stage` read a reviewer: a child of the reviewer
+/// role that returned a verdict, or any child's fail, which stands as one once
+/// Aether no longer lists it. A worker read for no fail is none.
+pub(super) fn read_a_reviewer(
+    store: &archon_queue::Store,
+    stage: &StageRunId,
+) -> Result<bool, ArchonError> {
+    let tally = load_from(store, stage)?;
+    assert!(
+        tally.reports.iter().all(|report| !report.agent.is_empty()),
+        "a report names its reviewer"
+    );
+    assert!(
+        tally.fails.iter().all(|fail| !fail.agent.is_empty()),
+        "a counted fail names its reviewer"
+    );
+    Ok(!tally.reports.is_empty() || !tally.fails.is_empty() || !tally.other_fails.is_empty())
+}
+
 pub(super) fn load_from(
     store: &archon_queue::Store,
     stage: &StageRunId,

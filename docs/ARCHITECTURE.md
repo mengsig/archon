@@ -1508,8 +1508,9 @@ The legal edges are implemented in `QueueState::can_transition_to`:
   the run that had passed (§19), written with the transition. A dependent
   still queued waits for it to succeed again; one that already started goes
   on. A `succeeded` review-only item (§18.6) that any item depends on is
-  never retried, as a stack on it ships on the strength of its pass. Until
-  it is retried, a `succeeded` item takes no steer or update.
+  retried only to deliver a review post it kept, as a stack on it ships on
+  the strength of its pass. Until it is retried, a `succeeded` item takes no
+  steer or update.
 
 When a dependency fails or is cancelled, its dependents move to `blocked` and
 the orchestrator gets an `item_blocked` trigger. When a dependency is retried,
@@ -3028,9 +3029,11 @@ A `review` item's required pull request comment is kept apart from its
 review (`executor/review_post.rs`). Only the stage that holds the item's
 review reports the post, in `structured.publication` (`state` `prepared`,
 `posted` or `refused`, with the `body` verbatim and the approval's
-`reason` as text); a verdict stage that holds none is refused when it
-reports one, and an item that reviews no pull request keeps any
-`publication` of its own unread. A malformed report, or a body that is
+`reason` as text); a verdict stage that holds none, or a reviewer the
+lead delegated, is refused when it reports one. The field is a review post
+only in a pipeline that declares `[pipeline.review]` and delivers nothing:
+an item that reviews no pull request, and a pipeline that declares no
+review, keep any `publication` of their own unread. A malformed report, or a body that is
 empty, longer than GitHub's 65,536 characters or does not name the reviewed
 head in full, is refused and nothing is kept, so nothing is posted that a
 refusal would lose. Once `submit_verdict` has verified the review, a
@@ -3061,13 +3064,36 @@ item reviews the new head. A fresh retry drops the kept post in the
 transaction that queues it and reviews again, so it is refused while
 another item depends on the review, settled or with its pass kept.
 Otherwise the kept post stays, and stands as the review's pass for the
-items stacked on it while the retry runs. The new lead's contract loses its
-review section and tells it to post without reviewing. A lead with no
-reviewer of its own, listed or tallied, is credited from the verified
-record the kept pass's source stage left in the store, never from Aether:
-it names the kept pass's reviewers, in any order, and its branch must still
-be at the kept head. A lead with reviewers of its own is judged by them
-alone. Archon never posts the comment itself.
+items stacked on it while the retry runs. Should that retry lose the pass,
+by reviewing again and failing or by dropping the kept post, an item
+stacked on it stays held to the review as its run history recorded it
+(`onto::passed`), and its delivery is refused until the review item passes
+again. The head is read with no lock
+held, so the retry confirms, under the store lock that queues it, that the
+kept post is still the one it planned for: a finish that kept, changed or
+dropped a pass meanwhile refuses the retry as unavailable, and nothing is
+queued. The store refuses a requeue that names an approved-intent key
+among the keys it drops.
+
+One predicate, `review_post::deliverable`, decides both what a lead is told
+and what it is credited: another run's kept pass for this stage, whose
+source stage's verified record in the store still names the same
+reviewers, while no attempt of this run's stage tallied a reviewer of its
+own. Such a lead only delivers. Its objective is the delivery in place of
+the stage's prompt, its contract loses the review and Delegation sections,
+and its pull request section states what was reviewed instead of briefing
+a review. A lead replaced within the run that kept the pass is told to
+review again, as that pass is never credited to its own run. At
+`submit_verdict` the delivering lead is credited from that record, never
+from Aether, unless it or a lead it replaced in this run delegated a
+reviewer, as Aether lists them or a tally recorded them; a worker is no
+reviewer. It names the kept pass's reviewers, in any order. Its branch must
+still be at the kept head, and the pull request must still start, on its
+base branch as GitHub shows it, at the fork the reviewers read from: a
+rewritten or widened base is refused, the lead is told to post nothing, and
+a `--fresh` retry reviews again. A lead with reviewers of its own, or whose
+run's replaced lead had them, is judged by them alone. Archon never posts
+the comment itself.
 
 A child of a live, owing lead delegated with role `reviewer` that
 completes with no verdict the gate reads (`executor/review/restate.rs`) is

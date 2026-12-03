@@ -61,7 +61,7 @@ pub(crate) fn shown_pr(head: &str, base: &str) -> Value {
 /// `origin`'s `main` rewritten after the review to a commit that does not
 /// hold the review's fork, as GitHub then shows #200's base: the pull
 /// request's change now starts before the commits its reviewers read.
-fn rewrite_base(h: &Harness, gh: &FakeGh, head: &str) -> String {
+pub(crate) fn rewrite_base(h: &Harness, gh: &FakeGh, head: &str) -> String {
     let origin = origin_of(h);
     let tree = git(&origin, &["rev-parse", "main^{tree}"]);
     let rewritten = git(&origin, &["commit-tree", &tree, "-m", "Rewritten base"]);

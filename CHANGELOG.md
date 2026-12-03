@@ -16,14 +16,23 @@
   kept comment. A final report of the post that cannot be read raises a
   "post refused or unconfirmed" blocker instead of passing as a routine
   success. `archon queue retry` on an unchanged pull request head posts the
-  kept comment without a new review: its lead is given no review to run, and
-  is credited, from Archon's own records of the kept pass rather than from
-  Aether, with that pass's verified reviewers in any order. Items stacked on
-  the review keep its pass meanwhile, and a `--fresh` retry, which drops the
-  pass as it queues, is refused while they depend on it; on a moved head the
-  retry is refused, so a new `review` item reviews the new head. A run that
-  fails keeps no pass its own reviewers made, nor one it reviewed again.
-  Archon never posts the comment itself.
+  kept comment without a new review: its lead is asked for the post alone,
+  with no review to run and no one to delegate, and is credited, from
+  Archon's own records of the kept pass rather than from Aether, with that
+  pass's verified reviewers in any order. The delivery is refused once the
+  pull request's base no longer starts its change where those reviewers read
+  from; a `--fresh` retry then reviews again. Items stacked on the review
+  keep its pass meanwhile and ship nothing once a retry lost it, and a
+  `--fresh` retry, which drops the pass as it queues, is refused while they
+  depend on it; on a moved head the retry is refused, so a new `review`
+  item reviews the new head. A retry that races a
+  finishing run is refused with nothing queued. A run that fails keeps no
+  pass its own reviewers made, nor one it or a lead it replaced reviewed
+  again; a worker the lead delegates is not counted as a reviewer. A lead
+  replaced in the run that kept the pass reviews again. `publication` is a
+  review post only in a pipeline that declares a review and delivers
+  nothing, and only from the stage holding that review, never from a
+  reviewer it delegated. Archon never posts the comment itself.
 
 ### Changed
 

@@ -445,8 +445,7 @@ async fn prove(
 ) -> Result<Result<checks::Checked, String>, ArchonError> {
     let identity = repo_identity::of(ctx, repo).await?;
     let run = &claimed.run;
-    let stacked_pr = claimed.stacked_on.as_ref().map(|reviewed| &reviewed.pr);
-    let stacked = match stacked_since(ctx, repo, stacked_pr).await? {
+    let stacked = match stacked_since(ctx, repo, claimed.stacked_on.as_ref()).await? {
         Ok(stacked) => stacked,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -500,18 +499,30 @@ async fn prove(
 }
 
 /// The reviewed head the commits of an item `stacked` on a reviewed pull
-/// request must start after, once GitHub shows that pull request open, or
-/// merged, at it; `Err` refuses the delivery. `None` for an item stacked on none.
+/// request must start after, once its review still passes and GitHub shows
+/// that pull request open, or merged, at it; `Err` refuses the delivery.
+/// `None` for an item stacked on none.
 async fn stacked_since(
     ctx: &DaemonContext,
     repo: &Repo,
-    stacked: Option<&OntoPullRequest>,
+    stacked: Option<&super::super::onto::ReviewedPr>,
 ) -> Result<Result<Option<String>, String>, ArchonError> {
-    let Some(reviewed) = stacked else {
+    let Some(stacked) = stacked else {
         return Ok(Ok(None));
     };
+    let reviewed = &stacked.pr;
     assert!(reviewed.review_only, "stacked on a reviewed pull request");
     let url = reviewed.pr.url();
+    if let Some(review) = &stacked.lost {
+        return Ok(Err(format!(
+            "this item is stacked on {url} as reviewed at {}, but {review}, the review item \
+             that passed it, no longer holds that pass: a retry of it reviewed the pull \
+             request again and failed, or dropped the review it kept. Archon ships another \
+             author's commits only as a review passed them. `archon queue retry {review}` \
+             reviews it again; retry this item once it passed",
+            reviewed.head_sha
+        )));
+    }
     let binary = &ctx.config.github.binary;
     let shown = super::super::gh::view_headed(binary, repo, &url).await?;
     // Merged at the reviewed head, its commits are still exactly those reviewed.

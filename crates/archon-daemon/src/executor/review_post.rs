@@ -11,7 +11,9 @@ use archon_core::notify::NotificationKind;
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::queue::QueueItem;
 use archon_core::run::{PipelineRun, StageRun, StageState};
-use archon_pipeline::review::{reviewed_fork, reviewed_head, verified_reviewers};
+use archon_pipeline::review::{
+    Reviewer, reviewed_fork, reviewed_head, verified_pass, verified_reviewers,
+};
 use archon_queue::Store;
 use archon_queue::store::FinishWrites;
 use archon_queue::store::keys::REVIEW_POST_PREFIX;
@@ -186,6 +188,54 @@ pub(crate) fn kept(store: &Store, item: &QueueItem) -> Result<Option<KeptPost>, 
     Ok(kept.filter(|kept| kept.head.eq_ignore_ascii_case(&onto.head_sha)))
 }
 
+/// The kept pass a lead of `run`'s stage `stage_id` only delivers, with the
+/// reviewers its source stage's verified record names. `None` once `run`
+/// reviews for itself: it kept the pass, or an attempt of that stage read a
+/// reviewer of its own. What the lead is told and what it is credited agree here.
+pub(crate) fn deliverable(
+    store: &Store,
+    run: &PipelineRun,
+    stage_id: &str,
+) -> Result<Option<(KeptPost, Vec<Reviewer>)>, ArchonError> {
+    let Some(kept) = kept(store, &store.item(&run.item)?)? else {
+        return Ok(None);
+    };
+    assert!(is_commit_id(&kept.head), "kept for a full commit id");
+    if kept.run == run.id || kept.stage != stage_id {
+        return Ok(None);
+    }
+    if super::review::tallied_reviewer(store, &run.id, stage_id)? {
+        return Ok(None);
+    }
+    let Some(reviewers) = credited(store, &kept)? else {
+        tracing::warn!(run = %run.id, source = %kept.run, "a kept pass's source record no longer holds it; nothing is credited");
+        return Ok(None);
+    };
+    assert!(!reviewers.is_empty(), "a kept pass names its reviewers");
+    Ok(Some((kept, reviewers)))
+}
+
+/// The reviewers the verified record of `kept`'s source stage names for its
+/// head, while they are the set the pass was kept with; never read from Aether.
+fn credited(store: &Store, kept: &KeptPost) -> Result<Option<Vec<Reviewer>>, ArchonError> {
+    let source_stages = store.stage_runs(&kept.run)?;
+    assert!(
+        source_stages.iter().all(|s| s.run == kept.run),
+        "the source run's own stages"
+    );
+    let source = source_stages.iter().rev().find(|s| {
+        s.stage_id == kept.stage
+            && s.state == StageState::Completed
+            && reviewed_head(s.structured.as_ref()).as_deref() == Some(kept.head.as_str())
+    });
+    let kept_set = reviewer_set(kept.reviewers.clone());
+    assert!(!kept_set.is_empty(), "a kept pass names its reviewers");
+    let reviewers = source.and_then(|s| verified_pass(s.structured.as_ref()));
+    Ok(reviewers.filter(|reviewers| {
+        reviewer_set(reviewers.iter().map(|r| r.agent.clone()).collect()) == kept_set
+    }))
+}
+
 /// What `checked`, the verified record of `stage`, makes of the post kept
 /// beside it, `earlier`; `Err` says why a reported post cannot be kept.
 fn change(
@@ -282,15 +332,16 @@ fn chosen_body(
     Ok(body)
 }
 
-/// Refuse a `publication` in `structured` from a stage of `run` that does not
-/// `hold_review` of a `review` item, whichever check its submission takes.
+/// Refuse a `publication` in `structured` from an agent of `run` that does not
+/// hold the review of a `review` item, whichever check its submission takes.
+/// Only asked of a run whose pipeline declares that review: one that declares
+/// none keeps the field for records of its own.
 pub(crate) fn refuse_unowned(
     store: &Store,
     run: &PipelineRun,
     structured: Option<&Value>,
-    holds_review: bool,
 ) -> Result<(), ArchonError> {
-    if holds_review || structured.is_none_or(|s| s.get(FIELD).is_none()) {
+    if structured.is_none_or(|s| s.get(FIELD).is_none()) {
         return Ok(());
     }
     let item = store.item(&run.item)?;
@@ -303,29 +354,30 @@ pub(crate) fn refuse_unowned(
     )))
 }
 
+/// Whether `stage` holds the review of a pipeline that only reviews: the one
+/// stage whose `publication` is a `review` item's post. In any other stage,
+/// or a pipeline that declares no review, the field is the pipeline's own.
+pub(crate) fn owns_post(stage: &StageRun) -> bool {
+    stage.only_reviews == Some(true)
+}
+
 /// Keep what `stage`'s lead reports of its post in `checked`, a record whose
-/// review Archon verified, before it posts. A report from a stage that does not
-/// `hold_review`, or one that cannot be kept, is refused, so nothing is posted
-/// that a refusal would lose.
+/// review Archon verified, before it posts. A report that cannot be kept is
+/// refused, so nothing is posted that a refusal would lose. A stage that does
+/// not hold a `review` item's review keeps nothing.
 pub(crate) fn record(
     store: &mut Store,
     (run, stage): (&PipelineRun, &StageRun),
     checked: Option<&Value>,
-    holds_review: bool,
 ) -> Result<(), ArchonError> {
     assert_eq!(stage.run, run.id, "the stage is of the run");
     let item = store.item(&run.item)?;
     assert_eq!(item.id, run.item, "the run's own item");
-    let Some(onto) = reviewed_pr(&item) else {
+    let Some(onto) = reviewed_pr(&item).filter(|_| owns_post(stage)) else {
         return Ok(());
     };
     if checked.is_none_or(|checked| checked.get(FIELD).is_none()) {
         return Ok(());
-    }
-    if !holds_review {
-        return Err(ArchonError::Invalid(format!(
-            "only the stage that holds this item's review reports its post: drop `{FIELD}`"
-        )));
     }
     let earlier = load(store, &item.id)?;
     match change(onto, stage, checked, earlier.as_ref(), false) {
@@ -438,7 +490,8 @@ fn settled_post(
     // Only the record that holds the pass Archon verified reports the post.
     let last = stages.iter().rev().find(|stage| {
         let structured = stage.structured.as_ref();
-        stage.state == StageState::Completed
+        owns_post(stage)
+            && stage.state == StageState::Completed
             && structured.is_some_and(|s| s.get(FIELD).is_some())
             && reviewed_head(structured).is_some()
     });
@@ -510,6 +563,8 @@ fn unread_text(item: &QueueItem, onto: &OntoPullRequest, unread: &str) -> String
 pub(crate) struct RetryPlan {
     pub note: String,
     pub drop: bool,
+    /// The post this plan weighed, which [`confirm_retry`] holds the store to.
+    kept: KeptPost,
 }
 
 /// Before a retry of `item`: a kept post stays for a run that only posts it
@@ -548,14 +603,47 @@ pub(crate) async fn plan_retry(
              the kept review of `{}` is dropped and the head is reviewed again",
             kept.head
         );
-        return Ok(Some(RetryPlan { note, drop: true }));
+        let drop = true;
+        return Ok(Some(RetryPlan { note, drop, kept }));
     }
     let note = format!(
         "{url}'s head is still `{}`, which its review passed: this retry posts the kept \
          comment without reviewing again",
         kept.head
     );
-    Ok(Some(RetryPlan { note, drop: false }))
+    let drop = false;
+    Ok(Some(RetryPlan { note, drop, kept }))
+}
+
+/// Under the store lock that queues the retry of `item`: the keys dropped with
+/// it, once the kept post is still the one `plan` weighed. A finish that kept,
+/// changed or dropped a pass since the plan was made refuses the retry, which
+/// would otherwise keep a pass a fresh retry drops or deliver one never weighed.
+pub(crate) fn confirm_retry(
+    store: &Store,
+    item: &QueueItem,
+    plan: Option<&RetryPlan>,
+) -> Result<Vec<String>, ArchonError> {
+    let now = match reviewed_pr(item) {
+        Some(_) => load(store, &item.id)?,
+        None => None,
+    };
+    if now.as_ref() != plan.map(|plan| &plan.kept) {
+        return Err(ArchonError::Unavailable(format!(
+            "the review kept for {} changed while this retry was being planned, so the plan \
+             no longer fits it: nothing was queued, run the retry again",
+            item.id
+        )));
+    }
+    let Some(plan) = plan.filter(|plan| plan.drop) else {
+        return Ok(Vec::new());
+    };
+    assert_eq!(
+        now.as_ref(),
+        Some(&plan.kept),
+        "only a kept post is dropped"
+    );
+    Ok(vec![key(&item.id)])
 }
 
 /// Whether a retry of `item`, a review another item depends on, only delivers
@@ -638,12 +726,13 @@ async fn live_head(
 /// confirmed, under the store lock, that the stage still holds the run.
 pub(crate) async fn moved_before_post(
     ctx: &DaemonContext,
-    run: &PipelineRun,
+    (run, stage): (&PipelineRun, &StageRun),
     structured: Option<&Value>,
 ) -> Result<Option<String>, ArchonError> {
+    assert_eq!(stage.run, run.id, "the stage is of the run");
     let item = ctx.store.lock().await.item(&run.item)?;
     assert_eq!(item.id, run.item, "the run's own item");
-    let Some(onto) = reviewed_pr(&item) else {
+    let Some(onto) = reviewed_pr(&item).filter(|_| owns_post(stage)) else {
         return Ok(None);
     };
     let prepared = reported(structured).map_err(ArchonError::Invalid)?;
@@ -683,17 +772,82 @@ pub(crate) fn shown(
     ))
 }
 
-/// What a review item's lead is told of its post: how to report it, or the
-/// kept verdict and comment that a run on an unchanged head only posts, and
-/// whether it only delivers that, so it is told of no review to run.
-pub(crate) fn section(store: &Store, item: &QueueItem) -> Result<(String, bool), ArchonError> {
-    let Some(onto) = reviewed_pr(item) else {
-        return Ok((String::new(), false));
+/// What a `review` item's lead, the agent that holds its review, is told of
+/// its required post.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Told {
+    /// The contract section: how to report the post, or the kept comment.
+    pub section: String,
+    /// For a lead that only delivers a kept pass: what replaces the review
+    /// its stage's prompt and contract ask of it.
+    pub delivery: Option<Delivery>,
+}
+
+/// What a lead that only delivers a kept pass is asked, with no review in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Delivery {
+    /// Its objective, in place of the stage's prompt.
+    pub objective: String,
+    /// The contract's section on the pull request, in place of the one that
+    /// briefs a review.
+    pub onto: String,
+}
+
+/// What the lead of `run`'s stage `stage_id` is told of its item's post: how
+/// to report it, or, while [`deliverable`] holds a kept pass for it, the
+/// kept comment to post and nothing to review. Empty for any other item.
+pub(crate) fn told(store: &Store, run: &PipelineRun, stage_id: &str) -> Result<Told, ArchonError> {
+    let item = store.item(&run.item)?;
+    assert_eq!(item.id, run.item, "the run's own item");
+    let Some(onto) = reviewed_pr(&item) else {
+        return Ok(Told::default());
     };
-    Ok(match kept(store, item)? {
-        Some(kept) => (kept_section(onto, &kept), true),
-        None => (report_section(onto), false),
+    let Some((kept, _)) = deliverable(store, run, stage_id)? else {
+        return Ok(Told {
+            section: report_section(onto),
+            delivery: None,
+        });
+    };
+    assert_ne!(kept.run, run.id, "a run delivers another run's pass");
+    Ok(Told {
+        section: kept_section(onto, &kept),
+        delivery: Some(Delivery {
+            objective: delivery_objective(&item, run, onto, &kept),
+            onto: super::onto::delivery_section(onto),
+        }),
     })
+}
+
+/// The objective of a lead that only posts the comment of `kept`: it replaces
+/// the stage's prompt, which asks for a review, reviewers and checks.
+fn delivery_objective(
+    item: &QueueItem,
+    run: &PipelineRun,
+    onto: &OntoPullRequest,
+    kept: &KeptPost,
+) -> String {
+    assert!(is_commit_id(&kept.head), "kept for a full commit id");
+    assert!(
+        kept.head.eq_ignore_ascii_case(&onto.head_sha),
+        "kept for the frozen head"
+    );
+    format!(
+        "# Post the kept review: {}\n\nWork in `{}`. An earlier run of this item reviewed {} and \
+         passed it at `{}`. Its comment was written but never reached the pull request. This \
+         run only delivers that comment:\n\n\
+         - Review nothing and delegate no one: no reviewer and no worker.\n\
+         - Run no build, lint or test, and judge no diff.\n\
+         - Commit nothing, push nothing, edit no file.\n\n\
+         Your contract's Kept review to post section holds the comment and the steps: check \
+         with `submit_verdict`, post the comment exactly as kept, then complete with the \
+         review record that section gives. Call `fail_task` only when `submit_verdict` tells \
+         you not to post, or the post could not be attempted at all. Keep the summary to the \
+         pull request, the head and whether the comment is on it now.\n",
+        item.title,
+        run.workspace.display(),
+        onto.pr.url(),
+        kept.head
+    )
 }
 
 fn report_section(onto: &OntoPullRequest) -> String {
@@ -803,6 +957,119 @@ mod tests {
         let told = body_problem(&long, HEAD).expect("too long for GitHub");
         assert!(told.contains("65536"), "{told}");
         assert!(body_problem(" \n", HEAD).is_some(), "an empty comment");
+    }
+
+    /// A `review` item of pull request #7, frozen at [`HEAD`].
+    fn review_item() -> QueueItem {
+        let pr = "https://github.com/o/r/pull/7";
+        let onto = OntoPullRequest {
+            target: archon_core::pull_request::OntoTarget::Pr(7),
+            pr: archon_core::pull_request::PullRequestRef::from_url(pr).expect("a pull request"),
+            node_id: None,
+            head_repository: "o/r".to_owned(),
+            head_ref: "patch".to_owned(),
+            base_ref: "main".to_owned(),
+            head_sha: HEAD.to_owned(),
+            review_only: true,
+        };
+        QueueItem {
+            intent: None,
+            onto: Some(Box::new(onto)),
+            id: QueueItemId::new(),
+            repo: None,
+            pipeline: "review".to_owned(),
+            title: "review #7".to_owned(),
+            brief: "b".to_owned(),
+            priority: Default::default(),
+            dependencies: Vec::new(),
+            tags: Vec::new(),
+            model_plan: Default::default(),
+            model_reasons: None,
+            budget_usd: None,
+            stage_timeouts: Default::default(),
+            deadline: None,
+            autonomy: Default::default(),
+            origin: None,
+            supersedes: None,
+            fresh_retries: 0,
+            routed_provider: None,
+            provider_switch: None,
+            initiative: None,
+            risk: None,
+            state: archon_core::queue::QueueState::Queued,
+            created_at: archon_core::now(),
+            updated_at: archon_core::now(),
+        }
+    }
+
+    fn kept_post(body: &str) -> KeptPost {
+        KeptPost {
+            run: PipelineRunId::new(),
+            stage: "review".to_owned(),
+            head: HEAD.to_owned(),
+            fork: None,
+            reviewers: vec!["agt_reviewer".to_owned()],
+            body: body.to_owned(),
+            state: PostState::Refused,
+            reason: None,
+        }
+    }
+
+    fn planned(kept: &KeptPost, drop: bool) -> RetryPlan {
+        RetryPlan {
+            note: "noted".to_owned(),
+            drop,
+            kept: kept.clone(),
+        }
+    }
+
+    #[test]
+    fn a_retry_is_refused_once_a_finish_kept_a_pass_its_plan_never_weighed() {
+        let mut store = Store::open_in_memory().unwrap();
+        let item = review_item();
+        let unkept = confirm_retry(&store, &item, None).unwrap();
+        assert!(unkept.is_empty(), "nothing kept, nothing dropped");
+
+        // A finish commits a pass after the retry planned for none.
+        let kept = kept_post(&format!("PASS at {HEAD}"));
+        let raw = serde_json::to_string(&kept).unwrap();
+        store.kv_set(&key(&item.id), &raw).unwrap();
+        let raced = confirm_retry(&store, &item, None).unwrap_err();
+
+        assert!(matches!(raced, ArchonError::Unavailable(_)), "{raced:?}");
+        assert!(raced.to_string().contains("run the retry again"), "{raced}");
+        assert_eq!(
+            store.kv_get(&key(&item.id)).unwrap(),
+            Some(raw),
+            "untouched"
+        );
+    }
+
+    #[test]
+    fn a_retry_drops_only_the_pass_its_plan_weighed() {
+        let mut store = Store::open_in_memory().unwrap();
+        let item = review_item();
+        let kept = kept_post(&format!("PASS at {HEAD}"));
+        let raw = serde_json::to_string(&kept).unwrap();
+        store.kv_set(&key(&item.id), &raw).unwrap();
+
+        let fresh = confirm_retry(&store, &item, Some(&planned(&kept, true))).unwrap();
+        assert_eq!(fresh, [key(&item.id)], "a fresh retry drops it");
+        let delivering = confirm_retry(&store, &item, Some(&planned(&kept, false))).unwrap();
+        assert!(delivering.is_empty(), "a retry that only posts keeps it");
+
+        // A finish replaces the pass, or drops it, after the plan was made.
+        let other = kept_post(&format!("another PASS at {HEAD}"));
+        let replaced = serde_json::to_string(&other).unwrap();
+        store.kv_set(&key(&item.id), &replaced).unwrap();
+        let raced = confirm_retry(&store, &item, Some(&planned(&kept, true)));
+        assert!(
+            matches!(raced, Err(ArchonError::Unavailable(_))),
+            "{raced:?}"
+        );
+        store.kv_delete(&key(&item.id)).unwrap();
+        let gone = confirm_retry(&store, &item, Some(&planned(&kept, false)));
+        assert!(matches!(gone, Err(ArchonError::Unavailable(_))), "{gone:?}");
     }
 
     #[test]

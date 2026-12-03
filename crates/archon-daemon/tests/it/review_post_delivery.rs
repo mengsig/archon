@@ -1,12 +1,15 @@
 //! How a retry delivers a kept review post: credited from the store whatever
 //! Aether still remembers and in whatever order its lead names the reviewers,
-//! told of no review to run, and dropped once a reviewer the retry tallied
-//! failed it. An owed post leads the item's own summary.
+//! asked for the post alone and told of no review to run, unhindered by a
+//! worker it delegates, refused once the pull request's base no longer starts
+//! where its reviewers read from, and dropped once a reviewer the retry
+//! tallied failed it. An owed post leads the item's own summary.
 
 use crate::common;
-use crate::review_only::{fork_pull_request, retry_with, review_item};
+use crate::review_only::{fork_pull_request, retry_with, review_item, rewrite_base};
 use crate::review_post::{
-    REASON, comment, kept, latest_stages, refused_post, reviewed_head, settle, submit,
+    REASON, comment, kept, latest_stages, record, refused_post, reviewed_head, settle, submit,
+    try_submit,
 };
 
 use archon_core::aether_ids::AetherAgentId;
@@ -17,13 +20,13 @@ use common::{Harness, REVIEW_MODEL, git};
 use serde_json::{Value, json};
 
 /// `publication` beside a pass naming `reviewers` in this order.
-fn named(reviewers: &[&AetherAgentId], publication: Value) -> Value {
+pub(crate) fn named(reviewers: &[&AetherAgentId], publication: Value) -> Value {
     let reviewers: Vec<&str> = reviewers.iter().map(|r| r.as_str()).collect();
     json!({"review": {"verdict": "pass", "reviewers": reviewers}, "publication": publication})
 }
 
 /// Retry `item`, dispatched; the new lead's instructions.
-async fn retried(h: &Harness, item: &QueueItem) -> String {
+pub(crate) async fn retried(h: &Harness, item: &QueueItem) -> String {
     let spawned = h.backend.requests().len();
     h.cli(retry_with(item, None)).await.expect("retried");
     h.dispatch().await;
@@ -94,6 +97,135 @@ async fn a_delivering_lead_is_told_of_no_review_to_run() {
         reviewers.iter().all(|r| told.contains(r.as_str())),
         "{told}"
     );
+}
+
+#[tokio::test]
+async fn a_delivering_lead_is_asked_for_the_post_and_no_review() {
+    let (h, _gh, head, item, _) = refused_post().await;
+    let reviewing = h.backend.requests().remove(0);
+    assert!(
+        reviewing.instructions.contains("to reviewers as the base"),
+        "the reviewing lead is told the base its reviewers read from"
+    );
+    assert!(
+        reviewing.instructions.contains("\n## Delegation\n"),
+        "the reviewing lead is told how to delegate its reviewers"
+    );
+    let spawned = h.backend.requests().len();
+
+    retried(&h, &item).await;
+
+    let delivering = h.backend.requests().remove(spawned);
+    let asked = &delivering.objective;
+    assert!(asked.starts_with("# Post the kept review: "), "{asked}");
+    assert!(
+        asked.contains(&head) && asked.contains(&item.title),
+        "{asked}"
+    );
+    assert!(asked.contains("delegate no one"), "{asked}");
+    assert_ne!(asked, &reviewing.objective, "not the stage's review prompt");
+    let told = &delivering.instructions;
+    assert!(told.contains("\n## Reviewed pull request\n"), "{told}");
+    assert!(!told.contains("\n## Pull request under review\n"), "{told}");
+    assert!(!told.contains("to reviewers as the base"), "{told}");
+    assert!(!told.contains("\n## Delegation\n"), "{told}");
+}
+
+#[tokio::test]
+async fn a_worker_the_delivering_lead_delegates_is_no_reviewer_of_its_own() {
+    let (h, _gh, head, item, reviewer) = refused_post().await;
+    retried(&h, &item).await;
+    let lead = h.running().await.remove(0);
+    let agent = lead.aether_agent.as_ref().expect("a running lead");
+    let worker = h.backend.delegate_as(agent, REVIEW_MODEL, "worker");
+    h.backend
+        .complete_delegated(&worker, json!({"found": "the comment is not posted yet"}));
+
+    deliver(&h, &item, &[&reviewer]).await;
+
+    let tally = h.kv(&review_tally_key(&lead.id)).await;
+    let tally = tally.expect("the attempt read its children");
+    assert!(
+        tally.contains(worker.as_str()),
+        "the worker was read: {tally}"
+    );
+    let stages = latest_stages(&h, &item).await;
+    assert_eq!(reviewed_head(&stages), Some(head), "the kept pass stands");
+}
+
+#[tokio::test]
+async fn a_failed_retry_that_delegated_only_a_worker_keeps_the_pass() {
+    let (h, _gh, head, item, _) = refused_post().await;
+    retried(&h, &item).await;
+    let lead = h.running().await.remove(0);
+    let agent = lead.aether_agent.as_ref().expect("a running lead");
+    let worker = h.backend.delegate_as(agent, REVIEW_MODEL, "worker");
+    h.backend
+        .complete_delegated(&worker, json!({"found": "the post is still refused"}));
+    let read = json!({"fails": [], "read": [worker], "every_fail_kept": true});
+    let key = review_tally_key(&lead.id);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &read.to_string())
+        .unwrap();
+
+    let failed = StageOutcome::Failed {
+        error: "the engine stopped before the post".to_owned(),
+        infra: false,
+    };
+    h.settle_running(|_| failed.clone()).await;
+    h.dispatch().await;
+
+    let kept = kept(&h, &item).await.expect("a worker reviewed nothing");
+    assert_eq!(kept["body"], comment(&head));
+}
+
+#[tokio::test]
+async fn a_delivery_is_refused_once_the_base_no_longer_holds_the_reviewed_fork() {
+    let (h, gh, head, item, reviewer) = refused_post().await;
+    rewrite_base(&h, &gh, &head);
+    retried(&h, &item).await;
+
+    let lead = h.running().await.remove(0);
+    let prepared = record(&reviewer, json!({"state": "prepared"}));
+    let refused = try_submit(&h, &lead, prepared).await;
+
+    let refused = refused
+        .expect_err("the pull request carries commits no reviewer read")
+        .to_string();
+    assert!(refused.contains("no longer covers"), "{refused}");
+    assert!(
+        refused.contains("Post nothing") && refused.contains("--fresh"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_delivery_is_refused_once_the_change_starts_elsewhere_than_its_review_read() {
+    let (h, _gh, head, item, reviewer) = refused_post().await;
+    let key = format!("review_post:{}", item.id);
+    let mut widened: Value = kept(&h, &item).await.expect("kept");
+    let read_from = widened["fork"]
+        .as_str()
+        .expect("where the review read from");
+    assert_ne!(read_from, head, "the change starts before its head");
+    // As if its reviewers had read from the head alone: the base now starts the change earlier.
+    widened["fork"] = json!(head);
+    let raw = widened.to_string();
+    h.ctx.store.lock().await.kv_set(&key, &raw).unwrap();
+    retried(&h, &item).await;
+
+    let lead = h.running().await.remove(0);
+    let prepared = record(&reviewer, json!({"state": "prepared"}));
+    let refused = try_submit(&h, &lead, prepared).await;
+
+    let refused = refused
+        .expect_err("the diff is wider than what was read")
+        .to_string();
+    assert!(refused.contains("commits none of them read"), "{refused}");
+    assert_eq!(h.kv(&key).await.as_deref(), Some(raw.as_str()), "unchanged");
 }
 
 #[tokio::test]

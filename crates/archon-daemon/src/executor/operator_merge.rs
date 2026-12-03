@@ -1302,6 +1302,7 @@ async fn base_holds_review(
     let reviewed = super::onto::ReviewedPr {
         pr: onto.clone(),
         fork: fork.clone(),
+        lost: None,
     };
     let held = super::onto::reviewed_base(ctx, &shipped.repo, &reviewed).await?;
     Ok(held.map(|_| ()))

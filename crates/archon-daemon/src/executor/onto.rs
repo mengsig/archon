@@ -85,19 +85,22 @@ pub(super) fn reviewed_fork(stages: &[StageRun]) -> Option<String> {
     Some(fork)
 }
 
-/// A pull request a succeeded review item passed whole: its reviewers read
-/// the commits from `fork`, where it left GitHub's base, to its frozen head.
+/// A pull request a review item passed whole: its reviewers read the commits
+/// from `fork`, where it left GitHub's base, to its frozen head.
 #[derive(Debug, Clone)]
 pub(crate) struct ReviewedPr {
     pub(crate) pr: OntoPullRequest,
     pub(crate) fork: String,
+    /// The review item, once a retry of it lost that pass: a stack on it is
+    /// still held to the review, and ships nothing until it passes again.
+    pub(crate) lost: Option<QueueItemId>,
 }
 
-/// The pull request a succeeded review item among `item`'s dependencies
-/// passed at its frozen head, the first in order: an item queued on it with
-/// no `onto` starts from that head, and those commits ship beneath its own,
-/// unchanged. A refresh or restack fix answers for its owner, whose branch
-/// it works on. `None` for an `onto` item or with no such dependency.
+/// The pull request a review item among `item`'s dependencies passed at its
+/// frozen head, the first in order: an item queued on it with no `onto`
+/// starts from that head, and those commits ship beneath its own, unchanged.
+/// A refresh or restack fix answers for its owner, whose branch it works on.
+/// `None` for an `onto` item or with no such dependency.
 pub(crate) fn reviewed_dependency(
     store: &Store,
     item: &QueueItem,
@@ -132,34 +135,55 @@ fn reviewed_dependency_pass(
         if dependency.repo != item.repo {
             continue;
         }
-        if let Some(fork) = passed_fork(store, &dependency, onto)? {
-            return Ok(Some(ReviewedPr {
-                pr: onto.clone(),
-                fork,
-            }));
+        if let Some(reviewed) = passed(store, &dependency, onto)? {
+            return Ok(Some(reviewed));
         }
     }
     Ok(None)
 }
 
-/// Where the change `dependency`'s pass of its frozen head started: its
-/// settled pass, or while a retry delivers its kept post, the kept pass.
-fn passed_fork(
+/// `dependency`'s pass of its frozen head, as an item stacked on it reads it:
+/// its settled pass, or while a retry delivers its kept post, the kept pass.
+/// A pass a retry lost is still what the stack carries, and is marked `lost`.
+fn passed(
     store: &Store,
     dependency: &QueueItem,
     onto: &OntoPullRequest,
-) -> Result<Option<String>, ArchonError> {
+) -> Result<Option<ReviewedPr>, ArchonError> {
     assert!(onto.review_only, "only a review item passes a pull request");
     assert!(stack::is_commit_id(&onto.head_sha), "frozen at enqueue");
-    let QueueState::Succeeded { run, .. } = &dependency.state else {
-        let kept = super::review_post::standing_pass(store, dependency)?;
-        return Ok(kept.map(|(_, fork)| fork));
+    let reviewed = |fork, lost| ReviewedPr {
+        pr: onto.clone(),
+        fork,
+        lost,
     };
-    let stages = store.stage_runs(run)?;
-    if reviewed_head(&stages).as_deref() != Some(onto.head_sha.as_str()) {
-        return Ok(None);
+    if let QueueState::Succeeded { run, .. } = &dependency.state {
+        let fork = passed_fork(&store.stage_runs(run)?, onto);
+        return Ok(fork.map(|fork| reviewed(fork, None)));
     }
-    Ok(reviewed_fork(&stages))
+    if let Some((_, fork)) = super::review_post::standing_pass(store, dependency)? {
+        return Ok(Some(reviewed(fork, None)));
+    }
+    let runs = store.runs_for_item(&dependency.id)?;
+    assert!(
+        runs.iter().all(|run| run.item == dependency.id),
+        "the item's own runs"
+    );
+    for run in runs.iter().rev() {
+        if let Some(fork) = passed_fork(&store.stage_runs(&run.id)?, onto) {
+            return Ok(Some(reviewed(fork, Some(dependency.id.clone()))));
+        }
+    }
+    Ok(None)
+}
+
+/// Where the change started that the newest pass on `stages`, one run's,
+/// covered, when that pass read `onto`'s frozen head.
+fn passed_fork(stages: &[StageRun], onto: &OntoPullRequest) -> Option<String> {
+    if reviewed_head(stages).as_deref() != Some(onto.head_sha.as_str()) {
+        return None;
+    }
+    reviewed_fork(stages)
 }
 
 /// The reviewed pull request whose commits `item`'s branch carries beneath
@@ -217,7 +241,7 @@ pub(crate) async fn reviewed_base(
     repo: &Repo,
     reviewed: &ReviewedPr,
 ) -> Result<Result<String, String>, ArchonError> {
-    let ReviewedPr { pr, fork } = reviewed;
+    let ReviewedPr { pr, fork, .. } = reviewed;
     assert!(
         pr.review_only,
         "only a review item passes a pull request whole"
@@ -258,6 +282,24 @@ pub(crate) async fn reviewed_base(
         )));
     }
     Ok(Ok(base))
+}
+
+/// What a lead that only posts a `review` item's kept comment is told of the
+/// pull request, in place of [`section`]: nothing here briefs a review.
+pub(super) fn delivery_section(onto: &OntoPullRequest) -> String {
+    assert!(onto.review_only, "only a review item posts a kept review");
+    assert!(stack::is_commit_id(&onto.head_sha), "frozen at enqueue");
+    format!(
+        "\n## Reviewed pull request\n\nThis item's review of the open pull request {} (head \
+         `{}` into `{}`) passed at `{}`, the head frozen when the item was queued. Archon \
+         started this branch at that commit. Commit nothing and push nothing: Archon refuses \
+         the delivery once this branch, the pull request's head or its base on GitHub is no \
+         longer what that review read.\n",
+        onto.pr.url(),
+        onto.head_ref,
+        onto.base_ref,
+        onto.head_sha
+    )
 }
 
 /// What the agents of an item stacked on a reviewed pull request are told:

@@ -20,7 +20,8 @@ impl RecordCheck {
         let head = corrections::head_of(&self.run.workspace).await?;
         let (refusal, checked) = self.verify(ctx, sent).await?;
         // Read after verification, the last wait before the lead posts.
-        let moved = review_post::moved_before_post(ctx, &self.run, sent.structured).await?;
+        let held = (&self.run, &self.stage);
+        let moved = review_post::moved_before_post(ctx, held, sent.structured).await?;
         let table = ctx.runs.lock().await;
         let mut store = ctx.store.lock().await;
         let Some(stage) = held_stage(&store, agent)?.filter(|stage| stage.id == self.stage.id)
@@ -52,13 +53,7 @@ impl RecordCheck {
             return Err(ArchonError::Invalid(told));
         }
         // Kept before the lead posts its comment, so a refused post keeps the review.
-        let holds_review = self.contract.owed.review.is_some();
-        review_post::record(
-            &mut store,
-            (&self.run, &stage),
-            checked.as_ref(),
-            holds_review,
-        )?;
+        review_post::record(&mut store, (&self.run, &stage), checked.as_ref())?;
         if self.contract.verdict {
             return check(&mut store, &stage, sent).map(Reply::VerdictCheck);
         }

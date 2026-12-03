@@ -714,8 +714,8 @@ fn reserve_each(
 ) -> Result<Vec<StageRunId>, ArchonError> {
     assert_eq!(run.item, item.id, "the run is the item's");
     assert!(!plans.is_empty(), "a reservation has plans");
+    let onto = onto_section(store, item, plans[0].workspace)?;
     let sections = run_sections(ctx, store, run, item, repo, plans[0].workspace)?;
-    let (post, delivers) = super::review_post::section(store, item)?;
     let experiments = experiments::item_dir(&ctx.paths, &item.id);
     let existing = store.stage_runs(&run.id)?;
     let catalog = store.model_catalog();
@@ -726,24 +726,18 @@ fn reserve_each(
             tracing::error!(run = %run.id, stage = plan.stage_id, fan = plan.fan_index, "slot already has a stage run; not spawning it twice");
             continue;
         }
+        let told = lead_told(store, run, &plan)?;
         let target = Target {
             run,
             item,
             repo,
             config: &ctx.config,
-            references: item.intent.is_some()
-                && ctx
-                    .aether
-                    .client()?
-                    .welcome()
-                    .features
-                    .iter()
-                    .any(|f| f == "references"),
+            references: sends_references(ctx, item)?,
             catalog: &catalog,
             governed: budget.is_some(),
+            onto: &onto,
             sections: &sections,
-            post: &post,
-            delivers,
+            told: &told,
             experiments: &experiments,
             replacing: None,
         };
@@ -754,10 +748,56 @@ fn reserve_each(
     Ok(ids)
 }
 
-/// What the store adds to the contract of every agent of `run`: the pull
-/// request or other item's branch it delivers into, where the item's
-/// dependencies left their work, its initiative, and the run's lessons,
-/// then the repository's checks, the build cache and the artifact store.
+/// Whether `item`'s agents are sent its approved intent as references: it has
+/// one and the engine takes them.
+fn sends_references(ctx: &DaemonContext, item: &QueueItem) -> Result<bool, ArchonError> {
+    if item.intent.is_none() {
+        return Ok(false);
+    }
+    let client = ctx.aether.client()?;
+    Ok(client.welcome().features.iter().any(|f| f == "references"))
+}
+
+/// What a `review` item's post asks of the agent of `plan`: told only to the
+/// lead that holds the review of a pipeline that only reviews.
+fn lead_told(
+    store: &Store,
+    run: &PipelineRun,
+    plan: &SpawnPlan,
+) -> Result<super::review_post::Told, ArchonError> {
+    if !plan.only_reviews || plan.reviewers.is_none() {
+        return Ok(super::review_post::Told::default());
+    }
+    let told = super::review_post::told(store, run, &plan.stage_id)?;
+    assert!(
+        told.delivery.is_none() || !told.section.is_empty(),
+        "a delivery names the comment it posts"
+    );
+    Ok(told)
+}
+
+/// What the contract of every agent of `item`'s run says of the pull request
+/// or other item's branch it delivers into, or reviews.
+fn onto_section(
+    store: &Store,
+    item: &QueueItem,
+    mode: WorkspaceMode,
+) -> Result<String, ArchonError> {
+    if mode != WorkspaceMode::Worktree {
+        return Ok(String::new());
+    }
+    if item.onto.is_some() {
+        return Ok(super::onto::section(item.onto.as_deref()));
+    }
+    let reviewed = super::onto::reviewed_dependency(store, item)?;
+    let stacked = super::onto::stacked_section(reviewed.as_ref());
+    Ok(stacked + &super::onto::local::section(store, &item.id)?)
+}
+
+/// What the store adds to the contract of every agent of `run` after its
+/// [`onto_section`]: where the item's dependencies left their work, its
+/// initiative, and the run's lessons, then the repository's checks, the
+/// build cache and the artifact store.
 fn run_sections(
     ctx: &DaemonContext,
     store: &Store,
@@ -768,17 +808,6 @@ fn run_sections(
 ) -> Result<String, ArchonError> {
     assert_eq!(run.item, item.id, "the run is the item's");
     let artifacts = ctx.paths.artifacts();
-    let onto = match mode {
-        WorkspaceMode::Worktree if item.onto.is_some() => {
-            super::onto::section(item.onto.as_deref())
-        }
-        WorkspaceMode::Worktree => {
-            let reviewed = super::onto::reviewed_dependency(store, item)?;
-            let stacked = super::onto::stacked_section(reviewed.as_ref());
-            stacked + &super::onto::local::section(store, &item.id)?
-        }
-        _ => String::new(),
-    };
     let dependencies = dependencies::section(store, run, item, mode, &artifacts)?;
     let initiative = dependencies::initiative_brief(store, item)?;
     let lessons = learned::lessons_for_run(store, run, item)?;
@@ -802,7 +831,6 @@ fn run_sections(
     let storage = contract::artifact_rules(&ctx.config.artifacts);
     let intent = super::acceptance::section(store, run, item)?;
     Ok([
-        onto,
         dependencies,
         initiative,
         lessons,
@@ -906,13 +934,13 @@ struct Target<'a> {
     catalog: &'a archon_core::model_tier::ModelCatalog,
     /// Whether a dollar budget bounds the item, so reviewers must report cost.
     governed: bool,
-    /// The contract's sections on the run itself ([`run_sections`]).
+    /// The contract's section on what the run delivers into ([`onto_section`]).
+    onto: &'a str,
+    /// The contract's other sections on the run itself ([`run_sections`]).
     sections: &'a str,
-    /// What a `review` item's lead, the agent that owes reviewers, is told of
-    /// its required post ([`super::review_post::section`]).
-    post: &'a str,
-    /// The lead only delivers a kept pass, so it is given no review to run.
-    delivers: bool,
+    /// What this agent is told of a `review` item's required post, and, for a
+    /// lead that only delivers a kept pass, what replaces its review.
+    told: &'a super::review_post::Told,
     /// The item's directory for reviewers' experiment copies.
     experiments: &'a Path,
     replacing: Option<&'a StageRun>,
@@ -923,6 +951,22 @@ impl Target<'_> {
     /// allows it, or the item's `tools = yolo` withholds nothing.
     fn delegates(&self, plan: &SpawnPlan) -> bool {
         super::model_catalog::delegates(plan, self.item)
+    }
+
+    /// What the contract says of the item's deadline `window` and the hang guard.
+    fn deadline_rules(&self, plan: &SpawnPlan, window: Option<deadline::Effective>) -> String {
+        assert!(
+            window.is_none_or(|window| window.minutes >= plan.timeout_minutes),
+            "the plan's minutes never exceed its window"
+        );
+        let mut deadline = window
+            .map(|window| contract::deadline_rule(plan.kind, plan.workspace, window))
+            .unwrap_or_default();
+        let hang_minutes = self.config.limits.hang_minutes;
+        if hang_minutes > 0 {
+            deadline.push_str(&contract::hang_rule(hang_minutes));
+        }
+        deadline
     }
 
     /// The stage contract, with its reviewers' models, its item's deadline `window`, the hang guard, the
@@ -938,34 +982,21 @@ impl Target<'_> {
         let policy = RepoEnv::new(self.repo.cloned())
             .map(|env| env.policy_in(self.config, &self.catalog.aliases()));
         // A lead that only delivers a kept pass is told of no review to run.
-        let delivering = (self.delivers && plan.reviewers.is_some())
-            .then(|| contract::without_review_rules(&plan.instructions))
-            .flatten();
-        let (own, reviewers) = match &delivering {
+        let delivery = self.told.delivery.as_ref();
+        let unreviewed = delivery.and_then(|_| contract::without_review_rules(&plan.instructions));
+        let (own, reviewers) = match &unreviewed {
             Some(own) => (own.as_str(), String::new()),
             None => (
                 plan.instructions.as_str(),
                 reviewer_rules(plan, &policy, self, effort),
             ),
         };
-        assert!(
-            window.is_none_or(|window| window.minutes >= plan.timeout_minutes),
-            "the plan's minutes never exceed its window"
-        );
-        let mut deadline = window
-            .map(|window| contract::deadline_rule(plan.kind, plan.workspace, window))
-            .unwrap_or_default();
-        let hang_minutes = self.config.limits.hang_minutes;
-        if hang_minutes > 0 {
-            deadline.push_str(&contract::hang_rule(hang_minutes));
-        }
-        let post = if plan.reviewers.is_some() {
-            self.post
-        } else {
-            ""
-        };
-        let contract = format!("{own}{reviewers}{deadline}{}{post}", self.sections);
-        if !self.delegates(plan) {
+        let onto = delivery.map_or(self.onto, |delivery| delivery.onto.as_str());
+        let deadline = self.deadline_rules(plan, window);
+        let post = self.told.section.as_str();
+        let contract = format!("{own}{reviewers}{deadline}{onto}{}{post}", self.sections);
+        // A lead that only delivers delegates no one, so it is given no rules for it.
+        if delivery.is_some() || !self.delegates(plan) {
             return contract;
         }
         let models = match &policy {
@@ -1470,7 +1501,7 @@ fn build_request(
         role: format!("archon-stage:{}/{}", run.pipeline, plan.stage_id),
         // Every reserved spawn is bound to the run's node before it is sent.
         name: naming::stage_agent_name(naming::Placement::UnderRunNode, plan, retry),
-        objective: plan.prompt.clone(),
+        objective: objective(target, plan),
         instructions: target.instructions(plan, window, (workers, effort)),
         choice: plan.choice.clone(),
         workspace,
@@ -1490,6 +1521,20 @@ fn build_request(
         delegation_policy: workers.map(|narrowed| narrowed.policy.clone()),
         child_preamble: None,
     }
+}
+
+/// What the agent of `plan` is asked: its stage's prompt, or, for a lead that
+/// only delivers a kept review, that delivery and no review.
+fn objective(target: &Target<'_>, plan: &SpawnPlan) -> String {
+    let Some(delivery) = &target.told.delivery else {
+        return plan.prompt.clone();
+    };
+    assert!(plan.only_reviews, "only a review item's lead delivers");
+    assert!(
+        !delivery.objective.is_empty(),
+        "a delivery says what to post"
+    );
+    delivery.objective.clone()
 }
 
 /// The worker policy `plan`'s lead is sent: its workers within the model
@@ -1636,27 +1681,21 @@ pub(super) fn reserve_replacement(
         .as_ref()
         .map(|id| store.repo(&resolve::repo_ref(id)))
         .transpose()?;
+    let onto = onto_section(store, &item, plan.workspace)?;
     let sections = run_sections(ctx, store, &run, &item, repo.as_ref(), plan.workspace)?;
-    let (post, delivers) = super::review_post::section(store, &item)?;
+    let told = lead_told(store, &run, plan)?;
     let experiments = experiments::item_dir(&ctx.paths, &item.id);
     let target = Target {
         run: &run,
         item: &item,
         repo: repo.as_ref(),
         config: &ctx.config,
-        references: item.intent.is_some()
-            && ctx
-                .aether
-                .client()?
-                .welcome()
-                .features
-                .iter()
-                .any(|f| f == "references"),
+        references: sends_references(ctx, &item)?,
         catalog: &store.model_catalog(),
         governed: false,
+        onto: &onto,
         sections: &sections,
-        post: &post,
-        delivers,
+        told: &told,
         experiments: &experiments,
         replacing: Some(failed),
     };

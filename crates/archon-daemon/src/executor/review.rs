@@ -76,7 +76,14 @@ impl Found {
     /// The pass a record names for this review; `None` when it rests on no reader, or on
     /// more than a record names.
     fn submission(&self) -> Option<serde_json::Value> {
-        let agents = self.nameable();
+        let agents = if self.reads.is_empty() {
+            self.reviewers
+                .iter()
+                .map(|reviewer| reviewer.agent.as_str())
+                .collect()
+        } else {
+            self.nameable()
+        };
         let fits = !agents.is_empty() && agents.len() <= MAX_NAMED_REVIEWERS;
         fits.then(|| serde_json::json!({"verdict": "pass", "reviewers": agents}))
     }

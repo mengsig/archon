@@ -199,10 +199,10 @@ fn parse_kind(kind: Value) -> Result<EventKind, serde_json::Error> {
             next: serde_json::from_value(field("next"))?,
         },
         "agent.waiting" => agent_waiting(field("condition"))?,
-        "agent.message" => EventKind::AgentMessage {
-            assistant: field("role") == "assistant",
-            text: text_of(serde_json::from_value(field("content"))?),
-        },
+        "agent.message" => {
+            let (assistant, text) = agent_message(&kind)?;
+            EventKind::AgentMessage { assistant, text }
+        }
         "agent.completed" => EventKind::AgentCompleted,
         "agent.failed" => EventKind::AgentFailed {
             error: serde_json::from_value(field("error"))?,
@@ -395,6 +395,16 @@ fn image_digests(blocks: &[TextBlock]) -> Vec<String> {
         .filter_map(|b| b.id.clone())
         .filter(|id| !id.is_empty())
         .collect()
+}
+
+pub(crate) fn agent_message(kind: &Value) -> Result<(bool, String), serde_json::Error> {
+    assert_eq!(
+        kind.get("type").and_then(Value::as_str),
+        Some("agent.message")
+    );
+    let assistant = kind.get("role").and_then(Value::as_str) == Some("assistant");
+    let content = kind.get("content").cloned().unwrap_or(Value::Null);
+    Ok((assistant, text_of(serde_json::from_value(content)?)))
 }
 
 fn text_of(blocks: Vec<TextBlock>) -> String {

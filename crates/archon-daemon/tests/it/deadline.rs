@@ -8,6 +8,7 @@ use archon_aether::events::EventKind;
 use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::notify::NotificationKind;
+use archon_core::ports::TreePulse;
 use archon_core::queue::QueueState;
 use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_daemon::{dispatcher, executor, pump};
@@ -248,7 +249,7 @@ async fn a_deadline_wake_through_a_catalog_outage_wakes_once_the_catalog_answers
 
 /// The first stage's agent, running and steered alone onto `model`; its plan
 /// keeps `common::MODEL`.
-async fn steered_alone(h: &Harness, model: &str) -> StageRun {
+pub(crate) async fn steered_alone(h: &Harness, model: &str) -> StageRun {
     use archon_core::model::Effort;
     h.enqueue("runs beside its plan's model").await;
     h.dispatch().await;
@@ -446,10 +447,13 @@ async fn extended(h: &Harness) -> (StageRun, Timestamp, Timestamp) {
         .expect("enqueued");
     h.dispatch().await;
     let stage = h.running().await.remove(0);
-    let old = common::stored_deadline(h, &stage)
+    let item = common::stored_deadline(h, &stage)
         .await
         .expect("a deadline");
-    let later = old + chrono::Duration::hours(2);
+    let old = item - chrono::Duration::hours(2);
+    let later = item - chrono::Duration::hours(1);
+    assert!(archon_core::now() < old && old < later && later < item);
+    common::set_deadline(h, &stage, old).await;
     common::set_deadline(h, &stage, later).await;
     (stage, old, later)
 }
@@ -524,7 +528,7 @@ async fn a_child_created_with_the_stage_deadline_or_none_is_left_alone() {
 }
 
 /// Aether's `agent.created` for `agent`, delegated by `parent`.
-fn delegated_by(
+pub(crate) fn delegated_by(
     parent: &archon_core::aether_ids::AetherAgentId,
     agent: &archon_core::aether_ids::AetherAgentId,
 ) -> AetherEvent {
@@ -576,6 +580,56 @@ async fn a_nested_child_created_after_an_extension_gets_the_new_deadline() {
         [later],
         "the nested child is raised"
     );
+}
+
+#[tokio::test]
+async fn a_sweep_retries_a_refused_child_cap_and_extends_its_held_lead() {
+    let h = Harness::new().await;
+    let _aether = common::connect_aether_for_delegations(&h).await;
+    let (stage, _, later) = extended(&h).await;
+    let item = later + chrono::Duration::hours(1);
+    let lead = stage.aether_agent.as_ref().expect("a lead");
+    let child = h.backend.delegate(lead, common::REVIEW_MODEL);
+    h.backend.keep_live(&child);
+    h.backend
+        .limit_delegated(&child, item + chrono::Duration::minutes(5));
+    h.backend
+        .fail_next_update(ArchonError::Invalid("deadline update refused once".into()));
+    let refusal = pump::handle_fleet_event(&h.ctx, &child_created(&stage, &child))
+        .await
+        .expect_err("the refusal remains visible");
+    assert!(refusal.to_string().contains("refused once"), "{refusal}");
+    assert!(h.kv(&format!("link_child_{child}")).await.is_some());
+    assert!(h.kv(&format!("link_unchecked_{child}")).await.is_none());
+
+    let key = format!("spawn_request:{}", stage.id);
+    let raw = h.kv(&key).await.expect("a stored spawn");
+    let pending: serde_json::Value = serde_json::from_str(&raw).expect("spawn JSON");
+    assert_eq!(pending["deadline_cap_pending"], true);
+
+    let soon = archon_core::now() + chrono::Duration::minutes(5);
+    common::set_deadline(&h, &stage, soon).await;
+    h.backend.set_pulse(
+        lead,
+        TreePulse {
+            held: true,
+            ..Default::default()
+        },
+    );
+    sweep(&h).await;
+
+    assert_eq!(deadlines_sent(&h, &child), [item]);
+    let moved = common::stored_deadline(&h, &stage)
+        .await
+        .expect("a deadline");
+    assert!(
+        soon < moved && moved < item,
+        "{soon} -> {moved}, cap {item}"
+    );
+    assert_eq!(deadlines_sent(&h, lead), [moved]);
+    let raw = h.kv(&key).await.expect("a stored spawn");
+    let repaired: serde_json::Value = serde_json::from_str(&raw).expect("spawn JSON");
+    assert!(repaired["deadline_cap_pending"].is_null());
 }
 
 /// A refused wake's timed-out stage records the effort it ran at, and its

@@ -664,6 +664,71 @@ mod tests {
     }
 
     #[test]
+    fn a_settlement_mention_needs_every_open_id_in_the_record() {
+        let mut rounds = rounds();
+        let other = "agt_first:2";
+        rounds.blockers.insert(other.into());
+        let summary = format!("head: {HEAD}\nbase: {BASE}\nVERDICT: PASS. The blocker was fixed.");
+        for (ids, confirmed) in [
+            (json!([]), false),
+            (json!([ID]), false),
+            (json!([ID, other]), true),
+        ] {
+            let record = json!({"resolved_findings": ids});
+            let read = Verdict::read_result_settling(
+                &summary,
+                Some(&record),
+                (&rounds.blockers, &rounds),
+                &rounds.blockers,
+            );
+            assert_eq!(read.is_ok_and(|v| v.pass), confirmed, "{record}");
+        }
+    }
+
+    #[test]
+    fn a_scoped_zero_cannot_cancel_a_positive_blocker_count() {
+        let rounds = rounds();
+        let data = json!({"verdict": "pass", "head": HEAD, "base": BASE,
+            "resolved_findings": [ID], "findings": [existing()]});
+        let counts = "Remaining blockers: none in the first file and one in the second.";
+        for summary in [
+            format!("VERDICT: PASS. {counts}"),
+            format!("{counts}\nVERDICT: PASS"),
+            counts.to_owned(),
+            format!("{}\n{counts}", data),
+            format!("{counts}\n```json\n{data}\n```"),
+            json!({"structured": data, "summary": counts}).to_string(),
+        ] {
+            let read = Verdict::read_result_settling(
+                &summary,
+                Some(&data),
+                (&rounds.blockers, &rounds),
+                &rounds.blockers,
+            );
+            assert!(read.is_err(), "accepted {summary}");
+        }
+    }
+
+    #[test]
+    fn proposed_or_ambiguous_fixes_hold_even_with_confirmed_ids() {
+        let rounds = rounds();
+        let record = json!({"verdict": "pass", "head": HEAD, "base": BASE,
+            "resolved_findings": [ID], "findings": []});
+        for claim in ["The blocker will be fixed.", "Its disposition is unclear."] {
+            let wrapped = json!({"structured": record, "summary": claim}).to_string();
+            for summary in [claim, &wrapped] {
+                let read = Verdict::read_result_settling(
+                    summary,
+                    Some(&record),
+                    (&rounds.blockers, &rounds),
+                    &rounds.blockers,
+                );
+                assert!(read.is_err(), "accepted {summary}");
+            }
+        }
+    }
+
+    #[test]
     fn a_shared_prefix_cannot_anchor_an_unreviewed_full_base() {
         let unrelated = format!("{}{}", &BASE[..7], "f".repeat(33));
         let primary = json!({"verdict": "fail", "head": HEAD, "base": unrelated,

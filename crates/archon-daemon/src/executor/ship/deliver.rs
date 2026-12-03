@@ -717,12 +717,16 @@ async fn deliver_pr(
         Err(ArchonError::Invalid(why)) => return Ok(Err(why)),
         Err(error) => return Err(error),
     }
-    // Last, so a pass a finish dropped while the proofs ran ships nothing.
+    let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
+    let prepared = match remote::prepare(gh, repo).await? {
+        Ok(prepared) => prepared,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    // Last, the push prepared: a pass a finish dropped up to here ships nothing.
     if let Some(why) = pass_revoked(ctx, claimed).await? {
         return Ok(Err(why));
     }
-    let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
-    if let Err(refusal) = remote::push(gh, data_dir, repo, &run.branch, commit).await? {
+    if let Err(refusal) = remote::push(data_dir, repo, prepared, &run.branch, commit).await? {
         return Ok(Err(refusal));
     }
     let pr = match remote::pull_request_with_times(gh, repo, request).await? {

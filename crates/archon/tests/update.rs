@@ -598,7 +598,7 @@ fn a_caller_pinning_another_release_never_attaches_to_the_running_update() {
         false,
     );
     blocking_aether(&installed);
-    let pinned = |version: &str| {
+    let pinned = |version: &str, stderr: Stdio| {
         installed
             .command(
                 &installed.archon(),
@@ -606,14 +606,14 @@ fn a_caller_pinning_another_release_never_attaches_to_the_running_update() {
             )
             .env("AETHER_BACKGROUND_JOB", "proc_TEST")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(stderr)
             .spawn()
             .unwrap()
     };
-    let first = pinned(&format!("v{CURRENT}"));
+    let first = pinned(&format!("v{CURRENT}"), Stdio::piped());
     let calls = installed.path("data/aether-calls");
     wait_until(|| calls.is_file(), "the update never reached Aether");
-    let other = exit_within(pinned("v0.9.0"), Duration::from_secs(20));
+    let other = exit_within(pinned("v0.9.0", Stdio::piped()), Duration::from_secs(20));
     assert!(!other.status.success(), "{other:?}");
     let refused = text(&other.stderr);
     assert!(
@@ -625,7 +625,19 @@ fn a_caller_pinning_another_release_never_attaches_to_the_running_update() {
         archon_core::update_progress::active(&installed.path("data")).unwrap(),
         "the refused caller left the running update alone"
     );
-    let same = pinned(&format!("v{CURRENT}"));
+    let log_path = installed.path("attached.log");
+    let same = pinned(
+        &format!("v{CURRENT}"),
+        std::fs::File::create(&log_path).unwrap().into(),
+    );
+    wait_until(
+        || {
+            std::fs::read_to_string(&log_path)
+                .unwrap()
+                .contains("following its progress")
+        },
+        "the caller pinning the running release did not attach",
+    );
     std::fs::write(installed.path("data/release-aether"), "").unwrap();
     for update in [first, same] {
         let out = exit_within(update, Duration::from_secs(20));
@@ -1076,7 +1088,7 @@ fn serve_refusing(stream: UnixStream) -> Vec<String> {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     let (mut sent, mut line) = (Vec::new(), String::new());
-    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+    while read_request(&mut reader, &mut line) {
         let frame: ClientFrame = serde_json::from_str(&line).unwrap();
         line.clear();
         let answer = match frame.request {
@@ -1102,12 +1114,39 @@ fn serve_refusing(stream: UnixStream) -> Vec<String> {
             id: frame.id,
             result: answer,
         };
-        // A client that hung up after its request is gone, not a failure.
-        if writeln!(writer, "{}", serde_json::to_string(&frame).unwrap()).is_err() {
-            break;
+        match writeln!(writer, "{}", serde_json::to_string(&frame).unwrap()) {
+            Ok(()) => {}
+            Err(error) if hung_up(&error) => break,
+            Err(error) => panic!("answering the updater: {error}"),
         }
     }
     sent
+}
+
+/// Whether another request arrived in `line`; `false` once the client hung
+/// up, or sent nothing for the stream's read timeout.
+fn read_request(reader: &mut BufReader<UnixStream>, line: &mut String) -> bool {
+    match reader.read_line(line) {
+        Ok(read) => read > 0,
+        Err(error) if hung_up(&error) => false,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            false
+        }
+        Err(error) => panic!("reading the updater's request: {error}"),
+    }
+}
+
+/// A client that hung up after its request is gone, not a failure.
+fn hung_up(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 #[test]

@@ -213,12 +213,16 @@ async fn parent_item(
     Ok(orchestrator.then_some(None))
 }
 
-/// The first verdict a replayed `agent.created` finds: refused for a child
-/// cancelled, allowed for a stage agent (checked when Archon spawned it) or a
-/// child whose check ended. `None` for one still `unchecked`: its check failed
-/// with Aether unreachable and is retried.
+/// The first verdict a replayed `agent.created` finds.
 async fn verdict(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
-    let store = ctx.store.lock().await;
+    admission(&*ctx.store.lock().await, agent)
+}
+
+/// The policy's recorded verdict on `agent`: refused for a child cancelled,
+/// allowed for a stage agent (checked when Archon spawned it) or a child whose
+/// check ended. `None` for one never checked or still `unchecked`: its check
+/// failed with Aether unreachable and is retried with its event.
+pub(crate) fn admission(store: &Store, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
     if store.kv_get(&cancelled_key(agent))?.is_some() {
         return Ok(Some(false));
     }

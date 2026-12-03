@@ -307,8 +307,21 @@ async fn brief_pending(
 ) -> Result<(), ArchonError> {
     let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
     assert_ne!(lead, child, "a child is not its lead");
-    deliver(ctx, child, stage).await?;
     let key = format!("{}{child}", pending_prefix(&stage.run, lead));
+    // An entry an earlier build queued before the policy's check proves nothing.
+    let admitted = crate::pump::admission(&*ctx.store.lock().await, child)?;
+    match admitted {
+        Some(true) => {}
+        Some(false) => {
+            tracing::info!(%child, "a refused child's pending request dropped unsent");
+            return ctx.store.lock().await.kv_delete(&key);
+        }
+        None => {
+            tracing::info!(%child, "child not admitted yet; its request waits for its check");
+            return Ok(());
+        }
+    }
+    deliver(ctx, child, stage).await?;
     ctx.store.lock().await.kv_delete(&key)
 }
 

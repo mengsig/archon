@@ -110,6 +110,50 @@ async fn an_amended_request_after_a_lost_reply_goes_out_under_its_own_key() {
     assert!(stage_warnings(&h, &item).await.is_empty());
 }
 
+#[tokio::test]
+async fn a_pending_child_is_briefed_only_once_admitted() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = h.enqueue("pending before admission").await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let run = h.run(&item.id).await.id;
+    let delegate = || h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    let (refused, unchecked) = (delegate(), delegate());
+    hold_children(
+        &aether,
+        Held::from([held(&refused, "worker"), held(&unchecked, "worker")]),
+    );
+    // Rows an earlier build queued before the policy's check, which for one
+    // child refused it and for the other had not ended.
+    let pending = |child: &AetherAgentId| format!("child_brief_pending/{run}/{lead}/{child}");
+    {
+        let mut store = h.ctx.store.lock().await;
+        for (key, value) in [
+            (pending(&refused), "1".to_owned()),
+            (pending(&unchecked), "1".to_owned()),
+            (format!("link_cancelled_{refused}"), "1".to_owned()),
+            (
+                format!("link_child_{unchecked}"),
+                json!(item.id).to_string(),
+            ),
+            (format!("link_unchecked_{unchecked}"), "1".to_owned()),
+        ] {
+            store.kv_set(&key, &value).unwrap();
+        }
+    }
+    h.dispatch().await;
+    assert!(notes_to(&h, &refused).is_empty(), "refused: sent nothing");
+    assert!(notes_to(&h, &unchecked).is_empty(), "not admitted yet");
+    assert_eq!(h.kv(&pending(&refused)).await, None, "dropped");
+    assert!(h.kv(&pending(&unchecked)).await.is_some(), "kept");
+    // Its replayed event checks it, admits it and briefs it.
+    handle(&h, &created(&lead, &unchecked, 35)).await;
+    let [note] = notes_to(&h, &unchecked).try_into().expect("briefed");
+    assert!(note.contains(&format!("{BRIEF_BEGIN}\n{}\n", item.brief)));
+    assert_eq!(h.kv(&pending(&unchecked)).await, None, "settled");
+}
+
 /// A model `[models] deny` refuses.
 const DENIED: &str = "claude-code/claude-haiku-4-5";
 

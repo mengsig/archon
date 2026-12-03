@@ -1660,10 +1660,10 @@ impl EnqueueNotice {
     pub const fn text(self) -> &'static str {
         match self {
             Self::DirectRisk => {
-                "This direct item describes risky work. Consider re-queueing it on the adaptive pipeline."
+                "This direct item has an explicit risk assessment. Consider the adaptive pipeline if resolving and verifying fixes calls for a lead who can coordinate them."
             }
             Self::BundledFixes => {
-                "This brief appears to bundle independent fixes. Consider one item per fix."
+                "Consider separating the work only if each part can be delivered and verified independently."
             }
         }
     }

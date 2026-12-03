@@ -130,15 +130,10 @@ pub(in crate::executor) struct WorkOrderFile {
 }
 
 impl WorkOrderFile {
-    pub(super) fn new(item: &QueueItem) -> Self {
+    pub(super) fn new(item: &QueueItem, text: &str) -> Self {
         Self {
-            name: attachment_name(
-                item.id.as_str(),
-                item.scope.version(),
-                "work-order",
-                &item.brief,
-            ),
-            text: item.brief.clone(),
+            name: attachment_name(item.id.as_str(), item.scope.version(), "work-order", text),
+            text: text.to_owned(),
         }
     }
 

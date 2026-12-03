@@ -163,6 +163,7 @@ fn spawn_of(model: &str, effort: Effort) -> SpawnPlan {
         carried_slots: Default::default(),
         choice: ModelChoice::pinned(model.parse().unwrap(), effort),
         prompt: "do it".into(),
+        brief_spans: Vec::new(),
         instructions: "contract".into(),
         timeout_minutes: 30,
         allow_delegation: false,

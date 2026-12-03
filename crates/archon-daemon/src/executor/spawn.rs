@@ -1272,7 +1272,12 @@ fn reserve_one(
     let effort = EffortContract::of(target.config.models.effort_sizing());
     let issued = (&id, workers.as_ref(), effort);
     let mut request = build_request(target, plan, issued, budget, window, nth);
-    let work_order = super::child_brief::prepare_work_order(target.item, &mut request);
+    let work_order = match &target.told.delivery {
+        Some(_) => None,
+        None => {
+            super::child_brief::prepare_work_order(target.item, &mut request, &plan.brief_spans)
+        }
+    };
     let observes = super::acceptance::observes_requirements(store, target.run, &plan.stage_id)?;
     let intent = (target.references, plan.reports_requirements || observes);
     super::acceptance::attach(store, target.item, &mut request, intent)?;

@@ -584,11 +584,9 @@ async fn new_team_worktrees_receive_their_attachments_at_the_framed_cutoff() {
     let Request::Enqueue(mut request) = team_request("team parser change") else {
         panic!("team enqueue")
     };
-    let boundary = "Retain the existing flag.\n";
-    let brief = format!(
-        "{boundary}{}",
-        "x".repeat(CHILD_PREAMBLE_LIMIT - 1 - boundary.len())
-    );
+    let boundary = "Do not push.";
+    let padding = " ".repeat(CHILD_PREAMBLE_LIMIT - 1 - boundary.len());
+    let brief = format!("{boundary}{padding}");
     request.brief.clone_from(&brief);
     assert!(matches!(
         h.cli(Request::Enqueue(request)).await.unwrap(),
@@ -603,7 +601,9 @@ async fn new_team_worktrees_receive_their_attachments_at_the_framed_cutoff() {
     let roles = requests.split_off(1);
     assert_eq!(roles.len(), 2);
     for role in roles {
-        assert!(!role.objective.contains(boundary));
+        assert!(role.objective.contains("Do not push. Finish"));
+        assert!(!role.objective.contains(&padding));
+        assert_eq!(role.objective.matches("Read the work order in ").count(), 1);
         let assigned = linked_attachment(&role.objective, "Read the work order in ");
         let scope = attachment_path(&role.objective);
         for path in [assigned, scope] {

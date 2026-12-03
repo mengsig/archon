@@ -3,6 +3,7 @@
 
 mod scope;
 
+use std::ops::Range;
 use std::path::Path;
 
 use archon_aether::wire::Command;
@@ -95,22 +96,33 @@ pub(super) fn for_spawn(
 pub(super) fn prepare_work_order(
     item: &QueueItem,
     request: &mut SpawnRequest,
+    spans: &[Range<usize>],
 ) -> Option<WorkOrderFile> {
+    let first = spans.first()?;
+    let brief = request
+        .objective
+        .get(first.clone())
+        .expect("a rendered brief span");
     let scope = ScopeNote {
         item: item.id.as_str(),
         version: item.scope.version(),
         provenance: item.scope.source.label(),
-        text: &item.brief,
+        text: brief,
     };
-    let brief = item.brief.trim_end();
-    if brief.is_empty() || !scope.attachment_needed() || !request.objective.contains(brief) {
+    if !scope.attachment_needed() || brief.trim().is_empty() {
         return None;
     }
     assert!(request.workspace.is_absolute());
-    let file = WorkOrderFile::new(item);
+    assert!(
+        spans
+            .iter()
+            .all(|span| request.objective.get(span.clone()) == Some(brief))
+    );
+    let file = WorkOrderFile::new(item, brief);
     let pointer = file.prompt(&request.workspace);
-    request.objective = request.objective.replace(brief, &pointer);
-    assert!(request.objective.contains(&pointer));
+    for span in spans.iter().rev() {
+        request.objective.replace_range(span.clone(), &pointer);
+    }
     Some(file)
 }
 

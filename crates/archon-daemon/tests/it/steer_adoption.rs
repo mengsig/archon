@@ -6,6 +6,7 @@ use crate::reviewer_plan::{BALANCED, FAST, draft, enqueue, harness};
 
 use archon_core::config::Config;
 use archon_core::error::ArchonError;
+use archon_core::id::QueueItemId;
 use archon_core::model::Effort;
 use archon_core::protocol::{
     Adoption, ClientFeatures, ItemPatch, PlanAdoption, Reply, Request, client_feature,
@@ -427,6 +428,37 @@ async fn an_update_does_not_claim_a_plan_change_made_while_it_waited() {
     assert!(adoption.is_empty(), "not the update's change: {adoption:?}");
 }
 
+/// As a reroute would: once the steer's note is held at `gate`, store
+/// `implement` of item `id` on another choice, then let the note through.
+async fn reroute_while_held(h: &Harness, id: &QueueItemId, gate: &tokio::sync::Semaphore) {
+    let held = async {
+        while h.backend.messages_held() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(10), held).await;
+    waited.expect("the steer's note is held");
+    let mut stored = h.item(id).await;
+    assert!(
+        matches!(stored.state, QueueState::Running { .. }),
+        "{:?}",
+        stored.state
+    );
+    let rerouted = vec![common::choice(BALANCED, Effort::High)];
+    let plan = &mut stored.model_plan.legacy_mut().0;
+    assert!(
+        plan.insert("implement".into(), rerouted).is_some(),
+        "implement is planned"
+    );
+    h.ctx
+        .store
+        .lock()
+        .await
+        .update_item(&stored)
+        .expect("stored");
+    gate.add_permits(1);
+}
+
 #[tokio::test]
 async fn a_live_retune_a_later_writer_replaced_is_not_claimed_now() {
     let mut config = Config::default();
@@ -451,30 +483,7 @@ async fn a_live_retune_a_later_writer_replaced_is_not_claimed_now() {
         item: item.id.clone(),
         patch,
     };
-    // As a reroute would, once the retune is delivered and before the update.
-    let reroute = async {
-        let held = async {
-            while h.backend.messages_held() == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        };
-        let waited = tokio::time::timeout(std::time::Duration::from_secs(10), held).await;
-        waited.expect("the steer's note is held");
-        let mut stored = h.item(&item.id).await;
-        let rerouted = vec![common::choice(BALANCED, Effort::High)];
-        stored
-            .model_plan
-            .legacy_mut()
-            .0
-            .insert("implement".into(), rerouted);
-        h.ctx
-            .store
-            .lock()
-            .await
-            .update_item(&stored)
-            .expect("stored");
-        gate.add_permits(1);
-    };
+    let reroute = reroute_while_held(&h, &item.id, &gate);
     let (reply, ()) = tokio::join!(h.cli(request), reroute);
     let (updated, adoption) = steered(reply.expect("updated"));
     assert_eq!(

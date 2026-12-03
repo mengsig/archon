@@ -105,6 +105,47 @@
   pointing at `adaptive` and the example; an item queued on it before the
   upgrade fails at start with that reason and blocks nothing else.
 
+### Fixed
+
+- Update handover fixes from the review of
+  [#541](https://github.com/mengsig/archon/pull/541):
+  - An archond that accepts the updater's connection but misses its 5-second
+    handshake is up, not stopped. The update stops at that step, resumably,
+    with nothing planned. Before, it was recorded as down: the updater skipped
+    its restart and could report done while the old archond kept serving.
+  - A second `archon update --yes` follows a running update only once that
+    updater records its job, only for the same installation, and with
+    `--version` only when the job installs that release. Otherwise it stops
+    and names the running release. It succeeds only when the job it followed
+    ends done on the release it asked for. Before, concurrent `--version A`
+    and `--version B` callers could both exit 0 after only A was installed.
+  - Before a step stops or starts a daemon, the updater checks again, under
+    the install lock, that the installed archon is the release the update
+    installed and the installed Aether the build it checked. When another
+    install replaced archon in between, for example `archon update
+    --no-restart`, the step stops and starts nothing and names the command
+    that reinstalls the release. An Aether that changed before the handover
+    was planned is taken when it still serves the release.
+  - A pinned downgrade keeps a copy of the updater under
+    `update-worker/<version>/` in the data directory before it installs the
+    older release, which may not read the update record. A failure then says
+    to resume with that copy (`<copy> update --yes`), and `archon status`
+    names it too. The copy only finishes the update it was kept for, never
+    another release, and is removed when that update is done. Before, a
+    retry with the older `archon` could select the latest release.
+  - `archon daemon upgrade --archon` runs `archon update --no-restart` for an
+    installer's binary, so with `[update] auto_update` it no longer starts a
+    handover of its own beside archond's restart.
+  - A failed `aether update` is kept in the update record and no longer stops
+    the handover when the installed Aether serves the release: its minimum
+    version and its protocol range. The release's supported Aether protocol
+    range, not only its minimum version, is checked before either daemon
+    stops.
+  - A configured remote `trusted_origins` with capitals (say
+    `https://Box.ts.net`) no longer leaves every retry stopped at
+    'Reapplying the remote configuration': the configuration is normalized
+    before it is compared with what archond serves.
+
 ## 1.7.0
 
 Released 2026-12-02.

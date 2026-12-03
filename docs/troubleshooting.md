@@ -142,7 +142,21 @@ terminal while you wait.
   observed components. Run `archon update --yes` to resume after addressing
   the reported error. Before archond is stopped, `archon update --yes
   --version <release>` switches to another release instead; `update.log` in
-  the data directory holds the updater's full output.
+  the data directory holds the updater's full output. After a pinned
+  downgrade the message names a kept copy of the updater instead
+  (`<data>/update-worker/<version>/archon update --yes`): resume with it,
+  since the older `archon` may not read the update's record.
+- **"accepted the connection … but did not complete its handshake"** archond
+  is up but did not answer within 5 seconds, so the update stopped before
+  planning anything. Check `archon status` and the daemon log, then run
+  `archon update --yes`.
+- **"is now archon …, not the … this update installed"** Another install
+  replaced `archon` while the update waited to resume, so the step stopped
+  and started nothing. Reinstall the named release with the command in the
+  message, then run `archon update --yes`.
+- **"another update, to …, is running"** `archon update --version` found an
+  update to another release running. Follow it with `archon status`, then
+  run your update again.
 - **"archond kept refusing to replace the orchestrator"** archond's Aether
   link stayed down for two minutes after the handover. Check `archon status`
   for the link, then run `archon update --yes`.

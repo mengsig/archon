@@ -850,7 +850,8 @@ posts a blocker and releases dispatch, unless you specified `requeue`.
 Use `archon daemon restart --cancel` or `archon daemon restart --now` to
 steer a pending restart. `keep-aether` restarts archond alone. A binary in cargo's bin directory is rebuilt with
 `cargo install --locked --git … --tag v<version>` (or `--branch main`); an
-installer's binary runs its own `<program> update`. `archon status` shows
+installer's binary runs its own `<program> update` (`archon update
+--no-restart`, since archond restarts the daemons itself). `archon status` shows
 the upgrade's progress, and running against installed versions when they
 differ; `archon status --check-updates` also asks for the latest releases.
 

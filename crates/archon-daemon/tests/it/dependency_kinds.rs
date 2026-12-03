@@ -1005,12 +1005,19 @@ async fn mixed_parents_stack_on_the_delivered_one_and_wait_for_the_other() {
     assert_eq!(start, on);
 }
 
-/// One more commit in the worktree `tree`, on the branch it has checked out.
-fn later_commit(tree: &std::path::Path) -> String {
-    std::fs::write(tree.join("later.txt"), "a later change\n").unwrap();
-    git(tree, &["add", "later.txt"]);
-    git(tree, &["commit", "--quiet", "-m", "A later change"]);
-    git(tree, &["rev-parse", "HEAD"])
+/// One more commit on `branch` of `repo`, whose worktree is gone since it was delivered.
+fn later_commit(repo: &std::path::Path, branch: &str) -> String {
+    let tip = git(repo, &["rev-parse", branch]);
+    let tree = format!("{tip}^{{tree}}");
+    let moved = git(
+        repo,
+        &["commit-tree", &tree, "-p", &tip, "-m", "A later change"],
+    );
+    git(
+        repo,
+        &["update-ref", &format!("refs/heads/{branch}"), &moved],
+    );
+    moved
 }
 
 /// Reconciliation leaves a delivered child alone while a stack row of its
@@ -1032,7 +1039,7 @@ async fn reconciliation_refuses_a_stack_row_that_names_no_delivery() {
     // Pull request #1 merged; the parent's branch then moved on under a later one.
     gh.merge_unseen(1, &parent_run.branch, &rows[0].parent_sha);
     gh.open(&parent_run.branch, "main");
-    let moved = later_commit(&parent_run.workspace);
+    let moved = later_commit(&h.repo, &parent_run.branch);
     assert_ne!(moved, rows[0].parent_sha, "the parent's branch moved");
     let asked = gh.calls().len();
     archon_daemon::executor::coordination::reconcile(&h.ctx)

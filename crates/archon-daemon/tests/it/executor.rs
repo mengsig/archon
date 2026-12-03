@@ -1794,7 +1794,8 @@ fn add_a_stage_the_plan_misses(h: &Harness) {
 }
 
 /// A pipeline edited after enqueue so the item's plan misses a stage
-/// is refused by the driver, after the worktree was added.
+/// is refused by the driver, after the worktree was added: the start takes
+/// back the worktree and the branch it made with it, so a retry forks anew.
 #[tokio::test]
 async fn a_start_refused_after_its_worktree_was_added_removes_it() {
     let h = Harness::new().await;
@@ -1808,9 +1809,13 @@ async fn a_start_refused_after_its_worktree_was_added_removes_it() {
         );
     };
     assert!(error.contains("docs"), "{error}");
-    assert_worktree_removed(&h, &worktree_of(&h, &item));
+    let tree = worktree_of(&h, &item);
+    assert_worktree_removed(&h, &tree);
+    // Only adding a worktree makes the directory the repository's go in.
+    let added_in = tree.parent().expect("under the repository's directory");
+    assert!(added_in.is_dir(), "the start never added a worktree");
     let branches = git(&h.repo, &["branch", "--list", "archon/*"]);
-    assert!(!branches.is_empty(), "the start never added a worktree");
+    assert!(branches.is_empty(), "its own branch is left: {branches}");
     let notes = h.notices(NotificationKind::Blocker).await;
     assert_eq!(notes.len(), 1, "{notes:?}");
 }
@@ -1850,27 +1855,33 @@ async fn an_item_cancelled_while_starting_leaves_no_worktree() {
     assert_worktree_removed(&h, &worktree_of(&h, &item));
 }
 
-/// A start that reused an earlier run's worktree leaves it in place
-/// when it gives up.
+/// A start that reused an earlier run's worktree leaves it in place, with
+/// the branch that run started on, when it gives up.
 #[tokio::test]
 async fn an_abandoned_start_keeps_a_worktree_it_reused() {
     let h = Harness::new().await;
     let item = h.enqueue("reused tree").await;
     let tree = worktree_of(&h, &item);
-    let manager = archon_daemon::worktree::WorktreeManager::new(
-        h.ctx.paths.worktrees.clone(),
-        h.ctx.config.worktrees.branch_prefix.clone(),
-    );
-    let earlier = manager
-        .create(
-            &h.repo,
-            REPO_NAME,
-            &item.id,
-            &manager.branch_name(&item.id, &item.title, 0),
-            Some("main"),
-        )
-        .expect("an earlier run's worktree");
-    assert!(earlier.added && earlier.path == tree);
+    h.dispatch().await;
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "the earlier run failed".into(),
+        infra: false,
+    })
+    .await;
+    let earlier = h.run(&item.id).await;
+    assert_eq!(earlier.workspace, tree, "an earlier run's worktree");
+    std::fs::write(tree.join("draft.txt"), "left by the earlier run\n").expect("draft");
+    let tip = git(&h.repo, &["rev-parse", &earlier.branch]);
+    h.cli(Request::RetryItem {
+        item: item.id.clone(),
+        model_plan: None,
+        model_reasons: None,
+        fresh: false,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    })
+    .await
+    .expect("retry");
     add_a_stage_the_plan_misses(&h);
     h.dispatch().await;
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
@@ -1880,7 +1891,15 @@ async fn an_abandoned_start_keeps_a_worktree_it_reused() {
         error.contains("docs"),
         "refused after the worktree: {error}"
     );
-    assert!(tree.join("README.md").exists(), "the reused worktree stays");
+    let draft = std::fs::read_to_string(tree.join("draft.txt")).expect("the reused worktree stays");
+    assert_eq!(draft, "left by the earlier run\n");
+    let kept = git(&h.repo, &["rev-parse", &earlier.branch]);
+    assert_eq!(
+        kept, tip,
+        "and so does the branch the earlier run started on"
+    );
+    let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
+    assert_eq!(runs.len(), 1, "the refused start ran nothing: {runs:?}");
 }
 
 #[tokio::test]

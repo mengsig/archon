@@ -9,16 +9,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::autonomy::ReviewLevel;
 use archon_core::protocol::Reply;
-use archon_core::queue::QueueState;
-use archon_core::run::StageRun;
+use archon_core::queue::{QueueItem, QueueState};
+use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::review::MAX_NAMED_REVIEWERS;
+use archon_queue::store::keys::STAGE_SPAWN_PREFIX;
 use serde_json::{Value, json};
 
 use super::records::{precheck, refusal};
 use super::settle;
-use crate::capped_retry::{lead_agent, reviewed_item, strict_item};
+use crate::capped_retry::{lead_agent, retried, reviewed_item, strict_item};
 use crate::common::delivery::{change, pass_by, record as unshipped};
 use crate::common::{Harness, REVIEW_MODEL, completed, git};
+use crate::deadline::stop_at_deadline;
 use crate::early_end::{
     cold_after_a_fail_the_next_commit_s_reader_answered, cold_after_a_fix_one_reviewer_read,
     cold_after_an_amend_and_a_fail_one_delta_answered, cold_after_an_amend_and_a_fix_many_read,
@@ -111,7 +113,8 @@ async fn an_untallied_fix_review_keeps_its_previously_reviewed_base() {
     retire_model_of(&h, &first).await;
     h.settle_running(|_| completed("The change is ready."))
         .await;
-    h.backend.complete_delegated(
+    finish_untallied_review(
+        &h,
         &late,
         json!({
             "verdict": "fail", "head": fixed["commit"], "base": original["commit"],
@@ -138,6 +141,214 @@ async fn an_untallied_fix_review_keeps_its_previously_reviewed_base() {
     let told = refusal(precheck(&h, &cold, fixed).await);
     let (_, names) = offered(&told);
     assert_eq!(names, [whole.agent.unwrap().to_string(), late.to_string()]);
+}
+
+async fn wake(h: &Harness, first: &StageRun) -> StageRun {
+    stop_at_deadline(h, first, true).await;
+    let woken = h.running().await.remove(0);
+    assert_ne!(woken.id, first.id);
+    assert_eq!(lead_agent(&woken), lead_agent(first));
+    woken
+}
+
+async fn retry_failed_lead(h: &Harness, item: &QueueItem, earlier: &StageRun) -> StageRun {
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "the lead could not finish".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    let cold = retried(h, item, false).await;
+    assert_ne!(lead_agent(&cold), lead_agent(earlier));
+    cold
+}
+
+fn finish_untallied_review(h: &Harness, agent: &AetherAgentId, verdict: Value) {
+    h.backend.complete_delegated_with(
+        agent,
+        StageOutcome::Completed {
+            summary: String::new(),
+            structured: Some(verdict),
+        },
+    );
+}
+
+fn missing_completion_label() -> Value {
+    json!({
+        "title": "Missing completion label",
+        "path": "change.txt",
+        "blocking": true,
+        "failure_scenario": "Reading the first entry shows a change instead of complete.",
+        "citation": "Each entry must show its completion label.",
+        "evidence": {"path": "change.txt", "line": 1, "quote": "a change"}
+    })
+}
+
+fn pre_existing_completion_label(original: &Value, delivered: &Value) -> Value {
+    let mut finding = missing_completion_label();
+    finding["classification"] = json!("pre-existing");
+    finding["paired_heads"] = json!({
+        "path": "change.txt",
+        "first": {"head": original["commit"], "line": 1, "quote": "a change"},
+        "delivered": {"head": delivered["commit"], "line": 1, "quote": "a change"}
+    });
+    finding
+}
+
+async fn forget_resume_spawn(h: &Harness, woken: &StageRun) {
+    let key = format!("{STAGE_SPAWN_PREFIX}{}", woken.id);
+    let mut store = h.ctx.store.lock().await;
+    assert!(store.kv_get(&key).unwrap().is_some());
+    store.kv_delete(&key).unwrap();
+}
+
+#[tokio::test]
+async fn an_untallied_review_keeps_the_issuing_rule_when_the_resume_spawn_is_missing() {
+    let h = Harness::new().await;
+    let item = reviewed_item(&h, ReviewLevel::Standard).await;
+    let first = h.running().await.remove(0);
+    let rule = archon_pipeline::child_brief::INSPECTION_RULE;
+    assert!(h.backend.requests()[0].instructions.contains(rule));
+    let workspace = h.run(&item.id).await.workspace;
+    let base = git(&workspace, &["rev-parse", "HEAD"]);
+    let built = change(&workspace);
+    let woken = wake(&h, &first).await;
+    assert_eq!(read_tally(&h, &woken).await["earlier"], json!([]));
+    let reviewer = h.backend.delegate(&lead_agent(&woken), REVIEW_MODEL);
+    let cold = retry_failed_lead(&h, &item, &woken).await;
+    forget_resume_spawn(&h, &woken).await;
+
+    h.backend.complete_delegated(
+        &reviewer,
+        json!({"verdict": "fail", "head": built["commit"], "base": base,
+            "findings": [missing_completion_label()]}),
+    );
+    let told = refusal(precheck(&h, &cold, built).await);
+    assert!(
+        told.contains(&format!("Open blocking finding IDs: {reviewer}:1.")),
+        "{told}"
+    );
+}
+
+#[tokio::test]
+async fn an_untallied_review_keeps_delta_scope_when_the_resume_spawn_is_missing() {
+    let h = Harness::new().await;
+    let item = reviewed_item(&h, ReviewLevel::Standard).await;
+    let first = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let base = git(&workspace, &["rev-parse", "HEAD"]);
+    let original = change(&workspace);
+    let whole = reporter(
+        &h,
+        &first,
+        json!({"verdict": "pass", "head": original["commit"], "base": base, "findings": []}),
+    );
+    handle(&h, &whole).await;
+    let woken = wake(&h, &first).await;
+    let whole = whole.agent.unwrap();
+    assert_eq!(read_tally(&h, &woken).await["earlier"], json!([whole]));
+    let late = h.backend.delegate(&lead_agent(&woken), REVIEW_MODEL);
+    let delivered = change(&workspace);
+    let cold = retry_failed_lead(&h, &item, &woken).await;
+    forget_resume_spawn(&h, &woken).await;
+
+    let mut finding = pre_existing_completion_label(&original, &delivered);
+    finding["probe"] =
+        json!({"command": "head -n 1 change.txt", "expected": "complete", "observed": "a change"});
+    finish_untallied_review(
+        &h,
+        &late,
+        json!({"verdict": "fail", "head": delivered["commit"], "base": original["commit"],
+            "findings": [finding]}),
+    );
+    let told = refusal(precheck(&h, &cold, delivered).await);
+    let (_, names) = offered(&told);
+    assert_eq!(names, [whole.to_string(), late.to_string()]);
+}
+
+#[tokio::test]
+async fn an_untallied_delta_cannot_explicitly_confirm_another_reviewers_blocker() {
+    untallied_delta_cannot_confirm_a_blocker(true).await;
+}
+
+#[tokio::test]
+async fn an_untallied_delta_cannot_be_inferred_to_confirm_another_reviewers_blocker() {
+    untallied_delta_cannot_confirm_a_blocker(false).await;
+}
+
+async fn untallied_delta_cannot_confirm_a_blocker(explicit: bool) {
+    let h = Harness::new().await;
+    let item = reviewed_item(&h, ReviewLevel::Standard).await;
+    let first = h.running().await.remove(0);
+    let lead = lead_agent(&first);
+    let workspace = h.run(&item.id).await.workspace;
+    let base = git(&workspace, &["rev-parse", "HEAD"]);
+    let original = change(&workspace);
+    let failed = reporter(
+        &h,
+        &first,
+        json!({"verdict": "fail", "head": original["commit"], "base": base,
+                "findings": [missing_completion_label()]}),
+    );
+    handle(&h, &failed).await;
+    let failed = failed.agent.unwrap();
+    let finding = format!("{failed}:1");
+    let tally = read_tally(&h, &first).await;
+    assert_eq!(tally["fails"][0]["agent"], json!(failed));
+    std::fs::write(workspace.join("change.txt"), "complete\n").unwrap();
+    git(&workspace, &["add", "change.txt"]);
+    let mut commit = vec!["commit", "-qm", "Complete the first entry"];
+    let trailer = format!("Review-Fix: {finding}");
+    if !explicit {
+        commit.extend(["-m", &trailer]);
+    }
+    git(&workspace, &commit);
+    let fixed = unshipped(&workspace);
+    let late = h.backend.delegate(&lead, REVIEW_MODEL);
+    let cold = retry_failed_lead(&h, &item, &first).await;
+    let mut pass = json!({"verdict": "pass", "head": fixed["commit"],
+            "base": original["commit"], "findings": []});
+    if explicit {
+        pass["resolved_findings"] = json!([finding]);
+    }
+    finish_untallied_review(&h, &late, pass);
+
+    let told = refusal(precheck(&h, &cold, fixed).await);
+    assert!(told.contains(&finding), "explicit={explicit}: {told}");
+    assert!(!told.contains("Set `structured.review` to `"), "{told}");
+}
+
+#[tokio::test]
+async fn an_untallied_review_cannot_inherit_a_younger_reviewers_base_after_a_wake() {
+    let h = Harness::new().await;
+    let item = reviewed_item(&h, ReviewLevel::Standard).await;
+    let first = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let base = git(&workspace, &["rev-parse", "HEAD"]);
+    let original = change(&workspace);
+    let older = h.backend.delegate(&lead_agent(&first), REVIEW_MODEL);
+    let younger = reporter(
+        &h,
+        &first,
+        json!({"verdict": "pass", "head": original["commit"], "base": base, "findings": []}),
+    );
+    handle(&h, &younger).await;
+    let delivered = change(&workspace);
+    finish_untallied_review(
+        &h,
+        &older,
+        json!({"verdict": "fail", "head": delivered["commit"], "base": original["commit"],
+            "findings": [pre_existing_completion_label(&original, &delivered)]}),
+    );
+    let woken = wake(&h, &first).await;
+    let tally = read_tally(&h, &woken).await;
+    assert_eq!(tally["earlier"], json!([older, younger.agent.unwrap()]));
+    let cold = retry_failed_lead(&h, &item, &woken).await;
+    let told = refusal(precheck(&h, &cold, delivered).await);
+    assert!(
+        told.contains(&format!("Open blocking finding IDs: {older}:1.")),
+        "{told}"
+    );
 }
 
 /// What Archon logs each time the carried reads it judged make a review.

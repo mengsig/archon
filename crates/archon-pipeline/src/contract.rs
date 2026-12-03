@@ -2816,7 +2816,7 @@ mod tests {
         assert_eq!(reviewing.matches("## Verdict").count(), 1);
         let building = work_contract(owing(1, false));
         assert!(building.contains("with a blocking finding open, call `fail_task` and say which."));
-        assert!(building.contains("Commit fixes with a `Review-Fix: <id>` trailer per blocker"));
+        assert!(building.contains("Commit a `Review-Fix: <id>` trailer per blocker."));
         assert!(building.contains("a failed one whose findings you fixed included:"));
         assert!(building.contains("follow-ups in your summary and `pr.body`.\n"));
         assert!(!building.contains("## Verdict"));

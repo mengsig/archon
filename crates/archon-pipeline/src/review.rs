@@ -86,7 +86,7 @@ pub struct Verdict {
     pub blocking_findings: Vec<String>,
     pub listed_findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
-    /// IDs explicitly held open. None when an older tally omitted this disposition.
+    /// IDs explicitly held open. None when no authoritative dispositions are available.
     pub open_findings: Option<Vec<String>>,
 }
 

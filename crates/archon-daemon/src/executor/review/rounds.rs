@@ -1419,7 +1419,7 @@ pub(super) struct Tally {
     uncounted: BTreeMap<String, UncountedRead>,
     /// For an attempt that resumed its lead, the children the lead held then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    earlier: Option<Vec<String>>,
+    pub(super) earlier: Option<Vec<String>>,
     /// Each fail read that names nothing blocking, as (agent, head): it adds
     /// no round, but stands for coverage once Aether no longer lists its agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -197,6 +197,7 @@ pub(super) struct RecordedIds {
     pub(super) prior_delta: Option<DeltaHistory>,
     pub verdicts: BTreeMap<String, Verdict>,
     created: BTreeMap<String, usize>,
+    earlier: Option<Vec<String>>,
 }
 
 /// A recorded review: its reviewer, the head it read, and how many children its
@@ -274,14 +275,44 @@ fn probes_of<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeMap<St
 }
 
 impl RecordedIds {
-    /// An untallied review keeps its proof and scope rules without gaining authority over IDs.
-    pub(super) fn untallied(&self, agent: &str) -> Self {
-        Self {
+    /// Whether this resume's recorded child boundary puts `agent` in its own attempt.
+    pub(super) fn started_before(&self, agent: &str) -> bool {
+        self.earlier
+            .as_ref()
+            .is_some_and(|earlier| !earlier.iter().any(|child| child == agent))
+    }
+
+    /// Apply the issuing proof rules and the delegating attempt's earlier review heads.
+    pub(super) fn untallied(
+        &self,
+        store: &Store,
+        (stage, history): (&StageRun, &Self),
+        agent: &str,
+    ) -> Result<Self, ArchonError> {
+        assert!(
+            history.created.contains_key(agent),
+            "the lead delegated this reviewer"
+        );
+        assert_eq!(
+            history.created.get(agent),
+            self.created.get(agent),
+            "the attempts share a child order"
+        );
+        let prior_delta = if self.prior_delta.is_some() {
+            let delta = match &history.prior_delta {
+                Some(delta) => delta.clone(),
+                None => review_history(store, stage, &[])?,
+            };
+            Some(history.extend_delta(delta, &mut history.reads_before(agent)))
+        } else {
+            None
+        };
+        Ok(Self {
             issued_before_probes: self.issued_before_probes,
             admits_inspection: self.admits_inspection,
-            prior_delta: self.rounds_before(agent).delta,
+            prior_delta,
             ..Self::default()
-        }
+        })
     }
 
     /// The IDs `stage`'s saved tally records; `beneath` lists its lead's
@@ -303,6 +334,7 @@ impl RecordedIds {
             .iter()
             .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
             .collect();
+        recorded.earlier = tally.earlier;
         Ok(recorded)
     }
 
@@ -425,11 +457,7 @@ impl RecordedIds {
     /// was read or findings were handed on, and the heads earlier reviewers failed.
     pub fn rounds_before(&self, agent: &str) -> PriorRounds {
         assert!(!agent.is_empty(), "a reviewer's agent id");
-        let mut before: Vec<&ReadHead> = self
-            .reads
-            .iter()
-            .filter(|fail| self.precedes(&fail.agent, agent) == Some(true))
-            .collect();
+        let mut before = self.reads_before(agent);
         let own = self.created.get(agent);
         // A fail read when its lead had `seen` children came before the `seen`-th.
         let settled_before =
@@ -443,14 +471,10 @@ impl RecordedIds {
             .filter(|r| r.failed)
             .map(|r| r.head.clone())
             .collect();
-        let delta = self.prior_delta.clone().map(|mut history| {
-            // Missing fleet timing does not erase a recorded base on a distinct head.
-            before.sort_by_key(|read| self.created[&read.agent]);
-            for read in before {
-                history.record(&read.head, read.failed);
-            }
-            history
-        });
+        let delta = self
+            .prior_delta
+            .clone()
+            .map(|delta| self.extend_delta(delta, &mut before));
         assert!(failed_heads.len() <= self.reads.len());
         assert!(
             failed_heads.iter().all(|head| !head.is_empty()),
@@ -471,6 +495,22 @@ impl RecordedIds {
             probes,
             delta,
         }
+    }
+
+    fn reads_before(&self, agent: &str) -> Vec<&ReadHead> {
+        self.reads
+            .iter()
+            .filter(|read| self.precedes(&read.agent, agent) == Some(true))
+            .collect()
+    }
+
+    fn extend_delta(&self, mut history: DeltaHistory, before: &mut [&ReadHead]) -> DeltaHistory {
+        // Missing fleet timing does not erase a recorded base on a distinct head.
+        before.sort_by_key(|read| self.created[&read.agent]);
+        for read in before {
+            history.record(&read.head, read.failed);
+        }
+        history
     }
 
     /// Whether reviewer `by` was created before `agent`; `None` for a reviewer

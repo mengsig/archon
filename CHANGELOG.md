@@ -113,32 +113,15 @@
 - A reviewer's blocking fail read before a lead's early end still stands after
   the warm resume. Before, the resumed lead could ship on its other reviewers'
   passes by leaving that reviewer out of its record.
-- When only earlier leads' reviews stand for a change, a record that names a
-  reviewer none of them delegated, names no reviewer, names one twice, names
-  more than 12, or leaves out the reviewer that passed the final head is
-  refused, and the refusal gives the review to record. A cold repair lead that
-  claims no review is told which carried reviewers to record when Archon finds
-  up to 12 of them to name that make the pass; before, it was asked for a new
-  review. A fail the record leaves out still stands, and the names are judged
-  at the head the
-  carried reads were, whatever the worktree holds by then. The review a
-  refusal gives names at most 12 reviewers and is judged as a record naming
-  them is, beside the reads it leaves out. Read by more than 12, the review
-  is cut on the reads as the branch places them: the reviewers that count
-  least are left out one at a time, each only while the rest still make the
-  pass, so the read that answers a fail is kept wherever the fail would stand
-  without it, and a pass of the final head and the shortest line of reads it
-  starts from are left out last; a read from where the change starts counts
-  there as the whole-change read it is. A read of a commit since rewritten
-  away, left out, keeps the other reads left out from counting: when no 12
-  make the pass without them, the cut names that read too, so they stand
-  beside the names.
-  When no such cut is found, the refusal asks for the new whole-change reviews
-  of the head that make the pass: one, or as many as the level owes when a
-  rewritten read keeps the carried ones from counting.
-  Earlier attempts of a
-  stage are ordered by attempt, then start time, then creation, so a tie in
-  start time no longer drops or reorders them.
+- A cold repair lead can submit reviews from earlier leads. Archon checks the
+  full history for blockers and requires a distinct list of up to 12 reviewers
+  that includes a passing reader of the final head. When the list is missing
+  or invalid, the refusal offers names the lead can submit. If one choice
+  needs too many names, Archon checks alternative readers before asking for
+  more review. The record, its correction, and any requested review refer
+  to the same commit even if the worktree moves during verification.
+  Archon orders earlier stage runs by attempt, start time, and creation order
+  so it can carry reviewers from attempts with matching timestamps.
 - A long-lived lead that ends a turn with its task open and nothing it
   delegated still running is reminded once, then stopped with a reason. Before,
   it stayed parked until the stall watchdog or its deadline caught it. Archon

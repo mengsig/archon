@@ -3038,29 +3038,23 @@ no reviewer ships on the carried reads alone (`carried_only`): every carried
 read is judged first, so a fail the record leaves out still stands, and then
 the reviewers the record names, at most 12, must make the pass themselves
 beside the carried reads it leaves out, so one of them passed the final head.
-Both judgements read one head: the second is placed at the commit the first
-found (`coverage::place_at`), not at wherever the worktree stands by then.
-A refusal gives the review to record (`carried_offer`): every carried reader
-when a record holds them, else a cut to 12 (`carried_cut`). The cut is made on
-the reads as the branch places them (`coverage::cut_to`): the readers the
-review does not count, then those it ranks last, are left out one at a time,
-each only while the rest are still judged to make the pass beside the reads
-left out, so the read that answers a fail is kept wherever the fail would
-stand without it. A read of a commit the branch no longer holds is left out
-first: as for any record that leaves one out, no carried read then stands
-beside the names, which make the pass alone. When no 12 do and fewer than 12
-such reads were made, the cut is made again with each of them named
-(`left_out_in_turn`), so the reads left out stand beside the names. The
-ranking keeps a pass of the final head and the shortest chain of passes its
-delta starts from first, then the whole-change reads; it follows where the
-branch places each read, so one from the merge base is a whole-change read
-though it names a base. The cut is greedy, not a search of every set, and is
-then judged once more as the record naming it will be. When no cut is found,
-the refusal asks for the new reviews that
-make the pass, found by judging a new whole-change pass of the head named
-beside the carried reads (`one_new_read_settles`): one whole-change review of
-the head, or as many as the level owes when a rewritten read keeps the carried
-reads from counting. An earlier review
+The full-history check pins the commit and checks its tree against the ship
+record. Both a named selection and a correction use that commit, including
+the diff Archon asks a new reviewer to read.
+
+If all carried readers fit in the record, a refusal offers their IDs.
+Otherwise `carried_cut` places the reads at the pinned commit. A read from
+the merge base counts as a whole-change read. The first candidate gives
+priority to a passing reader of the final head, its anchors, and whole-change
+readers. A reviewer can be omitted while the remaining names still pass
+coverage. Omitting a reader of a rewritten commit discards the unnamed
+evidence. Naming every such reader keeps the other carried evidence
+available. If removing readers in priority order cannot fit the record,
+Archon checks other combinations of reviewers for sufficient coverage.
+It verifies the resulting offer using the same named-review check as a
+submission. If no set fits, Archon checks whether one new whole-change
+pass would suffice. The refusal requests that review or the number of
+whole-change reviews the level requires. An earlier review
 Aether cannot return is logged and carries nothing; when it is a fail an
 earlier attempt's round tally recorded, nothing at all is carried, so that
 fail cannot go unanswered. Aether 1.4.1 and 1.4.2

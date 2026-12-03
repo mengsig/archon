@@ -12,6 +12,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::codec::{SqlContext, from_json, to_json, ts, write_tx};
+use super::stacks::{StackFork, StackParent};
 use super::{FinishWrites, FinishedRun};
 use super::{gates, items};
 
@@ -138,7 +139,11 @@ fn write_run(conn: &Connection, run: &PipelineRun, insert: bool) -> Result<(), A
 
 /// A new run starts live, for a `dispatching` item of the same pipeline
 /// that has no other live run.
-pub(super) fn insert(conn: &mut Connection, run: &PipelineRun) -> Result<(), ArchonError> {
+pub(super) fn insert(
+    conn: &mut Connection,
+    run: &PipelineRun,
+    fork: Option<(&StackFork, &[StackParent])>,
+) -> Result<(), ArchonError> {
     check_run_shape(run)?;
     if run.state.is_terminal() {
         return Err(ArchonError::Invalid(format!(
@@ -182,6 +187,10 @@ pub(super) fn insert(conn: &mut Connection, run: &PipelineRun) -> Result<(), Arc
     }
     write_run(&tx, run, true)?;
     super::changes::record_run(&tx, run, None)?;
+    if let Some((fork, parents)) = fork {
+        assert_eq!(fork.branch, run.branch, "the fork of the branch it runs on");
+        super::stacks::write_fork(&tx, &run.item, fork, parents)?;
+    }
     tx.commit().ctx("commit run")
 }
 

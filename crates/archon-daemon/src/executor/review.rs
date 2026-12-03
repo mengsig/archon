@@ -3031,7 +3031,7 @@ struct ReviewBase {
 async fn base_of(ctx: &DaemonContext, run: &PipelineRun) -> Result<ReviewBase, ArchonError> {
     let store = ctx.store.lock().await;
     let item = store.item(&run.item)?;
-    let stacked = super::onto::reviewed_dependency(&store, &item)?;
+    let stacked = super::onto::run_start_review(&store, &item, run)?;
     let refresh = store.stack_fix(&run.item)?.and_then(|fix| fix.refresh);
     let merged_from = refresh.and_then(|refresh| refresh.from);
     let (onto_head, reviewed_pr) = match item.onto.map(|onto| *onto) {

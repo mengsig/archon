@@ -27,6 +27,68 @@
   `archon queue steer`, `queue show` and the MCP tools print it. Clients that
   did not declare the feature get the item reply as before.
 
+### Fixed
+
+- A dependency is built on only when it delivered a branch of its own. One
+  whose run shipped nothing (a no-change or measurement item) or delivered
+  into another pull request (`onto`) is now only waited for: its dependent
+  starts from the base, with no pull request looked up. Before, the dependent
+  failed at start with a missing pull request (or was refused for an `onto`
+  parent), and every item after it was cancelled. A parent with its own
+  unmerged pull request, or with `ship = local` a branch it committed, is
+  stacked on as before. `queue show` and `get_item` now say of each
+  dependency whether the item stacks on its pull request (a passed review's
+  included) or waits for it.
+- Which dependencies an item stacks on is now recorded with the branch it
+  forked, and kept for every later run on that branch, none included: an
+  ordinary retry after a fresh one no longer drops the stack, and a retry of
+  a parent no longer hides the pull request its child forked from. A queued
+  fresh retry shows its new branch as undecided, and an item that checks no
+  branch out (`ask`, a scratch errand) only waits for a passed review. The
+  review a branch carries is recorded at its fork, so an item stacked on one
+  that only waited for a stack on a review is no longer held to that review.
+  A dependency is classified by how its own run delivered, not how the
+  repository ships now, and a delivery the item can no longer carry refuses
+  its start with what to do.
+- A branch a run started on before this release has no record of its fork,
+  and Archon no longer infers one. An ordinary retry on it, and a refresh or
+  restack fix of it, is refused when the item has a stack row or a
+  dependency in its repository, and its delivery when a `review` item is
+  among what it may build on, a refresh or restack fix among them counting
+  for the item whose branch it worked on; each says to run `archon queue
+  retry <item> --fresh`, whose new branch forks from the dependencies as
+  they are now and records it. A stack row kept from before this release
+  names no delivery, so restacking no longer merges, settles or retargets
+  by whichever pull request GitHub lists for the parent's branch, nor
+  merges the item over the landing of a parent such a row already shows
+  merged: it raises the same blocker once and leaves the item as delivered,
+  and `archon queue refresh` of the item is refused the same way before
+  anything is merged in place. `queue show` and
+  `get_item` mark such a dependency `unrecorded`. An item with no
+  dependency in its repository is retried on its branch as before.
+- A refresh or restack fix works only on the branch its item's next start
+  takes. One that finished before its item was retried `--fresh` is refused
+  when retried, also when the fresh retry was cancelled before it started:
+  the stack Archon records goes with the new branch, not the one the fix
+  worked on. The refusal says to retry the item, and to refresh it once it
+  has delivered. A changed `worktrees.branch_prefix` leaves branches the
+  same way.
+- A stacked pull request's base is changed only while the run that opened
+  it is still its item's last: the item is held against a new start from
+  the check until the edit is done.
+- A start never adopts or deletes a branch of the item's name that no run
+  started on: it is refused, saying to delete the branch or retry `--fresh`.
+  A new branch is made at the commit Archon read for its base, given to git
+  as that commit, so a base that moves meanwhile cannot leave the branch
+  elsewhere than recorded.
+  A start that gives up removes only the branch it created, and only while
+  it still names the commit the start made it at or its own merges moved it
+  to: a branch another writer committed to in between is kept.
+- With `ship = local`, an item queued after a dependency whose pull request
+  merged starts only when the commit it checks out holds that merge (as a
+  commit, squash or rebase; the head is fetched from `origin` when missing).
+  Otherwise the start is refused and says to update the base.
+
 ### Changed
 
 - Every reviewer a stage delegates (direct, adaptive, swarm integrate; whole

@@ -12,6 +12,7 @@ pub mod archive;
 mod child_brief;
 pub mod coordination;
 mod dependencies;
+pub(crate) mod dependency_kind;
 mod descendants;
 pub(crate) mod design_ledger;
 pub(crate) mod design_page;
@@ -48,6 +49,7 @@ pub(crate) mod plan_view;
 mod premature;
 mod proposal;
 mod prose_turn;
+mod provenance;
 pub mod pull_requests;
 pub mod quota_wait;
 mod reap;
@@ -886,7 +888,7 @@ async fn remove_ended_worktree(
     };
     // While the worktree exists, its symlinks show where its stacks run from.
     crate::compose::tear_down(ctx, &cleanup.item, &cleanup.worktree, when).await?;
-    finish::remove_worktree(ctx, cleanup, when, Some(mark)).await?;
+    finish::remove_worktree(ctx, cleanup, when, mark, None).await?;
     Ok(FollowUp::default())
 }
 

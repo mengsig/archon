@@ -94,8 +94,7 @@ async fn first_run_reviews(h: &Harness) -> FirstRun {
     h.backend
         .complete_delegated(&worker, verdict_on(&read, "pass"));
     let mut failing = verdict_on(&read, "fail");
-    failing["findings"] =
-        json!([{"title": "drops the tail", "blocking": true, "evidence": "a failing test"}]);
+    failing["findings"] = json!([{"title": "drops the tail", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     h.backend.complete_delegated(&reviewers[0], failing);
     for passing in &reviewers[1..] {
         h.backend
@@ -257,8 +256,7 @@ async fn amending_only_the_failed_fix_drops_the_earlier_runs_reviews() {
     let fix = shipped_by(&h, &lead, "a fix", json!({})).await;
     let mut failing = verdict_on(&fix, "fail");
     failing["base"] = first.head.clone();
-    failing["findings"] =
-        json!([{"title": "still drops the tail", "blocking": true, "evidence": "a failing test"}]);
+    failing["findings"] = json!([{"title": "still drops the tail", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     h.backend.complete_delegated(&delta, failing);
     escalate(&h, &item).await;
     let lead = retried(&h, &item, false).await;
@@ -353,8 +351,7 @@ async fn a_listed_workers_recorded_fail_keeps_the_carry() {
     let worker = h.backend.delegate_as(&agent, REVIEW_MODEL, "worker");
     let read = shipped_by(&h, &lead, "the first head", json!({})).await;
     let mut failing = verdict_on(&read, "fail");
-    failing["findings"] =
-        json!([{"title": "its own check failed", "blocking": true, "evidence": "a failing test"}]);
+    failing["findings"] = json!([{"title": "its own check failed", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     h.backend.complete_delegated(&worker, failing);
     archon_daemon::executor::reviewer_settled(&h.ctx, &agent, &worker)
         .await

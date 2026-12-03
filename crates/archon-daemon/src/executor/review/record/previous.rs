@@ -4,6 +4,7 @@ use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::run::{PipelineRun, StageRun};
+use archon_pipeline::contract;
 use archon_queue::Store;
 use serde_json::Value;
 
@@ -126,10 +127,12 @@ pub(in crate::executor) struct PriorHandoff {
     pub file: Option<handoff::FindingsFile>,
 }
 
+/// The open findings an earlier attempt hands `stage`'s agent, with the rule its reviewer
+/// follows: `issued` is the contract that agent holds (`None`: no longer stored, read as now).
 pub(in crate::executor) fn prior_handoff(
     store: &Store,
     stage: &StageRun,
-    delegates_review: bool,
+    (delegates_review, issued): (bool, Option<&str>),
     replacing: Option<&StageRun>,
 ) -> Result<Option<PriorHandoff>, ArchonError> {
     if stage.only_reviews == Some(true)
@@ -160,13 +163,13 @@ pub(in crate::executor) fn prior_handoff(
             "The last review read `{head}`. Review the new delta if that head is still an ancestor.\n"
         ));
     }
-    let rule = "Return confirmed fixes in `resolved_findings`: each the ID string, or an object with that `id` and an optional `status` of `\"resolved\"`, `\"withdrawn\"` (a disputed finding it does not uphold) or `\"open\"`; notes beside it are not read. List each finding still open again in `findings` under its `id`: an ID listed there, or given `\"open\"` in any entry, stays open. A reviewer fails only on a defect in the commits it reads, or an open finding left unfixed: a new finding in code a pass already read is `\"blocking\": false`. A new blocking finding states its concrete failure in `failure_scenario`: the input and the wrong result or crash. Every blocking finding, an upheld one included, gives `citation` (a verbatim quote of the request, or a spec or doc line with its path) or `evidence` (a test name, command output or code line).";
+    let rule = handoff_rule(delegates_review, issued);
     if delegates_review {
         objective.push_str(
             "Give the next reviewer this list or its file path and the instructions below.\n",
         );
     }
-    objective.push_str(rule);
+    objective.push_str(&rule);
     let (list, file) = handoff::prepare(&findings);
     objective.push_str("\n\n");
     objective.push_str(&list);
@@ -175,6 +178,32 @@ pub(in crate::executor) fn prior_handoff(
         file,
     }))
 }
+
+/// What the reviewer of a handoff returns. Only a delegated review under an `issued`
+/// contract stating the probe rule records a new blocker lacking a citation or probe as a
+/// follow-up; a standalone review stage's own verdict never demotes one.
+fn handoff_rule(delegates_review: bool, issued: Option<&str>) -> String {
+    let probes = delegates_review && !issued.is_some_and(contract::issued_before_probes);
+    let mut rule = HANDOFF_RULE.to_owned();
+    if probes {
+        rule.push(' ');
+        rule.push_str(PROBE_DEMOTION);
+    }
+    assert!(
+        rule.starts_with("Return confirmed fixes"),
+        "the rule opens the same"
+    );
+    assert_eq!(
+        rule.contains("`probe`"),
+        probes,
+        "only a probe contract asks for one"
+    );
+    rule
+}
+
+const HANDOFF_RULE: &str = "Return confirmed fixes in `resolved_findings`: each the ID string, or an object with that `id` and an optional `status` of `\"resolved\"`, `\"withdrawn\"` (a disputed finding it does not uphold) or `\"open\"`; notes beside it are not read. List each finding still open again in `findings` under its `id`: an ID listed there, or given `\"open\"` in any entry, stays open. A reviewer fails only on a defect in the commits it reads, or an open finding left unfixed: a new finding in code a pass already read is `\"blocking\": false`. A new blocking finding states its concrete failure in `failure_scenario`: the input and the wrong result or crash. Every blocking finding, an upheld one included, gives `citation` (a verbatim quote of the request, or a spec or doc line with its path) or `evidence` (a test name, command output or code line).";
+
+const PROBE_DEMOTION: &str = "A new blocking finding gives both `citation` and `probe` (`{\"command\", \"expected\", \"observed\"}`, all filled, a probe the lead can rerun), else Archon records it as a follow-up.";
 
 pub(super) fn update_previous(
     mut previous: Prior,
@@ -202,4 +231,33 @@ pub(super) fn update_previous(
         changed = true;
     }
     changed.then_some((previous.stage, previous.record))
+}
+
+#[cfg(test)]
+mod handoff_rule_tests {
+    use super::{PROBE_DEMOTION, handoff_rule};
+    use archon_pipeline::contract::PROBE_RULE;
+
+    /// The probe demotion is stated only to a delegated review whose lead was issued it.
+    #[test]
+    fn the_handoff_states_the_probe_demotion_only_where_it_applies() {
+        let section = |rule: &str| format!("intro\n## Review on record\n- {rule}\n## Deadline\n");
+        let now = section(PROBE_RULE);
+        let then = section("Archon refuses a blocker with neither.");
+        let quoted = format!("{then}## Learned advice\n- \"{PROBE_RULE}\"\n");
+        assert!(handoff_rule(true, Some(&now)).ends_with(PROBE_DEMOTION));
+        assert!(
+            handoff_rule(true, None).ends_with(PROBE_DEMOTION),
+            "unknown reads as now"
+        );
+        for (delegates, issued) in [
+            (true, Some(&then)),
+            (true, Some(&quoted)),
+            (false, Some(&now)),
+        ] {
+            let rule = handoff_rule(delegates, issued.map(String::as_str));
+            assert!(!rule.contains(PROBE_DEMOTION), "{delegates} {issued:?}");
+            assert!(rule.contains("gives `citation`"), "{rule}");
+        }
+    }
 }

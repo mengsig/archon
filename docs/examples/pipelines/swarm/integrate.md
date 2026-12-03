@@ -56,7 +56,8 @@ The workers report (claims to verify, not evidence):
 5. **Review.** Delegate the reviewers your contract's Review on record
    section asks for, on the committed change, with `wait: false`: each a
    fresh leaf that shares your workspace and only reads, on a model other
-   than yours where the policy allows. Hand each the acceptance criteria,
+   than yours where the policy allows, at medium effort or higher whatever
+   your own, told to probe the request's behaviour itself. Hand each the acceptance criteria,
    the exact base and head commits (`{{base_commit}}`
    and `git rev-parse HEAD`), the changed paths, the checks you ran with
    their results, and the risks you know of. While they read, run the

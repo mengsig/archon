@@ -832,6 +832,9 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
         "never end your turn while a check runs",
         "the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`",
         "never below one your contract names: medium for ordinary risk, high where the change's risk is medium or more",
+        "never below medium even when your own is lower",
+        "the rerunnable `probe` your contract names",
+        "list the behaviour the request requires or clearly implies",
         "never because a tree that passed was committed",
         "for any commit after a pass: Archon delivers only commits a passing reviewer read",
         "Only the first whole-change read takes as many reviewers as your contract asks",
@@ -871,10 +874,10 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
 /// The four levels a review may take, as every reviewer-delegating prompt
 /// and contract words them, and the one-line reason a move off the default owes.
 const REVIEW_LEVELS: [&str; 4] = [
-    "`low` for a trivial or small low-risk diff",
-    "`medium` for an ordinary diff",
+    "`medium` for an ordinary, small or trivial diff",
     "`high` for a risky diff",
     "`x_high` for concurrency or security analysis",
+    "never below `medium`",
 ];
 const OLD_EFFORT_RULES: [&str; 6] = [
     "lower only for a trivial diff",

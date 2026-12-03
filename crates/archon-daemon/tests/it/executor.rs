@@ -2805,9 +2805,10 @@ async fn a_lead_sizes_its_children_and_reviewers_by_the_rubric_by_default() {
     assert!(rules.contains(&sizing), "{rules}");
     let own = format!(
         "on {MODEL} at tier balanced and effort medium. That effort is the default, for a diff \
-         the rubric leaves open; otherwise the rubric decides: `low` for a trivial or small \
-         low-risk diff, `medium` for an ordinary diff, `high` for a risky diff or shared code; \
-         never above high, the model policy's cap."
+         the rubric leaves open; otherwise the rubric decides: `medium` for an ordinary, small \
+         or trivial diff, `high` for a risky diff or shared code; never above high, the model \
+         policy's cap; never below `medium`, even for a trivial diff or when your own effort \
+         is lower."
     );
     assert!(build.instructions.contains(&own), "{}", build.instructions);
     assert_eq!(h.issued_effort_contract(&build).await, "rubric");
@@ -3117,7 +3118,7 @@ async fn a_reviewer_still_running_keeps_earlier_ones_from_anchoring() {
 /// is blocking or a follow-up.
 fn fail_on(built: &StageOutcome, blocking: bool) -> serde_json::Value {
     let mut fail = verdict_on(built, "fail");
-    fail["findings"] = serde_json::json!([{"title": "drops the tail", "blocking": blocking, "evidence": "a failing test"}]);
+    fail["findings"] = serde_json::json!([{"title": "drops the tail", "blocking": blocking, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     fail
 }
 
@@ -4141,7 +4142,7 @@ fn round_fail(n: usize) -> serde_json::Value {
         "severity": "high",
         "title": format!("finding {n}"),
         "failure_scenario": format!("input {n} panics"),
-        "evidence": "a failing test",
+        "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"},
     });
     serde_json::json!({
         "verdict": "fail",
@@ -4829,7 +4830,8 @@ async fn a_restart_in_the_middle_of_a_round_counts_it_once() {
     let (findings, reviewers) = error
         .split_once("The reviewers' results (")
         .expect("the escalation names the reviewers");
-    let finding = format!("finding 3 (evidence: a failing test) [{third}:1]");
+    let probe = r#"probe: {"command":"cargo test","expected":"ok","observed":"FAILED"}"#;
+    let finding = format!("finding 3 (citation: the request; {probe}) [{third}:1]");
     assert_eq!(
         findings.matches(&finding).count(),
         1,

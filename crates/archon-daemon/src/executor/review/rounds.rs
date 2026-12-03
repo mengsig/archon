@@ -1352,6 +1352,7 @@ impl Fail {
                     id: None,
                     path: None,
                     category: None,
+                    cited: false,
                 })
                 .collect(),
             resolved_findings: Vec::new(),

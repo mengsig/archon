@@ -25,6 +25,15 @@ fn prose_only() -> StageOutcome {
     }
 }
 
+fn missing_output(output: &str) -> Value {
+    json!({
+        "title": format!("missing {output}"),
+        "blocking": true,
+        "citation": "return every output",
+        "probe": {"command": "cargo test outputs", "expected": output, "observed": "missing"},
+    })
+}
+
 /// The first lead commits a change its three whole-change reviewers pass,
 /// then ends its task in prose; returns the lead, its reviewers and the head.
 async fn reviewed_then_ended(h: &Harness) -> (StageRun, Vec<AetherAgentId>, Value) {
@@ -140,8 +149,7 @@ pub(crate) async fn cold_after_an_amend_and_a_standing_fail(
         h.backend.complete_delegated(reviewer, pass);
     }
     let failed = h.backend.delegate(&agent, REVIEW_MODEL);
-    let blocker =
-        json!({"title": "drops the tail", "blocking": true, "evidence": "a failing test"});
+    let blocker = missing_output("tail");
     let fail = json!({"verdict": "fail", "head": head, "findings": [blocker]});
     h.backend.complete_delegated(&failed, fail);
     h.settle_running(|_| prose_only()).await;
@@ -247,8 +255,7 @@ pub(crate) async fn cold_after_a_fail_the_next_commit_s_reader_answered(
             .complete_delegated(reviewer, verdict_on(&built, "pass"));
     }
     let failed = h.backend.delegate(&agent, REVIEW_MODEL);
-    let blocker =
-        json!({"title": "drops the tail", "blocking": true, "evidence": "a failing test"});
+    let blocker = missing_output("tail");
     let fail = json!({"verdict": "fail", "head": reviewed, "findings": [blocker]});
     h.backend.complete_delegated(&failed, fail);
     let workspace = h.ctx.store.lock().await.run(&first.run).unwrap().workspace;
@@ -360,8 +367,7 @@ pub(crate) async fn cold_after_an_amend_and_a_fail_one_delta_answered(
         h.backend.complete_delegated(&reviewer, pass);
     }
     let failed = h.backend.delegate(&agent, REVIEW_MODEL);
-    let blocker =
-        json!({"title": "drops the tail", "blocking": true, "evidence": "a failing test"});
+    let blocker = missing_output("tail");
     let fail = json!({"verdict": "fail", "head": reviewed, "findings": [blocker]});
     h.backend.complete_delegated(&failed, fail);
     let fixed = shipped_by(h, &first, "the fix", json!({})).await;
@@ -394,13 +400,7 @@ pub(crate) async fn cold_after_separately_answered_blockers(
     let start = amended_after_passes(h, &stage, MAX_NAMED_REVIEWERS).await;
     let failed = h.backend.delegate(&agent, REVIEW_MODEL);
     let findings: Vec<_> = (1..=MAX_NAMED_REVIEWERS)
-        .map(|n| {
-            json!({
-                "title": format!("missing output {n}"),
-                "blocking": true,
-                "evidence": format!("output {n} absent from the result"),
-            })
-        })
+        .map(|n| missing_output(&format!("output {n}")))
         .collect();
     let fail = json!({"verdict": "fail", "head": start, "findings": findings});
     h.backend.complete_delegated(&failed, fail);
@@ -867,8 +867,7 @@ async fn a_blocker_found_before_the_early_end_stands_after_the_warm_resume() {
         .collect();
     let built = shipped_by(&h, &first, "the reviewed head", json!({})).await;
     let mut fail = verdict_on(&built, "fail");
-    fail["findings"] =
-        json!([{"title": "drops the tail", "blocking": true, "evidence": "a failing test"}]);
+    fail["findings"] = json!([missing_output("tail")]);
     h.backend.complete_delegated(&blocking, fail);
     for reviewer in &passing {
         h.backend

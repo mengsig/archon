@@ -70,29 +70,28 @@ pub fn governed_reviewer_rules(
 }
 
 /// The unnamed reviewers' effort from `[review] default_effort`, within `cap`,
-/// and the rule that sizes it. With the rubric it is the default as configured,
-/// `low` included; in 1.6.3's floors it is raised to at least medium.
+/// and the rule that sizes it, never below [`super::REVIEWER_EFFORT_FLOOR`] unless
+/// `cap` is: with the rubric it is the default, in 1.6.3's floors a floor.
 fn profile_effort(
     configured: Effort,
     cap: Option<Effort>,
     effort_sizing: bool,
 ) -> (String, String) {
-    let capped = |effort: Effort| cap.map_or(effort, |cap| cap.min(effort));
+    let effort = super::floored_reviewer_effort(configured, cap);
     if effort_sizing {
-        let effort = capped(configured);
         assert!(
             cap.is_none_or(|cap| effort <= cap),
             "the default respects the cap"
         );
         let rule = super::reviewer_effort_rule(cap);
-        return (effort.to_string(), format!(" {rule}"));
+        let least = super::named_effort_least(effort);
+        return (effort.to_string(), format!(" {rule}{least}"));
     }
-    let floor = capped(configured.max(Effort::Medium));
     assert!(
-        floor >= Effort::Medium || cap.is_some(),
+        effort >= Effort::Medium || cap.is_some(),
         "only a cap lowers the floor"
     );
-    (super::unnamed_reviewer_effort(floor, cap), String::new())
+    (super::unnamed_reviewer_effort(effort, cap), String::new())
 }
 
 /// The models [`governed_reviewer_rules`] names for the reviewers, so the
@@ -470,8 +469,13 @@ mod tests {
             "{sized}"
         );
         assert!(
-            sized.contains("`low` for a trivial or small low-risk diff")
+            sized.contains("`medium` for an ordinary, small or trivial diff")
+                && sized.contains("never below `medium`")
                 && sized.contains(super::super::REASON_RULE)
+        );
+        assert!(
+            !sized.contains("`low`"),
+            "no reviewer below medium: {sized}"
         );
         assert!(
             !sized.contains("medium or higher"),
@@ -495,6 +499,7 @@ mod tests {
         assert!(at(false).contains("claude-code/sonnet at effort high up to x_high"));
         assert!(at(false).contains("Each effort is a floor, never a ceiling"));
         assert!(at(true).contains("claude-code/sonnet at effort high. That effort is the default"));
+        assert!(at(true).contains("An effort above `medium` named here is that reviewer's least"));
     }
 
     /// Every form of the profile's reviewer rule tells the effort rule it was
@@ -537,11 +542,11 @@ mod tests {
         }
     }
 
-    /// `[review] default_effort = "low"` is the unnamed reviewers' default
-    /// under the rubric; 1.6.3's floors still raise it to medium, and a cap
-    /// below the configured effort lowers it either way.
+    /// `[review] default_effort = "low"` is raised to medium, the reviewer
+    /// floor, under the rubric and 1.6.3's floors alike; only a cap below the
+    /// configured effort lowers it.
     #[test]
-    fn a_low_review_default_is_honoured_only_under_the_rubric() {
+    fn a_low_review_default_is_raised_to_the_reviewer_floor() {
         let own: ModelRef = "claude-code/sonnet".parse().unwrap();
         let config = ReviewConfig {
             default_effort: Effort::Low,
@@ -553,8 +558,15 @@ mod tests {
         let open = ModelPolicy::default();
         let sized = rules(&open, true);
         assert!(
-            sized.contains("at tier balanced and effort low. That effort is the default"),
+            sized.contains("at tier balanced and effort medium. That effort is the default"),
             "{sized}"
+        );
+        let low_cap = ModelPolicy::from_lists(&[], &[], Some(Effort::Low));
+        let capped_low = rules(&low_cap, true);
+        assert!(
+            capped_low.contains("effort low. That effort is")
+                && capped_low.contains("`low` only where the model policy caps efforts at low"),
+            "a cap below the floor lowers it: {capped_low}"
         );
         let floored = rules(&open, false);
         assert!(
@@ -569,6 +581,21 @@ mod tests {
         let capped = ModelPolicy::from_lists(&[], &[], Some(Effort::Medium));
         let sized = governed_reviewer_rules(None, &own, &capped, (&high, &catalog()), false, true);
         assert!(sized.contains("effort medium. That effort is"), "{sized}");
+        let least = "An effort above `medium` named here is that reviewer's least";
+        assert!(
+            !sized.contains(least),
+            "a cap at medium leaves no higher least: {sized}"
+        );
+        let open_high =
+            governed_reviewer_rules(None, &own, &open, (&high, &catalog()), false, true);
+        assert!(
+            open_high.contains("effort high. That effort is"),
+            "{open_high}"
+        );
+        assert!(
+            open_high.contains(least),
+            "an explicit high wins: {open_high}"
+        );
     }
 
     fn assert_no_lookup_instruction(rules: &str) {

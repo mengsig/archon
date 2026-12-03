@@ -40,7 +40,7 @@ use crate::worktree::stack::{self, is_commit_id};
 use coverage::{Base, Held, History, Verdicts};
 pub(super) use handoff::{FindingsFile, digest as report_digest, write_report};
 use record::{RecordedIds, Report, same_run_blockers};
-pub(super) use record::{attach as attach_rounds, prior_handoff, reviews_before_probes};
+pub(super) use record::{attach as attach_rounds, prior_handoff, reviewer_order};
 pub(super) use restate::reviewer_unreadable;
 pub(super) use rounds::{
     Capped, attempt_resumed, capped_at_completion, capped_on_failure,

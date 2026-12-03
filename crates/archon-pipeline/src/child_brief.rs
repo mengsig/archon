@@ -24,6 +24,33 @@ pub const REVIEWER_ORDER_BEFORE_PROBES: &str = "As a reviewer: check each requir
     request states against the change, and report every one the change misses as a finding \
     that cites it.";
 
+pub const INITIAL_REVIEW_ORDER: &str = "Initial review. Read the whole change against the \
+    original request, including required and implied behavior, boundaries, invariants, and \
+    interface shapes. Run your own probes. Complete the read and return every finding in one \
+    verdict, including follow-ups, even after you find a blocker. Give each blocker a verbatim \
+    `citation` and a rerunnable `probe` with `command`, `expected`, and `observed`. A finding \
+    without both is a follow-up.";
+
+/// The lead includes this standalone line when delegating a fix review.
+pub const FIX_REVIEW_SCOPE: &str = "Archon review scope: fix delta";
+
+pub const FIX_REVIEW_ORDER: &str = "Fix review. Read the delta from the last reviewed head \
+    and check each finding in the fix mandate. Return verified IDs in `resolved_findings` \
+    and list any still open with its `id`. Use the original request for reference when \
+    checking the fixes and their effects. For each new would-be blocker give the input and wrong \
+    result in `failure_scenario` and set `classification` to `regression` (cite changed lines in \
+    `delta_lines`), `pre-existing`, or `serious-security-or-data-loss` (explain the impact). \
+    Use the serious classification even for a pre-existing defect. For `pre-existing`, \
+    show the same failure at the same location at the first failed head (first reviewed \
+    head if none failed) and the delivered head. Give `paired_heads` as \
+    {\"path\":\"<path>\",\"first\":{\"head\":\"<full SHA>\",\"line\":1,\"quote\":\"<code line>\"},\"delivered\":{\"head\":\"<full SHA>\",\"line\":1,\"quote\":\"<code line>\"}}. \
+    Match the delivered evidence to the finding's location. If the delta base differs from the first head, give a `base` entry there too to show \
+    the same failure still existed before the fix. Check that the fix did not introduce, \
+    reintroduce, or worsen the failure. Mark a proven pre-existing non-serious issue \
+    as a follow-up. When the comparison is inconclusive, keep the blocker even if a \
+    probe is unavailable. Give the reasons in the structured findings and dispositions. Use a bare \
+    verdict in the summary. Ambiguous prose holds a pass.";
+
 /// The order a reviewer child is told: the one its lead's contract was issued with, so
 /// what it marks blocking is what the gate holds that lead to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +59,8 @@ pub enum ReviewerOrder {
     Probes,
     /// [`REVIEWER_ORDER_BEFORE_PROBES`], for a lead issued its contract before that rule.
     BeforeProbes,
+    Initial,
+    FixDelta,
 }
 
 impl ReviewerOrder {
@@ -43,11 +72,28 @@ impl ReviewerOrder {
         }
     }
 
+    pub fn for_instructions(self, instructions: &str) -> Self {
+        if self != Self::Initial {
+            return self;
+        }
+        let marks_delta = |text: &str| text.lines().any(|line| line.trim() == FIX_REVIEW_SCOPE);
+        let request = instructions
+            .split_once(BRIEF_BEGIN)
+            .and_then(|(before, rest)| Some((before, rest.rsplit_once(BRIEF_END)?.1)));
+        let scoped = match request {
+            Some((before, after)) => marks_delta(before) || marks_delta(after),
+            None => marks_delta(instructions),
+        };
+        if scoped { Self::FixDelta } else { self }
+    }
+
     /// The order's words, as the note states them.
     pub fn text(self) -> &'static str {
         match self {
             Self::Probes => REVIEWER_ORDER,
             Self::BeforeProbes => REVIEWER_ORDER_BEFORE_PROBES,
+            Self::Initial => INITIAL_REVIEW_ORDER,
+            Self::FixDelta => FIX_REVIEW_ORDER,
         }
     }
 }
@@ -147,5 +193,22 @@ mod tests {
         assert!(!fits.attachment_needed());
         assert_eq!(fits.render(None).len(), CHILD_PREAMBLE_LIMIT);
         assert!(scope(&(text + "é")).attachment_needed());
+    }
+
+    #[test]
+    fn the_fix_scope_is_taken_from_the_delegation_and_only_for_new_contracts() {
+        let request = scope(FIX_REVIEW_SCOPE).render(None);
+        assert_eq!(
+            ReviewerOrder::Initial.for_instructions(&request),
+            ReviewerOrder::Initial
+        );
+        let delegation = format!("{request}\n{FIX_REVIEW_SCOPE}\nVerify agt_first:1");
+        assert_eq!(
+            ReviewerOrder::Initial.for_instructions(&delegation),
+            ReviewerOrder::FixDelta
+        );
+        for legacy in [ReviewerOrder::Probes, ReviewerOrder::BeforeProbes] {
+            assert_eq!(legacy.for_instructions(&delegation), legacy);
+        }
     }
 }

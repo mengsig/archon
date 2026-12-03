@@ -15,7 +15,7 @@ use archon_core::notify::NotificationKind;
 use archon_core::ports::SpawnRequest;
 use archon_core::queue::QueueItem;
 use archon_core::run::{StageRun, StageState};
-use archon_pipeline::child_brief::{self, ReviewerOrder, ScopeNote};
+use archon_pipeline::child_brief::{self, ScopeNote};
 use archon_queue::Store;
 use serde_json::Value;
 
@@ -299,12 +299,13 @@ async fn deliver(
     if ctx.store.lock().await.kv_get(&key)?.is_some() {
         return Ok(());
     }
-    let Some(role) = child_role(ctx, child).await? else {
+    let Some((role, instructions)) = child_role(ctx, child).await? else {
         tracing::info!(%child, "child ended before its request could be sent");
         return Ok(());
     };
     let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
-    let (item, note) = frozen_note(ctx, stage, child, reviewer).await?;
+    let review_instructions = reviewer.then_some(instructions.as_str());
+    let (item, note) = frozen_note(ctx, stage, child, review_instructions).await?;
     if note.is_empty() {
         return Ok(());
     }
@@ -327,7 +328,7 @@ async fn frozen_note(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &AetherAgentId,
-    reviewer: bool,
+    review_instructions: Option<&str>,
 ) -> Result<(QueueItem, String), ArchonError> {
     let key = format!(
         "{}issued/{}/{child}",
@@ -347,8 +348,10 @@ async fn frozen_note(
         .map_or(run.workspace, |spawn| spawn.request.workspace);
     let scope = scope::render(&store, &item, &workspace)?;
     let inherited = store.kv_get(&preamble_key(&stage.run, lead))?.as_deref() == Some(&scope);
-    let order = reviewer
-        .then(|| review::reviews_before_probes(&store, stage).map(ReviewerOrder::issued))
+    let order = review_instructions
+        .map(|instructions| {
+            review::reviewer_order(&store, stage).map(|order| order.for_instructions(instructions))
+        })
         .transpose()?;
     let note = match (inherited, order) {
         (true, None) => String::new(),
@@ -416,11 +419,11 @@ async fn warn_lead(
     Ok(())
 }
 
-/// `child`'s role, or `None` once Aether no longer knows it.
+/// `child`'s role and instructions, or `None` once Aether no longer knows it.
 async fn child_role(
     ctx: &DaemonContext,
     child: &AetherAgentId,
-) -> Result<Option<String>, ArchonError> {
+) -> Result<Option<(String, String)>, ArchonError> {
     let client = ctx.aether.client()?;
     let agent = match client
         .request(Command::GetAgent { id: child.clone() }, "agent")
@@ -435,7 +438,11 @@ async fn child_role(
         .get("role")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    Ok(Some(role.to_owned()))
+    let instructions = agent
+        .pointer("/config/instructions")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok(Some((role.to_owned(), instructions.to_owned())))
 }
 
 #[cfg(test)]

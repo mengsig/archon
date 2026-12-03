@@ -840,6 +840,9 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
         "Only the first whole-change read takes as many reviewers as your contract asks",
         "(`base` the head the earlier reviews read), given the request verbatim",
         "each beside its fix or dispute and the text it cites",
+        "return every finding in one verdict",
+        "Give the first head for paired evidence",
+        "classify each new blocker",
         "reread the request or spec text it cites",
         "with no other requested or documented behaviour changed",
         "Pass on your contract's bounds for reviewers and its blocking class",
@@ -987,6 +990,10 @@ fn direct_escalates_on_risk_not_size() {
         prompt.contains("its blocking class and its one-reviewer re-review of only the fix"),
         "{prompt}"
     );
+    assert!(prompt.contains("probe the request and return every finding"));
+    assert!(prompt.contains(
+        "open IDs and requirements, original request, and first head for paired evidence"
+    ));
     let swarm = support::example("swarm");
     let integrate = &swarm.prompts["integrate.md"];
     let integrate = integrate.split_whitespace().collect::<Vec<_>>().join(" ");

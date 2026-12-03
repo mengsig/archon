@@ -268,3 +268,33 @@ fn a_requeue_drops_its_keys_with_it_or_not_at_all() {
         "dropped with the requeue"
     );
 }
+
+/// A requeue never deletes approved intent: one that names such a key is
+/// refused whole, so the item stays as it was and its other keys stay too.
+#[test]
+fn a_requeue_refuses_to_drop_approved_intent() {
+    let mut store = store();
+    let queued = store.insert_item(&item(None, "retried"), None).unwrap();
+    let run = start(&mut store, &queued.id);
+    let next = QueueState::Cancelled { reason: None };
+    let done = store.finish_run_with_plan(&cancelled(&run), None, next, t(30));
+    let kept = format!("{}{}", keys::REVIEW_POST_PREFIX, queued.id);
+    store.kv_set(&kept, "{}").unwrap();
+    let dropped = [kept.clone(), format!("approved_intent:{}:1", queued.id)];
+
+    let error = store
+        .requeue_item(&done.unwrap().item, t(40), &dropped)
+        .unwrap_err();
+
+    assert!(matches!(error, ArchonError::Invalid(_)), "{error:?}");
+    let state = store.item(&queued.id).unwrap().state;
+    assert!(
+        matches!(state, QueueState::Cancelled { .. }),
+        "not queued: {state:?}"
+    );
+    assert_eq!(
+        store.kv_get(&kept).unwrap().as_deref(),
+        Some("{}"),
+        "nothing is dropped by a refused requeue"
+    );
+}

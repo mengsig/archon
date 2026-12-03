@@ -108,6 +108,31 @@ pub(crate) fn prove_no_review(
     Ok(())
 }
 
+/// `Ok` once the records prove what `item`'s delivered `branch` carries, so it
+/// may be restacked or refreshed in place: each stack row pins the run it
+/// forked from, and a branch forked before forks were recorded built on nothing.
+pub(crate) fn require_proven(
+    store: &Store,
+    item: &QueueItem,
+    branch: &str,
+) -> Result<(), ArchonError> {
+    assert!(!branch.is_empty(), "a branch has a name");
+    let rows = store.stack_parents(&item.id)?;
+    assert!(
+        rows.iter().all(|p| p.item == item.id),
+        "the item's own rows"
+    );
+    if rows.iter().any(|p| p.parent_run.is_none()) {
+        return Err(unproven_stack(&item.id, branch));
+    }
+    match of(store, &item.id, branch)? {
+        Provenance::Unrecorded if !builds_on_nothing(store, item)? => {
+            Err(unproven_stack(&item.id, branch))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Why nothing is started, restacked or refreshed on `item`'s unrecorded
 /// `branch`, or over a stack row of it that names no delivery.
 pub(crate) fn unproven_stack(item: &QueueItemId, branch: &str) -> ArchonError {
@@ -116,6 +141,19 @@ pub(crate) fn unproven_stack(item: &QueueItemId, branch: &str) -> ArchonError {
         "{item}'s branch `{branch}` was forked before Archon recorded what a branch builds on, \
          so nothing proves which of its dependencies' changes it carries. Retry it fresh \
          (`archon queue retry {item} --fresh`): its new branch forks from them as they are now"
+    ))
+}
+
+/// Why nothing is started on `item`'s `branch` once it works on `now`: its
+/// stack rows and newest fork are `now`'s, and say nothing of `branch`.
+pub(crate) fn left_branch(item: &QueueItemId, branch: &str, now: &str) -> ArchonError {
+    assert!(!branch.is_empty() && !now.is_empty(), "branches have names");
+    assert_ne!(branch, now, "only a branch the item left");
+    ArchonError::Invalid(format!(
+        "{item} works on `{now}` since it was retried fresh, and what Archon records of its \
+         stack is that branch's: nothing is started, restacked or refreshed on `{branch}`, \
+         which it left. Refresh {item} (`archon queue refresh {item}`) to bring `{now}` up to \
+         its base, or retry it fresh (`archon queue retry {item} --fresh`)"
     ))
 }
 

@@ -117,6 +117,7 @@ pub(super) async fn parents(
 /// The parents a refresh or restack fix of `owner`'s `branch` works over: the
 /// owner's, kept under the checks a start of the owner on that branch gets.
 /// A branch no run of the owner started on is refused: a fix forks nothing.
+/// So is one the owner left for a fresh retry's: its rows are the newer one's.
 pub(super) async fn fix_parents(
     ctx: &DaemonContext,
     owner: &QueueItem,
@@ -124,6 +125,11 @@ pub(super) async fn fix_parents(
     branch: &str,
 ) -> Result<Forked, ArchonError> {
     assert!(!branch.is_empty(), "a worktree branch");
+    let newest = ctx.store.lock().await.runs_for_item(&owner.id)?.pop();
+    if let Some(now) = newest.filter(|run| run.branch != branch) {
+        assert_eq!(now.item, owner.id, "the owner's own run");
+        return Err(provenance::left_branch(&owner.id, branch, &now.branch));
+    }
     let Some(kept) = kept_parents(ctx, owner, repo, branch).await? else {
         return Err(ArchonError::Invalid(format!(
             "no run of {} started on `{branch}`, so nothing records what a fix of it would work on",
@@ -148,7 +154,7 @@ async fn kept_parents(
     let mut kept = {
         let store = ctx.store.lock().await;
         match provenance::of(&store, &item.id, branch)? {
-            Provenance::Recorded(_) => store.stack_parents(&item.id)?,
+            Provenance::Recorded(_) => recorded_rows(&store, &item.id, branch)?,
             Provenance::Unforked => return Ok(None),
             Provenance::Unrecorded if provenance::builds_on_nothing(&store, item)? => Vec::new(),
             Provenance::Unrecorded => return Err(provenance::unproven_stack(&item.id, branch)),
@@ -156,6 +162,26 @@ async fn kept_parents(
     };
     refuse_incompatible(ctx, (item, repo, branch), &mut kept).await?;
     Ok(Some(kept))
+}
+
+/// `item`'s stack rows as those of its recorded `branch`. A new fork replaces
+/// the rows of the one before, so they are `branch`'s only while it is the
+/// branch the item forked last: an earlier branch's start is refused.
+fn recorded_rows(
+    store: &archon_queue::Store,
+    item: &QueueItemId,
+    branch: &str,
+) -> Result<Vec<StackParent>, ArchonError> {
+    assert!(!branch.is_empty(), "a worktree branch");
+    let Some(newest) = store.stack_fork(item)? else {
+        return Err(provenance::unproven_stack(item, branch));
+    };
+    if newest.branch != branch {
+        return Err(provenance::left_branch(item, branch, &newest.branch));
+    }
+    let rows = store.stack_parents(item)?;
+    assert!(rows.iter().all(|p| &p.item == item), "the item's own rows");
+    Ok(rows)
 }
 
 /// Refuse a start on `item`'s recorded `branch` when an open parent it carries
@@ -695,11 +721,42 @@ async fn reconcile_item(
         false => None,
     };
     let child_head = pr.as_ref().and_then(|pr| pr.head_ref_oid.clone());
+    refuse_unpinned((&item, &run), &parents)?;
     update_parents(ctx, (&repo, &item, &run), child_head, parents, pass).await?;
     if let Some(pr) = pr {
         retarget(ctx, &repo, &run, pr).await?;
     }
     Ok(())
+}
+
+/// Whether `item`'s branch is restacked in place: `run` delivered it, and
+/// nothing works on it since.
+fn restacked_in_place(item: &QueueItem, run: &PipelineRun) -> bool {
+    assert_eq!(run.item, item.id, "the item's own run");
+    run.shipped && matches!(item.state, QueueState::Succeeded { .. })
+}
+
+/// Refuse to maintain `item`'s stack by a row kept from before rows pinned
+/// the run they forked from, which names no delivery: an open one, and a merged
+/// one still to be merged over. Before any row is settled or merged by.
+fn refuse_unpinned(
+    (item, run): (&QueueItem, &PipelineRun),
+    parents: &[StackParent],
+) -> Result<(), ArchonError> {
+    assert_eq!(run.item, item.id, "the item's own run");
+    assert!(
+        parents.iter().all(|p| p.item == item.id),
+        "the item's own rows"
+    );
+    let lands = restacked_in_place(item, run);
+    let unproven = parents
+        .iter()
+        .filter(|p| p.parent_run.is_none())
+        .any(|p| p.is_open() || (lands && p.merged && p.landed.is_none()));
+    match unproven {
+        true => Err(provenance::unproven_stack(&item.id, &run.branch)),
+        false => Ok(()),
+    }
 }
 
 async fn update_parents(
@@ -711,14 +768,13 @@ async fn update_parents(
 ) -> Result<(), ArchonError> {
     assert_eq!(run.item, item.id);
     assert!(parents.iter().all(|p| p.item == item.id));
-    // Refused before any row is settled, merged or retargeted by: it names no delivery.
-    if parents
-        .iter()
-        .any(|p| p.is_open() && p.parent_run.is_none())
-    {
-        return Err(provenance::unproven_stack(&item.id, &run.branch));
-    }
-    let can_merge = run.shipped && matches!(item.state, QueueState::Succeeded { .. });
+    assert!(
+        parents
+            .iter()
+            .all(|p| !p.is_open() || p.parent_run.is_some()),
+        "refused before: an open row pins the run it forked from"
+    );
+    let can_merge = restacked_in_place(item, run);
     for mut parent in parents.into_iter().filter(StackParent::is_open) {
         let head = match repo.ship {
             ShipMode::Local => None,
@@ -1014,11 +1070,18 @@ async fn retarget(
     };
     assert!(is_plain_branch(&base));
     assert_eq!(pr.head_ref_name, run.branch);
-    if pr.is_open() && pr.base_ref_name != base {
-        let args = ["pr", "edit", &pr.url, "--base", &base];
-        gh::text(&ctx.config.github.binary, repo, &args).await?;
+    if !pr.is_open() || pr.base_ref_name == base {
+        return Ok(());
     }
-    Ok(())
+    // A row that names no delivery proves no base to move the pull request to.
+    let rows = ctx.store.lock().await.stack_parents(&run.item)?;
+    if rows.iter().any(|p| p.parent_run.is_none()) {
+        return Err(provenance::unproven_stack(&run.item, &run.branch));
+    }
+    let args = ["pr", "edit", &pr.url, "--base", &base];
+    gh::text(&ctx.config.github.binary, repo, &args)
+        .await
+        .map(drop)
 }
 
 #[cfg(test)]

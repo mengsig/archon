@@ -279,14 +279,25 @@ fn create_at(
     // A kept branch (worktree removed by `archon gc`) is checked out again.
     // `-b` fails on a branch made meanwhile, so `forked` is this call's own.
     let existed = branch_exists(repo_path, &branch)?;
-    let args: Vec<&str> = match existed {
-        true => vec![path_text, &branch],
-        false => vec!["-b", &branch, path_text, &base],
+    // A new branch starts at the commit its base names now, given to git as that
+    // commit: the name could move before git reads it. One naming none is git's to refuse.
+    let start = match existed {
+        true => None,
+        false => commit_id(repo_path, &base)?,
+    };
+    let args: Vec<&str> = match (existed, &start) {
+        (true, _) => vec![path_text, &branch],
+        (false, Some(at)) => vec!["-b", &branch, path_text, at],
+        (false, None) => vec!["-b", &branch, path_text, &base],
     };
     let forked = add_checked_out(shadow_home, repo_path, &path, &args)?;
     assert!(
         !existed || forked.is_none(),
         "a branch that was there is not made"
+    );
+    assert_eq!(
+        forked, start,
+        "a new branch is made at the commit read for it"
     );
     debug_assert!(
         head(&path)?.is_branch(&branch),
@@ -303,7 +314,8 @@ fn create_at(
 
 /// `git worktree add --no-checkout <args>` for `path`, then its files checked out through the
 /// shadow under `shadow_home`, so no hook or filter a repository or agent configured runs.
-/// Returns the commit a `-b` branch was made at, as its base stood just before.
+/// Returns the commit a `-b` branch was made at, when its start point is that
+/// commit's id: one given by name is read by git alone and proves no commit.
 pub(crate) fn add_checked_out(
     shadow_home: &Path,
     repo_path: &Path,
@@ -313,9 +325,11 @@ pub(crate) fn add_checked_out(
     assert!(shadow_home.is_absolute(), "the shadow's home is absolute");
     assert!(!path.exists(), "a worktree is added where nothing is");
     let shadow = shadow::Shadow::of(shadow_home, repo_path)?;
-    // Read before the add, never after: a later read could name another writer's commit.
+    // Never read from a name, before the add or after: it can move between the two.
     let created = match args {
-        ["-b", branch, _, base] => commit_id(repo_path, base)?.map(|at| (*branch, at)),
+        ["-b", branch, _, start] if stack::is_commit_id(start) => {
+            Some((*branch, (*start).to_owned()))
+        }
         _ => None,
     };
     let add = [&["worktree", "add", "--no-checkout"][..], args].concat();
@@ -859,6 +873,70 @@ mod tests {
             !branch_exists(&repo, &branch).unwrap(),
             "deleted at its tip"
         );
+    }
+
+    /// The base moves on after its commit was read for a new branch: the
+    /// branch is made at the commit read, which git was given, so the start
+    /// that made it can take it back there. A start point given by name
+    /// proves no commit, and the branch it makes is not claimed.
+    #[test]
+    fn a_new_branch_is_made_at_the_commit_read_for_it_though_its_base_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = planted_repo(&root);
+        let read = commit_id(&repo, "main").unwrap().unwrap();
+        let who = ["-c", "user.name=a", "-c", "user.email=a@example.invalid"];
+        let commit = ["commit", "--quiet", "--allow-empty", "-m", "moved"];
+        let moving = daemon_git::DaemonGit::sealed_in(&repo);
+        moving
+            .args([&who[..], &commit[..]].concat())
+            .text()
+            .unwrap();
+        let moved = commit_id(&repo, "main").unwrap().unwrap();
+        assert_ne!(moved, read, "the base moved on");
+
+        let path = root.join("tree");
+        let place = path.to_str().unwrap();
+        let at_commit = ["-b", "made", place, read.as_str()];
+        let made = add_checked_out(&root, &repo, &path, &at_commit);
+        assert_eq!(made.unwrap(), Some(read.clone()), "where it was read");
+        assert_eq!(commit_id(&repo, "made").unwrap(), Some(read.clone()));
+        git(&repo, &["worktree", "remove", "--force", place]).unwrap();
+        delete_created_branch(&repo, "made", &read).unwrap();
+        assert!(!branch_exists(&repo, "made").unwrap(), "taken back");
+
+        let by_name = ["-b", "named", place, "main"];
+        let named = add_checked_out(&root, &repo, &path, &by_name);
+        assert_eq!(named.unwrap(), None, "a name proves no commit");
+        assert_eq!(commit_id(&repo, "named").unwrap(), Some(moved));
+    }
+
+    /// `create` gives git the commit its base names, not the name: the new
+    /// branch follows no upstream, which a remote-tracking name would set.
+    #[test]
+    fn a_new_worktree_s_branch_starts_from_a_commit_not_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = planted_repo(&root);
+        let tip = commit_id(&repo, "main").unwrap().unwrap();
+        let origin = root.join("origin.git");
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &tip]).unwrap();
+        let manager = WorktreeManager::new(root.join("worktrees"), "archon/".into());
+        let item = QueueItemId::parse("qi_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+        let branch = manager.branch_name(&item, "tracked", 0);
+
+        let base = Some("origin/main");
+        let created = manager.create(&repo, "demo", &item, &branch, base).unwrap();
+        assert_eq!(created.forked, Some(tip), "made at the commit read");
+        assert_eq!(created.base, "origin/main", "its base keeps its name");
+        let upstream = format!("branch.{branch}.merge");
+        let followed = git_exit(&repo, &["config", "--get", &upstream]).unwrap();
+        assert_eq!(followed, None, "git was given no name to follow");
     }
 
     #[test]

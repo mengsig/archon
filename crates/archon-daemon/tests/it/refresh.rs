@@ -241,6 +241,68 @@ async fn a_base_that_cannot_be_fetched_forks_from_the_local_one_with_a_warning()
     assert_eq!(said.iter().filter(warned).count(), 1, "{said:?}");
 }
 
+fn retry(item: &QueueItem, fresh: bool) -> Request {
+    Request::RetryItem {
+        item: item.id.clone(),
+        model_plan: None,
+        model_reasons: None,
+        fresh,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    }
+}
+
+/// The running stage gives up; the dispatcher then runs.
+async fn give_up(h: &Harness) {
+    let gave_up = |_: &archon_core::run::StageRun| archon_core::run::StageOutcome::Failed {
+        error: "gave up".into(),
+        infra: false,
+    };
+    assert_eq!(h.settle_running(gave_up).await.len(), 1, "one stage ran");
+    h.dispatch().await;
+}
+
+/// A finished refresh retried after its owner was retried fresh works on a
+/// branch the owner left: what Archon records of the owner's stack is its new
+/// branch's, so the refresh is refused at its start and neither branch moves.
+#[tokio::test]
+async fn a_refresh_retried_after_its_owner_s_fresh_retry_is_refused() {
+    let (h, _gh) = delivering().await;
+    let (owner, run) = shipped(&h, "the change").await;
+    advance_origin(&h, "upstream.txt", "merged on GitHub\n");
+    let fix = refresh(&h, &owner).await.expect("queued");
+    h.dispatch().await;
+    assert_eq!(h.run(&fix.id).await.branch, run.branch, "the same branch");
+    give_up(&h).await;
+    let state = h.state(&fix.id).await;
+    assert!(matches!(state, QueueState::Failed { .. }), "{state:?}");
+
+    h.cli(retry(&owner, true)).await.expect("retried fresh");
+    h.dispatch().await;
+    let runs = h.ctx.store.lock().await.runs_for_item(&owner.id).unwrap();
+    let newer = runs.last().expect("the owner ran again").clone();
+    assert_ne!(newer.branch, run.branch, "a fresh retry forks a new branch");
+    give_up(&h).await;
+    let left = git(&h.repo, &["rev-parse", &run.branch]);
+    let now = git(&h.repo, &["rev-parse", &newer.branch]);
+    let spawned = h.backend.requests().len();
+
+    h.cli(retry(&fix, false)).await.expect("a finished fix");
+    h.dispatch().await;
+    let QueueState::Failed { error, .. } = h.state(&fix.id).await else {
+        panic!("the refresh of a branch its owner left was not refused");
+    };
+    let works_on = format!("works on `{}`", newer.branch);
+    assert!(error.contains(&works_on), "{error}");
+    let recover = format!("archon queue refresh {}", owner.id);
+    assert!(error.contains(&recover), "names the recovery: {error}");
+    let runs = h.ctx.store.lock().await.runs_for_item(&fix.id).unwrap();
+    assert_eq!(runs.len(), 1, "no second run of the refresh: {runs:?}");
+    assert_eq!(h.backend.requests().len(), spawned, "no agent was started");
+    assert_eq!(git(&h.repo, &["rev-parse", &run.branch]), left);
+    assert_eq!(git(&h.repo, &["rev-parse", &newer.branch]), now);
+}
+
 /// A refresh merges the moved base into the same branch, its conflict
 /// resolved by its agent; a review read only from the new base covers it,
 /// and it ships into the pull request the branch already has.

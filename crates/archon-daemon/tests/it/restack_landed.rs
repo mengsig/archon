@@ -320,6 +320,74 @@ async fn a_refresh_restacks_a_child_of_a_squash_merged_parent_in_place() {
     assert_eq!(landed(&h, &child).await, Some(main));
 }
 
+/// Make `child`'s stack look as an older daemon left it, its parent seen
+/// merged and never merged over: no fork record, and a merged row that names
+/// no producing run or pull request. Returns that row.
+async fn as_merged_before_forks_were_recorded(
+    h: &Harness,
+    child: &QueueItem,
+) -> archon_queue::store::stacks::StackParent {
+    let branch = h.run(&child.id).await.branch;
+    let mut store = h.ctx.store.lock().await;
+    let newest = format!("stack_fork:{}", child.id);
+    store.kv_delete(&newest).unwrap();
+    store.kv_delete(&format!("{newest}@{branch}")).unwrap();
+    let left = store.branch_stack_fork(&child.id, &branch).unwrap();
+    assert_eq!(left, None, "no record of `{branch}` is left");
+    let mut row = store.stack_parents(&child.id).unwrap().remove(0);
+    row.parent_run = None;
+    row.pull_request = None;
+    row.merged = true;
+    store.save_stack_parent(&row).unwrap();
+    assert!(!row.is_open() && row.landed.is_none(), "{row:?}");
+    row
+}
+
+/// A merged parent's row kept from before rows pinned the run they forked
+/// from names no delivery: its delivered child is neither merged over the
+/// parent's landing nor retargeted, by maintenance or by `refresh_item`,
+/// and a fresh retry is asked for.
+#[tokio::test]
+async fn a_merged_row_that_names_no_delivery_lands_nothing_in_place() {
+    let (h, parent, child) = finished_stack(Some("parent\nchild\n")).await;
+    let before = child_head(&h, &child).await;
+    let branch = h.run(&child.id).await.branch;
+    let remote = h.dir.path().join("remote.git");
+    let pushed = rev(&remote, &branch);
+    let base = prs(&h)[&branch]["baseRefName"].clone();
+    let row = as_merged_before_forks_were_recorded(&h, &child).await;
+    merge_on_github(&h, &h.run(&parent.id).await.branch, Merged::Squash);
+
+    archon_daemon::executor::coordination::reconcile(&h.ctx)
+        .await
+        .expect("the pass goes on to other items");
+    assert_eq!(child_head(&h, &child).await, before, "nothing was merged");
+    assert_eq!(rev(&remote, &branch), pushed, "nothing was pushed");
+    assert_eq!(prs(&h)[&branch]["baseRefName"], base, "not retargeted");
+    let kept = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert_eq!(kept.as_slice(), std::slice::from_ref(&row), "no landing");
+    let blockers = h.notices(NotificationKind::Blocker).await;
+    let fresh = format!("archon queue retry {} --fresh", child.id);
+    assert!(blockers.iter().any(|b| b.contains(&fresh)), "{blockers:?}");
+
+    let refresh = Request::RefreshItem {
+        item: child.id.clone(),
+        model_plan: None,
+        model_reasons: None,
+        stage_timeouts: Default::default(),
+    };
+    let refused = h
+        .orchestrator(refresh)
+        .await
+        .expect_err("nothing proves it");
+    assert!(refused.to_string().contains(&fresh), "{refused}");
+    assert_eq!(child_head(&h, &child).await, before, "nor by a refresh");
+    assert_eq!(rev(&remote, &branch), pushed, "nothing was pushed");
+    let kept = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert_eq!(kept.as_slice(), std::slice::from_ref(&row), "no landing");
+    assert!(restack_fixes(&h, &child.id).await.is_empty(), "no fix item");
+}
+
 /// A restack whose push failed is pushed on the next pass: the child's
 /// branch holding the landing is not taken for its pull request holding it.
 #[tokio::test]

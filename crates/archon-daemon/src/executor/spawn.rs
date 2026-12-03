@@ -2270,11 +2270,8 @@ async fn bind_pending(
         .backend
         .host_context(ctx.config.aether.host_context.for_model(model))
         .await?;
-    let preamble =
-        match !spawn.request.leaf && ctx.aether.client()?.welcome().supports_child_preamble() {
-            true => super::child_brief::preamble_for(ctx, stage).await?,
-            false => None,
-        };
+    let inherits_scope =
+        !spawn.request.leaf && ctx.aether.client()?.welcome().supports_child_preamble();
     let mut store = ctx.store.lock().await;
     if still_checked(ctx, &store, checked)? != read_on || ctx.aether.generation()? != read_on {
         return Err(ArchonError::Unavailable(
@@ -2282,10 +2279,14 @@ async fn bind_pending(
         ));
     }
     spawn.request.host_context = host_context;
-    if let Some((_, brief)) = &preamble {
-        super::child_brief::freeze_preamble(&mut store, stage, brief)?;
+    let objective = &mut spawn.request.objective;
+    let scope = super::child_brief::for_spawn(&store, stage, &spawn.request.workspace, objective)?;
+    objective.push_str("\n\n");
+    objective.push_str(&scope);
+    if inherits_scope {
+        super::child_brief::freeze_preamble(&mut store, stage, &scope)?;
+        spawn.request.child_preamble = Some(scope);
     }
-    spawn.request.child_preamble = preamble.map(|(text, _)| text);
     (spawn.request.repository, spawn.request.repository_root) = node.repository.parts();
     spawn.request.parent = Some(node.agent);
     spawn.request.network = Some(node.network.narrower(default));

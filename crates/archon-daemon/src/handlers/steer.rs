@@ -629,6 +629,7 @@ async fn store_steer(
         loaded.id, item.id,
         "a steer changes the item it was asked for"
     );
+    let scope_version = asked.steer.note.as_ref().map(|_| item.scope.version());
     let now = archon_core::now();
     let mut store = ctx.store.lock().await;
     if let Some((edit, _)) = &shape
@@ -645,7 +646,8 @@ async fn store_steer(
         at: now,
         by: asked.by,
         what: what.clone(),
-        note: asked.steer.note.as_ref().map(|note| note.trim().to_owned()),
+        note: asked.steer.note.clone(),
+        scope_version,
     };
     let (key, value) = live::history_update(&store, &item.id, record)?;
     let item = if let Some((edit, stages)) = &shape {

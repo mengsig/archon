@@ -160,6 +160,7 @@ async fn setup() -> (Harness, Gh, String) {
 
 fn request(title: &str, onto: Option<OntoTarget>, depends_on: &[&QueueItem]) -> EnqueueRequest {
     EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto,
         stage_timeouts: Default::default(),

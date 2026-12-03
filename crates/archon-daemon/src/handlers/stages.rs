@@ -323,6 +323,7 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let now = archon_core::now();
         let item = QueueItem {
+            scope: Default::default(),
             intent: None,
             onto: None,
             id: QueueItemId::new(),

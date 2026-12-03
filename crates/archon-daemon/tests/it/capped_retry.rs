@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
     add_origin(h);
     let request = EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

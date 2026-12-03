@@ -472,6 +472,7 @@ mod tests {
             connected: true,
         };
         let item = QueueItem {
+            scope: Default::default(),
             intent: None,
             onto: None,
             id: QueueItemId::new(),

@@ -26,6 +26,7 @@ fn passing(stage: &StageRun) -> StageOutcome {
 
 fn request(title: &str) -> EnqueueRequest {
     EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

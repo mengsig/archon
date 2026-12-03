@@ -385,41 +385,30 @@ recorded, as nothing was narrowed. This is how an operator's "no sub-agents"
 constraint in a brief is enforced at delegation rather than left as prose; an
 absent key keeps the pipeline default.
 
-A lead's brief to a child is its own summary of the request, so Archon also
-sends every child delegated beneath a running stage the item's request
-verbatim, as an Archon note the moment it sees the child created (Aether folds
-it into the child's running turn). The note puts the brief's exact bytes between
-`<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>` lines.
-Past 16 KiB it is cut on a character boundary, followed by one line giving the
-bytes omitted and the path of `.archon/reports/request-<item>.txt` in the run's
-worktree, which holds it whole. A child with role `reviewer` is also told to
-check each stated requirement against the change; children read the documents
-the brief names themselves. Archon records, per stage run, each child the note
-reached and sends a recorded child nothing more; it never reads a child's
-instructions to guess whether it holds the brief. A child created before
-Archon records its stage's spawn reply is noted as pending and briefed once
-the stage runs; a delivery that fails then is retried every dispatch pass. A note Aether refuses is
-skipped only for a child Aether reports ended or no longer knows; for any other,
-the stage's lead is warned to pass the request on itself (the operator, when the
-lead refuses that too). Each work stage's contract puts
-the request's explicit constraints (process, scope, "no sub-agents", file or
-tool limits) above the stage's default process.
+An enqueue can retain the exact words that govern the item in
+`request_excerpt` (`archon queue add --request-excerpt-file` on the CLI).
+For split work, supply only the words that apply to that item. A bound
+approved intent supplies the selected requirements from its recorded version.
+Items without a separate source use their submitted brief. Items queued before
+scope provenance was recorded are marked legacy. Each brief append or steer
+note adds an immutable version with the amendment's exact text.
 
-When Aether advertises the `child_preamble` feature, a lead that may delegate
-is created with that same text, framed alike, as its `config.child_preamble`.
-Aether prepends it, delimited, to the instructions of every child the lead
-delegates and of their descendants, so each starts with the request rather than
-receiving it later. Aether refuses a preamble over 16 KiB, so here the cut
-leaves room for the framing and keeps the whole within it, with the same
-omitted-bytes line; the whole text is the stage run's own snapshot,
-`.archon/reports/request-<item>.<stage run>.txt`, which nothing rewrites. Such a
-lead's children get no note with the request; a `reviewer` is sent only its
-order to check each requirement. A lead whose contract was issued before
-blockers needed a probe has its reviewers sent the order of then, so they mark
-blocking what its review is read by. Once the item's brief is amended, a child
-created after it gets the current request as the note above, since its
-preamble holds the earlier one. Against an Aether without the feature, every
-child gets the note as above.
+Each fresh stage receives the retained scope alongside its work order.
+Archon sends that scope to every delegated child. Inline text sits between
+`<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>`.
+When the framed text exceeds 16 KiB, the note points to the whole text in a
+read-only, versioned attachment in the run's `.archon/reports/` directory.
+Reviewers get the order to check the scope under the rules issued to their lead.
+
+With Aether's `child_preamble` feature, a delegating lead's create includes
+this scope. Aether prepends it to the instructions of each child and its
+descendants. Archon sends reviewers their review order and sends the full scope
+note when the inherited version is older. On Aether without the feature,
+children receive the note when Archon sees them created. Deferred children are
+briefed when the stage runs. Archon freezes each note before sending it so a
+retry sends the same bytes. If Aether refuses delivery to a live child,
+Archon asks the lead to pass the scope on and informs the operator if that
+request is also refused.
 
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,

@@ -48,6 +48,7 @@ async fn ceiling(h: &Harness, list: &str) {
 
 async fn enqueue(h: &Harness, autonomy: AutonomyPatch) -> QueueItem {
     let request = EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         repo: Some(RepoRef(REPO_NAME.into())),

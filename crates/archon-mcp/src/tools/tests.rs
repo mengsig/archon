@@ -473,15 +473,18 @@ fn register_repo_never_turns_on_auto_merge_or_a_github_watch() {
 
 #[test]
 fn enqueue_maps_its_fields_and_both_model_spellings() {
-    let (_, arguments) = samples()
+    let (_, mut arguments) = samples()
         .into_iter()
         .find(|(t, _)| *t == "enqueue")
         .unwrap();
+    let excerpt = "\n  Keep the old login path.  \n";
+    arguments["request_excerpt"] = json!(excerpt);
     let Ok(Request::Enqueue(request)) = to_request("enqueue", arguments) else {
         panic!("enqueue maps to Enqueue");
     };
     assert_eq!(request.pipeline.as_deref(), Some("refactor"));
     assert_eq!(request.priority, Priority::High);
+    assert_eq!(request.request_excerpt.as_deref(), Some(excerpt));
     let review = request.model_plan.0.get("review").expect("review stage");
     assert_eq!(
         review[0].model.as_ref().unwrap().to_string(),
@@ -839,6 +842,7 @@ fn retries_default_to_the_old_worktree_and_amendments_alone_are_a_change() {
 
 pub(super) fn item(state: QueueState) -> QueueItem {
     QueueItem {
+        scope: Default::default(),
         intent: None,
         onto: None,
         id: QueueItemId::new(),
@@ -1386,6 +1390,7 @@ fn get_item_lists_the_steers_made_to_the_item() {
         worker_policies: Default::default(),
         stage_notes: Default::default(),
         steers: vec![SteerRecord {
+            scope_version: None,
             at,
             by: SteeredBy::Operator,
             what: "amended the brief; set the budget to $40.00".into(),

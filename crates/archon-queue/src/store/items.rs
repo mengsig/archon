@@ -66,6 +66,9 @@ fn request_value(item: &QueueItem, asked: &Asked) -> serde_json::Value {
     if let Some(intent) = &item.intent {
         value["intent"] = serde_json::json!(intent);
     }
+    if let archon_core::brief::BriefSource::RequestExcerpt { text } = &item.scope.source {
+        value["request_excerpt"] = serde_json::json!(text);
+    }
     if let Some(origin) = &item.origin {
         value["origin"] = serde_json::json!(origin);
     }
@@ -744,6 +747,7 @@ pub(super) fn update_in(tx: &Connection, item: &QueueItem) -> Result<(), ArchonE
         check_dependencies(tx, &item.id, &item.dependencies)?;
     }
     assert_eq!(stored.id, item.id, "an update keeps the item's identity");
+    check_scope_update(&stored, item)?;
     write_columns(tx, item)?;
     if deps_changed {
         replace_deps(tx, item)?;
@@ -754,6 +758,22 @@ pub(super) fn update_in(tx: &Connection, item: &QueueItem) -> Result<(), ArchonE
             &item.dependencies,
         )?;
     }
+    Ok(())
+}
+
+fn check_scope_update(stored: &QueueItem, item: &QueueItem) -> Result<(), ArchonError> {
+    assert_eq!(stored.id, item.id);
+    let unchanged_legacy =
+        item.scope.version() == 1 && item.scope.source == archon_core::brief::BriefSource::Legacy;
+    let keeps_source = unchanged_legacy
+        || item.scope.original(&item.brief) == stored.scope.original(&stored.brief);
+    if !keeps_source || !item.scope.keeps_history(&stored.scope) {
+        return Err(ArchonError::InvalidTransition(format!(
+            "item {} cannot replace its retained request or an earlier scope amendment",
+            item.id
+        )));
+    }
+    assert!(item.scope.version() >= stored.scope.version());
     Ok(())
 }
 

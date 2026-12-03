@@ -1258,6 +1258,7 @@ async fn a_failed_revival_rolls_back_its_routing_observation_shape_and_item() {
 /// it: the run then waits for the operator.
 async fn at_proposal_gate(h: &Harness, title: &str) -> QueueItem {
     let request = EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
@@ -1388,6 +1389,7 @@ async fn inserting_a_stage_preserves_the_delegated_reviewer_plan() {
     );
     let Reply::Item(queued) = h
         .cli(Request::Enqueue(EnqueueRequest {
+            request_excerpt: None,
             intent: None,
             onto: None,
             repo: Some(RepoRef(REPO_NAME.into())),

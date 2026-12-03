@@ -103,6 +103,9 @@ async fn prepare_member(
         .collect();
     assert!(!title.trim().is_empty());
     Ok(QueueItem {
+        scope: Box::new(archon_core::brief::BriefScope::submitted(
+            member.request_excerpt.clone(),
+        )),
         intent: intent.map(Box::new),
         onto: onto.map(Box::new),
         id,

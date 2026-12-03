@@ -73,12 +73,14 @@ fn seeded() -> (Store, [QueueItem; 3]) {
     store.insert_repo(&alpha).unwrap();
     let a = store.insert_item(&item(Some(&alpha), "a"), None).unwrap();
     let b = QueueItem {
+        scope: Default::default(),
         intent: None,
         pipeline: "ask".into(),
         ..item(Some(&alpha), "b")
     };
     let b = store.insert_item(&b, None).unwrap();
     let c = QueueItem {
+        scope: Default::default(),
         intent: None,
         pipeline: "ask".into(),
         ..item(None, "c")

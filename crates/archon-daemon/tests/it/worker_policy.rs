@@ -547,6 +547,7 @@ async fn a_leaf_stage_runs_though_its_unused_worker_pin_left_the_catalog() {
 async fn lead_of(h: &Harness, pipeline: &str, plan: ModelPlan, level: ReviewLevel) -> SpawnRequest {
     add_origin(h);
     let request = EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

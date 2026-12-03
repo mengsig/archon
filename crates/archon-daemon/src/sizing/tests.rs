@@ -31,6 +31,7 @@ fn each_plan_key_is_sized_from_its_own_stage() {
 fn critical_item() -> QueueItem {
     let at = archon_core::now();
     QueueItem {
+        scope: Default::default(),
         intent: None,
         onto: None,
         id: archon_core::id::QueueItemId::new(),

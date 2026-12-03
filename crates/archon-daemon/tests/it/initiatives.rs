@@ -29,6 +29,7 @@ fn request() -> EnqueueInitiative {
 
 fn member(repo: &str) -> InitiativeMember {
     InitiativeMember {
+        request_excerpt: None,
         intent: None,
         onto: None,
         repo: RepoRef(repo.into()),

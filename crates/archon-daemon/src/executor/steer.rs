@@ -57,16 +57,20 @@ pub(crate) struct Asked<'a> {
 
 /// What an agent is told when a steer amended its task's brief, naming who
 /// wrote the note: Archon relays it, and only the operator's is theirs.
-pub(crate) fn note_message(note: &str, by: SteeredBy) -> String {
+pub(crate) fn note_message(note: &str, by: SteeredBy, version: Option<usize>) -> String {
     assert!(!note.trim().is_empty(), "a note says something");
+    assert!(version.is_none_or(|version| version >= 2));
     let source = match by {
         SteeredBy::Operator => "Archon relays the operator's steer",
         SteeredBy::Orchestrator => "Archon steer from the orchestrator",
     };
+    let amendment = match version {
+        Some(version) => format!("amended to scope version {version}"),
+        None => "amended".into(),
+    };
     format!(
-        "{source}: the brief of your task was amended. Take the amendment into account and \
-         go on with your work; it does not restart your task.\n\n{}",
-        note.trim()
+        "{source}: the brief of your task was {amendment}. Take the amendment into account and \
+         go on with your work; it does not restart your task.\n\n{note}"
     )
 }
 
@@ -175,6 +179,7 @@ pub(crate) async fn confirm_adoption(
         by,
         what: what.join("; "),
         note: None,
+        scope_version: None,
     };
     audit::record(&mut store, &steered.item.id, Some(run), record)
 }
@@ -270,7 +275,13 @@ pub(crate) fn record_resized(
         .collect::<Vec<_>>()
         .join("; ");
     let (at, note) = (archon_core::now(), None);
-    let record = SteerRecord { at, by, what, note };
+    let record = SteerRecord {
+        at,
+        by,
+        what,
+        note,
+        scope_version: None,
+    };
     audit::record(store, &run.item, Some(&run.id), record)
 }
 
@@ -344,6 +355,10 @@ async fn apply(
             by,
             what: what.clone(),
             note: change.note.clone(),
+            scope_version: change
+                .note
+                .as_ref()
+                .map(|_| change.blueprint.item.scope.version()),
         };
         audit::record(&mut store, &run.item, Some(&run.id), record)?;
     }
@@ -477,7 +492,7 @@ fn owe_live(
             owed::owe(store, id, lead)?;
         }
         if let Some(note) = &change.note {
-            owe_note(store, id, note, by)?;
+            owe_note(store, id, note, by, change.blueprint.item.scope.version())?;
         }
         owing.push(id.clone());
     }
@@ -492,13 +507,14 @@ fn owe_note(
     id: &StageRunId,
     note: &str,
     by: SteeredBy,
+    version: usize,
 ) -> Result<(), ArchonError> {
     assert!(!note.trim().is_empty(), "a steer's note says something");
     if let Some(agent) = store.stage_run(id)?.aether_agent {
         crate::agent_messages::grant_reply(store, &agent, None)?;
         crate::clarifications::answer(store, &agent, note)?;
     }
-    let text = note_message(note, by);
+    let text = note_message(note, by, Some(version));
     let to_lead = Delivery {
         key: NotificationId::new().as_str().to_owned(),
         lead: Some(text.clone()),

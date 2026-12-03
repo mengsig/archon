@@ -191,6 +191,7 @@ impl Store {
              force-push.",
             parent.parent_branch, run.branch
         );
+        fix.scope = Box::new(archon_core::brief::BriefScope::submitted(None));
         fix.dependencies.clear();
         fix.initiative = None;
         fix.origin = None;
@@ -255,6 +256,7 @@ impl Store {
         fix.model_plan = owner.model_plan.copy_for(&owner.id, &fix.id, Some(&note));
         fix.title = format!("Refresh {} onto {}", owner.id, refresh.base);
         fix.brief = refresh_brief(owner, &run.branch, refresh);
+        fix.scope = Box::new(archon_core::brief::BriefScope::submitted(None));
         if let Some(onto) = fix.onto.as_mut() {
             assert_eq!(
                 onto.head_ref, refresh.base,

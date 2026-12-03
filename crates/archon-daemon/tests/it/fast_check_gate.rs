@@ -77,6 +77,7 @@ async fn fast_check(h: &Harness, command: &str) {
 
 async fn started(h: &Harness, pipeline: &str) -> (QueueItem, PipelineRun) {
     let request = EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

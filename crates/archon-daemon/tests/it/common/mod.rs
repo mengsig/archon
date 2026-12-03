@@ -1738,6 +1738,7 @@ pub fn enqueue_request(
     model_plan: ModelPlan,
 ) -> EnqueueRequest {
     EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

@@ -124,6 +124,7 @@ async fn enqueue(
     review: Option<ReviewLevel>,
 ) -> QueueItem {
     let request = EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

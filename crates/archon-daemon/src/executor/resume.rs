@@ -87,9 +87,13 @@ pub(super) fn takeover(
     let item = store.run(run)?.item;
     let notes = steer::notes_since(store, &item, parked_at)?
         .into_iter()
-        .map(|(by, note)| ParkedNote {
-            text: steer::note_message(&note, by),
-            by,
+        .map(|record| ParkedNote {
+            text: steer::note_message(
+                record.note.as_deref().expect("steer note"),
+                record.by,
+                record.scope_version,
+            ),
+            by: record.by,
         })
         .collect();
     Ok(Takeover::Resume(KeptAgent {

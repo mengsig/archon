@@ -81,7 +81,9 @@ use crate::timing_report::{TimingQuery, TimingReport};
 /// 27: `enqueue` and `update_item` may carry an item `deadline`, which an
 /// older archond would drop, silently lifting the caller's wall limit; and
 /// `withdraw_question`, which an older archond does not know.
-pub const PROTOCOL_VERSION: u32 = 27;
+/// 28: enqueues may carry an exact request excerpt. An older archond would
+/// drop it, so the item and its reviewers would lose the source.
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// The oldest protocol archond accepts from `archon-web`; every other client
 /// ships in archond's own binary and must match exactly.
@@ -92,6 +94,7 @@ pub const FIRST_FEATURE_PROTOCOL_VERSION: u32 = 24;
 
 const DESIGN_PROTOCOL_VERSION: u32 = 25;
 const DESIGN_ITERATIONS_PROTOCOL_VERSION: u32 = 26;
+const UPDATE_CONTROL_PROTOCOL_VERSION: u32 = 27;
 
 pub mod changes;
 pub mod compat;
@@ -221,7 +224,9 @@ pub fn negotiate(
             let introduced = match **f {
                 feature::DESIGN_SESSIONS | feature::DESIGN_UNSUBSCRIBE => DESIGN_PROTOCOL_VERSION,
                 feature::DESIGN_ITERATIONS => DESIGN_ITERATIONS_PROTOCOL_VERSION,
-                feature::UPDATE_HANDOVER | feature::RESTART_CONTROL => PROTOCOL_VERSION,
+                feature::UPDATE_HANDOVER | feature::RESTART_CONTROL => {
+                    UPDATE_CONTROL_PROTOCOL_VERSION
+                }
                 _ => FIRST_FEATURE_PROTOCOL_VERSION,
             };
             protocol_version >= introduced
@@ -1536,6 +1541,9 @@ pub struct EnqueueRequest {
     pub pipeline: Option<String>,
     pub title: String,
     pub brief: String,
+    /// Verbatim text relevant to this item, excluding unrelated conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_excerpt: Option<String>,
     #[serde(default)]
     pub priority: Priority,
     #[serde(default)]
@@ -3273,6 +3281,7 @@ mod tests {
     #[test]
     fn item_summaries_carry_the_items_own_fields_at_the_top() {
         let item = QueueItem {
+            scope: Default::default(),
             intent: None,
             onto: None,
             id: QueueItemId::new(),

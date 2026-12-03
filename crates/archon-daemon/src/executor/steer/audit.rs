@@ -4,7 +4,7 @@
 use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId};
-use archon_core::steer::{MAX_STEER_RECORDS, SteerRecord, SteeredBy};
+use archon_core::steer::{MAX_STEER_RECORDS, SteerRecord};
 use archon_queue::Store;
 
 /// `kv`: `steers:<item>` → the JSON list of [`SteerRecord`], oldest first.
@@ -70,12 +70,17 @@ pub(crate) fn notes_since(
     store: &Store,
     item: &QueueItemId,
     since: Timestamp,
-) -> Result<Vec<(SteeredBy, String)>, ArchonError> {
-    let notes: Vec<(SteeredBy, String)> = records(store, item)?
+) -> Result<Vec<SteerRecord>, ArchonError> {
+    let notes: Vec<_> = records(store, item)?
         .into_iter()
-        .filter(|record| record.at > since)
-        .filter_map(|record| record.note.map(|note| (record.by, note)))
+        .filter(|record| record.at > since && record.note.is_some())
         .collect();
-    assert!(notes.iter().all(|(_, note)| !note.trim().is_empty()));
+    assert!(notes.iter().all(|record| {
+        record
+            .note
+            .as_ref()
+            .is_some_and(|note| !note.trim().is_empty())
+    }));
+    assert!(notes.is_sorted_by_key(|record| record.at));
     Ok(notes)
 }

@@ -105,6 +105,7 @@ pub(crate) fn contributor_commit(h: &Harness, file: &str, text: &str) -> String 
 
 pub(crate) fn enqueue_request(title: &str, pipeline: &str, review: ReviewLevel) -> EnqueueRequest {
     EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         repo: Some(RepoRef(REPO_NAME.into())),

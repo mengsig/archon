@@ -62,6 +62,9 @@ pub(super) async fn enqueue_item(
 ) -> Result<QueueItem, ArchonError> {
     req.intent = resolve_intent(ctx, req.intent.as_ref(), req.onto.as_ref()).await?;
     check_enqueue(&req.title, &req.brief, &req.tags, req.budget_usd)?;
+    if let Some(excerpt) = &req.request_excerpt {
+        archon_core::queue::check_scope_text("request_excerpt", excerpt)?;
+    }
     let (env, mut resolved) = enqueue_context(ctx, &req).await?;
     let key = req
         .idempotency_key
@@ -130,6 +133,9 @@ fn unplanned_item(
     );
     let now = archon_core::now();
     QueueItem {
+        scope: Box::new(archon_core::brief::BriefScope::submitted(
+            req.request_excerpt.clone(),
+        )),
         intent: req.intent.clone().map(Box::new),
         onto: onto.map(Box::new),
         id: QueueItemId::new(),
@@ -1970,6 +1976,7 @@ mod tests {
             review_only: true,
         };
         let item = QueueItem {
+            scope: Default::default(),
             intent: None,
             onto: Some(Box::new(onto)),
             id: QueueItemId::new(),

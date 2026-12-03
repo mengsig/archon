@@ -480,6 +480,7 @@ async fn a_known_diff_size_never_pools_evidence_from_another_size() {
     partial.0.remove("implement");
     let request = |size: &str| {
         Request::Enqueue(archon_core::protocol::EnqueueRequest {
+            request_excerpt: None,
             intent: None,
             onto: None,
             stage_timeouts: Default::default(),

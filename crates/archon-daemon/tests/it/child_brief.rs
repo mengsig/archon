@@ -12,13 +12,17 @@ use archon_aether::fake::{self, FakeAether, Scripted};
 use archon_aether::wire::CHILD_PREAMBLE_FEATURE;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
+use archon_core::intent::{
+    ApprovedIntent, IntentBinding, IntentSource, Requirement, RequirementKind,
+};
 use archon_core::notify::{FeedEntry, NotificationKind};
-use archon_core::protocol::{Reply, Request};
+use archon_core::protocol::{ItemPatch, Reply, Request};
 use archon_core::queue::QueueItem;
+use archon_core::steer::Steer;
 use archon_daemon::{dispatcher, executor, pump};
 use archon_pipeline::child_brief::{
-    BRIEF_BEGIN, BRIEF_END, CHILD_BRIEF_LIMIT, CHILD_PREAMBLE_LIMIT, REVIEWER_ORDER,
-    REVIEWER_ORDER_BEFORE_PROBES, ReviewerOrder, child_preamble, reviewer_order_note,
+    BRIEF_BEGIN, BRIEF_END, CHILD_PREAMBLE_LIMIT, REVIEWER_ORDER, REVIEWER_ORDER_BEFORE_PROBES,
+    ReviewerOrder, reviewer_order_note,
 };
 use archon_pipeline::contract::PROBE_RULE;
 use common::Harness;
@@ -103,16 +107,21 @@ prompt = "ship.md"
 timeout_minutes = 90
 "#;
 
-/// An item whose brief is exactly `brief`, dispatched to its first stage.
-async fn item_with_brief(h: &Harness, brief: &str) -> QueueItem {
-    item_in(h, common::PIPELINE, brief).await
+/// An item with a short brief and no separate excerpt.
+async fn item_in(h: &Harness, pipeline: &str, brief: &str) -> QueueItem {
+    item_with_scope(h, pipeline, brief, None).await
 }
 
-/// [`item_with_brief`] in pipeline `pipeline`.
-async fn item_in(h: &Harness, pipeline: &str, brief: &str) -> QueueItem {
+async fn item_with_scope(
+    h: &Harness,
+    pipeline: &str,
+    brief: &str,
+    excerpt: Option<&str>,
+) -> QueueItem {
     let mut request =
         common::enqueue_request(common::REPO_NAME, pipeline, "a change", common::plan());
     request.brief = brief.to_owned();
+    request.request_excerpt = excerpt.map(str::to_owned);
     let Reply::Item(item) = h.cli(Request::Enqueue(request)).await.expect("enqueued") else {
         panic!("enqueue replies with the item");
     };
@@ -132,7 +141,8 @@ async fn every_new_child_gets_the_verbatim_request_once_and_a_reviewer_its_order
     let h = Harness::new().await;
     let aether = common::connect_aether_for_delegations(&h).await;
     let brief = "\n  Fix the parser.\nDo not use sub-agents.  \n\n";
-    let item = item_with_brief(&h, brief).await;
+    let item = item_with_scope(&h, common::PIPELINE, "Fix the parser.", Some(brief)).await;
+    assert!(!item.brief.contains("Do not use sub-agents."));
     let lead = h.running().await.remove(0).aether_agent.expect("a lead");
     let delegate = |role| h.backend.delegate_as(&lead, common::REVIEW_MODEL, role);
     let (worker, reviewer) = (delegate("worker"), delegate("Reviewer"));
@@ -191,6 +201,157 @@ async fn every_new_child_gets_the_verbatim_request_once_and_a_reviewer_its_order
 }
 
 #[tokio::test]
+async fn every_review_stage_gets_the_boundary_omitted_from_the_work_order() {
+    let h = Harness::new().await;
+    let source = "\nFix the parser. Keep the original flag name.  \n";
+    let item = item_with_scope(&h, common::PIPELINE, "Fix the parser.", Some(source)).await;
+    assert!(!item.brief.contains("flag"));
+    h.settle_running(|_| common::completed("parser fixed"))
+        .await;
+    h.dispatch().await;
+    let requests = h.backend.requests();
+    let reviews: Vec<_> = requests
+        .iter()
+        .filter(|r| r.labels["archon.stage"] == "review")
+        .collect();
+    assert_eq!(reviews.len(), 2);
+    let block = format!("{BRIEF_BEGIN}\n{source}\n{BRIEF_END}");
+    assert!(reviews.iter().all(|r| r.objective.contains(&block)));
+}
+
+#[tokio::test]
+async fn an_enqueue_replay_cannot_replace_the_source() {
+    let h = Harness::new().await;
+    let mut request = common::enqueue_request(
+        common::REPO_NAME,
+        common::PIPELINE,
+        "parser change",
+        common::plan(),
+    );
+    let source = "Keep the old flag. ";
+    request.request_excerpt = Some(source.into());
+    request.idempotency_key = Some("parser-work".into());
+    let Reply::Item(first) = h.cli(Request::Enqueue(request.clone())).await.unwrap() else {
+        panic!("enqueued item")
+    };
+    let Reply::Item(replayed) = h.cli(Request::Enqueue(request.clone())).await.unwrap() else {
+        panic!("replayed item")
+    };
+    assert_eq!(first.id, replayed.id);
+    request.request_excerpt = Some("Change the flag.".into());
+    let error = h.cli(Request::Enqueue(request)).await.unwrap_err();
+    assert!(error.to_string().contains("different request"), "{error}");
+    let kept = h.item(&first.id).await;
+    assert_eq!(kept.scope.original(&kept.brief), source);
+    assert_eq!(kept.scope.version(), 1);
+}
+
+#[tokio::test]
+async fn a_review_stage_is_told_when_an_older_item_has_legacy_provenance() {
+    let h = Harness::new().await;
+    let item = h.enqueue("older parser fix").await;
+    let connection = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+    let changed = connection
+        .execute(
+            "UPDATE items SET data = json_remove(data, '$.scope') WHERE id = ?1",
+            [item.id.as_str()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(connection);
+    h.dispatch().await;
+    h.settle_running(|_| common::completed("parser fixed"))
+        .await;
+    h.dispatch().await;
+
+    let requests = h.backend.requests();
+    let review = requests
+        .iter()
+        .find(|request| request.labels["archon.stage"] == "review")
+        .expect("a reviewer");
+    assert!(
+        review
+            .objective
+            .contains("legacy provenance (original request unavailable)")
+    );
+    let block = format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}", item.brief);
+    assert!(review.objective.contains(&block));
+}
+
+#[tokio::test]
+async fn a_child_gets_only_the_items_selected_approved_requirements() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let mut plan = common::plan();
+    plan.0.insert(
+        "intent-acceptance".into(),
+        vec![common::choice(
+            common::REVIEW_MODEL,
+            archon_core::model::Effort::High,
+        )],
+    );
+    let intent = split_intent();
+    h.ctx
+        .store
+        .lock()
+        .await
+        .save_approved_intent(&intent)
+        .unwrap();
+    let mut request =
+        common::enqueue_request(common::REPO_NAME, common::PIPELINE, "parser change", plan);
+    request.intent = Some(IntentBinding {
+        id: intent.id,
+        version: 1,
+        requirements: vec!["parser".into()],
+    });
+    request.brief = "Fix the parser.".into();
+    assert!(matches!(
+        h.cli(Request::Enqueue(request)).await.unwrap(),
+        Reply::Item(_)
+    ));
+    h.dispatch().await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let child = h
+        .backend
+        .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
+    hold_children(
+        &aether,
+        Held::from([(child.to_string(), ("reviewer", String::new()))]),
+    );
+    handle(&h, &created(&lead, &child, 83)).await;
+    let [note] = notes_to(&h, &child).try_into().expect("one scope note");
+    assert!(note.contains("approved intent split v1"));
+    assert!(note.contains("Keep the parser flag name exactly."));
+    assert!(!note.contains("unrelated private chat"));
+    assert!(!note.contains("Retain the export column order."));
+}
+
+fn split_intent() -> ApprovedIntent {
+    let requirement = |id: &str, text: &str| Requirement {
+        id: id.into(),
+        text: text.into(),
+        kind: RequirementKind::Behaviour,
+        images: Vec::new(),
+        owner: "proposal".into(),
+    };
+    ApprovedIntent {
+        id: "split".into(),
+        version: 1,
+        operator_words: "Fix the parser and exporter. Some unrelated private chat.".into(),
+        source: IntentSource::Gate {
+            item: "parent".into(),
+            gate: "proposal".into(),
+        },
+        artifacts: Vec::new(),
+        images: Vec::new(),
+        requirements: vec![
+            requirement("parser", "Keep the parser flag name exactly."),
+            requirement("export", "Retain the export column order."),
+        ],
+    }
+}
+
+#[tokio::test]
 async fn with_child_preamble_the_lead_carries_the_request_and_only_a_reviewer_gets_a_note() {
     let h = Harness::new().await;
     h.add_pipeline(DELEGATING, DELEGATING_TOML);
@@ -198,8 +359,8 @@ async fn with_child_preamble_the_lead_carries_the_request_and_only_a_reviewer_ge
     let brief = "\n  Fix the parser.\nDo not use sub-agents.  \n\n";
     let item = item_in(&h, DELEGATING, brief).await;
     let [request] = h.backend.requests().try_into().expect("one lead");
-    let preamble = child_preamble(item.id.as_str(), brief, "");
-    assert_eq!(request.child_preamble.as_deref(), Some(preamble.as_str()));
+    let preamble = request.child_preamble.expect("a preamble");
+    assert!(preamble.contains("version 1"));
     assert!(preamble.contains(&format!("{BRIEF_BEGIN}\n{brief}\n{BRIEF_END}\n")));
     let lead = h.running().await.remove(0).aether_agent.expect("a lead");
     let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
@@ -291,63 +452,79 @@ async fn without_child_preamble_a_delegating_lead_gets_none_and_children_their_n
     hold_children(&aether, held);
     handle(&h, &created(&lead, &worker, 80)).await;
     let [note] = notes_to(&h, &worker).try_into().expect("one note");
-    let whole = format!("the output of `archon queue show {}`", item.id);
-    let expected =
-        archon_pipeline::child_brief::child_brief_note(item.id.as_str(), brief, None, &whole);
-    assert_eq!(note, expected, "#549's note, unchanged");
+    assert!(note.contains(item.id.as_str()));
+    assert!(note.contains(&format!("{BRIEF_BEGIN}\n{brief}\n{BRIEF_END}")));
 }
 
 #[tokio::test]
-async fn with_child_preamble_a_long_request_is_cut_within_aethers_limit() {
+async fn a_large_excerpt_uses_a_readable_attachment_for_each_scope_version() {
+    for features in [&[CHILD_PREAMBLE_FEATURE][..], &[]] {
+        let h = Harness::new().await;
+        h.add_pipeline(DELEGATING, DELEGATING_TOML);
+        let aether = common::connect_aether_featuring(&h, features).await;
+        let source = format!("  Keep the flag.\n{}é\n", "a".repeat(CHILD_PREAMBLE_LIMIT));
+        let item = item_with_scope(&h, DELEGATING, "Fix the parser.", Some(&source)).await;
+        let [request] = h.backend.requests().try_into().expect("one lead");
+        let stage = h.running().await.remove(0);
+        let lead = stage.aether_agent.expect("a lead");
+        let reviewer = h
+            .backend
+            .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
+        hold_children(
+            &aether,
+            Held::from([(reviewer.to_string(), ("reviewer", String::new()))]),
+        );
+        handle(&h, &created(&lead, &reviewer, 90)).await;
+        let [note] = notes_to(&h, &reviewer).try_into().expect("a note");
+        let delivered = request.child_preamble.as_deref().unwrap_or(&note);
+        let first_path = attachment_path(delivered);
+        assert!(delivered.len() < CHILD_PREAMBLE_LIMIT);
+        assert!(!delivered.contains("Keep the flag."));
+        assert!(!request.objective.contains("Keep the flag."));
+        assert_eq!(std::fs::read_to_string(&first_path).unwrap(), source);
+        assert!(note.contains(REVIEWER_ORDER));
+
+        amend(&h, &item, "  Also preserve whitespace.  ").await;
+        let next = h
+            .backend
+            .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
+        hold_children(
+            &aether,
+            Held::from([(next.to_string(), ("reviewer", String::new()))]),
+        );
+        handle(&h, &created(&lead, &next, 91)).await;
+        let [note] = notes_to(&h, &next).try_into().expect("a newer scope");
+        let next_path = attachment_path(&note);
+        assert_ne!(first_path, next_path);
+        assert!(note.contains("version 2"));
+        assert_eq!(std::fs::read_to_string(&first_path).unwrap(), source);
+        assert_eq!(
+            std::fs::read_to_string(next_path).unwrap(),
+            format!("{source}\n\n## Scope amendment (version 2)\n\n  Also preserve whitespace.  ")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_long_brief_without_an_excerpt_is_also_attached_instead_of_inlined() {
     let h = Harness::new().await;
-    h.add_pipeline(DELEGATING, DELEGATING_TOML);
-    let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
-    // Short enough for a note, too long for a framed preamble.
-    let brief = format!("{}é", "a".repeat(CHILD_BRIEF_LIMIT - 2));
-    let item = item_in(&h, DELEGATING, &brief).await;
+    let brief = format!("Keep the flag.\n{}\n", "é".repeat(CHILD_PREAMBLE_LIMIT));
+    item_in(&h, common::PIPELINE, &brief).await;
     let [request] = h.backend.requests().try_into().expect("one lead");
-    let preamble = request.child_preamble.expect("a preamble");
-    assert!(preamble.len() <= CHILD_PREAMBLE_LIMIT, "{}", preamble.len());
-    let workspace = h.run(&item.id).await.workspace;
-    let stage = h.running().await.remove(0);
-    let snapshot = format!(".archon/reports/request-{}.{}.txt", item.id, stage.id);
-    let path = workspace.join(snapshot);
-    let start = preamble.find(BRIEF_BEGIN).expect("delimited") + BRIEF_BEGIN.len() + 1;
-    let end = preamble.rfind(BRIEF_END).expect("delimited") - 1;
-    let shown = &preamble[start..end];
-    assert!(brief.starts_with(shown), "the part sent is verbatim");
-    let line = format!(
-        "Archon: {} bytes of the request are omitted here; read it whole in {}\n",
-        brief.len() - shown.len(),
-        path.display()
+    assert!(!request.objective.contains("Keep the flag."));
+    assert_eq!(
+        std::fs::read_to_string(attachment_path(&request.objective)).unwrap(),
+        brief
     );
-    assert!(
-        preamble.ends_with(&line),
-        "{}",
-        &preamble[preamble.len() - 300..]
-    );
-    let whole = std::fs::read_to_string(&path).expect("the whole request is written");
-    assert_eq!(whole, brief, "byte for byte");
-    // An amendment's note writes its own file; the preamble's snapshot stays.
-    let amended = amend(&h, &item, "Also keep the old flag.").await;
-    let lead = stage.aether_agent.expect("a lead");
-    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
-    hold_children(
-        &aether,
-        Held::from([(worker.to_string(), ("worker", String::new()))]),
-    );
-    handle(&h, &created(&lead, &worker, 90)).await;
-    let [note] = notes_to(&h, &worker)
-        .try_into()
-        .expect("the amended request");
-    let noted = workspace.join(format!(".archon/reports/request-{}.txt", item.id));
-    assert!(
-        note.contains(&noted.display().to_string()),
-        "{}",
-        &note[note.len() - 300..]
-    );
-    assert_eq!(std::fs::read_to_string(&noted).unwrap(), amended.brief);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), brief, "unchanged");
+}
+
+fn attachment_path(note: &str) -> std::path::PathBuf {
+    let line = note
+        .lines()
+        .find_map(|line| line.strip_prefix("Read the complete request and any amendments in "))
+        .expect("the note points to an attachment");
+    let quoted = line.strip_suffix('.').expect("a complete line");
+    std::path::PathBuf::from(serde_json::from_str::<String>(quoted).expect("quoted absolute path"))
 }
 
 /// Amend running item `item`'s brief with `text`, as a live steer does.
@@ -368,7 +545,7 @@ async fn with_child_preamble_a_child_after_an_amendment_gets_the_current_request
     let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
     let item = item_in(&h, DELEGATING, "Fix the parser.").await;
     let lead = h.running().await.remove(0).aether_agent.expect("a lead");
-    let amended = amend(&h, &item, "Also keep the old flag.").await;
+    amend(&h, &item, "Also keep the old flag.").await;
     let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
     let reviewer = h
         .backend
@@ -380,7 +557,9 @@ async fn with_child_preamble_a_child_after_an_amendment_gets_the_current_request
     );
     handle(&h, &created(&lead, &worker, 91)).await;
     handle(&h, &created(&lead, &reviewer, 92)).await;
-    let block = format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}\n", amended.brief);
+    let block = format!(
+        "{BRIEF_BEGIN}\nFix the parser.\n\n## Scope amendment (version 2)\n\nAlso keep the old flag.\n{BRIEF_END}\n"
+    );
     for child in [&worker, &reviewer] {
         let [note] = notes_to(&h, child).try_into().expect("the current request");
         assert!(note.contains(&block), "{note}");
@@ -389,35 +568,88 @@ async fn with_child_preamble_a_child_after_an_amendment_gets_the_current_request
 }
 
 #[tokio::test]
-async fn a_request_past_the_bound_is_cut_with_the_path_of_its_whole_text() {
-    let h = Harness::new().await;
+async fn a_replayed_delivery_keeps_its_scope_after_another_steer_and_restart() {
+    let mut h = Harness::new().await;
     let aether = common::connect_aether_for_delegations(&h).await;
-    let brief = format!(
-        "{}é{}",
-        "a".repeat(CHILD_BRIEF_LIMIT - 1),
-        "tail ".repeat(1000)
-    );
-    let item = item_with_brief(&h, &brief).await;
+    let item = item_in(&h, common::PIPELINE, "Fix the parser.").await;
     let lead = h.running().await.remove(0).aether_agent.expect("a lead");
-    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    let first = "  Keep the old flag.  \n";
+    steer_scope(&h, &item, first, 2).await;
+    assert!(h.backend.relayed().iter().any(|(to, note)| {
+        to == &lead && note.contains("scope version 2") && note.ends_with(first)
+    }));
+
+    let child = h
+        .backend
+        .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
     hold_children(
         &aether,
-        Held::from([(worker.to_string(), ("worker", String::new()))]),
+        Held::from([(child.to_string(), ("reviewer", String::new()))]),
     );
-    handle(&h, &created(&lead, &worker, 30)).await;
-    let [note] = notes_to(&h, &worker).try_into().expect("one note");
-    let shown = &brief[..CHILD_BRIEF_LIMIT - 1];
-    assert!(note.contains(&format!("{BRIEF_BEGIN}\n{shown}\n{BRIEF_END}\n")));
-    let omitted = brief.len() - shown.len();
-    let workspace = h.run(&item.id).await.workspace;
-    let path = workspace.join(format!(".archon/reports/request-{}.txt", item.id));
-    let line = format!(
-        "Archon: {omitted} bytes of the request are omitted here; read it whole in {}\n",
-        path.display()
+    let event = created(&lead, &child, 91);
+    h.backend
+        .fail_next_message(ArchonError::Unavailable("lost reply".into()));
+    assert!(pump::handle_fleet_event(&h.ctx, &event).await.is_err());
+
+    let second = "Keep help text unchanged.";
+    steer_scope(&h, &item, second, 3).await;
+    h.restart();
+    handle(&h, &event).await;
+    handle(&h, &event).await;
+    let issued: Vec<_> = notes_to(&h, &child)
+        .into_iter()
+        .filter(|note| note.contains(BRIEF_BEGIN))
+        .collect();
+    let [note] = issued.try_into().expect("exactly one replayed scope note");
+    assert!(note.contains("version 2"));
+    assert!(note.contains(first));
+    assert!(!note.contains(second));
+    assert_eq!(
+        h.item(&item.id)
+            .await
+            .scope
+            .amendments()
+            .collect::<Vec<_>>(),
+        [(2, first), (3, second)]
     );
-    assert!(note.contains(&line), "{}", &note[note.len() - 300..]);
-    let whole = std::fs::read_to_string(&path).expect("the whole request is written");
-    assert_eq!(whole, brief, "byte for byte");
+}
+
+async fn steer_scope(h: &Harness, item: &QueueItem, note: &str, version: usize) {
+    let request = Request::SteerItem {
+        item: item.id.clone(),
+        steer: Steer {
+            note: Some(note.into()),
+            ..Steer::default()
+        },
+    };
+    let Reply::Item(steered) = h.cli(request).await.unwrap() else {
+        panic!("steered item")
+    };
+    assert_eq!(steered.id, item.id);
+    assert_eq!(steered.scope.version(), version);
+    assert_eq!(steered.scope.amendments().last(), Some((version, note)));
+}
+
+#[tokio::test]
+async fn a_queued_brief_append_records_its_exact_text_at_the_next_version() {
+    let h = Harness::new().await;
+    let item = h.enqueue("parser update").await;
+    let text = "\n  Keep the original flags.  \n";
+    let request = Request::UpdateItem {
+        item: item.id.clone(),
+        patch: ItemPatch {
+            brief_append: Some(text.into()),
+            ..ItemPatch::default()
+        },
+    };
+    h.cli(request).await.unwrap();
+    let updated = h.item(&item.id).await;
+    assert_eq!(updated.scope.original(&updated.brief), item.brief);
+    assert_eq!(updated.scope.amendments().collect::<Vec<_>>(), [(2, text)]);
+    h.dispatch().await;
+    let [request] = h.backend.requests().try_into().expect("one lead");
+    assert!(request.objective.contains(text));
+    assert!(request.objective.contains("version 2"));
 }
 
 #[tokio::test]

@@ -16,6 +16,10 @@ Take the first that fits:
    a large request is a backlog ordered with `depends_on` and `priority`,
    and a user-facing one has outcome criteria and one item owning them
    (`guide(topic=validation)`).
+   Put the operator's exact words for each item in `request_excerpt`, including
+   boundaries and exclusions. For split work, copy only the words that govern
+   that item. Leave unrelated chat out. Use `brief` for the work order and bind
+   any approved intent with the requirement IDs for that item.
    Queue clear changes at once, in one message; read code only to split
    them or judge risk, not to fix or test them. Never change a repository,
    build, run apps, drive journeys or do long multi-step work (reports,
@@ -105,8 +109,8 @@ siblings. A merge refused for a conflict or a moved base takes
 `refresh_item`, never `retry_item`, then the merge again.
 
 **Initiatives.** A change across repositories is one `enqueue_initiative`
-(`update_initiative` amends its contract). Act on `initiative_finished`, not
-a member.
+(`update_initiative` amends its contract). Supply `request_excerpt` for each
+member. Act on `initiative_finished`, not a member.
 
 Write a pipeline, in the user pipelines directory (see This installation),
 only for work the operator keeps asking for. Never overwrite one you did not

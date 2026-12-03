@@ -212,6 +212,12 @@ pub fn item_detail(detail: &ItemDetail, names: &RepoNames, full: bool) -> String
         run_lines(&mut out, detail, run, full);
     }
     steer_lines(&mut out, &detail.steers);
+    let _ = writeln!(
+        out,
+        "scope version {}: {}",
+        item.scope.version(),
+        item.scope.source.label()
+    );
     let _ = write!(out, "\n{}", sanitize(item.brief.trim_end()));
     out
 }
@@ -336,7 +342,10 @@ fn steer_lines(out: &mut String, steers: &[SteerRecord]) {
             sanitize_line(&steer.what)
         );
         if let Some(note) = &steer.note {
-            let _ = writeln!(out, "  note: {}", sanitize_line(note));
+            let label = steer
+                .scope_version
+                .map_or_else(|| "note".into(), |v| format!("scope version {v}"));
+            let _ = writeln!(out, "  {label}: {}", sanitize_line(note));
         }
     }
 }
@@ -570,6 +579,7 @@ mod tests {
 
     fn queue_item(repo: Option<&RepoId>, title: &str, pipeline: &str) -> QueueItem {
         QueueItem {
+            scope: Default::default(),
             intent: None,
             onto: None,
             id: QueueItemId::new(),
@@ -1071,12 +1081,14 @@ mod tests {
         let mut detail = detail_with_stages();
         detail.steers = vec![
             SteerRecord {
+                scope_version: None,
                 at,
                 by: SteeredBy::Orchestrator,
                 what: "amended the brief".into(),
                 note: Some("Use the v2 client.\n\x1b[2Kqi_FAKE".into()),
             },
             SteerRecord {
+                scope_version: None,
                 at: at + chrono::Duration::minutes(5),
                 by: SteeredBy::Operator,
                 what: "removed stage `review`".into(),

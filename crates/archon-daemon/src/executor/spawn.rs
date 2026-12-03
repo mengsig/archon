@@ -179,7 +179,7 @@ pub(crate) fn issuing_spawn(
     store: &Store,
     id: &StageRunId,
 ) -> Result<Option<StoredSpawn>, ArchonError> {
-    let mut spawn = match load_spawn(store, id) {
+    let spawn = match load_spawn(store, id) {
         Ok(spawn) => spawn,
         Err(ArchonError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
@@ -187,7 +187,15 @@ pub(crate) fn issuing_spawn(
     if spawn.resume.is_none() {
         return Ok(Some(spawn));
     }
-    let mut stage = store.stage_run(id)?;
+    first_issuing(store, store.stage_run(id)?, spawn)
+}
+
+/// [`issuing_spawn`] for `spawn`, the request of `stage`, which need not be stored yet.
+fn first_issuing(
+    store: &Store,
+    mut stage: StageRun,
+    mut spawn: StoredSpawn,
+) -> Result<Option<StoredSpawn>, ArchonError> {
     let stages = store.stage_runs(&stage.run)?;
     // Each step goes strictly earlier, so the walk ends within the run.
     for _ in 0..stages.len() {
@@ -1384,7 +1392,14 @@ fn save_review_spawn(
     reviews: bool,
     replacing: Option<&StageRun>,
 ) -> Result<(), ArchonError> {
-    if let Some(handoff) = super::review::prior_handoff(store, stage, reviews, replacing)? {
+    // A resumed agent keeps the contract first issued to it, not the one rendered now.
+    let held = match spawn.resume {
+        None => Some(spawn.request.instructions.clone()),
+        Some(_) => first_issuing(store, stage.clone(), spawn.clone())?
+            .map(|issuing| issuing.request.instructions),
+    };
+    let handed = (reviews, held.as_deref());
+    if let Some(handoff) = super::review::prior_handoff(store, stage, handed, replacing)? {
         assert!(!spawn.request.objective.is_empty());
         spawn.request.objective.push_str(&handoff.text);
         if let Some(resume) = &mut spawn.resume {

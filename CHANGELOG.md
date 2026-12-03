@@ -29,6 +29,29 @@
 
 ### Changed
 
+- Every reviewer a stage delegates (direct, adaptive, swarm integrate; whole
+  reads and re-reviews) runs at `medium` effort or higher, even when its lead
+  runs at `low` or the item's plan names a `low` reviewer; an explicit higher
+  review effort still wins (with effort sizing, a named or configured effort
+  above `medium` is that reviewer's least, which the rubric only raises), and
+  only a model policy capping efforts at `low` lowers it. The effort rubric no longer offers `low` for reviews. Existing
+  `model_plan` files load unchanged: a planned `low` reviewer is raised.
+- Reviewers are told to list the behaviour the request requires or clearly
+  implies (ordering and precedence, boundaries, invariants of rejected
+  operations, interface shapes, formats) and to probe the change for each
+  themselves. A new blocking finding quotes the request in `citation` and gives
+  `probe` (`{"command", "expected", "observed"}`, all filled), a probe the lead
+  can rerun that shows the violation. The gate records a new blocker lacking
+  either as a non-blocking follow-up before any other check, never as a
+  refused record, so a `fail` whose blockers all lack one passes with them as
+  follow-ups. Only an earlier finding recorded blocking that a re-review upholds
+  needs no new probe: the first finding to list its ID upholds it and keeps the
+  probe recorded for it, and another finding under that ID is a new one. A lead
+  issued its contract before this change keeps the rule it was issued, and its
+  reviewers, and the replacement of one that returned no verdict, are told that
+  rule. A recorded finding's description carries its probe, so every handoff can
+  rerun it: a re-review that words the blocker anew or replaces its probe rewords
+  the record, which a resumed lead is handed too.
 - `adaptive` is one build pipeline whose lead decides whether to build alone
   or split. Its description is now "One lead that builds alone or splits large
   independent work, has it reviewed, and Archon ships it". It no longer sets

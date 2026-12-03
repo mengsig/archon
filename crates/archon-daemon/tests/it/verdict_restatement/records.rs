@@ -2,7 +2,6 @@ use archon_core::error::ArchonError;
 use archon_core::protocol::Reply;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{RecordRepair, RunState, StageOutcome, StageRun};
-use archon_pipeline::review::UNCITED_BLOCKER_REFUSAL;
 use serde_json::{Value, json};
 
 use super::{call, forwarded_reply, only_running, settle};
@@ -159,6 +158,14 @@ async fn a_verdict_with_no_review_runs_the_missing_step_in_the_repair_turn() {
     ));
 }
 
+/// `verdict` with `field` taken from its first finding.
+fn without(mut verdict: Value, field: &str) -> Value {
+    let finding = verdict["findings"][0].as_object_mut();
+    let removed = finding.expect("a first finding").remove(field);
+    assert!(removed.is_some(), "the finding had `{field}`");
+    verdict
+}
+
 #[tokio::test]
 async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let h = Harness::new().await;
@@ -175,7 +182,7 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let mut proposed = change(&h.run(&item.id).await.workspace);
     let mut verdict = json!({
         "verdict": "pass", "head": proposed["commit"],
-        "findings": [{"title": "Check a boundary case in follow-up", "blocking": true, "evidence": "a failing test"}]
+        "findings": [{"title": "Check a boundary case in follow-up", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]
     });
     let submit = |verdict| {
         let request = call(Some(&reviewer), "Reviewed.", verdict, false);
@@ -190,12 +197,11 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         "{why}"
     );
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
-    verdict["findings"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("blocking");
-    let unclassified = refusal(submit(verdict.clone()).await.unwrap());
-    assert_eq!(unclassified, why);
+    let unclassified = without(verdict.clone(), "blocking");
+    assert_eq!(refusal(submit(unclassified).await.unwrap()), why);
+    // Without its probe the blocker is a follow-up, so the live check accepts the pass.
+    let unproven = without(verdict.clone(), "probe");
+    assert!(matches!(submit(unproven).await.unwrap(), Ok(Reply::Ok)));
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(
         submit(verdict.clone()).await.unwrap(),
@@ -266,10 +272,10 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
     }
 }
 
-/// A reviewer's precheck refuses a blocking finding that cites neither the request nor
-/// evidence, so it restates it before completing; a cited or evidenced one is accepted.
+/// A reviewer's precheck accepts a blocker lacking a citation or a full probe: Archon
+/// records it as a follow-up, never a refusal to restate. A grounded one is accepted too.
 #[tokio::test]
-async fn a_reviewer_restates_an_uncited_blocker_before_completing() {
+async fn a_reviewer_s_unproven_blocker_is_accepted_as_a_follow_up() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
@@ -290,18 +296,18 @@ async fn a_reviewer_restates_an_uncited_blocker_before_completing() {
             forwarded_reply(&h, &reviewer, request),
         )
     };
-    let opinion = json!({"title": "should answer 404", "blocking": true,
-        "failure_scenario": "GET /x answers 400"});
-    let why = refusal(submit(opinion).await.unwrap());
-    assert!(why.starts_with(UNCITED_BLOCKER_REFUSAL), "{why}");
-    assert!(why.contains("should answer 404"), "{why}");
-    for grounded in [
-        json!({"title": "should answer 404", "blocking": true,
-            "citation": "docs/api.md:12: \"an unknown id answers 404\""}),
-        json!({"title": "empty input panics", "blocking": true,
-            "evidence": "test parse_empty panicked: index out of bounds"}),
+    let probe = json!({"command": "curl -i /x", "expected": "404", "observed": "400"});
+    let citation = "docs/api.md:12: \"an unknown id answers 404\"";
+    for finding in [
+        json!({"title": "should answer 404", "blocking": true, "failure_scenario": "GET /x answers 400"}),
+        json!({"title": "should answer 404", "blocking": true, "probe": probe}),
+        json!({"title": "should answer 404", "blocking": true, "citation": citation}),
+        json!({"title": "should answer 404", "blocking": true, "citation": citation,
+            "probe": {"command": "curl -i /x", "expected": "404"}}),
+        json!({"title": "should answer 404", "blocking": true, "citation": citation, "probe": probe}),
     ] {
-        assert!(matches!(submit(grounded).await.unwrap(), Ok(Reply::Ok)));
+        let reply = submit(finding.clone()).await.unwrap();
+        assert!(matches!(reply, Ok(Reply::Ok)), "{finding}: {reply:?}");
     }
 }
 
@@ -456,7 +462,7 @@ async fn handoff_cannot_use_a_failed_review() {
         .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
     let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reviewer))).await;
     let mut fail = verdict_on(&built, "fail");
-    fail["findings"] = json!([{"title": "the change drops valid input", "blocking": true, "evidence": "a failing test"}]);
+    fail["findings"] = json!([{"title": "the change drops valid input", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     h.backend.complete_delegated(&reviewer, fail);
     assert_handoff_stops(&h, &item, "BLOCKED: the review record was refused").await;
 }

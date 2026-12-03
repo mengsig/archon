@@ -459,6 +459,7 @@ async fn report_kept_worktree(
         },
     )
     .await
+    .map(drop)
 }
 
 /// One `Blocker` when the operator must act, otherwise an `Outcome`, and the

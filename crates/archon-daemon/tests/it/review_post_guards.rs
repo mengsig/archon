@@ -5,7 +5,7 @@
 //! declaring no review are left alone, a retry is credited only with the kept pass's
 //! own reviewers, a stack keeps reading the pass while a retry delivers it and
 //! ships nothing once that retry lost it, whatever a later run without a
-//! review of its own ended as, a retry that reviews again and fails drops
+//! review of its own ended as or still keeps, a retry that reviews again and fails drops
 //! it, an unreadable head or a late
 //! report keeps it, an unreadable final report raises a blocker, and
 //! `get_stage` shows it.
@@ -299,6 +299,28 @@ async fn a_stack_ships_nothing_once_the_review_succeeded_with_no_pass_of_its_own
     let stacked = stacked_on(&h, &review, &head).await;
     let lead = lose_the_pass(&h, &review, &head).await;
     succeed_with_no_review(&h, &review, &lead).await;
+
+    settle_stacked(&h, &stacked, own_commit).await;
+
+    refused_on_the_lost_pass(&h, &gh, &stacked, &review).await;
+    // The retry that refusal names is taken: no pass stands for the stack to lose.
+    h.cli(retry_with(&review, None))
+        .await
+        .expect("a review that holds no pass is reviewed again");
+    let state = h.state(&review.id).await;
+    assert!(matches!(state, QueueState::Queued), "{state:?}");
+}
+
+#[tokio::test]
+async fn a_stack_ships_nothing_on_a_kept_pass_once_the_review_succeeded_without_it() {
+    let (h, gh, head, review, _) = refused_post().await;
+    let stacked = stacked_on(&h, &review, &head).await;
+    let passed = latest_stages(&h, &review).await.remove(0);
+    succeed_with_no_review(&h, &review, &passed).await;
+    let older = kept(&h, &review)
+        .await
+        .expect("the older pass is still kept");
+    assert_eq!(older["run"], passed.run.to_string(), "another run's pass");
 
     settle_stacked(&h, &stacked, own_commit).await;
 

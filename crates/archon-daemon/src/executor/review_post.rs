@@ -397,7 +397,7 @@ pub(crate) struct Finishing {
 }
 
 /// Read, before `run` finishes, what [`finishing`] needs beyond the store: only
-/// for a run that did not succeed while another run's pass is kept.
+/// while another run's pass is kept and `run` settles no review of its own.
 pub(crate) async fn before_finish(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -407,11 +407,16 @@ pub(crate) async fn before_finish(
         let store = ctx.store.lock().await;
         load(&store, &run.item)?
     };
-    let Some(earlier) = earlier.filter(|kept| !succeeded && kept.run != run.id) else {
+    let Some(earlier) = earlier.filter(|kept| kept.run != run.id) else {
         return Ok(Finishing::default());
     };
     assert!(is_commit_id(&earlier.head), "kept for a full commit id");
     let stages = ctx.store.lock().await.stage_runs(&run.id)?;
+    assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
+    // A succeeded run's own verified review settles the kept post from its record.
+    if succeeded && stages.iter().any(verified_review) {
+        return Ok(Finishing::default());
+    }
     let mut reviewed_again = false;
     for stage in stages.iter().filter(|s| s.stage_id == earlier.stage) {
         match super::review::delegated_reviewers(ctx, stage).await {
@@ -429,7 +434,7 @@ pub(crate) async fn before_finish(
 /// What finishing `run` writes beside it, in the same store transaction: the
 /// kept post its final record leaves, and the blocker for a post still owed,
 /// whose text is returned too. A run that does not succeed drops a pass it made
-/// itself, or any pass once it reviewed again.
+/// itself; one that settles no review of its own, any pass it reviewed again.
 pub(crate) fn finishing(
     store: &Store,
     run: &PipelineRun,
@@ -450,7 +455,7 @@ pub(crate) fn finishing(
         }
         return Ok((writes, None));
     }
-    let (owed, unread) = settled_post(store, run, onto, earlier)?;
+    let (owed, unread) = settled_post(store, run, onto, earlier, known)?;
     match &owed {
         Some(owed) => writes
             .set
@@ -474,30 +479,37 @@ pub(crate) fn finishing(
     Ok((writes, Some(text)))
 }
 
+/// Whether `stage` is a review stage's record of a pass Archon verified, with
+/// its report of the post: the only record that settles a kept post.
+fn verified_review(stage: &StageRun) -> bool {
+    let structured = stage.structured.as_ref();
+    owns_post(stage)
+        && stage.state == StageState::Completed
+        && structured.is_some_and(|s| s.get(FIELD).is_some())
+        && reviewed_head(structured).is_some()
+}
+
 /// The post a succeeded `run` leaves owed, from its review stage's final
 /// record, and why that record's report could not be read, if it could not.
+/// With no such record, a pass of another run that `run` reviewed again is dropped.
 fn settled_post(
     store: &Store,
     run: &PipelineRun,
     onto: &OntoPullRequest,
     earlier: Option<KeptPost>,
+    known: Finishing,
 ) -> Result<(Option<KeptPost>, Option<String>), ArchonError> {
     let stages = store.stage_runs(&run.id)?;
     assert!(
         stages.iter().all(|s| s.run == run.id),
         "the run's own stages"
     );
-    // Only the record that holds the pass Archon verified reports the post.
-    let last = stages.iter().rev().find(|stage| {
-        let structured = stage.structured.as_ref();
-        owns_post(stage)
-            && stage.state == StageState::Completed
-            && structured.is_some_and(|s| s.get(FIELD).is_some())
-            && reviewed_head(structured).is_some()
-    });
+    let last = stages.iter().rev().find(|stage| verified_review(stage));
     let still = earlier.filter(|kept| kept.head.eq_ignore_ascii_case(&onto.head_sha));
     let Some(last) = last else {
-        return Ok((still, None));
+        // Skipped past, the review this run held again still outdates the kept pass.
+        let superseded = |kept: &KeptPost| known.reviewed_again && kept.run != run.id;
+        return Ok((still.filter(|kept| !superseded(kept)), None));
     };
     Ok(
         match change(onto, last, last.structured.as_ref(), still.as_ref(), true) {
@@ -1070,6 +1082,55 @@ mod tests {
         store.kv_delete(&key(&item.id)).unwrap();
         let gone = confirm_retry(&store, &item, Some(&planned(&kept, false)));
         assert!(matches!(gone, Err(ArchonError::Unavailable(_))), "{gone:?}");
+    }
+
+    /// A running retry of `item` with no stage on record, as one whose review
+    /// stage was skipped past leaves none that verified a pass.
+    fn retry_of(item: &QueueItem) -> PipelineRun {
+        PipelineRun {
+            id: PipelineRunId::new(),
+            item: item.id.clone(),
+            pipeline: item.pipeline.clone(),
+            shipped: false,
+            aether_run: None,
+            workspace: "/archon/worktrees/review".into(),
+            team_root: None,
+            branch: "archon/review".to_owned(),
+            state: archon_core::run::RunState::Running {
+                stage_id: "review".to_owned(),
+                attempt: 1,
+            },
+            cost_usd: 0.0,
+            started_at: archon_core::now(),
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn a_succeeded_run_with_no_review_of_its_own_drops_a_pass_it_reviewed_again() {
+        let mut store = Store::open_in_memory().unwrap();
+        let item = store.insert_item(&review_item(), None).unwrap();
+        let kept = kept_post(&format!("PASS at {HEAD}"));
+        let raw = serde_json::to_string(&kept).unwrap();
+        store.kv_set(&key(&item.id), &raw).unwrap();
+        let run = retry_of(&item);
+        assert_ne!(kept.run, run.id, "another run's pass");
+        let dispatching = archon_core::queue::QueueState::Dispatching;
+        let now = archon_core::now();
+        store.transition_item(&item.id, dispatching, now).unwrap();
+        store.insert_run(&run).expect("the retry's run");
+
+        let (writes, owed) = finishing(&store, &run, true, Finishing::default()).unwrap();
+        assert_eq!(writes.set, [(key(&item.id), raw)], "still owed");
+        let owed = owed.expect("the owed post is told");
+        assert!(owed.contains("Review passed, post refused"), "{owed}");
+
+        let again = Finishing {
+            reviewed_again: true,
+        };
+        let (writes, owed) = finishing(&store, &run, true, again).unwrap();
+        assert_eq!(writes.delete, [key(&item.id)], "the outdated pass goes");
+        assert!(writes.set.is_empty() && owed.is_none(), "{writes:?}");
     }
 
     #[test]

@@ -142,8 +142,22 @@ fn reviewed_dependency_pass(
     Ok(None)
 }
 
+/// Whether `review`, a `review` item, holds a pass of its frozen head now, as
+/// an item stacked on it would ship on; a pass it lost is none.
+pub(crate) fn holds_pass(store: &Store, review: &QueueItem) -> Result<bool, ArchonError> {
+    let Some(onto) = review.onto.as_deref().filter(|onto| onto.review_only) else {
+        return Ok(false);
+    };
+    let pass = passed(store, review, onto)?;
+    assert!(
+        pass.as_ref().is_none_or(|pass| pass.pr == *onto),
+        "a pass of the item's own pull request"
+    );
+    Ok(pass.is_some_and(|pass| pass.lost.is_none()))
+}
+
 /// `dependency`'s pass of its frozen head, as an item stacked on it reads it:
-/// its settled pass, or while a retry delivers its kept post, the kept pass.
+/// the pass its succeeded run verified, or until it succeeds, its kept pass.
 /// A pass its latest run no longer holds, however that run ended, is still
 /// what the stack carries, and is marked `lost`.
 fn passed(
@@ -158,12 +172,12 @@ fn passed(
         fork,
         lost,
     };
-    if let QueueState::Succeeded { run, .. } = &dependency.state
-        && let Some(fork) = passed_fork(&store.stage_runs(run)?, onto)
-    {
-        return Ok(Some(reviewed(fork, None)));
-    }
-    if let Some((_, fork)) = super::review_post::standing_pass(store, dependency)? {
+    // A succeeded run stands only on the pass it verified, never on an older kept one.
+    let standing = match &dependency.state {
+        QueueState::Succeeded { run, .. } => passed_fork(&store.stage_runs(run)?, onto),
+        _ => super::review_post::standing_pass(store, dependency)?.map(|(_, fork)| fork),
+    };
+    if let Some(fork) = standing {
         return Ok(Some(reviewed(fork, None)));
     }
     let runs = store.runs_for_item(&dependency.id)?;

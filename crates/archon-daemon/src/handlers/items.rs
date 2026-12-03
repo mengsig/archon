@@ -1410,8 +1410,9 @@ fn check_review_unstacked(
     if !reviewed {
         return Ok(());
     }
-    let settled = matches!(item.state, QueueState::Succeeded { .. });
-    if !settled && executor::review_post::kept(store, item)?.is_none() {
+    // A review that succeeded with no pass of its own holds none to keep.
+    let stands = executor::onto::holds_pass(store, item)?;
+    if !stands && executor::review_post::kept(store, item)?.is_none() {
         return Ok(());
     }
     let dependents = store.dependents(&item.id)?;

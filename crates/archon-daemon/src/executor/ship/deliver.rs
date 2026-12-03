@@ -552,7 +552,8 @@ fn lost_pass(reviewed: &OntoPullRequest, review: &QueueItemId) -> String {
          passed it, no longer holds that pass: a retry of it reviewed the pull request again \
          and failed, dropped the review it kept, or succeeded with no review of its own. \
          Archon ships another author's commits only as a review passed them. `archon queue \
-         retry {review}` reviews it again; retry this item once it passed",
+         retry {review}` reviews it again, or delivers a review it still keeps; retry this \
+         item once it passed",
         reviewed.pr.url(),
         reviewed.head_sha
     )

@@ -46,7 +46,7 @@ pub(super) fn gap<'a>(
     if read.pass && !held {
         return Ok(Some(Gap::Unheld));
     }
-    let whole = held && read.base.is_none() && answers(history, read, fail)?;
+    let whole = held && read.reads_whole() && answers(history, read, fail)?;
     let later =
         !fail.superseded && read.head != fail.head && history.holds(&fail.head, &read.head)?;
     if !whole && !later {
@@ -73,7 +73,7 @@ fn reads_from_a_listing(
         return Ok(true);
     }
     for (other, held) in reads.iter().zip(current) {
-        if other.superseded || (other.pass && !held) || !other.claims.lists(id) {
+        if other.superseded || (other.pass && !held) || !other.claims.holds_open(id) {
             continue;
         }
         if covers(history, read, &other.head)? {
@@ -267,6 +267,7 @@ mod tests {
                 .iter()
                 .map(|id| (*id).to_owned())
                 .collect::<BTreeSet<_>>(),
+            open: Some(BTreeSet::new()),
         };
         Placed {
             agent: agent.into(),
@@ -276,13 +277,17 @@ mod tests {
             pass,
             head: head.into(),
             base: base.map(Into::into),
+            scope_known: true,
             superseded: false,
             claims: Arc::new(claims),
         }
     }
 
     fn refused(placed: &[Placed], head: &str) -> String {
-        counted(&mut Line, placed, head, 1).unwrap().unwrap_err()
+        counted(&mut Line, placed, head, 1)
+            .unwrap()
+            .unwrap_err()
+            .why
     }
 
     /// Two blockers failed at `c1`; a delta pass of `c2` confirms `resolved` of them.

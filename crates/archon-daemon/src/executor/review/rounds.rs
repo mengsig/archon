@@ -1337,6 +1337,7 @@ impl Fail {
         assert!(!self.agent.is_empty() && !self.head.is_empty());
         assert!(!self.findings.is_empty());
         Report {
+            version: None,
             agent: self.agent.clone(),
             model: child.map_or_else(|| "unknown".into(), |d| d.model.to_string()),
             pass: Some(false),
@@ -1356,6 +1357,7 @@ impl Fail {
                 })
                 .collect(),
             resolved_findings: Vec::new(),
+            open_findings: None,
             seen: None,
         }
     }
@@ -1836,11 +1838,13 @@ mod tests {
             pass: false,
             head: "aaaaaaa1".into(),
             base: None,
+            scope_known: true,
             findings: Some(1),
             blocking: Some(1),
             blocking_findings: vec!["drops the tail".into()],
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            open_findings: Some(Vec::new()),
         };
         tally.record(&old, Some(blocking));
         assert_eq!(rounds_of(&tally.fails), 1, "the reread fail is a round");

@@ -66,9 +66,16 @@ fn candidates(
         let mut previous_equivalent = None;
         // Listing IDs are reviewer-specific. Other matching reads need only one ranked prefix.
         if read.claims.listed.is_empty() {
-            let key = (&read.head, &read.base, read.pass, &read.claims.resolved);
+            let key = (
+                &read.head,
+                &read.base,
+                read.scope_known,
+                read.pass,
+                &read.claims.resolved,
+                &read.claims.open,
+            );
             let (count, previous) = groups.entry(key).or_insert((0, None));
-            let cap = if read.base.is_none() { owed } else { 1 };
+            let cap = if read.reads_whole() { owed } else { 1 };
             if *count == cap {
                 continue;
             }
@@ -145,7 +152,7 @@ impl Search<'_> {
         decisions: &[Decision],
     ) -> Result<Option<Vec<usize>>, ArchonError> {
         let room = self.limit - reads.len();
-        let raw_whole = reads.iter().filter(|read| read.base.is_none()).count();
+        let raw_whole = reads.iter().filter(|read| read.reads_whole()).count();
         let missing_whole = (self.owed as usize).saturating_sub(raw_whole);
         if room < missing_whole {
             return Ok(Some(Vec::new()));
@@ -191,7 +198,7 @@ impl Search<'_> {
         assert_eq!(decisions.len(), self.candidates.len());
         let mut available = Vec::new();
         for (at, candidate) in self.candidates.iter().enumerate() {
-            if decisions[at] != Decision::Available || (only_whole && self.read(at).base.is_some())
+            if decisions[at] != Decision::Available || (only_whole && !self.read(at).reads_whole())
             {
                 continue;
             }
@@ -250,7 +257,7 @@ impl Search<'_> {
         let mut choices = Vec::new();
         for at in available {
             let read = self.read(at);
-            if read.base.is_none() || connects_pass(history, read, reads, current)? {
+            if read.reads_whole() || connects_pass(history, read, reads, current)? {
                 choices.push(at);
             }
         }
@@ -267,7 +274,7 @@ impl Search<'_> {
         assert_eq!(reads.len(), current.len());
         assert!(reads.iter().all(|read| !read.superseded));
         let mut best = available.clone();
-        for blocker in open_blockers(history, reads, current)? {
+        for blocker in open_blockers(history, reads, current, self.head)? {
             let fail = reads
                 .iter()
                 .find(|read| read.agent == blocker.agent)
@@ -336,6 +343,6 @@ fn helps_blocker(
     assert!(!fail.pass && !fail.superseded);
     assert!(finding.continued.is_none() && finding.blocking);
     Ok(read.claims.resolved.contains(&finding.id)
-        || read.claims.lists(&finding.id)
+        || read.claims.holds_open(&finding.id)
         || (read.pass && finding.path.is_some() && reads_past(history, read, fail)?))
 }

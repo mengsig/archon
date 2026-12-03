@@ -105,19 +105,18 @@ pub(crate) fn owed_notices(
 }
 
 /// Record that the operator was told of stage run `stage`'s warning about
-/// `purpose`, in one write with the owed notice's removal.
+/// `purpose`, in one write with the owed notice's removal. Idempotent: a
+/// concurrent or repeated settlement of the same notice finds it settled.
 pub(crate) fn settle_notice(
     store: &mut Store,
     stage: &StageRunId,
     purpose: &str,
 ) -> Result<(), ArchonError> {
     let (told, owed) = (told_key(stage, purpose), owed_key(stage, purpose));
-    assert!(
-        store.kv_get(&owed)?.is_some(),
-        "only an owed notice settles"
-    );
     let now = archon_core::now().to_string();
-    store.kv_update(&[(told.as_str(), now.as_str())], &[owed.as_str()])
+    store.kv_update(&[(told.as_str(), now.as_str())], &[owed.as_str()])?;
+    assert!(store.kv_get(&owed)?.is_none(), "settled");
+    Ok(())
 }
 
 /// Record `text` as stage run `stage`'s warning about `purpose`, replacing an
@@ -183,4 +182,24 @@ fn prune_prefix(
         }
     }
     Ok(pruned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_owed_notice_settles_once_however_often_it_is_settled() {
+        let mut store = Store::open_in_memory().unwrap();
+        let stage = StageRunId::new();
+        warn(&mut store, &stage, "refused:a", "Child a refused.").unwrap();
+        owe_notice(&mut store, &stage, "refused:a", "Child a refused. Told.").unwrap();
+        assert_eq!(owed_notices(&store).unwrap().len(), 1);
+        // Two posters of one notice, as a pass and an event handler racing.
+        for _ in 0..2 {
+            settle_notice(&mut store, &stage, "refused:a").expect("no panic");
+        }
+        assert!(owed_notices(&store).unwrap().is_empty(), "settled");
+        assert!(is_told(&store, &stage, "refused:a").unwrap(), "receipted");
+    }
 }

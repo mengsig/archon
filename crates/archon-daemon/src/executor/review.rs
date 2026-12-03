@@ -1587,6 +1587,28 @@ struct CarriedRecords<'a> {
     in_order: bool,
 }
 
+impl CarriedRecords<'_> {
+    fn untallied(
+        &self,
+        store: &archon_queue::Store,
+        agent: &str,
+    ) -> Result<RecordedIds, ArchonError> {
+        assert_eq!(
+            self.led.len(),
+            self.attempts.len(),
+            "one record per attempt led"
+        );
+        let mut records = self.led.iter().copied().zip(&self.attempts);
+        let (first, issued) = records
+            .next()
+            .expect("the carried lead has an issuing attempt");
+        let history = records
+            .rfind(|(_, ids)| self.in_order && ids.started_before(agent))
+            .unwrap_or((first, issued));
+        issued.untallied(store, history, agent)
+    }
+}
+
 /// An earlier run's reviewer `child`, read as the attempt that read it did, its blockers
 /// judged against the reads carried `before` it alone, so no reading re-enters this one.
 async fn carried_read(
@@ -1608,7 +1630,6 @@ async fn carried_read(
             .all(|(agent, _)| agent != child.agent.as_str()),
         "a carried reviewer is read once"
     );
-    let unread = RecordedIds::default();
     let recorded = RecordedIds::reading(attempts, child.agent.as_str());
     if let Some(saved) = recorded
         .and_then(|r| r.verdicts.get(child.agent.as_str()))
@@ -1620,18 +1641,31 @@ async fn carried_read(
         Ok(outcome) => outcome,
         Err(why) => return Ok(Err(why)),
     };
-    // A result no tallied attempt read, or of leads out of order, settles nothing.
-    let read_in = recorded.filter(|_| *in_order).and_then(|recorded| {
+    let Some(recorded) = recorded else {
+        let ids = records.untallied(&*ctx.store.lock().await, child.agent.as_str())?;
+        let verdict = verdict_in(&outcome, &child.agent, &ids, &BTreeSet::new());
+        return Ok(verdict.map(|mut verdict| {
+            verdict.resolved_findings.clear();
+            if verdict.pass {
+                // Trailer inference requires an authoritative list of open dispositions.
+                verdict.open_findings = None;
+            }
+            verdict
+        }));
+    };
+    let read_in = if *in_order {
         let mut ran = led.iter().zip(attempts);
         ran.find_map(|(stage, ids)| std::ptr::eq(ids, recorded).then_some(*stage))
-    });
+    } else {
+        None
+    };
     let open = async {
         Ok(match read_in {
             Some(stage) => open_ids(ctx, (run, stage), Vec::new(), (before, &[])).await,
             None => BTreeSet::new(),
         })
     };
-    read_settling(outcome, (&child.agent, recorded.unwrap_or(&unread)), open).await
+    read_settling(outcome, (&child.agent, recorded), open).await
 }
 
 /// Whether each lead's attempts in `stages` run unbroken, so that walking lead by lead walks

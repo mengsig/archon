@@ -2582,9 +2582,9 @@ its tier.
 **Effort sizer.** With `[models] effort_sizing` on, every effort a plan does
 not name is sized (lowered only, unless `sizer_max_effort` is set) by the daemon (`archon_core::effort_sizing`, pure functions
 over what the item records). `classify` gives the item a risk class,
-`mechanical`, `ordinary`, `elevated` or `critical`, from its tags, title
-prefix and words, brief, review level and known diff size; `size_effort` maps
-the class to an effort from the stage's own declared default (`low` for
+`mechanical`, `ordinary`, `elevated` or `critical`. A strict review or an
+explicit risk tag can raise the class. Risk and scope words and diff size
+are stored cues for inspection. `size_effort` maps the class to an effort from the stage's own declared default (`low` for
 mechanical work, the default otherwise; with `sizer_max_effort` set, at least
 `high` for elevated and `x_high` for critical), within the policy's
 `max_effort` and that setting, never above the stage default when it is unset. `x_high` is
@@ -2971,7 +2971,9 @@ blockers are all new, none a test gap, and none states a `failure_scenario`
 counts for no round. A later round thus fails only on an open finding or a
 concrete new failure. Under the probe rule, a new blocking finding gives `citation`
 (a short verbatim quote of the request, or a spec or doc line with its path)
-and `probe` (`{"command", "expected", "observed"}`, all filled). Before any
+and `probe` (`{"command", "expected", "observed"}`, all filled). If the issued
+contract permits inspection proof, a code `evidence` object with `path`, a
+positive `line`, and a verbatim `quote` can replace the probe. Before any
 other check, at the reviewer's `submit_verdict` and at the gate (both also reading a
 later round's new test gap as a follow-up), one lacking
 either is marked `"blocking": false`, a follow-up, never a refused record
@@ -2980,12 +2982,12 @@ expected behaviour never starts a fix. An ID recorded blocking that a
 re-review lists again needs no new probe, but still `citation` or `evidence`.
 Only the first finding of a list to give an ID upholds it, the one Archon records
 as continuing that finding (`continued_ids`): a later finding under the same ID
-is a new one and needs its own citation and probe. The upheld finding keeps the
+is a new one and needs its own citation and proof. The upheld finding keeps the
 probe recorded for it when it states none (`keep_recorded_probes`, from
 `PriorRounds.probes`, which `recorded_probe` reads back from the finding as
-recorded). That record is reworded by each later blocking listing of its ID, but
-never by one that would drop its probe (`record_finding`), and it is what a
-settled attempt saves: a resumed lead is handed the wording and probe a live one is.
+recorded). Each later blocking listing of the ID can reword that record if
+it preserves the probe or inspection proof (`record_finding`). A resumed
+lead receives the same evidence a live lead receives.
 Both read one classification (`Classified` in `review.rs`), so a head written in
 capitals or abbreviated, or an earlier ID answered only in the summary's JSON, puts the
 live check and the gate in the same round.
@@ -2998,10 +3000,9 @@ are told that rule too (`reviews_before_probes`: its review section holds it to 
 review): the order beneath the request is the earlier one
 (`REVIEWER_ORDER_BEFORE_PROBES`), and so is the shape an unreadable reviewer's
 replacement is given (`restate.rs`). A finding's
-recorded description ends with what it cites and its probe, the probe's fields
-as exact JSON (`(citation: …; probe: {"command": …})` or `(evidence: …)`), so every list
-of open findings Archon hands a lead, live, resumed or for a capped
-confirmation, carries the cited text. Each report keeps `seen`, how many children the lead
+recorded description carries the citation and the probe or inspection proof
+as JSON. Every list of open findings Archon hands a lead carries that text.
+Each report keeps `seen`, how many children the lead
 had when its task settled by Aether's event order (`created_before_settled`),
 however late Archon reads it, so a reviewer created at or past it was delegated
 after that fail. Only the lead's own children count: Aether lists every
@@ -3380,7 +3381,7 @@ literal `{{`.
 | Name | Stages | Nudges |
 | --- | --- | --- |
 | `direct` | implement (work, holds the review) | tier = balanced. The pipeline an item that names none runs. One agent implements a change one author can make and check, whatever its size, runs the affected checks, commits and returns the ship record; the cheapest path to a shipped change. Review level `none` unless the item asks (§8.2); the agent escalates what turns out risky. |
-| `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers, `[pipeline.workers]` balanced/medium/at most 4. One lead that builds alone or splits large independent work, has it reviewed by as many reviewers as the item's review level asks, and Archon ships it: it builds itself by default and splits only a large change whose parts are independent, in disjoint files, with interfaces it can state first. Review level `standard` unless the item asks (§8.2). |
+| `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers, `[pipeline.workers]` balanced/medium/at most 4. One lead builds or delegates independent work with clear ownership and interfaces, verifies the integrated result, and has it read by as many reviewers as the item's review level asks. Review level `standard` unless the item asks (§8.2). |
 | `refactor` | baseline/characterize → refactor → verify (test, all_pass, goto refactor ×3) → review (1, all_pass, goto refactor ×2) | tier = balanced, independent_reviewers. Structure-only changes; use `direct` for behaviour changes. |
 | `performance` | measure → optimize → verify (test, all_pass, goto optimize ×3) → review (1, all_pass, goto optimize ×2) | tier = strong, independent_reviewers. For a specific slow path with a measurable goal; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (fan_out 2, report) → report | Agents drive the product as a user would and report defects. workspace = worktree |
@@ -3408,7 +3409,7 @@ of that name exists, and a run already going keeps its frozen pipeline
 
 `swarm` was removed after that: enqueueing it with no user or repository
 pipeline of that name is refused with the message "swarm" was a built-in that
-Archon removed; use adaptive, whose lead splits large independent work itself,
+Archon removed; use adaptive, whose lead can delegate independent parts,
 or docs/examples/pipelines/swarm as a user pipeline. An item queued on it
 before the upgrade fails at start with that reason and blocks nothing else.
 Its files are the example user pipeline `docs/examples/pipelines/swarm/`, which

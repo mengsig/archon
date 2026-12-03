@@ -45,6 +45,11 @@ fn hold_children(aether: &FakeAether, held: Held) {
 }
 
 fn created(parent: &AetherAgentId, child: &AetherAgentId, seq: u64) -> AetherEvent {
+    created_on(common::REVIEW_MODEL, parent, child, seq)
+}
+
+/// [`created`] for a child running on `model`.
+fn created_on(model: &str, parent: &AetherAgentId, child: &AetherAgentId, seq: u64) -> AetherEvent {
     AetherEvent {
         seq,
         at: archon_core::now(),
@@ -53,7 +58,7 @@ fn created(parent: &AetherAgentId, child: &AetherAgentId, seq: u64) -> AetherEve
         parent: Some(parent.clone()),
         run: None,
         kind: EventKind::AgentCreated {
-            model: common::REVIEW_MODEL.parse().expect("model"),
+            model: model.parse().expect("model"),
             name: "child".into(),
         },
     }
@@ -253,12 +258,14 @@ async fn a_reviewer_of_a_lead_issued_before_probes_is_told_the_order_of_then() {
         let amended = json!(before);
         crate::link_common::amend_spawn_request(&h.ctx, &stage, "instructions", amended).await;
 
-        let reviewer = h
-            .backend
-            .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
+        // The watchdog cancels a reviewer on any model but the one the lead's contract names.
+        let policy = h.backend.requests()[0].delegation_policy.clone();
+        let named = policy.expect("a lead is bounded").exempt_models;
+        let named = named.first().expect("a named reviewer model").to_string();
+        let reviewer = h.backend.delegate_as(&lead, &named, "reviewer");
         let held = Held::from([(reviewer.to_string(), ("reviewer", String::new()))]);
         hold_children(&aether, held);
-        handle(&h, &created(&lead, &reviewer, 71)).await;
+        handle(&h, &created_on(&named, &lead, &reviewer, 71)).await;
         let [note] = notes_to(&h, &reviewer).try_into().expect("one note");
         let order = format!("\n{REVIEWER_ORDER_BEFORE_PROBES}\n");
         assert!(note.ends_with(&order), "{note}");

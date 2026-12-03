@@ -3058,7 +3058,8 @@ after the gate has read it. A run that does not succeed forgets a pass its
 own reviewers made, and any kept pass once its lead had reviewers of its
 own, as Aether lists them or as the attempt's review tally recorded them
 (or Aether cannot say); a run that only posts an earlier pass leaves it
-kept. A `retry_item` reads the live head with `gh` first. Moved, it refuses
+kept, and so does a failing check of a worker Aether still lists, which
+the tally holds beside no reviewer's report. A `retry_item` reads the live head with `gh` first. Moved, it refuses
 the retry, which could only review the frozen head again: a new `review`
 item reviews the new head. A fresh retry drops the kept post in the
 transaction that queues it and reviews again, so it is refused while
@@ -3068,11 +3069,15 @@ items stacked on it while the retry runs. Should that retry lose the pass,
 by reviewing again and failing or by dropping the kept post, an item
 stacked on it stays held to the review as its run history recorded it
 (`onto::passed`), and its delivery is refused until the review item passes
-again. The head is read with no lock
+again: a later run that succeeded with no verified review of its own does
+not release it. That delivery reads the pass once more under the store
+lock right before it pushes (`ship/deliver.rs`), so a pass lost or replaced
+while its checks ran ships nothing. The head is read with no lock
 held, so the retry confirms, under the store lock that queues it, that the
 kept post is still the one it planned for: a finish that kept, changed or
 dropped a pass meanwhile refuses the retry as unavailable, and nothing is
-queued. The store refuses a requeue that names an approved-intent key
+queued. A fresh retry confirms it first before it marks the item or tears
+down its Compose resources. The store refuses a requeue that names an approved-intent key
 among the keys it drops.
 
 One predicate, `review_post::deliverable`, decides both what a lead is told
@@ -3090,8 +3095,11 @@ reviewer, as Aether lists them or a tally recorded them; a worker is no
 reviewer. It names the kept pass's reviewers, in any order. Its branch must
 still be at the kept head, and the pull request must still start, on its
 base branch as GitHub shows it, at the fork the reviewers read from: a
-rewritten or widened base is refused, the lead is told to post nothing, and
-a `--fresh` retry reviews again. A lead with reviewers of its own, or whose
+base branch that moved is refused, the lead is told to post nothing, and
+a `--fresh` retry reviews again. A pull request retargeted since, or one
+whose head shares no history with its base, is refused the same way, but a
+retry keeps the frozen head and base branch, so the lead is told that only
+a new `review` item reviews it. A lead with reviewers of its own, or whose
 run's replaced lead had them, is judged by them alone. Archon never posts
 the comment itself.
 

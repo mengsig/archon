@@ -21,14 +21,18 @@
   Archon's own records of the kept pass rather than from Aether, with that
   pass's verified reviewers in any order. The delivery is refused once the
   pull request's base no longer starts its change where those reviewers read
-  from; a `--fresh` retry then reviews again. Items stacked on the review
-  keep its pass meanwhile and ship nothing once a retry lost it, and a
-  `--fresh` retry, which drops the pass as it queues, is refused while they
-  depend on it; on a moved head the retry is refused, so a new `review`
-  item reviews the new head. A retry that races a
-  finishing run is refused with nothing queued. A run that fails keeps no
-  pass its own reviewers made, nor one it or a lead it replaced reviewed
-  again; a worker the lead delegates is not counted as a reviewer. A lead
+  from; a `--fresh` retry then reviews again, unless the pull request was
+  retargeted or shares no history with its base, which only a new `review`
+  item can review. Items stacked on the review keep its pass meanwhile and
+  ship nothing once a retry lost it, however that retry ended and up to
+  the push itself, and a `--fresh` retry, which drops the pass as it
+  queues, is refused while they depend on it; on a moved head the retry is
+  refused, so a new `review` item reviews the new head. A retry whose kept
+  review a finishing run changed after the retry weighed it is refused
+  with nothing queued, and a fresh one before it tears anything down. A
+  run that fails keeps no pass its own reviewers made, nor one it or a
+  lead it replaced reviewed again; a worker the lead delegates is not
+  counted as a reviewer, nor its own failing check as a review. A lead
   replaced in the run that kept the pass reviews again. `publication` is a
   review post only in a pipeline that declares a review and delivers
   nothing, and only from the stage holding that review, never from a

@@ -1263,15 +1263,21 @@ the earlier reviewers from Archon's own records. Items stacked on the
 review keep standing on the pass meanwhile, and ship nothing if the retry
 loses it, until the review passes again. Once the head has moved, the
 retry is refused: queue a new `review` item to review the new head. If the
-pull request's base was rewritten or retargeted since, so its change no
-longer starts where the reviewers read from, the delivery is refused and
-the lead posts nothing: `archon queue retry <item> --fresh` reviews it
-again. A `--fresh` retry drops the kept review and reviews again, so it is
-refused while another item depends on the review. A retry that meets a run
-finishing at the same moment is refused with nothing queued: run it again.
+pull request's base branch moved since, so its change no longer starts
+where the reviewers read from, the delivery is refused and the lead posts
+nothing: `archon queue retry <item> --fresh` reviews it again from the new
+start. If the pull request was retargeted to another base branch, or its
+head no longer shares history with its base, no retry can review it, as a
+retry keeps the head and base branch the item was queued with: queue a new
+`review` item. A `--fresh` retry drops the kept review and reviews again,
+so it is refused while another item depends on the review. A retry is
+refused with nothing queued, to be run again, only when a run finishing
+meanwhile kept, changed or dropped the review the retry had weighed; a
+finish that leaves that review as it was does not refuse it.
 A run that fails keeps no pass its own reviewers made, and a retry whose
 lead, or a lead replaced during it, reviews again and then fails drops the
-kept one; a worker the lead delegates is not a reviewer. If the
+kept one; a worker the lead delegates is not a reviewer, and its own
+failing check is not a review. If the
 lead's final report of the post cannot be read, the item still succeeds
 but its completion notice is a "Review passed, post refused or
 unconfirmed" blocker: check the pull request for the comment. Archon never

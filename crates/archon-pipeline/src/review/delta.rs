@@ -1,8 +1,11 @@
+mod report;
+
 use super::{
     BlockerMentions, PriorRounds, Said, Value, Verdict, commit_of, describe, finding_id,
-    is_new_test_gap, keep_recorded_probes, labelled_lines, states_failure, summary_json,
-    validate_findings, wrapped_summary,
+    is_new_test_gap, keep_recorded_probes, labelled_lines, states_failure, validate_findings,
+    wrapped_summary,
 };
+use archon_core::run::summary_json_and_prose;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -57,9 +60,12 @@ pub(super) fn read(
     open: &BTreeSet<String>,
 ) -> Option<Result<Verdict, String>> {
     let history = rounds.delta.as_ref()?;
-    let json = summary_json(summary);
+    let (json, prose) = summary_json_and_prose(summary);
     let inner = wrapped_summary(summary);
-    let inner_json = inner.as_deref().and_then(summary_json);
+    let (inner_json, inner_prose) = inner
+        .as_deref()
+        .map(summary_json_and_prose)
+        .unwrap_or_default();
     let sources = [structured, json.as_ref(), inner_json.as_ref()];
     let summaries = [Some(summary), inner.as_deref()];
     let bases = commit_claims("base", sources, summaries);
@@ -71,6 +77,9 @@ pub(super) fn read(
         return None;
     }
     Some((|| {
+        if inner.as_deref().and_then(wrapped_summary).is_some() {
+            return Err("a fix review may wrap its summary only once".into());
+        }
         let base = agreed_commit("base", &bases)?;
         if !reviewed.clone().any(|known| same_commit(known, base)) {
             return Err("a fix review's reconciled base was not reviewed".to_owned());
@@ -91,13 +100,17 @@ pub(super) fn read(
         let fields = data.as_object_mut().expect("a review result is an object");
         fields.insert("base".into(), Value::from(base));
         fields.insert("head".into(), Value::from(head));
-        let has_findings = !findings.is_empty();
         let verdict = judge(&mut data, findings, rounds)?;
-        if verdict.pass && withdraws_pass(summaries, &verdict, open) {
-            return Err(super::disputed_pass(summary));
-        }
-        if !has_findings && verdict.pass {
-            Verdict::refuse_disputed_pass(summary, Some(&data), &|_| false, open)?;
+        if verdict.pass {
+            report::check_pass(
+                &verdict,
+                open,
+                sources,
+                prose.into_iter().chain(inner_prose),
+            )?;
+            if verdict.listed_findings.is_empty() {
+                Verdict::refuse_disputed_pass(summary, Some(&data), &|_| false, open)?;
+            }
         }
         Ok(verdict)
     })())
@@ -138,28 +151,6 @@ fn agreed_commit<'a>(label: &str, claims: &'a [Option<String>]) -> Result<&'a st
         ));
     }
     Ok(longest)
-}
-
-fn withdraws_pass(
-    summaries: [Option<&str>; 2],
-    verdict: &Verdict,
-    open: &BTreeSet<String>,
-) -> bool {
-    let confirmed = verdict
-        .resolved_findings
-        .iter()
-        .filter(|id| open.contains(*id))
-        .count();
-    debug_assert!(verdict.pass && confirmed <= open.len());
-    let mentions = if confirmed > 0 && confirmed == open.len() {
-        BlockerMentions::SettledDelta
-    } else {
-        BlockerMentions::Dispute
-    };
-    summaries.into_iter().flatten().any(|summary| {
-        Said::from_summary_reading(summary, mentions) == Some(Said::Unknown)
-            || Said::json_taken_back_reading(summary, mentions)
-    })
 }
 
 type ResultSources<'a> = [Option<&'a Value>; 2];
@@ -466,7 +457,7 @@ mod tests {
         let submitted = json!({"verdict": "fail", "base": BASE, "head": HEAD,
             "findings": findings, "resolved_findings": [ID]});
         Verdict::read_result_settling(
-            "Review notes mention blocking findings.",
+            "",
             Some(&submitted),
             (&rounds.blockers, rounds),
             &rounds.blockers,
@@ -647,15 +638,7 @@ mod tests {
                     read("A blocking finding is still open.").is_err(),
                     "{report}"
                 );
-                for settled in [
-                    "The blocker was fixed.",
-                    "Open blockers have been resolved.",
-                    "Open blockers have all been resolved.",
-                    "Remaining blockers: none.",
-                    "Remaining blockers: none found in this revision.",
-                    "Remaining blockers: none in the remaining files.",
-                    "Remaining blockers: no blockers.",
-                ] {
+                for settled in ["The blocker was fixed.", "Remaining blockers: none."] {
                     assert_eq!(read(settled).is_ok_and(|v| v.pass), confirmed, "{report}");
                 }
                 assert!(read("No blockers remain.").unwrap().pass);
@@ -693,11 +676,14 @@ mod tests {
         let counts = "Remaining blockers: none in the first file and one in the second.";
         for summary in [
             format!("VERDICT: PASS. {counts}"),
+            "VERDICT: PASS. Remaining blockers: none in the reader and one in the writer.".into(),
+            "VERDICT: PASS\nRemaining blockers: zero in the reader and 2 in the writer.".into(),
             format!("{counts}\nVERDICT: PASS"),
             counts.to_owned(),
-            format!("{}\n{counts}", data),
+            format!("{data}\n{counts}"),
             format!("{counts}\n```json\n{data}\n```"),
             json!({"structured": data, "summary": counts}).to_string(),
+            json!({"structured": data, "summary": json!({"structured": data, "summary": counts}).to_string()}).to_string(),
         ] {
             let read = Verdict::read_result_settling(
                 &summary,

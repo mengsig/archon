@@ -37,9 +37,6 @@ pub enum BlockerMentions {
     /// The result's structured verdict settled every earlier blocker by its ID, so
     /// `blocker`, `blockers` or `blocking` takes nothing back; every other check holds.
     Settled,
-    /// A delta confirms every open ID. A historical mention is allowed, but an
-    /// explicit report of a remaining blocker still withdraws the pass.
-    SettledDelta,
 }
 
 /// Finding severities that a passing verdict cannot carry.
@@ -277,17 +274,20 @@ impl Verdict {
     /// in is an example or a quote. A whole field of [`PASS_WITH_FOLLOW_UPS`]
     /// is a pass, which [`Self::from_structured`] holds to its findings.
     fn from_field(text: &str) -> Option<Self> {
-        let whole = text.trim();
-        if PASS_WITH_FOLLOW_UPS
-            .iter()
-            .any(|word| word.eq_ignore_ascii_case(whole))
-        {
+        if Self::passes_with_follow_ups(text) {
             return Some(Self::Pass);
         }
         match strip_label(text, "verdict") {
             Some(value) => Some(Self::from_word(value, BlockerMentions::Dispute)),
             None => Self::leading(text, BlockerMentions::Dispute),
         }
+    }
+
+    /// Whether a whole structured field uses a pass-with-follow-ups verdict word.
+    pub fn passes_with_follow_ups(text: &str) -> bool {
+        PASS_WITH_FOLLOW_UPS
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(text.trim()))
     }
 
     /// What the last `VERDICT: <word>` line of `text` says, in any letter
@@ -558,11 +558,11 @@ fn holds_back_before(explanation: &str, next_line: &str, mentions: BlockerMentio
     words.iter().enumerate().any(|(at, word)| {
         let before = at.checked_sub(1).map_or("", |prev| words[prev].as_str());
         let after = words.get(at + 1).map_or("", String::as_str);
-        let settled = mentions != BlockerMentions::Dispute && among(&MENTIONED_BLOCKERS, word);
+        let settled = mentions == BlockerMentions::Settled && among(&MENTIONED_BLOCKERS, word);
         let blocker = among(&BLOCKERS, word) && !among(&DENIES, before) && !settled;
         let lacks = word == "no" && !among(&DENIABLE, after);
         among(&HOLDS_PASS, word) || blocker || lacks
-    }) || reports_problem(explanation, next_line, mentions)
+    }) || reports_problem(explanation, next_line)
 }
 
 /// Whether the summary after a pass's verdict line takes it back: anything
@@ -586,16 +586,20 @@ fn trails_back(rest: &str, mentions: BlockerMentions) -> bool {
 /// else an object opening it on lines of its own (`leading_json`), unwrapped
 /// from the `complete_task` arguments `{summary, structured}`.
 pub fn summary_json(summary: &str) -> Option<serde_json::Value> {
-    let data = raw_summary_json(summary)?;
-    Some(match is_wrapper(&data) {
-        true => data["structured"].clone(),
+    let (data, _) = raw_summary_json(summary)?;
+    Some(unwrap_summary(data))
+}
+
+fn unwrap_summary(mut data: serde_json::Value) -> serde_json::Value {
+    match is_wrapper(&data) {
+        true => data["structured"].take(),
         false => data,
-    })
+    }
 }
 
 /// The inner `summary` of a summary written as `{summary, structured}`.
 pub fn wrapped_summary(summary: &str) -> Option<String> {
-    let data = raw_summary_json(summary).filter(is_wrapper)?;
+    let (data, _) = raw_summary_json(summary).filter(|(data, _)| is_wrapper(data))?;
     Some(
         data["summary"]
             .as_str()
@@ -604,12 +608,44 @@ pub fn wrapped_summary(summary: &str) -> Option<String> {
     )
 }
 
+/// A parsed review record and all lines outside it, including prose before a verdict.
+pub fn summary_json_and_prose(summary: &str) -> (Option<serde_json::Value>, Vec<&str>) {
+    let Some((data, source)) = raw_summary_json(summary) else {
+        return (None, summary.lines().collect());
+    };
+    if !data.is_object() {
+        return (Some(data), summary.lines().collect());
+    }
+    let lines = match source {
+        JsonSource::Whole => Vec::new(),
+        JsonSource::Leading(rest) => rest.lines().collect(),
+        // fenced_json accepted exactly one top-level JSON block.
+        JsonSource::Fenced => markdown_lines(summary)
+            .filter(|(kind, _)| {
+                !matches!(
+                    kind,
+                    LineKind::FenceOpen | LineKind::Fenced | LineKind::FenceClose
+                )
+            })
+            .map(|(_, line)| line)
+            .collect(),
+    };
+    (Some(unwrap_summary(data)), lines)
+}
+
+enum JsonSource<'a> {
+    Whole,
+    Fenced,
+    Leading(&'a str),
+}
+
 /// The whole summary, its one fenced block, or else the object opening it, as JSON.
-fn raw_summary_json(summary: &str) -> Option<serde_json::Value> {
+fn raw_summary_json(summary: &str) -> Option<(serde_json::Value, JsonSource<'_>)> {
     serde_json::from_str::<serde_json::Value>(summary)
         .ok()
-        .or_else(|| fenced_json(summary))
-        .or_else(|| leading_json(summary).map(|(data, _)| data))
+        .map(|data| (data, JsonSource::Whole))
+        .or_else(|| fenced_json(summary).map(|data| (data, JsonSource::Fenced)))
+        .or_else(|| leading_json(summary).map(|(data, rest)| (data, JsonSource::Leading(rest))))
 }
 
 /// A JSON object on lines of its own that opens `summary` (blank lines aside)

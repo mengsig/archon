@@ -377,10 +377,11 @@ impl Verdict {
         self
     }
 
-    /// List `read` as one finding with the listed ones that are the same: those with its
-    /// ID and unnamed ones with its wording, or, when `read` names none, the first with its
-    /// wording. The one kept is a listed blocker, else `read` when it blocks (its proven
-    /// wording), else the first listed, and it takes any ID given: one finding, handed on once.
+    /// List `read` as one finding with the listed ones that are the same: the first with
+    /// its ID and the first unnamed one with its wording, or, when `read` names none, the
+    /// first with its wording. A listing may repeat an ID or a wording on purpose, so no more.
+    /// The one kept is a listed blocker, else `read` when it blocks (its proven wording),
+    /// else the first listed, and it takes any ID given: one finding, handed on once.
     fn hold(&mut self, mut read: ReviewFinding, blocks: bool) {
         read.blocking = blocks;
         let named = read.id.is_some();
@@ -388,17 +389,26 @@ impl Verdict {
             (Some(listed), Some(stated)) => listed == stated,
             _ => held.description == read.description,
         };
-        let Some(at) = self.listed_findings.iter().position(|held| same(held)) else {
+        let Some(at) = self.listed_findings.iter().position(&same) else {
             self.listed_findings.push(read);
             return;
         };
+        let before = self.listed_findings.len();
         let (mut matched, mut kept) = (Vec::new(), Vec::new());
+        let (mut by_id, mut by_wording) = (false, false);
         for held in std::mem::take(&mut self.listed_findings) {
-            match same(&held) && (named || matched.is_empty()) {
-                true => matched.push(held),
-                false => kept.push(held),
+            let taken = match named && held.id.is_some() {
+                true => &mut by_id,
+                false => &mut by_wording,
+            };
+            if same(&held) && !*taken {
+                *taken = true;
+                matched.push(held);
+            } else {
+                kept.push(held);
             }
         }
+        let gathered = matched.len();
         let id = read
             .id
             .clone()
@@ -416,9 +426,8 @@ impl Verdict {
         // Every entry before the first match stays, so the merged one keeps its place.
         kept.insert(at, merged);
         self.listed_findings = kept;
-        let id = &self.listed_findings[at].id;
-        let listing = self.listed_findings.iter().filter(|f| &f.id == id).count();
-        assert!(!named || listing == 1, "a stated ID is listed once");
+        assert!((1..=2).contains(&gathered), "one by ID, one by wording");
+        assert_eq!(self.listed_findings.len() + gathered - 1, before);
     }
 
     /// A re-review reads a test gap it finds anew as a follow-up, so a fail

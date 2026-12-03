@@ -63,7 +63,8 @@ pub(super) async fn settle_or_leave(
         None
     };
     let outcome = failure_at_review_cap(ctx, id, outcome).await?;
-    let settled = match settle_verified(ctx, id, outcome).await {
+    // Keep the large verification future out of its callers' debug stack frames.
+    let settled = match Box::pin(settle_verified(ctx, id, outcome)).await {
         Err(error) if super::gh::is_failure(&error) => {
             hold_for_retry(
                 ctx,

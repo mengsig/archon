@@ -711,13 +711,16 @@ fn median(sorted: &[f64]) -> Option<f64> {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RouteEvidence {
     pub route: archon_core::outcome::LearnedRoute,
-    pub median_cost_usd: f64,
+    pub median_cost_usd: Option<f64>,
 }
 
 impl RouteEvidence {
     pub fn quality_interval(&self) -> (f64, f64) {
         assert!(self.route.passed <= self.route.runs);
-        assert!(self.median_cost_usd.is_finite() && self.median_cost_usd >= 0.0);
+        assert!(
+            self.median_cost_usd
+                .is_none_or(|cost| cost.is_finite() && cost >= 0.0)
+        );
         if self.route.runs == 0 {
             return (0.0, 1.0);
         }
@@ -732,8 +735,17 @@ impl RouteEvidence {
         )
     }
 
-    fn quality_cost_score(&self) -> f64 {
-        self.quality_interval().0 / (1.0 + 0.05 * self.median_cost_usd.ln_1p())
+    fn quality_cost_score(&self) -> Option<f64> {
+        let cost = self.median_cost_usd?;
+        Some(self.quality_interval().0 / (1.0 + 0.05 * cost.ln_1p()))
+    }
+
+    /// Ascending cost, with unpriced routes after measured ones.
+    pub fn cmp_cost(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.median_cost_usd, other.median_cost_usd) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        }
     }
 }
 
@@ -742,9 +754,12 @@ pub fn preferred_route(evidence: &[RouteEvidence]) -> Option<&RouteEvidence> {
         .iter()
         .filter(|e| e.route.runs >= 5 && e.quality_interval().1 >= 0.3)
         .max_by(|a, b| {
-            a.quality_cost_score()
-                .total_cmp(&b.quality_cost_score())
-                .then_with(|| b.median_cost_usd.total_cmp(&a.median_cost_usd))
+            match (a.quality_cost_score(), b.quality_cost_score()) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                (None, None) => a.quality_interval().0.total_cmp(&b.quality_interval().0),
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            }
+            .then_with(|| b.cmp_cost(a))
         })
 }
 
@@ -855,13 +870,20 @@ impl super::Store {
     }
 }
 
+#[derive(Default)]
+struct RouteSamples {
+    costs: Vec<f64>,
+    runs: usize,
+    passed: u32,
+}
+
 /// Costs and successes per (model, effort); a legacy quality correction
 /// masks the whole stage, a typed one the one choice it credits.
 fn route_samples(
     outcomes: &[Outcome],
     query: &RouteQuery<'_>,
     masks: &HashSet<(&PipelineRunId, &ModelChoice)>,
-) -> BTreeMap<(String, String), (Vec<f64>, u32)> {
+) -> BTreeMap<(String, String), RouteSamples> {
     let mut groups = BTreeMap::new();
     for outcome in outcomes {
         let other_size = query.size.is_some_and(|s| outcome.size() != Some(s));
@@ -877,38 +899,49 @@ fn route_samples(
             .iter()
             .filter(|s| s.stage == query.stage && s.passed.is_some())
         {
-            let (costs, wins) = groups
+            let samples: &mut RouteSamples = groups
                 .entry((
                     observed.choice.model.to_string(),
                     observed.choice.effort.to_string(),
                 ))
-                .or_insert((Vec::new(), 0u32));
-            costs.push(observed.cost_usd);
+                .or_default();
+            samples.runs += 1;
+            // OutcomeStage uses zero when there is no recorded charge.
+            if observed.cost_usd > 0.0 {
+                samples.costs.push(observed.cost_usd);
+            }
             let masked = corrected || masks.contains(&(&outcome.run, &observed.choice));
-            *wins += u32::from(observed.passed == Some(true) && !masked);
+            samples.passed += u32::from(observed.passed == Some(true) && !masked);
         }
     }
-    let bounded = groups
-        .values()
-        .all(|(costs, wins)| *wins as usize <= costs.len());
-    assert!(bounded, "a choice wins at most once per observation");
+    assert!(groups.values().all(|s| s.passed as usize <= s.runs));
+    assert!(groups.values().all(|s| s.costs.len() <= s.runs));
     groups
 }
 
 fn finish_routes(
-    groups: BTreeMap<(String, String), (Vec<f64>, u32)>,
+    groups: BTreeMap<(String, String), RouteSamples>,
     query: &RouteQuery<'_>,
 ) -> Result<Vec<RouteEvidence>, ArchonError> {
     use archon_core::outcome::LearnedRoute;
     use std::str::FromStr;
     let mut evidence = Vec::new();
-    for ((model, effort), (mut costs, passed)) in groups {
-        assert!(passed as usize <= costs.len());
-        let runs = u32::try_from(costs.len())
-            .map_err(|_| ArchonError::Store("too many route samples".into()))?;
-        let median_cost_usd = super::outcomes::stats::median(&mut costs);
+    for (
+        (model, effort),
+        RouteSamples {
+            mut costs,
+            runs,
+            passed,
+        },
+    ) in groups
+    {
+        assert!(passed as usize <= runs);
+        assert!(costs.len() <= runs);
+        let runs =
+            u32::try_from(runs).map_err(|_| ArchonError::Store("too many route samples".into()))?;
+        costs.sort_by(f64::total_cmp);
         evidence.push(RouteEvidence {
-            median_cost_usd,
+            median_cost_usd: median(&costs),
             route: LearnedRoute {
                 repo: query.repo.cloned(),
                 pipeline: query.pipeline.into(),
@@ -924,12 +957,7 @@ fn finish_routes(
             },
         });
     }
-    evidence.sort_by(|a, b| a.median_cost_usd.total_cmp(&b.median_cost_usd));
-    assert!(
-        evidence
-            .windows(2)
-            .all(|p| p[0].median_cost_usd <= p[1].median_cost_usd)
-    );
+    evidence.sort_by(RouteEvidence::cmp_cost);
     Ok(evidence)
 }
 
@@ -987,7 +1015,12 @@ impl super::Store {
                 else {
                     return Ok(None);
                 };
-                saving += baseline.median_cost_usd - selected.median_cost_usd;
+                let (Some(baseline), Some(selected)) =
+                    (baseline.median_cost_usd, selected.median_cost_usd)
+                else {
+                    return Ok(None);
+                };
+                saving += baseline - selected;
                 measured = true;
             }
         }

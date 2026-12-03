@@ -643,20 +643,12 @@ pub(crate) fn fill_plan(
     repo: Option<&RepoId>,
     (base, spec): (&PipelineSpec, &PipelineSpec),
     writer: &mut PlanWriter,
-    (policy, max_tier): (&ModelPolicy, Tier),
+    limits: learned::RoutingLimits<'_>,
     (fallback, fill): (Option<&ModelChoice>, EffortFill),
 ) -> Result<(), ArchonError> {
     let mut plan = writer.plan().clone();
-    let sizing = matches!(fill, EffortFill::Sized { .. });
-    let advice = learned::advice_policy(policy, sizing);
-    let learned = learned::default_plan(store, repo, spec, &advice, max_tier)?;
-    let learned = learned::held_to(learned, policy.max_effort);
-    for (stage, choices) in learned.0 {
-        // A default learned on an earlier version of the pipeline may name a stage it dropped.
-        if spec.stage(&stage).is_none() || choices.is_empty() {
-            tracing::debug!(stage = %stage, "a learned default does not fit the pipeline and is skipped");
-            continue;
-        }
+    let default = learned::default_plan(store, repo, spec, limits)?;
+    for (stage, choices) in default.0 {
         plan.0.entry(stage).or_insert(choices);
     }
     writer.filled(plan, (PlanSource::Learned, PlanSource::Learned));
@@ -887,9 +879,13 @@ mod tests {
         let policy = ModelPolicy::default();
         let mut writer = PlanWriter::new(&QueueItemId::new(), archon_core::now());
         writer.filled(plan.clone(), (PlanSource::Learned, PlanSource::Learned));
-        let bounds = (&policy, Tier::Strong);
+        let limits = learned::RoutingLimits {
+            policy: &policy,
+            max_tier: Tier::Strong,
+            sizing_cap: None,
+        };
         let nudged = (None, EffortFill::Nudged);
-        fill_plan(&store, None, (&base, &spec), &mut writer, bounds, nudged).unwrap();
+        fill_plan(&store, None, (&base, &spec), &mut writer, limits, nudged).unwrap();
         let filled = writer.finish(archon_core::plan_origin::Sizing::Off { policy_cap: None });
         assert_eq!(filled.choices_for("propose"), Some(&[choice.clone()][..]));
         assert_eq!(filled.choices_for("report"), Some(&[choice][..]));
@@ -961,13 +957,13 @@ mod tests {
         let id = QueueItemId::new();
         let mut writer = PlanWriter::new(&id, archon_core::now());
         writer.filled(plan, (PlanSource::Learned, PlanSource::Learned));
-        let bounds = (&policy, Tier::Strong);
+        let limits = learned::RoutingLimits::new(&config, &policy, Tier::Strong);
         fill_plan(
             &store,
             None,
             (&base, &spec),
             &mut writer,
-            bounds,
+            limits,
             (Some(&default), EffortFill::of(&config, &policy)),
         )
         .unwrap();

@@ -372,6 +372,12 @@ pub(super) async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
     let _installation = location::lock_install(dir)?;
     let config = Config::load_default().context("loading the updater's configuration")?;
     let mut state = open_job(&data, &installation, &args, &config)?;
+    // Released before the claim: a published job always has its updater.
+    let _published =
+        update_progress::publish_job(&data, &state.progress.id).with_context(|| {
+            let path = update_progress::job_path(&data);
+            format!("publishing the job in {}", path.display())
+        })?;
     let code = match drive(&mut state, &data, &config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -414,8 +420,6 @@ fn open_job(
     if state.recovery.is_none() {
         recovery::retire(&mut state, data);
     }
-    // A command that attaches follows the job only once its live holder recorded it.
-    state.worker = Some(std::process::id());
     state.save(data)?;
     Ok(state)
 }

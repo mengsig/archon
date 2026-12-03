@@ -1,7 +1,7 @@
 //! The local update record, readable when either daemon is down.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -189,6 +189,69 @@ pub fn active(data_dir: &Path) -> io::Result<bool> {
     }
 }
 
+/// Where the updater holding the claim names the job it drives.
+pub fn job_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("update-job.lock")
+}
+
+/// Name `job`, whose record is saved, as the one the claim's holder drives
+/// while the returned lock is held. Written before it is locked, so a
+/// locked file never names an earlier job.
+pub fn publish_job(data_dir: &Path, job: &str) -> io::Result<File> {
+    assert!(
+        data_dir.is_absolute(),
+        "the updater resolves its data directory"
+    );
+    assert!(
+        !job.is_empty() && !job.contains(char::is_whitespace),
+        "a job id is one word"
+    );
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(job_path(data_dir))?;
+    file.write_all(job.as_bytes())?;
+    let deadline = Instant::now() + PROBE_WAIT;
+    // Only the claim's holder locks it exclusively; anything else is a probe.
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(PROBE_RETRY);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("probes held the job lock for {PROBE_WAIT:?}"),
+                ));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// The job the running updater published; `None` while no updater holds
+/// one, as between its claim and its record of the job.
+pub fn published_job(data_dir: &Path) -> io::Result<Option<String>> {
+    let mut file = match File::open(job_path(data_dir)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => return Ok(None),
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    let mut job = String::new();
+    file.read_to_string(&mut job)?;
+    // A later holder may be writing its own between its lock and this read.
+    Ok(Some(job).filter(|job| !job.is_empty()))
+}
+
 /// Only the active job can take archond down without its relaunch helper.
 pub fn owns_handover(data_dir: &Path, id: &str) -> io::Result<bool> {
     Ok(active(data_dir)?
@@ -278,5 +341,36 @@ mod tests {
             "the claim ends with the updater"
         );
         assert!(claim(data.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn only_a_held_job_lock_names_the_running_job() {
+        let data = tempfile::tempdir().unwrap();
+        assert_eq!(published_job(data.path()).unwrap(), None, "none published");
+        let held = publish_job(data.path(), "01FIRST").unwrap();
+        assert_eq!(
+            published_job(data.path()).unwrap().as_deref(),
+            Some("01FIRST")
+        );
+        drop(held);
+        assert_eq!(
+            published_job(data.path()).unwrap(),
+            None,
+            "a job no updater holds is no running one, though its file remains"
+        );
+        let probe = File::open(job_path(data.path())).unwrap();
+        probe.try_lock_shared().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(probe);
+        });
+        let held = publish_job(data.path(), "01NEXT").unwrap();
+        assert_eq!(
+            published_job(data.path()).unwrap().as_deref(),
+            Some("01NEXT"),
+            "a probe delays the next job's publication, and it replaces the first"
+        );
+        release.join().unwrap();
+        drop(held);
     }
 }

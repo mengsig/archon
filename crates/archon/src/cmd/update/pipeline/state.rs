@@ -31,10 +31,6 @@ pub(super) struct State {
     pub prior_generation: Option<u64>,
     pub wait: u64,
     pub requeue: bool,
-    /// The process of the updater that holds this job now, for commands
-    /// that attach to it; absent from older checkpoints.
-    #[serde(default)]
-    pub worker: Option<u32>,
     /// The kept updater that finishes this job after an older release was
     /// installed; absent from older checkpoints and from jobs that need none.
     #[serde(default)]
@@ -111,7 +107,6 @@ impl State {
             prior_generation: None,
             wait: args.wait,
             requeue: args.requeue,
-            worker: None,
             recovery: None,
         };
         if let Some(line) = switched {

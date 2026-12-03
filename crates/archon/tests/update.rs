@@ -1390,48 +1390,70 @@ fn a_pin_never_resumes_an_unpinned_update_that_keeps_a_newer_release() {
     assert_eq!(installed.version(), format!("archon {CURRENT}"));
 }
 
-#[test]
-fn a_command_never_follows_a_finished_record_while_another_updater_holds_the_lock() {
-    let installed = Installed::new();
-    publish(
-        &installed.releases(),
-        &format!("v{CURRENT}"),
-        &target(),
-        &archon_script(CURRENT),
-        true,
-    );
-    ready_aether(&installed);
-    let first = installed.update(&["--yes"]);
-    assert!(first.status.success(), "{first:?}");
-    let data = installed.path("data");
-    let path = update_progress::path(&data);
+/// Leave the finished record as an earlier job's: done, or interrupted
+/// unfinished on 0.9.0 and naming a process that still answers.
+fn leave_earlier_record(data: &Path, interrupted: bool) -> String {
+    let path = update_progress::path(data);
     let mut record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    // A process that still answers, as an unreaped worker or a reused pid does.
+    assert_eq!(record["progress"]["phase"], "done", "{record}");
+    if interrupted {
+        record["progress"]["phase"] = "release".into();
+        record["requested"] = "v0.9.0".into();
+        record["release"] = serde_json::Value::Null;
+        record["target"] = serde_json::Value::Null;
+    }
+    // As an unreaped worker or a reused pid does: no proof of the running updater.
     record["worker"] = std::process::id().into();
     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-    let finished = record["progress"]["id"].as_str().unwrap().to_owned();
+    record["progress"]["id"].as_str().unwrap().to_owned()
+}
 
-    // An updater that claimed the job and ends before it records one.
-    let claim = update_progress::claim(&data)
-        .unwrap()
-        .expect("no updater runs");
-    let log_path = installed.path("follower.log");
-    let follower = installed
-        .command(&installed.archon(), &["update", "--yes"])
-        .stdout(Stdio::piped())
-        .stderr(std::fs::File::create(&log_path).unwrap())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_secs(3));
-    drop(claim);
-    let out = exit_within(follower, Duration::from_secs(30));
-    let log = std::fs::read_to_string(&log_path).unwrap();
-    assert!(!log.contains("following its progress"), "{log}");
-    assert!(out.status.success(), "{out:?}: {log}");
-    let record = update_progress::read(&data).unwrap().unwrap();
-    assert_ne!(record.id, finished, "the command ran a job of its own");
-    assert_eq!(record.phase, Phase::Done, "{record:?}");
+#[test]
+fn a_command_follows_only_the_job_the_running_updater_published() {
+    let installed = Installed::new();
+    publish_latest_and_older(&installed);
+    ready_aether(&installed);
+    let pin = format!("v{CURRENT}");
+    let data = installed.path("data");
+    for interrupted in [true, false] {
+        let first = installed.update(&["--yes"]);
+        assert!(first.status.success(), "{first:?}");
+        let earlier = leave_earlier_record(&data, interrupted);
+        // An updater that claimed the lock and ends before it publishes a job.
+        let claim = update_progress::claim(&data)
+            .unwrap()
+            .expect("no updater runs");
+        let log_path = installed.path("follower.log");
+        let follower = installed
+            .command(&installed.archon(), &["update", "--yes", "--version", &pin])
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap();
+        let said = || std::fs::read_to_string(&log_path).unwrap();
+        wait_until(
+            || {
+                ["waiting for it", "another update", "following"]
+                    .iter()
+                    .any(|line| said().contains(line))
+            },
+            "the command never looked for the running job",
+        );
+        drop(claim);
+        let out = exit_within(follower, Duration::from_secs(30));
+        let log = said();
+        assert!(
+            log.contains("waiting for it to record its job")
+                && !log.contains("following its progress")
+                && !log.contains("another update"),
+            "interrupted {interrupted}: {log}"
+        );
+        assert!(out.status.success(), "{out:?}: {log}");
+        let record = update_progress::read(&data).unwrap().unwrap();
+        assert_ne!(record.id, earlier, "the command ran a job of its own");
+        assert_eq!(record.phase, Phase::Done, "{record:?}");
+    }
 }
 
 #[test]

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use archon_core::update_progress::{self, Phase};
 use tokio::time::Instant;
 
@@ -81,18 +82,24 @@ impl Wanted {
     }
 }
 
-/// The job the running updater holds, once its worker has recorded it;
-/// `None` when the updater ended before it did.
+/// The job the running updater holds, once it has published it; `None`
+/// when the updater ended before it did, or once that job ended.
 pub(super) async fn running_job(data: &Path) -> anyhow::Result<Option<State>> {
     assert!(data.is_absolute(), "the data directory is resolved");
     let deadline = Instant::now() + BIND_WAIT;
+    let mut told = false;
     while update_progress::active(data)? {
-        if let Some(job) = State::load(data)?.filter(in_flight) {
+        if let Some(job) = published(data)? {
             return Ok(Some(job));
+        }
+        if !told {
+            eprintln!("archon: an updater is running; waiting for it to record its job.");
+            told = true;
         }
         anyhow::ensure!(
             Instant::now() < deadline,
-            "the running updater did not record its job within {}s; check `archon status`",
+            "the running updater did not record its job within {}s, as an updater of an older \
+             release never does; follow it with `archon status`",
             BIND_WAIT.as_secs()
         );
         tokio::time::sleep(POLL).await;
@@ -100,17 +107,21 @@ pub(super) async fn running_job(data: &Path) -> anyhow::Result<Option<State>> {
     Ok(None)
 }
 
-/// A record the running updater may hold: unfinished, with no failure, and
-/// naming a worker that still runs. A live pid alone proves nothing (it may
-/// be a reused one, or an unreaped earlier worker), so a finished record is
-/// never the claimer's: its job is done, and its holder would have reopened it.
-fn in_flight(job: &State) -> bool {
-    if job.progress.phase == Phase::Done || job.progress.error.is_some() {
-        return false;
-    }
-    let pid = job.worker.and_then(|pid| i32::try_from(pid).ok());
-    pid.and_then(rustix::process::Pid::from_raw)
-        .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+/// The record of the job the running updater published, while that job
+/// runs. Any other record, unfinished or not, may be an interrupted job's
+/// that the running updater has not reopened, or never will.
+fn published(data: &Path) -> anyhow::Result<Option<State>> {
+    let id = update_progress::published_job(data).with_context(|| {
+        let path = update_progress::job_path(data);
+        format!("reading the running job from {}", path.display())
+    })?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let job = State::load(data)?.filter(|job| {
+        job.progress.id == id && job.progress.phase != Phase::Done && job.progress.error.is_none()
+    });
+    Ok(job)
 }
 
 #[cfg(test)]
@@ -184,32 +195,37 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unfinished_record_whose_worker_still_runs_is_bound() {
+    fn only_the_unfinished_job_the_running_updater_published_is_bound() {
         let data = tempfile::tempdir().unwrap();
         let (mut record, _) = job(data.path(), None);
-        assert!(!in_flight(&record), "an older record names no worker");
-        record.worker = Some(std::process::id());
-        assert!(in_flight(&record));
-        let mut ended = std::process::Command::new("true").spawn().unwrap();
-        record.worker = Some(ended.id());
-        assert!(ended.wait().unwrap().success());
-        assert!(!in_flight(&record), "a reaped worker is gone");
-    }
-
-    #[test]
-    fn a_finished_record_is_never_bound_even_while_its_worker_lingers_unreaped() {
-        let data = tempfile::tempdir().unwrap();
-        let (mut record, _) = job(data.path(), None);
-        let mut unreaped = std::process::Command::new("true").spawn().unwrap();
-        // Signalling an exited, unreaped child still succeeds, as for a live one.
-        std::thread::sleep(Duration::from_millis(200));
-        record.worker = Some(unreaped.id());
-        assert!(in_flight(&record), "its pid still answers");
-        record.progress.phase = Phase::Done;
-        assert!(!in_flight(&record), "a done job is no running one");
-        record.progress.phase = Phase::StopArchond;
-        record.progress.error = Some("archond did not answer".into());
-        assert!(!in_flight(&record), "a failed job is no running one");
-        assert!(unreaped.wait().unwrap().success());
+        record.save(data.path()).unwrap();
+        let bound = |data: &Path| published(data).unwrap().map(|job| job.progress.id);
+        assert_eq!(bound(data.path()), None, "an interrupted job nobody holds");
+        let held = update_progress::publish_job(data.path(), &record.progress.id).unwrap();
+        assert_eq!(bound(data.path()), Some(record.progress.id.clone()));
+        for (phase, error) in [
+            (Phase::Done, None),
+            (Phase::StopArchond, Some("archond did not answer")),
+        ] {
+            record.progress.phase = phase;
+            record.progress.error = error.map(str::to_owned);
+            record.save(data.path()).unwrap();
+            assert_eq!(
+                bound(data.path()),
+                None,
+                "a job that ended is no running one"
+            );
+        }
+        drop(held);
+        record.progress.phase = Phase::Release;
+        record.progress.error = None;
+        record.save(data.path()).unwrap();
+        let other = update_progress::publish_job(data.path(), "01OTHER").unwrap();
+        assert_eq!(
+            bound(data.path()),
+            None,
+            "the record is not the job the running updater published"
+        );
+        drop(other);
     }
 }

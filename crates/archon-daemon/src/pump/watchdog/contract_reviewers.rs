@@ -104,10 +104,16 @@ pub(super) async fn round_violation(
         .drivers
         .get(&stage.run)
         .map_or(0, |driver| driver.reviewers_owed(&stage.stage_id));
-    if owed != 1 {
+    if owed == 0 {
         return Ok(None);
     }
     let children = ctx.backend.descendants(lead).await?;
+    if review_admission::exhausted_at_dispatch(ctx, &stage, &children).await? {
+        return Ok(Some(review_admission::EXHAUSTED.into()));
+    }
+    if owed != 1 {
+        return Ok(None);
+    }
     if let Some(why) = standard_round_refusal(lead, agent, &children) {
         return Ok(Some(why));
     }

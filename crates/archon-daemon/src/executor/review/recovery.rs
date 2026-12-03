@@ -2,6 +2,7 @@ use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::run::{PipelineRun, RecordRepair, StageOutcome, StageRun, Verdict};
+use archon_pipeline::Refusal;
 use serde_json::{Value, json};
 
 use super::{Capped, Selection, capped_at_completion, reviewers, verified_review};
@@ -189,10 +190,7 @@ async fn still_committed(run: &PipelineRun, reviewed: &str) -> Result<bool, Arch
     .map_err(|error| ArchonError::io("verify stopped handoff head", std::io::Error::other(error)))?
 }
 
-pub(super) async fn holds_handoff_tree(
-    run: &PipelineRun,
-    record: &Value,
-) -> Result<bool, ArchonError> {
+async fn holds_handoff_tree(run: &PipelineRun, record: &Value) -> Result<bool, ArchonError> {
     let reviewed = record
         .get("commit")
         .and_then(Value::as_str)
@@ -226,11 +224,12 @@ fn only_evidence_uncommitted(workspace: &std::path::Path) -> Result<bool, Archon
 /// preceding handoff, and only before this lead has delegated any new work.
 pub(super) async fn source(
     ctx: &DaemonContext,
+    run: &PipelineRun,
     stage: &StageRun,
     named: &[String],
-) -> Result<Option<StageRun>, ArchonError> {
+) -> Result<Result<Option<StageRun>, Refusal>, ArchonError> {
     if stage.record_repair != Some(RecordRepair::Spent) {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let previous = stages.into_iter().find(|previous| {
@@ -240,13 +239,19 @@ pub(super) async fn source(
             && previous.stopped_review_handoff().is_some()
     });
     let Some(previous) = previous else {
-        return Ok(None);
+        return Ok(Ok(None));
     };
     assert_eq!(previous.stage_id, stage.stage_id);
     assert_eq!(stage.run, previous.run);
-    let saved = previous
+    let record = previous
         .stopped_review_handoff()
-        .and_then(archon_pipeline::review::claimed_reviewers);
+        .expect("the preceding handoff kept its verified record");
+    if !holds_handoff_tree(run, record).await? {
+        return Ok(Err(Refusal::work(
+            "the worktree no longer holds the clean reviewed commit of the handoff",
+        )));
+    }
+    let saved = archon_pipeline::review::claimed_reviewers(record);
     let matches = saved
         .is_some_and(|ids| ids.len() == named.len() && ids.iter().all(|id| named.contains(id)));
     if !matches
@@ -260,7 +265,7 @@ pub(super) async fn source(
             .await?
             .is_empty()
     {
-        return Ok(None);
+        return Ok(Ok(None));
     }
-    Ok(Some(previous))
+    Ok(Ok(Some(previous)))
 }

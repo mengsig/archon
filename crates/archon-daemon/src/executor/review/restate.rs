@@ -27,7 +27,7 @@ use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::review::UNABLE_REFUSAL;
 use archon_queue::Store;
 
-use self::unable::{Told, Unable, record_readable, record_unable};
+use self::unable::{Observation, Told, Unable, reconcile, record_readable, record_unable};
 use super::admission::is_reviewer;
 use super::record::{RecordedIds, Report};
 use super::{open_before_reviewer, own_children, read_settling, result_of, seen_when_settled};
@@ -196,6 +196,7 @@ async fn tell_unable(
     reviewer: &Descendant,
     why: &str,
 ) -> Result<(), ArchonError> {
+    super::rounds::reconcile_availability(ctx, stage, beneath).await?;
     let told = keep_unable(ctx, &stage.id, beneath, reviewer).await?;
     if told == Told::Gate {
         tracing::info!(stage = %stage.id, reviewer = %reviewer.agent, "reviewer that could not run left to the gate");
@@ -249,36 +250,74 @@ async fn keep_unable(
 /// Replay missed availability events before a finished lead can use a review.
 pub(super) async fn replay_availability(
     ctx: &DaemonContext,
-    stage: &StageRunId,
+    stage: &StageRun,
     beneath: &[Descendant],
     settled: Vec<&Descendant>,
     reports: &[Report],
-) -> Result<(), ArchonError> {
-    if settled.len() < 2 || exhausted(&*ctx.store.lock().await, stage)? {
-        return Ok(());
+) -> Result<bool, ArchonError> {
+    let id = &stage.id;
+    if exhausted(&*ctx.store.lock().await, id)? {
+        return Ok(true);
     }
+    if settled.len() < 2 {
+        return Ok(false);
+    }
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
+    let mut observed = Vec::with_capacity(settled.len());
     for child in settled {
-        assert_ne!(child.state, DescendantState::Live);
-        if reports
-            .iter()
-            .any(|report| report.agent == child.agent.as_str())
+        if let Some(observation) =
+            Box::pin(observe(ctx, (stage, beneath, &recorded), child, reports)).await?
         {
-            replaced_unable(ctx, stage, beneath, child).await?;
-            continue;
-        }
-        let outcome = match result_of(ctx, child).await? {
-            Ok(outcome) => outcome,
-            Err(why) => {
-                tracing::info!(reviewer = %child.agent, %why, "availability could not be replayed");
-                continue;
-            }
-        };
-        if was_unavailable(&outcome) && keep_unable(ctx, stage, beneath, child).await? == Told::Stop
-        {
-            break;
+            observed.push(observation);
         }
     }
-    Ok(())
+    let mut store = ctx.store.lock().await;
+    let mut list = unavailable(&store, id)?;
+    if !store.stage_run(id)?.state.is_terminal() && reconcile(&mut list, &observed) {
+        keep_availability(&mut store, id, &list)?;
+    }
+    Ok(unable::exhausted(&list))
+}
+
+async fn observe<'a>(
+    ctx: &DaemonContext,
+    (stage, beneath, recorded): (&StageRun, &[Descendant], &RecordedIds),
+    child: &'a Descendant,
+    reports: &[Report],
+) -> Result<Option<Observation<'a>>, ArchonError> {
+    assert_ne!(child.state, DescendantState::Live);
+    assert!(is_reviewer(&child.role));
+    let fact = |unavailable_at| {
+        Some(Observation {
+            agent: child.agent.as_str(),
+            at: created_at(beneath, child),
+            unavailable_at,
+        })
+    };
+    if reports
+        .iter()
+        .any(|report| report.agent == child.agent.as_str() && report.pass.is_some())
+    {
+        return Ok(fact(None));
+    }
+    let outcome = match result_of(ctx, child).await? {
+        Ok(outcome) => outcome,
+        Err(why) => {
+            tracing::info!(reviewer = %child.agent, %why, "availability could not be replayed");
+            return Ok(None);
+        }
+    };
+    if was_unavailable(&outcome) {
+        return Ok(fact(Some(seen_when_settled(ctx, child, beneath).await?)));
+    }
+    if child.state != DescendantState::Completed {
+        return Ok(None);
+    }
+    let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, Some(reports));
+    Ok(read_settling(outcome, (&child.agent, recorded), open)
+        .await?
+        .ok()
+        .and_then(|_| fact(None)))
 }
 
 fn was_unavailable(outcome: &StageOutcome) -> bool {

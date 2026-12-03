@@ -881,24 +881,28 @@ pub fn standalone_refusal(
         .into_iter()
         .flatten()
     {
-        let findings = data.get("findings").and_then(Value::as_array);
-        if let Err(why) = validate_findings(findings) {
+        let Some(findings) = data.get("findings") else {
+            continue;
+        };
+        let Some(findings) = findings.as_array() else {
+            return Some("`findings` must be a list".into());
+        };
+        if let Err(why) = validate_findings(Some(findings)) {
             return Some(why);
         }
-        if !probes && let Some(finding) = uncited_blocker(data) {
-            return Some(format!("{UNCITED_BLOCKER_REFUSAL}: {finding}"));
-        }
-        if probes
-            && let Some(finding) = findings
-                .into_iter()
-                .flatten()
-                .find(|finding| lacks_proof(finding))
-        {
-            assert!(!Said::is_advisory(finding));
-            let described = describe(finding).expect("proof is required for a readable blocker");
-            return Some(format!(
-                "blocking review finding needs a citation and a probe with command, expected and observed: {described}"
-            ));
+        let blockers = findings.iter().filter(|finding| Said::blocks(finding));
+        for blocker in blockers {
+            if probes && lacks_proof(blocker) {
+                let described =
+                    describe(blocker).expect("proof is required for a readable blocker");
+                return Some(format!(
+                    "blocking review finding needs a citation and a probe with command, expected and observed: {described}"
+                ));
+            }
+            if !probes && !grounded(blocker.get(CITATION)) && !grounded(blocker.get(EVIDENCE)) {
+                let described = describe(blocker).expect("a validated finding is readable");
+                return Some(format!("{UNCITED_BLOCKER_REFUSAL}: {described}"));
+            }
         }
     }
     None

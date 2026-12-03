@@ -150,25 +150,127 @@ async fn assert_reviewer_dispatch_refused(h: &Harness, parent: &AetherAgentId, m
 
 #[tokio::test]
 async fn a_pass_cannot_settle_past_exhaustion_even_when_events_were_missed() {
-    for replay in [false, true] {
+    for recorded in [None, Some(false), Some(true)] {
         let mut h = Harness::new().await;
         let item = adaptive_item(&h).await;
         let stage = h.running().await.remove(0);
         let parent = stage.aether_agent.as_ref().unwrap();
-        for _ in 0..2 {
-            if replay {
-                let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
-                h.backend
-                    .complete_delegated(&reviewer, json!({"verdict": "unable", "reason": BWRAP}));
-            } else {
-                failed_reviewer(&h, parent, REVIEW_MODEL).await;
+        let first = unavailable_child(&h, parent);
+        let replacement = unavailable_child(&h, parent);
+        match recorded {
+            Some(true) => {
+                executor::reviewer_settled(&h.ctx, parent, &first)
+                    .await
+                    .unwrap();
+                executor::reviewer_settled(&h.ctx, parent, &replacement)
+                    .await
+                    .unwrap();
             }
+            Some(false) => {
+                let key = format!("review_unable:{}", stage.id);
+                let partial =
+                    json!([{"agent": replacement, "seen": 2, "ends": false, "replaced_by": null}]);
+                h.ctx
+                    .store
+                    .lock()
+                    .await
+                    .kv_set(&key, &partial.to_string())
+                    .unwrap();
+            }
+            None => {}
         }
-        h.restart();
-        executor::recover(&h.ctx).await.unwrap();
-        assert!(still_running(&h, &stage).await);
+        reopen(&mut h, &stage).await;
         finish_with_third_pass(&h, &item, &stage).await;
     }
+}
+
+#[tokio::test]
+async fn dispatch_replays_missed_exhaustion_after_restart() {
+    let mut h = Harness::new().await;
+    let (stage, parent) = lead(&h).await;
+    let model = named_model(&h);
+    unavailable_child(&h, &parent);
+    unavailable_child(&h, &parent);
+    reopen(&mut h, &stage).await;
+    assert_reviewer_dispatch_refused(&h, &parent, &model).await;
+}
+
+#[tokio::test]
+async fn a_missed_readable_replacement_preserves_the_next_replacement_opportunity() {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let first = unavailable_child(&h, parent);
+    executor::reviewer_settled(&h.ctx, parent, &first)
+        .await
+        .unwrap();
+    let reader = h.backend.delegate(parent, REVIEW_MODEL);
+    let passed = crate::common::delivery::reviewed_by(&h, &stage, "Reviewed", &[reader]).await;
+    let later = unavailable_child(&h, parent);
+    reopen(&mut h, &stage).await;
+    executor::reviewer_settled(&h.ctx, parent, &later)
+        .await
+        .unwrap();
+    assert!(note_on(&h, parent, &later).contains("delegate one new reviewer"));
+    h.settle_running(|_| passed.clone()).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+}
+
+#[tokio::test]
+async fn exhaustion_prevents_retry_on_lead_failure_and_deadline_wake() {
+    for deadline in [false, true] {
+        let mut h = Harness::new().await;
+        let item = adaptive_item(&h).await;
+        let stage = h.running().await.remove(0);
+        let parent = stage.aether_agent.as_ref().unwrap();
+        let first = unavailable_child(&h, parent);
+        let replacement = unavailable_child(&h, parent);
+        if deadline {
+            executor::reviewer_settled(&h.ctx, parent, &first)
+                .await
+                .unwrap();
+            executor::reviewer_settled(&h.ctx, parent, &replacement)
+                .await
+                .unwrap();
+        }
+        reopen(&mut h, &stage).await;
+        if deadline {
+            executor::stage_deadline_stopped(&h.ctx, parent)
+                .await
+                .unwrap();
+        } else {
+            let failed = StageOutcome::Failed {
+                error: "engine process exited".into(),
+                infra: true,
+            };
+            executor::stage_settled(&h.ctx, parent, failed)
+                .await
+                .unwrap();
+        }
+        h.dispatch().await;
+        let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+            panic!("no retry after exhaustion");
+        };
+        assert!(error.contains("REVIEWER INFRASTRUCTURE:"), "{error}");
+        assert_eq!(h.stages(&item.id).await.len(), 1);
+    }
+}
+
+fn unavailable_child(h: &Harness, parent: &AetherAgentId) -> AetherAgentId {
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend
+        .complete_delegated(&reviewer, json!({"verdict": "unable", "reason": BWRAP}));
+    reviewer
+}
+
+async fn reopen(h: &mut Harness, stage: &StageRun) {
+    h.restart();
+    executor::recover(&h.ctx).await.unwrap();
+    assert!(still_running(h, stage).await);
 }
 
 async fn finish_with_third_pass(h: &Harness, item: &QueueItem, stage: &StageRun) {

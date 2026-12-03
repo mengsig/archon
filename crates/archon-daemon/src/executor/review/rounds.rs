@@ -468,13 +468,10 @@ async fn tally_children(
     let beneath = ctx.backend.descendants(lead).await?;
     let mut tally = load(ctx, &stage.id).await?;
     update_reports(ctx, stage, (lead, &beneath), (fresh, trigger), &mut tally).await?;
-    if matches!(trigger, Trigger::Finished) {
-        let settled = confirm::reviewers(lead, &beneath)
-            .filter(|d| d.state != DescendantState::Live && d.task.is_some())
-            .filter(|d| tally.attempt_holds(&d.agent, fresh, None))
-            .collect();
-        super::restate::replay_availability(ctx, &stage.id, &beneath, settled, &tally.reports)
-            .await?;
+    if matches!(trigger, Trigger::Finished)
+        && Box::pin(availability(ctx, stage, (lead, &beneath), (fresh, &tally))).await?
+    {
+        return Ok(None);
     }
     if let Some(reason) = tally.stopped {
         return Ok(Some(Capped {
@@ -501,6 +498,35 @@ async fn tally_children(
         save(ctx, &stage.id, &tally).await?;
     }
     Ok(None)
+}
+
+pub(super) async fn reconcile_availability(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    beneath: &[Descendant],
+) -> Result<bool, ArchonError> {
+    let Some(lead) = &stage.aether_agent else {
+        return Ok(false);
+    };
+    assert!(!stage.state.is_terminal());
+    let fresh = lead_is_fresh(ctx, stage, lead).await?;
+    let tally = load(ctx, &stage.id).await?;
+    Box::pin(availability(ctx, stage, (lead, beneath), (fresh, &tally))).await
+}
+
+async fn availability(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (lead, beneath): (&AetherAgentId, &[Descendant]),
+    (fresh, tally): (bool, &Tally),
+) -> Result<bool, ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    assert!(!stage.state.is_terminal());
+    let settled = confirm::reviewers(lead, beneath)
+        .filter(|d| d.state != DescendantState::Live && d.task.is_some())
+        .filter(|d| tally.attempt_holds(&d.agent, fresh, None))
+        .collect();
+    super::restate::replay_availability(ctx, stage, beneath, settled, &tally.reports).await
 }
 
 /// The reviewer whose findings note is owed now: the event's, or on a sweep one

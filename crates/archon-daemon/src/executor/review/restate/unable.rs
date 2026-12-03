@@ -82,7 +82,13 @@ pub(super) fn record_unable(
     assert!(at < seen, "the reviewer is among its lead's children");
     assert!(!agent.is_empty(), "a reviewer's agent id");
     if let Some(told) = list.iter().find(|u| u.agent == agent) {
-        return if told.ends { Told::Stop } else { Told::Retry };
+        return if told.ends {
+            Told::Stop
+        } else if exhausted(list) {
+            Told::Gate
+        } else {
+            Told::Retry
+        };
     }
     if exhausted(list) {
         return Told::Gate;
@@ -106,6 +112,35 @@ pub(super) fn record_unable(
         "the record includes at most one stop"
     );
     if ends { Told::Stop } else { Told::Retry }
+}
+
+pub(super) struct Observation<'a> {
+    pub agent: &'a str,
+    pub at: usize,
+    pub unavailable_at: Option<usize>,
+}
+
+/// Reclassify visible failures with all available predecessors, preserving earlier
+/// entries for children Aether can no longer show and any terminal decision.
+pub(super) fn reconcile(list: &mut Vec<Unable>, observed: &[Observation<'_>]) -> bool {
+    assert!(observed.windows(2).all(|pair| pair[0].at < pair[1].at));
+    if observed.is_empty() || exhausted(list) {
+        return false;
+    }
+    let prior = list.clone();
+    let showed = |agent: &str| observed.iter().any(|o| agent == o.agent);
+    list.retain(|entry| !showed(&entry.agent));
+    for case in observed {
+        assert!(!case.agent.is_empty());
+        if let Some(seen) = case.unavailable_at {
+            if record_unable(list, case.agent, (case.at, seen)) == Told::Stop {
+                break;
+            }
+        } else {
+            record_readable(list, case.agent, case.at);
+        }
+    }
+    prior != *list
 }
 
 /// Record that `agent`, created `at`-th, gave a readable verdict: it replaced
@@ -147,8 +182,8 @@ mod tests {
         assert_eq!(record_unable(&mut list, "agt_a2", (1, 2)), Told::Stop);
         assert_eq!(
             record_unable(&mut list, "agt_a", (0, 2)),
-            Told::Retry,
-            "a replay"
+            Told::Gate,
+            "an earlier retry no longer applies"
         );
         assert_eq!(
             record_unable(&mut list, "agt_a2", (1, 2)),

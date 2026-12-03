@@ -62,7 +62,7 @@ pub(super) async fn settle_or_leave(
     } else {
         None
     };
-    let outcome = failure_at_review_cap(ctx, id, outcome).await?;
+    let outcome = Box::pin(failure_at_review_cap(ctx, id, outcome)).await?;
     // Keep the large verification future out of its callers' debug stack frames.
     let settled = match Box::pin(settle_verified(ctx, id, outcome)).await {
         Err(error) if super::gh::is_failure(&error) => {
@@ -98,6 +98,13 @@ async fn failure_at_review_cap(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<StageOutcome, ArchonError> {
+    if matches!(
+        outcome,
+        StageOutcome::Failed { .. } | StageOutcome::TimedOut
+    ) && super::review::admission::exhausted_before_retry(ctx, id).await?
+    {
+        return Ok(super::review::admission::exhausted_outcome());
+    }
     if matches!(outcome, StageOutcome::Failed { .. })
         && let Some(capped) = super::review::capped_on_failure(ctx, id).await?
     {
@@ -658,6 +665,7 @@ pub(super) async fn settle_locked(
         let stage = store.stage_run(id)?;
         let run = store.run(&stage.run)?;
         let all = store.stage_runs(&run.id)?;
+        let outcome = super::review::admission::enforce_exhaustion(&store, id, outcome)?;
         let flagged = matches!(outcome, StageOutcome::Failed { infra: true, .. });
         let lost = stage.aether_agent.is_none() && lost_before_spawn(&run, &outcome);
         let outcome = blame_missing_workspace(&store, &stage, &run, outcome)?;
@@ -791,7 +799,8 @@ async fn persist(
         let design_end = design_end(&stage, &outcome);
         let mut settled = settled_stage(stage, outcome, archon_core::now());
         if let Some(driver) = table.drivers.get(&run.id) {
-            unnote_missing_verdict(&mut settled, driver.holds_verdict(&settled.stage_id));
+            let holds = driver.holds_verdict(&settled.stage_id);
+            unnote_missing_verdict(&mut settled, holds);
         }
         let mut settled = restatement::bound(&store, settled)?;
         let decisions = verified
@@ -834,15 +843,13 @@ fn admit_outcome(
         .structured
         .as_ref()
         .is_some_and(|s| s.get(REVIEW_HANDOFF_KEY).is_some());
-    if (repair || matches!(outcome, StageOutcome::Completed { .. }))
-        && super::review::admission::exhausted(store, &stage.id)?
-    {
+    if repair && super::review::admission::exhausted(store, &stage.id)? {
         assert!(!stage.state.is_terminal());
-        assert!(!repair || matches!(outcome, StageOutcome::Failed { .. }));
+        assert!(matches!(outcome, StageOutcome::Failed { .. }));
         stage.structured = None;
         return Ok(super::review::admission::exhausted_outcome());
     }
-    Ok(outcome)
+    super::review::admission::enforce_exhaustion(store, &stage.id, outcome)
 }
 
 fn design_end(stage: &StageRun, outcome: &StageOutcome) -> Option<crate::design::StageEnd> {
@@ -873,7 +880,7 @@ async fn settle_design(
             .session_of(&store, &run.id, &settled.stage_id, settled.attempt)?
             .filter(|s| s.state == archon_core::design::SessionState::Confirmed);
         if let Some(session) = confirmed {
-            ctx.design.park_browser(&session.id);
+            ctx.design.park_browser(&session.id, "stage completed");
             return Ok(());
         }
     }
@@ -1166,6 +1173,15 @@ pub(super) async fn deadline_stopped(
     ctx: &DaemonContext,
     id: &StageRunId,
 ) -> Result<FollowUp, ArchonError> {
+    if Box::pin(super::review::admission::exhausted_before_retry(ctx, id)).await? {
+        return settle_locked(
+            ctx,
+            &mut *ctx.runs.lock().await,
+            id,
+            super::review::admission::exhausted_outcome(),
+        )
+        .await;
+    }
     if let Some(capped) = super::review::capped_on_failure(ctx, id).await? {
         return settle_capped(ctx, id, capped).await;
     }
@@ -1548,15 +1564,30 @@ async fn replace(
         plan = retry_choice(ctx, (&mut store, table), read, (failed, plan), &mut retry)?;
         store
     };
+    write_replacement(ctx, &mut store, failed, plan, retry)
+}
+
+fn write_replacement(
+    ctx: &DaemonContext,
+    store: &mut archon_queue::Store,
+    failed: &StageRun,
+    plan: SpawnPlan,
+    retry: spawn::Retry,
+) -> Result<Option<(StageRunId, bool)>, ArchonError> {
+    assert!(failed.state.is_terminal());
+    assert!(retry.nth >= 1);
+    if super::review::admission::exhausted(store, &failed.id)? {
+        return Ok(None);
+    }
     // Owed before the replacement exists, so it never starts beside them.
     let woken = retry.wake.is_some();
     // A lead resumed warm goes on owning what it delegated: nothing is stopped.
     if !retry.premature {
-        descendants::owe(&mut store, failed, woken)?;
+        descendants::owe(store, failed, woken)?;
     }
-    let mut failed = restatement::bound(&store, failed.clone())?;
-    let previous_review = super::review::attach_rounds(&store, &mut failed, None)?;
-    let Some(id) = spawn::reserve_replacement(ctx, &mut store, &failed, &plan, retry)? else {
+    let mut failed = restatement::bound(store, failed.clone())?;
+    let previous_review = super::review::attach_rounds(store, &mut failed, None)?;
+    let Some(id) = spawn::reserve_replacement(ctx, store, &failed, &plan, retry)? else {
         return Ok(None);
     };
     // Replacement first: a crash in between leaves a superseded live

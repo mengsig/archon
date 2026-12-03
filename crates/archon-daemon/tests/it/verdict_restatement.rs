@@ -171,14 +171,7 @@ async fn a_standalone_review_gate_requires_the_issued_finding_evidence() {
 
 async fn check_standalone_blocker(citation: bool, probe: bool, legacy: bool) {
     let h = Harness::new().await;
-    h.add_pipeline("standalone-review", STANDALONE);
-    let plan = ModelPlan([("review".into(), vec![choice(MODEL, Effort::Medium)])].into());
-    let item = h
-        .enqueue_in("standalone-review", "independent review", plan)
-        .await
-        .unwrap();
-    h.dispatch().await;
-    let review = only_running(&h, "review").await;
+    let (item, review) = at_standalone_review(&h).await;
     let issued = h.backend.requests()[0].instructions.clone();
     assert!(archon_pipeline::contract::standalone_review_requires_proof(
         &issued
@@ -199,7 +192,8 @@ async fn check_standalone_blocker(citation: bool, probe: bool, legacy: bool) {
         finding["probe"] =
             json!({"command": "test null", "expected": "valid error", "observed": "crash"});
     }
-    let data = json!({"verdict": "fail", "findings": [finding]});
+    let advice = json!({"title": "Give the diagnostic more context", "severity": "medium"});
+    let data = json!({"verdict": "fail", "findings": [finding, advice]});
     let agent = review.aether_agent.as_ref().unwrap();
     let request = call(Some(agent), "VERDICT: FAIL", data.clone(), false);
     let checked = forwarded(&h, agent, request).await;
@@ -221,6 +215,39 @@ async fn check_standalone_blocker(citation: bool, probe: bool, legacy: bool) {
             "{error}"
         );
     }
+}
+
+async fn at_standalone_review(h: &Harness) -> (QueueItem, StageRun) {
+    h.add_pipeline("standalone-review", STANDALONE);
+    let plan = ModelPlan([("review".into(), vec![choice(MODEL, Effort::Medium)])].into());
+    let item = h
+        .enqueue_in("standalone-review", "independent review", plan)
+        .await
+        .unwrap();
+    h.dispatch().await;
+    let review = only_running(h, "review").await;
+    assert_eq!(review.kind, Some(archon_core::catalog::StageKind::Review));
+    (item, review)
+}
+
+#[tokio::test]
+async fn a_standalone_pass_cannot_hide_a_blocker_in_a_malformed_findings_field() {
+    let h = Harness::new().await;
+    let (item, review) = at_standalone_review(&h).await;
+    let data =
+        json!({"verdict": "pass", "findings": {"blocking": true, "title": "A null input crashes"}});
+    let agent = review.aether_agent.as_ref().unwrap();
+    let request = call(Some(agent), "VERDICT: PASS", data.clone(), false);
+    let refusal = forwarded(&h, agent, request)
+        .await
+        .expect_err("findings must be a list");
+    assert!(
+        refusal.to_string().contains("`findings` must be a list"),
+        "{refusal}"
+    );
+    settle(&h, "VERDICT: PASS", data).await;
+    let error = failure(&h, &item).await;
+    assert!(error.contains("`findings` must be a list"), "{error}");
 }
 
 async fn settle(h: &Harness, summary: &'static str, structured: Value) {

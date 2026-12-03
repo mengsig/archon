@@ -327,19 +327,7 @@ pub(super) async fn verify(
     let shipped = record.and_then(Result::ok).map(|record| record.tree);
     let count = owed.review.map_or(0, |duty| duty.reviewers);
     let found = match review::claimed_reviewers(&structured) {
-        Some(named) if count > 0 => {
-            let source = recovery::source(ctx, stage, &named).await?;
-            let selection = Selection::Named(&named);
-            let checked = reviewers(
-                ctx,
-                run,
-                source.as_ref().unwrap_or(stage),
-                selection,
-                count,
-                shipped,
-            );
-            Some(checked.await?)
-        }
+        Some(named) if count > 0 => Some(claimed(ctx, run, stage, &named, count, shipped).await?),
         _ => None,
     };
     let verified = record_verified(run, &mut structured, found).await?;
@@ -350,6 +338,31 @@ pub(super) async fn verify(
         },
         verified,
     ))
+}
+
+async fn claimed(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    named: &[String],
+    count: u32,
+    shipped: Option<String>,
+) -> Result<Finding, ArchonError> {
+    assert_eq!(stage.run, run.id);
+    assert!(count > 0);
+    let source = match recovery::source(ctx, run, stage, named).await? {
+        Ok(source) => source,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    reviewers(
+        ctx,
+        run,
+        source.as_ref().unwrap_or(stage),
+        Selection::Named(named),
+        count,
+        shipped,
+    )
+    .await
 }
 
 async fn record_verified(
@@ -435,13 +448,6 @@ async fn reviewers(
     assert!(owed > 0, "a review is owed before checking reviewers");
     if admission::exhausted(&*ctx.store.lock().await, &stage.id)? {
         return Ok(Err(Refusal::work(admission::EXHAUSTED)));
-    }
-    if let Some(record) = stage.stopped_review_handoff()
-        && !recovery::holds_handoff_tree(run, record).await?
-    {
-        return Ok(Err(Refusal::work(
-            "the worktree no longer holds the clean reviewed commit of the handoff",
-        )));
     }
     let lead = lead_of(stage)?;
     let beneath = match lead_descendants(ctx, lead).await? {

@@ -40,7 +40,9 @@ pub(super) async fn settle(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<FollowUp, ArchonError> {
-    Ok(settle_or_leave(ctx, id, outcome).await?.unwrap_or_default())
+    // Boxed: inline, the settlement's future overflows a 2 MB stack in debug.
+    let settled = Box::pin(settle_or_leave(ctx, id, outcome)).await?;
+    Ok(settled.unwrap_or_default())
 }
 
 /// [`settle`], saying `None` when this call settled nothing: another settlement holds

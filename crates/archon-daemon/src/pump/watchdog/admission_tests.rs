@@ -44,6 +44,9 @@ fn running_lead(lead: &AetherAgentId) -> (Store, PipelineRunId) {
         updated_at: now,
     };
     let item = store.insert_item(&item, None).unwrap();
+    let item = store
+        .transition_item(&item.id, QueueState::Dispatching, now)
+        .unwrap();
     let run = PipelineRun {
         id: PipelineRunId::new(),
         item: item.id.clone(),

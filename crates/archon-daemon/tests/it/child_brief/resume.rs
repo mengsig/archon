@@ -59,7 +59,7 @@ async fn a_note_whose_reply_was_lost_keeps_its_key_across_a_warm_resume() {
 async fn a_pending_note_waits_while_an_earlier_stage_run_of_its_lead_is_unreadable() {
     let h = Harness::new().await;
     let aether = common::connect_aether_for_delegations(&h).await;
-    let item = strict_item(&h).await;
+    strict_item(&h).await;
     let first = h.running().await.remove(0);
     let lead = first.aether_agent.clone().expect("a lead");
     let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");

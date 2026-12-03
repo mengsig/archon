@@ -115,16 +115,12 @@ async fn three_repositories_link_drafts_and_emit_one_finish_across_restart() {
     assert!(!outbox.contains("item_finished"));
 }
 
-/// A member queued `onto` a pull request leaves that pull request's body and
-/// draft state as its owner set them; the others still link to it.
-#[tokio::test]
-async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
-    let h = setup().await;
-    let detail = enqueue(&h, request()).await;
+async fn an_initiative_with_an_onto_member(h: &Harness) -> InitiativeDetail {
+    let detail = enqueue(h, request()).await;
     let first = &detail.members[0];
     let mut onto = h.item(&first.id).await;
     let head = common::git(&h.repo, &["rev-parse", "main"]);
-    common::delivery::add_origin(&h);
+    common::delivery::add_origin(h);
     onto.onto = Some(Box::new(OntoPullRequest {
         target: OntoTarget::Pr(100),
         pr: PullRequestRef::from_url("https://github.com/o/r/pull/100").unwrap(),
@@ -137,14 +133,34 @@ async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
     }));
     h.ctx.store.lock().await.update_item(&onto).unwrap();
     h.dispatch().await;
+    assert!(h.item(&first.id).await.onto.is_some());
+    assert!(matches!(
+        h.state(&first.id).await,
+        QueueState::Running { .. }
+    ));
+    detail
+}
+
+/// A member queued `onto` a pull request leaves that pull request's body and
+/// draft state as its owner set them; the others still link to it.
+#[tokio::test]
+async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
+    let h = setup().await;
+    let detail = an_initiative_with_an_onto_member(&h).await;
+    let first = &detail.members[0];
+    // The pull request GitHub lists for the member is the one it is queued onto.
+    let branch = h.run(&first.id).await.branch;
+    let listed_url = "https://github.com/O/R/pull/100";
+    common::initiative::list_as(&h, &branch, 100);
+    common::initiative::set_pr(&h, &branch, "url", json!(listed_url));
     for member in &detail.members {
         finish_item(&h, &member.id).await;
     }
     h.dispatch().await;
 
-    let branch = h.run(&first.id).await.branch;
     let all = prs(&h);
     let delivered_into = &all[&branch];
+    assert_eq!(delivered_into["url"], listed_url);
     assert_eq!(
         delivered_into["body"], "Change details.",
         "{delivered_into}"
@@ -168,6 +184,57 @@ async fn an_onto_members_pull_request_keeps_its_body_and_draft_state() {
     let touched =
         |call: &&Vec<String>| call.iter().any(|arg| arg == url) && call[1] != "view" && !risk(call);
     assert!(!calls.iter().any(|c| touched(&c)), "{calls:?}");
+}
+
+#[tokio::test]
+async fn an_early_stage_cannot_claim_an_unrelated_pr_for_an_onto_member() {
+    let h = setup().await;
+    let detail = an_initiative_with_an_onto_member(&h).await;
+    let first = &detail.members[0];
+    let run = h.run(&first.id).await;
+    let stage = h
+        .running()
+        .await
+        .into_iter()
+        .find(|s| s.run == run.id)
+        .unwrap();
+    assert_eq!(stage.stage_id, "implement");
+    common::initiative::list_as(&h, "unrelated", 101);
+    common::initiative::set_pr(&h, "unrelated", "isDraft", json!(false));
+    let url = "https://github.com/o/r/pull/101";
+    let outcome = archon_core::run::StageOutcome::Completed {
+        summary: "Implementation done".into(),
+        structured: Some(json!({"pr_url": url})),
+    };
+    archon_daemon::executor::stage_settled(&h.ctx, &stage.aether_agent.unwrap(), outcome)
+        .await
+        .unwrap();
+    h.dispatch().await;
+
+    let unrelated = &prs(&h)["unrelated"];
+    assert_eq!(unrelated["body"], "Change details.");
+    assert_eq!(unrelated["isDraft"], false);
+    assert!(h.kv(&format!("initiative_pr:{}", first.id)).await.is_none());
+}
+
+/// Pull requests the fixture cannot read are not an empty GitHub: seeding
+/// one stops there, naming the file, and leaves it as it was.
+#[tokio::test]
+async fn a_fixture_never_writes_over_pull_requests_it_cannot_read() {
+    let h = Harness::new().await;
+    let file = h.dir.path().join("prs.json");
+    let unreadable: [&[u8]; 3] = [&[0xff, 0xfe], b"[]", b"not json"];
+    for unread in unreadable {
+        std::fs::write(&file, unread).unwrap();
+        let seeding = std::panic::AssertUnwindSafe(|| common::initiative::list_as(&h, "run", 100));
+        let stopped = std::panic::catch_unwind(seeding).expect_err("it stops");
+        let said = stopped.downcast_ref::<String>().expect("a reason");
+        assert!(said.contains(file.to_str().unwrap()), "{unread:?}: {said}");
+        assert_eq!(std::fs::read(&file).unwrap(), unread, "left as it was");
+    }
+    std::fs::remove_file(&file).unwrap();
+    common::initiative::list_as(&h, "run", 100);
+    assert_eq!(prs(&h)["run"]["number"], 100, "none yet is an empty GitHub");
 }
 
 #[tokio::test]

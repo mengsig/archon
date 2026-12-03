@@ -20,11 +20,53 @@ fn detects_titles_at_the_threshold_only_in_the_same_repo() {
         .insert_item(&item(Some(&other_repo), "abcdefghij"), None)
         .unwrap();
     assert_eq!(other.supersedes, None);
-    let next = store
-        .insert_item(&item(Some(&first_repo), "abcdefghiX"), None)
-        .unwrap();
+    let mut next = item(Some(&first_repo), "abcdefghiX");
+    next.brief = first.brief.clone();
+    let next = store.insert_item(&next, None).unwrap();
     assert_eq!(next.supersedes, Some(first.id));
     assert_eq!(store.item(&next.id).unwrap().supersedes, next.supersedes);
+}
+
+/// A title alone links nothing: an unrelated brief under the same title is
+/// new work, and so is the same request on another pipeline.
+#[test]
+fn a_matching_title_without_the_same_brief_or_pipeline_links_nothing() {
+    let mut store = store();
+    let repo = repo("titles");
+    store.insert_repo(&repo).unwrap();
+    let mut first = item(Some(&repo), "Fix the delivery follow-ups");
+    first.brief = "Reroute running work when its target pull request merges.".into();
+    let first = store.insert_item(&first, None).unwrap();
+
+    let mut unrelated = item(Some(&repo), "Fix the delivery follow-ups");
+    unrelated.brief = "Stop near-duplicate detection from linking unrelated items.".into();
+    let unrelated = store.insert_item(&unrelated, None).unwrap();
+    assert_eq!(unrelated.supersedes, None, "a title-only match");
+    assert!(store.item(&first.id).unwrap().state == first.state);
+
+    let mut elsewhere = item(Some(&repo), "Fix the delivery follow-ups");
+    elsewhere.brief = first.brief.clone();
+    elsewhere.pipeline = "adaptive".into();
+    let elsewhere = store.insert_item(&elsewhere, None).unwrap();
+    assert_eq!(elsewhere.supersedes, None, "another pipeline");
+
+    for (n, brief) in ["🚀", "🐛"].into_iter().enumerate() {
+        let mut wordless = item(Some(&repo), "Ship it");
+        wordless.brief = brief.into();
+        let wordless = store.insert_item(&wordless, None).unwrap();
+        if n == 1 {
+            assert_eq!(wordless.supersedes, None, "briefs without words");
+        }
+    }
+
+    let mut reworded = item(Some(&repo), "Fix the delivery follow-ups.");
+    reworded.brief = "Reroute the running work when its target pull request merges".into();
+    let reworded = store.insert_item(&reworded, None).unwrap();
+    assert_eq!(
+        reworded.supersedes,
+        Some(first.id),
+        "the same work, reworded"
+    );
 }
 
 #[test]

@@ -1322,6 +1322,7 @@ async fn base_holds_review(
         review: shipped.item.id.clone(),
         pr: onto.clone(),
         fork: fork.clone(),
+        lost: None,
     };
     let held = super::onto::reviewed_base(ctx, &shipped.repo, &reviewed).await?;
     Ok(held.map(|_| ()))

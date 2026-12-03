@@ -314,6 +314,15 @@ impl FakeGh {
         write("view-checks", &checks.to_string());
     }
 
+    /// Views of a pull request show the head [`Self::headed`] gave, not the
+    /// one [`Self::show`] last set.
+    pub fn forget_head(&self) {
+        let head = self.state.join("view-head");
+        if head.exists() {
+            std::fs::remove_file(head).expect("view-head");
+        }
+    }
+
     /// What `gh pr view <number> --json <head fields>` shows of pull request
     /// `number`; its state and head follow what [`Self::show`] last set.
     pub fn headed(&self, number: u64, pr: &Value) {

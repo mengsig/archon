@@ -796,6 +796,23 @@ fn delegate_all(many: u32, records_verdict: bool) -> String {
     rule
 }
 
+/// `instructions` without the section saying how its stage reviews and whom it
+/// delegates, for a lead that only delivers a pass Archon keeps; `None` without one.
+pub fn without_review_rules(instructions: &str) -> Option<String> {
+    let start = instructions.find(REVIEW_HEADING)?;
+    let body = start + REVIEW_HEADING.len();
+    let end = instructions[body..]
+        .find(SECTION_HEADING)
+        .map_or(instructions.len(), |next| body + next);
+    let kept = format!("{}{}", &instructions[..start], &instructions[end..]);
+    assert!(
+        !kept.contains(REVIEW_HEADING),
+        "the contract has one such section"
+    );
+    assert!(kept.len() < instructions.len(), "the section is gone");
+    Some(kept)
+}
+
 /// What the stage holding its run's review does and records, for `duty`.
 fn review_rules(duty: ReviewDuty) -> String {
     assert!(
@@ -3256,6 +3273,33 @@ mod tests {
             "{frozen}"
         );
         assert_eq!(strict.matches("skipped").count(), 0);
+    }
+
+    /// A lead that only delivers a kept pass reads no rule to review or delegate,
+    /// and every other section of its contract unchanged.
+    #[test]
+    fn a_delivering_lead_reads_no_review_rules() {
+        let mut frozen = owing(3, false);
+        frozen.review = frozen.review.map(|duty| ReviewDuty {
+            records_verdict: true,
+            ..duty
+        });
+        let text = work_contract(frozen);
+        let delivering = without_review_rules(&text).expect("a contract that holds a review");
+        assert!(!delivering.contains("Delegate all 3"), "{delivering}");
+        assert!(!delivering.contains(REVIEW_HEADING), "{delivering}");
+        let headings = |text: &str| -> Vec<String> {
+            let lines = text.lines().filter(|line| line.starts_with("## "));
+            lines.map(str::to_owned).collect()
+        };
+        let mut left = headings(&text);
+        left.retain(|heading| heading != "## Review on record");
+        assert_eq!(
+            headings(&delivering),
+            left,
+            "only the review section is cut"
+        );
+        assert_eq!(without_review_rules(&delivering), None);
     }
 
     /// archond ships what the record names, so the stage that writes it is

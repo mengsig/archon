@@ -12,7 +12,7 @@ use archon_core::notify::{FeedEntry, Notification, NotificationKind, Question};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::StageState;
 use archon_queue::store::stacks::{Refresh, StackFork, StackParent};
-use archon_queue::store::{SpendRow, WAL_SIZE_LIMIT};
+use archon_queue::store::{SpendRow, WAL_SIZE_LIMIT, keys};
 use archon_queue::{Checkpointer, DataLock, Store};
 use common::*;
 
@@ -200,6 +200,29 @@ fn a_pruned_run_takes_its_verdict_restatements_swarm_carry_and_kept_run_records(
     for key in &stays {
         assert!(store.kv_get(key).unwrap().is_some(), "{key} stays");
     }
+}
+
+/// A `review` item's kept review post goes with the item, and only with it.
+#[test]
+fn a_pruned_item_takes_its_kept_review_post() {
+    let mut store = store();
+    let old = settled_item(&mut store, 1, 2.0, 30, 50);
+    let recent = settled_item(&mut store, 2, 1.0, 31 * DAY, 31 * DAY);
+    let kept = |item: &QueueItem| format!("{}{}", keys::REVIEW_POST_PREFIX, item.id);
+    store.kv_set(&kept(&old), "{}").unwrap();
+    store.kv_set(&kept(&recent), "{}").unwrap();
+
+    let pruned = store.prune_history(cutoff(), 100, |_, _| false).unwrap();
+    assert_eq!((pruned.items, pruned.kv), (1, 1), "{pruned:?}");
+    assert_eq!(
+        store.kv_get(&kept(&old)).unwrap(),
+        None,
+        "pruned with its item"
+    );
+    assert!(
+        store.kv_get(&kept(&recent)).unwrap().is_some(),
+        "a kept item keeps its post"
+    );
 }
 
 #[test]

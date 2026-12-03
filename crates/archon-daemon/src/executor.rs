@@ -60,6 +60,7 @@ pub(crate) mod restack;
 pub(crate) mod restatement;
 mod resume;
 mod review;
+pub(crate) mod review_post;
 mod revive;
 mod roster;
 mod run_node;

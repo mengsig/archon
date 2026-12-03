@@ -636,7 +636,7 @@ pub(super) async fn driver_of(
     let store = ctx.store.lock().await;
     team::replay_merges(&store, &run.id, &mut driver)?;
     if driver.ships_by_daemon() {
-        ship::replay(&store, &run.id, &mut driver)?;
+        ship::replay(&store, run, &mut driver)?;
     }
     Ok(driver)
 }

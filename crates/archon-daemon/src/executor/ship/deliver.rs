@@ -667,7 +667,7 @@ pub(in crate::executor) async fn prove_unchanged(
         let forked = forked_from(&vars, &base);
         let item = store.item(&run.item)?;
         // Nothing proves where an unrecorded branch's own change starts.
-        let stacked = match held_to(&store, &item)? {
+        let stacked = match held_to(&store, &item, run)? {
             Ok(held) => held.map(|reviewed| reviewed.pr),
             Err(unproven) => return Ok(Err(unproven)),
         };

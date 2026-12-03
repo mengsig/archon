@@ -118,10 +118,14 @@
   more than 12, or leaves out the reviewer that passed the final head is
   refused, and the refusal gives the review to record. A cold repair lead that
   claims no review is told the carried reviewers' IDs instead of being asked
-  for a new review. A fail the record leaves out still stands. The review a
-  refusal gives names at most 12 reviewers, a reader of the final head and
-  the reviews its pass starts from first, and makes the pass by itself; when
-  that set does not, the refusal asks for one whole-change review of the head.
+  for a new review. A fail the record leaves out still stands, and the names
+  are judged at the head the carried reads were, whatever the worktree holds
+  by then. The review a refusal gives names at most 12 reviewers, a reader of
+  the final head and the reviews its pass starts from first, and makes the
+  pass by itself; a read from where the change starts counts there as the
+  whole-change read it is. When that set does not make the pass, the refusal
+  asks for the new whole-change reviews of the head that do: one, or as many
+  as the level owes when a rewritten read keeps the carried ones from counting.
   Earlier attempts of a
   stage are ordered by attempt, then start time, then creation, so a tie in
   start time no longer drops or reorders them.

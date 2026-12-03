@@ -3038,11 +3038,18 @@ no reviewer ships on the carried reads alone (`carried_only`): every carried
 read is judged first, so a fail the record leaves out still stands, and then
 the reviewers the record names, at most 12, must make the pass themselves
 beside the carried reads it leaves out, so one of them passed the final head.
+Both judgements read one head: the second is placed at the commit the first
+found (`coverage::place_at`), not at wherever the worktree stands by then.
 A refusal gives the review to record: every carried reader when a record
 holds them, else up to 12 of those the review rests on, starting with a pass
 of the final head, the passes its delta starts from and the whole-change
-reads, checked to make the pass alone (`carried_offer`); when that set does
-not, one whole-change review of the head is owed. An earlier review
+reads, checked to make the pass alone (`carried_offer`). The order follows
+where the branch places each read, so one from the merge base is a
+whole-change read though it names a base. When that set does not make the
+pass, the refusal asks for the new reviews that do, judged as a lead's own
+reviewer is (`one_new_read_settles`): one whole-change review of the head, or
+as many as the level owes when a rewritten read keeps the carried reads from
+counting. An earlier review
 Aether cannot return is logged and carries nothing; when it is a fail an
 earlier attempt's round tally recorded, nothing at all is carried, so that
 fail cannot go unanswered. Aether 1.4.1 and 1.4.2

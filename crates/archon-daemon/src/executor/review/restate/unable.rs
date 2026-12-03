@@ -207,10 +207,14 @@ fn preserve_closure(
     earlier: Option<&Unable>,
     observed: &[Observation<'_>],
 ) {
-    let Some(by) = earlier.and_then(|entry| entry.replaced_by.as_ref()) else {
+    let Some(earlier) = earlier else {
         return;
     };
-    if observed.iter().any(|case| case.agent == by) {
+    let Some(by) = &earlier.replaced_by else {
+        return;
+    };
+    let legacy = earlier.before_settlement.is_none();
+    if !legacy && observed.iter().any(|case| case.agent == by) {
         return;
     }
     let current = list.last_mut().expect("the failure was replayed");
@@ -223,6 +227,11 @@ fn preserve_closure(
             .is_some_and(|before| before.contains(by))
     {
         return;
+    }
+    if legacy && !measured {
+        // Pruning can shift snapshot positions. Carry the original boundary until measured.
+        current.seen = earlier.seen;
+        current.before_settlement = None;
     }
     current.replaced_by = Some(by.clone());
 }

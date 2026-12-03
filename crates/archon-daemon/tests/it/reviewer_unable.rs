@@ -276,6 +276,54 @@ async fn measured_history_can_reopen_a_legacy_closure_by_a_parallel_reader() {
 }
 
 #[tokio::test]
+async fn a_legacy_replacement_stays_closed_after_an_earlier_child_is_pruned() {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let worker = h.backend.delegate_as(parent, MODEL, "worker");
+    let first = unavailable_child(&h, parent);
+    let replacement = h.backend.delegate(parent, REVIEW_MODEL);
+    let passed = crate::common::delivery::reviewed_by(
+        &h,
+        &stage,
+        "Reviewed",
+        std::slice::from_ref(&replacement),
+    )
+    .await;
+    let key = format!("review_unable:{}", stage.id);
+    let legacy = json!([{
+        "agent": first, "seen": 2, "ends": false, "replaced_by": replacement
+    }]);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &legacy.to_string())
+        .unwrap();
+    reopen(&mut h, &stage).await;
+
+    h.backend.forget_settlement_order(&first);
+    h.backend.forget_delegated(&worker);
+    let later = unavailable_child(&h, parent);
+    executor::reviewer_settled(&h.ctx, parent, &later)
+        .await
+        .unwrap();
+    let note = note_on(&h, parent, &later);
+    assert!(note.contains("delegate one new reviewer"), "{note}");
+
+    reopen(&mut h, &stage).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        h.settle_running(|_| passed.clone()),
+    )
+    .await
+    .expect("the reviewed result settles without waiting for another child");
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+#[tokio::test]
 async fn a_recorded_replacement_stays_closed_after_the_reader_is_pruned() {
     let mut h = Harness::new().await;
     let item = adaptive_item(&h).await;

@@ -31,8 +31,10 @@
 
 - Independent review counts only agents delegated with role `reviewer`.
   Exhausted reviewer replacements block further reviewer dispatches and
-  settlement as a pass. Standalone review stages apply the citation and
-  proof rules of their issued contracts at submission and settlement.
+  settlement as a pass. Replay keeps valid legacy replacements after
+  earlier children and settlement events are pruned. Standalone review
+  stages apply the citation and proof rules of their issued contracts at
+  submission and settlement.
 - Record-only review handoff refuses non-ignored untracked product files
   and honors explicit fail verdicts. An empty dispute commit can reach
   capped confirmation when it carries the finding trailers, and the

@@ -44,6 +44,10 @@ pub struct Snapshot {
     pub detail: Option<String>,
     pub error: Option<String>,
     pub started_at: u64,
+    /// The command that resumes this update when the installed `archon`
+    /// cannot: a kept copy of the updater that wrote this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
 }
 
 impl Snapshot {
@@ -55,15 +59,19 @@ impl Snapshot {
             detail: None,
             error: None,
             started_at: now_secs(),
+            resume: None,
         }
+    }
+
+    pub fn resume_command(&self) -> &str {
+        self.resume.as_deref().unwrap_or("archon update --yes")
     }
 
     pub fn describe(&self) -> String {
         let phase = self.phase.describe();
         if let Some(error) = &self.error {
-            return format!(
-                "Update stopped at ‘{phase}’. {error} Resume with `archon update --yes`."
-            );
+            let resume = self.resume_command();
+            return format!("Update stopped at ‘{phase}’. {error} Resume with `{resume}`.");
         }
         if self.phase == Phase::Done {
             return format!("{phase}.");
@@ -197,6 +205,32 @@ pub fn holds_autostart(data_dir: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_update_names_the_command_that_resumes_it() {
+        let mut snapshot = Snapshot::new();
+        snapshot.error = Some("The download failed.".into());
+        assert!(
+            snapshot
+                .describe()
+                .ends_with("The download failed. Resume with `archon update --yes`."),
+            "{}",
+            snapshot.describe()
+        );
+        snapshot.resume = Some("/data/update-worker/1.7.0/archon update --yes".into());
+        assert!(
+            snapshot
+                .describe()
+                .ends_with("Resume with `/data/update-worker/1.7.0/archon update --yes`."),
+            "{}",
+            snapshot.describe()
+        );
+        let record = serde_json::to_value(Snapshot::new()).unwrap();
+        assert!(
+            record.get("resume").is_none(),
+            "a record without a kept updater is the one older releases read"
+        );
+    }
 
     fn probe_lock(data: &Path) -> File {
         let file = File::open(lock_path(data)).unwrap();

@@ -1045,6 +1045,194 @@ fn an_archond_that_misses_its_hello_stops_the_update_resumably_before_any_plan()
     assert_eq!(status["update"]["running"], false, "{status}");
 }
 
+/// A compatible archond that welcomes every client and refuses every
+/// request, returning the requests it was sent once `stop` is set.
+fn refusing_archond(installed: &Installed, stop: Arc<AtomicBool>) -> JoinHandle<Vec<String>> {
+    let socket = installed.socket();
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let mut sent = Vec::new();
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => sent.extend(serve_refusing(stream)),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("accepting a client: {error}"),
+            }
+        }
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        sent
+    })
+}
+
+fn serve_refusing(stream: UnixStream) -> Vec<String> {
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    let (mut sent, mut line) = (Vec::new(), String::new());
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let frame: ClientFrame = serde_json::from_str(&line).unwrap();
+        line.clear();
+        let answer = match frame.request {
+            Request::Hello { .. } => Ok(Reply::Welcome(Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_version: "1.4.12".into(),
+                pid: 4243,
+                min_protocol_version: PROTOCOL_VERSION,
+                features: vec![feature::UPDATE_HANDOVER.to_owned()],
+                device: None,
+            })),
+            request => {
+                let name = format!("{request:?}");
+                let name = name.split(|c: char| !c.is_alphanumeric()).next().unwrap();
+                sent.push(name.to_owned());
+                Err(ErrorReply {
+                    code: ErrorCode::Unavailable,
+                    message: "refused by the test".into(),
+                })
+            }
+        };
+        let frame = ServerFrame::Reply {
+            id: frame.id,
+            result: answer,
+        };
+        // A client that hung up after its request is gone, not a failure.
+        if writeln!(writer, "{}", serde_json::to_string(&frame).unwrap()).is_err() {
+            break;
+        }
+    }
+    sent
+}
+
+#[test]
+fn a_resume_after_another_install_replaced_archon_stops_no_daemon() {
+    let installed = shared_handover_fixture();
+    let stop = Arc::new(AtomicBool::new(false));
+    let silent = silent_archond(&installed, stop.clone());
+    let first = installed
+        .command(&installed.archon(), &["update", "--yes", "--wait", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let first = exit_within(first, Duration::from_secs(40));
+    stop.store(true, Ordering::SeqCst);
+    assert!(silent.join().unwrap() > 0, "the updater never connected");
+    assert!(!first.status.success(), "{first:?}");
+    assert_eq!(installed.version(), "archon 9.9.9");
+    // As `archon update --no-restart` would: this build is installed over the release.
+    std::fs::remove_file(installed.archon()).unwrap();
+    std::fs::hard_link(BUILT, installed.archon()).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let working = refusing_archond(&installed, stop.clone());
+    let resumed = installed
+        .command(&installed.archon(), &["update", "--yes", "--wait", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let resumed = exit_within(resumed, Duration::from_secs(40));
+    stop.store(true, Ordering::SeqCst);
+    let sent = working.join().unwrap();
+    assert!(!resumed.status.success(), "{resumed:?}");
+    assert!(
+        !sent
+            .iter()
+            .any(|request| request == "PrepareUpdate" || request == "Shutdown"),
+        "the resume stopped a working archond: {sent:?}"
+    );
+    let checkpoint = std::fs::read(update_progress::path(&installed.path("data"))).unwrap();
+    let checkpoint: serde_json::Value = serde_json::from_slice(&checkpoint).unwrap();
+    assert_eq!(
+        checkpoint["progress"]["phase"], "stop_archond",
+        "{checkpoint}"
+    );
+    assert!(
+        checkpoint["handover"].is_null(),
+        "nothing was planned: {checkpoint}"
+    );
+    let error = checkpoint["progress"]["error"].as_str().unwrap();
+    assert!(
+        error.contains(&format!(
+            "is now archon {CURRENT}, not the 9.9.9 this update installed"
+        )) && error.contains("`archon update --no-restart --version v9.9.9`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_latest() {
+    let installed = Installed::new();
+    publish(
+        &installed.releases(),
+        &format!("v{CURRENT}"),
+        &target(),
+        &archon_script(CURRENT),
+        true,
+    );
+    publish(
+        &installed.releases(),
+        "v0.9.0",
+        &target(),
+        &archon_script("0.9.0"),
+        false,
+    );
+    // Too old for the release, and its update fails: the job stops after the swap.
+    write_script(&installed.path("tools/aether"), &aether_script(12, 13));
+    let first = installed.update(&["--yes", "--version", "v0.9.0"]);
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    assert_eq!(installed.version(), "archon 0.9.0");
+    let kept = installed.path(&format!("data/update-worker/{CURRENT}/archon"));
+    let kept = kept.canonicalize().unwrap();
+    let resume = format!("Resume with `{} update --yes`", kept.display());
+    let stopped = text(&first.stderr);
+    assert!(stopped.contains(&resume), "{stopped}");
+    let record = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, Phase::UpdateAether, "{record:?}");
+
+    let ready = aether_script(16, 17).replace("*) exit 64", "update) echo done ;;\n*) exit 64");
+    write_script(&installed.path("tools/aether"), &ready);
+    let finished = installed
+        .command(&kept, &["update", "--yes"])
+        .output()
+        .unwrap();
+    assert!(finished.status.success(), "{finished:?}");
+    assert!(
+        text(&finished.stderr).contains("Resuming update. Updating Aether."),
+        "{finished:?}"
+    );
+    let done = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (done.phase, &done.id),
+        (Phase::Done, &record.id),
+        "{done:?}"
+    );
+    assert!(done.resume.is_none(), "{done:?}");
+    assert!(
+        !installed.path("data/update-worker").exists(),
+        "the kept updater is removed once the job is done"
+    );
+    assert_eq!(installed.version(), "archon 0.9.0");
+    let requests = installed.server.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|path| path.starts_with("/download/v0.9.0/")),
+        "the pinned job never asked for the latest release: {requests:?}"
+    );
+}
+
 fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> JoinHandle<()> {
     let listener = UnixListener::bind(installed.socket()).unwrap();
     listener.set_nonblocking(true).unwrap();

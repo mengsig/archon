@@ -2,6 +2,8 @@
 
 mod attach;
 mod handover;
+mod recheck;
+mod recovery;
 mod state;
 
 use std::fs::{File, OpenOptions};
@@ -19,8 +21,9 @@ use tokio::process::Child;
 use tokio::sync::watch;
 
 use self::attach::Wanted;
+use self::recovery::Installation;
 use self::state::State;
-use super::{Interrupts, Place, Requirement, Source, Step, Version, installed_archon, location};
+use super::{Interrupts, Place, Requirement, Source, Step, Version, location};
 use crate::cli::UpdateArgs;
 
 const HEARTBEAT: Duration = Duration::from_secs(3);
@@ -35,13 +38,13 @@ pub(super) async fn launch(
     json: bool,
     interrupts: &mut Interrupts,
 ) -> anyhow::Result<ExitCode> {
-    let archon = installed_archon()?;
-    authorize()?;
     let data = std::path::absolute(archon_core::paths::data_dir())?;
+    let installation = Installation::resolve(&data, args)?;
+    authorize()?;
     crate::instance::create_private_dir(&data)?;
-    let wanted = Wanted::new(args, &archon)?;
+    let wanted = Wanted::new(args, &installation.archon)?;
     for _ in 0..SPAWNS {
-        let mut run = Run::start(args, &archon, &data)?;
+        let mut run = Run::start(args, &installation.worker, &data)?;
         let mut observer = Observer {
             cursor: run.before.clone(),
             spoken: Instant::now(),
@@ -71,16 +74,16 @@ pub(super) async fn launch(
 /// The report of a job another command started and this one followed.
 fn attached(
     wanted: &Wanted,
-    job: &State,
-    last: Option<State>,
+    job: &str,
+    last: Option<Box<State>>,
     json: bool,
 ) -> anyhow::Result<ExitCode> {
+    assert!(!job.is_empty(), "a followed job has an id");
     let last = last
-        .filter(|last| last.progress.id == job.progress.id)
+        .filter(|last| last.progress.id == job)
         .with_context(|| {
             format!(
-                "the update this command followed (job {}) was replaced before it finished; check `archon status`",
-                job.progress.id
+                "the update this command followed (job {job}) was replaced before it finished; check `archon status`"
             )
         })?;
     if json {
@@ -105,11 +108,11 @@ struct Run {
 }
 
 impl Run {
-    fn start(args: &UpdateArgs, archon: &Path, data: &Path) -> anyhow::Result<Self> {
+    fn start(args: &UpdateArgs, worker: &Path, data: &Path) -> anyhow::Result<Self> {
         let (log, from) = updater_log(data)?;
         let before =
             update_progress::read(data)?.map(|snapshot| (snapshot.id, snapshot.lines.len()));
-        let child = spawn(args, archon, data, &log)?;
+        let child = spawn(args, worker, data, &log)?;
         Ok(Self {
             child,
             log,
@@ -175,14 +178,14 @@ fn authorize() -> anyhow::Result<()> {
     crate::cmd::daemon::refuse_mixed_locations("update")
 }
 
-fn spawn(args: &UpdateArgs, archon: &Path, data: &Path, log: &File) -> anyhow::Result<Child> {
+fn spawn(args: &UpdateArgs, worker: &Path, data: &Path, log: &File) -> anyhow::Result<Child> {
     assert!(
-        archon.is_absolute() && data.is_absolute(),
+        worker.is_absolute() && data.is_absolute(),
         "the updater has resolved paths"
     );
     let config = std::path::absolute(archon_core::paths::config_dir())?;
     let socket = std::path::absolute(archon_client::default_socket())?;
-    let mut command = archon_core::daemon_env::detached_command(archon)?;
+    let mut command = archon_core::daemon_env::detached_command(worker)?;
     command
         .args(["_update-worker", "--yes", "--wait", &args.wait.to_string()])
         .stdin(Stdio::null())
@@ -213,9 +216,12 @@ struct Observer {
 enum Followed {
     /// This command's own updater exited, successfully or not.
     Own(bool),
-    /// Another command's updater, running this command's job, ended; `last`
-    /// is its record then.
-    Attached { job: State, last: Option<State> },
+    /// Another command's updater, running this command's job `job`, ended;
+    /// `last` is its record then.
+    Attached {
+        job: String,
+        last: Option<Box<State>>,
+    },
     /// The running updater ended before this command could follow its job.
     Ended,
 }
@@ -259,8 +265,11 @@ impl Observer {
             tokio::time::sleep(POLL).await;
         }
         self.publish(data, false)?;
-        let last = State::load(data)?;
-        Ok(Followed::Attached { job, last })
+        let last = State::load(data)?.map(Box::new);
+        Ok(Followed::Attached {
+            job: job.progress.id,
+            last,
+        })
     }
 
     fn publish(&mut self, data: &Path, heartbeat: bool) -> anyhow::Result<()> {
@@ -304,24 +313,14 @@ pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
     let Some(_ownership) = claim(&data)? else {
         return Ok(ExitCode::from(ATTACH));
     };
-    let archon = installed_archon()?;
-    let dir = archon
+    let installation = Installation::resolve(&data, &args)?;
+    let dir = installation
+        .archon
         .parent()
         .context("locating the installation directory")?;
     let _installation = location::lock_install(dir)?;
     let config = Config::load_default().context("loading the updater's configuration")?;
-    // The launcher starts the installed file, so this worker is the installed release.
-    let installed = Version::current().to_string();
-    let mut state = State::open(
-        &data,
-        archon,
-        &args,
-        config.aether.mode == AetherMode::Dedicated,
-        &installed,
-    )?;
-    // A command that attaches follows the job only once its live holder recorded it.
-    state.worker = Some(std::process::id());
-    state.save(&data)?;
+    let mut state = open_job(&data, &installation, &args, &config)?;
     if let Err(error) = drive(&mut state, &data, &config).await {
         let running = handover::inventory(&state, &config).await;
         state.progress.error = Some(format!("{error:#}. {running}"));
@@ -330,6 +329,36 @@ pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The job this worker drives, recorded as held by it. A job that keeps no
+/// updater leaves none behind from an earlier one.
+fn open_job(
+    data: &Path,
+    installation: &Installation,
+    args: &UpdateArgs,
+    config: &Config,
+) -> anyhow::Result<State> {
+    // Unless kept to finish a pending job, this worker is the installed file the launcher started.
+    let installed = Version::current().to_string();
+    let mut state = State::open(
+        data,
+        installation.archon.clone(),
+        args,
+        config.aether.mode == AetherMode::Dedicated,
+        &installed,
+    )?;
+    assert!(
+        !installation.is_kept() || state.recovery.as_ref() == Some(&installation.worker),
+        "a kept updater resumes only the job that keeps it"
+    );
+    if state.recovery.is_none() {
+        recovery::retire(&mut state, data);
+    }
+    // A command that attaches follows the job only once its live holder recorded it.
+    state.worker = Some(std::process::id());
+    state.save(data)?;
+    Ok(state)
 }
 
 fn claim(data: &Path) -> anyhow::Result<Option<File>> {
@@ -377,6 +406,12 @@ async fn apply(
     instance: &crate::instance::Instance,
     details: watch::Sender<Option<String>>,
 ) -> anyhow::Result<()> {
+    if matches!(
+        state.progress.phase,
+        Phase::StopArchond | Phase::StartAether | Phase::StartArchond
+    ) {
+        recheck::installed(state).await?;
+    }
     let next = match state.progress.phase {
         Phase::Release => {
             release(state, data).await?;
@@ -409,7 +444,13 @@ async fn apply(
         Phase::Done => unreachable!("a completed update requires no more steps"),
     };
     state.advance(next);
-    state.save(data)
+    state.save(data)?;
+    if next == Phase::Done {
+        // Only once done is recorded: until then a resume may need the kept updater.
+        recovery::retire(state, data);
+        state.save(data)?;
+    }
+    Ok(())
 }
 
 async fn release(state: &mut State, data: &Path) -> anyhow::Result<()> {
@@ -434,17 +475,7 @@ async fn release(state: &mut State, data: &Path) -> anyhow::Result<()> {
             installed == current,
             "the installed Archon changed during the update"
         );
-        let dir = state
-            .archon
-            .parent()
-            .context("locating the installation directory")?;
-        let place = Place::new(dir.to_owned())?;
-        let staged = super::stage_release(&source, target, place.staging.path()).await?;
-        let requirement = Requirement::of(&staged.join(super::BINARIES[0])).await?;
-        state.minimum_aether = requirement.minimum_version.clone();
-        state.requirement = Some(requirement);
-        state.save(data)?;
-        location::replace(&staged, dir, super::BINARIES)?;
+        swap_in(state, data, &source, &installed, target).await?;
     }
     if state.requirement.is_none() {
         let requirement = Requirement::of(&state.archon).await?;
@@ -459,6 +490,33 @@ async fn release(state: &mut State, data: &Path) -> anyhow::Result<()> {
     };
     state.note(line);
     Ok(())
+}
+
+/// Stage `target` and put it in place of `installed`, first keeping this
+/// updater when `target` is older than it.
+async fn swap_in(
+    state: &mut State,
+    data: &Path,
+    source: &Source,
+    installed: &Version,
+    target: &Version,
+) -> anyhow::Result<()> {
+    assert_ne!(installed, target, "only another release is swapped in");
+    let dir = state
+        .archon
+        .parent()
+        .context("locating the installation directory")?
+        .to_owned();
+    let place = Place::new(dir.clone())?;
+    let staged = super::stage_release(source, target, place.staging.path()).await?;
+    let requirement = Requirement::of(&staged.join(super::BINARIES[0])).await?;
+    state.minimum_aether = requirement.minimum_version.clone();
+    state.requirement = Some(requirement);
+    if target < &Version::current() {
+        recovery::keep(state, data, installed, target).await?;
+    }
+    state.save(data)?;
+    location::replace(&staged, &dir, super::BINARIES)
 }
 
 async fn resolve_release(state: &mut State, source: &Source) -> anyhow::Result<Version> {

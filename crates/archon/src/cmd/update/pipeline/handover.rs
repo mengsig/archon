@@ -68,7 +68,7 @@ pub(super) async fn update_aether(state: &mut State, instance: &Instance) -> any
 
 /// The installed release's Aether protocols, asked of it for a checkpoint
 /// an older updater wrote without them.
-async fn requirement(state: &mut State) -> anyhow::Result<aether::Requirement> {
+pub(super) async fn requirement(state: &mut State) -> anyhow::Result<aether::Requirement> {
     if state.requirement.is_none() {
         let asked = aether::Requirement::of(&state.archon).await?;
         state.minimum_aether = asked.minimum_version.clone();

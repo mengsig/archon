@@ -35,6 +35,10 @@ pub(super) struct State {
     /// that attach to it; absent from older checkpoints.
     #[serde(default)]
     pub worker: Option<u32>,
+    /// The kept updater that finishes this job after an older release was
+    /// installed; absent from older checkpoints and from jobs that need none.
+    #[serde(default)]
+    pub recovery: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -108,6 +112,7 @@ impl State {
             wait: args.wait,
             requeue: args.requeue,
             worker: None,
+            recovery: None,
         };
         if let Some(line) = switched {
             fresh.note(line);

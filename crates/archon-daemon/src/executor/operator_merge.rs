@@ -457,10 +457,11 @@ fn parent_is_merged(
             continue;
         }
         // A retried parent delivers a new branch; only this branch's merge counts.
-        in_ledger = match &parent.parent_run {
-            Some(pinned) => &merge.run == pinned,
-            None => store.run(&merge.run)?.branch == parent.parent_branch,
-        };
+        let pinned = parent
+            .parent_run
+            .as_ref()
+            .is_none_or(|run| &merge.run == run);
+        in_ledger = pinned && store.run(&merge.run)?.branch == parent.parent_branch;
         if in_ledger {
             break;
         }

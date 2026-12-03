@@ -8,12 +8,13 @@ use crate::common;
 use archon_core::catalog::StageKind;
 use archon_core::dependency::DependencyLink;
 use archon_core::id::{QueueItemId, StageRunId};
+use archon_core::merge::MergeState;
 use archon_core::model::ModelPlan;
 use archon_core::notify::NotificationKind;
 use archon_core::protocol::{Clearable, EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
-use archon_core::run::StageOutcome;
+use archon_core::run::{StageOutcome, StageState};
 use archon_daemon::executor::coordination::reconcile;
 use archon_queue::store::stacks::{StackFork, StackParent};
 use common::delivery::{FakeGh, add_origin, change, origin_of, pushed, record};
@@ -1276,7 +1277,7 @@ async fn a_local_delivery_is_proved_by_the_commit_archond_recorded() {
     assert_eq!((item, branch), (&parent.id, &run.branch));
 }
 
-/// A later stage's "no change" result beside the record a local delivery
+/// Another stage's "no change" result beside the record a local delivery
 /// shipped never hides that delivery: archond kept how it delivered. A run
 /// from before it kept that, with the same results, is refused, not guessed.
 #[tokio::test]
@@ -1285,10 +1286,7 @@ async fn a_later_no_change_result_never_hides_a_local_delivery() {
     ship_by(&h, ShipMode::Local).await;
     let parent = enqueue_after(&h, "Parent", &[]).await;
     h.dispatch().await;
-    settle(&h, &parent, change).await;
-    succeeded(&h, &parent).await;
     let run = newest_run(&h, &parent).await;
-    let head = git(&h.repo, &["rev-parse", &run.branch]);
     {
         let mut store = h.ctx.store.lock().await;
         let stages = store.stage_runs(&run.id).unwrap();
@@ -1296,10 +1294,19 @@ async fn a_later_no_change_result_never_hides_a_local_delivery() {
         verify.id = StageRunId::new();
         verify.stage_id = "verify".into();
         verify.kind = Some(StageKind::Test);
-        verify.started_at = archon_core::now();
+        verify.aether_agent = None;
+        verify.aether_task = None;
+        verify.state = StageState::Completed;
+        verify.finished_at = Some(archon_core::now());
         let claim = json!({"verdict": "pass", "no_change": {"reason": "nothing of mine"}});
         verify.structured = Some(claim);
         store.upsert_stage_run(&verify).unwrap();
+    }
+    settle(&h, &parent, change).await;
+    succeeded(&h, &parent).await;
+    let head = git(&h.repo, &["rev-parse", &run.branch]);
+    {
+        let mut store = h.ctx.store.lock().await;
         for key in ["ship", "run_ship", "run_vars"] {
             store.kv_delete(&format!("{key}:{}", run.id)).unwrap();
         }
@@ -1393,11 +1400,14 @@ async fn a_local_base_holding_the_parent_does_not_settle_a_pull_request_child() 
         &["update-ref", &format!("refs/heads/{base}"), &row.parent_sha],
     );
 
-    let why = h
+    let reply = h
         .cli(crate::operator_merge::merge_item(&child, false))
-        .await
-        .expect_err("the parent's pull request is not seen merged");
-    assert!(why.to_string().contains("not merged yet"), "{why}");
+        .await;
+    let merge = crate::operator_merge::merge_of(reply);
+    let MergeState::Refused { reason } = &merge.state else {
+        panic!("the parent's pull request is not seen merged: {merge:?}");
+    };
+    assert!(reason.contains("not merged yet"), "{reason}");
     let rows = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
     assert!(rows[0].is_open(), "{rows:?}");
 }

@@ -36,6 +36,9 @@ pub struct Worktree {
     pub base: String,
     /// Added by this call; `false` when an existing worktree was reused.
     pub added: bool,
+    /// The commit this call created the branch at, read before the branch was
+    /// made; `None` when the branch existed.
+    pub forked: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -245,7 +248,10 @@ fn holds_team_run(path: &Path) -> Result<bool, ArchonError> {
 }
 
 /// Add (or reuse) the worktree at `path` on `branch`, forking a new
-/// branch from `base`, which defaults to the repo's `HEAD` commit.
+/// branch from `base`, which defaults to the repo's `HEAD` commit. A kept
+/// branch (worktree removed by `archon gc`) is checked out again. A new one
+/// starts at the commit `base` names now, given to git as that commit: the
+/// name could move before git reads it. A base naming none is git's to refuse.
 fn create_at(
     shadow_home: &Path,
     repo_path: &Path,
@@ -273,12 +279,26 @@ fn create_at(
         .map_err(|e| ArchonError::io(format!("creating {}", parent.display()), e))?;
     forget_missing(repo_path, &path)?;
     let path_text = path_arg(&path)?;
-    // A kept branch (worktree removed by `archon gc`) is checked out again.
-    let args: Vec<&str> = match branch_exists(repo_path, &branch)? {
-        true => vec![path_text, &branch],
-        false => vec!["-b", &branch, path_text, &base],
+    // `-b` fails on a branch made meanwhile, so `forked` is this call's own.
+    let existed = branch_exists(repo_path, &branch)?;
+    let start = match existed {
+        true => None,
+        false => commit_id(repo_path, &base)?,
     };
-    add_checked_out(shadow_home, repo_path, &path, &args)?;
+    let args: Vec<&str> = match (existed, &start) {
+        (true, _) => vec![path_text, &branch],
+        (false, Some(at)) => vec!["-b", &branch, path_text, at],
+        (false, None) => vec!["-b", &branch, path_text, &base],
+    };
+    let forked = add_checked_out(shadow_home, repo_path, &path, &args)?;
+    assert!(
+        !existed || forked.is_none(),
+        "a branch that was there is not made"
+    );
+    assert_eq!(
+        forked, start,
+        "a new branch is made at the commit read for it"
+    );
     debug_assert!(
         head(&path)?.is_branch(&branch),
         "git added it on the branch"
@@ -288,36 +308,62 @@ fn create_at(
         branch,
         base,
         added: true,
+        forked,
     })
 }
 
 /// `git worktree add --no-checkout <args>` for `path`, then its files checked out through the
 /// shadow under `shadow_home`, so no hook or filter a repository or agent configured runs.
+/// Returns the commit a `-b` branch was made at, when its start point is that
+/// commit's id: one given by name is read by git alone and proves no commit.
 pub(crate) fn add_checked_out(
     shadow_home: &Path,
     repo_path: &Path,
     path: &Path,
     args: &[&str],
-) -> Result<(), ArchonError> {
+) -> Result<Option<String>, ArchonError> {
     assert!(shadow_home.is_absolute(), "the shadow's home is absolute");
     assert!(!path.exists(), "a worktree is added where nothing is");
     let shadow = shadow::Shadow::of(shadow_home, repo_path)?;
+    // Never read from a name, before the add or after: it can move between the two.
+    let created = match args {
+        ["-b", branch, _, start] if stack::is_commit_id(start) => {
+            Some((*branch, (*start).to_owned()))
+        }
+        _ => None,
+    };
     let add = [&["worktree", "add", "--no-checkout"][..], args].concat();
     daemon_git::DaemonGit::sealed_in(repo_path)
         .args(add)
         .text()?;
     let Err(error) = check_out(&shadow, path) else {
-        return Ok(());
+        return Ok(created.map(|(_, at)| at));
     };
-    // A registered worktree with no files would be reused as is, all deleted.
-    let path_text = path_arg(path)?;
-    let remove = ["worktree", "remove", "--force", path_text];
-    match daemon_git::DaemonGit::sealed_in(repo_path)
+    match undo_add(repo_path, path, created) {
+        Ok(()) => Err(error),
+        Err(undo) => {
+            let detail = format!("removing {} also failed: {undo}", path.display());
+            Err(error.with_detail(&detail))
+        }
+    }
+}
+
+/// Take back a `worktree add` whose checkout failed: the worktree at `path`,
+/// then the branch it `created`, while still at the commit it was made at.
+fn undo_add(
+    repo_path: &Path,
+    path: &Path,
+    created: Option<(&str, String)>,
+) -> Result<(), ArchonError> {
+    assert!(repo_path.is_absolute(), "repository paths are canonical");
+    let remove = ["worktree", "remove", "--force", path_arg(path)?];
+    daemon_git::DaemonGit::sealed_in(repo_path)
         .args(remove)
-        .text()
-    {
-        Ok(_) => Err(error),
-        Err(undo) => Err(error.with_detail(&format!("removing {path_text} also failed: {undo}"))),
+        .text()?;
+    assert!(!path.exists(), "git removed the worktree it added");
+    match created {
+        Some((branch, at)) => delete_created_branch(repo_path, branch, &at),
+        None => Ok(()),
     }
 }
 
@@ -378,11 +424,20 @@ fn reuse(path: &Path, branch: String, base: String) -> Result<Worktree, ArchonEr
             path.display()
         )));
     }
+    // An add stopped before its checkout: reused, every file would show deleted.
+    if !clean::index_of(path)?.exists() {
+        return Err(ArchonError::Invalid(format!(
+            "{} is a worktree that was never checked out (an interrupted start may have left \
+             it): remove it with `git worktree remove --force`, then retry",
+            path.display()
+        )));
+    }
     Ok(Worktree {
         path: path.to_owned(),
         branch,
         base,
         added: false,
+        forked: None,
     })
 }
 
@@ -449,6 +504,24 @@ pub(crate) fn head(tree: &Path) -> Result<Head, ArchonError> {
         Some(branch) => Head::Branch(branch.to_owned()),
         None => Head::Other(reference.to_owned()),
     })
+}
+
+/// Delete `branch` of `repo` only while it still names `tip`, the commit its
+/// creator left it at, in one compare-and-delete: a branch that moved since,
+/// or that another made, is refused and stays.
+pub(crate) fn delete_created_branch(
+    repo: &Path,
+    branch: &str,
+    tip: &str,
+) -> Result<(), ArchonError> {
+    let branch = check_branch(branch)?;
+    assert!(repo.is_absolute(), "repository paths are canonical");
+    assert!(
+        stack::is_commit_id(tip),
+        "the commit its creator left it at"
+    );
+    let reference = format!("refs/heads/{branch}");
+    git(repo, &["update-ref", "-d", &reference, tip]).map(drop)
 }
 
 pub(crate) fn branch_exists(repo: &Path, branch: &str) -> Result<bool, ArchonError> {
@@ -765,6 +838,125 @@ mod tests {
         assert!(writer.gone(), "the writer was ended");
         let saved = std::fs::read_to_string(created.path.join("late.txt")).unwrap();
         assert_eq!(saved, "saved\n", "what it saved on SIGTERM stays");
+    }
+
+    #[test]
+    fn a_created_branch_is_deleted_only_at_the_tip_its_creator_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = planted_repo(&root);
+        let manager = WorktreeManager::new(root.join("worktrees"), "archon/".into());
+        let item = QueueItemId::parse("qi_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+        let branch = manager.branch_name(&item, "created", 0);
+        let created = manager.create(&repo, "demo", &item, &branch, None).unwrap();
+        let made_at = created.forked.clone().expect("this call made the branch");
+        assert_eq!(commit_id(&repo, "main").unwrap(), Some(made_at.clone()));
+        let again = manager.create(&repo, "demo", &item, &branch, None).unwrap();
+        assert!(!again.added, "the worktree was there");
+        assert_eq!(again.forked, None, "the branch was there");
+
+        let who = ["-c", "user.name=a", "-c", "user.email=a@example.invalid"];
+        let commit = ["commit", "--quiet", "--allow-empty", "-m", "moved"];
+        let moving = daemon_git::DaemonGit::sealed_in(&created.path);
+        moving
+            .args([&who[..], &commit[..]].concat())
+            .text()
+            .unwrap();
+        let moved = commit_id(&repo, &branch).unwrap().unwrap();
+        assert_ne!(moved, made_at, "another writer moved the branch on");
+
+        let refused = delete_created_branch(&repo, &branch, &made_at);
+        assert!(refused.is_err(), "not where its creator made it");
+        assert_eq!(commit_id(&repo, &branch).unwrap(), Some(moved.clone()));
+        delete_created_branch(&repo, &branch, &moved).unwrap();
+        assert!(
+            !branch_exists(&repo, &branch).unwrap(),
+            "deleted at its tip"
+        );
+    }
+
+    /// The base moves on after its commit was read for a new branch: the
+    /// branch is made at the commit read, which git was given, so the start
+    /// that made it can take it back there. A start point given by name
+    /// proves no commit, and the branch it makes is not claimed.
+    #[test]
+    fn a_new_branch_is_made_at_the_commit_read_for_it_though_its_base_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = planted_repo(&root);
+        let read = commit_id(&repo, "main").unwrap().unwrap();
+        let who = ["-c", "user.name=a", "-c", "user.email=a@example.invalid"];
+        let commit = ["commit", "--quiet", "--allow-empty", "-m", "moved"];
+        let moving = daemon_git::DaemonGit::sealed_in(&repo);
+        moving
+            .args([&who[..], &commit[..]].concat())
+            .text()
+            .unwrap();
+        let moved = commit_id(&repo, "main").unwrap().unwrap();
+        assert_ne!(moved, read, "the base moved on");
+
+        let path = root.join("tree");
+        let place = path.to_str().unwrap();
+        let at_commit = ["-b", "made", place, read.as_str()];
+        let made = add_checked_out(&root, &repo, &path, &at_commit);
+        assert_eq!(made.unwrap(), Some(read.clone()), "where it was read");
+        assert_eq!(commit_id(&repo, "made").unwrap(), Some(read.clone()));
+        git(&repo, &["worktree", "remove", "--force", place]).unwrap();
+        delete_created_branch(&repo, "made", &read).unwrap();
+        assert!(!branch_exists(&repo, "made").unwrap(), "taken back");
+
+        let by_name = ["-b", "named", place, "main"];
+        let named = add_checked_out(&root, &repo, &path, &by_name);
+        assert_eq!(named.unwrap(), None, "a name proves no commit");
+        assert_eq!(commit_id(&repo, "named").unwrap(), Some(moved));
+    }
+
+    /// `create` gives git the commit its base names, not the name: the new
+    /// branch follows no upstream, which a remote-tracking name would set.
+    #[test]
+    fn a_new_worktree_s_branch_starts_from_a_commit_not_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = planted_repo(&root);
+        let tip = commit_id(&repo, "main").unwrap().unwrap();
+        let origin = root.join("origin.git");
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &tip]).unwrap();
+        let manager = WorktreeManager::new(root.join("worktrees"), "archon/".into());
+        let item = QueueItemId::parse("qi_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+        let branch = manager.branch_name(&item, "tracked", 0);
+
+        let base = Some("origin/main");
+        let created = manager.create(&repo, "demo", &item, &branch, base).unwrap();
+        assert_eq!(created.forked, Some(tip), "made at the commit read");
+        assert_eq!(created.base, "origin/main", "its base keeps its name");
+        let upstream = format!("branch.{branch}.merge");
+        let followed = git_exit(&repo, &["config", "--get", &upstream]).unwrap();
+        assert_eq!(followed, None, "git was given no name to follow");
+    }
+
+    #[test]
+    fn an_add_that_was_never_checked_out_is_not_reused_and_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = planted_repo(&root);
+        let at = commit_id(&repo, "main").unwrap().unwrap();
+        let path = root.join("tree");
+        let add = ["worktree", "add", "--no-checkout", "-b", "made"];
+        let place = [path.to_str().unwrap(), "main"];
+        let adding = daemon_git::DaemonGit::sealed_in(&repo);
+        adding.args([&add[..], &place[..]].concat()).text().unwrap();
+
+        let reused = reuse(&path, "made".into(), "main".into());
+        let why = reused.unwrap_err().to_string();
+        assert!(why.contains("never checked out"), "{why}");
+        undo_add(&repo, &path, Some(("made", at))).unwrap();
+        assert!(!path.exists(), "the worktree is removed");
+        assert!(!branch_exists(&repo, "made").unwrap(), "and its branch");
     }
 
     #[test]

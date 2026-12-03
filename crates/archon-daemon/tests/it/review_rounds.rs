@@ -655,6 +655,72 @@ pub(crate) fn findings_notes(h: &Harness) -> Vec<String> {
     notes.into_iter().filter(findings).collect()
 }
 
+async fn use_issued_probe_rules(h: &Harness, lead: &StageRun) {
+    let spawn = h.kv(&format!("spawn_request:{}", lead.id)).await.unwrap();
+    let spawn: Value = serde_json::from_str(&spawn).unwrap();
+    let issued = spawn["request"]["instructions"].as_str().unwrap();
+    let marker = archon_pipeline::contract::FIX_REVIEW_RULE;
+    assert!(issued.contains(marker));
+    let prior = issued.replace(marker, "");
+    assert!(!archon_pipeline::contract::has_fix_review_order(&prior));
+    crate::link_common::amend_spawn_request(&h.ctx, lead, "instructions", json!(prior)).await;
+}
+
+#[tokio::test]
+async fn a_paired_pre_existing_defect_does_not_consume_a_fix_round() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    std::fs::write(workspace.join("settings.txt"), "invalid numbers\n").unwrap();
+    git(&workspace, &["add", "settings.txt"]);
+    let first = change(&workspace);
+    let failed = fail(
+        &h,
+        &lead,
+        &first["commit"],
+        None,
+        json!([{
+            "title": "Missing validation", "blocking": true, "citation": "Validate input",
+            "probe": {"command": "test input", "expected": "rejected", "observed": "accepted"}
+        }]),
+    );
+    handle(&h, &failed).await;
+    let first_reviewer = failed.agent.unwrap();
+    let id = format!("{first_reviewer}:1");
+    let before = findings_notes(&h);
+    assert!(before[0].contains(first["commit"].as_str().unwrap()));
+
+    commit_fixes(&workspace, &[&id]);
+    let fixed = record(&workspace);
+    let follow_up = json!({"title": "Blank settings produce a confusing error", "blocking": true,
+        "classification": "pre-existing", "failure_scenario": "Empty settings report invalid numbers",
+        "paired_heads": {"path": "settings.txt",
+            "first": {"head": first["commit"], "line": 1, "quote": "invalid numbers"},
+            "delivered": {"head": fixed["commit"], "line": 1, "quote": "invalid numbers"}}});
+    let delta = reporter(
+        &h,
+        &lead,
+        json!({"verdict": "fail", "head": fixed["commit"],
+        "base": first["commit"], "resolved_findings": [id], "findings": [follow_up]}),
+    );
+    handle(&h, &delta).await;
+    let tally = read_tally(&h, &lead).await;
+    assert_eq!(tally["fails"].as_array().unwrap().len(), 1, "{tally}");
+    assert_eq!(
+        tally["reports"][1]["findings"][0]["blocking"], false,
+        "{tally}"
+    );
+    assert_eq!(findings_notes(&h), before);
+
+    finish(&h, &fixed, &[first_reviewer, delta.agent.unwrap()]).await;
+    h.dispatch().await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+}
+
 /// Only open blockers start another review. A pass whose findings are all
 /// follow-ups gets no note: the lead looped on such notes until it timed out.
 #[tokio::test]
@@ -735,6 +801,7 @@ async fn an_upheld_blocker_keeps_its_probe_and_a_repeat_of_its_id_follows_up() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
+    use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
     let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
@@ -829,6 +896,7 @@ async fn a_resumed_lead_is_handed_the_blocker_rule_it_was_issued() {
         let h = Harness::new().await;
         adaptive_item(&h).await;
         let lead = h.running().await.remove(0);
+        use_issued_probe_rules(&h, &lead).await;
         if legacy {
             let spawn = h.kv(&format!("spawn_request:{}", lead.id)).await;
             let spawn: Value = serde_json::from_str(&spawn.expect("a stored spawn")).unwrap();

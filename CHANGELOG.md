@@ -27,6 +27,68 @@
   `archon queue steer`, `queue show` and the MCP tools print it. Clients that
   did not declare the feature get the item reply as before.
 
+### Fixed
+
+- A dependency is built on only when it delivered a branch of its own. One
+  whose run shipped nothing (a no-change or measurement item) or delivered
+  into another pull request (`onto`) is now only waited for: its dependent
+  starts from the base, with no pull request looked up. Before, the dependent
+  failed at start with a missing pull request (or was refused for an `onto`
+  parent), and every item after it was cancelled. A parent with its own
+  unmerged pull request, or with `ship = local` a branch it committed, is
+  stacked on as before. `queue show` and `get_item` now say of each
+  dependency whether the item stacks on its pull request (a passed review's
+  included) or waits for it.
+- Which dependencies an item stacks on is now recorded with the branch it
+  forked, and kept for every later run on that branch, none included: an
+  ordinary retry after a fresh one no longer drops the stack, and a retry of
+  a parent no longer hides the pull request its child forked from. A queued
+  fresh retry shows its new branch as undecided, and an item that checks no
+  branch out (`ask`, a scratch errand) only waits for a passed review. The
+  review a branch carries is recorded at its fork, so an item stacked on one
+  that only waited for a stack on a review is no longer held to that review.
+  A dependency is classified by how its own run delivered, not how the
+  repository ships now, and a delivery the item can no longer carry refuses
+  its start with what to do.
+- A branch a run started on before this release has no record of its fork,
+  and Archon no longer infers one. An ordinary retry on it, and a refresh or
+  restack fix of it, is refused when the item has a stack row or a
+  dependency in its repository, and its delivery when a `review` item is
+  among what it may build on, a refresh or restack fix among them counting
+  for the item whose branch it worked on; each says to run `archon queue
+  retry <item> --fresh`, whose new branch forks from the dependencies as
+  they are now and records it. A stack row kept from before this release
+  names no delivery, so restacking no longer merges, settles or retargets
+  by whichever pull request GitHub lists for the parent's branch, nor
+  merges the item over the landing of a parent such a row already shows
+  merged: it raises the same blocker once and leaves the item as delivered,
+  and `archon queue refresh` of the item is refused the same way before
+  anything is merged in place. `queue show` and
+  `get_item` mark such a dependency `unrecorded`. An item with no
+  dependency in its repository is retried on its branch as before.
+- A refresh or restack fix works only on the branch its item's next start
+  takes. One that finished before its item was retried `--fresh` is refused
+  when retried, also when the fresh retry was cancelled before it started:
+  the stack Archon records goes with the new branch, not the one the fix
+  worked on. The refusal says to retry the item, and to refresh it once it
+  has delivered. A changed `worktrees.branch_prefix` leaves branches the
+  same way.
+- A stacked pull request's base is changed only while the run that opened
+  it is still its item's last: the item is held against a new start from
+  the check until the edit is done.
+- A start never adopts or deletes a branch of the item's name that no run
+  started on: it is refused, saying to delete the branch or retry `--fresh`.
+  A new branch is made at the commit Archon read for its base, given to git
+  as that commit, so a base that moves meanwhile cannot leave the branch
+  elsewhere than recorded.
+  A start that gives up removes only the branch it created, and only while
+  it still names the commit the start made it at or its own merges moved it
+  to: a branch another writer committed to in between is kept.
+- With `ship = local`, an item queued after a dependency whose pull request
+  merged starts only when the commit it checks out holds that merge (as a
+  commit, squash or rebase; the head is fetched from `origin` when missing).
+  Otherwise the start is refused and says to update the base.
+
 ### Changed
 
 - Every reviewer a stage delegates (direct, adaptive, swarm integrate; whole
@@ -205,6 +267,97 @@
   without a user or repository pipeline of that name is refused with a message
   pointing at `adaptive` and the example; an item queued on it before the
   upgrade fails at start with that reason and blocks nothing else.
+
+### Fixed
+
+- Update handover fixes from the review of
+  [#541](https://github.com/mengsig/archon/pull/541):
+  - An archond that accepts the updater's connection but misses its 5-second
+    handshake is up, not stopped. The update stops at that step, resumably,
+    with nothing planned. Before, it was recorded as down: the updater skipped
+    its restart and could report done while the old archond kept serving.
+  - A second `archon update --yes` follows a running update only once that
+    updater records its job, only for the same installation, and with
+    `--version` only when the job installs that release. Otherwise it stops
+    and names the running release. It succeeds only when the job it followed
+    ends done on the release it asked for. Before, concurrent `--version A`
+    and `--version B` callers could both exit 0 after only A was installed.
+    It follows only the job the running updater published under a lock held
+    until that updater exits, never a record a finished, failed or
+    interrupted updater left, and says it is waiting until then. An older
+    release's updater publishes no job, so after 30 seconds the command says
+    to follow that update with `archon status`. The updater leaves the job,
+    as it ended, in the file it published, so a command that resumes after a
+    later update replaced the record still reports the job it followed. When
+    the updater it followed was killed before it reported, the command says
+    so and names the resume, even when a later update finished that job. A
+    `--version` command waits for an unpinned update to choose its release
+    before it compares them, and a job recorded with an error never counts
+    as done.
+  - `--version` is matched against the release an update installs, not the
+    one it selected. An unpinned update whose latest release is older than
+    the installed one keeps the installed release, so `--version` of that
+    latest release no longer resumes it and exits 0 without the downgrade.
+    A command whose own updater ends succeeds only when that updater's job
+    is done on the release it asked for. That updater reports its job in a
+    receipt of the command's own, so a command that resumes after another
+    update replaced the record still reports its own job, also with
+    `--json`, and no longer fails because the record moved on. The updater
+    writes the receipt only while it is the very file the command made,
+    known by its inode, never through a link or into another file or a FIFO
+    put in its place; the command reads it from the file it holds open.
+    When the updater cannot record its failure, it still reports it, with
+    both causes.
+  - Before each step after the release is installed, the updater checks
+    again, under the install lock, that the installed archon is the release
+    the update installed; before a step stops or starts a daemon, also that
+    the installed Aether serves it. When another install replaced archon in
+    between, for example `archon update --no-restart`, the step stops and
+    starts nothing, the update is not recorded as done, and the message
+    names the command that reinstalls the release. Aether's protocols are
+    checked even when its version did not change: a record an older updater
+    wrote never checked them. An Aether that changed before the handover was
+    planned is taken when it still serves the release.
+  - A pinned downgrade keeps a copy of the updater under
+    `update-worker/<version>/` in the data directory before it installs the
+    older release, which may not read the update record. A failure then says
+    to resume with that copy (`<copy> update --yes`), and `archon status`
+    names it too. The copy only finishes the update it was kept for, never
+    another release, and is removed when that update is done. Before, a
+    retry with the older `archon` could select the latest release. The copy
+    knows itself by its own location and the `kept-for` marker beside it:
+    run for another instance's data directory, it refuses before it opens a
+    job, and an installation in a directory of the same shape, which has no
+    marker, still updates itself. Only copies marked for the data directory
+    are removed, never such an installation, anything else under
+    `update-worker/`, or another instance's copies behind a linked
+    `update-worker`. A downgrade keeps its copy only in a directory it made
+    or marked, and stops before it installs when that place holds anything
+    else, an installation included. The directory takes its name with its
+    marker already in it, so a downgrade interrupted while it made the
+    directory can be run again instead of being refused; anything else at
+    `update-worker/claim`, where it prepares that directory, is left as it is
+    and named. A command that followed an updater that was killed takes the
+    resume it names from that job's own record only: the kept copy once a
+    downgrade recorded it, and then never a plain `archon update --yes`. When
+    another update has replaced the job, it names that update. A job that
+    finished in the meantime needs no resume. When the record is gone or
+    unreadable it says so. For an unreadable record, it directs you to the
+    kept updater's JSON status to confirm the job ID and unfinished phase
+    before resuming.
+  - `archon daemon upgrade --archon` runs `archon update --no-restart` for an
+    installer's binary, so with `[update] auto_update` it no longer starts a
+    handover of its own beside archond's restart.
+  - A failed `aether update` is kept in the update record and no longer stops
+    the handover when the installed Aether serves the release: its minimum
+    version and its protocol range. The release's supported Aether protocol
+    range, not only its minimum version, is checked before either daemon
+    stops. When that check fails after a failed `aether update`, both
+    errors are kept.
+  - A configured remote `trusted_origins` with capitals (say
+    `https://Box.ts.net`) no longer leaves every retry stopped at
+    'Reapplying the remote configuration': the configuration is normalized
+    before it is compared with what archond serves.
 
 ## 1.7.0
 

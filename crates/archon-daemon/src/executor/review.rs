@@ -40,7 +40,7 @@ use crate::worktree::stack::{self, is_commit_id};
 use coverage::{Base, Held, History, Verdicts};
 pub(super) use handoff::{FindingsFile, write_report};
 use record::{RecordedIds, Report, same_run_blockers};
-pub(super) use record::{attach as attach_rounds, prior_handoff, reviews_before_probes};
+pub(super) use record::{attach as attach_rounds, prior_handoff, reviewer_order};
 pub(super) use restate::reviewer_unreadable;
 pub(super) use rounds::{
     Capped, attempt_resumed, capped_at_completion, capped_on_failure,
@@ -2832,7 +2832,7 @@ struct ReviewBase {
 async fn base_of(ctx: &DaemonContext, run: &PipelineRun) -> Result<ReviewBase, ArchonError> {
     let store = ctx.store.lock().await;
     let item = store.item(&run.item)?;
-    let stacked = super::onto::reviewed_dependency(&store, &item)?;
+    let stacked = super::onto::run_start_review(&store, &item, run)?;
     let refresh = store.stack_fix(&run.item)?.and_then(|fix| fix.refresh);
     let merged_from = refresh.and_then(|refresh| refresh.from);
     let (onto_head, reviewed_pr) = match item.onto.map(|onto| *onto) {

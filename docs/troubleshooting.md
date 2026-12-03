@@ -143,7 +143,70 @@ terminal while you wait.
   observed components. Run `archon update --yes` to resume after addressing
   the reported error. Before archond is stopped, `archon update --yes
   --version <release>` switches to another release instead; `update.log` in
-  the data directory holds the updater's full output.
+  the data directory holds the updater's full output. After a pinned
+  downgrade the message names a kept copy of the updater instead
+  (`<data>/update-worker/<version>/archon update --yes`): resume with it,
+  since the older `archon` may not read the update's record.
+- **"accepted the connection … but did not complete its handshake"** archond
+  is up but did not answer within 5 seconds, so the update stopped before
+  planning anything. Check `archon status` and the daemon log, then run
+  `archon update --yes`.
+- **"is now archon …, not the … this update installed"** Another install
+  replaced `archon` while the update waited to resume, so the step stopped
+  and started nothing. Reinstall the named release with the command in the
+  message, then run `archon update --yes`.
+- **"another update, to …, is running"** `archon update --version` found an
+  update to another release running. Follow it with `archon status`, then
+  run your update again.
+- **"the updater this command followed (job …) stopped before it reported
+  how the job ended"** The updater was killed before it could report. What
+  the message says next comes from the pending update's record. While the
+  record is still that job's: check `archon status`, and if the job is
+  unfinished, resume it with the command the message names. That is the
+  job's own resume, `archon update --yes` unless a pinned downgrade kept its
+  updater, and then the kept copy
+  (`<data>/update-worker/<version>/archon update --yes`): the installed older
+  `archon` may not read the update's record. *"job …, an update to …, has
+  replaced it since"*: another update, as one pinned to another release, took
+  the job's place, so nothing of it is left to resume, and that update's
+  resume is not offered as its own; follow the job named with `archon
+  status`. *"the job has since finished"*: no resume is needed. *"its
+  record is gone"*: nothing is pending; run the command again if you still
+  need the update. *"the pending update's record could not be read"*: the
+  message says why. If it names a kept updater, run
+  `<kept updater> --json status` using the path in the message. Resume with
+  that updater only if `update.id` matches the job in the message and
+  `update.phase` is present with a value other than `done`.
+- **"… is not the private receipt a command made for this updater"** The
+  file the command made for its updater's report was replaced, so the
+  updater left it unwritten. The command then says its updater stopped
+  before recording a result; `archon status` shows how the job ended.
+- **"the running updater did not record its job within 30s"** The update
+  running was started by an older release's `archon`, which does not
+  publish its job for another command to follow. Follow it with `archon
+  status` until it ends, then run `archon update --yes` if you still need to.
+- **"… already exists and holds no updater kept for this Archon"** A
+  downgrade keeps its updater in `update-worker/<version>/` in the data
+  directory, and that directory holds something it did not put there, such
+  as an installation. Move it away, then downgrade again. A downgrade that
+  was interrupted while it made the directory leaves nothing to move: the
+  next one clears what it left and makes it again.
+- **"… is where a downgrade prepares the directory of its kept updater, and
+  it holds something else"** `update-worker/claim` in the data directory
+  holds something a downgrade never puts there, such as an installation, and
+  nothing in it is touched. Move it elsewhere, or, when Archon is installed
+  there, install Archon elsewhere; then downgrade again. What an interrupted
+  downgrade left there, an empty directory or one with only its `kept-for`
+  file, needs nothing: the next downgrade clears it.
+- **"… is not a directory of its own, so no updater is kept in it"**
+  `update-worker` in the data directory is a link or a file. Remove it, then
+  downgrade again.
+- **"Archon is installed in …, where this update keeps its updater"** Archon
+  is installed under `update-worker/` in its own data directory, the place a
+  downgrade keeps its updater. Install Archon elsewhere, then downgrade it.
+- **"was kept to finish the update of the Archon whose data is in …"** The
+  kept updater of a downgrade ran with another `ARCHON_DATA_DIR`. Run it
+  again with the paths of the instance it names.
 - **"archond kept refusing to replace the orchestrator"** archond's Aether
   link stayed down for two minutes after the handover. Check `archon status`
   for the link, then run `archon update --yes`.

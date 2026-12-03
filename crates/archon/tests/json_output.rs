@@ -332,6 +332,7 @@ impl Canned {
                 waiting_on: self.waiting_on.clone(),
                 waiting_reason: self.waiting_reason.clone(),
                 item: self.item.clone(),
+                dependencies: Vec::new(),
                 runs: vec![],
                 stages: vec![],
                 spent_usd: 0.0,

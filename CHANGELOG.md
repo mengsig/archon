@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Added
+
+- A reviewer plan (`<stage>.review`) is checked where it enters the queue.
+  `enqueue` and `update_item` refuse a key whose stage does not hold the
+  pipeline's review or delegates no reviewers at the item's review level.
+  `enqueue`, `update_item` (also one that leaves the plan as it is),
+  `steer_item` (also a live note) and dispatch refuse a reviewer whose model
+  the policy denies or whose effort is over `max_effort`. The error names the
+  key, the reviewer, its model and effort, and the rule, also when the
+  reviewer's model or tier does not resolve; before, such a plan was taken
+  and the lead learned of it only at delegation.
+- A steer or `update_item` that changes a running item's model plan replies
+  `ItemSteered` (protocol feature `steer_adoption`) and records, per key the
+  whole request changed, whether the running attempt adopts it now or it
+  applies from the next attempt. A retune Aether refuses, or of an attempt the
+  steer stops, applies from the next attempt, even when a note of the same
+  steer is still owed; `<stage>.review` and `<stage>.workers` keys always
+  wait, and a kept agent whose reviewers or worker policy changed (also one
+  given workers where it had none) is replaced rather than resumed. An update
+  of a running item that only re-sizes its stages (new tags, say) says so too,
+  and a key the request put back as it was is not listed. A running item's
+  update refuses a `<stage>.review` key for a stage a steer removed.
+  `archon queue steer`, `queue show` and the MCP tools print it. Clients that
+  did not declare the feature get the item reply as before.
+
 ### Changed
 
 - Every reviewer a stage delegates (direct, adaptive, swarm integrate; whole
@@ -27,10 +52,43 @@
   rule. A recorded finding's description carries its probe, so every handoff can
   rerun it: a re-review that words the blocker anew or replaces its probe rewords
   the record, which a resumed lead is handed too.
-- The orchestrator prompt reserves `swarm` for large requests whose independent
-  parts are specified by interfaces (a frontend and a backend), never for small,
-  ordinary or multi-module changes, which one lead builds with full context, so
-  simple work costs close to a single agent.
+- `adaptive` is one build pipeline whose lead decides whether to build alone
+  or split. Its description is now "One lead that builds alone or splits large
+  independent work, has it reviewed, and Archon ships it". It no longer sets
+  `alone = true` and declares `[pipeline.workers]` again (balanced tier, medium
+  effort, at most 4 at once); an item's `build.workers` plan key replaces that
+  instead of being ignored. The lead builds it itself by default, multi-file
+  and multi-module changes included, and splits only a large change whose
+  parts are independent, live in disjoint files and meet at interfaces it can
+  state before starting, when running them at once saves more than briefing,
+  integrating and the context builders lack. It weighs its own capability and
+  its builders': weaker or cheaper models split less. When it splits it makes 2
+  to 8 parts, each with the paths it alone owns and the interface contract,
+  copies every cross-cutting requirement into each affected part and sequences
+  dependent parts after their prerequisites. Every builder gets the item's
+  request verbatim from Archon. The orchestrator routes `direct` for one
+  author and `adaptive` for one lead that decides whether to split.
+- The contract of a lead that may start workers states the lead's own model
+  and tier beside the worker models allowed, and offers (the lead's choice,
+  never required) to let builders talk: the lead puts the Team coordination
+  rules into each builder's instructions and sends each a roster message with
+  Aether's `send_message`. The lead's `complete_task` structured data carries a
+  `builders` record, `{"started", "roster", "peer_messages"}`, and its summary
+  says the same in one line. Its fields ask for what happened in the same
+  words whether talk was offered or not; a lead whose plan permits no builder is
+  still told its own model and tier and records none started.
+- Approved-intent acceptance counts as builders every model a delegating
+  lead's worker policy permitted its builders (kept per stage run, a whole tier
+  standing for its catalog models), so no delegated builder's model judges or is
+  recorded as independent.
+- A pipeline with `alone = true` never reads its `<stage>.workers` plan keys at
+  enqueue, steer, dispatch, effort-reason or quota checks: a denied or retired
+  model there, or an exhausted worker tier, no longer refuses or holds the item.
+- New global config key `[limits] peer_messaging` (default `true`, Archon's
+  global `config.toml` only): a measurement switch. With `false` the lead's
+  contract omits the peer-messaging offer and roster guidance, so talk on and
+  off can be compared without a separate pipeline.
+
 - A reviewer's `resolved_findings` entry confirms a finding by structure only:
   the ID string, or an object with that `id` and an optional `status`
   (`"resolved"` or absent confirms, `"open"` does not, any other value is
@@ -59,6 +117,16 @@
   forbids sub-agents means building alone with the required reviewers still
   delegated, and an empty `<stage>.workers` plan key sets the item's worker cap
   to 0 ([#549](https://github.com/mengsig/archon/pull/549)).
+
+### Removed
+
+- The built-in `swarm` pipeline. Its files moved to
+  `docs/examples/pipelines/swarm` as an example user pipeline that keeps the
+  team-stage machinery (`kind = "team"`, `roles_from`,
+  `.archon/swarm-plan.json`, roster messages) available. Enqueueing `swarm`
+  without a user or repository pipeline of that name is refused with a message
+  pointing at `adaptive` and the example; an item queued on it before the
+  upgrade fails at start with that reason and blocks nothing else.
 
 ## 1.7.0
 

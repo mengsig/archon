@@ -2383,16 +2383,17 @@ mod tests {
             "For a change, the cheapest that fits",
             "`direct`: one author can make and check it, whatever its size. One agent, then the \
              daemon ships.",
-            "`adaptive`: one lead builds the whole change and keeps its context through real \
-             fixes; it splits nothing.",
+            "`adaptive`: one lead that keeps its context through real fixes and decides \
+             itself whether to split large independent work among builders.",
             "Send work that names concurrency, locking, security or a migration here, never to \
              `direct`.",
             "Never bundle unrelated changes into it.",
-            "`swarm`: only a large request of independent parts in disjoint files,",
-            "only it splits a change.",
-            "Never for a small, ordinary or multi-module one.",
             "only where they clearly fit",
         ];
+        assert!(
+            !prompt.contains("`swarm`"),
+            "swarm is no built-in: adaptive splits"
+        );
         let at: Vec<usize> = choice.iter().map(|s| prompt.find(s).unwrap()).collect();
         assert!(at.is_sorted(), "cheapest pipeline first: {at:?}");
         for said in [
@@ -2476,7 +2477,7 @@ mod tests {
     fn builtin_prompt_steers_stacks_and_groups_work_instead_of_restarting_it() {
         let prompt = unwrapped(&prompt());
         for said in [
-            "0, 1 or 3 reviewers in the three above (others fix theirs)",
+            "0, 1 or 3 reviewers in the two above (others fix theirs)",
             "`steer_item` blames no model; once a run delivers, only its `note` reaches it.",
             "One failed with `ESCALATE:` does not fit its pipeline: do not retry it; \
              `switch_pipeline` or `insert_stage` revives it on its branch.",

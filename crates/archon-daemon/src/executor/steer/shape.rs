@@ -173,7 +173,7 @@ pub(crate) fn reshape(
     };
     let plan = projected_plan(&learning, spec, &reshaped, item)?
         .checked_request_catalog(&store.model_catalog(), Some(item.model_plan.plan()))?;
-    plan.check_request_policy(&policy)?;
+    plan.check_used_policy(&policy, |key| reshaped.ignores_plan_key(key))?;
     Ok(Some(Reshaped {
         edit,
         spec: reshaped,

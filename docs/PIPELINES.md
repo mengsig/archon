@@ -123,7 +123,7 @@ prompt = "build.md"
 roles = ["api", "ui"]        # required on team stages; 2 to 8, [a-z0-9-]
 role_prompts = { ui = "Own the CSS; never touch src/api/." }   # optional, per role
 
-[[stage]]                    # a team whose roles a plan gives it (see "Swarm plans")
+[[stage]]                    # a team whose roles a plan gives it (see "Team stages and swarm plans")
 id = "workers"
 kind = "team"
 prompt = "workers.md"
@@ -263,6 +263,23 @@ by either route. It says to:
 A stage prompt that delegates should name any further constraint its
 children must be given, as `adaptive`'s `build.md` does.
 
+**Peer messaging.** The contract of a lead that may start workers states the
+lead's own model and tier beside the worker models allowed, and offers, as the
+lead's choice and never a requirement, to let its builders talk. The lead then
+puts the same Team coordination rules a team role gets into each builder's
+instructions and sends each builder a roster message (role, Aether agent id,
+worktree and branch, owned paths) with Aether's `send_message`. Aether lets a
+delegated agent message its parent's subtree, its peers included, and builders
+can also find peers with `list_peers`. The lead's `complete_task` structured
+data carries a `builders` record,
+`{"started": <n, 0 when alone>, "roster": <bool>, "peer_messages": <n reported by builders, or null when unknown>}`,
+and its summary says the same in one line. A lead whose plan permits no
+builder is still told its own model and tier and records `started: 0`.
+`[limits] peer_messaging = false` in Archon's global config omits the offer and
+the roster guidance (see [configuration](configuration.md#structural-limits));
+workers may still be started, and the `builders` record asks for what happened
+in the same words either way, so both arms report alike.
+
 **When the stage ends.** Aether does not stop an agent's children when
 the agent completes or fails its task. Archon does: once a stage agent
 that could delegate has settled and its own turn has ended (or 60 seconds
@@ -301,18 +318,25 @@ stage = "build"
 A `model_plan` (and `model_reasons`) may name the reviewers with the key
 `<stage>.review`, here `build.review`: up to three `{model, effort}` entries, the
 reviewers taking them in turn. Delegate with role exactly `reviewer`
-(case-insensitive): Archon cancels such a child on any other model, a higher
-effort, or missing or unrecognised effort. Without the key the
+(case-insensitive): Archon cancels such a child on any other model and, under
+1.6.3's floor rule (`effort_sizing = false`), below the planned effort or with
+missing or unrecognised effort; under the rubric the planned effort is the
+reviewer's default. The model policy's `max_effort` is the only ceiling. Without the key the
 lead is told to use a model the item's policy allows other than its own, or
 its own when the policy allows no other.
+Archon refuses the key at `enqueue` and `update_item` when the named stage
+does not hold the review or delegates no reviewers at the item's review level,
+and refuses a reviewer the model policy denies or puts over its `max_effort`
+there, at `steer_item` and again at dispatch.
 
 A delegating lead's workers (every child but a reviewer) are bounded too.
 The pipeline declares their default, and an item's `model_plan` may replace
 it with up to four `{model|tier, effort}` choices under `<stage>.workers`
 (and say why in `model_reasons`, an effort above the default needing it).
-A pipeline whose `[pipeline]` sets `alone = true` takes no `[pipeline.workers]`:
-its leads start no worker whatever `<stage>.workers` names, and their
-contract offers them only the reviewers they owe.
+A user pipeline whose `[pipeline]` sets `alone = true` takes no
+`[pipeline.workers]`: its leads start no worker whatever `<stage>.workers`
+names, and their contract offers them only the reviewers they owe. No
+built-in sets it.
 
 ```toml
 [pipeline.workers]
@@ -869,7 +893,7 @@ roles' branches onto the run branch. The run still ships one pull request.
   progress.
 - **Roles from a plan.** A team stage with `roles_from` has no roles in
   the file: the swarm plan its planner stage commits gives them, one per
-  task, each with its task as its role prompt (see "Swarm plans"), and
+  task, each with its task as its role prompt (see "Team stages and swarm plans"), and
   no hand-off from earlier stages.
   At enqueue it counts as two roles against the caps; the plan is held to
   them when it is checked.
@@ -881,9 +905,10 @@ roles' branches onto the run branch. The run still ships one pull request.
   still admitted partially. An item whose pipeline has a team stage with
   more roles than `max_parallel_agents`, the repository's `max_per_repo`
   or the pipeline's `max_per_pipeline` allow is refused at enqueue and at
-  retry, naming the stage, its role count and the cap. `swarm` needs
-  `max_parallel_agents` (and `max_per_repo`, `max_per_pipeline`) of at
-  least 2, or it is refused at enqueue with that setting named. If the caps are
+  retry, naming the stage, its role count and the cap. A pipeline with a
+  team stage needs `max_parallel_agents` (and `max_per_repo`,
+  `max_per_pipeline`) of at least 2, or it is refused at enqueue with that
+  setting named. If the caps are
   lowered below a team's size afterwards, it waits without holding back
   other work, and the operator gets one blocker naming the team stage (or
   the queued item whose first stage it is), its size and the cap.
@@ -1430,8 +1455,7 @@ back to the built-in.
 | Name | Stages | Nudges |
 | --- | --- | --- |
 | `direct` | implement | balanced tier; review level `none` unless the item asks. The pipeline an item runs when it names none. One agent implements, runs the affected tests, commits and returns the ship record. The cheapest path for a change one author can make and check, whatever its size; the agent escalates risky work. |
-| `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead builds the whole change in one context, with no workers, and has it reviewed by as many independent reviewers as the item's review level asks for. |
-| `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (strong, holds the review, back to build ×2) | review level `standard` unless the item asks. Only for a large request that splits into 3 or more independent parts with disjoint files. |
+| `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead that builds alone or splits large independent work, has it reviewed by as many independent reviewers as the item's review level asks for, and Archon ships it. |
 | `refactor` | baseline/characterize → refactor → verify (`all_pass`, back to refactor ×3) → review (1, `all_pass`, back to refactor ×2) | balanced tier, independent reviewer. Structure-only changes; use `direct` for behaviour changes. |
 | `performance` | measure → optimize → verify (`all_pass`, back to optimize ×3) → review (1, `all_pass`, back to optimize ×2) | strong tier, independent reviewer. For a specific slow path with a measurable goal, not speculative micro-optimization; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (2 exploratory testers) → report (HTML) | balanced tier, independent testers |
@@ -1444,7 +1468,7 @@ back to the built-in.
 | `errand` | errand (report) | balanced tier. A small job answered in text or as a Lavish page, with no repository changes or outward side effects. Scratch workspace, repository optional. Use `ask` for repository questions in text, and a shipping pipeline for changes. |
 | `design-doc` | research → critique (`all_pass`, back to research ×2) → report (HTML design/RFC) | strong tier, independent critic. Before a large or ambiguous change; no product-code changes or shipping. Use `proposal: lavish` for design and implementation in one item. |
 
-The first five change a repository, and archond ships each of them once
+The first four change a repository, and archond ships each of them once
 its last stage has passed (see "Shipping"); none has a ship agent. Their
 prompts, in [`pipelines/`](../pipelines/), are a good starting point for
 your own. Each pipeline directory stays self-contained.
@@ -1477,14 +1501,31 @@ needs instead, before anything is committed. Size alone is no risk.
 Use `adaptive` for a repository change where one lead that keeps its
 context through the whole change and its fixes saves restarts. A
 change one author can make and check is cheaper in `direct`, with the
-review level its risk calls for. The lead sizes, implements, verifies and
-fixes the change itself, in one context:
+review level its risk calls for. It is one build pipeline: the lead decides
+whether to build alone or split, implements, verifies and fixes the change,
+and has it reviewed:
 
-- **No workers.** The pipeline sets `alone = true`: the lead delegates
-  only the reviewers it owes, and Archon cancels any other child. Workers
-  that each see one slice of a change drop the requirements that cut
-  across slices; a change that truly splits into independent parts
-  belongs in `swarm`. An item's `build.workers` still loads and is ignored.
+- **Alone by default, builders when it pays.** Most changes, multi-file and
+  multi-module ones included, the lead builds itself. It splits only when the
+  change is large and has parts that are independent, live in disjoint files
+  and meet at interfaces the lead can state before starting, and running them
+  at once saves more than briefing, integrating and the context the builders
+  lack. When in doubt, it does not split. It weighs its own capability and its
+  builders': weaker or cheaper models lose more to splitting (requirements
+  drift between parts, integration errors) and should split less. Tightly
+  coupled work and anything touching shared invariants stays with the lead.
+  When it does split, it makes 2 to 8 parts, each with the paths it alone owns
+  and the interface contract, copies every cross-cutting requirement into each
+  affected part, and sequences dependent parts after their prerequisites. Every
+  builder, like every child, gets the item's request verbatim from Archon.
+- **Builders are bounded.** The pipeline declares `[pipeline.workers]`:
+  balanced tier, medium effort, at most 4 at once. An item's `build.workers`
+  plan key replaces that (see the model plan above). The lead's contract states its
+  own model and tier beside the worker models allowed, and offers to let its
+  builders message each other (see "Peer messaging"); the lead's result
+  records `builders` as `{"started", "roster", "peer_messages"}`.
+  `[limits] peer_messaging = false` in the global config drops the offer, so
+  talk on and off can be compared with one pipeline.
 - **Commits first.** The lead commits the settled change under the
   repository's commit rules (Conventional Commits with a lowercase
   imperative subject where the repository states none), with the configured
@@ -1572,20 +1613,30 @@ report knobs work normally: `proposal = lavish` inserts `propose` before
 before-pr` also requires operator approval before archond ships. A
 requested report revision returns to `build`.
 
-### `swarm`
+### Team stages and swarm plans
 
-Use `swarm` only for a large request that splits into three or more
-independent parts (such as a frontend, a backend and the API between
-them) that can be built at the same time, each in files no other part
-touches; never for a small or ordinary one. A strong
-planner settles the design and writes precise tasks; cheap workers build
-them in parallel; a strong lead integrates, has the change reviewed and
-hands it in for shipping. For a change one author can make, or whose parts
-are coupled, `direct` or `adaptive` costs less.
+`swarm` was a built-in until this release and is retired: `adaptive`'s lead
+now splits large independent work itself. Enqueueing `swarm` with no user or
+repository pipeline of that name is refused with: "swarm" was a built-in that
+Archon removed; use adaptive, whose lead splits large independent work itself,
+or docs/examples/pipelines/swarm as a user pipeline. An item queued on `swarm`
+before the upgrade fails at start with that reason and blocks nothing else.
+
+Its files live on as an example user pipeline,
+[`docs/examples/pipelines/swarm/`](examples/pipelines/swarm/), which shows the
+team-stage machinery that stays available to user pipelines: a team stage
+with `roles_from`, a plan file and roster messages. Copy it into
+`~/.config/archon/pipelines/` or a repository's `.archon/pipelines/` to use
+it. It suits only a large request that splits into three or more independent
+parts (such as a frontend, a backend and the API between them) built at the
+same time, each in files no other part touches. A strong planner settles the
+design and writes precise tasks; cheap workers build them in parallel; a
+strong lead integrates, has the change reviewed and hands it in for shipping.
+The example's stages:
 
 1. `plan` (work, tier `strong`) researches the change and writes a plan
    to `.archon/swarm-plan.json` in the run worktree and leaves it
-   uncommitted (see "Swarm plans"). When it passes, archond reads the
+   uncommitted (see "Swarm plans" below). When it passes, archond reads the
    file, hides it from git through `info/exclude`, refuses a plan the
    planner committed, checks it and gives
    `build` one role per task. A plan it refuses fails the stage with
@@ -1627,7 +1678,8 @@ integrator: an Aether workspace does not narrow what a worker may write.
 
 #### Try it
 
-From the command line, name the pipeline and, to vary engines, give a
+Once the example is installed as a user pipeline named `swarm`, name it from
+the command line and, to vary engines, give a
 model plan (a `build` list of up to 8 choices is taken one per worker in
 task order, so a `codex` worker can sit beside Aether ones):
 
@@ -1642,11 +1694,9 @@ archon queue add --title 'Add the export command' --pipeline swarm \
  "integrate": [{"tier": "strong"}]}
 ```
 
-In chat, say it in words: "Queue this as a swarm: split it into
-independent parts, have cheap workers build them in parallel, and
-integrate and review it." The orchestrator picks `swarm` when a large
-change splits into three or more independent parts in disjoint files, and
-`direct` or `adaptive` otherwise. Watch the run with `archon queue show <id>`:
+In chat, the orchestrator routes `direct` for one author and `adaptive`
+for one lead that decides whether to split; it names a user `swarm` pipeline
+only when you ask for it. Watch the run with `archon queue show <id>`:
 `plan` first, then one `build` worker per task, then `integrate`.
 
 #### Swarm plans

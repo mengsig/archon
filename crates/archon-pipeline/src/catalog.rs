@@ -85,7 +85,7 @@ impl Catalog {
             ))),
             None => match crate::builtin::retired(name) {
                 Some(replacement) => Err(ArchonError::Pipeline(format!(
-                    "{name:?} was a built-in that Archon 1.1.0 removed; use {replacement}"
+                    "{name:?} was a built-in that Archon removed; use {replacement}"
                 ))),
                 None => Err(ArchonError::NotFound(format!("pipeline {name:?}"))),
             },

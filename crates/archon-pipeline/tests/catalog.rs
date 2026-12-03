@@ -142,7 +142,6 @@ fn builtins_load_without_problems() {
             "refactor",
             "release-journey",
             "review",
-            "swarm",
         ]
     );
     let missing_dirs = CatalogSources {
@@ -384,7 +383,7 @@ fn problems_name_the_path_and_reason() {
     ));
 }
 
-/// A name 1.1.0 retired says what replaces it, unless the operator has a
+/// A name Archon retired says what replaces it, unless the operator has a
 /// pipeline of that name of their own.
 #[test]
 fn a_retired_built_in_names_its_replacement_unless_one_of_that_name_exists() {
@@ -392,12 +391,27 @@ fn a_retired_built_in_names_its_replacement_unless_one_of_that_name_exists() {
     let catalog = dirs.discover();
     for (name, replacement) in archon_pipeline::builtin::RETIRED {
         let error = catalog.get(name).expect_err("retired").to_string();
-        assert!(error.contains("Archon 1.1.0 removed"), "{error}");
+        assert!(error.contains("Archon removed"), "{error}");
         assert!(error.ends_with(replacement), "{error}");
     }
     write_pipeline(&dirs.user, "bugfix", "the operator's own");
     let catalog = dirs.discover();
     assert_eq!(description(&catalog, "bugfix"), "the operator's own");
+}
+
+#[test]
+fn swarm_is_no_built_in_and_its_error_names_adaptive() {
+    let error = Catalog::builtin()
+        .get("swarm")
+        .expect_err("retired")
+        .to_string();
+    assert!(error.contains("adaptive"), "{error}");
+    assert!(error.contains("docs/examples/pipelines/swarm"), "{error}");
+    assert!(
+        !archon_pipeline::builtin::BUILTINS
+            .iter()
+            .any(|b| b.name == "swarm")
+    );
 }
 
 #[test]

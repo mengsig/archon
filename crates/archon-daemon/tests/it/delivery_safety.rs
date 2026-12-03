@@ -163,6 +163,7 @@ async fn steer(h: &Harness, item: &QueueItemId, steer: Steer) -> Result<QueueIte
     };
     match h.cli(request).await? {
         Reply::Item(item) => Ok(item),
+        Reply::ItemSteered { item, .. } => Ok(*item),
         other => panic!("steer_item replied {other:?}"),
     }
 }

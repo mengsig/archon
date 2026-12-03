@@ -968,8 +968,22 @@ impl Target<'_> {
                 effort.sized(),
             ),
         };
+        let builders = self.builder_rules(plan, workers);
         let workers = workers.map(contract::worker_rule).unwrap_or_default();
-        format!("{contract}{rules}{workers}")
+        format!("{contract}{rules}{workers}{builders}")
+    }
+
+    /// The Builders section, for a work lead in a worktree whose pipeline
+    /// declares builders; empty for any other agent, a `direct` one included.
+    fn builder_rules(&self, plan: &SpawnPlan, workers: Option<&Narrowed>) -> String {
+        if !plan.offers_builders || plan.workspace != WorkspaceMode::Worktree {
+            return String::new();
+        }
+        assert_eq!(plan.kind, StageKind::Work, "only a work lead builds");
+        let staffed = workers.is_some_and(|narrowed| !narrowed.policy.workers.is_empty());
+        let tier = self.catalog.tier_of(&plan.choice.model);
+        let peer_messaging = staffed && self.config.limits.peer_messaging;
+        contract::builder_rules(&plan.choice, tier, staffed, peer_messaging)
     }
 }
 
@@ -1167,6 +1181,12 @@ fn reserve_one(
     let id = StageRunId::new();
     let nth = retry.as_ref().map(|r| r.nth);
     let workers = delegation_policy(target, plan);
+    if let Some(narrowed) = workers.as_ref().filter(|n| !n.policy.workers.is_empty())
+        && plan.kind == StageKind::Work
+        && target.item.intent.is_some()
+    {
+        super::acceptance::record_builders(store, &id, &narrowed.policy, target.catalog)?;
+    }
     // Decided once, here: the request's words and the record of them agree.
     let effort = EffortContract::of(target.config.models.effort_sizing());
     let issued = (&id, workers.as_ref(), effort);
@@ -1223,7 +1243,7 @@ fn bind_takeover(
         "a retry waits until later"
     );
     // An infrastructure replacement is a fresh agent: the kept one was lost.
-    let (resume, replaces) = match resume::takeover(store, run, plan, retry.is_some())? {
+    let (resume, replaces) = match resume::takeover(store, run, (plan, spawn), retry.is_some())? {
         Takeover::Fresh => (None, None),
         Takeover::Resume(kept) => (
             Some(resume::with_deadline(kept, spawn.request.deadline)),

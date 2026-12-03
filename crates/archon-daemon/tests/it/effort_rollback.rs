@@ -13,7 +13,9 @@
 //! (its contract section, and the shipped pipelines' `timeout_minutes` left to
 //! their default), and for the adaptive lead that builds alone (its catalog
 //! text and its reviewer-only Delegation section, with no worker line), and for
-//! reviewers held to medium effort or higher and blockers that give a probe. These
+//! the adaptive lead that decides whether to split (its catalog text, worker line
+//! and Builders section) with `swarm` retired as a built-in, and for reviewers
+//! held to medium effort or higher and blockers that give a probe. These
 //! changes apply with and without effort sizing. One input differs since:
 //! dispatch holds an item while the catalog lists no model, so the harness
 //! lists some.
@@ -242,7 +244,7 @@ async fn filled_plans_are_1_6_3_s_with_sizing_off() {
     }
     let h = Harness::with_config(rolled_back()).await;
     let mut plans = String::new();
-    for pipeline in ["adaptive", "direct", "swarm", "refactor", "review"] {
+    for pipeline in ["adaptive", "direct", "refactor", "review"] {
         let item = enqueue(&h, pipeline, ModelPlan::default(), None).await;
         let plan = serde_json::to_string_pretty(item.model_plan.plan()).unwrap();
         plans.push_str(&format!("{pipeline}: {plan}\n"));

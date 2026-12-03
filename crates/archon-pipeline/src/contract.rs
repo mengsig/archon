@@ -7,6 +7,7 @@ use std::path::Path;
 use archon_core::catalog::{Gate, StageKind, WorkspaceMode};
 use archon_core::deadline;
 use archon_core::model::{EFFORT_RUBRIC, Effort, EffortContract, ModelChoice, ModelRef};
+use archon_core::model_tier::Tier;
 use archon_core::policy::ModelPolicy;
 use archon_core::run::StageOutcome;
 use serde::Serialize;
@@ -58,7 +59,9 @@ pub fn instructions(
         out.push_str(OUTCOME_RULE);
     }
     if stage.kind == StageKind::Team {
-        out.push_str(TEAM_COORDINATION_RULES);
+        out.push_str(TEAM_ROSTER_RULE);
+        out.push_str(PEER_RULES);
+        out.push_str(TEAM_COMMIT_RULE);
     }
     if stage.kind == StageKind::Review {
         out.push_str(&review_bounds(experiments));
@@ -302,6 +305,89 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
         policy.describe()
     )
 }
+
+/// The Builders section of a work lead whose pipeline declares builders: the
+/// model and tier it runs on, beside the workers' models when `staffed` (its
+/// policy permits a worker); the record it keeps of its builders; and, when
+/// `peer_messaging` (`[limits] peer_messaging`) is on too, how it may let them talk.
+pub fn builder_rules(
+    lead: &ModelChoice,
+    tier: Option<Tier>,
+    staffed: bool,
+    peer_messaging: bool,
+) -> String {
+    assert!(!lead.model.model.is_empty(), "a lead runs on a model");
+    assert!(
+        staffed || !peer_messaging,
+        "talk is offered only to a staffed lead"
+    );
+    let tier = tier.map_or_else(
+        || "an unranked tier".to_owned(),
+        |t| format!("the {t} tier"),
+    );
+    let mut out = format!(
+        "\n## Builders\n\n- You run on `{}`, {tier}, at {} effort",
+        lead.model, lead.effort
+    );
+    if !staffed {
+        out.push_str(". Your plan permits no builder: build the whole change yourself.\n");
+        out.push_str(&builder_record(false));
+        return out;
+    }
+    out.push_str(
+        "; your builders (every child but a reviewer) run on the worker models this \
+         Delegation section allows. Weigh both before you split: a weaker or cheaper model \
+         loses more to splitting, through requirements that drift between parts and errors \
+         at integration.\n",
+    );
+    out.push_str(BUILDER_BRIEF);
+    out.push_str(&builder_record(true));
+    if peer_messaging {
+        out.push_str(BUILDER_TALK);
+        out.push_str(&indented(PEER_RULES));
+    }
+    assert!(out.ends_with('\n'), "sections end with a newline");
+    out
+}
+
+const BUILDER_BRIEF: &str = "\
+- Archon sends every builder the item's request. Brief each with the cross-cutting \
+requirements that bear on its part, the interfaces it builds against, and the paths \
+it alone owns (`allowed_paths`).\n";
+
+/// What the lead records of its builders, so runs that split and runs that
+/// build alone can be compared. A staffed lead reports what happened, in the
+/// same words whether talk was offered or not; one with no builder records none.
+fn builder_record(staffed: bool) -> String {
+    let (started, roster, peers) = match staffed {
+        true => (
+            "<builders you started, 0 when you built alone>",
+            "<true if you gave your builders each other's agent ids, else false>",
+            "<messages your builders report sending one another, or null when unknown>",
+        ),
+        false => ("0", "false", "null"),
+    };
+    let record = format!(
+        "- In `complete_task`'s `structured`, add `\"builders\": {{\"started\": {started}, \
+         \"roster\": {roster}, \"peer_messages\": {peers}}}`, and say the same in one line \
+         of your summary.\n"
+    );
+    assert!(
+        staffed || !record.contains('<'),
+        "a lead with no builder has nothing to report"
+    );
+    record
+}
+
+/// The offer to let builders talk; whether they do is the lead's choice.
+const BUILDER_TALK: &str = "\
+- You may let builders talk to each other: Aether lets a child message its parent's \
+subtree, its peers included, and `list_peers` lists them. Whether they do is your \
+choice. To let them, put the rules below in each builder's instructions, ask each to \
+report how many messages it sent its peers, and once every builder of a batch exists \
+send each one roster message with `send_message`: each builder's role, Aether agent \
+id, worktree and branch, and the paths it alone owns. When you replace a builder, \
+send a roster with a higher version; it supersedes the earlier one. The rules:\n";
 
 /// How deep below this agent its children may delegate.
 fn depth_rule(depth: u32) -> String {
@@ -1394,10 +1480,13 @@ verification commands you ran with their results, any assumption you made about 
 peer's work, and any known gaps.\n\
 - Run checks in the foreground or wait on them: never end your turn while one runs.\n";
 
-const TEAM_COORDINATION_RULES: &str = "\n## Team coordination\n\n\
+const TEAM_ROSTER_RULE: &str = "\n## Team coordination\n\n\
 - Once every role has an agent, Archon sends you one roster message: each role's name, \
 Aether agent id, worktree and branch. If a role is replaced, a roster with a higher \
-version follows; it supersedes the earlier one.\n\
+version follows; it supersedes the earlier one.\n";
+
+/// How peers talk: a team's roles, and the builders a lead lets talk.
+const PEER_RULES: &str = "\
 - Your peers are other agents, not the operator: message them with Aether's \
 `send_message` and the agent ids from the roster. Agree interfaces and contracts with \
 the roles that depend on them early, before you build on them. Report a breaking \
@@ -1408,7 +1497,9 @@ signatures.\n\
 - Stay within your role's scope and your own worktree. Never edit, commit in or run \
 git in a peer's worktree; ask its role instead.\n\
 - Never block on a peer for long. If no answer comes, proceed on your best assumption \
-and state it in your summary.\n\
+and state it in your summary.\n";
+
+const TEAM_COMMIT_RULE: &str = "\
 - Commit your work on your own branch: peers see it only once Archon merges every \
 role's branch.\n";
 
@@ -2403,26 +2494,119 @@ mod tests {
         }
     }
 
-    /// The adaptive lead's prompt has it build everything itself and
-    /// delegate only its reviewers: it never mentions workers.
+    /// The adaptive lead builds alone by default and splits only large,
+    /// independent work, weighing its own and its builders' capability.
     #[test]
-    fn the_adaptive_build_prompt_has_the_lead_build_alone() {
+    fn the_adaptive_build_prompt_has_the_lead_choose_whether_to_split() {
         let adaptive = crate::Catalog::builtin()
             .get("adaptive")
             .expect("built-in")
             .clone();
+        assert!(!adaptive.file.pipeline.alone, "the lead may start builders");
+        assert!(
+            adaptive.file.pipeline.workers.is_some(),
+            "builders are bounded"
+        );
         let build = adaptive.prompts.get("build.md").expect("the build prompt");
         for said in [
-            "you build all of it yourself",
-            "**Build it yourself.**",
-            "delegate nothing but the reviewers, as they are the gate",
-            "a\n   rule stated once applies everywhere it bears",
-            "Delegate the reviewers your contract asks\n   for",
+            "You decide whether to build it alone or to split it",
+            "Build it yourself by default",
+            "When in doubt, do not split.",
+            "weaker or\n   cheaper models lose more to splitting",
+            "anything that touches a shared invariant",
+            "2 to\n   8 parts",
+            "copy every cross-cutting\n   requirement into the brief of each part",
+            "only after its prerequisite is integrated",
+            "Tell each builder what your contract's Builders section asks for",
+            "a rule\n   stated once applies everywhere it bears",
         ] {
             assert!(build.contains(said), "missing {said:?} in {build}");
         }
-        assert!(!build.to_lowercase().contains("worker"), "{build}");
-        assert!(!build.contains("integrate"), "{build}");
+        // Only the contract offers talk, so `[limits] peer_messaging` switches it whole.
+        for gone in ["talk", "roster", "send_message", "peer"] {
+            assert!(!build.contains(gone), "{gone:?} in the prompt: {build}");
+        }
+    }
+
+    fn lead(effort: Effort) -> ModelChoice {
+        ModelChoice::pinned(model("claude-code/opus"), effort)
+    }
+
+    /// The Builders section states the lead's own model and tier, and offers
+    /// peer messaging with the team's own rules unless the switch is off.
+    #[test]
+    fn builder_rules_state_the_lead_s_tier_and_offer_peer_messaging() {
+        let talk = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), true, true);
+        for said in [
+            "## Builders",
+            "You run on `claude-code/opus`, the strong tier, at medium effort",
+            "a weaker or cheaper model loses more to splitting",
+            "\"builders\": {\"started\"",
+            "0 when you built alone",
+            "You may let builders talk to each other",
+            "Whether they do is your choice",
+            "roster message with `send_message`",
+            "the paths it alone owns",
+            "`list_peers`",
+        ] {
+            assert!(talk.contains(said), "missing {said:?} in {talk}");
+        }
+        assert!(
+            talk.contains(&indented(PEER_RULES)),
+            "the team's own rules: {talk}"
+        );
+        assert!(
+            !talk.contains("Archon merges every role's branch"),
+            "{talk}"
+        );
+        let quiet = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), true, false);
+        assert_no_talk(&quiet);
+        let record = builder_record(true);
+        assert!(
+            talk.contains(&record) && quiet.contains(&record),
+            "both arms report what happened, in the same words: {quiet}"
+        );
+        assert_eq!(
+            quiet,
+            talk.split(BUILDER_TALK).next().unwrap(),
+            "the switch drops only the offer and its rules"
+        );
+        let unranked = builder_rules(&lead(Effort::High), None, true, false);
+        assert!(
+            unranked.contains("an unranked tier, at high effort"),
+            "{unranked}"
+        );
+    }
+
+    /// A lead whose plan permits no builder still learns its own model and
+    /// tier, is told to build alone and records that it started none.
+    #[test]
+    fn builder_rules_of_a_lead_with_no_permitted_builder_record_zero() {
+        let alone = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), false, false);
+        for said in [
+            "- You run on `claude-code/opus`, the strong tier, at medium effort.",
+            "permits no builder",
+            "\"builders\": {\"started\": 0, \"roster\": false, \"peer_messages\": null}",
+        ] {
+            assert!(alone.contains(said), "missing {said:?} in {alone}");
+        }
+        assert_no_talk(&alone);
+    }
+
+    fn assert_no_talk(contract: &str) {
+        for gone in [
+            "talk",
+            "roster message",
+            "send_message",
+            "list_peers",
+            "peers",
+            "Never block on a peer",
+        ] {
+            assert!(
+                !contract.contains(gone),
+                "{gone:?} offered with the switch off: {contract}"
+            );
+        }
     }
 
     /// Dependency facts accompany the actual base prepared by the daemon.

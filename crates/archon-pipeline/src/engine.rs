@@ -98,6 +98,9 @@ pub struct SpawnPlan {
     /// What the agent's workers may run on, should it delegate; `None` leaves
     /// them to Aether's rule for a lead without a policy.
     pub workers: Option<archon_core::delegation::WorkerPolicy>,
+    /// The pipeline declares builders (`[pipeline.workers]`) for this work
+    /// stage, so its lead is offered to split ([`crate::contract::builder_rules`]).
+    pub offers_builders: bool,
     /// The stage finishes the build: an item bound to approved intent owes
     /// `requirement_results` in its result ([`crate::acceptance::reports_requirements`]).
     pub reports_requirements: bool,
@@ -1517,6 +1520,8 @@ impl RunDriver {
             .is_some_and(|duty| duty.reviewers > 0)
             .then(|| self.plan.reviewer_choices().unwrap_or_default().to_vec());
         let workers = self.spec.worker_policy(stage, &self.plan);
+        let offers_builders =
+            stage.kind == StageKind::Work && self.spec.file.pipeline.workers.is_some();
         let reports_requirements = crate::acceptance::reports_requirements(&self.spec, &stage.id);
         let record_repair = match at.repaired.contains(&at.stage) {
             true => RecordRepair::Spent,
@@ -1556,6 +1561,7 @@ impl RunDriver {
                     resume: resume.clone(),
                     reviewers: reviewers.clone(),
                     workers: workers.clone(),
+                    offers_builders,
                     reports_requirements,
                     record_repair,
                 })

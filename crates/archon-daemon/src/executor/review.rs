@@ -481,16 +481,7 @@ async fn kept_pass_moved(
     );
     let fork = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved.fork,
-        // A retry keeps the frozen head and base branch, so none finds a start either.
-        Err(why) => {
-            return Ok(Some(format!(
-                "{why}, so the pass kept for `{}` no longer covers it. Post nothing and call \
-                 `fail_task` saying so. While that holds no retry of this item, fresh or not, \
-                 can review the pull request, as a retry keeps the head and base branch the \
-                 item was queued with: queue a new `review` item onto the pull request",
-                kept.head
-            )));
-        }
+        Err(none) => return Ok(Some(startless_pass(kept, &none))),
     };
     let (Some(read_from), Some(fork)) = (kept.fork.as_deref(), fork) else {
         return Ok(Some(format!(
@@ -509,6 +500,31 @@ async fn kept_pass_moved(
          them read. {again}",
         kept.head
     )))
+}
+
+/// Why the pass `kept` cannot be delivered while its pull request has no start
+/// to review from, and what recovers it: a new `review` item after a retarget,
+/// else nothing until GitHub shows a base the head shares history with.
+fn startless_pass(kept: &super::review_post::KeptPost, none: &NoStart) -> String {
+    assert!(is_commit_id(&kept.head), "kept for a full commit id");
+    assert!(!none.why.is_empty(), "a refusal says why");
+    let recovery = match none.retargeted {
+        true => {
+            "No retry of this item, fresh or not, can review the pull request, as a retry \
+             keeps the base branch the item was queued with: queue a new `review` item onto \
+             the pull request, which reads it against the base branch it targets now"
+        }
+        false => {
+            "Nothing can review the pull request, by a retry of this item or a new `review` \
+             item, until GitHub shows a base commit that its head shares history with; retry \
+             this item once it does"
+        }
+    };
+    format!(
+        "{}, so the pass kept for `{}` no longer covers it. Post nothing and call `fail_task` \
+         saying so. {recovery}",
+        none.why, kept.head
+    )
 }
 
 /// Whether an attempt `stage`'s lead made in `run` tallied a fail that stands
@@ -2007,7 +2023,7 @@ async fn holding(
     );
     let resolved = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved,
-        Err(why) => return Ok(Checked::Refused(why)),
+        Err(none) => return Ok(Checked::Refused(none.why)),
     };
     if resolved.fork.is_some()
         && let Some(why) = unbased_pass(&verdicts, earlier.as_deref())
@@ -2080,7 +2096,7 @@ async fn open_list(
 ) -> Result<Result<Vec<coverage::OpenBlocker>, String>, ArchonError> {
     let resolved = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved,
-        Err(why) => return Ok(Err(why)),
+        Err(none) => return Ok(Err(none.why)),
     };
     let workspace = run.workspace.clone();
     let open = tokio::task::spawn_blocking(move || {
@@ -2104,11 +2120,19 @@ struct Resolved {
     reviewed_pr: Option<OntoPullRequest>,
 }
 
+/// Why a reviewed pull request's change has no start to review from.
+struct NoStart {
+    why: String,
+    /// It targets another base branch than the one its item froze: only a new
+    /// `review` item reads it against that branch.
+    retargeted: bool,
+}
+
 /// The base `run`'s review reads from, or why a reviewed pull request's fork is not trusted.
 async fn resolved_base(
     ctx: &DaemonContext,
     run: &PipelineRun,
-) -> Result<Result<Resolved, String>, ArchonError> {
+) -> Result<Result<Resolved, NoStart>, ArchonError> {
     let ReviewBase {
         branch,
         onto_head,
@@ -2128,7 +2152,7 @@ async fn resolved_base(
     // No local ref names the start, nor a refresh's: only GitHub's base.
     let fork = match trusted_fork(ctx, run, repo, reviewed).await? {
         Ok(fork) => fork,
-        Err(why) => return Ok(Err(why)),
+        Err(none) => return Ok(Err(none)),
     };
     assert!(!fork.is_empty(), "a trusted fork names its commit");
     Ok(Ok(Resolved {
@@ -2146,7 +2170,7 @@ async fn missing_review(
     owed: u32,
 ) -> Result<String, ArchonError> {
     assert!(owed > 0, "only required reviews need a recovery step");
-    let resolved = resolved_base(ctx, run).await?;
+    let resolved = resolved_base(ctx, run).await?.map_err(|none| none.why);
     let workspace = run.workspace.clone();
     let step = tokio::task::spawn_blocking(move || {
         let Some(head) = worktree::commit_id(&workspace, "HEAD")? else {
@@ -2386,7 +2410,7 @@ async fn trusted_fork(
     run: &PipelineRun,
     repo: Repo,
     reviewed: &OntoPullRequest,
-) -> Result<Result<String, String>, ArchonError> {
+) -> Result<Result<String, NoStart>, ArchonError> {
     assert!(
         reviewed.review_only,
         "only a review item reviews a pull request whole"
@@ -2394,18 +2418,21 @@ async fn trusted_fork(
     assert!(is_commit_id(&reviewed.head_sha), "frozen at enqueue");
     let url = reviewed.pr.url();
     let shown = super::gh::base_commit(&ctx.config.github.binary, &repo, &url).await?;
+    let none = |why: String, retargeted| NoStart { why, retargeted };
     if shown.branch != reviewed.base_ref {
         // A retarget can put the base inside the change and hide its start.
-        return Ok(Err(format!(
+        let why = format!(
             "{url} now targets `{}`, not `{}` as when it was queued: its change has no \
              start to review from",
             shown.branch, reviewed.base_ref
-        )));
+        );
+        return Ok(Err(none(why, true)));
     }
     let Some(base) = shown.commit else {
-        return Ok(Err(format!(
+        let why = format!(
             "GitHub shows no base commit for {url}: its change has no start to review from"
-        )));
+        );
+        return Ok(Err(none(why, false)));
     };
     let data_dir = ctx.paths.data_dir.clone();
     let (workspace, branch, head) = (
@@ -2421,11 +2448,12 @@ async fn trusted_fork(
     .await
     .map_err(|e| ArchonError::io("review fork task", std::io::Error::other(e)))??;
     let Some(fork) = fork else {
-        return Ok(Err(format!(
+        let why = format!(
             "{url}'s head {} shares no history with its base `{}` on GitHub: its change has \
              no start to review from",
             reviewed.head_sha, reviewed.base_ref
-        )));
+        );
+        return Ok(Err(none(why, false)));
     };
     assert!(is_commit_id(&fork), "merge-base prints a full commit id");
     Ok(Ok(fork))

@@ -257,7 +257,16 @@ async fn a_delivery_is_refused_once_the_base_no_longer_holds_the_reviewed_fork()
         .to_string();
     assert!(refused.contains("shares no history"), "{refused}");
     assert!(refused.contains("no longer covers"), "{refused}");
-    asks_for_a_new_review_item(&refused);
+    // No item, this one or a new one, reads a change with no start: GitHub's base comes first.
+    assert!(refused.contains("Post nothing"), "{refused}");
+    let waits = "until GitHub shows a base commit that its head shares history with";
+    assert!(refused.contains(waits), "{refused}");
+    assert!(
+        refused.contains("retry this item once it does"),
+        "{refused}"
+    );
+    let promised = refused.contains("queue a new `review` item") || refused.contains("--fresh");
+    assert!(!promised, "{refused}");
 }
 
 /// `refused` tells the lead to post nothing and names a new `review` item,
@@ -266,6 +275,7 @@ fn asks_for_a_new_review_item(refused: &str) {
     assert!(refused.contains("Post nothing"), "{refused}");
     assert!(refused.contains("queue a new `review` item"), "{refused}");
     assert!(!refused.contains("--fresh"), "{refused}");
+    assert!(!refused.contains("until GitHub shows"), "{refused}");
 }
 
 /// A pull request retargeted to another base branch: a retry, fresh or not,

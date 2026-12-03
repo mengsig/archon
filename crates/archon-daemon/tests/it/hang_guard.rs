@@ -177,7 +177,12 @@ async fn a_grandchilds_tool_result_on_the_fleet_stream_is_progress() {
 
 #[tokio::test]
 async fn only_assistant_transcript_entries_keep_a_quiet_tree_running() {
-    for (role, working) in [("assistant", true), ("user", false), ("system", false)] {
+    for (role, text, working) in [
+        ("assistant", "new output", true),
+        ("assistant", "  ", false),
+        ("user", "a message", false),
+        ("system", "a message", false),
+    ] {
         let h = Harness::new().await;
         let (_, stage) = started(&h, "a child gets or generates a message").await;
         let agent = lead(&stage);
@@ -187,7 +192,7 @@ async fn only_assistant_transcript_entries_keep_a_quiet_tree_running() {
             "id": "evt_1", "seq": 1, "at": archon_core::now(),
             "actor": {"type": "system"}, "agent_id": child,
             "kind": {"type": "agent.message", "role": role,
-                     "content": [{"type": "text", "text": "a transcript entry"}]}
+                     "content": [{"type": "text", "text": text}]}
         }))
         .expect("a transcript event");
         assert!(pump::FLEET_EVENT_TYPES.contains(&event.kind.label()));
@@ -195,7 +200,8 @@ async fn only_assistant_transcript_entries_keep_a_quiet_tree_running() {
             .await
             .expect("fleet event");
         sweep(&h).await;
-        assert_eq!(h.running().await[0].id == stage.id, working, "{role}");
+        let still_running = h.running().await.iter().any(|run| run.id == stage.id);
+        assert_eq!(still_running, working, "{role} {text:?}");
         assert_eq!(h.backend.cancelled().contains(&agent), !working, "{role}");
     }
 }
@@ -328,6 +334,44 @@ async fn a_legacy_deadline_past_its_item_is_migrated_to_the_item() {
             "{expected}: {updates:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_grandchild_delegated_during_migration_keeps_the_deadline_repair_pending() {
+    let h = Harness::new().await;
+    let _aether = common::connect_aether_for_delegations(&h).await;
+    let (_, stage) = started(&h, "delegates while its old deadline is capped").await;
+    let item = archon_core::now() + chrono::Duration::hours(1);
+    let old = item + chrono::Duration::minutes(5);
+    let agent = lead(&stage);
+    let child = h.backend.delegate(&agent, common::REVIEW_MODEL);
+    reserved_before_the_guard(&h, &stage, item, Some(item)).await;
+    pump::handle_fleet_event(&h.ctx, &crate::deadline::delegated_by(&agent, &child))
+        .await
+        .expect("recorded the parent");
+    h.backend.limit_delegated(&child, old);
+    let (created, received) = std::sync::mpsc::channel();
+    let backend = h.backend.clone();
+    let parent = child.clone();
+    h.backend.on_next_update(move || {
+        let grandchild = backend.delegate(&parent, common::REVIEW_MODEL);
+        backend.limit_delegated(&grandchild, old);
+        created.send(grandchild).expect("recorded the grandchild");
+    });
+    sweep(&h).await;
+    let grandchild = received
+        .try_recv()
+        .expect("a helper delegated while capping");
+    assert_ne!(stored_spawn(&h, &stage).await["hang_guarded"], true);
+    pump::handle_fleet_event(&h.ctx, &crate::deadline::delegated_by(&child, &grandchild))
+        .await
+        .expect("reconciled the new child");
+    assert!(
+        h.backend
+            .updates()
+            .iter()
+            .any(|(agent, update)| { *agent == grandchild && update.deadline == Some(item) })
+    );
 }
 
 #[tokio::test]
@@ -720,6 +764,38 @@ async fn delayed_child_progress_vetoes_a_stop_after_failed_tool_recovery() {
     assert_eq!(h.backend.interrupts(), vec![agent.clone()]);
     assert_eq!(h.running().await[0].id, stage.id);
     assert!(!h.backend.cancelled().contains(&agent));
+}
+
+#[tokio::test]
+async fn a_new_hold_or_helper_call_vetoes_a_stop_after_failed_tool_recovery() {
+    for held in [false, true] {
+        let h = Harness::new().await;
+        let (_, stage) = hung_lead(&h, 31).await;
+        let agent = lead(&stage);
+        let child = h.backend.delegate(&agent, MODEL);
+        let backend = h.backend.clone();
+        let lead = agent.clone();
+        h.backend.on_next_interrupt(move || {
+            if held {
+                backend.set_pulse(
+                    &lead,
+                    TreePulse {
+                        held: true,
+                        held_for_cause: true,
+                        ..ALIVE
+                    },
+                );
+            } else {
+                backend.set_open_call(&child, bash_call("cargo build", 1));
+            }
+        });
+        h.backend
+            .fail_next_message(ArchonError::Invalid("wake refused".into()));
+        sweep(&h).await;
+        assert_eq!(h.backend.interrupts(), vec![agent.clone()]);
+        assert_eq!(h.running().await[0].id, stage.id, "held={held}");
+        assert!(!h.backend.cancelled().contains(&agent), "held={held}");
+    }
 }
 /// Woken past an old stage deadline, then stopped at a deadline this archond
 /// set: the old timeout spends no timeout retry, so it gets its wrap-up wake.

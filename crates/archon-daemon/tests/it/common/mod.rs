@@ -2083,11 +2083,14 @@ impl AgentBackend for FakeBackend {
                 "aether: no live agent {agent}"
             )));
         }
-        if let Some(choice) = &update.choice
-            && let Some(child) = state.delegated.iter_mut().find(|d| d.agent == *agent)
-        {
-            child.model = choice.model.clone();
-            child.effort = Some(choice.effort);
+        if let Some(child) = state.delegated.iter_mut().find(|d| d.agent == *agent) {
+            if let Some(choice) = &update.choice {
+                child.model = choice.model.clone();
+                child.effort = Some(choice.effort);
+            }
+            if let Some(deadline) = update.deadline {
+                child.deadline = Some(deadline);
+            }
         }
         state.updates.push((agent.clone(), update));
         let hook = state.update_hook.take();

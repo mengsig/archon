@@ -387,7 +387,7 @@ impl Tree {
 enum Check {
     Hang(hang_guard::Guard),
     Watchdog,
-    Recovery(Duration),
+    Inspection(Duration),
 }
 
 pub(super) struct Stop {
@@ -396,12 +396,12 @@ pub(super) struct Stop {
 }
 
 impl Stop {
-    fn recovery(reason: String, window: Duration) -> Self {
+    fn inspection(reason: String, window: Duration) -> Self {
         assert!(is_stall(&reason), "failed recovery is a stall");
         assert!(!window.is_zero(), "recovery follows an enabled check");
         Self {
             reason,
-            check: Check::Recovery(window),
+            check: Check::Inspection(window),
         }
     }
 
@@ -447,7 +447,15 @@ impl Stop {
                     policy.fallback
                 }
             }
-            Check::Recovery(window) => window,
+            Check::Inspection(window) => {
+                let Some(pulse) = read_pulse(ctx, lead).await? else {
+                    return Ok(None);
+                };
+                if pulse.held || !pulse.inspection {
+                    return Ok(None);
+                }
+                window
+            }
         };
         if waits_on_answer(ctx, stage).await? {
             return Ok(None);
@@ -563,7 +571,10 @@ async fn guarded(
             };
             // An interrupt recovers the stage; only a stop settles it, as a hang.
             let stop = hung::act(ctx, stage, lead, &hung, now).await?;
-            Ok(stop.map(|why| Stop::recovery(hang_and_why(hang, &why), guard.window)))
+            Ok(stop.map(|why| Stop {
+                reason: hang_and_why(hang, &why),
+                check: Check::Hang(*guard),
+            }))
         }
         verdict => act_on(ctx, stage, lead, verdict, now).await,
     }
@@ -619,7 +630,7 @@ async fn act_on(
         Verdict::Inspection => {
             let policy = Policy::of(&ctx.config.limits).expect("the watchdog read the inspection");
             let stop = inspection::clear(ctx, stage, lead, now).await?;
-            Ok(stop.map(|reason| Stop::recovery(reason, policy.silence)))
+            Ok(stop.map(|reason| Stop::inspection(reason, policy.silence)))
         }
         Verdict::HeldLong { silent } => {
             inspection::escalate_held(ctx, stage, lead, silent).await?;
@@ -628,7 +639,14 @@ async fn act_on(
         Verdict::Hung(hung) => {
             let limits = hung::Limits::of(&ctx.config.limits).expect("the watchdog read the call");
             let stop = hung::act(ctx, stage, lead, &hung, now).await?;
-            Ok(stop.map(|reason| Stop::recovery(reason, limits.tool)))
+            let guard = hang_guard::Guard {
+                window: limits.tool,
+                tool: Some(limits),
+            };
+            Ok(stop.map(|reason| Stop {
+                reason,
+                check: Check::Hang(guard),
+            }))
         }
         Verdict::Healthy => Ok(None),
     }

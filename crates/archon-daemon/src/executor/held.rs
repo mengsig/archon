@@ -9,7 +9,7 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
-use archon_core::ports::{AgentUpdate, DescendantState};
+use archon_core::ports::{AgentUpdate, Descendant, DescendantState};
 use archon_core::run::{StageRun, StageState};
 
 use super::{resume, spawn, stall};
@@ -284,9 +284,13 @@ async fn cap_helpers(
     item: Timestamp,
 ) -> Result<bool, ArchonError> {
     let helpers = ctx.backend.descendants(lead).await?;
-    let over = helpers.iter().filter(|helper| {
-        helper.state == DescendantState::Live && helper.deadline.is_some_and(|at| at > item)
-    });
+    let mut over = helpers
+        .iter()
+        .filter(|helper| over_item(helper, item))
+        .peekable();
+    if over.peek().is_none() {
+        return Ok(true);
+    }
     for helper in over {
         assert_ne!(&helper.agent, lead, "a lead is not its own helper");
         let update = AgentUpdate {
@@ -305,7 +309,13 @@ async fn cap_helpers(
             }
         }
     }
-    Ok(true)
+    // A helper can delegate with its old deadline while its update is in flight.
+    let current = ctx.backend.descendants(lead).await?;
+    Ok(!current.iter().any(|helper| over_item(helper, item)))
+}
+
+fn over_item(helper: &Descendant, item: Timestamp) -> bool {
+    helper.state == DescendantState::Live && helper.deadline.is_some_and(|at| at > item)
 }
 
 /// Hold the deadlines of the `nearing` stages Aether holds, each read at

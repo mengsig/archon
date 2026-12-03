@@ -524,7 +524,7 @@ async fn a_child_created_with_the_stage_deadline_or_none_is_left_alone() {
 }
 
 /// Aether's `agent.created` for `agent`, delegated by `parent`.
-fn delegated_by(
+pub(crate) fn delegated_by(
     parent: &archon_core::aether_ids::AetherAgentId,
     agent: &archon_core::aether_ids::AetherAgentId,
 ) -> AetherEvent {

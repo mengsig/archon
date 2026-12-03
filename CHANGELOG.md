@@ -33,6 +33,15 @@
   The daemon retries delivery after a lost receipt, disconnect or restart,
   and keeps the asking stage exempt from the stall watchdog until Aether
   acknowledges the note.
+- A drained restart waits for delivery fast checks already in flight. New
+  spawn, team merge and delivery claims wait until the drain is released or
+  the replacement daemon takes over. A protocol-27 client with the old
+  1,800-second default can request the restart and gets the 30-second drain.
+- The detached updater refuses `restart --now --keep-aether` if its plan
+  restarts Aether. A cancelled or expired drain that leaves archond running
+  can be replaced by another pinned update. The updater waits for live
+  orchestrator status and refreshes `archon mcp` on the configured Aether
+  endpoint when that daemon survives the Archon swap.
 - An item queued `onto` a pull request that is merged while it runs now
   ships: its change is merged over the updated base and delivered as a new
   pull request from its own branch, with the usual description, a line

@@ -24143,7 +24143,8 @@
     "design_iterations",
     "design_unsubscribe",
     "update_handover",
-    "restart_control"
+    "restart_control",
+    "restart_aether_plan"
   ],
   "min_web_protocol_version": 23,
   "protocol_version": 27,

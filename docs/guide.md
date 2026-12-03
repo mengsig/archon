@@ -841,15 +841,17 @@ advice (`run archon update`) when a newer release exists.
 newer Archon or Aether exists: only your own message, typed here, starts it,
 never a GitHub request or an agent. (`archon update --yes` from a shell
 does the same, and also restarts the orchestrator: with archond running it
-exits 0 only once the orchestrator, if one runs, is in a generation the new
-version created, names the step that did not finish otherwise, and Ctrl-C ends it at any step with exit 130; see
+exits 0 only once the orchestrator, if one runs, is live in Aether in a
+generation the new version created. It names any step that did not finish.
+Ctrl-C ends the progress view at any step with exit 130. See
 [Updating](install.md#updating).) A restart Archon asked for itself is
 reported in the feed as `Archon's own aetherd restarted, as planned`, not
 as an aetherd that had stopped.
 
 `/upgrade` runs the same upgrade as `archon daemon upgrade` (or
 `archon daemon restart`). Archond installs what you named with dispatch
-open, then holds dispatch for its own spawns, merges and deliveries.
+open, then holds new spawn, team merge and delivery claims while those
+already in flight finish, including running delivery fast checks.
 The wait defaults to 30 seconds. A detached helper restarts archond and
 Archon's own aetherd, which recovers stage agents on startup. The next
 archond reports the old and new versions in the feed. An expired drain

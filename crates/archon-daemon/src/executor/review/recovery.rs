@@ -127,7 +127,7 @@ pub(in crate::executor) async fn decide(
     if !still_committed(&run, &found.head).await? {
         return Ok(Disposition::AsReported);
     }
-    let verified = verified_review(&run, &found.head).await?;
+    let verified = verified_review(&run, &found).await?;
     let record = json!({"commit": verified.head, "tree": verified.tree, "review": review});
     Ok(Disposition::Repair(Box::new(Repair { stage, run, record })))
 }
@@ -219,6 +219,10 @@ pub(super) async fn source(
     let matches = saved
         .is_some_and(|ids| ids.len() == named.len() && ids.iter().all(|id| named.contains(id)));
     if !matches
+        || !super::rounds::attempt_children(ctx, &stage.id)
+            .await?
+            .children
+            .is_empty()
         || !ctx
             .backend
             .descendants(super::lead_of(stage)?)

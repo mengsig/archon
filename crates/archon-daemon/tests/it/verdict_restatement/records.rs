@@ -410,6 +410,39 @@ async fn handoff_repairs_a_blocked_review_record() {
 }
 
 #[tokio::test]
+async fn a_stopped_handoff_cannot_bypass_the_repairs_pruned_fail() {
+    let mut h = Harness::new().await;
+    let (item, lead, proposed) = reviewed_lead(&h).await;
+    stop_handoff(&h, "BLOCKED: the review record was refused").await;
+    h.dispatch().await;
+    let repair = only_running(&h, "build").await;
+    assert_eq!(repair.record_repair, Some(RecordRepair::Spent));
+    assert_ne!(repair.aether_agent, lead.aether_agent);
+    let first = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert!(first.stopped_review_handoff().is_some());
+    let findings = json!([{"title": "missed an invalid input", "blocking": true,
+        "citation": "the request", "failure_scenario": "an empty record crashes",
+        "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    let event = crate::review_rounds::fail(&h, &repair, &proposed["commit"], None, findings);
+    crate::review_rounds::handle(&h, &event).await;
+    let failed = event.agent.unwrap();
+    let tally = crate::review_rounds::read_tally(&h, &repair).await;
+    assert_eq!(tally["fails"][0]["agent"], failed.as_str());
+    h.backend.forget_delegated(&failed);
+    h.restart();
+    archon_daemon::executor::recover(&h.ctx).await.unwrap();
+    h.dispatch().await;
+
+    let told = refusal(precheck(&h, &repair, proposed.clone()).await);
+    assert!(told.contains(&format!("{failed}:1")), "{told}");
+    settle(&h, SUMMARY, proposed).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the old handoff cannot clear the repair's own fail");
+    };
+    assert!(error.contains(&format!("{failed}:1")), "{error}");
+}
+
+#[tokio::test]
 async fn handoff_repairs_a_stop_that_reports_completed_work() {
     repaired_handoff(
         "BLOCKED: The work is complete but I could not submit the review record",

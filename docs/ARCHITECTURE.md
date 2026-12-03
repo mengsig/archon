@@ -3167,14 +3167,35 @@ confirmed. Only the structured record can establish settlement.
 Archon assigns each new finding an ID from its reviewer agent and ordinal.
 An anchored pass may settle an omitted disposition when the reviewed delta
 includes a retained, non-merge commit with that ID's `Review-Fix` trailer
-that changes the recorded finding path. Each reopening needs a later fix.
-Pathless findings and later edits to the fix's paths need explicit reviewer
-dispositions. Standard review's watchdog allows one active reviewer and
-refuses another on a head whose review already holds.
+that changes the recorded finding path. The fix must stay untouched through
+the delivered head, including when a later edit restores the fix's contents.
+An explicit `"status": "open"` vetoes inference, even on a covering pass with
+empty `findings`. The gate keeps explicit open IDs from omitted children
+without counting their passes, including results without a reviewer report.
+That includes saved open IDs when a retry carries the rest of the earlier
+review. A carried-only submission also answers the current attempt's
+persisted objections.
+Pathless findings and edits after a fix need
+explicit confirmation within review scope. Standard review's watchdog allows one
+active reviewer and refuses another on a head whose review already holds.
 The stage's `structured.review_rounds` records each review's verdict, model
 and finding count by round, and when each finding was discovered and resolved.
-A same-branch continuation carries forward the open IDs and records whether
-its first round resolved the preceding round's findings.
+The persisted delivery decision takes precedence over a reviewer's claim of
+resolution. A same-branch continuation gets every ID the gate held open.
+A refused precheck preserves those IDs if the lead subsequently fails.
+A resolution credited to a reviewer from an earlier attempt retains that
+reviewer's ID in the finding history.
+The review tally versions the interpreted verdict, its base and explicit open
+IDs. A saved fail stands across upgrades whether Aether still lists the child.
+An earlier blocker needs explicit confirmation if a later legacy fail could
+have held it open and its saved verdict has no open disposition data.
+The tally distinguishes unreadable results from readable results with no
+verdict. Pruning a child leaves any unreadable result owed. An older tally
+with unknown scope supplies no confirmation or whole-change coverage.
+If the gate inferred any blocker resolution, the stored approval binds
+delivery to the exact reviewed commit. A tree match alone cannot account for
+edits and restores after settlement. Legacy approvals without a record of
+whether inference was used also require the reviewed commit.
 
 A `review` item's required pull request comment is kept apart from its
 review (`executor/review_post.rs`). Only the stage that holds the item's
@@ -3852,7 +3873,9 @@ table and delivers it off every lock:
    tree, delivery stops with a `BLOCKED:` error too, since that check
    passed on the checked tree only; with none, the merge is not checked
    again, as a refresh's merge done in place is not, and the pull request
-   says so. Merges earlier tries pushed are built on only when each, from
+   says so. An approval that inferred a fix must still match the rerouted
+   commit before Archon can push it.
+   Merges earlier tries pushed are built on only when each, from
    the oldest, is the merge a try makes again of the commit below it and
    the base commit it names: a new merge commit of those two parents with
    the same tree. A link whose try would have merged nothing, one side

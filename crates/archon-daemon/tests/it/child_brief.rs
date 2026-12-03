@@ -16,6 +16,7 @@ use archon_core::intent::{
     ApprovedIntent, IntentArtifact, IntentBinding, IntentSource, Requirement, RequirementKind,
 };
 use archon_core::notify::{FeedEntry, NotificationKind};
+use archon_core::ports::DescendantState;
 use archon_core::protocol::{ItemPatch, Reply, Request};
 use archon_core::queue::QueueItem;
 use archon_core::steer::Steer;
@@ -529,7 +530,7 @@ async fn the_child_receives_only_the_order_for_its_review_scope() {
                 note.contains(&format!("{BRIEF_BEGIN}\n")),
                 features.is_empty()
             );
-            h.backend.kill(&child);
+            h.backend.end_delegated(&child, DescendantState::Stopped);
         }
     }
 }

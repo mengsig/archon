@@ -1612,7 +1612,6 @@ enum StoredFail {
 /// and a ULID in the 26 characters Aether writes.
 #[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(try_from = "String")]
-#[expect(dead_code, reason = "decoding it is the check")]
 struct TalliedAgent(String);
 
 impl TryFrom<String> for TalliedAgent {

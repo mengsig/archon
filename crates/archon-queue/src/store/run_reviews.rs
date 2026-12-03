@@ -17,6 +17,9 @@ const PREFIX: &str = "run_review:";
 pub struct RunReview {
     pub head: String,
     pub tree: String,
+    /// Trailer inference relies on history. Old records do not prove it was unused.
+    #[serde(default)]
+    pub allows_same_tree_commit: bool,
 }
 
 impl RunReview {
@@ -43,7 +46,7 @@ impl Store {
                 "a verified review names full lowercase ids, not {review:?}"
             )));
         }
-        let value = serde_json::to_string(review).expect("two strings serialize");
+        let value = serde_json::to_string(review).expect("a verified review serializes");
         let tx = write_tx(&mut self.conn)?;
         runs::load(&tx, run)?;
         settings::kv_set(&tx, &format!("{PREFIX}{run}"), &value)?;

@@ -312,6 +312,7 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
         Err(Refusal {
             why: headline,
             remedy,
+            ..
         }) => {
             // A repair that still hands in no valid ship record has none to loop on.
             let spent = member.record_repair == Some(RecordRepair::Spent);

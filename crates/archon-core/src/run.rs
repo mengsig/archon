@@ -1452,6 +1452,23 @@ pub fn review_field(text: &str) -> String {
     line
 }
 
+/// Whether an ID has the syntax a review uses to name an earlier finding.
+pub fn is_review_finding_id(id: &str) -> bool {
+    let Some((agent, ordinal)) = id.split_once(':') else {
+        return false;
+    };
+    let Some(suffix) = agent.strip_prefix("agt_") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !ordinal.starts_with('0')
+        && ordinal.parse::<std::num::NonZeroUsize>().is_ok()
+        && ordinal.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// A stored review tally, read for the failing verdicts it holds: the fails
 /// with a blocking finding, and the rest as (agent, head). It decodes only as
 /// archond stores one, so a tally of any other shape is corrupt.
@@ -1482,6 +1499,72 @@ impl TalliedFails {
     }
 }
 
+/// A saved result for a child whose tally has no fail head.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub enum UncountedRead {
+    NoFail,
+    Unreadable(String),
+    Open {
+        head: String,
+        base: Option<String>,
+        ids: Vec<String>,
+    },
+}
+
+impl TryFrom<serde_json::Value> for UncountedRead {
+    type Error = String;
+
+    fn try_from(stored: serde_json::Value) -> Result<Self, Self::Error> {
+        use serde_json::Value;
+
+        if stored.as_str() == Some("NoFail") {
+            return Ok(Self::NoFail);
+        }
+        let Value::Object(tagged) = stored else {
+            return Err("expected a saved review disposition".into());
+        };
+        if tagged.len() != 1 {
+            return Err("a saved review disposition has one tag".into());
+        }
+        let (tag, payload) = tagged.into_iter().next().expect("one disposition tag");
+        match (tag.as_str(), payload) {
+            ("Unreadable", Value::String(why)) => Ok(Self::Unreadable(why)),
+            ("Open", open) => Self::read_open(open),
+            _ => Err(format!("invalid saved review disposition {tag:?}")),
+        }
+    }
+}
+
+impl UncountedRead {
+    fn read_open(open: serde_json::Value) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            head: ReadCommit,
+            base: Option<ReadCommit>,
+            ids: Vec<String>,
+        }
+
+        if !open
+            .as_object()
+            .is_some_and(|fields| fields.contains_key("base"))
+        {
+            return Err("a saved open disposition is an object with a base field".into());
+        }
+        let Fields { head, base, ids } = serde_json::from_value(open)
+            .map_err(|error| format!("invalid saved open disposition: {error}"))?;
+        if ids.is_empty() || ids.iter().any(|id| !is_review_finding_id(id)) {
+            return Err("a saved open disposition needs valid finding IDs".into());
+        }
+        Ok(Self::Open {
+            head: head.0,
+            base: base.map(|base| base.0),
+            ids,
+        })
+    }
+}
+
 /// Every field archond has kept in a tally, each in the type it wrote: `told`
 /// by 1.4 alone, the rest as they were added.
 #[derive(Debug, Deserialize)]
@@ -1496,6 +1579,8 @@ struct StoredTally {
     told: bool,
     #[serde(default)]
     read: Vec<TalliedAgent>,
+    #[serde(default)]
+    uncounted: std::collections::BTreeMap<TalliedAgent, UncountedRead>,
     #[serde(default)]
     earlier: Option<Vec<TalliedAgent>>,
     #[serde(default)]
@@ -1529,6 +1614,8 @@ struct StoredTally {
     failing_since: Option<crate::Timestamp>,
     #[serde(default)]
     untold: Vec<TalliedAgent>,
+    #[serde(default)]
+    named: Vec<TalliedAgent>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1562,9 +1649,8 @@ enum StoredFail {
 
 /// A reviewer as archond names one in a tally: the id Aether gave it, `agt_`
 /// and a ULID in the 26 characters Aether writes.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(try_from = "String")]
-#[expect(dead_code, reason = "decoding it is the check")]
 struct TalliedAgent(String);
 
 impl TryFrom<String> for TalliedAgent {
@@ -1584,7 +1670,6 @@ impl TryFrom<String> for TalliedAgent {
 /// lowercase hexadecimal digits.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "String")]
-#[expect(dead_code, reason = "decoding it is the check")]
 struct ReadCommit(String);
 
 impl TryFrom<String> for ReadCommit {
@@ -3080,6 +3165,13 @@ mod tests {
                 "head": "abc1234",
                 "findings": ["a bug"]
             }],
+            "uncounted": {
+                "agt_01JB000000000000000000000S": {
+                    "Open": {"head": "def1234", "base": "abc1234", "ids": ["agt_01JB000000000000000000000R:1"]}
+                },
+                "agt_01JB000000000000000000000Q": {"Unreadable": "no result"}
+            },
+            "named": ["agt_01JB000000000000000000000S"],
             "reports": [{"pass": false}],
             "prior_findings": [{"blocking": true}],
             "confirm": {"base": "abc1234", "head": "def1234"},
@@ -3092,6 +3184,8 @@ mod tests {
             ("prior_findings", serde_json::json!([0])),
             ("confirm", serde_json::json!([])),
             ("stopped", serde_json::json!(9)),
+            ("uncounted", serde_json::json!(["NoFail"])),
+            ("named", serde_json::json!(["agt_invalid"])),
         ] {
             let mut bad = tally.clone();
             bad[key] = invalid;
@@ -3099,6 +3193,32 @@ mod tests {
                 TalliedFails::try_from(bad).is_err(),
                 "{key} has the wrong shape"
             );
+        }
+    }
+
+    #[test]
+    fn uncounted_tally_reads_require_the_writers_wire_shape() {
+        use serde_json::json;
+
+        let id = "agt_01JB000000000000000000000R:1";
+        let read = |value| {
+            TalliedFails::try_from(json!({
+                "fails": [],
+                "uncounted": {"agt_01JB000000000000000000000S": value}
+            }))
+        };
+        assert_eq!(read(json!("NoFail")).unwrap().reviewers(), 0);
+        for malformed in [
+            json!({"NoFail": null}),
+            json!({"Open": ["abc1234", null, [id]]}),
+            json!({"Open": {"head": "", "base": null, "ids": [id]}}),
+            json!({"Open": {"head": "abc1234", "base": "no", "ids": [id]}}),
+            json!({"Open": {"head": "abc1234", "ids": [id]}}),
+            json!({"Open": {"head": "abc1234", "base": null, "ids": []}}),
+            json!({"Open": {"head": "abc1234", "base": null, "ids": ["not a finding"]}}),
+        ] {
+            let decoded = read(malformed.clone());
+            assert!(decoded.is_err(), "accepted {malformed}: {decoded:?}");
         }
     }
 

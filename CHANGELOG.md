@@ -226,6 +226,14 @@
   large minute windows without overflowing. The same sweep can retry a
   pending helper deadline cap and extend a held lead's deadline. A legacy
   migration stays pending if a live helper refuses its deadline raise.
+- Review coverage checks inferred fixes through the delivered head and honors
+  explicit open IDs. Settlement replays the saved review scope and verdict
+  across restarts and upgrades. Same-branch retry prompts include the IDs the
+  delivery gate held open, including confirmations from deltas that skipped
+  their fixes. Carried reviews respect persisted objections even when Aether
+  prunes the reviewer. Delivery pins a trailer-based approval to the reviewed
+  commit, including on rerouted deliveries. A later edit and restore cannot
+  reuse that approval.
 - A stage result that says `"unfinished": true` never passes a gate or ships.
   Before, a whole ship record that said it was unfinished still shipped, and an
   unfinished reviewer pass still counted toward a majority. Such a result now

@@ -20,8 +20,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use archon_core::error::ArchonError;
-use archon_pipeline::review::Verdict;
+use archon_pipeline::Refusal;
+use archon_pipeline::review::{BlockerDecisions, BlockerResolution, OpenBlocker, Verdict};
 
+use super::Read;
 use crate::worktree;
 use crate::worktree::stack::is_commit_id;
 
@@ -34,7 +36,7 @@ pub(super) struct Placed {
     pub agent: String,
     /// The lead named it; an earlier reviewer it did not name only anchors.
     pub named: bool,
-    /// An unnamed fail of this attempt: it stands until answered.
+    /// An omitted fail or a pass retained only for its explicit open IDs.
     pub left_out: bool,
     /// Read for an earlier stage run of the item on this branch, under another lead.
     pub carried: bool,
@@ -42,6 +44,7 @@ pub(super) struct Placed {
     pub head: String,
     /// Where the diff it read starts; `None` when it read the whole change.
     pub base: Option<String>,
+    scope_known: bool,
     /// The branch no longer holds `head`: an amend or rebase replaced it.
     pub superseded: bool,
     claims: Arc<FindingClaims>,
@@ -51,6 +54,7 @@ pub(super) struct Placed {
 struct FindingClaims {
     listed: Vec<FindingClaim>,
     resolved: BTreeSet<String>,
+    open: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +90,15 @@ impl FindingClaims {
         Self {
             listed,
             resolved: verdict.resolved_findings.iter().cloned().collect(),
+            open: verdict
+                .open_findings
+                .as_ref()
+                .map(|ids| ids.iter().cloned().collect()),
         }
+    }
+
+    fn explicitly_open(&self, id: &str) -> bool {
+        self.open.as_ref().is_some_and(|ids| ids.contains(id))
     }
 
     fn lists(&self, id: &str) -> bool {
@@ -96,14 +108,56 @@ impl FindingClaims {
     }
 }
 
+impl Placed {
+    fn reads_whole(&self) -> bool {
+        self.scope_known && !self.opens_only() && self.base.is_none()
+    }
+
+    fn opens_only(&self) -> bool {
+        self.pass && self.left_out
+    }
+
+    fn has_open_ids(&self) -> bool {
+        self.claims.open.as_ref().is_some_and(|ids| !ids.is_empty())
+    }
+
+    fn holds_open(&self, held: bool, id: &str) -> bool {
+        !self.superseded
+            && if self.opens_only() {
+                self.claims.explicitly_open(id)
+            } else {
+                (!self.pass || held) && (self.claims.lists(id) || self.claims.explicitly_open(id))
+            }
+    }
+
+    fn open_notice(&self) -> Self {
+        assert!(self.pass && self.has_open_ids());
+        assert!(!self.agent.is_empty());
+        Self {
+            named: false,
+            carried: false,
+            left_out: true,
+            claims: Arc::new(FindingClaims {
+                open: self.claims.open.clone(),
+                ..FindingClaims::default()
+            }),
+            ..self.clone()
+        }
+    }
+}
+
 /// Ancestry in the run's workspace, each pair asked of git once.
 pub(super) struct History<'a> {
     dir: &'a Path,
     known: BTreeMap<(String, String), bool>,
-    fixes: BTreeMap<(String, String), fixes::FixPaths>,
+    fixes: BTreeMap<(String, String, String), fixes::FixPaths>,
 }
 
 impl<'a> History<'a> {
+    pub(super) fn dir(&self) -> &'a Path {
+        self.dir
+    }
+
     pub(super) fn new(dir: &'a Path) -> Self {
         Self {
             dir,
@@ -144,7 +198,7 @@ pub(super) struct Base<'a> {
 const READ_THE_BASE: &str = "read the base branch, not the change";
 
 /// The verdicts a review is held to: the reviewers the lead `named`, its
-/// `earlier` ones that may anchor them, the attempt's fails it `left_out`, and
+/// `earlier` ones that may anchor them, the attempt's omitted fails and opens, and
 /// the reads `carried` from earlier stage runs of the item on this branch.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Verdicts<'a> {
@@ -216,7 +270,12 @@ fn place_unnamed(
         named.iter().all(|(agent, _)| !is_left_out(agent)),
         "a named reviewer is not left out"
     );
-    for (agent, verdict) in earlier.iter().filter(|(a, _)| !is_left_out(a)) {
+    let omitted_fail = |agent: &str| {
+        left_out
+            .iter()
+            .any(|(a, verdict)| a == agent && !verdict.pass)
+    };
+    for (agent, verdict) in earlier.iter().filter(|(a, _)| !omitted_fail(a)) {
         match place_one(history, head, forks, agent, verdict)? {
             Ok(read) => placed.push(Placed {
                 named: false,
@@ -227,13 +286,18 @@ fn place_unnamed(
     }
     place_carried(history, (head, forks), carried, placed)?;
     for (agent, verdict) in left_out {
-        assert!(!verdict.pass, "only a fail is left out");
+        if verdict.pass && placed.iter().any(|read| read.agent == *agent) {
+            continue;
+        }
         match place_one(history, head, forks, agent, verdict)? {
             Ok(read) => placed.push(Placed {
                 named: false,
                 left_out: true,
                 ..read
             }),
+            Err(why) if verdict.pass => {
+                tracing::debug!(%agent, %why, "the omitted reviewer marked nothing open on the branch")
+            }
             // It judged the base before the change, not the change.
             Err(why) if why == READ_THE_BASE => {
                 tracing::debug!(%agent, "a left-out fail of the base branch blocks nothing")
@@ -398,6 +462,7 @@ fn place_one(
         pass: verdict.pass,
         head,
         base,
+        scope_known: verdict.scope_known,
         superseded,
         claims: Arc::new(FindingClaims::new(agent, verdict)),
     };
@@ -446,7 +511,7 @@ pub(super) struct Held {
     /// The agents of the whole-change reads carried from earlier stage runs that the level counts.
     pub carried: Vec<String>,
     pub implicit: Vec<String>,
-    pub inferred: BTreeMap<String, String>,
+    pub decisions: BlockerDecisions,
     /// The named reads the branch places as whole-change ones, whatever base each gave.
     pub whole: Vec<usize>,
 }
@@ -459,7 +524,7 @@ pub(super) fn counted(
     placed: &[Placed],
     head: &str,
     owed: u32,
-) -> Result<Result<Held, String>, ArchonError> {
+) -> Result<Result<Held, Refusal>, ArchonError> {
     assert!(owed >= 1, "only an owed review is checked");
     assert!(
         placed
@@ -469,19 +534,33 @@ pub(super) fn counted(
     );
     let in_play = match in_play(history, placed)? {
         Ok(in_play) => in_play,
-        Err(why) => return with_open_ids(history, placed, head, why).map(Err),
+        Err(why) => {
+            let anchored = anchored(history, placed)?;
+            let relevant: Vec<_> = placed
+                .iter()
+                .zip(anchored)
+                .filter_map(|(read, held)| {
+                    if held || !read.pass {
+                        Some(read.clone())
+                    } else {
+                        read.has_open_ids().then(|| read.open_notice())
+                    }
+                })
+                .collect();
+            return with_open_ids(history, (&relevant, &relevant), head, why).map(Err);
+        }
     };
     let reads: Vec<Placed> = in_play.iter().map(|i| placed[*i].clone()).collect();
+    let beside = beside_play(placed, &in_play);
     let (passes, answered, carried) = match judged(history, &reads, head, owed)? {
         Ok(judged) => judged,
-        Err(why) => return with_open_ids(history, placed, head, why).map(Err),
+        Err(why) => return with_open_ids(history, (&reads, &beside), head, why).map(Err),
     };
     if let Some(why) = open_left_out(history, placed, &in_play, head)? {
-        return with_open_ids(history, placed, head, why).map(Err);
+        return with_open_ids(history, (&reads, &beside), head, why).map(Err);
     }
-    let beside = beside_play(placed, &in_play);
     let current = holding_passes(history, &beside, head)?;
-    let blockers = blocker_states(history, &beside, &current)?;
+    let blockers = blocker_states(history, &beside, &current, head)?;
     assert!(blockers.open.is_empty(), "all blockers were answered");
     let implicit: Vec<String> = (0..reads.len())
         .filter(|i| !reads[*i].named && !carried.contains(i))
@@ -491,13 +570,7 @@ pub(super) fn counted(
         |picked: Vec<usize>| -> Vec<usize> { picked.into_iter().map(|i| in_play[i]).collect() };
     let (passes, answered, carried) = (at(passes), at(answered), at(carried));
     let counted = (passes, answered, carried);
-    Ok(Ok(held_by(
-        placed,
-        head,
-        counted,
-        implicit,
-        blockers.inferred,
-    )))
+    Ok(Ok(held_by(placed, head, counted, implicit, blockers)))
 }
 
 /// The review the `passes`, `answered` fails and `carried` reads among `placed` make at
@@ -507,7 +580,7 @@ fn held_by(
     head: &str,
     (passes, answered, carried): (Vec<usize>, Vec<usize>, Vec<usize>),
     implicit: Vec<String>,
-    inferred: BTreeMap<String, String>,
+    decisions: BlockerDecisions,
 ) -> Held {
     assert!(
         passes.iter().chain(&answered).all(|i| placed[*i].named),
@@ -520,14 +593,14 @@ fn held_by(
     assert!(
         carried
             .iter()
-            .all(|i| placed[*i].carried && placed[*i].base.is_none()),
+            .all(|i| placed[*i].carried && placed[*i].reads_whole()),
         "only a carried whole-change read counts beside the named ones"
     );
     let whole_at_head = passes
         .iter()
-        .filter(|i| placed[**i].base.is_none() && placed[**i].head == head)
+        .filter(|i| placed[**i].reads_whole() && placed[**i].head == head)
         .count();
-    let reads_whole = |read: &Placed| read.named && !read.superseded && read.base.is_none();
+    let reads_whole = |read: &Placed| read.named && !read.superseded && read.reads_whole();
     let whole = (0..placed.len()).filter(|i| reads_whole(&placed[*i]));
     Held {
         passes,
@@ -535,7 +608,7 @@ fn held_by(
         answered,
         carried: (carried.iter().map(|i| placed[*i].agent.clone())).collect(),
         implicit,
-        inferred,
+        decisions,
         whole: whole.collect(),
     }
 }
@@ -572,6 +645,7 @@ pub(super) fn one_read_settles(
             pass: true,
             head: head.to_owned(),
             base: None,
+            scope_known: true,
             superseded: false,
             claims: Arc::default(),
         },
@@ -749,10 +823,13 @@ fn anchored(history: &mut impl Ancestry, reads: &[Placed]) -> Result<Vec<bool>, 
     // What a superseded read covered is not on the branch, so it anchors nothing.
     spread(
         reads,
-        |_, read| read.base.is_none(),
+        |_, read| read.reads_whole() || (!read.scope_known && !read.pass),
         |read, by| {
+            if read.opens_only() {
+                return Ok(false);
+            }
             let base = read.base.as_deref().expect("unanchored reads have a base");
-            Ok(!by.superseded && history.holds(base, &by.head)?)
+            Ok(by.scope_known && !by.superseded && history.holds(base, &by.head)?)
         },
     )
 }
@@ -801,13 +878,13 @@ fn judged(
     if at_head == 0 {
         return Ok(Err(short_of(reads, &current, head)));
     }
-    if let Some(why) = open_fail(history, reads, &current)? {
+    if let Some(why) = open_fail(history, reads, (&current, head))? {
         return Ok(Err(why));
     }
     let mut whole = whole_reads(reads, &current);
     // Later rounds read the commits since an earlier run's whole read, so it counts as on the branch.
     let carried: Vec<usize> = (0..reads.len())
-        .filter(|i| reads[*i].carried && reads[*i].base.is_none())
+        .filter(|i| reads[*i].carried && reads[*i].reads_whole())
         .collect();
     let unheld: Vec<usize> = carried
         .iter()
@@ -839,15 +916,20 @@ fn holding_passes(
 ) -> Result<Vec<bool>, ArchonError> {
     let current = spread(
         reads,
-        |_, read| read.pass && read.head == head,
-        |read, by| Ok(read.pass && !read.superseded && covers(history, by, &read.head)?),
+        |_, read| read.pass && !read.opens_only() && read.head == head,
+        |read, by| {
+            Ok(read.pass
+                && !read.opens_only()
+                && !read.superseded
+                && covers(history, by, &read.head)?)
+        },
     )?;
     assert!(
         reads
             .iter()
             .zip(&current)
-            .all(|(read, held)| read.pass || !held),
-        "a fail never holds as a pass"
+            .all(|(read, held)| (read.pass && !read.opens_only()) || !held),
+        "only a credited pass can hold"
     );
     Ok(current)
 }
@@ -867,31 +949,42 @@ fn open_left_out(
     assert!(
         reads[in_play.len()..]
             .iter()
-            .all(|read| (read.left_out || read.carried) && !read.pass),
-        "only left-out and carried fails are judged beside the review"
+            .all(|read| read.left_out || (read.carried && !read.pass)),
+        "only fails and explicit opens are judged beside the review"
     );
     // The in-play fails are answered: a fail that stands is a left-out one.
     let current = holding_passes(history, &reads, head)?;
-    let Some(why) = open_fail(history, &reads, &current)? else {
+    let Some(why) = open_fail(history, &reads, (&current, head))? else {
         return Ok(None);
     };
+    let standing = if reads[in_play.len()..].iter().any(Placed::opens_only) {
+        "an omitted reviewer explicitly held a finding open"
+    } else {
+        "a fail of this attempt or an earlier run stands until a pass reads past it"
+    };
     Ok(Some(format!(
-        "{why}: the record leaves that reviewer out, but a fail of this attempt or an \
-         earlier run stands until a pass reads past it"
+        "{why}: the record leaves that reviewer out, but {standing}"
     )))
 }
 
-/// The `in_play` reads of `placed`, then the left-out and carried fails outside play,
-/// which stand beside them until a pass reads past them.
+/// The `in_play` reads, then omitted fails and explicit opens without coverage credit.
 fn beside_play(placed: &[Placed], in_play: &[usize]) -> Vec<Placed> {
     assert!(
         in_play.iter().all(|i| *i < placed.len()),
         "in play indexes placed"
     );
     let mut reads: Vec<Placed> = in_play.iter().map(|i| placed[*i].clone()).collect();
-    let judged_fail = |read: &Placed| read.left_out || (read.carried && !read.pass);
-    let outside = (0..placed.len()).filter(|i| judged_fail(&placed[*i]) && !in_play.contains(i));
-    reads.extend(outside.map(|i| placed[i].clone()));
+    for (_, read) in placed
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !in_play.contains(i))
+    {
+        if read.pass && !read.superseded && read.has_open_ids() {
+            reads.push(read.open_notice());
+        } else if !read.pass && (read.left_out || read.carried) {
+            reads.push(read.clone());
+        }
+    }
     assert!(reads.len() >= in_play.len(), "the reads in play lead");
     reads
 }
@@ -903,11 +996,11 @@ fn whole_reads(reads: &[Placed], current: &[bool]) -> Vec<usize> {
     let whole: Vec<usize> = (0..reads.len())
         .filter(|i| {
             let read = &reads[*i];
-            read.base.is_none() && !read.superseded && (!read.pass || current[*i])
+            read.reads_whole() && !read.superseded && (!read.pass || current[*i])
         })
         .collect();
     assert!(
-        whole.iter().all(|i| reads[*i].base.is_none()),
+        whole.iter().all(|i| reads[*i].reads_whole()),
         "only a whole-change read counts"
     );
     whole
@@ -930,8 +1023,7 @@ pub(super) trait Ancestry {
 
     fn retains_fix(
         &mut self,
-        _after: &str,
-        _head: &str,
+        _range: (&str, &str, &str),
         _id: &str,
         _path: &str,
     ) -> Result<bool, ArchonError> {
@@ -946,16 +1038,15 @@ impl Ancestry for History<'_> {
 
     fn retains_fix(
         &mut self,
-        after: &str,
-        head: &str,
+        (after, reviewed, delivered): (&str, &str, &str),
         id: &str,
         path: &str,
     ) -> Result<bool, ArchonError> {
-        assert_ne!(after, head);
-        assert!(!id.is_empty());
-        let key = (after.to_owned(), head.to_owned());
+        assert_ne!(after, reviewed, "a fix follows its finding");
+        assert!(!id.is_empty() && !path.is_empty());
+        let key = (after.to_owned(), reviewed.to_owned(), delivered.to_owned());
         if let std::collections::btree_map::Entry::Vacant(entry) = self.fixes.entry(key.clone()) {
-            entry.insert(fixes::retained(self.dir, after, head)?);
+            entry.insert(fixes::retained(self.dir, (after, reviewed, delivered))?);
         }
         Ok(self.fixes[&key]
             .get(id)
@@ -966,6 +1057,9 @@ impl Ancestry for History<'_> {
 /// Whether `by` read every commit after `commit`: the whole change, or a
 /// diff starting at or before it.
 fn covers(history: &mut impl Ancestry, by: &Placed, commit: &str) -> Result<bool, ArchonError> {
+    if !by.scope_known {
+        return Ok(false);
+    }
     match &by.base {
         None => Ok(true),
         Some(base) => history.holds(base, commit),
@@ -1007,7 +1101,7 @@ fn spread(
 fn open_fail(
     history: &mut impl Ancestry,
     placed: &[Placed],
-    current: &[bool],
+    (current, head): (&[bool], &str),
 ) -> Result<Option<String>, ArchonError> {
     assert_eq!(placed.len(), current.len(), "one mark per read");
     let mut by_a_pass = Vec::with_capacity(placed.len());
@@ -1029,7 +1123,7 @@ fn open_fail(
         .find(|(read, held)| !read.pass && !**held)
         .map(|(read, _)| read)
     else {
-        return open_blocker(history, placed, current);
+        return open_blocker(history, placed, current, head);
     };
     let at = short(&fail.head);
     Ok(Some(match fail.superseded {
@@ -1050,8 +1144,9 @@ fn open_blocker(
     history: &mut impl Ancestry,
     reads: &[Placed],
     current: &[bool],
+    head: &str,
 ) -> Result<Option<String>, ArchonError> {
-    let open = open_blockers(history, reads, current)?;
+    let open = open_blockers(history, reads, current, head)?;
     Ok(open.first().map(|blocker| {
         format!(
             "reviewer {} failed the change at {}, and no subsequent review confirmed blocker {} resolved",
@@ -1064,14 +1159,15 @@ fn open_blocker(
 
 fn with_open_ids(
     history: &mut impl Ancestry,
-    placed: &[Placed],
+    (reads, beside): (&[Placed], &[Placed]),
     head: &str,
     mut why: String,
-) -> Result<String, ArchonError> {
+) -> Result<Refusal, ArchonError> {
     assert!(!why.is_empty());
     assert!(!head.is_empty());
-    let current = holding_passes(history, placed, head)?;
-    let open = open_blockers(history, placed, &current)?;
+    let current = holding_passes(history, beside, head)?;
+    let decisions = blocker_decisions(history, reads, (beside, &current), head)?;
+    let open = &decisions.open;
     if !open.is_empty() {
         let ids = open
             .iter()
@@ -1089,7 +1185,7 @@ fn with_open_ids(
         } else {
             format!("the change at the resulting branch head (currently `{head}`)")
         };
-        let each = unconfirmed::reasons(history, (placed, &current), &open)?;
+        let each = unconfirmed::reasons(history, (beside, &current), open)?;
         why.push_str(&format!(
             ". Open blocking finding IDs: {ids}. Why each is open: {each}. Commit fixes with \
             `Review-Fix: <id>` trailers. Call `mcp__aether__delegate` with role `reviewer` and \
@@ -1101,17 +1197,9 @@ fn with_open_ids(
             `submit_verdict`"
         ));
     }
-    Ok(why)
-}
-
-/// A blocking finding no read resolved as [`blocker_resolved`] counts it:
-/// the fail that first lists it and the wording its newest listing gives.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OpenBlocker {
-    pub id: String,
-    pub agent: String,
-    pub head: String,
-    pub description: String,
+    let mut refusal = Refusal::work(why);
+    refusal.review_decisions = Some(Box::new(decisions));
+    Ok(refusal)
 }
 
 /// Every blocking finding the `reads` leave open, each once by its ID, in
@@ -1120,23 +1208,40 @@ fn open_blockers(
     history: &mut impl Ancestry,
     reads: &[Placed],
     current: &[bool],
+    head: &str,
 ) -> Result<Vec<OpenBlocker>, ArchonError> {
-    Ok(blocker_states(history, reads, current)?.open)
+    Ok(blocker_states(history, reads, current, head)?.open)
 }
 
-#[derive(Default)]
-struct Blockers {
-    open: Vec<OpenBlocker>,
-    inferred: BTreeMap<String, String>,
+fn blocker_decisions(
+    history: &mut impl Ancestry,
+    reads: &[Placed],
+    (beside, current): (&[Placed], &[bool]),
+    head: &str,
+) -> Result<BlockerDecisions, ArchonError> {
+    assert!(beside.len() >= reads.len());
+    assert_eq!(beside.len(), current.len());
+    let mut decisions = blocker_states(history, beside, current, head)?;
+    if reads.len() != beside.len() {
+        let held = holding_passes(history, reads, head)?;
+        for blocker in open_blockers(history, reads, &held, head)? {
+            decisions.resolved.remove(&blocker.id);
+            if !decisions.open.iter().any(|b| b.id == blocker.id) {
+                decisions.open.push(blocker);
+            }
+        }
+    }
+    Ok(decisions)
 }
 
 fn blocker_states(
     history: &mut impl Ancestry,
     reads: &[Placed],
     current: &[bool],
-) -> Result<Blockers, ArchonError> {
+    head: &str,
+) -> Result<BlockerDecisions, ArchonError> {
     assert_eq!(reads.len(), current.len());
-    let mut state = Blockers::default();
+    let mut state = BlockerDecisions::default();
     let open = &mut state.open;
     // The head the kept wording was listed at; a listing at a later head rewords it.
     let mut worded_at: Vec<String> = Vec::new();
@@ -1153,13 +1258,19 @@ fn blocker_states(
                 }
                 continue;
             }
-            match blocker_resolution(history, reads, current, (fail, finding, id))? {
-                Some(Resolution::Stated) => continue,
-                Some(Resolution::Inferred(agent)) => {
-                    state.inferred.insert(id.to_owned(), agent.to_owned());
-                    continue;
+            if let Some((agent, inferred)) =
+                blocker_resolution(history, reads, (current, head), (fail, finding, id))?
+            {
+                if !inferred || !state.resolved.contains_key(id) {
+                    state.resolved.insert(
+                        id.to_owned(),
+                        BlockerResolution {
+                            agent: agent.to_owned(),
+                            inferred,
+                        },
+                    );
                 }
-                None => {}
+                continue;
             }
             open.push(OpenBlocker {
                 id: id.to_owned(),
@@ -1176,7 +1287,7 @@ fn blocker_states(
         "an open blocker names its ID and the reviewer that found it"
     );
     for blocker in open {
-        state.inferred.remove(&blocker.id);
+        state.resolved.remove(&blocker.id);
     }
     Ok(state)
 }
@@ -1186,13 +1297,13 @@ fn blocker_states(
 pub(super) fn note_blockers(
     history: &mut History,
     base: Base,
-    attempt: &[(String, Verdict)],
-    carried: &[(String, Verdict)],
+    attempt: &[Read],
+    (carried, objections): (&[Read], &[Read]),
 ) -> Result<Result<Vec<OpenBlocker>, String>, ArchonError> {
     let verdicts = Verdicts {
         named: &[],
         earlier: attempt,
-        left_out: &[],
+        left_out: objections,
         carried,
     };
     let (head, placed) = match place(history, base, verdicts)? {
@@ -1200,7 +1311,7 @@ pub(super) fn note_blockers(
         Err(why) => return Ok(Err(why)),
     };
     assert!(
-        placed.len() <= attempt.len() + carried.len(),
+        placed.len() <= attempt.len() + carried.len() + objections.len(),
         "each verdict is placed at most once"
     );
     open_for_record(history, placed, &head).map(Ok)
@@ -1213,35 +1324,30 @@ fn open_for_record(
     placed: Vec<Placed>,
     head: &str,
 ) -> Result<Vec<OpenBlocker>, ArchonError> {
-    assert!(placed.iter().all(|read| !read.named && !read.left_out));
+    assert!(placed.iter().all(|read| !read.named));
     let mut placed: Vec<Placed> = placed
         .into_iter()
         .map(|read| Placed {
-            named: !read.carried,
+            named: !read.carried && !read.left_out,
             ..read
         })
         .collect();
     // As `in_play` keeps them: a read nothing anchors counts for no record, and its fail stands.
     let (core, anchored) = named_and_carried(history, &placed)?;
-    assert_eq!(core.len(), placed.len(), "every read is named or carried");
-    let in_play: Vec<usize> = (0..placed.len()).filter(|i| anchored[*i]).collect();
-    for (read, held) in placed.iter_mut().zip(&anchored) {
+    let in_play: Vec<usize> = core
+        .iter()
+        .copied()
+        .zip(&anchored)
+        .filter_map(|(at, held)| held.then_some(at))
+        .collect();
+    for (at, held) in core.into_iter().zip(&anchored) {
+        let read = &mut placed[at];
         read.left_out = read.named && !read.pass && !held;
     }
     let reads: Vec<Placed> = in_play.iter().map(|i| placed[*i].clone()).collect();
-    let current = holding_passes(history, &reads, head)?;
-    let mut open = open_blockers(history, &reads, &current)?;
-    // The gate judges the fails outside play beside the reads in play, as `open_left_out` does.
     let beside = beside_play(&placed, &in_play);
-    if beside.len() > reads.len() {
-        let current = holding_passes(history, &beside, head)?;
-        for blocker in open_blockers(history, &beside, &current)? {
-            if !open.iter().any(|b| b.id == blocker.id) {
-                open.push(blocker);
-            }
-        }
-    }
-    Ok(open)
+    let current = holding_passes(history, &beside, head)?;
+    Ok(blocker_decisions(history, &reads, (&beside, &current), head)?.open)
 }
 
 fn blocker_id<'a>(
@@ -1265,17 +1371,12 @@ fn blocker_id<'a>(
     Ok(continued)
 }
 
-enum Resolution<'a> {
-    Stated,
-    Inferred(&'a str),
-}
-
 fn blocker_resolution<'a>(
     history: &mut impl Ancestry,
     reads: &'a [Placed],
-    current: &[bool],
+    (current, delivered): (&[bool], &str),
     (fail, finding, id): (&Placed, &FindingClaim, &str),
-) -> Result<Option<Resolution<'a>>, ArchonError> {
+) -> Result<Option<(&'a str, bool)>, ArchonError> {
     assert!(!fail.pass && !id.is_empty());
     assert_eq!(reads.len(), current.len());
     let mut inferred = None;
@@ -1286,17 +1387,18 @@ fn blocker_resolution<'a>(
         if read.claims.resolved.contains(id)
             && unconfirmed::gap(history, (reads, current), (read, *held), (fail, id))?.is_none()
         {
-            return Ok(Some(Resolution::Stated));
+            return Ok(Some((&read.agent, false)));
         }
         if inferred.is_none()
             && *held
+            && read.claims.open.is_some()
             && !fail.superseded
             && reads_past(history, read, fail)?
             && listing_not_read_past(history, reads, current, read, id)?.is_none()
             && let Some(path) = finding.path.as_deref()
-            && fixes_every_listing(history, reads, current, read, (id, path))?
+            && fixes_every_listing(history, reads, (current, delivered), read, (fail, id, path))?
         {
-            inferred = Some(Resolution::Inferred(&read.agent));
+            inferred = Some((read.agent.as_str(), true));
         }
     }
     Ok(inferred)
@@ -1305,23 +1407,36 @@ fn blocker_resolution<'a>(
 fn fixes_every_listing(
     history: &mut impl Ancestry,
     reads: &[Placed],
-    current: &[bool],
+    (current, delivered): (&[bool], &str),
     resolution: &Placed,
-    (id, original_path): (&str, &str),
+    (fail, id, original_path): (&Placed, &str, &str),
 ) -> Result<bool, ArchonError> {
     assert!(!id.is_empty() && !original_path.is_empty());
     assert!(resolution.pass && !resolution.superseded);
+    assert_eq!(reads.len(), current.len());
     for (read, held) in reads.iter().zip(current) {
-        if read.superseded || (read.pass && !held) {
+        // A legacy fail after this listing could have expressly kept the ID open.
+        if !read.pass
+            && !read.superseded
+            && read.claims.open.is_none()
+            && !history.holds(&read.head, &fail.head)?
+        {
+            return Ok(false);
+        }
+        if !read.holds_open(*held, id) {
             continue;
         }
-        for finding in &read.claims.listed {
-            if finding.id != id && finding.continued.as_deref() != Some(id) {
-                continue;
-            }
-            let path = finding.path.as_deref().unwrap_or(original_path);
+        let explicit_open = read.claims.explicitly_open(id);
+        let paths = read
+            .claims
+            .listed
+            .iter()
+            .filter(|f| !read.opens_only() && (f.id == id || f.continued.as_deref() == Some(id)))
+            .map(|f| f.path.as_deref().unwrap_or(original_path))
+            .chain(explicit_open.then_some(original_path));
+        for path in paths {
             if !covers(history, resolution, &read.head)?
-                || !history.retains_fix(&read.head, &resolution.head, id, path)?
+                || !history.retains_fix((&read.head, &resolution.head, delivered), id, path)?
             {
                 return Ok(false);
             }
@@ -1342,7 +1457,7 @@ fn listing_not_read_past<'a>(
     assert_eq!(reads.len(), current.len());
     assert!(!resolution.superseded && !id.is_empty());
     for (read, held) in reads.iter().zip(current) {
-        if read.superseded || (read.pass && !held) || !read.claims.lists(id) {
+        if !read.holds_open(*held, id) {
             continue;
         }
         if read.head == resolution.head || !history.holds(&read.head, &resolution.head)? {
@@ -1373,7 +1488,7 @@ fn answers(history: &mut impl Ancestry, pass: &Placed, fail: &Placed) -> Result<
     assert!(pass.pass && !fail.pass, "a pass answers a fail");
     assert!(!pass.superseded, "a counted pass is on the branch");
     if fail.superseded {
-        return Ok(pass.base.is_none());
+        return Ok(pass.reads_whole());
     }
     reads_past(history, pass, fail)
 }
@@ -1441,7 +1556,7 @@ fn too_few_whole(placed: &[Placed], current: &[bool], whole: usize, owed: u32) -
     let stale: Vec<String> = placed
         .iter()
         .zip(current)
-        .filter(|(read, held)| read.base.is_none() && (read.superseded || (read.pass && !**held)))
+        .filter(|(read, held)| read.reads_whole() && (read.superseded || (read.pass && !**held)))
         .map(|(read, _)| match read.superseded {
             true => superseded(read),
             false => format!(
@@ -1497,6 +1612,7 @@ mod tests {
             pass,
             head: head.into(),
             base: base.map(Into::into),
+            scope_known: true,
             superseded: false,
             claims: Arc::default(),
         }
@@ -1556,7 +1672,11 @@ mod tests {
             .collect();
         let resolved = resolved.iter().map(|id| (*id).into()).collect();
         Placed {
-            claims: Arc::new(FindingClaims { listed, resolved }),
+            claims: Arc::new(FindingClaims {
+                listed,
+                resolved,
+                open: Some(BTreeSet::new()),
+            }),
             ..read
         }
     }
@@ -1573,7 +1693,9 @@ mod tests {
         let reads: Vec<Placed> = in_play.iter().map(|i| placed[*i].clone()).collect();
         for reads in [reads, beside_play(placed, &in_play)] {
             let current = holding_passes(&mut Forked, &reads, head).unwrap();
-            open.extend(ids(open_blockers(&mut Forked, &reads, &current).unwrap()));
+            open.extend(ids(
+                open_blockers(&mut Forked, &reads, &current, head).unwrap()
+            ));
         }
         open
     }
@@ -1664,7 +1786,7 @@ mod tests {
             &[("unchecked", None)],
             &[],
         );
-        let open = open_blockers(&mut Forked, &[later, first], &[false, false]).unwrap();
+        let open = open_blockers(&mut Forked, &[later, first], &[false, false], "c2").unwrap();
         assert_eq!(open.len(), 1, "{open:?}");
         assert_eq!(
             (open[0].id.as_str(), open[0].agent.as_str()),
@@ -1740,7 +1862,9 @@ mod tests {
     }
 
     fn held(placed: &[Placed], head: &str, owed: u32) -> Result<Held, String> {
-        counted(&mut Line, placed, head, owed).unwrap()
+        counted(&mut Line, placed, head, owed)
+            .unwrap()
+            .map_err(|r| r.why)
     }
 
     fn count(placed: &[Placed], head: &str, owed: u32) -> Result<Vec<usize>, String> {
@@ -2300,11 +2424,13 @@ mod tests {
             pass: true,
             head: head.clone(),
             base: Some(upstream.clone()),
+            scope_known: true,
             findings: None,
             blocking: None,
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            open_findings: Some(Vec::new()),
         };
         let named = [("agt_r".to_owned(), verdict)];
 
@@ -2365,11 +2491,13 @@ mod tests {
             pass: true,
             head: head.clone(),
             base: Some(from.clone()),
+            scope_known: true,
             findings: None,
             blocking: None,
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            open_findings: Some(Vec::new()),
         };
         let named = [("agt_r".to_owned(), verdict)];
         let mut base = Base {
@@ -2391,11 +2519,13 @@ mod tests {
             pass,
             head: head.to_owned(),
             base: base.map(str::to_owned),
+            scope_known: true,
             findings: None,
             blocking: None,
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            open_findings: Some(Vec::new()),
         };
         (agent.to_owned(), verdict)
     }
@@ -2588,7 +2718,10 @@ mod tests {
         let pinned = place_at(&mut moved, base, named(), judged.clone());
         let (head, placed) = pinned.unwrap().unwrap();
         assert_eq!(head, fixed, "the second step keeps the first's head");
-        let refused = counted(&mut moved, &placed, &head, 3).unwrap().unwrap_err();
+        let refused = counted(&mut moved, &placed, &head, 3)
+            .unwrap()
+            .unwrap_err()
+            .why;
         assert!(
             refused.contains("passed the branch head"),
             "no name read the fix: {refused}"
@@ -2609,11 +2742,13 @@ mod tests {
             pass: true,
             head: head.clone(),
             base: Some(base.to_owned()),
+            scope_known: true,
             findings: None,
             blocking: None,
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            open_findings: Some(Vec::new()),
         };
         let base = Base {
             branch: "main",
@@ -2655,11 +2790,13 @@ mod tests {
             pass: true,
             head: head.to_owned(),
             base: Some(from.to_owned()),
+            scope_known: true,
             findings: None,
             blocking: None,
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            open_findings: Some(Vec::new()),
         };
         let named = [("agt_r".to_owned(), verdict)];
         let base = Base {

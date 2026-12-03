@@ -441,8 +441,9 @@ fn settle_merged_parents(store: &mut Store, shipped: &Shipped) -> Result<(), Arc
 }
 
 /// Whether `parent`'s commits the child carries are merged. A row pinned to
-/// the run it forked from counts only that run's merge, or its incorporated
-/// commit in the base: another run on the same branch proves nothing of it.
+/// the run it forked from counts only that run's merge, or, for a child that
+/// ships locally, its pinned head in the local base: that base is no proof of
+/// GitHub's, which the restack sweep reads. Another run proves nothing of it.
 fn parent_is_merged(
     store: &Store,
     shipped: &Shipped,
@@ -466,6 +467,9 @@ fn parent_is_merged(
     }
     if in_ledger {
         return Ok(true);
+    }
+    if parent.parent_run.is_some() && shipped.local_branch().is_none() {
+        return Ok(false);
     }
     let base = shipped
         .repo

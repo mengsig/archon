@@ -1374,3 +1374,30 @@ async fn a_queued_retry_into_a_branchless_pipeline_only_waits() {
     let waits = DependencyLink::Waits { item: parent.id };
     assert_eq!(links(&h, &child.id).await, vec![waits]);
 }
+
+/// A child's pull request is not merged over its pinned parent because the
+/// operator's local base holds the parent's head: GitHub's base may not.
+#[tokio::test]
+async fn a_local_base_holding_the_parent_does_not_settle_a_pull_request_child() {
+    let (h, _gh) = delivering().await;
+    let (_parent, child) = stacked_child(&h).await;
+    settle(&h, &child, change).await;
+    succeeded(&h, &child).await;
+    let base = git(&h.repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let mut row = h.ctx.store.lock().await.stack_parents(&child.id).unwrap()[0].clone();
+    assert!(row.parent_run.is_some() && row.is_open(), "{row:?}");
+    row.repository_base = Some(base.clone());
+    h.ctx.store.lock().await.save_stack_parent(&row).unwrap();
+    git(
+        &h.repo,
+        &["update-ref", &format!("refs/heads/{base}"), &row.parent_sha],
+    );
+
+    let why = h
+        .cli(crate::operator_merge::merge_item(&child, false))
+        .await
+        .expect_err("the parent's pull request is not seen merged");
+    assert!(why.to_string().contains("not merged yet"), "{why}");
+    let rows = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert!(rows[0].is_open(), "{rows:?}");
+}

@@ -124,6 +124,7 @@ async fn steer(h: &Harness, item: &QueueItemId, steer: Steer) -> Result<QueueIte
     };
     match h.cli(request).await? {
         Reply::Item(item) => Ok(item),
+        Reply::ItemSteered { item, .. } => Ok(*item),
         other => panic!("steer_item replied {other:?}"),
     }
 }
@@ -909,8 +910,9 @@ async fn update_item_on_a_running_item_is_steered_into_its_run() {
             ..ItemPatch::default()
         },
     };
-    let Reply::Item(updated) = h.cli(update).await.expect("no cancel-and-retry needed") else {
-        panic!("update_item replies with the item");
+    let reply = h.cli(update).await.expect("no cancel-and-retry needed");
+    let Reply::ItemSteered { item: updated, .. } = reply else {
+        panic!("update_item replies with the item and its adoption: {reply:?}");
     };
     assert!(updated.brief.ends_with(&format!("{NOTE}\n")));
     assert_eq!(*updated.model_plan, replaced);
@@ -930,7 +932,11 @@ async fn update_item_on_a_running_item_is_steered_into_its_run() {
     assert!(h.backend.cancelled().is_empty());
     let steers = detail(&h, &item.id).await.steers;
     assert_eq!(steers.len(), 1);
-    assert_eq!(steers[0].what, "amended the brief; replaced the model plan");
+    assert_eq!(
+        steers[0].what,
+        "amended the brief; replaced the model plan; \
+         `ship`: applies from the next attempt; the running attempt keeps its own"
+    );
 
     run_out(&h, &item.id).await;
     let ship = h.backend.requests().pop().expect("the ship request");

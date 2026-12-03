@@ -8,10 +8,13 @@ use archon_core::catalog::StageKind;
 use archon_core::cost::format_usd;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
-use archon_core::model::ModelChoice;
+use archon_core::model::{ModelChoice, ModelPlan};
+use archon_core::plan_origin::CatalogCheck;
 use archon_core::policy::ModelPolicy;
+use archon_core::protocol::{Adoption, PlanAdoption};
 use archon_core::run::{PipelineRun, RunState, StageRun};
 use archon_core::steer::{RunEdit, Steer, Then};
+use archon_pipeline::reviewer_plan::PolicyReach;
 use archon_pipeline::spec::StageSpec;
 use archon_pipeline::{PipelineSpec, reshape};
 
@@ -46,6 +49,12 @@ pub(super) struct Change {
     pub note: Option<String>,
     /// For the item's history, one entry per thing changed.
     pub what: Vec<String>,
+    /// When each plan key the steer changed takes effect.
+    pub adoption: Vec<PlanAdoption>,
+    /// The live retunes a `Now` adoption rests on, confirmed after delivery.
+    pub retuned: Vec<Retuned>,
+    /// The item's model plan as the steer found it, under the run table.
+    pub original: ModelPlan,
     /// The driver reads something the steer changed.
     pub rebuild: bool,
 }
@@ -61,6 +70,9 @@ impl Change {
             live: BTreeMap::new(),
             note: None,
             what: Vec::new(),
+            adoption: Vec::new(),
+            retuned: Vec::new(),
+            original: ModelPlan::default(),
             rebuild: false,
         }
     }
@@ -82,6 +94,96 @@ impl At<'_> {
             .iter()
             .filter(|stage| !stage.state.is_terminal())
     }
+}
+
+/// A live stage run of plan key `key` the steer moves to `choice` now.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Retuned {
+    pub key: String,
+    pub stage: StageRunId,
+    pub choice: ModelChoice,
+}
+
+/// The live retunes `change` owes: stage runs it gives a new choice and
+/// does not stop. Reviewers and workers are fixed in a running lead's contract.
+fn retunes(change: &Change, at: &At<'_>) -> Vec<Retuned> {
+    let retuned: Vec<Retuned> = at
+        .live()
+        .filter(|stage| !change.cancel.contains(&stage.id))
+        .filter_map(|stage| {
+            let choice = change.live.get(&stage.id)?.choice.clone()?;
+            Some(Retuned {
+                key: stage.stage_id.clone(),
+                stage: stage.id.clone(),
+                choice,
+            })
+        })
+        .collect();
+    assert!(
+        retuned.len() <= change.live.len(),
+        "one per tuned stage run"
+    );
+    retuned
+}
+
+/// The keys `before` and `after` hold apart: `Now` when a live stage run of
+/// the key is `retuned`, else from the stage's next attempt.
+pub(crate) fn adoptions(
+    before: &ModelPlan,
+    after: &ModelPlan,
+    retuned: &[Retuned],
+) -> Vec<PlanAdoption> {
+    let keys: BTreeSet<&String> = before.0.keys().chain(after.0.keys()).collect();
+    let changed = keys
+        .into_iter()
+        .filter(|key| before.choices_for(key) != after.choices_for(key));
+    let adoption: Vec<PlanAdoption> = changed
+        .map(|key| PlanAdoption {
+            key: key.clone(),
+            adoption: match retuned.iter().any(|r| &r.key == key) {
+                true => Adoption::Now,
+                false => Adoption::NextAttempt,
+            },
+        })
+        .collect();
+    assert!(
+        adoption.len() <= before.0.len() + after.0.len(),
+        "one entry per key"
+    );
+    adoption
+}
+
+/// Record when each key the whole steer changed from `original` takes
+/// effect, for its reply and the item's history.
+fn adopt(change: &mut Change, original: &ModelPlan, at: &At<'_>) {
+    assert!(change.adoption.is_empty(), "adoption is settled once");
+    change.retuned = retunes(change, at);
+    let after = change.blueprint.item.model_plan.plan();
+    change.adoption = adoptions(original, after, &change.retuned);
+    let texts: Vec<String> = change.adoption.iter().map(PlanAdoption::text).collect();
+    change.what.extend(texts);
+    change.original = original.clone();
+    debug_assert!(change.adoption.len() <= change.what.len());
+}
+
+/// Refuse a steer that leaves the item a reviewer its model policy, as it
+/// stands now, denies or puts over its maximum effort.
+fn check_reviewers(
+    ctx: &DaemonContext,
+    asked: &Asked<'_>,
+    change: &Change,
+) -> Result<(), ArchonError> {
+    let plan = &change.blueprint.item.model_plan;
+    let reach = match plan.catalog_check.as_deref() {
+        Some(CatalogCheck::Deferred { .. }) => PolicyReach::Pending,
+        _ => PolicyReach::Full,
+    };
+    let policy = asked.env.resolved_policy(ctx);
+    assert!(
+        !change.blueprint.spec.file.stages.is_empty(),
+        "a run has stages"
+    );
+    archon_pipeline::reviewer_plan::check_reviewer_policy(plan, (&policy, reach))
 }
 
 fn no_stage(spec: &PipelineSpec, stage: &str) -> ArchonError {
@@ -127,6 +229,7 @@ pub(super) async fn plan(
         delivering,
     };
     let mut change = Change::of(recover::blueprint(ctx, run).await?);
+    let original = change.blueprint.item.model_plan.plan().clone();
     let before = crate::sizing::Inputs::of(&change.blueprint.item);
     let carried = asked
         .catalog
@@ -134,22 +237,8 @@ pub(super) async fn plan(
     amend(&mut change, asked.steer, &at)?;
     replan(&mut change, asked, &at, &before);
     reshape_run(ctx, asked, &mut change, &at).await?;
-    crate::handlers::check_stage_timeouts(
-        ctx,
-        &change.blueprint.spec,
-        &asked.steer.stage_timeouts,
-    )?;
-    if !asked.steer.stage_timeouts.is_empty() {
-        change
-            .blueprint
-            .item
-            .stage_timeouts
-            .extend(asked.steer.stage_timeouts.clone());
-        change
-            .what
-            .push("updated stage timeouts for future spawns".to_owned());
-        change.rebuild = true;
-    }
+    retime(ctx, asked, &mut change)?;
+    check_reviewers(ctx, asked, &change)?;
     retune(ctx, asked, &mut change, &at)?;
     if let Some(catalog) = asked.catalog {
         let plan = change.blueprint.item.model_plan;
@@ -164,10 +253,35 @@ pub(super) async fn plan(
         &mut change,
         (&at, &before),
     );
+    check_reviewers(ctx, asked, &change)?;
+    adopt(&mut change, &original, &at);
     let dry = recover::driver_of(ctx, run, change.blueprint.clone()).await;
     dry.map_err(not_runnable)?;
     assert!(!change.what.is_empty(), "a checked steer changes something");
     Ok(change)
+}
+
+/// The steer's stage timeouts, checked against the run's stages, for the
+/// agents spawned from now.
+fn retime(ctx: &DaemonContext, asked: &Asked<'_>, change: &mut Change) -> Result<(), ArchonError> {
+    let timeouts = &asked.steer.stage_timeouts;
+    crate::handlers::check_stage_timeouts(ctx, &change.blueprint.spec, timeouts)?;
+    if timeouts.is_empty() {
+        return Ok(());
+    }
+    let item = &mut change.blueprint.item;
+    item.stage_timeouts.extend(timeouts.clone());
+    assert!(
+        timeouts
+            .keys()
+            .all(|stage| item.stage_timeouts.contains_key(stage)),
+        "every timeout asked is stored"
+    );
+    change
+        .what
+        .push("updated stage timeouts for future spawns".to_owned());
+    change.rebuild = true;
+    Ok(())
 }
 
 /// The steer may have changed what the sizer reads of the item from
@@ -252,7 +366,7 @@ fn replan(change: &mut Change, asked: &Asked<'_>, at: &At<'_>, before: &crate::s
 }
 
 /// The stages a steer removed before they started: the run passes them over.
-fn removed(blueprint: &Blueprint) -> BTreeSet<String> {
+pub(super) fn removed(blueprint: &Blueprint) -> BTreeSet<String> {
     let standing = blueprint
         .aborts
         .iter()
@@ -443,12 +557,17 @@ fn retune(
             change.live.entry(stage.id.clone()).or_default().choice = Some(choice);
         }
     }
+    retuned_to(change, at, &now);
+    Ok(())
+}
+
+/// Record that the target stage now runs on `now`, and when it takes effect.
+fn retuned_to(change: &mut Change, at: &At<'_>, now: &ModelChoice) {
     change.what.push(format!(
         "stage `{}` now runs on {} at effort {}",
         at.target, now.model, now.effort
     ));
     change.rebuild = true;
-    Ok(())
 }
 
 /// The item's new dollar cap; live agents with a cap of their own get the

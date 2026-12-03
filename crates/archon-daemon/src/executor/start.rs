@@ -15,6 +15,7 @@ use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::{Repo, ShipMode};
 use archon_core::run::{PipelineRun, RunState};
 use archon_pipeline::autonomy::OperatorGates;
+use archon_pipeline::reviewer_plan::{PolicyReach, ReviewerCheck};
 use archon_pipeline::{ApprovedProposal, PipelineSpec, RunDriver, RunVars};
 use archon_queue::store::stacks::{StackFix, StackParent};
 
@@ -277,8 +278,7 @@ async fn prepare(
             item.pipeline
         )));
     }
-    env.policy_in(&ctx.config, &catalog.aliases())
-        .check_plan(&spec.used_plan(&item.model_plan))?;
+    check_dispatch_plan(ctx, &env, catalog, (&spec, item))?;
     let team = spec.file.stages.iter().any(|s| s.kind == StageKind::Team);
     let workspace = workspace(ctx, &env, item, header.workspace, team).await?;
     let added = workspace.added.clone();
@@ -299,6 +299,26 @@ async fn prepare(
             Err(error)
         }
     }
+}
+
+/// Hold the plan `item` runs on `spec` to the model policy as it is now, which
+/// may have narrowed since the item was enqueued: its reviewer plan first.
+fn check_dispatch_plan(
+    ctx: &DaemonContext,
+    env: &RepoEnv,
+    catalog: &archon_core::model_tier::ModelCatalog,
+    (spec, item): (&PipelineSpec, &QueueItem),
+) -> Result<(), ArchonError> {
+    assert!(!spec.file.stages.is_empty(), "a run has stages");
+    let policy = env.policy_in(&ctx.config, &catalog.aliases());
+    let used = spec.used_plan(&item.model_plan);
+    assert!(
+        used.0.len() <= item.model_plan.0.len(),
+        "only keys are dropped"
+    );
+    let stored = |_: &str| ReviewerCheck::Stored;
+    spec.check_reviewer_plan(&used, (&policy, PolicyReach::Full), stored)?;
+    policy.check_plan(&used)
 }
 
 /// Note on `stored`, and in its feed, each model that moved since the plan a

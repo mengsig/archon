@@ -153,6 +153,7 @@ pub(crate) fn reasoned(mut asked: EnqueueRequest) -> EnqueueRequest {
 pub(crate) async fn item(reply: Result<Reply, ArchonError>) -> QueueItem {
     match reply.expect("accepted") {
         Reply::Item(item) => item,
+        Reply::ItemSteered { item, .. } => *item,
         other => panic!("replied {other:?}"),
     }
 }

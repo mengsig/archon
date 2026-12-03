@@ -9,7 +9,9 @@ use archon_core::catalog::Tier;
 use archon_core::config::Config;
 use archon_core::error::ArchonError;
 use archon_core::id::{QueueItemId, RepoId};
-use archon_core::model::{Effort, ModelChoice, ModelPlan, ModelPlanDraft, ModelReasons, ModelRef};
+use archon_core::model::{
+    Effort, ModelChoice, ModelPlan, ModelPlanDraft, ModelReasons, ModelRef, in_reviewer_slot,
+};
 use archon_core::model_tier::{ModelCatalog, TierChoice};
 use archon_core::plan_origin::{PlanSource, PlanWriter};
 use archon_core::policy::ModelPolicy;
@@ -724,7 +726,10 @@ pub(crate) fn resolve_tiers(
     let stages = draft.0.len();
     let mut plan = draft.resolve(
         |key| tiers.unnamed_effort(spec, key),
-        |key, tier, provider| tiers.resolve((tier, spec.tier_floor(key, tier)), provider),
+        |key, slot, tier, provider| {
+            let resolved = tiers.resolve((tier, spec.tier_floor(key, tier)), provider);
+            resolved.map_err(|error| in_reviewer_slot(key, slot, error))
+        },
     )?;
     if tiers.catalog.not_ready_reason().is_none() {
         for (key, choices) in &mut plan.0 {
@@ -737,7 +742,10 @@ pub(crate) fn resolve_tiers(
                     .is_some_and(|old| tiers.catalog.canonical_alias(&old.model) == &canonical);
                 choice.model = match untouched {
                     true => canonical,
-                    false => tiers.catalog.check(&choice.model)?,
+                    false => tiers
+                        .catalog
+                        .check(&choice.model)
+                        .map_err(|error| in_reviewer_slot(key, slot, error))?,
                 };
             }
         }

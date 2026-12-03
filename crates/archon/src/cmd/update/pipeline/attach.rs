@@ -58,11 +58,11 @@ impl Wanted {
         Ok(())
     }
 
-    /// Whether `last`, the followed job's record once its updater ended,
-    /// completed this command: done, on the release asked for.
+    /// Whether `last`, the followed job as its updater ended it, completed
+    /// this command: done without an error, on the release asked for.
     pub fn completed(&self, last: &State) -> Result<(), String> {
         assert!(!last.progress.id.is_empty(), "a followed job has an id");
-        if last.progress.phase != Phase::Done {
+        if last.progress.error.is_some() || last.progress.phase != Phase::Done {
             return Err(last.progress.describe());
         }
         let Some(wanted) = &self.release else {
@@ -242,9 +242,16 @@ mod tests {
         last.progress.error = Some("the download failed".into());
         let failed = wanted.completed(&last).unwrap_err();
         assert!(failed.contains("the download failed"), "{failed}");
-        last.progress.error = None;
         last.progress.phase = Phase::Done;
+        let failed = wanted.completed(&last).unwrap_err();
+        assert!(
+            failed.contains("the download failed"),
+            "a job recorded done with an error failed: {failed}"
+        );
+        assert_eq!(last.report()["status"], "failed");
+        last.progress.error = None;
         wanted.completed(&last).unwrap();
+        assert_eq!(last.report()["status"], "updated");
         wanted.release = Some("1.6.8".parse().unwrap());
         wanted.completed(&last).unwrap();
         wanted.release = Some("1.6.9".parse().unwrap());

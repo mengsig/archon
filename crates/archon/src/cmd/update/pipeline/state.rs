@@ -265,7 +265,7 @@ impl State {
     }
 
     fn release_status(&self) -> &'static str {
-        if self.progress.phase != Phase::Done {
+        if self.progress.error.is_some() || self.progress.phase != Phase::Done {
             return "failed";
         }
         let (Ok(previous), Some(Ok(target))) = (

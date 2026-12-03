@@ -18,6 +18,7 @@ use archon_core::queue::{
     QueueItem, QueueState, check_enqueue, check_item_budget, check_tags, check_title,
 };
 use archon_core::repo::{Repo, ShipMode};
+use archon_core::run::PipelineRun;
 use archon_pipeline::PipelineSpec;
 use archon_pipeline::reviewer_plan::{PolicyReach, ReviewerCheck};
 use archon_pipeline::spec::MIN_ROLES;
@@ -572,7 +573,7 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     let switched_to = executor::steer::switched_to(&store, &item)?;
     let message_caps = crate::agent_messages::caps(&store, Some(id))?;
     let stage_notes = executor::stage_note::read(&store, &stages)?;
-    let branch = run_branch(ctx, &store, &item)?;
+    let branch = run_branch(ctx, &store, &item, runs.last())?;
     let dependencies = executor::dependency_kind::links(&store, &item, (&branch, workspace))?;
     Ok(Reply::ItemDetail(Box::new(ItemDetail {
         dependencies,
@@ -604,13 +605,16 @@ type PlanDefaults = (
     Option<WorkspaceMode>,
 );
 
-/// The branch a run of `item` works on now: its stack owner's for a fix,
-/// else its own current one, as a start names it.
+/// The checked-out branch of a live run, or the branch a new start would use.
 fn run_branch(
     ctx: &DaemonContext,
     store: &archon_queue::Store,
     item: &QueueItem,
+    newest: Option<&PipelineRun>,
 ) -> Result<String, ArchonError> {
+    if let Some(live) = newest.filter(|run| !run.state.is_terminal() && !run.branch.is_empty()) {
+        return Ok(live.branch.clone());
+    }
     if let Some(fix) = store.stack_fix(&item.id)? {
         assert!(!fix.branch.is_empty(), "a fix names its owner's branch");
         return Ok(fix.branch);

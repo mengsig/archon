@@ -378,14 +378,14 @@ async fn cleanup_for(
 /// for a snapshot, ended), or its start was abandoned (`when` says which).
 /// The worktree's build caches go first, so a stray untracked file that
 /// keeps the worktree (a change is never discarded) keeps only its source.
-/// A snapshot is removed with `--force` instead. Its stacks are the caller's
-/// to tear down first, off the run table.
+/// A snapshot is removed with `--force` instead. The caller tears down its
+/// stacks first, off the run table. Returns whether cleanup succeeded.
 pub(super) async fn remove_worktree(
     ctx: &DaemonContext,
     cleanup: Cleanup,
     when: &str,
     mark: Option<crate::gc::Mark>,
-) -> Result<(), ArchonError> {
+) -> Result<bool, ArchonError> {
     let cache_dirs = ctx.config.worktrees.cache_dirs.clone();
     let manager = WorktreeManager::new(
         ctx.paths.worktrees.clone(),
@@ -414,7 +414,7 @@ pub(super) async fn remove_worktree(
         if let Err(error) = reclaimed {
             tracing::debug!(worktree = %target.display(), %error, "caches not cleaned first");
         }
-        return Ok(());
+        return Ok(true);
     };
     tracing::warn!(worktree = %target.display(), %error, "worktree not removed");
     let caches = match reclaimed {
@@ -435,7 +435,7 @@ pub(super) async fn remove_worktree(
         },
     )
     .await?;
-    Ok(())
+    Ok(false)
 }
 
 /// One `Blocker` when the operator must act, otherwise an `Outcome`, and the

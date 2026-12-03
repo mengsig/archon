@@ -76,7 +76,14 @@ pub(crate) fn delivered(
         assert!(!commit.is_empty(), "a shipped outcome names its commit");
         return Ok(Some(Delivered::Local(Box::new(run))));
     }
-    let stages = store.stage_runs(&run.id)?;
+    let stages = match store.stage_runs_strict(&run.id) {
+        Ok(stages) => stages,
+        Err(error @ ArchonError::Corrupt(_)) => {
+            tracing::warn!(run = %run.id, %error, "legacy delivery cannot be determined");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
     match legacy_record(&stages) {
         Some(Record::NoChange) => return Ok(Some(Delivered::Nothing)),

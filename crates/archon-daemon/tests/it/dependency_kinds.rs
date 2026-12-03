@@ -363,6 +363,27 @@ async fn stacked_child(h: &Harness) -> (QueueItem, QueueItem) {
     (parent, child)
 }
 
+#[tokio::test]
+async fn a_recovered_run_shows_its_stack_after_the_branch_prefix_changes() {
+    let (mut h, _gh) = delivering().await;
+    let (_parent, child) = stacked_child(&h).await;
+    let run = h.run(&child.id).await;
+    let expected = links(&h, &child.id).await;
+    assert!(matches!(
+        expected.as_slice(),
+        [DependencyLink::Stacks { .. }]
+    ));
+
+    let mut config = h.ctx.config.clone();
+    config.worktrees.branch_prefix = "new-prefix/".into();
+    h.restart_with(config);
+    archon_daemon::executor::recover(&h.ctx).await.unwrap();
+
+    running(&h, &child).await;
+    assert_eq!(h.run(&child.id).await.branch, run.branch);
+    assert_eq!(links(&h, &child.id).await, expected);
+}
+
 /// Archon saw pull request #1 merge.
 async fn merge_first_pull_request(h: &Harness) {
     let merged = "pr_settled:github.com/o/r#1";
@@ -1277,16 +1298,11 @@ async fn a_local_delivery_is_proved_by_the_commit_archond_recorded() {
     assert_eq!((item, branch), (&parent.id, &run.branch));
 }
 
-/// Another stage's "no change" result beside the record a local delivery
-/// shipped never hides that delivery: archond kept how it delivered. A run
-/// from before it kept that, with the same results, is refused, not guessed.
-#[tokio::test]
-async fn a_later_no_change_result_never_hides_a_local_delivery() {
-    let (h, _gh) = delivering().await;
-    ship_by(&h, ShipMode::Local).await;
-    let parent = enqueue_after(&h, "Parent", &[]).await;
+async fn local_delivery_with_no_change_result(h: &Harness) -> QueueItem {
+    ship_by(h, ShipMode::Local).await;
+    let parent = enqueue_after(h, "Parent", &[]).await;
     h.dispatch().await;
-    let run = newest_run(&h, &parent).await;
+    let run = newest_run(h, &parent).await;
     {
         let mut store = h.ctx.store.lock().await;
         let stages = store.stage_runs(&run.id).unwrap();
@@ -1302,15 +1318,25 @@ async fn a_later_no_change_result_never_hides_a_local_delivery() {
         verify.structured = Some(claim);
         store.upsert_stage_run(&verify).unwrap();
     }
-    settle(&h, &parent, change).await;
-    succeeded(&h, &parent).await;
-    let head = git(&h.repo, &["rev-parse", &run.branch]);
+    settle(h, &parent, change).await;
+    succeeded(h, &parent).await;
     {
         let mut store = h.ctx.store.lock().await;
         for key in ["ship", "run_ship", "run_vars"] {
             store.kv_delete(&format!("{key}:{}", run.id)).unwrap();
         }
     }
+    parent
+}
+
+/// Another stage's "no change" result beside the record a local delivery
+/// shipped never hides that delivery: archond kept how it delivered.
+#[tokio::test]
+async fn a_later_no_change_result_never_hides_a_local_delivery() {
+    let (h, _gh) = delivering().await;
+    let parent = local_delivery_with_no_change_result(&h).await;
+    let run = newest_run(&h, &parent).await;
+    let head = git(&h.repo, &["rev-parse", &run.branch]);
 
     let child = enqueue_after(&h, "Child", &[&parent]).await;
     h.dispatch().await;
@@ -1327,6 +1353,40 @@ async fn a_later_no_change_result_never_hides_a_local_delivery() {
     };
     let retry = format!("archon queue retry {} --fresh", parent.id);
     assert!(error.contains(&retry), "{error}");
+}
+
+#[tokio::test]
+async fn an_unreadable_legacy_delivery_record_never_turns_a_parent_into_a_wait() {
+    let (h, _gh) = delivering().await;
+    let parent = local_delivery_with_no_change_result(&h).await;
+    let run = newest_run(&h, &parent).await;
+    assert_ne!(git(&h.repo, &["rev-parse", &run.branch]), origin_main(&h));
+    {
+        let mut store = h.ctx.store.lock().await;
+        store
+            .kv_delete(&format!("run_delivered:{}", run.id))
+            .unwrap();
+        let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+        let changed = db
+            .execute(
+                "UPDATE stage_runs SET data = '{' WHERE run = ?1
+             AND json_extract(data, '$.structured.local_commit') IS NOT NULL",
+                [run.id.as_str()],
+            )
+            .unwrap();
+        assert_eq!(
+            changed, 1,
+            "only the stage with the local delivery is unreadable"
+        );
+    }
+
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    let shown = links(&h, &child.id).await;
+    h.dispatch().await;
+    let error = refused(&h, &child).await;
+    let retry = format!("archon queue retry {} --fresh", parent.id);
+    assert!(error.contains(&retry), "{error}");
+    assert_eq!(shown, vec![DependencyLink::Undecided { item: parent.id }]);
 }
 
 const FLIP: &str = "flip";

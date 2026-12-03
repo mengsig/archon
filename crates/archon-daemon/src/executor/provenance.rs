@@ -147,7 +147,7 @@ pub(crate) fn unproven_stack(item: &QueueItemId, branch: &str) -> ArchonError {
 pub(crate) fn unproven_delivery(parent: &QueueItemId, child: &QueueItemId) -> ArchonError {
     assert_ne!(parent, child, "a dependency is another item");
     ArchonError::Invalid(format!(
-        "The delivery mode of {parent}'s run was not retained. Retry the owner fresh \
+        "Archon cannot determine what {parent}'s run delivered. Retry the owner fresh \
          (`archon queue retry {parent} --fresh`), then retry {child}"
     ))
 }

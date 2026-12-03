@@ -1464,14 +1464,19 @@ async fn abandon_worktree(
         tree.worktree.starts_with(&ctx.paths.worktrees),
         "only Archon's own worktrees are abandoned"
     );
+    assert!(
+        created.is_none() || !tree.snapshot,
+        "snapshots have no branch"
+    );
     tracing::info!(worktree = %tree.worktree.display(), "removing the worktree of an abandoned start");
     let (repo, path) = (tree.repo_path.clone(), tree.worktree.clone());
-    finish::remove_worktree(ctx, tree, ABANDONED, None).await?;
-    let Some(branch) = created else {
+    let removed = finish::remove_worktree(ctx, tree, ABANDONED, None).await?;
+    // A fresh retry can move the worktree aside while keeping its branch.
+    let (true, Some(branch)) = (removed, created) else {
         return Ok(());
     };
     tokio::task::spawn_blocking(move || {
-        // A worktree that was kept, as its removal reported, still has the branch checked out.
+        // Another start may already have reused the path.
         if path.exists() {
             return Ok(());
         }

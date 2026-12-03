@@ -1855,6 +1855,92 @@ async fn an_item_cancelled_while_starting_leaves_no_worktree() {
     assert_worktree_removed(&h, &worktree_of(&h, &item));
 }
 
+#[test]
+fn a_fresh_retry_keeps_the_branch_of_an_abandoned_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let git = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git is installed");
+    let script = r#"#!/bin/sh
+for arg do
+    if [ "$arg" = merge-base ]; then
+        "$ARCHON_TEST_REAL_GIT" "$@" || exit "$?"
+        touch "$0.started" || exit 1
+        attempt=0
+        while [ "$attempt" -lt 800 ]; do
+            [ ! -e "$0.release" ] || exit 0
+            sleep 0.01
+            attempt=$((attempt + 1))
+        done
+        exit 1
+    fi
+done
+exec "$ARCHON_TEST_REAL_GIT" "$@"
+"#;
+    archon_core::testing::write_script(&dir.path().join("git"), script);
+    let path = std::env::join_paths(
+        std::iter::once(dir.path().to_owned()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let inner = common::exact_test_name(module_path!(), "fresh_retry_during_start");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([&inner, "--exact", "--ignored", "--nocapture"])
+        .env("PATH", path)
+        .env("ARCHON_TEST_REAL_GIT", git)
+        .env("ARCHON_TEST_GIT_SYNC", dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "the inner test failed: {status}");
+}
+
+#[tokio::test]
+#[ignore = "run by a_fresh_retry_keeps_the_branch_of_an_abandoned_start"]
+async fn fresh_retry_during_start() {
+    let sync = std::path::PathBuf::from(std::env::var_os("ARCHON_TEST_GIT_SYNC").unwrap());
+    let h = Harness::new().await;
+    let item = h.enqueue("cancelled and retried mid-start").await;
+    tokio::time::timeout(Duration::from_secs(8), retry_mid_start(&h, &item, &sync))
+        .await
+        .expect("the start and fresh retry finished");
+}
+
+async fn retry_mid_start(
+    h: &Harness,
+    item: &archon_core::queue::QueueItem,
+    sync: &std::path::Path,
+) {
+    let tree = worktree_of(h, item);
+    let (ctx, id) = (h.ctx.clone(), item.id.clone());
+    let start = tokio::spawn(async move { executor::start_item(&ctx, &id).await });
+    while !sync.join("git.started").exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let branch = git(&tree, &["branch", "--show-current"]);
+    assert!(!branch.is_empty(), "the start checked out its branch");
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    executor::cancel_item(&h.ctx, &item.id, "operator")
+        .await
+        .unwrap();
+    h.cli(crate::refresh::retry(item, true)).await.unwrap();
+    assert!(
+        !tree.exists(),
+        "the retry moved the original worktree aside"
+    );
+
+    std::fs::write(sync.join("git.release"), "").unwrap();
+    start.await.unwrap().unwrap();
+    assert_eq!(h.state(&item.id).await, QueueState::Queued);
+    assert_eq!(
+        git(
+            &h.repo,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
+        ),
+        head
+    );
+}
+
 /// A start that reused an earlier run's worktree leaves it in place, with
 /// the branch that run started on, when it gives up.
 #[tokio::test]

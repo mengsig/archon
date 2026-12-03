@@ -1,10 +1,10 @@
 //! Durable ancestry and merge progress for stacked item branches.
 
 use archon_core::error::ArchonError;
-use archon_core::id::{QueueItemId, RepoId};
-use archon_core::pull_request::OntoTarget;
+use archon_core::id::{PipelineRunId, QueueItemId, RepoId};
+use archon_core::pull_request::{OntoPullRequest, OntoTarget, PullRequestRef};
 use archon_core::queue::QueueItem;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::codec::{SqlContext, from_json, to_json, ts, write_tx};
@@ -35,6 +35,12 @@ pub struct StackParent {
     /// it merged, whatever came of it, so a squash or rebase is handled once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed: Option<String>,
+    /// The parent's run whose delivery the child forked from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<PipelineRunId>,
+    /// The pull request that run had delivered to when the child forked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestRef>,
 }
 
 impl StackParent {
@@ -94,24 +100,199 @@ impl Store {
         tx.commit().ctx("commit stack parent")
     }
 
-    pub fn replace_stack_parents(
+    /// Save `parent`, read for its child's `branch`, only while that branch is
+    /// still the child's newest fork and its row still pins the same parent run
+    /// and branch: `false`, writing nothing, once a fresh fork replaced them.
+    pub fn update_stack_parent(
+        &mut self,
+        branch: &str,
+        parent: &StackParent,
+    ) -> Result<bool, ArchonError> {
+        assert!(!branch.is_empty(), "a child branch has a name");
+        assert_ne!(branch, parent.parent_branch, "no branch stacks on itself");
+        let tx = write_tx(&mut self.conn)?;
+        let fork = match super::settings::kv_get(&tx, &stack_fork_key(&parent.item))? {
+            Some(raw) => Some(from_json::<StackFork>(&raw, "stack fork")?),
+            None => None,
+        };
+        // A branch forked before forks were recorded has none until a fresh fork.
+        let same_fork = fork.is_none_or(|fork| fork.branch == branch);
+        let stored = read_parent(&tx, &parent.item, &parent.parent_item)?;
+        let same_row = stored.is_some_and(|row| {
+            row.parent_run == parent.parent_run
+                && row.parent_branch == parent.parent_branch
+                && row.position == parent.position
+        });
+        if !(same_fork && same_row) {
+            return Ok(false);
+        }
+        validate_parent(&tx, parent)?;
+        write_parent(&tx, parent)?;
+        tx.commit().ctx("commit stack parent")?;
+        Ok(true)
+    }
+
+    /// The fork of `item`'s newest branch, once a run started on it.
+    pub fn stack_fork(&self, item: &QueueItemId) -> Result<Option<StackFork>, ArchonError> {
+        let Some(raw) = self.kv_get(&stack_fork_key(item))? else {
+            return Ok(None);
+        };
+        let fork: StackFork = from_json(&raw, "stack fork")?;
+        assert!(!fork.branch.is_empty(), "a fork names its branch");
+        Ok(Some(fork))
+    }
+
+    /// The fork recorded when a run first started on `item`'s `branch`, kept
+    /// after a fresh retry's new branch records its own; `None` before.
+    pub fn branch_stack_fork(
+        &self,
+        item: &QueueItemId,
+        branch: &str,
+    ) -> Result<Option<StackFork>, ArchonError> {
+        assert!(!branch.is_empty(), "a branch has a name");
+        let fork = match self.kv_get(&branch_fork_key(item, branch))? {
+            Some(raw) => Some(from_json::<StackFork>(&raw, "stack fork")?),
+            None => self.stack_fork(item)?.filter(|fork| fork.branch == branch),
+        };
+        if fork.as_ref().is_some_and(|fork| fork.branch != branch) {
+            return Err(ArchonError::Corrupt(format!(
+                "kv {}: another branch's fork",
+                branch_fork_key(item, branch)
+            )));
+        }
+        Ok(fork)
+    }
+
+    /// Record `fork` with the parents `item`'s branch stacks on, none included:
+    /// both replace an earlier branch's. A starting run records its own with
+    /// [`Store::insert_run_forked`].
+    pub fn record_stack_fork(
         &mut self,
         item: &QueueItemId,
+        fork: &StackFork,
         parents: &[StackParent],
     ) -> Result<(), ArchonError> {
         let tx = write_tx(&mut self.conn)?;
-        for (position, parent) in parents.iter().enumerate() {
-            assert_eq!(&parent.item, item);
-            assert_eq!(parent.position, position);
-            validate_parent(&tx, parent)?;
-        }
-        tx.execute("DELETE FROM stacks WHERE item=?1", [item.as_str()])
-            .ctx("replace stack")?;
-        for parent in parents {
-            write_parent(&tx, parent)?;
-        }
+        write_fork(&tx, item, fork, parents)?;
         tx.commit().ctx("commit stack ancestry")
     }
+}
+
+/// Replace `item`'s stack rows and fork with `parents` and `fork` in the open transaction `tx`.
+pub(super) fn write_fork(
+    tx: &rusqlite::Connection,
+    item: &QueueItemId,
+    fork: &StackFork,
+    parents: &[StackParent],
+) -> Result<(), ArchonError> {
+    assert!(!tx.is_autocommit(), "written with what it records");
+    assert!(!fork.branch.is_empty(), "a fork names its branch");
+    assert!(
+        parents.iter().all(|p| p.parent_branch != fork.branch),
+        "no branch stacks on itself"
+    );
+    for (position, parent) in parents.iter().enumerate() {
+        assert_eq!(&parent.item, item);
+        assert_eq!(parent.position, position);
+        validate_parent(tx, parent)?;
+    }
+    if let Some(review) = &fork.review {
+        validate_review(tx, item, review)?;
+    }
+    tx.execute("DELETE FROM stacks WHERE item=?1", [item.as_str()])
+        .ctx("replace stack")?;
+    for parent in parents {
+        write_parent(tx, parent)?;
+    }
+    keep_older_fork(tx, item, &fork.branch)?;
+    let json = to_json(fork, "stack fork")?;
+    super::settings::kv_set(tx, &branch_fork_key(item, &fork.branch), &json)?;
+    super::settings::kv_set(tx, &stack_fork_key(item), &json)
+}
+
+/// Keep, under its own branch's key, the fork a record from before branch
+/// keys holds for another branch than `branch`, which replaces it.
+fn keep_older_fork(
+    tx: &rusqlite::Connection,
+    item: &QueueItemId,
+    branch: &str,
+) -> Result<(), ArchonError> {
+    assert!(!tx.is_autocommit(), "written with the new fork");
+    let Some(raw) = super::settings::kv_get(tx, &stack_fork_key(item))? else {
+        return Ok(());
+    };
+    let older: StackFork = from_json(&raw, "stack fork")?;
+    assert!(!older.branch.is_empty(), "a fork names its branch");
+    let key = branch_fork_key(item, &older.branch);
+    if older.branch == branch || super::settings::kv_get(tx, &key)?.is_some() {
+        return Ok(());
+    }
+    super::settings::kv_set(tx, &key, &raw)
+}
+
+/// Where an item's branch started, recorded with its stack parents when a run
+/// first started on it: each fresh retry's new branch records its own, and a
+/// retry on the same branch keeps it, as that branch keeps its commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackFork {
+    /// The branch the fork made.
+    pub branch: String,
+    /// The passed review whose commits the branch carries beneath its own,
+    /// at any depth of its stack, as found when it forked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<CarriedReview>,
+}
+
+/// A pull request a review item passed whole, whose commits a branch carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedReview {
+    /// The review item that passed it.
+    pub item: QueueItemId,
+    pub pr: OntoPullRequest,
+    /// Where the change its reviewers read started.
+    pub fork: String,
+    /// The branch starts at the reviewed head itself, the review being one
+    /// of the item's own dependencies, rather than through a stack parent.
+    pub direct: bool,
+}
+
+fn stack_fork_key(item: &QueueItemId) -> String {
+    format!("stack_fork:{item}")
+}
+
+/// The key of `item`'s `branch`'s own fork; an item id holds no `@`.
+fn branch_fork_key(item: &QueueItemId, branch: &str) -> String {
+    format!("stack_fork:{item}@{branch}")
+}
+
+/// A review a fork of `item` carries: a review item's frozen pull request,
+/// one of the item's own dependencies when it starts on its head.
+fn validate_review(
+    conn: &rusqlite::Connection,
+    item: &QueueItemId,
+    review: &CarriedReview,
+) -> Result<(), ArchonError> {
+    assert_ne!(&review.item, item, "no item reviews itself");
+    let child = super::items::load(conn, item)?;
+    let reviewed = super::items::load(conn, &review.item)?;
+    let frozen = reviewed.onto.as_deref();
+    if frozen.is_none_or(|onto| !onto.review_only || onto.pr != review.pr.pr) {
+        return Err(ArchonError::Invalid(format!(
+            "{} is no review item of {}",
+            review.item,
+            review.pr.pr.url()
+        )));
+    }
+    if review.direct && !child.dependencies.contains(&review.item) {
+        return Err(ArchonError::Invalid(
+            "an item starts only on a review it depends on".into(),
+        ));
+    }
+    if !matches!(review.fork.len(), 40 | 64) || !review.fork.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(ArchonError::Invalid("invalid reviewed fork commit".into()));
+    }
+    Ok(())
 }
 
 /// An item that works on another item's branch: a restack fix, or a refresh.
@@ -455,6 +636,31 @@ fn validate_parent(conn: &rusqlite::Connection, parent: &StackParent) -> Result<
         ));
     }
     Ok(())
+}
+
+fn read_parent(
+    conn: &rusqlite::Connection,
+    item: &QueueItemId,
+    parent_item: &QueueItemId,
+) -> Result<Option<StackParent>, ArchonError> {
+    assert!(!conn.is_autocommit(), "read in the write it guards");
+    let raw = conn
+        .query_row(
+            "SELECT data FROM stacks WHERE item=?1 AND parent_item=?2",
+            [item.as_str(), parent_item.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ctx("read stack parent")?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let row: StackParent = from_json(&raw, "stack parent")?;
+    assert!(
+        &row.item == item && &row.parent_item == parent_item,
+        "the row asked for"
+    );
+    Ok(Some(row))
 }
 
 fn write_parent(conn: &rusqlite::Connection, parent: &StackParent) -> Result<(), ArchonError> {

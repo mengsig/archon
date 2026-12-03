@@ -1221,9 +1221,11 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   `## Review on record` (see "A declared review").
 - **Every agent of a worktree item queued after others** (`depends_on`)
   gets a `## Dependencies` section with each dependency's branch and PR.
-  An unmerged dependency in the same repository becomes the real
-  `{{base_branch}}`: Archon forks from the first parent's branch, merges
-  other parents, and targets the parent branch when opening the PR.
+  An unmerged dependency in the same repository that delivered a branch of
+  its own becomes the real `{{base_branch}}`: Archon forks from the first
+  parent's branch, merges other parents, and targets the parent branch when
+  opening the PR. One that shipped nothing, or shipped `onto` another pull
+  request, is only waited for: the branch forks from the base.
   Review and diff against this base. Dependencies in other repositories
   give context without contributing a Git branch.
 - **Initiative members** get the shared contract (2 KiB at most by default,

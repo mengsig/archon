@@ -105,6 +105,8 @@ fn stack(child: &QueueItem, parent: &QueueItem, merged: bool) -> StackParent {
         conflict: None,
         needs_attention: None,
         landed: None,
+        parent_run: None,
+        pull_request: None,
     }
 }
 

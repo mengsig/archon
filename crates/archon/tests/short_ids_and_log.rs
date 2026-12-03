@@ -159,6 +159,7 @@ impl Fake {
                 waiting_on: None,
                 waiting_reason: None,
                 item: self.items.iter().find(|i| &i.id == item).unwrap().clone(),
+                dependencies: Vec::new(),
                 runs: vec![],
                 stages: vec![],
                 spent_usd: 0.0,

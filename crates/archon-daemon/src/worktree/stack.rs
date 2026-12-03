@@ -408,19 +408,19 @@ pub(crate) fn push(
     push_with(shadow, url, (branch, commit), (None, false), token)
 }
 
-/// [`push`], unless `refused` gives a reason, the inner `Err`: it is asked once
-/// the push is prepared, as the last thing before `git push` starts.
-pub(crate) fn push_unless(
+/// [`push`], unless `check` refuses with an inner `Err`. Its guard is held
+/// through the start of `git push`.
+pub(crate) fn push_unless<G>(
     shadow: &Shadow,
     url: &str,
     (branch, commit): (&str, &str),
     token: Option<&Token>,
-    refused: impl FnOnce() -> Result<Option<String>, ArchonError>,
+    check: impl FnOnce() -> Result<Result<G, String>, ArchonError>,
 ) -> Result<Result<Ran, String>, ArchonError> {
     super::check_branch(branch)?;
     assert!(is_commit_id(commit), "the checked commit is pushed");
     let refspec = format!("{commit}:refs/heads/{branch}");
-    push_command(shadow, url, &refspec, (None, false), token)?.output_unless(refused)
+    push_command(shadow, url, &refspec, (None, false), token)?.output_unless(check)
 }
 
 /// Where the screenshots a delivery shows are pushed, one ref per upload.
@@ -1096,12 +1096,12 @@ mod tests {
         let shadow = Shadow::of(&home.join("data"), &source).unwrap();
         let landed = || remote_head(&shadow, url, "proof").unwrap().is_some();
 
-        let unprepared = push_unless(&shadow, "", ("proof", &commit), None, || {
+        let unprepared = push_unless::<()>(&shadow, "", ("proof", &commit), None, || {
             panic!("asked before the push was prepared")
         });
         assert!(matches!(unprepared, Err(ArchonError::Invalid(_))));
-        let refused = push_unless(&shadow, url, ("proof", &commit), None, || {
-            Ok(Some("the pass was lost".to_owned()))
+        let refused = push_unless::<()>(&shadow, url, ("proof", &commit), None, || {
+            Ok(Err("the pass was lost".to_owned()))
         });
         assert_eq!(refused.unwrap().err().as_deref(), Some("the pass was lost"));
         assert!(!landed(), "a refused push starts no git");
@@ -1109,7 +1109,7 @@ mod tests {
         let mut asked = false;
         let pushed = push_unless(&shadow, url, ("proof", &commit), None, || {
             asked = !landed();
-            Ok(None)
+            Ok(Ok(()))
         });
         let pushed = pushed.unwrap().expect("nothing refused it");
         assert!(pushed.status.success(), "{pushed:?}");

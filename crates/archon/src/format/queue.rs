@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 
 use archon_core::Timestamp;
+use archon_core::dependency::DependencyLink;
 use archon_core::protocol::{ItemDetail, ItemSummary, WaitingOn};
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::queue::{QueueItem, QueueState};
@@ -115,6 +116,22 @@ fn plain_line(text: &str) -> String {
     sanitize_line(&text.replace("**", ""))
 }
 
+/// What `item` was queued after: where it starts, said once, then how it
+/// relates to each dependency.
+fn dependency_lines(out: &mut String, item: &QueueItem, links: &[DependencyLink]) {
+    if item.dependencies.is_empty() {
+        return;
+    }
+    let deps: Vec<String> = item.dependencies.iter().map(ToString::to_string).collect();
+    let _ = writeln!(out, "depends on: {}", deps.join(", "));
+    if let Some(start) = DependencyLink::starts_from(links) {
+        let _ = writeln!(out, "  {}", sanitize_line(&start));
+    }
+    for link in links {
+        let _ = writeln!(out, "  {}", sanitize_line(&link.describe()));
+    }
+}
+
 /// The item, then each run with its pull request, stages and gates, then
 /// the brief. `full` prints every stage summary whole.
 pub fn item_detail(detail: &ItemDetail, names: &RepoNames, full: bool) -> String {
@@ -173,10 +190,7 @@ pub fn item_detail(detail: &ItemDetail, names: &RepoNames, full: bool) -> String
             "initiative: {initiative} (archon initiatives show {initiative})"
         );
     }
-    if !item.dependencies.is_empty() {
-        let deps: Vec<String> = item.dependencies.iter().map(ToString::to_string).collect();
-        let _ = writeln!(out, "depends on: {}", deps.join(", "));
-    }
+    dependency_lines(&mut out, item, &detail.dependencies);
     if let Some(onto) = &item.onto {
         let _ = writeln!(out, "{}", sanitize_line(&onto_line(onto)));
     }
@@ -896,6 +910,36 @@ mod tests {
         assert!(text.contains(shown), "{text}");
     }
 
+    /// Each dependency says whether the item stacks on it or only waits for it.
+    #[test]
+    fn each_dependency_shows_whether_it_is_stacked_on_or_waited_for() {
+        let mut detail = detail_with_stages();
+        let (stacked, waited) = (QueueItemId::new(), QueueItemId::new());
+        detail.item.dependencies = vec![stacked.clone(), waited.clone()];
+        detail.dependencies = vec![
+            DependencyLink::Stacks {
+                item: stacked.clone(),
+                branch: "archon/parent".into(),
+                pull_request: archon_core::pull_request::PullRequestRef::from_url(
+                    "https://github.com/o/r/pull/7",
+                ),
+                merged: false,
+                closed: false,
+            },
+            DependencyLink::Waits {
+                item: waited.clone(),
+            },
+        ];
+        let text = item_detail(&detail, &RepoNames::new(), false);
+        let stacks = format!("\n  stacks on PR #7 ({stacked}, `archon/parent`)\n");
+        assert!(text.contains(&stacks), "{text}");
+        let waits = format!("\n  waits for {waited}: builds on none of its code\n");
+        assert!(text.contains(&waits), "{text}");
+        let start = format!("\n  starts from PR #7 ({stacked}, `archon/parent`)\n");
+        assert!(text.contains(&start), "{text}");
+        assert_eq!(text.matches("the base").count(), 0, "{text}");
+    }
+
     fn detail_with_stages() -> ItemDetail {
         let item = queue_item(None, "add a greeting", "direct");
         let run = pipeline_run(
@@ -923,6 +967,7 @@ mod tests {
             stages: vec![review, ship],
             runs: vec![run],
             item,
+            dependencies: Vec::new(),
             spent_usd: 1.0,
             gates: vec![],
             delegations: Default::default(),
@@ -1290,6 +1335,7 @@ mod tests {
             waiting_on: None,
             waiting_reason: None,
             item,
+            dependencies: Vec::new(),
             runs: vec![run],
             stages: vec![stage],
             spent_usd: 0.0,

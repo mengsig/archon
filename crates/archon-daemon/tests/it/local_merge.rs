@@ -10,6 +10,7 @@ use archon_core::merge::{LocalReview, MergeAuthority, MergeRequest, MergeState};
 use archon_core::protocol::{EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
+use archon_core::run::PipelineRun;
 use common::delivery::{record, shipped_by};
 use common::{Harness, REPO_NAME, git};
 
@@ -492,25 +493,16 @@ async fn a_child_of_a_squash_merged_parent_is_told_to_refresh_not_to_merge_the_p
     );
 }
 
-#[tokio::test]
-async fn a_merge_of_another_branch_of_the_parent_does_not_settle_the_child() {
-    let h = Harness::new().await;
-    let (parent, child) = stacked_pair(&h).await;
-    let run = h.run(&parent.id).await;
+/// A merge, as the ledger records it, of `run` of `parent`.
+async fn merged_entry(h: &Harness, parent: &QueueItem, run: &PipelineRun) -> MergeRequest {
     let now = archon_core::now();
-    let earlier = MergeRequest {
+    let repo = h.ctx.store.lock().await.item(&parent.id).unwrap().repo;
+    assert_eq!(run.item, parent.id, "the parent's own run");
+    MergeRequest {
         id: archon_core::id::MergeRequestId::new(),
         item: parent.id.clone(),
         run: run.id.clone(),
-        repo: h
-            .ctx
-            .store
-            .lock()
-            .await
-            .item(&parent.id)
-            .unwrap()
-            .repo
-            .unwrap(),
+        repo: repo.expect("a repository item"),
         pr_url: format!("local:{}", run.branch),
         head: git(&h.repo, &["rev-parse", &run.branch]),
         authority: MergeAuthority::Cli,
@@ -528,7 +520,15 @@ async fn a_merge_of_another_branch_of_the_parent_does_not_settle_the_child() {
         },
         requested_at: now,
         updated_at: now,
-    };
+    }
+}
+
+#[tokio::test]
+async fn a_merge_of_another_branch_of_the_parent_does_not_settle_the_child() {
+    let h = Harness::new().await;
+    let (parent, child) = stacked_pair(&h).await;
+    let run = h.run(&parent.id).await;
+    let earlier = merged_entry(&h, &parent, &run).await;
     {
         let mut store = h.ctx.store.lock().await;
         store.insert_merge(&earlier).unwrap();
@@ -541,4 +541,42 @@ async fn a_merge_of_another_branch_of_the_parent_does_not_settle_the_child() {
         .await
         .expect_err("parent unmerged");
     assert!(why.to_string().contains("not merged yet"), "{why}");
+}
+
+/// A merge of the parent's earlier run on the same branch does not settle a
+/// child pinned to its later run: nothing proves that run's commits merged.
+#[tokio::test]
+async fn a_merge_of_an_earlier_run_of_the_parent_does_not_settle_a_pinned_child() {
+    let h = Harness::new().await;
+    let (parent, child) = stacked_pair(&h).await;
+    let first = h.run(&parent.id).await;
+    let retry = Request::RetryItem {
+        item: parent.id.clone(),
+        model_plan: None,
+        model_reasons: None,
+        fresh: false,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    };
+    h.cli(retry).await.expect("the parent is retried");
+    h.dispatch().await;
+    let runs = h.ctx.store.lock().await.runs_for_item(&parent.id).unwrap();
+    let rerun = runs.last().expect("the parent's runs").clone();
+    assert_ne!(rerun.id, first.id, "the parent runs again");
+    assert_eq!(rerun.branch, first.branch, "on the same branch");
+    let earlier = merged_entry(&h, &parent, &first).await;
+    {
+        let mut store = h.ctx.store.lock().await;
+        store.insert_merge(&earlier).unwrap();
+        let mut stacked = store.stack_parents(&child.id).unwrap().remove(0);
+        stacked.parent_run = Some(rerun.id.clone());
+        store.save_stack_parent(&stacked).unwrap();
+    }
+
+    let why = review(&h, &child, false)
+        .await
+        .expect_err("the pinned run's commits are not merged");
+    assert!(why.to_string().contains("not merged yet"), "{why}");
+    let rows = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert!(rows[0].is_open(), "{rows:?}");
 }

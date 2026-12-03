@@ -5897,6 +5897,102 @@
       ],
       "type": "object"
     },
+    "DependencyLink": {
+      "description": "One dependency of an item, as `queue show` and `get_item` show it.",
+      "oneOf": [
+        {
+          "description": "The item builds on its code: its branch stacked on `branch`, the\ndependency's, and on its pull request in `pr` mode.",
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "closed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "kind": {
+              "const": "stacks",
+              "type": "string"
+            },
+            "merged": {
+              "default": false,
+              "description": "Merged or closed unmerged since: a parent open no more.",
+              "type": "boolean"
+            },
+            "pull_request": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PullRequestRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "item",
+            "branch"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The item only waits for its result and builds on none of its code: it\ndelivered no branch of its own, is in another repository, had merged\nby the time the item started, or the item checks no branch out.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "kind": {
+              "const": "waits",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Decided when the item starts, from what the dependency delivered.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "kind": {
+              "const": "undecided",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Not known: the item's branch forked before Archon recorded what a\nbranch builds on. A fresh retry forks a new branch and decides it.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "kind": {
+              "const": "unrecorded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "item"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "DesignAssetId": {
       "type": "string"
     },
@@ -9511,6 +9607,13 @@
           },
           "description": "How the cost of each stage run that delegated splits.",
           "type": "object"
+        },
+        "dependencies": {
+          "description": "Each of `item.dependencies`, in order: stacked on or only waited for.",
+          "items": {
+            "$ref": "#/$defs/DependencyLink"
+          },
+          "type": "array"
         },
         "gates": {
           "default": [],

@@ -26,6 +26,7 @@ pub mod crash;
 pub mod daemon_env;
 pub mod deadline;
 pub mod delegation;
+pub mod dependency;
 pub mod design;
 pub mod effort_sizing;
 pub mod engine_login;

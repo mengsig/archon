@@ -256,7 +256,7 @@ enum Followed {
     /// This command's own updater exited, successfully or not.
     Own(bool),
     /// Another command's updater, running this command's job `job`, ended;
-    /// `last` is its record then.
+    /// `last` is that job as it ended.
     Attached {
         job: String,
         last: Option<Box<State>>,
@@ -292,30 +292,42 @@ impl Observer {
     /// Follow the running updater's job to its end, once it is the one
     /// this command asked for.
     async fn attach(&mut self, data: &Path, wanted: &Wanted) -> anyhow::Result<Followed> {
-        let Some(job) = attach::running_job(data).await? else {
+        let Some((mut published, job)) = attach::running_job(data).await? else {
             return Ok(Followed::Ended);
         };
-        wanted.check(&job)?;
-        eprintln!(
-            "archon: an updater is already running job {}; following its progress.",
-            job.progress.id
-        );
+        if let Some(job) = attach::decided(data, &published, job, wanted).await? {
+            wanted.check(&job)?;
+        }
+        let id = published.id().to_owned();
+        eprintln!("archon: an updater is already running job {id}; following its progress.");
         self.cursor = None;
-        while update_progress::active(data)? {
-            self.publish(data, true)?;
+        while attach::running(&published)? {
+            self.publish_of(data, &id)?;
             tokio::time::sleep(POLL).await;
         }
-        self.publish(data, false)?;
-        let last = State::load(data)?.map(Box::new);
+        let last = attach::outcome(data, &mut published)?;
+        if let Some(last) = &last {
+            self.show(&last.progress, false);
+        }
         Ok(Followed::Attached {
-            job: job.progress.id,
-            last,
+            job: id,
+            last: last.map(Box::new),
         })
     }
 
     fn publish(&mut self, data: &Path, heartbeat: bool) -> anyhow::Result<()> {
         if let Some(snapshot) = update_progress::read(data)? {
             self.show(&snapshot, heartbeat);
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::publish`], but only while the shared record is `job`'s.
+    fn publish_of(&mut self, data: &Path, job: &str) -> anyhow::Result<()> {
+        assert!(!job.is_empty(), "a followed job has an id");
+        let snapshot = update_progress::read(data)?.filter(|snapshot| snapshot.id == job);
+        if let Some(snapshot) = snapshot {
+            self.show(&snapshot, true);
         }
         Ok(())
     }
@@ -373,23 +385,60 @@ pub(super) async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
     let config = Config::load_default().context("loading the updater's configuration")?;
     let mut state = open_job(&data, &installation, &args, &config)?;
     // Released before the claim: a published job always has its updater.
-    let _published =
+    let mut published =
         update_progress::publish_job(&data, &state.progress.id).with_context(|| {
             let path = update_progress::job_path(&data);
             format!("publishing the job in {}", path.display())
         })?;
-    let code = match drive(&mut state, &data, &config).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            let running = handover::inventory(&state, &config).await;
-            state.progress.error = Some(format!("{error:#}. {running}"));
-            state.note(state.progress.describe());
-            state.save(&data).context("recording the update failure")?;
-            ExitCode::FAILURE
-        }
+    let outcome = drive(&mut state, &data, &config).await;
+    let code = if outcome.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     };
-    receipt::write(&data, &receipt, &state)?;
+    if let Err(error) = outcome {
+        let running = handover::inventory(&state, &config).await;
+        state.progress.error = Some(format!("{error:#}. {running}"));
+        state.note(state.progress.describe());
+    }
+    report_end(&state, &data, &receipt, &mut published)?;
     Ok(code)
+}
+
+/// Record the ended `job`, then report it to the command that started this
+/// updater and to those following it; each is tried whatever else failed.
+fn report_end(
+    job: &State,
+    data: &Path,
+    receipt: &Path,
+    published: &mut update_progress::Publication,
+) -> anyhow::Result<()> {
+    let failed = job.progress.error.is_some();
+    assert!(
+        failed || job.progress.phase == Phase::Done,
+        "only an ended job is reported"
+    );
+    let mut errors = Vec::new();
+    if failed {
+        errors.extend(job.save(data).context("recording the update failure").err());
+    }
+    errors.extend(receipt::write(data, receipt, job).err());
+    let outcome = serde_json::to_vec(job)?;
+    let finished = published.finish(&outcome);
+    errors.extend(
+        finished
+            .context("reporting the job's end to its followers")
+            .err(),
+    );
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let reasons: Vec<String> = errors.iter().map(|error| format!("{error:#}")).collect();
+    anyhow::bail!(
+        "{}. The update itself: {}",
+        reasons.join("; "),
+        job.progress.describe()
+    )
 }
 
 /// The job this worker drives, recorded as held by it. A job that keeps no
@@ -612,4 +661,45 @@ fn checked_program(path: &Path) -> anyhow::Result<PathBuf> {
         path.display()
     );
     Ok(path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_left_unrecorded_keeps_its_cause_and_still_reaches_both_reports() {
+        let data = tempfile::tempdir().unwrap();
+        let archon = data.path().join("bin/archon");
+        let args = UpdateArgs::everything();
+        let mut job = State::open(data.path(), archon, &args, true, "1.6.7").unwrap();
+        job.save(data.path()).unwrap();
+        let receipt = receipt::create(data.path()).unwrap();
+        let mut published = update_progress::publish_job(data.path(), &job.progress.id).unwrap();
+        let mut follower = update_progress::published_job(data.path())
+            .unwrap()
+            .unwrap();
+        job.progress.error = Some("the download failed".into());
+        let record = update_progress::path(data.path());
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir_all(record.join("occupied")).unwrap();
+
+        let failed = report_end(&job, data.path(), &receipt, &mut published).unwrap_err();
+        let failed = format!("{failed:#}");
+        assert!(
+            failed.contains("recording the update failure")
+                && failed.contains("the download failed"),
+            "{failed}"
+        );
+        let told = receipt::read(&receipt)
+            .unwrap()
+            .expect("the command was told");
+        assert_eq!(told.progress, job.progress);
+        drop(published);
+        let said = follower
+            .outcome()
+            .unwrap()
+            .expect("its followers were told");
+        assert!(said.contains("the download failed"), "{said}");
+    }
 }

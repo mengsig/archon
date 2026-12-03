@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use archon_core::update_progress::{self, Phase};
+use archon_core::update_progress::{self, Phase, Published};
 use tokio::time::Instant;
 
 use super::super::Version;
@@ -82,15 +82,15 @@ impl Wanted {
     }
 }
 
-/// The job the running updater holds, once it has published it; `None`
-/// when the updater ended before it did, or once that job ended.
-pub(super) async fn running_job(data: &Path) -> anyhow::Result<Option<State>> {
+/// The job the running updater published, and a handle on it that outlives
+/// its updater; `None` when the updater ended before it published one.
+pub(super) async fn running_job(data: &Path) -> anyhow::Result<Option<(Published, State)>> {
     assert!(data.is_absolute(), "the data directory is resolved");
     let deadline = Instant::now() + BIND_WAIT;
     let mut told = false;
     while update_progress::active(data)? {
-        if let Some(job) = published(data)? {
-            return Ok(Some(job));
+        if let Some(bound) = published(data)? {
+            return Ok(Some(bound));
         }
         if !told {
             eprintln!("archon: an updater is running; waiting for it to record its job.");
@@ -107,21 +107,79 @@ pub(super) async fn running_job(data: &Path) -> anyhow::Result<Option<State>> {
     Ok(None)
 }
 
-/// The record of the job the running updater published, while that job
-/// runs. Any other record, unfinished or not, may be an interrupted job's
-/// that the running updater has not reopened, or never will.
-fn published(data: &Path) -> anyhow::Result<Option<State>> {
-    let id = update_progress::published_job(data).with_context(|| {
+/// The job the running updater published, while it runs. Any other record
+/// may be an interrupted job's that the running updater never reopens.
+fn published(data: &Path) -> anyhow::Result<Option<(Published, State)>> {
+    let published = update_progress::published_job(data).with_context(|| {
         let path = update_progress::job_path(data);
         format!("reading the running job from {}", path.display())
     })?;
-    let Some(id) = id else {
+    let Some(published) = published else {
         return Ok(None);
     };
     let job = State::load(data)?.filter(|job| {
-        job.progress.id == id && job.progress.phase != Phase::Done && job.progress.error.is_none()
+        job.progress.id == published.id()
+            && job.progress.phase != Phase::Done
+            && job.progress.error.is_none()
     });
-    Ok(job)
+    Ok(job.map(|job| (published, job)))
+}
+
+/// `job` once it names the release it installs, as a pinned command needs to
+/// know; `None` when its updater ended first.
+pub(super) async fn decided(
+    data: &Path,
+    published: &Published,
+    mut job: State,
+    wanted: &Wanted,
+) -> anyhow::Result<Option<State>> {
+    assert_eq!(
+        job.progress.id,
+        published.id(),
+        "the job is the published one"
+    );
+    while wanted.release.is_some() && job.installs()?.is_none() {
+        if !running(published)? {
+            return Ok(None);
+        }
+        tokio::time::sleep(POLL).await;
+        let id = published.id();
+        // Its updater, which alone writes the record, still runs it.
+        job = State::load(data)?
+            .filter(|latest| latest.progress.id == id)
+            .with_context(|| format!("the record of the running job {id} was replaced"))?;
+    }
+    Ok(Some(job))
+}
+
+pub(super) fn running(published: &Published) -> anyhow::Result<bool> {
+    published
+        .running()
+        .with_context(|| format!("probing the updater of job {}", published.id()))
+}
+
+/// The followed job as its updater ended it; `None` when it ended without
+/// saying and the shared record names another job by now.
+pub(super) fn outcome(data: &Path, published: &mut Published) -> anyhow::Result<Option<State>> {
+    let id = published.id().to_owned();
+    let said = published
+        .outcome()
+        .with_context(|| format!("reading how job {id} ended"))?;
+    let Some(said) = said else {
+        return Ok(State::load(data)?.filter(|last| last.progress.id == id));
+    };
+    let last: State =
+        serde_json::from_str(&said).with_context(|| format!("reading how job {id} ended"))?;
+    anyhow::ensure!(
+        last.progress.id == id,
+        "the updater of job {id} reported job {} instead",
+        last.progress.id
+    );
+    anyhow::ensure!(
+        last.progress.phase == Phase::Done || last.progress.error.is_some(),
+        "the updater of job {id} reported it unfinished"
+    );
+    Ok(Some(last))
 }
 
 #[cfg(test)]
@@ -199,7 +257,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (mut record, _) = job(data.path(), None);
         record.save(data.path()).unwrap();
-        let bound = |data: &Path| published(data).unwrap().map(|job| job.progress.id);
+        let bound = |data: &Path| published(data).unwrap().map(|(_, job)| job.progress.id);
         assert_eq!(bound(data.path()), None, "an interrupted job nobody holds");
         let held = update_progress::publish_job(data.path(), &record.progress.id).unwrap();
         assert_eq!(bound(data.path()), Some(record.progress.id.clone()));
@@ -227,5 +285,87 @@ mod tests {
             "the record is not the job the running updater published"
         );
         drop(other);
+    }
+
+    /// Wait out a parallel test's fork, which holds a dropped lock until it execs.
+    fn until_ended(handle: &Published) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while running(handle).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock outlived its updater"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A job of its own, not the one recorded in `data`, which `job` resumes.
+    fn another(data: &Path) -> State {
+        let (mut other, _) = job(data, None);
+        other.progress = update_progress::Snapshot::new();
+        other
+    }
+
+    #[test]
+    fn a_follower_reads_its_jobs_end_after_a_later_job_replaced_the_record() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut first, _) = job(data.path(), None);
+        first.save(data.path()).unwrap();
+        let mut updater = update_progress::publish_job(data.path(), &first.progress.id).unwrap();
+        let (mut followed, _) = published(data.path()).unwrap().unwrap();
+        first.progress.error = Some("the download failed".into());
+        first.save(data.path()).unwrap();
+        updater
+            .finish(&serde_json::to_vec(&first).unwrap())
+            .unwrap();
+        drop(updater);
+
+        let later = another(data.path());
+        assert_ne!(later.progress.id, first.progress.id);
+        later.save(data.path()).unwrap();
+        let next = update_progress::publish_job(data.path(), &later.progress.id).unwrap();
+        until_ended(&followed);
+        let last = outcome(data.path(), &mut followed).unwrap().unwrap();
+        assert_eq!(
+            last.progress, first.progress,
+            "its own job, not the later one"
+        );
+
+        let (mut silent, _) = published(data.path()).unwrap().unwrap();
+        drop(next);
+        another(data.path()).save(data.path()).unwrap();
+        assert!(
+            outcome(data.path(), &mut silent).unwrap().is_none(),
+            "a killed updater's job, replaced since, has no end to read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pinned_follower_waits_for_an_unpinned_job_to_choose_its_release() {
+        let data = tempfile::tempdir().unwrap();
+        let (running_job, mut wanted) = job(data.path(), None);
+        wanted.release = Some("1.6.8".parse().unwrap());
+        running_job.save(data.path()).unwrap();
+        let updater = update_progress::publish_job(data.path(), &running_job.progress.id).unwrap();
+        let (published, bound) = published(data.path()).unwrap().unwrap();
+        assert!(bound.installs().unwrap().is_none(), "still choosing");
+
+        let path = data.path().to_owned();
+        let choose = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut chosen = State::load(&path).unwrap().unwrap();
+            chosen.release = Some("1.6.8".into());
+            chosen.target = Some("1.6.8".into());
+            chosen.save(&path).unwrap();
+        });
+        let waited = decided(data.path(), &published, bound, &wanted).await;
+        let waited = waited.unwrap().expect("chosen while it ran");
+        choose.await.unwrap();
+        wanted.check(&waited).unwrap();
+
+        running_job.save(data.path()).unwrap();
+        drop(updater);
+        let undecided = decided(data.path(), &published, running_job, &wanted).await;
+        assert!(undecided.unwrap().is_none(), "it ended before it chose");
     }
 }

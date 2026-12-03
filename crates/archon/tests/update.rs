@@ -224,11 +224,42 @@ fn end_with(update: Child, signal: &str) -> Output {
 }
 
 fn send(child: &Child, signal: &str) {
-    let sent = Command::new("kill")
-        .args([format!("-{signal}"), child.id().to_string()])
-        .status()
-        .unwrap();
+    let sent = signal_pid(child.id(), signal).unwrap();
     assert!(sent.success(), "kill -{signal} failed: {sent}");
+}
+
+fn signal_pid(pid: u32, signal: &str) -> std::io::Result<std::process::ExitStatus> {
+    Command::new("kill")
+        .args([format!("-{signal}"), pid.to_string()])
+        .status()
+}
+
+/// A command this test stopped, continued however the test ends.
+struct Stopped(Option<u32>);
+
+impl Stopped {
+    fn new(child: &Child) -> Self {
+        send(child, "STOP");
+        Self(Some(child.id()))
+    }
+
+    fn resume(mut self) {
+        let pid = self.0.take().expect("a stopped command");
+        let sent = signal_pid(pid, "CONT").unwrap();
+        assert!(sent.success(), "kill -CONT {pid} failed: {sent}");
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let Some(pid) = self.0.take() else {
+            return;
+        };
+        let sent = signal_pid(pid, "CONT");
+        if !sent.as_ref().is_ok_and(|status| status.success()) {
+            eprintln!("could not continue the stopped command {pid}: {sent:?}");
+        }
+    }
 }
 
 /// The output of `child`, which must exit within `limit`; killed otherwise.
@@ -1483,7 +1514,7 @@ fn a_command_resumed_after_another_job_replaced_the_record_reports_its_own() {
         "the update never reached Aether",
     );
     // The command stops; the updater it started finishes on its own.
-    send(&first, "STOP");
+    let stopped = Stopped::new(&first);
     std::fs::write(installed.path("data/release-aether"), "").unwrap();
     wait_until(
         || !update_progress::active(&data).unwrap(),
@@ -1499,7 +1530,7 @@ fn a_command_resumed_after_another_job_replaced_the_record_reports_its_own() {
         "the second command ran a job of its own"
     );
 
-    send(&first, "CONT");
+    stopped.resume();
     let out = exit_within(first, Duration::from_secs(20));
     assert!(out.status.success(), "{out:?}");
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -1511,6 +1542,48 @@ fn a_command_resumed_after_another_job_replaced_the_record_reports_its_own() {
         1,
         "the command told only its own job: {said}"
     );
+}
+
+#[test]
+fn a_follower_resumed_after_another_job_replaced_the_record_reports_the_one_it_followed() {
+    let installed = Installed::new();
+    publish_latest_and_older(&installed);
+    blocking_aether(&installed);
+    let update = |stderr: Stdio| {
+        installed
+            .command(&installed.archon(), &["update", "--yes", "--json"])
+            .env("AETHER_BACKGROUND_JOB", "proc_TEST")
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .unwrap()
+    };
+    let owner = update(Stdio::piped());
+    let data = installed.path("data");
+    wait_until(
+        || installed.path("data/aether-calls").is_file(),
+        "the update never reached Aether",
+    );
+    let log_path = installed.path("follower.log");
+    let follower = update(std::fs::File::create(&log_path).unwrap().into());
+    wait_until_attached(&log_path);
+    let followed = update_progress::read(&data).unwrap().unwrap();
+    let stopped = Stopped::new(&follower);
+    std::fs::write(installed.path("data/release-aether"), "").unwrap();
+    let owned = exit_within(owner, Duration::from_secs(20));
+    assert!(owned.status.success(), "{owned:?}");
+    let later = exit_within(update(Stdio::piped()), Duration::from_secs(20));
+    assert!(later.status.success(), "{later:?}");
+    let replaced = update_progress::read(&data).unwrap().unwrap();
+    assert_ne!(replaced.id, followed.id, "a later job replaced the record");
+
+    stopped.resume();
+    let out = exit_within(follower, Duration::from_secs(20));
+    let said = std::fs::read_to_string(&log_path).unwrap();
+    assert!(out.status.success(), "{out:?}: {said}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["update"]["id"], followed.id.as_str(), "{report}");
+    assert_eq!(report["update"]["phase"], "done", "{report}");
 }
 
 fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> JoinHandle<()> {

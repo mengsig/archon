@@ -94,6 +94,14 @@ impl Drop for Running {
 }
 
 impl Gates {
+    /// Checks that have not finished, including those waiting for the check slot.
+    pub(crate) fn running(&self) -> usize {
+        self.by_run
+            .values()
+            .filter(|gate| matches!(gate, Gate::Running(running) if !running.task.is_finished()))
+            .count()
+    }
+
     /// Start `check` for `run`, replacing any gate it had, and poke `wake`
     /// once its verdict can be taken.
     pub(super) fn start(&mut self, run: &PipelineRunId, check: Check, wake: Arc<Notify>) {

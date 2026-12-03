@@ -162,18 +162,24 @@ restoring the configured remote listener and mount. Archon checks the
 archive's SHA-256 before replacing the installed binary.
 
 An archond that supports update handover waits up to 30 seconds for its own
-spawns, merges and deliveries. Use `--wait` to set another deadline or
+spawns, team merges, deliveries and delivery fast checks already in flight.
+It holds new claims for that work until the drain is released or the
+replacement takes over. Use `--wait` to set another deadline or
 `--requeue` to proceed if it expires. The daemon restart controls work
-during that drain. An earlier archond on the same protocol cannot drain for
+during that drain. `restart --now --keep-aether` advances the update only
+if its plan keeps Aether running. An earlier archond on the same protocol cannot drain for
 the updater: it gets the same `--wait` as a grace period and stops once
 it reports no more active runs than running agents, or when the grace runs
 out. This is best effort: its status counts runs and agents but not which
 run each agent belongs to, so a spawn, merge or delivery can still be cut
 short while another run has more than one agent. An archond on another protocol stops
-on its signal. Running stage agents recover in Aether. The updater retries
-an orchestrator replacement that archond refuses while its Aether link is
-down for up to two minutes before it stops at that step. In shared mode the
-operator controls when the shared aetherd restarts. A configured handover
+on its signal. Running stage agents recover in Aether. When Aether stays up
+across the Archon swap, the updater refreshes `archon mcp` on the dedicated
+socket or the configured shared endpoint before replacing the orchestrator.
+The updater allows up to two minutes for temporary replacement refusals and
+unknown orchestrator status to clear. It confirms the generation is live
+in Aether before reporting it ready. In shared mode the operator controls
+when the shared aetherd restarts. A configured handover
 checks the installed versions it can manage and leaves an unstarted
 installation ready for its first launch.
 
@@ -183,9 +189,10 @@ once archond returns. The launch-time update shows progress before opening
 the TUI. Ctrl-C closes the foreground view and returns 130. The detached
 updater keeps running. A failed step reports the last observed state of the
 daemons and the orchestrator. Run `archon update --yes` to retry from the
-saved step in `update-state.json` under the data directory. Until archond
-is stopped, `archon update --yes --version <release>` replaces the pending
-update with another release. The updater's own output is appended to
+saved step in `update-state.json` under the data directory.
+`archon update --yes --version <release>` replaces the pending update
+before handover begins, including after the original archond confirms
+it released a cancelled or expired drain. The updater's own output is appended to
 `update.log` in the data directory.
 
 An archond that accepts the connection but does not finish its handshake
@@ -274,8 +281,9 @@ archon daemon restart --now
 Installation keeps dispatch open. Archond runs `archon update --no-restart`
 or `aether update` for an installer's binary, since archond restarts the
 daemons itself, or `cargo install --locked --git` for one in cargo's bin
-directory. It then holds dispatch while its own spawns, merges and deliveries
-finish, for 30 seconds by default and at most 15 minutes with `--wait`.
+directory. It then holds dispatch while its spawns, team merges, deliveries
+and delivery fast checks in flight finish, for 30 seconds by default and
+at most 15 minutes with `--wait`.
 A detached helper restarts archond and Archon's own aetherd. Use
 `--keep-aether` to restart archond alone. Aether recovers stage agents on
 startup, and the next archond reports the old and new versions in the feed.
@@ -294,14 +302,15 @@ directory, replaced at each start; a start that fails reports Aether's own
 error record and then that stderr.
 `--now` and `--cancel` need an archond that serves restart controls. An
 earlier build on the same protocol takes `--now` as a restart with a
-one-second drain and refuses `--cancel`.
+one-second drain and refuses `--cancel`. A new daemon translates the older
+protocol-27 CLI's default wait of 30 minutes to 30 seconds.
 Between installation and restart, a new
 CLI may be unable to talk to the old archond after a protocol change;
-wait for the detached restart to finish. In shared mode, or when keeping
-Aether running, existing agents retain their old `archon mcp` processes.
-After an Archon protocol change those tools may be incompatible with the
-new archond; restart the affected agents (`archon orchestrator restart`
-for the orchestrator). Dedicated mode restarts Aether and its tools too.
+wait for the detached restart to finish. When Aether stays up across an
+Archon upgrade, the replacement archond refreshes `archon mcp` through
+its Aether connection and schedules an orchestrator restart to load the
+tools. The feed reports any refresh failure. When Archon's dedicated
+Aether restarts, it loads the installed tools on startup.
 
 ### Back up before a release that migrates the store
 

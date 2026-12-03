@@ -79,9 +79,9 @@ mod tests {
 
     use archon_core::testing::write_script;
 
-    use super::super::state::Handover;
     use super::*;
     use crate::cli::UpdateArgs;
+    use archon_core::update_progress::Handover;
 
     fn archon_reporting(path: &Path, version: &str) {
         write_script(path, &format!("#!/bin/sh\necho 'archon {version}'\n"));

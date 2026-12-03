@@ -29,6 +29,16 @@
 
 ### Fixed
 
+- A drained restart waits for delivery fast checks already in flight. New
+  spawn, team merge and delivery claims wait until the drain is released or
+  the replacement daemon takes over. A protocol-27 client with the old
+  1,800-second default can request the restart and gets the 30-second drain.
+- The detached updater refuses `restart --now --keep-aether` if its plan
+  restarts Aether. A cancelled or expired drain that leaves archond running
+  can be replaced by another pinned update. The updater waits for live
+  orchestrator status and refreshes `archon mcp` on the configured Aether
+  endpoint when that daemon survives the Archon swap.
+
 - A dependency is built on only when it delivered a branch of its own. One
   whose run shipped nothing (a no-change or measurement item) or delivered
   into another pull request (`onto`) is now only waited for: its dependent

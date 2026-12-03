@@ -174,6 +174,10 @@ async fn the_local_updater_owns_the_handoff_and_can_advance_the_drain() {
 }
 
 fn updater_checkpoint(h: &Harness, drain_secs: u64) -> (Request, std::fs::File) {
+    planned_update(h, drain_secs, false)
+}
+
+fn planned_update(h: &Harness, drain_secs: u64, restart_aetherd: bool) -> (Request, std::fs::File) {
     let data = &h.ctx.paths.data_dir;
     std::fs::create_dir_all(data).unwrap();
     let mut progress = Snapshot::new();
@@ -183,10 +187,68 @@ fn updater_checkpoint(h: &Harness, drain_secs: u64) -> (Request, std::fs::File) 
         drain_secs,
         requeue: false,
     };
-    let record = serde_json::to_vec(&serde_json::json!({"progress": progress})).unwrap();
+    let plan = update_progress::Handover {
+        archond: true,
+        restart_archond: true,
+        aetherd: true,
+        restart_aetherd,
+    };
+    let record =
+        serde_json::to_vec(&serde_json::json!({"progress": progress, "handover": plan})).unwrap();
     std::fs::write(update_progress::path(data), record).unwrap();
     let lock = std::fs::File::create(update_progress::lock_path(data)).unwrap();
     (request, lock)
+}
+
+#[tokio::test]
+async fn keeping_aether_on_advance_requires_the_updaters_saved_plan() {
+    for (mode, restart_aetherd) in [
+        (AetherMode::Dedicated, false),
+        (AetherMode::Dedicated, true),
+        (AetherMode::Shared, true),
+    ] {
+        let mut config = Config::default();
+        config.aether.mode = mode;
+        let h = Harness::with_config(config).await;
+        let _spawning = begin_spawn(&h).await;
+        let (request, lock) = planned_update(&h, 30, restart_aetherd);
+        lock.lock().unwrap();
+        let worker = worker(&h);
+        let Ok(Reply::UpgradeStarted { text }) = h.cli(request).await else {
+            panic!("the updater's drain was refused");
+        };
+        assert_eq!(text.contains("plans to restart"), restart_aetherd, "{text}");
+        let control = RestartControl::Now { keep_aether: true };
+        let reply = h.cli(Request::SteerRestart { control }).await;
+        if restart_aetherd {
+            assert!(
+                matches!(reply, Err(ArchonError::Invalid(ref text)) if text.contains("includes Archon's aetherd")),
+                "{reply:?}"
+            );
+            eventually(
+                "the refused advance leaves the drain in progress",
+                || async {
+                    status(&h)
+                        .await
+                        .upgrade
+                        .is_some_and(|phase| phase.contains("draining"))
+                },
+            )
+            .await;
+            steer(&h, RestartControl::Now { keep_aether: false }).await;
+        } else {
+            assert!(
+                matches!(reply, Ok(Reply::UpgradeStarted { ref text }) if text.contains("aetherd and its stage agents keep running")),
+                "{reply:?}"
+            );
+        }
+        handed_off(&h).await;
+        assert!(
+            h.ops.snapshot().restarts.is_empty(),
+            "the updater takes over"
+        );
+        worker.abort();
+    }
 }
 
 #[tokio::test]

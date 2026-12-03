@@ -27,6 +27,34 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 const WAIT: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn protocol_27_accepts_the_old_restart_default_at_the_socket() {
+    use archon_core::ops::{MAX_DRAIN_SECS, UpgradeRequest};
+
+    let h = Harness::new().await;
+    let (listener, _lock) = server::bind(&h.ctx).expect("bind");
+    let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
+    let mut old = Client::at_version(&h.ctx.paths.socket, ClientKind::ArchonCli, 27, &[]).await;
+    let restart = |drain_secs| {
+        Request::Upgrade(UpgradeRequest {
+            archon: None,
+            aether: None,
+            drain_secs,
+            requeue: false,
+            keep_aether: true,
+        })
+    };
+    let mut feed = Vec::new();
+    let invalid = old.call(restart(MAX_DRAIN_SECS + 1), &mut feed).await;
+    assert!(matches!(invalid, Err(ref error) if error.code == ErrorCode::InvalidArgument));
+    let old_default = old.call(restart(1_800), &mut feed).await;
+    assert!(
+        matches!(old_default, Ok(Reply::UpgradeStarted { .. })),
+        "{old_default:?}"
+    );
+    serving.abort();
+}
+
 struct Client {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,

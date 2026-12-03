@@ -9,7 +9,9 @@ use archon_core::catalog::Tier;
 use archon_core::config::Config;
 use archon_core::error::ArchonError;
 use archon_core::id::{QueueItemId, RepoId};
-use archon_core::model::{Effort, ModelChoice, ModelPlan, ModelPlanDraft, ModelReasons, ModelRef};
+use archon_core::model::{
+    Effort, ModelChoice, ModelPlan, ModelPlanDraft, ModelReasons, ModelRef, in_reviewer_slot,
+};
 use archon_core::model_tier::{ModelCatalog, TierChoice};
 use archon_core::plan_origin::{PlanSource, PlanWriter};
 use archon_core::policy::ModelPolicy;
@@ -131,7 +133,7 @@ fn review_of(
     if let Some(asked) = patch.review.filter(|asked| *asked != review) {
         return Err(ArchonError::Invalid(format!(
             "pipeline {:?} runs review={review} in its own stages, not review={asked}; name \
-             one that takes a review level (`adaptive`, `direct`, `swarm`) instead, or leave \
+             one that takes a review level (`adaptive`, `direct`) instead, or leave \
              `--review` / `review` out: this pipeline's review is fixed and cannot be set per item",
             base.name(),
         )));
@@ -454,7 +456,8 @@ pub(crate) fn quota_hold(
     route: ProviderRoute<'_>,
 ) -> Option<QuotaHold> {
     assert!(route.quota.is_some(), "a quota hold needs a quota reading");
-    let tiered = plan.0.iter().flat_map(|(key, choices)| {
+    let used = plan.0.iter().filter(|(key, _)| !spec.ignores_plan_key(key));
+    let tiered = used.flat_map(|(key, choices)| {
         choices
             .iter()
             .filter_map(move |c| c.tier.as_ref().map(|tier| (key, tier)))
@@ -723,7 +726,10 @@ pub(crate) fn resolve_tiers(
     let stages = draft.0.len();
     let mut plan = draft.resolve(
         |key| tiers.unnamed_effort(spec, key),
-        |key, tier, provider| tiers.resolve((tier, spec.tier_floor(key, tier)), provider),
+        |key, slot, tier, provider| {
+            let resolved = tiers.resolve((tier, spec.tier_floor(key, tier)), provider);
+            resolved.map_err(|error| in_reviewer_slot(key, slot, error))
+        },
     )?;
     if tiers.catalog.not_ready_reason().is_none() {
         for (key, choices) in &mut plan.0 {
@@ -736,7 +742,10 @@ pub(crate) fn resolve_tiers(
                     .is_some_and(|old| tiers.catalog.canonical_alias(&old.model) == &canonical);
                 choice.model = match untouched {
                     true => canonical,
-                    false => tiers.catalog.check(&choice.model)?,
+                    false => tiers
+                        .catalog
+                        .check(&choice.model)
+                        .map_err(|error| in_reviewer_slot(key, slot, error))?,
                 };
             }
         }
@@ -752,7 +761,7 @@ pub(crate) fn check_plan_reasons(
     plan: &ModelPlan,
     reasons: Option<&ModelReasons>,
 ) -> Result<(), ArchonError> {
-    for (key, choices) in &plan.0 {
+    for (key, choices) in spec.used_plan(plan).0.iter() {
         let top = choices.iter().map(|c| c.effort).max();
         if let (Some(top), Some(default)) = (top, spec.default_effort(key)) {
             check_effort_reason(key, top, default, reasons)?;
@@ -790,6 +799,13 @@ mod tests {
 
     fn builtin(name: &str) -> PipelineSpec {
         Catalog::builtin().get(name).expect("built-in").clone()
+    }
+
+    fn swarm_example() -> PipelineSpec {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/examples/pipelines/swarm");
+        archon_pipeline::catalog::load_dir(&dir, archon_core::catalog::PipelineSource::User)
+            .expect("the swarm example loads")
     }
 
     fn policy() -> AutonomyPolicy {
@@ -831,7 +847,7 @@ mod tests {
         let err = knobs(&strict, &conflict, &policy())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("(`adaptive`, `direct`, `swarm`)"), "{err}");
+        assert!(err.contains("(`adaptive`, `direct`)"), "{err}");
     }
 
     #[test]
@@ -1111,7 +1127,7 @@ mod tests {
         );
     }
 
-    /// A swarm's planner and integrator default strong and its workers fast,
+    /// The swarm example's planner and integrator default strong and its workers fast,
     /// each falling back to the best permitted model below its tier.
     #[test]
     fn a_stage_tier_picks_that_stage_s_default_within_policy() {
@@ -1119,7 +1135,7 @@ mod tests {
         config.orchestrator.model = "claude-code/own".parse().unwrap();
         let catalog = tiered_catalog();
         let open = ModelPolicy::default();
-        let spec = builtin("swarm");
+        let spec = swarm_example();
         let tiers = TierScope::new(&config, &open, &catalog);
         let pinned = ModelChoice::pinned("codex/two-strong".parse().unwrap(), Effort::High);
         let mut plan = ModelPlan::default();

@@ -366,16 +366,34 @@ impl PlannedPlan {
         &self,
         policy: &crate::policy::ModelPolicy,
     ) -> Result<(), ArchonError> {
+        self.check_used_policy(policy, |_| false)
+    }
+
+    /// [`Self::check_request_policy`] of every key but those `ignored`: keys
+    /// the item's pipeline never uses, kept as stored.
+    pub fn check_used_policy(
+        &self,
+        policy: &crate::policy::ModelPolicy,
+        ignored: impl Fn(&str) -> bool,
+    ) -> Result<(), ArchonError> {
+        let used = ModelPlan(
+            self.model_plan
+                .0
+                .iter()
+                .filter(|(key, _)| !ignored(key))
+                .map(|(key, choices)| (key.clone(), choices.clone()))
+                .collect(),
+        );
         if matches!(
             self.catalog_check.as_deref(),
             Some(CatalogCheck::Deferred { .. })
         ) {
-            for choice in self.model_plan.0.values().flatten() {
+            for choice in used.0.values().flatten() {
                 policy.check_pending_model(choice)?;
             }
             Ok(())
         } else {
-            policy.check_plan(&self.model_plan)
+            policy.check_plan(&used)
         }
     }
 
@@ -668,27 +686,16 @@ impl PlannedPlan {
                 if !in_scope(key, slot) {
                     continue;
                 }
-                let model = match catalog.check(&choice.model) {
-                    Ok(model) => model,
-                    Err(error) if origin.may_replace(when) => {
-                        match replacement(key, slot, choice, origin)? {
-                            Some((model, tier)) => {
-                                let model = catalog.check(&model)?;
-                                choice.tier = tier;
-                                origin.model = FieldOrigin::chosen(
-                                    PlanSource::Migrated,
-                                    Authority::Daemon,
-                                    at,
-                                    Some(format!("was {}", choice.model)),
-                                );
-                                model
-                            }
-                            None => return Err(error),
-                        }
-                    }
-                    Err(error) => return Err(error),
-                };
-                choice.model = model;
+                let place = (key.as_str(), slot);
+                let model = repaired_model(
+                    catalog,
+                    (at, when),
+                    place,
+                    (&mut *choice, &mut *origin),
+                    &mut replacement,
+                );
+                choice.model =
+                    model.map_err(|error| crate::model::in_reviewer_slot(key, slot, error))?;
             }
         }
         let mut repaired = if writer.plan == self.model_plan {
@@ -736,6 +743,45 @@ impl PlannedPlan {
         *self = writer.seal();
         Ok(())
     }
+}
+
+/// The model slot `slot` of `key` runs on in `catalog`: its own when listed, else
+/// the `replacement` the daemon may take at `when`, its origin noted as moved at `at`.
+fn repaired_model(
+    catalog: &crate::model_tier::ModelCatalog,
+    (at, when): (Timestamp, TierMove),
+    (key, slot): (&str, usize),
+    (choice, origin): (&mut ModelChoice, &mut EntryOrigin),
+    replacement: &mut impl FnMut(
+        &str,
+        usize,
+        &ModelChoice,
+        &EntryOrigin,
+    ) -> Result<Option<CatalogReplacement>, ArchonError>,
+) -> Result<ModelRef, ArchonError> {
+    assert!(
+        catalog.not_ready_reason().is_none(),
+        "only a ready catalog repairs a plan"
+    );
+    let unlisted = match catalog.check(&choice.model) {
+        Ok(model) => return Ok(model),
+        Err(error) => error,
+    };
+    if !origin.may_replace(when) {
+        return Err(unlisted);
+    }
+    let Some((model, tier)) = replacement(key, slot, choice, origin)? else {
+        return Err(unlisted);
+    };
+    let model = catalog.check(&model)?;
+    assert!(
+        !catalog.is_retired(&model),
+        "the catalog check refuses a retired model"
+    );
+    choice.tier = tier;
+    let was = format!("was {}", choice.model);
+    origin.model = FieldOrigin::chosen(PlanSource::Migrated, Authority::Daemon, at, Some(was));
+    Ok(model)
 }
 
 /// The catalog check's warning that `model` is superseded by `successor`.
@@ -985,12 +1031,14 @@ impl PlanWriter {
         for (key, choices) in self.plan.0.iter_mut() {
             let slots = self.entries.get_mut(key).expect("an origin per entry");
             assert_eq!(slots.len(), choices.len(), "origins fit the plan");
-            for (choice, origin) in choices.iter_mut().zip(slots.iter_mut()) {
+            for (slot, (choice, origin)) in choices.iter_mut().zip(slots.iter_mut()).enumerate() {
                 let Some(asked) = &choice.tier else { continue };
                 if !origin.may_move(when) {
                     continue;
                 }
-                let Some((model, tier)) = resolve(key, asked)? else {
+                let resolved = resolve(key, asked)
+                    .map_err(|error| crate::model::in_reviewer_slot(key, slot, error));
+                let Some((model, tier)) = resolved? else {
                     continue;
                 };
                 debug_assert_eq!(tier.requested, asked.requested, "the tier asked for");

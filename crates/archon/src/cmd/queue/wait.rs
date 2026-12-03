@@ -1,6 +1,7 @@
 //! Subscribe before reading state, so a completion cannot fall between them.
 //! A poll archond did not answer is retried: a busy daemon is not a failed item.
 
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -8,12 +9,12 @@ use archon_client::{ArchonClient, FeedSubscription};
 use archon_core::ArchonError;
 use archon_core::age::Age;
 use archon_core::id::QueueItemId;
-use archon_core::protocol::{Reply, Request, WaitingReasonCode};
-use archon_core::queue::QueueItem;
+use archon_core::protocol::{ClientKind, Reply, Request};
+use archon_core::queue::{QueueItem, QueueState};
 use tokio::time::{Instant, timeout_at};
 
 use crate::cmd::emit;
-use crate::connect::{connect_existing, not_running_text, unexpected};
+use crate::connect::{not_running_text, principal, unexpected};
 use crate::views;
 
 pub async fn run(items: Vec<String>, timeout: &str, json: bool) -> anyhow::Result<ExitCode> {
@@ -28,7 +29,12 @@ pub async fn run(items: Vec<String>, timeout: &str, json: bool) -> anyhow::Resul
     let mut blocked_dependencies = Vec::new();
     let timed_out = match timeout_at(
         deadline,
-        observe(&items, &mut rows, &mut blocked_dependencies),
+        observe(
+            &archon_client::default_socket(),
+            &items,
+            &mut rows,
+            &mut blocked_dependencies,
+        ),
     )
     .await
     {
@@ -66,89 +72,122 @@ pub async fn run(items: Vec<String>, timeout: &str, json: bool) -> anyhow::Resul
     Ok(ExitCode::from(code))
 }
 
-/// Polls in a row archond may leave unanswered before `queue wait` gives up;
-/// a failed connection, handshake or subscription counts as a poll.
+/// Consecutive unanswered attempts allowed for one read or initial setup.
 const MAX_FAILED_POLLS: u32 = 8;
-/// The pause after the first failed poll; it doubles up to [`RETRY_MAX`].
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(16);
 
 async fn observe(
+    socket: &Path,
     items: &[String],
     rows: &mut Vec<QueueItem>,
     blocked_dependencies: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-    let mut ids = Vec::with_capacity(items.len());
-    let mut patience = Patience::default();
-    let mut session = None;
-    let mut lost: Option<String> = None;
+    assert!(!items.is_empty(), "wait requires at least one item");
+    assert!(
+        rows.is_empty() && blocked_dependencies.is_empty(),
+        "a new observation starts without cached output"
+    );
+    let mut watched_items = Vec::with_capacity(items.len());
+    let mut resolution = Patience::default();
+    let mut connection = Patience::default();
+    let mut established = false;
     loop {
-        let progress = (&mut ids, &mut patience);
-        let watched = watch(&mut session, items, progress, rows, blocked_dependencies).await;
-        if session.as_ref().is_some_and(Session::is_lost) {
-            session = None;
+        let mut session = open_session(socket, established, &mut connection).await?;
+        if !established {
+            connection.answered();
+            established = true;
         }
-        let error = match watched {
-            Ok(Ended::Done) => return Ok(()),
-            Ok(Ended::Gone) => return Err(gone(lost.as_deref())),
+        let watched = watch(
+            &mut session,
+            items,
+            &mut watched_items,
+            rows,
+            blocked_dependencies,
+            &mut resolution,
+            &mut connection,
+        )
+        .await;
+        match watched {
+            Ok(()) => return Ok(()),
+            Err(WatchError::Lost(error)) => {
+                drop(session);
+                connection.pause(error, Retry::Reconnect).await?;
+            }
+            Err(WatchError::Read(error)) => return Err(error),
+        }
+    }
+}
+
+async fn open_session(
+    socket: &Path,
+    established: bool,
+    connection: &mut Patience,
+) -> anyhow::Result<Session> {
+    let retry = if established {
+        Retry::Reconnect
+    } else {
+        Retry::Poll
+    };
+    loop {
+        let error = match Session::open(socket, established).await {
+            Ok(Some(session)) => return Ok(session),
+            Ok(None) => {
+                assert!(
+                    !established,
+                    "only startup fails immediately when no daemon listens"
+                );
+                return Err(ArchonError::Unavailable(not_running_text()).into());
+            }
             Err(error) => error,
         };
-        let reason = format!("{error:#}");
-        let delay = patience.failed(error)?;
-        assert!(!delay.is_zero(), "a retry always pauses");
-        lost = Some(reason);
-        tokio::time::sleep(delay).await;
+        connection.pause(error, retry).await?;
     }
 }
 
-/// How one session of [`watch`] ended without an error.
-enum Ended {
-    /// Every item is terminal or waits on a failed dependency.
-    Done,
-    /// Nothing listens on archond's socket any more.
-    Gone,
-}
-
-/// Polls on `slot`'s session, opening one when it holds none, until the
-/// items are done or an error (a poll, the handshake, the feed) stops it.
+/// Subscribe before polling, then reconcile even if no feed entry arrives.
 async fn watch(
-    slot: &mut Option<Session>,
+    session: &mut Session,
     items: &[String],
-    (ids, patience): (&mut Vec<QueueItemId>, &mut Patience),
+    watched: &mut Vec<WatchedItem>,
     rows: &mut Vec<QueueItem>,
     blocked_dependencies: &mut Vec<String>,
-) -> anyhow::Result<Ended> {
-    if slot.is_none() {
-        let Some(opened) = Session::open().await? else {
-            return Ok(Ended::Gone);
-        };
-        *slot = Some(opened);
+    resolution: &mut Patience,
+    connection: &mut Patience,
+) -> Result<(), WatchError> {
+    assert!(watched.len() <= items.len(), "one id per resolved argument");
+    for item in &items[watched.len()..] {
+        let id = session
+            .poll(resolution, || async {
+                views::resolve_item(&session.client, item)
+                    .await
+                    .map_err(|error| session.transport_error(error))
+            })
+            .await?;
+        watched.push(WatchedItem {
+            id,
+            patience: Patience::default(),
+        });
     }
-    let session = slot.as_mut().expect("a session was opened");
-    if ids.is_empty() {
-        // Resolved whole or not at all, so a lost session resolves them again.
-        let mut resolved = Vec::with_capacity(items.len());
-        for item in items {
-            resolved.push(views::resolve_item(&session.client, item).await?);
-        }
-        *ids = resolved;
-    }
-    assert_eq!(ids.len(), items.len(), "every item is resolved once");
-    // Reconcile periodically too: a feed notice is a wakeup, not the state itself.
+    assert_eq!(
+        watched.len(),
+        items.len(),
+        "polling starts after all ids resolve"
+    );
+
     let period = Duration::from_secs(1);
     let mut reconcile = tokio::time::interval_at(Instant::now() + period, period);
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        refresh(&session.client, ids, rows, blocked_dependencies).await?;
-        patience.answered();
+        refresh(session, watched, rows, blocked_dependencies).await?;
+        connection.answered();
         if !blocked_dependencies.is_empty() || rows.iter().all(|item| item.state.is_terminal()) {
-            return Ok(Ended::Done);
+            return Ok(());
         }
         tokio::select! {
             entry = session.feed.items.recv() => {
                 if entry.is_none() {
-                    let reason = format!("the feed stopped: {}", session.feed.close_reason());
-                    return Err(ArchonError::Unavailable(reason).into());
+                    return Err(session.feed_stopped());
                 }
             }
             _ = reconcile.tick() => {}
@@ -156,50 +195,101 @@ async fn watch(
     }
 }
 
-/// The error for an archond that no longer listens, after `lost` ended the
-/// last session; `None` when `queue wait` never reached it.
-fn gone(lost: Option<&str>) -> anyhow::Error {
-    let reason = match lost {
-        None => not_running_text(),
-        Some(lost) => format!(
-            "archond went away while waiting ({lost}): {}",
-            not_running_text()
-        ),
-    };
-    ArchonError::Unavailable(reason).into()
-}
-
-/// One connection to a running archond and its feed.
 struct Session {
     client: ArchonClient,
     feed: FeedSubscription,
 }
 
+enum WatchError {
+    Lost(anyhow::Error),
+    Read(anyhow::Error),
+}
+
 impl Session {
-    /// A session, or `None` when nothing listens. A daemon that accepts but
-    /// does not finish its handshake is busy, not gone: that is an error to retry.
-    async fn open() -> anyhow::Result<Option<Self>> {
-        // Dedicated autostart takes blocking process/file locks that cannot be
-        // cancelled by the deadline. Waiting only observes an existing daemon.
-        let Some(client) = connect_existing().await? else {
-            let socket = archon_client::default_socket();
-            if tokio::net::UnixStream::connect(&socket).await.is_err() {
-                return Ok(None);
+    /// A session, or `None` if no daemon listens on initial startup.
+    async fn open(socket: &Path, established: bool) -> anyhow::Result<Option<Self>> {
+        // Autostart takes process/file locks that cannot be cancelled by the deadline.
+        let client = match ArchonClient::connect(socket, ClientKind::ArchonCli).await {
+            Ok(client) => client.acting_for(principal()),
+            Err(error @ ArchonError::Unavailable(_)) if !established => {
+                match tokio::net::UnixStream::connect(socket).await {
+                    Err(probe)
+                        if matches!(
+                            probe.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(probe) => {
+                        return Err(ArchonError::io(
+                            format!("probing {}", socket.display()),
+                            probe,
+                        )
+                        .into());
+                    }
+                    Ok(_) => return Err(error.into()),
+                }
             }
-            let busy = "archond accepts connections but did not complete the handshake";
-            return Err(ArchonError::Unavailable(busy.to_owned()).into());
+            Err(error) => return Err(error.into()),
         };
         let feed = client.subscribe_feed(None, true).await?;
         Ok(Some(Self { client, feed }))
     }
 
-    /// Whether the connection or its feed ended, so the next poll needs a new session.
     fn is_lost(&self) -> bool {
         self.client.is_closed() || self.feed.items.is_closed()
     }
+
+    fn feed_stopped(&self) -> WatchError {
+        let reason = format!("the feed stopped: {}", self.feed.close_reason());
+        WatchError::Lost(ArchonError::Unavailable(reason).into())
+    }
+
+    fn transport_error(&self, error: anyhow::Error) -> WatchError {
+        if self.is_lost() {
+            WatchError::Lost(error)
+        } else {
+            WatchError::Read(error)
+        }
+    }
+
+    /// Retry one read on this session while preserving its budget on reattachment.
+    async fn poll<T, F>(
+        &self,
+        patience: &mut Patience,
+        read: impl Fn() -> F,
+    ) -> Result<T, WatchError>
+    where
+        F: Future<Output = Result<T, WatchError>>,
+    {
+        loop {
+            if self.feed.items.is_closed() {
+                return Err(self.feed_stopped());
+            }
+            match read().await {
+                Ok(value) => {
+                    patience.answered();
+                    return Ok(value);
+                }
+                Err(WatchError::Read(error)) => {
+                    patience
+                        .pause(error, Retry::Poll)
+                        .await
+                        .map_err(WatchError::Read)?;
+                }
+                Err(lost @ WatchError::Lost(_)) => return Err(lost),
+            }
+        }
+    }
 }
 
-/// Counts the polls archond left unanswered in a row and paces the retries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    Poll,
+    Reconnect,
+}
+
 #[derive(Debug, Default)]
 struct Patience {
     failed: u32,
@@ -210,19 +300,21 @@ impl Patience {
         self.failed = 0;
     }
 
-    /// The pause before polling again after `error`, or the error itself
-    /// when it is not transient or [`MAX_FAILED_POLLS`] were reached.
-    fn failed(&mut self, error: anyhow::Error) -> anyhow::Result<Duration> {
-        let transient = matches!(
+    async fn pause(&mut self, error: anyhow::Error, retry: Retry) -> anyhow::Result<()> {
+        tokio::time::sleep(self.failed(error, retry)?).await;
+        Ok(())
+    }
+
+    fn failed(&mut self, error: anyhow::Error, retry: Retry) -> anyhow::Result<Duration> {
+        if !matches!(
             error.downcast_ref::<ArchonError>(),
             Some(ArchonError::Unavailable(_) | ArchonError::Recovering(_))
-        );
-        if !transient {
+        ) {
             return Err(error);
         }
-        self.failed += 1;
+        self.failed = self.failed.saturating_add(1);
         assert!(self.failed > 0, "a failure is counted");
-        if self.failed >= MAX_FAILED_POLLS {
+        if retry == Retry::Poll && self.failed >= MAX_FAILED_POLLS {
             let reason = format!(
                 "archond left {} polls in a row unanswered, the last: {error:#}; the items may \
                  still be running (see `archon queue show <id>`)",
@@ -237,47 +329,77 @@ impl Patience {
             delay >= RETRY_FIRST && delay <= RETRY_MAX,
             "the pause is bounded"
         );
+        let retry_note = match retry {
+            Retry::Poll => format!("poll {}/{MAX_FAILED_POLLS} failed, retrying", self.failed),
+            Retry::Reconnect => "reconnecting".to_owned(),
+        };
         eprintln!(
-            "archon: queue wait: {error:#}; poll {}/{MAX_FAILED_POLLS} failed, retrying in {}s",
-            self.failed,
+            "archon: queue wait: {error:#}; {retry_note} in {}s",
             delay.as_secs()
         );
         Ok(delay)
     }
 }
 
+struct WatchedItem {
+    id: QueueItemId,
+    patience: Patience,
+}
+
 async fn refresh(
-    client: &ArchonClient,
-    ids: &[QueueItemId],
+    session: &Session,
+    watched: &mut [WatchedItem],
     rows: &mut Vec<QueueItem>,
     blocked_dependencies: &mut Vec<String>,
-) -> anyhow::Result<()> {
+) -> Result<(), WatchError> {
+    assert!(
+        rows.len() <= watched.len(),
+        "rows are observations of the watched ids"
+    );
     blocked_dependencies.clear();
-    for (index, id) in ids.iter().enumerate() {
-        let reply = client
-            .request(Request::GetItem { item: id.clone() })
+    for (index, watched_item) in watched.iter_mut().enumerate() {
+        let id = &watched_item.id;
+        let (item, failure) = session
+            .poll(&mut watched_item.patience, || item_status(session, id))
             .await?;
-        let Reply::ItemDetail(detail) = reply else {
-            return Err(unexpected(&reply, "item_detail"));
-        };
-        assert_eq!(&detail.item.id, id, "the daemon answers for the item asked");
-        if let Some(reason) = &detail.waiting_reason
-            && reason.code == WaitingReasonCode::DependencyFailed
-        {
-            blocked_dependencies.push(format!(
-                "{}: {}",
-                detail.item.id,
-                crate::wrap::sanitize_line(&reason.message)
-            ));
+        if let Some(reason) = failure {
+            blocked_dependencies.push(format!("{id}: {}", crate::wrap::sanitize_line(&reason)));
         }
         if index < rows.len() {
-            rows[index] = detail.item;
+            assert_eq!(&rows[index].id, id, "a refresh preserves argument order");
+            rows[index] = item;
         } else {
-            rows.push(detail.item);
+            rows.push(item);
         }
     }
-    assert_eq!(rows.len(), ids.len(), "one observation per item");
+    assert_eq!(rows.len(), watched.len(), "one observation per item");
     Ok(())
+}
+
+async fn item_status(
+    session: &Session,
+    id: &QueueItemId,
+) -> Result<(QueueItem, Option<String>), WatchError> {
+    let reply = session
+        .client
+        .call(Request::GetItemStatus { item: id.clone() })
+        .await
+        .map_err(|error| session.transport_error(error.into()))?
+        .map_err(|refusal| WatchError::Read(archon_client::refusal_error(refusal).into()))?;
+    let Reply::ItemStatus {
+        item,
+        failed_dependency,
+    } = reply
+    else {
+        return Err(WatchError::Read(unexpected(&reply, "item_status")));
+    };
+    assert_eq!(&item.id, id, "the daemon answers for the requested item");
+    assert!(
+        failed_dependency.is_none()
+            || matches!(item.state, QueueState::Queued | QueueState::Blocked { .. }),
+        "only queued or blocked items wait for dependencies"
+    );
+    Ok((*item, failed_dependency))
 }
 
 #[cfg(test)]
@@ -285,7 +407,8 @@ mod tests {
     use super::*;
 
     fn unavailable() -> anyhow::Error {
-        ArchonError::Unavailable("archond did not answer `get_item` within 60s".into()).into()
+        ArchonError::Unavailable("archond did not answer `get_item_status` within 60s".into())
+            .into()
     }
 
     #[test]
@@ -294,14 +417,16 @@ mod tests {
         let delays: Vec<_> = (0..6)
             .map(|_| {
                 patience
-                    .failed(unavailable())
+                    .failed(unavailable(), Retry::Poll)
                     .expect("still patient")
                     .as_secs()
             })
             .collect();
         assert_eq!(delays, [1, 2, 4, 8, 16, 16]);
         patience.answered();
-        let again = patience.failed(unavailable()).expect("patient again");
+        let again = patience
+            .failed(unavailable(), Retry::Poll)
+            .expect("patient again");
         assert_eq!(again, RETRY_FIRST, "an answer starts the count over");
     }
 
@@ -309,10 +434,12 @@ mod tests {
     fn the_limit_ends_the_wait_with_a_clear_unavailable_error() {
         let mut patience = Patience::default();
         for _ in 1..MAX_FAILED_POLLS {
-            patience.failed(unavailable()).expect("within the limit");
+            patience
+                .failed(unavailable(), Retry::Poll)
+                .expect("within the limit");
         }
         let error = patience
-            .failed(unavailable())
+            .failed(unavailable(), Retry::Poll)
             .expect_err("the limit is reached");
         let text = format!("{error:#}");
         assert!(text.contains("8 polls in a row"), "{text}");
@@ -327,7 +454,9 @@ mod tests {
     fn a_failure_that_is_not_transient_is_not_retried() {
         let mut patience = Patience::default();
         let refused = anyhow::Error::from(ArchonError::NotFound("qi_x".into()));
-        let error = patience.failed(refused).expect_err("not retried");
+        let error = patience
+            .failed(refused, Retry::Poll)
+            .expect_err("not retried");
         assert!(matches!(
             error.downcast_ref::<ArchonError>(),
             Some(ArchonError::NotFound(_))
@@ -336,5 +465,106 @@ mod tests {
             patience.failed, 0,
             "a real error is not counted as patience"
         );
+    }
+
+    #[test]
+    fn reconnects_continue_at_the_backoff_cap_past_the_poll_limit() {
+        let mut patience = Patience::default();
+        for _ in 0..=MAX_FAILED_POLLS {
+            let delay = patience.failed(unavailable(), Retry::Reconnect).unwrap();
+            assert!(delay <= RETRY_MAX);
+        }
+        assert_eq!(
+            patience.failed(unavailable(), Retry::Reconnect).unwrap(),
+            RETRY_MAX,
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_wait_stops_at_eight_refusals_across_two_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("archond.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let id = QueueItemId::new();
+        let items = [id.to_string()];
+        let mut rows = Vec::new();
+        let mut blocked = Vec::new();
+        let serve = async {
+            drop(refuse_status_reads(&listener, &id, 7).await);
+            let (mut reader, _writer) = refuse_status_reads(&listener, &id, 1).await;
+            let next: Option<archon_core::protocol::ClientFrame> =
+                archon_client::framing::read_frame(&mut reader)
+                    .await
+                    .unwrap();
+            assert!(next.is_none(), "no ninth request is sent: {next:?}");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(120), async {
+            tokio::join!(observe(&socket, &items, &mut rows, &mut blocked), serve)
+        })
+        .await
+        .expect("the eighth refusal ends the wait");
+        let error = result.expect_err("eight explicit refusals with no answer");
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(ArchonError::Unavailable(_))
+        ));
+        assert!(
+            error.to_string().contains("8 polls in a row unanswered"),
+            "{error:#}"
+        );
+        assert!(rows.is_empty());
+    }
+
+    async fn refuse_status_reads(
+        listener: &tokio::net::UnixListener,
+        item: &QueueItemId,
+        refusals: usize,
+    ) -> (
+        tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+        tokio::net::unix::OwnedWriteHalf,
+    ) {
+        use archon_client::framing::{read_frame, write_frame};
+        use archon_core::protocol::{
+            ClientFrame, ErrorReply, PROTOCOL_VERSION, ServerFrame, Welcome,
+        };
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(reader);
+        for index in 0..refusals + 2 {
+            let frame: ClientFrame = read_frame(&mut reader).await.unwrap().unwrap();
+            let request = match frame.request {
+                Request::ForAgent { request, .. } => *request,
+                request => request,
+            };
+            let result = match (index, request) {
+                (0, Request::Hello { .. }) => Ok(Reply::Welcome(Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_version: "fixture".to_owned(),
+                    pid: std::process::id(),
+                    min_protocol_version: PROTOCOL_VERSION,
+                    features: Vec::new(),
+                    device: None,
+                })),
+                (1, Request::SubscribeFeed { .. }) => Ok(Reply::Subscribed { id: 1, last_seq: 0 }),
+                (index, Request::GetItemStatus { item: asked }) if index >= 2 => {
+                    assert_eq!(&asked, item);
+                    Err(ErrorReply::from(&ArchonError::Unavailable(
+                        "busy".to_owned(),
+                    )))
+                }
+                (_, other) => panic!("unexpected request {other:?} at {index}"),
+            };
+            write_frame(
+                &mut writer,
+                &ServerFrame::Reply {
+                    id: frame.id,
+                    result,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        (reader, writer)
     }
 }

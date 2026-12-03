@@ -48,13 +48,19 @@ any file another test reads keep the full `make ci`: `docs_consistency`,
 `README.md`, `CHANGELOG.md` and several pages of `docs/`.
 
 `make ci` also shares the host with other heavy CI runs, such as Aether's
-`make ci` and every Archon stage's: it first takes one of `CI_HOST_SLOTS`
-(default 1) host-wide slots, a `flock` on
+`make ci` and every Archon stage's: it first takes one of the host-wide
+slots, a `flock` on
 `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slot-<i>.lock` for `i` in `0..N-1`.
+Set `N` for the host in `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots`.
+The file must contain one positive whole number in shell integer range,
+without leading zeros and with an optional final newline. Invalid policy
+files fail the command. If `CI_HOST_SLOTS` differs from the file, the file
+wins and the wrapper prints a warning. With no file, `CI_HOST_SLOTS` sets
+the count and defaults to 1.
 When all are taken it says once that it waits, and waits until one frees.
 The slot is released when `make ci` ends, whether it passes, fails or is
-interrupted. `CI_HOST_SLOTS=0 make ci` skips the slots, and `make ci-checks`
-runs the same checks without one. Without `flock` (util-linux) it runs
+interrupted. With no policy file, `CI_HOST_SLOTS=0 make ci` skips the slots.
+`make ci-checks` runs the same checks without one. Without `flock` (util-linux) it runs
 without a slot and says so. GitHub CI runs one job per runner and is
 unaffected.
 
@@ -75,8 +81,8 @@ Aether's `scripts/ci_slot.sh`:
 - `CI_TEST_THREADS` (default 4) sets `NEXTEST_TEST_THREADS` and
   `RUST_TEST_THREADS` for the command, unless they are already set.
 
-The priority and thread settings also hold without a slot (`CI_HOST_SLOTS=0`
-or no `flock`); only the memory wait needs one.
+The priority and thread settings also hold when the wrapper runs without a
+slot. Only the memory wait needs one.
 
 Any command can take a slot: `sh scripts/ci-slot.sh cargo test -p archon-pipeline`.
 

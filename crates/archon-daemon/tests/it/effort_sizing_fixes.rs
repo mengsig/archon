@@ -299,6 +299,7 @@ async fn a_steer_that_ends_its_run_still_applies_its_autonomy_and_replies() {
     // Sizing on takes the steered update; sizing off, 1.6.3's order.
     for config in [raising(), sizing_off()] {
         let h = harness(config).await;
+        h.install_example("swarm");
         let stages = ["plan", "build", "integrate"].map(|stage| {
             let choice = crate::common::choice(crate::common::MODEL, Medium);
             (stage.to_owned(), vec![choice])

@@ -95,7 +95,9 @@ fn is_pointed_request(text: &str, pointer: &Pointer<'_>, named: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use archon_pipeline::child_brief::{CHILD_BRIEF_LIMIT, child_brief_note, one_line};
+    use archon_pipeline::child_brief::{
+        CHILD_BRIEF_LIMIT, ReviewerOrder, child_brief_note, one_line,
+    };
 
     #[test]
     fn a_pointer_is_checked_only_at_its_runs_own_report_file() {
@@ -106,7 +108,12 @@ mod tests {
             let workspace = Path::new(workspace);
             let path = request_path(workspace, &item, &named);
             let line = one_line(&path.display().to_string());
-            let note = child_brief_note(item.as_str(), &brief, true, &line);
+            let note = child_brief_note(
+                item.as_str(),
+                &brief,
+                Some(ReviewerOrder::BeforeProbes),
+                &line,
+            );
             let pointer = child_brief::pointer(&note).expect("a cut note");
             let report = pointed_report(workspace, &item, &pointer);
             assert_eq!(report, Some((path, named.clone())), "{line}");
@@ -117,7 +124,7 @@ mod tests {
         }
         let unnamed = "/w/run/.archon/reports/r.txt";
         for file in ["/etc/passwd", unnamed, ".txt", "é.txt", "ééééééééa.txt"] {
-            let note = child_brief_note(item.as_str(), &brief, false, file);
+            let note = child_brief_note(item.as_str(), &brief, None, file);
             let pointer = child_brief::pointer(&note).expect("a cut note");
             let report = pointed_report(Path::new("/w/run"), &item, &pointer);
             assert_eq!(report, None, "{file} is no request file of the run");
@@ -128,7 +135,7 @@ mod tests {
     fn only_the_bytes_a_note_was_cut_from_are_its_request() {
         let brief = format!("{}tail", "a".repeat(CHILD_BRIEF_LIMIT));
         let named = digest(&brief);
-        let note = child_brief_note("qi_1", &brief, false, "/w/r.txt");
+        let note = child_brief_note("qi_1", &brief, None, "/w/r.txt");
         let pointer = child_brief::pointer(&note).expect("a cut note");
         assert!(is_pointed_request(&brief, &pointer, &named));
         // The same shown part and length, yet other bytes than its file's name.

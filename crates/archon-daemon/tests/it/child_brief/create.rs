@@ -49,7 +49,10 @@ async fn assert_briefed_by_preamble(
     handle(h, &created(lead, &reviewer, 101)).await;
     assert!(notes_to(h, &worker).is_empty(), "the preamble carries it");
     let [order] = notes_to(h, &reviewer).try_into().expect("the order alone");
-    assert_eq!(order, reviewer_order_note(item.id.as_str()));
+    assert_eq!(
+        order,
+        reviewer_order_note(item.id.as_str(), ReviewerOrder::Probes)
+    );
 }
 
 /// A worker `lead` delegates while Aether lacks `child_preamble`: that Aether

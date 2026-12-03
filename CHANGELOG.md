@@ -2,12 +2,93 @@
 
 ## Unreleased
 
+### Added
+
+- A reviewer plan (`<stage>.review`) is checked where it enters the queue.
+  `enqueue` and `update_item` refuse a key whose stage does not hold the
+  pipeline's review or delegates no reviewers at the item's review level.
+  `enqueue`, `update_item` (also one that leaves the plan as it is),
+  `steer_item` (also a live note) and dispatch refuse a reviewer whose model
+  the policy denies or whose effort is over `max_effort`. The error names the
+  key, the reviewer, its model and effort, and the rule, also when the
+  reviewer's model or tier does not resolve; before, such a plan was taken
+  and the lead learned of it only at delegation.
+- A steer or `update_item` that changes a running item's model plan replies
+  `ItemSteered` (protocol feature `steer_adoption`) and records, per key the
+  whole request changed, whether the running attempt adopts it now or it
+  applies from the next attempt. A retune Aether refuses, or of an attempt the
+  steer stops, applies from the next attempt, even when a note of the same
+  steer is still owed; `<stage>.review` and `<stage>.workers` keys always
+  wait, and a kept agent whose reviewers or worker policy changed (also one
+  given workers where it had none) is replaced rather than resumed. An update
+  of a running item that only re-sizes its stages (new tags, say) says so too,
+  and a key the request put back as it was is not listed. A running item's
+  update refuses a `<stage>.review` key for a stage a steer removed.
+  `archon queue steer`, `queue show` and the MCP tools print it. Clients that
+  did not declare the feature get the item reply as before.
+
 ### Changed
 
-- The orchestrator prompt reserves `swarm` for large requests whose independent
-  parts are specified by interfaces (a frontend and a backend), never for small,
-  ordinary or multi-module changes, which one lead builds with full context, so
-  simple work costs close to a single agent.
+- Every reviewer a stage delegates (direct, adaptive, swarm integrate; whole
+  reads and re-reviews) runs at `medium` effort or higher, even when its lead
+  runs at `low` or the item's plan names a `low` reviewer; an explicit higher
+  review effort still wins (with effort sizing, a named or configured effort
+  above `medium` is that reviewer's least, which the rubric only raises), and
+  only a model policy capping efforts at `low` lowers it. The effort rubric no longer offers `low` for reviews. Existing
+  `model_plan` files load unchanged: a planned `low` reviewer is raised.
+- Reviewers are told to list the behaviour the request requires or clearly
+  implies (ordering and precedence, boundaries, invariants of rejected
+  operations, interface shapes, formats) and to probe the change for each
+  themselves. A new blocking finding quotes the request in `citation` and gives
+  `probe` (`{"command", "expected", "observed"}`, all filled), a probe the lead
+  can rerun that shows the violation. The gate records a new blocker lacking
+  either as a non-blocking follow-up before any other check, never as a
+  refused record, so a `fail` whose blockers all lack one passes with them as
+  follow-ups. Only an earlier finding recorded blocking that a re-review upholds
+  needs no new probe: the first finding to list its ID upholds it and keeps the
+  probe recorded for it, and another finding under that ID is a new one. A lead
+  issued its contract before this change keeps the rule it was issued, and its
+  reviewers, and the replacement of one that returned no verdict, are told that
+  rule. A recorded finding's description carries its probe, so every handoff can
+  rerun it: a re-review that words the blocker anew or replaces its probe rewords
+  the record, which a resumed lead is handed too.
+- `adaptive` is one build pipeline whose lead decides whether to build alone
+  or split. Its description is now "One lead that builds alone or splits large
+  independent work, has it reviewed, and Archon ships it". It no longer sets
+  `alone = true` and declares `[pipeline.workers]` again (balanced tier, medium
+  effort, at most 4 at once); an item's `build.workers` plan key replaces that
+  instead of being ignored. The lead builds it itself by default, multi-file
+  and multi-module changes included, and splits only a large change whose
+  parts are independent, live in disjoint files and meet at interfaces it can
+  state before starting, when running them at once saves more than briefing,
+  integrating and the context builders lack. It weighs its own capability and
+  its builders': weaker or cheaper models split less. When it splits it makes 2
+  to 8 parts, each with the paths it alone owns and the interface contract,
+  copies every cross-cutting requirement into each affected part and sequences
+  dependent parts after their prerequisites. Every builder gets the item's
+  request verbatim from Archon. The orchestrator routes `direct` for one
+  author and `adaptive` for one lead that decides whether to split.
+- The contract of a lead that may start workers states the lead's own model
+  and tier beside the worker models allowed, and offers (the lead's choice,
+  never required) to let builders talk: the lead puts the Team coordination
+  rules into each builder's instructions and sends each a roster message with
+  Aether's `send_message`. The lead's `complete_task` structured data carries a
+  `builders` record, `{"started", "roster", "peer_messages"}`, and its summary
+  says the same in one line. Its fields ask for what happened in the same
+  words whether talk was offered or not; a lead whose plan permits no builder is
+  still told its own model and tier and records none started.
+- Approved-intent acceptance counts as builders every model a delegating
+  lead's worker policy permitted its builders (kept per stage run, a whole tier
+  standing for its catalog models), so no delegated builder's model judges or is
+  recorded as independent.
+- A pipeline with `alone = true` never reads its `<stage>.workers` plan keys at
+  enqueue, steer, dispatch, effort-reason or quota checks: a denied or retired
+  model there, or an exhausted worker tier, no longer refuses or holds the item.
+- New global config key `[limits] peer_messaging` (default `true`, Archon's
+  global `config.toml` only): a measurement switch. With `false` the lead's
+  contract omits the peer-messaging offer and roster guidance, so talk on and
+  off can be compared without a separate pipeline.
+
 - A reviewer's `resolved_findings` entry confirms a finding by structure only:
   the ID string, or an object with that `id` and an optional `status`
   (`"resolved"` or absent confirms, `"open"` does not, any other value is
@@ -74,6 +155,56 @@
   lead or, once the lead refuses it, to the operator, so none is lost when
   archond stops partway; the operator is told each new text a warning holds,
   and each text owed stays owed until it is delivered itself.
+- A `review` item whose required pull request comment the engine's approval
+  refused no longer fails and loses its passing verdict. Its lead hands
+  Archon the verdict and the prepared comment, which names the reviewed head,
+  before posting; Archon keeps them verbatim with the frozen head and refuses
+  a report it cannot keep. A refused post completes with `"publication":
+  {"state": "refused", "reason": …}`, the item succeeds, and its completion
+  notice is a "Review passed, post refused" blocker, written with the run,
+  naming the reason and how to authorize the post; the orchestrator hears
+  it too, as the item's summary leads with it, and `get_stage` shows the
+  kept comment. A final report of the post that cannot be read raises a
+  "post refused or unconfirmed" blocker instead of passing as a routine
+  success. `archon queue retry` on an unchanged pull request head posts the
+  kept comment without a new review: its lead is asked for the post alone,
+  with no review to run and no one to delegate, and is credited, from
+  Archon's own records of the kept pass rather than from Aether, with that
+  pass's verified reviewers in any order. The delivery is refused once the
+  pull request's base no longer starts its change where those reviewers read
+  from; a `--fresh` retry then reviews again, unless the pull request was
+  retargeted, which only a new `review` item can review, or GitHub shows
+  no base its head shares history with, which nothing can review until it
+  does. Items stacked on the review keep its pass meanwhile and ship
+  nothing once a retry lost it, however that retry ended and up to the
+  push itself, which looks at the pass last, with its credentials read and
+  its `git push` ready to start; a review that succeeded stands for them
+  only on a pass its own run verified and did not go back on in a later
+  attempt of its review stage,
+  and a retry of one that holds none is taken. A `--fresh`
+  retry, which drops the pass as it
+  queues, is refused while they depend on it; on a moved head the retry is
+  refused, so a new `review` item reviews the new head. A retry whose kept
+  review a finishing run changed after the retry weighed it is refused
+  with nothing queued, and a fresh one before it tears anything down. A
+  run that fails keeps no pass its own reviewers made, nor one it or a
+  lead it replaced reviewed again, and neither does a run that succeeds
+  past its skipped review stage; a worker the lead delegates is not
+  counted as a reviewer, nor its own failing check as a review. A lead
+  replaced in the run that kept the pass reviews again. `publication` is a
+  review post only in a pipeline that declares a review and delivers
+  nothing, and only from the stage holding that review, never from a
+  reviewer it delegated. Archon never posts the comment itself.
+
+### Removed
+
+- The built-in `swarm` pipeline. Its files moved to
+  `docs/examples/pipelines/swarm` as an example user pipeline that keeps the
+  team-stage machinery (`kind = "team"`, `roles_from`,
+  `.archon/swarm-plan.json`, roster messages) available. Enqueueing `swarm`
+  without a user or repository pipeline of that name is refused with a message
+  pointing at `adaptive` and the example; an item queued on it before the
+  upgrade fails at start with that reason and blocks nothing else.
 
 ## 1.7.0
 

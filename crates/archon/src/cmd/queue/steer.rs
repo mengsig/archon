@@ -22,8 +22,10 @@ pub async fn run(args: QueueSteerArgs, json: bool) -> anyhow::Result<()> {
         steer,
     };
     let reply = client.request(request).await?;
-    let (Reply::Item(steered) | Reply::ItemBudgetsOff(steered)) = &reply else {
-        return Err(unexpected(&reply, "item"));
+    let steered = match &reply {
+        Reply::Item(steered) | Reply::ItemBudgetsOff(steered) => steered,
+        Reply::ItemSteered { item, .. } => item.as_ref(),
+        _ => return Err(unexpected(&reply, "item")),
     };
     super::item_notes(&reply);
     if json {

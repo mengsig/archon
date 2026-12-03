@@ -155,9 +155,9 @@ impl fmt::Display for Effort {
 
 /// How every agent Archon prompts sizes an effort, from the cheapest up. The
 /// orchestrator prompt and every stage contract carry it word for word.
-pub const EFFORT_RUBRIC: &str = "`low` for lookups, listing, formatting, mechanical edits \
-and reviews of trivial or small low-risk diffs; `medium` for routine changes and reviews of \
-ordinary diffs; `high` for non-trivial design, risky diffs and reviews of shared code; `x_high` \
+pub const EFFORT_RUBRIC: &str = "`low` for lookups, listing, formatting and mechanical edits, \
+never a review; `medium` for routine changes and reviews of ordinary, small or trivial diffs; \
+`high` for non-trivial design, risky diffs and reviews of shared code; `x_high` \
 for hard reasoning, such as root-causing a regression, concurrency or security analysis, or \
 a fix that failed twice. Take the cheapest that fits.";
 
@@ -340,13 +340,15 @@ impl From<ModelPlan> for ModelPlanDraft {
 
 impl ModelPlanDraft {
     /// The plan with each missing effort set to `default_for(key)` and each
-    /// tier resolved by `tier_model(key, tier, provider)`; `None` from
-    /// `default_for` names a key the caller already found to be no stage.
+    /// tier resolved by `tier_model(key, slot, tier, provider)`, `slot` the
+    /// choice's 0-based place under its key; `None` from `default_for` names a
+    /// key the caller already found to be no stage.
     pub fn resolve(
         self,
         default_for: impl Fn(&str) -> Option<Effort>,
         mut tier_model: impl FnMut(
             &str,
+            usize,
             Tier,
             Option<&str>,
         ) -> Result<(ModelRef, TierChoice), ArchonError>,
@@ -354,7 +356,7 @@ impl ModelPlanDraft {
         let mut plan = ModelPlan::default();
         for (stage, drafts) in self.0 {
             let mut choices = Vec::with_capacity(drafts.len());
-            for draft in drafts {
+            for (slot, draft) in drafts.into_iter().enumerate() {
                 let (pick, effort) = draft.pick(&stage)?;
                 let effort = effort
                     .or_else(|| default_for(&stage))
@@ -362,7 +364,7 @@ impl ModelPlanDraft {
                 choices.push(match pick {
                     Pick::Model(model) => ModelChoice::pinned(model, effort),
                     Pick::Tier(tier, provider) => {
-                        let (model, tier) = tier_model(&stage, tier, provider.as_deref())?;
+                        let (model, tier) = tier_model(&stage, slot, tier, provider.as_deref())?;
                         ModelChoice {
                             model,
                             effort,
@@ -403,6 +405,19 @@ pub struct ModelPlan(pub std::collections::BTreeMap<String, Vec<ModelChoice>>);
 /// Ends the `model_plan` and `model_reasons` key (`<stage>.review`) naming the
 /// reviewers a stage delegates; stage ids hold no `.`.
 pub const REVIEWERS_KEY_SUFFIX: &str = ".review";
+
+/// `error` naming reviewer `slot` of `key` when `key` is a reviewer plan, so
+/// a tier no model serves says which reviewer asked for it.
+pub fn in_reviewer_slot(
+    key: &str,
+    slot: usize,
+    error: crate::error::ArchonError,
+) -> crate::error::ArchonError {
+    if !key.ends_with(REVIEWERS_KEY_SUFFIX) {
+        return error;
+    }
+    error.with_detail(&format!("in model_plan {key:?}, reviewer {}", slot + 1))
+}
 
 /// The key naming the reviewers `stage` delegates.
 pub fn reviewers_key(stage: &str) -> String {
@@ -529,7 +544,7 @@ mod tests {
         let plan = draft
             .resolve(
                 |_| Some(Effort::Low),
-                |_, tier, provider| {
+                |_, _, tier, provider| {
                     asked.push((tier, provider.map(str::to_owned)));
                     let tier = TierChoice {
                         requested: tier,
@@ -563,7 +578,7 @@ mod tests {
             serde_json::json!({"s": [{"model": "a/one", "provider": "a"}]}),
         ] {
             let draft: ModelPlanDraft = serde_json::from_value(bad).unwrap();
-            let refused = draft.resolve(|_| None, |_, _, _| unreachable!());
+            let refused = draft.resolve(|_| None, |_, _, _, _| unreachable!());
             assert!(refused.is_err());
         }
     }

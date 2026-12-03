@@ -28,7 +28,7 @@ use archon_core::id::{PipelineRunId, QueueItemId, StageRunId};
 use archon_core::notify::NotificationKind;
 use archon_core::queue::QueueItem;
 use archon_core::run::{StageRun, StageState};
-use archon_pipeline::child_brief;
+use archon_pipeline::child_brief::{self, ReviewerOrder};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -621,19 +621,26 @@ async fn compose(
         tracing::info!(%child, "child ended before its request could be sent");
         return Ok(None);
     };
-    let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
-    let (note, source) = match (preamble, reviewer) {
-        (true, false) => return Ok(None),
-        (true, true) => (child_brief::reviewer_order_note(item.id.as_str()), None),
-        (false, _) => {
+    let order = if role.eq_ignore_ascii_case(REVIEWER_ROLE) {
+        let store = ctx.store.lock().await;
+        Some(ReviewerOrder::issued(review::reviews_before_probes(
+            &store, stage,
+        )?))
+    } else {
+        None
+    };
+    let id = item.id.as_str();
+    let (note, source) = match (preamble, order) {
+        (true, None) => return Ok(None),
+        (true, Some(order)) => (child_brief::reviewer_order_note(id, order), None),
+        (false, order) => {
             // Only named here: the file is written once the note is frozen.
             let whole = request_pointer(workspace, item);
-            let note =
-                child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole);
+            let note = child_brief::child_brief_note(id, &item.brief, order, &whole);
             (note, (!whole.is_empty()).then(|| item.brief.clone()))
         }
     };
-    assert!(!note.trim().is_empty(), "a note says something");
+    assert!(note.contains(id), "the note names its item");
     assert_eq!(
         source.is_some(),
         child_brief::pointer(&note).is_some(),

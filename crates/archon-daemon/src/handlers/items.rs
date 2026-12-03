@@ -1,15 +1,17 @@
 //! Queue items: enqueue, inspect, update, cancel and retry (§6.1, §7.4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::catalog::{StageKind, WorkspaceMode};
 use archon_core::delegation::WorkerPolicy;
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::initiative::InitiativeState;
-use archon_core::model::{Effort, ModelPlan, ModelPlanDraft, ModelReasons, check_reason_lengths};
+use archon_core::model::{
+    Effort, ModelPlan, ModelPlanDraft, ModelReasons, REVIEWERS_KEY_SUFFIX, check_reason_lengths,
+};
 use archon_core::notify::NotificationKind;
-use archon_core::plan_origin::{Authority, PlanSource, PlanWriter, PlannedPlan};
+use archon_core::plan_origin::{Authority, CatalogCheck, PlanSource, PlanWriter, PlannedPlan};
 use archon_core::protocol::{EnqueueRequest, ItemDetail, ItemPatch, ItemQuery, Reply};
 use archon_core::pull_request::{OntoPullRequest, OntoTarget};
 use archon_core::queue::{
@@ -17,6 +19,7 @@ use archon_core::queue::{
 };
 use archon_core::repo::{Repo, ShipMode};
 use archon_pipeline::PipelineSpec;
+use archon_pipeline::reviewer_plan::{PolicyReach, ReviewerCheck};
 use archon_pipeline::spec::MIN_ROLES;
 use archon_queue::store::Asked;
 
@@ -771,11 +774,16 @@ async fn check_update_plan(
     let replaces_plan = patch.model_plan.is_some();
     let budget_changes =
         patch.budget_usd.is_some() || replaces_plan || review != current.autonomy.review;
+    if !replaces_plan {
+        check_kept_reviewers(ctx, current).await?;
+    }
     if !budget_changes && patch.model_reasons.is_none() && patch.stage_timeouts.is_empty() {
         return Ok(None);
     }
     let mut plan = None;
     let (env, base, spec) = item_pipeline(ctx, current).await?;
+    // The patch may set the review level its reviewer plan is checked at.
+    let spec = at_review_level(spec, review);
     if let Some(draft) = patch.model_plan.take() {
         let route = ItemRoute::new(current);
         let reasons = patch.model_reasons.as_ref();
@@ -798,9 +806,28 @@ async fn check_update_plan(
     Ok(plan)
 }
 
+/// The reviewers an update keeps are still within the item's model policy,
+/// which may have narrowed since they were planned; a new plan replaces them.
+async fn check_kept_reviewers(ctx: &DaemonContext, current: &QueueItem) -> Result<(), ArchonError> {
+    let plan = &current.model_plan;
+    let reviewers = plan.0.keys().any(|key| key.ends_with(REVIEWERS_KEY_SUFFIX));
+    if !reviewers {
+        return Ok(());
+    }
+    let env = RepoEnv::load(ctx, current.repo.as_ref()).await?;
+    let policy = env.resolved_policy(ctx);
+    let reach = match plan.catalog_check.as_deref() {
+        Some(CatalogCheck::Deferred { .. }) => PolicyReach::Pending,
+        _ => PolicyReach::Full,
+    };
+    archon_pipeline::reviewer_plan::check_reviewer_policy(plan, (&policy, reach))
+}
+
 /// An update as stored, with what is owed after the run table is let go.
 pub(super) struct Stored {
     item: QueueItem,
+    /// Its model plan before the update, read in the lock that stored it.
+    before: ModelPlan,
     follow: Option<executor::FollowUp>,
     revision: Option<revise::Revision>,
     amendment: Option<String>,
@@ -823,10 +850,11 @@ async fn store_prepared(
         replaces_plan: prepared.replaces_plan,
         by: steered_by(prepared.by),
     };
-    let (item, follow) = store_update(ctx, table, id, update).await?;
+    let (item, before, follow) = store_update(ctx, table, id, update).await?;
     assert_eq!(&item.id, id, "the item updated");
     Ok(Stored {
         item,
+        before,
         follow,
         revision: prepared.revision,
         amendment,
@@ -849,7 +877,14 @@ pub(super) async fn finish_update(ctx: &DaemonContext, id: &QueueItemId, stored:
         executor::steer::follow_resized(ctx, id, follow).await;
     }
     ctx.dispatch.notify_one();
-    item_reply(ctx, stored.item, stored.set_budget).await
+    let running = matches!(stored.item.state, QueueState::Running { .. });
+    let adoption = match running {
+        // A running attempt keeps what an update changed; its next attempt takes it.
+        true => executor::steer::adoptions(&stored.before, stored.item.model_plan.plan(), &[]),
+        false => Vec::new(),
+    };
+    let reply = item_reply(ctx, stored.item, stored.set_budget).await;
+    super::steer::with_adoption(reply, adoption)
 }
 
 /// A checked update of an item, ready to store.
@@ -874,7 +909,7 @@ async fn store_update(
     table: &mut executor::RunTable,
     id: &QueueItemId,
     update: Update<'_>,
-) -> Result<(QueueItem, Option<executor::FollowUp>), ArchonError> {
+) -> Result<(QueueItem, ModelPlan, Option<executor::FollowUp>), ArchonError> {
     let sized = ctx
         .store
         .lock()
@@ -888,15 +923,17 @@ async fn store_update(
         None => None,
     };
     let by = update.by;
-    let (item, resized) = {
+    let (item, before, resized) = {
         let mut store = ctx.store.lock().await;
+        let before = store.item(id)?.model_plan.plan().clone();
         let (item, resized) = write_update(ctx, (&mut store, table), id, update)?;
         assert!(!resized || sized, "only a sized plan is sized again");
         let live = live.as_ref().filter(|_| resized);
         if let Some(run) = live {
-            executor::steer::record_resized(&mut store, run, by)?;
+            let plans = (&before, item.model_plan.plan());
+            executor::steer::record_resized(&mut store, run, by, plans)?;
         }
-        (item, resized)
+        (item, before, resized)
     };
     let running = |run: &archon_core::run::PipelineRun| {
         item.state
@@ -905,10 +942,10 @@ async fn store_update(
             }
     };
     let Some(run) = live.filter(|run| resized && running(run)) else {
-        return Ok((item, None));
+        return Ok((item, before, None));
     };
     let follow = executor::steer::rebuild_resized(ctx, table, run, by).await?;
-    Ok((item, Some(follow)))
+    Ok((item, before, Some(follow)))
 }
 
 /// Patch item `id` as `update` says and store it, with the caller's locks.
@@ -1240,15 +1277,21 @@ pub(super) async fn retry(
     check_reasons(&spec, retry.model_reasons.as_ref())?;
     check_stage_timeouts(ctx, &spec, &retry.stage_timeouts)?;
     check_runs_here(ctx, &env, &spec).await?;
+    let review_plan = executor::review_post::plan_retry(ctx, &current, retry.fresh).await?;
     let reserved = match retry.fresh {
-        true => Some(reserve_fresh(ctx, fresh_repo(&env, &spec)?, id).await?),
+        true => {
+            let repo = fresh_repo(&env, &spec)?;
+            Some(reserve_fresh(ctx, repo, id, review_plan.as_ref()).await?)
+        }
         false => None,
     };
     let (item, fresh_note) = {
         let _table = ctx.runs.lock().await;
         let store = ctx.store.lock().await;
         let loaded = store.item(id)?;
-        check_retryable(&store, &loaded)?;
+        check_retryable(&store, &loaded, retry.fresh)?;
+        // Before anything moves: a pass a finish kept since the plan was made refuses the retry.
+        executor::review_post::confirm_retry(&store, &loaded, review_plan.as_ref())?;
         if !replaces_plan {
             let mut read = current.model_plan;
             if let Some(catalog) = store.fresh_model_catalog() {
@@ -1280,16 +1323,22 @@ pub(super) async fn retry(
         if item != loaded {
             item.updated_at = now.max(item.updated_at);
         }
-        let mut queued = store.requeue_item(&item, now).map_err(|error| match kept {
-            Some(kept) => error.with_detail(&format!("the retry was not queued, but: {kept}")),
-            None => error,
-        })?;
+        // Decided and dropped under the lock that queues it, so no fresh retry is ever told
+        // to deliver a pass, the one planned for or one a finish kept meanwhile.
+        let dropped = executor::review_post::confirm_retry(&store, &item, review_plan.as_ref())?;
+        let mut queued = store
+            .requeue_item(&item, now, &dropped)
+            .map_err(|error| match kept {
+                Some(kept) => error.with_detail(&format!("the retry was not queued, but: {kept}")),
+                None => error,
+            })?;
         note_kept_repair(ctx, &mut store, &mut queued, &repaired)?;
         (queued, fresh.map(|f| f.note))
     };
     // Queued under the table: dispatch starts it once the mark goes.
     drop(reserved);
-    if let Some(note) = &fresh_note {
+    let review_note = review_plan.map(|plan| plan.note);
+    for note in fresh_note.iter().chain(&review_note) {
         post_note(ctx, id, note).await;
     }
     if let Some(text) = &retry.brief_append {
@@ -1354,7 +1403,11 @@ fn note_kept_repair(
 
 /// A finished item whose restack fix, which works on its branch, is not
 /// still to run.
-fn check_retryable(store: &archon_queue::Store, item: &QueueItem) -> Result<(), ArchonError> {
+fn check_retryable(
+    store: &archon_queue::Store,
+    item: &QueueItem,
+    fresh: bool,
+) -> Result<(), ArchonError> {
     if !item.state.is_terminal() && !item.state.is_model_pin_block() {
         return Err(ArchonError::InvalidTransition(format!(
             "only finished or model-blocked items are retried; {} is {}",
@@ -1378,17 +1431,25 @@ fn check_retryable(store: &archon_queue::Store, item: &QueueItem) -> Result<(), 
             item.id
         )));
     }
-    check_review_unstacked(store, item)
+    check_review_unstacked(store, item, fresh)
 }
 
-/// A succeeded `review` item that another item depends on keeps its pass:
-/// a stack on it ships the contributor's commits on the strength of that pass.
+/// A `review` item whose pass stands, settled or kept for its post, keeps it
+/// while another item depends on it: a stack on it ships the contributor's
+/// commits on the strength of that pass. Only a retry that delivers its kept
+/// post runs again; that pass stands for the dependents meanwhile.
 fn check_review_unstacked(
     store: &archon_queue::Store,
     item: &QueueItem,
+    fresh: bool,
 ) -> Result<(), ArchonError> {
     let reviewed = item.onto.as_deref().is_some_and(|onto| onto.review_only);
-    if !reviewed || !matches!(item.state, QueueState::Succeeded { .. }) {
+    if !reviewed {
+        return Ok(());
+    }
+    // A review that succeeded with no pass of its own holds none to keep.
+    let stands = executor::onto::holds_pass(store, item)?;
+    if !stands && executor::review_post::kept(store, item)?.is_none() {
         return Ok(());
     }
     let dependents = store.dependents(&item.id)?;
@@ -1396,6 +1457,9 @@ fn check_review_unstacked(
         return Ok(());
     };
     assert_ne!(dependent, &item.id, "no item depends on itself");
+    if executor::review_post::delivers_only(store, item, fresh)? {
+        return Ok(());
+    }
     Err(ArchonError::InvalidTransition(format!(
         "{} passed a review that {dependent} depends on, and a stack on it ships those \
          commits on the strength of that pass; queue a new `review` item onto the pull \
@@ -1425,18 +1489,38 @@ struct Reserved {
     _mark: crate::gc::Mark,
 }
 
-/// Mark the item, still finished, then tear down the Compose stacks in its
-/// worktree outside the run table, as Docker may take minutes; before the
-/// move, as a stack's labels name the directory it ran in.
+/// Before a fresh retry touches anything of `item`: it may be retried, and
+/// the kept review is still the one `plan` weighed.
+fn check_fresh_retry(
+    store: &archon_queue::Store,
+    item: &QueueItem,
+    plan: Option<&executor::review_post::RetryPlan>,
+) -> Result<(), ArchonError> {
+    assert!(
+        plan.is_none_or(|plan| plan.drop),
+        "a fresh retry drops the review it weighed"
+    );
+    check_retryable(store, item, true)?;
+    let dropped = executor::review_post::confirm_retry(store, item, plan)?;
+    assert_eq!(dropped.is_empty(), plan.is_none(), "dropped as planned");
+    Ok(())
+}
+
+/// Mark the item, still finished and its review `plan` still fitting, then
+/// tear down the Compose stacks in its worktree outside the run table, as
+/// Docker may take minutes; before the move, as a stack's labels name the
+/// directory it ran in.
 async fn reserve_fresh(
     ctx: &DaemonContext,
     repo: Repo,
     id: &QueueItemId,
+    plan: Option<&executor::review_post::RetryPlan>,
 ) -> Result<Reserved, ArchonError> {
     let mark = {
         let _table = ctx.runs.lock().await;
         let store = ctx.store.lock().await;
-        check_retryable(&store, &store.item(id)?)?;
+        // A plan a finish outdated refuses the retry here, with nothing torn down.
+        check_fresh_retry(&store, &store.item(id)?, plan)?;
         ctx.collecting.mark(id.clone()).ok_or_else(|| {
             ArchonError::Unavailable(format!(
                 "worktree gc or a stack teardown is working in the worktree of {id} right now; \
@@ -1601,13 +1685,24 @@ pub(super) async fn resolve_tiers(
     let quota = crate::quota::current(ctx, weights.as_ref()).await;
     let route = item.by(weights.as_ref(), quota.as_ref());
     let tiers = knobs::TierScope::new(&ctx.config, &policy, &catalog).routed(route);
+    let named: BTreeSet<String> = draft.0.keys().cloned().collect();
     let plan = knobs::resolve_tiers(spec, draft, tiers, carried)?;
+    let reach = match catalog.not_ready_reason() {
+        Some(_) => PolicyReach::Pending,
+        None => PolicyReach::Full,
+    };
+    let check = |key: &str| match named.contains(key) {
+        true => ReviewerCheck::Named,
+        false => ReviewerCheck::Stored,
+    };
+    spec.check_reviewer_plan(&plan, (&policy, reach), check)?;
+    let used = spec.used_plan(&plan);
     if catalog.not_ready_reason().is_some() {
-        for choice in plan.0.values().flatten() {
+        for choice in used.0.values().flatten() {
             policy.check_pending_model(choice)?;
         }
     } else {
-        policy.check_plan(&plan)?;
+        policy.check_plan(&used)?;
     }
     Ok(plan)
 }
@@ -1659,6 +1754,25 @@ pub(super) async fn filled_plan(
         .checked_request_catalog(&catalog, carried)
 }
 
+/// `spec` as it runs at review `level`, as [`archon_pipeline::autonomy::augment`]
+/// sets it from an item's knobs.
+pub(crate) fn at_review_level(
+    mut spec: PipelineSpec,
+    level: archon_core::autonomy::ReviewLevel,
+) -> PipelineSpec {
+    if let Some(declared) = &mut spec.file.pipeline.review {
+        declared.level = level;
+    }
+    debug_assert!(
+        spec.file
+            .pipeline
+            .review
+            .as_ref()
+            .is_none_or(|r| r.level == level)
+    );
+    spec
+}
+
 /// Every stage has 1 to `choice_limit` choices, no unknown stage is named, and
 /// every choice passes the effective model policy.
 pub(crate) fn check_plan(
@@ -1679,8 +1793,14 @@ pub(crate) fn check_plan(
             )));
         }
     }
+    let policy = env.resolved_policy(ctx);
+    let reach = match plan.catalog_check.as_deref() {
+        Some(CatalogCheck::Deferred { .. }) => PolicyReach::Pending,
+        _ => PolicyReach::Full,
+    };
+    spec.check_reviewer_plan(plan, (&policy, reach), |_| ReviewerCheck::Stored)?;
     spec.check_plan_keys(plan)?;
-    plan.check_request_policy(&env.resolved_policy(ctx))
+    plan.check_used_policy(&policy, |key| spec.ignores_plan_key(key))
 }
 
 /// Each stage timeout names a stage of `spec` and stays within
@@ -1834,6 +1954,83 @@ mod tests {
                 .to_string()
                 .contains("changed while it was being retried")
         );
+    }
+
+    /// A cancelled `review` item of pull request #7, frozen at `head`, in `store`.
+    fn cancelled_review(store: &mut archon_queue::Store, head: &str) -> QueueItem {
+        let pr = "https://github.com/o/r/pull/7";
+        let onto = archon_core::pull_request::OntoPullRequest {
+            target: archon_core::pull_request::OntoTarget::Pr(7),
+            pr: archon_core::pull_request::PullRequestRef::from_url(pr).expect("a pull request"),
+            node_id: None,
+            head_repository: "o/r".to_owned(),
+            head_ref: "patch".to_owned(),
+            base_ref: "main".to_owned(),
+            head_sha: head.to_owned(),
+            review_only: true,
+        };
+        let item = QueueItem {
+            intent: None,
+            onto: Some(Box::new(onto)),
+            id: QueueItemId::new(),
+            repo: None,
+            pipeline: "review".to_owned(),
+            title: "review #7".to_owned(),
+            brief: "b".to_owned(),
+            priority: Default::default(),
+            dependencies: Vec::new(),
+            tags: Vec::new(),
+            model_plan: Default::default(),
+            model_reasons: None,
+            budget_usd: None,
+            stage_timeouts: Default::default(),
+            deadline: None,
+            autonomy: Default::default(),
+            origin: None,
+            supersedes: None,
+            fresh_retries: 0,
+            routed_provider: None,
+            provider_switch: None,
+            initiative: None,
+            risk: None,
+            state: QueueState::Queued,
+            created_at: archon_core::now(),
+            updated_at: archon_core::now(),
+        };
+        store.insert_item(&item, None).expect("a queued item");
+        let cancelled = QueueState::Cancelled { reason: None };
+        store
+            .transition_item(&item.id, cancelled, archon_core::now())
+            .expect("a queued item is cancelled")
+    }
+
+    #[test]
+    fn a_fresh_retry_whose_plan_went_stale_is_refused_before_it_reserves_anything() {
+        let mut store = archon_queue::Store::open_in_memory().unwrap();
+        let head = "a".repeat(40);
+        let item = cancelled_review(&mut store, &head);
+        assert!(store.dependents(&item.id).unwrap().is_empty(), "persisted");
+        check_fresh_retry(&store, &item, None).expect("nothing kept, nothing planned");
+
+        // A finish keeps a pass after the retry planned for none.
+        let kept = executor::review_post::KeptPost {
+            run: archon_core::id::PipelineRunId::new(),
+            stage: "review".to_owned(),
+            head: head.clone(),
+            fork: None,
+            reviewers: vec!["agt_reviewer".to_owned()],
+            body: format!("PASS at {head}"),
+            state: executor::review_post::PostState::Refused,
+            reason: None,
+        };
+        let key = executor::review_post::key(&item.id);
+        let raw = serde_json::to_string(&kept).unwrap();
+        store.kv_set(&key, &raw).unwrap();
+        let stale = check_fresh_retry(&store, &item, None).unwrap_err();
+
+        assert!(matches!(stale, ArchonError::Unavailable(_)), "{stale:?}");
+        assert!(stale.to_string().contains("nothing was queued"), "{stale}");
+        assert_eq!(store.kv_get(&key).unwrap(), Some(raw), "untouched");
     }
 
     fn reasons(key: &str) -> ModelReasons {

@@ -557,6 +557,25 @@ printf '[{"url":"https://github.com/o/r/pull/1","number":1,"headRefName":"%s","s
         );
         write_pipeline(&self.repo, name, toml);
     }
+
+    /// Copy `docs/examples/pipelines/<name>` into the repository's pipelines,
+    /// as a user does.
+    pub fn install_example(&self, name: &str) {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/examples/pipelines")
+            .join(name);
+        let installed = self.repo.join(".archon/pipelines").join(name);
+        std::fs::create_dir_all(&installed).expect("pipeline dir");
+        for entry in std::fs::read_dir(&example).expect("the example pipeline") {
+            let path = entry.expect("an example file").path();
+            let file = path.file_name().expect("a file name");
+            std::fs::copy(&path, installed.join(file)).expect("copy the example");
+        }
+        assert!(
+            installed.join("pipeline.toml").is_file(),
+            "{example:?} is a pipeline"
+        );
+    }
 }
 
 /// Free bytes that make the fake disk's probe hang for [`STALL`] first,

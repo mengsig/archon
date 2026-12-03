@@ -194,7 +194,7 @@ async fn a_note_an_earlier_build_sent_is_not_sent_again() {
     let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
     hold_children(&aether, Held::from([held(&worker, "worker")]));
     // An earlier build sent the note under its key; its reply was lost.
-    let note = child_brief_note(item.id.as_str(), &item.brief, false, "");
+    let note = child_brief_note(item.id.as_str(), &item.brief, None, "");
     let legacy = format!("child-brief:{}:{worker}", stage.id);
     h.backend
         .send_note(&worker, &note, &legacy)

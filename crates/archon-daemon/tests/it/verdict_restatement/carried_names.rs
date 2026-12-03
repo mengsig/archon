@@ -17,17 +17,75 @@ use serde_json::{Value, json};
 use super::records::{precheck, refusal};
 use super::settle;
 use crate::capped_retry::{lead_agent, reviewed_item, strict_item};
-use crate::common::delivery::{pass_by, record as unshipped};
-use crate::common::{Harness, REVIEW_MODEL, git};
+use crate::common::delivery::{change, pass_by, record as unshipped};
+use crate::common::{Harness, REVIEW_MODEL, completed, git};
 use crate::early_end::{
     cold_after_a_fail_the_next_commit_s_reader_answered, cold_after_a_fix_one_reviewer_read,
     cold_after_an_amend_and_a_fail_one_delta_answered, cold_after_an_amend_and_a_fix_many_read,
     cold_after_an_amend_and_a_standing_fail, cold_after_fixes_each_read_from_the_one_before,
     cold_after_fixes_one_reviewer_also_read_together,
     cold_after_reads_of_a_fix_from_the_merge_base, cold_after_separately_answered_blockers,
+    retire_model_of,
 };
 
 const SUMMARY: &str = "Shipped the reviewed head.";
+
+#[tokio::test]
+async fn an_untallied_review_uses_its_leads_issued_proof_policy() {
+    for inspection in [true, false] {
+        let h = Harness::new().await;
+        let item = reviewed_item(&h, ReviewLevel::Standard).await;
+        let first = h.running().await.remove(0);
+        let lead = lead_agent(&first);
+        let rule = archon_pipeline::child_brief::INSPECTION_RULE;
+        let issued = h.backend.requests().remove(0).instructions;
+        assert!(
+            issued.contains(rule),
+            "the initial lead was issued inspection proof"
+        );
+        if !inspection {
+            crate::link_common::amend_spawn_request(
+                &h.ctx,
+                &first,
+                "instructions",
+                json!(issued.replace(rule, "")),
+            )
+            .await;
+        }
+        let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+        let workspace = h.run(&item.id).await.workspace;
+        let base = git(&workspace, &["rev-parse", "HEAD"]);
+        let unreviewed = change(&workspace);
+        retire_model_of(&h, &first).await;
+        h.settle_running(|_| completed("The change is ready."))
+            .await;
+        h.backend.complete_delegated(
+            &reviewer,
+            json!({
+                "verdict": "fail",
+                "head": unreviewed["commit"],
+                "base": base,
+                "findings": [{
+                    "title": "Missing required label",
+                    "blocking": true,
+                    "citation": "The output must contain the label complete.",
+                    "evidence": {"path": "change.txt", "line": 1, "quote": "a change"}
+                }]
+            }),
+        );
+        h.dispatch().await;
+        h.dispatch().await;
+        let cold = h.running().await.remove(0);
+        assert_eq!(cold.attempt, 2);
+        assert_ne!(lead_agent(&cold), lead);
+        let told = refusal(precheck(&h, &cold, unreviewed).await);
+        assert_eq!(
+            told.contains("Set `structured.review` to `"),
+            !inspection,
+            "{told}"
+        );
+    }
+}
 
 /// What Archon logs each time the carried reads it judged make a review.
 const STANDS: &str = "earlier leads' reviews stand for an unchanged head";

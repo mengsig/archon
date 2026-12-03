@@ -1519,7 +1519,11 @@ async fn carried_read(
         Ok(outcome) => outcome,
         Err(why) => return Ok(Err(why)),
     };
-    let unread = RecordedIds::default();
+    // Resumed attempts use the original lead's issued contract.
+    let unread = attempts
+        .first()
+        .expect("the carried lead has an attempt")
+        .proof_policy_only();
     let recorded = RecordedIds::reading(attempts, child.agent.as_str());
     // A result no tallied attempt read, or of leads out of order, settles nothing.
     let read_in = recorded.filter(|_| *in_order).and_then(|recorded| {

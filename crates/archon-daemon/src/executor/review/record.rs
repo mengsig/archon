@@ -227,6 +227,15 @@ fn probes_of<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeMap<St
 }
 
 impl RecordedIds {
+    /// An untallied review has its lead's proof policy and no recorded findings.
+    pub(super) fn proof_policy_only(&self) -> Self {
+        Self {
+            issued_before_probes: self.issued_before_probes,
+            admits_inspection: self.admits_inspection,
+            ..Self::default()
+        }
+    }
+
     /// The IDs `stage`'s saved tally records; `beneath` lists its lead's
     /// descendants, each child of the lead in creation order.
     pub fn of(

@@ -38,7 +38,7 @@ struct Prepared {
     driver: RunDriver,
     base_vars: BTreeMap<String, String>,
     /// The worktree this start added; no run row names it yet.
-    added: Option<Cleanup>,
+    added: Option<AddedWorktree>,
     /// The branch this start created with it.
     created: Option<CreatedBranch>,
     /// The fork of a branch no run started on before, recorded with the run.
@@ -52,6 +52,12 @@ struct Prepared {
 struct CreatedBranch {
     name: String,
     tip: String,
+}
+
+#[derive(Clone)]
+struct AddedWorktree {
+    cleanup: Cleanup,
+    /// The owner's retry count when this start chose the checkout.
     fresh_retries: u32,
 }
 
@@ -69,7 +75,7 @@ struct Workspace {
     team_root: Option<PathBuf>,
     branch: String,
     base: String,
-    added: Option<Cleanup>,
+    added: Option<AddedWorktree>,
     created: Option<CreatedBranch>,
     fork: Option<NewFork>,
 }
@@ -963,7 +969,15 @@ async fn add_worktree(
     from: Start,
     team: bool,
 ) -> Result<Workspace, ArchonError> {
-    let target = ctx.store.lock().await.stack_fix(&item.id)?;
+    let (target, fresh_retries) = {
+        let store = ctx.store.lock().await;
+        let target = store.stack_fix(&item.id)?;
+        let fresh_retries = match &target {
+            Some(fix) => store.item(&fix.owner)?.fresh_retries,
+            None => item.fresh_retries,
+        };
+        (target, fresh_retries)
+    };
     let branch = worktree_branch(&manager(ctx), item, target.as_ref());
     let Fork {
         fork,
@@ -983,7 +997,7 @@ async fn add_worktree(
         tree.base = base;
     }
     let forked = tree.forked.take();
-    let workspace = worktree_workspace(tree, repo.path.clone(), owner, team);
+    let workspace = worktree_workspace(tree, repo.path.clone(), (owner, fresh_retries), team);
     let Some(record) = record else {
         if target.is_none() {
             merge_stack(ctx, repo, &workspace, &mut parents).await?;
@@ -1046,7 +1060,6 @@ async fn start_new_branch(
     workspace.created = owned.map(|tip| CreatedBranch {
         name: branch.clone(),
         tip,
-        fresh_retries: item.fresh_retries,
     });
     let checked = match stacked {
         Ok(_) => {
@@ -1315,16 +1328,19 @@ async fn merge_stack(
 fn worktree_workspace(
     tree: crate::worktree::Worktree,
     repo_path: PathBuf,
-    item: QueueItemId,
+    (item, fresh_retries): (QueueItemId, u32),
     team: bool,
 ) -> Workspace {
     assert!(tree.path.is_absolute());
     assert!(!tree.branch.is_empty());
-    let added = tree.added.then(|| Cleanup {
-        item,
-        repo_path,
-        worktree: tree.path.clone(),
-        snapshot: false,
+    let added = tree.added.then(|| AddedWorktree {
+        cleanup: Cleanup {
+            item,
+            repo_path,
+            worktree: tree.path.clone(),
+            snapshot: false,
+        },
+        fresh_retries,
     });
     let team_root = team.then(|| {
         let root = archon_pipeline::team::team_root(&tree.path);
@@ -1373,11 +1389,14 @@ async fn add_snapshot(
         "a snapshot is named for its item, so run end and gc know it"
     );
     tracing::info!(item = %item.id, snapshot = %snapshot.path.display(), commit = %snapshot.commit, "added a snapshot");
-    let added = Cleanup {
-        item: item.id.clone(),
-        repo_path: repo.path.clone(),
-        worktree: snapshot.path.clone(),
-        snapshot: true,
+    let added = AddedWorktree {
+        cleanup: Cleanup {
+            item: item.id.clone(),
+            repo_path: repo.path.clone(),
+            worktree: snapshot.path.clone(),
+            snapshot: true,
+        },
+        fresh_retries: item.fresh_retries,
     };
     Ok(Workspace {
         path: snapshot.path,
@@ -1455,10 +1474,14 @@ async fn launch(
 /// stack, and no Docker call is made under the run table the start holds.
 async fn abandon_worktree(
     ctx: &DaemonContext,
-    added: Option<Cleanup>,
+    added: Option<AddedWorktree>,
     created: Option<CreatedBranch>,
 ) -> Result<(), ArchonError> {
-    let Some(tree) = added else {
+    let Some(AddedWorktree {
+        cleanup: tree,
+        fresh_retries,
+    }) = added
+    else {
         assert!(created.is_none(), "a branch is created with its worktree");
         return Ok(());
     };
@@ -1466,20 +1489,18 @@ async fn abandon_worktree(
         tree.worktree.starts_with(&ctx.paths.worktrees),
         "only Archon's own worktrees are abandoned"
     );
-    let (mark, branch) = match created {
-        Some(branch) => {
-            let store = ctx.store.lock().await;
-            if store.item(&tree.item)?.fresh_retries != branch.fresh_retries {
-                return Ok(());
-            }
-            // Fresh retry takes the same mark under the store lock before moving a worktree.
-            let Some(mark) = ctx.collecting.mark(tree.item.clone()) else {
-                return Ok(());
-            };
-            (Some(mark), Some((branch.name, branch.tip)))
+    let mark = {
+        let store = ctx.store.lock().await;
+        if store.item(&tree.item)?.fresh_retries != fresh_retries {
+            return Ok(());
         }
-        None => (None, None),
+        // Fresh retry takes the same mark under the store lock before moving a worktree.
+        let Some(mark) = ctx.collecting.mark(tree.item.clone()) else {
+            return Ok(());
+        };
+        mark
     };
+    let branch = created.map(|branch| (branch.name, branch.tip));
     tracing::info!(worktree = %tree.worktree.display(), "removing the worktree of an abandoned start");
     finish::remove_worktree(ctx, tree, ABANDONED, mark, branch).await
 }

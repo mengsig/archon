@@ -869,7 +869,7 @@ async fn remove_ended_worktree(
     };
     // While the worktree exists, its symlinks show where its stacks run from.
     crate::compose::tear_down(ctx, &cleanup.item, &cleanup.worktree, when).await?;
-    finish::remove_worktree(ctx, cleanup, when, Some(mark), None).await?;
+    finish::remove_worktree(ctx, cleanup, when, mark, None).await?;
     Ok(FollowUp::default())
 }
 

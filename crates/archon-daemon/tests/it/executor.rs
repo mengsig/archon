@@ -1865,7 +1865,7 @@ fn a_fresh_retry_keeps_the_branch_of_an_abandoned_start() {
         .expect("git is installed");
     let script = r#"#!/bin/sh
 for arg do
-    if [ "$arg" = merge-base ]; then
+    if [ "$arg" = merge-base ] && [ -e "$0.armed" ]; then
         "$ARCHON_TEST_REAL_GIT" "$@" || exit "$?"
         touch "$0.started" || exit 1
         attempt=0
@@ -1899,11 +1899,35 @@ exec "$ARCHON_TEST_REAL_GIT" "$@"
 #[ignore = "run by a_fresh_retry_keeps_the_branch_of_an_abandoned_start"]
 async fn fresh_retry_during_start() {
     let sync = std::path::PathBuf::from(std::env::var_os("ARCHON_TEST_GIT_SYNC").unwrap());
-    let h = Harness::new().await;
-    let item = h.enqueue("cancelled and retried mid-start").await;
-    tokio::time::timeout(Duration::from_secs(8), retry_mid_start(&h, &item, &sync))
+    for existing_branch in [false, true] {
+        let h = Harness::new().await;
+        let item = h.enqueue("cancelled and retried mid-start").await;
+        if existing_branch {
+            requeue_without_worktree(&h, &item).await;
+        }
+        std::fs::write(sync.join("git.armed"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(8), retry_mid_start(&h, &item, &sync))
+            .await
+            .expect("the start and fresh retry finished");
+        for marker in ["git.armed", "git.started", "git.release"] {
+            std::fs::remove_file(sync.join(marker)).unwrap();
+        }
+    }
+}
+
+async fn requeue_without_worktree(h: &Harness, item: &archon_core::queue::QueueItem) {
+    h.dispatch().await;
+    let run = h.run(&item.id).await;
+    executor::cancel_item(&h.ctx, &item.id, "operator")
         .await
-        .expect("the start and fresh retry finished");
+        .unwrap();
+    assert_eq!(worktree_of(h, item), run.workspace);
+    let tree = run.workspace.to_str().unwrap();
+    git(&h.repo, &["worktree", "remove", "--force", tree]);
+    assert_worktree_removed(h, &run.workspace);
+    assert!(!git(&h.repo, &["rev-parse", "--verify", &run.branch]).is_empty());
+    h.cli(crate::refresh::retry(item, false)).await.unwrap();
+    assert_eq!(h.state(&item.id).await, QueueState::Queued);
 }
 
 async fn retry_mid_start(

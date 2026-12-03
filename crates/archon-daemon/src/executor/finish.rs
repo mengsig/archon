@@ -386,12 +386,12 @@ pub(super) async fn remove_worktree(
     ctx: &DaemonContext,
     cleanup: Cleanup,
     when: &str,
-    mark: Option<crate::gc::Mark>,
+    mark: crate::gc::Mark,
     branch: Option<(String, String)>,
 ) -> Result<(), ArchonError> {
     assert!(
-        branch.is_none() || (mark.is_some() && !cleanup.snapshot),
-        "only a reserved branch worktree can be removed with its branch"
+        branch.is_none() || !cleanup.snapshot,
+        "a snapshot has no branch"
     );
     assert!(cleanup.worktree.starts_with(&ctx.paths.worktrees));
     let cache_dirs = ctx.config.worktrees.cache_dirs.clone();

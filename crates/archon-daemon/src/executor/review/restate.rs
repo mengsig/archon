@@ -47,13 +47,8 @@ lacking either is a follow-up)";
 const CITED: &str = "\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) or \"evidence\" \
 (a test name, command output or code line)";
 
-/// What the replacement reviewer is told to return, pasted by the lead: each blocker
-/// grounded as the contract its lead was issued asks (`issued_before_probes` or not).
-fn shape(issued_before_probes: bool) -> String {
-    let grounded = match issued_before_probes {
-        true => CITED,
-        false => PROVEN,
-    };
+/// What the replacement reviewer returns, with the evidence rule for its scope.
+fn shape(grounded: &str) -> String {
     let shape = format!(
         "End by calling `complete_task` with `structured` set to \
 {{\"verdict\": \"pass\" or \"fail\", \"head\": \"<full commit you read>\", \"base\": \"<commit the diff starts at>\", \
@@ -62,11 +57,7 @@ fn shape(issued_before_probes: bool) -> String {
 is \"unable\" with a \"reason\", never a fail. If you cannot call it, \
 your final message is that JSON object alone: no `complete_task` word, no YAML, nothing before or after it."
     );
-    assert_eq!(
-        shape.contains("\"probe\""),
-        !issued_before_probes,
-        "only a contract issued with the probe rule asks for one"
-    );
+    assert!(!grounded.is_empty(), "a replacement has an evidence rule");
     assert!(!shape.contains('\n'), "the lead pastes one line");
     shape
 }
@@ -107,7 +98,15 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if why.starts_with(UNABLE_REFUSAL) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
-    let text = note(reviewer, &why, &shape(recorded.issued_before_probes));
+    let grounds = match (
+        recorded.prior_delta.is_some(),
+        recorded.issued_before_probes,
+    ) {
+        (true, _) => "the evidence the contract's order for this scope asks for",
+        (false, true) => CITED,
+        (false, false) => PROVEN,
+    };
+    let text = note(reviewer, &why, &shape(grounds));
     tell(ctx, &stage, lead, reviewer, &text).await
 }
 
@@ -397,7 +396,7 @@ mod tests {
         let text = note(
             &reviewer,
             "its result carries\nno readable verdict",
-            &shape(false),
+            &shape(PROVEN),
         );
         assert!(!text.contains('\n'), "{text}");
         assert!(text.contains(
@@ -410,7 +409,7 @@ mod tests {
     /// A lead issued its contract before blockers needed a probe pastes the rule it holds.
     #[test]
     fn the_shape_grounds_a_blocker_as_the_leads_contract_was_issued() {
-        let (now, before) = (shape(false), shape(true));
+        let (now, before) = (shape(PROVEN), shape(CITED));
         assert!(
             now.contains("and \"probe\"") && now.contains("lacking either is a follow-up"),
             "{now}"

@@ -2942,7 +2942,15 @@ named reads make a shorter record is refused, as is one with fewer reads.
 Fewer fail the run with the reasons. Review rounds count commits with at least
 one blocking fail.
 
-Later rounds converge on what the first reads judged. The whole-change reads
+The initial review order calls for an exhaustive whole-change read against the
+original request, with all findings returned in one verdict. A fix review
+checks each open ID and required fix against the delta since the last reviewed
+head, with the full request for reference. For contracts issued with these
+orders, a verdict anchored to a previously reviewed base uses the per-finding
+delta rules below (`review/delta.rs`). Already-issued contracts retain their
+original order and evidence rules for every round.
+
+Outside that delta path, the whole-change reads
 judge the change's tests once; a later read (a re-review, a verdict that answers in
 `resolved_findings` or `findings[].id` an ID Archon recorded before it (handed
 on by an earlier attempt, or of a reviewer created before this one; never an
@@ -2960,7 +2968,7 @@ answers that fail's IDs, a fail whose
 blockers are all new, none a test gap, and none states a `failure_scenario`
 (the input and the wrong result or crash) is refused as no verdict and
 counts for no round. A later round thus fails only on an open finding or a
-concrete new failure. In any round, a new blocking finding gives `citation`
+concrete new failure. Under the probe rule, a new blocking finding gives `citation`
 (a short verbatim quote of the request, or a spec or doc line with its path)
 and `probe` (`{"command", "expected", "observed"}`, all filled). Before any
 other check, at the reviewer's `submit_verdict` and at the gate (both also reading a
@@ -3139,10 +3147,23 @@ gate holds a blocker open, its refusal says for each ID why: which passes
 read past the fail without confirming it, or why a confirmation does not
 count (the branch no longer holds its head, its pass does not hold for the
 branch head, it read the failing head or a commit not after it, a later read
-lists the ID open again, or its delta starts after the failing head). A
-delta reviewer fails only on a defect in the commits it reads, or an open
-finding left unfixed: a new finding in code a pass already read is
-`"blocking": false`.
+lists the ID open again, or its delta starts after the failing head).
+
+In a fix review under the new orders, each new would-be blocker states a
+`failure_scenario` and its own `classification`. A `regression` cites changed
+lines in `delta_lines`. A `serious-security-or-data-loss` finding blocks even
+if it predates the fix. A `pre-existing` finding becomes a follow-up only
+when `paired_heads` shows the same failure at the same location. It gives a
+shared path and a full commit, positive line number and matching code quote
+for the first failed head (first reviewed if none failed) and delivered head.
+When the latest reviewed base differs from the first head, the comparison
+also needs the matching line at that base. A mandated blocker or one with
+missing or inconclusive evidence stays blocking. The gate counts the
+classified findings individually, so follow-ups in a mixed list add no
+blockers. The delta gate checks prose on both sides of the verdict and
+outside its JSON record. A positive blocker count, an explicit remaining
+blocker, or ambiguous prose disputes a pass even when every open ID is
+confirmed. Only the structured record can establish settlement.
 Archon assigns each new finding an ID from its reviewer agent and ordinal.
 An anchored pass may settle an omitted disposition when the reviewed delta
 includes a retained, non-merge commit with that ID's `Review-Fix` trailer
@@ -3504,11 +3525,11 @@ A field that is exactly `approve_with_nonblocking_finding(s)` or
 `pass_disputed` and the head checks still hold it; a `VERDICT:` line or
 prose with those words is not read as one.
 
-One exception, for a reviewer's result only (§8.2): its prose's `blocker`,
+Outside the stricter fix-review order in §8.2, a reviewer's prose words `blocker`,
 `blockers` and `blocking` take nothing back when its `structured` result has
 `verdict` `"pass"`, lists no finding but `"blocking": false` ones, and names in
 `resolved_findings` every blocking finding ID open before that reviewer. Every
-other check of the prose holds, and a stage's own verdict is read as above.
+other check of the prose holds. A stage's own verdict follows the rules above.
 
 The open IDs are one set (`executor/review.rs`, `open_ids`): the gate's own
 open list (`coverage::note_blockers`, which defines what is open) over the

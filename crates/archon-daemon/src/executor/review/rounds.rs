@@ -9,6 +9,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{StageOutcome, StageRun, review_tally_key};
+use archon_pipeline::child_brief::ReviewerOrder;
 use archon_pipeline::contract::{REVIEW_CAP_WAIT_MINUTES, REVIEW_ROUND_CAP};
 use archon_pipeline::review::{ReviewFinding, Verdict};
 use serde::{Deserialize, Serialize};
@@ -1140,7 +1141,19 @@ async fn findings_note(
     };
     // Listed by ID, as a resumed lead's handoff lists them.
     open.sort_by(|a, b| a.id.cmp(&b.id));
-    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+    let (workspace, comparison) = {
+        let store = ctx.store.lock().await;
+        let workspace = store.run(&stage.run)?.workspace;
+        let comparison = if record::reviewer_order(&store, stage)? == ReviewerOrder::Initial {
+            record::review_history(&store, stage, &tally.reports)?
+                .comparison_head()
+                .map(|head| format!(" Use `{head}` as the first head for paired evidence."))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (workspace, comparison)
+    };
     let findings: Vec<(&str, &str)> = open
         .iter()
         .map(|b| (b.id.as_str(), b.description.as_str()))
@@ -1153,7 +1166,7 @@ async fn findings_note(
         Err(error) => return Ok(Err(error.to_string())),
     };
     Ok(Ok(Some(format!(
-        "These blocking findings are open. For the next review, give the reviewer this list or its file path. Ask the reviewer to return each ID it confirms fixed in `resolved_findings` (the ID string, or an object with that `id` and an optional `status` of `\"resolved\"`, `\"withdrawn\"` or `\"open\"`), to list each finding still open again in `findings` with its `id` and a `citation` or `evidence` (an ID in both lists stays open), and to review the new delta. Give it the request verbatim and each finding's cited text, and mark each finding you dispute with the quote that refutes it: the reviewer upholds it with a citation or withdraws it (`\"status\": \"withdrawn\"`). Non-blocking findings are follow-ups for your result and need no further review.\n\n{list}"
+        "These blocking findings are open. For the next review, give the reviewer this list or its file path. Ask the reviewer to return each ID it confirms fixed in `resolved_findings` (the ID string, or an object with that `id` and an optional `status` of `\"resolved\"`, `\"withdrawn\"` or `\"open\"`), to list each finding still open again in `findings` with its `id` and a `citation` or `evidence` (an ID in both lists stays open), and to review the new delta. Give it the request verbatim and each finding's cited text, and mark each finding you dispute with the quote that refutes it: the reviewer upholds it with a citation or withdraws it (`\"status\": \"withdrawn\"`). Non-blocking findings are follow-ups for your result and need no further review.{comparison}\n\n{list}"
     ))))
 }
 

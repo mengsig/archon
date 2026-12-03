@@ -302,7 +302,7 @@ async fn a_warning_owed_when_archond_stopped_reaches_the_lead_or_else_the_operat
         let mut store = h.ctx.store.lock().await;
         for (purpose, text) in texts {
             store.kv_set(&key("", purpose), text).unwrap();
-            store.kv_set(&key("_owed", purpose), text).unwrap();
+            store.kv_set(&key("_due", purpose), text).unwrap();
         }
     }
     // The lead refuses the first, as one ended would, and takes the second.
@@ -329,7 +329,7 @@ async fn a_warning_owed_when_archond_stopped_reaches_the_lead_or_else_the_operat
     );
     for (purpose, _) in texts {
         assert_eq!(
-            store.kv_get(&key("_owed", purpose)).unwrap(),
+            store.kv_get(&key("_due", purpose)).unwrap(),
             None,
             "settled"
         );
@@ -337,6 +337,55 @@ async fn a_warning_owed_when_archond_stopped_reaches_the_lead_or_else_the_operat
     assert!(store.kv_get(&key("_told", "refused:a")).unwrap().is_some());
     assert_eq!(store.kv_get(&key("_told", "refused:b")).unwrap(), None);
     assert_eq!(item.id, store.run(&stage.run).unwrap().item);
+}
+
+#[tokio::test]
+async fn warnings_an_earlier_build_left_reach_whom_it_owed_them() {
+    let h = Harness::new().await;
+    h.enqueue("legacy warnings").await;
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    let lead = stage.aether_agent.clone().expect("a lead");
+    let key = |kind: &str, purpose: &str| format!("stage_warning{kind}/{}/{purpose}", stage.id);
+    let notice = format!("Child d refused. The stage's lead {lead} refused this warning (gone).");
+    {
+        // As an earlier build left them, before this one ever ran.
+        let mut store = h.ctx.store.lock().await;
+        store.kv_delete("stage_warning_legacy_replayed").unwrap();
+        store
+            .kv_set(&key("", "refused:c"), "Child c refused.")
+            .unwrap();
+        store
+            .kv_set(&key("", "refused:d"), "Child d refused.")
+            .unwrap();
+        store.kv_set(&key("_owed", "refused:d"), &notice).unwrap();
+        store
+            .kv_set(&key("", "refused:f"), "Child f refused.")
+            .unwrap();
+        store.kv_set(&key("_told", "refused:f"), "then").unwrap();
+        store
+            .kv_set(&key("", "unproven:e"), "Child e unproven.")
+            .unwrap();
+    }
+    for _ in 0..2 {
+        h.dispatch().await;
+    }
+    // c stopped before its lead answered; d's notice was owed the operator.
+    assert_eq!(notes_to(&h, &lead), vec!["Child c refused.".to_owned()]);
+    let store = h.ctx.store.lock().await;
+    let posted: Vec<String> = (store.feed_after(0, 10_000).unwrap().into_iter())
+        .filter_map(|entry| match entry.entry {
+            FeedEntry::Notification(n) if n.kind == NotificationKind::Decision => Some(n.text),
+            _ => None,
+        })
+        .filter(|text| text.contains("refused this warning"))
+        .collect();
+    assert_eq!(posted, vec![notice], "the operator told once, as owed");
+    for purpose in ["refused:c", "refused:d"] {
+        assert_eq!(store.kv_get(&key("_due", purpose)).unwrap(), None);
+        assert_eq!(store.kv_get(&key("_owed", purpose)).unwrap(), None);
+    }
+    assert!(store.kv_get(&key("_told", "refused:d")).unwrap().is_some());
 }
 
 /// A model `[models] deny` refuses.

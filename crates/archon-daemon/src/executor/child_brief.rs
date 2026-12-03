@@ -759,30 +759,86 @@ async fn deliver_warning(
 /// earlier pass or archond left undelivered reaches the lead or the operator.
 /// One that fails stays owed; the first such error is returned after the rest.
 async fn deliver_owed_warnings(ctx: &DaemonContext) -> Result<(), ArchonError> {
-    let owed = stage_note::owed_warnings(&*ctx.store.lock().await)?;
+    let (legacy, owed) = {
+        let mut store = ctx.store.lock().await;
+        let replayed = stage_note::replay_legacy_warnings(&mut store)?;
+        if replayed > 0 {
+            tracing::info!(
+                replayed,
+                "lead warnings an earlier build recorded are due again"
+            );
+        }
+        (
+            stage_note::legacy_notices(&store)?,
+            stage_note::owed_warnings(&store)?,
+        )
+    };
     let mut first_error = None;
+    for (stage, purpose, notice) in legacy {
+        let Some((stage, item)) = stage_and_item(ctx, &stage).await? else {
+            continue;
+        };
+        tracing::info!(stage = %stage.id, %purpose, "posting an operator notice an earlier build owed");
+        let outcome = post_legacy_notice(ctx, (&item, &stage), &purpose, notice).await;
+        keep_first_error(&mut first_error, outcome)?;
+    }
     for (stage, purpose, text) in owed {
-        let (stage, item) = {
-            let store = ctx.store.lock().await;
-            let stage = match store.stage_run(&stage) {
-                Ok(stage) => stage,
-                // Pruned with its run: `stage_note::prune_orphans` drops the record.
-                Err(ArchonError::NotFound(_)) => continue,
-                Err(error) => return Err(error),
-            };
-            let item = store.run(&stage.run)?.item;
-            (stage, item)
+        let Some((stage, item)) = stage_and_item(ctx, &stage).await? else {
+            continue;
         };
         tracing::info!(stage = %stage.id, %purpose, "delivering an owed stage warning");
-        match deliver_warning(ctx, (&item, &stage), &purpose, &text).await {
-            Err(error) if error.is_store() => return Err(error),
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
-            Ok(()) => {}
-        }
+        let outcome = deliver_warning(ctx, (&item, &stage), &purpose, &text).await;
+        keep_first_error(&mut first_error, outcome)?;
     }
     first_error.map_or(Ok(()), Err)
+}
+
+/// Stage run `stage` and its item, or `None` once it was pruned with its run,
+/// when `stage_note::prune_orphans` drops its records.
+async fn stage_and_item(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+) -> Result<Option<(StageRun, QueueItemId)>, ArchonError> {
+    let store = ctx.store.lock().await;
+    let stage = match store.stage_run(stage) {
+        Ok(stage) => stage,
+        Err(ArchonError::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let item = store.run(&stage.run)?.item;
+    Ok(Some((stage, item)))
+}
+
+/// Keep `outcome`'s error in `first` unless one is kept; a store error, which
+/// later deliveries would meet too, is returned at once.
+fn keep_first_error(
+    first: &mut Option<ArchonError>,
+    outcome: Result<(), ArchonError>,
+) -> Result<(), ArchonError> {
+    match outcome {
+        Err(error) if error.is_store() => Err(error),
+        Err(error) => {
+            first.get_or_insert(error);
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+/// Post `notice`, owed to the operator by an earlier build once `stage`'s lead
+/// refused its warning about `purpose`, then settle it; never to the lead.
+async fn post_legacy_notice(
+    ctx: &DaemonContext,
+    (item, stage): (&QueueItemId, &StageRun),
+    purpose: &str,
+    notice: String,
+) -> Result<(), ArchonError> {
+    assert!(!notice.trim().is_empty(), "a notice says something");
+    if !stage_note::is_told(&*ctx.store.lock().await, &stage.id, purpose)? {
+        let (item, run) = (Some(item.clone()), Some(stage.run.clone()));
+        feed::notify(ctx, NotificationKind::Decision, notice, item, run).await?;
+    }
+    stage_note::settle_legacy_notice(&mut *ctx.store.lock().await, &stage.id, purpose)
 }
 
 /// `child`'s role, or `None` once Aether no longer knows it.

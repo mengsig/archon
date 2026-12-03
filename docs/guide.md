@@ -1159,13 +1159,49 @@ both, as in `direct → adaptive`.
 
 ### Stacked changes
 
-An item that `depends_on` an unmerged item of its own repository stacks on it:
-its branch forks from the first unmerged parent's, and `archond` opens its
-pull request against that branch. One stacked on a passed `review` item
-starts from the head it passed instead (see
+An item that `depends_on` an unmerged item of its own repository stacks on it
+when that item delivered a branch of its own (its own pull request, or with
+`ship = local` its branch, unless it needed no change): its branch forks from the first unmerged
+parent's, and `archond` opens its pull request against that branch. A
+dependency that delivered no branch of its own, because it needed no change,
+shipped nothing (a measurement or report), or went into another pull request
+`onto`, is only waited for: the item starts from the base, nothing of the
+dependency's is merged in, and its delivery is not held to any review that
+dependency built on. `archon queue show` and `get_item` say of each
+dependency which it is ("stacks on PR #12 …" or "waits for qi_… …"), and
+once where the item starts. That is decided when a run first starts on the
+item's branch and kept for every later run on it; a fresh retry decides
+again. A parent that delivered by pull request while the repository now
+ships locally, or locally while it now ships by pull request, refuses the
+item's start and says what to do. Several
+open parents are fine: the item stacks on all of them. One stacked on a
+passed `review` item starts from the head it passed instead, and is shown
+stacked on that pull request (see
 [Reviewing a contributor's pull request](#reviewing-a-contributors-pull-request)).
 Other parents are merged in. A parent's merge retargets the child PR; later parent commits are merged
 forward. Conflicts create a fix item on the child branch, visible in the queue.
+
+A branch a run started on under Archon 1.7.0 or earlier has no record of
+what it was forked from, and Archon does not guess. An ordinary retry on
+such a branch is refused when the item has a dependency in its repository,
+and so is its delivery when a `review` item is among what it may build on.
+A refresh or restack fix of such a branch is refused like the retry, and a
+delivered item stacked on a parent from then is no longer restacked or
+retargeted: Archon raises one blocker for it and leaves it as delivered,
+and `archon queue refresh` of it is refused.
+All say to run `archon queue retry <item> --fresh`, which forks a new
+branch from the dependencies as they are now and records it. Until then
+`queue show` says of such a dependency that whether the branch builds on
+its code was never recorded. An item with no dependency in its repository
+is retried on its branch as before. A refresh or restack fix that finished
+before its item was retried `--fresh` worked on the branch the item left,
+and is refused when retried, also when the fresh retry never started: retry
+the item, and refresh it again once it has delivered. A branch of the item's name that no run
+started on (an interrupted start can leave one) is likewise never adopted
+or deleted: the start is refused until you delete it, with its worktree, or
+retry `--fresh`. With `ship = local`, an item queued after a dependency
+whose pull request merged starts only when the commit it checks out holds
+that merge; otherwise the start says to update the base and retry.
 
 A parent merged on GitHub as a squash or a rebase leaves the base holding its
 content under commits of its own, which a plain merge into the child would

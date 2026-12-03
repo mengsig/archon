@@ -982,6 +982,8 @@ struct FakeState {
     message_failures: VecDeque<ArchonError>,
     /// Agents a stage agent delegated to, as Aether holds them.
     delegated: Vec<Descendant>,
+    /// Children created, including any the fleet has since forgotten.
+    delegated_count: usize,
     /// Their creations and task settlements in Aether's event order.
     event_order: Vec<Event>,
     descendant_failures: VecDeque<ArchonError>,
@@ -1574,10 +1576,12 @@ impl FakeBackend {
         let mut state = self.state();
         let known = state.knows(parent) || state.delegated.iter().any(|d| d.agent == *parent);
         assert!(known, "only a created agent delegates: {parent}");
-        let n = state.delegated.len() + 1;
+        state.delegated_count += 1;
+        let n = state.delegated_count;
         // As Aether names an agent: `agt_` and the 26 characters of a ULID.
         let agent = AetherAgentId::parse(&format!("agt_{n:026}")).expect("agent id");
         let task = AetherTaskId::parse(&format!("tsk_child{n:04}")).expect("task id");
+        assert!(!state.outcomes.contains_key(&task), "a new child task");
         state.event_order.push(Event::Created(agent.clone()));
         state.delegated.push(Descendant {
             agent: agent.clone(),

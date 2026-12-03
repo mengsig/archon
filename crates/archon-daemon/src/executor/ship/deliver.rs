@@ -536,6 +536,11 @@ async fn reroute(
             Ok(merged) => merged,
             Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
         };
+    let review = ctx.store.lock().await.run_review(&claimed.run.id)?;
+    let merged = match checked_review_head(merged, review.as_ref()) {
+        Ok(merged) => merged,
+        Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
+    };
     tracing::info!(run = %claimed.run.id, merged = %rerouted.onto.pr.url(), commit = %merged.commit, "onto pull request merged; delivering in a new one");
     open_for_delivery(ctx, claimed, repo, &merged, opening).await
 }

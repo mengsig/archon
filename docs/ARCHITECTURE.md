@@ -3869,7 +3869,9 @@ table and delivers it off every lock:
    tree, delivery stops with a `BLOCKED:` error too, since that check
    passed on the checked tree only; with none, the merge is not checked
    again, as a refresh's merge done in place is not, and the pull request
-   says so. Merges earlier tries pushed are built on only when each, from
+   says so. An approval that inferred a fix must still match the rerouted
+   commit before Archon can push it.
+   Merges earlier tries pushed are built on only when each, from
    the oldest, is the merge a try makes again of the commit below it and
    the base commit it names: a new merge commit of those two parents with
    the same tree. A link whose try would have merged nothing, one side

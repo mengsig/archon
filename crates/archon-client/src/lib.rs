@@ -100,6 +100,14 @@ impl Principal {
     }
 }
 
+/// A daemon that accepted the connection, and how its handshake ended: a
+/// timeout or a closed connection here means it is up but not answering.
+#[derive(Debug)]
+pub struct Accepted {
+    pub handshake: Result<ArchonClient, ArchonError>,
+    pub peer: Option<u32>,
+}
+
 /// A live feed subscription; closes when the connection drops.
 #[derive(Debug)]
 pub struct FeedSubscription {
@@ -126,23 +134,22 @@ impl ArchonClient {
         Self::handshake_on(open(socket).await?, kind).await
     }
 
-    /// Keep the kernel's socket peer PID even if the handshake is refused.
-    /// Some platforms do not report a PID for Unix socket peers.
+    /// Keep the kernel's socket peer PID even if the handshake is refused: `Err`
+    /// only when no daemon accepted; a failed handshake is an [`Accepted`].
     pub async fn connect_with_peer_pid(
         socket: &Path,
         kind: ClientKind,
-    ) -> (Result<Self, ArchonError>, Option<u32>) {
-        let stream = match open(socket).await {
-            Ok(stream) => stream,
-            Err(error) => return (Err(error), None),
-        };
-        let pid = stream
+    ) -> Result<Accepted, ArchonError> {
+        let stream = open(socket).await?;
+        // Some platforms do not report a PID for Unix socket peers.
+        let peer = stream
             .peer_cred()
             .ok()
             .and_then(|credentials| credentials.pid())
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|pid| *pid > 1);
-        (Self::handshake_on(stream, kind).await, pid)
+        let handshake = Self::handshake_on(stream, kind).await;
+        Ok(Accepted { handshake, peer })
     }
 
     async fn handshake_on(stream: UnixStream, kind: ClientKind) -> Result<Self, ArchonError> {

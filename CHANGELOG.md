@@ -280,6 +280,97 @@
   pointing at `adaptive` and the example; an item queued on it before the
   upgrade fails at start with that reason and blocks nothing else.
 
+### Fixed
+
+- Update handover fixes from the review of
+  [#541](https://github.com/mengsig/archon/pull/541):
+  - An archond that accepts the updater's connection but misses its 5-second
+    handshake is up, not stopped. The update stops at that step, resumably,
+    with nothing planned. Before, it was recorded as down: the updater skipped
+    its restart and could report done while the old archond kept serving.
+  - A second `archon update --yes` follows a running update only once that
+    updater records its job, only for the same installation, and with
+    `--version` only when the job installs that release. Otherwise it stops
+    and names the running release. It succeeds only when the job it followed
+    ends done on the release it asked for. Before, concurrent `--version A`
+    and `--version B` callers could both exit 0 after only A was installed.
+    It follows only the job the running updater published under a lock held
+    until that updater exits, never a record a finished, failed or
+    interrupted updater left, and says it is waiting until then. An older
+    release's updater publishes no job, so after 30 seconds the command says
+    to follow that update with `archon status`. The updater leaves the job,
+    as it ended, in the file it published, so a command that resumes after a
+    later update replaced the record still reports the job it followed. When
+    the updater it followed was killed before it reported, the command says
+    so and names the resume, even when a later update finished that job. A
+    `--version` command waits for an unpinned update to choose its release
+    before it compares them, and a job recorded with an error never counts
+    as done.
+  - `--version` is matched against the release an update installs, not the
+    one it selected. An unpinned update whose latest release is older than
+    the installed one keeps the installed release, so `--version` of that
+    latest release no longer resumes it and exits 0 without the downgrade.
+    A command whose own updater ends succeeds only when that updater's job
+    is done on the release it asked for. That updater reports its job in a
+    receipt of the command's own, so a command that resumes after another
+    update replaced the record still reports its own job, also with
+    `--json`, and no longer fails because the record moved on. The updater
+    writes the receipt only while it is the very file the command made,
+    known by its inode, never through a link or into another file or a FIFO
+    put in its place; the command reads it from the file it holds open.
+    When the updater cannot record its failure, it still reports it, with
+    both causes.
+  - Before each step after the release is installed, the updater checks
+    again, under the install lock, that the installed archon is the release
+    the update installed; before a step stops or starts a daemon, also that
+    the installed Aether serves it. When another install replaced archon in
+    between, for example `archon update --no-restart`, the step stops and
+    starts nothing, the update is not recorded as done, and the message
+    names the command that reinstalls the release. Aether's protocols are
+    checked even when its version did not change: a record an older updater
+    wrote never checked them. An Aether that changed before the handover was
+    planned is taken when it still serves the release.
+  - A pinned downgrade keeps a copy of the updater under
+    `update-worker/<version>/` in the data directory before it installs the
+    older release, which may not read the update record. A failure then says
+    to resume with that copy (`<copy> update --yes`), and `archon status`
+    names it too. The copy only finishes the update it was kept for, never
+    another release, and is removed when that update is done. Before, a
+    retry with the older `archon` could select the latest release. The copy
+    knows itself by its own location and the `kept-for` marker beside it:
+    run for another instance's data directory, it refuses before it opens a
+    job, and an installation in a directory of the same shape, which has no
+    marker, still updates itself. Only copies marked for the data directory
+    are removed, never such an installation, anything else under
+    `update-worker/`, or another instance's copies behind a linked
+    `update-worker`. A downgrade keeps its copy only in a directory it made
+    or marked, and stops before it installs when that place holds anything
+    else, an installation included. The directory takes its name with its
+    marker already in it, so a downgrade interrupted while it made the
+    directory can be run again instead of being refused; anything else at
+    `update-worker/claim`, where it prepares that directory, is left as it is
+    and named. A command that followed an updater that was killed takes the
+    resume it names from that job's own record only: the kept copy once a
+    downgrade recorded it, and then never a plain `archon update --yes`. When
+    another update has replaced the job, it names that update. A job that
+    finished in the meantime needs no resume. When the record is gone or
+    unreadable it says so. For an unreadable record, it directs you to the
+    kept updater's JSON status to confirm the job ID and unfinished phase
+    before resuming.
+  - `archon daemon upgrade --archon` runs `archon update --no-restart` for an
+    installer's binary, so with `[update] auto_update` it no longer starts a
+    handover of its own beside archond's restart.
+  - A failed `aether update` is kept in the update record and no longer stops
+    the handover when the installed Aether serves the release: its minimum
+    version and its protocol range. The release's supported Aether protocol
+    range, not only its minimum version, is checked before either daemon
+    stops. When that check fails after a failed `aether update`, both
+    errors are kept.
+  - A configured remote `trusted_origins` with capitals (say
+    `https://Box.ts.net`) no longer leaves every retry stopped at
+    'Reapplying the remote configuration': the configuration is normalized
+    before it is compared with what archond serves.
+
 ## 1.7.0
 
 Released 2026-12-02.

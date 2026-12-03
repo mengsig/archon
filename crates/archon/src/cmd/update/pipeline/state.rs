@@ -8,6 +8,7 @@ use archon_core::update_progress::{self, Phase, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::super::Requirement;
 use crate::cli::UpdateArgs;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -22,11 +23,18 @@ pub(super) struct State {
     pub release: Option<String>,
     pub target: Option<String>,
     pub minimum_aether: Option<String>,
+    /// The installed release's Aether protocols; absent from older checkpoints.
+    #[serde(default)]
+    pub requirement: Option<Requirement>,
     pub aether: Option<AetherBuild>,
     pub handover: Option<Handover>,
     pub prior_generation: Option<u64>,
     pub wait: u64,
     pub requeue: bool,
+    /// The kept updater that finishes this job after an older release was
+    /// installed; absent from older checkpoints and from jobs that need none.
+    #[serde(default)]
+    pub recovery: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,11 +101,13 @@ impl State {
             release: None,
             target: None,
             minimum_aether: None,
+            requirement: None,
             aether: None,
             handover: None,
             prior_generation: None,
             wait: args.wait,
             requeue: args.requeue,
+            recovery: None,
         };
         if let Some(line) = switched {
             fresh.note(line);
@@ -112,13 +122,7 @@ impl State {
         socket: &Path,
         dedicated: bool,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.archon == archon && self.config == config && self.socket == socket,
-            "a pending update belongs to {}, config {}, socket {}; resume it there with `archon update --yes`",
-            self.archon.display(),
-            self.config.display(),
-            self.socket.display()
-        );
+        self.check_installation(archon, config, socket)?;
         anyhow::ensure!(
             self.dedicated == dedicated,
             "[aether] mode changed during the update"
@@ -126,15 +130,42 @@ impl State {
         Ok(())
     }
 
-    /// `Some` with the line that records the switch when `args` names another
-    /// release, which is allowed only before archond is stopped.
+    /// That this update is for the archon at `archon` with `config` and `socket`.
+    pub fn check_installation(
+        &self,
+        archon: &Path,
+        config: &Path,
+        socket: &Path,
+    ) -> anyhow::Result<()> {
+        assert!(
+            archon.is_absolute() && config.is_absolute() && socket.is_absolute(),
+            "an installation is named by resolved paths"
+        );
+        anyhow::ensure!(
+            self.archon == archon && self.config == config && self.socket == socket,
+            "a pending update belongs to {}, config {}, socket {}; resume it there with `archon update --yes`",
+            self.archon.display(),
+            self.config.display(),
+            self.socket.display()
+        );
+        Ok(())
+    }
+
+    /// The release this update leaves installed: its target once chosen (never
+    /// an older latest), else the one asked for; `None` while still choosing.
+    pub fn installs(&self) -> anyhow::Result<Option<super::super::Version>> {
+        let named = self.target.as_deref().or(self.requested.as_deref());
+        named.map(str::parse).transpose()
+    }
+
+    /// `Some` with the line recording the switch when `args` names a release this
+    /// update does not install, allowed only before archond is stopped.
     fn switch_from(&self, args: &UpdateArgs) -> anyhow::Result<Option<String>> {
         let Some(requested) = &args.version else {
             return Ok(None);
         };
         let version: super::super::Version = requested.parse()?;
-        let saved = self.release.as_deref().or(self.requested.as_deref());
-        let pending = saved.and_then(|saved| saved.parse::<super::super::Version>().ok());
+        let pending = self.installs()?;
         if pending.as_ref() == Some(&version) {
             return Ok(None);
         }
@@ -231,7 +262,7 @@ impl State {
     }
 
     fn release_status(&self) -> &'static str {
-        if self.progress.phase != Phase::Done {
+        if self.progress.error.is_some() || self.progress.phase != Phase::Done {
             return "failed";
         }
         let (Ok(previous), Some(Ok(target))) = (
@@ -302,6 +333,7 @@ mod tests {
         let args = UpdateArgs::everything();
         let mut state = State::open(data.path(), program.clone(), &args, true, "1.6.7").unwrap();
         state.release = Some("1.6.8".into());
+        state.target = state.release.clone();
         state.progress.phase = Phase::StartAether;
         state.save(data.path()).unwrap();
 
@@ -332,6 +364,46 @@ mod tests {
         let resumed = State::open(data.path(), program, &pinned, true, "1.6.7").unwrap();
         assert_eq!(resumed.progress.id, state.progress.id);
         assert_eq!(resumed.progress.phase, Phase::StartAether);
+    }
+
+    #[test]
+    fn a_pin_resumes_an_update_only_when_it_installs_the_pinned_release() {
+        let data = tempfile::tempdir().unwrap();
+        let program = data.path().join("archon");
+        let args = UpdateArgs::everything();
+        let mut ahead = State::open(data.path(), program.clone(), &args, true, "1.7.0").unwrap();
+        // The latest release is 1.6.0; the unpinned update keeps 1.7.0.
+        ahead.release = Some("1.6.0".into());
+        ahead.target = Some("1.7.0".into());
+        ahead.progress.phase = Phase::Remote;
+        ahead.save(data.path()).unwrap();
+        let pinned = UpdateArgs {
+            version: Some("v1.6.0".into()),
+            ..UpdateArgs::everything()
+        };
+        let refused = State::open(data.path(), program.clone(), &pinned, true, "1.7.0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("the pending update to 1.7.0 already reached")
+                && refused.contains("then choose 1.6.0"),
+            "{refused}"
+        );
+        let kept = UpdateArgs {
+            version: Some("v1.7.0".into()),
+            ..UpdateArgs::everything()
+        };
+        let resumed = State::open(data.path(), program.clone(), &kept, true, "1.7.0").unwrap();
+        assert_eq!(resumed.progress.id, ahead.progress.id);
+
+        ahead.progress.phase = Phase::UpdateAether;
+        ahead.save(data.path()).unwrap();
+        let switched = State::open(data.path(), program, &pinned, true, "1.7.0").unwrap();
+        assert_ne!(
+            switched.progress.id, ahead.progress.id,
+            "a new update starts"
+        );
+        assert_eq!(switched.requested.as_deref(), Some("v1.6.0"));
     }
 
     #[test]

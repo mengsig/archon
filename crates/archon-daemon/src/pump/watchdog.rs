@@ -245,9 +245,15 @@ async fn adopt(
     }
     let depth = depth_of(&store, parent)?.saturating_add(1);
     assert!(depth >= 1, "a delegated child is below its parent");
-    store.kv_set(&child_key(agent), &raw)?;
-    store.kv_set(&depth_key(agent), &depth.to_string())?;
-    store.kv_set(&unchecked_key(agent), "1")?;
+    // In one transaction: an owned child never looks checked before it is.
+    let (owned, deep, unchecked) = (child_key(agent), depth_key(agent), unchecked_key(agent));
+    let depth_text = depth.to_string();
+    let set = [
+        (owned.as_str(), raw.as_str()),
+        (deep.as_str(), depth_text.as_str()),
+        (unchecked.as_str(), "1"),
+    ];
+    store.kv_update(&set, &[])?;
     Ok(depth)
 }
 

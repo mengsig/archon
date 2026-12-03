@@ -1119,8 +1119,7 @@ async fn a_strict_review_whose_whole_reads_all_failed_ships_on_one_delta_pass() 
         .map(|_| h.backend.delegate(&agent, REVIEW_MODEL))
         .collect();
     let read = shipped_by(&h, &lead, "the first head", json!({})).await;
-    let failing =
-        json!([{"title": "drops the tail", "blocking": true, "evidence": "a failing test"}]);
+    let failing = json!([{"title": "drops the tail", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     for reviewer in &first {
         let mut verdict = verdict_on(&read, "fail");
         verdict["findings"] = failing.clone();
@@ -1774,8 +1773,8 @@ async fn every_builtin_runs_without_a_model_plan_or_a_ship_agent() {
         shipping += usize::from(by_daemon);
     }
     assert_eq!(
-        shipping, 5,
-        "adaptive, direct, swarm, refactor and performance ship"
+        shipping, 4,
+        "adaptive, direct, refactor and performance ship"
     );
 }
 

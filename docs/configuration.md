@@ -75,16 +75,19 @@ from the lead when `prefer_other_provider` is set and a permitted model of
 another provider exists. If no permitted model reaches the tier, the contract
 names the best permitted one, or the lead's own model, and says so; the agent is
 never sent to look for a model the policy would refuse. `default_effort`
-(default `medium`) is each reviewer's default, which the lead may lower to
-`low` for a small, low-risk diff or raise by the effort rubric below. In an
-explicit `<stage>.review` plan each effort is a default too: archond cancels a
-reviewer only on a model the plan does not name, or above the policy's cap.
+(default `medium`) is each reviewer's default, which the lead may raise by the
+effort rubric below but never lower: every reviewer runs at `medium` or higher,
+whatever the lead's own effort, unless the model policy caps efforts at `low`. In an
+explicit `<stage>.review` plan each effort is a default too, and one above
+`medium` (or a `default_effort` above it) is that reviewer's least, which the
+rubric only raises: archond cancels a reviewer only on a model the plan does not
+name, or above the policy's cap.
 
 `[models] effort_sizing` (default `true` since 1.6.4, global only) sizes every
 effort by one rubric. The orchestrator sizes each stage's effort, and every
-delegating contract each child's: `low` for lookups, listing, formatting,
-mechanical edits and reviews of trivial or small low-risk diffs; `medium` for
-routine changes and reviews of ordinary diffs; `high` for non-trivial design,
+delegating contract each child's: `low` for lookups, listing, formatting and
+mechanical edits, never a review; `medium` for routine changes and reviews of
+ordinary, small or trivial diffs; `high` for non-trivial design,
 risky diffs and reviews of shared code; `x_high` for hard reasoning, such as root-causing a regression,
 concurrency or security analysis, or a fix that failed twice. A reviewer's
 effort moves with it, and the lead states the reason in one line. A stage the
@@ -235,12 +238,14 @@ acceptance when no permitted, connected model apart from every builder can
 judge it. Approved reference images need a vision model. Off, the strongest
 permitted model judges it, and readiness says `acceptance: not independent`,
 including a live design item's pinned judge when it shares a builder's model
-or vendor. Turning this setting on refuses these runs.
+or vendor. A builder is every work or team stage's agent and, for a lead that
+may delegate builders, every model its worker policy permitted them, a whole
+tier standing for its catalog models. Turning this setting on refuses these runs.
 
 ```toml
 [review]                       # reviewers with no explicit <stage>.review plan
 default_tier = "balanced"
-default_effort = "medium"      # the default; the lead may lower it to low for a small, low-risk diff
+default_effort = "medium"      # the default; reviewers never run below medium
 prefer_other_provider = true
 auto_repair = true             # one automatic retry when the review, ship record, requirement results or a fixable delivery is refused
 independent_acceptance = false # true: refuse intent acceptance with no model apart from every builder
@@ -534,7 +539,7 @@ reads, and to `[models]` alone when it reads none. It may delegate once
 more, and no deeper ([`max_delegation_depth`](#structural-limits)).
 Helpers' spend counts toward the daily and total
 budgets. `max_parallel_agents` and the other caps count stage agents
-only (the `swarm` pipeline needs a cap of at least 2, and is refused at
+only (a pipeline with a team stage needs a cap of at least 2, and is refused at
 enqueue under a lower one), so the orchestrator is told to keep its helpers within them. If your
 Aether config sets `[scheduler] run_budget_usd`, Archon's instance inherits
 it, and it is cumulative: once the orchestrator's run has spent it, Aether
@@ -576,6 +581,7 @@ go past:
 ```toml
 [limits]
 max_delegation_depth = 2         # 1..=4
+peer_messaging = true            # false: no peer-messaging offer in a lead's contract
 max_stage_timeout_minutes = 1440 # 1..=43200; deprecated, stops nothing
 learned_stage_timeouts = false   # deprecated, stops nothing
 refresh_stage_timeout_minutes = 30 # 1..=43200; deprecated, stops nothing
@@ -590,6 +596,13 @@ initiative_contract_bytes = 2048 # 1..=16384
   every child a leaf. Every level adds agents that run outside
   `max_parallel_agents`. The orchestrator's prompt and each delegating
   stage's contract state the configured depth.
+- `peer_messaging`: a measurement switch, `true` by default, read from
+  Archon's global `config.toml` only. The contract of a lead that may start
+  workers offers, as the lead's choice, to let its builders talk: the lead puts
+  the Team coordination rules into each builder's instructions and sends each a
+  roster message with Aether's `send_message`. With `false` the contract omits
+  that offer and the roster guidance; builders may still be started. It lets a
+  benchmark compare talk on and off without a separate pipeline.
 - Stages have no wall-clock time limit. The **hang guard**
   (`hang_minutes`, above) stops a stage only when no agent of its tree, its
   lead or any agent it delegated to at any depth, has shown progress for

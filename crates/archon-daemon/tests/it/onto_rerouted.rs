@@ -260,6 +260,7 @@ async fn restart_and_exhausted_delivery_retries_keep_the_receipt_until_local_ado
     let checked = ship_low(&h, &item).await;
 
     let key = format!("ship:{}", run.id);
+    let classification = format!("run_delivered:{}", run.id);
     let receipt = h.kv(&key).await.expect("remote delivery persisted");
     let saved: Value = serde_json::from_str(&receipt).unwrap();
     let delivered = pushed(&origin_of(&h), &run.branch).expect("run branch pushed");
@@ -268,6 +269,11 @@ async fn restart_and_exhausted_delivery_retries_keep_the_receipt_until_local_ado
     assert_eq!(saved["pr_url"], "https://github.com/o/r/pull/1");
     retry_adoption_after_restart(&mut h, &run).await;
     assert_eq!(h.kv(&key).await.as_deref(), Some(receipt.as_str()));
+    assert_eq!(
+        h.kv(&classification).await,
+        None,
+        "adoption is still pending"
+    );
     assert!(matches!(
         h.state(&item.id).await,
         QueueState::Running { .. }
@@ -283,6 +289,15 @@ async fn restart_and_exhausted_delivery_retries_keep_the_receipt_until_local_ado
     ));
     assert_eq!(git(&h.repo, &["rev-parse", &run.branch]), delivered);
     assert!(h.item(&item.id).await.onto.is_none());
+    let store = h.ctx.store.lock().await;
+    assert!(store.run(&run.id).unwrap().shipped);
+    assert_eq!(
+        store.kv_get(&classification).unwrap().as_deref(),
+        Some("none"),
+        "the run delivered a pull request, never a local-only branch"
+    );
+    let pr = store.run_pull_request(&run.id).unwrap().unwrap().pr;
+    assert_eq!(pr.url(), saved["pr_url"].as_str().unwrap());
     assert_eq!(gh.count("pr create"), 1, "only local adoption retried");
 }
 

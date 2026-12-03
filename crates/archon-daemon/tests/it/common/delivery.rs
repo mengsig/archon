@@ -21,6 +21,8 @@ pub const FAKE_LOGIN: &str = "devfake";
 /// `github.com/o/r`, and `listed-in` the one (`owner/name`) `pr list --head`
 /// shows its pull requests in. Label calls must name `github.com/o/r`.
 /// `fail-<command>` fails it once, `lose-create-reply` loses a create's reply,
+/// `hold` holds a call whose arguments contain its text, for up to 10 s,
+/// until the file goes, and says so in `held`;
 /// `checks` and `annotations` are what `pr checks` and the annotations API say.
 /// `pr view` shows the `view-*` files; a merge at that head marks it merged.
 /// `pr view <url>` of the plain fields shows `shown-<n>.json`, else the open
@@ -31,6 +33,11 @@ const STATEFUL_GH: &str = r#"#!/bin/sh
 state="$(dirname "$0")/gh-state"
 printf '%s\n' "$*" >> "$state/calls"
 printf '%s %s\n' "${GH_TOKEN-unset}" "${GH_HOST-unset}" >> "$state/tokens"
+if [ -f "$state/hold" ] && printf '%s' "$*" | grep -qF -- "$(cat "$state/hold")"; then
+    : > "$state/held"
+    i=0
+    while [ -f "$state/hold" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
+fi
 failing="$state/fail-$1-$2"
 if [ -f "$failing" ]; then
     cat "$failing" >&2
@@ -133,6 +140,8 @@ case "$1 $2" in
     fi
     [ "$3 $5 $7 $8 $9" = "--head --state --limit 20 --json" ] || exit 2
     pr="$(slot "$4")"
+    listed="$state/listed-${pr##*/}"
+    [ -f "$listed" ] && { cat "$listed"; exit 0; }
     [ -f "$pr" ] || { printf '[]'; exit 0; }
     read -r number base head < "$pr"
     listed=o/r
@@ -346,11 +355,43 @@ impl FakeGh {
         write("view-checks", &checks.to_string());
     }
 
+    /// Views of a pull request show the head [`Self::headed`] gave, not the
+    /// one [`Self::show`] last set.
+    pub fn forget_head(&self) {
+        let head = self.state.join("view-head");
+        if head.exists() {
+            std::fs::remove_file(head).expect("view-head");
+        }
+    }
+
     /// What `gh pr view <number> --json <head fields>` shows of pull request
     /// `number`; its state and head follow what [`Self::show`] last set.
     pub fn headed(&self, number: u64, pr: &Value) {
         let file = self.state.join(format!("headed-{number}.json"));
         std::fs::write(file, pr.to_string()).expect("pull request");
+    }
+
+    /// Hold every call whose arguments contain `text` until [`FakeGh::release`].
+    pub fn hold(&self, text: &str) {
+        assert!(!text.is_empty(), "a call to match");
+        std::fs::write(self.state.join("hold"), text).expect("hold");
+    }
+
+    /// Wait until a call is held; panics after 10 s without one.
+    pub async fn held(&self) {
+        assert!(self.state.join("hold").exists(), "a hold is set");
+        for _ in 0..200 {
+            if self.state.join("held").exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("no call held within 10 s");
+    }
+
+    /// Let the held call go on.
+    pub fn release(&self) {
+        std::fs::remove_file(self.state.join("hold")).expect("held");
     }
 
     /// Pull request `number` of `branch` merges on GitHub at the commit `head`,
@@ -372,6 +413,17 @@ impl FakeGh {
         });
         let file = self.state.join(format!("shown-{number}.json"));
         std::fs::write(file, shown.to_string()).expect("pull request");
+    }
+
+    /// As [`FakeGh::merge_unseen`], and `gh pr list --head <branch>` lists it merged.
+    pub fn merge_listed(&self, number: u64, branch: &str, head: &str) {
+        self.merge_unseen(number, branch, head);
+        let shown = self.state.join(format!("shown-{number}.json"));
+        let pr = std::fs::read_to_string(shown).expect("shown merged");
+        let slot = self
+            .state
+            .join(format!("listed-pr-{}", branch.replace('/', "_")));
+        std::fs::write(slot, format!("[{pr}]")).expect("listed merged");
     }
 
     /// Whether a `gh pr merge` merged the pull request shown.

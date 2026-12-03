@@ -15,6 +15,7 @@ use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::{Repo, ShipMode};
 use archon_core::run::{PipelineRun, RunState};
 use archon_pipeline::autonomy::OperatorGates;
+use archon_pipeline::reviewer_plan::{PolicyReach, ReviewerCheck};
 use archon_pipeline::{ApprovedProposal, PipelineSpec, RunDriver, RunVars};
 use archon_queue::store::stacks::{StackFix, StackFork, StackParent};
 
@@ -37,7 +38,7 @@ struct Prepared {
     driver: RunDriver,
     base_vars: BTreeMap<String, String>,
     /// The worktree this start added; no run row names it yet.
-    added: Option<Cleanup>,
+    added: Option<AddedWorktree>,
     /// The branch this start created with it.
     created: Option<CreatedBranch>,
     /// The fork of a branch no run started on before, recorded with the run.
@@ -51,6 +52,13 @@ struct Prepared {
 struct CreatedBranch {
     name: String,
     tip: String,
+}
+
+#[derive(Clone)]
+struct AddedWorktree {
+    cleanup: Cleanup,
+    /// The owner's retry count when this start chose the checkout.
+    fresh_retries: u32,
 }
 
 /// A new branch's fork and the parents it stacks on, none included: recorded
@@ -67,7 +75,7 @@ struct Workspace {
     team_root: Option<PathBuf>,
     branch: String,
     base: String,
-    added: Option<Cleanup>,
+    added: Option<AddedWorktree>,
     created: Option<CreatedBranch>,
     fork: Option<NewFork>,
 }
@@ -301,11 +309,10 @@ async fn prepare(
             item.pipeline
         )));
     }
-    env.policy_in(&ctx.config, &catalog.aliases())
-        .check_plan(&item.model_plan)?;
+    check_dispatch_plan(ctx, &env, catalog, (&spec, item))?;
     let team = spec.file.stages.iter().any(|s| s.kind == StageKind::Team);
     let workspace = workspace(ctx, &env, item, header.workspace, team).await?;
-    let (added, created) = (workspace.added.clone(), workspace.created.clone());
+    let made = (workspace.added.clone(), workspace.created.clone());
     let experiments = crate::experiments::item_dir(&ctx.paths, &item.id);
     let approved =
         super::proposal::approved_before(&*ctx.store.lock().await, item, &workspace.branch);
@@ -318,11 +325,28 @@ async fn prepare(
     });
     match assembled {
         Ok(prepared) => Ok(Some(prepared)),
-        Err(error) => {
-            abandon_worktree(ctx, added, created).await?;
-            Err(error)
-        }
+        Err(error) => Err(give_up(ctx, made, error).await),
     }
+}
+
+/// Hold the plan `item` runs on `spec` to the model policy as it is now, which
+/// may have narrowed since the item was enqueued: its reviewer plan first.
+fn check_dispatch_plan(
+    ctx: &DaemonContext,
+    env: &RepoEnv,
+    catalog: &archon_core::model_tier::ModelCatalog,
+    (spec, item): (&PipelineSpec, &QueueItem),
+) -> Result<(), ArchonError> {
+    assert!(!spec.file.stages.is_empty(), "a run has stages");
+    let policy = env.policy_in(&ctx.config, &catalog.aliases());
+    let used = spec.used_plan(&item.model_plan);
+    assert!(
+        used.0.len() <= item.model_plan.0.len(),
+        "only keys are dropped"
+    );
+    let stored = |_: &str| ReviewerCheck::Stored;
+    spec.check_reviewer_plan(&used, (&policy, PolicyReach::Full), stored)?;
+    policy.check_plan(&used)
 }
 
 /// Note on `stored`, and in its feed, each model that moved since the plan a
@@ -416,6 +440,9 @@ async fn tiers_at_dispatch(
     let tiers =
         knobs::TierScope::new(&ctx.config, &policy, catalog).routed(route.by(routing.0, routing.1));
     let resolve = |key: &str, asked: &archon_core::model_tier::TierChoice| {
+        if spec.ignores_plan_key(key) {
+            return Ok(None);
+        }
         let floor = spec.tier_floor(key, asked.requested);
         let provider = asked.provider.as_deref();
         tiers.resolve((asked.requested, floor), provider).map(Some)
@@ -939,7 +966,15 @@ async fn add_worktree(
     from: Start,
     team: bool,
 ) -> Result<Workspace, ArchonError> {
-    let target = ctx.store.lock().await.stack_fix(&item.id)?;
+    let (target, fresh_retries) = {
+        let store = ctx.store.lock().await;
+        let target = store.stack_fix(&item.id)?;
+        let fresh_retries = match &target {
+            Some(fix) => store.item(&fix.owner)?.fresh_retries,
+            None => item.fresh_retries,
+        };
+        (target, fresh_retries)
+    };
     let branch = worktree_branch(&manager(ctx), item, target.as_ref());
     let Fork {
         fork,
@@ -959,7 +994,7 @@ async fn add_worktree(
         tree.base = base;
     }
     let forked = tree.forked.take();
-    let workspace = worktree_workspace(tree, repo.path.clone(), owner, team);
+    let workspace = worktree_workspace(tree, repo.path.clone(), (owner, fresh_retries), team);
     let Some(record) = record else {
         if target.is_none() {
             merge_stack(ctx, repo, &workspace, &mut parents).await?;
@@ -1012,7 +1047,7 @@ async fn start_new_branch(
     assert!(workspace.created.is_none(), "known to be created only here");
     if forked.is_none() {
         let error = unowned_branch(&item.id, &workspace.branch);
-        return Err(give_up(ctx, &workspace, error).await);
+        return Err(give_up(ctx, (workspace.added, workspace.created), error).await);
     }
     let (tree, branch) = (workspace.path.clone(), workspace.branch.clone());
     let mut owned = forked;
@@ -1031,7 +1066,7 @@ async fn start_new_branch(
         Err(error) => Err(error),
     };
     if let Err(error) = checked {
-        return Err(give_up(ctx, &workspace, error).await);
+        return Err(give_up(ctx, (workspace.added, workspace.created), error).await);
     }
     workspace.fork = Some(new);
     Ok(workspace)
@@ -1048,11 +1083,14 @@ fn unowned_branch(item: &QueueItemId, branch: &str) -> ArchonError {
     ))
 }
 
-/// `error`, once the start that hit it took back what it made in `workspace`;
+/// `error`, once the start that hit it took back what it made;
 /// a cleanup that failed too is added to it, never shown in its place.
-async fn give_up(ctx: &DaemonContext, workspace: &Workspace, error: ArchonError) -> ArchonError {
-    let made = (workspace.added.clone(), workspace.created.clone());
-    match abandon_worktree(ctx, made.0, made.1).await {
+async fn give_up(
+    ctx: &DaemonContext,
+    (added, created): (Option<AddedWorktree>, Option<CreatedBranch>),
+    error: ArchonError,
+) -> ArchonError {
+    match abandon_worktree(ctx, added, created).await {
         Ok(()) => error,
         Err(cleanup) => error.with_detail(&format!("worktree cleanup also failed: {cleanup}")),
     }
@@ -1268,30 +1306,42 @@ async fn merge_stack(
     let result = match merged {
         Ok(Some(conflict)) => {
             assert!(parents[conflict].conflict.is_some(), "marked by the merge");
-            ctx.store.lock().await.save_stack_parent(&parents[conflict])
+            let row = &parents[conflict];
+            match ctx.store.lock().await.update_stack_parent(at.1, row) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(ArchonError::InvalidTransition(format!(
+                    "{}'s stack on `{}` changed while its run started; ask again",
+                    row.item, at.1
+                ))),
+                Err(error) => Err(error),
+            }
         }
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) => Err(give_up(ctx, workspace, error).await),
+    if let Err(error) = result {
+        let made = (workspace.added.clone(), workspace.created.clone());
+        return Err(give_up(ctx, made, error).await);
     }
+    Ok(())
 }
 
 fn worktree_workspace(
     tree: crate::worktree::Worktree,
     repo_path: PathBuf,
-    item: QueueItemId,
+    (item, fresh_retries): (QueueItemId, u32),
     team: bool,
 ) -> Workspace {
     assert!(tree.path.is_absolute());
     assert!(!tree.branch.is_empty());
-    let added = tree.added.then(|| Cleanup {
-        item,
-        repo_path,
-        worktree: tree.path.clone(),
-        snapshot: false,
+    let added = tree.added.then(|| AddedWorktree {
+        cleanup: Cleanup {
+            item,
+            repo_path,
+            worktree: tree.path.clone(),
+            snapshot: false,
+        },
+        fresh_retries,
     });
     let team_root = team.then(|| {
         let root = archon_pipeline::team::team_root(&tree.path);
@@ -1340,11 +1390,14 @@ async fn add_snapshot(
         "a snapshot is named for its item, so run end and gc know it"
     );
     tracing::info!(item = %item.id, snapshot = %snapshot.path.display(), commit = %snapshot.commit, "added a snapshot");
-    let added = Cleanup {
-        item: item.id.clone(),
-        repo_path: repo.path.clone(),
-        worktree: snapshot.path.clone(),
-        snapshot: true,
+    let added = AddedWorktree {
+        cleanup: Cleanup {
+            item: item.id.clone(),
+            repo_path: repo.path.clone(),
+            worktree: snapshot.path.clone(),
+            snapshot: true,
+        },
+        fresh_retries: item.fresh_retries,
     };
     Ok(Workspace {
         path: snapshot.path,
@@ -1394,7 +1447,7 @@ async fn launch(
         if let Err(error) = insert_run(&mut store, &run, fork.as_ref()) {
             drop(store);
             frozen::discard(&ctx.paths.data_dir, &run.id);
-            abandon_worktree(ctx, added, created).await?;
+            let error = give_up(ctx, (added, created), error).await;
             let message = format!("inserting its run failed: {error}");
             return fail_unstarted_locked(ctx, &run.item, &message).await;
         }
@@ -1422,10 +1475,14 @@ async fn launch(
 /// stack, and no Docker call is made under the run table the start holds.
 async fn abandon_worktree(
     ctx: &DaemonContext,
-    added: Option<Cleanup>,
+    added: Option<AddedWorktree>,
     created: Option<CreatedBranch>,
 ) -> Result<(), ArchonError> {
-    let Some(tree) = added else {
+    let Some(AddedWorktree {
+        cleanup: tree,
+        fresh_retries,
+    }) = added
+    else {
         assert!(created.is_none(), "a branch is created with its worktree");
         return Ok(());
     };
@@ -1433,21 +1490,20 @@ async fn abandon_worktree(
         tree.worktree.starts_with(&ctx.paths.worktrees),
         "only Archon's own worktrees are abandoned"
     );
-    tracing::info!(worktree = %tree.worktree.display(), "removing the worktree of an abandoned start");
-    let (repo, path) = (tree.repo_path.clone(), tree.worktree.clone());
-    finish::remove_worktree(ctx, tree, ABANDONED, None).await?;
-    let Some(branch) = created else {
-        return Ok(());
-    };
-    tokio::task::spawn_blocking(move || {
-        // A worktree that was kept, as its removal reported, still has the branch checked out.
-        if path.exists() {
+    let mark = {
+        let store = ctx.store.lock().await;
+        if store.item(&tree.item)?.fresh_retries != fresh_retries {
             return Ok(());
         }
-        crate::worktree::delete_created_branch(&repo, &branch.name, &branch.tip)
-    })
-    .await
-    .map_err(|e| ArchonError::io("branch cleanup task", std::io::Error::other(e)))?
+        // Fresh retry takes the same mark under the store lock before moving a worktree.
+        let Some(mark) = ctx.collecting.mark(tree.item.clone()) else {
+            return Ok(());
+        };
+        mark
+    };
+    let branch = created.map(|branch| (branch.name, branch.tip));
+    tracing::info!(worktree = %tree.worktree.display(), "removing the worktree of an abandoned start");
+    finish::remove_worktree(ctx, tree, ABANDONED, mark, branch).await
 }
 
 fn first_stage(run: &PipelineRun) -> String {
@@ -1476,7 +1532,7 @@ async fn finish_unstarted(
     };
     assert!(item.state.is_terminal(), "finished before it started");
     tracing::info!(item = %id, %reason, "item finished before it started");
-    finish::announce(ctx, &item, None, false, None).await?;
+    finish::announce(ctx, &item, None, finish::Told::default(), None).await?;
     ctx.dispatch.notify_one();
     Ok(())
 }
@@ -1511,6 +1567,10 @@ async fn fail_unstarted_locked(
         store.transition_item(id, failed, archon_core::now())?
     };
     tracing::warn!(item = %id, %error, "item failed to start");
-    finish::announce(ctx, &item, None, true, None).await?;
+    let told = finish::Told {
+        blocker: true,
+        owed: None,
+    };
+    finish::announce(ctx, &item, None, told, None).await?;
     Ok(FollowUp::poke())
 }

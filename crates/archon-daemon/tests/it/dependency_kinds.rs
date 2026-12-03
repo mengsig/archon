@@ -5,14 +5,18 @@
 
 use crate::common;
 
+use archon_core::catalog::StageKind;
 use archon_core::dependency::DependencyLink;
-use archon_core::id::QueueItemId;
+use archon_core::id::{QueueItemId, StageRunId};
+use archon_core::merge::MergeState;
 use archon_core::model::ModelPlan;
 use archon_core::notify::NotificationKind;
 use archon_core::protocol::{Clearable, EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
-use archon_core::run::StageOutcome;
+use archon_core::run::{StageOutcome, StageState};
+use archon_daemon::executor::coordination::reconcile;
+use archon_queue::store::stacks::{StackFork, StackParent};
 use common::delivery::{FakeGh, add_origin, change, origin_of, pushed, record};
 use common::{Harness, PIPELINE, REPO_NAME, completed, git};
 use serde_json::{Value, json};
@@ -357,6 +361,47 @@ async fn stacked_child(h: &Harness) -> (QueueItem, QueueItem) {
     let stacked = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
     assert_eq!(stacked.len(), 1, "{stacked:?}");
     (parent, child)
+}
+
+#[tokio::test]
+async fn a_recovered_run_shows_its_stack_after_the_branch_prefix_changes() {
+    let (mut h, _gh) = delivering().await;
+    let (_parent, child) = stacked_child(&h).await;
+    let run = h.run(&child.id).await;
+    let expected = links(&h, &child.id).await;
+    assert!(matches!(
+        expected.as_slice(),
+        [DependencyLink::Stacks { .. }]
+    ));
+
+    let mut config = h.ctx.config.clone();
+    config.worktrees.branch_prefix = "new-prefix/".into();
+    h.restart_with(config);
+    archon_daemon::executor::recover(&h.ctx).await.unwrap();
+
+    running(&h, &child).await;
+    assert_eq!(h.run(&child.id).await.branch, run.branch);
+    assert_eq!(links(&h, &child.id).await, expected);
+}
+
+#[tokio::test]
+async fn a_finished_item_shows_its_recorded_fork_after_the_branch_prefix_changes() {
+    let (mut h, _gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    cancel(&h, &child).await;
+    let expected = links(&h, &child.id).await;
+    assert!(matches!(
+        expected.as_slice(),
+        [DependencyLink::Stacks { .. }]
+    ));
+    h.cli(retry(&parent, false)).await.expect("parent requeued");
+    assert!(matches!(h.state(&parent.id).await, QueueState::Queued));
+
+    let mut config = h.ctx.config.clone();
+    config.worktrees.branch_prefix = "new-prefix/".into();
+    h.restart_with(config);
+
+    assert_eq!(links(&h, &child.id).await, expected);
 }
 
 /// Archon saw pull request #1 merge.
@@ -1134,4 +1179,315 @@ async fn a_fix_of_an_unrecorded_branch_is_refused_as_its_owner_is() {
     let runs = h.ctx.store.lock().await.runs_for_item(&fix.id).unwrap();
     assert!(runs.is_empty(), "no run of the fix started: {runs:?}");
     assert_eq!(h.backend.requests().len(), spawned, "no agent was started");
+}
+
+/// A restack's lookup of a parent's pull request, slow enough that the child
+/// forks anew meanwhile, settles nothing of the new fork: its row, pinned to
+/// the parent's newer run, stays open, so the new branch stays stacked.
+#[tokio::test]
+async fn a_stale_parent_settle_leaves_a_fresh_fork_s_row() {
+    let (h, gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    let first = h.run(&parent.id).await;
+    let read = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert_eq!(read[0].parent_run.as_ref(), Some(&first.id), "{read:?}");
+    h.cli(retry(&parent, false)).await.expect("retried");
+    h.dispatch().await;
+    let rerun = newest_run(&h, &parent).await;
+    assert_ne!(rerun.id, first.id, "the parent runs again");
+    let fork = StackFork {
+        branch: format!("{}-fresh", h.run(&child.id).await.branch),
+        review: None,
+    };
+    let fresh = StackParent {
+        parent_run: Some(rerun.id.clone()),
+        pull_request: None,
+        ..read[0].clone()
+    };
+    let head = git(&h.repo, &["rev-parse", &first.branch]);
+    gh.merge_listed(1, &first.branch, &head);
+
+    gh.hold(&format!("--head {}", first.branch));
+    let fork_meanwhile = async {
+        gh.held().await;
+        let mut store = h.ctx.store.lock().await;
+        let rows = std::slice::from_ref(&fresh);
+        store.record_stack_fork(&child.id, &fork, rows).unwrap();
+        drop(store);
+        gh.release();
+    };
+    let (reconciled, ()) = tokio::join!(reconcile(&h.ctx), fork_meanwhile);
+    reconciled.expect("the pass goes on");
+
+    let rows = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert_eq!(rows, vec![fresh], "the fresh fork's row stands, still open");
+}
+
+/// A record pass that claims no change and also carries a `local_commit` of
+/// its agent's own, null or a commit, shipped nothing: in either mode the
+/// child only waits for it and starts from the base.
+#[tokio::test]
+async fn a_no_change_claim_with_its_own_local_commit_is_waited_for() {
+    for (ship, claimed) in [
+        (ShipMode::Pr, Value::Null),
+        (ShipMode::Local, Value::Null),
+        (ShipMode::Local, json!("0".repeat(40))),
+    ] {
+        let (h, _gh) = delivering().await;
+        ship_by(&h, ship).await;
+        let parent = enqueue_after(&h, "Measure", &[]).await;
+        let child = enqueue_after(&h, "Act on it", &[&parent]).await;
+        h.dispatch().await;
+        let claim = |_: &std::path::Path| json!({"no_change": {"reason": "measured only"}, "local_commit": claimed});
+        settle(&h, &parent, claim).await;
+        succeeded(&h, &parent).await;
+
+        running(&h, &child).await;
+        let waits = DependencyLink::Waits {
+            item: parent.id.clone(),
+        };
+        assert_eq!(links(&h, &child.id).await, vec![waits], "{ship:?}");
+        assert!(
+            h.ctx
+                .store
+                .lock()
+                .await
+                .stack_parents(&child.id)
+                .unwrap()
+                .is_empty()
+        );
+
+        // A run from before archond kept how it delivered is read from its results.
+        let run = newest_run(&h, &parent).await;
+        let kept = format!("run_delivered:{}", run.id);
+        assert!(h.ctx.store.lock().await.kv_get(&kept).unwrap().is_some());
+        h.ctx.store.lock().await.kv_delete(&kept).unwrap();
+        let later = enqueue_after(&h, "Later", &[&parent]).await;
+        let waits = DependencyLink::Waits {
+            item: parent.id.clone(),
+        };
+        assert_eq!(links(&h, &later.id).await, vec![waits], "{ship:?}");
+    }
+}
+
+/// A local delivery whose ship record carried a `local_commit` of its agent's
+/// own is stacked on by the commit archond wrote over it, which still proves
+/// the delivery of a run from before archond kept how it delivered, once its
+/// outcome and mode are pruned.
+#[tokio::test]
+async fn a_local_delivery_is_proved_by_the_commit_archond_recorded() {
+    let (h, _gh) = delivering().await;
+    ship_by(&h, ShipMode::Local).await;
+    let parent = enqueue_after(&h, "Parent", &[]).await;
+    h.dispatch().await;
+    let claim = |workspace: &std::path::Path| {
+        let mut record = change(workspace);
+        record["local_commit"] = json!("0".repeat(40));
+        record
+    };
+    settle(&h, &parent, claim).await;
+    succeeded(&h, &parent).await;
+    let run = newest_run(&h, &parent).await;
+    let head = git(&h.repo, &["rev-parse", &run.branch]);
+    {
+        let mut store = h.ctx.store.lock().await;
+        let stages = store.stage_runs(&run.id).unwrap();
+        let recorded = stages.iter().rev().find_map(|s| {
+            let commit = s.structured.as_ref()?.get("local_commit")?;
+            commit.as_str().map(str::to_owned)
+        });
+        assert_eq!(
+            recorded,
+            Some(head.clone()),
+            "archond's commit, not the agent's"
+        );
+        for key in ["ship", "run_ship", "run_vars", "run_delivered"] {
+            store.kv_delete(&format!("{key}:{}", run.id)).unwrap();
+        }
+    }
+
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    h.dispatch().await;
+    running(&h, &child).await;
+    let child_run = h.run(&child.id).await;
+    assert_eq!(git(&child_run.workspace, &["rev-parse", "HEAD"]), head);
+    let shown = links(&h, &child.id).await;
+    let [DependencyLink::Stacks { item, branch, .. }] = shown.as_slice() else {
+        panic!("the child stacks on its parent's branch: {shown:?}");
+    };
+    assert_eq!((item, branch), (&parent.id, &run.branch));
+}
+
+async fn local_delivery_with_no_change_result(h: &Harness) -> QueueItem {
+    ship_by(h, ShipMode::Local).await;
+    let parent = enqueue_after(h, "Parent", &[]).await;
+    h.dispatch().await;
+    let run = newest_run(h, &parent).await;
+    {
+        let mut store = h.ctx.store.lock().await;
+        let stages = store.stage_runs(&run.id).unwrap();
+        let mut verify = stages.last().expect("the record stage").clone();
+        verify.id = StageRunId::new();
+        verify.stage_id = "verify".into();
+        verify.kind = Some(StageKind::Test);
+        verify.aether_agent = None;
+        verify.aether_task = None;
+        verify.state = StageState::Completed;
+        verify.finished_at = Some(archon_core::now());
+        let claim = json!({"verdict": "pass", "no_change": {"reason": "nothing of mine"}});
+        verify.structured = Some(claim);
+        store.upsert_stage_run(&verify).unwrap();
+    }
+    settle(h, &parent, change).await;
+    succeeded(h, &parent).await;
+    {
+        let mut store = h.ctx.store.lock().await;
+        for key in ["ship", "run_ship", "run_vars"] {
+            store.kv_delete(&format!("{key}:{}", run.id)).unwrap();
+        }
+    }
+    parent
+}
+
+/// Another stage's "no change" result beside the record a local delivery
+/// shipped never hides that delivery: archond kept how it delivered.
+#[tokio::test]
+async fn a_later_no_change_result_never_hides_a_local_delivery() {
+    let (h, _gh) = delivering().await;
+    let parent = local_delivery_with_no_change_result(&h).await;
+    let run = newest_run(&h, &parent).await;
+    let head = git(&h.repo, &["rev-parse", &run.branch]);
+
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    h.dispatch().await;
+    running(&h, &child).await;
+    let child_run = h.run(&child.id).await;
+    assert_eq!(git(&child_run.workspace, &["rev-parse", "HEAD"]), head);
+
+    let kept = format!("run_delivered:{}", run.id);
+    h.ctx.store.lock().await.kv_delete(&kept).unwrap();
+    let other = enqueue_after(&h, "Another child", &[&parent]).await;
+    h.dispatch().await;
+    let QueueState::Failed { error, .. } = h.state(&other.id).await else {
+        panic!("started on a guess: {:?}", h.state(&other.id).await);
+    };
+    let retry = format!("archon queue retry {} --fresh", parent.id);
+    assert!(error.contains(&retry), "{error}");
+}
+
+#[tokio::test]
+async fn an_unreadable_legacy_delivery_record_never_turns_a_parent_into_a_wait() {
+    let (h, _gh) = delivering().await;
+    let parent = local_delivery_with_no_change_result(&h).await;
+    let run = newest_run(&h, &parent).await;
+    assert_ne!(git(&h.repo, &["rev-parse", &run.branch]), origin_main(&h));
+    {
+        let mut store = h.ctx.store.lock().await;
+        store
+            .kv_delete(&format!("run_delivered:{}", run.id))
+            .unwrap();
+        let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+        let changed = db
+            .execute(
+                "UPDATE stage_runs SET data = '{' WHERE run = ?1
+             AND json_extract(data, '$.structured.local_commit') IS NOT NULL",
+                [run.id.as_str()],
+            )
+            .unwrap();
+        assert_eq!(
+            changed, 1,
+            "only the stage with the local delivery is unreadable"
+        );
+    }
+
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    let shown = links(&h, &child.id).await;
+    h.dispatch().await;
+    let error = refused(&h, &child).await;
+    let retry = format!("archon queue retry {} --fresh", parent.id);
+    assert!(error.contains(&retry), "{error}");
+    assert_eq!(shown, vec![DependencyLink::Undecided { item: parent.id }]);
+}
+
+const FLIP: &str = "flip";
+
+fn flip_toml(workspace: &str) -> String {
+    format!(
+        r#"[pipeline]
+name = "flip"
+description = "a pipeline whose workspace changes"
+version = 1
+workspace = "{workspace}"
+
+[[stage]]
+id = "implement"
+kind = "work"
+prompt = "implement.md"
+timeout_minutes = 30
+"#
+    )
+}
+
+/// A queued ordinary retry whose pipeline now checks no branch out only
+/// waits for its parent, though its last run stacked on it: no branch of it
+/// is built on.
+#[tokio::test]
+async fn a_queued_retry_into_a_branchless_pipeline_only_waits() {
+    let (h, _gh) = delivering().await;
+    let parent = enqueue_after(&h, "Parent", &[]).await;
+    h.dispatch().await;
+    settle(&h, &parent, change).await;
+    succeeded(&h, &parent).await;
+    h.add_pipeline(FLIP, &flip_toml("worktree"));
+    let mut plan = ModelPlan::default();
+    let model = common::choice(common::MODEL, archon_core::model::Effort::Medium);
+    plan.0.insert("implement".into(), vec![model]);
+    let mut asked = common::enqueue_request(REPO_NAME, FLIP, "Child", plan);
+    asked.depends_on = vec![parent.id.clone()];
+    let Reply::Item(child) = h.cli(Request::Enqueue(asked)).await.expect("enqueue") else {
+        panic!("enqueue replied no item");
+    };
+    h.dispatch().await;
+    running(&h, &child).await;
+    let shown = links(&h, &child.id).await;
+    assert!(
+        matches!(shown.as_slice(), [DependencyLink::Stacks { .. }]),
+        "{shown:?}"
+    );
+    cancel(&h, &child).await;
+
+    h.add_pipeline(FLIP, &flip_toml("scratch"));
+    h.cli(retry(&child, false)).await.expect("retried");
+    let waits = DependencyLink::Waits { item: parent.id };
+    assert_eq!(links(&h, &child.id).await, vec![waits]);
+}
+
+/// A child's pull request is not merged over its pinned parent because the
+/// operator's local base holds the parent's head: GitHub's base may not.
+#[tokio::test]
+async fn a_local_base_holding_the_parent_does_not_settle_a_pull_request_child() {
+    let (h, _gh) = delivering().await;
+    let (_parent, child) = stacked_child(&h).await;
+    settle(&h, &child, change).await;
+    succeeded(&h, &child).await;
+    let base = git(&h.repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let mut row = h.ctx.store.lock().await.stack_parents(&child.id).unwrap()[0].clone();
+    assert!(row.parent_run.is_some() && row.is_open(), "{row:?}");
+    row.repository_base = Some(base.clone());
+    h.ctx.store.lock().await.save_stack_parent(&row).unwrap();
+    git(
+        &h.repo,
+        &["update-ref", &format!("refs/heads/{base}"), &row.parent_sha],
+    );
+
+    let reply = h
+        .cli(crate::operator_merge::merge_item(&child, false))
+        .await;
+    let merge = crate::operator_merge::merge_of(reply);
+    let MergeState::Refused { reason } = &merge.state else {
+        panic!("the parent's pull request is not seen merged: {merge:?}");
+    };
+    assert!(reason.contains("not merged yet"), "{reason}");
+    let rows = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+    assert!(rows[0].is_open(), "{rows:?}");
 }

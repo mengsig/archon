@@ -4,15 +4,16 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId, StageRunId};
+use archon_core::notify::FeedItem;
 use archon_core::protocol::RunPlan;
 use archon_core::queue::QueueState;
 use archon_core::run::{PipelineRun, StageRun, StageState};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::FinishedRun;
 use super::codec::{SqlContext, from_json, to_json, ts, write_tx};
 use super::stacks::{StackFork, StackParent};
+use super::{FinishWrites, FinishedRun};
 use super::{gates, items};
 
 fn read_rows<T: serde::de::DeserializeOwned>(
@@ -237,11 +238,10 @@ pub(super) fn update(conn: &mut Connection, run: &PipelineRun) -> Result<(), Arc
 /// other run.
 pub(super) fn finish(
     conn: &mut Connection,
-    run: &PipelineRun,
-    plan: Option<&RunPlan>,
+    (run, plan): (&PipelineRun, Option<&RunPlan>),
     next: QueueState,
-    at: Timestamp,
-    min_uses: u32,
+    (at, min_uses): (Timestamp, u32),
+    writes: &FinishWrites,
 ) -> Result<FinishedRun, ArchonError> {
     check_run_shape(run)?;
     if !run.state.is_terminal() || !next.is_terminal() {
@@ -277,8 +277,44 @@ pub(super) fn finish(
     let answers = gates::withdraw_open(&tx, run, at)?;
     let item = items::transition_in(&tx, &run.item, next, at, min_uses)?;
     debug_assert!(active_run_of(&tx, &item.id)?.is_none());
+    let notices = write_beside(&tx, writes, at)?;
     tx.commit().ctx("commit finished run")?;
-    Ok(FinishedRun { item, answers })
+    Ok(FinishedRun {
+        item,
+        answers,
+        notices,
+    })
+}
+
+/// Apply `writes` inside the transaction `tx` that finishes a run.
+fn write_beside(
+    tx: &Connection,
+    writes: &FinishWrites,
+    at: Timestamp,
+) -> Result<Vec<FeedItem>, ArchonError> {
+    assert!(
+        writes
+            .delete
+            .iter()
+            .all(|key| writes.set.iter().all(|(set, _)| set != key)),
+        "a key is either set or deleted"
+    );
+    for (key, value) in &writes.set {
+        super::settings::kv_set(tx, key, value)?;
+    }
+    for key in &writes.delete {
+        super::settings::kv_delete(tx, key)?;
+    }
+    let mut notices = Vec::with_capacity(writes.notices.len());
+    for entry in &writes.notices {
+        notices.push(super::feed::append_in(tx, entry.clone(), at)?);
+    }
+    assert_eq!(
+        notices.len(),
+        writes.notices.len(),
+        "every notice is in the feed"
+    );
+    Ok(notices)
 }
 
 pub(super) fn for_item(

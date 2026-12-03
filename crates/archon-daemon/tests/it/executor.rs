@@ -1855,6 +1855,241 @@ async fn an_item_cancelled_while_starting_leaves_no_worktree() {
     assert_worktree_removed(&h, &worktree_of(&h, &item));
 }
 
+#[test]
+fn a_fresh_retry_keeps_the_branch_of_an_abandoned_start() {
+    with_checkout_pause("fresh_retry_during_start");
+}
+
+#[test]
+fn a_competing_reservation_preserves_the_abandoned_checkout() {
+    with_checkout_pause("reservation_during_start");
+}
+
+#[test]
+fn a_cleanup_error_does_not_mask_an_insert_error_or_leave_a_claim() {
+    with_checkout_pause("insert_and_cleanup_fail");
+}
+
+fn with_checkout_pause(test: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let git = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git is installed");
+    let script = r#"#!/bin/sh
+for arg do
+    if [ "$arg" = merge-base ] && [ -e "$0.armed" ]; then
+        "$ARCHON_TEST_REAL_GIT" "$@" || exit "$?"
+        touch "$0.started" || exit 1
+        attempt=0
+        while [ "$attempt" -lt 800 ]; do
+            [ ! -e "$0.release" ] || exit 0
+            sleep 0.01
+            attempt=$((attempt + 1))
+        done
+        exit 1
+    fi
+done
+exec "$ARCHON_TEST_REAL_GIT" "$@"
+"#;
+    archon_core::testing::write_script(&dir.path().join("git"), script);
+    let path = std::env::join_paths(
+        std::iter::once(dir.path().to_owned()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let inner = common::exact_test_name(module_path!(), test);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([&inner, "--exact", "--ignored", "--nocapture"])
+        .env("PATH", path)
+        .env("ARCHON_TEST_REAL_GIT", git)
+        .env("ARCHON_TEST_GIT_SYNC", dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "the inner test failed: {status}");
+}
+
+#[tokio::test]
+#[ignore = "run by a_fresh_retry_keeps_the_branch_of_an_abandoned_start"]
+async fn fresh_retry_during_start() {
+    let sync = std::path::PathBuf::from(std::env::var_os("ARCHON_TEST_GIT_SYNC").unwrap());
+    for existing_branch in [false, true] {
+        let h = Harness::new().await;
+        let item = h.enqueue("cancelled and retried mid-start").await;
+        if existing_branch {
+            requeue_without_worktree(&h, &item).await;
+        }
+        tokio::time::timeout(Duration::from_secs(8), retry_mid_start(&h, &item, &sync))
+            .await
+            .expect("the start and fresh retry finished");
+        for marker in ["git.armed", "git.started", "git.release"] {
+            std::fs::remove_file(sync.join(marker)).unwrap();
+        }
+    }
+}
+
+/// Pause a start in its fork lookup, after Git has checked out its branch.
+async fn paused_start(
+    h: &Harness,
+    item: &archon_core::queue::QueueItem,
+    sync: &std::path::Path,
+) -> tokio::task::JoinHandle<Result<(), archon_core::error::ArchonError>> {
+    std::fs::write(sync.join("git.armed"), "").unwrap();
+    let (ctx, id) = (h.ctx.clone(), item.id.clone());
+    let start = tokio::spawn(async move { executor::start_item(&ctx, &id).await });
+    while !sync.join("git.started").exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(worktree_of(h, item).is_dir(), "the checkout was made");
+    assert_eq!(h.state(&item.id).await, QueueState::Dispatching);
+    start
+}
+
+#[tokio::test]
+#[ignore = "run by a_competing_reservation_preserves_the_abandoned_checkout"]
+async fn reservation_during_start() {
+    let sync = std::path::PathBuf::from(std::env::var_os("ARCHON_TEST_GIT_SYNC").unwrap());
+    let h = Harness::new().await;
+    let item = h.enqueue("cancelled with a reserved checkout").await;
+    let tree = worktree_of(&h, &item);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let start = paused_start(&h, &item, &sync).await;
+        let branch = git(&tree, &["branch", "--show-current"]);
+        let head = git(&tree, &["rev-parse", "HEAD"]);
+        executor::cancel_item(&h.ctx, &item.id, "operator")
+            .await
+            .unwrap();
+        let mark = h
+            .ctx
+            .collecting
+            .mark(item.id.clone())
+            .expect("competing reservation");
+        std::fs::write(sync.join("git.release"), "").unwrap();
+        start.await.unwrap().unwrap();
+        assert_eq!(git(&tree, &["branch", "--show-current"]), branch);
+        assert_eq!(git(&h.repo, &["rev-parse", "--verify", &branch]), head);
+        assert!(
+            h.ctx
+                .store
+                .lock()
+                .await
+                .runs_for_item(&item.id)
+                .unwrap()
+                .is_empty()
+        );
+        drop(mark);
+
+        h.cli(crate::refresh::retry(&item, false)).await.unwrap();
+        executor::start_item(&h.ctx, &item.id).await.unwrap();
+        let QueueState::Failed { run: None, error } = h.state(&item.id).await else {
+            panic!("the next start must refuse an unowned branch");
+        };
+        assert!(error.contains("but no run of"), "{error}");
+        assert!(error.contains(&branch), "{error}");
+        assert_eq!(git(&tree, &["branch", "--show-current"]), branch);
+    })
+    .await
+    .expect("both starts finished");
+}
+
+#[tokio::test]
+#[ignore = "run by a_cleanup_error_does_not_mask_an_insert_error_or_leave_a_claim"]
+async fn insert_and_cleanup_fail() {
+    let sync = std::path::PathBuf::from(std::env::var_os("ARCHON_TEST_GIT_SYNC").unwrap());
+    let h = Harness::new().await;
+    let item = h.enqueue("run insert refused").await;
+    let tree = worktree_of(&h, &item);
+    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_run_insert BEFORE INSERT ON runs
+         BEGIN SELECT RAISE(ABORT, 'fixture refuses the run insert'); END;",
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let start = paused_start(&h, &item, &sync).await;
+        let branch = git(&tree, &["branch", "--show-current"]);
+        let head = git(&tree, &["rev-parse", "HEAD"]);
+        let lock = h.repo.join(format!(".git/refs/heads/{branch}.lock"));
+        std::fs::write(&lock, "").unwrap();
+        std::fs::write(sync.join("git.release"), "").unwrap();
+        start.await.unwrap().unwrap();
+
+        let QueueState::Failed { run: None, error } = h.state(&item.id).await else {
+            panic!("the failed run insert must settle the dispatch claim");
+        };
+        let (primary, cleanup) = error
+            .split_once("worktree cleanup also failed")
+            .expect(&error);
+        assert!(
+            primary.contains("fixture refuses the run insert"),
+            "{error}"
+        );
+        assert!(cleanup.contains("update-ref -d"), "{error}");
+        assert_worktree_removed(&h, &tree);
+        assert_eq!(git(&h.repo, &["rev-parse", "--verify", &branch]), head);
+    })
+    .await
+    .expect("the rejected start finished");
+}
+
+async fn requeue_without_worktree(h: &Harness, item: &archon_core::queue::QueueItem) {
+    h.dispatch().await;
+    let run = h.run(&item.id).await;
+    executor::cancel_item(&h.ctx, &item.id, "operator")
+        .await
+        .unwrap();
+    assert_eq!(worktree_of(h, item), run.workspace);
+    let tree = run.workspace.to_str().unwrap();
+    git(&h.repo, &["worktree", "remove", "--force", tree]);
+    assert_worktree_removed(h, &run.workspace);
+    assert!(!git(&h.repo, &["rev-parse", "--verify", &run.branch]).is_empty());
+    h.cli(crate::refresh::retry(item, false)).await.unwrap();
+    assert_eq!(h.state(&item.id).await, QueueState::Queued);
+}
+
+async fn retry_mid_start(
+    h: &Harness,
+    item: &archon_core::queue::QueueItem,
+    sync: &std::path::Path,
+) {
+    let tree = worktree_of(h, item);
+    let start = paused_start(h, item, sync).await;
+    let branch = git(&tree, &["branch", "--show-current"]);
+    assert!(!branch.is_empty(), "the start checked out its branch");
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    executor::cancel_item(&h.ctx, &item.id, "operator")
+        .await
+        .unwrap();
+    h.cli(crate::refresh::retry(item, true)).await.unwrap();
+    assert!(
+        !tree.exists(),
+        "the retry moved the original worktree aside"
+    );
+    git(
+        &h.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "replacement",
+            tree.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    std::fs::write(sync.join("git.release"), "").unwrap();
+    start.await.unwrap().unwrap();
+    assert_eq!(h.state(&item.id).await, QueueState::Queued);
+    assert_eq!(git(&tree, &["branch", "--show-current"]), "replacement");
+    assert_eq!(
+        git(
+            &h.repo,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
+        ),
+        head
+    );
+}
+
 /// A start that reused an earlier run's worktree leaves it in place, with
 /// the branch that run started on, when it gives up.
 #[tokio::test]
@@ -2824,9 +3059,10 @@ async fn a_lead_sizes_its_children_and_reviewers_by_the_rubric_by_default() {
     assert!(rules.contains(&sizing), "{rules}");
     let own = format!(
         "on {MODEL} at tier balanced and effort medium. That effort is the default, for a diff \
-         the rubric leaves open; otherwise the rubric decides: `low` for a trivial or small \
-         low-risk diff, `medium` for an ordinary diff, `high` for a risky diff or shared code; \
-         never above high, the model policy's cap."
+         the rubric leaves open; otherwise the rubric decides: `medium` for an ordinary, small \
+         or trivial diff, `high` for a risky diff or shared code; never above high, the model \
+         policy's cap; never below `medium`, even for a trivial diff or when your own effort \
+         is lower."
     );
     assert!(build.instructions.contains(&own), "{}", build.instructions);
     assert_eq!(h.issued_effort_contract(&build).await, "rubric");
@@ -3136,7 +3372,7 @@ async fn a_reviewer_still_running_keeps_earlier_ones_from_anchoring() {
 /// is blocking or a follow-up.
 fn fail_on(built: &StageOutcome, blocking: bool) -> serde_json::Value {
     let mut fail = verdict_on(built, "fail");
-    fail["findings"] = serde_json::json!([{"title": "drops the tail", "blocking": blocking, "evidence": "a failing test"}]);
+    fail["findings"] = serde_json::json!([{"title": "drops the tail", "blocking": blocking, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     fail
 }
 
@@ -4044,7 +4280,7 @@ fn round_fail(n: usize) -> serde_json::Value {
         "severity": "high",
         "title": format!("finding {n}"),
         "failure_scenario": format!("input {n} panics"),
-        "evidence": "a failing test",
+        "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"},
     });
     serde_json::json!({
         "verdict": "fail",
@@ -4732,7 +4968,8 @@ async fn a_restart_in_the_middle_of_a_round_counts_it_once() {
     let (findings, reviewers) = error
         .split_once("The reviewers' results (")
         .expect("the escalation names the reviewers");
-    let finding = format!("finding 3 (evidence: a failing test) [{third}:1]");
+    let probe = r#"probe: {"command":"cargo test","expected":"ok","observed":"FAILED"}"#;
+    let finding = format!("finding 3 (citation: the request; {probe}) [{third}:1]");
     assert_eq!(
         findings.matches(&finding).count(),
         1,

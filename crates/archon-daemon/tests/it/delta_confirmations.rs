@@ -32,8 +32,8 @@ struct Fixed {
 async fn failed_then_fixed(h: &Harness, lead: &StageRun, workspace: &Path) -> Fixed {
     let failed_head = change(workspace)["commit"].clone();
     let findings = json!([
-        {"title": "missing null check", "blocking": true, "failure_scenario": "a null input panics", "evidence": "a failing test"},
-        {"title": "lock held across await", "blocking": true, "failure_scenario": "two callers deadlock", "evidence": "a failing test"}
+        {"title": "missing null check", "blocking": true, "failure_scenario": "a null input panics", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}},
+        {"title": "lock held across await", "blocking": true, "failure_scenario": "two callers deadlock", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}
     ]);
     let event = fail(h, lead, &failed_head, None, findings);
     handle(h, &event).await;
@@ -285,7 +285,7 @@ async fn a_chain_of_delta_reviews_settles_each_blocker_where_it_was_confirmed() 
     let fixed = failed_then_fixed(&h, &lead, &workspace).await;
     let [one, two] = fixed.ids.clone();
     let still = json!([{"id": two, "title": "lock still held", "blocking": true,
-        "failure_scenario": "two callers still deadlock", "evidence": "a failing test"}]);
+        "failure_scenario": "two callers still deadlock", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     let second_head = fixed.shipped["commit"].clone();
     let relisting = json!({"verdict": "fail", "base": fixed.failed_head, "head": second_head,
         "findings": still, "resolved_findings": [one]});
@@ -326,7 +326,8 @@ async fn failed_then_disputed(
 ) -> (Value, String, AetherAgentId, Value) {
     let failed_head = change(workspace)["commit"].clone();
     let findings = json!([{"title": "unknown ids should answer 404", "blocking": true,
-        "citation": "the request: \"answer 404 for an unknown id\""}]);
+        "citation": "the request: \"answer 404 for an unknown id\"",
+        "probe": {"command": "curl -i /x", "expected": "404", "observed": "400"}}]);
     let event = fail(h, lead, &failed_head, None, findings);
     handle(h, &event).await;
     let first = event.agent.unwrap();
@@ -388,8 +389,8 @@ async fn a_disputed_blocker_the_next_reviewer_upholds_keeps_the_change_from_ship
     assert!(error.contains(&id), "{error}");
 }
 
-/// A fail whose only blocker cites nothing is malformed: it counts for no round
-/// and blocks nothing, so a whole-change pass of the same head ships.
+/// A fail whose only blocker cites nothing is recorded as a follow-up: it blocks
+/// nothing, so a whole-change pass of the same head ships.
 #[tokio::test]
 async fn an_uncited_blocker_blocks_nothing() {
     let h = Harness::new().await;
@@ -406,4 +407,55 @@ async fn an_uncited_blocker_blocks_nothing() {
     lead_completes(&h, &shipped, &[&second]).await;
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+/// A whole read whose only blocker cites the request but gives no probe the lead
+/// can rerun is a pass with a follow-up: the stage gains no refused record, and
+/// the change ships on that reviewer alone, with no fix and no second read.
+#[tokio::test]
+async fn an_unprobed_blocker_is_recorded_as_a_follow_up() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let shipped = change(&workspace);
+    let opinion = json!([{"title": "should answer 404", "blocking": true,
+        "citation": "the request: \"answer 404 for an unknown id\""}]);
+    let event = fail(&h, &lead, &shipped["commit"], None, opinion);
+    handle(&h, &event).await;
+    let reviewer = event.agent.unwrap();
+    assert!(findings_notes(&h).is_empty(), "no blocker is handed on");
+    lead_completes(&h, &shipped, &[&reviewer]).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+/// A lead issued its contract before blockers needed a probe keeps that rule (A10):
+/// its reviewer's cited blocker without a probe still fails the head, which never ships.
+#[tokio::test]
+async fn a_lead_issued_the_rule_before_probes_keeps_its_unprobed_blocker() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let key = format!("spawn_request:{}", lead.id);
+    {
+        let mut store = h.ctx.store.lock().await;
+        let mut saved: Value = serde_json::from_str(&store.kv_get(&key).unwrap().unwrap()).unwrap();
+        let issued = saved["request"]["instructions"].as_str().unwrap().replace(
+            archon_pipeline::contract::PROBE_RULE,
+            "Archon refuses a blocker with neither.",
+        );
+        saved["request"]["instructions"] = json!(issued);
+        store.kv_set(&key, &saved.to_string()).unwrap();
+    }
+    let workspace = h.run(&item.id).await.workspace;
+    let shipped = change(&workspace);
+    let cited = json!([{"title": "should answer 404", "blocking": true,
+        "citation": "the request: \"answer 404 for an unknown id\"", "evidence": "test_404 failed"}]);
+    let event = fail(&h, &lead, &shipped["commit"], None, cited);
+    handle(&h, &event).await;
+    let reviewer = event.agent.unwrap();
+    lead_completes(&h, &shipped, &[&reviewer]).await;
+    let state = h.state(&item.id).await;
+    assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }

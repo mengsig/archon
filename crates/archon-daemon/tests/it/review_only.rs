@@ -21,7 +21,7 @@ use common::delivery::{FakeGh, add_origin, origin_of, pushed, record, shipped_by
 use common::{Harness, REPO_NAME, REVIEW_MODEL, git};
 use serde_json::{Value, json};
 
-const FORK_PR: &str = "https://github.com/o/r/pull/200";
+pub(crate) const FORK_PR: &str = "https://github.com/o/r/pull/200";
 const CONTRIBUTOR: &str = "contributor@example.com";
 
 fn green() -> Value {
@@ -31,7 +31,7 @@ fn green() -> Value {
 /// A harness with an `origin`, a scripted `gh`, and pull request #200 from
 /// `contributor/r`'s `patch`: one commit by [`CONTRIBUTOR`] past `main`,
 /// which `origin` holds only as `refs/pull/200/head`. Returns that head.
-async fn fork_pull_request() -> (Harness, FakeGh, String) {
+pub(crate) async fn fork_pull_request() -> (Harness, FakeGh, String) {
     let h = Harness::new().await;
     add_origin(&h);
     let gh = FakeGh::install(&h);
@@ -43,7 +43,7 @@ async fn fork_pull_request() -> (Harness, FakeGh, String) {
 }
 
 /// #200 as GitHub shows it, at `head` over the base commit `base`.
-fn shown_pr(head: &str, base: &str) -> Value {
+pub(crate) fn shown_pr(head: &str, base: &str) -> Value {
     json!({
         "id": "PR_node200",
         "number": 200,
@@ -62,7 +62,7 @@ fn shown_pr(head: &str, base: &str) -> Value {
 /// `origin`'s `main` rewritten after the review to a commit that does not
 /// hold the review's fork, as GitHub then shows #200's base: the pull
 /// request's change now starts before the commits its reviewers read.
-fn rewrite_base(h: &Harness, gh: &FakeGh, head: &str) -> String {
+pub(crate) fn rewrite_base(h: &Harness, gh: &FakeGh, head: &str) -> String {
     let origin = origin_of(h);
     let tree = git(&origin, &["rev-parse", "main^{tree}"]);
     let rewritten = git(&origin, &["commit-tree", &tree, "-m", "Rewritten base"]);
@@ -74,7 +74,7 @@ fn rewrite_base(h: &Harness, gh: &FakeGh, head: &str) -> String {
 /// One commit by [`CONTRIBUTOR`] on top of what the fork's clone holds,
 /// made in a clone the harness repository never sees, and published as
 /// GitHub publishes a fork's head: `origin`'s `refs/pull/200/head`.
-fn contributor_commit(h: &Harness, file: &str, text: &str) -> String {
+pub(crate) fn contributor_commit(h: &Harness, file: &str, text: &str) -> String {
     let fork = h.dir.path().join("fork");
     if !fork.exists() {
         let origin = origin_of(h);
@@ -104,7 +104,7 @@ fn contributor_commit(h: &Harness, file: &str, text: &str) -> String {
     git(&fork, &["rev-parse", "HEAD"])
 }
 
-fn enqueue_request(title: &str, pipeline: &str, review: ReviewLevel) -> EnqueueRequest {
+pub(crate) fn enqueue_request(title: &str, pipeline: &str, review: ReviewLevel) -> EnqueueRequest {
     EnqueueRequest {
         intent: None,
         onto: None,
@@ -129,7 +129,10 @@ fn enqueue_request(title: &str, pipeline: &str, review: ReviewLevel) -> EnqueueR
     }
 }
 
-async fn enqueue(h: &Harness, request: EnqueueRequest) -> Result<QueueItem, ArchonError> {
+pub(crate) async fn enqueue(
+    h: &Harness,
+    request: EnqueueRequest,
+) -> Result<QueueItem, ArchonError> {
     match h.cli(Request::Enqueue(request)).await? {
         Reply::Item(item) => Ok(item),
         other => panic!("enqueue replied {other:?}"),
@@ -138,7 +141,7 @@ async fn enqueue(h: &Harness, request: EnqueueRequest) -> Result<QueueItem, Arch
 
 /// A `review` item onto #200 at `review`, dispatched: its lead runs on a
 /// branch at the fork's head, told what it reviews.
-async fn review_item(h: &Harness, head: &str, review: ReviewLevel) -> QueueItem {
+pub(crate) async fn review_item(h: &Harness, head: &str, review: ReviewLevel) -> QueueItem {
     let mut asked = enqueue_request("review #200", "review", review);
     asked.onto = Some(OntoTarget::Pr(200));
     let item = enqueue(h, asked).await.expect("a fork's pull request");
@@ -639,7 +642,7 @@ async fn a_review_of_the_tail_against_a_retargeted_base_passes_nothing() {
 
 /// An item that `depends_on` the passed review, dispatched: its branch
 /// starts at the reviewed head, beneath which it is told to change nothing.
-async fn stacked_on(h: &Harness, review: &QueueItem, head: &str) -> QueueItem {
+pub(crate) async fn stacked_on(h: &Harness, review: &QueueItem, head: &str) -> QueueItem {
     let mut asked = enqueue_request("build on #200", "direct", ReviewLevel::None);
     asked.depends_on = vec![review.id.clone()];
     let item = enqueue(h, asked).await.expect("stacked");
@@ -656,7 +659,11 @@ async fn stacked_on(h: &Harness, review: &QueueItem, head: &str) -> QueueItem {
 }
 
 /// The stacked item's stage completes with `commit` having shaped its worktree.
-async fn settle_stacked(h: &Harness, item: &QueueItem, commit: impl FnOnce(&std::path::Path)) {
+pub(crate) async fn settle_stacked(
+    h: &Harness,
+    item: &QueueItem,
+    commit: impl FnOnce(&std::path::Path),
+) {
     let workspace = h.run(&item.id).await.workspace;
     commit(&workspace);
     let made = StageOutcome::Completed {
@@ -668,7 +675,7 @@ async fn settle_stacked(h: &Harness, item: &QueueItem, commit: impl FnOnce(&std:
 }
 
 /// One more commit in `workspace` under the repository's git identity.
-fn own_commit(workspace: &std::path::Path) {
+pub(crate) fn own_commit(workspace: &std::path::Path) {
     own_commit_named(workspace, "own.txt");
 }
 
@@ -1944,7 +1951,7 @@ fn amend(item: &QueueItem, text: &str) -> Request {
     }
 }
 
-fn retry_with(item: &QueueItem, text: Option<&str>) -> Request {
+pub(crate) fn retry_with(item: &QueueItem, text: Option<&str>) -> Request {
     Request::RetryItem {
         item: item.id.clone(),
         model_plan: None,

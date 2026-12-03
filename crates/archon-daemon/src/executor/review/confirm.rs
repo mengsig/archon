@@ -250,20 +250,8 @@ impl Confirmation {
             Ok(findings) => findings,
             Err(error) => return Ok(Some(error.to_string())),
         };
-        let note = format!(
-            concat!(
-                "The review reached the cap with fixes committed. Have exactly one reviewer read ",
-                "the fixes from base `{}` at head `{}`. Confirm each ID below as resolved in ",
-                "`resolved_findings` or still open by including its `id` in `findings`. Review the ",
-                "fix delta for regressions. The reviewer fails only on a defect in the commits ",
-                "it reads, or an open finding left unfixed: a new finding in code a pass already ",
-                "read is `\"blocking\": false`. A new blocking finding states its concrete ",
-                "failure in `failure_scenario`: the input and the wrong result or crash. Each ",
-                "blocking finding gives a `citation` or `evidence`. ",
-                "If it passes, precheck and complete. Report any blockers.\n\n{}",
-            ),
-            self.base, self.head, findings
-        );
+        let before_probes = super::reviews_before_probes(&*ctx.store.lock().await, stage)?;
+        let note = note(&self.base, &self.head, &findings, before_probes);
         super::rounds::tell(
             ctx,
             lead,
@@ -272,6 +260,39 @@ impl Confirmation {
         )
         .await
     }
+}
+
+/// The lead's note for the one confirmation read of the fixes from `base` to `head`:
+/// each blocker grounded as the lead's contract asks (`before_probes` or not).
+fn note(base: &str, head: &str, findings: &str, before_probes: bool) -> String {
+    assert!(
+        !base.is_empty() && !head.is_empty(),
+        "the read is a fixed delta"
+    );
+    let grounds = match before_probes {
+        true => "a `citation` or `evidence`",
+        false => "a `citation` and a rerunnable `probe` (else a new one is a follow-up)",
+    };
+    let rule = format!(
+        concat!(
+            "The review reached the cap with fixes committed. Have exactly one reviewer read ",
+            "the fixes from base `{}` at head `{}`. Confirm each ID below as resolved in ",
+            "`resolved_findings` or still open by including its `id` in `findings`. Review the ",
+            "fix delta for regressions. The reviewer fails only on a defect in the commits ",
+            "it reads, or an open finding left unfixed: a new finding in code a pass already ",
+            "read is `\"blocking\": false`. A new blocking finding states its concrete ",
+            "failure in `failure_scenario`: the input and the wrong result or crash. Each ",
+            "blocking finding gives {}. ",
+            "If it passes, precheck and complete. Report any blockers.",
+        ),
+        base, head, grounds
+    );
+    assert_eq!(
+        rule.contains("`probe`"),
+        !before_probes,
+        "the rule its lead was issued"
+    );
+    format!("{rule}\n\n{findings}")
 }
 
 pub(super) fn reviewers<'a>(
@@ -331,4 +352,40 @@ fn committed_fixes(
         .map(str::to_owned)
         .collect();
     Ok(Some((base, head, fixes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::note;
+
+    /// The confirmation read is told the blocker rule its lead was issued: a citation and a
+    /// probe now, a citation or evidence for a lead issued before probes.
+    #[test]
+    fn the_confirmation_note_states_the_rule_its_lead_was_issued() {
+        let findings = "- agt_a:1: racy (citation: `probe` it; probe: {\"command\":\"x\"})";
+        let now = note(
+            "a".repeat(40).as_str(),
+            "b".repeat(40).as_str(),
+            findings,
+            false,
+        );
+        assert!(
+            now.contains("a `citation` and a rerunnable `probe`"),
+            "{now}"
+        );
+        assert!(now.contains("else a new one is a follow-up"), "{now}");
+        assert!(now.contains("Have exactly one reviewer read"), "{now}");
+        let then = note(
+            "a".repeat(40).as_str(),
+            "b".repeat(40).as_str(),
+            findings,
+            true,
+        );
+        let (rule, listed) = then
+            .split_once("\n\n")
+            .expect("the findings follow the rule");
+        assert!(rule.contains("a `citation` or `evidence`"), "{rule}");
+        assert!(!rule.contains("`probe`"), "not its contract's rule: {rule}");
+        assert_eq!(listed, findings, "the findings are handed on as given");
+    }
 }

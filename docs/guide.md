@@ -80,9 +80,9 @@ Every change to a repository is an item, so the pipeline's
 gates, your ship mode, caps and autonomy ceiling apply. The orchestrator
 picks the cheapest pipeline that fits: `direct` for any change one author
 can make and check, whatever its size, where one agent does all of it,
-`adaptive` where one lead that builds the whole change and keeps its
-context through fixes saves restarts, `swarm` for a large request that
-splits into three or more independent parts, and a heavier one only when
+`adaptive` where one lead that keeps its context through fixes saves
+restarts and that decides itself whether to build alone or split large
+independent work, and a heavier one only when
 the work clearly calls for it. How much review an item gets is a choice of
 its own, set by risk rather than size: see
 [Autonomy levels](#autonomy-levels). The orchestrator adds no review on top
@@ -424,8 +424,7 @@ per stage. Add your own under `~/.config/archon/pipelines/` or
 | Pipeline | Stages | Leans toward |
 | --- | --- | --- |
 | `direct` | implement | balanced models; the default, and the cheapest path for a change one author can make and check, whatever its size: a fix, a feature, tests, docs or a dependency upgrade. One agent implements it, runs the affected checks and commits, and Archon ships. No review unless the item's `review` knob asks for one; the agent hands back work that turns out risky. See [`docs/PIPELINES.md`](PIPELINES.md#direct) |
-| `adaptive` | build (delegation enabled, holds the review) | balanced models; the orchestrator's choice where one lead that keeps its context through the whole change and its fixes saves restarts. One lead builds all of it, with no workers, and has the diff reviewed by as many independent reviewers as the item's `review` knob asks for (one by default); Archon ships only a build with those reviewers verified. Chosen by name or as a repository's `default_pipeline`; see [`docs/PIPELINES.md`](PIPELINES.md#adaptive) |
-| `swarm` | plan → build (team, one worker per planned task) → integrate (holds the review, back to build ×2) | a strong planner and lead, fast workers; only for a large request that splits into three or more independent parts with disjoint files, never a small or ordinary one. The planner commits a plan Archon checks; each worker builds only its task against the shared interfaces, gets the whole request as reference, and may message its peers; the lead integrates, sends failed tasks back at most twice, and has the change reviewed at the item's `review` level (one reviewer by default). See [`docs/PIPELINES.md`](PIPELINES.md#swarm) |
+| `adaptive` | build (delegation enabled, holds the review) | balanced models; the orchestrator's choice where one lead that keeps its context through the whole change and its fixes saves restarts. One lead builds alone, or splits large independent work into 2 to 8 parts, built by up to four builders at once, when that saves more than briefing and integrating them, and has the diff reviewed by as many independent reviewers as the item's `review` knob asks for (one by default); Archon ships only a build with those reviewers verified. Chosen by name or as a repository's `default_pipeline`; see [`docs/PIPELINES.md`](PIPELINES.md#adaptive) |
 | `refactor` | baseline/characterize → refactor → verify (gate, back to refactor ×3) → review (gate, back to refactor ×2) | balanced tier, independent reviewer; structure-only changes, use `direct` for behaviour changes |
 | `performance` | measure → optimize → verify (gate, back to optimize ×3) → review (gate, back to optimize ×2) | strong tier, independent reviewer. For a specific slow path with a measurable goal; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (fan-out) → report | agents using the product as a user would |
@@ -856,7 +855,8 @@ posts a blocker and releases dispatch, unless you specified `requeue`.
 Use `archon daemon restart --cancel` or `archon daemon restart --now` to
 steer a pending restart. `keep-aether` restarts archond alone. A binary in cargo's bin directory is rebuilt with
 `cargo install --locked --git … --tag v<version>` (or `--branch main`); an
-installer's binary runs its own `<program> update`. `archon status` shows
+installer's binary runs its own `<program> update` (`archon update
+--no-restart`, since archond restarts the daemons itself). `archon status` shows
 the upgrade's progress, and running against installed versions when they
 differ; `archon status --check-updates` also asks for the latest releases.
 
@@ -1294,6 +1294,58 @@ recorded verdict too: the lead completes with `VERDICT: FAIL` and its
 findings, the item fails with them, and `archon model-evidence --pipeline
 review` counts it in the lead's pass share.
 
+**Posting the review.** When the brief asks for the review as a pull
+request comment, the lead posts it, under the engine's own approval. The
+comment names the reviewed head commit in full, so wherever it lands it
+says which commit passed. Before it posts, the lead hands Archon its
+verdict and the prepared comment through `submit_verdict`
+(`"publication": {"state": "prepared", "body": …}`). Once Archon has
+verified the review and read the pull request's head again, it keeps both
+with the frozen head, word for word; a report it cannot keep is refused
+before the post, so a refusal never costs the review. If the head moved
+off the reviewed head, `submit_verdict` tells the lead not to post, and the
+kept review is dropped. If the engine's approval, or any permission check,
+refuses the post, the lead completes with `"state": "refused"` and the
+reason the approval gave, rather than failing. The item succeeds with its
+pass on record, and its completion notice is a blocker, "Review passed,
+post refused", with that reason and how to authorize the post: allow it in
+the engine's approval and run `archon queue retry <item>`, or post the
+comment yourself, as the orchestrator's `get_stage` of the review stage
+shows it. A retry while the pull request's head is still the one the
+review passed carries that pass: its lead is asked only to post the kept
+comment, with no review to run and no one to delegate, and is credited to
+the earlier reviewers from Archon's own records. Items stacked on the
+review keep standing on the pass meanwhile, and ship nothing if the retry
+loses it, until the review passes again. Once the head has moved, the
+retry is refused: queue a new `review` item to review the new head. If the
+pull request's base branch moved since, so its change no longer starts
+where the reviewers read from, the delivery is refused and the lead posts
+nothing: `archon queue retry <item> --fresh` reviews it again from the new
+start. If the pull request was retargeted to another base branch, no retry
+can review it, as a retry keeps the base branch the item was queued with:
+queue a new `review` item. If GitHub shows no base commit for it, or its
+head shares no history with its base, nothing can review it, by a retry or
+a new item, until GitHub shows a base its head shares history with; retry
+the item then. A `--fresh` retry drops the kept review and reviews again,
+so it is refused while another item depends on a pass the review holds. A
+retry is refused with nothing queued, to be run again, when a run finishing
+meanwhile kept, changed or dropped the review the retry had weighed; a
+finish that leaves that review as it was does not refuse it on that count.
+A `--fresh` retry is refused the same way while worktree gc or a stack
+teardown, as a finish runs one, still works in the item's worktree.
+A run that fails keeps no pass its own reviewers made, and a retry whose
+lead, or a lead replaced during it, reviews again and then fails drops the
+kept one, as does one that then succeeds past its skipped review stage; a
+review that succeeded stands for the items stacked on it only on a pass its
+own run verified and did not go back on (a later attempt of the review
+stage that ended without one outdates it, and the run keeps no post for
+it), and `archon queue retry` of one that holds none reviews it again. A worker the lead delegates is not a reviewer, and its own
+failing check is not a review. If the
+lead's final report of the post cannot be read, the item still succeeds
+but its completion notice is a "Review passed, post refused or
+unconfirmed" blocker: check the pull request for the comment. Archon never
+posts the comment itself, so the approval boundary stays where it was.
+
 `archon merge`, `/merge` and `request_merge` of that item then merge the
 pull request, under the usual confirmation or `grant_merge`, only:
 
@@ -1501,7 +1553,7 @@ risk and from what you told it, within a ceiling that only you can raise.
 
 | Knob | Values (default first) | What it changes |
 | --- | --- | --- |
-| `review` | `standard`, `strict`, `none` | how much independent checking the change gets. With no pipeline named the item runs `direct`; in `adaptive`, `direct` or `swarm` the stage agent delegates one, three or no reviewers and Archon verifies them. Any other pipeline has the level its gated stages give it, whatever its reviewer count: a gated review or test stage makes it `standard` and both make it `strict`, so `refactor` is `strict` with one reviewer |
+| `review` | `standard`, `strict`, `none` | how much independent checking the change gets. With no pipeline named the item runs `direct`; in `adaptive` or `direct` the stage agent delegates one, three or no reviewers and Archon verifies them. Any other pipeline has the level its gated stages give it, whatever its reviewer count: a gated review or test stage makes it `standard` and both make it `strict`, so `refactor` is `strict` with one reviewer |
 | `proposal` | `off`, `lavish` | `lavish`: a proposal page first, and nothing is built until you approve it |
 | `report` | `off`, `with-pr`, `before-pr` | a change report in the PR; `before-pr` waits for your approval before the PR |
 | `merge` | `manual`, `auto` | `auto`: Archon asks GitHub to merge the PR once its checks allow |

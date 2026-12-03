@@ -10,7 +10,8 @@ use archon_core::id::{QueueItemId, RepoId};
 use archon_core::pull_request::PullRequestRef;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
-use archon_core::run::{PipelineRun, StageState};
+use archon_core::run::{PipelineRun, StageRun, StageState};
+use archon_pipeline::ship::{ShipOutcome, ShipRecord, no_change_reason};
 use archon_queue::Store;
 use archon_queue::store::stacks::StackParent;
 
@@ -35,8 +36,11 @@ pub(crate) enum Delivered {
     Local(Box<PipelineRun>),
 }
 
-/// What the newest run proves it delivered. A pruned run without a delivery
-/// record or retained mode leaves the answer unknown.
+/// What the newest run proves it delivered, from what archond itself kept of
+/// its delivery: never from a field an agent's result may carry. A run that
+/// finished before archond kept it is read from its results only where they
+/// agree; a pruned one without such results or a retained mode, or with
+/// results that disagree, leaves the answer unknown.
 pub(crate) fn delivered(
     store: &Store,
     parent: &QueueItem,
@@ -58,27 +62,92 @@ pub(crate) fn delivered(
             },
         }));
     }
-    let stages = store.stage_runs(&run.id)?;
-    assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
-    let completed = || stages.iter().filter(|s| s.state == StageState::Completed);
-    let committed = completed().any(|s| {
-        let data = s.structured.as_ref();
-        data.is_some_and(|d| d.get(LOCAL_COMMIT_KEY).is_some())
-    });
-    if committed {
+    match super::ship::retained_delivery(store, &run.id)? {
+        Some(true) => return Ok(Some(Delivered::Local(Box::new(run)))),
+        Some(false) => return Ok(Some(Delivered::Nothing)),
+        None => {}
+    }
+    if let Some(ShipOutcome::Shipped {
+        pr_url: None,
+        commit,
+        ..
+    }) = super::ship::recorded_outcome(store, &run.id)?
+    {
+        assert!(!commit.is_empty(), "a shipped outcome names its commit");
         return Ok(Some(Delivered::Local(Box::new(run))));
     }
-    let shipped_by_daemon = completed().all(|s| s.kind.is_some_and(|k| k != StageKind::Ship));
-    let unchanged = completed()
-        .any(|s| archon_pipeline::ship::no_change_reason(s.structured.as_ref()).is_some());
-    if shipped_by_daemon && unchanged {
-        return Ok(Some(Delivered::Nothing));
+    let stages = match store.stage_runs_strict(&run.id) {
+        Ok(stages) => stages,
+        Err(error @ ArchonError::Corrupt(_)) => {
+            tracing::warn!(run = %run.id, %error, "legacy delivery cannot be determined");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
+    match legacy_record(&stages) {
+        Some(Record::NoChange) => return Ok(Some(Delivered::Nothing)),
+        Some(Record::ShippedLocally) => return Ok(Some(Delivered::Local(Box::new(run)))),
+        Some(Record::Ambiguous) => return Ok(None),
+        Some(Record::Unproven) | None => {}
     }
     let mode = super::recover::recorded_ship_mode(store, &run.id)?;
     Ok(mode.map(|mode| match mode {
         ShipMode::Local => Delivered::Local(Box::new(run)),
         ShipMode::Pr => Delivered::Nothing,
     }))
+}
+
+/// What the results of a run archond delivered prove of that delivery, for a
+/// run that finished before archond kept how it delivered.
+#[derive(Debug, PartialEq, Eq)]
+enum Record {
+    /// Only "no change needed" claims, which archond verified: nothing shipped.
+    NoChange,
+    /// Only ship records, one holding the commit archond's local delivery wrote.
+    ShippedLocally,
+    /// Both a claim and a record: which stage's the engine read is not kept.
+    Ambiguous,
+    /// Ship records without that commit: the mode the run kept decides.
+    Unproven,
+}
+
+/// What `stages`' results say of a delivery archond made before it kept how
+/// it delivered; `None` when a ship stage of the pipeline delivered instead,
+/// a stage's kind is unknown, or no result is a record or a claim. Which
+/// stage wrote the run's record is not kept, so one stage's claim and
+/// another's record refuse to decide. An agent's `local_commit` in a claim
+/// never counts: archond writes it only into a record it shipped.
+fn legacy_record(stages: &[StageRun]) -> Option<Record> {
+    let completed = || stages.iter().filter(|s| s.state == StageState::Completed);
+    let daemon_shipped = completed().all(|s| s.kind.is_some_and(|k| k != StageKind::Ship));
+    if !daemon_shipped {
+        return None;
+    }
+    let results = || completed().filter_map(|s| s.structured.as_ref());
+    let claimed = results().any(|data| no_change_reason(Some(data)).is_some());
+    let records: Vec<&serde_json::Value> = results()
+        .filter(|data| ShipRecord::read(Some(data)).is_ok())
+        .collect();
+    assert!(
+        records
+            .iter()
+            .all(|data| no_change_reason(Some(data)).is_none()),
+        "a record is no claim"
+    );
+    let committed = records.iter().any(|data| {
+        let local = data
+            .get(LOCAL_COMMIT_KEY)
+            .and_then(serde_json::Value::as_str);
+        local.is_some_and(crate::worktree::stack::is_commit_id)
+    });
+    match (claimed, records.is_empty()) {
+        (true, true) => Some(Record::NoChange),
+        (true, false) => Some(Record::Ambiguous),
+        (false, true) => None,
+        (false, false) if committed => Some(Record::ShippedLocally),
+        (false, false) => Some(Record::Unproven),
+    }
 }
 
 /// Why `item`, shipping by `ship`, cannot build on what `parent` delivered:
@@ -118,7 +187,8 @@ pub(crate) fn incompatible(
 
 /// How `item` relates to each of its dependencies, in order. Once a run
 /// started on `branch`, the item's current one, as that branch's fork
-/// recorded, and only waits after a branchless run; before, as far as each
+/// recorded, and only waits after a branchless run or before one its
+/// pipeline `workspace` starts with no branch; before, as far as each
 /// dependency's delivery and the item's pipeline `workspace` (`None` when
 /// unknown) decide it now. A branch forked before forks were recorded shows
 /// its stack rows and claims nothing more.
@@ -128,7 +198,7 @@ pub(crate) fn links(
     (branch, workspace): (&str, Option<WorkspaceMode>),
 ) -> Result<Vec<DependencyLink>, ArchonError> {
     assert!(!branch.is_empty(), "an item's branch has a name");
-    if ran_branchless(store, item)? {
+    if ran_branchless(store, item)? || starts_branchless(store, item, workspace)? {
         let waits = item.dependencies.iter().cloned();
         return Ok(waits.map(|id| DependencyLink::Waits { item: id }).collect());
     }
@@ -164,6 +234,22 @@ fn ran_branchless(store: &Store, item: &QueueItem) -> Result<bool, ArchonError> 
     };
     let current = !newest.state.is_terminal() || item.state.is_terminal();
     Ok(current && newest.branch.is_empty())
+}
+
+/// Whether `item` waits for a run its pipeline's `workspace` starts with no
+/// branch checked out: the branch an earlier run forked is not built on.
+fn starts_branchless(
+    store: &Store,
+    item: &QueueItem,
+    workspace: Option<WorkspaceMode>,
+) -> Result<bool, ArchonError> {
+    let branchless = workspace.is_some_and(|mode| mode != WorkspaceMode::Worktree);
+    if !branchless || item.state.is_terminal() {
+        return Ok(false);
+    }
+    let runs = store.runs_for_item(&item.id)?;
+    assert!(runs.iter().all(|r| r.item == item.id), "the item's runs");
+    Ok(runs.last().is_none_or(|newest| newest.state.is_terminal()))
 }
 
 /// The links of an item whose branch forked before forks were recorded: the

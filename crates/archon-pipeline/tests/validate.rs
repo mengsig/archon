@@ -669,10 +669,7 @@ fn every_pipeline_that_ships_forbids_attribution_in_the_pr_body() {
         }
     }
     shipping.sort();
-    assert_eq!(
-        shipping,
-        ["adaptive", "direct", "performance", "refactor", "swarm"]
-    );
+    assert_eq!(shipping, ["adaptive", "direct", "performance", "refactor"]);
 }
 
 #[test]
@@ -755,7 +752,7 @@ fn adaptive_declares_the_review_its_lead_holds_and_round_trips() {
         .collect();
     assert_eq!(
         holders,
-        ["adaptive", "direct", "review", "swarm"],
+        ["adaptive", "direct", "review"],
         "the rest gate their review"
     );
 }
@@ -769,7 +766,7 @@ fn review_holds_a_review_and_delivers_nothing() {
     assert!(spec.reviews_only(), "no ship, so a fork's head is allowed");
     assert!(!spec.delivers());
     assert_eq!(spec.ship_record_stage(), None);
-    for delivering in ["adaptive", "direct", "swarm", "refactor"] {
+    for delivering in ["adaptive", "direct", "refactor"] {
         let spec = catalog.get(delivering).unwrap();
         assert!(spec.delivers(), "{delivering}");
         assert!(!spec.reviews_only(), "{delivering}");
@@ -791,7 +788,7 @@ fn only_the_review_lead_records_its_verdict_and_its_prompt_says_so() {
         .review_duty(unreviewed.stage("review").unwrap())
         .unwrap();
     assert!(!duty.records_verdict, "at level none nothing is reviewed");
-    for building in ["adaptive", "direct", "swarm"] {
+    for building in ["adaptive", "direct"] {
         let spec = catalog.get(building).unwrap();
         let holder = spec
             .file
@@ -814,17 +811,19 @@ fn only_the_review_lead_records_its_verdict_and_its_prompt_says_so() {
 }
 
 /// What `adaptive` tells its lead decides what a run costs and what is
-/// delivered: the lead builds alone, delegates its reviewers and records
-/// what archond ships.
+/// delivered: the lead builds alone unless large independent work pays to
+/// split, delegates its reviewers and records what archond ships.
 #[test]
-fn adaptive_builds_alone_and_records_what_ships() {
+fn adaptive_builds_alone_by_default_and_records_what_ships() {
     let catalog = Catalog::builtin();
     let spec = catalog.get("adaptive").unwrap();
     let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let build = flat(&spec.prompts["build.md"]);
     for said in [
-        "Make every part of the change in this context",
-        "Do each bounded read yourself; delegate nothing but the reviewers",
+        "Build it yourself by default",
+        "When in doubt, do not split",
+        "Keep tightly coupled work, and anything that touches a shared invariant, yourself",
+        "copy every cross-cutting requirement into the brief of each part it affects",
         "no `Co-Authored-By` or \"Generated with\" line",
         "Delegate the reviewers your contract asks for on the committed change with `wait: false`",
         "never see each other's findings",
@@ -833,6 +832,9 @@ fn adaptive_builds_alone_and_records_what_ships() {
         "never end your turn while a check runs",
         "the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`",
         "never below one your contract names: medium for ordinary risk, high where the change's risk is medium or more",
+        "never below medium even when your own is lower",
+        "the rerunnable `probe` your contract names",
+        "list the behaviour the request requires or clearly implies",
         "never because a tree that passed was committed",
         "for any commit after a pass: Archon delivers only commits a passing reviewer read",
         "Only the first whole-change read takes as many reviewers as your contract asks",
@@ -845,7 +847,7 @@ fn adaptive_builds_alone_and_records_what_ships() {
         "An unresolved blocking finding, a failed check",
         "Advice left open fails nothing",
         "Archon delivers your commits as they are. Do not push.",
-        "the ship record and, where reviewers were asked for, the review record",
+        "the ship record, the builders record your Builders section names and, where reviewers were asked for, the review record",
     ] {
         assert!(build.contains(said), "build.md lacks {said:?}");
     }
@@ -857,7 +859,7 @@ fn adaptive_builds_alone_and_records_what_ships() {
     assert!(!build.contains("edit nothing until all are back"));
     assert!(
         !build.to_lowercase().contains("worker"),
-        "the lead builds alone"
+        "the prompt names builders, as the contract does"
     );
     assert!(
         !build.contains("at most two"),
@@ -872,10 +874,10 @@ fn adaptive_builds_alone_and_records_what_ships() {
 /// The four levels a review may take, as every reviewer-delegating prompt
 /// and contract words them, and the one-line reason a move off the default owes.
 const REVIEW_LEVELS: [&str; 4] = [
-    "`low` for a trivial or small low-risk diff",
-    "`medium` for an ordinary diff",
+    "`medium` for an ordinary, small or trivial diff",
     "`high` for a risky diff",
     "`x_high` for concurrency or security analysis",
+    "never below `medium`",
 ];
 const OLD_EFFORT_RULES: [&str; 6] = [
     "lower only for a trivial diff",
@@ -985,7 +987,8 @@ fn direct_escalates_on_risk_not_size() {
         prompt.contains("its blocking class and its one-reviewer re-review of only the fix"),
         "{prompt}"
     );
-    let integrate = &catalog.get("swarm").unwrap().prompts["integrate.md"];
+    let swarm = support::example("swarm");
+    let integrate = &swarm.prompts["integrate.md"];
     let integrate = integrate.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         integrate.contains("one new reviewer reads only the fix, given the open findings"),

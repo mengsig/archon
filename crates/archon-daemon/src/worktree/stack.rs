@@ -446,15 +446,20 @@ pub(crate) fn push(
     push_with(shadow, url, (branch, commit), (None, false), token)
 }
 
-/// [`push`] that goes where [`pinned_url`] says, as a push checked against
-/// that URL must: a push-only `pushInsteadOf` sends it nowhere else.
-pub(crate) fn push_pinned(
+/// [`push`] through [`Pinned`] when `pin`, unless `check` refuses.
+/// The check's guard is held through the start of `git push`.
+pub(crate) fn push_unless<G>(
     shadow: &Shadow,
     url: &str,
     (branch, commit): (&str, &str),
+    pin: bool,
     token: Option<&Token>,
-) -> Result<Ran, ArchonError> {
-    push_with(shadow, url, (branch, commit), (None, true), token)
+    check: impl FnOnce() -> Result<Result<G, String>, ArchonError>,
+) -> Result<Result<Ran, String>, ArchonError> {
+    super::check_branch(branch)?;
+    assert!(is_commit_id(commit), "the checked commit is pushed");
+    let refspec = format!("{commit}:refs/heads/{branch}");
+    push_command(shadow, url, &refspec, (None, pin), token)?.output_unless(check)
 }
 
 /// Where the screenshots a delivery shows are pushed, one ref per upload.
@@ -608,9 +613,21 @@ fn push_refspec(
     shadow: &Shadow,
     url: &str,
     refspec: &str,
-    (lease, pin): (Option<&str>, bool),
+    route: (Option<&str>, bool),
     token: Option<&Token>,
 ) -> Result<Ran, ArchonError> {
+    push_command(shadow, url, refspec, route, token)?.output()
+}
+
+/// The `git push` that [`push_refspec`] runs, ready to start: where it goes,
+/// its receiver and its credentials are read, so running it looks up no more.
+fn push_command(
+    shadow: &Shadow,
+    url: &str,
+    refspec: &str,
+    (lease, pin): (Option<&str>, bool),
+    token: Option<&Token>,
+) -> Result<DaemonGit, ArchonError> {
     assert!(
         !refspec.starts_with(['+', '-']) && refspec.contains(":refs/"),
         "an unforced refspec"
@@ -654,14 +671,12 @@ fn push_refspec(
     };
     let Some(token) = token else {
         let git = shadow.git(None, Config::Operator)?.network();
-        return git.args(args).output();
+        return Ok(git.args(args));
     };
     // No operator config: no credential helper, URL rewrite or proxy of theirs.
     assert!(url.starts_with("https://github.com/"), "only github.com");
     let git = shadow.git(None, Config::Sealed)?.network();
-    git.secret_config(&token.push_settings())
-        .args(args)
-        .output()
+    Ok(git.secret_config(&token.push_settings()).args(args))
 }
 
 /// Make `sha`, the head of `branch` on `origin`, readable in `repo`. No ref
@@ -1103,6 +1118,48 @@ mod tests {
         let pushed = push(&shadow, receiver.to_str().unwrap(), "proof", &commit, None).unwrap();
         assert!(pushed.status.success(), "{pushed:?}");
         assert!(!marker.exists(), "the outer receiver hook must not run");
+    }
+
+    /// A push is refused by what it asks once it is prepared, and never asks
+    /// when preparing it failed: the answer is the last thing before `git push`.
+    #[test]
+    fn a_push_refused_as_it_would_start_reaches_no_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        run_git(&home, &["init", "--quiet", "-b", "main", "source"]);
+        let source = home.join("source");
+        run_git(
+            &source,
+            &["commit", "--quiet", "--allow-empty", "-m", "one"],
+        );
+        let commit = run_git(&source, &["rev-parse", "HEAD"]);
+        run_git(&home, &["init", "--quiet", "--bare", "receiver"]);
+        let receiver = home.join("receiver");
+        let url = receiver.to_str().unwrap();
+        let shadow = Shadow::of(&home.join("data"), &source).unwrap();
+        let landed = || remote_head(&shadow, url, "proof").unwrap().is_some();
+
+        let unprepared = push_unless::<()>(&shadow, "", ("proof", &commit), None, || {
+            panic!("asked before the push was prepared")
+        });
+        assert!(matches!(unprepared, Err(ArchonError::Invalid(_))));
+        let refused = push_unless::<()>(&shadow, url, ("proof", &commit), None, || {
+            Ok(Err("the pass was lost".to_owned()))
+        });
+        assert_eq!(refused.unwrap().err().as_deref(), Some("the pass was lost"));
+        assert!(!landed(), "a refused push starts no git");
+
+        let mut asked = false;
+        let pushed = push_unless(&shadow, url, ("proof", &commit), false, None, || {
+            asked = !landed();
+            Ok(Ok(()))
+        });
+        let pushed = pushed.unwrap().expect("nothing refused it");
+        assert!(pushed.status.success(), "{pushed:?}");
+        assert!(
+            asked && landed(),
+            "asked before the push, which then landed"
+        );
     }
 
     /// An operator `insteadOf` sending the GitHub URL to a repository on this

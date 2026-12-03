@@ -1196,7 +1196,8 @@ branch from the dependencies as they are now and records it. Until then
 its code was never recorded. An item with no dependency in its repository
 is retried on its branch as before. A refresh or restack fix that finished
 before its item was retried `--fresh` worked on the branch the item left,
-and is refused when retried: refresh the item again instead. A branch of the item's name that no run
+and is refused when retried, also when the fresh retry never started: retry
+the item, and refresh it again once it has delivered. A branch of the item's name that no run
 started on (an interrupted start can leave one) is likewise never adopted
 or deleted: the start is refused until you delete it, with its worktree, or
 retry `--fresh`. With `ship = local`, an item queued after a dependency

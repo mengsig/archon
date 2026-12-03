@@ -41,10 +41,16 @@
   anything is merged in place. `queue show` and
   `get_item` mark such a dependency `unrecorded`. An item with no
   dependency in its repository is retried on its branch as before.
-- A refresh or restack fix works only on the branch its item works on now.
-  One that finished before its item was retried `--fresh` is refused when
-  retried: the stack Archon records is the new branch's, not the one the
-  fix worked on. The refusal says to refresh the item or retry it fresh.
+- A refresh or restack fix works only on the branch its item's next start
+  takes. One that finished before its item was retried `--fresh` is refused
+  when retried, also when the fresh retry was cancelled before it started:
+  the stack Archon records goes with the new branch, not the one the fix
+  worked on. The refusal says to retry the item, and to refresh it once it
+  has delivered. A changed `worktrees.branch_prefix` leaves branches the
+  same way.
+- A stacked pull request's base is changed only while the run that opened
+  it is still its item's last: the item is held against a new start from
+  the check until the edit is done.
 - A start never adopts or deletes a branch of the item's name that no run
   started on: it is refused, saying to delete the branch or retry `--fresh`.
   A new branch is made at the commit Archon read for its base, given to git

@@ -3803,13 +3803,25 @@ Otherwise the start is refused, and the branch it created removed.
 
 An item's stack rows are those of the branch it forked last: a new fork
 replaces them in the transaction that records it, while each branch keeps
-its own fork record. So a fix starts only on the branch of its owner's
-newest run, and recorded rows are read only for the branch the item forked
-last (`restack::fix_parents`, `restack::recorded_rows`). A finished refresh
-or restack fix retried after its owner was retried fresh is refused
-(`provenance::left_branch`), saying to refresh the owner or retry it fresh,
-rather than started on the branch the owner left under the rows of its new
-one.
+its own fork record. So a fix starts only on the branch its owner's next
+start takes, by the calculation dispatch makes from the owner's count of
+fresh retries (`start::parents`): a fresh retry advances that count when it
+is accepted, before a run or a fork exists on the new branch, and a run
+with no branch, as a scratch pipeline's, says nothing of it. Recorded rows
+are read only for the branch the item forked last
+(`restack::recorded_rows`). A finished refresh or restack fix retried after
+its owner was retried fresh is refused (`provenance::left_branch`), saying
+to retry the owner and to refresh it once it has delivered, rather than
+started on the branch the owner left under the rows of its new one. A
+changed `worktrees.branch_prefix` moves every item's next start the same
+way, so a fix of a branch made under the old prefix is refused too.
+
+Reconciliation reads a pull request from GitHub with no lock held, and a
+fresh start may fork the item anew meanwhile. So the base a pull request is
+moved to is read with the rows that name it under the run-table and store
+locks, and only while the run whose pull request was read is still the
+item's last; the item is then held against a new start (`gc::Collecting`)
+until `gh pr edit --base` returns (`restack::held_base`).
 
 Recorded or refused (`executor/provenance.rs`): a branch a run started on
 that has no `stack_fork` record was forked before forks were recorded, and

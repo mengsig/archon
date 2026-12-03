@@ -845,6 +845,7 @@ async fn kept_pass(
         fork: kept.fork,
         implicit: Vec::new(),
         reads: Vec::new(),
+        whole: Vec::new(),
         corrections: Vec::new(),
         inferred: InferredResolutions::default(),
     })))

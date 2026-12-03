@@ -231,6 +231,9 @@ async fn claim(
     run_id: &PipelineRunId,
 ) -> Result<Option<ClaimedMerge>, ArchonError> {
     let mut table = ctx.runs.lock().await;
+    if ctx.ops.draining() {
+        return Ok(None);
+    }
     let Some(plan) = table.merges.get(run_id).cloned() else {
         return Ok(None);
     };
@@ -256,7 +259,11 @@ async fn claim(
         .map(|raw| serde_json::from_str::<MergeOutcome>(&raw))
         .transpose()
         .map_err(|e| ArchonError::Corrupt(format!("team merge outcome of run {run_id}: {e}")))?;
-    table.merging.insert(run_id.clone());
+    assert_eq!(&run.id, run_id, "the merge uses its own run");
+    assert!(
+        table.merging.insert(run_id.clone()),
+        "a run has one merge in flight"
+    );
     Ok(Some((plan, run, repo_path, recorded)))
 }
 

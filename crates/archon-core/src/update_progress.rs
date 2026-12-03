@@ -107,12 +107,25 @@ pub fn lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join("update.lock")
 }
 
-pub fn read(data_dir: &Path) -> io::Result<Option<Snapshot>> {
-    #[derive(Deserialize)]
-    struct Record {
-        progress: Snapshot,
-    }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Handover {
+    pub archond: bool,
+    pub restart_archond: bool,
+    pub aetherd: bool,
+    pub restart_aetherd: bool,
+}
 
+#[derive(Deserialize)]
+struct Record {
+    progress: Snapshot,
+    handover: Option<Handover>,
+}
+
+pub fn read(data_dir: &Path) -> io::Result<Option<Snapshot>> {
+    Ok(read_record(data_dir)?.map(|record| record.progress))
+}
+
+fn read_record(data_dir: &Path) -> io::Result<Option<Record>> {
     let bytes = match std::fs::read(path(data_dir)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -131,7 +144,7 @@ pub fn read(data_dir: &Path) -> io::Result<Option<Snapshot>> {
             "update progress is missing its id or a report",
         ));
     }
-    Ok(Some(record.progress))
+    Ok(Some(record))
 }
 
 /// How long a claim waits out status probes, which hold the lock shared for an instant.
@@ -305,12 +318,34 @@ impl Published {
     }
 }
 
-/// Only the active job can take archond down without its relaunch helper.
-pub fn owns_handover(data_dir: &Path, id: &str) -> io::Result<bool> {
-    Ok(active(data_dir)?
-        && read(data_dir)?.is_some_and(|record| {
-            record.id == id && record.phase == Phase::StopArchond && record.error.is_none()
-        }))
+/// The running job's saved plan for this drain. The general update lock
+/// alone can belong to an updater that has yet to open and publish its job.
+pub fn handover_plan(data_dir: &Path, id: &str) -> io::Result<Option<Handover>> {
+    let Some(owner) = published_job(data_dir)? else {
+        return Ok(None);
+    };
+    if owner.id() != id || !active(data_dir)? {
+        return Ok(None);
+    }
+    let plan = read_record(data_dir)?.and_then(|record| {
+        let progress = &record.progress;
+        match record.handover {
+            Some(plan)
+                if progress.id == id
+                    && progress.phase == Phase::StopArchond
+                    && progress.error.is_none()
+                    && plan.archond
+                    && plan.restart_archond =>
+            {
+                Some(plan)
+            }
+            _ => None,
+        }
+    });
+    if plan.is_some() && owner.running()? {
+        return Ok(plan);
+    }
+    Ok(None)
 }
 
 pub fn holds_autostart(data_dir: &Path) -> io::Result<bool> {

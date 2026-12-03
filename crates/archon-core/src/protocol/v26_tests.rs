@@ -98,7 +98,11 @@ fn a_finish_card_and_note_view_of_an_older_daemon_still_read() {
 #[test]
 fn restart_control_is_a_protocol_27_feature_beside_update_handover() {
     assert!(feature::ALL.contains(&feature::RESTART_CONTROL));
-    let served = [feature::UPDATE_HANDOVER, feature::RESTART_CONTROL];
+    let served = [
+        feature::UPDATE_HANDOVER,
+        feature::RESTART_CONTROL,
+        feature::RESTART_AETHER_PLAN,
+    ];
     let at = |version| {
         negotiate(ClientKind::ArchonWeb, version, "web", &served)
             .unwrap()
@@ -108,6 +112,6 @@ fn restart_control_is_a_protocol_27_feature_beside_update_handover() {
     assert_eq!(at(27), served.map(str::to_owned));
     assert!(
         at(26).is_empty(),
-        "a protocol 26 client is never offered either"
+        "a protocol 26 client is never offered the restart features"
     );
 }

@@ -157,6 +157,9 @@ async fn claim(
     run_id: &PipelineRunId,
 ) -> Result<Option<Claimed>, ArchonError> {
     let mut table = ctx.runs.lock().await;
+    if ctx.ops.draining() {
+        return Ok(None);
+    }
     let Some(plan) = table.ships.get(run_id).cloned() else {
         return Ok(None);
     };

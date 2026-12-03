@@ -157,6 +157,10 @@ terminal while you wait.
 - **"another update, to …, is running"** `archon update --version` found an
   update to another release running. Follow it with `archon status`, then
   run your update again.
+- **"the running updater did not record its job within 30s"** The update
+  running was started by an older release's `archon`, which does not
+  publish its job for another command to follow. Follow it with `archon
+  status` until it ends, then run `archon update --yes` if you still need to.
 - **"was kept to finish the update of the Archon whose data is in …"** The
   kept updater of a downgrade ran with another `ARCHON_DATA_DIR`. Run it
   again with the paths of the instance it names.

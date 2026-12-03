@@ -119,14 +119,20 @@
     and names the running release. It succeeds only when the job it followed
     ends done on the release it asked for. Before, concurrent `--version A`
     and `--version B` callers could both exit 0 after only A was installed.
-    A finished or failed record is never followed, even when the process it
-    names still answers (an unreaped earlier updater, or a reused pid).
+    It follows only the job the running updater published under a lock held
+    until that updater exits, never a record a finished, failed or
+    interrupted updater left, and says it is waiting until then. An older
+    release's updater publishes no job, so after 30 seconds the command says
+    to follow that update with `archon status`.
   - `--version` is matched against the release an update installs, not the
     one it selected. An unpinned update whose latest release is older than
     the installed one keeps the installed release, so `--version` of that
     latest release no longer resumes it and exits 0 without the downgrade.
     A command whose own updater ends succeeds only when that updater's job
-    is done on the release it asked for.
+    is done on the release it asked for. That updater reports its job in a
+    receipt of the command's own, so a command that resumes after another
+    update replaced the record still reports its own job, also with
+    `--json`, and no longer fails because the record moved on.
   - Before each step after the release is installed, the updater checks
     again, under the install lock, that the installed archon is the release
     the update installed; before a step stops or starts a daemon, also that
@@ -144,8 +150,10 @@
     names it too. The copy only finishes the update it was kept for, never
     another release, and is removed when that update is done. Before, a
     retry with the older `archon` could select the latest release. The copy
-    knows itself by its own location: run for another instance's data
-    directory, it refuses before it opens a job.
+    knows itself by its own location and the `kept-for` marker beside it:
+    run for another instance's data directory, it refuses before it opens a
+    job, and an installation in a directory of the same shape, which has no
+    marker, still updates itself.
   - `archon daemon upgrade --archon` runs `archon update --no-restart` for an
     installer's binary, so with `[update] auto_update` it no longer starts a
     handover of its own beside archond's restart.

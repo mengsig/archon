@@ -205,7 +205,11 @@ release, and exits 0 only if that update ends on the release it asked
 for. One for another release stops and names the running one. An unpinned
 update whose latest release is older than the installed one keeps the
 installed release, so `--version` of that latest release does not resume
-it.
+it. It follows only the job the running updater has published, and says it
+is waiting until then; an updater of an older release publishes none, so
+after 30 seconds the command says to follow it with `archon status`. A
+command always reports the job its own updater ran, even when another
+update has replaced the record since.
 
 An older release may not read the record its newer updater wrote. Before a
 pinned downgrade installs it, the updater keeps a copy of itself under
@@ -214,7 +218,8 @@ stops, its message and `archon status` say to resume with that copy:
 `<data>/update-worker/<version>/archon update --yes`. The copy finishes only
 that update and is removed once it is done. Run it with the update's
 `ARCHON_DATA_DIR`, `ARCHON_CONFIG_DIR` and `ARCHON_SOCKET`, if you set them:
-for any other data directory it refuses. The older release's own `archon
+for any other data directory it refuses. The `kept-for` file beside it marks
+it as a kept copy. The older release's own `archon
 status` may suggest a plain `archon update --yes`; the copy's `status`
 (`<data>/update-worker/<version>/archon status`) names the copy. List
 `<data>/update-worker/` to find it.

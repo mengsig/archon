@@ -3040,16 +3040,21 @@ the reviewers the record names, at most 12, must make the pass themselves
 beside the carried reads it leaves out, so one of them passed the final head.
 Both judgements read one head: the second is placed at the commit the first
 found (`coverage::place_at`), not at wherever the worktree stands by then.
-A refusal gives the review to record: every carried reader when a record
-holds them, else up to 12 of those the review rests on, starting with a pass
-of the final head, the passes its delta starts from and the whole-change
-reads, checked to make the pass alone (`carried_offer`). The order follows
-where the branch places each read, so one from the merge base is a
-whole-change read though it names a base. When that set does not make the
-pass, the refusal asks for the new reviews that do, judged as a lead's own
-reviewer is (`one_new_read_settles`): one whole-change review of the head, or
-as many as the level owes when a rewritten read keeps the carried reads from
-counting. An earlier review
+A refusal gives the review to record (`carried_offer`): every carried reader
+when a record holds them, else a cut to 12 (`carried_cut`). The cut is made on
+the reads as the branch places them (`coverage::cut_to`): the readers the
+review does not count, then those it ranks last, are left out one at a time,
+each only while the rest are still judged to make the pass beside the reads
+left out, so a fail is never named without the read that answers it. The
+ranking keeps a pass of the final head and the shortest chain of passes its
+delta starts from first, then the whole-change reads; it follows where the
+branch places each read, so one from the merge base is a whole-change read
+though it names a base. The cut is then judged once more as the record naming
+it will be. When no cut is found, the refusal asks for the new reviews that
+make the pass, found by judging a new whole-change pass of the head named
+beside the carried reads (`one_new_read_settles`): one whole-change review of
+the head, or as many as the level owes when a rewritten read keeps the carried
+reads from counting. An earlier review
 Aether cannot return is logged and carries nothing; when it is a fail an
 earlier attempt's round tally recorded, nothing at all is carried, so that
 fail cannot go unanswered. Aether 1.4.1 and 1.4.2

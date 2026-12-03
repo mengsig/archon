@@ -262,9 +262,43 @@ pub(crate) async fn cold_after_a_fail_the_next_commit_s_reader_answered(
     (cold, passing, reviewed)
 }
 
-/// Three reviewers of the first lead passed its first head whole, then one reviewer passed
-/// each of `fixes` commits after it as a delta from the commit before; with `amended`, one
-/// more passed a commit since amended away. Then both early ends: the cold lead.
+/// Three reviewers of `lead` pass its first head whole, then one reviewer passes each of
+/// `fixes` commits after it as a delta from the commit before; with `amended`, one more
+/// passed a commit since amended away. The first head and the last.
+async fn fixes_each_read_from_the_one_before(
+    h: &Harness,
+    lead: &StageRun,
+    fixes: usize,
+    amended: bool,
+) -> (Value, Value) {
+    let agent = lead_agent(lead);
+    let start = match amended {
+        true => amended_after_a_pass(h, lead).await,
+        false => {
+            let built = shipped_by(h, lead, "the reviewed head", json!({})).await;
+            verdict_on(&built, "pass")["head"].clone()
+        }
+    };
+    for _ in 0..3 {
+        let reviewer = h.backend.delegate(&agent, REVIEW_MODEL);
+        let pass = json!({"verdict": "pass", "head": start, "findings": []});
+        h.backend.complete_delegated(&reviewer, pass);
+    }
+    let mut reviewed = start.clone();
+    for fix in 0..fixes {
+        let fixed = shipped_by(h, lead, &format!("fix {fix}"), json!({})).await;
+        let mut delta = verdict_on(&fixed, "pass");
+        delta["base"] = reviewed;
+        reviewed = delta["head"].clone();
+        let reviewer = h.backend.delegate(&agent, REVIEW_MODEL);
+        h.backend.complete_delegated(&reviewer, delta);
+    }
+    assert_eq!(start == reviewed, fixes == 0, "each fix moves the head");
+    (start, reviewed)
+}
+
+/// The first lead's review is [`fixes_each_read_from_the_one_before`]. Then both early
+/// ends: the cold lead.
 pub(crate) async fn cold_after_fixes_each_read_from_the_one_before(
     h: &Harness,
     fixes: usize,
@@ -272,26 +306,7 @@ pub(crate) async fn cold_after_fixes_each_read_from_the_one_before(
 ) -> StageRun {
     let first = h.running().await.remove(0);
     let agent = lead_agent(&first);
-    let mut reviewed = match amended {
-        true => amended_after_a_pass(h, &first).await,
-        false => {
-            let built = shipped_by(h, &first, "the reviewed head", json!({})).await;
-            verdict_on(&built, "pass")["head"].clone()
-        }
-    };
-    for _ in 0..3 {
-        let reviewer = h.backend.delegate(&agent, REVIEW_MODEL);
-        let pass = json!({"verdict": "pass", "head": reviewed, "findings": []});
-        h.backend.complete_delegated(&reviewer, pass);
-    }
-    for fix in 0..fixes {
-        let fixed = shipped_by(h, &first, &format!("fix {fix}"), json!({})).await;
-        let mut delta = verdict_on(&fixed, "pass");
-        delta["base"] = reviewed;
-        reviewed = delta["head"].clone();
-        let reviewer = h.backend.delegate(&agent, REVIEW_MODEL);
-        h.backend.complete_delegated(&reviewer, delta);
-    }
+    fixes_each_read_from_the_one_before(h, &first, fixes, amended).await;
     h.settle_running(|_| prose_only()).await;
     h.dispatch().await;
     resumed_ends(h, &agent, prose_only()).await;
@@ -299,6 +314,66 @@ pub(crate) async fn cold_after_fixes_each_read_from_the_one_before(
     assert_eq!(cold.attempt, 2, "the cold retry is the next attempt");
     assert_ne!(lead_agent(&cold), agent, "a fresh lead");
     cold
+}
+
+/// Beside a pass since amended away, `fixes` commits were each read from the one before,
+/// and a last reviewer read the final head from the first, which three passed whole. Then
+/// both early ends: the cold lead and that last reviewer, its ID sorting after the others.
+pub(crate) async fn cold_after_fixes_one_reviewer_also_read_together(
+    h: &Harness,
+    fixes: usize,
+) -> (StageRun, AetherAgentId) {
+    let first = h.running().await.remove(0);
+    let agent = lead_agent(&first);
+    let (start, end) = fixes_each_read_from_the_one_before(h, &first, fixes, true).await;
+    let together = h.backend.delegate(&agent, REVIEW_MODEL);
+    let pass = json!({"verdict": "pass", "head": end, "base": start, "findings": []});
+    h.backend.complete_delegated(&together, pass);
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+    resumed_ends(h, &agent, prose_only()).await;
+    let cold = h.running().await.remove(0);
+    assert_eq!(cold.attempt, 2, "the cold retry is the next attempt");
+    assert_ne!(lead_agent(&cold), agent, "a fresh lead");
+    (cold, together)
+}
+
+/// One reviewer of the first lead passed a commit since amended away; ten passed the head
+/// that replaced it whole and one failed it with a blocker. Of the fix after it, one read
+/// the whole change and one the delta, which alone says the blocker is resolved. Then both
+/// early ends: the cold lead, the reviewer that failed and the one that answered it.
+pub(crate) async fn cold_after_an_amend_and_a_fail_one_delta_answered(
+    h: &Harness,
+) -> (StageRun, AetherAgentId, AetherAgentId) {
+    let first = h.running().await.remove(0);
+    let agent = lead_agent(&first);
+    let reviewed = amended_after_a_pass(h, &first).await;
+    for _ in 0..10 {
+        let reviewer = h.backend.delegate(&agent, REVIEW_MODEL);
+        let pass = json!({"verdict": "pass", "head": reviewed, "findings": []});
+        h.backend.complete_delegated(&reviewer, pass);
+    }
+    let failed = h.backend.delegate(&agent, REVIEW_MODEL);
+    let blocker =
+        json!({"title": "drops the tail", "blocking": true, "evidence": "a failing test"});
+    let fail = json!({"verdict": "fail", "head": reviewed, "findings": [blocker]});
+    h.backend.complete_delegated(&failed, fail);
+    let fixed = shipped_by(h, &first, "the fix", json!({})).await;
+    let whole = h.backend.delegate(&agent, REVIEW_MODEL);
+    h.backend
+        .complete_delegated(&whole, verdict_on(&fixed, "pass"));
+    let answer = h.backend.delegate(&agent, REVIEW_MODEL);
+    let mut delta = verdict_on(&fixed, "pass");
+    delta["base"] = reviewed.clone();
+    delta["resolved_findings"] = json!([format!("{failed}:1")]);
+    h.backend.complete_delegated(&answer, delta);
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+    resumed_ends(h, &agent, prose_only()).await;
+    let cold = h.running().await.remove(0);
+    assert_eq!(cold.attempt, 2, "the cold retry is the next attempt");
+    assert_ne!(lead_agent(&cold), agent, "a fresh lead");
+    (cold, failed, answer)
 }
 
 fn recorded_reviewers(structured: &Value) -> Vec<String> {

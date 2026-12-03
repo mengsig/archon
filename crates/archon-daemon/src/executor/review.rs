@@ -581,8 +581,8 @@ fn carried_found(carried: &Carried, named: &[usize], held: Held, head: String) -
     }
 }
 
-/// The pass a record may name for the carried review `whole`: its names within the limit,
-/// which must make the review beside the carried reads they leave out. `None` if not.
+/// The pass a record may name for the carried review `whole`: every reader when a record
+/// holds them, else the cut of [`carried_cut`], judged as a record naming it is. `None` if not.
 async fn carried_offer(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -590,9 +590,15 @@ async fn carried_offer(
     whole: &Found,
     owed: u32,
 ) -> Result<Option<serde_json::Value>, ArchonError> {
-    let named = whole.nameable().into_iter().take(MAX_NAMED_REVIEWERS);
-    let names: Vec<String> = named.map(str::to_owned).collect();
+    let names: Vec<String> = match carried.reads.len() <= MAX_NAMED_REVIEWERS {
+        true => (whole.nameable().into_iter().map(str::to_owned)).collect(),
+        false => match carried_cut(ctx, run, carried, whole, owed).await? {
+            Some(names) => names,
+            None => return Ok(None),
+        },
+    };
     assert!(!names.is_empty(), "a review that holds has a reader");
+    assert!(names.len() <= MAX_NAMED_REVIEWERS, "an offer fits a record");
     let is_carried = |name: &String| carried.reads.iter().any(|(by, _)| by == name);
     assert!(
         names.iter().all(is_carried),
@@ -612,8 +618,56 @@ async fn carried_offer(
     ))
 }
 
+/// The carried readers a record's limit keeps of the review `whole`, read by more than it
+/// names: those `whole` ranks last are left out while the rest still make the review at its
+/// head, judged on the placed reads as a record naming them is. `None` when no cut is found.
+async fn carried_cut(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    carried: &Carried,
+    whole: &Found,
+    owed: u32,
+) -> Result<Option<Vec<String>>, ArchonError> {
+    assert!(
+        carried.reads.len() > MAX_NAMED_REVIEWERS,
+        "fewer readers are all named"
+    );
+    assert!(is_commit_id(&whole.head), "the review is held to a commit");
+    let resolved = match resolved_base(ctx, run).await? {
+        Ok(resolved) => resolved,
+        Err(why) => {
+            tracing::warn!(head = %whole.head, %why, "no cut of the carried review without its base");
+            return Ok(None);
+        }
+    };
+    let ranked: Vec<String> = (whole.nameable().into_iter().map(str::to_owned)).collect();
+    let (reads, head) = (carried.reads.clone(), whole.head.clone());
+    let workspace = run.workspace.clone();
+    let cut = tokio::task::spawn_blocking(move || {
+        let every = Verdicts {
+            named: &reads,
+            earlier: &[],
+            left_out: &[],
+            carried: &[],
+        };
+        let mut history = History::new(&workspace);
+        let placed = coverage::place_at(&mut history, resolved.base(), every, head)?;
+        let (head, placed) = match placed {
+            Ok(placed) => placed,
+            Err(why) => {
+                tracing::warn!(%why, "the carried reads are no longer placed as they were judged");
+                return Ok(None);
+            }
+        };
+        let at = (head.as_str(), owed);
+        coverage::cut_to(&mut history, &placed, at, &ranked, MAX_NAMED_REVIEWERS)
+    });
+    cut.await
+        .map_err(|e| ArchonError::io("carried cut task", std::io::Error::other(e)))?
+}
+
 /// Why no record names the carried review `whole`: more reviewers read it than a record
-/// holds, and those Archon would name do not make it alone. Says which new reviews do.
+/// holds, and Archon found no cut of them that makes it alone. Says which new reviews do.
 async fn unnameable(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -637,7 +691,7 @@ async fn unnameable(
     let step = whole_review_of_head(ctx, run, format!("{needed} of this head")).await?;
     let why = format!(
         "the earlier leads' review at {} was read by {} reviewers, more than a record names, \
-         and the {MAX_NAMED_REVIEWERS} Archon would name do not make it alone. {step}",
+         and Archon found no {MAX_NAMED_REVIEWERS} of them that make it alone. {step}",
         whole.head,
         whole.reads.len()
     );
@@ -648,7 +702,7 @@ async fn unnameable(
 const NEW_READ: &str = "archon-new-read";
 
 /// Whether one new whole-change pass of `whole`'s head makes the review when its lead names
-/// it beside the `carried` reads: judged as a lead's own reviewer is, by a reader none has.
+/// it beside the `carried` reads: judged as a named pass by a reader none of them has.
 async fn one_new_read_settles(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -787,6 +841,7 @@ pub(super) async fn missing_review_precheck(
         stage.run, run.id,
         "a stage's review is checked with its own run"
     );
+    assert!(owed >= 1, "only an owed review is checked");
     let lead = lead_of(stage)?;
     let beneath = match lead_descendants(ctx, lead).await? {
         Ok(beneath) => beneath,
@@ -2172,11 +2227,7 @@ async fn holding(
     let (carried, at) = (carried.to_vec(), at.map(str::to_owned));
     let workspace = run.workspace.clone();
     let checked = tokio::task::spawn_blocking(move || {
-        let base = Base {
-            branch: &resolved.branch,
-            onto_head: resolved.onto_head.as_deref(),
-            merged_from: resolved.merged_from.as_deref(),
-        };
+        let base = resolved.base();
         let read = Verdicts {
             named: &verdicts,
             earlier: earlier.as_deref().unwrap_or_default(),
@@ -2253,6 +2304,17 @@ struct Resolved {
     merged_from: Option<String>,
     fork: Option<String>,
     reviewed_pr: Option<OntoPullRequest>,
+}
+
+impl Resolved {
+    /// Where the change under review starts, as the coverage judge reads it.
+    fn base(&self) -> Base<'_> {
+        Base {
+            branch: &self.branch,
+            onto_head: self.onto_head.as_deref(),
+            merged_from: self.merged_from.as_deref(),
+        }
+    }
 }
 
 /// The base `run`'s review reads from, or why a reviewed pull request's fork is not trusted.

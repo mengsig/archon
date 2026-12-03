@@ -578,6 +578,70 @@ pub(super) fn one_read_settles(
     Ok(counted(history, &with_final, head, owed)?.is_ok())
 }
 
+/// The readers a record of at most `limit` names keeps of `placed`, every one named: those
+/// `ranked` leaves out, then those it ranks last, are left out one at a time, each only
+/// while the rest still make the review at `head`. `None` when more than `limit` are needed.
+pub(super) fn cut_to(
+    history: &mut impl Ancestry,
+    placed: &[Placed],
+    (head, owed): (&str, u32),
+    ranked: &[String],
+    limit: usize,
+) -> Result<Option<Vec<String>>, ArchonError> {
+    assert!(limit >= 1, "a record names a reviewer");
+    let all_named = placed.iter().all(|read| read.named && !read.carried);
+    assert!(all_named, "every reader is named before the cut");
+    let rank = |at: &usize| ranked.iter().position(|agent| *agent == placed[*at].agent);
+    let mut least_first: Vec<usize> = (0..placed.len()).collect();
+    least_first.sort_by_key(|at| std::cmp::Reverse(rank(at).unwrap_or(usize::MAX)));
+    let mut kept = vec![true; placed.len()];
+    let mut names = placed.len();
+    // Leaving one reader out may free another, so they are tried until a round frees none.
+    for _round in 0..placed.len() {
+        let before = names;
+        for at in &least_first {
+            // A reader the ranking leaves out counts for nothing: it goes whatever the limit.
+            if names <= limit && rank(at).is_some() {
+                break;
+            }
+            kept[*at] = false;
+            match counted(history, &naming_only(placed, &kept), head, owed)?.is_ok() {
+                true => names -= 1,
+                false => kept[*at] = true,
+            }
+        }
+        least_first.retain(|at| kept[*at]);
+        if names <= limit || names == before {
+            break;
+        }
+    }
+    if names > limit {
+        return Ok(None);
+    }
+    least_first.reverse();
+    assert_eq!(least_first.len(), names, "each reader kept is named once");
+    let agents = least_first.into_iter().map(|at| placed[at].agent.clone());
+    Ok(Some(agents.collect()))
+}
+
+/// `placed` as a record naming only the `kept` readers has it judged: the rest stand beside
+/// as carried reads, or not at all once one of them read a commit the branch no longer holds.
+fn naming_only(placed: &[Placed], kept: &[bool]) -> Vec<Placed> {
+    assert_eq!(placed.len(), kept.len(), "one mark per read");
+    let (named, beside): (Vec<usize>, Vec<usize>) = (0..placed.len()).partition(|at| kept[*at]);
+    let mut reads: Vec<Placed> = named.iter().map(|at| placed[*at].clone()).collect();
+    // As [`place_carried`] has it: a rewritten history carries none of its reads.
+    if beside.iter().all(|at| !placed[*at].superseded) {
+        reads.extend(beside.iter().map(|at| Placed {
+            named: false,
+            carried: true,
+            ..placed[*at].clone()
+        }));
+    }
+    assert!(reads.len() <= placed.len(), "no read is judged twice");
+    reads
+}
+
 /// Why a named read in `placed` is refused when no named or carried read anchors
 /// it and the lead's earlier reviewers are not read; `None` when every one is anchored.
 pub(super) fn unanchored_named(
@@ -2299,6 +2363,72 @@ mod tests {
             resolved_findings: Vec::new(),
         };
         (agent.to_owned(), verdict)
+    }
+
+    fn agents(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// Cut to a record's limit beside a read since amended away, a named fail keeps the
+    /// delta that answers its blocker, though that delta ranks last: a whole pass goes instead.
+    #[test]
+    fn a_cut_keeps_the_delta_that_answers_a_named_fail_though_it_ranks_last() {
+        let fail = claiming(read("agt_f", false, "c1", None), &[("race", None)], &[]);
+        let answer = claiming(read("agt_z", true, "c2", Some("c1")), &[], &["agt_f:1"]);
+        let placed = [
+            gone("agt_x", true, "b1"),
+            read("agt_h", true, "c2", None),
+            read("agt_a", true, "c1", None),
+            fail,
+            answer,
+        ];
+        assert!(
+            held(&placed, "c2", 2).is_ok(),
+            "every read makes the review"
+        );
+        let first_three = [placed[1].clone(), placed[3].clone(), placed[2].clone()];
+        let unanswered = held(&first_three, "c2", 2).unwrap_err();
+        assert!(unanswered.contains("agt_f:1"), "{unanswered}");
+
+        let ranked = agents(&["agt_h", "agt_f", "agt_a", "agt_z"]);
+        let cut = cut_to(&mut Line, &placed, ("c2", 2), &ranked, 3).unwrap();
+        assert_eq!(cut, Some(agents(&["agt_h", "agt_f", "agt_z"])));
+        let named = [placed[1].clone(), placed[3].clone(), placed[4].clone()];
+        assert!(
+            held(&named, "c2", 2).is_ok(),
+            "the cut makes the review alone"
+        );
+    }
+
+    /// A pass of the head that stands on a line of deltas needs every one of them named once
+    /// a read is of a rewritten history, so a record too short for the line names no review.
+    /// With no such read, the readers left out stand beside as carried reads.
+    #[test]
+    fn a_cut_names_no_review_when_the_head_s_pass_stands_on_more_than_a_record_holds() {
+        let placed = [
+            gone("agt_x", true, "b1"),
+            read("agt_a", true, "c1", None),
+            read("agt_b", true, "c2", Some("c1")),
+            read("agt_c", true, "c3", Some("c2")),
+        ];
+        assert!(
+            held(&placed, "c3", 1).is_ok(),
+            "every read makes the review"
+        );
+        let ranked = agents(&["agt_c", "agt_b", "agt_a"]);
+        let rewritten = cut_to(&mut Line, &placed, ("c3", 1), &ranked, 2).unwrap();
+        assert_eq!(rewritten, None, "the line of three is needed whole");
+        let three = cut_to(&mut Line, &placed, ("c3", 1), &ranked, 3).unwrap();
+        assert_eq!(three, Some(ranked.clone()), "the amended-away read goes");
+
+        let carried = cut_to(&mut Line, &placed[1..], ("c3", 1), &ranked, 2).unwrap();
+        assert_eq!(carried, Some(agents(&["agt_c", "agt_b"])));
+        let one = cut_to(&mut Line, &placed[1..], ("c3", 1), &ranked, 1).unwrap();
+        assert_eq!(
+            one,
+            Some(agents(&["agt_c"])),
+            "the head's pass is kept last"
+        );
     }
 
     /// A review judged in two steps reads one head. Three pass the first commit whole, a

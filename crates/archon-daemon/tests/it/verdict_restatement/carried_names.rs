@@ -21,8 +21,10 @@ use crate::common::delivery::{pass_by, record as unshipped};
 use crate::common::{Harness, REVIEW_MODEL, git};
 use crate::early_end::{
     cold_after_a_fail_the_next_commit_s_reader_answered, cold_after_a_fix_one_reviewer_read,
-    cold_after_an_amend_and_a_fix_many_read, cold_after_an_amend_and_a_standing_fail,
-    cold_after_fixes_each_read_from_the_one_before, cold_after_reads_of_a_fix_from_the_merge_base,
+    cold_after_an_amend_and_a_fail_one_delta_answered, cold_after_an_amend_and_a_fix_many_read,
+    cold_after_an_amend_and_a_standing_fail, cold_after_fixes_each_read_from_the_one_before,
+    cold_after_fixes_one_reviewer_also_read_together,
+    cold_after_reads_of_a_fix_from_the_merge_base,
 };
 
 const SUMMARY: &str = "Shipped the reviewed head.";
@@ -303,6 +305,63 @@ async fn an_offer_counts_a_read_from_the_merge_base_as_a_whole_change_one() {
     );
 }
 
+/// Beside a pass since amended away, ten reviewers passed a head whole and one failed it
+/// with a blocker; of the fix, one read the whole change and one the delta, which alone
+/// says the blocker is resolved and ranks last. The offered twelve name no fail without
+/// its answer: the offer makes the review alone and is accepted.
+#[tokio::test]
+async fn an_offer_cut_to_a_record_s_limit_names_no_fail_without_its_only_answer() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let (cold, failed, answer) = cold_after_an_amend_and_a_fail_one_delta_answered(&h).await;
+    let mut unreviewed = naming(&h, &cold, &[]).await;
+    unreviewed.as_object_mut().unwrap().remove("review");
+
+    let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
+    let (review, names) = offered(&told);
+    assert_eq!(names.len(), MAX_NAMED_REVIEWERS, "{told}");
+    let named = |agent: &AetherAgentId| names.iter().any(|name| name == agent.as_str());
+    assert!(
+        named(&answer) || !named(&failed),
+        "a fail is named only beside its answer: {told}"
+    );
+
+    unreviewed["review"] = json!(review);
+    let accepted = precheck(&h, &cold, unreviewed.clone()).await;
+    assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");
+    settle(&h, SUMMARY, unreviewed).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+/// Beside a pass since amended away, twelve fixes were each read from the commit before,
+/// and a last reviewer read the final head from the first head, which three passed whole.
+/// The offer leads with that short way to the head and keeps the three whole-change
+/// readers, where the line of twelve deltas alone would fill a record and anchor nothing.
+#[tokio::test]
+async fn an_offer_cut_to_a_record_s_limit_takes_the_shortest_way_from_the_head_s_passes() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let fixes = MAX_NAMED_REVIEWERS;
+    let (cold, together) = cold_after_fixes_one_reviewer_also_read_together(&h, fixes).await;
+    let mut unreviewed = naming(&h, &cold, &[]).await;
+    unreviewed.as_object_mut().unwrap().remove("review");
+
+    let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
+    let (review, names) = offered(&told);
+    assert_eq!(names.len(), MAX_NAMED_REVIEWERS, "{told}");
+    assert_eq!(names[0], together.as_str(), "the short way leads: {told}");
+
+    unreviewed["review"] = json!(review);
+    let accepted = precheck(&h, &cold, unreviewed.clone()).await;
+    assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");
+    settle(&h, SUMMARY, unreviewed).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    let by = recorded(&h, &cold).await;
+    assert!(by.iter().any(|name| name == together.as_str()), "{by:?}");
+}
+
 /// Three reviewers passed the first head whole and a fourth failed it; a fifth passed the
 /// next commit, which changes no file, so the record's tree tells the two heads apart no
 /// more. The worktree moves back once the whole history is judged: the three names are
@@ -350,7 +409,7 @@ async fn a_review_no_record_names_is_told_the_one_new_read_that_settles_it() {
     unreviewed.as_object_mut().unwrap().remove("review");
 
     let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
-    assert!(told.contains("do not make it alone"), "{told}");
+    assert!(told.contains("that make it alone"), "{told}");
     assert!(
         told.contains("For one whole-change review of this head"),
         "{told}"
@@ -378,7 +437,7 @@ async fn a_review_no_record_names_beside_an_amended_away_read_is_told_the_level_
     unreviewed.as_object_mut().unwrap().remove("review");
 
     let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
-    assert!(told.contains("do not make it alone"), "{told}");
+    assert!(told.contains("that make it alone"), "{told}");
     assert!(
         told.contains("For 3 whole-change review(s) of this head"),
         "{told}"

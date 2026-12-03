@@ -26,9 +26,10 @@
   no base its head shares history with, which nothing can review until it
   does. Items stacked on the review keep its pass meanwhile and ship
   nothing once a retry lost it, however that retry ended and up to the
-  push itself, whose credentials are read before the last look at the
-  pass; a review that succeeded stands for them only on a pass its own run
-  verified and did not go back on in a later attempt of its review stage,
+  push itself, which looks at the pass last, with its credentials read and
+  its `git push` ready to start; a review that succeeded stands for them
+  only on a pass its own run verified and did not go back on in a later
+  attempt of its review stage,
   and a retry of one that holds none is taken. A `--fresh`
   retry, which drops the pass as it
   queues, is refused while they depend on it; on a moved head the retry is

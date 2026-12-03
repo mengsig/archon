@@ -29,8 +29,8 @@ pub(crate) struct Request<'a> {
     pub draft: bool,
 }
 
-/// Where a push to `origin` goes and as whom, read ahead of the delivery's last
-/// check: no credential lookup then stands between that check and the push.
+/// Where a push to `origin` goes and as whom, read ahead of the push: no
+/// credential lookup then stands between its last check and `git push`.
 pub(super) struct Prepared {
     url: String,
     token: Option<Token>,
@@ -60,21 +60,29 @@ pub(super) async fn prepare(
         .map_err(|e| ArchonError::io("preparing the push", std::io::Error::other(e)))?
 }
 
+/// What a push asks as the last thing before `git push` starts, from the
+/// worker that starts it and off the runtime: why not to push, if anything.
+pub(super) type Refused = Box<dyn FnOnce() -> Result<Option<String>, ArchonError> + Send>;
+
 /// Push `commit`, the one the checks proved, to `branch` on `repo`'s `origin` as
-/// `prepared`, never forced; what `origin` already has is a success, so a
-/// repeated delivery pushes once.
+/// `prepared`, never forced, unless `refused` gives a reason then; what `origin`
+/// already has is a success, so a repeated delivery pushes once.
 pub(super) async fn push(
     data_dir: &Path,
     repo: &Repo,
     prepared: Prepared,
-    branch: &str,
-    commit: &str,
+    (branch, commit): (&str, &str),
+    refused: Refused,
 ) -> Result<Result<(), String>, ArchonError> {
     assert!(!branch.is_empty(), "a run has a branch");
     assert!(stack::is_commit_id(commit), "the checked commit is pushed");
     let (data_dir, path) = (data_dir.to_owned(), repo.path.clone());
     let (branch, commit) = (branch.to_owned(), commit.to_owned());
-    tokio::task::spawn_blocking(move || push_now(&data_dir, &path, &branch, &commit, prepared))
+    let pushing = move || {
+        let delivered = (branch.as_str(), commit.as_str());
+        push_now(&data_dir, &path, delivered, prepared, refused)
+    };
+    tokio::task::spawn_blocking(pushing)
         .await
         .map_err(|e| ArchonError::io("the push task", std::io::Error::other(e)))?
 }
@@ -82,13 +90,17 @@ pub(super) async fn push(
 fn push_now(
     data_dir: &Path,
     repo: &Path,
-    branch: &str,
-    commit: &str,
+    (branch, commit): (&str, &str),
     prepared: Prepared,
+    refused: Refused,
 ) -> Result<Result<(), String>, ArchonError> {
     let Prepared { url, token } = prepared;
     let shadow = Shadow::of(data_dir, repo)?;
-    let pushed = stack::push(&shadow, &url, branch, commit, token.as_ref())?;
+    let delivered = (branch, commit);
+    let pushed = match stack::push_unless(&shadow, &url, delivered, token.as_ref(), refused)? {
+        Ok(pushed) => pushed,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     if pushed.status.success() {
         return Ok(Ok(()));
     }

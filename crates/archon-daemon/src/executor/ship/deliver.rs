@@ -586,8 +586,22 @@ fn revoked(
     ))
 }
 
-/// [`revoked`] for `claimed`, its pass read again under the store lock as the
-/// last step before anything ships: a finish may have dropped it since the claim.
+/// [`revoked`] for the item `stacked`, its pass read again from `store`: a
+/// finish may have dropped it at any moment after the claim proved it.
+fn revoked_now(
+    store: &Store,
+    stacked: &QueueItemId,
+    proved: &super::super::onto::ReviewedPr,
+) -> Result<Option<String>, ArchonError> {
+    let item = store.item(stacked)?;
+    assert_eq!(item.id, *stacked, "the stacked item's own row");
+    assert!(item.onto.is_none(), "an onto item stacks on nothing");
+    let now = super::super::onto::reviewed_ancestry_pass(store, &item)?;
+    Ok(revoked(proved, now.as_ref()))
+}
+
+/// [`revoked_now`] for `claimed` under the store lock, as the last step of a
+/// delivery that pushes nothing.
 async fn pass_revoked(
     ctx: &DaemonContext,
     claimed: &Claimed,
@@ -596,10 +610,21 @@ async fn pass_revoked(
         return Ok(None);
     };
     let store = ctx.store.lock().await;
-    let item = store.item(&claimed.run.item)?;
-    assert!(item.onto.is_none(), "an onto item stacks on nothing");
-    let now = super::super::onto::reviewed_ancestry_pass(&store, &item)?;
-    Ok(revoked(proved, now.as_ref()))
+    revoked_now(&store, &claimed.run.item, proved)
+}
+
+/// [`revoked_now`] for `claimed`, as its push asks when `git push` is about to
+/// start: under the store lock, taken by the push's own worker off the runtime.
+fn revoked_at_push(ctx: &DaemonContext, claimed: &Claimed) -> remote::Refused {
+    let Some(proved) = claimed.stacked_on.clone() else {
+        return Box::new(|| Ok(None));
+    };
+    assert!(proved.pr.review_only, "stacked on a reviewed pull request");
+    let (ctx, stacked) = (ctx.arc(), claimed.run.item.clone());
+    Box::new(move || {
+        let store = ctx.store.blocking_lock();
+        revoked_now(&store, &stacked, &proved)
+    })
 }
 
 /// Whether the run worktree holds no change, as a record stage claims when
@@ -723,11 +748,9 @@ async fn deliver_pr(
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    // Last, the push prepared: a pass a finish dropped up to here ships nothing.
-    if let Some(why) = pass_revoked(ctx, claimed).await? {
-        return Ok(Err(why));
-    }
-    if let Err(refusal) = remote::push(data_dir, repo, prepared, &run.branch, commit).await? {
+    // The push asks last, as its git starts: a pass a finish dropped ships nothing.
+    let (pushed, lost) = ((run.branch.as_str(), commit), revoked_at_push(ctx, claimed));
+    if let Err(refusal) = remote::push(data_dir, repo, prepared, pushed, lost).await? {
         return Ok(Err(refusal));
     }
     let pr = match remote::pull_request_with_times(gh, repo, request).await? {

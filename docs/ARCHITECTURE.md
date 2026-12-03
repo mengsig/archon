@@ -3079,9 +3079,13 @@ leaves, outdates the earlier attempt's (`review_post::newest_review`,
 another run's once its lead had reviewers of its own, as a failed run
 does. A retry of a review that holds no pass (`onto::holds_pass`)
 is not refused for its dependents. That delivery reads the pass once more
-under the store lock right before it pushes (`ship/deliver.rs`), with the
-push's token and destination already read (`remote::prepare`), so a pass
-lost or replaced while its checks ran ships nothing. The head is read with
+under the store lock as the last thing before `git push` starts
+(`ship/deliver.rs`): the push's token and destination are read first
+(`remote::prepare`), and the worker that runs the push asks only once its
+command is ready, the shadow opened and the operator's URL rewrites and
+hook names resolved (`stack::push_unless`, `DaemonGit::output_unless`). So
+a pass lost or replaced while its checks ran, or while the push was
+prepared, ships nothing. No lock is held across the push itself. The head is read with
 no lock
 held, so the retry confirms, under the store lock that queues it, that the
 kept post is still the one it planned for: a finish that kept, changed or

@@ -3605,6 +3605,9 @@ table and delivers it off every lock:
    update succeeds, it is an ordinary item with
    its own pull request for refresh, merge, dependents and initiatives. A keyed
    enqueue replay still matches the original request and returns the current item.
+   A replay uses the recorded intent even if the original PR link has since
+   disappeared. New fingerprints distinguish an explicitly named intent from
+   an inherited one. Older fingerprints compare the effective binding they stored.
    The branch moves only with a clean worktree under archond's worktrees
    directory; one a crash left holding the merge in both index and files
    has just its branch moved. The record stage's `commit` is the checked

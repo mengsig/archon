@@ -6,9 +6,10 @@ use archon_core::Timestamp;
 use archon_core::autonomy::AutonomyPatch;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId, RepoId};
+use archon_core::intent::IntentBinding;
 use archon_core::model::{ModelPlan, ModelPlanDraft};
 use archon_core::protocol::ItemQuery;
-use archon_core::pull_request::{OntoPullRequest, OntoTarget};
+use archon_core::pull_request::OntoTarget;
 use archon_core::queue::{QueueItem, QueueState};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -25,6 +26,8 @@ pub struct Asked {
     pub autonomy: AutonomyPatch,
     /// Its `model_plan` as sent: routing may fill the rest otherwise on a retry.
     pub model_plan: ModelPlanDraft,
+    /// Whether enqueue inherited the effective intent from its target.
+    pub inherited_intent: bool,
 }
 
 impl Asked {
@@ -33,6 +36,7 @@ impl Asked {
         Self {
             autonomy: AutonomyPatch::from(item.autonomy),
             model_plan: item.model_plan.plan().clone().into(),
+            inherited_intent: false,
         }
     }
 }
@@ -65,6 +69,7 @@ fn request_value(item: &QueueItem, asked: &Asked) -> serde_json::Value {
     }
     if let Some(intent) = &item.intent {
         value["intent"] = serde_json::json!(intent);
+        value["inherited_intent"] = asked.inherited_intent.into();
     }
     if let Some(origin) = &item.origin {
         value["origin"] = serde_json::json!(origin);
@@ -297,7 +302,7 @@ pub(super) fn by_key(conn: &Connection, key: &str) -> Result<Option<QueueItem>, 
 #[derive(Debug)]
 pub struct EnqueueReplay {
     pub item: QueueItemId,
-    pub onto: Option<OntoPullRequest>,
+    pub intent: Option<IntentBinding>,
     pub legacy_plan: Option<ModelPlan>,
 }
 
@@ -306,50 +311,28 @@ pub(super) fn enqueue_replay(
     key: &str,
     target: Option<&OntoTarget>,
 ) -> Result<Option<EnqueueReplay>, ArchonError> {
-    let row = conn
-        .query_row(
-            "SELECT id, json_extract(request, '$.onto'),
-                coalesce(json_extract(request, '$.frozen_onto'), json_extract(data, '$.onto')),
-                json_extract(request, '$.model_plan') FROM items WHERE idempotency_key = ?1",
-            [key],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
-        )
-        .optional()
-        .ctx("read keyed enqueue target and plan")?;
-    let Some((id, asked, frozen, plan)) = row else {
+    assert!(!key.trim().is_empty(), "a replay needs a key");
+    let Some((item, stored)) = find_by_key(conn, key)? else {
         return Ok(None);
     };
-    let item = QueueItemId::parse(&id)?;
-    let asked = asked
-        .as_deref()
-        .map(|s| from_json(s, "enqueue target"))
-        .transpose()?;
-    if asked.as_ref() != target {
+    let request: serde_json::Value = from_json(&stored, "enqueue request")?;
+    let asked = request.get("onto");
+    if asked != target.map(serde_json::to_value).transpose()?.as_ref() {
         return Err(different_request(key, &item));
     }
-    let onto: Option<OntoPullRequest> = frozen
-        .as_deref()
-        .map(|s| from_json(s, "frozen enqueue target"))
+    let intent = request
+        .get("intent")
+        .cloned()
+        .map(serde_json::from_value)
         .transpose()?;
-    if onto.as_ref().is_some_and(|pr| Some(&pr.target) != target) {
-        return Err(ArchonError::Corrupt(format!(
-            "frozen target of {id} disagrees with its enqueue request"
-        )));
-    }
-    let legacy_plan = plan
-        .as_deref()
-        .map(|s| from_json(s, "stored model_plan"))
+    let legacy_plan = request
+        .get("model_plan")
+        .cloned()
+        .map(serde_json::from_value)
         .transpose()?;
     Ok(Some(EnqueueReplay {
         item,
-        onto,
+        intent,
         legacy_plan,
     }))
 }
@@ -378,23 +361,27 @@ fn validate_new(item: &QueueItem, key: Option<&str>) -> Result<(), ArchonError> 
 /// `model_plan` predates `asked_plan` and matches a retry that fills it alike.
 fn check_replay(
     key: &str,
-    (first, mut stored): (&QueueItemId, serde_json::Value),
+    (first, stored): (&QueueItemId, serde_json::Value),
     item: &QueueItem,
     mut request: serde_json::Value,
     Asked {
         autonomy: asked,
         model_plan: asked_plan,
+        ..
     }: &Asked,
 ) -> Result<(), ArchonError> {
-    let Some(stored_fields) = stored.as_object_mut() else {
+    let Some(stored_fields) = stored.as_object() else {
         return Err(ArchonError::Store(format!(
             "enqueue request of {first} is not a JSON object"
         )));
     };
-    stored_fields.remove("frozen_onto");
     let fields = request
         .as_object_mut()
         .expect("request_value builds an object");
+    // Older fingerprints compare the effective binding, without recording its source.
+    if !stored_fields.contains_key("inherited_intent") {
+        fields.remove("inherited_intent");
+    }
     if let Some(stored_plan) = stored_fields.get("model_plan") {
         assert!(
             fields.remove("asked_plan").is_some(),
@@ -831,14 +818,6 @@ pub(super) fn update_in(tx: &Connection, item: &QueueItem) -> Result<(), ArchonE
         check_dependencies(tx, &item.id, &item.dependencies)?;
     }
     assert_eq!(stored.id, item.id, "an update keeps the item's identity");
-    if stored.onto.is_some() && stored.onto != item.onto {
-        // Keep the enqueue-time resolution when refresh or delivery changes the live target.
-        tx.execute(
-            "UPDATE items SET request = json_insert(request, '$.frozen_onto', json_extract(data, '$.onto'))
-             WHERE id = ?1 AND idempotency_key IS NOT NULL",
-            [item.id.as_str()],
-        ).ctx("preserve frozen enqueue target")?;
-    }
     write_columns(tx, item)?;
     if deps_changed {
         replace_deps(tx, item)?;

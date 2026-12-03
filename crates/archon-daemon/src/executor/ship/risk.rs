@@ -118,12 +118,10 @@ pub(super) async fn labelled(
         Ok(shown) => set_label(binary, repo, url, level, &shown.labels).await,
         Err(why) => Err(format!("the pull request could not be read: {why}")),
     };
+    let name = level.label();
     let label_note = match &labelled {
-        Ok(()) => format!("`{}` is set.", level.label()),
-        Err(why) => format!(
-            "`{}` could not be set, so set it by hand: {why}",
-            level.label()
-        ),
+        Ok(()) => format!("`{name}` is set."),
+        Err(why) => format!("`{name}` could not be set, so set it by hand: {why}"),
     };
     let (written, unattached, full) = match &shown {
         Ok(shown) => {
@@ -242,16 +240,21 @@ fn rerouted_description(
         !record.is_empty(),
         "the reroute note is part of the technical detail"
     );
-    if prior.is_empty() || prior == record || prior == technical(&current.0) {
-        return Ok(current);
-    }
-    let owner = prior
-        .strip_prefix(&record)
-        .and_then(|suffix| suffix.strip_prefix("\n\n"))
-        .unwrap_or(&prior);
-    let combined = format!("{}\n\n{owner}", recorded.trim_end());
-    let result = compose(&combined);
-    if result.0.chars().count() > MAX_BODY_CHARS || technical(&result.0) != technical(&combined) {
+    let (expected, result) =
+        if prior.is_empty() || prior == record || prior == technical(&current.0) {
+            (recorded.to_owned(), current)
+        } else {
+            let owner = prior
+                .strip_prefix(&record)
+                .and_then(|suffix| suffix.strip_prefix("\n\n"))
+                .unwrap_or(&prior);
+            let combined = format!("{}\n\n{owner}", recorded.trim_end());
+            let result = compose(&combined);
+            (combined, result)
+        };
+    if result.0.chars().count() > MAX_BODY_CHARS
+        || layout::technical_text(&result.0, false) != layout::technical_text(&expected, false)
+    {
         return Err(ArchonError::Invalid(format!(
             "BLOCKED: the recorded delivery and owner's text on {url} do not fit the \
              {MAX_BODY_CHARS}-character pull request body. Shorten the description and retry"
@@ -564,6 +567,29 @@ mod tests {
         assert_eq!(render(&written), written);
         assert_eq!(render(&acceptance("Previous")), compose(&canonical).0);
         assert_eq!(written.matches(record).count(), 1);
+    }
+
+    #[test]
+    fn reroutes_refuse_a_shortened_record_even_when_the_owner_added_no_text() {
+        let record = format!("Rerouted.\n\n## Technical detail\n\n{}", "r".repeat(52_600));
+        let evidence = layout::wrap(
+            layout::EVIDENCE_START,
+            layout::EVIDENCE_END,
+            &"e".repeat(12_000),
+        );
+        let risk = layout::wrap(layout::RISK_START, layout::RISK_END, "## Risk: high");
+        let compose = |body: &str| (layout::compose_pr(body, &[&evidence], &risk), None);
+        let shortened = compose(&record).0;
+        assert!(shortened.chars().count() <= MAX_BODY_CHARS);
+        assert!(
+            !shortened.contains(&record),
+            "the formatter shortened the technical detail"
+        );
+        for shown in ["", &record, &shortened] {
+            let err = rerouted_description(shown, &record, "https://example.org/pr", compose)
+                .unwrap_err();
+            assert!(matches!(err, ArchonError::Invalid(reason) if reason.starts_with("BLOCKED:")));
+        }
     }
 
     #[test]

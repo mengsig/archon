@@ -7,6 +7,7 @@ use archon_core::delegation::WorkerPolicy;
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::initiative::InitiativeState;
+use archon_core::intent::IntentBinding;
 use archon_core::model::{Effort, ModelPlan, ModelPlanDraft, ModelReasons, check_reason_lengths};
 use archon_core::notify::NotificationKind;
 use archon_core::plan_origin::{Authority, PlanSource, PlanWriter, PlannedPlan};
@@ -18,7 +19,7 @@ use archon_core::queue::{
 use archon_core::repo::{Repo, ShipMode};
 use archon_pipeline::PipelineSpec;
 use archon_pipeline::spec::MIN_ROLES;
-use archon_queue::store::Asked;
+use archon_queue::store::{Asked, EnqueueReplay};
 
 use super::budget_cost::{Budgeted, check_budget_models};
 use super::revise::{self, Ceiling};
@@ -64,7 +65,7 @@ pub(super) async fn enqueue_item(
         .as_deref()
         .filter(|k| !k.trim().is_empty());
     let target = (req.onto.as_ref(), !req.depends_on.is_empty());
-    let mut replay = match key {
+    let replay = match key {
         Some(key) => ctx
             .store
             .lock()
@@ -73,13 +74,15 @@ pub(super) async fn enqueue_item(
             .map(|r| (key, r)),
         None => None,
     };
-    req.intent = resolve_intent(ctx, req.intent.as_ref(), req.onto.as_ref()).await?;
-    let onto = match &mut replay {
-        Some((_, replay)) => replay.onto.take(),
-        None if local_onto(&env, target.0).is_some() => None,
-        None => freeze_onto(ctx, &env, &resolved.spec, target.0, target.1).await?,
-    };
-    req.intent = resolve_pull_request_intent(ctx, req.intent.as_ref(), onto.as_ref()).await?;
+    let named_intent = req.intent.is_some();
+    let (intent, onto) = enqueue_destination(
+        ctx,
+        (&env, &resolved.spec),
+        &req,
+        replay.as_ref().map(|(_, r)| r),
+    )
+    .await?;
+    req.intent = intent;
     if req.intent.is_some()
         || matches!(
             resolved.autonomy.proposal,
@@ -91,6 +94,7 @@ pub(super) async fn enqueue_item(
     let asked = Asked {
         autonomy: req.autonomy,
         model_plan: req.model_plan.clone(),
+        inherited_intent: !named_intent && req.intent.is_some(),
     };
     let mut item = unplanned_item(&req, (&env, &resolved), onto);
     let legacy = replay.as_ref().and_then(|(_, r)| r.legacy_plan.as_ref());
@@ -107,6 +111,32 @@ pub(super) async fn enqueue_item(
     );
     ctx.dispatch.notify_one();
     Ok(stored)
+}
+
+/// Only a fresh enqueue consults the destination for an inherited intent.
+async fn enqueue_destination(
+    ctx: &DaemonContext,
+    (env, spec): (&RepoEnv, &PipelineSpec),
+    req: &EnqueueRequest,
+    replay: Option<&EnqueueReplay>,
+) -> Result<(Option<IntentBinding>, Option<OntoPullRequest>), ArchonError> {
+    let (requested, target) = (req.intent.as_ref(), req.onto.as_ref());
+    if let Some(replay) = replay {
+        let intent = if requested.is_none() && target.is_some() {
+            replay.intent.clone()
+        } else {
+            resolve_intent(ctx, requested, None).await?
+        };
+        return Ok((intent, None));
+    }
+    let intent = resolve_intent(ctx, requested, target).await?;
+    let onto = if local_onto(env, target).is_some() {
+        None
+    } else {
+        freeze_onto(ctx, env, spec, target, !req.depends_on.is_empty()).await?
+    };
+    let intent = resolve_pull_request_intent(ctx, intent.as_ref(), onto.as_ref()).await?;
+    Ok((intent, onto))
 }
 
 /// The item `req` asks for, before routing and the model plan: what a

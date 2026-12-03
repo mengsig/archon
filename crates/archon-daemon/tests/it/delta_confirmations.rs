@@ -624,7 +624,7 @@ async fn assert_scope_survives_pruning(forgotten: bool, legacy: bool, skips_fix:
         h.backend.forget_delegated(&middle_review);
     }
     restart(&mut h).await;
-    lead_completes(&h, &delivered, &[&fixed.first, &pass]).await;
+    lead_completes(&h, &delivered, &[&pass]).await;
     let state = h.state(&item.id).await;
     if legacy || skips_fix {
         let QueueState::Failed { error, .. } = state else {

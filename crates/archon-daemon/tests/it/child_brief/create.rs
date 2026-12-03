@@ -186,6 +186,34 @@ async fn a_child_first_seen_after_a_reconnect_alike_in_every_welcome_field_gets_
 }
 
 #[tokio::test]
+async fn a_create_an_earlier_build_sent_leaves_its_lead_children_the_note() {
+    let h = Harness::new().await;
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    h.backend.lose_next_reply();
+    let item = item_in(&h, DELEGATING, "Fix the parser.").await;
+    let [sent] = h.backend.requests().try_into().expect("one create");
+    assert!(sent.child_preamble.is_some(), "sent with its preamble");
+    // As an earlier build left it: its unsent mark cleared, no connection recorded.
+    let (run, stage) = (
+        h.run(&item.id).await.id,
+        h.stages(&item.id).await.remove(0).id,
+    );
+    let sent_on = format!("child_brief/{run}/sent_on/{stage}");
+    assert!(h.kv(&sent_on).await.is_some(), "this build records it");
+    h.ctx.store.lock().await.kv_delete(&sent_on).unwrap();
+    reconnect(&h, &aether, true).await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    assert_eq!(
+        h.backend.created_for(&sent.idempotency_key),
+        Some(lead.clone())
+    );
+    assert_eq!(h.kv(&sent_on).await, None, "never recorded after the fact");
+    assert_briefed_by_note(&h, &aether, &item, &lead).await;
+}
+
+#[tokio::test]
 async fn a_lead_recovered_on_a_later_aether_with_the_feature_leaves_its_children_the_note() {
     let h = Harness::new().await;
     h.add_pipeline(DELEGATING, DELEGATING_TOML);

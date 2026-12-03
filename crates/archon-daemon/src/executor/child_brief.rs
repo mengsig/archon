@@ -111,7 +111,8 @@ pub(super) fn current_connection(ctx: &DaemonContext) -> Result<Option<String>, 
 }
 
 /// Record that stage run `stage`'s create with its preamble is about to go out
-/// on connection `generation`; the first connection recorded is kept.
+/// on connection `generation`, only when its unsent mark proves this the first
+/// send; the first connection recorded is kept.
 pub(super) fn record_sent_on(
     store: &mut Store,
     stage: &StageRun,
@@ -122,9 +123,22 @@ pub(super) fn record_sent_on(
         sent_on_key(&stage.run, &stage.id),
         unsent_key(&stage.run, &stage.id),
     );
-    let first = store.kv_get(&sent_on)?;
-    let connection = first.unwrap_or_else(|| connection_identity(generation));
-    store.kv_update(&[(&sent_on, &connection)], &[&unsent])
+    if store.kv_get(&sent_on)?.is_some() {
+        return Ok(());
+    }
+    if store.kv_get(&unsent)?.is_none() {
+        // An earlier build may have sent it on any connection: none is recorded,
+        // so the lead is never marked and its children get the note.
+        tracing::warn!(stage = %stage.id, "preamble create may have gone out before its connection was recorded");
+        return Ok(());
+    }
+    let connection = connection_identity(generation);
+    store.kv_update(&[(&sent_on, &connection)], &[&unsent])?;
+    assert!(
+        store.kv_get(&unsent)?.is_none(),
+        "no longer unsent once recorded"
+    );
+    Ok(())
 }
 
 /// Holds the request stage run `stage`'s frozen preamble carries, until its

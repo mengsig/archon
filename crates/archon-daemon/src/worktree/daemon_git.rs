@@ -406,15 +406,15 @@ impl DaemonGit {
 
     /// Run it with no input, killing it and all it started at the limit.
     pub(crate) fn output(self) -> Result<Ran, ArchonError> {
-        let ran = self.output_unless(|| Ok(None))?;
+        let ran = self.output_unless(|| Ok(Ok(())))?;
         Ok(ran.expect("a command nothing can refuse"))
     }
 
-    /// [`Self::output`], unless `refused` gives a reason, the inner `Err`. It is
-    /// asked with the command ready: only starting the process follows its answer.
-    pub(crate) fn output_unless(
+    /// [`Self::output`], unless `check` returns an inner `Err`. Any guard it
+    /// returns stays held through spawn and is dropped before waiting on Git.
+    pub(crate) fn output_unless<G>(
         mut self,
-        refused: impl FnOnce() -> Result<Option<String>, ArchonError>,
+        check: impl FnOnce() -> Result<Result<G, String>, ArchonError>,
     ) -> Result<Result<Ran, String>, ArchonError> {
         assert!(!self.shown.is_empty(), "a git command needs arguments");
         let what = format!("git {}", self.shown.join(" "));
@@ -432,11 +432,16 @@ impl DaemonGit {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        if let Some(why) = refused()? {
-            assert!(!why.trim().is_empty(), "a refusal says why");
-            return Ok(Err(why));
-        }
-        let mut child = self.command.spawn().map_err(|e| {
+        let guard = match check()? {
+            Ok(guard) => guard,
+            Err(why) => {
+                assert!(!why.trim().is_empty(), "a refusal says why");
+                return Ok(Err(why));
+            }
+        };
+        let spawned = self.command.spawn();
+        drop(guard);
+        let mut child = spawned.map_err(|e| {
             ArchonError::io(format!("running {what} in {}", self.place.display()), e)
         })?;
         let stdout = reader(child.stdout.take().expect("piped"), usize::MAX);

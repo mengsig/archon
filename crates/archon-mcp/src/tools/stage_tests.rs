@@ -296,6 +296,7 @@ fn item_detail(stage: StageRun) -> ItemDetail {
         waiting_on: None,
         waiting_reason: None,
         item,
+        dependencies: Vec::new(),
         runs: vec![run],
         stages: vec![stage],
         spent_usd: 0.0,

@@ -19,6 +19,7 @@ mod deadline;
 mod delivery_safety;
 mod delta_confirmations;
 mod dependencies;
+mod dependency_kinds;
 mod design_assets;
 mod design_gate;
 mod design_iterations;

@@ -148,6 +148,68 @@ async fn child_forks_parent_targets_it_and_retargets_after_merge_across_restart(
     assert_eq!(prs(&h)[&child_run.branch]["baseRefName"], "main");
 }
 
+#[tokio::test]
+async fn a_retarget_yields_to_an_admitted_start() {
+    retarget_during_fresh_retry(false).await;
+}
+
+#[tokio::test]
+async fn a_retarget_yields_to_a_new_fork() {
+    retarget_during_fresh_retry(true).await;
+}
+
+async fn retarget_during_fresh_retry(launch: bool) {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
+
+    let (h, parent, child) = stack_pair().await;
+    finish_item(&h, &child.id).await;
+    let old = h.run(&child.id).await;
+    let pr = &prs(&h)[&old.branch];
+    let url = pr["url"].as_str().unwrap();
+    assert_eq!(pr["baseRefName"], h.run(&parent.id).await.branch);
+    set_pr(&h, &old.branch, "baseRefName", json!("main"));
+    let gate = h.dir.path().join("pr-list.sock");
+    let lookup = UnixListener::bind(&gate).unwrap();
+    let calls = gh_calls(&h).len();
+    let admit = async {
+        let (mut captured, _) = lookup.accept().await.unwrap();
+        std::fs::remove_file(&gate).unwrap();
+        h.cli(crate::refresh::retry(&child, true)).await.unwrap();
+        if launch {
+            archon_daemon::executor::start_item(&h.ctx, &child.id)
+                .await
+                .unwrap();
+            let runs = h.ctx.store.lock().await.runs_for_item(&child.id).unwrap();
+            assert_eq!(runs.len(), 2);
+            assert_ne!(runs[1].branch, old.branch);
+        } else {
+            let _table = h.ctx.runs.lock().await;
+            let mut store = h.ctx.store.lock().await;
+            store
+                .transition_item(&child.id, QueueState::Dispatching, archon_core::now())
+                .unwrap();
+            let runs = store.runs_for_item(&child.id).unwrap();
+            assert_eq!(runs.as_slice(), std::slice::from_ref(&old));
+        }
+        captured.write_all(b"1").await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (pass, ()) = tokio::join!(reconcile(&h.ctx), admit);
+        pass.unwrap();
+    })
+    .await
+    .expect("the PR lookup and admission both finished");
+    let edited = gh_calls(&h)[calls..].iter().any(|args| {
+        args.len() >= 3 && args[..3] == ["pr", "edit", url] && args.iter().any(|a| a == "--base")
+    });
+    assert!(
+        !edited,
+        "maintenance edited the previous run's PR during the retry"
+    );
+    assert_eq!(prs(&h)[&old.branch]["baseRefName"], "main");
+}
+
 /// A parent whose pull request closed unmerged is stacked on no more: the
 /// child moves to the repository's base and stays there, even if it reopens.
 #[tokio::test]

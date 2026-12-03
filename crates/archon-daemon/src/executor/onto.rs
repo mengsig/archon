@@ -11,11 +11,13 @@ use archon_core::id::QueueItemId;
 use archon_core::pull_request::{OntoPullRequest, OntoTarget, PullRequestRef};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::{Repo, ShipMode};
-use archon_core::run::{StageRun, StageState};
+use archon_core::run::{PipelineRun, StageRun, StageState};
 use archon_queue::Store;
+use archon_queue::store::stacks::{CarriedReview, StackParent};
 
 use super::dependencies::is_plain_branch;
 use super::gh::{self, Headed};
+use super::provenance::{self, Provenance};
 use crate::context::DaemonContext;
 use crate::worktree::shadow::Shadow;
 use crate::worktree::stack;
@@ -89,11 +91,12 @@ pub(super) fn reviewed_fork(stages: &[StageRun]) -> Option<String> {
 /// from `fork`, where it left GitHub's base, to its frozen head.
 #[derive(Debug, Clone)]
 pub(crate) struct ReviewedPr {
+    /// The review item that passed it.
+    pub(crate) review: QueueItemId,
     pub(crate) pr: OntoPullRequest,
     pub(crate) fork: String,
-    /// The review item, once a retry of it lost that pass: a stack on it is
-    /// still held to the review, and ships nothing until it passes again.
-    pub(crate) lost: Option<QueueItemId>,
+    /// A stack still carries the recorded review once its pass is lost.
+    pub(crate) lost: bool,
 }
 
 /// The pull request a review item among `item`'s dependencies passed at its
@@ -108,9 +111,76 @@ pub(crate) fn reviewed_dependency(
     Ok(reviewed_dependency_pass(store, item)?.map(|reviewed| reviewed.pr))
 }
 
+/// The reviewed pull request a start of `item` on `branch` begins on: the one
+/// that branch's recorded fork started on, or, before any run started on the
+/// branch, [`reviewed_dependency_pass`]'s. A branch forked before forks were
+/// recorded begins on none its records prove, and is refused when they prove
+/// nothing. A refresh or restack fix answers for its owner's branch.
+pub(crate) fn branch_start_review(
+    store: &Store,
+    item: &QueueItem,
+    branch: &str,
+) -> Result<Option<ReviewedPr>, ArchonError> {
+    assert!(!branch.is_empty(), "a worktree branch has a name");
+    if item.onto.is_some() {
+        return Ok(None);
+    }
+    let owner = branch_owner(store, item.clone())?;
+    if let Some(fix) = store.stack_fix(&item.id)? {
+        assert_eq!(fix.branch, branch, "a fix works on its owner's branch");
+    }
+    if owner.onto.is_some() {
+        return Ok(None);
+    }
+    match provenance::of(store, &owner.id, branch)? {
+        Provenance::Recorded(fork) => Ok(fork.review.filter(|r| r.direct).map(ReviewedPr::from)),
+        Provenance::Unforked => reviewed_dependency_pass(store, item),
+        Provenance::Unrecorded => {
+            provenance::prove_no_review(store, &owner, branch)?;
+            Ok(None)
+        }
+    }
+}
+
+/// The reviewed pull request `run`'s change starts on: as the fork of the
+/// branch it runs on recorded it, whatever a dependency passed since, so its
+/// agents and reviewers are told what the branch holds. A run that checked
+/// out no branch goes by [`reviewed_dependency`]. One live on a branch forked
+/// before forks were recorded is told of none: its delivery is what is refused.
+pub(crate) fn run_start_review(
+    store: &Store,
+    item: &QueueItem,
+    run: &PipelineRun,
+) -> Result<Option<OntoPullRequest>, ArchonError> {
+    assert_eq!(run.item, item.id, "the item's own run");
+    if run.branch.is_empty() {
+        return reviewed_dependency(store, item);
+    }
+    let reviewed = match branch_start_review(store, item, &run.branch) {
+        Ok(reviewed) => reviewed,
+        // Unproven: no start is made on such a branch, and no delivery from it.
+        Err(ArchonError::Invalid(_)) => None,
+        Err(error) => return Err(error),
+    };
+    assert!(
+        reviewed.as_ref().is_none_or(|r| r.pr.review_only),
+        "only a review item passes a pull request"
+    );
+    Ok(reviewed.map(|reviewed| reviewed.pr))
+}
+
+/// The passed review item among `item`'s dependencies whose head it starts
+/// from: the one [`reviewed_dependency`] names.
+pub(crate) fn reviewed_dependency_item(
+    store: &Store,
+    item: &QueueItem,
+) -> Result<Option<QueueItemId>, ArchonError> {
+    Ok(reviewed_dependency_pass(store, item)?.map(|reviewed| reviewed.review))
+}
+
 /// [`reviewed_dependency`] with where its review started; a pass that
 /// recorded no start counts for nothing.
-fn reviewed_dependency_pass(
+pub(crate) fn reviewed_dependency_pass(
     store: &Store,
     item: &QueueItem,
 ) -> Result<Option<ReviewedPr>, ArchonError> {
@@ -142,18 +212,59 @@ fn reviewed_dependency_pass(
     Ok(None)
 }
 
+impl ReviewedPr {
+    /// As a fork records it: `direct` when the branch starts at its head.
+    pub(crate) fn carried(self, direct: bool) -> CarriedReview {
+        assert!(self.pr.review_only, "a review item's pull request");
+        assert!(
+            stack::is_commit_id(&self.fork),
+            "recorded as a full commit id"
+        );
+        CarriedReview {
+            item: self.review,
+            pr: self.pr,
+            fork: self.fork,
+            direct,
+        }
+    }
+}
+
+impl From<CarriedReview> for ReviewedPr {
+    fn from(carried: CarriedReview) -> Self {
+        Self {
+            review: carried.item,
+            pr: carried.pr,
+            fork: carried.fork,
+            lost: false,
+        }
+    }
+}
+
 /// Whether `review`, a `review` item, holds a pass of its frozen head now, as
 /// an item stacked on it would ship on; a pass it lost is none.
 pub(crate) fn holds_pass(store: &Store, review: &QueueItem) -> Result<bool, ArchonError> {
     let Some(onto) = review.onto.as_deref().filter(|onto| onto.review_only) else {
         return Ok(false);
     };
-    let pass = passed(store, review, onto)?;
-    assert!(
-        pass.as_ref().is_none_or(|pass| pass.pr == *onto),
-        "a pass of the item's own pull request"
+    Ok(standing_pass_fork(store, review, onto)?.is_some())
+}
+
+/// The fork covered by the review item's succeeded run or a pass kept for posting.
+fn standing_pass_fork(
+    store: &Store,
+    review: &QueueItem,
+    onto: &OntoPullRequest,
+) -> Result<Option<String>, ArchonError> {
+    assert!(onto.review_only, "only a review item passes a pull request");
+    assert_eq!(
+        review.onto.as_deref(),
+        Some(onto),
+        "the item's own pull request"
     );
-    Ok(pass.is_some_and(|pass| pass.lost.is_none()))
+    Ok(match &review.state {
+        QueueState::Succeeded { run, .. } => standing_fork(&store.stage_runs(run)?, onto),
+        _ => super::review_post::standing_pass(store, review)?.map(|(_, fork)| fork),
+    })
 }
 
 /// `dependency`'s pass of its frozen head, as an item stacked on it reads it:
@@ -168,17 +279,13 @@ fn passed(
     assert!(onto.review_only, "only a review item passes a pull request");
     assert!(stack::is_commit_id(&onto.head_sha), "frozen at enqueue");
     let reviewed = |fork, lost| ReviewedPr {
+        review: dependency.id.clone(),
         pr: onto.clone(),
         fork,
         lost,
     };
-    // A succeeded run stands only on the pass it verified, never on an older kept one.
-    let standing = match &dependency.state {
-        QueueState::Succeeded { run, .. } => standing_fork(&store.stage_runs(run)?, onto),
-        _ => super::review_post::standing_pass(store, dependency)?.map(|(_, fork)| fork),
-    };
-    if let Some(fork) = standing {
-        return Ok(Some(reviewed(fork, None)));
+    if let Some(fork) = standing_pass_fork(store, dependency, onto)? {
+        return Ok(Some(reviewed(fork, false)));
     }
     let runs = store.runs_for_item(&dependency.id)?;
     assert!(
@@ -187,7 +294,7 @@ fn passed(
     );
     for run in runs.iter().rev() {
         if let Some(fork) = passed_fork(&store.stage_runs(&run.id)?, onto) {
-            return Ok(Some(reviewed(fork, Some(dependency.id.clone()))));
+            return Ok(Some(reviewed(fork, true)));
         }
     }
     Ok(None)
@@ -225,50 +332,124 @@ fn standing_fork(stages: &[StageRun], onto: &OntoPullRequest) -> Option<String> 
 }
 
 /// The reviewed pull request whose commits `item`'s branch carries beneath
-/// its own: its [`reviewed_dependency`], else one an item it stacks on
-/// carries, at any depth. Its delivery is held to that review as a direct
-/// stack's is. `None` for an `onto` item or with none in its stack.
+/// its own, at any depth of its stack, as its fork recorded when a run
+/// first started on the branch: a later retry of an item in the stack moves
+/// none of the commits the branch carries. Its delivery is held to that
+/// review as a direct stack's is. `None` for an `onto` item or with none in
+/// its stack.
 pub(crate) fn reviewed_ancestry(
     store: &Store,
     item: &QueueItem,
+    branch: &str,
 ) -> Result<Option<OntoPullRequest>, ArchonError> {
-    Ok(reviewed_ancestry_pass(store, item)?.map(|reviewed| reviewed.pr))
+    Ok(carried_by(store, item, branch)?.map(|reviewed| reviewed.pr))
 }
 
-/// [`reviewed_ancestry`] with where its review started.
+/// The review recorded for this run's branch, and whether it still stands.
 pub(crate) fn reviewed_ancestry_pass(
     store: &Store,
     item: &QueueItem,
+    run: &PipelineRun,
 ) -> Result<Option<ReviewedPr>, ArchonError> {
+    assert_eq!(run.item, item.id, "the item's own run");
+    if run.branch.is_empty() {
+        return Ok(None);
+    }
+    let Some(mut carried) = carried_by(store, item, &run.branch)? else {
+        return Ok(None);
+    };
+    let review = store.item(&carried.review)?;
+    assert_eq!(
+        review.id, carried.review,
+        "the review recorded with the fork"
+    );
+    carried.lost = if review.onto.as_deref() == Some(&carried.pr) {
+        standing_pass_fork(store, &review, &carried.pr)?.as_ref() != Some(&carried.fork)
+    } else {
+        true
+    };
+    Ok(Some(carried))
+}
+
+/// A refresh or restack fix carries the review recorded for its owner's branch.
+fn carried_by(
+    store: &Store,
+    item: &QueueItem,
+    branch: &str,
+) -> Result<Option<ReviewedPr>, ArchonError> {
+    assert!(!branch.is_empty(), "a branch has a name");
     if item.onto.is_some() {
         return Ok(None);
     }
-    let mut pending = vec![item.clone()];
-    let mut seen = std::collections::HashSet::new();
-    while let Some(next) = pending.pop() {
-        assert!(next.onto.is_none(), "only items without `onto` are walked");
-        if !seen.insert(next.id.clone()) {
-            continue;
-        }
-        if let Some(reviewed) = reviewed_dependency_pass(store, &next)? {
-            assert!(
-                reviewed.pr.review_only,
-                "a passed review item's pull request"
-            );
-            return Ok(Some(reviewed));
-        }
-        let owner = match store.stack_fix(&next.id)? {
-            Some(fix) => store.item(&fix.owner)?,
-            None => next,
-        };
-        for id in &owner.dependencies {
-            let dependency = store.item(id)?;
-            if dependency.onto.is_none() && dependency.repo == owner.repo {
-                pending.push(dependency);
-            }
+    let owner = branch_owner(store, item.clone())?;
+    if owner.onto.is_some() {
+        return Ok(None);
+    }
+    branch_carries(store, &owner, branch)
+}
+
+/// The review `owner`'s `branch` carries, as its fork recorded. With no
+/// record, none once [`provenance::prove_no_review`] proves so, else refused.
+fn branch_carries(
+    store: &Store,
+    owner: &QueueItem,
+    branch: &str,
+) -> Result<Option<ReviewedPr>, ArchonError> {
+    assert!(!branch.is_empty(), "a branch has a name");
+    assert!(
+        owner.onto.is_none(),
+        "an `onto` item's branch stacks on none"
+    );
+    if let Some(fork) = store.branch_stack_fork(&owner.id, branch)? {
+        return Ok(fork.review.map(ReviewedPr::from));
+    }
+    provenance::prove_no_review(store, owner, branch)?;
+    Ok(None)
+}
+
+/// The item whose branch `item` works on: a refresh or restack fix's owner,
+/// else `item` itself.
+fn branch_owner(store: &Store, item: QueueItem) -> Result<QueueItem, ArchonError> {
+    let Some(fix) = store.stack_fix(&item.id)? else {
+        return Ok(item);
+    };
+    assert_ne!(fix.owner, item.id, "a fix works for another item");
+    store.item(&fix.owner)
+}
+
+/// The review a new branch carries: the one it starts on (`reviewed`), else
+/// the first one its stack `parents` carry, as their own forks recorded.
+pub(crate) fn carried_review(
+    store: &Store,
+    reviewed: Option<&ReviewedPr>,
+    parents: &[StackParent],
+) -> Result<Option<CarriedReview>, ArchonError> {
+    if let Some(reviewed) = reviewed {
+        assert!(
+            parents.is_empty(),
+            "refused: a start on a review stacks on nothing"
+        );
+        return Ok(Some(reviewed.clone().carried(true)));
+    }
+    for parent in parents {
+        assert!(parent.is_open(), "a new fork stacks on open parents only");
+        if let Some(carried) = parent_carries(store, parent)? {
+            return Ok(Some(carried.carried(false)));
         }
     }
     Ok(None)
+}
+
+/// The review stack `parent`'s branch carries: as that branch's fork recorded,
+/// refused for a branch forked before forks were recorded unless it proves none.
+fn parent_carries(store: &Store, parent: &StackParent) -> Result<Option<ReviewedPr>, ArchonError> {
+    assert!(!parent.parent_branch.is_empty(), "a parent's branch");
+    assert_ne!(parent.item, parent.parent_item, "no item stacks on itself");
+    let owner = branch_owner(store, store.item(&parent.parent_item)?)?;
+    if owner.onto.is_some() {
+        return Ok(None);
+    }
+    branch_carries(store, &owner, &parent.parent_branch)
 }
 
 /// GitHub's base commit of `reviewed`, fetched by id so no remote URL or

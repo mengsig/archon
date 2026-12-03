@@ -18,6 +18,7 @@ use archon_core::queue::{
     QueueItem, QueueState, check_enqueue, check_item_budget, check_tags, check_title,
 };
 use archon_core::repo::{Repo, ShipMode};
+use archon_core::run::PipelineRun;
 use archon_pipeline::PipelineSpec;
 use archon_pipeline::reviewer_plan::{PolicyReach, ReviewerCheck};
 use archon_pipeline::spec::MIN_ROLES;
@@ -535,7 +536,7 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     mark_viewed(ctx, id).await?;
     let waiting = super::waiting::WaitingView::read(ctx).await?;
     let estimates = ctx.config.limits.count_estimated_cost;
-    let (default_efforts, worker_policies) = plan_defaults(ctx, id).await?;
+    let (default_efforts, worker_policies, workspace) = plan_defaults(ctx, id).await?;
     let stage_warnings = crate::inbox_health::warnings(ctx, archon_core::now(), Some(id)).await?;
     // Read before this view takes its reader: readiness runs git and takes one of its own.
     let viewed = ctx.read_store().await?.item(id)?;
@@ -572,7 +573,10 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     let switched_to = executor::steer::switched_to(&store, &item)?;
     let message_caps = crate::agent_messages::caps(&store, Some(id))?;
     let stage_notes = executor::stage_note::read(&store, &stages)?;
+    let branch = run_branch(ctx, &store, &item, runs.last())?;
+    let dependencies = executor::dependency_kind::links(&store, &item, (&branch, workspace))?;
     Ok(Reply::ItemDetail(Box::new(ItemDetail {
+        dependencies,
         acceptance,
         plan_origins: item.model_plan.origins(&item.id),
         default_efforts,
@@ -595,12 +599,40 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     })))
 }
 
-type PlanDefaults = (BTreeMap<String, Effort>, BTreeMap<String, WorkerPolicy>);
+type PlanDefaults = (
+    BTreeMap<String, Effort>,
+    BTreeMap<String, WorkerPolicy>,
+    Option<WorkspaceMode>,
+);
 
-/// The default effort of every key the item's plan names, and the worker
-/// policy of each stage whose lead may delegate, within the model policy in
-/// force; both empty when its pipeline can no longer be loaded, which the
-/// plan alone already shows.
+/// The branch a live or finished run checked out, or a new start would use.
+fn run_branch(
+    ctx: &DaemonContext,
+    store: &archon_queue::Store,
+    item: &QueueItem,
+    newest: Option<&PipelineRun>,
+) -> Result<String, ArchonError> {
+    if let Some(run) = newest.filter(|run| {
+        (!run.state.is_terminal() || item.state.is_terminal()) && !run.branch.is_empty()
+    }) {
+        assert_eq!(run.item, item.id, "the item's own run");
+        return Ok(run.branch.clone());
+    }
+    if let Some(fix) = store.stack_fix(&item.id)? {
+        assert!(!fix.branch.is_empty(), "a fix names its owner's branch");
+        return Ok(fix.branch);
+    }
+    let manager = WorktreeManager::new(
+        ctx.paths.worktrees.clone(),
+        ctx.config.worktrees.branch_prefix.clone(),
+    );
+    Ok(manager.branch_name(&item.id, &item.title, item.fresh_retries))
+}
+
+/// The default effort of every key the item's plan names, the worker policy
+/// of each stage whose lead may delegate, within the model policy in force,
+/// and the pipeline's workspace; empty and `None` when its pipeline can no
+/// longer be loaded, which the plan alone already shows.
 async fn plan_defaults(ctx: &DaemonContext, id: &QueueItemId) -> Result<PlanDefaults, ArchonError> {
     let (item, catalog) = {
         let store = ctx.read_store().await?;
@@ -637,7 +669,7 @@ async fn plan_defaults(ctx: &DaemonContext, id: &QueueItemId) -> Result<PlanDefa
             Some((stage.id.clone(), narrowed.policy))
         })
         .collect();
-    Ok((efforts, policies))
+    Ok((efforts, policies, Some(spec.file.pipeline.workspace)))
 }
 
 /// Priority, tags, budget and dependencies change any time before success;

@@ -878,13 +878,33 @@ fn update_refreshes_aether_that_survives_the_archon_swap() {
 
 #[test]
 fn the_update_checks_live_status_after_an_unknown_replacement_reply() {
-    let installed = shared_handover_fixture_with(|installed| {
-        format!(
-            r#"print_info() {{
+    let installed = shared_handover_fixture_with(unknown_orchestrator_script);
+    let daemon = old_compatible_archond(&installed, true);
+    let output = checked_handover(installed.command(
+        &installed.archon(),
+        &["update", "--yes", "--wait", "1", "--requeue"],
+    ));
+    daemon.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        installed.path("observed-replacement-live").exists(),
+        "the update verified the replacement after an unknown response"
+    );
+    let progress = text(&output.stderr);
+    assert!(
+        progress.contains("Restarted and briefed orchestrator generation 2"),
+        "{progress}"
+    );
+}
+
+fn unknown_orchestrator_script(installed: &Installed) -> String {
+    format!(
+        r#"print_info() {{
   printf '%s\n' "{{\"agent\":\"agt_TEST\",\"model\":\"openai/test\",\"effort\":\"low\",\"status\":\"$1\",\"restarts\":0,\"generation\":$2,\"freshness\":{{\"created_by\":\"9.9.9\",\"prompt_outdated\":false,\"tools_outdated\":false,\"new_lessons\":0}}}}"
 }}
 case "$*" in
   '--json orchestrator restart')
+    [ -f '{verified}' ] || exit 65
     [ ! -f '{requested}' ] || exit 64
     touch '{requested}'
     print_info 'unknown (aether disconnected)' 2
@@ -899,39 +919,25 @@ case "$*" in
       touch '{initial}'
       print_info 'unknown (aether disconnected)' 1
       exit 0
-    fi ;;
+    fi
+    touch '{verified}'
+    print_info ready 1
+    exit 0 ;;
 esac
 "#,
-            requested = installed.path("requested-replacement").display(),
-            observed = installed.path("observed-live").display(),
-            initial = installed.path("initial-unknown").display(),
-        )
-    });
-    let daemon = old_compatible_archond(&installed, true);
-    let output = checked_handover(installed.command(
-        &installed.archon(),
-        &["update", "--yes", "--wait", "1", "--requeue"],
-    ));
-    daemon.join().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(
-        installed.path("observed-live").exists(),
-        "the update checked Aether again"
-    );
-    let progress = text(&output.stderr);
-    assert!(
-        progress.contains("Waiting for live status of orchestrator generation 1"),
-        "{progress}"
-    );
-    assert!(
-        progress.contains("Restarted and briefed orchestrator generation 2"),
-        "{progress}"
-    );
+        requested = installed.path("requested-replacement").display(),
+        observed = installed.path("observed-replacement-live").display(),
+        initial = installed.path("initial-unknown").display(),
+        verified = installed.path("verified-original-live").display(),
+    )
 }
 
 #[test]
 fn a_released_drain_allows_another_pin_while_the_original_daemon_serves() {
     let installed = shared_handover_fixture();
+    let aether = installed.path("tools/aether");
+    let script = std::fs::read_to_string(&aether).unwrap();
+    write_script(&aether, &script.replace("aether 0.9.0", "aether 1.5.1"));
     let current = format!("v{CURRENT}");
     publish(
         &installed.releases(),

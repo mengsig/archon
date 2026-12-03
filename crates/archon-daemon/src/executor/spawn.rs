@@ -1243,7 +1243,7 @@ fn bind_takeover(
         "a retry waits until later"
     );
     // An infrastructure replacement is a fresh agent: the kept one was lost.
-    let (resume, replaces) = match resume::takeover(store, run, plan, retry.is_some())? {
+    let (resume, replaces) = match resume::takeover(store, run, (plan, spawn), retry.is_some())? {
         Takeover::Fresh => (None, None),
         Takeover::Resume(kept) => (
             Some(resume::with_deadline(kept, spawn.request.deadline)),

@@ -1,15 +1,17 @@
 //! Queue items: enqueue, inspect, update, cancel and retry (§6.1, §7.4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::catalog::{StageKind, WorkspaceMode};
 use archon_core::delegation::WorkerPolicy;
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::initiative::InitiativeState;
-use archon_core::model::{Effort, ModelPlan, ModelPlanDraft, ModelReasons, check_reason_lengths};
+use archon_core::model::{
+    Effort, ModelPlan, ModelPlanDraft, ModelReasons, REVIEWERS_KEY_SUFFIX, check_reason_lengths,
+};
 use archon_core::notify::NotificationKind;
-use archon_core::plan_origin::{Authority, PlanSource, PlanWriter, PlannedPlan};
+use archon_core::plan_origin::{Authority, CatalogCheck, PlanSource, PlanWriter, PlannedPlan};
 use archon_core::protocol::{EnqueueRequest, ItemDetail, ItemPatch, ItemQuery, Reply};
 use archon_core::pull_request::{OntoPullRequest, OntoTarget};
 use archon_core::queue::{
@@ -17,6 +19,7 @@ use archon_core::queue::{
 };
 use archon_core::repo::{Repo, ShipMode};
 use archon_pipeline::PipelineSpec;
+use archon_pipeline::reviewer_plan::{PolicyReach, ReviewerCheck};
 use archon_pipeline::spec::MIN_ROLES;
 use archon_queue::store::Asked;
 
@@ -771,11 +774,16 @@ async fn check_update_plan(
     let replaces_plan = patch.model_plan.is_some();
     let budget_changes =
         patch.budget_usd.is_some() || replaces_plan || review != current.autonomy.review;
+    if !replaces_plan {
+        check_kept_reviewers(ctx, current).await?;
+    }
     if !budget_changes && patch.model_reasons.is_none() && patch.stage_timeouts.is_empty() {
         return Ok(None);
     }
     let mut plan = None;
     let (env, base, spec) = item_pipeline(ctx, current).await?;
+    // The patch may set the review level its reviewer plan is checked at.
+    let spec = at_review_level(spec, review);
     if let Some(draft) = patch.model_plan.take() {
         let route = ItemRoute::new(current);
         let reasons = patch.model_reasons.as_ref();
@@ -798,9 +806,28 @@ async fn check_update_plan(
     Ok(plan)
 }
 
+/// The reviewers an update keeps are still within the item's model policy,
+/// which may have narrowed since they were planned; a new plan replaces them.
+async fn check_kept_reviewers(ctx: &DaemonContext, current: &QueueItem) -> Result<(), ArchonError> {
+    let plan = &current.model_plan;
+    let reviewers = plan.0.keys().any(|key| key.ends_with(REVIEWERS_KEY_SUFFIX));
+    if !reviewers {
+        return Ok(());
+    }
+    let env = RepoEnv::load(ctx, current.repo.as_ref()).await?;
+    let policy = env.resolved_policy(ctx);
+    let reach = match plan.catalog_check.as_deref() {
+        Some(CatalogCheck::Deferred { .. }) => PolicyReach::Pending,
+        _ => PolicyReach::Full,
+    };
+    archon_pipeline::reviewer_plan::check_reviewer_policy(plan, (&policy, reach))
+}
+
 /// An update as stored, with what is owed after the run table is let go.
 pub(super) struct Stored {
     item: QueueItem,
+    /// Its model plan before the update, read in the lock that stored it.
+    before: ModelPlan,
     follow: Option<executor::FollowUp>,
     revision: Option<revise::Revision>,
     amendment: Option<String>,
@@ -823,10 +850,11 @@ async fn store_prepared(
         replaces_plan: prepared.replaces_plan,
         by: steered_by(prepared.by),
     };
-    let (item, follow) = store_update(ctx, table, id, update).await?;
+    let (item, before, follow) = store_update(ctx, table, id, update).await?;
     assert_eq!(&item.id, id, "the item updated");
     Ok(Stored {
         item,
+        before,
         follow,
         revision: prepared.revision,
         amendment,
@@ -849,7 +877,14 @@ pub(super) async fn finish_update(ctx: &DaemonContext, id: &QueueItemId, stored:
         executor::steer::follow_resized(ctx, id, follow).await;
     }
     ctx.dispatch.notify_one();
-    item_reply(ctx, stored.item, stored.set_budget).await
+    let running = matches!(stored.item.state, QueueState::Running { .. });
+    let adoption = match running {
+        // A running attempt keeps what an update changed; its next attempt takes it.
+        true => executor::steer::adoptions(&stored.before, stored.item.model_plan.plan(), &[]),
+        false => Vec::new(),
+    };
+    let reply = item_reply(ctx, stored.item, stored.set_budget).await;
+    super::steer::with_adoption(reply, adoption)
 }
 
 /// A checked update of an item, ready to store.
@@ -874,7 +909,7 @@ async fn store_update(
     table: &mut executor::RunTable,
     id: &QueueItemId,
     update: Update<'_>,
-) -> Result<(QueueItem, Option<executor::FollowUp>), ArchonError> {
+) -> Result<(QueueItem, ModelPlan, Option<executor::FollowUp>), ArchonError> {
     let sized = ctx
         .store
         .lock()
@@ -888,15 +923,17 @@ async fn store_update(
         None => None,
     };
     let by = update.by;
-    let (item, resized) = {
+    let (item, before, resized) = {
         let mut store = ctx.store.lock().await;
+        let before = store.item(id)?.model_plan.plan().clone();
         let (item, resized) = write_update(ctx, (&mut store, table), id, update)?;
         assert!(!resized || sized, "only a sized plan is sized again");
         let live = live.as_ref().filter(|_| resized);
         if let Some(run) = live {
-            executor::steer::record_resized(&mut store, run, by)?;
+            let plans = (&before, item.model_plan.plan());
+            executor::steer::record_resized(&mut store, run, by, plans)?;
         }
-        (item, resized)
+        (item, before, resized)
     };
     let running = |run: &archon_core::run::PipelineRun| {
         item.state
@@ -905,10 +942,10 @@ async fn store_update(
             }
     };
     let Some(run) = live.filter(|run| resized && running(run)) else {
-        return Ok((item, None));
+        return Ok((item, before, None));
     };
     let follow = executor::steer::rebuild_resized(ctx, table, run, by).await?;
-    Ok((item, Some(follow)))
+    Ok((item, before, Some(follow)))
 }
 
 /// Patch item `id` as `update` says and store it, with the caller's locks.
@@ -1601,7 +1638,17 @@ pub(super) async fn resolve_tiers(
     let quota = crate::quota::current(ctx, weights.as_ref()).await;
     let route = item.by(weights.as_ref(), quota.as_ref());
     let tiers = knobs::TierScope::new(&ctx.config, &policy, &catalog).routed(route);
+    let named: BTreeSet<String> = draft.0.keys().cloned().collect();
     let plan = knobs::resolve_tiers(spec, draft, tiers, carried)?;
+    let reach = match catalog.not_ready_reason() {
+        Some(_) => PolicyReach::Pending,
+        None => PolicyReach::Full,
+    };
+    let check = |key: &str| match named.contains(key) {
+        true => ReviewerCheck::Named,
+        false => ReviewerCheck::Stored,
+    };
+    spec.check_reviewer_plan(&plan, (&policy, reach), check)?;
     let used = spec.used_plan(&plan);
     if catalog.not_ready_reason().is_some() {
         for choice in used.0.values().flatten() {
@@ -1660,6 +1707,25 @@ pub(super) async fn filled_plan(
         .checked_request_catalog(&catalog, carried)
 }
 
+/// `spec` as it runs at review `level`, as [`archon_pipeline::autonomy::augment`]
+/// sets it from an item's knobs.
+pub(crate) fn at_review_level(
+    mut spec: PipelineSpec,
+    level: archon_core::autonomy::ReviewLevel,
+) -> PipelineSpec {
+    if let Some(declared) = &mut spec.file.pipeline.review {
+        declared.level = level;
+    }
+    debug_assert!(
+        spec.file
+            .pipeline
+            .review
+            .as_ref()
+            .is_none_or(|r| r.level == level)
+    );
+    spec
+}
+
 /// Every stage has 1 to `choice_limit` choices, no unknown stage is named, and
 /// every choice passes the effective model policy.
 pub(crate) fn check_plan(
@@ -1680,8 +1746,14 @@ pub(crate) fn check_plan(
             )));
         }
     }
+    let policy = env.resolved_policy(ctx);
+    let reach = match plan.catalog_check.as_deref() {
+        Some(CatalogCheck::Deferred { .. }) => PolicyReach::Pending,
+        _ => PolicyReach::Full,
+    };
+    spec.check_reviewer_plan(plan, (&policy, reach), |_| ReviewerCheck::Stored)?;
     spec.check_plan_keys(plan)?;
-    plan.check_used_policy(&env.resolved_policy(ctx), |key| spec.ignores_plan_key(key))
+    plan.check_used_policy(&policy, |key| spec.ignores_plan_key(key))
 }
 
 /// Each stage timeout names a stage of `spec` and stays within

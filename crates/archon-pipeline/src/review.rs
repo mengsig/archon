@@ -367,14 +367,16 @@ impl Verdict {
         self
     }
 
-    /// List `read` unless a finding with its ID or wording is listed: then it only makes a
-    /// listed follow-up `blocks`, so one finding is never handed on twice.
+    /// List `read` unless the same finding is listed: one with its ID, or, where either
+    /// gives none, its wording. Then the listed one takes an ID only `read` gives and, when
+    /// `read` blocks where it did not, `read`'s proven wording: one finding is handed on once.
     fn hold(&mut self, mut read: ReviewFinding, blocks: bool) {
-        let same = |held: &ReviewFinding| {
-            (read.id.is_some() && held.id == read.id) || held.description == read.description
+        let same = |held: &ReviewFinding| match (&held.id, &read.id) {
+            (Some(listed), Some(stated)) => listed == stated,
+            _ => held.description == read.description,
         };
+        read.blocking = blocks;
         let Some(held) = self.listed_findings.iter_mut().find(|held| same(held)) else {
-            read.blocking = blocks;
             if blocks {
                 self.blocking_findings.push(read.description.clone());
             }
@@ -382,8 +384,11 @@ impl Verdict {
             return;
         };
         if blocks && !held.blocking {
-            held.blocking = true;
-            self.blocking_findings.push(held.description.clone());
+            read.id = held.id.take().or(read.id);
+            self.blocking_findings.push(read.description.clone());
+            *held = read;
+        } else if held.id.is_none() {
+            held.id = read.id;
         }
         assert!(
             held.blocking || !blocks,
@@ -2622,6 +2627,42 @@ mod tests {
             read.listed_findings[1].id, None,
             "a new blocker takes a new ID"
         );
+
+        // A summary blocker proven under a listed advisory's ID replaces it, proof and all.
+        let mut proven = lost.clone();
+        proven["id"] = json!("agt_prior:1");
+        let advisory = json!({"title": "Maybe drops data", "id": "agt_prior:1", "blocking": false});
+        let structured = json!({"verdict": "fail", "head": HEAD, "findings": [racy, advisory]});
+        let read = first_read(&fenced(json!([proven])), Some(&structured)).unwrap();
+        assert_eq!(
+            read.blocking_findings,
+            [described(&racy), described(&proven)]
+        );
+        let held = &read.listed_findings[1];
+        assert_eq!(
+            (held.id.as_deref(), held.cited),
+            (Some("agt_prior:1"), true)
+        );
+        assert_eq!(read.findings, Some(2), "{read:?}");
+
+        // A wording match takes the ID only the summary gives, so it cannot resolve.
+        let unnamed = json!({"verdict": "fail", "head": HEAD, "findings": [lost],
+            "resolved_findings": ["agt_prior:1"]});
+        let read = Verdict::read_result(&fenced(json!([proven])), Some(&unnamed), &earlier());
+        let read = read.unwrap();
+        assert_eq!(read.listed_findings.len(), 1, "{read:?}");
+        assert_eq!(read.listed_findings[0].id.as_deref(), Some("agt_prior:1"));
+        assert!(read.resolved_findings.is_empty(), "{read:?}");
+
+        // Distinct IDs sharing a wording stay two findings.
+        let mut other = proven.clone();
+        other["id"] = json!("agt_prior:2");
+        let named = json!({"verdict": "fail", "head": HEAD, "findings": [proven],
+            "resolved_findings": ["agt_prior:2"]});
+        let read = Verdict::read_result(&fenced(json!([other])), Some(&named), &earlier());
+        let read = read.unwrap();
+        assert_eq!(read.listed_findings.len(), 2, "{read:?}");
+        assert!(read.resolved_findings.is_empty(), "{read:?}");
 
         // An ID the summary holds open is not also resolved by the structured result.
         let split = json!({"verdict": "fail", "head": HEAD, "findings": [lost],

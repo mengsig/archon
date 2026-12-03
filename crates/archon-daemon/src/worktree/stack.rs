@@ -950,15 +950,28 @@ mod tests {
     /// would otherwise keep an empty one first and resolve it to nothing.
     #[test]
     fn a_pinned_remote_defines_each_url_once_and_never_empty() {
-        let pinned = Pinned::new("https://github.com/o/r.git");
         let url = "https://github.com/o/r.git";
+        let pinned = Pinned::new(url, false);
         assert_eq!(
-            pinned.args,
+            pinned.settings,
             [
-                "-c".to_owned(),
-                format!("remote.{}.url={url}", pinned.name),
-                "-c".to_owned(),
-                format!("remote.{}.pushurl={url}", pinned.name),
+                (format!("remote.{}.url", pinned.name), url.to_owned()),
+                (format!("remote.{}.pushurl", pinned.name), url.to_owned()),
+            ]
+        );
+        let resolved = Pinned::new(url, true);
+        assert_eq!(
+            resolved.settings,
+            [
+                (format!("url.{url}.insteadOf"), resolved.name.clone()),
+                (
+                    format!("remote.{}.url", resolved.name),
+                    resolved.name.clone()
+                ),
+                (
+                    format!("remote.{}.pushurl", resolved.name),
+                    resolved.name.clone()
+                ),
             ]
         );
     }

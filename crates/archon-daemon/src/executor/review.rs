@@ -669,7 +669,7 @@ async fn carried_cut(
 }
 
 /// Why no record names the carried review `whole`: more reviewers read it than a record
-/// holds, and Archon found no cut of them that makes it alone. Says which new reviews do.
+/// holds, and Archon found no cut of them that makes it. Says which new reviews do.
 async fn unnameable(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -693,7 +693,7 @@ async fn unnameable(
     let step = whole_review_of_head(ctx, run, format!("{needed} of this head")).await?;
     let why = format!(
         "the earlier leads' review at {} was read by {} reviewers, more than a record names, \
-         and Archon found no {MAX_NAMED_REVIEWERS} of them that make it alone. {step}",
+         and Archon found no {MAX_NAMED_REVIEWERS} of them to name that make it. {step}",
         whole.head,
         whole.reads.len()
     );

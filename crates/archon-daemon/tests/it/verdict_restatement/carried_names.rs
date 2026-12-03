@@ -397,19 +397,46 @@ async fn names_are_judged_at_the_head_the_history_was_judged_at_though_the_workt
 }
 
 /// Seventeen reviewers read a change whose every fix one read from the commit before, one
-/// of them a commit since amended away, so the twelve a record names make no review alone.
-/// At a level owing one review, one new whole-change review of the head makes it, as the
-/// refusal says, and the record naming it is accepted.
+/// of them a commit since amended away: no twelve make the review alone. Named, that one
+/// lets the readers left out stand beside, so the offer names it, counting for nothing.
 #[tokio::test]
-async fn a_review_no_record_names_is_told_the_one_new_read_that_settles_it() {
+async fn an_offer_cut_to_a_record_s_limit_names_an_amended_away_reader_to_keep_the_rest_beside() {
     let h = Harness::new().await;
-    let item = reviewed_item(&h, ReviewLevel::Standard).await;
-    let cold = cold_after_fixes_each_read_from_the_one_before(&h, 13, true).await;
+    let item = strict_item(&h).await;
+    let cold = cold_after_fixes_each_read_from_the_one_before(&h, 13, 1).await;
     let mut unreviewed = naming(&h, &cold, &[]).await;
     unreviewed.as_object_mut().unwrap().remove("review");
 
     let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
-    assert!(told.contains("that make it alone"), "{told}");
+    let (review, names) = offered(&told);
+    assert_eq!(names.len(), MAX_NAMED_REVIEWERS, "{told}");
+
+    unreviewed["review"] = json!(review);
+    let accepted = precheck(&h, &cold, unreviewed.clone()).await;
+    assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");
+    settle(&h, SUMMARY, unreviewed).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    let by = recorded(&h, &cold).await;
+    let uncounted: Vec<&String> = names.iter().filter(|name| !by.contains(name)).collect();
+    let amended_away = names.last().expect("the offer names reviewers");
+    assert_eq!(uncounted, [amended_away], "it is named last: {by:?}");
+}
+
+/// Twenty-eight reviewers read a change whose every fix one read from the commit before,
+/// twelve of them a commit since amended away: no twelve make the review, alone or beside
+/// the rest. At a level owing one review, one new whole-change review of the head makes
+/// it, as the refusal says, and the record naming it is accepted.
+#[tokio::test]
+async fn a_review_no_record_names_is_told_the_one_new_read_that_settles_it() {
+    let h = Harness::new().await;
+    let item = reviewed_item(&h, ReviewLevel::Standard).await;
+    let cold = cold_after_fixes_each_read_from_the_one_before(&h, 13, 12).await;
+    let mut unreviewed = naming(&h, &cold, &[]).await;
+    unreviewed.as_object_mut().unwrap().remove("review");
+
+    let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
+    assert!(told.contains("of them to name that make it"), "{told}");
     assert!(
         told.contains("For one whole-change review of this head"),
         "{told}"
@@ -426,18 +453,18 @@ async fn a_review_no_record_names_is_told_the_one_new_read_that_settles_it() {
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }
 
-/// The same change at a level owing three: the amended-away pass leaves a new lead's review
+/// The same change at a level owing three: the amended-away passes leave a new lead's review
 /// no carried read to count, so the refusal asks for three and one new read alone is refused.
 #[tokio::test]
 async fn a_review_no_record_names_beside_an_amended_away_read_is_told_the_level_s_reads() {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
-    let cold = cold_after_fixes_each_read_from_the_one_before(&h, 13, true).await;
+    let cold = cold_after_fixes_each_read_from_the_one_before(&h, 13, 12).await;
     let mut unreviewed = naming(&h, &cold, &[]).await;
     unreviewed.as_object_mut().unwrap().remove("review");
 
     let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
-    assert!(told.contains("that make it alone"), "{told}");
+    assert!(told.contains("of them to name that make it"), "{told}");
     assert!(
         told.contains("For 3 whole-change review(s) of this head"),
         "{told}"

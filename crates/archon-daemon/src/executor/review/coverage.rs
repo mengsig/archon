@@ -593,22 +593,48 @@ pub(super) fn cut_to(
     if counted(history, placed, head, owed)?.is_err() {
         return Ok(None);
     }
-    // A read of a rewritten history is unranked: it goes first and is never named to keep
-    // the rest beside, so after a rewrite the names make the review alone.
     let rank = |at: &usize| ranked.iter().position(|agent| *agent == placed[*at].agent);
-    let mut rewritten = (0..placed.len()).filter(|at| placed[*at].superseded);
-    let unranked = rewritten.all(|at| rank(&at).is_none());
-    assert!(unranked, "a read of a rewritten history counts for nothing");
-    let mut least_first: Vec<usize> = (0..placed.len()).collect();
-    least_first.sort_by_key(|at| std::cmp::Reverse(rank(at).unwrap_or(usize::MAX)));
+    let mut tried: Vec<(usize, bool)> = (0..placed.len())
+        .map(|at| (at, rank(&at).is_some()))
+        .collect();
+    tried.sort_by_key(|(at, _)| std::cmp::Reverse(rank(at).unwrap_or(usize::MAX)));
+    let mut kept = left_out_in_turn(history, placed, (head, owed), &tried, limit)?;
+    let rewritten = placed.iter().filter(|read| read.superseded).count();
+    if kept.is_none() && (1..limit).contains(&rewritten) {
+        // Left out, a read of a rewritten history carries off the rest; named, it lets
+        // those left out stand beside the names.
+        tried.retain(|(at, _)| !placed[*at].superseded);
+        kept = left_out_in_turn(history, placed, (head, owed), &tried, limit)?;
+    }
+    let Some(kept) = kept else {
+        return Ok(None);
+    };
+    let mut names: Vec<usize> = (0..placed.len()).filter(|at| kept[*at]).collect();
+    names.sort_by_key(|at| rank(at).unwrap_or(usize::MAX));
+    assert!(names.len() <= limit, "a cut fits the record");
+    let agents = names.into_iter().map(|at| placed[at].agent.clone());
+    Ok(Some(agents.collect()))
+}
+
+/// Which of `placed` stay named once those `tried`, each with whether the ranking has it,
+/// are left out in turn while the rest make the review; `None` when more than `limit` stay.
+fn left_out_in_turn(
+    history: &mut impl Ancestry,
+    placed: &[Placed],
+    (head, owed): (&str, u32),
+    tried: &[(usize, bool)],
+    limit: usize,
+) -> Result<Option<Vec<bool>>, ArchonError> {
+    assert!(tried.len() <= placed.len(), "a reader is tried once");
+    let mut tried = tried.to_vec();
     let mut kept = vec![true; placed.len()];
     let mut names = placed.len();
     // Leaving one reader out may free another, so they are tried until a round frees none.
     for _round in 0..placed.len() {
         let before = names;
-        for at in &least_first {
+        for (at, ranked) in &tried {
             // A reader the ranking leaves out counts for nothing: it goes whatever the limit.
-            if names <= limit && rank(at).is_some() {
+            if names <= limit && *ranked {
                 break;
             }
             kept[*at] = false;
@@ -617,18 +643,14 @@ pub(super) fn cut_to(
                 false => kept[*at] = true,
             }
         }
-        least_first.retain(|at| kept[*at]);
+        tried.retain(|(at, _)| kept[*at]);
         if names <= limit || names == before {
             break;
         }
     }
-    if names > limit {
-        return Ok(None);
-    }
-    least_first.reverse();
-    assert_eq!(least_first.len(), names, "each reader kept is named once");
-    let agents = least_first.into_iter().map(|at| placed[at].agent.clone());
-    Ok(Some(agents.collect()))
+    let named = kept.iter().filter(|stays| **stays).count();
+    assert_eq!(named, names, "each reader kept is named once");
+    Ok((names <= limit).then_some(kept))
 }
 
 /// `placed` as a record naming only the `kept` readers has it judged: the rest stand beside
@@ -2408,9 +2430,9 @@ mod tests {
     }
 
     /// A pass of the head on a line of deltas needs each of them named once a read of a
-    /// rewritten history is left out; with no such read, those left out stand beside.
+    /// rewritten history is left out. Named, that read lets those left out stand beside.
     #[test]
-    fn a_cut_names_no_review_when_the_head_s_pass_stands_on_more_than_a_record_holds() {
+    fn a_cut_names_a_read_of_a_rewritten_history_when_the_rest_must_stand_beside() {
         let placed = [
             gone("agt_x", true, "b1"),
             read("agt_a", true, "c1", None),
@@ -2422,19 +2444,27 @@ mod tests {
             "every read makes the review"
         );
         let ranked = agents(&["agt_c", "agt_b", "agt_a"]);
-        let rewritten = cut_to(&mut Line, &placed, ("c3", 1), &ranked, 2).unwrap();
-        assert_eq!(
-            rewritten, None,
-            "the rewritten read is not named to keep the line beside"
-        );
         let three = cut_to(&mut Line, &placed, ("c3", 1), &ranked, 3).unwrap();
-        assert_eq!(three, Some(ranked.clone()), "the amended-away read goes");
+        assert_eq!(three, Some(ranked.clone()), "the line stands alone");
+        let two = cut_to(&mut Line, &placed, ("c3", 1), &ranked, 2).unwrap();
+        let beside_it = agents(&["agt_c", "agt_x"]);
+        assert_eq!(two, Some(beside_it), "the line stands beside");
+        let beside = |at: usize| Placed {
+            named: false,
+            carried: true,
+            ..placed[at].clone()
+        };
+        let judged = [placed[3].clone(), placed[0].clone(), beside(1), beside(2)];
+        let as_recorded = held(&judged, "c3", 1);
+        assert!(as_recorded.is_ok(), "{as_recorded:?}");
+        let one = cut_to(&mut Line, &placed, ("c3", 1), &ranked, 1).unwrap();
+        assert_eq!(one, None, "that read and a pass of the head are two names");
 
         let carried = cut_to(&mut Line, &placed[1..], ("c3", 1), &ranked, 2).unwrap();
         assert_eq!(carried, Some(agents(&["agt_c", "agt_b"])));
-        let one = cut_to(&mut Line, &placed[1..], ("c3", 1), &ranked, 1).unwrap();
+        let alone = cut_to(&mut Line, &placed[1..], ("c3", 1), &ranked, 1).unwrap();
         assert_eq!(
-            one,
+            alone,
             Some(agents(&["agt_c"])),
             "the head's pass is kept last"
         );

@@ -94,13 +94,19 @@ pub(crate) async fn cold_after_a_fix_one_reviewer_read(
     (cold, reviewers, last)
 }
 
-/// One of `lead`'s reviewers passes its first commit, which the lead then amends away:
-/// the commit that replaced it.
-async fn amended_after_a_pass(h: &Harness, lead: &StageRun) -> Value {
-    let before = h.backend.delegate(&lead_agent(lead), REVIEW_MODEL);
+/// As many of `lead`'s reviewers as `readers` pass its first commit, which the lead then
+/// amends away: the commit that replaced it.
+async fn amended_after_passes(h: &Harness, lead: &StageRun, readers: usize) -> Value {
+    assert!(readers >= 1, "an amended-away commit was read");
+    let agent = lead_agent(lead);
+    let before = h.backend.delegate(&agent, REVIEW_MODEL);
     let replaced = shipped_by(h, lead, "the first try", json!({})).await;
     let passed = verdict_on(&replaced, "pass");
     h.backend.complete_delegated(&before, passed.clone());
+    for _ in 1..readers {
+        let also = h.backend.delegate(&agent, REVIEW_MODEL);
+        h.backend.complete_delegated(&also, passed.clone());
+    }
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let amend = [
         "commit",
@@ -125,7 +131,7 @@ pub(crate) async fn cold_after_an_amend_and_a_standing_fail(
 ) -> (StageRun, Vec<AetherAgentId>, AetherAgentId) {
     let first = h.running().await.remove(0);
     let agent = lead_agent(&first);
-    let head = amended_after_a_pass(h, &first).await;
+    let head = amended_after_passes(h, &first, 1).await;
     let reviewers: Vec<AetherAgentId> = (0..passing)
         .map(|_| h.backend.delegate(&agent, REVIEW_MODEL))
         .collect();
@@ -156,7 +162,7 @@ pub(crate) async fn cold_after_an_amend_and_a_fix_many_read(
 ) -> (StageRun, Vec<AetherAgentId>, Vec<AetherAgentId>) {
     let first = h.running().await.remove(0);
     let agent = lead_agent(&first);
-    let reviewed = amended_after_a_pass(h, &first).await;
+    let reviewed = amended_after_passes(h, &first, 1).await;
     let delegated = |count: usize| -> Vec<AetherAgentId> {
         (0..count)
             .map(|_| h.backend.delegate(&agent, REVIEW_MODEL))
@@ -192,7 +198,7 @@ pub(crate) async fn cold_after_reads_of_a_fix_from_the_merge_base(
 ) -> (StageRun, Vec<AetherAgentId>) {
     let first = h.running().await.remove(0);
     let agent = lead_agent(&first);
-    let reviewed = amended_after_a_pass(h, &first).await;
+    let reviewed = amended_after_passes(h, &first, 1).await;
     let workspace = h.ctx.store.lock().await.run(&first.run).unwrap().workspace;
     let fork = json!(git(&workspace, &["merge-base", "HEAD", "main"]));
     assert_ne!(fork, reviewed, "the change starts before its first commit");
@@ -263,21 +269,21 @@ pub(crate) async fn cold_after_a_fail_the_next_commit_s_reader_answered(
 }
 
 /// Three reviewers of `lead` pass its first head whole, then one reviewer passes each of
-/// `fixes` commits after it as a delta from the commit before; with `amended`, one more
-/// passed a commit since amended away. The first head and the last.
+/// `fixes` commits after it as a delta from the commit before; `amended` more passed a
+/// commit since amended away. The first head and the last.
 async fn fixes_each_read_from_the_one_before(
     h: &Harness,
     lead: &StageRun,
     fixes: usize,
-    amended: bool,
+    amended: usize,
 ) -> (Value, Value) {
     let agent = lead_agent(lead);
     let start = match amended {
-        true => amended_after_a_pass(h, lead).await,
-        false => {
+        0 => {
             let built = shipped_by(h, lead, "the reviewed head", json!({})).await;
             verdict_on(&built, "pass")["head"].clone()
         }
+        readers => amended_after_passes(h, lead, readers).await,
     };
     for _ in 0..3 {
         let reviewer = h.backend.delegate(&agent, REVIEW_MODEL);
@@ -302,7 +308,7 @@ async fn fixes_each_read_from_the_one_before(
 pub(crate) async fn cold_after_fixes_each_read_from_the_one_before(
     h: &Harness,
     fixes: usize,
-    amended: bool,
+    amended: usize,
 ) -> StageRun {
     let first = h.running().await.remove(0);
     let agent = lead_agent(&first);
@@ -325,7 +331,7 @@ pub(crate) async fn cold_after_fixes_one_reviewer_also_read_together(
 ) -> (StageRun, AetherAgentId) {
     let first = h.running().await.remove(0);
     let agent = lead_agent(&first);
-    let (start, end) = fixes_each_read_from_the_one_before(h, &first, fixes, true).await;
+    let (start, end) = fixes_each_read_from_the_one_before(h, &first, fixes, 1).await;
     let together = h.backend.delegate(&agent, REVIEW_MODEL);
     let pass = json!({"verdict": "pass", "head": end, "base": start, "findings": []});
     h.backend.complete_delegated(&together, pass);
@@ -347,7 +353,7 @@ pub(crate) async fn cold_after_an_amend_and_a_fail_one_delta_answered(
 ) -> (StageRun, AetherAgentId, AetherAgentId) {
     let first = h.running().await.remove(0);
     let agent = lead_agent(&first);
-    let reviewed = amended_after_a_pass(h, &first).await;
+    let reviewed = amended_after_passes(h, &first, 1).await;
     for _ in 0..10 {
         let reviewer = h.backend.delegate(&agent, REVIEW_MODEL);
         let pass = json!({"verdict": "pass", "head": reviewed, "findings": []});

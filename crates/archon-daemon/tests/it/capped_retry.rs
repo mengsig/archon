@@ -16,6 +16,11 @@ use serde_json::{Value, json};
 
 /// A strict `adaptive` item, dispatched, in a repository with an `origin`.
 pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
+    reviewed_item(h, ReviewLevel::Strict).await
+}
+
+/// An `adaptive` item reviewed at `level`, dispatched, in a repository with an `origin`.
+pub(crate) async fn reviewed_item(h: &Harness, level: ReviewLevel) -> QueueItem {
     add_origin(h);
     let request = EnqueueRequest {
         intent: None,
@@ -24,8 +29,8 @@ pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
         deadline: None,
         repo: Some(RepoRef(common::REPO_NAME.into())),
         pipeline: Some("adaptive".into()),
-        title: "a strict change".into(),
-        brief: "brief for a strict change".into(),
+        title: "a reviewed change".into(),
+        brief: "brief for a reviewed change".into(),
         priority: Default::default(),
         depends_on: Vec::new(),
         tags: Vec::new(),
@@ -34,7 +39,7 @@ pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
         budget_usd: None,
         idempotency_key: None,
         autonomy: AutonomyPatch {
-            review: Some(ReviewLevel::Strict),
+            review: Some(level),
             ..Default::default()
         },
         origin: None,

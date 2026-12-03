@@ -764,12 +764,12 @@ pub(super) async fn missing_review_precheck(
         return Ok(None);
     }
     // A cold repair keeps the review its predecessors left: it is told their IDs.
-    let found = match carried_alone(ctx, run, &carried, None, owed, None).await? {
+    let found = match carried_alone(ctx, run, &carried, (None, None), owed, None).await? {
         Ok(found) => found,
         Err(refusal) => return Ok(Some(refusal)),
     };
     let Some(review) = carried_offer(ctx, run, &carried, &found, owed).await? else {
-        return Ok(Some(unnameable(ctx, run, &found).await?));
+        return Ok(Some(unnameable(ctx, run, &carried, &found, owed).await?));
     };
     let why = format!(
         "the record claims no review, though the earlier leads' review at {} stands for this \

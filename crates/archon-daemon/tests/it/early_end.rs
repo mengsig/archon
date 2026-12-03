@@ -394,7 +394,13 @@ pub(crate) async fn cold_after_separately_answered_blockers(
     let start = amended_after_passes(h, &stage, MAX_NAMED_REVIEWERS).await;
     let failed = h.backend.delegate(&agent, REVIEW_MODEL);
     let findings: Vec<_> = (1..=MAX_NAMED_REVIEWERS)
-        .map(|n| json!({"title": format!("missing output {n}"), "blocking": true}))
+        .map(|n| {
+            json!({
+                "title": format!("missing output {n}"),
+                "blocking": true,
+                "evidence": format!("output {n} absent from the result"),
+            })
+        })
         .collect();
     let fail = json!({"verdict": "fail", "head": start, "findings": findings});
     h.backend.complete_delegated(&failed, fail);

@@ -627,6 +627,48 @@ impl Headed {
     }
 }
 
+/// Open PRs of `branch` in a specific repository, including where their heads live.
+pub(super) async fn open_headed_of_branch(
+    binary: &Path,
+    repo: &Repo,
+    branch: &str,
+    repository: &str,
+) -> Result<Vec<Headed>, ArchonError> {
+    if !is_plain_branch(branch) {
+        return Err(ArchonError::Invalid(format!(
+            "BLOCKED: {branch:?} is no plain branch name"
+        )));
+    }
+    assert_eq!(repository.split('/').count(), 3, "host/owner/name");
+    let args = [
+        "pr",
+        "list",
+        "--head",
+        branch,
+        "--state",
+        "open",
+        "--limit",
+        MAX_OF_BRANCH,
+        "--json",
+        HEADED_FIELDS,
+        "--repo",
+        repository,
+    ];
+    let raw = text(binary, repo, &args).await?;
+    let listed: Vec<Headed> = serde_json::from_str(&raw)
+        .map_err(|e| ArchonError::Protocol(format!("invalid `gh pr list` response: {e}")))?;
+    for headed in &listed {
+        headed.pr.check(Some(branch))?;
+        if !headed.pr.is_open() {
+            return Err(ArchonError::Protocol(format!(
+                "GitHub listed {} as an open pull request in state {}",
+                headed.pr.url, headed.pr.state
+            )));
+        }
+    }
+    Ok(listed)
+}
+
 /// The pull request `selector`, its number or URL, names in `repo`, with
 /// where its head lives.
 pub(crate) async fn view_headed(

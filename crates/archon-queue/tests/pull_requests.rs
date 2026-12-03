@@ -83,6 +83,7 @@ fn a_run_keeps_the_last_review_archond_verified_and_an_old_one_has_none() {
     let review = |head: &str| archon_queue::RunReview {
         head: head.repeat(40),
         tree: "b".repeat(40),
+        allows_same_tree_commit: true,
     };
     store.record_run_review(&run.id, &review("a")).unwrap();
     store.record_run_review(&run.id, &review("c")).unwrap();
@@ -91,12 +92,21 @@ fn a_run_keeps_the_last_review_archond_verified_and_an_old_one_has_none() {
     let short = archon_queue::RunReview {
         head: "abc".into(),
         tree: "b".repeat(40),
+        allows_same_tree_commit: false,
     };
     let refused = store.record_run_review(&run.id, &short).unwrap_err();
     assert!(matches!(refused, ArchonError::Invalid(_)), "{refused:?}");
     let nowhere = store.record_run_review(&PipelineRunId::new(), &review("a"));
     assert!(nowhere.is_err(), "a review of no run is refused");
     assert_eq!(store.run_review(&run.id).unwrap(), Some(review("c")));
+
+    let old = serde_json::json!({"head": review("c").head, "tree": review("c").tree});
+    store
+        .kv_set(&format!("run_review:{}", run.id), &old.to_string())
+        .unwrap();
+    let legacy = store.run_review(&run.id).unwrap().unwrap();
+    assert!(!legacy.allows_same_tree_commit);
+    assert_eq!(legacy.head, review("c").head);
 
     store
         .kv_set(&format!("run_review:{}", run.id), "{\"head\": 1}")

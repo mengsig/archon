@@ -720,6 +720,43 @@ async fn a_rerouted_delivery_opens_by_name_and_keeps_the_reviewed_commit_on_reco
     assert_eq!(recorded_commit(&h, &item).await, json!(checked));
 }
 
+#[tokio::test]
+async fn a_reroute_cannot_push_a_replacement_for_an_inferred_fix_review() {
+    let (h, gh, clone, head) = setup().await;
+    let item = running_onto(&h).await;
+    let run = h.run(&item.id).await;
+    let reviewed = commit_followup(&run.workspace);
+    let tree = git(&run.workspace, &["rev-parse", "HEAD^{tree}"]);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_run_review(
+            &run.id,
+            &archon_queue::RunReview {
+                head: reviewed.clone(),
+                tree,
+                allows_same_tree_commit: false,
+            },
+        )
+        .unwrap();
+
+    squash_merge(&clone);
+    gh.finish_queued(Some("someone"));
+    ship_committed(&h, &item).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("a reroute must still ship the reviewed commit");
+    };
+    assert!(
+        error.contains(&format!("differs from the reviewed head {reviewed}")),
+        "{error}"
+    );
+    let origin = origin_of(&h);
+    assert_eq!(pushed(&origin, &run.branch), None);
+    assert_eq!(pushed(&origin, "feature"), Some(head));
+    assert_eq!(gh.count("pr create"), 0);
+}
+
 /// `gh` set to work on another repository than the one #100 merged in, or
 /// on one of its name on another host, is found out before anything is
 /// pushed and before `gh` opens or changes anything there.

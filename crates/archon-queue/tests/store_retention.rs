@@ -97,6 +97,7 @@ fn old_settled_items_go_with_their_history_and_learning_and_budgets_stay() {
     let review = archon_queue::RunReview {
         head: "a".repeat(40),
         tree: "b".repeat(40),
+        allows_same_tree_commit: false,
     };
     store.record_run_review(&old_run.id, &review).unwrap();
     store

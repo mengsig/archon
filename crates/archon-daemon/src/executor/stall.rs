@@ -386,6 +386,7 @@ pub(super) async fn scan(
         forget_settled(&mut store, INTENT_KEY_PREFIX)?;
         forget_settled(&mut store, inspection::ESCALATED_KEY_PREFIX)?;
         forget_settled(&mut store, hung::KEY_PREFIX)?;
+        forget_settled(&mut store, super::prose_turn::KEY_PREFIX)?;
         super::restatement::forget_ended(&mut store)?;
     }
     let policy = Policy::of(&ctx.config.limits);
@@ -616,15 +617,15 @@ pub(super) fn mark_intent(
     reason: &str,
 ) -> Result<(), ArchonError> {
     assert!(
-        is_stall(reason) || is_escalation(reason),
-        "only the watchdog and the review round cap mark: {reason}"
+        is_marked_stop(reason),
+        "only the watchdog, the review round cap and a twice-parked lead mark: {reason}"
     );
     store.kv_set(&intent_key(stage), reason)
 }
 
-/// The escalation archond stops each of `stages` for, still owed when its
-/// earlier cancel went unanswered.
-pub(super) fn owed_escalations(
+/// The escalation or twice-parked stop archond marked each of `stages` for, still
+/// owed when its earlier cancel failed: no scan finds either again, unlike a stall.
+pub(super) fn owed_stops(
     store: &Store,
     stages: &[StageRun],
 ) -> Result<Vec<(StageRunId, String)>, ArchonError> {
@@ -633,7 +634,7 @@ pub(super) fn owed_escalations(
         let Some(reason) = store.kv_get(&intent_key(&stage.id))? else {
             continue;
         };
-        if is_escalation(&reason) {
+        if is_escalation(&reason) || super::prose_turn::is_stop(&reason) {
             owed.push((stage.id.clone(), reason));
         }
     }
@@ -652,6 +653,12 @@ fn is_escalation(reason: &str) -> bool {
     reason.starts_with(StageOutcome::ESCALATE_PREFIX)
 }
 
+/// Whether archond stops a stage for `reason`: a stall, an escalation, or a lead
+/// that parked twice with its task open.
+fn is_marked_stop(reason: &str) -> bool {
+    is_stall(reason) || is_escalation(reason) || super::prose_turn::is_stop(reason)
+}
+
 /// The outcome `stage` settles with. A cancel archond caused is the stall's
 /// infrastructure failure or the escalation it marked; an escalation also
 /// overrides a result the agent gave before its cancel landed, since the
@@ -665,13 +672,11 @@ pub(super) fn intended(
         return Ok(outcome);
     };
     assert!(!reason.is_empty(), "a marked stop names its reason");
+    assert!(is_marked_stop(&reason), "a mark is a known stop: {reason}");
     let infra = is_stall(&reason);
-    assert!(
-        infra || is_escalation(&reason),
-        "a mark is a stall or an escalation"
-    );
     let cancelled = matches!(outcome, StageOutcome::Cancelled { .. });
-    if infra && !cancelled {
+    // Only an escalation overrides a result the agent gave before its cancel landed.
+    if !is_escalation(&reason) && !cancelled {
         return Ok(outcome);
     }
     Ok(StageOutcome::Failed {
@@ -693,8 +698,8 @@ pub(super) fn prevailing(
         _ => reason.to_owned(),
     };
     assert!(
-        is_stall(&reason) || is_escalation(&reason),
-        "only the watchdog and the review round cap stop a stage: {reason}"
+        is_marked_stop(&reason),
+        "only a known stop stops a stage: {reason}"
     );
     Ok(reason)
 }
@@ -716,6 +721,22 @@ fn forget_settled(store: &mut Store, prefix: &str) -> Result<(), ArchonError> {
         }
     }
     Ok(())
+}
+
+/// Whether an open question or gate holds `stage`, so its lead waits on an answer.
+pub(super) async fn waits_on_answer(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+) -> Result<bool, ArchonError> {
+    assert_eq!(
+        stage.state,
+        StageState::Running,
+        "only a running stage waits"
+    );
+    Waiting::read(ctx)
+        .await?
+        .holds(&stage.run, ctx, stage)
+        .await
 }
 
 /// The runs and items an operator gate or question holds open.

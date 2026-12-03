@@ -590,8 +590,12 @@ finding on a pass must explicitly set `"blocking": false`. Report paths
 relative to the repository, in `path`, and put line numbers in `line`. A pass
 can confirm a fix by ID. If it omits the ID, Archon resolves the blocker only
 when the pass reviewed a retained commit that carries the ID's `Review-Fix`
-trailer and changes the finding's recorded path. A re-raised finding needs
-evidence of a fix after its latest listing.
+trailer and changes the finding's recorded path. A later edit to the fixed
+area before delivery requires explicit confirmation, even if another edit
+restores the fix. When approval used a trailer, delivery requires the exact
+reviewed commit. An explicit `"status": "open"` prevents inference.
+A re-raised finding needs evidence of a fix after its latest listing. A
+same-branch retry gets the finding IDs the delivery gate held open.
 
 A review loop is capped. A round is a commit a reviewer of the lead failed
 with a blocking finding, parallel reviewers of one head being one round. At

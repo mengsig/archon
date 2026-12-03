@@ -23,9 +23,8 @@ pub(super) fn ended_early(summary: &str, structured: Option<&serde_json::Value>)
     let Some(serde_json::Value::Object(result)) = structured else {
         return true;
     };
-    let unfinished = result.get("unfinished") == Some(&serde_json::Value::Bool(true));
     let recorded = result.contains_key("commit") || result.contains_key("no_change");
-    unfinished || !recorded
+    archon_pipeline::ship::says_unfinished(structured) || !recorded
 }
 
 /// Whether the agent of `stage` outlives its task for a warm resume. A kept
@@ -48,17 +47,32 @@ pub(super) fn is_resume(store: &Store, stage: &StageRunId) -> Result<bool, Archo
 }
 
 /// The error an early end with `summary` is recorded under.
-pub(super) fn failure(summary: &str) -> String {
+pub(super) fn failure(summary: &str, unfinished: bool) -> String {
     let said = archon_core::run::clip(summary.trim(), KEPT_SUMMARY_CHARS);
+    let mark = if unfinished { UNFINISHED } else { "" };
     let error = match said.is_empty() {
-        true => format!("{ENDED}."),
-        false => format!("{ENDED}. It said: {said}"),
+        true => format!("{ENDED}.{mark}"),
+        false => format!("{ENDED}.{mark} It said: {said}"),
     };
     assert!(
         error.starts_with(ENDED),
         "a retry finds an early end by its error"
     );
+    assert_eq!(said_unfinished(&error), unfinished, "the mark reads back");
     error
+}
+
+/// What an early end's error says right after its opening when its result said
+/// the work is unfinished, so a settle that cannot resume the lead still knows.
+const UNFINISHED: &str = " Its result says the work is unfinished.";
+
+/// Whether the early end that failed with `error` handed in a result saying
+/// its work is unfinished.
+pub(super) fn said_unfinished(error: &str) -> bool {
+    let rest = error
+        .strip_prefix(ENDED)
+        .and_then(|rest| rest.strip_prefix('.'));
+    rest.is_some_and(|rest| rest.starts_with(UNFINISHED))
 }
 
 /// The lead of `failed`, which ended early, told to go on; `None` without one.
@@ -124,14 +138,29 @@ mod tests {
 
     #[test]
     fn an_early_end_keeps_what_the_lead_said_under_its_marker() {
-        let error = failure("  I stopped after the review.  ");
+        let error = failure("  I stopped after the review.  ", false);
         assert!(error.starts_with(ENDED), "{error}");
         assert!(
             error.ends_with("It said: I stopped after the review."),
             "{error}"
         );
-        assert_eq!(failure(""), format!("{ENDED}."));
+        assert!(!said_unfinished(&error), "{error}");
+        assert_eq!(failure("", false), format!("{ENDED}."));
         let long = "x".repeat(KEPT_SUMMARY_CHARS * 2);
-        assert!(failure(&long).chars().count() < KEPT_SUMMARY_CHARS + ENDED.len() + 40);
+        let clipped = failure(&long, true).chars().count();
+        assert!(clipped < KEPT_SUMMARY_CHARS + ENDED.len() + UNFINISHED.len() + 40);
+    }
+
+    #[test]
+    fn an_unfinished_early_end_is_marked_where_its_summary_cannot_fake_it() {
+        let error = failure("half done", true);
+        assert!(said_unfinished(&error), "{error}");
+        assert!(said_unfinished(&failure("", true)));
+        let quoted = failure(UNFINISHED.trim(), false);
+        assert!(
+            !said_unfinished(&quoted),
+            "a quoted mark is no mark: {quoted}"
+        );
+        assert!(!said_unfinished("the lead failed"));
     }
 }

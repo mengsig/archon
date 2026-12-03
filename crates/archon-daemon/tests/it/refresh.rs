@@ -1676,7 +1676,14 @@ async fn a_shipped_run_records_the_review_archond_verified() {
     let head = git(&h.repo, &["rev-parse", &run.branch]);
     let tree = git(&h.repo, &["rev-parse", &format!("{head}^{{tree}}")]);
     let verified = h.ctx.store.lock().await.run_review(&run.id).unwrap();
-    assert_eq!(verified, Some(archon_queue::RunReview { head, tree }));
+    assert_eq!(
+        verified,
+        Some(archon_queue::RunReview {
+            head,
+            tree,
+            allows_same_tree_commit: true,
+        })
+    );
 }
 
 /// A run recorded before archond kept its verified review holds none, so a

@@ -9,8 +9,8 @@ pub use delta::DeltaHistory;
 use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::run::{
-    BlockerMentions, LineKind, Verdict as Said, markdown_lines, strip_label, summary_json,
-    wrapped_summary,
+    BlockerMentions, LineKind, Verdict as Said, is_review_finding_id, markdown_lines, strip_label,
+    summary_json, wrapped_summary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -76,6 +76,8 @@ pub struct Verdict {
     pub head: String,
     /// Where the diff it read starts; `None` for the whole change.
     pub base: Option<String>,
+    /// Whether the saved read proves its scope. False only for legacy failures.
+    pub scope_known: bool,
     /// How many findings it listed; `None` when its result gave no list.
     pub findings: Option<usize>,
     /// How many of those are blocking, not follow-ups marked `"blocking": false`.
@@ -84,6 +86,29 @@ pub struct Verdict {
     pub blocking_findings: Vec<String>,
     pub listed_findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
+    /// IDs explicitly held open. None when an older tally omitted this disposition.
+    pub open_findings: Option<Vec<String>>,
+}
+
+/// The delivery gate's decision for each blocking finding it could judge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockerDecisions {
+    pub open: Vec<OpenBlocker>,
+    pub resolved: BTreeMap<String, BlockerResolution>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenBlocker {
+    pub id: String,
+    pub agent: String,
+    pub head: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockerResolution {
+    pub agent: String,
+    pub inferred: bool,
 }
 
 /// A listed finding, optionally referring to an ID from an earlier review.
@@ -123,6 +148,11 @@ impl ReviewFinding {
     /// an object with that `id` and no `status` but `"resolved"`, and none of the `listed`.
     pub fn resolved(value: Option<&Value>, listed: &[Self]) -> Vec<String> {
         resolved::confirmed(value, listed)
+    }
+
+    /// Finding IDs explicitly held open in a `resolved_findings` list.
+    pub fn held_open(value: Option<&Value>) -> Vec<String> {
+        resolved::dispositions(value, &[]).1
     }
 
     fn from_value(value: &Value) -> Self {
@@ -628,16 +658,18 @@ impl Verdict {
         if pass && !blocking_findings.is_empty() {
             return Err("its verdict passes but lists a blocking finding".to_owned());
         }
-        let resolved_findings = ReviewFinding::resolved(resolved, &listed_findings);
+        let (resolved_findings, open_findings) = resolved::dispositions(resolved, &listed_findings);
         let read = Self {
             pass,
             head,
             base,
+            scope_known: true,
             findings: listed.map(Vec::len),
             blocking: listed.map(|_| blocking_findings.len()),
             blocking_findings,
             listed_findings,
             resolved_findings,
+            open_findings: Some(open_findings),
         };
         assert!(
             read.blocking <= read.findings,
@@ -1163,17 +1195,7 @@ fn demote_new_test_gaps(data: &mut Value) {
 }
 
 fn finding_id(value: &Value) -> Option<&str> {
-    let id = value.as_str()?;
-    let (agent, ordinal) = id.split_once(':')?;
-    let suffix = agent.strip_prefix("agt_")?;
-    let valid_agent = !suffix.is_empty()
-        && suffix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    let valid_ordinal = !ordinal.starts_with('0')
-        && ordinal.parse::<std::num::NonZeroUsize>().is_ok()
-        && ordinal.bytes().all(|b| b.is_ascii_digit());
-    (valid_agent && valid_ordinal).then_some(id)
+    value.as_str().filter(|id| is_review_finding_id(id))
 }
 
 fn validate_findings(list: Option<&Vec<Value>>) -> Result<(), String> {
@@ -3369,11 +3391,13 @@ mod tests {
             pass: false,
             head: HEAD.into(),
             base: None,
+            scope_known: true,
             findings: Some(3),
             blocking: Some(3),
             blocking_findings: vec!["a".into(), "b".into(), "c".into()],
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            open_findings: Some(Vec::new()),
         };
         record_reads(&mut result, &[("agt_r".into(), read)]);
         record_corrections(&mut result, &["agt_x -> agt_r".to_owned()]);

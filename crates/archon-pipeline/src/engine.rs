@@ -1040,8 +1040,10 @@ impl RunDriver {
                 Some(RecordRepair::Open) => {
                     at.repaired.insert(at.stage);
                     let handoff = members[0].stopped_review_handoff();
-                    let feedback =
-                        sections::record_repair(stage, at.attempt, owed, &report, handoff);
+                    let unfinished = ship::says_unfinished(members[0].structured.as_ref());
+                    let feedback = sections::record_repair(
+                        stage, at.attempt, owed, &report, handoff, unfinished,
+                    );
                     at.enter(at.stage, &mut counts.entries, feedback);
                     return None;
                 }

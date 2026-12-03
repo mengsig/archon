@@ -23,6 +23,7 @@ use archon_core::error::ArchonError;
 use archon_pipeline::Refusal;
 use archon_pipeline::review::{BlockerDecisions, BlockerResolution, OpenBlocker, Verdict};
 
+use super::Read;
 use crate::worktree;
 use crate::worktree::stack::is_commit_id;
 
@@ -1296,8 +1297,8 @@ fn blocker_states(
 pub(super) fn note_blockers(
     history: &mut History,
     base: Base,
-    attempt: &[(String, Verdict)],
-    (carried, objections): (&[(String, Verdict)], &[(String, Verdict)]),
+    attempt: &[Read],
+    (carried, objections): (&[Read], &[Read]),
 ) -> Result<Result<Vec<OpenBlocker>, String>, ArchonError> {
     let verdicts = Verdicts {
         named: &[],

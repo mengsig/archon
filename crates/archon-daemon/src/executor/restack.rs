@@ -242,7 +242,7 @@ async fn settle_row(
 
 /// Save `parent`, read for its child's `branch`, unless a fresh fork replaced
 /// that branch's rows since: the newer fork's row stands. Whether it was saved.
-async fn save_current(
+pub(super) async fn save_current(
     ctx: &DaemonContext,
     branch: &str,
     parent: &StackParent,

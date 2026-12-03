@@ -32,6 +32,9 @@ use crate::resolve;
 /// `kv`: `ship:<run>` → the JSON [`ShipOutcome`].
 const SHIP_KEY_PREFIX: &str = "ship:";
 /// `kv`: `ship_retry:<run>` → the JSON [`PersistedRetry`] of a failing delivery.
+/// `kv`: `run_delivered:<run>` → `local` when archond's own delivery of the
+/// finished run left its branch, else `none`; kept past the pruned outcome.
+const DELIVERED_KEY_PREFIX: &str = "run_delivered:";
 const RETRY_KEY_PREFIX: &str = "ship_retry:";
 /// Deliveries tried before a failure another try might pass fails the run.
 const MAX_ATTEMPTS: u32 = 5;
@@ -938,6 +941,39 @@ pub(in crate::executor) fn recorded_outcome(
     let outcome =
         serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
     Ok(Some(outcome))
+}
+
+/// Keep, as `run` finishes after archond delivered it, whether that delivery
+/// left the run's branch: its outcome is pruned soon after, and a dependent
+/// starting later must not read the agents' results instead.
+pub(in crate::executor) fn retain_delivery(
+    store: &mut Store,
+    run: &PipelineRunId,
+) -> Result<(), ArchonError> {
+    let outcome = recorded_outcome(store, run)?;
+    assert!(
+        !matches!(outcome, Some(ShipOutcome::Failed { .. })),
+        "a run whose delivery failed did not succeed"
+    );
+    let local = matches!(outcome, Some(ShipOutcome::Shipped { pr_url: None, .. }));
+    let kept = if local { "local" } else { "none" };
+    store.kv_set(&format!("{DELIVERED_KEY_PREFIX}{run}"), kept)
+}
+
+/// Whether archond's own delivery of finished `run` left its branch, as
+/// [`retain_delivery`] kept it; `None` for a run that finished before it did,
+/// or one a ship stage of its pipeline delivered.
+pub(in crate::executor) fn retained_delivery(
+    store: &Store,
+    run: &PipelineRunId,
+) -> Result<Option<bool>, ArchonError> {
+    let key = format!("{DELIVERED_KEY_PREFIX}{run}");
+    match store.kv_get(&key)?.as_deref() {
+        None => Ok(None),
+        Some("local") => Ok(Some(true)),
+        Some("none") => Ok(Some(false)),
+        Some(other) => Err(ArchonError::Corrupt(format!("kv {key}: {other:?}"))),
+    }
 }
 
 /// The commit `run` shipped, while its delivery outcome is still kept.

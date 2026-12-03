@@ -80,7 +80,10 @@ pub(super) async fn finish_run(
         let mut store = ctx.store.lock().await;
         run.cost_usd = store.spend_for_run(&run.id, archon_core::cost::API_EQUIVALENT)?;
         run.shipped = match &proof {
-            ShippingProof::Daemon => true,
+            ShippingProof::Daemon => {
+                super::ship::retain_delivery(&mut store, &run.id)?;
+                true
+            }
             ShippingProof::Stage(id) => store
                 .stage_runs(&run.id)?
                 .iter()

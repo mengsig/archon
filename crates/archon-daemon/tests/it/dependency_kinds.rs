@@ -5,8 +5,9 @@
 
 use crate::common;
 
+use archon_core::catalog::StageKind;
 use archon_core::dependency::DependencyLink;
-use archon_core::id::QueueItemId;
+use archon_core::id::{QueueItemId, StageRunId};
 use archon_core::model::ModelPlan;
 use archon_core::notify::NotificationKind;
 use archon_core::protocol::{Clearable, EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
@@ -1204,14 +1205,33 @@ async fn a_no_change_claim_with_its_own_local_commit_is_waited_for() {
             item: parent.id.clone(),
         };
         assert_eq!(links(&h, &child.id).await, vec![waits], "{ship:?}");
-        let store = h.ctx.store.lock().await;
-        assert!(store.stack_parents(&child.id).unwrap().is_empty());
+        assert!(
+            h.ctx
+                .store
+                .lock()
+                .await
+                .stack_parents(&child.id)
+                .unwrap()
+                .is_empty()
+        );
+
+        // A run from before archond kept how it delivered is read from its results.
+        let run = newest_run(&h, &parent).await;
+        let kept = format!("run_delivered:{}", run.id);
+        assert!(h.ctx.store.lock().await.kv_get(&kept).unwrap().is_some());
+        h.ctx.store.lock().await.kv_delete(&kept).unwrap();
+        let later = enqueue_after(&h, "Later", &[&parent]).await;
+        let waits = DependencyLink::Waits {
+            item: parent.id.clone(),
+        };
+        assert_eq!(links(&h, &later.id).await, vec![waits], "{ship:?}");
     }
 }
 
 /// A local delivery whose ship record carried a `local_commit` of its agent's
 /// own is stacked on by the commit archond wrote over it, which still proves
-/// the delivery once its outcome and mode are pruned.
+/// the delivery of a run from before archond kept how it delivered, once its
+/// outcome and mode are pruned.
 #[tokio::test]
 async fn a_local_delivery_is_proved_by_the_commit_archond_recorded() {
     let (h, _gh) = delivering().await;
@@ -1239,7 +1259,7 @@ async fn a_local_delivery_is_proved_by_the_commit_archond_recorded() {
             Some(head.clone()),
             "archond's commit, not the agent's"
         );
-        for key in ["ship", "run_ship", "run_vars"] {
+        for key in ["ship", "run_ship", "run_vars", "run_delivered"] {
             store.kv_delete(&format!("{key}:{}", run.id)).unwrap();
         }
     }
@@ -1254,4 +1274,103 @@ async fn a_local_delivery_is_proved_by_the_commit_archond_recorded() {
         panic!("the child stacks on its parent's branch: {shown:?}");
     };
     assert_eq!((item, branch), (&parent.id, &run.branch));
+}
+
+/// A later stage's "no change" result beside the record a local delivery
+/// shipped never hides that delivery: archond kept how it delivered. A run
+/// from before it kept that, with the same results, is refused, not guessed.
+#[tokio::test]
+async fn a_later_no_change_result_never_hides_a_local_delivery() {
+    let (h, _gh) = delivering().await;
+    ship_by(&h, ShipMode::Local).await;
+    let parent = enqueue_after(&h, "Parent", &[]).await;
+    h.dispatch().await;
+    settle(&h, &parent, change).await;
+    succeeded(&h, &parent).await;
+    let run = newest_run(&h, &parent).await;
+    let head = git(&h.repo, &["rev-parse", &run.branch]);
+    {
+        let mut store = h.ctx.store.lock().await;
+        let stages = store.stage_runs(&run.id).unwrap();
+        let mut verify = stages.last().expect("the record stage").clone();
+        verify.id = StageRunId::new();
+        verify.stage_id = "verify".into();
+        verify.kind = Some(StageKind::Test);
+        verify.started_at = archon_core::now();
+        let claim = json!({"verdict": "pass", "no_change": {"reason": "nothing of mine"}});
+        verify.structured = Some(claim);
+        store.upsert_stage_run(&verify).unwrap();
+        for key in ["ship", "run_ship", "run_vars"] {
+            store.kv_delete(&format!("{key}:{}", run.id)).unwrap();
+        }
+    }
+
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    h.dispatch().await;
+    running(&h, &child).await;
+    let child_run = h.run(&child.id).await;
+    assert_eq!(git(&child_run.workspace, &["rev-parse", "HEAD"]), head);
+
+    let kept = format!("run_delivered:{}", run.id);
+    h.ctx.store.lock().await.kv_delete(&kept).unwrap();
+    let other = enqueue_after(&h, "Another child", &[&parent]).await;
+    h.dispatch().await;
+    let QueueState::Failed { error, .. } = h.state(&other.id).await else {
+        panic!("started on a guess: {:?}", h.state(&other.id).await);
+    };
+    let retry = format!("archon queue retry {} --fresh", parent.id);
+    assert!(error.contains(&retry), "{error}");
+}
+
+const FLIP: &str = "flip";
+
+fn flip_toml(workspace: &str) -> String {
+    format!(
+        r#"[pipeline]
+name = "flip"
+description = "a pipeline whose workspace changes"
+version = 1
+workspace = "{workspace}"
+
+[[stage]]
+id = "implement"
+kind = "work"
+prompt = "implement.md"
+timeout_minutes = 30
+"#
+    )
+}
+
+/// A queued ordinary retry whose pipeline now checks no branch out only
+/// waits for its parent, though its last run stacked on it: no branch of it
+/// is built on.
+#[tokio::test]
+async fn a_queued_retry_into_a_branchless_pipeline_only_waits() {
+    let (h, _gh) = delivering().await;
+    let parent = enqueue_after(&h, "Parent", &[]).await;
+    h.dispatch().await;
+    settle(&h, &parent, change).await;
+    succeeded(&h, &parent).await;
+    h.add_pipeline(FLIP, &flip_toml("worktree"));
+    let mut plan = ModelPlan::default();
+    let model = common::choice(common::MODEL, archon_core::model::Effort::Medium);
+    plan.0.insert("implement".into(), vec![model]);
+    let mut asked = common::enqueue_request(REPO_NAME, FLIP, "Child", plan);
+    asked.depends_on = vec![parent.id.clone()];
+    let Reply::Item(child) = h.cli(Request::Enqueue(asked)).await.expect("enqueue") else {
+        panic!("enqueue replied no item");
+    };
+    h.dispatch().await;
+    running(&h, &child).await;
+    let shown = links(&h, &child.id).await;
+    assert!(
+        matches!(shown.as_slice(), [DependencyLink::Stacks { .. }]),
+        "{shown:?}"
+    );
+    cancel(&h, &child).await;
+
+    h.add_pipeline(FLIP, &flip_toml("scratch"));
+    h.cli(retry(&child, false)).await.expect("retried");
+    let waits = DependencyLink::Waits { item: parent.id };
+    assert_eq!(links(&h, &child.id).await, vec![waits]);
 }

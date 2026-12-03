@@ -80,7 +80,7 @@ pub(super) async fn reconcile(
             "only a merged parent lands"
         );
         parent.landed = Some(head);
-        ctx.store.lock().await.save_stack_parent(&parent)?;
+        restack::save_current(ctx, &run.branch, &parent).await?;
     }
     Ok(())
 }
@@ -140,7 +140,7 @@ pub(super) async fn for_refresh(
             }
         }
         parent.landed = Some(head);
-        ctx.store.lock().await.save_stack_parent(&parent)?;
+        restack::save_current(ctx, &run.branch, &parent).await?;
     }
     Ok(merged)
 }

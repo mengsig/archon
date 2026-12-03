@@ -440,18 +440,27 @@ fn settle_merged_parents(store: &mut Store, shipped: &Shipped) -> Result<(), Arc
     Ok(())
 }
 
+/// Whether `parent`'s commits the child carries are merged. A row pinned to
+/// the run it forked from counts only that run's merge, or its incorporated
+/// commit in the base: another run on the same branch proves nothing of it.
 fn parent_is_merged(
     store: &Store,
     shipped: &Shipped,
     parent: &StackParent,
 ) -> Result<bool, ArchonError> {
+    assert_eq!(parent.item, shipped.item.id, "one of the item's own rows");
+    assert!(is_commit_id(&parent.parent_sha), "a commit id");
     let mut in_ledger = false;
     for merge in store.merges_for_item(&parent.parent_item)? {
+        if !matches!(merge.state, MergeState::Merged { .. }) {
+            continue;
+        }
         // A retried parent delivers a new branch; only this branch's merge counts.
-        if matches!(merge.state, MergeState::Merged { .. })
-            && store.run(&merge.run)?.branch == parent.parent_branch
-        {
-            in_ledger = true;
+        in_ledger = match &parent.parent_run {
+            Some(pinned) => &merge.run == pinned,
+            None => store.run(&merge.run)?.branch == parent.parent_branch,
+        };
+        if in_ledger {
             break;
         }
     }
@@ -470,8 +479,13 @@ fn parent_is_merged(
     let Some(base_tip) = worktree::commit_id(repo, &format!("refs/heads/{base}"))? else {
         return Ok(false);
     };
-    let branch_ref = format!("refs/heads/{}", parent.parent_branch);
-    let tip = worktree::commit_id(repo, &branch_ref)?.unwrap_or_else(|| parent.parent_sha.clone());
+    let tip = match parent.parent_run {
+        Some(_) => parent.parent_sha.clone(),
+        None => {
+            let branch_ref = format!("refs/heads/{}", parent.parent_branch);
+            worktree::commit_id(repo, &branch_ref)?.unwrap_or_else(|| parent.parent_sha.clone())
+        }
+    };
     assert!(is_commit_id(&tip), "a commit id");
     worktree::is_ancestor(repo, &tip, &base_tip)
 }

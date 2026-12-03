@@ -3743,15 +3743,17 @@ the item's branch, from what the dependency's newest run recorded delivering
 (`executor/dependency_kind.rs`), never from a failed lookup nor from how the
 repository ships now: a pull request recorded for the run
 (`run_pull_requests`) of an item with no `onto`, else its branch when it
-delivered locally: archond's own delivery outcome says so while it is kept;
-else the run's last record pass, read as the engine read it, decides: a
-`no_change` claim archond verified delivered nothing, and a ship record holding
-the `local_commit` archond's local delivery wrote into it delivered the
-branch; else the run's recorded ship mode, `run_ship:<run>`, kept past its
-pruned variables, was `local`. A `local_commit` an agent put in its own result
-never counts. When a run's older variables
-were pruned and no delivery record settles the question, dispatch asks for
-a fresh retry of the producer before starting the dependent. A dependency
+delivered locally: `run_delivered:<run>`, which archond writes from its own
+delivery outcome when the run finishes and keeps past that outcome's pruning,
+says so, else the outcome itself while it is kept. A run finished before that
+marker existed is read from its record passes: `no_change` claims with no ship
+record delivered nothing, a ship record holding the `local_commit` archond's
+local delivery wrote into it delivered the branch, and both together are
+ambiguous, so nothing is decided from them; else the run's recorded ship mode,
+`run_ship:<run>`, kept past its pruned variables, was `local`. A
+`local_commit` an agent put in its own result never counts. When a run's older
+variables were pruned and no delivery record settles the question, dispatch
+asks for a fresh retry of the producer before starting the dependent. A dependency
 that delivered nothing of its own (no ship, a `no_change` record, or commits
 pushed `onto` another pull request) is an ordering dependency only: the
 dependent forks from the base, and GitHub is not asked about the
@@ -6387,6 +6389,8 @@ state,isDraft,headRefOid,baseRefName,mergeable,statusCheckRollup` shows:
   named: a later one is refused, and asked again.
 - Its base is the item's base, and no stack parent is unmerged. A child
   restacked after its parent merged has a new head, so it needs a retry.
+  A parent row pinned to a run counts as merged only by a merge of that
+  run, or by the base holding the head the row recorded.
 - Every check is green, unless the operator acknowledged them with
   `--ignore-checks` or `yes ignore-checks`.
 

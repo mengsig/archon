@@ -1268,7 +1268,15 @@ async fn merge_stack(
     let result = match merged {
         Ok(Some(conflict)) => {
             assert!(parents[conflict].conflict.is_some(), "marked by the merge");
-            ctx.store.lock().await.save_stack_parent(&parents[conflict])
+            let row = &parents[conflict];
+            match ctx.store.lock().await.update_stack_parent(at.1, row) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(ArchonError::InvalidTransition(format!(
+                    "{}'s stack on `{}` changed while its run started; ask again",
+                    row.item, at.1
+                ))),
+                Err(error) => Err(error),
+            }
         }
         Ok(None) => Ok(()),
         Err(error) => Err(error),

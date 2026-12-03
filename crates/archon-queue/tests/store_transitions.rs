@@ -768,3 +768,58 @@ fn a_stale_stack_settle_after_a_fresh_fork_leaves_the_new_row() {
     );
     assert_eq!(store.stack_parents(&child.id).unwrap(), vec![settled]);
 }
+
+/// A landing write for a merged row of a branch forked before forks were
+/// recorded goes through until a fresh fork replaces the rows; after it, the
+/// stale write of the old branch leaves the fresh fork's open row as it is.
+#[test]
+fn a_stale_landing_write_after_a_fresh_fork_leaves_the_new_row() {
+    let (mut store, repo, _) = seeded(0);
+    let parent = store
+        .insert_item(&item(Some(&repo), "Parent"), None)
+        .unwrap();
+    let mut child = item(Some(&repo), "Child");
+    child.dependencies = vec![parent.id.clone()];
+    let child = store.insert_item(&child, None).unwrap();
+    let merged = StackParent {
+        item: child.id.clone(),
+        parent_item: parent.id.clone(),
+        parent_branch: "archon/parent".into(),
+        parent_sha: "a".repeat(40),
+        position: 0,
+        repository_base: None,
+        merged: true,
+        closed: false,
+        conflict: None,
+        needs_attention: None,
+        landed: None,
+        parent_run: None,
+        pull_request: None,
+    };
+    store.save_stack_parent(&merged).unwrap();
+    let mut landed = merged.clone();
+    landed.landed = Some("b".repeat(40));
+    assert!(store.update_stack_parent("archon/child", &landed).unwrap());
+    assert_eq!(
+        store.stack_parents(&child.id).unwrap(),
+        vec![landed.clone()]
+    );
+
+    let fresh = StackParent {
+        parent_sha: "c".repeat(40),
+        merged: false,
+        landed: None,
+        parent_run: Some(PipelineRunId::new()),
+        ..merged.clone()
+    };
+    let fork = StackFork {
+        branch: "archon/child-fresh".into(),
+        review: None,
+    };
+    store
+        .record_stack_fork(&child.id, &fork, std::slice::from_ref(&fresh))
+        .unwrap();
+    landed.landed = Some("d".repeat(40));
+    assert!(!store.update_stack_parent("archon/child", &landed).unwrap());
+    assert_eq!(store.stack_parents(&child.id).unwrap(), vec![fresh]);
+}

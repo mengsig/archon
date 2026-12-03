@@ -53,7 +53,7 @@ pub(in crate::executor) async fn settle_preamble(
         return Ok(None);
     }
     if never_sent {
-        downgrade(ctx, stage, spawn).await?;
+        downgrade(ctx, stage, spawn, effective).await?;
         return Ok(None);
     }
     if let Some(landed) = ctx.backend.find_spawn(&spawn.request).await? {
@@ -64,18 +64,25 @@ pub(in crate::executor) async fn settle_preamble(
 }
 
 /// Drop the preamble from a create Aether never saw, so it goes out under its
-/// key on an Aether without the feature; each child then gets a note instead.
+/// key, with host context `effective`, on an Aether without the feature; each
+/// child then gets a note instead. Both are saved before the unsent mark goes.
 async fn downgrade(
     ctx: &DaemonContext,
     stage: &StageRun,
     spawn: &mut StoredSpawn,
+    effective: HostContext,
 ) -> Result<(), ArchonError> {
     assert_eq!(
         stage.state,
         StageState::Spawning,
         "only a create downgrades"
     );
+    assert!(
+        spawn.request.child_preamble.is_some(),
+        "only a preamble drops"
+    );
     spawn.request.child_preamble = None;
+    spawn.request.host_context = effective;
     let mut store = ctx.store.lock().await;
     spawn::save_spawn(&mut store, &stage.id, spawn)?;
     // No lead carries the frozen request, so none is marked with it.

@@ -7,6 +7,7 @@
 
 use archon_aether::client::AetherClient;
 use archon_core::config::HostContext;
+use archon_core::id::StageRunId;
 use archon_core::ports::SpawnRequest;
 use archon_core::run::StageState;
 
@@ -400,6 +401,45 @@ async fn a_held_lean_create_stays_held_when_only_child_preamble_returns() {
     assert_eq!(h.backend.requests(), vec![sent], "no other create");
 }
 
+/// Copy each stage's stored create as its unsent mark is deleted, in that same
+/// write: what archond stopping right after the deletion leaves durable.
+fn snapshot_at_unsent_delete(h: &Harness) {
+    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER unsent_snapshot BEFORE DELETE ON kv
+         WHEN old.key LIKE 'child_brief/%/unsent/%'
+         BEGIN
+             INSERT OR REPLACE INTO kv (key, value)
+             SELECT 'test_snapshot/' || key, value FROM kv
+             WHERE key = 'spawn_request:' || substr(old.key, instr(old.key, '/unsent/') + 8);
+         END;",
+    )
+    .unwrap();
+}
+
+/// The create stage `stage` had stored as its unsent mark was deleted.
+fn snapshot_at_unsent(h: &Harness, stage: &StageRunId) -> Value {
+    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+    let key = format!("test_snapshot/spawn_request:{stage}");
+    let raw: String = (db.query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| {
+        row.get(0)
+    }))
+    .expect("snapshotted as its unsent mark was deleted");
+    serde_json::from_str(&raw).expect("a stored create")
+}
+
+/// Whether the stored create is lean and its unsent mark still set, read
+/// from a host-context hook as the create is about to go out.
+fn frozen_lean_and_unsent(ctx: &archon_daemon::context::DaemonContext) -> (bool, bool) {
+    let store = ctx.store.try_lock().expect("no store lock is held");
+    let stored = store.kv_prefix("spawn_request:").expect("spawns");
+    assert_eq!(stored.len(), 1, "one stage's create");
+    let spawn: Value = serde_json::from_str(&stored[0].1).expect("a stored create");
+    let unsent = store.kv_prefix("child_brief/").expect("marks");
+    let unsent = (unsent.iter()).any(|(key, _)| key.contains("/unsent/"));
+    (spawn["request"]["host_context"] == "lean", unsent)
+}
+
 /// A lean create Aether never saw goes out full once Aether loses lean after
 /// it was frozen. The full request is saved before the unsent mark is cleared,
 /// so archond stopping as it goes out leaves a retry repeating it under its key.
@@ -409,43 +449,75 @@ async fn a_never_sent_lean_create_is_saved_full_before_it_goes_out() {
     h.backend.set_host_context_supported(true);
     h.add_pipeline(DELEGATING, DELEGATING_TOML);
     let _aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    snapshot_at_unsent_delete(&h);
     // Aether loses lean after the create was frozen lean, before it goes out.
-    let frozen_lean = Arc::new(std::sync::Mutex::new(None));
-    let (ctx, backend, seen) = (h.ctx.clone(), h.backend.clone(), frozen_lean.clone());
+    let hooked = Arc::new(std::sync::Mutex::new(None));
+    let (ctx, backend, seen) = (h.ctx.clone(), h.backend.clone(), hooked.clone());
     h.backend.on_host_context(3, move || {
         backend.set_host_context_supported(false);
-        let store = ctx.store.try_lock().expect("no store lock is held");
-        let stored = store.kv_prefix("spawn_request:").expect("spawns");
-        let lean = stored.iter().any(|(_, raw)| {
-            let spawn: Value = serde_json::from_str(raw).expect("a stored create");
-            spawn["request"]["host_context"] == "lean"
-        });
-        let unsent = store.kv_prefix("child_brief/").expect("marks");
-        let unsent = (unsent.iter()).any(|(key, _)| key.contains("/unsent/"));
-        *seen.lock().unwrap() = Some((lean, unsent));
+        *seen.lock().unwrap() = Some(frozen_lean_and_unsent(&ctx));
     });
     h.backend
         .fail_next(ArchonError::Unavailable("aether: connection reset".into()));
     let item = item_in(&h, DELEGATING, "Fix the parser.").await;
     let stage = h.stages(&item.id).await.remove(0);
-    let hooked = *frozen_lean.lock().unwrap();
-    assert_eq!(hooked, Some((true, true)), "frozen lean, still unsent");
+    assert_eq!(*hooked.lock().unwrap(), Some((true, true)), "frozen lean");
     let [sent] = h.backend.requests().try_into().expect("one create");
     assert_eq!(sent.host_context, HostContext::Full, "Aether lacks lean");
     assert!(sent.child_preamble.is_some(), "sent with its preamble");
     assert_eq!(stage.state, StageState::Spawning, "its create failed");
     let unsent = format!("child_brief/{}/unsent/{}", stage.run, stage.id);
     assert!(h.kv(&unsent).await.is_none(), "cleared as it went out");
-    let raw = h.kv(&format!("spawn_request:{}", stage.id)).await.unwrap();
-    let stored: Value = serde_json::from_str(&raw).expect("the stored create");
-    assert_eq!(stored["request"]["host_context"], "full", "{stored}");
-    assert_eq!(
-        stored["request"]["idempotency_key"],
-        json!(sent.idempotency_key)
-    );
+    let durable = snapshot_at_unsent(&h, &stage.id);
+    assert_eq!(durable["request"]["host_context"], "full", "{durable}");
+    assert!(!durable["request"]["child_preamble"].is_null(), "{durable}");
+    let key = &durable["request"]["idempotency_key"];
+    assert_eq!(key, &json!(sent.idempotency_key));
     h.dispatch().await;
     let [first, retry] = h.backend.requests().try_into().expect("one retry");
     assert_eq!(retry, first, "the saved create, repeated under its key");
     let stage = h.running().await.remove(0);
+    assert_eq!(stage.host_context, HostContext::Full);
+}
+
+/// Aether loses both lean and `child_preamble` after a create was frozen with
+/// them: the create without its preamble is saved full before its unsent mark
+/// is deleted, so a restart can never replay it lean.
+#[tokio::test]
+async fn a_never_sent_create_losing_both_features_is_saved_full_without_its_preamble() {
+    let h = Harness::with_config(lean_harness_config()).await;
+    h.backend.set_host_context_supported(true);
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    aether.set_features(Vec::new());
+    let featureless = AetherClient::connect(&aether.endpoint())
+        .await
+        .expect("connects");
+    aether.set_features(vec![CHILD_PREAMBLE_FEATURE.to_owned()]);
+    snapshot_at_unsent_delete(&h);
+    let hooked = Arc::new(std::sync::Mutex::new(None));
+    let (ctx, backend, seen) = (h.ctx.clone(), h.backend.clone(), hooked.clone());
+    h.backend.on_host_context(3, move || {
+        *seen.lock().unwrap() = Some(frozen_lean_and_unsent(&ctx));
+        backend.set_host_context_supported(false);
+        backend.set_child_preamble_supported(false);
+        ctx.aether
+            .replace(Some(Arc::new(featureless)))
+            .expect("reconnected");
+        let connection = ctx.aether.generation().expect("a generation");
+        let store = ctx.store.try_lock().expect("no store lock is held");
+        store.record_model_catalog(store.model_catalog(), archon_core::now(), Some(connection));
+    });
+    let item = item_in(&h, DELEGATING, "Fix the parser.").await;
+    assert_eq!(*hooked.lock().unwrap(), Some((true, true)), "frozen lean");
+    let stage = h.running().await.remove(0);
+    let [sent] = h.backend.requests().try_into().expect("one create");
+    assert_eq!(sent.child_preamble, None, "sent without the lost preamble");
+    assert_eq!(sent.host_context, HostContext::Full, "Aether lacks lean");
+    let durable = snapshot_at_unsent(&h, &stage.id);
+    assert_eq!(durable["request"]["host_context"], "full", "{durable}");
+    assert!(durable["request"]["child_preamble"].is_null(), "{durable}");
+    let [warning] = stage_warnings(&h, &item).await.try_into().expect("warned");
+    assert!(warning.contains("created without"), "{warning}");
     assert_eq!(stage.host_context, HostContext::Full);
 }

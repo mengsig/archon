@@ -211,6 +211,41 @@
 
 ### Fixed
 
+- A stage result that says `"unfinished": true` never passes a gate or ships.
+  Before, a whole ship record that said it was unfinished still shipped, and an
+  unfinished reviewer pass still counted toward a majority. Such a result now
+  takes the record repair turn, which tells the next agent to finish what is
+  left, and a second one fails the run.
+- A lead that ended early and cannot be resumed, because it is gone or because
+  the catalog now refuses its model, has its whole tree stopped before the
+  record repair starts, the lead too when it delegated nothing. The repair
+  waits until Aether shows that lead ended, not only until its cancel is
+  accepted. Before,
+  reviewers it delegated kept running beside the fresh lead, and a resume onto
+  a refused model was not handled. If its result said `"unfinished": true`, the
+  repair is told to finish the work.
+- A reviewer's blocking fail read before a lead's early end still stands after
+  the warm resume. Before, the resumed lead could ship on its other reviewers'
+  passes by leaving that reviewer out of its record.
+- A cold repair lead can submit reviews from earlier leads. Archon checks the
+  full history for blockers and requires a distinct list of up to 12 reviewers
+  that includes a passing reader of the final head. When the list is missing
+  or invalid, the refusal offers names the lead can submit. If one choice
+  needs too many names, Archon checks alternative readers before asking for
+  more review. The record, its correction, and any requested review refer
+  to the same commit even if the worktree moves during verification.
+  Archon orders earlier stage runs by attempt, start time, and creation order
+  so it can carry reviewers from attempts with matching timestamps.
+- A long-lived lead that ends a turn with its task open and nothing it
+  delegated still running is reminded once, then stopped with a reason. Before,
+  it stayed parked until the stall watchdog or its deadline caught it. Archon
+  acts only while Aether still shows the lead waiting on its inbox alone,
+  reminds a lead that parked before its spawn was recorded, and retries a stop
+  whose cancel failed. The park event and that later check never both remind a
+  lead, so the reminder is sent once and the next park is always seen. A lead
+  that a message made ready while Archon checked is not stopped. A check still
+  owed when archond restarts, whose settlement Aether did not answer, or made
+  while another settlement of the stage was in flight, is made again.
 - A `review` item whose required pull request comment the engine's approval
   refused no longer fails and loses its passing verdict. Its lead hands
   Archon the verdict and the prepared comment, which names the reviewed head,

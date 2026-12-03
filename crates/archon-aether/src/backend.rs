@@ -1010,6 +1010,15 @@ impl AgentBackend for AetherBackend {
         }
     }
 
+    /// One `get_agent`: a `ready` agent or a wait on anything but the inbox is no park.
+    async fn waits_on_inbox(&self, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
+        match self.link.client()?.get_agent(agent).await {
+            Ok(found) => Ok(Some(resumed::is_idle(&found))),
+            Err(ArchonError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn open_tool_call(
         &self,
         agent: &AetherAgentId,

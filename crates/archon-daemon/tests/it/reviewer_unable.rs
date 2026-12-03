@@ -196,6 +196,132 @@ async fn dispatch_replays_missed_exhaustion_after_restart() {
 }
 
 #[tokio::test]
+async fn dispatch_reads_a_single_failed_replacement_of_a_legacy_predecessor() {
+    let mut h = Harness::new().await;
+    let (stage, parent) = lead(&h).await;
+    let model = named_model(&h);
+    let key = format!("review_unable:{}", stage.id);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, r#"["agt_original"]"#)
+        .unwrap();
+    unavailable_child(&h, &parent);
+    reopen(&mut h, &stage).await;
+    assert_reviewer_dispatch_refused(&h, &parent, &model).await;
+}
+
+#[tokio::test]
+async fn a_recorded_boundary_survives_pruning_its_settlement_event() {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let first = unavailable_child(&h, parent);
+    executor::reviewer_settled(&h.ctx, parent, &first)
+        .await
+        .unwrap();
+    assert!(note_on(&h, parent, &first).contains("delegate one new reviewer"));
+    h.backend.forget_settlement_order(&first);
+    unavailable_child(&h, parent);
+    reopen(&mut h, &stage).await;
+    finish_with_third_pass(&h, &item, &stage).await;
+}
+
+#[tokio::test]
+async fn a_recorded_replacement_stays_closed_after_the_reader_is_pruned() {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let first = unavailable_child(&h, parent);
+    executor::reviewer_settled(&h.ctx, parent, &first)
+        .await
+        .unwrap();
+    let replacement = h.backend.delegate(parent, REVIEW_MODEL);
+    let built = crate::common::delivery::reviewed_by(
+        &h,
+        &stage,
+        "Reviewed",
+        std::slice::from_ref(&replacement),
+    )
+    .await;
+    executor::reviewer_settled(&h.ctx, parent, &replacement)
+        .await
+        .unwrap();
+    h.backend.forget_delegated(&replacement);
+    let later = unavailable_child(&h, parent);
+    reopen(&mut h, &stage).await;
+    executor::reviewer_settled(&h.ctx, parent, &later)
+        .await
+        .unwrap();
+    assert!(note_on(&h, parent, &later).contains("delegate one new reviewer"));
+
+    let final_read = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend.complete_delegated(
+        &final_read,
+        crate::common::delivery::verdict_on(&built, "pass"),
+    );
+    let StageOutcome::Completed {
+        summary,
+        structured: Some(mut record),
+    } = built
+    else {
+        panic!("the lead holds a built ship record");
+    };
+    record["review"]["reviewers"] = json!([final_read]);
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: summary.clone(),
+        structured: Some(record.clone()),
+    })
+    .await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_reconciled_stop_supersedes_a_delivered_retry_note() {
+    let mut h = Harness::new().await;
+    let (stage, parent) = lead(&h).await;
+    let first = unavailable_child(&h, &parent);
+    let replacement = unavailable_child(&h, &parent);
+    let key = format!("review_unable:{}", stage.id);
+    let partial = json!([{"agent": replacement, "seen": 2, "ends": false, "replaced_by": null}]);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &partial.to_string())
+        .unwrap();
+    let old = format!("archon:restate:{}:{replacement}", stage.id);
+    h.ctx
+        .backend
+        .send_note(&parent, "Delegate one replacement", &old)
+        .await
+        .unwrap();
+    reopen(&mut h, &stage).await;
+    h.backend
+        .fail_next_message(archon_core::error::ArchonError::Unavailable(
+            "waiting for Aether".into(),
+        ));
+    let attempt = executor::reviewer_settled(&h.ctx, &parent, &first).await;
+    assert!(attempt.is_err(), "an unanswered stop remains owed");
+    h.dispatch().await;
+    let note = note_on(&h, &parent, &replacement);
+    assert!(
+        note.contains("`fail_task`") && note.contains("Delegate no other reviewer"),
+        "{note}"
+    );
+    executor::reviewer_settled(&h.ctx, &parent, &replacement)
+        .await
+        .unwrap();
+    assert_eq!(h.backend.messages().len(), 2, "one retry and one stop");
+}
+
+#[tokio::test]
 async fn a_missed_readable_replacement_preserves_the_next_replacement_opportunity() {
     let mut h = Harness::new().await;
     let item = adaptive_item(&h).await;
@@ -258,6 +384,29 @@ async fn exhaustion_prevents_retry_on_lead_failure_and_deadline_wake() {
         assert!(error.contains("REVIEWER INFRASTRUCTURE:"), "{error}");
         assert_eq!(h.stages(&item.id).await.len(), 1);
     }
+}
+
+#[tokio::test]
+async fn exhaustion_preserves_an_explicit_run_stop() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    failed_reviewer(&h, parent, REVIEW_MODEL).await;
+    failed_reviewer(&h, parent, REVIEW_MODEL).await;
+    let error = "BLOCKED: restore repository access";
+    let outcome = StageOutcome::Failed {
+        error: error.into(),
+        infra: false,
+    };
+    executor::stage_settled(&h.ctx, parent, outcome)
+        .await
+        .unwrap();
+    let QueueState::Failed { error: stored, .. } = h.state(&item.id).await else {
+        panic!("the explicit stop must end the run");
+    };
+    assert!(stored.contains(error), "{stored}");
+    assert_eq!(h.stages(&item.id).await.len(), 1);
 }
 
 fn unavailable_child(h: &Harness, parent: &AetherAgentId) -> AetherAgentId {

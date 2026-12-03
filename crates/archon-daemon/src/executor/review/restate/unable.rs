@@ -6,11 +6,19 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::super::SettlementBoundary;
+
 /// How many unavailable reviewers get a replacement opportunity.
 pub(super) const MAX_UNABLE: usize = 8;
 
 pub(super) fn exhausted(list: &[Unable]) -> bool {
-    list.iter().any(|entry| entry.ends)
+    exhausted_by(list).is_some()
+}
+
+pub(super) fn exhausted_by(list: &[Unable]) -> Option<&str> {
+    list.iter()
+        .find(|entry| entry.ends)
+        .map(|entry| entry.agent.as_str())
 }
 
 /// A reviewer of one stage attempt that could not run.
@@ -117,7 +125,7 @@ pub(super) fn record_unable(
 pub(super) struct Observation<'a> {
     pub agent: &'a str,
     pub at: usize,
-    pub unavailable_at: Option<usize>,
+    pub unavailable_at: Option<SettlementBoundary>,
 }
 
 /// Reclassify visible failures with all available predecessors, preserving earlier
@@ -132,15 +140,44 @@ pub(super) fn reconcile(list: &mut Vec<Unable>, observed: &[Observation<'_>]) ->
     list.retain(|entry| !showed(&entry.agent));
     for case in observed {
         assert!(!case.agent.is_empty());
-        if let Some(seen) = case.unavailable_at {
+        if let Some(boundary) = case.unavailable_at {
+            let earlier = prior.iter().find(|entry| entry.agent == case.agent);
+            let seen = match boundary {
+                SettlementBoundary::Measured(seen) => seen,
+                SettlementBoundary::Snapshot(seen) => {
+                    earlier.map_or(seen, |entry| seen.min(entry.seen).max(case.at + 1))
+                }
+            };
             if record_unable(list, case.agent, (case.at, seen)) == Told::Stop {
                 break;
             }
+            preserve_closure(list, (case.agent, seen), earlier, observed);
         } else {
             record_readable(list, case.agent, case.at);
         }
     }
     prior != *list
+}
+
+fn preserve_closure(
+    list: &mut [Unable],
+    (agent, seen): (&str, usize),
+    earlier: Option<&Unable>,
+    observed: &[Observation<'_>],
+) {
+    let Some(by) = earlier.and_then(|entry| entry.replaced_by.as_ref()) else {
+        return;
+    };
+    if observed
+        .iter()
+        .any(|case| case.agent == by && case.at >= seen)
+    {
+        return;
+    }
+    let current = list.last_mut().expect("the failure was replayed");
+    assert_eq!(current.agent, agent);
+    assert_ne!(current.agent, *by);
+    current.replaced_by = Some(by.clone());
 }
 
 /// Record that `agent`, created `at`-th, gave a readable verdict: it replaced

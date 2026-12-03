@@ -30,7 +30,10 @@ use archon_queue::Store;
 use self::unable::{Observation, Told, Unable, reconcile, record_readable, record_unable};
 use super::admission::is_reviewer;
 use super::record::{RecordedIds, Report};
-use super::{open_before_reviewer, own_children, read_settling, result_of, seen_when_settled};
+use super::{
+    open_before_reviewer, own_children, read_settling, result_of, seen_when_settled,
+    settlement_boundary,
+};
 use crate::context::DaemonContext;
 use crate::executor::resume;
 
@@ -72,6 +75,9 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Some(stage) = owing_stage(ctx, lead).await? else {
         return Ok(());
     };
+    if notify_exhausted(ctx, &stage).await? {
+        return Ok(());
+    }
     let beneath = ctx.backend.descendants(lead).await?;
     let Some(child) = settled_reviewer(&beneath, lead, reviewer) else {
         return Ok(());
@@ -196,15 +202,17 @@ async fn tell_unable(
     reviewer: &Descendant,
     why: &str,
 ) -> Result<(), ArchonError> {
-    super::rounds::reconcile_availability(ctx, stage, beneath).await?;
-    let told = keep_unable(ctx, &stage.id, beneath, reviewer).await?;
-    if told == Told::Gate {
-        tracing::info!(stage = %stage.id, reviewer = %reviewer.agent, "reviewer that could not run left to the gate");
-        return Ok(());
+    if super::rounds::reconcile_availability(ctx, stage, beneath).await? {
+        return notify_exhausted(ctx, stage).await.map(drop);
+    }
+    match keep_unable(ctx, &stage.id, beneath, reviewer).await? {
+        Told::Gate => return Ok(()),
+        Told::Stop => return notify_exhausted(ctx, stage).await.map(drop),
+        Told::Retry => {}
     }
     let retry = retry_models(ctx, stage, &reviewer.model).await?;
     let model = reviewer.model.to_string();
-    let text = unable_note(&reviewer.agent, (&model, &retry), why, told == Told::Stop);
+    let text = unable_note(&reviewer.agent, (&model, &retry), why);
     send(ctx, stage, lead, &reviewer.agent, &text).await
 }
 
@@ -256,10 +264,11 @@ pub(super) async fn replay_availability(
     reports: &[Report],
 ) -> Result<bool, ArchonError> {
     let id = &stage.id;
-    if exhausted(&*ctx.store.lock().await, id)? {
+    let prior = unavailable(&*ctx.store.lock().await, id)?;
+    if unable::exhausted(&prior) {
         return Ok(true);
     }
-    if settled.len() < 2 {
+    if settled.is_empty() || (settled.len() == 1 && prior.is_empty()) {
         return Ok(false);
     }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
@@ -308,7 +317,7 @@ async fn observe<'a>(
         }
     };
     if was_unavailable(&outcome) {
-        return Ok(fact(Some(seen_when_settled(ctx, child, beneath).await?)));
+        return Ok(fact(Some(settlement_boundary(ctx, child, beneath).await?)));
     }
     if child.state != DescendantState::Completed {
         return Ok(None);
@@ -416,37 +425,73 @@ fn note(reviewer: &AetherAgentId, why: &str, shape: &str) -> String {
     text
 }
 
-/// The note on `reviewer`, on `model`, that could not run: replace it on
-/// `retry`, or, when this is the `last` that may fail, end the stage.
-fn unable_note(
-    reviewer: &AetherAgentId,
-    (model, retry): (&str, &str),
-    why: &str,
-    last: bool,
-) -> String {
+/// The note on an unavailable reviewer that can still be replaced.
+fn unable_note(reviewer: &AetherAgentId, (model, retry): (&str, &str), why: &str) -> String {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let stop = StageOutcome::REVIEWER_INFRASTRUCTURE_PREFIX;
-    let next = if last {
-        format!(
-            "A replacement reviewer could not run either, so no review can run here: call \
-             `fail_task` with an error that opens `{stop}` and names each reviewer's failure. \
-             Delegate no other reviewer, and record no review verdict."
-        )
-    } else {
-        format!(
-            "That is its tools failing, not a verdict, and it counts for no round. Before you \
-             complete, delegate one new reviewer (role `reviewer`) for the same read on {retry}, \
-             and name it instead of {reviewer} in `review.reviewers`. If it cannot run either, \
-             call `fail_task` with an error that opens `{stop}` and names both failures."
-        )
-    };
-    let text = format!("Archon cannot count reviewer {reviewer} on `{model}`: {why}. {next}");
+    let text = format!(
+        "Archon cannot count reviewer {reviewer} on `{model}`: {why}. Its tools failed, so it \
+         counts for no round. Before you complete, delegate one new reviewer (role `reviewer`) \
+         for the same read on {retry}, and name it instead of {reviewer} in `review.reviewers`. \
+         If it cannot run either, call `fail_task` with an error that opens `{stop}` and names \
+         both failures."
+    );
     assert!(
         text.contains(stop),
         "the note names the infrastructure stop"
     );
     assert!(!text.contains('\n'), "the note is one line");
     text
+}
+
+pub(super) fn stop_note_pending(store: &Store, stage: &StageRunId) -> Result<bool, ArchonError> {
+    Ok(exhausted(store, stage)? && store.kv_get(&stop_note_key(stage))?.is_none())
+}
+
+/// Send one stage-level stop even when the same reviewer already got a retry note.
+pub(super) async fn notify_exhausted(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+) -> Result<bool, ArchonError> {
+    let Some(lead) = &stage.aether_agent else {
+        return Ok(false);
+    };
+    let key = stop_note_key(&stage.id);
+    let reviewer = {
+        let store = ctx.store.lock().await;
+        let list = unavailable(&store, &stage.id)?;
+        let Some(reviewer) = unable::exhausted_by(&list) else {
+            return Ok(false);
+        };
+        if store.kv_get(&key)?.is_some() || store.stage_run(&stage.id)?.state.is_terminal() {
+            return Ok(true);
+        }
+        reviewer.to_owned()
+    };
+    let note = exhaustion_note(&reviewer);
+    match ctx.backend.send_note(lead, &note, &key).await {
+        Ok(()) => ctx.store.lock().await.kv_set(&key, "1")?,
+        Err(error @ (ArchonError::NotFound(_) | ArchonError::InvalidTransition(_))) => {
+            tracing::info!(stage = %stage.id, %lead, %error, "lead ended before the exhaustion note reached it");
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(true)
+}
+
+fn stop_note_key(id: &StageRunId) -> String {
+    format!("archon:review-exhausted:{id}")
+}
+
+fn exhaustion_note(reviewer: &str) -> String {
+    assert!(!reviewer.is_empty());
+    let stop = StageOutcome::REVIEWER_INFRASTRUCTURE_PREFIX;
+    assert!(StageOutcome::ends_run(stop));
+    format!(
+        "Archon cannot count reviewer {reviewer}: this stage exhausted its reviewer replacements. \
+         Call `fail_task` with an error that opens `{stop}` and names the unavailable reviewers. \
+         Delegate no other reviewer, and record no review verdict."
+    )
 }
 
 fn key(stage: &StageRunId) -> String {
@@ -555,7 +600,7 @@ mod tests {
         let reviewer = AetherAgentId::parse("agt_01M6E466SN1MYBYNPT02P7CBAA").unwrap();
         let why = format!("{UNABLE_REFUSAL}: bwrap: Can't mount proc on /newroot/proc");
         let models = ("codex/gpt-6.1-terra", "one of `claude-code/opus`");
-        let retry = unable_note(&reviewer, models, &why, false);
+        let retry = unable_note(&reviewer, models, &why);
         assert!(
             retry.contains("same read on one of `claude-code/opus`, and name it"),
             "{retry}"
@@ -568,7 +613,7 @@ mod tests {
             retry.contains("instead of agt_01M6E466SN1MYBYNPT02P7CBAA"),
             "{retry}"
         );
-        let stop = unable_note(&reviewer, models, &why, true);
+        let stop = exhaustion_note(reviewer.as_str());
         assert!(
             stop.contains("`fail_task` with an error that opens `REVIEWER INFRASTRUCTURE:`"),
             "{stop}"

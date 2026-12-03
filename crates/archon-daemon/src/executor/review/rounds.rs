@@ -119,6 +119,9 @@ pub(in crate::executor) fn review_fix_waiting(
     store: &archon_queue::Store,
     stage: &StageRunId,
 ) -> Result<bool, ArchonError> {
+    if super::restate::stop_note_pending(store, stage)? {
+        return Ok(true);
+    }
     let tally = load_from(store, stage)?;
     assert!(
         tally.stopped.is_none() || (tally.lead_wait.is_none() && tally.confirm_sent.is_none()),
@@ -139,6 +142,9 @@ pub(in crate::executor) async fn recount(
     ctx: &DaemonContext,
     stage: &StageRun,
 ) -> Result<Option<Capped>, ArchonError> {
+    if super::restate::notify_exhausted(ctx, stage).await? {
+        return Ok(None);
+    }
     let Some(lead) = &stage.aether_agent else {
         return Ok(None);
     };

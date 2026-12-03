@@ -2469,14 +2469,34 @@ fn own_children<'a>(lead: &AetherAgentId, beneath: &'a [Descendant]) -> Vec<&'a 
     children
 }
 
-/// How many of its lead's own children existed when `child`'s task settled: a
-/// later one was delegated after its result. All of them when Aether's events
-/// cannot say, as when the result is read at once.
+#[derive(Clone, Copy)]
+enum SettlementBoundary {
+    Measured(usize),
+    Snapshot(usize),
+}
+
+impl SettlementBoundary {
+    fn count(self) -> usize {
+        match self {
+            Self::Measured(seen) | Self::Snapshot(seen) => seen,
+        }
+    }
+}
+
 async fn seen_when_settled(
     ctx: &DaemonContext,
     child: &Descendant,
     beneath: &[Descendant],
 ) -> Result<usize, ArchonError> {
+    Ok(settlement_boundary(ctx, child, beneath).await?.count())
+}
+
+/// Aether's settlement boundary, or the size of the current child list.
+async fn settlement_boundary(
+    ctx: &DaemonContext,
+    child: &Descendant,
+    beneath: &[Descendant],
+) -> Result<SettlementBoundary, ArchonError> {
     let task = child.task.as_ref().expect("a settled child has a task");
     let children: Vec<AetherAgentId> = own_children(&child.parent, beneath)
         .into_iter()
@@ -2488,13 +2508,17 @@ async fn seen_when_settled(
         .backend
         .created_before_settled(&child.agent, task, &children)
         .await?;
-    let seen = told.unwrap_or(children.len());
+    let boundary = told.map_or(
+        SettlementBoundary::Snapshot(children.len()),
+        SettlementBoundary::Measured,
+    );
+    let seen = boundary.count();
     assert!(
         own < seen && seen <= children.len(),
         "it existed, among those listed: {seen} of {} for the {own}-th",
         children.len()
     );
-    Ok(seen)
+    Ok(boundary)
 }
 
 /// The verdict `reviewer`'s task `outcome` returned, or what keeps it from

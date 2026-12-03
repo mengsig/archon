@@ -103,7 +103,7 @@ async fn failure_at_review_cap(
         StageOutcome::Failed { .. } | StageOutcome::TimedOut
     ) && super::review::admission::exhausted_before_retry(ctx, id).await?
     {
-        return Ok(super::review::admission::exhausted_outcome());
+        return super::review::admission::enforce_exhaustion(&*ctx.store.lock().await, id, outcome);
     }
     if matches!(outcome, StageOutcome::Failed { .. })
         && let Some(capped) = super::review::capped_on_failure(ctx, id).await?
@@ -315,7 +315,9 @@ async fn settle_completion(
     if *as_sent {
         return settle_as_sent(ctx, stage, run, outcome, None).await;
     }
-    let Some(verified) = Box::pin(verify_completion(ctx, &completing, outcome)).await? else {
+    let verification: super::steer::Erased<'_, _> =
+        Box::pin(verify_completion(ctx, &completing, outcome));
+    let Some(verified) = verification.await? else {
         return Ok(FollowUp::default());
     };
     Box::pin(settle_checked_completion(ctx, (stage, run), verified)).await

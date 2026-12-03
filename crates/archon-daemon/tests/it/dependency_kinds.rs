@@ -384,6 +384,26 @@ async fn a_recovered_run_shows_its_stack_after_the_branch_prefix_changes() {
     assert_eq!(links(&h, &child.id).await, expected);
 }
 
+#[tokio::test]
+async fn a_finished_item_shows_its_recorded_fork_after_the_branch_prefix_changes() {
+    let (mut h, _gh) = delivering().await;
+    let (parent, child) = stacked_child(&h).await;
+    cancel(&h, &child).await;
+    let expected = links(&h, &child.id).await;
+    assert!(matches!(
+        expected.as_slice(),
+        [DependencyLink::Stacks { .. }]
+    ));
+    h.cli(retry(&parent, false)).await.expect("parent requeued");
+    assert!(matches!(h.state(&parent.id).await, QueueState::Queued));
+
+    let mut config = h.ctx.config.clone();
+    config.worktrees.branch_prefix = "new-prefix/".into();
+    h.restart_with(config);
+
+    assert_eq!(links(&h, &child.id).await, expected);
+}
+
 /// Archon saw pull request #1 merge.
 async fn merge_first_pull_request(h: &Harness) {
     let merged = "pr_settled:github.com/o/r#1";

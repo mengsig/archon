@@ -605,15 +605,18 @@ type PlanDefaults = (
     Option<WorkspaceMode>,
 );
 
-/// The checked-out branch of a live run, or the branch a new start would use.
+/// The branch a live or finished run checked out, or a new start would use.
 fn run_branch(
     ctx: &DaemonContext,
     store: &archon_queue::Store,
     item: &QueueItem,
     newest: Option<&PipelineRun>,
 ) -> Result<String, ArchonError> {
-    if let Some(live) = newest.filter(|run| !run.state.is_terminal() && !run.branch.is_empty()) {
-        return Ok(live.branch.clone());
+    if let Some(run) = newest.filter(|run| {
+        (!run.state.is_terminal() || item.state.is_terminal()) && !run.branch.is_empty()
+    }) {
+        assert_eq!(run.item, item.id, "the item's own run");
+        return Ok(run.branch.clone());
     }
     if let Some(fix) = store.stack_fix(&item.id)? {
         assert!(!fix.branch.is_empty(), "a fix names its owner's branch");

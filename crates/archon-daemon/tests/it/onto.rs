@@ -308,7 +308,7 @@ async fn keyed_enqueue_replays_after_adoption_clears_the_destination() {
     let Reply::Item(mut adopted) = h.cli(Request::Enqueue(keyed.clone())).await.unwrap() else {
         panic!("enqueue replied no item");
     };
-    assert!(adopted.onto.take().is_some());
+    let frozen = adopted.onto.take().expect("enqueued onto the PR");
     adopted.title = "edited after enqueue".into();
     h.ctx.store.lock().await.update_item(&adopted).unwrap();
     gh.show(100, &head, json!({"state": "MERGED"}));
@@ -316,6 +316,13 @@ async fn keyed_enqueue_replays_after_adoption_clears_the_destination() {
 
     assert_adopted_replay(&h, &keyed, &adopted).await;
 
+    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
+    let changed = db.execute(
+        "UPDATE items SET request = json_insert(request, '$.frozen_onto', json(?1)) WHERE id = ?2",
+        rusqlite::params![serde_json::to_string(&frozen).unwrap(), adopted.id.as_str()],
+    ).unwrap();
+    assert_eq!(changed, 1, "legacy adoption cached its resolved PR");
+    assert_adopted_replay(&h, &keyed, &adopted).await;
     assert_eq!(before, gh.calls(), "neither replay queries GitHub");
 }
 

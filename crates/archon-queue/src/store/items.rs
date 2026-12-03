@@ -361,7 +361,7 @@ fn validate_new(item: &QueueItem, key: Option<&str>) -> Result<(), ArchonError> 
 /// `model_plan` predates `asked_plan` and matches a retry that fills it alike.
 fn check_replay(
     key: &str,
-    (first, stored): (&QueueItemId, serde_json::Value),
+    (first, mut stored): (&QueueItemId, serde_json::Value),
     item: &QueueItem,
     mut request: serde_json::Value,
     Asked {
@@ -370,11 +370,13 @@ fn check_replay(
         ..
     }: &Asked,
 ) -> Result<(), ArchonError> {
-    let Some(stored_fields) = stored.as_object() else {
+    let Some(stored_fields) = stored.as_object_mut() else {
         return Err(ArchonError::Store(format!(
             "enqueue request of {first} is not a JSON object"
         )));
     };
+    // Earlier adoptions cached the resolved PR beside the immutable request.
+    stored_fields.remove("frozen_onto");
     let fields = request
         .as_object_mut()
         .expect("request_value builds an object");

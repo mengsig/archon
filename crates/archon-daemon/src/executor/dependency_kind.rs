@@ -10,7 +10,8 @@ use archon_core::id::{QueueItemId, RepoId};
 use archon_core::pull_request::PullRequestRef;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
-use archon_core::run::{PipelineRun, StageState};
+use archon_core::run::{PipelineRun, StageRun, StageState};
+use archon_pipeline::ship::{ShipOutcome, ShipRecord, no_change_reason};
 use archon_queue::Store;
 use archon_queue::store::stacks::StackParent;
 
@@ -35,8 +36,9 @@ pub(crate) enum Delivered {
     Local(Box<PipelineRun>),
 }
 
-/// What the newest run proves it delivered. A pruned run without a delivery
-/// record or retained mode leaves the answer unknown.
+/// What the newest run proves it delivered, from what archond itself
+/// recorded: never from a field an agent's result may carry. A pruned run
+/// without a delivery record or retained mode leaves the answer unknown.
 pub(crate) fn delivered(
     store: &Store,
     parent: &QueueItem,
@@ -58,27 +60,79 @@ pub(crate) fn delivered(
             },
         }));
     }
-    let stages = store.stage_runs(&run.id)?;
-    assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
-    let completed = || stages.iter().filter(|s| s.state == StageState::Completed);
-    let committed = completed().any(|s| {
-        let data = s.structured.as_ref();
-        data.is_some_and(|d| d.get(LOCAL_COMMIT_KEY).is_some())
-    });
-    if committed {
+    if let Some(ShipOutcome::Shipped {
+        pr_url: None,
+        commit,
+        ..
+    }) = super::ship::recorded_outcome(store, &run.id)?
+    {
+        assert!(!commit.is_empty(), "a shipped outcome names its commit");
         return Ok(Some(Delivered::Local(Box::new(run))));
     }
-    let shipped_by_daemon = completed().all(|s| s.kind.is_some_and(|k| k != StageKind::Ship));
-    let unchanged = completed()
-        .any(|s| archon_pipeline::ship::no_change_reason(s.structured.as_ref()).is_some());
-    if shipped_by_daemon && unchanged {
-        return Ok(Some(Delivered::Nothing));
+    let stages = store.stage_runs(&run.id)?;
+    assert!(stages.iter().all(|s| s.run == run.id), "the run's stages");
+    match last_record(&stages) {
+        Some(Record::NoChange) => return Ok(Some(Delivered::Nothing)),
+        Some(Record::ShippedLocally) => return Ok(Some(Delivered::Local(Box::new(run)))),
+        Some(Record::Unproven) | None => {}
     }
     let mode = super::recover::recorded_ship_mode(store, &run.id)?;
     Ok(mode.map(|mode| match mode {
         ShipMode::Local => Delivered::Local(Box::new(run)),
         ShipMode::Pr => Delivered::Nothing,
     }))
+}
+
+/// What the run's last record pass, which archond shipped from or stopped at,
+/// proves of a run archond delivered itself.
+#[derive(Debug, PartialEq, Eq)]
+enum Record {
+    /// A "no change needed" claim archond verified, so nothing shipped.
+    NoChange,
+    /// A ship record holding the commit archond's local delivery wrote there.
+    ShippedLocally,
+    /// A ship record without that commit: the mode the run kept decides.
+    Unproven,
+}
+
+/// The last completed record pass of `stages`: a ship record or a no-change
+/// claim, as the engine reads it; a later pass replaces an earlier one. `None`
+/// when a ship stage of the pipeline delivered instead, or a stage's kind is
+/// unknown. An agent's own `local_commit` never counts: only archond's
+/// delivery writes it, and only into a record it shipped.
+fn last_record(stages: &[StageRun]) -> Option<Record> {
+    assert!(
+        stages
+            .windows(2)
+            .all(|w| w[0].started_at <= w[1].started_at),
+        "the last pass is the latest started"
+    );
+    let completed = || stages.iter().filter(|s| s.state == StageState::Completed);
+    let daemon_shipped = completed().all(|s| s.kind.is_some_and(|k| k != StageKind::Ship));
+    if !daemon_shipped {
+        return None;
+    }
+    let data = completed().rev().find_map(|s| {
+        let data = s.structured.as_ref()?;
+        let shaped = ShipRecord::read(Some(data)).is_ok() || no_change_reason(Some(data)).is_some();
+        shaped.then_some(data)
+    })?;
+    if no_change_reason(Some(data)).is_some() {
+        assert!(
+            ShipRecord::read(Some(data)).is_err(),
+            "a claim holds no record"
+        );
+        return Some(Record::NoChange);
+    }
+    let local = data
+        .get(LOCAL_COMMIT_KEY)
+        .and_then(serde_json::Value::as_str);
+    Some(
+        match local.is_some_and(crate::worktree::stack::is_commit_id) {
+            true => Record::ShippedLocally,
+            false => Record::Unproven,
+        },
+    )
 }
 
 /// Why `item`, shipping by `ship`, cannot build on what `parent` delivered:

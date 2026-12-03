@@ -920,13 +920,24 @@ pub(in crate::executor) fn replay(
     run: &PipelineRunId,
     driver: &mut RunDriver,
 ) -> Result<(), ArchonError> {
+    match recorded_outcome(store, run)? {
+        Some(outcome) => driver.record_ship(outcome),
+        None => Ok(()),
+    }
+}
+
+/// The delivery outcome archond persisted for `run`, while it is still kept.
+pub(in crate::executor) fn recorded_outcome(
+    store: &Store,
+    run: &PipelineRunId,
+) -> Result<Option<ShipOutcome>, ArchonError> {
     let key = ship_key(run);
     let Some(raw) = store.kv_get(&key)? else {
-        return Ok(());
+        return Ok(None);
     };
-    let outcome: ShipOutcome =
+    let outcome =
         serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
-    driver.record_ship(outcome)
+    Ok(Some(outcome))
 }
 
 /// The commit `run` shipped, while its delivery outcome is still kept.
@@ -934,12 +945,9 @@ pub(crate) fn shipped_commit(
     store: &Store,
     run: &PipelineRunId,
 ) -> Result<Option<String>, ArchonError> {
-    let key = ship_key(run);
-    let Some(raw) = store.kv_get(&key)? else {
+    let Some(outcome) = recorded_outcome(store, run)? else {
         return Ok(None);
     };
-    let outcome: ShipOutcome =
-        serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
     Ok(match outcome {
         ShipOutcome::Shipped { commit, .. } => {
             assert!(!commit.is_empty(), "a shipped outcome names its commit");

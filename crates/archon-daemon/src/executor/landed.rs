@@ -50,7 +50,7 @@ pub(super) async fn reconcile(
         .into_iter()
         .filter(|p| p.merged && p.landed.is_none());
     for mut parent in pending {
-        if restack::held_for_review(ctx, item, &mut parent, child_head).await? {
+        if restack::held_for_review(ctx, (item, &run.branch), &mut parent, child_head).await? {
             continue;
         }
         let Some(base) = due_base(ctx, item).await? else {

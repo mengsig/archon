@@ -4,7 +4,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId, RepoId};
 use archon_core::pull_request::{OntoPullRequest, OntoTarget, PullRequestRef};
 use archon_core::queue::QueueItem;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::codec::{SqlContext, from_json, to_json, ts, write_tx};
@@ -98,6 +98,38 @@ impl Store {
         validate_parent(&tx, parent)?;
         write_parent(&tx, parent)?;
         tx.commit().ctx("commit stack parent")
+    }
+
+    /// Save `parent`, read for its child's `branch`, only while that branch is
+    /// still the child's newest fork and its row still pins the same parent run
+    /// and branch: `false`, writing nothing, once a fresh fork replaced them.
+    pub fn update_stack_parent(
+        &mut self,
+        branch: &str,
+        parent: &StackParent,
+    ) -> Result<bool, ArchonError> {
+        assert!(!branch.is_empty(), "a child branch has a name");
+        assert_ne!(branch, parent.parent_branch, "no branch stacks on itself");
+        let tx = write_tx(&mut self.conn)?;
+        let fork = match super::settings::kv_get(&tx, &stack_fork_key(&parent.item))? {
+            Some(raw) => Some(from_json::<StackFork>(&raw, "stack fork")?),
+            None => None,
+        };
+        // A branch forked before forks were recorded has none until a fresh fork.
+        let same_fork = fork.is_none_or(|fork| fork.branch == branch);
+        let stored = read_parent(&tx, &parent.item, &parent.parent_item)?;
+        let same_row = stored.is_some_and(|row| {
+            row.parent_run == parent.parent_run
+                && row.parent_branch == parent.parent_branch
+                && row.position == parent.position
+        });
+        if !(same_fork && same_row) {
+            return Ok(false);
+        }
+        validate_parent(&tx, parent)?;
+        write_parent(&tx, parent)?;
+        tx.commit().ctx("commit stack parent")?;
+        Ok(true)
     }
 
     /// The fork of `item`'s newest branch, once a run started on it.
@@ -602,6 +634,31 @@ fn validate_parent(conn: &rusqlite::Connection, parent: &StackParent) -> Result<
         ));
     }
     Ok(())
+}
+
+fn read_parent(
+    conn: &rusqlite::Connection,
+    item: &QueueItemId,
+    parent_item: &QueueItemId,
+) -> Result<Option<StackParent>, ArchonError> {
+    assert!(!conn.is_autocommit(), "read in the write it guards");
+    let raw = conn
+        .query_row(
+            "SELECT data FROM stacks WHERE item=?1 AND parent_item=?2",
+            [item.as_str(), parent_item.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ctx("read stack parent")?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let row: StackParent = from_json(&raw, "stack parent")?;
+    assert!(
+        &row.item == item && &row.parent_item == parent_item,
+        "the row asked for"
+    );
+    Ok(Some(row))
 }
 
 fn write_parent(conn: &rusqlite::Connection, parent: &StackParent) -> Result<(), ArchonError> {

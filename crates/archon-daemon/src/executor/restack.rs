@@ -197,7 +197,7 @@ async fn refuse_incompatible(
         let refused = match (&delivered, repo.ship) {
             (Delivered::PullRequest { pr, .. }, ShipMode::Local) => {
                 match pr_settled(ctx, repo, pr).await? {
-                    Some(merged) => settle_row(ctx, parent, merged).await?,
+                    Some(merged) => settle_row(ctx, (&item.id, branch), parent, merged).await?,
                     None => true,
                 }
             }
@@ -213,19 +213,52 @@ async fn refuse_incompatible(
     Ok(())
 }
 
-/// Record that stack `parent`'s pull request `merged` or closed unmerged, as
-/// reconciliation would: open no more. Always `false`, nothing to refuse.
+/// Record that stack `parent` of `item`'s `branch` had its pull request
+/// `merged` or closed unmerged, as reconciliation would: open no more. Always
+/// `false`, nothing to refuse; a fork made since refuses the start instead.
 async fn settle_row(
     ctx: &DaemonContext,
+    (item, branch): (&QueueItemId, &str),
     parent: &mut StackParent,
     merged: bool,
 ) -> Result<bool, ArchonError> {
     assert!(parent.is_open(), "only an open row settles");
+    assert_eq!(&parent.item, item, "one of the item's own rows");
     parent.merged = merged;
     parent.closed = !merged;
-    ctx.store.lock().await.save_stack_parent(parent)?;
-    assert!(!parent.is_open(), "settled for good");
-    Ok(false)
+    if save_current(ctx, branch, parent).await? {
+        return Ok(false);
+    }
+    let newest = ctx.store.lock().await.stack_fork(item)?;
+    Err(match newest {
+        Some(newest) if newest.branch != branch => {
+            provenance::left_branch(item, branch, &newest.branch)
+        }
+        _ => ArchonError::InvalidTransition(format!(
+            "{item}'s stack on `{branch}` changed while its start was checked; ask again"
+        )),
+    })
+}
+
+/// Save `parent`, read for its child's `branch`, unless a fresh fork replaced
+/// that branch's rows since: the newer fork's row stands. Whether it was saved.
+async fn save_current(
+    ctx: &DaemonContext,
+    branch: &str,
+    parent: &StackParent,
+) -> Result<bool, ArchonError> {
+    assert!(!branch.is_empty(), "a child branch has a name");
+    assert_ne!(parent.item, parent.parent_item, "no item stacks on itself");
+    let saved = ctx.store.lock().await.update_stack_parent(branch, parent)?;
+    if !saved {
+        tracing::info!(
+            item = %parent.item,
+            parent = %parent.parent_item,
+            %branch,
+            "a newer fork replaced the stack row read for this branch; it is left as it is"
+        );
+    }
+    Ok(saved)
 }
 
 /// What open stack `parent` delivered when its child forked: its pinned run
@@ -779,7 +812,7 @@ async fn update_parents(
                 Some(Pr::Settled { merged }) => {
                     parent.merged = merged;
                     parent.closed = !merged;
-                    ctx.store.lock().await.save_stack_parent(&parent)?;
+                    save_current(ctx, &run.branch, &parent).await?;
                     continue;
                 }
                 Some(Pr::Open(pr)) => pr.head_ref_oid,
@@ -823,7 +856,7 @@ async fn merge_parent(
     if fix_pending(ctx, item, parent, sha).await? {
         return Ok(());
     }
-    if held_for_review(ctx, item, parent, child_head).await? {
+    if held_for_review(ctx, (item, &run.branch), parent, child_head).await? {
         return Ok(());
     }
     let Some(mark) = mark_current(ctx, item, run).await? else {
@@ -847,7 +880,7 @@ async fn merge_parent(
         }
         Restacked::Done => parent.parent_sha = sha.to_owned(),
     }
-    ctx.store.lock().await.save_stack_parent(parent)?;
+    save_current(ctx, &run.branch, parent).await?;
     Ok(())
 }
 
@@ -876,7 +909,7 @@ pub(super) async fn mark_current(
 /// merge brings no unreviewed commit. Told once per pull request head.
 pub(super) async fn held_for_review(
     ctx: &DaemonContext,
-    item: &QueueItem,
+    (item, branch): (&QueueItem, &str),
     parent: &mut StackParent,
     child_head: Option<&str>,
 ) -> Result<bool, ArchonError> {
@@ -904,7 +937,7 @@ pub(super) async fn held_for_review(
         id = item.id
     );
     super::finish::notify(ctx, NotificationKind::Blocker, &text, Some(&item.id), None).await?;
-    ctx.store.lock().await.save_stack_parent(parent)?;
+    save_current(ctx, branch, parent).await?;
     Ok(true)
 }
 

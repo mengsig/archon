@@ -3743,9 +3743,13 @@ the item's branch, from what the dependency's newest run recorded delivering
 (`executor/dependency_kind.rs`), never from a failed lookup nor from how the
 repository ships now: a pull request recorded for the run
 (`run_pull_requests`) of an item with no `onto`, else its branch when it
-delivered locally (archond recorded a `local_commit`, or the run's recorded
-ship mode, `run_ship:<run>`, kept past its pruned variables, was `local` and
-it did not ship a `no_change` through archond). When a run's older variables
+delivered locally: archond's own delivery outcome says so while it is kept;
+else the run's last record pass, read as the engine read it, decides: a
+`no_change` claim archond verified delivered nothing, and a ship record holding
+the `local_commit` archond's local delivery wrote into it delivered the
+branch; else the run's recorded ship mode, `run_ship:<run>`, kept past its
+pruned variables, was `local`. A `local_commit` an agent put in its own result
+never counts. When a run's older variables
 were pruned and no delivery record settles the question, dispatch asks for
 a fresh retry of the producer before starting the dependent. A dependency
 that delivered nothing of its own (no ship, a `no_change` record, or commits

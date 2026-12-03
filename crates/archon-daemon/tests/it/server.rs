@@ -565,6 +565,7 @@ async fn enqueue_advice_is_opt_in_on_the_unix_wire() {
             Default::default(),
         );
         request.brief = "Add a transactional database migration.".into();
+        request.tags.push("risk:elevated".into());
         request.autonomy.review = Some(archon_core::autonomy::ReviewLevel::None);
         let reply = client.raw_call(Request::Enqueue(request)).await;
         assert_eq!(reply["reply"], expected, "{reply}");

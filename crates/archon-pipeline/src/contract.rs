@@ -1288,19 +1288,17 @@ pub const REVIEWER_COUNT_RULE: &str =
     "No more, not even to confirm a pass: another only for a read the rules below require.";
 
 const REVIEWER_VERDICT_RULES: &str = "\
-- Paste this JSON verbatim into each reviewer's instructions as its `complete_task` `structured`, \
-never prose alone. Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
+- Paste this `complete_task` `structured` JSON verbatim into each reviewer's instructions. \
+Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
 ```json\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
 ```\n\n\
-Use `\"fail\"` with findings for failures. The `verdict` is exactly `\"pass\"` or \
-`\"fail\"`, or `\"unable\"` with a `reason` when tools prevent review. An unable review counts \
-for no round. A pass lists only follow-ups. Ask it to check its verdict with \
-`mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n\
-- Blocking findings are correctness bugs, security or safety issues, failing or missing \
-tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
-`false`: only blocking ones fail. A re-reviewer marks a missing or weak test it finds \
-anew `\"category\": \"test-gap\"`: a follow-up.\n";
+A pass lists only follow-ups. Use `\"fail\"` with blockers or `\"unable\"` with a `reason` if tools prevent review. \
+Unable counts for no round. Ask reviewers to precheck with `mcp__archon__submit_verdict` if available. \
+If `structured` is unavailable, return only the JSON.\n\n\
+- Mark every finding `\"blocking\": true` or `false`. Blockers are correctness, security or safety \
+defects, failing or missing tests for changed behaviour, or broken documented behaviour in scope. \
+In a re-review, a new missing or weak test is a follow-up with `\"category\": \"test-gap\"`.\n";
 
 /// Distinct heads failed with blockers before escalation or one confirmation.
 /// Parallel reviewers of one head count as one round in the stage attempt.
@@ -1312,22 +1310,17 @@ pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
 
 const REVIEW_ROUNDS_RULE: &str = "\
 - Delegate with `wait: false`, then use `wait_for`. Wait for all readers before editing. \
-Replace any cancelled reader with a whole-change read. Commit fixes with a \
-`Review-Fix: <id>` trailer per blocker. Reread the text a blocker cites first; if the request \
-or spec refutes it, change no code: commit its trailer (empty if need be) quoting the refuting \
-text, and list it as disputed. The next reviewer upholds it, listed with its `id` and a \
-`citation`, or gives it `\"status\": \"withdrawn\"` in `resolved_findings`. Give delta reviewers \
-the request verbatim, the first failed head (or first reviewed head if none failed), and a fix \
-mandate of each open finding's ID, required change, cited text, and what changed to address it. \
-Have one new reviewer verify each open finding's \
-fix and read only the delta from the last reviewed head, including after a pass. Amend \
-or rebase needs whole-change reads. List all open findings and their IDs \
-(`reviewer-agent:1-based position in findings`) in the prompt. \
-Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward \
-unless a pass covered the committed fix. The last pass reads the final head. \
-Use the merge base for a whole read. After 3 heads fail with blockers, commit all fixes and wait \
-for Archon's one final confirmation. Use its base and head. On pass, precheck and complete. \
-The stage ends after 30 minutes with no new commit or running child. If you cannot commit every fix, fail.\n";
+Replace cancelled readers with whole-change reads. Commit a `Review-Fix: <id>` trailer per blocker. \
+Reread its citation first. If the request or spec refutes it, dispute it and commit its trailer with \
+the refuting text and no code change. The reviewer upholds it with `id` and `citation` or gives it \
+`\"status\": \"withdrawn\"` in `resolved_findings`. Give delta reviewers the request verbatim, the first failed \
+head (or first reviewed head if none failed), and each open finding's ID (`reviewer-agent:1-based position in findings`), \
+required fix, cited text and how you addressed it. One new reviewer verifies the fixes and reads only the delta \
+from the last reviewed head, including after a pass. Use the merge base for whole reads. Ask for \
+`resolved_findings` and open `findings[].id`. Carry omissions forward unless a pass covered the committed fix. \
+After 3 heads fail with blockers, commit all fixes and wait for Archon's one final confirmation. Use its base and head. \
+On pass, precheck and complete. The stage ends after 30 minutes with no new commit or running child. \
+Fail if any required fix cannot be committed.\n";
 
 /// A review-only lead's rounds: one, whose findings it records rather than fixes.
 const REVIEW_ONLY_ROUNDS_RULE: &str = "\
@@ -2061,18 +2054,18 @@ mod tests {
             for said in [
                 "Delegate with `wait: false`, then use `wait_for`",
                 "Wait for all readers before editing",
-                "Replace any cancelled reader with a whole-change read",
-                "Commit fixes with a `Review-Fix: <id>` trailer per blocker",
-                "one new reviewer verify each open finding's fix",
-                "read only the delta from the last reviewed head, including after a pass",
-                "Amend or rebase needs whole-change reads",
-                "List all open findings and their IDs",
-                "Ask for `resolved_findings` and `findings[].id` for open issues",
+                "Replace cancelled readers with whole-change reads",
+                "Commit a `Review-Fix: <id>` trailer per blocker",
+                "One new reviewer verifies the fixes",
+                "reads only the delta from the last reviewed head, including after a pass",
+                "After amend or rebase, get a whole-change pass",
+                "each open finding's ID",
+                "Ask for `resolved_findings` and open `findings[].id`",
                 "Carry omissions forward",
                 "On pass, precheck and complete",
                 FIX_REVIEW_RULE,
                 crate::child_brief::FIX_REVIEW_SCOPE,
-                "If you cannot commit every fix, fail",
+                "Fail if any required fix cannot be committed",
                 "As many as the review asks must have read the whole change",
                 "must have passed the branch head itself, whole or as a delta from a reviewed base",
                 "stands until a pass read past it",
@@ -2082,13 +2075,14 @@ mod tests {
                 &format!(
                     "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
                 ),
-                "marks a missing or weak test it finds anew `\"category\": \"test-gap\"`: a follow-up",
+                "a new missing or weak test is a follow-up with `\"category\": \"test-gap\"`",
                 crate::child_brief::REVIEW_PRINCIPLES,
                 crate::child_brief::BLOCKER_CITATION,
                 crate::child_brief::BLOCKER_PROBE,
                 crate::child_brief::INSPECTION_RULE,
                 "Archon records a new blocker lacking either as a follow-up",
-                "if the request or spec refutes it, change no code",
+                "If the request or spec refutes it, dispute it",
+                "with the refuting text and no code change",
                 "or gives it `\"status\": \"withdrawn\"` in `resolved_findings`",
                 "Give delta reviewers the request verbatim, the first failed head",
             ] {
@@ -3228,22 +3222,20 @@ mod tests {
             "reviewed by an agent you delegate to that wrote none of it",
             "{\"review\": {\"verdict\": \"pass\", \"reviewers\": [\"<agent id>\"]}}",
             "{\"review\": {\"verdict\": \"skipped\", \"reason\": \"<why this change needed none>\"}}",
-            "Paste this JSON verbatim into each reviewer's instructions",
-            "never prose alone",
+            "Paste this `complete_task` `structured` JSON verbatim into each reviewer's instructions",
             "{\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\"",
-            "Use `\"fail\"` with findings for failures",
-            "The `verdict` is exactly `\"pass\"` or `\"fail\"`",
+            "Use `\"fail\"` with blockers or `\"unable\"` with a `reason`",
             "A pass lists only follow-ups",
-            "check its verdict with `mcp__archon__submit_verdict`",
-            "its last message is the JSON alone",
+            "precheck with `mcp__archon__submit_verdict`",
+            "If `structured` is unavailable, return only the JSON",
             "`wait_for` takes `tsk_…` IDs",
             "Give full hashes for `head` (reviewed commit) and `base` (diff start)",
             "Name distinct reviewers you delegated, earlier whole reads included",
             "must have passed the branch head itself",
             "Name each reviewer the pass rests on, a failed one whose findings you fixed included",
-            "Blocking findings are correctness bugs, security or safety issues",
-            "mark every finding `\"blocking\": true` or `false`",
-            "List the rest as follow-ups",
+            "Blockers are correctness, security or safety defects",
+            "Mark every finding `\"blocking\": true` or `false`",
+            "List follow-ups in your summary and `pr.body`",
             "write no `REVIEW:` line yourself",
         ] {
             assert!(rules.contains(said), "missing {said:?} in {rules}");

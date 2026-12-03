@@ -90,7 +90,7 @@ fn attached(
         .with_context(|| {
             format!(
                 "the updater this command followed (job {job}) stopped before it reported how the job \
-                 ended; check `archon status`, and {}",
+                 ended; {}",
                 attach::resume_guidance(data, job)
             )
         })?;

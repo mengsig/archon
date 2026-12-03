@@ -190,37 +190,60 @@ pub(super) fn outcome(published: &mut Published) -> anyhow::Result<Option<State>
     Ok(Some(last))
 }
 
-/// How to resume `job` after the updater a command followed ended without
-/// reporting it: its pending record's command, else the updater kept for it.
+/// What to do about `job` after the updater a command followed ended without
+/// reporting it, from the pending record: only that job's own names its resume.
 pub(super) fn resume_guidance(data: &Path, job: &str) -> String {
     assert!(data.is_absolute(), "the data directory is resolved");
     assert!(!job.is_empty(), "a followed job has an id");
-    let mut unread = Vec::new();
-    let recorded = match State::load(data) {
-        Ok(pending) => pending
-            .filter(|pending| pending.progress.id == job)
-            .map(|pending| pending.progress.resume_command().to_owned()),
-        Err(error) => {
-            unread.push(format!("{error:#}"));
-            None
-        }
-    };
-    // No record of this job to ask: an updater kept for a downgrade finishes it.
-    let command = recorded.or_else(|| match recovery::kept_resume(data) {
-        Ok(kept) => kept,
-        Err(error) => {
-            unread.push(format!("{error:#}"));
-            None
-        }
-    });
-    let command = command.as_deref().unwrap_or("archon update --yes");
-    if unread.is_empty() {
-        return format!("resume with `{command}` if it is unfinished");
+    match State::load(data) {
+        Ok(Some(pending)) if pending.progress.id == job => format!(
+            "check `archon status`, and resume with `{}` if it is unfinished",
+            pending.progress.resume_command()
+        ),
+        Ok(Some(other)) => replaced_by(&other),
+        Ok(None) => "its record is gone, so nothing of it is left to resume; run this command \
+                     again if the update is still needed"
+            .to_owned(),
+        Err(error) => unreadable(data, job, &error),
     }
+}
+
+/// That `other`, the job now pending, replaced the followed one: its resume
+/// is never offered as that of the job it replaced.
+fn replaced_by(other: &State) -> String {
+    assert!(!other.progress.id.is_empty(), "a recorded job has an id");
+    let named = other.target.as_deref().or(other.requested.as_deref());
+    let release = match other.installs() {
+        Ok(Some(release)) => release.to_string(),
+        // A name that is no version is shown as it was recorded.
+        Ok(None) | Err(_) => named.unwrap_or("the latest release").to_owned(),
+    };
     format!(
-        "resume with `{command}` if it is unfinished (looking for its resume failed: {})",
-        unread.join("; ")
+        "job {}, an update to {release}, has replaced it since, so nothing of it is left to \
+         resume; follow that update with `archon status`",
+        other.progress.id
     )
+}
+
+/// That the pending record cannot say whose it is, and the updater kept for a
+/// downgrade, which reads what it wrote: what to check before resuming with it.
+fn unreadable(data: &Path, job: &str, error: &anyhow::Error) -> String {
+    assert!(!job.is_empty(), "a followed job has an id");
+    let unread = format!("the pending update's record could not be read ({error:#})");
+    match recovery::kept_updater(data) {
+        Ok(Some(kept)) => format!(
+            "{unread}, so whether it is still job {job} is unknown. A downgrade kept an updater \
+             that reads it: check `{kept} status`, and resume with `{kept} update --yes` only if \
+             it shows job {job} unfinished"
+        ),
+        Ok(None) => format!(
+            "{unread} and no downgrade kept an updater that reads it; check `archon status`"
+        ),
+        Err(kept) => format!(
+            "{unread}, and looking for an updater a downgrade kept failed too ({kept:#}); check \
+             `archon status`"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -274,48 +297,86 @@ mod tests {
         assert!(refused.contains("pending update belongs to"), "{refused}");
     }
 
-    /// An updater kept under `data` as a downgrade keeps one, and its resume.
+    /// An updater kept under `data` as a downgrade keeps one, as a shell word.
     fn keep_updater(data: &Path) -> String {
         let kept = data.join("update-worker/1.7.0");
         std::fs::create_dir_all(&kept).unwrap();
         std::fs::write(kept.join("archon"), "").unwrap();
         std::fs::write(kept.join("kept-for"), data.as_os_str().as_encoded_bytes()).unwrap();
-        format!("{} update --yes", kept.join("archon").display())
+        let word = recovery::kept_updater(data).unwrap().expect("it is kept");
+        assert!(
+            word.starts_with('\'') && word.ends_with("/update-worker/1.7.0/archon'"),
+            "a path with a space is quoted: {word}"
+        );
+        word
     }
 
     #[test]
-    fn an_unreported_job_is_resumed_with_its_records_command_or_the_kept_updater() {
+    fn an_unreported_job_is_resumed_only_with_the_command_of_its_own_record() {
         let data = tempfile::tempdir().unwrap();
-        let data = data.path().canonicalize().unwrap();
-        let hint = |command: &str| format!("resume with `{command}` if it is unfinished");
-        assert_eq!(resume_guidance(&data, "01J"), hint("archon update --yes"));
+        let data = data.path().canonicalize().unwrap().join("my data");
+        std::fs::create_dir(&data).unwrap();
+        let gone = resume_guidance(&data, "01J");
+        assert!(gone.starts_with("its record is gone"), "{gone}");
 
         let (mut pending, _) = job(&data, Some("v1.6.0"));
         pending.save(&data).unwrap();
         let id = pending.progress.id.clone();
+        let hint = |command: &str| {
+            format!("check `archon status`, and resume with `{command}` if it is unfinished")
+        };
         assert_eq!(resume_guidance(&data, &id), hint("archon update --yes"));
         let kept = keep_updater(&data);
         assert_eq!(
             resume_guidance(&data, &id),
             hint("archon update --yes"),
-            "the record of a job that kept none decides"
+            "a job that recorded no kept updater has not installed the older release"
         );
-        pending.progress.resume = Some("/kept/archon update --yes".into());
+        pending.progress.resume = Some(format!("{kept} update --yes"));
         pending.save(&data).unwrap();
         assert_eq!(
             resume_guidance(&data, &id),
-            hint("/kept/archon update --yes")
+            hint(&format!("{kept} update --yes"))
+        );
+    }
+
+    #[test]
+    fn a_job_replaced_or_unreadable_never_lends_its_resume_to_the_one_followed() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path().canonicalize().unwrap().join("my data");
+        std::fs::create_dir(&data).unwrap();
+        // A pin to another release replaced the followed job and kept an updater.
+        let (mut switched, _) = job(&data, Some("v1.6.0"));
+        let kept = keep_updater(&data);
+        switched.progress.resume = Some(format!("{kept} update --yes"));
+        switched.save(&data).unwrap();
+        let replaced = resume_guidance(&data, "01JFOLLOWED");
+        let named = format!(
+            "job {}, an update to 1.6.0, has replaced it since",
+            switched.progress.id
+        );
+        assert!(replaced.contains(&named), "{replaced}");
+        assert!(
+            !replaced.contains("update --yes") && !replaced.contains(&kept),
+            "the other job's resume is not the followed one's: {replaced}"
         );
 
-        assert_eq!(
-            resume_guidance(&data, "01J"),
-            hint(&kept),
-            "another job's record says nothing of this one"
-        );
         std::fs::write(update_progress::path(&data), "{").unwrap();
-        let unread = resume_guidance(&data, &id);
+        let unread = resume_guidance(&data, "01JFOLLOWED");
         assert!(
-            unread.starts_with(&hint(&kept)) && unread.contains("looking for its resume failed"),
+            unread.contains("could not be read")
+                && unread.contains(&format!("check `{kept} status`"))
+                && unread.contains(&format!(
+                    "`{kept} update --yes` only if it shows job 01JFOLLOWED unfinished"
+                )),
+            "{unread}"
+        );
+        std::fs::remove_dir_all(data.join("update-worker")).unwrap();
+        let unread = resume_guidance(&data, "01JFOLLOWED");
+        assert!(
+            unread.contains("could not be read")
+                && unread.contains("no downgrade kept an updater that reads it")
+                && !unread.contains("update --yes"),
             "{unread}"
         );
     }

@@ -172,10 +172,14 @@
     or marked, and stops before it installs when that place holds anything
     else, an installation included. The directory takes its name with its
     marker already in it, so a downgrade interrupted while it made the
-    directory can be run again instead of being refused. A command that
-    followed a downgrade whose updater was killed names the kept copy to
-    resume with, from the job's record or, without one, from the data
-    directory, never a plain `archon update --yes`.
+    directory can be run again instead of being refused; anything else at
+    `update-worker/claim`, where it prepares that directory, is left as it is
+    and named. A command that followed an updater that was killed takes the
+    resume it names from that job's own record only: the kept copy once a
+    downgrade recorded it, and then never a plain `archon update --yes`. When
+    another update has replaced the job it names that update and offers no
+    resume; when the record is gone or unreadable it says so, and names a
+    copy a downgrade kept only as what to check the record with first.
   - `archon daemon upgrade --archon` runs `archon update --no-restart` for an
     installer's binary, so with `[update] auto_update` it no longer starts a
     handover of its own beside archond's restart.

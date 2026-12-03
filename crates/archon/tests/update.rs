@@ -1420,9 +1420,19 @@ fn the_follower_of_a_killed_downgrade_names_the_kept_updater_to_resume_with() {
     std::fs::write(data.join("release-aether"), "").unwrap();
     let said = std::fs::read_to_string(&log_path).unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}: {said}");
-    let resume = format!("resume with `{} update --yes`", kept.display());
+    // The job's own resume, quoted as its record has it.
+    let record = update_progress::read(&data).unwrap().unwrap();
+    let resume = record
+        .resume
+        .expect("the downgrade recorded its kept updater");
+    let named = format!("update-worker/{CURRENT}/archon");
     assert!(
-        said.contains("stopped before it reported how the job ended") && said.contains(&resume),
+        resume.contains(&named) && resume.contains(" update --yes"),
+        "{resume}"
+    );
+    assert!(
+        said.contains("stopped before it reported how the job ended")
+            && said.contains(&format!("resume with `{resume}` if it is unfinished")),
         "{said}"
     );
     assert!(
@@ -1431,8 +1441,68 @@ fn the_follower_of_a_killed_downgrade_names_the_kept_updater_to_resume_with() {
     );
     let owned = exit_within(owner, Duration::from_secs(20));
     let owned = text(&owned.stderr);
-    let resume = format!("Resume with `{} update --yes`", kept.display());
-    assert!(owned.contains(&resume), "{owned}");
+    assert!(
+        owned.contains(&format!("Resume with `{resume}`")),
+        "{owned}"
+    );
+}
+
+#[test]
+fn a_follower_resumed_after_a_pin_switch_never_offers_the_new_jobs_resume_as_its_own() {
+    let installed = Installed::new();
+    publish_latest_and_older(&installed);
+    blocking_aether(&installed);
+    let data = installed.path("data");
+    let pin = format!("v{CURRENT}");
+    let update = |stderr: Stdio| {
+        installed
+            .command(&installed.archon(), &["update", "--yes", "--version", &pin])
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .unwrap()
+    };
+    let owner = update(Stdio::piped());
+    wait_until(
+        || data.join("aether-calls").is_file(),
+        "the update never reached Aether",
+    );
+    let log_path = installed.path("follower.log");
+    let follower = update(std::fs::File::create(&log_path).unwrap().into());
+    wait_until_attached(&log_path);
+    let followed = update_progress::read(&data).unwrap().unwrap();
+
+    // The follower sleeps through the kill and the pin that replaces the job.
+    let stopped = Stopped::new(&follower);
+    let updater = std::fs::read_to_string(data.join("updater-pid")).unwrap();
+    let killed = signal_pid(updater.trim().parse().unwrap(), "KILL").unwrap();
+    assert!(killed.success(), "kill -KILL {updater} failed: {killed}");
+    let owned = exit_within(owner, Duration::from_secs(20));
+    assert!(!owned.status.success(), "{owned:?}");
+    // Ends the stand-in `aether update` the killed updater left running.
+    std::fs::write(data.join("release-aether"), "").unwrap();
+    let switched = installed.update(&["--yes", "--version", "v0.9.0"]);
+    assert!(switched.status.success(), "{switched:?}");
+    let replaced = update_progress::read(&data).unwrap().unwrap();
+    assert_ne!(replaced.id, followed.id, "the pin opened a job of its own");
+    assert_eq!(installed.version(), "archon 0.9.0");
+
+    stopped.resume();
+    let out = exit_within(follower, Duration::from_secs(20));
+    let said = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}: {said}");
+    let named = format!(
+        "job {}, an update to 0.9.0, has replaced it since",
+        replaced.id
+    );
+    assert!(
+        said.contains(&format!("(job {})", followed.id)) && said.contains(&named),
+        "{said}"
+    );
+    assert!(
+        !said.contains("resume with"),
+        "the new job's resume is not the followed one's: {said}"
+    );
 }
 
 /// An `aether` this build accepts, whose `update` succeeds.

@@ -257,6 +257,33 @@ async fn a_warning_the_lead_never_answers_is_still_shown_by_get_stage() {
     assert_eq!(stage_warnings(&h, &item).await, vec![warning]);
 }
 
+#[tokio::test]
+async fn a_retry_of_a_frozen_note_writes_its_request_file_again() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let brief = long_brief();
+    let item = item_with_brief(&h, &brief).await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let workspace = h.run(&item.id).await.workspace;
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    // The first try freezes its note and fails before Aether takes it.
+    h.backend.fail_messages_to(&worker, 1);
+    handle(&h, &created(&lead, &worker, 38)).await;
+    assert!(notes_to(&h, &worker).is_empty(), "its try failed");
+    let path = request_file(&workspace, &item, &brief);
+    std::fs::remove_file(&path).expect("the file the frozen note names");
+    amend(&h, &item, "Also keep the old flag.").await;
+    h.dispatch().await;
+    let [note] = notes_to(&h, &worker).try_into().expect("sent at last");
+    assert!(note.ends_with(&format!("read it whole in {}\n", path.display())));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        brief,
+        "written again"
+    );
+}
+
 /// A model `[models] deny` refuses.
 const DENIED: &str = "claude-code/claude-haiku-4-5";
 

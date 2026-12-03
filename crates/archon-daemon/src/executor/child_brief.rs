@@ -28,6 +28,7 @@ use archon_core::queue::QueueItem;
 use archon_core::run::{StageRun, StageState};
 use archon_pipeline::child_brief;
 use archon_queue::Store;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -75,10 +76,18 @@ fn sent_on_key(run: &PipelineRunId, stage: &StageRunId) -> String {
     format!("{}sent_on/{stage}", delivered_prefix(run))
 }
 
-/// Holds the note `child` of stage run `stage` is sent, frozen at its first
-/// attempt so a retry or a concurrent attempt sends exactly the same text.
+/// Holds the [`FrozenNote`] `child` of stage run `stage` is sent, frozen at its
+/// first attempt so a retry or a concurrent attempt sends exactly the same text.
 fn note_store_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId) -> String {
     format!("{}note/{stage}/{child}", delivered_prefix(run))
+}
+
+/// A child's note as first composed, with the request it was composed from
+/// when it points at that request's file, which every retry writes again.
+#[derive(Debug, Serialize, Deserialize)]
+struct FrozenNote {
+    note: String,
+    source: Option<String>,
 }
 
 /// Link connection `generation` of this archond, named so that no other
@@ -459,23 +468,49 @@ async fn deliver(
         )
     };
     let note = match note {
-        Some(note) => note,
+        Some(raw) => thaw(&frozen, &raw)?,
         None => {
             let Some(composed) = compose(ctx, child, stage, (&item, &workspace)).await? else {
                 return Ok(());
             };
-            // The first attempt's note wins: a concurrent one sends the same.
-            let mut store = ctx.store.lock().await;
-            match store.kv_get(&frozen)? {
-                Some(first) => first,
-                None => {
-                    store.kv_set(&frozen, &composed)?;
-                    composed
-                }
-            }
+            freeze(ctx, &frozen, composed).await?
         }
     };
-    send(ctx, child, (&item, stage), &note).await
+    if let Some(source) = &note.source {
+        // The file the note points at may be gone since it was first written.
+        let original = QueueItem {
+            brief: source.clone(),
+            ..item.clone()
+        };
+        let whole = whole_request_at(ctx, stage, &original, &workspace).await?;
+        assert!(note.note.contains(&whole), "the note names its file");
+    }
+    send(ctx, child, (&item, stage), &note.note).await
+}
+
+/// Freeze `composed` under `key` unless an earlier or concurrent attempt
+/// froze its own, which wins; the note to send either way.
+async fn freeze(
+    ctx: &DaemonContext,
+    key: &str,
+    composed: FrozenNote,
+) -> Result<FrozenNote, ArchonError> {
+    assert!(!composed.note.trim().is_empty(), "a note says something");
+    let mut store = ctx.store.lock().await;
+    if let Some(first) = store.kv_get(key)? {
+        return thaw(key, &first);
+    }
+    store.kv_set(key, &serde_json::to_string(&composed)?)?;
+    Ok(composed)
+}
+
+fn thaw(key: &str, raw: &str) -> Result<FrozenNote, ArchonError> {
+    let note: FrozenNote =
+        serde_json::from_str(raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
+    if note.note.trim().is_empty() || note.source.as_ref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(ArchonError::Corrupt(format!("kv {key}: an empty note")));
+    }
+    Ok(note)
 }
 
 /// The note `child` of running `stage` is owed, or `None` when it needs none:
@@ -485,7 +520,7 @@ async fn compose(
     child: &AetherAgentId,
     stage: &StageRun,
     (item, workspace): (&QueueItem, &Path),
-) -> Result<Option<String>, ArchonError> {
+) -> Result<Option<FrozenNote>, ArchonError> {
     if item.brief.trim().is_empty() {
         return Ok(None);
     }
@@ -495,16 +530,18 @@ async fn compose(
         return Ok(None);
     };
     let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
-    let note = match (preamble, reviewer) {
+    let (note, source) = match (preamble, reviewer) {
         (true, false) => return Ok(None),
-        (true, true) => child_brief::reviewer_order_note(item.id.as_str()),
+        (true, true) => (child_brief::reviewer_order_note(item.id.as_str()), None),
         (false, _) => {
             let whole = whole_request_at(ctx, stage, item, workspace).await?;
-            child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole)
+            let note =
+                child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole);
+            (note, (!whole.is_empty()).then(|| item.brief.clone()))
         }
     };
     assert!(!note.trim().is_empty(), "a note says something");
-    Ok(Some(note))
+    Ok(Some(FrozenNote { note, source }))
 }
 
 /// Whether a child of `stage`'s lead is known to start with `item`'s request

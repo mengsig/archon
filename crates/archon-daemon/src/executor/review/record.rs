@@ -356,7 +356,7 @@ impl RecordedIds {
     /// was read or findings were handed on, and the heads earlier reviewers failed.
     pub fn rounds_before(&self, agent: &str) -> PriorRounds {
         assert!(!agent.is_empty(), "a reviewer's agent id");
-        let before: Vec<&ReadHead> = self
+        let mut before: Vec<&ReadHead> = self
             .reads
             .iter()
             .filter(|fail| self.precedes(&fail.agent, agent) == Some(true))
@@ -376,6 +376,7 @@ impl RecordedIds {
             .collect();
         let delta = self.prior_delta.clone().map(|mut history| {
             // Missing fleet timing does not erase a recorded base on a distinct head.
+            before.sort_by_key(|read| self.created[&read.agent]);
             for read in before {
                 history.record(&read.head, read.failed);
             }
@@ -848,7 +849,13 @@ mod tests {
         });
         let peer = ids.rounds_before("agt_peer");
         assert_eq!(peer.failed_heads, BTreeSet::from(["abcdef1".to_owned()]));
-        assert!(peer.delta.unwrap().reviewed_heads.contains("abcdef1"));
+        assert!(
+            peer.delta
+                .as_ref()
+                .unwrap()
+                .reviewed_heads
+                .contains("abcdef1")
+        );
         assert!(!peer.after_a_fail && !peer.precede("abcdef1234") && peer.precede("1234567"));
         let next = ids.rounds_before("agt_next");
         assert!(
@@ -861,6 +868,29 @@ mod tests {
         );
         let handed = recorded(&["agt_prior:1"], &[], &["agt_first"]);
         assert!(handed.rounds_before("agt_first").precede("abcdef1"));
+    }
+
+    #[test]
+    fn a_late_parallel_result_does_not_replace_the_latest_reviewed_head() {
+        let created = ["agt_first", "agt_peer", "agt_fix", "agt_next"];
+        let mut ids = recorded(&[], &[], &created);
+        ids.prior_delta = Some(DeltaHistory::default());
+        ids.reads = [
+            ("agt_first", "abcdef1", true),
+            ("agt_fix", "abcdef2", false),
+            ("agt_peer", "abcdef1", true),
+        ]
+        .into_iter()
+        .map(|(agent, head, failed)| ReadHead {
+            agent: agent.to_owned(),
+            head: head.to_owned(),
+            seen: None,
+            failed,
+        })
+        .collect();
+        let history = ids.rounds_before("agt_next").delta.unwrap();
+        assert_eq!(history.comparison_head(), Some("abcdef1"));
+        assert_eq!(history.latest_reviewed.as_deref(), Some("abcdef2"));
     }
 
     fn probe(observed: &str) -> Value {

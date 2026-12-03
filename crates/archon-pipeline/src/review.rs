@@ -234,7 +234,7 @@ impl Verdict {
         if let Some(reason) = unable_to_run(summary, structured) {
             return Err(format!("{UNABLE_REFUSAL}: {reason}"));
         }
-        if let Some(read) = delta::read(summary, structured, rounds) {
+        if let Some(read) = delta::read(summary, structured, rounds, open) {
             return read;
         }
         let Classified {
@@ -745,7 +745,7 @@ impl Classified {
 /// `before` as the gate reads it: a blocker lacking a probe and a later round's new test
 /// gap are follow-ups.
 pub fn pass_with_open_blockers(summary: &str, structured: &Value, before: Before<'_>) -> bool {
-    if delta::read(summary, Some(structured), before.1).is_some() {
+    if delta::read(summary, Some(structured), before.1, &BTreeSet::new()).is_some() {
         return false;
     }
     let read = Classified::of(summary, Some(structured), before).structured;

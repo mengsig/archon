@@ -483,9 +483,6 @@ impl Stop {
             .aether_agent
             .as_ref()
             .expect("a stalled stage has a lead");
-        if waits_on_answer(ctx, stage).await? {
-            return Ok(None);
-        }
         let tree = Tree::read(ctx, lead).await?;
         let now = archon_core::now().max(scanned_at);
         let window = match &self.check {
@@ -599,14 +596,16 @@ pub(super) async fn scan(
         .filter_map(|stage| stage.aether_agent.as_ref())
         .collect();
     ctx.activity.prune(now - kept, &leads);
-    let waiting = Waiting::read(ctx).await?;
+    let waiting = Waiting::read(&*ctx.store.lock().await)?;
     let mut stalled = Vec::new();
     for stage in stages {
         assert_eq!(stage.state, StageState::Running, "only running stages scan");
         let Some(lead) = &stage.aether_agent else {
             continue;
         };
-        let waits = waiting.holds(&stage.run, ctx, stage).await?;
+        let waits = waiting.holds_stage(stage)
+            || (!waiting.items.is_empty()
+                && waiting.holds_item(&*ctx.store.lock().await, &stage.run)?);
         // A kept agent's turn end is read as its answer (§6.7): never cut one.
         let interruptible = stage.aether_task.is_some();
         let verdict = match &policy {
@@ -955,15 +954,17 @@ pub(super) async fn waits_on_answer(
     ctx: &DaemonContext,
     stage: &StageRun,
 ) -> Result<bool, ArchonError> {
+    waits_on_answer_in(&*ctx.store.lock().await, stage)
+}
+
+pub(super) fn waits_on_answer_in(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
     assert_eq!(
         stage.state,
         StageState::Running,
         "only a running stage waits"
     );
-    Waiting::read(ctx)
-        .await?
-        .holds(&stage.run, ctx, stage)
-        .await
+    let waiting = Waiting::read(store)?;
+    Ok(waiting.holds_stage(stage) || waiting.holds_item(store, &stage.run)?)
 }
 
 /// The runs and items an operator gate or question holds open.
@@ -975,9 +976,8 @@ struct Waiting {
 }
 
 impl Waiting {
-    async fn read(ctx: &DaemonContext) -> Result<Self, ArchonError> {
-        let store = ctx.store.lock().await;
-        let askers = crate::clarifications::records(&store, None, true)?
+    fn read(store: &Store) -> Result<Self, ArchonError> {
+        let askers = crate::clarifications::records(store, None, true)?
             .into_iter()
             .filter(|r| r.deadline > archon_core::now())
             .map(|r| r.agent)
@@ -993,24 +993,20 @@ impl Waiting {
         })
     }
 
-    async fn holds(
-        &self,
-        run: &PipelineRunId,
-        ctx: &DaemonContext,
-        stage: &StageRun,
-    ) -> Result<bool, ArchonError> {
-        assert_eq!(&stage.run, run, "the stage belongs to the run asked about");
+    fn holds_stage(&self, stage: &StageRun) -> bool {
+        assert_eq!(stage.state, StageState::Running);
         let asked = stage
             .aether_agent
             .as_ref()
             .is_some_and(|agent| self.askers.contains(agent));
-        if asked || self.runs.contains(run) {
-            return Ok(true);
-        }
+        asked || self.runs.contains(&stage.run)
+    }
+
+    fn holds_item(&self, store: &Store, run: &PipelineRunId) -> Result<bool, ArchonError> {
         if self.items.is_empty() {
             return Ok(false);
         }
-        let item = ctx.store.lock().await.run(run)?.item;
+        let item = store.run(run)?.item;
         Ok(self.items.contains(&item))
     }
 }

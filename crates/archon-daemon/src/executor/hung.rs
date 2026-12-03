@@ -308,10 +308,8 @@ async fn interrupt(
             return Err(error);
         }
         tracing::warn!(stage = %stage.id, %lead, %error, "could not wake an interrupted agent");
-        return Ok(Some(Stop::Unwoken(stall::hung_unwoken(
-            &call,
-            &error.to_string(),
-        ))));
+        let reason = stall::hung_unwoken(&call, &error.to_string());
+        return Ok(Some(Stop::Unwoken(reason)));
     }
     let text = format!(
         "Stage {} ({}): agent {lead}'s tool call {call} hung for {minutes} min with no outcome; \

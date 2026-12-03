@@ -8,8 +8,8 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::config::Config;
 use archon_core::error::ArchonError;
-use archon_core::id::QueueItemId;
-use archon_core::notify::NotificationKind;
+use archon_core::id::{QuestionId, QueueItemId};
+use archon_core::notify::{NotificationKind, Question};
 use archon_core::ports::{OpenToolCall, TreePulse};
 use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_daemon::{dispatcher, pump};
@@ -234,6 +234,47 @@ async fn progress_after_a_quiet_snapshot_prevents_the_cancel() {
             .saw_event(&child, "tool.succeeded", archon_core::now());
     });
     sweep(&h).await;
+    assert_eq!(h.running().await[0].id, stage.id);
+    assert!(!h.backend.cancelled().contains(&agent));
+    assert!(h.kv(&format!("stall_intent:{}", stage.id)).await.is_none());
+}
+
+#[tokio::test]
+async fn an_item_question_opened_during_confirmation_prevents_the_cancel() {
+    let mut config = Config::default();
+    config.review.auto_repair = false;
+    config.limits.stall_minutes = 0;
+    let h = Harness::with_config(config).await;
+    let (item, stage) = started(&h, "a question opens during confirmation").await;
+    let agent = lead(&stage);
+    heard(&h, &agent, "agent.turn_completed", 40);
+    let ctx = h.ctx.clone();
+    let backend = h.backend.clone();
+    let question = QuestionId::new();
+    let id = question.clone();
+    h.backend.after_next_open_call(move || {
+        backend.after_next_open_call(move || {
+            ctx.store
+                .try_lock()
+                .expect("no lock during backend reads")
+                .insert_question(&Question {
+                    id,
+                    number: 0,
+                    text: "Continue with this item?".into(),
+                    options: vec![],
+                    item: Some(item),
+                    aether: None,
+                    asked_by: None,
+                    asked_at: archon_core::now(),
+                    answer: None,
+                    answered_at: None,
+                })
+                .expect("item question opened during confirmation");
+        });
+    });
+    sweep(&h).await;
+    let open = h.ctx.store.lock().await.questions(true).unwrap();
+    assert!(open.iter().any(|q| q.id == question));
     assert_eq!(h.running().await[0].id, stage.id);
     assert!(!h.backend.cancelled().contains(&agent));
     assert!(h.kv(&format!("stall_intent:{}", stage.id)).await.is_none());

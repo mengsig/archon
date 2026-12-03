@@ -556,7 +556,7 @@ async fn stop_if(
         if let Some(confirmed) = confirmed
             && stall::is_stall(&reason)
         {
-            if !confirmed.still_quiet(ctx, &stage) {
+            if stall::waits_on_answer_in(&store, &stage)? || !confirmed.still_quiet(ctx, &stage) {
                 return Ok(FollowUp::default());
             }
             tracing::warn!(stage = %id, reason, "stage watchdog fired");

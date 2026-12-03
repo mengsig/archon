@@ -54,7 +54,7 @@ pub(super) async fn hold_deadline(
         return Ok(Some(false));
     }
     match move_deadline(ctx, stage, lead, now).await {
-        Ok(ahead) => Ok(Some(ahead)),
+        Ok(ahead) => Ok(ahead),
         Err(error) if resume::unanswered(&error) => {
             tracing::info!(%lead, %error, "deadline move unanswered; tried again next sweep");
             Ok(None)
@@ -64,13 +64,18 @@ pub(super) async fn hold_deadline(
 }
 
 /// Move held `stage`'s deadline, Aether's first, to 30 min past `now` but
-/// never past the item's deadline; `true` when it now lies ahead.
+/// never past the item's deadline. `None` while a helper raise needs retrying.
 async fn move_deadline(
     ctx: &DaemonContext,
     stage: &StageRun,
     lead: &AetherAgentId,
     now: Timestamp,
-) -> Result<bool, ArchonError> {
+) -> Result<Option<bool>, ArchonError> {
+    assert_eq!(
+        stage.state,
+        StageState::Running,
+        "only a running stage is held"
+    );
     assert_eq!(
         stage.aether_agent.as_ref(),
         Some(lead),
@@ -79,26 +84,32 @@ async fn move_deadline(
     // A steer's owed deadline is sent under the same lock, so neither lowers the other.
     let _steering = ctx.coordination.steering.hold(&stage.id).await;
     let Some((stored, item)) = running_deadline(ctx, &stage.id).await? else {
-        return Ok(false);
+        return Ok(Some(false));
     };
     let held = now + chrono::Duration::minutes(EXTENSION_MINUTES);
     let until = archon_core::deadline::bounded(held, item);
     if until <= now {
-        return Ok(false);
+        return Ok(Some(false));
     }
     if stored >= until {
-        return Ok(true);
+        return Ok(Some(true));
     }
-    if !raise(ctx, lead, until).await? {
-        return Ok(false);
+    match raise(ctx, lead, until).await? {
+        Raise::Complete => {}
+        Raise::LeadRefused => return Ok(Some(false)),
+        Raise::HelperPending => return Ok(None),
     }
     let kept = spawn::move_deadline(&mut *ctx.store.lock().await, &stage.id, until)?;
     // A steer stored a later one while ours was sent; Aether gets that again.
-    if kept > until && !raise(ctx, lead, kept).await? {
-        return Ok(false);
+    if kept > until {
+        return Ok(match raise(ctx, lead, kept).await? {
+            Raise::Complete => Some(true),
+            Raise::LeadRefused => Some(false),
+            Raise::HelperPending => None,
+        });
     }
     tracing::info!(stage = %stage.id, deadline = %kept, "agent held by Aether; deadline moved");
-    Ok(true)
+    Ok(Some(true))
 }
 
 /// The deadline in stage `id`'s stored request as it is now, with the item's
@@ -115,28 +126,38 @@ async fn running_deadline(
     Ok(stored.request.deadline.map(|at| (at, stored.item_deadline)))
 }
 
-/// Raise the deadline of `lead` and the agents beneath it to `until`;
-/// `false` when Aether refuses, most likely because the agent ended.
+#[derive(PartialEq, Eq)]
+enum Raise {
+    Complete,
+    LeadRefused,
+    HelperPending,
+}
+
+/// Raise the deadline of `lead` and the agents beneath it to `until`.
 async fn raise(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     until: Timestamp,
-) -> Result<bool, ArchonError> {
+) -> Result<Raise, ArchonError> {
     let update = AgentUpdate {
         deadline: Some(until),
         ..AgentUpdate::default()
     };
     assert!(!update.is_empty(), "a raise changes the deadline");
     let raised = match ctx.backend.supports_subtree_update().await? {
-        true => ctx.backend.update_subtree(lead, update).await,
+        true => ctx
+            .backend
+            .update_subtree(lead, update)
+            .await
+            .map(|()| Raise::Complete),
         false => raise_each(ctx, lead, update).await,
     };
     match raised {
-        Ok(()) => Ok(true),
+        Ok(outcome) => Ok(outcome),
         Err(error) if resume::unanswered(&error) || error.is_store() => Err(error),
         Err(refusal) => {
             tracing::warn!(%lead, %refusal, "held agent's deadline not moved");
-            Ok(false)
+            Ok(Raise::LeadRefused)
         }
     }
 }
@@ -148,13 +169,21 @@ async fn raise_each(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     update: AgentUpdate,
-) -> Result<(), ArchonError> {
+) -> Result<Raise, ArchonError> {
     let until = update.deadline.expect("a raise sets a deadline");
     ctx.backend.update_agent(lead, update.clone()).await?;
-    let helpers = ctx.backend.descendants(lead).await?;
+    let helpers = match ctx.backend.descendants(lead).await {
+        Ok(helpers) => helpers,
+        Err(error) if error.is_store() || resume::unanswered(&error) => return Err(error),
+        Err(error) => {
+            tracing::warn!(%lead, %error, "helpers unread; deadline raise remains pending");
+            return Ok(Raise::HelperPending);
+        }
+    };
     let lower = helpers.iter().filter(|helper| {
         helper.state == DescendantState::Live && helper.deadline.is_some_and(|d| d < until)
     });
+    let mut outcome = Raise::Complete;
     for helper in lower {
         assert_ne!(&helper.agent, lead, "an agent is not beneath itself");
         match ctx
@@ -165,15 +194,22 @@ async fn raise_each(
             Ok(()) => {}
             Err(error) if resume::unanswered(&error) || error.is_store() => return Err(error),
             Err(refusal) => {
-                let stopped = ctx.backend.is_stopped(&helper.agent).await?;
+                let stopped = match ctx.backend.is_stopped(&helper.agent).await {
+                    Ok(stopped) => stopped,
+                    Err(error) if error.is_store() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(agent = %helper.agent, %error, "helper state unread; deadline raise remains pending");
+                        false
+                    }
+                };
                 tracing::warn!(agent = %helper.agent, %refusal, stopped, "helper deadline not raised");
                 if !stopped {
-                    return Err(refusal);
+                    outcome = Raise::HelperPending;
                 }
             }
         }
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// The deadline the sweep enforces for `spawn` at `now`, and the one Aether's
@@ -264,7 +300,7 @@ async fn lift_one(
         return Ok(());
     }
     let lift = until > now && stored.request.deadline != Some(until);
-    if lift && !raise(ctx, lead, until).await? {
+    if lift && raise(ctx, lead, until).await? != Raise::Complete {
         return Ok(());
     }
     if let Some(item) = cap

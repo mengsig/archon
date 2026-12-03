@@ -537,6 +537,45 @@ async fn a_held_stage_past_its_deadline_is_not_timed_out() {
     ));
 }
 
+#[tokio::test]
+async fn a_held_stage_past_its_deadline_waits_for_a_refused_helper_raise() {
+    let h = Harness::new().await;
+    h.enqueue("held while a helper refuses a deadline raise once")
+        .await;
+    h.dispatch().await;
+    let stage = the_only_running(&h).await;
+    let lead = lead(&stage);
+    let past = common::expire_deadline(&h, &stage).await;
+    let helper = h.backend.delegate(&lead, common::MODEL);
+    h.backend.keep_live(&helper);
+    h.backend.limit_delegated(&helper, past);
+    h.backend.set_pulse(&lead, TreePulse { held: true, ..DEAD });
+    let backend = h.backend.clone();
+    h.backend.on_next_update(move || {
+        backend.fail_next_update(ArchonError::Invalid("helper refused once".into()));
+    });
+    sweep(&h).await;
+
+    assert_eq!(the_only_running(&h).await.id, stage.id);
+    assert_eq!(common::stored_deadline(&h, &stage).await, Some(past));
+    assert!(!h.backend.cancelled().contains(&lead));
+    assert_eq!(h.backend.updates().len(), 1, "the lead accepted its raise");
+
+    sweep(&h).await;
+    let moved = common::stored_deadline(&h, &stage)
+        .await
+        .expect("extended deadline");
+    assert!(moved > archon_core::now() + chrono::Duration::minutes(20));
+    assert!(
+        h.backend
+            .updates()
+            .iter()
+            .any(|(to, u)| *to == helper && u.deadline == Some(moved))
+    );
+    assert_eq!(the_only_running(&h).await.id, stage.id);
+    assert!(!h.backend.cancelled().contains(&lead));
+}
+
 /// An inspection holds the deadline only while the watchdog is there to
 /// resume it; with the watchdog off it can never wait forever.
 #[tokio::test]

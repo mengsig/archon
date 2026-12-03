@@ -426,3 +426,70 @@ async fn an_update_does_not_claim_a_plan_change_made_while_it_waited() {
     );
     assert!(adoption.is_empty(), "not the update's change: {adoption:?}");
 }
+
+#[tokio::test]
+async fn a_live_retune_a_later_writer_replaced_is_not_claimed_now() {
+    let mut config = Config::default();
+    config.models.effort_sizing = Some(false);
+    let h = harness(config).await;
+    let item = implementing(&h).await;
+    let stage = h.running().await.pop().expect("implement runs");
+    let agent = stage.aether_agent.expect("a running stage's agent");
+    // The steer's note is the last thing it delivers before the update after it.
+    let gate = h.backend.hold_next_message(&agent);
+    let plan = draft(json!({
+        "implement": [{"model": FAST, "effort": "low"}],
+        "implement.review": [{"model": BALANCED, "effort": "low"}],
+    }));
+    let patch = ItemPatch {
+        model_plan: Some(plan),
+        brief_append: Some("Switch to the faster model.".into()),
+        priority: Some(archon_core::queue::Priority::High),
+        ..ItemPatch::default()
+    };
+    let request = Request::UpdateItem {
+        item: item.id.clone(),
+        patch,
+    };
+    // As a reroute would, once the retune is delivered and before the update.
+    let reroute = async {
+        let held = async {
+            while h.backend.messages_held() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(10), held).await;
+        waited.expect("the steer's note is held");
+        let mut stored = h.item(&item.id).await;
+        let rerouted = vec![common::choice(BALANCED, Effort::High)];
+        stored
+            .model_plan
+            .legacy_mut()
+            .0
+            .insert("implement".into(), rerouted);
+        h.ctx
+            .store
+            .lock()
+            .await
+            .update_item(&stored)
+            .expect("stored");
+        gate.add_permits(1);
+    };
+    let (reply, ()) = tokio::join!(h.cli(request), reroute);
+    let (updated, adoption) = steered(reply.expect("updated"));
+    assert_eq!(
+        h.running().await[0].current_choice().model.to_string(),
+        FAST,
+        "the running attempt took the steer's model"
+    );
+    assert_eq!(
+        updated.model_plan.0["implement"][0].effort,
+        Effort::High,
+        "the later write is kept"
+    );
+    assert_eq!(
+        adoption,
+        [adopted("implement", Adoption::NextAttempt)],
+        "the attempt runs the steer's choice, not the plan's"
+    );
+}

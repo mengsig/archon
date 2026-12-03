@@ -80,6 +80,8 @@ pub(crate) struct Steered {
     pub retuned: Vec<plan::Retuned>,
     /// The model plan the steer found, read under the run table it changed it under.
     pub original: ModelPlan,
+    /// The model plan the steer stored, which a later writer may have changed since.
+    pub wrote: ModelPlan,
 }
 
 impl Steered {
@@ -87,6 +89,7 @@ impl Steered {
     pub(crate) fn waiting(item: QueueItem) -> Self {
         Self {
             original: item.model_plan.plan().clone(),
+            wrote: item.model_plan.plan().clone(),
             item,
             adoption: Vec::new(),
             retuned: Vec::new(),
@@ -199,6 +202,7 @@ pub(crate) async fn steer_stored(
     let adoption = change.adoption.clone();
     let retuned = change.retuned.clone();
     let original = change.original.clone();
+    let wrote = change.blueprint.item.model_plan.plan().clone();
     let follow = apply(ctx, table, run, change, asked.by).await?;
     let item = ctx.store.lock().await.item(id)?;
     assert_eq!(&item.id, id, "the store returns the item asked for");
@@ -207,6 +211,7 @@ pub(crate) async fn steer_stored(
         adoption,
         retuned,
         original,
+        wrote,
     };
     Ok(Some((follow, steered)))
 }

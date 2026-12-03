@@ -66,33 +66,31 @@ pub(super) async fn steer(
             return Ok(reply);
         }
     }
-    let steered = steer_run_or_waiting(ctx, by, id, steer).await?;
+    let budget = steer.budget_usd.is_some();
+    let steered = steer_by(ctx, by, id, steer).await?;
     let revised = items::update(ctx, id, patch, by.into()).await?;
-    Ok(budgets_off_of(steered, revised))
+    let adoption = after_update(steered.clone(), &revised);
+    let steered = items::item_reply(ctx, steered.item, budget).await;
+    Ok(with_adoption(budgets_off_of(steered, revised), adoption))
 }
 
 /// The reply to a steer and the update after it: the update's item, said
-/// to be set while budgets are off when the steer's was, and with the
-/// adoption of both.
+/// to be set while budgets are off when the steer's was.
 fn budgets_off_of(steered: Reply, revised: Reply) -> Reply {
     let budgets_off = match &steered {
         Reply::ItemBudgetsOff(_) => true,
         Reply::ItemSteered { budgets_off, .. } => *budgets_off,
         _ => false,
     };
-    let Some(after) = replied_item(&revised).map(|item| item.model_plan.plan().clone()) else {
-        return revised;
-    };
-    let adoption = combined(
-        (reply_adoption(&steered), None),
-        reply_adoption(&revised),
-        &after,
-    );
-    let revised = match (budgets_off, revised) {
+    match (budgets_off, revised) {
         (true, Reply::Item(item)) => Reply::ItemBudgetsOff(item),
+        (true, Reply::ItemSteered { item, adoption, .. }) => Reply::ItemSteered {
+            item,
+            adoption,
+            budgets_off,
+        },
         (_, revised) => revised,
-    };
-    with_adoption(revised, adoption)
+    }
 }
 
 /// Steer the live run of item `id` with `steer` and update it with `patch`
@@ -129,7 +127,7 @@ async fn steer_running_then_update(
 }
 
 /// When each key the whole request changed takes effect: the steer's adoption,
-/// measured from the plan it found, and the update's after it.
+/// held to the plans it found and wrote, and the update's after it.
 fn after_update(steered: Steered, reply: &Reply) -> Vec<PlanAdoption> {
     let Some(updated) = replied_item(reply) else {
         return steered.adoption;
@@ -138,29 +136,37 @@ fn after_update(steered: Steered, reply: &Reply) -> Vec<PlanAdoption> {
         updated.id, steered.item.id,
         "the update of the steered item"
     );
-    let steer = (steered.adoption, Some(&steered.original));
+    let steer = (steered.adoption, (&steered.original, &steered.wrote));
     combined(steer, reply_adoption(reply), updated.model_plan.plan())
 }
 
-/// The steer's adoption with the update's after it, each measured under the
-/// lock that made it: a key both changed applies from the next attempt, or is
-/// none when the plan the steer found (`original`) has it as it ends (`after`).
+/// The steer's adoption with the update's after it, the plan ending as `after`.
+/// A key back as the steer `found` it is none. One the steer adopted `Now` stays
+/// so only while `after` holds it as the steer `wrote` it: a later writer may not.
 fn combined(
-    (steer, original): (Vec<PlanAdoption>, Option<&ModelPlan>),
+    (steer, (found, wrote)): (Vec<PlanAdoption>, (&ModelPlan, &ModelPlan)),
     update: Vec<PlanAdoption>,
     after: &ModelPlan,
 ) -> Vec<PlanAdoption> {
-    assert!(update.iter().all(|a| a.adoption == Adoption::NextAttempt));
+    assert!(
+        update.iter().all(|a| a.adoption == Adoption::NextAttempt),
+        "an update retunes no live agent"
+    );
+    let holds = |plan: &ModelPlan, key: &str| plan.choices_for(key) == after.choices_for(key);
     let mut by_key: BTreeMap<String, Adoption> =
-        steer.into_iter().map(|a| (a.key, a.adoption)).collect();
-    for later in update {
-        let back =
-            original.is_some_and(|o| o.choices_for(&later.key) == after.choices_for(&later.key));
-        if by_key.contains_key(&later.key) && back {
-            by_key.remove(&later.key);
+        update.into_iter().map(|a| (a.key, a.adoption)).collect();
+    for asked in steer {
+        if holds(found, &asked.key) {
+            by_key.remove(&asked.key);
             continue;
         }
-        by_key.insert(later.key, Adoption::NextAttempt);
+        let now = asked.adoption == Adoption::Now && holds(wrote, &asked.key);
+        let adoption = if now {
+            Adoption::Now
+        } else {
+            Adoption::NextAttempt
+        };
+        by_key.insert(asked.key, adoption);
     }
     let adoption: Vec<PlanAdoption> = by_key
         .into_iter()
@@ -286,10 +292,24 @@ async fn steer_run_or_waiting(
     ctx: &DaemonContext,
     by: SteeredBy,
     id: &QueueItemId,
-    mut steer: Steer,
+    steer: Steer,
 ) -> Result<Reply, ArchonError> {
+    let budget = steer.budget_usd.is_some();
+    let steered = steer_by(ctx, by, id, steer).await?;
+    let reply = super::items::item_reply(ctx, steered.item, budget).await;
+    Ok(with_adoption(reply, steered.adoption))
+}
+
+/// Steer item `id` as `by` asks: through its live run, or as it waits.
+async fn steer_by(
+    ctx: &DaemonContext,
+    by: SteeredBy,
+    id: &QueueItemId,
+    mut steer: Steer,
+) -> Result<Steered, ArchonError> {
     let catalog = steer_catalog(ctx, &mut steer).await?;
     let item = ctx.store.lock().await.item(id)?;
+    assert_eq!(&item.id, id, "the store returns the item asked for");
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let sources = Sources::read(&env, &item, &steer)?;
     let asked = Asked {
@@ -300,9 +320,7 @@ async fn steer_run_or_waiting(
         plan: None,
         catalog: catalog.as_ref(),
     };
-    let steered = steer_as(ctx, &asked, id).await?;
-    let reply = super::items::item_reply(ctx, steered.item, steer.budget_usd.is_some()).await;
-    Ok(with_adoption(reply, steered.adoption))
+    steer_as(ctx, &asked, id).await
 }
 
 /// Steer the item through its live run or as it waits, whichever it is by

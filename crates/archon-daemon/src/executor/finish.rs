@@ -75,6 +75,8 @@ pub(super) async fn finish_run(
     };
     Box::pin(delete_role_branches(ctx, &run)).await?;
     let plan = super::plan_view::finished(ctx, table, (&run, &state)).await?;
+    let succeeded = matches!(state, RunState::Succeeded { .. });
+    let known = super::review_post::before_finish(ctx, &run, succeeded).await?;
     let now = archon_core::now();
     let finished = {
         let mut store = ctx.store.lock().await;
@@ -97,9 +99,16 @@ pub(super) async fn finish_run(
         {
             store.kv_delete(&key)?;
         }
+        // The kept review post and its blocker commit with the run, so a crash leaves neither half done.
+        let (writes, owed) = super::review_post::finishing(&store, &run, succeeded, known)?;
+        if let (Some(owed), RunState::Succeeded { summary }) = (&owed, &mut state) {
+            // The item's own summary leads with it, so every report of the finish carries it.
+            *summary = format!("{owed}\n{summary}");
+        }
         run.finish(state, now)?;
         let mut finished =
-            store.finish_run_with_plan(&run, plan.as_ref(), item_state(&run), now)?;
+            store.finish_run_with_writes(&run, plan.as_ref(), item_state(&run), now, &writes)?;
+        finished.answers.append(&mut finished.notices);
         if let Some(planned) = &repair {
             match planned.requeue(&mut store) {
                 Ok(queued) => finished.item = queued,
@@ -109,8 +118,9 @@ pub(super) async fn finish_run(
                 }
             }
         }
-        finished
+        (finished, owed)
     };
+    let (finished, owed) = finished;
     crate::learned::finished(ctx, &run).await;
     let item = finished.item;
     frozen::discard(&ctx.paths.data_dir, &run.id);
@@ -129,7 +139,11 @@ pub(super) async fn finish_run(
     }
     assert!(item.state.is_terminal(), "finish_run settles the item");
     let pr_url = pr_url(ctx, &run).await?;
-    announce(ctx, &item, Some(&run), blocker, pr_url).await?;
+    let told = Told {
+        blocker,
+        owed: owed.as_deref(),
+    };
+    announce(ctx, &item, Some(&run), told, pr_url).await?;
     let mut follow = FollowUp::poke();
     follow.stop.push(run.id.clone());
     follow.stacks.extend(stacks_of(ctx, &run).await?);
@@ -435,6 +449,16 @@ pub(super) async fn remove_worktree(
     Ok(())
 }
 
+/// What a finished item's news tells beyond its outcome.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Told<'a> {
+    /// The operator must act.
+    pub blocker: bool,
+    /// The blocker of a passed review whose required post is still owed,
+    /// already in the feed and leading the item's summary.
+    pub owed: Option<&'a str>,
+}
+
 /// One `Blocker` when the operator must act, otherwise an `Outcome`, and the
 /// orchestrator's `item_finished` news: a trigger when it has something to
 /// do about it, otherwise a line of its next trigger (ARCHITECTURE §5.4).
@@ -442,12 +466,16 @@ pub(super) async fn announce(
     ctx: &DaemonContext,
     item: &QueueItem,
     run: Option<&PipelineRun>,
-    blocker: bool,
+    told: Told<'_>,
     pr_url: Option<String>,
 ) -> Result<(), ArchonError> {
     assert!(
         item.state.is_terminal(),
         "only finished items are announced"
+    );
+    assert!(
+        told.owed.is_none() || matches!(item.state, QueueState::Succeeded { .. }),
+        "only a passed review owes its post"
     );
     let acceptance =
         super::acceptance::readiness(ctx, item, crate::readers::ReadOn::Writer).await?;
@@ -460,18 +488,7 @@ pub(super) async fn announce(
     } else {
         outcome_text(item)
     };
-    let stages = match run {
-        Some(run) if !matches!(item.state, QueueState::Succeeded { .. }) => {
-            match ctx.store.lock().await.stage_runs(&run.id) {
-                Err(error) if !error.is_store() => {
-                    tracing::warn!(run = %run.id, %error, "stage rows unreadable; notice without them");
-                    Vec::new()
-                }
-                other => other?,
-            }
-        }
-        _ => Vec::new(),
-    };
+    let stages = notice_stages(ctx, item, run).await?;
     let advice = failure_advice(item, run, &stages);
     let notice = if matches!(item.state, QueueState::Failed { .. }) {
         failure_notice(item, run, &stages)
@@ -482,14 +499,17 @@ pub(super) async fn announce(
             None => clipped,
         }
     };
-    let needs_operator = blocker || failed_blocked(item);
+    let needs_operator = told.blocker || told.owed.is_some() || failed_blocked(item);
     let run = run.map(|r| &r.id);
     let kind = if needs_operator {
         NotificationKind::Blocker
     } else {
         NotificationKind::Outcome
     };
-    notify(ctx, kind, &notice, Some(&item.id), run).await?;
+    // The owed post's blocker, committed with the run, is its completion notice.
+    if told.owed.is_none() {
+        notify(ctx, kind, &notice, Some(&item.id), run).await?;
+    }
     crate::push::finished(ctx, item, needs_operator);
     ctx.coordination.changed.notify_one();
     if item.initiative.is_some() {
@@ -517,6 +537,26 @@ pub(super) async fn announce(
         ctx.mirrors.request_repo(repo);
     }
     tell_orchestrator(ctx, item, finished, needs_operator).await
+}
+
+/// The stage runs a failed item's notice reads; none for a success.
+async fn notice_stages(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    run: Option<&PipelineRun>,
+) -> Result<Vec<StageRun>, ArchonError> {
+    assert!(item.state.is_terminal(), "only a finished item is told");
+    let Some(run) = run.filter(|_| !matches!(item.state, QueueState::Succeeded { .. })) else {
+        return Ok(Vec::new());
+    };
+    assert_eq!(run.item, item.id, "the run is the item's");
+    match ctx.store.lock().await.stage_runs(&run.id) {
+        Err(error) if !error.is_store() => {
+            tracing::warn!(run = %run.id, %error, "stage rows unreadable; notice without them");
+            Ok(Vec::new())
+        }
+        other => other,
+    }
 }
 
 /// Hand `finished` to the orchestrator; a routine success waits up to [`MAX_SUCCESS_DEFER`]
@@ -899,7 +939,7 @@ pub(super) async fn cancel_item(
         .lock()
         .await
         .transition_item(id, next, archon_core::now())?;
-    announce(ctx, &item, None, false, None).await?;
+    announce(ctx, &item, None, Told::default(), None).await?;
     Ok(FollowUp::poke())
 }
 

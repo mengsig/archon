@@ -281,7 +281,7 @@ async fn the_child_receives_only_the_order_for_its_review_scope() {
     for features in [&[CHILD_PREAMBLE_FEATURE][..], &[]] {
         let h = Harness::new().await;
         let aether = common::connect_aether_featuring(&h, features).await;
-        crate::executor::adaptive_item(&h).await;
+        crate::capped_retry::strict_item(&h).await;
         let lead = h.running().await.remove(0).aether_agent.expect("a lead");
         let policy = h.backend.requests()[0].delegation_policy.clone().unwrap();
         let model = policy.exempt_models.first().unwrap().to_string();
@@ -303,11 +303,11 @@ async fn the_child_receives_only_the_order_for_its_review_scope() {
                 ),
             ]),
         );
-        for (child, expected, other) in [
-            (&first, INITIAL_REVIEW_ORDER, FIX_REVIEW_ORDER),
-            (&fix, FIX_REVIEW_ORDER, INITIAL_REVIEW_ORDER),
+        for (seq, child, expected, other) in [
+            (71, &first, INITIAL_REVIEW_ORDER, FIX_REVIEW_ORDER),
+            (72, &fix, FIX_REVIEW_ORDER, INITIAL_REVIEW_ORDER),
         ] {
-            handle(&h, &created_on(&model, &lead, child, 71)).await;
+            handle(&h, &created_on(&model, &lead, child, seq)).await;
             let [note] = notes_to(&h, child).try_into().expect("one note");
             assert!(note.contains(expected), "{note}");
             assert!(!note.contains(other), "{note}");

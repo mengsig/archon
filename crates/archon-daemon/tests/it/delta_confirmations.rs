@@ -107,16 +107,17 @@ fn confirming(fixed: &Fixed, resolved: Value) -> Value {
 /// The delta reviewer's result for `fixed`: its `summary` and `structured`.
 type Shape = fn(&Fixed) -> (String, Value);
 
+const PASS: &str = "VERDICT: PASS";
+
 fn id_strings(fixed: &Fixed) -> (String, Value) {
-    ("Verdict: PASS.".into(), confirming(fixed, json!(fixed.ids)))
+    (PASS.into(), confirming(fixed, json!(fixed.ids)))
 }
 
 fn summaries(fixed: &Fixed) -> (String, Value) {
     let [one, two] = &fixed.ids;
     let resolved = json!([{"id": one, "summary": "null check added"},
         {"id": two, "summary": "lock released before the await"}]);
-    let summary = "Verdict: PASS. Both blockers were fixed.".into();
-    (summary, confirming(fixed, resolved))
+    (PASS.into(), confirming(fixed, resolved))
 }
 
 fn resolutions_with_checks(fixed: &Fixed) -> (String, Value) {
@@ -125,7 +126,7 @@ fn resolutions_with_checks(fixed: &Fixed) -> (String, Value) {
         {"id": two, "resolution": "released", "risk": "low"}]);
     let mut verdict = confirming(fixed, resolved);
     verdict["checks"] = json!(["cargo test -p archon-daemon: ok"]);
-    ("Reviewed the fix delta.".into(), verdict)
+    (PASS.into(), verdict)
 }
 
 /// Only `status` is read: a note beside a `"resolved"` or absent status is not.
@@ -133,10 +134,7 @@ fn status_beside_notes(fixed: &Fixed) -> (String, Value) {
     let [one, two] = &fixed.ids;
     let resolved = json!([{"id": one, "status": "resolved", "summary": "was open"},
         {"id": two, "disposition": "reopened, then fixed"}]);
-    (
-        "Reviewed the fix delta.".into(),
-        confirming(fixed, resolved),
-    )
+    (PASS.into(), confirming(fixed, resolved))
 }
 
 /// As one run's reviewer returned it: no `verdict` in `structured`, which a
@@ -146,7 +144,7 @@ fn no_structured_verdict(fixed: &Fixed) -> (String, Value) {
     verdict.as_object_mut().unwrap().remove("verdict");
     let (head, base) = (&verdict["head"], &verdict["base"]);
     let summary = format!(
-        "Both blockers are fixed.\nhead: {}\nbase: {}\nVERDICT: PASS",
+        "head: {}\nbase: {}\n{PASS}",
         head.as_str().unwrap(),
         base.as_str().unwrap()
     );
@@ -220,33 +218,37 @@ async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
         }),
     ];
     for (name, second) in seconds {
-        let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
-        let lead = h.running().await.remove(0);
-        let workspace = h.run(&item.id).await.workspace;
-        let fixed = failed_then_fixed(&h, &lead, &workspace).await;
-        let open = &fixed.ids[1];
-        let first = json!({"id": fixed.ids[0], "summary": "null check added"});
-        let mut structured = confirming(&fixed, json!([first]));
-        second(open, &mut structured);
-        let delta = delta_review(&h, &lead, "Reviewed the fix delta.", structured).await;
-        lead_passes(&h, &fixed, &fixed.shipped, &[&fixed.first, &delta]).await;
-        let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-            panic!("{name}: an unconfirmed blocker must keep the change from shipping")
-        };
-        assert!(
-            error.contains(&format!("Open blocking finding IDs: {open}.")),
-            "{name}: {error}"
-        );
-        let why = format!(
-            "`{open}`: reviewer {delta} passed {} (a delta from {}; its `resolved_findings` \
-             gives {}) without confirming it in `resolved_findings`",
-            &fixed.shipped["commit"].as_str().unwrap()[..12],
-            &fixed.failed_head.as_str().unwrap()[..12],
-            fixed.ids[0]
-        );
-        assert!(error.contains(&why), "{name}: {error}");
+        assert_unconfirmed_blocker_held(name, second).await;
     }
+}
+
+async fn assert_unconfirmed_blocker_held(name: &str, second: Unconfirmed) {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let fixed = failed_then_fixed(&h, &lead, &workspace).await;
+    let open = &fixed.ids[1];
+    let first = json!({"id": fixed.ids[0], "summary": "null check added"});
+    let mut structured = confirming(&fixed, json!([first]));
+    second(open, &mut structured);
+    let delta = delta_review(&h, &lead, PASS, structured).await;
+    lead_passes(&h, &fixed, &fixed.shipped, &[&fixed.first, &delta]).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("{name}: an unconfirmed blocker must keep the change from shipping")
+    };
+    assert!(
+        error.contains(&format!("Open blocking finding IDs: {open}.")),
+        "{name}: {error}"
+    );
+    let why = format!(
+        "`{open}`: reviewer {delta} passed {} (a delta from {}; its `resolved_findings` \
+         gives {}) without confirming it in `resolved_findings`",
+        &fixed.shipped["commit"].as_str().unwrap()[..12],
+        &fixed.failed_head.as_str().unwrap()[..12],
+        fixed.ids[0]
+    );
+    assert!(error.contains(&why), "{name}: {error}");
 }
 
 /// A confirmation whose delta starts after the fix, so it never read the fix
@@ -262,7 +264,7 @@ async fn a_confirmation_that_skips_the_fix_keeps_the_change_from_shipping() {
     let mut structured = confirming(&fixed, json!(fixed.ids));
     structured["base"] = fixed.shipped["commit"].clone();
     structured["head"] = later["commit"].clone();
-    let delta = delta_review(&h, &lead, "Reviewed the last commit.", structured).await;
+    let delta = delta_review(&h, &lead, PASS, structured).await;
     lead_passes(&h, &fixed, &later, &[&fixed.first, &delta]).await;
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
         panic!("a confirmation that skips the fix must keep the change from shipping")
@@ -296,7 +298,7 @@ async fn a_chain_of_delta_reviews_settles_each_blocker_where_it_was_confirmed() 
     let shipped = commit_fix(&workspace, "unlocked", &[two.clone(), relisted.clone()]);
     let confirm = json!({"verdict": "pass", "base": second_head, "head": shipped["commit"],
         "findings": [], "resolved_findings": [two, {"id": relisted}]});
-    let third = delta_review(&h, &lead, "Reviewed the second fix.", confirm).await;
+    let third = delta_review(&h, &lead, PASS, confirm).await;
     lead_passes(&h, &fixed, &shipped, &[&fixed.first, &second, &third]).await;
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
@@ -357,8 +359,9 @@ async fn a_disputed_blocker_the_next_reviewer_withdraws_lets_the_change_ship() {
     let workspace = h.run(&item.id).await.workspace;
     let (failed_head, id, first, shipped) = failed_then_disputed(&h, &lead, &workspace).await;
     let withdrawn = json!({"verdict": "pass", "base": failed_head, "head": shipped["commit"],
-        "findings": [], "resolved_findings": [{"id": id, "status": "withdrawn"}]});
-    let delta = delta_review(&h, &lead, "Withdrawn: the request asks for 400.", withdrawn).await;
+        "findings": [], "resolved_findings": [{"id": id, "status": "withdrawn",
+            "summary": "The request asks for 400."}]});
+    let delta = delta_review(&h, &lead, PASS, withdrawn).await;
     lead_completes(&h, &shipped, &[&first, &delta]).await;
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");

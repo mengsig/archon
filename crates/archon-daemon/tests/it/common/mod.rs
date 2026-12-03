@@ -1549,13 +1549,13 @@ impl FakeBackend {
         agent
     }
 
-    /// The delegated `agent` completed its task with `structured` as its
-    /// result, as a reviewer returns its verdict.
+    /// The delegated `agent` completed its task with only a structured result.
+    /// Use `complete_delegated_with` to test a reviewer's prose.
     pub fn complete_delegated(&self, agent: &AetherAgentId, structured: serde_json::Value) {
         self.complete_delegated_with(
             agent,
             StageOutcome::Completed {
-                summary: "reviewed".into(),
+                summary: String::new(),
                 structured: Some(structured),
             },
         );
@@ -1577,7 +1577,7 @@ impl FakeBackend {
             .clone()
             .expect("a delegated agent has a task");
         let outcome = StageOutcome::Completed {
-            summary: "reviewed".into(),
+            summary: String::new(),
             structured: Some(structured),
         };
         state.settle(task, outcome);

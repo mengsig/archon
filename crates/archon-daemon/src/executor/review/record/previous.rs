@@ -34,7 +34,7 @@ pub(in crate::executor::review) fn same_run_blockers(
         .into_iter()
         .flat_map(|prior| prior.findings);
     Ok(findings
-        .filter(|f| f.blocking && f.resolved_in.is_none())
+        .filter(|f| f.blocking && f.is_open())
         .map(|f| f.id)
         .collect())
 }
@@ -44,10 +44,14 @@ pub(super) struct Prior {
     head: Option<String>,
     pub(super) findings: Vec<Finding>,
     record: Value,
+    delta_history: Option<DeltaHistory>,
 }
 
 impl Prior {
     pub(super) fn history(&self) -> DeltaHistory {
+        if let Some(history) = &self.delta_history {
+            return history.clone();
+        }
         let saved = |key: &str| {
             self.record
                 .get(key)
@@ -146,11 +150,20 @@ fn read_prior(stage: &StageRun) -> Result<Option<Prior>, ArchonError> {
         .and_then(|r| r.get("head"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let delta_history: Option<DeltaHistory> = record
+        .get("delta_history")
+        .map(|history| serde_json::from_value(history.clone()))
+        .transpose()?;
+    let head = delta_history
+        .as_ref()
+        .and_then(|history| history.latest_reviewed.clone())
+        .or(head);
     Ok(Some(Prior {
         stage: stage.id.clone(),
         head,
         findings: found.into_values().collect(),
         record: record.clone(),
+        delta_history,
     }))
 }
 
@@ -184,7 +197,7 @@ pub(in crate::executor) fn prior_handoff(
     let findings: Vec<_> = prior
         .findings
         .iter()
-        .filter(|finding| finding.resolved_in.is_none() && (!scoped || finding.blocking))
+        .filter(|finding| finding.is_open() && (!scoped || finding.blocking))
         .map(|finding| (finding.id.as_str(), finding.description.as_str()))
         .collect();
     if findings.is_empty() {
@@ -267,7 +280,7 @@ pub(super) fn update_previous(
     rounds: &Rounds<'_>,
 ) -> Option<(StageRunId, Value)> {
     assert_ne!(stage.id, previous.stage);
-    let first = rounds.rounds.first().expect("a settled review has rounds");
+    let first = rounds.rounds.first()?;
     let last = previous
         .record
         .get_mut("rounds")?

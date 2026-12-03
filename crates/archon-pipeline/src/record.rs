@@ -1,5 +1,7 @@
 //! Why a submitted record is refused, in words the agent that wrote it can act on.
 
+use crate::review::BlockerDecisions;
+
 /// What answers a refused record, as the check that refuses it says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Remedy {
@@ -19,13 +21,18 @@ pub enum Remedy {
 pub struct Refusal {
     pub why: String,
     pub remedy: Remedy,
+    pub review_decisions: Option<Box<BlockerDecisions>>,
 }
 
 impl Refusal {
     pub fn new(why: impl Into<String>, remedy: Remedy) -> Self {
         let why = why.into();
         assert!(!why.is_empty(), "a refusal says why");
-        Self { why, remedy }
+        Self {
+            why,
+            remedy,
+            review_decisions: None,
+        }
     }
 
     /// A refusal that no rewrite of the record answers.

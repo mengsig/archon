@@ -539,6 +539,11 @@ async fn reroute(
             Ok(merged) => merged,
             Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
         };
+    let review = ctx.store.lock().await.run_review(&claimed.run.id)?;
+    let merged = match checked_review_head(merged, review.as_ref()) {
+        Ok(merged) => merged,
+        Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
+    };
     tracing::info!(run = %claimed.run.id, merged = %rerouted.onto.pr.url(), commit = %merged.commit, "onto pull request merged; delivering in a new one");
     open_for_delivery(ctx, claimed, repo, &merged, opening).await
 }
@@ -768,13 +773,27 @@ async fn prove(
         Ok(checked) => checked,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let full = crate::worktree::stack::is_commit_id(&checked.commit);
-    assert!(
-        full,
-        "the checks prove a full commit id: {:?}",
-        checked.commit
-    );
-    Ok(Ok(checked))
+    let review = ctx.store.lock().await.run_review(&run.id)?;
+    Ok(checked_review_head(checked, review.as_ref()))
+}
+
+fn checked_review_head(
+    checked: checks::Checked,
+    review: Option<&archon_queue::RunReview>,
+) -> Result<checks::Checked, String> {
+    assert!(crate::worktree::stack::is_commit_id(&checked.commit));
+    let Some(review) = review else {
+        return Ok(checked);
+    };
+    assert!(crate::worktree::stack::is_commit_id(&review.head));
+    if review.allows_same_tree_commit || checked.commit == review.head {
+        return Ok(checked);
+    }
+    Err(format!(
+        "the delivery head {} differs from the reviewed head {}. A matching tree cannot \
+         verify the history of a Review-Fix. Review the delivery head before shipping",
+        checked.commit, review.head
+    ))
 }
 
 /// The reviewed head the commits of an item `stacked` on a reviewed pull

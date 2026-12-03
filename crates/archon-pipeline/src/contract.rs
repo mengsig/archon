@@ -858,6 +858,18 @@ fn review_rules(duty: ReviewDuty) -> String {
             "with a blocking finding open, call `fail_task` and say which.",
         ),
     };
+    let fix_review = if duty.records_verdict {
+        String::new()
+    } else {
+        let scope = crate::child_brief::FIX_REVIEW_SCOPE;
+        let order = crate::child_brief::FIX_REVIEW_ORDER;
+        format!(
+            "\n- {FIX_REVIEW_RULE} Archon judges a delta verdict by its listed findings. \
+                 If a delta lists only follow-ups, include that read in your record and precheck \
+                 before ordering more fixes. Include the standalone line `{scope}` in each delta \
+                 reviewer's instructions, followed by this order:\n\n{order}\n"
+        )
+    };
     let rules = format!(
         "{REVIEW_HEADING}\n\
          {HOLDS_REVIEW}: the change as it finally stands is reviewed \
@@ -867,7 +879,7 @@ fn review_rules(duty: ReviewDuty) -> String {
          (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
          ```json\n{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [{named}]}}}}\n```\n\n\
          {skip}\
-         {rounds}{coverage}{open}\n\
+         {rounds}{fix_review}{coverage}{open}\n\
          {REVIEW_LINE_RULE}"
     );
     debug_assert!(rules.ends_with('\n'), "sections end with a newline");
@@ -1120,6 +1132,8 @@ fn own_reviewer_rules(instructions: &str) -> impl Iterator<Item = &str> {
 /// The sentence of every contract issued since blockers need a probe.
 pub const PROBE_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
 
+pub const FIX_REVIEW_RULE: &str = "Fix reviews classify each new blocker independently.";
+
 /// How the review section of a rendered contract opens, and how any section does.
 const REVIEW_HEADING: &str = "\n## Review on record\n";
 const SECTION_HEADING: &str = "\n## ";
@@ -1156,6 +1170,12 @@ pub fn issued_before_probes(instructions: &str) -> bool {
 pub fn reviews_before_probes(instructions: &str) -> bool {
     let holds = |section: &str| section.contains(HOLDS_REVIEW);
     review_section(instructions).is_some_and(holds) && issued_before_probes(instructions)
+}
+
+/// The lead was issued separate whole-change and fix review orders.
+pub fn has_fix_review_order(instructions: &str) -> bool {
+    review_section(instructions)
+        .is_some_and(|section| section.contains(FIX_REVIEW_RULE) && section.contains(PROBE_RULE))
 }
 
 /// The reviewers contract `instructions` names, as rendered here, each at
@@ -1266,12 +1286,12 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 `mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
 tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
-`false`: only blocking ones fail. A new blocker quotes the request, or a spec or doc line \
+`false`: only blocking ones fail. On whole-change reads, a new blocker quotes the request, or a spec or doc line \
 with its path, in `citation`, and gives `probe`, `{\"command\", \"expected\", \"observed\"}` \
 all filled: a probe you can rerun that shows the violation (a surviving mutant for a missing \
-test). Archon records a new blocker lacking either as a follow-up. Tell each reviewer to list the behaviour the request \
+test). Archon records a new blocker lacking either as a follow-up. Tell whole-change reviewers to list the behaviour the request \
 requires or clearly implies (ordering and precedence, boundaries, invariants of rejected \
-operations, interface shapes, formats) and to probe the change for each itself. A re-reviewer marks a missing or weak test it finds \
+operations, interface shapes, formats), probe the change themselves, and report every finding in one verdict. A re-reviewer marks a missing or weak test it finds \
 anew `\"category\": \"test-gap\"`: a follow-up. List the rest as follow-ups in your summary";
 
 /// Distinct heads failed with blockers before escalation or one confirmation.
@@ -1289,16 +1309,14 @@ Replace any cancelled reader with a whole-change read. Commit fixes with a \
 or spec refutes it, change no code: commit its trailer (empty if need be) quoting the refuting \
 text, and list it as disputed. The next reviewer upholds it, listed with its `id` and a \
 `citation`, or gives it `\"status\": \"withdrawn\"` in `resolved_findings`. Give delta reviewers \
-the request verbatim and each cited text: they check no fix changed other requested or documented \
-behaviour. Have one new reviewer verify each open finding's \
+the request verbatim, the first failed head (or first reviewed head if none failed), and a fix \
+mandate of each open finding's ID, required change, cited text, and what changed to address it. \
+Have one new reviewer verify each open finding's \
 fix and read only the delta from the last reviewed head, including after a pass. Amend \
 or rebase needs whole-change reads. List all open findings and their IDs \
 (`reviewer-agent:1-based position in findings`) in the prompt. \
 Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward \
-unless a pass covered the committed fix. \
-Tell every delta reviewer to fail only on a defect in its commits or an open finding \
-unfixed: a new finding in code a pass already read is `\"blocking\": false`. New blockers \
-need `failure_scenario` (input and wrong result or crash). The last pass reads the final head. \
+unless a pass covered the committed fix. The last pass reads the final head. \
 Use the merge base for a whole read. After 3 heads fail with blockers, commit all fixes and wait \
 for Archon's one final confirmation. Use its base and head. On pass, precheck and complete. \
 The stage ends after 30 minutes with no new commit or running child. If you cannot commit every fix, fail.\n";
@@ -2026,6 +2044,11 @@ mod tests {
     fn review_holders_re_review_only_the_fix_with_one_reviewer() {
         for reviewers in [1, 3] {
             let text = work_contract(owing(reviewers, false));
+            assert!(has_fix_review_order(&text));
+            let earlier = text.replace(FIX_REVIEW_RULE, "");
+            assert!(!has_fix_review_order(&format!(
+                "{earlier}\n## Learned advice\n{FIX_REVIEW_RULE}"
+            )));
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             for said in [
                 "Delegate with `wait: false`, then use `wait_for`",
@@ -2039,9 +2062,8 @@ mod tests {
                 "Ask for `resolved_findings` and `findings[].id` for open issues",
                 "Carry omissions forward",
                 "On pass, precheck and complete",
-                "Tell every delta reviewer to fail only on a defect in its commits or an open \
-                 finding unfixed",
-                "a new finding in code a pass already read is `\"blocking\": false`",
+                FIX_REVIEW_RULE,
+                "When the comparison is inconclusive, keep the blocker even if a probe is unavailable",
                 "If you cannot commit every fix, fail",
                 "As many as the review asks must have read the whole change",
                 "must have passed the branch head itself, whole or as a delta from a reviewed base",
@@ -2053,11 +2075,11 @@ mod tests {
                     "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
                 ),
                 "marks a missing or weak test it finds anew `\"category\": \"test-gap\"`: a follow-up",
-                "A new blocker quotes the request, or a spec or doc line with its path, in `citation`",
+                "On whole-change reads, a new blocker quotes the request, or a spec or doc line with its path, in `citation`",
                 "Archon records a new blocker lacking either as a follow-up",
                 "if the request or spec refutes it, change no code",
                 "or gives it `\"status\": \"withdrawn\"` in `resolved_findings`",
-                "Give delta reviewers the request verbatim and each cited text",
+                "Give delta reviewers the request verbatim, the first failed head",
             ] {
                 assert!(text.contains(said), "missing {said:?} in {text}");
             }

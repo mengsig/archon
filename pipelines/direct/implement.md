@@ -32,11 +32,14 @@ Attempt {{attempt}}: build on what the branch already holds.
    the base (`{{base_commit}}`) and head commits,
    changed paths, the checks you ran and the verdict your contract shows,
    each reviewer at medium effort or higher whatever your own, told to
-   probe the request's behaviour itself. Apply your contract's command bounds, its blocking class and its
-   one-reviewer re-review of only the fix; if no reviewer read the whole
-   change, that review reads it from the merge base. Run any missing review.
+   read the whole change, probe the requested behaviour, and return every finding
+   in one verdict. Apply your contract's command bounds and blocking class.
+   For a fix, send one reviewer the fix mandate with the open IDs and what each
+   requires, the original request for reference, and the first head for paired
+   evidence. Use the contract's fix review order. Any missing whole-change
+   review starts from the merge base.
    Dispute, as your contract says, a blocker the text it cites refutes; give
-   the re-reviewer the brief verbatim.
+   the re-reviewer the quote that supports the dispute.
 
 Finish with `complete_task`: the `structured` data your contract requires,
 `pr.summary` and `evidence` included, and a summary of a few lines: what changed, the checks and their results,

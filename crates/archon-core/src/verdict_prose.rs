@@ -220,8 +220,25 @@ impl ClauseReport {
             predicate if ZERO.contains(count) => predicate,
             _ => return false,
         };
-        predicate.is_empty()
-            || follows(predicate, &[&FOUND, &REMAIN, &LINGER]) == Some(predicate.len())
+        if predicate.is_empty() {
+            return true;
+        }
+        let end = follows(predicate, &[&FOUND, &REMAIN, &LINGER]).unwrap_or(0);
+        match &predicate[end..] {
+            [] => true,
+            [
+                "in" | "on" | "at" | "within" | "across" | "during" | "for",
+                scope @ ..,
+            ] => {
+                !scope.is_empty()
+                    && !scope.split(|w| BREAKS.contains(w)).skip(1).any(|claim| {
+                        claim
+                            .iter()
+                            .any(|w| REMAIN.contains(w) || LINGER.contains(w))
+                    })
+            }
+            _ => false,
+        }
     }
 }
 
@@ -286,6 +303,9 @@ fn report_at(
             if PROBLEMS.contains(&word) {
                 return None;
             }
+            if stated_fix(rest) == Some(Fix::Proposed) {
+                return Some(0);
+            }
             let predicate = words[..at]
                 .iter()
                 .rev()
@@ -334,10 +354,31 @@ fn problem_at(words: &[&str], at: usize, mentions: BlockerMentions) -> bool {
     if mentions != BlockerMentions::SettledDelta || !blocker {
         return false;
     }
-    let predicate = words[at + 1..]
-        .iter()
-        .find(|w| !FILLERS.contains(w) && !["all", "both", "each", "already"].contains(w));
-    !predicate.is_some_and(|w| CLOSED.contains(w))
+    stated_fix(&words[at + 1..]) != Some(Fix::Completed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fix {
+    Completed,
+    Proposed,
+}
+
+fn stated_fix(words: &[&str]) -> Option<Fix> {
+    let mut fix = Fix::Completed;
+    for word in words {
+        if CLOSED.contains(word) {
+            return Some(fix);
+        }
+        match *word {
+            "will" | "would" | "shall" | "should" | "may" | "might" | "can" | "could" => {
+                fix = Fix::Proposed;
+            }
+            "is" | "are" | "was" | "were" | "be" | "been" | "have" | "has" | "had" | "all"
+            | "both" | "each" | "already" | "also" | "currently" | "now" | "still" => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Words that end a clause's denial: what follows them is a new claim.

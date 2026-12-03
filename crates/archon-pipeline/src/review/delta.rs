@@ -637,6 +637,12 @@ mod tests {
                     "{report}"
                 );
                 assert!(read("There is still one blocker.").is_err(), "{report}");
+                for proposal in [
+                    "Open blockers will all be fixed in the next release.",
+                    "The blocker might have been resolved.",
+                ] {
+                    assert!(read(proposal).is_err(), "{report}");
+                }
                 assert!(
                     read("A blocking finding is still open.").is_err(),
                     "{report}"
@@ -646,6 +652,8 @@ mod tests {
                     "Open blockers have been resolved.",
                     "Open blockers have all been resolved.",
                     "Remaining blockers: none.",
+                    "Remaining blockers: none found in this revision.",
+                    "Remaining blockers: none in the remaining files.",
                     "Remaining blockers: no blockers.",
                 ] {
                     assert_eq!(read(settled).is_ok_and(|v| v.pass), confirmed, "{report}");

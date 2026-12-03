@@ -1549,6 +1549,61 @@ async fn load(ctx: &DaemonContext, stage: &StageRunId) -> Result<Tally, ArchonEr
     load_from(&*ctx.store.lock().await, stage)
 }
 
+/// What one stage attempt read that reviews.
+pub(super) struct ReviewersRead {
+    /// A child of the reviewer role returned a verdict.
+    pub reported: bool,
+    /// The agents of the fails read beside no reviewer's report: a worker's
+    /// failing check, or a fail kept before reports were.
+    unreported_fails: Vec<String>,
+}
+
+impl ReviewersRead {
+    /// Whether a fail read beside no report stands as a review: any but one of
+    /// an agent `beneath` lists under another role, a worker checking its own work.
+    pub(super) fn fail_stands(&self, beneath: &[Descendant]) -> bool {
+        assert!(
+            self.unreported_fails.iter().all(|agent| !agent.is_empty()),
+            "a read fail names its agent"
+        );
+        let worker = |agent: &String| {
+            beneath
+                .iter()
+                .filter(|d| d.agent.as_str() == agent)
+                .any(|d| !d.role.eq_ignore_ascii_case(REVIEWER_ROLE))
+        };
+        self.unreported_fails.iter().any(|agent| !worker(agent))
+    }
+}
+
+/// What the attempt of `stage` read that reviews, as its tally in the store
+/// kept it. A worker read for no fail is in neither part.
+pub(super) fn reviewers_read(
+    store: &archon_queue::Store,
+    stage: &StageRunId,
+) -> Result<ReviewersRead, ArchonError> {
+    let tally = load_from(store, stage)?;
+    assert!(
+        tally.reports.iter().all(|report| !report.agent.is_empty()),
+        "a report names its reviewer"
+    );
+    let reported = |agent: &String| tally.reports.iter().any(|report| &report.agent == agent);
+    let failed = tally.fails.iter().map(|fail| &fail.agent);
+    let unreported_fails: Vec<String> = failed
+        .chain(tally.other_fails.iter().map(|(agent, _)| agent))
+        .filter(|agent| !reported(agent))
+        .cloned()
+        .collect();
+    assert!(
+        unreported_fails.iter().all(|agent| !agent.is_empty()),
+        "a read fail names its agent"
+    );
+    Ok(ReviewersRead {
+        reported: !tally.reports.is_empty(),
+        unreported_fails,
+    })
+}
+
 pub(super) fn load_from(
     store: &archon_queue::Store,
     stage: &StageRunId,
@@ -1917,6 +1972,41 @@ mod tests {
         let none = serde_json::to_string(&Tally::default()).unwrap();
         let read: archon_core::run::TalliedFails = serde_json::from_str(&none).unwrap();
         assert_eq!(read.reviewers(), 0, "a tally lists no pass: {none}");
+    }
+
+    #[test]
+    fn a_fail_no_reviewer_reported_stands_unless_a_listed_worker_made_it() {
+        let id = |s: &str| AetherAgentId::parse(s).unwrap();
+        let listed = |agent: &str, role: &str| Descendant {
+            agent: id(agent),
+            parent: id("agt_lead"),
+            model: "a/review".parse().unwrap(),
+            role: role.into(),
+            effort: None,
+            state: DescendantState::Completed,
+            task: None,
+            deadline: None,
+            cost_budget_usd: None,
+        };
+        let failed = ReviewersRead {
+            reported: false,
+            unreported_fails: vec!["agt_w".into()],
+        };
+        let as_worker = [listed("agt_w", "Worker"), listed("agt_r", "reviewer")];
+        assert!(!failed.fail_stands(&as_worker), "a worker's own check");
+        let as_reviewer = [listed("agt_w", "Reviewer")];
+        assert!(failed.fail_stands(&as_reviewer), "a reviewer's fail");
+        assert!(failed.fail_stands(&[]), "Aether forgot who made it");
+        let two = ReviewersRead {
+            reported: false,
+            unreported_fails: vec!["agt_w".into(), "agt_gone".into()],
+        };
+        assert!(two.fail_stands(&as_worker), "one fail stands for itself");
+        let none = ReviewersRead {
+            reported: false,
+            unreported_fails: Vec::new(),
+        };
+        assert!(!none.fail_stands(&[]), "no fail, no review");
     }
 
     #[test]

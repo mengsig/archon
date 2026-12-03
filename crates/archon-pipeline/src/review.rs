@@ -1680,6 +1680,29 @@ pub fn reviewed_fork(structured: Option<&Value>) -> Option<String> {
     passed_commit(structured, REVIEWED_FORK)
 }
 
+/// The reviewers, model and agent, Archon verified for a stored result's pass
+/// that counts, as it recorded them; `None` unless it holds one.
+pub fn verified_pass(structured: Option<&Value>) -> Option<Vec<Reviewer>> {
+    let Ok(Evidence::Passed { reviewers }) = Evidence::parse(structured) else {
+        return None;
+    };
+    assert!(
+        !reviewers.is_empty(),
+        "a pass that counts names its reviewers"
+    );
+    assert!(
+        reviewers.iter().all(|r| !r.agent.is_empty()),
+        "each reviewer named"
+    );
+    Some(reviewers)
+}
+
+/// The reviewer agents of [`verified_pass`].
+pub fn verified_reviewers(structured: Option<&Value>) -> Option<Vec<String>> {
+    let reviewers = verified_pass(structured)?;
+    Some(reviewers.into_iter().map(|r| r.agent).collect())
+}
+
 /// The full commit Archon recorded under `key` on a pass that counts.
 fn passed_commit(structured: Option<&Value>, key: &str) -> Option<String> {
     assert!(ARCHON_KEYS.contains(&key), "only Archon records a commit");

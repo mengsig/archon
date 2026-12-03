@@ -161,6 +161,46 @@
   that a message made ready while Archon checked is not stopped. A check still
   owed when archond restarts, whose settlement Aether did not answer, or made
   while another settlement of the stage was in flight, is made again.
+- A `review` item whose required pull request comment the engine's approval
+  refused no longer fails and loses its passing verdict. Its lead hands
+  Archon the verdict and the prepared comment, which names the reviewed head,
+  before posting; Archon keeps them verbatim with the frozen head and refuses
+  a report it cannot keep. A refused post completes with `"publication":
+  {"state": "refused", "reason": …}`, the item succeeds, and its completion
+  notice is a "Review passed, post refused" blocker, written with the run,
+  naming the reason and how to authorize the post; the orchestrator hears
+  it too, as the item's summary leads with it, and `get_stage` shows the
+  kept comment. A final report of the post that cannot be read raises a
+  "post refused or unconfirmed" blocker instead of passing as a routine
+  success. `archon queue retry` on an unchanged pull request head posts the
+  kept comment without a new review: its lead is asked for the post alone,
+  with no review to run and no one to delegate, and is credited, from
+  Archon's own records of the kept pass rather than from Aether, with that
+  pass's verified reviewers in any order. The delivery is refused once the
+  pull request's base no longer starts its change where those reviewers read
+  from; a `--fresh` retry then reviews again, unless the pull request was
+  retargeted, which only a new `review` item can review, or GitHub shows
+  no base its head shares history with, which nothing can review until it
+  does. Items stacked on the review keep its pass meanwhile and ship
+  nothing once a retry lost it, however that retry ended and up to the
+  push itself, which looks at the pass last, with its credentials read and
+  its `git push` ready to start; a review that succeeded stands for them
+  only on a pass its own run verified and did not go back on in a later
+  attempt of its review stage,
+  and a retry of one that holds none is taken. A `--fresh`
+  retry, which drops the pass as it
+  queues, is refused while they depend on it; on a moved head the retry is
+  refused, so a new `review` item reviews the new head. A retry whose kept
+  review a finishing run changed after the retry weighed it is refused
+  with nothing queued, and a fresh one before it tears anything down. A
+  run that fails keeps no pass its own reviewers made, nor one it or a
+  lead it replaced reviewed again, and neither does a run that succeeds
+  past its skipped review stage; a worker the lead delegates is not
+  counted as a reviewer, nor its own failing check as a review. A lead
+  replaced in the run that kept the pass reviews again. `publication` is a
+  review post only in a pipeline that declares a review and delivers
+  nothing, and only from the stage holding that review, never from a
+  reviewer it delegated. Archon never posts the comment itself.
 
 ### Removed
 

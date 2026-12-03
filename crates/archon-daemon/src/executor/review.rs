@@ -580,7 +580,7 @@ async fn carried_offer(
 }
 
 /// Why no record names the carried review `whole`: more reviewers read it than a record
-/// holds, and those Archon would name do not make it alone. Says what the lead's own do.
+/// holds, and those Archon would name do not make it alone. Says which new reviews do.
 async fn unnameable(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -594,18 +594,21 @@ async fn unnameable(
     );
     assert!(is_commit_id(&whole.head), "the review is held to a commit");
     // Else as many as the level owes: a lead's own whole reads of the head judge it afresh.
-    let needed = match one_new_read_settles(ctx, run, carried, whole, owed).await? {
-        true => "one whole-change review of this head".to_owned(),
-        false => format!("{owed} whole-change review(s) of this head"),
+    let (needed, remedy) = match one_new_read_settles(ctx, run, carried, whole, owed).await? {
+        true => ("one whole-change review".to_owned(), Remedy::FinalReview),
+        false => (
+            format!("{owed} whole-change review(s)"),
+            Remedy::MissingReview,
+        ),
     };
-    let step = whole_review_of_head(ctx, run, needed).await?;
+    let step = whole_review_of_head(ctx, run, format!("{needed} of this head")).await?;
     let why = format!(
         "the earlier leads' review at {} was read by {} reviewers, more than a record names, \
          and the {MAX_NAMED_REVIEWERS} Archon would name do not make it alone. {step}",
         whole.head,
         whole.reads.len()
     );
-    Ok(Refusal::new(why, Remedy::FinalReview))
+    Ok(Refusal::new(why, remedy))
 }
 
 /// The agent of the hypothetical read [`one_new_read_settles`] judges; no Aether agent has it.

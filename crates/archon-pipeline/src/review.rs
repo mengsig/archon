@@ -2876,7 +2876,7 @@ mod tests {
             after_a_fail: true,
             failed_heads: [HEAD.to_owned()].into(),
             blockers: earlier(),
-            issued_before_probes: false,
+            ..PriorRounds::default()
         };
         let read = |rounds: &PriorRounds| {
             Verdict::read_result_settling("", Some(&data), (&earlier(), rounds), &BTreeSet::new())
@@ -2898,7 +2898,7 @@ mod tests {
             after_a_fail: true,
             failed_heads: BTreeSet::new(),
             blockers: earlier(),
-            issued_before_probes: false,
+            ..PriorRounds::default()
         };
         let read = |rounds: &PriorRounds| {
             Verdict::read_result_settling("", Some(&data), (&earlier(), rounds), &BTreeSet::new())
@@ -2924,7 +2924,7 @@ mod tests {
             after_a_fail: true,
             failed_heads: BTreeSet::new(),
             blockers: earlier(),
-            issued_before_probes: false,
+            ..PriorRounds::default()
         };
         let open = BTreeSet::new();
         let read =
@@ -2944,7 +2944,7 @@ mod tests {
             after_a_fail: false,
             failed_heads: [HEAD[..8].to_owned()].into(),
             blockers: earlier(),
-            issued_before_probes: false,
+            ..PriorRounds::default()
         };
         let read = |rounds: &PriorRounds| {
             Verdict::read_result_settling("", Some(&data), (&earlier(), rounds), &BTreeSet::new())
@@ -2954,7 +2954,7 @@ mod tests {
             after_a_fail: false,
             failed_heads: ["0123456789abcdef".to_owned()].into(),
             blockers: earlier(),
-            issued_before_probes: false,
+            ..PriorRounds::default()
         };
         assert!(fixed.precede(HEAD) && !peer.precede(HEAD));
         let refused = read(&fixed).unwrap_err();

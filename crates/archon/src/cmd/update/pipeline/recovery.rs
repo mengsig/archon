@@ -159,6 +159,10 @@ pub(super) fn retire(state: &mut State, data: &Path) {
     state.recovery = None;
     state.progress.resume = None;
     let root = root(data);
+    assert!(
+        root.starts_with(data) && root != data,
+        "only the kept updaters are removed"
+    );
     match std::fs::remove_dir_all(&root) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -167,7 +171,6 @@ pub(super) fn retire(state: &mut State, data: &Path) {
             root.display()
         )),
     }
-    assert!(state.recovery.is_none(), "a retired job keeps no updater");
 }
 
 /// `path` as one word a POSIX shell reads back unchanged.

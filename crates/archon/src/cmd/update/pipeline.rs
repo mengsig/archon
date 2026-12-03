@@ -353,6 +353,10 @@ fn open_job(
         config.aether.mode == AetherMode::Dedicated,
         &installed,
     )?;
+    assert_eq!(
+        state.archon, installation.archon,
+        "the job is the installation's"
+    );
     assert!(
         !installation.is_kept() || state.recovery.as_ref() == Some(&installation.worker),
         "a kept updater resumes only the job that keeps it"
@@ -514,6 +518,10 @@ async fn swap_in(
         .to_owned();
     let place = Place::new(dir.clone())?;
     let staged = super::stage_release(source, target, place.staging.path()).await?;
+    assert!(
+        staged.starts_with(place.staging.path()),
+        "the release is staged beside the installation"
+    );
     let requirement = Requirement::of(&staged.join(super::BINARIES[0])).await?;
     state.minimum_aether = requirement.minimum_version.clone();
     state.requirement = Some(requirement);

@@ -1167,9 +1167,9 @@ fn a_resume_after_another_install_replaced_archon_stops_no_daemon() {
     );
 }
 
-#[test]
-fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_latest() {
-    let installed = Installed::new();
+/// A pinned downgrade to 0.9.0 that stops after the swap, the latest
+/// release being this build's; the kept updater and the stopped record.
+fn stopped_downgrade(installed: &Installed) -> (PathBuf, Snapshot) {
     publish(
         &installed.releases(),
         &format!("v{CURRENT}"),
@@ -1198,6 +1198,13 @@ fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_late
         .unwrap()
         .unwrap();
     assert_eq!(record.phase, Phase::UpdateAether, "{record:?}");
+    (kept, record)
+}
+
+#[test]
+fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_latest() {
+    let installed = Installed::new();
+    let (kept, record) = stopped_downgrade(&installed);
     for (args, refusal) in [
         (
             vec!["update", "--no-restart"],
@@ -1228,11 +1235,10 @@ fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_late
         .unwrap()
         .unwrap();
     assert_eq!(
-        (done.phase, &done.id),
-        (Phase::Done, &record.id),
+        (done.phase, &done.id, &done.resume),
+        (Phase::Done, &record.id, &None),
         "{done:?}"
     );
-    assert!(done.resume.is_none(), "{done:?}");
     assert!(
         !installed.path("data/update-worker").exists(),
         "the kept updater is removed once the job is done"

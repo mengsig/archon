@@ -16,6 +16,7 @@ pub(super) async fn installed(state: &mut State) -> anyhow::Result<()> {
 }
 
 async fn archon(state: &State) -> anyhow::Result<()> {
+    assert!(state.archon.is_absolute(), "the installation is located");
     let target: Version = state.target()?.parse()?;
     let found = reported_version(&state.archon)
         .await

@@ -196,6 +196,14 @@ pub(super) fn resume_guidance(data: &Path, job: &str) -> String {
     assert!(data.is_absolute(), "the data directory is resolved");
     assert!(!job.is_empty(), "a followed job has an id");
     match State::load(data) {
+        Ok(Some(pending)) if pending.progress.id.is_empty() => {
+            unreadable(data, job, &anyhow::anyhow!("the record has no job ID"))
+        }
+        Ok(Some(pending))
+            if pending.progress.id == job && pending.progress.phase == Phase::Done =>
+        {
+            "the job has since finished".to_owned()
+        }
         Ok(Some(pending)) if pending.progress.id == job => format!(
             "check `archon status`, and resume with `{}` if it is unfinished",
             pending.progress.resume_command()
@@ -233,8 +241,8 @@ fn unreadable(data: &Path, job: &str, error: &anyhow::Error) -> String {
     match recovery::kept_updater(data) {
         Ok(Some(kept)) => format!(
             "{unread}, so whether it is still job {job} is unknown. A downgrade kept an updater \
-             that reads it: check `{kept} status`, and resume with `{kept} update --yes` only if \
-             it shows job {job} unfinished"
+             that reads it. Run `{kept} --json status`. Resume with `{kept} update --yes` only if \
+             `update.id` is {job} and `update.phase` is present and is something other than `done`"
         ),
         Ok(None) => format!(
             "{unread} and no downgrade kept an updater that reads it; check `archon status`"
@@ -341,6 +349,40 @@ mod tests {
     }
 
     #[test]
+    fn an_unreported_downgrade_now_done_needs_no_resume() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path().canonicalize().unwrap().join("my data");
+        std::fs::create_dir(&data).unwrap();
+        let (mut pending, _) = job(&data, Some("v1.6.0"));
+        let kept = keep_updater(&data);
+        pending.progress.resume = Some(format!("{kept} update --yes"));
+        pending.progress.phase = Phase::Done;
+        recovery::retire(&mut pending, &data);
+        assert!(pending.progress.resume.is_none());
+        assert!(recovery::kept_updater(&data).unwrap().is_none());
+        pending.save(&data).unwrap();
+
+        assert_eq!(
+            resume_guidance(&data, &pending.progress.id),
+            "the job has since finished"
+        );
+    }
+
+    #[test]
+    fn a_record_without_a_job_id_is_unreadable() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path().canonicalize().unwrap();
+        let (mut pending, _) = job(&data, Some("v1.6.0"));
+        pending.progress.id.clear();
+        pending.save(&data).unwrap();
+
+        let guidance = resume_guidance(&data, "01JFOLLOWED");
+        assert!(guidance.contains("could not be read"), "{guidance}");
+        assert!(guidance.contains("no job ID"), "{guidance}");
+        assert!(!guidance.contains("replaced"), "{guidance}");
+    }
+
+    #[test]
     fn a_job_replaced_or_unreadable_never_lends_its_resume_to_the_one_followed() {
         let data = tempfile::tempdir().unwrap();
         let data = data.path().canonicalize().unwrap().join("my data");
@@ -365,10 +407,10 @@ mod tests {
         let unread = resume_guidance(&data, "01JFOLLOWED");
         assert!(
             unread.contains("could not be read")
-                && unread.contains(&format!("check `{kept} status`"))
-                && unread.contains(&format!(
-                    "`{kept} update --yes` only if it shows job 01JFOLLOWED unfinished"
-                )),
+                && unread.contains(&format!("Run `{kept} --json status`"))
+                && unread.contains(&format!("Resume with `{kept} update --yes` only if"))
+                && unread.contains("`update.id` is 01JFOLLOWED")
+                && unread.contains("`update.phase` is present and is something other than `done`"),
             "{unread}"
         );
         std::fs::remove_dir_all(data.join("update-worker")).unwrap();

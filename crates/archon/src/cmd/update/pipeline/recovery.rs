@@ -800,7 +800,10 @@ mod tests {
 
     #[test]
     fn what_is_no_claim_at_the_staging_place_is_left_whole_and_never_called_removable() {
-        let data = tempfile::tempdir().unwrap();
+        let data = tempfile::Builder::new()
+            .prefix("remove-delete-")
+            .tempdir()
+            .unwrap();
         let owner = data.path().canonicalize().unwrap();
         let release: Version = "1.7.0".parse().unwrap();
         let staged = root(&owner).join(STAGING);
@@ -813,16 +816,14 @@ mod tests {
                 && std::fs::read(staged.join(MARKER)).unwrap() == b"theirs"
         };
         let refused = claim_kept_dir(&root(&owner), &release, &owner).unwrap_err();
-        let refused = format!("{refused:#}");
-        assert!(
-            refused.contains(&staged.display().to_string())
-                && refused.contains("which is left as it is")
-                && refused.contains("Move it elsewhere, or install Archon elsewhere"),
-            "{refused}"
-        );
-        assert!(
-            !refused.contains("remove") && !refused.contains("delete"),
-            "{refused}"
+        assert_eq!(
+            format!("{refused:#}"),
+            format!(
+                "{} is where a downgrade prepares the directory of its kept updater, and it holds \
+                 something else, which is left as it is. Move it elsewhere, or install Archon elsewhere \
+                 if it is installed there, then downgrade again",
+                staged.display()
+            )
         );
         assert!(whole(), "nothing of it was touched");
         assert!(!root(&owner).join("1.7.0").exists(), "nothing was claimed");

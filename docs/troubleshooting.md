@@ -169,11 +169,13 @@ terminal while you wait.
   replaced it since"*: another update, as one pinned to another release, took
   the job's place, so nothing of it is left to resume, and that update's
   resume is not offered as its own; follow the job named with `archon
-  status`. *"its record is gone"*: nothing is pending; run the command again
-  if you still need the update. *"the pending update's record could not be
-  read"*: the message says why. When a downgrade kept an updater, the
-  message names it, as it reads the record it wrote: run its `status`, and
-  resume with it only when that shows the job the message names, unfinished.
+  status`. *"the job has since finished"*: no resume is needed. *"its
+  record is gone"*: nothing is pending; run the command again if you still
+  need the update. *"the pending update's record could not be read"*: the
+  message says why. If it names a kept updater, run
+  `<kept updater> --json status` using the path in the message. Resume with
+  that updater only if `update.id` matches the job in the message and
+  `update.phase` is present with a value other than `done`.
 - **"… is not the private receipt a command made for this updater"** The
   file the command made for its updater's report was replaced, so the
   updater left it unwritten. The command then says its updater stopped

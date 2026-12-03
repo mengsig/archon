@@ -343,6 +343,7 @@ fn helps_blocker(
     assert!(!fail.pass && !fail.superseded);
     assert!(finding.continued.is_none() && finding.blocking);
     Ok(read.claims.resolved.contains(&finding.id)
-        || read.claims.holds_open(&finding.id)
+        || read.claims.lists(&finding.id)
+        || read.claims.explicitly_open(&finding.id)
         || (read.pass && finding.path.is_some() && reads_past(history, read, fail)?))
 }

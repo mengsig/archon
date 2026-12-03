@@ -88,13 +88,13 @@ pub struct Verdict {
 }
 
 /// The delivery gate's decision for each blocking finding it could judge.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockerDecisions {
     pub open: Vec<OpenBlocker>,
     pub resolved: BTreeMap<String, BlockerResolution>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenBlocker {
     pub id: String,
     pub agent: String,
@@ -102,7 +102,7 @@ pub struct OpenBlocker {
     pub description: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockerResolution {
     pub agent: String,
     pub inferred: bool,

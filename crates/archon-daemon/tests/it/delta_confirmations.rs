@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use archon_core::aether_ids::AetherAgentId;
-use archon_core::queue::QueueState;
+use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{StageOutcome, StageRun, review_tally_key};
 use serde_json::{Value, json};
 
@@ -288,28 +288,10 @@ async fn a_confirmation_that_skips_the_fix_keeps_the_change_from_shipping() {
     );
 
     restart(&mut h).await;
-    retry_on_branch_of(&h, &item).await;
-    let retry = h.running().await.remove(0);
+    let (retry, prompt) = retry_prompt(&h, &item).await;
     assert_ne!(retry.run, lead.run);
-    let request = h
-        .backend
-        .requests()
-        .into_iter()
-        .find(|r| r.idempotency_key == retry.id.as_str())
-        .expect("retry's spawn");
-    assert!(
-        request
-            .objective
-            .contains("Open findings from the previous review"),
-        "{}",
-        request.objective
-    );
     for id in &fixed.ids {
-        assert!(
-            request.objective.contains(id),
-            "missing {id} from {}",
-            request.objective
-        );
+        assert!(prompt.contains(id), "missing {id} from {prompt}");
     }
 }
 
@@ -551,6 +533,12 @@ async fn a_later_edit_or_revert_invalidates_inferred_closure_at_delivery() {
 
 #[tokio::test]
 async fn a_persisted_explicit_open_status_vetoes_a_covering_passs_trailer() {
+    for (named, forgotten) in [(true, false), (false, false), (false, true)] {
+        assert_explicit_open_stands(named, forgotten).await;
+    }
+}
+
+async fn assert_explicit_open_stands(named: bool, forgotten: bool) {
     let mut h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
@@ -559,17 +547,33 @@ async fn a_persisted_explicit_open_status_vetoes_a_covering_passs_trailer() {
     let [open, resolved] = &fixed.ids;
     let verdict = confirming(&fixed, json!([resolved, {"id": open, "status": "open"}]));
     let pass = delta_review(&h, &lead, "Reviewed the fix.", verdict).await;
+    let picked = if named {
+        pass.clone()
+    } else {
+        let verdict = confirming(&fixed, json!([resolved]));
+        delta_review(&h, &lead, "Also reviewed the fix.", verdict).await
+    };
+    if forgotten {
+        h.backend.forget_delegated(&pass);
+    }
     restart(&mut h).await;
-    lead_completes(&h, &fixed.shipped, &[&fixed.first, &pass]).await;
+    lead_completes(&h, &fixed.shipped, &[&fixed.first, &picked]).await;
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-        panic!("a trailer cannot override the pass's explicit open status");
+        panic!(
+            "named={named}, forgotten={forgotten}: a trailer cannot override an explicit open status"
+        );
     };
     assert!(
         error.contains(&format!("Open blocking finding IDs: {open}.")),
         "{error}"
     );
     let tally = read_tally(&h, &lead).await;
-    let saved = &tally["reports"][1];
+    let saved = tally["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|report| report["agent"] == pass.as_str())
+        .expect("the open disposition was saved");
     assert_eq!(saved["open_findings"], json!([open]));
     assert_eq!(saved["resolved_findings"], json!([resolved]));
 }
@@ -694,4 +698,136 @@ async fn an_upgraded_recorded_fail_stands_with_or_without_its_child() {
         );
         assert!(error.contains(&format!("{reviewer}:1")), "{error}");
     }
+}
+
+#[tokio::test]
+async fn an_unreadable_omitted_fail_blocks_a_named_whole_pass() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let shipped = change(&workspace);
+    let verdict = json!({"verdict":"pass", "head":shipped["commit"], "findings":[]});
+    let pass = delta_review(&h, &lead, "Reviewed the whole change.", verdict).await;
+    let omitted = fail(&h, &lead, &shipped["commit"], None, json!([]))
+        .agent
+        .unwrap();
+    h.backend
+        .unreadable_delegated(&omitted, "internal: database is locked");
+
+    lead_completes(&h, &shipped, &[&pass]).await;
+
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("an unreadable result must refuse delivery");
+    };
+    assert!(error.contains(omitted.as_str()), "{error}");
+    assert!(
+        error.contains("has a result Aether could not show"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn an_accepted_carried_resolution_stays_closed_on_the_next_retry() {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let fixed = failed_then_fixed(&h, &lead, &workspace).await;
+    let [one, two] = &fixed.ids;
+    let verdict = confirming(&fixed, json!([one]));
+    let carried = delta_review(&h, &lead, "Confirmed one fix.", verdict).await;
+    let delivered = change(&workspace);
+    let verdict = json!({"verdict": "pass", "head": delivered["commit"], "findings": []});
+    let pass = delta_review(&h, &lead, "Reviewed the head.", verdict).await;
+    lead_completes(&h, &delivered, &[&fixed.first, &pass]).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the first attempt leaves the covering confirmation unlisted");
+    };
+    assert!(
+        error.contains(&format!("Open blocking finding IDs: {one}, {two}.")),
+        "{error}"
+    );
+
+    restart(&mut h).await;
+    let (next, _) = retry_prompt(&h, &item).await;
+    let later = change(&workspace);
+    let verdict = json!({"verdict":"pass", "base":delivered["commit"],
+        "head":later["commit"], "findings":[]});
+    let pass = delta_review(&h, &next, "Reviewed the new delta.", verdict).await;
+    lead_completes(&h, &later, &[&pass]).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the second attempt settles only one blocker");
+    };
+    assert!(
+        error.contains(&format!("Open blocking finding IDs: {two}.")),
+        "{error}"
+    );
+    let stage = h.ctx.store.lock().await.stage_run(&next.id).unwrap();
+    assert_eq!(
+        stage.structured.unwrap()["review_rounds"]["findings"][one]["resolved_by"],
+        carried.as_str()
+    );
+
+    restart(&mut h).await;
+    let (_, prompt) = retry_prompt(&h, &item).await;
+    assert!(prompt.contains(two), "missing open ID: {prompt}");
+    assert!(
+        !prompt.contains(one),
+        "carried resolution lost in retry: {prompt}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_precheck_keeps_its_open_ids_when_the_lead_fails() {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let fixed = failed_then_fixed(&h, &lead, &workspace).await;
+    let mut later = change(&workspace);
+    let mut verdict = confirming(&fixed, json!(fixed.ids));
+    verdict["base"] = fixed.shipped["commit"].clone();
+    verdict["head"] = later["commit"].clone();
+    let delta = delta_review(&h, &lead, "Reviewed the last commit.", verdict).await;
+    later["review"] = json!({"verdict": "pass", "reviewers": [fixed.first, delta]});
+    let refused = crate::review_post::try_submit(&h, &lead, later)
+        .await
+        .unwrap_err()
+        .to_string();
+    let [one, two] = &fixed.ids;
+    assert!(
+        refused.contains(&format!("Open blocking finding IDs: {one}, {two}.")),
+        "{refused}"
+    );
+
+    restart(&mut h).await;
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "BLOCKED: need to address the findings".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
+    let (_, prompt) = retry_prompt(&h, &item).await;
+    for id in &fixed.ids {
+        assert!(prompt.contains(id), "retry missing {id}: {prompt}");
+    }
+}
+
+async fn retry_prompt(h: &Harness, item: &QueueItem) -> (StageRun, String) {
+    retry_on_branch_of(h, item).await;
+    let retry = h.running().await.remove(0);
+    let request = h
+        .backend
+        .requests()
+        .into_iter()
+        .find(|r| r.idempotency_key == retry.id.as_str())
+        .expect("retry's spawn");
+    let (_, prompt) = request
+        .objective
+        .split_once("## Open findings from the previous review")
+        .unwrap_or_else(|| panic!("retry has no findings handoff: {}", request.objective));
+    assert!(!prompt.trim().is_empty());
+    (retry, prompt.to_owned())
 }

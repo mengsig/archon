@@ -3145,13 +3145,17 @@ includes a retained, non-merge commit with that ID's `Review-Fix` trailer
 that changes the recorded finding path. The fix must stay untouched through
 the delivered head, including when a later edit restores the fix's contents.
 An explicit `"status": "open"` vetoes inference, even on a covering pass with
-empty `findings`. Pathless findings and edits after a fix need explicit
-confirmation within review scope. Standard review's watchdog allows one
+empty `findings`. The gate keeps explicit open IDs from omitted reviewers
+without counting their passes. Pathless findings and edits after a fix need
+explicit confirmation within review scope. Standard review's watchdog allows one
 active reviewer and refuses another on a head whose review already holds.
 The stage's `structured.review_rounds` records each review's verdict, model
 and finding count by round, and when each finding was discovered and resolved.
 The persisted delivery decision takes precedence over a reviewer's claim of
 resolution. A same-branch continuation gets every ID the gate held open.
+A refused precheck preserves those IDs if the lead subsequently fails.
+A resolution credited to a reviewer from an earlier attempt retains that
+reviewer's ID in the finding history.
 The review tally versions the interpreted verdict, its base and explicit open
 IDs. A saved fail stands across upgrades whether Aether still lists the child.
 An older tally with unknown scope supplies no confirmation or whole-change

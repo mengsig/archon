@@ -1352,7 +1352,7 @@ async fn check_chosen(
         verdicts.len(),
         "one verdict per reviewer picked"
     );
-    let left_out = match left_out_fails(ctx, (stage, recorded), beneath, picked).await? {
+    let left_out = match left_out_reads(ctx, (stage, recorded), beneath, picked).await? {
         Ok(left_out) => left_out,
         Err(why) => return Ok(Checked::Refused(Refusal::work(why))),
     };
@@ -1681,9 +1681,8 @@ fn run_order(stage: &StageRun) -> (u32, archon_core::Timestamp, &archon_core::id
     (stage.attempt, stage.started_at, &stage.id)
 }
 
-/// The fails of `stage`'s attempt by its reviewers other than the `picked` ones, or why one
-/// cannot be read: each stands as a named fail does.
-async fn left_out_fails(
+/// The omitted reviewers' fails and explicit open dispositions, or why a result is unknown.
+async fn left_out_reads(
     ctx: &DaemonContext,
     (stage, recorded): (&StageRun, &RecordedIds),
     beneath: &[Descendant],
@@ -1700,19 +1699,25 @@ async fn left_out_fails(
         if picked.iter().any(|p| p.agent.as_str() == agent) {
             continue;
         }
+        let saved = tallied.reports.remove(&agent);
         if let Some(head) = tallied_head {
-            let saved = tallied.reports.remove(&agent);
             reads.push((agent, tallied_fail(head, saved)));
             continue;
         }
-        if tallied.every_fail_kept {
+        if let Some(verdict) = saved.and_then(|report| report.verdict()) {
+            if keeps_review_open(&verdict) {
+                reads.push((agent, verdict));
+            }
             continue;
         }
         let listed = beneath
             .iter()
             .find(|d| d.parent == *lead && d.agent.as_str() == agent && d.task.is_some());
         let Some(child) = listed else {
-            return Ok(Err(forgotten_unkept(&agent)));
+            if !tallied.every_fail_kept {
+                return Ok(Err(forgotten_unkept(&agent)));
+            }
+            continue;
         };
         // A fail Aether could not show may be the one that stands.
         let outcome = match result_of(ctx, child).await? {
@@ -1725,16 +1730,24 @@ async fn left_out_fails(
         };
         // Read for its fail alone, which no settled blocker changes.
         match verdict_in(&outcome, &child.agent, recorded, &BTreeSet::new()) {
-            Ok(verdict) if !verdict.pass => reads.push((agent, verdict)),
+            Ok(verdict) if keeps_review_open(&verdict) => reads.push((agent, verdict)),
             Ok(_) => {}
             Err(why) => tracing::debug!(%agent, %why, "a child with no verdict reviewed nothing"),
         }
     }
     assert!(
-        reads.iter().all(|(_, read)| !read.pass),
-        "only fails are left out"
+        reads.iter().all(|(_, read)| keeps_review_open(read)),
+        "only fails and open dispositions are judged beside the named reads"
     );
     Ok(Ok(reads))
+}
+
+fn keeps_review_open(read: &Verdict) -> bool {
+    !read.pass
+        || read
+            .open_findings
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
 }
 
 /// Why a left-out reviewer that Aether no longer lists refuses the review when

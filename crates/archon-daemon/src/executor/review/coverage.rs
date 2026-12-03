@@ -35,7 +35,7 @@ pub(super) struct Placed {
     pub agent: String,
     /// The lead named it; an earlier reviewer it did not name only anchors.
     pub named: bool,
-    /// An unnamed fail of this attempt: it stands until answered.
+    /// An omitted fail or a pass retained only for its explicit open IDs.
     pub left_out: bool,
     /// Read for an earlier stage run of the item on this branch, under another lead.
     pub carried: bool,
@@ -96,8 +96,8 @@ impl FindingClaims {
         }
     }
 
-    fn holds_open(&self, id: &str) -> bool {
-        self.open.as_ref().is_some_and(|ids| ids.contains(id)) || self.lists(id)
+    fn explicitly_open(&self, id: &str) -> bool {
+        self.open.as_ref().is_some_and(|ids| ids.contains(id))
     }
 
     fn lists(&self, id: &str) -> bool {
@@ -109,7 +109,39 @@ impl FindingClaims {
 
 impl Placed {
     fn reads_whole(&self) -> bool {
-        self.scope_known && self.base.is_none()
+        self.scope_known && !self.opens_only() && self.base.is_none()
+    }
+
+    fn opens_only(&self) -> bool {
+        self.pass && self.left_out
+    }
+
+    fn has_open_ids(&self) -> bool {
+        self.claims.open.as_ref().is_some_and(|ids| !ids.is_empty())
+    }
+
+    fn holds_open(&self, held: bool, id: &str) -> bool {
+        !self.superseded
+            && if self.opens_only() {
+                self.claims.explicitly_open(id)
+            } else {
+                (!self.pass || held) && (self.claims.lists(id) || self.claims.explicitly_open(id))
+            }
+    }
+
+    fn open_notice(&self) -> Self {
+        assert!(self.pass && self.has_open_ids());
+        assert!(!self.agent.is_empty());
+        Self {
+            named: false,
+            carried: false,
+            left_out: true,
+            claims: Arc::new(FindingClaims {
+                open: self.claims.open.clone(),
+                ..FindingClaims::default()
+            }),
+            ..self.clone()
+        }
     }
 }
 
@@ -165,7 +197,7 @@ pub(super) struct Base<'a> {
 const READ_THE_BASE: &str = "read the base branch, not the change";
 
 /// The verdicts a review is held to: the reviewers the lead `named`, its
-/// `earlier` ones that may anchor them, the attempt's fails it `left_out`, and
+/// `earlier` ones that may anchor them, the attempt's omitted fails and opens, and
 /// the reads `carried` from earlier stage runs of the item on this branch.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Verdicts<'a> {
@@ -237,7 +269,12 @@ fn place_unnamed(
         named.iter().all(|(agent, _)| !is_left_out(agent)),
         "a named reviewer is not left out"
     );
-    for (agent, verdict) in earlier.iter().filter(|(a, _)| !is_left_out(a)) {
+    let omitted_fail = |agent: &str| {
+        left_out
+            .iter()
+            .any(|(a, verdict)| a == agent && !verdict.pass)
+    };
+    for (agent, verdict) in earlier.iter().filter(|(a, _)| !omitted_fail(a)) {
         match place_one(history, head, forks, agent, verdict)? {
             Ok(read) => placed.push(Placed {
                 named: false,
@@ -248,13 +285,18 @@ fn place_unnamed(
     }
     place_carried(history, (head, forks), carried, placed)?;
     for (agent, verdict) in left_out {
-        assert!(!verdict.pass, "only a fail is left out");
+        if verdict.pass && placed.iter().any(|read| read.agent == *agent) {
+            continue;
+        }
         match place_one(history, head, forks, agent, verdict)? {
             Ok(read) => placed.push(Placed {
                 named: false,
                 left_out: true,
                 ..read
             }),
+            Err(why) if verdict.pass => {
+                tracing::debug!(%agent, %why, "the omitted reviewer marked nothing open on the branch")
+            }
             // It judged the base before the change, not the change.
             Err(why) if why == READ_THE_BASE => {
                 tracing::debug!(%agent, "a left-out fail of the base branch blocks nothing")
@@ -496,8 +538,13 @@ pub(super) fn counted(
             let relevant: Vec<_> = placed
                 .iter()
                 .zip(anchored)
-                .filter(|(read, held)| *held || !read.pass)
-                .map(|(read, _)| read.clone())
+                .filter_map(|(read, held)| {
+                    if held || !read.pass {
+                        Some(read.clone())
+                    } else {
+                        read.has_open_ids().then(|| read.open_notice())
+                    }
+                })
                 .collect();
             return with_open_ids(history, (&relevant, &relevant), head, why).map(Err);
         }
@@ -775,8 +822,11 @@ fn anchored(history: &mut impl Ancestry, reads: &[Placed]) -> Result<Vec<bool>, 
     // What a superseded read covered is not on the branch, so it anchors nothing.
     spread(
         reads,
-        |_, read| read.reads_whole() || !read.scope_known,
+        |_, read| read.reads_whole() || (!read.scope_known && !read.pass),
         |read, by| {
+            if read.opens_only() {
+                return Ok(false);
+            }
             let base = read.base.as_deref().expect("unanchored reads have a base");
             Ok(by.scope_known && !by.superseded && history.holds(base, &by.head)?)
         },
@@ -865,15 +915,20 @@ fn holding_passes(
 ) -> Result<Vec<bool>, ArchonError> {
     let current = spread(
         reads,
-        |_, read| read.pass && read.head == head,
-        |read, by| Ok(read.pass && !read.superseded && covers(history, by, &read.head)?),
+        |_, read| read.pass && !read.opens_only() && read.head == head,
+        |read, by| {
+            Ok(read.pass
+                && !read.opens_only()
+                && !read.superseded
+                && covers(history, by, &read.head)?)
+        },
     )?;
     assert!(
         reads
             .iter()
             .zip(&current)
-            .all(|(read, held)| read.pass || !held),
-        "a fail never holds as a pass"
+            .all(|(read, held)| (read.pass && !read.opens_only()) || !held),
+        "only a credited pass can hold"
     );
     Ok(current)
 }
@@ -893,31 +948,42 @@ fn open_left_out(
     assert!(
         reads[in_play.len()..]
             .iter()
-            .all(|read| (read.left_out || read.carried) && !read.pass),
-        "only left-out and carried fails are judged beside the review"
+            .all(|read| read.left_out || (read.carried && !read.pass)),
+        "only fails and explicit opens are judged beside the review"
     );
     // The in-play fails are answered: a fail that stands is a left-out one.
     let current = holding_passes(history, &reads, head)?;
     let Some(why) = open_fail(history, &reads, (&current, head))? else {
         return Ok(None);
     };
+    let standing = if reads[in_play.len()..].iter().any(Placed::opens_only) {
+        "an omitted reviewer explicitly held a finding open"
+    } else {
+        "a fail of this attempt or an earlier run stands until a pass reads past it"
+    };
     Ok(Some(format!(
-        "{why}: the record leaves that reviewer out, but a fail of this attempt or an \
-         earlier run stands until a pass reads past it"
+        "{why}: the record leaves that reviewer out, but {standing}"
     )))
 }
 
-/// The `in_play` reads of `placed`, then the left-out and carried fails outside play,
-/// which stand beside them until a pass reads past them.
+/// The `in_play` reads, then omitted fails and explicit opens without coverage credit.
 fn beside_play(placed: &[Placed], in_play: &[usize]) -> Vec<Placed> {
     assert!(
         in_play.iter().all(|i| *i < placed.len()),
         "in play indexes placed"
     );
     let mut reads: Vec<Placed> = in_play.iter().map(|i| placed[*i].clone()).collect();
-    let judged_fail = |read: &Placed| read.left_out || (read.carried && !read.pass);
-    let outside = (0..placed.len()).filter(|i| judged_fail(&placed[*i]) && !in_play.contains(i));
-    reads.extend(outside.map(|i| placed[i].clone()));
+    for (_, read) in placed
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !in_play.contains(i))
+    {
+        if read.pass && !read.superseded && read.has_open_ids() {
+            reads.push(read.open_notice());
+        } else if !read.pass && (read.left_out || read.carried) {
+            reads.push(read.clone());
+        }
+    }
     assert!(reads.len() >= in_play.len(), "the reads in play lead");
     reads
 }
@@ -1343,19 +1409,15 @@ fn fixes_every_listing(
     assert!(resolution.pass && !resolution.superseded);
     assert_eq!(reads.len(), current.len());
     for (read, held) in reads.iter().zip(current) {
-        if read.superseded || (read.pass && !held) {
+        if !read.holds_open(*held, id) {
             continue;
         }
-        let explicit_open = read
-            .claims
-            .open
-            .as_ref()
-            .is_some_and(|ids| ids.contains(id));
+        let explicit_open = read.claims.explicitly_open(id);
         let paths = read
             .claims
             .listed
             .iter()
-            .filter(|f| f.id == id || f.continued.as_deref() == Some(id))
+            .filter(|f| !read.opens_only() && (f.id == id || f.continued.as_deref() == Some(id)))
             .map(|f| f.path.as_deref().unwrap_or(original_path))
             .chain(explicit_open.then_some(original_path));
         for path in paths {
@@ -1381,7 +1443,7 @@ fn listing_not_read_past<'a>(
     assert_eq!(reads.len(), current.len());
     assert!(!resolution.superseded && !id.is_empty());
     for (read, held) in reads.iter().zip(current) {
-        if read.superseded || (read.pass && !held) || !read.claims.holds_open(id) {
+        if !read.holds_open(*held, id) {
             continue;
         }
         if read.head == resolution.head || !history.holds(&read.head, &resolution.head)? {

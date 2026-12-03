@@ -73,7 +73,7 @@ fn reads_from_a_listing(
         return Ok(true);
     }
     for (other, held) in reads.iter().zip(current) {
-        if other.superseded || (other.pass && !held) || !other.claims.holds_open(id) {
+        if !other.holds_open(*held, id) {
             continue;
         }
         if covers(history, read, &other.head)? {

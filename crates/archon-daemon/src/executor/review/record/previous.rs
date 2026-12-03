@@ -33,7 +33,7 @@ pub(in crate::executor::review) fn same_run_blockers(
         .into_iter()
         .flat_map(|prior| prior.findings);
     Ok(findings
-        .filter(|f| f.blocking && f.resolved_in.is_none())
+        .filter(|f| f.blocking && f.is_open())
         .map(|f| f.id)
         .collect())
 }
@@ -151,7 +151,7 @@ pub(in crate::executor) fn prior_handoff(
     let findings: Vec<_> = prior
         .findings
         .iter()
-        .filter(|finding| finding.resolved_in.is_none())
+        .filter(|finding| finding.is_open())
         .map(|finding| (finding.id.as_str(), finding.description.as_str()))
         .collect();
     if findings.is_empty() {

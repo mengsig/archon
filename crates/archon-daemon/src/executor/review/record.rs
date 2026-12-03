@@ -438,6 +438,20 @@ pub(super) struct Finding {
     pub blocking: bool,
     found_in: RoundId,
     resolved_in: Option<RoundId>,
+    /// The delivery gate credited this reviewer from an earlier stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_by: Option<String>,
+}
+
+impl Finding {
+    pub(super) fn is_open(&self) -> bool {
+        self.resolved_in.is_none() && self.resolved_by.is_none()
+    }
+
+    fn reopen(&mut self) {
+        self.resolved_in = None;
+        self.resolved_by = None;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,7 +534,7 @@ impl<'a> Rounds<'a> {
             round.open = result
                 .findings
                 .values()
-                .filter(|f| f.resolved_in.is_none())
+                .filter(|f| f.is_open())
                 .cloned()
                 .collect();
             result.rounds.push(round);
@@ -553,39 +567,16 @@ impl<'a> Rounds<'a> {
                         number: last,
                     },
                     resolved_in: None,
+                    resolved_by: None,
                 });
             finding.blocking = true;
-            if let Some(at) = finding.resolved_in.take()
-                && at.stage == stage
-                && let Some(round) = self
-                    .rounds
-                    .iter_mut()
-                    .find(|round| round.number == at.number)
-            {
-                round.resolved.remove(&blocker.id);
-            }
+            clear_local_resolution(&mut self.rounds, stage, finding);
+            finding.reopen();
         }
         for (id, resolved) in &decisions.resolved {
-            let Some(finding) = self.findings.get_mut(id) else {
-                continue;
-            };
-            let Some(round) = self
-                .rounds
-                .iter_mut()
-                .find(|round| round.reviews.iter().any(|r| r.agent == resolved.agent))
-            else {
-                continue;
-            };
-            if let Some(at) = &finding.resolved_in
-                && at.stage != stage
-            {
-                continue;
+            if let Some(finding) = self.findings.get_mut(id) {
+                record_resolution(&mut self.rounds, stage, finding, &resolved.agent);
             }
-            finding.resolved_in = Some(RoundId {
-                stage: stage.to_owned(),
-                number: round.number,
-            });
-            round.resolved.insert(id.clone());
         }
     }
 
@@ -633,6 +624,38 @@ impl<'a> Rounds<'a> {
         self.rounds
             .iter()
             .find(|r| r.head.is_some_and(|r| same_commit(r, head)))
+    }
+}
+
+fn clear_local_resolution(rounds: &mut [Round<'_>], stage: &str, finding: &mut Finding) {
+    if let Some(at) = &finding.resolved_in
+        && at.stage == stage
+    {
+        let round = rounds
+            .iter_mut()
+            .find(|r| r.number == at.number)
+            .expect("a local resolution names a recorded round");
+        round.resolved.remove(&finding.id);
+        finding.resolved_in = None;
+    }
+}
+
+fn record_resolution(rounds: &mut [Round<'_>], stage: &str, finding: &mut Finding, agent: &str) {
+    assert!(!agent.is_empty() && !stage.is_empty());
+    assert!(!finding.id.is_empty());
+    clear_local_resolution(rounds, stage, finding);
+    if let Some(round) = rounds
+        .iter_mut()
+        .find(|r| r.reviews.iter().any(|r| r.agent == agent))
+    {
+        finding.resolved_in = Some(RoundId {
+            stage: stage.to_owned(),
+            number: round.number,
+        });
+        finding.resolved_by = None;
+        round.resolved.insert(finding.id.clone());
+    } else {
+        finding.resolved_by = Some(agent.to_owned());
     }
 }
 
@@ -720,7 +743,7 @@ impl<'a> Round<'a> {
             }
             for id in report.open_findings.iter().flatten() {
                 if let Some(finding) = findings.get_mut(id) {
-                    finding.resolved_in = None;
+                    finding.reopen();
                     open.insert(id.clone());
                 }
             }
@@ -754,7 +777,7 @@ impl<'a> Round<'a> {
 fn known_open(findings: &BTreeMap<String, Finding>, at: &RoundId, id: &str) -> bool {
     findings
         .get(id)
-        .is_some_and(|f| f.resolved_in.is_none() && f.found_in != *at)
+        .is_some_and(|f| f.is_open() && f.found_in != *at)
 }
 
 fn inferred_for(
@@ -791,7 +814,7 @@ fn record_finding(
         && !seen.contains(&prior.id)
     {
         prior.blocking |= finding.blocking;
-        prior.resolved_in = None;
+        prior.reopen();
         // A blocker's latest wording is the one handed on, unless it would drop the probe
         // or the request citation it rests on.
         let drops_probe = recorded_probe(&prior.description).is_some()
@@ -812,6 +835,7 @@ fn record_finding(
             blocking: finding.blocking,
             found_in: at.clone(),
             resolved_in: None,
+            resolved_by: None,
         },
     );
     assert!(prior.is_none(), "a reporter uses its own id space once");
@@ -827,6 +851,12 @@ pub(in crate::executor) fn attach(
     if let Some(object) = stage.structured.as_mut().and_then(Value::as_object_mut) {
         object.remove("review_rounds");
     }
+    let kept = if decisions.is_none() {
+        crate::executor::restatement::corrections::refused_review(store, stage)?
+    } else {
+        None
+    };
+    let decisions = decisions.or(kept.as_ref());
     let tally = load_from(store, &stage.id)?;
     let own;
     let standalone = stage.kind == Some(StageKind::Review) || stage.only_reviews == Some(true);
@@ -838,8 +868,8 @@ pub(in crate::executor) fn attach(
         };
         own = [report];
         (own.as_slice(), stage.attempt as usize)
-    } else if decisions.is_some_and(|decisions| !decisions.open.is_empty()) {
-        // A carried-only check can reopen findings without another local review.
+    } else if decisions.is_some_and(|d| !d.open.is_empty() || !d.resolved.is_empty()) {
+        // A carried-only check can change findings without another local review.
         (&[][..], stage.attempt as usize)
     } else {
         return Ok(None);

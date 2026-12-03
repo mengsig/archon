@@ -98,11 +98,15 @@ impl RecordCheck {
         {
             return Ok((Some(refusal), None));
         }
-        let (outcome, _) = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
+        let (outcome, verified) =
+            review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
         let StageOutcome::Completed { structured, .. } = outcome else {
             unreachable!("review verification keeps a completion completed, not {outcome:?}")
         };
-        let refusal = archon_pipeline::check_records(owed, structured.as_ref()).err();
+        let mut refusal = archon_pipeline::check_records(owed, structured.as_ref()).err();
+        if let Some(refusal) = &mut refusal {
+            refusal.review_decisions = verified.decisions;
+        }
         Ok((refusal, structured))
     }
 }

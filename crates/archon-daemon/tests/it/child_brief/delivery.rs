@@ -284,6 +284,48 @@ async fn a_retry_of_a_frozen_note_writes_its_request_file_again() {
     );
 }
 
+#[tokio::test]
+async fn a_notice_owed_for_a_refused_warning_is_posted_by_the_next_pass() {
+    let h = Harness::new().await;
+    let item = h.enqueue("owed notice").await;
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    // An earlier archond stopped between owing the notice and posting it,
+    // and the child the warning was about ended meanwhile.
+    let (warning, owed) = (
+        format!("stage_warning/{}/refused:child", stage.id),
+        format!("stage_warning_owed/{}/refused:child", stage.id),
+    );
+    {
+        let mut store = h.ctx.store.lock().await;
+        store
+            .kv_set(&warning, "A child refused its request.")
+            .unwrap();
+        store
+            .kv_set(
+                &owed,
+                "A child refused its request. The lead refused this warning.",
+            )
+            .unwrap();
+    }
+    for _ in 0..2 {
+        h.dispatch().await;
+    }
+    let store = h.ctx.store.lock().await;
+    let posted: Vec<String> = (store.feed_after(0, 10_000).unwrap().into_iter())
+        .filter_map(|entry| match entry.entry {
+            FeedEntry::Notification(n) if n.kind == NotificationKind::Decision => Some(n.text),
+            _ => None,
+        })
+        .filter(|text| text.contains("The lead refused this warning."))
+        .collect();
+    assert_eq!(posted.len(), 1, "posted once: {posted:?}");
+    assert_eq!(store.kv_get(&owed).unwrap(), None, "settled");
+    let told = format!("stage_warning_told/{}/refused:child", stage.id);
+    assert!(store.kv_get(&told).unwrap().is_some(), "receipted");
+    assert_eq!(item.id, store.run(&stage.run).unwrap().item);
+}
+
 /// A model `[models] deny` refuses.
 const DENIED: &str = "claude-code/claude-haiku-4-5";
 

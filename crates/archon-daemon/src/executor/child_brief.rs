@@ -22,7 +22,7 @@ use archon_aether::wire::Command;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
-use archon_core::id::{PipelineRunId, StageRunId};
+use archon_core::id::{PipelineRunId, QueueItemId, StageRunId};
 use archon_core::notify::NotificationKind;
 use archon_core::queue::QueueItem;
 use archon_core::run::{StageRun, StageState};
@@ -325,8 +325,12 @@ pub(crate) async fn brief_early_children(ctx: &DaemonContext, stage: &StageRunId
 /// pass does, after a restart too; a stage not running yet keeps its own. A
 /// child that fails is kept and reported; the others are briefed meanwhile.
 pub(crate) async fn brief_deferred_children(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let mut first_error = match tell_owed_notices(ctx).await {
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => Some(error),
+        Ok(()) => None,
+    };
     let leads = pending_leads(&*ctx.store.lock().await)?;
-    let mut first_error = None;
     for lead in leads {
         let stage = ctx.store.lock().await.stage_run_by_agent(&lead)?;
         let Some(stage) = stage.filter(|s| s.state == StageState::Running) else {
@@ -700,15 +704,53 @@ async fn warn(
         Err(error) if resume::unanswered(&error) || error.is_store() => return Err(error),
         Err(refusal) => refusal,
     };
-    if stage_note::is_told(&*ctx.store.lock().await, &stage.id, purpose)? {
-        return Ok(());
-    }
     tracing::warn!(%lead, %refusal, "the lead's request warning was refused");
     let notice = format!("{text} The stage's lead {lead} refused this warning ({refusal}).");
-    let (item, run) = (Some(item.id.clone()), Some(stage.run.clone()));
+    {
+        let mut store = ctx.store.lock().await;
+        if stage_note::is_told(&store, &stage.id, purpose)? {
+            return Ok(());
+        }
+        // Owed before it is posted: every dispatch pass posts what is still owed.
+        stage_note::owe_notice(&mut store, &stage.id, purpose, &notice)?;
+    }
+    tell_operator(ctx, (&item.id, stage), purpose, notice).await
+}
+
+/// Post `notice` of `stage`'s warning about `purpose` to the operator, then
+/// settle it; a failure between the two posts it again, never loses it.
+async fn tell_operator(
+    ctx: &DaemonContext,
+    (item, stage): (&QueueItemId, &StageRun),
+    purpose: &str,
+    notice: String,
+) -> Result<(), ArchonError> {
+    assert!(!notice.trim().is_empty(), "a notice says something");
+    let (item, run) = (Some(item.clone()), Some(stage.run.clone()));
     feed::notify(ctx, NotificationKind::Decision, notice, item, run).await?;
-    // After the notice: a failure between the two repeats it, never loses it.
-    stage_note::mark_told(&mut *ctx.store.lock().await, &stage.id, purpose)
+    stage_note::settle_notice(&mut *ctx.store.lock().await, &stage.id, purpose)
+}
+
+/// Post every operator notice still owed for a stage warning, as each
+/// dispatch pass does, so one interrupted after its lead refused is not lost.
+async fn tell_owed_notices(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let owed = stage_note::owed_notices(&*ctx.store.lock().await)?;
+    for (stage, purpose, notice) in owed {
+        let (stage, item) = {
+            let store = ctx.store.lock().await;
+            let stage = match store.stage_run(&stage) {
+                Ok(stage) => stage,
+                // Pruned with its run: `stage_note::prune_orphans` drops the notice.
+                Err(ArchonError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            let item = store.run(&stage.run)?.item;
+            (stage, item)
+        };
+        tracing::info!(stage = %stage.id, %purpose, "posting an owed warning notice");
+        tell_operator(ctx, (&item, &stage), &purpose, notice).await?;
+    }
+    Ok(())
 }
 
 /// `child`'s role, or `None` once Aether no longer knows it.

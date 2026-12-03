@@ -14,6 +14,8 @@ const KEY_PREFIX: &str = "stage_note:";
 const WARNING_PREFIX: &str = "stage_warning/";
 /// Receipts of the operator notices sent for stage warnings, by purpose.
 const TOLD_PREFIX: &str = "stage_warning_told/";
+/// Operator notices owed for stage warnings, each holding its text, until told.
+const OWED_PREFIX: &str = "stage_warning_owed/";
 
 pub(crate) fn key(stage: &StageRunId) -> String {
     format!("{KEY_PREFIX}{stage}")
@@ -53,6 +55,12 @@ fn told_key(stage: &StageRunId, purpose: &str) -> String {
     format!("{TOLD_PREFIX}{rest}")
 }
 
+fn owed_key(stage: &StageRunId, purpose: &str) -> String {
+    let warning = warning_key(stage, purpose);
+    let rest = warning.strip_prefix(WARNING_PREFIX).expect("a warning key");
+    format!("{OWED_PREFIX}{rest}")
+}
+
 /// Whether the operator was told of stage run `stage`'s warning about `purpose`.
 pub(crate) fn is_told(
     store: &Store,
@@ -62,18 +70,54 @@ pub(crate) fn is_told(
     Ok(store.kv_get(&told_key(stage, purpose))?.is_some())
 }
 
-/// Record that the operator was told of stage run `stage`'s warning about
-/// `purpose`, which must be recorded first.
-pub(crate) fn mark_told(
+/// Record that the operator is owed `notice` of stage run `stage`'s recorded
+/// warning about `purpose`, kept until [`settle_notice`] so none is lost.
+pub(crate) fn owe_notice(
     store: &mut Store,
     stage: &StageRunId,
     purpose: &str,
+    notice: &str,
 ) -> Result<(), ArchonError> {
+    assert!(!notice.trim().is_empty(), "a notice says something");
     assert!(
         store.kv_get(&warning_key(stage, purpose))?.is_some(),
         "the operator is told of a recorded warning"
     );
-    store.kv_set(&told_key(stage, purpose), &archon_core::now().to_string())
+    store.kv_set(&owed_key(stage, purpose), notice)
+}
+
+/// Every operator notice owed, as `(stage, purpose, notice)`.
+pub(crate) fn owed_notices(
+    store: &Store,
+) -> Result<Vec<(StageRunId, String, String)>, ArchonError> {
+    let mut owed = Vec::new();
+    for (key, notice) in store.kv_prefix(OWED_PREFIX)? {
+        let rest = key.strip_prefix(OWED_PREFIX).expect("ranged by prefix");
+        let Some((stage, purpose)) = rest.split_once('/') else {
+            return Err(ArchonError::Corrupt(format!("kv {key}: not stage/purpose")));
+        };
+        let stage =
+            StageRunId::parse(stage).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
+        assert!(!purpose.is_empty(), "a notice names its warning");
+        owed.push((stage, purpose.to_owned(), notice));
+    }
+    Ok(owed)
+}
+
+/// Record that the operator was told of stage run `stage`'s warning about
+/// `purpose`, in one write with the owed notice's removal.
+pub(crate) fn settle_notice(
+    store: &mut Store,
+    stage: &StageRunId,
+    purpose: &str,
+) -> Result<(), ArchonError> {
+    let (told, owed) = (told_key(stage, purpose), owed_key(stage, purpose));
+    assert!(
+        store.kv_get(&owed)?.is_some(),
+        "only an owed notice settles"
+    );
+    let now = archon_core::now().to_string();
+    store.kv_update(&[(told.as_str(), now.as_str())], &[owed.as_str()])
 }
 
 /// Record `text` as stage run `stage`'s warning about `purpose`, replacing an
@@ -108,7 +152,8 @@ pub(crate) fn prune_orphans(store: &mut Store) -> Result<usize, ArchonError> {
     let notes = prune_prefix(store, KEY_PREFIX, |raw| raw)?;
     let warnings = prune_prefix(store, WARNING_PREFIX, first_segment)?;
     let receipts = prune_prefix(store, TOLD_PREFIX, first_segment)?;
-    Ok(notes + warnings + receipts)
+    let owed = prune_prefix(store, OWED_PREFIX, first_segment)?;
+    Ok(notes + warnings + receipts + owed)
 }
 
 /// The stage run a warning's key names before its purpose.

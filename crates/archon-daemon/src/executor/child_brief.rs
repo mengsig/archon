@@ -502,8 +502,8 @@ async fn refused(
     warn(ctx, (item, stage), &format!("refused:{child}"), &text).await
 }
 
-/// Record `text` on `stage` for `get_stage` and tell its lead as an Archon
-/// note; the operator is told instead, once, when the lead cannot take it.
+/// Record `text` on `stage` for `get_stage`, then tell its lead as an Archon
+/// note; the operator is told instead when the lead refuses it, at least once.
 async fn warn(
     ctx: &DaemonContext,
     (item, stage): (&QueueItem, &StageRun),
@@ -512,25 +512,27 @@ async fn warn(
 ) -> Result<(), ArchonError> {
     let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
     assert!(!text.trim().is_empty(), "a warning says what went wrong");
+    // First, so get_stage shows it whatever becomes of the lead's note.
+    stage_note::warn(&mut *ctx.store.lock().await, &stage.id, purpose, text)?;
     let key = format!(
         "child-brief-warning:{}:{purpose}:{}",
         stage.id,
         digest(text)
     );
     let refusal = match ctx.backend.send_note(lead, text, &key).await {
-        Ok(()) => None,
+        Ok(()) => return Ok(()),
         Err(error) if resume::unanswered(&error) || error.is_store() => return Err(error),
-        Err(refusal) => Some(refusal),
+        Err(refusal) => refusal,
     };
-    let first = stage_note::warn(&mut *ctx.store.lock().await, &stage.id, purpose, text)?;
-    let Some(refusal) = refusal.filter(|_| first) else {
+    if stage_note::is_told(&*ctx.store.lock().await, &stage.id, purpose)? {
         return Ok(());
-    };
+    }
     tracing::warn!(%lead, %refusal, "the lead's request warning was refused");
-    let text = format!("{text} The stage's lead {lead} refused this warning ({refusal}).");
+    let notice = format!("{text} The stage's lead {lead} refused this warning ({refusal}).");
     let (item, run) = (Some(item.id.clone()), Some(stage.run.clone()));
-    feed::notify(ctx, NotificationKind::Decision, text, item, run).await?;
-    Ok(())
+    feed::notify(ctx, NotificationKind::Decision, notice, item, run).await?;
+    // After the notice: a failure between the two repeats it, never loses it.
+    stage_note::mark_told(&mut *ctx.store.lock().await, &stage.id, purpose)
 }
 
 /// `child`'s role, or `None` once Aether no longer knows it.

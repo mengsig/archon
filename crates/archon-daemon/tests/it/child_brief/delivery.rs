@@ -154,6 +154,34 @@ async fn a_pending_child_is_briefed_only_once_admitted() {
     assert_eq!(h.kv(&pending(&unchecked)).await, None, "settled");
 }
 
+#[tokio::test]
+async fn a_warning_the_lead_never_answers_is_still_shown_by_get_stage() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = h.enqueue("unanswered warning").await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let live = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    h.backend.keep_live(&live);
+    hold_children(&aether, Held::from([held(&live, "worker")]));
+    let refusal = || ArchonError::Invalid("aether: payload refused".into());
+    h.backend.fail_next_message(refusal());
+    h.backend
+        .fail_next_message(ArchonError::Protocol("aether: connection reset".into()));
+    handle(&h, &created(&lead, &live, 37)).await;
+    assert!(
+        notes_to(&h, &lead).is_empty(),
+        "the warning went unanswered"
+    );
+    let [shown] = stage_warnings(&h, &item).await.try_into().expect("shown");
+    assert!(shown.contains("payload refused"), "{shown}");
+    // The next pass retries the child, and its warning reaches the lead.
+    h.backend.fail_next_message(refusal());
+    h.dispatch().await;
+    let [warning] = notes_to(&h, &lead).try_into().expect("warned once");
+    assert_eq!(stage_warnings(&h, &item).await, vec![warning]);
+}
+
 /// A model `[models] deny` refuses.
 const DENIED: &str = "claude-code/claude-haiku-4-5";
 

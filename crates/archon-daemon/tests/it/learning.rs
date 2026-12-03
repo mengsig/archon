@@ -225,7 +225,10 @@ async fn learned_defaults_and_reports_apply_the_same_minima_and_caps() {
         .await
         .unwrap();
     let expected = common::choice("codex/expensive", Effort::Medium);
-    assert_eq!(required.model_plan.0["implement"], [expected.clone()]);
+    assert_eq!(
+        required.model_plan.0["implement"].as_slice(),
+        std::slice::from_ref(&expected)
+    );
     let why = h.ctx.store.lock().await.lesson_why(&required.id).unwrap();
     assert!(why.routing["implement"].starts_with("codex/expensive medium:"));
     assert!(why.routing["implement"].contains("median $0.5000"));

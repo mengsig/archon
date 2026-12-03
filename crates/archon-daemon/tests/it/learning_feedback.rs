@@ -45,7 +45,10 @@ async fn feedback_looks_up_added_stages_in_the_items_effective_pipeline() {
         .enqueue_with("report default", Default::default())
         .await
         .unwrap();
-    assert_eq!(item.model_plan.0["report"], [choice.clone()]);
+    assert_eq!(
+        item.model_plan.0["report"].as_slice(),
+        std::slice::from_ref(&choice)
+    );
     let receipt = correct(&h, request(&run, "report", Scope)).await.unwrap();
     let selected = receipt.view.selected.unwrap();
     assert_eq!(selected.choice, choice);

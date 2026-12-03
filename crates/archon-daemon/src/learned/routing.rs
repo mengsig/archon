@@ -831,7 +831,7 @@ mod tests {
             let pinned =
                 plan_for_item(&store, &item, None, &spec, limits, (&asked, |_| false)).unwrap();
             assert_eq!(pinned.0.len(), 1);
-            assert_eq!(pinned.0[stage], [strong.clone()]);
+            assert_eq!(pinned.0[stage].as_slice(), std::slice::from_ref(&strong));
             assert!(!why().contains_key(second));
             let learned = plan_for_item(
                 &store,
@@ -842,7 +842,7 @@ mod tests {
                 (&ModelPlan::default(), |_| false),
             )
             .unwrap();
-            assert_eq!(learned.0[second], [low.clone()]);
+            assert_eq!(learned.0[second].as_slice(), std::slice::from_ref(&low));
             let why = why();
             assert!(
                 why[stage].starts_with("codex/strong medium:")

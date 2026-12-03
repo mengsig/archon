@@ -25,7 +25,8 @@
   issued its contract before this change keeps the rule it was issued, and its
   reviewers, and the replacement of one that returned no verdict, are told that
   rule. A recorded finding's description carries its probe, so every handoff can
-  rerun it.
+  rerun it: a re-review that words the blocker anew or replaces its probe rewords
+  the record, which a resumed lead is handed too.
 - The orchestrator prompt reserves `swarm` for large requests whose independent
   parts are specified by interfaces (a frontend and a backend), never for small,
   ordinary or multi-module changes, which one lead builds with full context, so

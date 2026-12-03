@@ -2888,8 +2888,10 @@ Only the first finding of a list to give an ID upholds it, the one Archon record
 as continuing that finding (`continued_ids`): a later finding under the same ID
 is a new one and needs its own citation and probe. The upheld finding keeps the
 probe recorded for it when it states none (`keep_recorded_probes`, from
-`PriorRounds.probes`, which `recorded_probe` reads back from the finding's latest
-recorded wording to state one).
+`PriorRounds.probes`, which `recorded_probe` reads back from the finding as
+recorded). That record is reworded by each later blocking listing of its ID, but
+never by one that would drop its probe (`record_finding`), and it is what a
+settled attempt saves: a resumed lead is handed the wording and probe a live one is.
 Both read one classification (`Classified` in `review.rs`), so a head written in
 capitals or abbreviated, or an earlier ID answered only in the summary's JSON, puts the
 live check and the gate in the same round.

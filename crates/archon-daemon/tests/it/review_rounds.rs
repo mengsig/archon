@@ -773,6 +773,53 @@ async fn an_upheld_blocker_keeps_its_probe_and_a_repeat_of_its_id_follows_up() {
     assert_eq!(listed[1]["blocking"], json!(false), "{tally}");
 }
 
+/// A lead resumed after a re-review replaced a blocker's probe is handed that finding as
+/// last worded, with the probe it then carried: never the first wording's stale one.
+#[tokio::test]
+async fn a_resumed_lead_is_handed_a_blockers_latest_wording_and_probe() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let probe =
+        |observed: &str| json!({"command": "cargo test", "expected": "ok", "observed": observed});
+    let first = change(&workspace);
+    let found = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": probe("FAILED once")}]);
+    let failed = fail(&h, &lead, &first["commit"], None, found);
+    let blocker = format!("{}:1", failed.agent.as_ref().unwrap());
+    handle(&h, &failed).await;
+    let second = change(&workspace);
+    let reprobed = json!([{"title": "still missing", "id": blocker, "blocking": true, "citation": "the request", "probe": probe("FAILED twice")}]);
+    let upheld = fail(
+        &h,
+        &lead,
+        &second["commit"],
+        Some(&first["commit"]),
+        reprobed,
+    );
+    handle(&h, &upheld).await;
+
+    h.backend.fail_agent(lead.aether_agent.as_ref().unwrap());
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "engine died".into(),
+        infra: true,
+    })
+    .await;
+    h.dispatch().await;
+    let resumed = h.running().await.remove(0);
+    assert_ne!(lead.id, resumed.id);
+    let prompt = h.backend.resumed_with(&resumed);
+    let latest = r#"still missing (citation: the request; probe: {"command":"cargo test","expected":"ok","observed":"FAILED twice"})"#;
+    assert!(
+        prompt.contains(&format!("- {blocker}: {latest}")),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("FAILED once"),
+        "the replaced probe is not handed on: {prompt}"
+    );
+}
+
 /// A lead issued its contract before blockers needed a probe is told, for the reviewer
 /// that replaces an unreadable one, the shape that contract reads: a citation or evidence.
 #[tokio::test]

@@ -276,7 +276,7 @@ impl RecordedIds {
             handed_on: prior.iter().map(|f| f.id.clone()).collect(),
             reported,
             blocking,
-            probes: rounds.probes(),
+            probes: probes_of(rounds.findings.values()),
             fails,
             created,
             issued_before_probes,
@@ -499,29 +499,6 @@ impl<'a> Rounds<'a> {
         self.rounds.iter().flat_map(|round| &round.reviews)
     }
 
-    /// The probe each recorded finding carries, by ID: that of its latest wording to
-    /// state one, which a re-listing that gives none keeps.
-    fn probes(&self) -> BTreeMap<String, Value> {
-        let mut probes = probes_of(self.findings.values());
-        for review in self.reviews() {
-            assert_eq!(
-                review.finding_ids.len(),
-                review.reported.len(),
-                "one ID per finding reported"
-            );
-            let worded = review.finding_ids.iter().zip(review.reported);
-            let carried = worded.filter_map(|(id, finding)| {
-                Some((id.clone(), recorded_probe(&finding.description)?))
-            });
-            probes.extend(carried);
-        }
-        assert!(
-            probes.keys().all(|id| self.findings.contains_key(id)),
-            "only a recorded finding carries a probe"
-        );
-        probes
-    }
-
     fn at_head(&self, head: &str) -> Option<&Round<'_>> {
         self.rounds
             .iter()
@@ -663,6 +640,12 @@ fn record_finding(
     {
         prior.blocking |= finding.blocking;
         prior.resolved_in = None;
+        // A blocker's latest wording is the one handed on, unless it would drop the probe.
+        let drops_probe = recorded_probe(&prior.description).is_some()
+            && recorded_probe(&finding.description).is_none();
+        if finding.blocking && !drops_probe {
+            prior.description = finding.description.clone();
+        }
         return prior.id.clone();
     }
     let id = format!("{agent}:{}", index + 1);
@@ -816,10 +799,10 @@ mod tests {
         assert!(handed.rounds_before("agt_first").precede("abcdef1"));
     }
 
-    /// A re-listing may state a probe of its own: the one kept for the finding is that
-    /// of its latest wording to state one, never an earlier one a re-review replaced.
+    /// The finding kept for an ID is worded as its latest blocking listing, never one that
+    /// would drop its probe: saved and restored, a resumed lead reads what a live one does.
     #[test]
-    fn a_recorded_finding_keeps_the_probe_of_its_latest_wording() {
+    fn a_recorded_finding_keeps_its_latest_blocker_wording_and_probe() {
         use archon_core::model::Effort;
         use archon_core::run::StageState;
         use serde_json::json;
@@ -841,10 +824,14 @@ mod tests {
             {"title": "racy", "blocking": true, "citation": "c", "probe": first},
             {"title": "slow", "blocking": true, "citation": "c"}
         ]);
-        let reprobed = json!([{"title": "racy still", "id": "agt_a:1", "blocking": true,
-            "citation": "c", "probe": second}]);
-        let bare =
-            json!([{"title": "racy yet", "id": "agt_a:1", "blocking": true, "citation": "c"}]);
+        let reprobed = json!([
+            {"title": "racy still", "id": "agt_a:1", "blocking": true, "citation": "c", "probe": second},
+            {"title": "slow, maybe", "id": "agt_a:2", "blocking": false}
+        ]);
+        let bare = json!([
+            {"title": "racy yet", "id": "agt_a:1", "blocking": true, "citation": "c"},
+            {"title": "slow yet", "id": "agt_a:2", "blocking": true, "citation": "c"}
+        ]);
         let reports = [
             report("agt_a", "1", found),
             report("agt_b", "2", reprobed),
@@ -852,13 +839,43 @@ mod tests {
         ];
         let stage =
             crate::executor::failure_class::tests::stage(StageState::Running, Effort::Medium);
-        let kept = |reports: &[Report]| Rounds::new(&stage, reports, Vec::new(), 1).probes();
+        // The findings a settled attempt saves, as the next attempt restores them.
+        let handed_on = |reports: &[Report]| {
+            let rounds = Rounds::new(&stage, reports, Vec::new(), 1);
+            let saved = serde_json::to_value(&rounds).expect("the rounds serialize");
+            let restored: BTreeMap<String, Finding> =
+                serde_json::from_value(saved["findings"].clone()).expect("the findings restore");
+            let live = probes_of(rounds.findings.values());
+            assert_eq!(
+                probes_of(restored.values()),
+                live,
+                "one probe, live and resumed"
+            );
+            let worded = |id: &str| restored[id].description.clone();
+            (live, worded("agt_a:1"), worded("agt_a:2"))
+        };
         let racy = "agt_a:1".to_owned();
-        assert_eq!(kept(&reports[..1]), BTreeMap::from([(racy.clone(), first)]));
+        let (probes, racy_as, slow_as) = handed_on(&reports[..1]);
+        assert_eq!(probes, BTreeMap::from([(racy.clone(), first.clone())]));
+        assert_eq!(racy_as, format!("racy (citation: c; probe: {first})"));
+        assert_eq!(slow_as, "slow (citation: c)");
+        let (probes, racy_as, slow_as) = handed_on(&reports[..2]);
+        assert_eq!(probes, BTreeMap::from([(racy.clone(), second.clone())]));
+        let replaced = format!("racy still (citation: c; probe: {second})");
         assert_eq!(
-            kept(&reports),
-            BTreeMap::from([(racy, second)]),
-            "a bare re-listing replaces no probe, and a finding without one has none"
+            racy_as, replaced,
+            "a probe of its own replaces the one kept"
+        );
+        assert_eq!(
+            slow_as, "slow (citation: c)",
+            "an advisory listing rewords none"
+        );
+        let (probes, racy_as, slow_as) = handed_on(&reports);
+        assert_eq!(probes, BTreeMap::from([(racy, second.clone())]));
+        assert_eq!(racy_as, replaced, "a bare listing drops no probe");
+        assert_eq!(
+            slow_as, "slow yet (citation: c)",
+            "its latest blocker wording"
         );
     }
 

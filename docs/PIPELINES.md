@@ -454,7 +454,8 @@ filled: a probe of the reviewer's own that the lead can rerun to see the
 violation. Archon records a new blocker lacking either as a follow-up rather
 than refusing the result, and an earlier blocker a re-review upholds needs no
 new probe: the finding that lists its ID first keeps the probe recorded for it,
-and any other finding under that ID is a new one. Every reviewer runs at `medium` effort or
+and any other finding under that ID is a new one. The finding is handed on as its
+latest blocking listing words it, to a resumed lead as well. Every reviewer runs at `medium` effort or
 higher, whatever its lead's effort, and is told to list the behaviour the
 request requires or clearly implies and to probe the change for each. The rest are follow-ups the lead lists in its summary and
 `pr.body`: a `pass` beside follow-ups passes, and a `pass` with a finding

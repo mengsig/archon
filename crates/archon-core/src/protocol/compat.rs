@@ -250,6 +250,9 @@ fn adapt_design_types(reply: &mut Reply) {
                 stage.kind = stage.kind.map(legacy_stage_kind);
             }
         }
+        Reply::ItemStatus { item, .. } => {
+            item.autonomy.proposal = legacy_proposal(item.autonomy.proposal);
+        }
         Reply::Status(status) => {
             legacy_rows(&mut status.waiting_items);
             legacy_policy(&mut status.autonomy);

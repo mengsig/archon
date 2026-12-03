@@ -1553,27 +1553,36 @@ and has it reviewed:
   invariant, or adds scope: one new child reads only the fix, given the
   open findings, whatever the level; only the first whole-change read takes
   three where the level asks for three. Follow-ups (non-blocking findings)
-  are listed in the `pr.body` and left. A re-review confirms the previous
-  round's open findings by ID and reviews the new delta. A delta reviewer
-  fails only on a defect in the commits it reads, or an open finding left
-  unfixed: a new finding in code a pass already read is `"blocking": false`.
-  A later read (a re-review, which answers an ID Archon recorded for an
-  earlier review, or any reviewer delegated after a fail was read) reads a
-  missing or weak test it finds anew, marked `"category": "test-gap"`,
-  as a follow-up, so fix rounds converge; defects still block, and a test gap
-  that states a `failure_scenario` is a defect. In a later
-  read (parallel reads delegated before a fail was read are one round), a
-  fail whose blockers are all new, none a test gap and
-  none with a `failure_scenario` (the input and the wrong result or
-  crash) is refused and counts for no round; one blocker that stands
-  keeps the whole fail. A new blocking finding quotes the request or a spec
-  or doc line with its path in `citation` and gives a full `probe`; one
-  lacking either is recorded as a follow-up before any other check, and a
-  finding too malformed to describe is refused and counts for no round. A
-  lead issued a contract from before probes keeps its rule: a blocker cites
-  or gives `evidence` (a test name, command output or code line), and one
-  with neither is refused as malformed. The lead
-  rereads the cited text before fixing; a finding the request or spec
+  are listed in the `pr.body` and left.
+- **Review orders.** On the initial read, review the whole change against the
+  original request and report every finding in one verdict. Each blocker
+  needs a verbatim `citation` and a rerunnable `probe` giving the command,
+  expected result and observed result. Findings missing either are follow-ups.
+  On a fix review, use the full original request for reference and the list
+  of open IDs and required fixes as the mandate. Read the delta from the
+  last reviewed head. Return confirmed IDs in `resolved_findings` and keep
+  the ID on each finding still open.
+- **New findings on a fix review.** Give each would-be blocker its own
+  `failure_scenario` and `classification`. A `regression` cites changed
+  lines in `delta_lines`. A `serious-security-or-data-loss` finding explains
+  the impact and can block at any age. For `pre-existing`, show the same
+  failure at the same location in `paired_heads`. Give the path and the
+  full commit, line number and matching code for the first failed head
+  (first reviewed head if none failed) and the delivered head. Include the
+  delta base when it differs from the first head. Only a proven pre-existing,
+  non-serious issue becomes a follow-up. An inconclusive comparison keeps
+  the blocker, even without a probe. A newly requested test alone is a
+  follow-up. The gate judges each finding in a mixed list and fails the
+  round if a blocker remains. Put the explanation in the structured record
+  and use a bare verdict in the summary. A positive blocker count, an open
+  blocker, or ambiguous prose anywhere in the report holds a pass. A note
+  about a completed fix needs confirmation in `resolved_findings`.
+- **Already-issued contracts.** A lead issued its contract before the two
+  orders keeps its original reviewer instructions and evidence rules on
+  both reads. Under the probe rule a new blocker missing a citation or a
+  complete probe becomes a follow-up. Under the earlier rule a blocker
+  needs a citation or evidence, and a finding missing both is refused.
+  The lead rereads the cited text before fixing; a finding the request or spec
   refutes it disputes, quoting that text, instead of changing code, and the
   next reviewer upholds it with a citation or withdraws it with
   `"status": "withdrawn"` in `resolved_findings`. Delta reviewers get the

@@ -587,8 +587,12 @@ async fn an_old_wrap_up_wake_stopped_before_the_lift_goes_on() {
 /// A legacy wrap-up at the item deadline becomes an ordinary attempt.
 #[tokio::test]
 async fn an_old_wrap_up_wake_keeps_its_infrastructure_retries() {
-    let h = Harness::new().await;
+    let mut h = Harness::new().await;
     let (wake, _) = an_old_wrap_up_wake(&h, true).await;
+    h.restart();
+    archon_daemon::executor::recover(&h.ctx)
+        .await
+        .expect("recover the pre-upgrade stage");
     sweep(&h).await;
     let migrated = stored_spawn(&h, &wake).await;
     assert_eq!(migrated["hang_guarded"], true, "the row was migrated");

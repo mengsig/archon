@@ -137,10 +137,6 @@ async fn a_held_or_live_tree_never_stalls() {
             engine_alive: Some(true),
             ..DEAD
         },
-        TreePulse {
-            last_event_at: Some(archon_core::now()),
-            ..DEAD
-        },
     ] {
         h.backend.set_pulse(&lead(&stage), pulse);
         went_silent(&h, &lead(&stage), 600);

@@ -34,6 +34,12 @@ async fn protocol_27_accepts_the_old_restart_default_at_the_socket() {
     let h = Harness::new().await;
     let (listener, _lock) = server::bind(&h.ctx).expect("bind");
     let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
+    let welcome = first_reply(&h.ctx.paths.socket, ClientKind::ArchonCli, 27).await;
+    assert!(
+        matches!(welcome, Ok(Reply::Welcome(ref welcome)) if
+            welcome.features.iter().any(|feature| feature == feature::RESTART_AETHER_PLAN)),
+        "the daemon advertises plan-aware steering: {welcome:?}"
+    );
     let mut old = Client::at_version(&h.ctx.paths.socket, ClientKind::ArchonCli, 27, &[]).await;
     let restart = |drain_secs| {
         Request::Upgrade(UpgradeRequest {

@@ -728,41 +728,6 @@ async fn orchestrator_status(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_failed_status_command_returns_its_error_at_the_deadline() {
-        let data = tempfile::tempdir().unwrap();
-        let program = data.path().join("archon");
-        archon_core::testing::write_script(
-            &program,
-            "#!/bin/sh\necho 'test status failed' >&2\nexit 1\n",
-        );
-        let state = State::open(
-            data.path(),
-            program,
-            &crate::cli::UpdateArgs::everything(),
-            true,
-            "1.7.0",
-        )
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let error = orchestrator_status(&state, deadline).await.unwrap_err();
-        assert!(Instant::now() >= deadline);
-        assert!(
-            format!("{error:#}").contains("test status failed"),
-            "{error:#}"
-        );
-        let expired = orchestrator_status(&state, deadline).await.unwrap_err();
-        assert!(
-            expired.to_string().contains("status deadline has passed"),
-            "{expired:#}"
-        );
-    }
-}
-
 pub(super) async fn remote(state: &mut State, config: &Config) -> anyhow::Result<()> {
     if handover_plan(state)?.archond {
         let view: RemoteView = installed_archon(state, &["remote", "status"], RPC).await?;
@@ -860,4 +825,39 @@ pub(super) async fn inventory(state: &State, config: &Config) -> String {
             Err(_) => "Orchestrator status unavailable.".to_owned(),
         };
     format!("{archond} {aether} {orchestrator}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_status_command_returns_its_error_at_the_deadline() {
+        let data = tempfile::tempdir().unwrap();
+        let program = data.path().join("archon");
+        archon_core::testing::write_script(
+            &program,
+            "#!/bin/sh\necho 'test status failed' >&2\nexit 1\n",
+        );
+        let state = State::open(
+            data.path(),
+            program,
+            &crate::cli::UpdateArgs::everything(),
+            true,
+            "1.7.0",
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = orchestrator_status(&state, deadline).await.unwrap_err();
+        assert!(Instant::now() >= deadline);
+        assert!(
+            format!("{error:#}").contains("test status failed"),
+            "{error:#}"
+        );
+        let expired = orchestrator_status(&state, deadline).await.unwrap_err();
+        assert!(
+            expired.to_string().contains("status deadline has passed"),
+            "{expired:#}"
+        );
+    }
 }

@@ -65,6 +65,7 @@ pub(crate) fn features() -> Vec<&'static str> {
             archon_core::protocol::feature::STEER_ADOPTION,
             archon_core::protocol::feature::UPDATE_HANDOVER,
             archon_core::protocol::feature::RESTART_CONTROL,
+            archon_core::protocol::feature::RESTART_AETHER_PLAN,
         ],
     ]
     .concat();

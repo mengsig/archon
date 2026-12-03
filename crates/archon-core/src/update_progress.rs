@@ -318,24 +318,34 @@ impl Published {
     }
 }
 
-/// Only the active job can take archond down without its relaunch helper.
-pub fn owns_handover(data_dir: &Path, id: &str) -> io::Result<bool> {
-    Ok(owned_handover(data_dir, id)?.is_some())
-}
-
-/// The active updater's saved plan for this drain.
+/// The running job's saved plan for this drain. The general update lock
+/// alone can belong to an updater that has yet to open and publish its job.
 pub fn handover_plan(data_dir: &Path, id: &str) -> io::Result<Option<Handover>> {
-    Ok(owned_handover(data_dir, id)?.and_then(|record| record.handover))
-}
-
-fn owned_handover(data_dir: &Path, id: &str) -> io::Result<Option<Record>> {
-    if !active(data_dir)? {
+    let Some(owner) = published_job(data_dir)? else {
+        return Ok(None);
+    };
+    if owner.id() != id || !active(data_dir)? {
         return Ok(None);
     }
-    Ok(read_record(data_dir)?.filter(|record| {
+    let plan = read_record(data_dir)?.and_then(|record| {
         let progress = &record.progress;
-        progress.id == id && progress.phase == Phase::StopArchond && progress.error.is_none()
-    }))
+        match record.handover {
+            Some(plan)
+                if progress.id == id
+                    && progress.phase == Phase::StopArchond
+                    && progress.error.is_none()
+                    && plan.archond
+                    && plan.restart_archond =>
+            {
+                Some(plan)
+            }
+            _ => None,
+        }
+    });
+    if plan.is_some() && owner.running()? {
+        return Ok(plan);
+    }
+    Ok(None)
 }
 
 pub fn holds_autostart(data_dir: &Path) -> io::Result<bool> {

@@ -146,6 +146,11 @@ async fn the_local_updater_owns_the_handoff_and_can_advance_the_drain() {
     ));
 
     lock.lock().unwrap();
+    assert!(
+        matches!(h.cli(request.clone()).await, Err(ArchonError::Invalid(_))),
+        "the general lock alone does not own the checkpoint"
+    );
+    let _publication = publish_updater(&h, &request);
     let competing = h.cli(Request::Upgrade(restart(30, false))).await;
     assert!(
         matches!(competing, Err(ArchonError::Unavailable(ref text)) if text.contains("local update owns"))
@@ -200,6 +205,22 @@ fn planned_update(h: &Harness, drain_secs: u64, restart_aetherd: bool) -> (Reque
     (request, lock)
 }
 
+fn publish_updater(h: &Harness, request: &Request) -> update_progress::Publication {
+    let Request::PrepareUpdate { id, .. } = request else {
+        panic!("an updater prepares a named handover");
+    };
+    let data = &h.ctx.paths.data_dir;
+    assert!(
+        update_progress::active(data).unwrap(),
+        "the updater holds the general claim"
+    );
+    assert!(
+        update_progress::published_job(data).unwrap().is_none(),
+        "no job is published yet"
+    );
+    update_progress::publish_job(data, id).unwrap()
+}
+
 #[tokio::test]
 async fn keeping_aether_on_advance_requires_the_updaters_saved_plan() {
     for (mode, restart_aetherd) in [
@@ -213,6 +234,7 @@ async fn keeping_aether_on_advance_requires_the_updaters_saved_plan() {
         let _spawning = begin_spawn(&h).await;
         let (request, lock) = planned_update(&h, 30, restart_aetherd);
         lock.lock().unwrap();
+        let _publication = publish_updater(&h, &request);
         let worker = worker(&h);
         let Ok(Reply::UpgradeStarted { text }) = h.cli(request).await else {
             panic!("the updater's drain was refused");
@@ -258,6 +280,7 @@ async fn an_expired_local_handover_releases_dispatch_and_names_the_resume_comman
     let worker = worker(&h);
     let (request, lock) = updater_checkpoint(&h, 1);
     lock.lock().unwrap();
+    let _publication = publish_updater(&h, &request);
     assert!(matches!(
         h.cli(request).await,
         Ok(Reply::UpgradeStarted { .. })
@@ -288,6 +311,7 @@ async fn losing_the_updater_during_a_drain_leaves_archond_and_dispatch_running()
     let worker = worker(&h);
     let (request, lock) = updater_checkpoint(&h, 30);
     lock.lock().unwrap();
+    let publication = publish_updater(&h, &request);
     assert!(matches!(
         h.cli(request).await,
         Ok(Reply::UpgradeStarted { .. })
@@ -296,6 +320,7 @@ async fn losing_the_updater_during_a_drain_leaves_archond_and_dispatch_running()
         h.ctx.ops.draining()
     })
     .await;
+    drop(publication);
     drop(lock);
     steer(&h, RestartControl::Now { keep_aether: false }).await;
     eventually("the lost updater releases dispatch", || async {
@@ -312,6 +337,43 @@ async fn losing_the_updater_during_a_drain_leaves_archond_and_dispatch_running()
             .await
             .is_err()
     );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn a_successor_claim_cannot_authorize_the_dead_updaters_handover() {
+    let h = Harness::new().await;
+    let _spawning = begin_spawn(&h).await;
+    let worker = worker(&h);
+    let (request, lock) = updater_checkpoint(&h, 30);
+    lock.lock().unwrap();
+    let publication = publish_updater(&h, &request);
+    assert!(matches!(
+        h.cli(request).await,
+        Ok(Reply::UpgradeStarted { .. })
+    ));
+    eventually("local handover holds dispatch", || async {
+        h.ctx.ops.draining()
+    })
+    .await;
+
+    // A new worker has the general claim with the old checkpoint still on disk.
+    drop(publication);
+    let data = &h.ctx.paths.data_dir;
+    assert!(update_progress::active(data).unwrap());
+    let _successor = update_progress::publish_job(data, "01SUCCESSOR").unwrap();
+    steer(&h, RestartControl::Now { keep_aether: false }).await;
+    tokio::select! {
+        () = h.ctx.ops.stopping() => panic!("the old updater cannot start the replacement"),
+        () = eventually("the dead updater's drain is released", || async {
+            h.notices(NotificationKind::Outcome)
+                .await
+                .iter()
+                .any(|text| text.contains("updater stopped before handover"))
+        }) => {}
+    }
+    assert!(!h.ctx.ops.draining(), "dispatch resumed");
+    assert!(h.ops.snapshot().restarts.is_empty());
     worker.abort();
 }
 

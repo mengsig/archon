@@ -426,7 +426,7 @@ pub(super) async fn start_aether(
         stop_managed_aether(&program, instance).await?;
     }
     let instance = instance.clone();
-    tokio::task::spawn_blocking(move || {
+    let started = tokio::task::spawn_blocking(move || {
         lifecycle::ensure_running_with_progress(&instance, &program, &|message| {
             details.send_replace(Some(message));
         })
@@ -440,6 +440,10 @@ pub(super) async fn start_aether(
     anyhow::ensure!(
         &running == expected,
         "Archon's aetherd serves {running}, expected {expected}"
+    );
+    state.aether_started = matches!(
+        started,
+        lifecycle::Start::Started | lifecycle::Start::Restarted
     );
     state.note(format!("Archon's aetherd {running} is listening."));
     Ok(())
@@ -627,7 +631,7 @@ fn is_transient(error: &anyhow::Error) -> bool {
 }
 
 fn refresh_needed(state: &State, plan: Handover, ready: bool) -> bool {
-    let survives = !state.dedicated || (plan.aetherd && !plan.restart_aetherd);
+    let survives = !state.dedicated || (plan.aetherd && !state.aether_started);
     survives && !state.tools_refreshed && (plan.restart_archond || (!state.dedicated && !ready))
 }
 
@@ -705,15 +709,57 @@ async fn orchestrator_status(
     deadline: Instant,
 ) -> anyhow::Result<Option<OrchestratorInfo>> {
     let deadline = deadline.min(Instant::now() + RPC);
+    let mut left = deadline.saturating_duration_since(Instant::now());
+    anyhow::ensure!(
+        !left.is_zero(),
+        "the orchestrator status deadline has passed"
+    );
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let result = installed_archon(state, &["orchestrator", "status"], left).await;
-        match result {
+        let error = match installed_archon(state, &["orchestrator", "status"], left).await {
             Ok(info) => return Ok(info),
-            Err(error) if Instant::now() >= deadline => return Err(error),
-            Err(error) => tracing::debug!(%error, "waiting for orchestrator status"),
-        }
+            Err(error) => error,
+        };
         tokio::time::sleep_until((Instant::now() + POLL).min(deadline)).await;
+        left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(error);
+        }
+        tracing::debug!(%error, "waiting for orchestrator status");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_status_command_returns_its_error_at_the_deadline() {
+        let data = tempfile::tempdir().unwrap();
+        let program = data.path().join("archon");
+        archon_core::testing::write_script(
+            &program,
+            "#!/bin/sh\necho 'test status failed' >&2\nexit 1\n",
+        );
+        let state = State::open(
+            data.path(),
+            program,
+            &crate::cli::UpdateArgs::everything(),
+            true,
+            "1.7.0",
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = orchestrator_status(&state, deadline).await.unwrap_err();
+        assert!(Instant::now() >= deadline);
+        assert!(
+            format!("{error:#}").contains("test status failed"),
+            "{error:#}"
+        );
+        let expired = orchestrator_status(&state, deadline).await.unwrap_err();
+        assert!(
+            expired.to_string().contains("status deadline has passed"),
+            "{expired:#}"
+        );
     }
 }
 

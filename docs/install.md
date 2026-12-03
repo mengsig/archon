@@ -167,7 +167,10 @@ It holds new claims for that work until the drain is released or the
 replacement takes over. Use `--wait` to set another deadline or
 `--requeue` to proceed if it expires. The daemon restart controls work
 during that drain. `restart --now --keep-aether` advances the update only
-if its plan keeps Aether running. An earlier archond on the same protocol cannot drain for
+if its plan keeps Aether running. Archond checks that the updater still
+publishes the job when it hands over. If an older updater cannot publish
+it, resume with the installed `archon update --yes`.
+An earlier archond on the same protocol cannot drain for
 the updater: it gets the same `--wait` as a grace period and stops once
 it reports no more active runs than running agents, or when the grace runs
 out. This is best effort: its status counts runs and agents but not which
@@ -304,6 +307,9 @@ error record and then that stderr.
 earlier build on the same protocol takes `--now` as a restart with a
 one-second drain and refuses `--cancel`. A new daemon translates the older
 protocol-27 CLI's default wait of 30 minutes to 30 seconds.
+An earlier daemon with restart controls but without an Aether plan check
+accepts `--now --keep-aether` for a fresh restart and leaves a pending
+handover alone.
 Between installation and restart, a new
 CLI may be unable to talk to the old archond after a protocol change;
 wait for the detached restart to finish. When Aether stays up across an

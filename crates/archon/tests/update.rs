@@ -99,6 +99,10 @@ impl Installed {
         self.runtime.path().join("archond.sock")
     }
 
+    fn shared_aether_socket(&self) -> PathBuf {
+        self.runtime.path().join("shared-aether.sock")
+    }
+
     fn command(&self, program: &Path, args: &[&str]) -> Command {
         let path = std::env::var("PATH").unwrap();
         let mut command = Command::new(program);
@@ -109,10 +113,7 @@ impl Installed {
             .env("ARCHON_DATA_DIR", self.path("data"))
             .env("ARCHON_CONFIG_DIR", self.path("config"))
             .env("ARCHON_SOCKET", self.socket())
-            .env(
-                "AETHER_SOCKET",
-                self.socket().with_file_name("aetherd.sock"),
-            )
+            .env("AETHER_SOCKET", self.shared_aether_socket())
             .env("CARGO_HOME", self.path("cargo"))
             .env("HOME", self.home.path())
             // Never a default location of the operator's, even if a test's
@@ -752,9 +753,7 @@ fn shared_handover_fixture_with(prelude: impl Fn(&Installed) -> String) -> Insta
         "[aether]\nmode = \"shared\"\n",
     )
     .unwrap();
-    installed.aether = Some(UpdateAether::unix(
-        &installed.socket().with_file_name("aetherd.sock"),
-    ));
+    installed.aether = Some(UpdateAether::unix(&installed.shared_aether_socket(), false));
     installed
 }
 
@@ -793,19 +792,57 @@ fn a_protocol_27_cli_sends_a_wait_that_the_earlier_daemon_accepts() {
 }
 
 #[test]
+fn an_earlier_daemon_cannot_advance_a_handover_that_may_restart_aether() {
+    let installed = Installed::new();
+    let listener = UnixListener::bind(installed.socket()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let released = [feature::UPDATE_HANDOVER, feature::RESTART_CONTROL];
+        let (mut reader, mut writer) = welcome_update_client_with_features(&listener, &released);
+        let frame = read_frame(&mut reader);
+        assert!(
+            matches!(&frame.request, Request::Upgrade(request) if request.keep_aether && request.requeue && request.drain_secs == 1),
+            "a released daemon would advance its updater's drain on a steer: {frame:?}"
+        );
+        reply(
+            &mut writer,
+            frame.id,
+            Err(ErrorReply {
+                code: ErrorCode::Unavailable,
+                message: "a local update owns the restart".into(),
+            }),
+        );
+    });
+    let output = checked_handover(installed.command(
+        &installed.archon(),
+        &["daemon", "restart", "--now", "--keep-aether"],
+    ));
+    daemon.join().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("a local update owns the restart"),
+        "{output:?}"
+    );
+    assert!(output.stdout.is_empty(), "the CLI made no keep promise");
+}
+
+#[test]
 fn update_refreshes_aether_that_survives_the_archon_swap() {
-    for shared in [false, true] {
+    for (shared, planning_link_lost) in [(true, false), (false, false), (false, true)] {
         let installed = shared_handover_fixture();
         let config = installed.path("config/config.toml");
-        let tcp = if shared {
+        let aether = if shared {
             let (server, address) = UpdateAether::tcp();
             std::fs::write(&config, format!(
                 "[aether]\nmode = 'shared'\naddress = '{address}'\ntoken_env = 'ARCHON_TEST_AETHER_TOKEN'\n"
             )).unwrap();
-            Some(server)
+            server
         } else {
             std::fs::write(&config, "[aether]\nmode = 'dedicated'\n").unwrap();
-            None
+            UpdateAether::unix(
+                &installed.socket().with_file_name("aetherd.sock"),
+                planning_link_lost,
+            )
         };
         let daemon = old_compatible_archond(&installed, true);
         let mut command = installed.command(
@@ -816,20 +853,25 @@ fn update_refreshes_aether_that_survives_the_archon_swap() {
         let output = checked_handover(command);
         daemon.join().unwrap();
         assert!(output.status.success(), "shared={shared}: {output:?}");
-        let unix_count = installed.aether.as_ref().unwrap().refresh_count();
         assert_eq!(
-            unix_count,
-            usize::from(!shared),
-            "dedicated endpoint or decoy"
+            installed.aether.as_ref().unwrap().refresh_count(),
+            0,
+            "the decoy socket was untouched"
         );
-        if let Some(tcp) = tcp {
-            assert_eq!(
-                tcp.refresh_count(),
-                1,
-                "only the configured TCP endpoint refreshes"
-            );
-        } else {
+        assert_eq!(
+            aether.refresh_count(),
+            1,
+            "the configured endpoint was refreshed"
+        );
+        if !shared {
             assert!(text(&output.stderr).contains("Archon's aetherd 0.9.0 is listening."));
+            let bytes = std::fs::read(update_progress::path(&installed.path("data"))).unwrap();
+            let checkpoint: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                checkpoint["handover"]["restart_aetherd"],
+                planning_link_lost
+            );
+            assert_eq!(checkpoint["aether_started"], false, "Aether kept serving");
         }
     }
 }
@@ -2021,6 +2063,17 @@ fn welcome_update_client(
     listener: &UnixListener,
     supports_handover: bool,
 ) -> (BufReader<UnixStream>, UnixStream) {
+    if supports_handover {
+        welcome_update_client_with_features(listener, &[feature::UPDATE_HANDOVER])
+    } else {
+        welcome_update_client_with_features(listener, &[])
+    }
+}
+
+fn welcome_update_client_with_features(
+    listener: &UnixListener,
+    features: &[&str],
+) -> (BufReader<UnixStream>, UnixStream) {
     let mut accepted = None;
     let deadline = Instant::now() + Duration::from_secs(8);
     while accepted.is_none() {
@@ -2046,11 +2099,6 @@ fn welcome_update_client(
             ..
         }
     ));
-    let features = if supports_handover {
-        vec![feature::UPDATE_HANDOVER.to_owned()]
-    } else {
-        Vec::new()
-    };
     reply(
         &mut stream,
         hello.id,
@@ -2059,7 +2107,10 @@ fn welcome_update_client(
             daemon_version: "1.4.12".into(),
             pid: 4243,
             min_protocol_version: PROTOCOL_VERSION,
-            features,
+            features: features
+                .iter()
+                .map(|feature| (*feature).to_owned())
+                .collect(),
             device: None,
         })),
     );

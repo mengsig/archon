@@ -176,10 +176,12 @@ pub(crate) async fn prepare_update(
     drain_secs: u64,
     requeue: bool,
 ) -> Result<String, ArchonError> {
-    let plan = archon_core::update_progress::handover_plan(&ctx.paths.data_dir, &id)
-        .map_err(|error| ArchonError::io("checking the local update record", error))?
-        .filter(|plan| plan.archond && plan.restart_archond)
-        .ok_or_else(|| ArchonError::Invalid("no local updater plans this handover".into()))?;
+    let plan = local_handover(ctx, &id)?.ok_or_else(|| {
+        ArchonError::Invalid(
+            "no running updater has published this handover; resume with the installed `archon update --yes`"
+                .into(),
+        )
+    })?;
     let request = UpgradeRequest {
         archon: None,
         aether: None,
@@ -190,8 +192,11 @@ pub(crate) async fn prepare_update(
     start_job(ctx, request, Some(id)).await
 }
 
-fn owns_handover(ctx: &DaemonContext, id: &str) -> Result<bool, ArchonError> {
-    archon_core::update_progress::owns_handover(&ctx.paths.data_dir, id)
+fn local_handover(
+    ctx: &DaemonContext,
+    id: &str,
+) -> Result<Option<archon_core::update_progress::Handover>, ArchonError> {
+    archon_core::update_progress::handover_plan(&ctx.paths.data_dir, id)
         .map_err(|error| ArchonError::io("checking the local update record", error))
 }
 
@@ -488,18 +493,19 @@ fn drain_expired(what: &str, own: usize, request: &UpgradeRequest, handover: boo
 }
 
 async fn hand_off_to_updater(ctx: &DaemonContext, id: &str) -> Result<bool, ArchonError> {
-    if !owns_handover(ctx, id)? {
-        give_up(
-            ctx,
-            "The updater stopped before handover. Dispatch resumed. Run `archon update --yes`."
-                .into(),
-        )
-        .await?;
-        return Ok(false);
+    if local_handover(ctx, id)?.is_some() {
+        set_phase(ctx, "Stopping archond for the local updater".into()).await;
+        feed::system(ctx, "Handing over archond to the local updater.").await?;
+        if local_handover(ctx, id)?.is_some() {
+            return Ok(true);
+        }
     }
-    set_phase(ctx, "Stopping archond for the local updater".into()).await;
-    feed::system(ctx, "Handing over archond to the local updater.").await?;
-    Ok(true)
+    give_up(
+        ctx,
+        "The updater stopped before handover. Dispatch resumed. Run `archon update --yes`.".into(),
+    )
+    .await?;
+    Ok(false)
 }
 
 async fn cancellation_requested(ctx: &DaemonContext) -> bool {

@@ -31,6 +31,9 @@ pub(super) struct State {
     /// The last drain's confirmed result. An in-progress or legacy drain is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown: Option<Shutdown>,
+    /// This handover started dedicated Aether with the installed tools.
+    #[serde(default)]
+    pub aether_started: bool,
     pub prior_generation: Option<u64>,
     #[serde(default)]
     pub tools_refreshed: bool,
@@ -110,6 +113,7 @@ impl State {
             aether: None,
             handover: None,
             shutdown: None,
+            aether_started: false,
             prior_generation: None,
             tools_refreshed: false,
             wait: args.wait,
@@ -305,6 +309,8 @@ mod tests {
             program: data.path().join("bin/aether"),
             version: "1.4.4".into(),
         });
+        state.aether_started = true;
+        state.tools_refreshed = true;
         state.prior_generation = Some(2);
         for phase in [
             Phase::Release,
@@ -325,6 +331,7 @@ mod tests {
             assert!(resumed.progress.lines.starts_with(&state.progress.lines));
             assert_eq!(resumed.target().unwrap(), "1.6.8");
             assert_eq!(resumed.aether.unwrap().version, "1.4.4");
+            assert!(resumed.aether_started && resumed.tools_refreshed);
             assert_eq!(resumed.prior_generation, Some(2));
         }
         state.progress.phase = Phase::Done;

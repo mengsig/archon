@@ -19,13 +19,14 @@ pub struct UpdateAether {
 }
 
 impl UpdateAether {
-    pub fn unix(path: &Path) -> Self {
+    pub fn unix(path: &Path, drop_first_hello: bool) -> Self {
         let listener = UnixListener::bind(path).unwrap();
         listener.set_nonblocking(true).unwrap();
+        let drop_next = AtomicBool::new(drop_first_hello);
         Self::start(move |count| {
             let (stream, _) = listener.accept()?;
             stream.set_read_timeout(Some(IO_TIMEOUT))?;
-            session(stream, None, count)
+            session(stream, None, Some(&drop_next), count)
         })
     }
 
@@ -36,7 +37,7 @@ impl UpdateAether {
         let server = Self::start(move |count| {
             let (stream, _) = listener.accept()?;
             stream.set_read_timeout(Some(IO_TIMEOUT))?;
-            session(stream, Some(TOKEN), count)
+            session(stream, Some(TOKEN), None, count)
         });
         (server, address)
     }
@@ -80,13 +81,21 @@ impl Drop for UpdateAether {
     }
 }
 
-fn session(stream: impl Read + Write, token: Option<&str>, count: &AtomicUsize) -> io::Result<()> {
+fn session(
+    stream: impl Read + Write,
+    token: Option<&str>,
+    drop_next: Option<&AtomicBool>,
+    count: &AtomicUsize,
+) -> io::Result<()> {
     let mut stream = BufReader::new(stream);
     let Some(hello) = request(&mut stream)? else {
         return Ok(()); // A dedicated socket's listening probe sends no hello.
     };
     assert_eq!(hello["cmd"], "hello");
     assert_eq!(hello.get("token").and_then(Value::as_str), token);
+    if drop_next.is_some_and(|drop_next| drop_next.swap(false, Ordering::Relaxed)) {
+        return Ok(());
+    }
     let welcome = json!({
         "protocol_version": hello["protocol_version"],
         "daemon_version": "0.9.0",

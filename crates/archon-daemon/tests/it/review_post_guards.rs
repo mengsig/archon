@@ -4,8 +4,9 @@
 //! delegated, while another item's own `publication` and that of a pipeline
 //! declaring no review are left alone, a retry is credited only with the kept pass's
 //! own reviewers, a stack keeps reading the pass while a retry delivers it and
-//! ships nothing once that retry lost it, a retry that reviews again and
-//! fails drops it, an unreadable head or a late
+//! ships nothing once that retry lost it, whatever a later run without a
+//! review of its own ended as, a retry that reviews again and fails drops
+//! it, an unreadable head or a late
 //! report keeps it, an unreadable final report raises a blocker, and
 //! `get_stage` shows it.
 
@@ -21,12 +22,13 @@ use crate::review_post::{
 };
 
 use archon_core::autonomy::ReviewLevel;
+use archon_core::id::PipelineRunId;
 use archon_core::notify::NotificationKind;
 use archon_core::protocol::{Reply, Request, StageQuery};
 use archon_core::pull_request::OntoTarget;
 use archon_core::queue::{QueueItem, QueueState};
-use archon_core::run::{StageOutcome, StageRun};
-use common::delivery::{origin_of, reviewed_by};
+use archon_core::run::{RunState, StageOutcome, StageRun};
+use common::delivery::{FakeGh, origin_of, reviewed_by};
 use common::{Harness, REVIEW_MODEL, git};
 use serde_json::{Value, json};
 
@@ -196,18 +198,17 @@ async fn a_stack_keeps_reading_the_pass_while_a_retry_delivers_it() {
     assert!(kept(&h, &review).await.is_some(), "kept for the stack");
 }
 
-#[tokio::test]
-async fn a_stack_ships_nothing_once_a_retry_lost_the_pass_it_stands_on() {
-    let (h, gh, head, review, _) = refused_post().await;
-    let stacked = stacked_on(&h, &review, &head).await;
+/// A retry of `review`, beside the item stacked on it that is still building,
+/// reviews `head` again and fails: the pass under the stack is lost. The retry's lead.
+async fn lose_the_pass(h: &Harness, review: &QueueItem, head: &str) -> StageRun {
     let building = h.running().await.remove(0);
-    h.cli(retry_with(&review, None))
+    h.cli(retry_with(review, None))
         .await
         .expect("a retry that only posts");
     h.dispatch().await;
     let running = h.running().await;
     let lead = running.iter().find(|stage| stage.run != building.run);
-    let lead = lead.expect("the retry's lead");
+    let lead = lead.expect("the retry's lead").clone();
     let agent = lead.aether_agent.clone().expect("a running lead");
     let own = h.backend.delegate(&agent, REVIEW_MODEL);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
@@ -224,12 +225,19 @@ async fn a_stack_ships_nothing_once_a_retry_lost_the_pass_it_stands_on() {
         .expect("the retry settles");
     h.dispatch().await;
     assert!(
-        kept(&h, &review).await.is_none(),
+        kept(h, review).await.is_none(),
         "the adverse review dropped the pass under the stack"
     );
+    lead
+}
 
-    settle_stacked(&h, &stacked, own_commit).await;
-
+/// The stacked item finished building: it failed on the pass `review` lost, and shipped nothing.
+async fn refused_on_the_lost_pass(
+    h: &Harness,
+    gh: &FakeGh,
+    stacked: &QueueItem,
+    review: &QueueItem,
+) {
     let state = h.state(&stacked.id).await;
     let QueueState::Failed { error, .. } = state else {
         panic!("a stack on a lost pass is refused: {state:?}")
@@ -238,6 +246,63 @@ async fn a_stack_ships_nothing_once_a_retry_lost_the_pass_it_stands_on() {
     assert!(error.contains(&review.id.to_string()), "{error}");
     let opened = gh.calls().iter().any(|call| call.starts_with("pr create"));
     assert!(!opened, "nothing ships on a lost pass");
+}
+
+/// A later run of `review` ends succeeded with no stage on record, as one does
+/// once the stage holding its review was skipped: no pass of its own is verified.
+async fn succeed_with_no_review(h: &Harness, review: &QueueItem, earlier: &StageRun) {
+    let now = archon_core::now();
+    let mut store = h.ctx.store.lock().await;
+    let mut run = store.run(&earlier.run).unwrap();
+    assert!(run.state.is_terminal(), "the earlier run is over");
+    for next in [QueueState::Queued, QueueState::Dispatching] {
+        store.transition_item(&review.id, next, now).unwrap();
+    }
+    run.id = PipelineRunId::new();
+    run.state = RunState::Running {
+        stage_id: earlier.stage_id.clone(),
+        attempt: 1,
+    };
+    (run.started_at, run.finished_at) = (now, None);
+    store.insert_run(&run).unwrap();
+    let running = QueueState::Running {
+        run: run.id.clone(),
+    };
+    store.transition_item(&review.id, running, now).unwrap();
+    let summary = "the remaining check passed".to_owned();
+    let done = RunState::Succeeded {
+        summary: summary.clone(),
+    };
+    run.finish(done, now).unwrap();
+    let succeeded = QueueState::Succeeded {
+        run: run.id.clone(),
+        summary,
+    };
+    store.finish_run(&run, succeeded, now).unwrap();
+    assert!(store.stage_runs(&run.id).unwrap().is_empty(), "no review");
+}
+
+#[tokio::test]
+async fn a_stack_ships_nothing_once_a_retry_lost_the_pass_it_stands_on() {
+    let (h, gh, head, review, _) = refused_post().await;
+    let stacked = stacked_on(&h, &review, &head).await;
+    lose_the_pass(&h, &review, &head).await;
+
+    settle_stacked(&h, &stacked, own_commit).await;
+
+    refused_on_the_lost_pass(&h, &gh, &stacked, &review).await;
+}
+
+#[tokio::test]
+async fn a_stack_ships_nothing_once_the_review_succeeded_with_no_pass_of_its_own() {
+    let (h, gh, head, review, _) = refused_post().await;
+    let stacked = stacked_on(&h, &review, &head).await;
+    let lead = lose_the_pass(&h, &review, &head).await;
+    succeed_with_no_review(&h, &review, &lead).await;
+
+    settle_stacked(&h, &stacked, own_commit).await;
+
+    refused_on_the_lost_pass(&h, &gh, &stacked, &review).await;
 }
 
 #[tokio::test]

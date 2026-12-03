@@ -144,7 +144,8 @@ fn reviewed_dependency_pass(
 
 /// `dependency`'s pass of its frozen head, as an item stacked on it reads it:
 /// its settled pass, or while a retry delivers its kept post, the kept pass.
-/// A pass a retry lost is still what the stack carries, and is marked `lost`.
+/// A pass its latest run no longer holds, however that run ended, is still
+/// what the stack carries, and is marked `lost`.
 fn passed(
     store: &Store,
     dependency: &QueueItem,
@@ -157,9 +158,10 @@ fn passed(
         fork,
         lost,
     };
-    if let QueueState::Succeeded { run, .. } = &dependency.state {
-        let fork = passed_fork(&store.stage_runs(run)?, onto);
-        return Ok(fork.map(|fork| reviewed(fork, None)));
+    if let QueueState::Succeeded { run, .. } = &dependency.state
+        && let Some(fork) = passed_fork(&store.stage_runs(run)?, onto)
+    {
+        return Ok(Some(reviewed(fork, None)));
     }
     if let Some((_, fork)) = super::review_post::standing_pass(store, dependency)? {
         return Ok(Some(reviewed(fork, None)));

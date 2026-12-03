@@ -521,6 +521,24 @@ fn wait_until_attached(log: &Path) {
     );
 }
 
+/// The built release as the latest, and 0.9.0, an older one a pin may ask for.
+fn publish_latest_and_older(installed: &Installed) {
+    publish(
+        &installed.releases(),
+        &format!("v{CURRENT}"),
+        &target(),
+        &archon_script(CURRENT),
+        true,
+    );
+    publish(
+        &installed.releases(),
+        "v0.9.0",
+        &target(),
+        &archon_script("0.9.0"),
+        false,
+    );
+}
+
 fn blocking_aether(installed: &Installed) {
     let script = aether_script(16, 17)
         .replace("aether 0.9.0", "aether 1.5.1")
@@ -588,20 +606,7 @@ fn ctrl_c_detaches_the_waiter_and_a_second_update_follows_the_same_job() {
 #[test]
 fn a_caller_pinning_another_release_never_attaches_to_the_running_update() {
     let installed = Installed::new();
-    publish(
-        &installed.releases(),
-        &format!("v{CURRENT}"),
-        &target(),
-        &archon_script(CURRENT),
-        true,
-    );
-    publish(
-        &installed.releases(),
-        "v0.9.0",
-        &target(),
-        &archon_script("0.9.0"),
-        false,
-    );
+    publish_latest_and_older(&installed);
     blocking_aether(&installed);
     let pinned = |version: &str, stderr: Stdio| {
         installed
@@ -1250,20 +1255,7 @@ fn a_resume_at_the_last_step_after_another_install_replaced_archon_never_records
 /// A pinned downgrade to 0.9.0 that stops after the swap, the latest
 /// release being this build's; the kept updater and the stopped record.
 fn stopped_downgrade(installed: &Installed) -> (PathBuf, Snapshot) {
-    publish(
-        &installed.releases(),
-        &format!("v{CURRENT}"),
-        &target(),
-        &archon_script(CURRENT),
-        true,
-    );
-    publish(
-        &installed.releases(),
-        "v0.9.0",
-        &target(),
-        &archon_script("0.9.0"),
-        false,
-    );
+    publish_latest_and_older(installed);
     // Too old for the release, and its update fails: the job stops after the swap.
     write_script(&installed.path("tools/aether"), &aether_script(12, 13));
     let first = installed.update(&["--yes", "--version", "v0.9.0"]);

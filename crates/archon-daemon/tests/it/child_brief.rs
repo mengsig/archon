@@ -80,11 +80,17 @@ fn held(child: &AetherAgentId, role: &'static str) -> (String, (&'static str, St
 /// Where item `item`'s whole request `brief` is written in `workspace`: a file
 /// named by its content, so no amendment rewrites what a child was pointed at.
 fn request_file(workspace: &Path, item: &QueueItem, brief: &str) -> PathBuf {
-    let digest: String = (Sha256::digest(brief.as_bytes()).iter().take(8))
+    let name = format!("request-{}-{}.txt", item.id, sha16(brief));
+    workspace.join(".archon/reports").join(name)
+}
+
+/// The first 16 hex digits of `text`'s SHA-256, as Archon names it by.
+fn sha16(text: &str) -> String {
+    let hex: String = (Sha256::digest(text.as_bytes()).iter().take(8))
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let name = format!("request-{}-{digest}.txt", item.id);
-    workspace.join(".archon/reports").join(name)
+    assert_eq!(hex.len(), 16, "eight bytes, two digits each");
+    hex
 }
 
 /// Every warning `get_stage` shows on the stage runs of item `item`'s run.

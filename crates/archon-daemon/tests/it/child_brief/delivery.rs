@@ -404,7 +404,8 @@ async fn a_warning_owed_when_archond_stopped_reaches_the_lead_or_else_the_operat
         let mut store = h.ctx.store.lock().await;
         for (purpose, text) in texts {
             store.kv_set(&key("", purpose), text).unwrap();
-            store.kv_set(&key("_due", purpose), text).unwrap();
+            let due = key("_due", &format!("{purpose}#{}", sha16(text)));
+            store.kv_set(&due, text).unwrap();
         }
     }
     // The lead refuses the first, as one ended would, and takes the second.
@@ -429,14 +430,10 @@ async fn a_warning_owed_when_archond_stopped_reaches_the_lead_or_else_the_operat
         vec![texts[1].1.to_owned()],
         "the lead took b"
     );
-    for (purpose, _) in texts {
-        assert_eq!(
-            store.kv_get(&key("_due", purpose)).unwrap(),
-            None,
-            "settled"
-        );
-    }
-    assert!(store.kv_prefix(&key("_due", "")).unwrap().is_empty());
+    assert!(
+        store.kv_prefix(&key("_due", "")).unwrap().is_empty(),
+        "settled"
+    );
     let receipts = store.kv_prefix(&key("_told", "")).unwrap();
     let [(receipt, told)] = receipts.try_into().expect("a told alone");
     assert!(
@@ -507,6 +504,7 @@ async fn a_changed_warning_reaches_the_operator_though_an_older_text_was_told() 
     h.dispatch().await;
     let stage = h.running().await.remove(0);
     let key = |kind: &str| format!("stage_warning{kind}/{}/request-file:x", stage.id);
+    let due = |text: &str| format!("{}#{}", key("_due"), sha16(text));
     let texts = [
         "Could not write it (disk full).",
         "Could not write it (read-only).",
@@ -516,12 +514,12 @@ async fn a_changed_warning_reaches_the_operator_though_an_older_text_was_told() 
         {
             let mut store = h.ctx.store.lock().await;
             store.kv_set(&key(""), text).unwrap();
-            store.kv_set(&key("_due"), text).unwrap();
+            store.kv_set(&due(text), text).unwrap();
         }
         h.backend
             .fail_next_message(ArchonError::Invalid("aether: payload refused".into()));
         h.dispatch().await;
-        assert_eq!(h.kv(&key("_due")).await, None, "settled");
+        assert_eq!(h.kv(&due(text)).await, None, "settled");
     }
     let store = h.ctx.store.lock().await;
     let posted: Vec<String> = (store.feed_after(0, 10_000).unwrap().into_iter())

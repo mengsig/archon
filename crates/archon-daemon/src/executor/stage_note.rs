@@ -21,7 +21,7 @@ const TOLD_PREFIX: &str = "stage_warning_told/";
 /// Operator notices an earlier build owed for stage warnings, each its text.
 const OWED_PREFIX: &str = "stage_warning_owed/";
 /// Stage warnings due to their lead, or else the operator, by purpose and a
-/// digest of the text, each holding it; an earlier build's by purpose alone.
+/// digest of the text, each holding it.
 const DUE_PREFIX: &str = "stage_warning_due/";
 /// Set once the lead warnings an earlier build recorded are made due again.
 const LEGACY_REPLAYED: &str = "stage_warning_legacy_replayed";
@@ -120,24 +120,19 @@ pub(crate) fn owed_warnings(
 ) -> Result<Vec<(StageRunId, String, String)>, ArchonError> {
     let mut owed = rows_under(store, DUE_PREFIX)?;
     for (stage, purpose, text) in &mut owed {
-        // A purpose may hold `#` itself; an earlier build's row has no digest.
-        let Some((bare, named)) = purpose.rsplit_once('#').filter(|(_, d)| is_digest(d)) else {
-            continue;
-        };
-        if named != digest(text) || bare.is_empty() {
+        // A purpose may hold `#` itself: the digest follows the last one.
+        let named = purpose.rsplit_once('#');
+        let Some((bare, _)) =
+            named.filter(|(bare, d)| *d == digest(text) && !bare.is_empty() && !bare.contains('/'))
+        else {
             return Err(ArchonError::Corrupt(format!(
-                "kv {DUE_PREFIX}{stage}/{purpose}: its digest does not name its text"
+                "kv {DUE_PREFIX}{stage}/{purpose}: not a purpose and its text's digest"
             )));
-        }
+        };
         purpose.truncate(bare.len());
     }
     assert!(owed.iter().all(|(_, purpose, _)| !purpose.is_empty()));
     Ok(owed)
-}
-
-/// Whether `raw` has a [`digest`]'s shape: 16 lowercase hex digits.
-fn is_digest(raw: &str) -> bool {
-    raw.len() == 16 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Every operator notice an earlier build owed and never posted, as
@@ -180,7 +175,6 @@ pub(crate) fn replay_legacy_warnings(store: &mut Store) -> Result<usize, ArchonE
             legacy_key(TOLD_PREFIX, &stage, &purpose),
             text_key(TOLD_PREFIX, &stage, (&purpose, &text)),
             owed_key(&stage, &purpose),
-            legacy_key(DUE_PREFIX, &stage, &purpose),
             due_now.clone(),
         ];
         let mut untracked = true;
@@ -235,21 +229,15 @@ pub(crate) fn settle_warning(
     );
     let receipt = text_key(TOLD_PREFIX, stage, (purpose, text));
     let owed = text_key(DUE_PREFIX, stage, (purpose, text));
-    let legacy = legacy_key(DUE_PREFIX, stage, purpose);
-    let mut delete = vec![owed.as_str()];
-    if store.kv_get(&legacy)?.as_deref() == Some(text) {
-        delete.push(legacy.as_str());
-    }
     let set: &[(&str, &str)] = match told {
         true => &[(receipt.as_str(), text)],
         false => &[],
     };
-    store.kv_update(set, &delete)?;
+    store.kv_update(set, &[owed.as_str()])?;
     assert!(
         store.kv_get(&owed)?.is_none(),
         "the delivered text is settled"
     );
-    assert!(store.kv_get(&legacy)?.as_deref() != Some(text));
     Ok(())
 }
 
@@ -368,6 +356,24 @@ mod tests {
         settle_warning(&mut store, &stage, warning, true).unwrap();
         assert!(owed_warnings(&store).unwrap().is_empty(), "settled");
         assert!(is_told(&store, &stage, warning).unwrap(), "receipted");
+    }
+
+    #[test]
+    fn a_due_row_without_its_texts_digest_is_corrupt_never_replayed() {
+        let stage = StageRunId::new();
+        let text = "Child a refused.";
+        let whole = text_key(DUE_PREFIX, &stage, ("refused:a", text));
+        let damaged = [
+            legacy_key(DUE_PREFIX, &stage, "refused:a"),
+            whole[..whole.len() - 1].to_owned(),
+            format!("{DUE_PREFIX}{stage}/x/y#{}", digest(text)),
+        ];
+        for key in damaged {
+            let mut store = Store::open_in_memory().unwrap();
+            store.kv_set(&key, text).unwrap();
+            let error = owed_warnings(&store).unwrap_err();
+            assert!(matches!(error, ArchonError::Corrupt(_)), "{key}: {error}");
+        }
     }
 
     #[test]

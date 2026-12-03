@@ -422,13 +422,11 @@ fn report_end(
         errors.extend(job.save(data).context("recording the update failure").err());
     }
     errors.extend(receipt::write(data, receipt, job).err());
-    let outcome = serde_json::to_vec(job)?;
-    let finished = published.finish(&outcome);
-    errors.extend(
-        finished
-            .context("reporting the job's end to its followers")
-            .err(),
-    );
+    let finished = serde_json::to_vec(job)
+        .context("serializing the job's end")
+        .and_then(|outcome| published.finish(&outcome).map_err(anyhow::Error::from))
+        .context("reporting the job's end to its followers");
+    errors.extend(finished.err());
     if errors.is_empty() {
         return Ok(());
     }
@@ -700,5 +698,28 @@ mod tests {
             .unwrap()
             .expect("its followers were told");
         assert!(said.contains("the download failed"), "{said}");
+    }
+
+    #[test]
+    fn a_job_that_cannot_be_serialized_still_reports_every_cause() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let data = tempfile::tempdir().unwrap();
+        let unwritable = PathBuf::from(std::ffi::OsString::from_vec(b"/\xff/archon".to_vec()));
+        let args = UpdateArgs::everything();
+        let mut job = State::open(data.path(), unwritable, &args, true, "1.6.7").unwrap();
+        let receipt = receipt::create(data.path()).unwrap();
+        let mut published = update_progress::publish_job(data.path(), &job.progress.id).unwrap();
+        job.progress.error = Some("the download failed".into());
+
+        let failed = report_end(&job, data.path(), &receipt, &mut published).unwrap_err();
+        let failed = format!("{failed:#}");
+        for cause in [
+            "recording the update failure",
+            "reporting the job's end to its followers",
+            "The update itself",
+            "the download failed",
+        ] {
+            assert!(failed.contains(cause), "{cause}: {failed}");
+        }
     }
 }

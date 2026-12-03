@@ -83,12 +83,11 @@ async fn move_deadline(
     };
     let held = now + chrono::Duration::minutes(EXTENSION_MINUTES);
     let until = archon_core::deadline::bounded(held, item);
-    if stored >= until {
-        return Ok(stored > now);
-    }
-    // Bounded by the item's deadline, which lies ahead: `stored` < `until`.
     if until <= now {
         return Ok(false);
+    }
+    if stored >= until {
+        return Ok(true);
     }
     if !raise(ctx, lead, until).await? {
         return Ok(false);
@@ -182,11 +181,11 @@ pub(super) fn deadline_of(
     now: Timestamp,
 ) -> (Option<Timestamp>, Option<Timestamp>) {
     let Some(item) = spawn.item_deadline else {
-        let horizon = resume::parked_until(now);
-        let lift = spawn.request.deadline.and_then(|stored| {
-            let lapses = stored - now <= chrono::Duration::days(1);
-            (lapses || !spawn.hang_guarded).then_some(horizon.max(stored))
-        });
+        let lift = match spawn.request.deadline {
+            Some(stored) => park_lift(stored, now, !spawn.hang_guarded),
+            None if spawn.resume.is_some() => Some(resume::parked_until(now)),
+            None => None,
+        };
         return (None, lift);
     };
     if spawn.hang_guarded {
@@ -195,6 +194,11 @@ pub(super) fn deadline_of(
         return (Some(stored), None);
     }
     (Some(item), (item > now).then_some(item))
+}
+
+fn park_lift(stored: Timestamp, now: Timestamp, legacy: bool) -> Option<Timestamp> {
+    let lapses = stored - now <= chrono::Duration::days(1);
+    (lapses || legacy).then(|| resume::parked_until(now).max(stored))
 }
 
 /// Lift deadlines an archond before the hang guard set, or parks nearing
@@ -250,6 +254,12 @@ async fn lift_one(
     if until <= now || (stored.request.deadline != Some(until) && !raise(ctx, lead, until).await?) {
         return Ok(());
     }
+    if !stored.hang_guarded
+        && let Some(item) = stored.item_deadline
+        && !cap_helpers(ctx, lead, item).await?
+    {
+        return Ok(());
+    }
     let mut store = ctx.store.lock().await;
     if store.stage_run(&stage.id)?.state != StageState::Running {
         return Ok(());
@@ -265,6 +275,37 @@ async fn lift_one(
     spawn::save_spawn(&mut store, &stage.id, &current)?;
     tracing::info!(stage = %stage.id, deadline = %until, "stage deadline lifted");
     Ok(())
+}
+
+/// Aether's subtree raise only moves earlier deadlines.
+async fn cap_helpers(
+    ctx: &DaemonContext,
+    lead: &AetherAgentId,
+    item: Timestamp,
+) -> Result<bool, ArchonError> {
+    let helpers = ctx.backend.descendants(lead).await?;
+    let over = helpers.iter().filter(|helper| {
+        helper.state == DescendantState::Live && helper.deadline.is_some_and(|at| at > item)
+    });
+    for helper in over {
+        assert_ne!(&helper.agent, lead, "a lead is not its own helper");
+        let update = AgentUpdate {
+            deadline: Some(item),
+            ..AgentUpdate::default()
+        };
+        match ctx.backend.update_agent(&helper.agent, update).await {
+            Ok(()) => {}
+            Err(error) if error.is_store() || resume::unanswered(&error) => return Err(error),
+            Err(refusal) => {
+                let stopped = ctx.backend.is_stopped(&helper.agent).await?;
+                tracing::warn!(agent = %helper.agent, %refusal, stopped, "legacy helper deadline not capped");
+                if !stopped {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Hold the deadlines of the `nearing` stages Aether holds, each read at
@@ -301,4 +342,25 @@ pub(super) async fn sweep(
         }
     }
     Ok(due)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn park_lift_uses_the_sweep_clock_and_the_one_day_threshold() {
+        let now: Timestamp = "2300-01-01T00:00:00Z".parse().unwrap();
+        let last_day = now + chrono::Duration::days(1);
+        let horizon = now + chrono::Duration::days(7);
+        assert_eq!(park_lift(last_day, now, false), Some(horizon));
+        assert_eq!(
+            park_lift(last_day + chrono::Duration::seconds(1), now, false),
+            None
+        );
+        assert_eq!(
+            park_lift(now - chrono::Duration::days(90), now, false),
+            Some(horizon)
+        );
+    }
 }

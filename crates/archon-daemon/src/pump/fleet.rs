@@ -47,7 +47,12 @@ pub(super) async fn handle(ctx: &DaemonContext, event: &AetherEvent) -> Result<(
         return Ok(());
     };
     let kind = event.kind.label();
-    if kind != "inbox.delivered" && super::FLEET_EVENT_TYPES.contains(&kind) {
+    let progress = match &event.kind {
+        EventKind::AgentMessage { assistant, text } => *assistant && !text.trim().is_empty(),
+        EventKind::InboxDelivered { .. } => false,
+        _ => super::FLEET_EVENT_TYPES.contains(&kind),
+    };
+    if progress {
         ctx.activity
             .saw_event(agent, kind, event.at.min(archon_core::now()));
     }

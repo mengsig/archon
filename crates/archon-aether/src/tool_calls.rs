@@ -1,6 +1,6 @@
 //! The tool call an agent's current turn left open, read from its newest
-//! events. Archon's stream carries no tool events; the stage watchdog reads
-//! them from Aether only for a lead that has gone quiet.
+//! events. The stage watchdog reads call state from Aether when a tree has
+//! gone quiet.
 
 use std::collections::BTreeSet;
 

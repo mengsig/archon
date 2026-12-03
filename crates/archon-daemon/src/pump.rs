@@ -72,6 +72,7 @@ pub const FLEET_EVENT_TYPES: &[&str] = &[
     "agent.turn_completed",
     // A lead whose turn leaves it waiting on its inbox alone may be parked (§6.7).
     "agent.waiting",
+    "agent.message",
     "agent.usage_updated",
     "tool.requested",
     "tool.started",

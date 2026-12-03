@@ -1212,7 +1212,27 @@ fn reserve_one(
     let intent = (target.references, plan.reports_requirements || observes);
     super::acceptance::attach(store, target.item, &mut request, intent)?;
     omit_oversized_references(&mut request)?;
-    let mut spawn = StoredSpawn {
+    let mut spawn = stored_request(target, plan, request, timing, effort, wake_retune);
+    bind_takeover(store, &target.run.id, plan, &mut spawn, now, retry)?;
+    let note = workers.and_then(|narrowed| narrowed.note);
+    record_reserved_stage(store, target, plan, &id, now, note.as_deref(), &mut spawn)?;
+    Ok(id)
+}
+
+fn stored_request(
+    target: &Target<'_>,
+    plan: &SpawnPlan,
+    request: SpawnRequest,
+    timing: Option<StageTiming>,
+    effort: EffortContract,
+    wake_retune: Option<ModelChoice>,
+) -> StoredSpawn {
+    assert!(plan.timeout_minutes > 0, "a stage has an expected duration");
+    assert_eq!(
+        request.choice, plan.choice,
+        "the stored choice matches the request"
+    );
+    StoredSpawn {
         request,
         timeout_minutes: plan.timeout_minutes,
         timing,
@@ -1238,11 +1258,7 @@ fn reserve_one(
         review_findings: None,
         item_deadline: target.item.deadline,
         hang_guarded: true,
-    };
-    bind_takeover(store, &target.run.id, plan, &mut spawn, now, retry)?;
-    let note = workers.and_then(|narrowed| narrowed.note);
-    record_reserved_stage(store, target, plan, &id, now, note.as_deref(), &mut spawn)?;
-    Ok(id)
+    }
 }
 
 fn bind_takeover(
@@ -1921,34 +1937,10 @@ async fn resume_or_spawn(
         spawn.request.aether_cost_budget = None;
         save_spawn(&mut *ctx.store.lock().await, &stage.id, &spawn)?;
     }
-    if let Some(kept) = spawn.resume.take() {
-        assert_eq!(
-            spawn.parent,
-            ParentBinding::Pending,
-            "a resume sends no create"
-        );
-        let retune = spawn.wake_retune.clone().filter(|_| spawn.woken);
-        if resume::hand_over(ctx, stage, &kept, (&spawn, retune)).await? {
-            return Ok(Issued::Resumed(kept.agent));
-        }
-        if spawn.premature_resume {
-            return Ok(Issued::NotResumed);
-        }
-        if timeout_wake {
-            return Ok(Issued::NotWoken);
-        }
-        // A fresh agent on another model is a fresh attempt, routed as one (I2).
-        if resume::moves_unkept(ctx, stage, &spawn.request).await? {
-            return Ok(Issued::Rerouted);
-        }
-        save_spawn(&mut *ctx.store.lock().await, &stage.id, &spawn)?;
-        match check_frozen_request(ctx, &spawn.request, stage, usize::MAX).await {
-            Ok(_) => {}
-            Err(ArchonError::Invalid(reason)) => {
-                return landed_or_refused(ctx, &spawn, reason).await;
-            }
-            Err(error) => return Err(error),
-        }
+    if let Some(kept) = spawn.resume.take()
+        && let Some(issued) = try_handover(ctx, stage, &spawn, kept).await?
+    {
+        return Ok(issued);
     }
     if let Some(agent) = spawn.replaces.take() {
         // Takeover found the kept agent unfit to resume (an effort steer or cap):
@@ -1961,6 +1953,44 @@ async fn resume_or_spawn(
         }
     }
     spawn_bound(ctx, stage, spawn, &checked).await
+}
+
+/// Try the reserved lead. `None` leaves a fresh request ready to send.
+async fn try_handover(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    spawn: &StoredSpawn,
+    kept: KeptAgent,
+) -> Result<Option<Issued>, ArchonError> {
+    assert_eq!(
+        spawn.parent,
+        ParentBinding::Pending,
+        "a resume sends no create"
+    );
+    assert!(
+        spawn.resume.is_none(),
+        "a fallback must persist the cleared resume"
+    );
+    let retune = spawn.wake_retune.clone().filter(|_| spawn.woken);
+    if resume::hand_over(ctx, stage, &kept, (spawn, retune)).await? {
+        return Ok(Some(Issued::Resumed(kept.agent)));
+    }
+    if spawn.premature_resume {
+        return Ok(Some(Issued::NotResumed));
+    }
+    if spawn.deadline_wake || spawn.timeout_wake {
+        return Ok(Some(Issued::NotWoken));
+    }
+    // A fresh agent on another model is a fresh attempt, routed as one (I2).
+    if resume::moves_unkept(ctx, stage, &spawn.request).await? {
+        return Ok(Some(Issued::Rerouted));
+    }
+    save_spawn(&mut *ctx.store.lock().await, &stage.id, spawn)?;
+    match check_frozen_request(ctx, &spawn.request, stage, usize::MAX).await {
+        Ok(_) => Ok(None),
+        Err(ArchonError::Invalid(reason)) => landed_or_refused(ctx, spawn, reason).await.map(Some),
+        Err(error) => Err(error),
+    }
 }
 
 /// A warm resume whose lead's model the catalog or policy now refuses for

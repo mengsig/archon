@@ -142,7 +142,6 @@ fn scan_stages(
     retry: &[StageRunId],
     follow: &mut FollowUp,
 ) -> Result<LiveStages, ArchonError> {
-    let grace = chrono::Duration::seconds(DEADLINE_GRACE_SECS);
     let mut finished: BTreeMap<PipelineRunId, bool> = BTreeMap::new();
     let mut stages = LiveStages::default();
     for stage in store.live_stage_runs()? {
@@ -178,34 +177,59 @@ fn scan_stages(
         if stage.aether_agent.is_some() && stage.aether_task.is_none() {
             follow.resumed.push(stage.id.clone());
         }
-        let spawn = stored_spawn(store, &stage)?;
-        let (deadline, lift) = spawn
-            .as_ref()
-            .map_or((None, None), |spawn| held::deadline_of(spawn, now));
-        if stage.state == StageState::Running && lift.is_some() {
-            stages.unbound.push(stage.clone());
-        }
-        if stage.state == StageState::Running
-            && let Some(spawn) = spawn
-            && let Err(error) = super::stage_timing::report_overrun(ctx, store, &stage, spawn, now)
-        {
-            tracing::warn!(%error, stage = %stage.id, "stage overrun news not recorded");
-        }
-        if deadline.is_some_and(|d| now - d > grace) {
-            stages.expired.push(stage);
-            continue;
-        }
-        if stage.state == StageState::Running {
-            if deadline.is_some_and(|d| held::near(d, now)) {
-                stages.nearing.push(stage.clone());
-            }
-            if review::review_fix_waiting(store, &stage.id)? {
-                stages.waiting_on_review.insert(stage.id.clone());
-            }
-            stages.running.push(stage);
-        }
+        track_deadline(ctx, store, &mut stages, stage, now)?;
     }
     Ok(stages)
+}
+
+fn track_deadline(
+    ctx: &DaemonContext,
+    store: &mut Store,
+    stages: &mut LiveStages,
+    stage: StageRun,
+    now: Timestamp,
+) -> Result<(), ArchonError> {
+    assert!(
+        !stage.state.is_terminal(),
+        "only live stages have a deadline to enforce"
+    );
+    assert_ne!(
+        stage.state,
+        StageState::Spawning,
+        "spawns are issued separately"
+    );
+    let spawn = stored_spawn(store, &stage)?;
+    let (deadline, lift) = spawn
+        .as_ref()
+        .map_or((None, None), |spawn| held::deadline_of(spawn, now));
+    let running = stage.state == StageState::Running;
+    if running && lift.is_some() {
+        stages.unbound.push(stage.clone());
+    }
+    if running
+        && let Some(spawn) = spawn
+        && let Err(error) = super::stage_timing::report_overrun(ctx, store, &stage, spawn, now)
+    {
+        tracing::warn!(%error, stage = %stage.id, "stage overrun news not recorded");
+    }
+    if expired(deadline, now) {
+        stages.expired.push(stage);
+        return Ok(());
+    }
+    if running {
+        if deadline.is_some_and(|d| held::near(d, now)) {
+            stages.nearing.push(stage.clone());
+        }
+        if review::review_fix_waiting(store, &stage.id)? {
+            stages.waiting_on_review.insert(stage.id.clone());
+        }
+        stages.running.push(stage);
+    }
+    Ok(())
+}
+
+fn expired(deadline: Option<Timestamp>, now: Timestamp) -> bool {
+    deadline.is_some_and(|at| now - at > chrono::Duration::seconds(DEADLINE_GRACE_SECS))
 }
 
 async fn clear_settled_blockers(ctx: &DaemonContext) -> Result<(), ArchonError> {
@@ -468,9 +492,8 @@ async fn expired_stage(
     if stage.state != StageState::Running {
         return Ok(None);
     }
-    let grace = chrono::Duration::seconds(DEADLINE_GRACE_SECS);
     let deadline = stored_spawn(&store, &stage)?.and_then(|spawn| held::deadline_of(&spawn, now).0);
-    Ok(deadline.filter(|at| now - *at > grace).map(|_| stage))
+    Ok(expired(deadline, now).then_some(stage))
 }
 
 /// Fail a `running` stage whose agents the watchdog found stalled: an

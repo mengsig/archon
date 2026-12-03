@@ -153,7 +153,7 @@ async fn a_grandchilds_tool_result_on_the_fleet_stream_is_progress() {
     let child = h.backend.delegate(&agent, MODEL);
     let grandchild = h.backend.delegate(&child, MODEL);
     heard(&h, &agent, "agent.turn_completed", 40);
-    h.backend.stop_delegated(
+    h.backend.complete_delegated_with(
         &grandchild,
         StageOutcome::Completed {
             summary: "finished".into(),
@@ -173,6 +173,31 @@ async fn a_grandchilds_tool_result_on_the_fleet_stream_is_progress() {
     sweep(&h).await;
     assert_eq!(h.running().await[0].id, stage.id);
     assert!(!h.backend.cancelled().contains(&agent));
+}
+
+#[tokio::test]
+async fn only_assistant_transcript_entries_keep_a_quiet_tree_running() {
+    for (role, working) in [("assistant", true), ("user", false), ("system", false)] {
+        let h = Harness::new().await;
+        let (_, stage) = started(&h, "a child gets or generates a message").await;
+        let agent = lead(&stage);
+        let child = h.backend.delegate(&agent, MODEL);
+        heard(&h, &agent, "agent.turn_completed", 40);
+        let event = parse_event(serde_json::json!({
+            "id": "evt_1", "seq": 1, "at": archon_core::now(),
+            "actor": {"type": "system"}, "agent_id": child,
+            "kind": {"type": "agent.message", "role": role,
+                     "content": [{"type": "text", "text": "a transcript entry"}]}
+        }))
+        .expect("a transcript event");
+        assert!(pump::FLEET_EVENT_TYPES.contains(&event.kind.label()));
+        pump::handle_fleet_event(&h.ctx, &event)
+            .await
+            .expect("fleet event");
+        sweep(&h).await;
+        assert_eq!(h.running().await[0].id == stage.id, working, "{role}");
+        assert_eq!(h.backend.cancelled().contains(&agent), !working, "{role}");
+    }
 }
 
 #[tokio::test]
@@ -287,16 +312,43 @@ async fn a_legacy_deadline_past_its_item_is_migrated_to_the_item() {
     let h = Harness::new().await;
     let (_, stage) = started(&h, "a legacy deadline beyond its item").await;
     let item = archon_core::now() + chrono::Duration::hours(1);
-    reserved_before_the_guard(&h, &stage, item + chrono::Duration::minutes(5), Some(item)).await;
+    let old = item + chrono::Duration::minutes(5);
+    let helper = h.backend.delegate(&lead(&stage), MODEL);
+    h.backend.limit_delegated(&helper, old);
+    reserved_before_the_guard(&h, &stage, old, Some(item)).await;
     sweep(&h).await;
     assert_eq!(stored_spawn(&h, &stage).await["hang_guarded"], true);
     assert_eq!(common::stored_deadline(&h, &stage).await, Some(item));
-    assert!(
-        h.backend
-            .updates()
-            .iter()
-            .any(|(agent, update)| { *agent == lead(&stage) && update.deadline == Some(item) })
+    let updates = h.backend.updates();
+    for expected in [lead(&stage), helper] {
+        assert!(
+            updates
+                .iter()
+                .any(|(agent, update)| *agent == expected && update.deadline == Some(item)),
+            "{expected}: {updates:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_held_legacy_stage_stops_when_its_item_deadline_has_passed() {
+    let h = Harness::new().await;
+    let (id, stage) = started(&h, "approval outlasts the item").await;
+    let now = archon_core::now();
+    let item = now - chrono::Duration::minutes(2);
+    let agent = lead(&stage);
+    reserved_before_the_guard(&h, &stage, now + chrono::Duration::hours(1), Some(item)).await;
+    h.backend.set_pulse(
+        &agent,
+        TreePulse {
+            held: true,
+            held_for_cause: true,
+            ..ALIVE
+        },
     );
+    sweep(&h).await;
+    assert!(h.backend.cancelled().contains(&agent));
+    assert_eq!(h.stages(&id).await[0].state, StageState::TimedOut);
 }
 
 /// With no engine report, the stall watchdog's fallback spares a tree whose
@@ -368,6 +420,33 @@ async fn assert_renewed_park(h: &Harness, stage: &StageRun, resumed_after: Times
     assert!(h.backend.updates().iter().any(|(agent, update)| {
         *agent == lead(stage) && update.deadline == Some(until) && update.choice.is_none()
     }));
+}
+
+#[tokio::test]
+async fn a_pre_upgrade_resume_without_a_stored_park_gets_its_timer_back() {
+    let h = Harness::new().await;
+    let (_, stage) = started(&h, "already resumed when upgrading").await;
+    let old = archon_core::now() - chrono::Duration::minutes(1);
+    reserved_before_the_guard(&h, &stage, old, None).await;
+    crate::deadline::stop_at_deadline(&h, &stage, true).await;
+    let resumed = h.running().await.remove(0);
+    assert_eq!(resumed.aether_agent, stage.aether_agent);
+    let mut stored = stored_spawn(&h, &resumed).await;
+    assert!(stored["resume"].is_object(), "a resumed row");
+    stored["request"]["deadline"] = serde_json::Value::Null;
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(
+            &format!("spawn_request:{}", resumed.id),
+            &stored.to_string(),
+        )
+        .expect("stored pre-upgrade row");
+    let before = archon_core::now();
+    sweep(&h).await;
+    assert_eq!(h.running().await[0].id, resumed.id);
+    assert_renewed_park(&h, &resumed, before).await;
 }
 
 /// An item with a deadline a day off, its first stage reserved by an older
@@ -624,6 +703,24 @@ async fn a_hung_lead_that_cannot_be_woken_keeps_the_cause_in_its_error() {
     assert!(error.contains("agent is archived"), "the cause: {error}");
 }
 
+#[tokio::test]
+async fn delayed_child_progress_vetoes_a_stop_after_failed_tool_recovery() {
+    let h = Harness::new().await;
+    let (_, stage) = hung_lead(&h, 31).await;
+    let agent = lead(&stage);
+    let child = h.backend.delegate(&agent, MODEL);
+    let occurred = archon_core::now() - chrono::Duration::minutes(1);
+    let ctx = h.ctx.clone();
+    h.backend.on_next_interrupt(move || {
+        ctx.activity.saw_event(&child, "tool.succeeded", occurred);
+    });
+    h.backend
+        .fail_next_message(ArchonError::Invalid("wake refused".into()));
+    sweep(&h).await;
+    assert_eq!(h.backend.interrupts(), vec![agent.clone()]);
+    assert_eq!(h.running().await[0].id, stage.id);
+    assert!(!h.backend.cancelled().contains(&agent));
+}
 /// Woken past an old stage deadline, then stopped at a deadline this archond
 /// set: the old timeout spends no timeout retry, so it gets its wrap-up wake.
 #[tokio::test]

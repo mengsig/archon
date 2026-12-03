@@ -387,7 +387,7 @@ impl Tree {
 enum Check {
     Hang(hang_guard::Guard),
     Watchdog,
-    Recovery,
+    Recovery(Duration),
 }
 
 pub(super) struct Stop {
@@ -396,11 +396,12 @@ pub(super) struct Stop {
 }
 
 impl Stop {
-    fn recovery(reason: String) -> Self {
+    fn recovery(reason: String, window: Duration) -> Self {
         assert!(is_stall(&reason), "failed recovery is a stall");
+        assert!(!window.is_zero(), "recovery follows an enabled check");
         Self {
             reason,
-            check: Check::Recovery,
+            check: Check::Recovery(window),
         }
     }
 
@@ -419,7 +420,7 @@ impl Stop {
             .expect("a stalled stage has a lead");
         let tree = Tree::read(ctx, lead).await?;
         let now = archon_core::now().max(scanned_at);
-        let cutoff = match self.check {
+        let window = match self.check {
             Check::Hang(guard) => {
                 if hang_guard::vouched_for(ctx, lead).await?
                     || hang_guard::any_call_in_progress(ctx, &guard, lead, &tree.descendants, now)
@@ -427,7 +428,7 @@ impl Stop {
                 {
                     return Ok(None);
                 }
-                now - chrono::Duration::from_std(guard.window).expect("minutes fit a duration")
+                guard.window
             }
             Check::Watchdog => {
                 let Some(pulse) = read_pulse(ctx, lead).await? else {
@@ -440,14 +441,13 @@ impl Stop {
                 else {
                     return Ok(None);
                 };
-                let window = if engine_known {
+                if engine_known {
                     policy.silence
                 } else {
                     policy.fallback
-                };
-                now - chrono::Duration::from_std(window).expect("minutes fit a duration")
+                }
             }
-            Check::Recovery => scanned_at,
+            Check::Recovery(window) => window,
         };
         if waits_on_answer(ctx, stage).await? {
             return Ok(None);
@@ -455,7 +455,7 @@ impl Stop {
         Ok(Some(Confirmation {
             lead: lead.clone(),
             beneath: tree.beneath,
-            cutoff,
+            cutoff: now - chrono::Duration::from_std(window).expect("minutes fit a duration"),
         }))
     }
 }
@@ -563,7 +563,7 @@ async fn guarded(
             };
             // An interrupt recovers the stage; only a stop settles it, as a hang.
             let stop = hung::act(ctx, stage, lead, &hung, now).await?;
-            Ok(stop.map(|why| Stop::recovery(hang_and_why(hang, &why))))
+            Ok(stop.map(|why| Stop::recovery(hang_and_why(hang, &why), guard.window)))
         }
         verdict => act_on(ctx, stage, lead, verdict, now).await,
     }
@@ -616,16 +616,20 @@ async fn act_on(
             reason: reason(silent, engine_known),
             check: Check::Watchdog,
         })),
-        Verdict::Inspection => Ok(inspection::clear(ctx, stage, lead, now)
-            .await?
-            .map(Stop::recovery)),
+        Verdict::Inspection => {
+            let policy = Policy::of(&ctx.config.limits).expect("the watchdog read the inspection");
+            let stop = inspection::clear(ctx, stage, lead, now).await?;
+            Ok(stop.map(|reason| Stop::recovery(reason, policy.silence)))
+        }
         Verdict::HeldLong { silent } => {
             inspection::escalate_held(ctx, stage, lead, silent).await?;
             Ok(None)
         }
-        Verdict::Hung(hung) => Ok(hung::act(ctx, stage, lead, &hung, now)
-            .await?
-            .map(Stop::recovery)),
+        Verdict::Hung(hung) => {
+            let limits = hung::Limits::of(&ctx.config.limits).expect("the watchdog read the call");
+            let stop = hung::act(ctx, stage, lead, &hung, now).await?;
+            Ok(stop.map(|reason| Stop::recovery(reason, limits.tool)))
+        }
         Verdict::Healthy => Ok(None),
     }
 }

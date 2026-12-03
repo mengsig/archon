@@ -1082,64 +1082,87 @@ async fn respawn(
     let mut failed = settled_stage(stage.clone(), outcome.clone(), archon_core::now());
     // Not the model's failure, and it marks the agent as one a wake may take.
     failed.infrastructure_failure |= kind == RetryKind::Timeout;
-    // A stage deadline an older archond set is gone: its wake goes on, unlimited.
     let obsolete = kind == RetryKind::Timeout && marks.obsolete_timeout;
     let (retry, wake) = slot_retry(ctx, &failed, &slot, (kind, obsolete), planner, error).await?;
     let limit = kind.limit(ctx);
-    // A timed-out agent goes on only woken: a fresh one could not finish either.
-    // An early end without its resume is the stage's own, which settles as sent.
     let wakes_only = matches!(kind, RetryKind::Timeout | RetryKind::Premature);
     if retry > limit || (wakes_only && wake.is_none()) {
         return Ok(None);
     }
-    let refusal = (kind == RetryKind::Refused).then_some((error, retry));
     let waits = passing_cause(kind, error);
-    let not_before =
-        waits.map(|_| archon_core::now() + chrono::Duration::minutes(TRANSIENT_WAIT_MINUTES));
-    let wake = match obsolete {
-        true => wake.map(resume::past_an_obsolete_limit),
-        false => wake,
-    };
-    let extension = (kind == RetryKind::Timeout && !obsolete)
-        .then(|| chrono::Duration::minutes(DEADLINE_WAKE_MINUTES));
-    let premature = kind == RetryKind::Premature;
-    let reserved = spawn::Retry {
-        nth: slot.len(),
-        not_before,
-        wake: wake.clone(),
-        extension,
-        engine_login: kind == RetryKind::EngineLogin,
-        premature,
-        timeout: kind == RetryKind::Timeout,
-    };
+    let reserved = retry_request(kind, obsolete, slot.len(), wake, waits);
+    let expected_wake = reserved.wake.is_some();
+    let refusal = (kind == RetryKind::Refused).then_some((error, retry));
     let replaced = replace(ctx, table, run, all, &failed, reserved, refusal).await?;
     let Some((replacement, woken)) = replaced else {
         return Ok(None);
     };
-    assert!(!woken || wake.is_some(), "only a planned wake is kept");
+    assert!(!woken || expected_wake, "only a planned wake is kept");
+    assert!(
+        kind != RetryKind::Premature || woken,
+        "a warm resume keeps its lead"
+    );
     let shown = match kind {
         RetryKind::EngineLogin => archon_core::engine_login::LOGIN_REFUSED.to_owned(),
         _ => archon_core::engine_login::engine_safe(error),
     };
     let text = retry_text(stage, run, &shown, kind, woken, waits, (retry, limit));
     progress(ctx, run, text).await?;
+    Ok(Some(retry_follow_up(stage, replacement, kind)))
+}
+
+fn retry_request(
+    kind: RetryKind,
+    obsolete: bool,
+    nth: usize,
+    wake: Option<spawn::KeptAgent>,
+    waits: Option<&str>,
+) -> spawn::Retry {
+    assert!(nth > 0, "the slot includes the failed attempt");
+    let timeout = kind == RetryKind::Timeout;
+    let premature = kind == RetryKind::Premature;
+    assert!(!obsolete || timeout, "only timeout wakes can be obsolete");
+    assert!(
+        !(timeout || premature) || wake.is_some(),
+        "a warm retry needs a lead"
+    );
+    spawn::Retry {
+        nth,
+        not_before: waits
+            .map(|_| archon_core::now() + chrono::Duration::minutes(TRANSIENT_WAIT_MINUTES)),
+        wake: if obsolete {
+            wake.map(resume::past_an_obsolete_limit)
+        } else {
+            wake
+        },
+        extension: (timeout && !obsolete).then(|| chrono::Duration::minutes(DEADLINE_WAKE_MINUTES)),
+        engine_login: kind == RetryKind::EngineLogin,
+        premature,
+        timeout,
+    }
+}
+
+fn retry_follow_up(stage: &StageRun, replacement: StageRunId, kind: RetryKind) -> FollowUp {
+    assert_ne!(
+        stage.id, replacement,
+        "a replacement has its own attempt id"
+    );
     // A lead resumed warm keeps its reviewers, processes and worktree as they stand.
-    if premature {
-        assert!(woken, "a warm resume goes on in its own lead");
-        return Ok(Some(FollowUp {
+    if kind == RetryKind::Premature {
+        return FollowUp {
             issue: vec![replacement],
             ..FollowUp::default()
-        }));
+        };
     }
     // Issued at once, or by the sweep once a disk hold ends; in either
     // case after what the failed agent delegated is stopped and reaped.
-    Ok(Some(FollowUp {
+    FollowUp {
         issue: vec![replacement],
         descendant_stops: vec![stage.id.clone()],
         reap: vec![stage.id.clone()],
         poke: kind == RetryKind::DiskFull,
         ..FollowUp::default()
-    }))
+    }
 }
 
 /// What `stage`'s stored spawn says of the deadline it ran to.
@@ -1393,15 +1416,33 @@ async fn replace(
         plan = retry_choice(ctx, (&mut store, table), read, (failed, plan), &mut retry)?;
         store
     };
+    persist_retry(ctx, &mut store, failed, &plan, retry)
+}
+
+fn persist_retry(
+    ctx: &DaemonContext,
+    store: &mut archon_queue::Store,
+    failed: &StageRun,
+    plan: &SpawnPlan,
+    retry: spawn::Retry,
+) -> Result<Option<(StageRunId, bool)>, ArchonError> {
+    assert!(
+        failed.state.is_terminal(),
+        "only a settled attempt is replaced"
+    );
+    assert!(
+        !retry.premature || retry.wake.is_some(),
+        "a warm retry keeps its lead"
+    );
     // Owed before the replacement exists, so it never starts beside them.
     let woken = retry.wake.is_some();
     // A lead resumed warm goes on owning what it delegated: nothing is stopped.
     if !retry.premature {
-        descendants::owe(&mut store, failed, woken)?;
+        descendants::owe(store, failed, woken)?;
     }
-    let mut failed = restatement::bound(&store, failed.clone())?;
-    let previous_review = super::review::attach_rounds(&store, &mut failed, None)?;
-    let Some(id) = spawn::reserve_replacement(ctx, &mut store, &failed, &plan, retry)? else {
+    let mut failed = restatement::bound(store, failed.clone())?;
+    let previous_review = super::review::attach_rounds(store, &mut failed, None)?;
+    let Some(id) = spawn::reserve_replacement(ctx, store, &failed, plan, retry)? else {
         return Ok(None);
     };
     // Replacement first: a crash in between leaves a superseded live

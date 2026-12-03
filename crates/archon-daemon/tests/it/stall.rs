@@ -248,7 +248,14 @@ async fn a_refused_inspection_resume_fails_the_stage_as_infrastructure() {
     let item = h.enqueue("Aether will not resume it").await;
     h.dispatch().await;
     let first = the_only_running(&h).await;
-    h.backend.set_pulse(&lead(&first), INSPECTED);
+    h.backend.set_pulse(
+        &lead(&first),
+        TreePulse {
+            held: true,
+            held_for_cause: true,
+            ..INSPECTED
+        },
+    );
     h.backend.fail_next_inspection(ArchonError::Aether(
         "invalid argument: agent is not under inspection".into(),
     ));

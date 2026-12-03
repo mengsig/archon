@@ -446,10 +446,13 @@ async fn extended(h: &Harness) -> (StageRun, Timestamp, Timestamp) {
         .expect("enqueued");
     h.dispatch().await;
     let stage = h.running().await.remove(0);
-    let old = common::stored_deadline(h, &stage)
+    let item = common::stored_deadline(h, &stage)
         .await
         .expect("a deadline");
-    let later = old + chrono::Duration::hours(2);
+    let old = item - chrono::Duration::hours(2);
+    let later = item - chrono::Duration::hours(1);
+    assert!(archon_core::now() < old && old < later && later < item);
+    common::set_deadline(h, &stage, old).await;
     common::set_deadline(h, &stage, later).await;
     (stage, old, later)
 }
@@ -576,6 +579,38 @@ async fn a_nested_child_created_after_an_extension_gets_the_new_deadline() {
         [later],
         "the nested child is raised"
     );
+}
+
+#[tokio::test]
+async fn a_refused_late_child_cap_remains_pending_after_its_creation_check() {
+    let h = Harness::new().await;
+    let _aether = common::connect_aether_for_delegations(&h).await;
+    let (stage, _, later) = extended(&h).await;
+    let item = later + chrono::Duration::hours(1);
+    let lead = stage.aether_agent.as_ref().expect("a lead");
+    let child = h.backend.delegate(lead, common::REVIEW_MODEL);
+    h.backend.keep_live(&child);
+    h.backend
+        .limit_delegated(&child, item + chrono::Duration::minutes(5));
+    h.backend
+        .fail_next_update(ArchonError::Invalid("deadline update refused once".into()));
+    let refusal = pump::handle_fleet_event(&h.ctx, &child_created(&stage, &child))
+        .await
+        .expect_err("the refusal remains visible");
+    assert!(refusal.to_string().contains("refused once"), "{refusal}");
+    assert!(h.kv(&format!("link_child_{child}")).await.is_some());
+    assert!(h.kv(&format!("link_unchecked_{child}")).await.is_none());
+
+    let key = format!("spawn_request:{}", stage.id);
+    let raw = h.kv(&key).await.expect("a stored spawn");
+    let pending: serde_json::Value = serde_json::from_str(&raw).expect("spawn JSON");
+    assert_eq!(pending["deadline_cap_pending"], true);
+    sweep(&h).await;
+    assert_eq!(deadlines_sent(&h, &child), [item]);
+    assert_eq!(common::stored_deadline(&h, &stage).await, Some(later));
+    let raw = h.kv(&key).await.expect("a stored spawn");
+    let repaired: serde_json::Value = serde_json::from_str(&raw).expect("spawn JSON");
+    assert!(repaired["deadline_cap_pending"].is_null());
 }
 
 /// A refused wake's timed-out stage records the effort it ran at, and its

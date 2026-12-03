@@ -191,7 +191,8 @@ pub(super) fn deadline_of(
     if spawn.hang_guarded {
         // A wake or a hold moves it, never past the item's.
         let stored = spawn.request.deadline.map_or(item, |at| at.min(item));
-        return (Some(stored), None);
+        let repair = (spawn.deadline_cap_pending && item > now).then_some(stored);
+        return (Some(stored), repair);
     }
     (Some(item), (item > now).then_some(item))
 }
@@ -250,12 +251,15 @@ async fn lift_one(
     let Some(until) = deadline_of(&stored, now).1 else {
         return Ok(());
     };
-    assert!(stored.item_deadline.is_none_or(|item| item == until));
-    if until <= now || (stored.request.deadline != Some(until) && !raise(ctx, lead, until).await?) {
+    assert!(stored.item_deadline.is_none_or(|item| until <= item));
+    let cap = stored
+        .item_deadline
+        .filter(|_| !stored.hang_guarded || stored.deadline_cap_pending);
+    let lift = until > now && stored.request.deadline != Some(until);
+    if lift && !raise(ctx, lead, until).await? {
         return Ok(());
     }
-    if !stored.hang_guarded
-        && let Some(item) = stored.item_deadline
+    if let Some(item) = cap
         && !cap_helpers(ctx, lead, item).await?
     {
         return Ok(());
@@ -265,13 +269,16 @@ async fn lift_one(
         return Ok(());
     }
     let mut current = spawn::load_spawn(&store, &stage.id)?;
-    current.request.deadline = Some(until);
+    if lift {
+        current.request.deadline = Some(until);
+    }
     if !current.hang_guarded {
         current.hang_guarded = true;
         current.timeout_wake |= current.deadline_wake;
         current.deadline_wake = false;
         current.deadline_warned = false;
     }
+    current.deadline_cap_pending = false;
     spawn::save_spawn(&mut store, &stage.id, &current)?;
     tracing::info!(stage = %stage.id, deadline = %until, "stage deadline lifted");
     Ok(())
@@ -283,15 +290,12 @@ async fn cap_helpers(
     lead: &AetherAgentId,
     item: Timestamp,
 ) -> Result<bool, ArchonError> {
-    let helpers = ctx.backend.descendants(lead).await?;
-    let mut over = helpers
-        .iter()
-        .filter(|helper| over_item(helper, item))
-        .peekable();
-    if over.peek().is_none() {
-        return Ok(true);
-    }
-    for helper in over {
+    let mut repaired = false;
+    for helper in ctx.backend.descendants(lead).await? {
+        if !over_item(&helper, item) {
+            continue;
+        }
+        repaired = true;
         assert_ne!(&helper.agent, lead, "a lead is not its own helper");
         let update = AgentUpdate {
             deadline: Some(item),
@@ -309,12 +313,15 @@ async fn cap_helpers(
             }
         }
     }
+    if !repaired {
+        return Ok(true);
+    }
     // A helper can delegate with its old deadline while its update is in flight.
     let current = ctx.backend.descendants(lead).await?;
     Ok(!current.iter().any(|helper| over_item(helper, item)))
 }
 
-fn over_item(helper: &Descendant, item: Timestamp) -> bool {
+pub(super) fn over_item(helper: &Descendant, item: Timestamp) -> bool {
     helper.state == DescendantState::Live && helper.deadline.is_some_and(|at| at > item)
 }
 

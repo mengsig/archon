@@ -451,7 +451,7 @@ impl Stop {
                 let Some(pulse) = read_pulse(ctx, lead).await? else {
                     return Ok(None);
                 };
-                if pulse.held || !pulse.inspection {
+                if !pulse.inspection {
                     return Ok(None);
                 }
                 window

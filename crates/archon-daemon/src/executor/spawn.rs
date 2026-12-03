@@ -139,6 +139,10 @@ pub(crate) struct StoredSpawn {
     /// only an item's deadline sets; an older one's stage deadline is lifted.
     #[serde(default)]
     pub hang_guarded: bool,
+    /// A late helper inherited a deadline after its item's. The sweep
+    /// reconciles the tree even if the creation event has advanced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) deadline_cap_pending: bool,
 }
 
 impl StoredSpawn {
@@ -1309,6 +1313,7 @@ fn stored_request(
         review_findings: None,
         item_deadline: target.item.deadline,
         hang_guarded: true,
+        deadline_cap_pending: false,
     }
 }
 

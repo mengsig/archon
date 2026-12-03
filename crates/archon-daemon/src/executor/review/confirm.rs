@@ -5,6 +5,7 @@ use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{PipelineRun, StageRun};
+use archon_pipeline::child_brief::ReviewerOrder;
 use serde::{Deserialize, Serialize};
 
 use super::rounds::same_commit;
@@ -250,8 +251,8 @@ impl Confirmation {
             Ok(findings) => findings,
             Err(error) => return Ok(Some(error.to_string())),
         };
-        let before_probes = super::reviews_before_probes(&*ctx.store.lock().await, stage)?;
-        let note = note(&self.base, &self.head, &findings, before_probes);
+        let order = super::reviewer_order(&*ctx.store.lock().await, stage)?;
+        let note = note(&self.base, &self.head, &findings, order);
         super::rounds::tell(
             ctx,
             lead,
@@ -262,17 +263,33 @@ impl Confirmation {
     }
 }
 
-/// The lead's note for the one confirmation read of the fixes from `base` to `head`:
-/// each blocker grounded as the lead's contract asks (`before_probes` or not).
-fn note(base: &str, head: &str, findings: &str, before_probes: bool) -> String {
+/// The lead's note for the confirmation read, applying the issued contract.
+fn note(base: &str, head: &str, findings: &str, order: ReviewerOrder) -> String {
     assert!(
         !base.is_empty() && !head.is_empty(),
         "the read is a fixed delta"
     );
-    let grounds = match before_probes {
-        true => "a `citation` or `evidence`",
-        false => "a `citation` and a rerunnable `probe` (else a new one is a follow-up)",
+    let checks = match order {
+        ReviewerOrder::Initial | ReviewerOrder::FixDelta => {
+            "Use your contract's fix review order, including the scope line and paired-head evidence."
+        }
+        ReviewerOrder::Probes | ReviewerOrder::BeforeProbes => {
+            let grounds = if order == ReviewerOrder::BeforeProbes {
+                "a `citation` or `evidence`"
+            } else {
+                "a `citation` and a rerunnable `probe` (else a new one is a follow-up)"
+            };
+            return legacy_note(base, head, findings, grounds);
+        }
     };
+    format!(
+        "The review reached the cap with fixes committed. Have exactly one reviewer read \
+             the fixes from base `{base}` at head `{head}` and verify every finding below. \
+             {checks} If it passes, precheck and complete. Report any blockers.\n\n{findings}"
+    )
+}
+
+fn legacy_note(base: &str, head: &str, findings: &str, grounds: &str) -> String {
     let rule = format!(
         concat!(
             "The review reached the cap with fixes committed. Have exactly one reviewer read ",
@@ -286,11 +303,6 @@ fn note(base: &str, head: &str, findings: &str, before_probes: bool) -> String {
             "If it passes, precheck and complete. Report any blockers.",
         ),
         base, head, grounds
-    );
-    assert_eq!(
-        rule.contains("`probe`"),
-        !before_probes,
-        "the rule its lead was issued"
     );
     format!("{rule}\n\n{findings}")
 }
@@ -357,6 +369,7 @@ fn committed_fixes(
 #[cfg(test)]
 mod tests {
     use super::note;
+    use archon_pipeline::child_brief::ReviewerOrder;
 
     /// The confirmation read is told the blocker rule its lead was issued: a citation and a
     /// probe now, a citation or evidence for a lead issued before probes.
@@ -367,7 +380,7 @@ mod tests {
             "a".repeat(40).as_str(),
             "b".repeat(40).as_str(),
             findings,
-            false,
+            ReviewerOrder::Probes,
         );
         assert!(
             now.contains("a `citation` and a rerunnable `probe`"),
@@ -379,7 +392,7 @@ mod tests {
             "a".repeat(40).as_str(),
             "b".repeat(40).as_str(),
             findings,
-            true,
+            ReviewerOrder::BeforeProbes,
         );
         let (rule, listed) = then
             .split_once("\n\n")

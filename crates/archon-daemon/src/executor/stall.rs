@@ -596,7 +596,7 @@ pub(super) async fn scan(
         .filter_map(|stage| stage.aether_agent.as_ref())
         .collect();
     ctx.activity.prune(now - kept, &leads);
-    let waiting = Waiting::read(&*ctx.store.lock().await)?;
+    let waiting = Waiting::read(&*ctx.store.lock().await, &leads)?;
     let mut stalled = Vec::new();
     for stage in stages {
         assert_eq!(stage.state, StageState::Running, "only running stages scan");
@@ -949,7 +949,7 @@ fn forget_settled(store: &mut Store, prefix: &str) -> Result<(), ArchonError> {
     Ok(())
 }
 
-/// Whether an open question or gate holds `stage`, so its lead waits on an answer.
+/// Whether a question, pending fallback or gate holds the stage.
 pub(super) async fn waits_on_answer(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -963,27 +963,23 @@ pub(super) fn waits_on_answer_in(store: &Store, stage: &StageRun) -> Result<bool
         StageState::Running,
         "only a running stage waits"
     );
-    let waiting = Waiting::read(store)?;
+    let leads = stage.aether_agent.iter().collect();
+    let waiting = Waiting::read(store, &leads)?;
     Ok(waiting.holds_stage(stage) || waiting.holds_item(store, &stage.run)?)
 }
 
 /// The runs and items an operator gate or question holds open.
 struct Waiting {
-    /// Agents with an open question: one may have moved on to a later attempt.
+    /// Waiting agents may have moved on to a later attempt.
     askers: BTreeSet<AetherAgentId>,
     runs: BTreeSet<PipelineRunId>,
     items: BTreeSet<QueueItemId>,
 }
 
 impl Waiting {
-    fn read(store: &Store) -> Result<Self, ArchonError> {
-        let askers = crate::clarifications::records(store, None, true)?
-            .into_iter()
-            .filter(|r| r.deadline > archon_core::now())
-            .map(|r| r.agent)
-            .collect();
+    fn read(store: &Store, leads: &BTreeSet<AetherAgentId>) -> Result<Self, ArchonError> {
         Ok(Self {
-            askers,
+            askers: crate::clarifications::waiting_askers(store, leads)?,
             runs: store.open_gates()?.into_iter().map(|g| g.run).collect(),
             items: store
                 .questions(true)?

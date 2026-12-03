@@ -359,7 +359,9 @@ After `[limits] clarification_timeout_minutes` (default 30), Archon records
 the fallback and delivers it to the stage, retrying delivery after disconnects.
 When no orchestrator can answer (none was created, it is not running, or it is
 blocked on a spent quota), Archon records the fallback at once with that
-reason, and the receipt tells the stage to proceed.
+reason, and the receipt tells the stage to proceed. Archon also queues a keyed
+fallback note so the stage can proceed if the receipt is lost. Pending fallback
+deliveries keep the watchdog from treating the wait as a stall.
 
 Archon writes the message to the feed itself, whole, with its stage, sender
 and kind (`archon log --item <id>`): an escalation shows in the chat as a

@@ -29,6 +29,10 @@
 
 ### Fixed
 
+- Immediate and timed clarification fallbacks use a durable, keyed note.
+  The daemon retries delivery after a lost receipt, disconnect or restart,
+  and keeps the asking stage exempt from the stall watchdog until Aether
+  acknowledges the note.
 - A dependency is built on only when it delivered a branch of its own. One
   whose run shipped nothing (a no-change or measurement item) or delivered
   into another pull request (`onto`) is now only waited for: its dependent

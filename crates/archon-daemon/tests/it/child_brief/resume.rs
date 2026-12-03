@@ -1,10 +1,49 @@
 //! A lead resumed warm after an early end runs under a new stage run, yet each
 //! child it delegated keeps the note frozen for it and the key it went under.
 
+use std::collections::BTreeMap;
+
+use crate::common::delivery::add_origin;
+use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
+use archon_core::model::{Effort, ModelPlan};
 use archon_core::run::StageOutcome;
 
 use super::*;
-use crate::capped_retry::strict_item;
+
+/// A strict `adaptive` item, dispatched, whose plan names its reviewers: its
+/// lead builds alone and may delegate only those, at their effort or higher.
+async fn reviewed_item(h: &Harness) -> QueueItem {
+    add_origin(h);
+    let plan = ModelPlan(BTreeMap::from([
+        (
+            "build".into(),
+            vec![common::choice(common::MODEL, Effort::Medium)],
+        ),
+        (
+            "build.review".into(),
+            vec![common::choice(common::REVIEW_MODEL, Effort::Medium)],
+        ),
+    ]));
+    let mut request = common::enqueue_request(common::REPO_NAME, "adaptive", "a change", plan);
+    request.autonomy = AutonomyPatch {
+        review: Some(ReviewLevel::Strict),
+        ..Default::default()
+    };
+    let Reply::Item(item) = h.cli(Request::Enqueue(request)).await.expect("enqueued") else {
+        panic!("enqueue replies with the item");
+    };
+    h.dispatch().await;
+    item
+}
+
+/// Delegate `lead`'s reviewer, on the planned model at the planned effort.
+fn planned_reviewer(h: &Harness, aether: &FakeAether, lead: &AetherAgentId) -> AetherAgentId {
+    let child = h
+        .backend
+        .delegate_as(lead, common::REVIEW_MODEL, "reviewer");
+    hold_children(aether, Held::from([held(&child, "reviewer")]));
+    child
+}
 
 /// A completion in prose alone: an early end its lead is resumed warm after.
 fn early_end() -> StageOutcome {
@@ -18,14 +57,13 @@ fn early_end() -> StageOutcome {
 async fn a_note_whose_reply_was_lost_keeps_its_key_across_a_warm_resume() {
     let h = Harness::new().await;
     let aether = common::connect_aether_for_delegations(&h).await;
-    let item = strict_item(&h).await;
+    let item = reviewed_item(&h).await;
     let first = h.running().await.remove(0);
     let lead = first.aether_agent.clone().expect("a lead");
-    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
-    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    let child = planned_reviewer(&h, &aether, &lead);
     // Aether delivers the note, but its reply is lost; then the item is amended.
     h.backend.lose_next_message_reply();
-    handle(&h, &created(&lead, &worker, 40)).await;
+    handle(&h, &created(&lead, &child, 40)).await;
     amend(&h, &item, "Also keep the old flag.").await;
     h.settle_running(|_| early_end()).await;
     h.dispatch().await;
@@ -33,12 +71,12 @@ async fn a_note_whose_reply_was_lost_keeps_its_key_across_a_warm_resume() {
     assert_ne!(resumed.id, first.id, "resumed under a new stage run");
     assert_eq!(resumed.aether_agent.as_ref(), Some(&lead), "the same lead");
     h.dispatch().await;
-    let [note] = notes_to(&h, &worker)
+    let [note] = notes_to(&h, &child)
         .try_into()
         .expect("one note, never two");
     assert!(note.contains(&format!("{BRIEF_BEGIN}\n{}\n", item.brief)));
     assert!(!note.contains("old flag"), "the note as first sent");
-    let key = format!("child-brief:{}:{worker}", first.id);
+    let key = format!("child-brief:{}:{child}", first.id);
     let calls: Vec<String> = (h.backend.message_calls().into_iter())
         .filter(|call| call.starts_with("child-brief:"))
         .collect();
@@ -59,15 +97,15 @@ async fn a_note_whose_reply_was_lost_keeps_its_key_across_a_warm_resume() {
 async fn a_pending_note_waits_while_an_earlier_stage_run_of_its_lead_is_unreadable() {
     let h = Harness::new().await;
     let aether = common::connect_aether_for_delegations(&h).await;
-    strict_item(&h).await;
+    reviewed_item(&h).await;
     let first = h.running().await.remove(0);
     let lead = first.aether_agent.clone().expect("a lead");
-    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
-    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    let child = planned_reviewer(&h, &aether, &lead);
     h.backend.lose_next_message_reply();
-    handle(&h, &created(&lead, &worker, 40)).await;
-    // Any retry as the lead resumes goes unanswered, so the child stays pending.
-    h.backend.fail_messages_to(&worker, 1);
+    handle(&h, &created(&lead, &child, 40)).await;
+    // Every retry as the lead resumes, at its start and in the pass, goes
+    // unanswered, so the child stays pending.
+    h.backend.fail_messages_to(&child, u32::MAX);
     h.settle_running(|_| early_end()).await;
     executor::coordination::reconcile(&h.ctx)
         .await
@@ -77,8 +115,8 @@ async fn a_pending_note_waits_while_an_earlier_stage_run_of_its_lead_is_unreadab
     }
     let resumed = h.running().await.remove(0);
     assert_eq!(resumed.aether_agent.as_ref(), Some(&lead), "the same lead");
-    h.backend.fail_messages_to(&worker, 0);
-    let pending = format!("child_brief_pending/{}/{lead}/{worker}", first.run);
+    h.backend.fail_messages_to(&child, 0);
+    let pending = format!("child_brief_pending/{}/{lead}/{child}", first.run);
     assert!(h.kv(&pending).await.is_some(), "still pending");
 
     let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
@@ -90,7 +128,7 @@ async fn a_pending_note_waits_while_an_earlier_stage_run_of_its_lead_is_unreadab
     drop(db);
     // The pass reports the unreadable row; what matters is what it sent.
     let pass = dispatcher::dispatch_once(&h.ctx).await;
-    let fresh = format!("child-brief:{}:{worker}", resumed.id);
+    let fresh = format!("child-brief:{}:{child}", resumed.id);
     let calls = h.backend.message_calls();
     assert!(
         !calls.contains(&fresh),
@@ -99,5 +137,5 @@ async fn a_pending_note_waits_while_an_earlier_stage_run_of_its_lead_is_unreadab
     assert!(h.kv(&pending).await.is_some(), "the child still waits");
     let running = h.running().await;
     assert!(running.iter().any(|s| s.id == resumed.id), "{pass:?}");
-    assert!(notes_to(&h, &worker).len() <= 1, "never two notes");
+    assert!(notes_to(&h, &child).len() <= 1, "never two notes");
 }

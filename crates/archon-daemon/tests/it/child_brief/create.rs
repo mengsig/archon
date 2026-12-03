@@ -399,3 +399,53 @@ async fn a_held_lean_create_stays_held_when_only_child_preamble_returns() {
     assert_eq!(stage.host_context, HostContext::Lean, "as it was created");
     assert_eq!(h.backend.requests(), vec![sent], "no other create");
 }
+
+/// A lean create Aether never saw goes out full once Aether loses lean after
+/// it was frozen. The full request is saved before the unsent mark is cleared,
+/// so archond stopping as it goes out leaves a retry repeating it under its key.
+#[tokio::test]
+async fn a_never_sent_lean_create_is_saved_full_before_it_goes_out() {
+    let h = Harness::with_config(lean_harness_config()).await;
+    h.backend.set_host_context_supported(true);
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let _aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
+    // Aether loses lean after the create was frozen lean, before it goes out.
+    let frozen_lean = Arc::new(std::sync::Mutex::new(None));
+    let (ctx, backend, seen) = (h.ctx.clone(), h.backend.clone(), frozen_lean.clone());
+    h.backend.on_host_context(3, move || {
+        backend.set_host_context_supported(false);
+        let store = ctx.store.try_lock().expect("no store lock is held");
+        let stored = store.kv_prefix("spawn_request:").expect("spawns");
+        let lean = stored.iter().any(|(_, raw)| {
+            let spawn: Value = serde_json::from_str(raw).expect("a stored create");
+            spawn["request"]["host_context"] == "lean"
+        });
+        let unsent = store.kv_prefix("child_brief/").expect("marks");
+        let unsent = (unsent.iter()).any(|(key, _)| key.contains("/unsent/"));
+        *seen.lock().unwrap() = Some((lean, unsent));
+    });
+    h.backend
+        .fail_next(ArchonError::Unavailable("aether: connection reset".into()));
+    let item = item_in(&h, DELEGATING, "Fix the parser.").await;
+    let stage = h.stages(&item.id).await.remove(0);
+    let hooked = *frozen_lean.lock().unwrap();
+    assert_eq!(hooked, Some((true, true)), "frozen lean, still unsent");
+    let [sent] = h.backend.requests().try_into().expect("one create");
+    assert_eq!(sent.host_context, HostContext::Full, "Aether lacks lean");
+    assert!(sent.child_preamble.is_some(), "sent with its preamble");
+    assert_eq!(stage.state, StageState::Spawning, "its create failed");
+    let unsent = format!("child_brief/{}/unsent/{}", stage.run, stage.id);
+    assert!(h.kv(&unsent).await.is_none(), "cleared as it went out");
+    let raw = h.kv(&format!("spawn_request:{}", stage.id)).await.unwrap();
+    let stored: Value = serde_json::from_str(&raw).expect("the stored create");
+    assert_eq!(stored["request"]["host_context"], "full", "{stored}");
+    assert_eq!(
+        stored["request"]["idempotency_key"],
+        json!(sent.idempotency_key)
+    );
+    h.dispatch().await;
+    let [first, retry] = h.backend.requests().try_into().expect("one retry");
+    assert_eq!(retry, first, "the saved create, repeated under its key");
+    let stage = h.running().await.remove(0);
+    assert_eq!(stage.host_context, HostContext::Full);
+}

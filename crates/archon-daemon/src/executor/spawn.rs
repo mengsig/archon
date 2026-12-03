@@ -321,8 +321,8 @@ pub(super) fn move_deadline(
     id: &StageRunId,
     until: Timestamp,
 ) -> Result<Timestamp, ArchonError> {
-    assert!(until > archon_core::now(), "a held deadline lies ahead");
     let mut spawn = load_spawn(store, id)?;
+    assert!(spawn.item_deadline.is_none_or(|item| until <= item));
     let kept = spawn
         .request
         .deadline
@@ -1172,12 +1172,21 @@ fn reserve_one(
     retry: Option<Retry>,
 ) -> Result<StageRunId, ArchonError> {
     let mut held = plan.clone();
-    let ran = match retry.as_ref().and_then(|r| r.wake.as_ref()) {
-        Some(kept) => hold_woken(store, target, kept, &mut held)?,
-        None => None,
+    let ran = if retry.as_ref().is_some_and(|r| r.timeout) {
+        assert!(retry.as_ref().is_some_and(|r| r.wake.is_some()));
+        assert_eq!(
+            Some(&held.choice),
+            target.replacing.map(StageRun::current_choice)
+        );
+        None
+    } else {
+        let ran = match retry.as_ref().and_then(|r| r.wake.as_ref()) {
+            Some(kept) => hold_woken(store, target, kept, &mut held)?,
+            None => None,
+        };
+        hold_new_agent(target, &mut held);
+        ran
     };
-    // Woken or fresh, the agent runs what a new one of its slot would.
-    hold_new_agent(target, &mut held);
     let timing = resolve_stage_timing(store, target, &mut held, retry.as_ref());
     // A delayed retry's window starts when it may be issued: it loses no working time.
     let start = retry.as_ref().and_then(|r| r.not_before).unwrap_or(now);
@@ -1882,10 +1891,11 @@ async fn resume_or_spawn(
     } else {
         usize::MAX
     };
+    let timeout_wake = spawn.deadline_wake || spawn.timeout_wake;
     let checked = match check_frozen_request(ctx, &spawn.request, stage, named).await {
         Ok(catalog) => catalog,
         // A wake goes on in its own agent or not at all: no other model takes it.
-        Err(ArchonError::Invalid(_)) if spawn.deadline_wake => return Ok(Issued::NotWoken),
+        Err(ArchonError::Invalid(_)) if timeout_wake => return Ok(Issued::NotWoken),
         // So does a lead that ended early: its end settles, and the record repair follows.
         Err(ArchonError::Invalid(why) | ArchonError::Policy(why)) if spawn.premature_resume => {
             return Ok(unresumed_by_catalog(stage, &spawn, &why));
@@ -1918,13 +1928,13 @@ async fn resume_or_spawn(
             "a resume sends no create"
         );
         let retune = spawn.wake_retune.clone().filter(|_| spawn.woken);
-        if resume::hand_over(ctx, stage, &kept, (&spawn.request, retune)).await? {
+        if resume::hand_over(ctx, stage, &kept, (&spawn, retune)).await? {
             return Ok(Issued::Resumed(kept.agent));
         }
         if spawn.premature_resume {
             return Ok(Issued::NotResumed);
         }
-        if spawn.deadline_wake {
+        if timeout_wake {
             return Ok(Issued::NotWoken);
         }
         // A fresh agent on another model is a fresh attempt, routed as one (I2).

@@ -181,34 +181,31 @@ pub(super) fn deadline_of(
     spawn: &spawn::StoredSpawn,
     now: Timestamp,
 ) -> (Option<Timestamp>, Option<Timestamp>) {
-    let Some(stored) = spawn.request.deadline else {
-        return (None, None);
-    };
     let Some(item) = spawn.item_deadline else {
-        let horizon = resume::parked_until().expect("a park has a horizon");
-        assert!(horizon > now, "the park's horizon lies ahead");
-        let lapses = stored < horizon - chrono::Duration::days(1);
-        return (None, lapses.then_some(horizon));
+        let horizon = resume::parked_until(now);
+        let lift = spawn.request.deadline.and_then(|stored| {
+            let lapses = stored - now <= chrono::Duration::days(1);
+            (lapses || !spawn.hang_guarded).then_some(horizon.max(stored))
+        });
+        return (None, lift);
     };
     if spawn.hang_guarded {
         // A wake or a hold moves it, never past the item's.
+        let stored = spawn.request.deadline.map_or(item, |at| at.min(item));
         return (Some(stored), None);
     }
-    assert!(stored <= item, "an item's deadline bounds its stage's");
-    (Some(item), (stored < item && item > now).then_some(item))
+    (Some(item), (item > now).then_some(item))
 }
 
-/// Lift the deadline Aether holds for each of the `unbound` running stages
-/// to the one paired with it ([`lifted_to`]): one an archond before the hang
-/// guard set, or a park nearing its end. Each is read at most once a
+/// Lift deadlines an archond before the hang guard set, or parks nearing
+/// their end. Each is read at most once a
 /// minute; one unanswered is lifted next sweep.
 pub(super) async fn lift(
     ctx: &DaemonContext,
-    unbound: &[(StageRun, Timestamp)],
+    unbound: &[StageRun],
     now: Timestamp,
 ) -> Result<(), ArchonError> {
-    for (stage, until) in unbound {
-        let until = *until;
+    for stage in unbound {
         assert_eq!(
             stage.state,
             StageState::Running,
@@ -220,20 +217,53 @@ pub(super) async fn lift(
         if !ctx.activity.may_read_deadline(lead, now) {
             continue;
         }
-        assert!(until > now, "a lifted deadline lies ahead");
-        let _steering = ctx.coordination.steering.hold(&stage.id).await;
-        match raise(ctx, lead, until).await {
-            Ok(true) => {
-                spawn::move_deadline(&mut *ctx.store.lock().await, &stage.id, until)?;
-                tracing::info!(stage = %stage.id, deadline = %until, "stage deadline no item binds lifted");
-            }
-            Ok(false) => {}
+        match lift_one(ctx, stage, lead, now).await {
+            Ok(()) => {}
             Err(error) if resume::unanswered(&error) => {
                 tracing::info!(%lead, %error, "deadline lift unanswered; tried again next sweep");
             }
             Err(error) => return Err(error),
         }
     }
+    Ok(())
+}
+
+async fn lift_one(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    now: Timestamp,
+) -> Result<(), ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    let _steering = ctx.coordination.steering.hold(&stage.id).await;
+    let stored = {
+        let store = ctx.store.lock().await;
+        if store.stage_run(&stage.id)?.state != StageState::Running {
+            return Ok(());
+        }
+        spawn::load_spawn(&store, &stage.id)?
+    };
+    let Some(until) = deadline_of(&stored, now).1 else {
+        return Ok(());
+    };
+    assert!(stored.item_deadline.is_none_or(|item| item == until));
+    if until <= now || (stored.request.deadline != Some(until) && !raise(ctx, lead, until).await?) {
+        return Ok(());
+    }
+    let mut store = ctx.store.lock().await;
+    if store.stage_run(&stage.id)?.state != StageState::Running {
+        return Ok(());
+    }
+    let mut current = spawn::load_spawn(&store, &stage.id)?;
+    current.request.deadline = Some(until);
+    if !current.hang_guarded {
+        current.hang_guarded = true;
+        current.timeout_wake |= current.deadline_wake;
+        current.deadline_wake = false;
+        current.deadline_warned = false;
+    }
+    spawn::save_spawn(&mut store, &stage.id, &current)?;
+    tracing::info!(stage = %stage.id, deadline = %until, "stage deadline lifted");
     Ok(())
 }
 

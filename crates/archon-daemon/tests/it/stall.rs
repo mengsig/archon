@@ -76,21 +76,13 @@ async fn a_stalled_stage_is_retried_once_then_failed_as_infrastructure() {
     h.dispatch().await;
     let first = the_only_running(&h).await;
     went_silent(&h, &lead(&first), 21);
-    let recent = archon_core::now() - chrono::Duration::minutes(19);
-    let heard = TreePulse {
-        last_event_at: Some(recent),
-        ..DEAD
-    };
-    h.backend.set_pulse(&lead(&first), heard);
-    sweep(&h).await;
-    assert_eq!(
-        the_only_running(&h).await.id,
-        first.id,
-        "Aether heard from the tree 19 min ago: not yet stalled"
+    h.backend.set_pulse(
+        &lead(&first),
+        TreePulse {
+            last_event_at: Some(archon_core::now()),
+            ..DEAD
+        },
     );
-
-    h.backend.set_pulse(&lead(&first), DEAD);
-    went_silent(&h, &lead(&first), 21);
     sweep(&h).await;
     let retry = the_only_running(&h).await;
     assert_ne!(retry.id, first.id, "the stage was re-spawned");
@@ -403,18 +395,45 @@ async fn the_cancels_own_event_settling_first_still_retries_the_stall() {
 }
 
 #[tokio::test]
-async fn zero_stall_minutes_leaves_a_dead_tree_to_its_timeout() {
-    let mut config = archon_core::config::Config::default();
-    config.review.auto_repair = false;
-    config.limits.stall_minutes = 0;
-    let h = Harness::with_config(config).await;
-    h.enqueue("watchdog off").await;
+async fn zero_stall_minutes_is_disabled_and_one_minute_is_enabled() {
+    for minutes in [0, 1] {
+        let mut config = archon_core::config::Config::default();
+        config.review.auto_repair = false;
+        config.limits.hang_minutes = 0;
+        config.limits.stall_minutes = minutes;
+        let h = Harness::with_config(config).await;
+        h.enqueue("watchdog boundary").await;
+        h.dispatch().await;
+        let stage = the_only_running(&h).await;
+        let agent = lead(&stage);
+        h.backend.set_pulse(&agent, DEAD);
+        went_silent(&h, &agent, 2);
+        sweep(&h).await;
+        assert_eq!(the_only_running(&h).await.id == stage.id, minutes == 0);
+        assert_eq!(h.backend.cancelled().contains(&agent), minutes == 1);
+    }
+}
+
+#[tokio::test]
+async fn an_engine_alive_at_the_stall_recheck_keeps_its_agent() {
+    let h = watchdog_alone().await;
+    h.enqueue("engine returns").await;
     h.dispatch().await;
     let stage = the_only_running(&h).await;
-    h.backend.set_pulse(&lead(&stage), DEAD);
-    went_silent(&h, &lead(&stage), 600);
+    let agent = lead(&stage);
+    went_silent(&h, &agent, 21);
+    h.backend.set_pulse(&agent, DEAD);
+    h.backend.set_pulse_after_reads(
+        &agent,
+        1,
+        TreePulse {
+            engine_alive: Some(true),
+            ..DEAD
+        },
+    );
     sweep(&h).await;
     assert_eq!(the_only_running(&h).await.id, stage.id);
+    assert!(!h.backend.cancelled().contains(&agent));
 }
 
 /// An agent Aether holds (`blocked` on a usage limit or credentials) is

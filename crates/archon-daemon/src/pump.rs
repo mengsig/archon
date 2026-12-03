@@ -60,6 +60,7 @@ pub const FLEET_EVENT_TYPES: &[&str] = &[
     // Items a stage's agent leaves unread are a health warning.
     "inbox.consumed",
     "agent.created",
+    "agent.started",
     "task.completed",
     "task.failed",
     "task.cancelled",
@@ -72,6 +73,14 @@ pub const FLEET_EVENT_TYPES: &[&str] = &[
     // A lead whose turn leaves it waiting on its inbox alone may be parked (§6.7).
     "agent.waiting",
     "agent.usage_updated",
+    "tool.requested",
+    "tool.started",
+    "tool.retried",
+    "tool.succeeded",
+    "tool.failed",
+    "tool.cancelled",
+    "tool.denied",
+    "tool.replayed",
     "question.asked",
 ];
 

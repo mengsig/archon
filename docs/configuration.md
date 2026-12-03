@@ -607,9 +607,10 @@ initiative_contract_bytes = 2048 # 1..=16384
   (`hang_minutes`, above) stops a stage only when no agent of its tree, its
   lead or any agent it delegated to at any depth, has shown progress for
   that long. Progress is any Aether event archond's fleet stream hears of
-  those agents: an agent created, a turn completed, a usage update (model
-  output), a question, a task or an agent changing state; delivered mail
-  does not count. A tool call still open counts as progress up to its own limit
+  those agents that reflects work, such as a turn, a tool call or result,
+  model output, or a child's task changing state. Lease renewals and delivered
+  mail do not count. Archon checks for fresh progress before cancellation.
+  A tool call still open counts as progress up to its own limit
   (`hung_tool_minutes`, `hung_check_minutes` for a known long check), and a
   tree waiting on the operator (a gate or question) or held by Aether (an
   approval, a quota, an inspection) is never stopped. The stage watchdog

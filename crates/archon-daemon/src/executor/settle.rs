@@ -1083,7 +1083,7 @@ async fn respawn(
     // Not the model's failure, and it marks the agent as one a wake may take.
     failed.infrastructure_failure |= kind == RetryKind::Timeout;
     // A stage deadline an older archond set is gone: its wake goes on, unlimited.
-    let obsolete = kind == RetryKind::Timeout && marks.before_the_hang_guard;
+    let obsolete = kind == RetryKind::Timeout && marks.obsolete_timeout;
     let (retry, wake) = slot_retry(ctx, &failed, &slot, (kind, obsolete), planner, error).await?;
     let limit = kind.limit(ctx);
     // A timed-out agent goes on only woken: a fresh one could not finish either.
@@ -1147,9 +1147,8 @@ async fn respawn(
 struct DeadlineMarks {
     /// It ran a deadline wake this archond granted: what ends it is final.
     last_run: bool,
-    /// An archond before the hang guard reserved it: its stage deadline,
-    /// and a wrap-up wake that older one granted, no longer exist.
-    before_the_hang_guard: bool,
+    /// An old stage deadline or an Aether park lapsed.
+    obsolete_timeout: bool,
 }
 
 fn deadline_marks(
@@ -1162,17 +1161,16 @@ fn deadline_marks(
         Err(ArchonError::NotFound(_)) => return Ok(DeadlineMarks::default()),
         Err(error) => return Err(error),
     };
+    let obsolete_timeout = stored.item_deadline.is_none_or(|item| {
+        !stored.hang_guarded && stored.request.deadline.is_some_and(|at| at < item)
+    });
     let marks = DeadlineMarks {
-        last_run: stored.deadline_wake && stored.hang_guarded,
-        before_the_hang_guard: !stored.hang_guarded,
+        last_run: stored.deadline_wake && stored.hang_guarded && !obsolete_timeout,
+        obsolete_timeout,
     };
     assert!(
-        !stored.deadline_wake || stored.request.deadline.is_some(),
-        "a deadline wake runs to a deadline"
-    );
-    assert!(
-        !marks.last_run || !marks.before_the_hang_guard,
-        "an older archond's wrap-up wake is not final"
+        !marks.last_run || stored.request.deadline.is_some(),
+        "a final wrap-up runs to a deadline"
     );
     Ok(marks)
 }
@@ -1315,7 +1313,7 @@ fn guarded_timeouts(
     for stage in timed_out {
         assert_eq!(stage.state, StageState::TimedOut, "only timeouts count");
         guarded += match spawn::load_spawn(store, &stage.id) {
-            Ok(stored) => usize::from(stored.hang_guarded),
+            Ok(stored) => usize::from(stored.hang_guarded && stored.item_deadline.is_some()),
             Err(ArchonError::NotFound(_)) => 1,
             Err(error) => return Err(error),
         };
@@ -1376,7 +1374,7 @@ async fn replace(
     let mut retry = retry;
     // A deadline wake goes on in the stopped agent, on the model it runs: nothing
     // is chosen here, and issuing it waits for a catalog that lists that model.
-    let mut store = if retry.extension.is_some() || retry.premature {
+    let mut store = if retry.timeout || retry.premature {
         assert!(
             retry.wake.is_some(),
             "only a wake is extended or resumed warm"

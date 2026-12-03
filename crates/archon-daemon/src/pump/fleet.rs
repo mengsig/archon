@@ -46,10 +46,10 @@ pub(super) async fn handle(ctx: &DaemonContext, event: &AetherEvent) -> Result<(
     let Some(agent) = &event.agent else {
         return Ok(());
     };
-    // Mail arriving proves nothing about a turn stuck before it reads it.
-    if !matches!(event.kind, EventKind::InboxDelivered { .. }) {
+    let kind = event.kind.label();
+    if kind != "inbox.delivered" && super::FLEET_EVENT_TYPES.contains(&kind) {
         ctx.activity
-            .saw_event(agent, event.kind.label(), archon_core::now());
+            .saw_event(agent, kind, event.at.min(archon_core::now()));
     }
     match &event.kind {
         EventKind::InboxDelivered { seq, message, .. } => {

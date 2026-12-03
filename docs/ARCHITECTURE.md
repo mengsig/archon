@@ -1656,9 +1656,11 @@ in a new worktree off the base branch (§13).
   live agent beneath it) has shown progress for `limits.hang_minutes`
   (default 30; 0 turns it off). Progress is any event archond's `fleet`
   stream (§4.6) hears of those agents, delivered mail aside: an agent
-  created, a turn completed, a usage update (model output), a question, a
-  task or an agent changing state, and Aether's own newest event of the
-  tree. A tool call still open, read from Aether
+  created, a turn started or completed, a usage update (model output), a
+  question, a task or an agent changing state, or a tool call or result.
+  Lease renewals do not count. Archon rechecks the tree and its latest
+  progress before recording a stall and cancelling the lead.
+  A tool call still open, read from Aether
   for each agent of the tree, is progress up to its own
   limit (`hung_tool_minutes`, or `hung_check_minutes` for a known long
   check), and a tree with an operator gate or question open, or that Aether
@@ -1676,14 +1678,15 @@ in a new worktree off the base branch (§13).
   the tree for the window and no other call of it is open within its
   limit (Aether's `last_event_at` is not asked: lease renewals advance it).
   Hung again, the stage stops with the guard's reason above. Only an item's `deadline` stops a stage on
-  time. A stage deadline an archond before the guard stored is never
-  enforced: the sweep lifts it, in Aether and in store, to the item's
-  deadline, or with none to the park's seven-day horizon; a park with no
-  item deadline is lifted again a day before it would lapse.
+  time. The sweep migrates legacy stage deadlines to the item's deadline, or
+  without one to a seven-day Aether park. A lead stopped by an obsolete
+  deadline wakes in place on its existing model and effort. Archon renews
+  the park on resume and again when it has at most a day left, and stores
+  the resulting deadline for future sweeps.
 - **Stage watchdog.** Each sweep checks every `running` stage's agent tree.
   A tree is stalled when Aether holds one of its agents `running`, none of
-  its engines is alive, and no Aether event of the tree (archond's stream or
-  Aether's `last_event_at`) came for `limits.stall_minutes` (default 20). An
+  its engines is alive, and the fleet stream heard no progress from the
+  tree for `limits.stall_minutes` (default 20). An
   Aether that does not report `engine_alive` cannot tell a turn in flight
   from a dead one, so its trees are judged by silence alone, for
   `limits.stall_fallback_minutes` (default 45). A tree is never stalled

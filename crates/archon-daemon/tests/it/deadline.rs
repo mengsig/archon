@@ -248,7 +248,7 @@ async fn a_deadline_wake_through_a_catalog_outage_wakes_once_the_catalog_answers
 
 /// The first stage's agent, running and steered alone onto `model`; its plan
 /// keeps `common::MODEL`.
-async fn steered_alone(h: &Harness, model: &str) -> StageRun {
+pub(crate) async fn steered_alone(h: &Harness, model: &str) -> StageRun {
     use archon_core::model::Effort;
     h.enqueue("runs beside its plan's model").await;
     h.dispatch().await;

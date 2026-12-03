@@ -120,6 +120,14 @@
 
 ### Fixed
 
+- Stage hang and stall detection uses fleet progress, including descendants'
+  tool events, and checks again before cancelling a stalled lead. Aether
+  lease renewals no longer reset the idle timer. Zero stall minutes disables
+  the watchdog independently of the hang guard.
+- Legacy stage deadlines migrate in place. A lead woken past an obsolete
+  timeout keeps its model and effort, and resuming without an item deadline
+  renews and records the seven-day park. Deadline reserve calculations handle
+  large minute windows without overflowing.
 - A stage result that says `"unfinished": true` never passes a gate or ships.
   Before, a whole ship record that said it was unfinished still shipped, and an
   unfinished reviewer pass still counted toward a majority. Such a result now

@@ -68,7 +68,8 @@ pub fn bounded(at: Timestamp, item: Option<Timestamp>) -> Timestamp {
 /// and hand-off: the larger of a fifth and ten minutes, never over half of it.
 pub fn reserve_minutes(minutes: u32) -> u32 {
     assert!(minutes >= 1, "a window has at least a minute");
-    let share = (minutes * RESERVE_PERCENT).div_ceil(100);
+    let share = (u64::from(minutes) * u64::from(RESERVE_PERCENT)).div_ceil(100);
+    let share = u32::try_from(share).expect("the percentage is at most 100");
     let reserve = share.max(MIN_RESERVE_MINUTES).min(minutes.div_ceil(2));
     assert!(
         reserve >= 1 && reserve <= minutes,
@@ -115,5 +116,13 @@ mod tests {
         assert_eq!(reserve_minutes(30), 10);
         assert_eq!(reserve_minutes(15), 8);
         assert_eq!(reserve_minutes(1), 1);
+        assert_eq!(reserve_minutes(u32::MAX), 858_993_459);
+        assert_eq!(reserve_minutes(u32::MAX - 1), 858_993_459);
+    }
+
+    #[test]
+    #[should_panic(expected = "a window has at least a minute")]
+    fn a_zero_length_window_has_no_valid_reserve() {
+        reserve_minutes(0);
     }
 }

@@ -219,6 +219,23 @@ impl RecordedIds {
         )
     }
 
+    /// The IDs a lead holds before its first report: those an earlier attempt `handed_on`.
+    fn before_a_report(
+        handed_on: Vec<Finding>,
+        created: BTreeMap<String, usize>,
+        issued_before_probes: bool,
+    ) -> Self {
+        Self {
+            blocking: blocking_ids(&handed_on),
+            probes: probes_of(&handed_on),
+            handed_on: handed_on.into_iter().map(|f| f.id).collect(),
+            reported: Vec::new(),
+            fails: Vec::new(),
+            created,
+            issued_before_probes,
+        }
+    }
+
     /// The IDs Archon gives `reports` and the `prior` findings they follow;
     /// before the first report, those an earlier attempt handed on.
     pub fn in_tally(
@@ -244,15 +261,11 @@ impl RecordedIds {
                 "prior findings are kept with a first report"
             );
             let handed_on = prior_findings(store, stage)?;
-            return Ok(Self {
-                blocking: blocking_ids(&handed_on),
-                probes: probes_of(&handed_on),
-                handed_on: handed_on.into_iter().map(|f| f.id).collect(),
-                reported: Vec::new(),
-                fails: Vec::new(),
+            return Ok(Self::before_a_report(
+                handed_on,
                 created,
                 issued_before_probes,
-            });
+            ));
         }
         let rounds = Rounds::new(stage, reports, prior.to_vec(), 1);
         let reported: Vec<(String, Vec<String>)> = rounds
@@ -799,27 +812,29 @@ mod tests {
         assert!(handed.rounds_before("agt_first").precede("abcdef1"));
     }
 
-    /// The finding kept for an ID is worded as its latest blocking listing, never one that
-    /// would drop its probe: saved and restored, a resumed lead reads what a live one does.
-    #[test]
-    fn a_recorded_finding_keeps_its_latest_blocker_wording_and_probe() {
-        use archon_core::model::Effort;
-        use archon_core::run::StageState;
-        use serde_json::json;
+    fn probe(observed: &str) -> Value {
+        serde_json::json!({"command": "make probe", "expected": "0", "observed": observed})
+    }
 
-        let probe = |observed: &str| json!({"command": "make probe", "expected": "0", "observed": observed});
-        let report = |agent: &str, head: &str, findings: Value| Report {
+    fn failed_read(agent: &str, head: &str, findings: Value) -> Report {
+        Report {
             agent: agent.to_owned(),
             model: "a/review".to_owned(),
             pass: Some(false),
             head: Some(head.repeat(40)),
             base: None,
             finding_count: findings.as_array().map(Vec::len),
-            findings: ReviewFinding::listed(&json!({ "findings": findings })).expect("a list"),
+            findings: ReviewFinding::listed(&serde_json::json!({ "findings": findings }))
+                .expect("a list"),
             resolved_findings: Vec::new(),
             seen: None,
-        };
-        let (first, second) = (probe("1"), probe("2"));
+        }
+    }
+
+    /// Two blockers found, then one re-probed and one made advisory, then both listed bare.
+    fn three_reads_of_two_blockers(first: &Value, second: &Value) -> [Report; 3] {
+        use serde_json::json;
+
         let found = json!([
             {"title": "racy", "blocking": true, "citation": "c", "probe": first},
             {"title": "slow", "blocking": true, "citation": "c"}
@@ -832,28 +847,41 @@ mod tests {
             {"title": "racy yet", "id": "agt_a:1", "blocking": true, "citation": "c"},
             {"title": "slow yet", "id": "agt_a:2", "blocking": true, "citation": "c"}
         ]);
-        let reports = [
-            report("agt_a", "1", found),
-            report("agt_b", "2", reprobed),
-            report("agt_c", "3", bare),
-        ];
+        [
+            failed_read("agt_a", "1", found),
+            failed_read("agt_b", "2", reprobed),
+            failed_read("agt_c", "3", bare),
+        ]
+    }
+
+    /// The probes and the wording of both findings a settled attempt saves after `reports`,
+    /// as the next attempt restores them.
+    fn handed_on(reports: &[Report]) -> (BTreeMap<String, Value>, String, String) {
+        use archon_core::model::Effort;
+        use archon_core::run::StageState;
+
         let stage =
             crate::executor::failure_class::tests::stage(StageState::Running, Effort::Medium);
-        // The findings a settled attempt saves, as the next attempt restores them.
-        let handed_on = |reports: &[Report]| {
-            let rounds = Rounds::new(&stage, reports, Vec::new(), 1);
-            let saved = serde_json::to_value(&rounds).expect("the rounds serialize");
-            let restored: BTreeMap<String, Finding> =
-                serde_json::from_value(saved["findings"].clone()).expect("the findings restore");
-            let live = probes_of(rounds.findings.values());
-            assert_eq!(
-                probes_of(restored.values()),
-                live,
-                "one probe, live and resumed"
-            );
-            let worded = |id: &str| restored[id].description.clone();
-            (live, worded("agt_a:1"), worded("agt_a:2"))
-        };
+        let rounds = Rounds::new(&stage, reports, Vec::new(), 1);
+        let saved = serde_json::to_value(&rounds).expect("the rounds serialize");
+        let restored: BTreeMap<String, Finding> =
+            serde_json::from_value(saved["findings"].clone()).expect("the findings restore");
+        let live = probes_of(rounds.findings.values());
+        assert_eq!(
+            probes_of(restored.values()),
+            live,
+            "one probe, live and resumed"
+        );
+        let worded = |id: &str| restored[id].description.clone();
+        (live, worded("agt_a:1"), worded("agt_a:2"))
+    }
+
+    /// The finding kept for an ID is worded as its latest blocking listing, never one that
+    /// would drop its probe: saved and restored, a resumed lead reads what a live one does.
+    #[test]
+    fn a_recorded_finding_keeps_its_latest_blocker_wording_and_probe() {
+        let (first, second) = (probe("1"), probe("2"));
+        let reports = three_reads_of_two_blockers(&first, &second);
         let racy = "agt_a:1".to_owned();
         let (probes, racy_as, slow_as) = handed_on(&reports[..1]);
         assert_eq!(probes, BTreeMap::from([(racy.clone(), first.clone())]));

@@ -92,13 +92,14 @@ mod tests {
     /// names what the rubric does, and every other piece of guidance stays.
     #[test]
     fn the_served_nudges_agree_with_the_rubric() {
-        assert!(
-            EFFORT_RUBRIC.contains("`low` for lookups, listing, formatting and mechanical edits")
-        );
-        assert!(
-            EFFORT_RUBRIC
-                .contains("`x_high` for hard reasoning, such as root-causing a regression")
-        );
+        for granted in [
+            "`low` for lookups, listing, formatting and mechanical edits",
+            "`medium` for routine changes",
+            "`high` for non-trivial design, risky diffs",
+            "`x_high` for hard reasoning, such as root-causing a regression",
+        ] {
+            assert!(EFFORT_RUBRIC.contains(granted), "{granted}");
+        }
         let mut sized = crate::Catalog::builtin().listing();
         sized_nudges(&mut sized);
         for pipeline in &sized.pipelines {
@@ -122,10 +123,6 @@ mod tests {
             }
         }
         let implement = nudge(&sized, "direct", "implement");
-        assert!(
-            EFFORT_RUBRIC.contains("`medium` for routine changes")
-                && EFFORT_RUBRIC.contains("`high` for non-trivial design, risky diffs")
-        );
         assert!(
             implement.contains("medium effort for a routine change; high for non-trivial design"),
             "high by reasoning and risk, as the rubric: {implement}"

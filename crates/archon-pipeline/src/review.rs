@@ -1772,7 +1772,18 @@ mod tests {
             assert_eq!(as_read, !proven, "{blocker}");
             assert!(!settles_as_read(&pass(blocker.clone()), &legacy));
         }
-        // After a fail, the precheck reads a new test gap as the gate does: a follow-up.
+        let advisory_fail = json!({"verdict": "fail", "head": HEAD,
+            "findings": [{"description": "rename x", "severity": "minor"}]});
+        assert!(!could_settle(&advisory_fail), "a fail settles nothing");
+        let read = Verdict::read_result("", Some(&advisory_fail), &BTreeSet::new()).unwrap();
+        assert!(!read.pass, "a fail always fails, even with only follow-ups");
+    }
+
+    /// After a fail, the precheck reads a new test gap as the gate does: a follow-up, yet
+    /// a blocker on a first read or beside a fail of the same head.
+    #[test]
+    fn the_precheck_reads_a_new_test_gap_after_a_fail_as_the_gate_does() {
+        let probe = json!({"command": "cargo test", "expected": "ok", "observed": "FAILED"});
         let gap = json!({"title": "coverage", "category": "test-gap", "blocking": true,
             "citation": "the request", "probe": probe});
         let mixed = json!({"verdict": "pass", "head": HEAD,
@@ -1802,11 +1813,6 @@ mod tests {
             "findings": mixed["findings"].clone()});
         assert!(open_in_pass(&upper, &parallel), "one head in any case");
         assert!(!settles_as_read(&upper, &parallel));
-        let advisory_fail = json!({"verdict": "fail", "head": HEAD,
-            "findings": [{"description": "rename x", "severity": "minor"}]});
-        assert!(!could_settle(&advisory_fail), "a fail settles nothing");
-        let read = Verdict::read_result("", Some(&advisory_fail), &BTreeSet::new()).unwrap();
-        assert!(!read.pass, "a fail always fails, even with only follow-ups");
     }
 
     /// The live precheck classifies a result as the gate does: one head however it is

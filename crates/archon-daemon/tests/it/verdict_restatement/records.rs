@@ -158,6 +158,14 @@ async fn a_verdict_with_no_review_runs_the_missing_step_in_the_repair_turn() {
     ));
 }
 
+/// `verdict` with `field` taken from its first finding.
+fn without(mut verdict: Value, field: &str) -> Value {
+    let finding = verdict["findings"][0].as_object_mut();
+    let removed = finding.expect("a first finding").remove(field);
+    assert!(removed.is_some(), "the finding had `{field}`");
+    verdict
+}
+
 #[tokio::test]
 async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let h = Harness::new().await;
@@ -189,19 +197,10 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         "{why}"
     );
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
-    verdict["findings"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("blocking");
-    let unclassified = refusal(submit(verdict.clone()).await.unwrap());
-    assert_eq!(unclassified, why);
+    let unclassified = without(verdict.clone(), "blocking");
+    assert_eq!(refusal(submit(unclassified).await.unwrap()), why);
     // Without its probe the blocker is a follow-up, so the live check accepts the pass.
-    let mut unproven = verdict.clone();
-    unproven["findings"][0]["blocking"] = json!(true);
-    unproven["findings"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("probe");
+    let unproven = without(verdict.clone(), "probe");
     assert!(matches!(submit(unproven).await.unwrap(), Ok(Reply::Ok)));
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(

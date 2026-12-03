@@ -144,15 +144,13 @@ pub(crate) fn unproven_stack(item: &QueueItemId, branch: &str) -> ArchonError {
     ))
 }
 
-/// Why nothing is started on `item`'s `branch` once it works on `now`, the
-/// branch its next start takes or the one it forked last: a fresh retry left
-/// `branch`, and what Archon records of the item's stack goes with `now`.
+/// Refuse work targeting a different branch from the owner's.
 pub(crate) fn left_branch(item: &QueueItemId, branch: &str, now: &str) -> ArchonError {
     assert!(!branch.is_empty() && !now.is_empty(), "branches have names");
     assert_ne!(branch, now, "only a branch the item left");
     ArchonError::Invalid(format!(
-        "{item} works on `{now}` now: nothing is started, restacked or refreshed on `{branch}`, \
-         which it left when it was retried fresh. Retry {item} (`archon queue retry {item}`, \
+        "{item} works on `{now}` now. Cannot start, restack or refresh `{branch}`. \
+         Retry {item} (`archon queue retry {item}`, \
          or with `--fresh` for a new branch) to go on from `{now}`, and refresh it (`archon \
          queue refresh {item}`) once it has delivered"
     ))

@@ -241,7 +241,7 @@ async fn a_base_that_cannot_be_fetched_forks_from_the_local_one_with_a_warning()
     assert_eq!(said.iter().filter(warned).count(), 1, "{said:?}");
 }
 
-fn retry(item: &QueueItem, fresh: bool) -> Request {
+pub(crate) fn retry(item: &QueueItem, fresh: bool) -> Request {
     Request::RetryItem {
         item: item.id.clone(),
         model_plan: None,
@@ -342,6 +342,59 @@ async fn a_refresh_retried_after_a_fresh_retry_that_never_started_is_refused() {
     assert_eq!(git(&h.repo, &["rev-parse", &run.branch]), left);
 }
 
+async fn finish_branchless_retry(h: &Harness, owner: &QueueItem) {
+    use archon_core::run::RunState;
+
+    h.cli(retry(owner, false)).await.expect("owner requeued");
+    let mut store = h.ctx.store.lock().await;
+    let now = archon_core::now();
+    store
+        .transition_item(&owner.id, QueueState::Dispatching, now)
+        .unwrap();
+    let mut run = PipelineRun {
+        id: archon_core::id::PipelineRunId::new(),
+        item: owner.id.clone(),
+        pipeline: owner.pipeline.clone(),
+        state: RunState::Running {
+            stage_id: "implement".into(),
+            attempt: 1,
+        },
+        started_at: now,
+        finished_at: None,
+        branch: String::new(),
+        workspace: h.ctx.paths.scratch.join(owner.id.as_str()),
+        shipped: false,
+        team_root: None,
+        aether_run: None,
+        cost_usd: 0.0,
+    };
+    store.insert_run(&run).unwrap();
+    let running = QueueState::Running {
+        run: run.id.clone(),
+    };
+    store.transition_item(&owner.id, running, now).unwrap();
+    let summary = "scratch work complete".to_owned();
+    run.finish(
+        RunState::Succeeded {
+            summary: summary.clone(),
+        },
+        now,
+    )
+    .unwrap();
+    let done = QueueState::Succeeded {
+        run: run.id.clone(),
+        summary,
+    };
+    store.finish_run(&run, done.clone(), now).unwrap();
+    assert_eq!(store.item(&owner.id).unwrap().state, done);
+    let runs = store.runs_for_item(&owner.id).unwrap();
+    assert_eq!(
+        runs.last(),
+        Some(&run),
+        "the newest owner run is branchless"
+    );
+}
+
 /// An owner whose newest run had no branch, as one of a scratch pipeline has
 /// none, left no branch: the refresh of its worktree branch starts as before.
 #[tokio::test]
@@ -352,17 +405,7 @@ async fn a_refresh_starts_though_its_owner_s_newest_run_had_no_branch() {
     let fix = refresh(&h, &owner).await.expect("queued");
     h.dispatch().await;
     give_up(&h).await;
-    let delivered = h.run(&owner.id).await;
-    assert_eq!(delivered.branch, run.branch, "the owner's worktree run");
-    let branchless = PipelineRun {
-        id: archon_core::id::PipelineRunId::new(),
-        shipped: false,
-        workspace: h.dir.path().join("scratch"),
-        team_root: None,
-        branch: String::new(),
-        ..delivered
-    };
-    h.ctx.store.lock().await.insert_run(&branchless).unwrap();
+    finish_branchless_retry(&h, &owner).await;
     let spawned = h.backend.requests().len();
 
     h.cli(retry(&fix, false)).await.expect("a finished fix");

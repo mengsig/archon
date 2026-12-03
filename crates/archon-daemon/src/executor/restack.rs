@@ -1071,11 +1071,8 @@ async fn retarget(
         .map(drop)
 }
 
-/// The base `run`'s open pull request `pr` is to be moved to, with its item
-/// held against a new start. `pr` was read with no lock held, so the base is
-/// read here, under the locks, with the proof that the rows naming it are
-/// `run`'s branch's: `run` is still the item's last, on the branch it forked
-/// last. `None` when that is so no more, the base is right, or another holds the item.
+/// Reserve the item for a base edit only while the PR still belongs to its latest fork
+/// and no start has been admitted since the PR lookup.
 async fn held_base(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -1083,7 +1080,9 @@ async fn held_base(
 ) -> Result<Option<(crate::gc::Mark, String)>, ArchonError> {
     let _table = ctx.runs.lock().await;
     let store = ctx.store.lock().await;
-    if store.runs_for_item(&run.item)?.last().map(|r| &r.id) != Some(&run.id) {
+    if store.item(&run.item)?.state.is_active()
+        || store.runs_for_item(&run.item)?.last().map(|r| &r.id) != Some(&run.id)
+    {
         return Ok(None);
     }
     let forked = store.stack_fork(&run.item)?;

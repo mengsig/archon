@@ -3819,8 +3819,9 @@ way, so a fix of a branch made under the old prefix is refused too.
 Reconciliation reads a pull request from GitHub with no lock held, and a
 fresh start may fork the item anew meanwhile. So the base a pull request is
 moved to is read with the rows that name it under the run-table and store
-locks, and only while the run whose pull request was read is still the
-item's last; the item is then held against a new start (`gc::Collecting`)
+locks. An edit requires that the run whose pull request was read is still
+the item's last and that dispatch has not admitted a start. The item is
+then held against a new start (`gc::Collecting`)
 until `gh pr edit --base` returns (`restack::held_base`).
 
 Recorded or refused (`executor/provenance.rs`): a branch a run started on

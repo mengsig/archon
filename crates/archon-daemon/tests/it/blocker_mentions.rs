@@ -13,7 +13,9 @@ use crate::common::delivery::{change, record};
 use crate::common::{Harness, REVIEW_MODEL};
 use crate::executor::adaptive_item;
 use crate::review_convergence::assert_ends_after_the_bound;
-use crate::review_rounds::{fail, finish, handle, read_tally, reporter, retry_on_branch_of};
+use crate::review_rounds::{
+    fail, finish, handle, read_tally, reporter, retry_on_branch_of, use_issued_probe_rules,
+};
 
 const FIXED: &str = "Verdict: PASS. The blocker was fixed.";
 
@@ -57,6 +59,7 @@ async fn led() -> (Harness, archon_core::queue::QueueItem, StageRun, PathBuf) {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
+    use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     (h, item, lead, workspace)
 }
@@ -97,6 +100,7 @@ async fn carried_into_a_retry(resolved: usize) -> (Option<String>, [String; 2]) 
     .await;
     retry_on_branch_of(&h, &item).await;
     let retried = h.running().await.remove(0);
+    use_issued_probe_rules(&h, &retried).await;
     assert_ne!(lead.run, retried.run, "a retry is a new run");
     assert_ne!(lead.aether_agent, retried.aether_agent);
     let third = change(&workspace);

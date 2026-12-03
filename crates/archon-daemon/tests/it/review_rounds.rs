@@ -11,7 +11,7 @@ use archon_daemon::pump;
 use serde_json::{Value, json};
 
 use crate::common::delivery::{change, pass_by, record};
-use crate::common::{Harness, REVIEW_MODEL, git};
+use crate::common::{Harness, REVIEW_MODEL, git, reviewer_summary};
 use crate::executor::adaptive_item;
 
 pub(crate) struct Loop {
@@ -239,7 +239,7 @@ fn report_event(
         run: None,
         kind: EventKind::TaskCompleted {
             result: TaskResult {
-                summary: "Reviewed".into(),
+                summary: reviewer_summary(&verdict).into(),
                 structured: Some(verdict),
                 artifacts: Vec::new(),
             },
@@ -318,13 +318,7 @@ async fn committed_fixes_get_one_confirmation_and_ship_in_the_same_run() {
         "{note}"
     );
     assert!(
-        note.contains(
-            "fails only on a defect in the commits it reads, or an open finding left unfixed"
-        ),
-        "{note}"
-    );
-    assert!(
-        note.contains("a new finding in code a pass already read is `\"blocking\": false`"),
+        note.contains("scope line and paired-head evidence"),
         "{note}"
     );
     let resolved = json!([review.first_id, review.new_id]);
@@ -655,7 +649,7 @@ pub(crate) fn findings_notes(h: &Harness) -> Vec<String> {
     notes.into_iter().filter(findings).collect()
 }
 
-async fn use_issued_probe_rules(h: &Harness, lead: &StageRun) {
+pub(crate) async fn use_issued_probe_rules(h: &Harness, lead: &StageRun) {
     let spawn = h.kv(&format!("spawn_request:{}", lead.id)).await.unwrap();
     let spawn: Value = serde_json::from_str(&spawn).unwrap();
     let issued = spawn["request"]["instructions"].as_str().unwrap();
@@ -1221,7 +1215,7 @@ async fn review_settling_live(h: &Harness, lead: &StageRun, verdict: Value) -> A
     let mut event = child_event(lead, &reviewer);
     event.kind = EventKind::TaskCompleted {
         result: TaskResult {
-            summary: "Reviewed".into(),
+            summary: reviewer_summary(&verdict).into(),
             structured: Some(verdict),
             artifacts: Vec::new(),
         },
@@ -1344,9 +1338,11 @@ async fn a_fresh_lead_on_the_same_branch_gets_the_complete_oversized_findings() 
     let objective = request.objective.split_whitespace().collect::<Vec<_>>();
     let objective = objective.join(" ");
     assert!(
-        objective.contains(
-            "fails only on a defect in the commits it reads, or an open finding left unfixed",
-        ) && objective.contains("a pass already read is `\"blocking\": false`"),
+        objective.contains("Use your contract's fix review order for this delta."),
+        "{objective}"
+    );
+    assert!(
+        objective.contains("as the first head for paired evidence."),
         "{objective}"
     );
     let handed = full_handoff(&workspace, &request.objective);

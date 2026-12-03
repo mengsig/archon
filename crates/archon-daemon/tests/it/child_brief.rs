@@ -504,36 +504,32 @@ async fn the_child_receives_only_the_order_for_its_review_scope() {
         let lead = h.running().await.remove(0).aether_agent.expect("a lead");
         let policy = h.backend.requests()[0].delegation_policy.clone().unwrap();
         let model = policy.exempt_models.first().unwrap().to_string();
-        let first = h.backend.delegate_as(&lead, &model, "reviewer");
-        let fix = h.backend.delegate_as(&lead, &model, "reviewer");
-        hold_children(
-            &aether,
-            Held::from([
-                (
-                    first.to_string(),
-                    ("reviewer", "Read the whole change".to_owned()),
-                ),
-                (
-                    fix.to_string(),
-                    (
-                        "reviewer",
-                        format!("{FIX_REVIEW_SCOPE}\nVerify agt_first:1"),
-                    ),
-                ),
-            ]),
-        );
-        for (child, expected, other) in [
-            (&first, INITIAL_REVIEW_ORDER, FIX_REVIEW_ORDER),
-            (&fix, FIX_REVIEW_ORDER, INITIAL_REVIEW_ORDER),
+        for (instructions, expected, other) in [
+            (
+                "Read the whole change".to_owned(),
+                INITIAL_REVIEW_ORDER,
+                FIX_REVIEW_ORDER,
+            ),
+            (
+                format!("{FIX_REVIEW_SCOPE}\nVerify agt_first:1"),
+                FIX_REVIEW_ORDER,
+                INITIAL_REVIEW_ORDER,
+            ),
         ] {
-            handle(&h, &created_on(&model, &lead, child, 71)).await;
-            let [note] = notes_to(&h, child).try_into().expect("one note");
+            let child = h.backend.delegate_as(&lead, &model, "reviewer");
+            hold_children(
+                &aether,
+                Held::from([(child.to_string(), ("reviewer", instructions))]),
+            );
+            handle(&h, &created_on(&model, &lead, &child, 71)).await;
+            let [note] = notes_to(&h, &child).try_into().expect("one note");
             assert!(note.contains(expected), "{note}");
             assert!(!note.contains(other), "{note}");
             assert_eq!(
                 note.contains(&format!("{BRIEF_BEGIN}\n")),
                 features.is_empty()
             );
+            h.backend.kill(&child);
         }
     }
 }
@@ -714,28 +710,32 @@ async fn with_child_preamble_a_child_after_an_amendment_gets_the_current_request
 async fn a_replayed_delivery_keeps_its_scope_after_another_steer_and_restart() {
     let mut h = Harness::new().await;
     let aether = common::connect_aether_for_delegations(&h).await;
-    let item = item_in(&h, common::PIPELINE, "Fix the parser.").await;
+    let item = crate::executor::adaptive_item(&h).await;
     let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    let policy = h.backend.requests()[0].delegation_policy.clone().unwrap();
+    let model = policy.exempt_models.first().unwrap().to_string();
     let first = "  Keep the old flag.  \n";
     steer_scope(&h, &item, first, 2).await;
     assert!(h.backend.relayed().iter().any(|(to, note)| {
         to == &lead && note.contains("scope version 2") && note.ends_with(first)
     }));
 
-    let child = h
-        .backend
-        .delegate_as(&lead, common::REVIEW_MODEL, "reviewer");
+    let child = h.backend.delegate_as(&lead, &model, "reviewer");
     hold_children(
         &aether,
-        Held::from([(child.to_string(), ("reviewer", String::new()))]),
+        Held::from([(child.to_string(), ("reviewer", FIX_REVIEW_SCOPE.into()))]),
     );
-    let event = created(&lead, &child, 91);
+    let event = created_on(&model, &lead, &child, 91);
     h.backend
         .fail_next_message(ArchonError::Unavailable("lost reply".into()));
     assert!(pump::handle_fleet_event(&h.ctx, &event).await.is_err());
 
     let second = "Keep help text unchanged.";
     steer_scope(&h, &item, second, 3).await;
+    hold_children(
+        &aether,
+        Held::from([(child.to_string(), ("reviewer", String::new()))]),
+    );
     h.restart();
     handle(&h, &event).await;
     handle(&h, &event).await;
@@ -747,6 +747,8 @@ async fn a_replayed_delivery_keeps_its_scope_after_another_steer_and_restart() {
     assert!(note.contains("version 2"));
     assert!(note.contains(first));
     assert!(!note.contains(second));
+    assert!(note.contains(FIX_REVIEW_ORDER), "{note}");
+    assert!(!note.contains(INITIAL_REVIEW_ORDER), "{note}");
     assert_eq!(
         h.item(&item.id)
             .await

@@ -976,7 +976,7 @@ fn task_completed(lead: &StageRun, reviewer: &AetherAgentId, verdict: &Value) ->
         run: None,
         kind: EventKind::TaskCompleted {
             result: TaskResult {
-                summary: "Reviewed".into(),
+                summary: crate::common::reviewer_summary(&verdict).into(),
                 structured: Some(verdict.clone()),
                 artifacts: Vec::new(),
             },

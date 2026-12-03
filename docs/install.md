@@ -188,6 +188,50 @@ is stopped, `archon update --yes --version <release>` replaces the pending
 update with another release. The updater's own output is appended to
 `update.log` in the data directory.
 
+An archond that accepts the connection but does not finish its handshake
+is up, so the update stops at that step rather than taking it for stopped.
+Before each step after the release is installed, the updater checks that
+the installed `archon` is still that release, and before a step stops or
+starts a daemon, that the installed `aether` serves it, even when its
+version did not change. If another install replaced `archon` meanwhile, the
+step stops and starts nothing and the update is not recorded as done;
+reinstall the release with `archon update --no-restart --version
+<release>`, then resume. A failed `aether update` stops nothing while the
+installed Aether serves the release's protocols and minimum version.
+
+A second `archon update --yes` follows an update that is already running
+when it is for the same installation and, with `--version`, installs that
+release, and exits 0 only if that update ends on the release it asked
+for. One for another release stops and names the running one. An unpinned
+update whose latest release is older than the installed one keeps the
+installed release, so `--version` of that latest release does not resume
+it. It follows only the job the running updater has published, and says it
+is waiting until then; an updater of an older release publishes none, so
+after 30 seconds the command says to follow it with `archon status`. A
+`--version` command waits for an unpinned update to choose its release. A
+command always reports the job its own updater ran, or the one it followed,
+even when another update has replaced the record since.
+
+An older release may not read the record its newer updater wrote. Before a
+pinned downgrade installs it, the updater keeps a copy of itself under
+`update-worker/<version>/` in the data directory. If the update then
+stops, its message and `archon status` say to resume with that copy:
+`<data>/update-worker/<version>/archon update --yes`. The copy finishes only
+that update and is removed once it is done. Run it with the update's
+`ARCHON_DATA_DIR`, `ARCHON_CONFIG_DIR` and `ARCHON_SOCKET`, if you set them:
+for any other data directory it refuses. The `kept-for` file beside it names
+the data directory the copy was kept for; only copies marked for this one are
+ever removed, and a linked `update-worker` is never followed. A downgrade
+keeps its copy only in a directory it made or marked itself, and stops
+before it installs when `update-worker/<version>/` holds anything else. It
+prepares that directory, marker included, as `update-worker/claim` and then
+gives it its name, so a downgrade interrupted at any point can simply be run
+again. A command following a downgrade whose updater was killed names the
+copy to resume with as well. The
+older release's own `archon status` may suggest a plain `archon update --yes`; the copy's `status`
+(`<data>/update-worker/<version>/archon status`) names the copy. List
+`<data>/update-worker/` to find it.
+
 Off a terminal, use `--yes` or set `[update] auto_update = true` to update
 Aether and hand over the daemons. Without either, `archon update` installs
 the Archon binary and reports the running versions. For the first upgrade
@@ -227,8 +271,9 @@ archon daemon restart --cancel
 archon daemon restart --now
 ```
 
-Installation keeps dispatch open. Archond runs `<program> update` for an
-installer's binary or `cargo install --locked --git` for one in cargo's bin
+Installation keeps dispatch open. Archond runs `archon update --no-restart`
+or `aether update` for an installer's binary, since archond restarts the
+daemons itself, or `cargo install --locked --git` for one in cargo's bin
 directory. It then holds dispatch while its own spawns, merges and deliveries
 finish, for 30 seconds by default and at most 15 minutes with `--wait`.
 A detached helper restarts archond and Archon's own aetherd. Use

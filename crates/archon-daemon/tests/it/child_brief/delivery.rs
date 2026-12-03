@@ -250,11 +250,11 @@ async fn a_warning_the_lead_never_answers_is_still_shown_by_get_stage() {
     );
     let [shown] = stage_warnings(&h, &item).await.try_into().expect("shown");
     assert!(shown.contains("payload refused"), "{shown}");
-    // The next pass retries the child, and its warning reaches the lead.
-    h.backend.fail_next_message(refusal());
+    // The next pass delivers the owed warning before it retries the child.
     h.dispatch().await;
     let [warning] = notes_to(&h, &lead).try_into().expect("warned once");
     assert_eq!(stage_warnings(&h, &item).await, vec![warning]);
+    assert_eq!(notes_to(&h, &live).len(), 1, "the retried child briefed");
 }
 
 #[tokio::test]
@@ -285,29 +285,29 @@ async fn a_retry_of_a_frozen_note_writes_its_request_file_again() {
 }
 
 #[tokio::test]
-async fn a_notice_owed_for_a_refused_warning_is_posted_by_the_next_pass() {
+async fn a_warning_owed_when_archond_stopped_reaches_the_lead_or_else_the_operator() {
     let h = Harness::new().await;
-    let item = h.enqueue("owed notice").await;
+    let item = h.enqueue("owed warning").await;
     h.dispatch().await;
     let stage = h.running().await.remove(0);
-    // An earlier archond stopped between owing the notice and posting it,
-    // and the child the warning was about ended meanwhile.
-    let (warning, owed) = (
-        format!("stage_warning/{}/refused:child", stage.id),
-        format!("stage_warning_owed/{}/refused:child", stage.id),
-    );
+    let lead = stage.aether_agent.clone().expect("a lead");
+    // An earlier archond recorded each warning, owed, then stopped before
+    // its lead answered; the children they were about ended meanwhile.
+    let key = |kind: &str, purpose: &str| format!("stage_warning{kind}/{}/{purpose}", stage.id);
+    let texts = [
+        ("refused:a", "Child a refused its request."),
+        ("refused:b", "Child b refused its request."),
+    ];
     {
         let mut store = h.ctx.store.lock().await;
-        store
-            .kv_set(&warning, "A child refused its request.")
-            .unwrap();
-        store
-            .kv_set(
-                &owed,
-                "A child refused its request. The lead refused this warning.",
-            )
-            .unwrap();
+        for (purpose, text) in texts {
+            store.kv_set(&key("", purpose), text).unwrap();
+            store.kv_set(&key("_owed", purpose), text).unwrap();
+        }
     }
+    // The lead refuses the first, as one ended would, and takes the second.
+    h.backend
+        .fail_next_message(ArchonError::Invalid("aether: payload refused".into()));
     for _ in 0..2 {
         h.dispatch().await;
     }
@@ -317,12 +317,25 @@ async fn a_notice_owed_for_a_refused_warning_is_posted_by_the_next_pass() {
             FeedEntry::Notification(n) if n.kind == NotificationKind::Decision => Some(n.text),
             _ => None,
         })
-        .filter(|text| text.contains("The lead refused this warning."))
+        .filter(|text| text.contains("refused this warning"))
         .collect();
-    assert_eq!(posted.len(), 1, "posted once: {posted:?}");
-    assert_eq!(store.kv_get(&owed).unwrap(), None, "settled");
-    let told = format!("stage_warning_told/{}/refused:child", stage.id);
-    assert!(store.kv_get(&told).unwrap().is_some(), "receipted");
+    let [notice] = posted.try_into().expect("the operator told once");
+    assert!(notice.starts_with(texts[0].1), "{notice}");
+    assert!(notice.contains(&format!("lead {lead} refused")), "{notice}");
+    assert_eq!(
+        notes_to(&h, &lead),
+        vec![texts[1].1.to_owned()],
+        "the lead took b"
+    );
+    for (purpose, _) in texts {
+        assert_eq!(
+            store.kv_get(&key("_owed", purpose)).unwrap(),
+            None,
+            "settled"
+        );
+    }
+    assert!(store.kv_get(&key("_told", "refused:a")).unwrap().is_some());
+    assert_eq!(store.kv_get(&key("_told", "refused:b")).unwrap(), None);
     assert_eq!(item.id, store.run(&stage.run).unwrap().item);
 }
 

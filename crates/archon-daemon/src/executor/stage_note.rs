@@ -14,7 +14,7 @@ const KEY_PREFIX: &str = "stage_note:";
 const WARNING_PREFIX: &str = "stage_warning/";
 /// Receipts of the operator notices sent for stage warnings, by purpose.
 const TOLD_PREFIX: &str = "stage_warning_told/";
-/// Operator notices owed for stage warnings, each holding its text, until told.
+/// Stage warnings owed to their lead, or else the operator, each holding its text.
 const OWED_PREFIX: &str = "stage_warning_owed/";
 
 pub(crate) fn key(stage: &StageRunId) -> String {
@@ -70,52 +70,72 @@ pub(crate) fn is_told(
     Ok(store.kv_get(&told_key(stage, purpose))?.is_some())
 }
 
-/// Record that the operator is owed `notice` of stage run `stage`'s recorded
-/// warning about `purpose`, kept until [`settle_notice`] so none is lost.
-pub(crate) fn owe_notice(
+/// Record `text` as stage run `stage`'s warning about `purpose` and as owed
+/// to its lead, in one write: until [`settle_warning`], every dispatch pass
+/// delivers it again, to the lead or else the operator, so none is lost.
+pub(crate) fn warn_owed(
     store: &mut Store,
     stage: &StageRunId,
     purpose: &str,
-    notice: &str,
+    text: &str,
 ) -> Result<(), ArchonError> {
-    assert!(!notice.trim().is_empty(), "a notice says something");
-    assert!(
-        store.kv_get(&warning_key(stage, purpose))?.is_some(),
-        "the operator is told of a recorded warning"
-    );
-    store.kv_set(&owed_key(stage, purpose), notice)
+    assert!(!text.trim().is_empty(), "a warning says what went wrong");
+    let (warning, owed) = (warning_key(stage, purpose), owed_key(stage, purpose));
+    store.kv_update(&[(warning.as_str(), text), (owed.as_str(), text)], &[])?;
+    assert!(store.kv_get(&owed)?.is_some(), "owed until settled");
+    Ok(())
 }
 
-/// Every operator notice owed, as `(stage, purpose, notice)`.
-pub(crate) fn owed_notices(
+/// Every warning still owed, as `(stage, purpose, text)`.
+pub(crate) fn owed_warnings(
     store: &Store,
 ) -> Result<Vec<(StageRunId, String, String)>, ArchonError> {
     let mut owed = Vec::new();
-    for (key, notice) in store.kv_prefix(OWED_PREFIX)? {
+    for (key, text) in store.kv_prefix(OWED_PREFIX)? {
         let rest = key.strip_prefix(OWED_PREFIX).expect("ranged by prefix");
         let Some((stage, purpose)) = rest.split_once('/') else {
             return Err(ArchonError::Corrupt(format!("kv {key}: not stage/purpose")));
         };
         let stage =
             StageRunId::parse(stage).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
-        assert!(!purpose.is_empty(), "a notice names its warning");
-        owed.push((stage, purpose.to_owned(), notice));
+        if purpose.is_empty() || text.trim().is_empty() {
+            return Err(ArchonError::Corrupt(format!("kv {key}: an empty warning")));
+        }
+        owed.push((stage, purpose.to_owned(), text));
     }
     Ok(owed)
 }
 
-/// Record that the operator was told of stage run `stage`'s warning about
-/// `purpose`, in one write with the owed notice's removal. Idempotent: a
-/// concurrent or repeated settlement of the same notice finds it settled.
-pub(crate) fn settle_notice(
+/// Settle stage run `stage`'s owed warning `text` about `purpose`, delivered
+/// to its lead or, with `told`, to the operator. Idempotent; a newer text
+/// owed for the purpose meanwhile stays owed, as it was not delivered.
+pub(crate) fn settle_warning(
     store: &mut Store,
     stage: &StageRunId,
-    purpose: &str,
+    (purpose, text): (&str, &str),
+    told: bool,
 ) -> Result<(), ArchonError> {
-    let (told, owed) = (told_key(stage, purpose), owed_key(stage, purpose));
+    assert!(
+        !text.trim().is_empty(),
+        "a delivered warning says something"
+    );
+    let (receipt, owed) = (told_key(stage, purpose), owed_key(stage, purpose));
+    let still_owed = store.kv_get(&owed)?;
+    let delete: &[&str] = match still_owed.as_deref() {
+        Some(other) if other != text => &[],
+        _ => &[owed.as_str()],
+    };
     let now = archon_core::now().to_string();
-    store.kv_update(&[(told.as_str(), now.as_str())], &[owed.as_str()])?;
-    assert!(store.kv_get(&owed)?.is_none(), "settled");
+    let set: &[(&str, &str)] = match told {
+        true => &[(receipt.as_str(), now.as_str())],
+        false => &[],
+    };
+    store.kv_update(set, delete)?;
+    let left = store.kv_get(&owed)?;
+    assert!(
+        left.as_deref() != Some(text),
+        "the delivered text is settled"
+    );
     Ok(())
 }
 
@@ -189,17 +209,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_owed_notice_settles_once_however_often_it_is_settled() {
+    fn an_owed_warning_settles_once_however_often_it_is_settled() {
         let mut store = Store::open_in_memory().unwrap();
         let stage = StageRunId::new();
-        warn(&mut store, &stage, "refused:a", "Child a refused.").unwrap();
-        owe_notice(&mut store, &stage, "refused:a", "Child a refused. Told.").unwrap();
-        assert_eq!(owed_notices(&store).unwrap().len(), 1);
+        let warning = ("refused:a", "Child a refused.");
+        warn_owed(&mut store, &stage, warning.0, warning.1).unwrap();
+        assert_eq!(owed_warnings(&store).unwrap().len(), 1);
         // Two posters of one notice, as a pass and an event handler racing.
         for _ in 0..2 {
-            settle_notice(&mut store, &stage, "refused:a").expect("no panic");
+            settle_warning(&mut store, &stage, warning, true).expect("no panic");
         }
-        assert!(owed_notices(&store).unwrap().is_empty(), "settled");
+        assert!(owed_warnings(&store).unwrap().is_empty(), "settled");
         assert!(is_told(&store, &stage, "refused:a").unwrap(), "receipted");
+        assert_eq!(warnings(&store, &stage).unwrap(), vec!["Child a refused."]);
+    }
+
+    #[test]
+    fn settling_an_older_text_leaves_a_newer_one_owed() {
+        let mut store = Store::open_in_memory().unwrap();
+        let stage = StageRunId::new();
+        warn_owed(&mut store, &stage, "refused:a", "Child a refused.").unwrap();
+        warn_owed(&mut store, &stage, "refused:a", "Child a refused again.").unwrap();
+        settle_warning(&mut store, &stage, ("refused:a", "Child a refused."), false).unwrap();
+        let [(_, _, text)] = owed_warnings(&store).unwrap().try_into().expect("one owed");
+        assert_eq!(text, "Child a refused again.");
     }
 }

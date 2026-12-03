@@ -64,9 +64,10 @@
   the item as later amended, and stays one line when the workspace path holds
   a newline; a path too long for a preamble leaves the lead without one
   rather than stopping the stage. A refused note or an unwritable request file
-  is recorded beneath its stage, shown by `get_stage`, before the lead is
-  told. When the lead refuses it, the operator's notice is recorded as owed
-  and posted by the next dispatch pass if it was not, so it is never lost.
+  is recorded beneath its stage, shown by `get_stage`, and as owed before
+  the lead is told. Each dispatch pass delivers a warning still owed to the
+  lead or, once the lead refuses it, to the operator, so none is lost when
+  archond stops partway.
 
 ## 1.7.0
 

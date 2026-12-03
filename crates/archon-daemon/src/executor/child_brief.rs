@@ -339,7 +339,7 @@ pub(crate) async fn brief_early_children(ctx: &DaemonContext, stage: &StageRunId
 /// pass does, after a restart too; a stage not running yet keeps its own. A
 /// child that fails is kept and reported; the others are briefed meanwhile.
 pub(crate) async fn brief_deferred_children(ctx: &DaemonContext) -> Result<(), ArchonError> {
-    let mut first_error = match tell_owed_notices(ctx).await {
+    let mut first_error = match deliver_owed_warnings(ctx).await {
         Err(error) if error.is_store() => return Err(error),
         Err(error) => Some(error),
         Ok(()) => None,
@@ -702,75 +702,87 @@ async fn refused(
     warn(ctx, (item, stage), &format!("refused:{child}"), &text).await
 }
 
-/// Record `text` on `stage` for `get_stage`, then tell its lead as an Archon
-/// note; the operator is told instead when the lead refuses it, at least once.
+/// Record `text` on `stage` for `get_stage`, owed to its lead, then tell the
+/// lead as an Archon note; the operator is told instead when the lead refuses
+/// it. Owed before the lead is asked, so every pass retries it until settled.
 async fn warn(
     ctx: &DaemonContext,
     (item, stage): (&QueueItem, &StageRun),
     purpose: &str,
     text: &str,
 ) -> Result<(), ArchonError> {
-    let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
+    assert!(stage.aether_agent.is_some(), "a running stage's lead");
     assert!(!text.trim().is_empty(), "a warning says what went wrong");
-    // First, so get_stage shows it whatever becomes of the lead's note.
-    stage_note::warn(&mut *ctx.store.lock().await, &stage.id, purpose, text)?;
+    stage_note::warn_owed(&mut *ctx.store.lock().await, &stage.id, purpose, text)?;
+    deliver_warning(ctx, (&item.id, stage), purpose, text).await
+}
+
+/// Deliver `stage`'s owed warning `text` about `purpose`: to its lead, else,
+/// once the lead refuses it, to the operator; settled only once delivered.
+async fn deliver_warning(
+    ctx: &DaemonContext,
+    (item, stage): (&QueueItemId, &StageRun),
+    purpose: &str,
+    text: &str,
+) -> Result<(), ArchonError> {
+    let Some(lead) = stage.aether_agent.as_ref() else {
+        return Err(ArchonError::Corrupt(format!(
+            "stage run {} owes a warning but has no lead",
+            stage.id
+        )));
+    };
     let key = format!(
         "child-brief-warning:{}:{purpose}:{}",
         stage.id,
         digest(text)
     );
     let refusal = match ctx.backend.send_note(lead, text, &key).await {
-        Ok(()) => return Ok(()),
+        Ok(()) => {
+            let mut store = ctx.store.lock().await;
+            return stage_note::settle_warning(&mut store, &stage.id, (purpose, text), false);
+        }
         Err(error) if resume::unanswered(&error) || error.is_store() => return Err(error),
         Err(refusal) => refusal,
     };
     tracing::warn!(%lead, %refusal, "the lead's request warning was refused");
-    let notice = format!("{text} The stage's lead {lead} refused this warning ({refusal}).");
-    {
-        let mut store = ctx.store.lock().await;
-        if stage_note::is_told(&store, &stage.id, purpose)? {
-            return Ok(());
-        }
-        // Owed before it is posted: every dispatch pass posts what is still owed.
-        stage_note::owe_notice(&mut store, &stage.id, purpose, &notice)?;
+    if !stage_note::is_told(&*ctx.store.lock().await, &stage.id, purpose)? {
+        let notice = format!("{text} The stage's lead {lead} refused this warning ({refusal}).");
+        let (item, run) = (Some(item.clone()), Some(stage.run.clone()));
+        feed::notify(ctx, NotificationKind::Decision, notice, item, run).await?;
     }
-    tell_operator(ctx, (&item.id, stage), purpose, notice).await
+    // After the notice: a failure between the two posts it again, never loses it.
+    let mut store = ctx.store.lock().await;
+    stage_note::settle_warning(&mut store, &stage.id, (purpose, text), true)
 }
 
-/// Post `notice` of `stage`'s warning about `purpose` to the operator, then
-/// settle it; a failure between the two posts it again, never loses it.
-async fn tell_operator(
-    ctx: &DaemonContext,
-    (item, stage): (&QueueItemId, &StageRun),
-    purpose: &str,
-    notice: String,
-) -> Result<(), ArchonError> {
-    assert!(!notice.trim().is_empty(), "a notice says something");
-    let (item, run) = (Some(item.clone()), Some(stage.run.clone()));
-    feed::notify(ctx, NotificationKind::Decision, notice, item, run).await?;
-    stage_note::settle_notice(&mut *ctx.store.lock().await, &stage.id, purpose)
-}
-
-/// Post every operator notice still owed for a stage warning, as each
-/// dispatch pass does, so one interrupted after its lead refused is not lost.
-async fn tell_owed_notices(ctx: &DaemonContext) -> Result<(), ArchonError> {
-    let owed = stage_note::owed_notices(&*ctx.store.lock().await)?;
-    for (stage, purpose, notice) in owed {
+/// Deliver every warning still owed, as each dispatch pass does, so one an
+/// earlier pass or archond left undelivered reaches the lead or the operator.
+/// One that fails stays owed; the first such error is returned after the rest.
+async fn deliver_owed_warnings(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let owed = stage_note::owed_warnings(&*ctx.store.lock().await)?;
+    let mut first_error = None;
+    for (stage, purpose, text) in owed {
         let (stage, item) = {
             let store = ctx.store.lock().await;
             let stage = match store.stage_run(&stage) {
                 Ok(stage) => stage,
-                // Pruned with its run: `stage_note::prune_orphans` drops the notice.
+                // Pruned with its run: `stage_note::prune_orphans` drops the record.
                 Err(ArchonError::NotFound(_)) => continue,
                 Err(error) => return Err(error),
             };
             let item = store.run(&stage.run)?.item;
             (stage, item)
         };
-        tracing::info!(stage = %stage.id, %purpose, "posting an owed warning notice");
-        tell_operator(ctx, (&item, &stage), &purpose, notice).await?;
+        tracing::info!(stage = %stage.id, %purpose, "delivering an owed stage warning");
+        match deliver_warning(ctx, (&item, &stage), &purpose, &text).await {
+            Err(error) if error.is_store() => return Err(error),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+            Ok(()) => {}
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 /// `child`'s role, or `None` once Aether no longer knows it.

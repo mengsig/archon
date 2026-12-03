@@ -399,11 +399,11 @@ interrupted adoption leaves it, is sent nothing, and `get_stage` says so. A
 note Aether refuses is skipped only for a child Aether
 reports ended or no longer knows; for any other, the stage's lead is warned to
 pass the request on itself (the operator, when the lead refuses that too).
-Each such warning is recorded beneath its stage run first, so `get_stage`
-shows it whatever becomes of the lead's note. When the lead refuses it, the
-operator's notice is recorded as owed before it is posted, and every dispatch
-pass posts any still owed, so it is posted at least once, even after a
-restart. Each
+Each such warning is recorded beneath its stage run, and as owed, before the
+lead is asked, so `get_stage` shows it whatever becomes of the lead's note.
+Every dispatch pass delivers each warning still owed, to the lead or, once
+the lead refuses it, to the operator, and settles it only once delivered, so
+it reaches one of them at least once, even after a restart. Each
 work stage's contract puts the request's explicit constraints (process, scope,
 "no sub-agents", file or tool limits) above the stage's default process.
 

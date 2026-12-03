@@ -161,6 +161,9 @@ terminal while you wait.
   running was started by an older release's `archon`, which does not
   publish its job for another command to follow. Follow it with `archon
   status` until it ends, then run `archon update --yes` if you still need to.
+- **"Archon is installed in …, where this update keeps its updater"** Archon
+  is installed under `update-worker/` in its own data directory, the place a
+  downgrade keeps its updater. Install Archon elsewhere, then downgrade it.
 - **"was kept to finish the update of the Archon whose data is in …"** The
   kept updater of a downgrade ran with another `ARCHON_DATA_DIR`. Run it
   again with the paths of the instance it names.

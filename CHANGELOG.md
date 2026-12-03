@@ -123,7 +123,12 @@
     until that updater exits, never a record a finished, failed or
     interrupted updater left, and says it is waiting until then. An older
     release's updater publishes no job, so after 30 seconds the command says
-    to follow that update with `archon status`.
+    to follow that update with `archon status`. The updater leaves the job,
+    as it ended, in the file it published, so a command that resumes after a
+    later update replaced the record still reports the job it followed. A
+    `--version` command waits for an unpinned update to choose its release
+    before it compares them, and a job recorded with an error never counts
+    as done.
   - `--version` is matched against the release an update installs, not the
     one it selected. An unpinned update whose latest release is older than
     the installed one keeps the installed release, so `--version` of that
@@ -132,7 +137,10 @@
     is done on the release it asked for. That updater reports its job in a
     receipt of the command's own, so a command that resumes after another
     update replaced the record still reports its own job, also with
-    `--json`, and no longer fails because the record moved on.
+    `--json`, and no longer fails because the record moved on. The updater
+    writes the receipt only while it is the command's own private file,
+    never through a link put in its place. When it cannot record its
+    failure, it still reports it, with both causes.
   - Before each step after the release is installed, the updater checks
     again, under the install lock, that the installed archon is the release
     the update installed; before a step stops or starts a daemon, also that
@@ -153,7 +161,9 @@
     knows itself by its own location and the `kept-for` marker beside it:
     run for another instance's data directory, it refuses before it opens a
     job, and an installation in a directory of the same shape, which has no
-    marker, still updates itself.
+    marker, still updates itself. Only marked copies are removed, never such
+    an installation or anything else under `update-worker/`, and a downgrade
+    of an installation at the copy's own place stops before it installs.
   - `archon daemon upgrade --archon` runs `archon update --no-restart` for an
     installer's binary, so with `[update] auto_update` it no longer starts a
     handover of its own beside archond's restart.

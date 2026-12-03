@@ -52,6 +52,7 @@ struct Prepared {
 struct CreatedBranch {
     name: String,
     tip: String,
+    fresh_retries: u32,
 }
 
 /// A new branch's fork and the parents it stacks on, none included: recorded
@@ -1045,6 +1046,7 @@ async fn start_new_branch(
     workspace.created = owned.map(|tip| CreatedBranch {
         name: branch.clone(),
         tip,
+        fresh_retries: item.fresh_retries,
     });
     let checked = match stacked {
         Ok(_) => {
@@ -1464,26 +1466,22 @@ async fn abandon_worktree(
         tree.worktree.starts_with(&ctx.paths.worktrees),
         "only Archon's own worktrees are abandoned"
     );
-    assert!(
-        created.is_none() || !tree.snapshot,
-        "snapshots have no branch"
-    );
-    tracing::info!(worktree = %tree.worktree.display(), "removing the worktree of an abandoned start");
-    let (repo, path) = (tree.repo_path.clone(), tree.worktree.clone());
-    let removed = finish::remove_worktree(ctx, tree, ABANDONED, None).await?;
-    // A fresh retry can move the worktree aside while keeping its branch.
-    let (true, Some(branch)) = (removed, created) else {
-        return Ok(());
-    };
-    tokio::task::spawn_blocking(move || {
-        // Another start may already have reused the path.
-        if path.exists() {
-            return Ok(());
+    let (mark, branch) = match created {
+        Some(branch) => {
+            let store = ctx.store.lock().await;
+            if store.item(&tree.item)?.fresh_retries != branch.fresh_retries {
+                return Ok(());
+            }
+            // Fresh retry takes the same mark under the store lock before moving a worktree.
+            let Some(mark) = ctx.collecting.mark(tree.item.clone()) else {
+                return Ok(());
+            };
+            (Some(mark), Some((branch.name, branch.tip)))
         }
-        crate::worktree::delete_created_branch(&repo, &branch.name, &branch.tip)
-    })
-    .await
-    .map_err(|e| ArchonError::io("branch cleanup task", std::io::Error::other(e)))?
+        None => (None, None),
+    };
+    tracing::info!(worktree = %tree.worktree.display(), "removing the worktree of an abandoned start");
+    finish::remove_worktree(ctx, tree, ABANDONED, mark, branch).await
 }
 
 fn first_stage(run: &PipelineRun) -> String {

@@ -1928,10 +1928,22 @@ async fn retry_mid_start(
         !tree.exists(),
         "the retry moved the original worktree aside"
     );
+    git(
+        &h.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "replacement",
+            tree.to_str().unwrap(),
+            "main",
+        ],
+    );
 
     std::fs::write(sync.join("git.release"), "").unwrap();
     start.await.unwrap().unwrap();
     assert_eq!(h.state(&item.id).await, QueueState::Queued);
+    assert_eq!(git(&tree, &["branch", "--show-current"]), "replacement");
     assert_eq!(
         git(
             &h.repo,

@@ -2,6 +2,7 @@
 //! entries, the orchestrator trigger, and worktree cleanup.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use archon_core::catalog::{StageKind, is_snapshot_of};
 use archon_core::error::ArchonError;
@@ -379,13 +380,20 @@ async fn cleanup_for(
 /// The worktree's build caches go first, so a stray untracked file that
 /// keeps the worktree (a change is never discarded) keeps only its source.
 /// A snapshot is removed with `--force` instead. The caller tears down its
-/// stacks first, off the run table. Returns whether cleanup succeeded.
+/// stacks first, off the run table. An abandoned start may also take back the
+/// branch it created, after Git removes its worktree and while it holds the mark.
 pub(super) async fn remove_worktree(
     ctx: &DaemonContext,
     cleanup: Cleanup,
     when: &str,
     mark: Option<crate::gc::Mark>,
-) -> Result<bool, ArchonError> {
+    branch: Option<(String, String)>,
+) -> Result<(), ArchonError> {
+    assert!(
+        branch.is_none() || (mark.is_some() && !cleanup.snapshot),
+        "only a reserved branch worktree can be removed with its branch"
+    );
+    assert!(cleanup.worktree.starts_with(&ctx.paths.worktrees));
     let cache_dirs = ctx.config.worktrees.cache_dirs.clone();
     let manager = WorktreeManager::new(
         ctx.paths.worktrees.clone(),
@@ -394,18 +402,22 @@ pub(super) async fn remove_worktree(
     .with_cache_dirs(cache_dirs.clone());
     let data_dir = ctx.paths.data_dir.clone();
     let target = cleanup.worktree.clone();
-    let (reclaimed, removed) = tokio::task::spawn_blocking(move || {
+    let (reclaimed, removed, deleted) = tokio::task::spawn_blocking(move || {
         let _mark = mark;
         // A snapshot goes whole with `--force`, so its caches need no cleaning.
         if cleanup.snapshot {
             let removed = manager.remove_snapshot(&cleanup.repo_path, &cleanup.worktree);
-            return (Ok(None), removed);
+            return (Ok(None), removed, Ok(()));
         }
         let reclaimed = crate::gc::cache::reclaim_worktree(&cleanup.worktree, &cache_dirs);
-        (
-            reclaimed,
-            manager.remove(&data_dir, &cleanup.repo_path, &cleanup.worktree),
-        )
+        let removed = manager.remove(&data_dir, &cleanup.repo_path, &cleanup.worktree);
+        let deleted = match branch {
+            Some((name, tip)) if removed.is_ok() && !cleanup.worktree.exists() => {
+                crate::worktree::delete_created_branch(&cleanup.repo_path, &name, &tip)
+            }
+            _ => Ok(()),
+        };
+        (reclaimed, removed, deleted)
     })
     .await
     .map_err(|e| ArchonError::io("worktree removal task", std::io::Error::other(e)))?;
@@ -414,8 +426,20 @@ pub(super) async fn remove_worktree(
         if let Err(error) = reclaimed {
             tracing::debug!(worktree = %target.display(), %error, "caches not cleaned first");
         }
-        return Ok(true);
+        return deleted;
     };
+    report_kept_worktree(ctx, &target, when, &error, reclaimed).await
+}
+
+async fn report_kept_worktree(
+    ctx: &DaemonContext,
+    target: &Path,
+    when: &str,
+    error: &ArchonError,
+    reclaimed: Result<Option<u64>, ArchonError>,
+) -> Result<(), ArchonError> {
+    assert!(target.starts_with(&ctx.paths.worktrees));
+    assert!(!when.is_empty(), "a removal report says when");
     tracing::warn!(worktree = %target.display(), %error, "worktree not removed");
     let caches = match reclaimed {
         Ok(Some(bytes)) => format!(" Its build caches were deleted ({}).", gib(bytes)),
@@ -434,8 +458,7 @@ pub(super) async fn remove_worktree(
             command_result: None,
         },
     )
-    .await?;
-    Ok(false)
+    .await
 }
 
 /// One `Blocker` when the operator must act, otherwise an `Outcome`, and the

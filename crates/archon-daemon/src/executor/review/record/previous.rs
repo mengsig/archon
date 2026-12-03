@@ -5,6 +5,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::run::{PipelineRun, StageRun};
 use archon_pipeline::contract;
+use archon_pipeline::review::DeltaHistory;
 use archon_queue::Store;
 use serde_json::Value;
 
@@ -43,6 +44,37 @@ pub(super) struct Prior {
     head: Option<String>,
     pub(super) findings: Vec<Finding>,
     record: Value,
+}
+
+impl Prior {
+    pub(super) fn history(&self) -> DeltaHistory {
+        let saved = |key: &str| {
+            self.record
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let mut history = DeltaHistory {
+            first_reviewed: saved("first_reviewed_head"),
+            first_failed: saved("first_failed_head"),
+            ..DeltaHistory::default()
+        };
+        let rounds = self.record.get("rounds").and_then(Value::as_array);
+        for round in rounds.into_iter().flatten() {
+            let Some(head) = round.get("head").and_then(Value::as_str) else {
+                continue;
+            };
+            let reviews = round.get("reviews").and_then(Value::as_array);
+            for review in reviews.into_iter().flatten() {
+                match review.get("verdict").and_then(Value::as_str) {
+                    Some("pass") => history.record(head, false),
+                    Some("fail") => history.record(head, true),
+                    _ => {}
+                }
+            }
+        }
+        history
+    }
 }
 
 pub(super) fn previous(store: &Store, stage: &StageRun) -> Result<Option<Prior>, ArchonError> {
@@ -139,19 +171,25 @@ pub(in crate::executor) fn prior_handoff(
         return Ok(None);
     };
     assert_ne!(stage.id, prior.stage);
+    let scoped = delegates_review && issued.is_some_and(contract::has_fix_review_order);
     let findings: Vec<_> = prior
         .findings
         .iter()
-        .filter(|finding| finding.resolved_in.is_none())
+        .filter(|finding| finding.resolved_in.is_none() && (!scoped || finding.blocking))
         .map(|finding| (finding.id.as_str(), finding.description.as_str()))
         .collect();
     if findings.is_empty() {
         return Ok(None);
     }
     let mut objective = "\n\n## Open findings from the previous review\n\n".to_owned();
-    if let Some(head) = prior.head {
+    if let Some(head) = prior.head.as_deref() {
         objective.push_str(&format!(
             "The last review read `{head}`. Review the new delta if that head is still an ancestor.\n"
+        ));
+    }
+    if scoped && let Some(first) = prior.history().comparison_head() {
+        objective.push_str(&format!(
+            "Use `{first}` as the first head for paired evidence.\n"
         ));
     }
     let rule = handoff_rule(delegates_review, issued);
@@ -174,6 +212,9 @@ pub(in crate::executor) fn prior_handoff(
 /// contract stating the probe rule records a new blocker lacking a citation or probe as a
 /// follow-up; a standalone review stage's own verdict never demotes one.
 fn handoff_rule(delegates_review: bool, issued: Option<&str>) -> String {
+    if delegates_review && issued.is_some_and(contract::has_fix_review_order) {
+        return "Use your contract's fix review order for this delta.".to_owned();
+    }
     let probes = delegates_review && !issued.is_some_and(contract::issued_before_probes);
     let mut rule = HANDOFF_RULE.to_owned();
     if probes {

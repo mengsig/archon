@@ -309,21 +309,12 @@ async fn a_recorded_fork_cannot_push_after_its_pass_is_withdrawn_during_delivery
     assert_eq!(carried.item, review.id);
     assert_eq!(carried.pr.head_sha, head);
     drop(store);
+    let earlier = latest_stages(&h, &review).await.remove(0);
 
     gh.hold("--json url,baseRefName,baseRefOid");
     let withdraw = async {
         gh.held().await;
-        let key = format!(
-            "{}{}",
-            archon_queue::store::keys::REVIEW_POST_PREFIX,
-            review.id
-        );
-        let mut store = h.ctx.store.lock().await;
-        assert!(
-            store.kv_get(&key).unwrap().is_some(),
-            "the claimed pass still stands"
-        );
-        store.kv_delete(&key).unwrap();
+        succeed_with_no_review(&h, &review, &earlier).await;
         gh.release();
     };
     tokio::time::timeout(std::time::Duration::from_secs(15), async {

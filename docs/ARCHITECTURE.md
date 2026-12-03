@@ -3146,8 +3146,8 @@ that changes the recorded finding path. The fix must stay untouched through
 the delivered head, including when a later edit restores the fix's contents.
 An explicit `"status": "open"` vetoes inference, even on a covering pass with
 empty `findings`. Pathless findings and edits after a fix need explicit
-confirmation within review scope. Standard review's watchdog allows one active reviewer and
-refuses another on a head whose review already holds.
+confirmation within review scope. Standard review's watchdog allows one
+active reviewer and refuses another on a head whose review already holds.
 The stage's `structured.review_rounds` records each review's verdict, model
 and finding count by round, and when each finding was discovered and resolved.
 The persisted delivery decision takes precedence over a reviewer's claim of

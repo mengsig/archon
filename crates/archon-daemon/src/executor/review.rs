@@ -500,7 +500,15 @@ async fn carried_only(
     let every = carried_alone(ctx, run, carried, CarriedSelection::All { shipped }, owed);
     let whole = match every.await? {
         Ok(whole) => whole,
-        Err(stands) => return Ok(Err(misnamed.unwrap_or(stands))),
+        Err(stands) => {
+            return Ok(Err(match misnamed {
+                Some(mut refusal) => {
+                    refusal.review_decisions = stands.review_decisions;
+                    refusal
+                }
+                None => stands,
+            }));
+        }
     };
     if misnamed.is_none() {
         if carried.reads.iter().all(|(by, _)| named.contains(by)) {
@@ -1031,9 +1039,13 @@ pub(super) async fn delegated_reviewers(
     Ok(confirm::reviewers(lead, &beneath).next().is_some() || read.fail_stands(&beneath))
 }
 
-fn review_rewrite(found: Finding, original: Refusal) -> Refusal {
-    let Ok(found) = found else {
-        return original;
+fn review_rewrite(found: Finding, mut original: Refusal) -> Refusal {
+    let found = match found {
+        Ok(found) => found,
+        Err(refusal) => {
+            original.review_decisions = refusal.review_decisions;
+            return original;
+        }
     };
     let Some(review) = found.submission() else {
         return original;

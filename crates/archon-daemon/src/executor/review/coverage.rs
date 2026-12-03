@@ -1191,24 +1191,19 @@ fn blocker_states(
                 }
                 continue;
             }
-            match blocker_resolution(history, reads, (current, head), (fail, finding, id))? {
-                Some((agent, inferred)) => {
-                    let resolution = BlockerResolution {
-                        agent: agent.to_owned(),
-                        inferred,
-                    };
-                    state
-                        .resolved
-                        .entry(id.to_owned())
-                        .and_modify(|saved| {
-                            if saved.inferred && !inferred {
-                                *saved = resolution.clone();
-                            }
-                        })
-                        .or_insert(resolution);
-                    continue;
+            if let Some((agent, inferred)) =
+                blocker_resolution(history, reads, (current, head), (fail, finding, id))?
+            {
+                if !inferred || !state.resolved.contains_key(id) {
+                    state.resolved.insert(
+                        id.to_owned(),
+                        BlockerResolution {
+                            agent: agent.to_owned(),
+                            inferred,
+                        },
+                    );
                 }
-                None => {}
+                continue;
             }
             open.push(OpenBlocker {
                 id: id.to_owned(),

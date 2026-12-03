@@ -211,7 +211,7 @@ pub(super) fn update_previous(
     rounds: &Rounds<'_>,
 ) -> Option<(StageRunId, Value)> {
     assert_ne!(stage.id, previous.stage);
-    let first = rounds.rounds.first().expect("a settled review has rounds");
+    let first = rounds.rounds.first()?;
     let last = previous
         .record
         .get_mut("rounds")?

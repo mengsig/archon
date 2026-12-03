@@ -526,17 +526,16 @@ impl<'a> Rounds<'a> {
             result.rounds.push(round);
         }
         if let Some(decisions) = decisions {
-            result.apply_decisions(&stage, decisions);
+            result.apply_decisions(&stage, first, decisions);
         }
         result.record_next_round();
         result
     }
 
-    fn apply_decisions(&mut self, stage: &str, decisions: &BlockerDecisions) {
-        let Some(last) = self.rounds.last().map(|round| round.number) else {
-            return;
-        };
+    fn apply_decisions(&mut self, stage: &str, first: usize, decisions: &BlockerDecisions) {
+        let last = self.rounds.last().map_or(first, |round| round.number);
         assert!(!stage.is_empty());
+        assert!(last >= first, "a decision belongs to this attempt");
         for blocker in &decisions.open {
             assert!(
                 !decisions.resolved.contains_key(&blocker.id),
@@ -830,17 +829,20 @@ pub(in crate::executor) fn attach(
     }
     let tally = load_from(store, &stage.id)?;
     let own;
-    let (reports, first) = if tally.reports.is_empty() {
-        if stage.kind != Some(StageKind::Review) && stage.only_reviews != Some(true) {
-            return Ok(None);
-        }
+    let standalone = stage.kind == Some(StageKind::Review) || stage.only_reviews == Some(true);
+    let (reports, first) = if !tally.reports.is_empty() {
+        (tally.reports.as_slice(), 1)
+    } else if standalone {
         let Some(report) = Report::standalone(stage) else {
             return Ok(None);
         };
         own = [report];
         (own.as_slice(), stage.attempt as usize)
+    } else if decisions.is_some_and(|decisions| !decisions.open.is_empty()) {
+        // A carried-only check can reopen findings without another local review.
+        (&[][..], stage.attempt as usize)
     } else {
-        (tally.reports.as_slice(), 1)
+        return Ok(None);
     };
     let prior = previous(store, stage)?;
     let findings = prior.as_ref().map_or_else(Vec::new, |p| p.findings.clone());

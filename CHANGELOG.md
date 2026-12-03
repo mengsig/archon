@@ -125,7 +125,6 @@
   across restarts and upgrades. Same-branch retry prompts include the IDs the
   delivery gate held open, including confirmations from deltas that skipped
   their fixes.
-
 - A stage result that says `"unfinished": true` never passes a gate or ships.
   Before, a whole ship record that said it was unfinished still shipped, and an
   unfinished reviewer pass still counted toward a majority. Such a result now

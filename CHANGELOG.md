@@ -161,9 +161,12 @@
     knows itself by its own location and the `kept-for` marker beside it:
     run for another instance's data directory, it refuses before it opens a
     job, and an installation in a directory of the same shape, which has no
-    marker, still updates itself. Only marked copies are removed, never such
-    an installation or anything else under `update-worker/`, and a downgrade
-    of an installation at the copy's own place stops before it installs.
+    marker, still updates itself. Only copies marked for the data directory
+    are removed, never such an installation, anything else under
+    `update-worker/`, or another instance's copies behind a linked
+    `update-worker`. A downgrade keeps its copy only in a directory it made
+    or marked, and stops before it installs when that place holds anything
+    else, an installation included.
   - `archon daemon upgrade --archon` runs `archon update --no-restart` for an
     installer's binary, so with `[update] auto_update` it no longer starts a
     handover of its own beside archond's restart.

@@ -219,9 +219,12 @@ stops, its message and `archon status` say to resume with that copy:
 `<data>/update-worker/<version>/archon update --yes`. The copy finishes only
 that update and is removed once it is done. Run it with the update's
 `ARCHON_DATA_DIR`, `ARCHON_CONFIG_DIR` and `ARCHON_SOCKET`, if you set them:
-for any other data directory it refuses. The `kept-for` file beside it marks
-it as a kept copy; only marked copies are ever removed. The older release's own `archon
-status` may suggest a plain `archon update --yes`; the copy's `status`
+for any other data directory it refuses. The `kept-for` file beside it names
+the data directory the copy was kept for; only copies marked for this one are
+ever removed, and a linked `update-worker` is never followed. A downgrade
+keeps its copy only in a directory it made or marked itself, and stops
+before it installs when `update-worker/<version>/` holds anything else. The
+older release's own `archon status` may suggest a plain `archon update --yes`; the copy's `status`
 (`<data>/update-worker/<version>/archon status`) names the copy. List
 `<data>/update-worker/` to find it.
 

@@ -161,6 +161,13 @@ terminal while you wait.
   running was started by an older release's `archon`, which does not
   publish its job for another command to follow. Follow it with `archon
   status` until it ends, then run `archon update --yes` if you still need to.
+- **"… already exists and holds no updater kept for this Archon"** A
+  downgrade keeps its updater in `update-worker/<version>/` in the data
+  directory, and that directory holds something it did not put there, such
+  as an installation. Move it away, then downgrade again.
+- **"… is not a directory of its own, so no updater is kept in it"**
+  `update-worker` in the data directory is a link or a file. Remove it, then
+  downgrade again.
 - **"Archon is installed in …, where this update keeps its updater"** Archon
   is installed under `update-worker/` in its own data directory, the place a
   downgrade keeps its updater. Install Archon elsewhere, then downgrade it.

@@ -2657,6 +2657,10 @@ async fn spawned_ok(
     stage: &StageRun,
     spawned: SpawnedAgent,
 ) -> Result<FollowUp, ArchonError> {
+    // The process the lead is marked on; a reconnect since its create is a
+    // restart Archon cannot see past, so such a lead's children get the note.
+    let aether = (ctx.aether.client().ok())
+        .map(|client| super::child_brief::aether_identity(client.welcome()));
     let mut store = ctx.store.lock().await;
     let mut current = store.stage_run(&stage.id)?;
     if current.state != StageState::Spawning {
@@ -2677,7 +2681,7 @@ async fn spawned_ok(
         .is_some()
     {
         let lead = current.aether_agent.as_ref().expect("just bound");
-        super::child_brief::mark_preamble(&mut store, &current, lead)?;
+        super::child_brief::mark_preamble(&mut store, &current, lead, aether.as_deref())?;
     }
     let mut run = store.run(&stage.run)?;
     if run.state.is_terminal() {

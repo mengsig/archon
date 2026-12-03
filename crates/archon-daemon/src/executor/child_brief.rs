@@ -5,8 +5,10 @@
 //! order. Against an older Aether the request follows each child's start as an
 //! Archon note. A child is briefed only once the policy admits it, and its
 //! brief stays pending in the store until it is settled, so neither the event
-//! that announced it nor a failing sibling loses it. Archon records each child
-//! a note reached, per stage run, and sends a recorded child nothing more.
+//! that announced it nor a failing sibling loses it. A child's note is frozen
+//! at its first attempt and every retry repeats it under one key. Archon
+//! records each child a note reached, per stage run, and sends a recorded
+//! child nothing more.
 
 mod create;
 
@@ -15,7 +17,7 @@ pub(super) use create::settle_preamble;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use archon_aether::wire::Command;
+use archon_aether::wire::{Command, Welcome};
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
@@ -57,6 +59,32 @@ fn delivered_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId)
 /// [`delivered_prefix`], so it goes with the run.
 fn preamble_key(run: &PipelineRunId, lead: &AetherAgentId) -> String {
     format!("{}preamble/{lead}", delivered_prefix(run))
+}
+
+/// Holds the Aether process `lead` was marked on: only while Archon still
+/// reaches that process is a child of the lead known to carry its preamble.
+fn preamble_aether_key(run: &PipelineRunId, lead: &AetherAgentId) -> String {
+    format!("{}preamble_aether/{lead}", delivered_prefix(run))
+}
+
+/// Holds the note `child` of stage run `stage` is sent, frozen at its first
+/// attempt so a retry or a concurrent attempt sends exactly the same text.
+fn note_store_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId) -> String {
+    format!("{}note/{stage}/{child}", delivered_prefix(run))
+}
+
+/// The Aether process a connection reaches, as its welcome names it. Another
+/// value means Aether restarted, perhaps through a build lacking the feature.
+pub(super) fn aether_identity(welcome: &Welcome) -> String {
+    assert!(!welcome.instance_id.is_empty(), "Aether names its store");
+    assert!(welcome.pid > 0, "Aether names its process");
+    format!(
+        "{}:{}:{}:{}",
+        welcome.instance_id,
+        welcome.pid,
+        welcome.daemon_version,
+        welcome.supports_child_preamble()
+    )
 }
 
 /// Holds the request stage run `stage`'s frozen preamble carries, until its
@@ -153,7 +181,15 @@ pub(super) fn mark_preamble(
         return Ok(());
     };
     assert!(!brief.trim().is_empty(), "an empty request is no preamble");
-    store.kv_set(&preamble_key(&stage.run, lead), &brief)
+    let Some(aether) = aether else {
+        // No process to vouch for, so no child is known to carry it.
+        tracing::warn!(stage = %stage.id, %lead, "Aether unknown as the lead was marked; children get the note");
+        return Ok(());
+    };
+    let process = preamble_aether_key(&stage.run, lead);
+    let aether = store.kv_get(&process)?.unwrap_or_else(|| aether.to_owned());
+    let carried = preamble_key(&stage.run, lead);
+    store.kv_update(&[(&carried, &brief), (&process, &aether)], &[])
 }
 
 /// Queue `child`, just delegated by `parent` and admitted by the policy, for
@@ -355,8 +391,8 @@ async fn deliver(
         Some(child),
         "a child is not its lead"
     );
-    let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
-    let (item, workspace, preamble) = {
+    let frozen = note_store_key(&stage.run, &stage.id, child);
+    let (item, workspace, note) = {
         let store = ctx.store.lock().await;
         if store
             .kv_get(&delivered_key(&stage.run, &stage.id, child))?
@@ -365,37 +401,91 @@ async fn deliver(
             return Ok(());
         }
         let run = store.run(&stage.run)?;
-        let item = store.item(&run.item)?;
-        // An amended request is not the one the preamble carries: sent whole.
-        let preamble = store
-            .kv_get(&preamble_key(&run.id, lead))?
-            .is_some_and(|carried| carried == item.brief);
-        (item, run.workspace, preamble)
+        (
+            store.item(&run.item)?,
+            run.workspace,
+            store.kv_get(&frozen)?,
+        )
     };
-    if item.brief.trim().is_empty() {
-        return Ok(());
-    }
-    // An Aether without child_preamble, such as one restarted on an older
-    // build, prepends no lead's preamble, whatever the lead was created with.
-    let preamble = preamble && ctx.aether.client()?.welcome().supports_child_preamble();
-    let Some(role) = child_role(ctx, child).await? else {
-        tracing::info!(%child, "child ended before its request could be sent");
-        return Ok(());
-    };
-    let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
-    let note = match (preamble, reviewer) {
-        (true, false) => return Ok(()),
-        (true, true) => child_brief::reviewer_order_note(item.id.as_str()),
-        (false, _) => {
-            let whole = whole_request_at(ctx, stage, &item, &workspace).await?;
-            child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole)
+    let note = match note {
+        Some(note) => note,
+        None => {
+            let Some(composed) = compose(ctx, child, stage, (&item, &workspace)).await? else {
+                return Ok(());
+            };
+            // The first attempt's note wins: a concurrent one sends the same.
+            let mut store = ctx.store.lock().await;
+            match store.kv_get(&frozen)? {
+                Some(first) => first,
+                None => {
+                    store.kv_set(&frozen, &composed)?;
+                    composed
+                }
+            }
         }
     };
     send(ctx, child, (&item, stage), &note).await
 }
 
-/// Send `child` `note` under a key of its own text: a retry repeats it, and
-/// another note, such as an amended request's, is never taken for it.
+/// The note `child` of running `stage` is owed, or `None` when it needs none:
+/// an empty request, a child gone, or one whose lead's preamble it carries.
+async fn compose(
+    ctx: &DaemonContext,
+    child: &AetherAgentId,
+    stage: &StageRun,
+    (item, workspace): (&QueueItem, &Path),
+) -> Result<Option<String>, ArchonError> {
+    if item.brief.trim().is_empty() {
+        return Ok(None);
+    }
+    let preamble = carries_preamble(ctx, stage, item).await?;
+    let Some(role) = child_role(ctx, child).await? else {
+        tracing::info!(%child, "child ended before its request could be sent");
+        return Ok(None);
+    };
+    let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
+    let note = match (preamble, reviewer) {
+        (true, false) => return Ok(None),
+        (true, true) => child_brief::reviewer_order_note(item.id.as_str()),
+        (false, _) => {
+            let whole = whole_request_at(ctx, stage, item, workspace).await?;
+            child_brief::child_brief_note(item.id.as_str(), &item.brief, reviewer, &whole)
+        }
+    };
+    assert!(!note.trim().is_empty(), "a note says something");
+    Ok(Some(note))
+}
+
+/// Whether a child of `stage`'s lead is known to start with `item`'s request
+/// as its lead's preamble: one carrying the current request, marked on the
+/// Aether process Archon still reaches, which has the feature. Anything else,
+/// such as an Aether restarted since, perhaps on an older build, gets the note.
+async fn carries_preamble(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    item: &QueueItem,
+) -> Result<bool, ArchonError> {
+    let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
+    let (carried, marked_on) = {
+        let store = ctx.store.lock().await;
+        let carried = store.kv_get(&preamble_key(&stage.run, lead))?;
+        (
+            carried,
+            store.kv_get(&preamble_aether_key(&stage.run, lead))?,
+        )
+    };
+    // An amended request is not the one the preamble carries: sent whole.
+    if carried.as_deref() != Some(item.brief.as_str()) {
+        return Ok(false);
+    }
+    let client = ctx.aether.client()?;
+    let welcome = client.welcome();
+    let same = marked_on.as_deref() == Some(aether_identity(welcome).as_str());
+    Ok(same && welcome.supports_child_preamble())
+}
+
+/// Send `child` `note`, its frozen note, under the one key every attempt for
+/// it has used, earlier builds' included, so Aether takes a retry for the first.
 async fn send(
     ctx: &DaemonContext,
     child: &AetherAgentId,
@@ -403,7 +493,7 @@ async fn send(
     note: &str,
 ) -> Result<(), ArchonError> {
     assert!(!note.trim().is_empty(), "a note says something");
-    let key = note_key(&stage.id, child, note);
+    let key = note_key(&stage.id, child);
     match ctx.backend.send_note(child, note, &key).await {
         Ok(()) => {
             let now = archon_core::now().to_string();
@@ -417,9 +507,9 @@ async fn send(
     }
 }
 
-/// The idempotency key of `note` to `child` in stage run `stage`.
-fn note_key(stage: &StageRunId, child: &AetherAgentId, note: &str) -> String {
-    format!("child-brief:{stage}:{child}:{}", digest(note))
+/// The idempotency key of the note to `child` in stage run `stage`.
+fn note_key(stage: &StageRunId, child: &AetherAgentId) -> String {
+    format!("child-brief:{stage}:{child}")
 }
 
 /// The first 16 hex digits of `text`'s SHA-256, enough to tell apart every
@@ -598,11 +688,17 @@ mod tests {
         let stage = stage(&lead);
         let frozen = frozen_key(&stage.run, &stage.id);
         store.kv_set(&frozen, "Fix the parser.").unwrap();
-        for _ in 0..2 {
-            mark_preamble(&mut store, &stage, &lead).expect("a replay marks again");
+        for aether in ["fake:1:1.0:true", "fake:2:1.0:true"] {
+            mark_preamble(&mut store, &stage, &lead, Some(aether)).expect("a replay marks again");
         }
         let marked = store.kv_get(&preamble_key(&stage.run, &lead)).unwrap();
         assert_eq!(marked.as_deref(), Some("Fix the parser."));
+        let process = store.kv_get(&preamble_aether_key(&stage.run, &lead));
+        assert_eq!(
+            process.unwrap().as_deref(),
+            Some("fake:1:1.0:true"),
+            "the process first marked"
+        );
         assert!(
             store.kv_get(&frozen).unwrap().is_some(),
             "kept for a replay"
@@ -614,7 +710,21 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let lead = AetherAgentId::parse(&format!("agt_{:026}", 8)).unwrap();
         let stage = stage(&lead);
-        mark_preamble(&mut store, &stage, &lead).expect("no error to strand the stage");
+        mark_preamble(&mut store, &stage, &lead, Some("fake:1:1.0:true"))
+            .expect("no error to strand the stage");
+        let marked = store.kv_get(&preamble_key(&stage.run, &lead)).unwrap();
+        assert_eq!(marked, None, "unmarked: deliver sends the full note");
+    }
+
+    #[test]
+    fn a_preamble_marked_on_no_known_aether_leaves_children_the_note() {
+        let mut store = Store::open_in_memory().unwrap();
+        let lead = AetherAgentId::parse(&format!("agt_{:026}", 9)).unwrap();
+        let stage = stage(&lead);
+        store
+            .kv_set(&frozen_key(&stage.run, &stage.id), "Fix the parser.")
+            .unwrap();
+        mark_preamble(&mut store, &stage, &lead, None).expect("no error to strand the stage");
         let marked = store.kv_get(&preamble_key(&stage.run, &lead)).unwrap();
         assert_eq!(marked, None, "unmarked: deliver sends the full note");
     }

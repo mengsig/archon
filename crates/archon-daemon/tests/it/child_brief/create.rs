@@ -1,8 +1,9 @@
 //! A lead's create carrying its preamble, retried against an Aether that lost
-//! `child_preamble`: the lead it left is recovered with its frozen request, a
-//! create Aether never saw goes out without it, and one that may still land
-//! holds the stage, warned, until it does. While Aether lacks the feature, a
-//! lead's children are sent the request whatever the lead was created with.
+//! `child_preamble`: the lead it left is recovered, a create Aether never saw
+//! goes out without it, and one that may still land holds the stage, warned,
+//! until it does. A child is trusted to carry its lead's preamble only while
+//! Archon reaches the Aether process the lead was marked on, with the feature;
+//! any other child is sent the request as a note.
 
 use archon_aether::client::AetherClient;
 use archon_core::run::StageState;
@@ -65,7 +66,7 @@ async fn assert_briefed_by_note(
 }
 
 #[tokio::test]
-async fn a_lead_whose_create_landed_is_recovered_with_its_preamble_after_aether_lost_it() {
+async fn a_lead_whose_create_landed_is_recovered_after_aether_lost_the_feature() {
     let h = Harness::new().await;
     h.add_pipeline(DELEGATING, DELEGATING_TOML);
     let aether = common::connect_aether_featuring(&h, &[CHILD_PREAMBLE_FEATURE]).await;
@@ -84,9 +85,10 @@ async fn a_lead_whose_create_landed_is_recovered_with_its_preamble_after_aether_
     );
     assert_eq!(h.backend.requests(), vec![sent], "no other create was sent");
     assert_briefed_by_note(&h, &aether, &item, &lead).await;
-    // Its frozen request is kept: once Aether prepends it again, it carries it.
+    // Marked on an Aether without the feature, so no child of it is known to
+    // carry the preamble, even once Aether has the feature again.
     reconnect(&h, &aether, true).await;
-    assert_briefed_by_preamble(&h, &aether, &item, &lead).await;
+    assert_briefed_by_note(&h, &aether, &item, &lead).await;
     assert!(
         stage_warnings(&h, &item).await.is_empty(),
         "nothing went wrong"
@@ -131,7 +133,51 @@ async fn a_create_that_may_still_land_holds_its_stage_until_it_does() {
     assert_eq!(h.backend.requests(), vec![sent], "still no other create");
     assert_briefed_by_note(&h, &aether, &item, &lead).await;
     reconnect(&h, &aether, true).await;
+    assert_briefed_by_note(&h, &aether, &item, &lead).await;
+}
+
+/// A delegating lead created with its preamble on an Aether with the feature.
+async fn preamble_lead(h: &Harness) -> (FakeAether, QueueItem, AetherAgentId) {
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(h, &[CHILD_PREAMBLE_FEATURE]).await;
+    let item = item_in(h, DELEGATING, "Fix the parser.").await;
+    let [sent] = h.backend.requests().try_into().expect("one create");
+    assert!(sent.child_preamble.is_some(), "sent with its preamble");
+    let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+    (aether, item, lead)
+}
+
+#[tokio::test]
+async fn a_child_whose_note_failed_on_aether_without_the_feature_gets_it_after_an_upgrade() {
+    let h = Harness::new().await;
+    let (aether, item, lead) = preamble_lead(&h).await;
     assert_briefed_by_preamble(&h, &aether, &item, &lead).await;
+    // Aether restarts on an older build; a worker's note fails there.
+    aether.set_instance_id("fake-instance-older");
+    reconnect(&h, &aether, false).await;
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    h.backend.fail_messages_to(&worker, 1);
+    handle(&h, &created(&lead, &worker, 130)).await;
+    assert!(notes_to(&h, &worker).is_empty(), "its try failed");
+    // Upgraded again: the worker still lacks the preamble, and the retry
+    // sends the note it was owed.
+    aether.set_instance_id("fake-instance-newer");
+    reconnect(&h, &aether, true).await;
+    h.dispatch().await;
+    let [note] = notes_to(&h, &worker).try_into().expect("the request");
+    assert!(note.contains(&format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}\n", item.brief)));
+}
+
+#[tokio::test]
+async fn a_child_first_seen_after_an_aether_restart_gets_the_note() {
+    let h = Harness::new().await;
+    let (aether, item, lead) = preamble_lead(&h).await;
+    // Created while Aether ran an older build, its event first handled once
+    // Aether runs one with the feature again: no preamble is known to head it.
+    aether.set_instance_id("fake-instance-restarted");
+    reconnect(&h, &aether, true).await;
+    assert_briefed_by_note(&h, &aether, &item, &lead).await;
 }
 
 #[tokio::test]

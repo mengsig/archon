@@ -2313,9 +2313,17 @@ impl AgentBackend for FakeBackend {
         if as_message {
             return Ok(false);
         }
-        self.send_message(to, note, idempotency_key).await?;
-        self.state().note_keys.insert(idempotency_key.to_owned());
-        Ok(true)
+        let sent = self.send_message(to, note, idempotency_key).await;
+        // A delivery whose reply was lost is still a note in Aether's inbox.
+        let mut state = self.state();
+        let delivered = state
+            .delivered
+            .iter()
+            .any(|(key, at, content)| key == idempotency_key && at == to && content == note);
+        if delivered {
+            state.note_keys.insert(idempotency_key.to_owned());
+        }
+        sent.map(|()| true)
     }
 
     async fn send_message_with_attachments(

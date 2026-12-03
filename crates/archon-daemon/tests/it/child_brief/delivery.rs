@@ -1,9 +1,12 @@
-//! What reaches a child, and when: only once the policy admits it, under a
-//! key of the note's own text, pointing at a file named by the request's
-//! content on one line, and retried until it lands without holding back the
-//! children beside it.
+//! What reaches a child, and when: only once the policy admits it, as a note
+//! frozen at its first attempt and sent under one key, pointing at a file
+//! named by the request's content on one line, and retried until it lands
+//! without holding back the children beside it.
 
-use archon_pipeline::child_brief::one_line;
+use std::time::Duration;
+
+use archon_core::ports::AgentBackend;
+use archon_pipeline::child_brief::{child_brief_note, one_line};
 
 use super::*;
 
@@ -87,27 +90,85 @@ async fn a_workspace_path_with_a_newline_is_named_on_one_line() {
 }
 
 #[tokio::test]
-async fn an_amended_request_after_a_lost_reply_goes_out_under_its_own_key() {
+async fn a_retry_after_a_lost_reply_repeats_the_frozen_note_across_an_amendment() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = item_with_brief(&h, "Fix the parser.").await;
+    let stage = h.running().await.remove(0);
+    let lead = stage.aether_agent.clone().expect("a lead");
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    // Aether delivers the note, but its reply is lost; then the item is amended.
+    h.backend.lose_next_message_reply();
+    handle(&h, &created(&lead, &worker, 32)).await;
+    amend(&h, &item, "Also keep the old flag.").await;
+    for _ in 0..2 {
+        h.dispatch().await;
+    }
+    let [note] = notes_to(&h, &worker)
+        .try_into()
+        .expect("one note, never two");
+    assert!(note.contains(&format!("{BRIEF_BEGIN}\n{}\n", item.brief)));
+    assert!(!note.contains("old flag"), "the note as first sent");
+    let key = format!("child-brief:{}:{worker}", stage.id);
+    let calls: Vec<String> = h.backend.message_calls();
+    assert_eq!(
+        calls,
+        vec![key.clone(), key],
+        "the retry under the first key"
+    );
+    assert!(notes_to(&h, &lead).is_empty(), "no refusal to warn of");
+    assert!(stage_warnings(&h, &item).await.is_empty());
+}
+
+#[tokio::test]
+async fn two_attempts_racing_an_amendment_send_one_note() {
     let h = Harness::new().await;
     let aether = common::connect_aether_for_delegations(&h).await;
     let item = item_with_brief(&h, "Fix the parser.").await;
     let lead = h.running().await.remove(0).aether_agent.expect("a lead");
     let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
     hold_children(&aether, Held::from([held(&worker, "worker")]));
-    // Aether delivers the note, but its reply is lost; then the item is amended.
-    h.backend.lose_next_message_reply();
-    handle(&h, &created(&lead, &worker, 32)).await;
-    let amended = amend(&h, &item, "Also keep the old flag.").await;
-    for _ in 0..2 {
-        h.dispatch().await;
-    }
-    let notes = notes_to(&h, &worker);
-    let [first, second] = notes.try_into().expect("both requests, once each");
-    assert!(first.contains(&format!("{BRIEF_BEGIN}\n{}\n", item.brief)));
-    assert!(!first.contains("old flag"), "the request as first sent");
-    assert!(second.contains(&format!("{BRIEF_BEGIN}\n{}\n", amended.brief)));
+    // The event's attempt is held in flight while the item is amended and a
+    // dispatch pass makes its own attempt.
+    let gate = h.backend.hold_next_message(&worker);
+    let (ctx, event) = (h.ctx.clone(), created(&lead, &worker, 33));
+    let first = tokio::spawn(async move { pump::handle_fleet_event(&ctx, &event).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.backend.messages_held() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first attempt is in flight");
+    amend(&h, &item, "Also keep the old flag.").await;
+    h.dispatch().await;
+    gate.add_permits(1);
+    first.await.expect("joined").expect("handled");
+    let [note] = notes_to(&h, &worker).try_into().expect("one note");
+    assert!(note.contains(&format!("{BRIEF_BEGIN}\n{}\n", item.brief)));
+    assert!(!note.contains("old flag"), "the first attempt's note");
+}
+
+#[tokio::test]
+async fn a_note_an_earlier_build_sent_is_not_sent_again() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = item_with_brief(&h, "Fix the parser.").await;
+    let stage = h.running().await.remove(0);
+    let lead = stage.aether_agent.clone().expect("a lead");
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    // An earlier build sent the note under its key; its reply was lost.
+    let note = child_brief_note(item.id.as_str(), &item.brief, false, "");
+    let legacy = format!("child-brief:{}:{worker}", stage.id);
+    h.backend
+        .send_note(&worker, &note, &legacy)
+        .await
+        .expect("sent");
+    handle(&h, &created(&lead, &worker, 34)).await;
+    assert_eq!(notes_to(&h, &worker), vec![note], "taken for the first");
     assert!(notes_to(&h, &lead).is_empty(), "no refusal to warn of");
-    assert!(stage_warnings(&h, &item).await.is_empty());
 }
 
 #[tokio::test]

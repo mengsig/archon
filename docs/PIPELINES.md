@@ -601,7 +601,8 @@ can confirm a fix by ID. If it omits the ID, Archon resolves the blocker only
 when the pass reviewed a retained commit that carries the ID's `Review-Fix`
 trailer and changes the finding's recorded path. A later edit to the fixed
 area before delivery requires explicit confirmation, even if another edit
-restores the fix. An explicit `"status": "open"` prevents inference.
+restores the fix. When approval used a trailer, delivery requires the exact
+reviewed commit. An explicit `"status": "open"` prevents inference.
 A re-raised finding needs evidence of a fix after its latest listing. A
 same-branch retry gets the finding IDs the delivery gate held open.
 

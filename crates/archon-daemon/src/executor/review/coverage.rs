@@ -1297,12 +1297,12 @@ pub(super) fn note_blockers(
     history: &mut History,
     base: Base,
     attempt: &[(String, Verdict)],
-    carried: &[(String, Verdict)],
+    (carried, objections): (&[(String, Verdict)], &[(String, Verdict)]),
 ) -> Result<Result<Vec<OpenBlocker>, String>, ArchonError> {
     let verdicts = Verdicts {
         named: &[],
         earlier: attempt,
-        left_out: &[],
+        left_out: objections,
         carried,
     };
     let (head, placed) = match place(history, base, verdicts)? {
@@ -1310,7 +1310,7 @@ pub(super) fn note_blockers(
         Err(why) => return Ok(Err(why)),
     };
     assert!(
-        placed.len() <= attempt.len() + carried.len(),
+        placed.len() <= attempt.len() + carried.len() + objections.len(),
         "each verdict is placed at most once"
     );
     open_for_record(history, placed, &head).map(Ok)
@@ -1323,19 +1323,24 @@ fn open_for_record(
     placed: Vec<Placed>,
     head: &str,
 ) -> Result<Vec<OpenBlocker>, ArchonError> {
-    assert!(placed.iter().all(|read| !read.named && !read.left_out));
+    assert!(placed.iter().all(|read| !read.named));
     let mut placed: Vec<Placed> = placed
         .into_iter()
         .map(|read| Placed {
-            named: !read.carried,
+            named: !read.carried && !read.left_out,
             ..read
         })
         .collect();
     // As `in_play` keeps them: a read nothing anchors counts for no record, and its fail stands.
     let (core, anchored) = named_and_carried(history, &placed)?;
-    assert_eq!(core.len(), placed.len(), "every read is named or carried");
-    let in_play: Vec<usize> = (0..placed.len()).filter(|i| anchored[*i]).collect();
-    for (read, held) in placed.iter_mut().zip(&anchored) {
+    let in_play: Vec<usize> = core
+        .iter()
+        .copied()
+        .zip(&anchored)
+        .filter_map(|(at, held)| held.then_some(at))
+        .collect();
+    for (at, held) in core.into_iter().zip(&anchored) {
+        let read = &mut placed[at];
         read.left_out = read.named && !read.pass && !held;
     }
     let reads: Vec<Placed> = in_play.iter().map(|i| placed[*i].clone()).collect();
@@ -1390,7 +1395,7 @@ fn blocker_resolution<'a>(
             && reads_past(history, read, fail)?
             && listing_not_read_past(history, reads, current, read, id)?.is_none()
             && let Some(path) = finding.path.as_deref()
-            && fixes_every_listing(history, reads, (current, delivered), read, (id, path))?
+            && fixes_every_listing(history, reads, (current, delivered), read, (fail, id, path))?
         {
             inferred = Some((read.agent.as_str(), true));
         }
@@ -1403,12 +1408,20 @@ fn fixes_every_listing(
     reads: &[Placed],
     (current, delivered): (&[bool], &str),
     resolution: &Placed,
-    (id, original_path): (&str, &str),
+    (fail, id, original_path): (&Placed, &str, &str),
 ) -> Result<bool, ArchonError> {
     assert!(!id.is_empty() && !original_path.is_empty());
     assert!(resolution.pass && !resolution.superseded);
     assert_eq!(reads.len(), current.len());
     for (read, held) in reads.iter().zip(current) {
+        // A legacy fail after this listing could have expressly kept the ID open.
+        if !read.pass
+            && !read.superseded
+            && read.claims.open.is_none()
+            && !history.holds(&read.head, &fail.head)?
+        {
+            return Ok(false);
+        }
         if !read.holds_open(*held, id) {
             continue;
         }

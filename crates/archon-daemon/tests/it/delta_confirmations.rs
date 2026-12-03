@@ -7,14 +7,16 @@
 //! names the reviewer and what its confirmation lacks.
 
 use std::path::Path;
+use std::time::Duration;
 
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::protocol::{Clearable, RepoPatch, RepoRef, Request, TiersPatch};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{StageOutcome, StageRun, review_tally_key};
 use serde_json::{Value, json};
 
 use crate::common::delivery::{change, record};
-use crate::common::{Harness, git};
+use crate::common::{Harness, REPO_NAME, git};
 use crate::executor::adaptive_item;
 use crate::review_rounds::{
     fail, findings_notes, handle, read_tally, reporter, retry_on_branch_of,
@@ -532,6 +534,66 @@ async fn a_later_edit_or_revert_invalidates_inferred_closure_at_delivery() {
 }
 
 #[tokio::test]
+async fn delivery_cannot_substitute_a_same_tree_commit_after_an_inferred_fix() {
+    for explicit in [false, true] {
+        check_ship_head_after_review(explicit).await;
+    }
+}
+
+async fn check_ship_head_after_review(explicit: bool) {
+    let h = Harness::new().await;
+    h.cli(Request::RepoUpdate {
+        repo: RepoRef(REPO_NAME.into()),
+        patch: RepoPatch {
+            tiers: TiersPatch {
+                fast_check: Clearable::Set(
+                    "git revert --no-edit HEAD && git revert --no-edit HEAD".into(),
+                ),
+                ..TiersPatch::default()
+            },
+            ..RepoPatch::default()
+        },
+    })
+    .await
+    .unwrap();
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let run = h.run(&item.id).await;
+    let fixed = failed_then_fixed_at(&h, &lead, &run.workspace, Some("change.txt")).await;
+    let resolved = if explicit {
+        json!(fixed.ids)
+    } else {
+        json!([fixed.ids[1]])
+    };
+    let pass = delta_review(&h, &lead, "Reviewed the fix.", confirming(&fixed, resolved)).await;
+    lead_completes(&h, &fixed.shipped, &[&fixed.first, &pass]).await;
+    let state = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = h.state(&item.id).await;
+            if state.is_terminal() {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            h.dispatch().await;
+        }
+    })
+    .await
+    .expect("the fast check and delivery settle");
+    let actual = record(&run.workspace);
+    assert_eq!(actual["tree"], fixed.shipped["tree"]);
+    assert_ne!(actual["commit"], fixed.shipped["commit"]);
+    if explicit {
+        assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    } else {
+        let QueueState::Failed { error, .. } = state else {
+            panic!("the edit after review invalidates the inference: {state:?}");
+        };
+        assert!(error.contains("differs from the reviewed head"), "{error}");
+        assert!(!h.run(&item.id).await.shipped);
+    }
+}
+
+#[tokio::test]
 async fn a_persisted_explicit_open_status_vetoes_a_covering_passs_trailer() {
     for (named, forgotten) in [(true, false), (false, false), (false, true)] {
         assert_explicit_open_stands(named, forgotten).await;
@@ -576,6 +638,95 @@ async fn assert_explicit_open_stands(named: bool, forgotten: bool) {
         .expect("the open disposition was saved");
     assert_eq!(saved["open_findings"], json!([open]));
     assert_eq!(saved["resolved_findings"], json!([resolved]));
+}
+
+#[tokio::test]
+async fn a_pruned_open_notice_prevents_a_cold_retry_from_inheriting_a_trailer_resolution() {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let fixed = failed_then_fixed_at(&h, &lead, &workspace, Some("change.txt")).await;
+    let [open, closed] = &fixed.ids;
+    let notice = confirming(&fixed, json!([closed, {"id": open, "status": "open"}]));
+    let omitted = delta_review(&h, &lead, "One finding remains open.", notice).await;
+    let verdict = confirming(&fixed, json!([closed]));
+    let pass = delta_review(&h, &lead, "Reviewed the tagged fix.", verdict).await;
+    let named = [&fixed.first, &pass];
+    lead_completes(&h, &fixed.shipped, &named).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the first attempt must respect the omitted open ID");
+    };
+    assert!(
+        error.contains(&format!("Open blocking finding IDs: {open}.")),
+        "{error}"
+    );
+
+    h.backend.forget_delegated(&omitted);
+    restart(&mut h).await;
+    let (retry, prompt) = retry_prompt(&h, &item).await;
+    assert!(prompt.contains(open), "{prompt}");
+    let mut result = fixed.shipped.clone();
+    result["review"] = json!({"verdict": "pass", "reviewers": named});
+    let refusal = crate::review_post::try_submit(&h, &retry, result)
+        .await
+        .expect_err("pruning cannot remove an objection")
+        .to_string();
+    assert!(
+        refusal.contains(&format!("Open blocking finding IDs: {open}.")),
+        "{refusal}"
+    );
+    lead_completes(&h, &fixed.shipped, &named).await;
+    assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
+}
+
+#[tokio::test]
+async fn a_carry_only_retry_cannot_skip_its_own_pruned_fail() {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let shipped = change(&h.run(&item.id).await.workspace);
+    let head = &shipped["commit"];
+    let verdict = json!({"verdict": "pass", "head": head, "findings": []});
+    let pass = delta_review(&h, &lead, "Reviewed the change.", verdict).await;
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "the lead ended before submitting".into(),
+        infra: false,
+    })
+    .await;
+    retry_on_branch_of(&h, &item).await;
+    let retry = h.running().await.remove(0);
+    assert_ne!(retry.run, lead.run);
+    let findings = json!([{"title": "missed a broken check", "blocking": true,
+        "citation": "the request", "failure_scenario": "an empty input fails",
+        "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    let failed = fail(&h, &retry, head, None, findings);
+    handle(&h, &failed).await;
+    let reviewer = failed.agent.unwrap();
+    assert_eq!(
+        read_tally(&h, &retry).await["fails"][0]["agent"],
+        reviewer.as_str()
+    );
+    h.backend.forget_delegated(&reviewer);
+    restart(&mut h).await;
+
+    let refusal = crate::review_post::try_submit(&h, &retry, shipped.clone())
+        .await
+        .expect_err("a missing review claim cannot be offered the older pass")
+        .to_string();
+    assert!(refusal.contains(&format!("{reviewer}:1")), "{refusal}");
+    let mut record = shipped.clone();
+    record["review"] = json!({"verdict": "pass", "reviewers": [pass]});
+    let refusal = crate::review_post::try_submit(&h, &retry, record)
+        .await
+        .expect_err("the retry's pruned fail stands")
+        .to_string();
+    assert!(refusal.contains(&format!("{reviewer}:1")), "{refusal}");
+    lead_completes(&h, &shipped, &[&pass]).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("carried review cannot ship past a fail at the delivered head");
+    };
+    assert!(error.contains(&format!("{reviewer}:1")), "{error}");
 }
 
 #[tokio::test]
@@ -668,6 +819,53 @@ async fn a_forgotten_delta_fail_only_confirms_fixes_in_its_saved_scope() {
     ] {
         assert_scope_survives_pruning(forgotten, legacy, skips_fix).await;
     }
+}
+
+#[tokio::test]
+async fn legacy_fail_replay_cannot_infer_away_an_objection_its_report_did_not_keep() {
+    for forgotten in [false, true] {
+        assert_legacy_fail_needs_confirmation(forgotten).await;
+    }
+}
+
+async fn assert_legacy_fail_needs_confirmation(forgotten: bool) {
+    let mut h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let fixed = failed_then_fixed_at(&h, &lead, &workspace, Some("change.txt")).await;
+    let [open, resolved] = &fixed.ids;
+    let verdict = json!({"verdict": "fail", "base": fixed.failed_head, "head": fixed.shipped["commit"],
+        "resolved_findings": [resolved, {"id": open, "status":"open"}],
+        "findings": [{"title": "new leak", "blocking": true, "citation": "the request",
+            "failure_scenario": "file descriptors never close",
+            "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]});
+    let middle = delta_review(&h, &lead, "One original blocker still stands.", verdict).await;
+    let new = format!("{middle}:1");
+    let mut tally = read_tally(&h, &lead).await;
+    let legacy = tally["reports"][1].as_object_mut().unwrap();
+    assert_eq!(legacy.remove("open_findings").unwrap(), json!([open]));
+    assert_eq!(legacy.remove("version").unwrap(), "1");
+    save_tally(&h, &lead, &tally).await;
+    if forgotten {
+        h.backend.forget_delegated(&middle);
+    }
+    std::fs::write(workspace.join("cleanup.txt"), "closed the file\n").unwrap();
+    git(&workspace, &["add", "cleanup.txt"]);
+    git(&workspace, &["commit", "-qm", "Fix the separate leak"]);
+    let delivered = record(&workspace);
+    let verdict = json!({"verdict": "pass", "head": delivered["commit"], "findings": [],
+        "resolved_findings": [new]});
+    let pass = delta_review(&h, &lead, "Confirmed the new fix.", verdict).await;
+    restart(&mut h).await;
+    lead_completes(&h, &delivered, &[&pass]).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("a legacy fail with unknown dispositions cannot clear {open}");
+    };
+    assert!(
+        error.contains(&format!("Open blocking finding IDs: {open}.")),
+        "{error}"
+    );
 }
 
 async fn assert_scope_survives_pruning(forgotten: bool, legacy: bool, skips_fix: bool) {

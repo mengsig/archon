@@ -879,6 +879,7 @@ mod tests {
         archon_queue::RunReview {
             head: commit.to_owned(),
             tree: "b".repeat(40),
+            allows_same_tree_commit: true,
         }
     }
 

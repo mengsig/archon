@@ -275,6 +275,8 @@ pub(super) async fn check_submission(
 struct Carried {
     reads: Vec<Read>,
     reviewers: Vec<Reviewer>,
+    /// Results that stand beside the carried review without earning coverage.
+    objections: Vec<Read>,
     /// An earlier recorded fail could not be read, so nothing is carried.
     lost: bool,
 }
@@ -375,7 +377,12 @@ async fn record_verified(
     if !found.implicit.is_empty() {
         tracing::info!(run = %run.id, implicit = ?found.implicit, "anchored named delta reviews on the lead's earlier reviewers");
     }
-    verified.review = Some(verified_review(run, &found.head).await?);
+    let inferred = found
+        .decisions
+        .resolved
+        .values()
+        .any(|resolution| resolution.inferred);
+    verified.review = Some(verified_review(run, &found.head, !inferred).await?);
     verified.decisions = Some(Box::new(found.decisions));
     review::record_check(structured, Some(Ok(found.reviewers)));
     review::record_reviewed_head(structured, &found.head);
@@ -392,7 +399,11 @@ async fn record_verified(
 
 /// The review a held pass verified: the branch `head` its passes were held to
 /// and that commit's tree in `run`'s workspace.
-async fn verified_review(run: &PipelineRun, head: &str) -> Result<RunReview, ArchonError> {
+async fn verified_review(
+    run: &PipelineRun,
+    head: &str,
+    allows_same_tree_commit: bool,
+) -> Result<RunReview, ArchonError> {
     assert!(is_commit_id(head), "a reviewed head is a full commit id");
     let (workspace, commit) = (run.workspace.clone(), head.to_ascii_lowercase());
     let tree = tokio::task::spawn_blocking(move || stack::tree_of(&workspace, &commit))
@@ -402,6 +413,7 @@ async fn verified_review(run: &PipelineRun, head: &str) -> Result<RunReview, Arc
     Ok(RunReview {
         head: head.to_ascii_lowercase(),
         tree: tree.to_ascii_lowercase(),
+        allows_same_tree_commit,
     })
 }
 
@@ -433,28 +445,52 @@ async fn reviewers(
     if let Some(kept) = kept_pass(ctx, (run, stage), (lead, &beneath), selection).await? {
         return Ok(kept);
     }
-    let carried = carried_reads(ctx, run, stage, lead).await?;
+    let mut carried = carried_reads(ctx, run, stage, lead).await?;
     if carried.reads.is_empty()
         && let Some(refusal) = unrun_review(ctx, run, stage, &beneath, owed).await?
     {
         return Ok(Err(refusal));
     }
     if !carried.reads.is_empty() && confirm::reviewers(lead, &beneath).next().is_none() {
+        if let Err(refusal) = add_attempt_objections(ctx, stage, &beneath, &mut carried).await? {
+            return Ok(Err(refusal));
+        }
         return carried_only(ctx, run, &carried, (selection, owed), shipped).await;
     }
-    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
+    verify_local(
+        ctx,
+        (run, stage, lead),
+        &beneath,
+        (owed, &carried),
+        selection,
+        shipped,
+    )
+    .await
+}
+
+async fn verify_local(
+    ctx: &DaemonContext,
+    (run, stage, lead): (&PipelineRun, &StageRun, &AetherAgentId),
+    beneath: &[Descendant],
+    (owed, carried): (u32, &Carried),
+    selection: Selection<'_>,
+    shipped: Option<String>,
+) -> Result<Finding, ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    assert_eq!(stage.run, run.id);
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
     // With earlier runs' reads on record, a delta reviewer may be all this run names.
     let owed_named = if carried.reads.is_empty() { owed } else { 1 };
-    let attempt = (stage, beneath.as_slice(), &recorded);
+    let attempt = (stage, beneath, &recorded);
     let (chosen, correction) = match selection {
         Selection::Settled => (
             settled_choice(ctx, (lead, attempt), owed_named).await?,
             None,
         ),
         Selection::Named(named) => {
-            match choose(ctx, (lead, attempt), &beneath, named, owed_named).await? {
+            match choose(ctx, (lead, attempt), beneath, named, owed_named).await? {
                 Ok(chosen) => (Ok(chosen), None),
-                Err(refused) if needs_known_id_rewrite(lead, &beneath, named) => (
+                Err(refused) if needs_known_id_rewrite(lead, beneath, named) => (
                     settled_choice(ctx, (lead, attempt), owed_named).await?,
                     Some(refused),
                 ),
@@ -469,8 +505,8 @@ async fn reviewers(
     let found = verify_choice(
         ctx,
         (run, stage, &recorded),
-        &beneath,
-        (owed, &carried),
+        beneath,
+        (owed, carried),
         chosen,
         shipped,
     )
@@ -479,6 +515,27 @@ async fn reviewers(
         return Ok(found);
     };
     Ok(Err(review_rewrite(found, refusal)))
+}
+
+async fn add_attempt_objections(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    beneath: &[Descendant],
+    carried: &mut Carried,
+) -> Result<Result<(), Refusal>, ArchonError> {
+    assert!(
+        !carried.reads.is_empty(),
+        "an older review would stand alone"
+    );
+    let lead = lead_of(stage)?;
+    assert!(confirm::reviewers(lead, beneath).next().is_none());
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
+    let reads = match left_out_reads(ctx, (stage, &recorded), beneath, &[]).await? {
+        Ok(reads) => reads,
+        Err(why) => return Ok(Err(Refusal::work(why))),
+    };
+    carried.objections.extend(reads);
+    Ok(Ok(()))
 }
 
 /// The finding for a lead that delegated no reviewer, from the reads `carried` alone. The
@@ -572,7 +629,11 @@ async fn carried_alone(
     let reads_at =
         |at: &[usize]| -> Vec<Read> { at.iter().map(|i| carried.reads[*i].clone()).collect() };
     // Read as named, so none anchors another; one left unnamed stands as a carried read does.
-    let read = (reads_at(&mine), Vec::new(), Some(Vec::new()));
+    let read = (
+        reads_at(&mine),
+        carried.objections.clone(),
+        Some(Vec::new()),
+    );
     let checked = holding(ctx, run, read, &reads_at(&beside), (owed, at)).await?;
     let (held, head) = match beside_tree(&run.workspace, checked, shipped).await? {
         Checked::Held(held, head, _) => (held, head),
@@ -765,7 +826,11 @@ async fn one_new_read_settles(
         resolved_findings: Vec::new(),
         open_findings: Some(Vec::new()),
     };
-    let read = (vec![(NEW_READ.to_owned(), pass)], Vec::new(), None);
+    let read = (
+        vec![(NEW_READ.to_owned(), pass)],
+        carried.objections.clone(),
+        None,
+    );
     let at = (owed, Some(whole.head.as_str()));
     let checked = holding(ctx, run, read, &carried.reads, at).await?;
     Ok(matches!(checked, Checked::Held(..)))
@@ -1112,12 +1177,15 @@ pub(super) async fn missing_review_precheck(
         Ok(beneath) => beneath,
         Err(refusal) => return Ok(Some(refusal)),
     };
-    let carried = carried_reads(ctx, run, stage, lead).await?;
+    let mut carried = carried_reads(ctx, run, stage, lead).await?;
     if carried.reads.is_empty() {
         return unrun_review(ctx, run, stage, &beneath, owed).await;
     }
     if confirm::reviewers(lead, &beneath).next().is_some() {
         return Ok(None);
+    }
+    if let Err(refusal) = add_attempt_objections(ctx, stage, &beneath, &mut carried).await? {
+        return Ok(Some(refusal));
     }
     // A cold repair keeps the review its predecessors left: it is told their IDs.
     let all = CarriedSelection::All { shipped: None };
@@ -1357,9 +1425,15 @@ async fn check_chosen(
         Err(why) => return Ok(Checked::Refused(Refusal::work(why))),
     };
     let check_with = |earlier: Option<Vec<Read>>, carrying: bool| {
-        let read = (verdicts.clone(), left_out.clone(), earlier);
-        let carried: &[Read] = if carrying { &carried.reads } else { &[] };
-        holding(ctx, run, read, carried, (owed, None))
+        let mut objections = left_out.clone();
+        let earlier_attempts: &[Read] = if carrying {
+            objections.extend_from_slice(&carried.objections);
+            &carried.reads
+        } else {
+            &[]
+        };
+        let read = (verdicts.clone(), objections, earlier);
+        holding(ctx, run, read, earlier_attempts, (owed, None))
     };
     // A run whose own whole reviews read the final head judges it afresh.
     if !carried.reads.is_empty() && picked.len() >= owed as usize {
@@ -1445,7 +1519,7 @@ async fn carried_reads(
         carried.reviewers.len(),
         "one reviewer per read"
     );
-    if let Some(lost) = lost_fail(ctx, &stages, &carried.reads, &not_reviewers).await? {
+    if let Some(lost) = carry_objections(ctx, &stages, &mut carried, &not_reviewers).await? {
         tracing::warn!(stage = %stage.id, reviewer = %lost, "an earlier run's reviewer result is still unknown, so nothing is carried");
         return Ok(Carried {
             lost: true,
@@ -1554,7 +1628,7 @@ async fn carried_read(
     });
     let open = async {
         Ok(match read_in {
-            Some(stage) => open_ids(ctx, (run, stage), Vec::new(), before).await,
+            Some(stage) => open_ids(ctx, (run, stage), Vec::new(), (before, &[])).await,
             None => BTreeSet::new(),
         })
     };
@@ -1594,36 +1668,45 @@ async fn recorded_by(
     Ok(attempts)
 }
 
-/// An earlier reviewer's missing fail or unreadable result prevents carrying the rest.
-/// A result of a child Aether lists under another role belongs to its own task.
-async fn lost_fail(
+/// Keep omitted open notices from earlier tallies. An unknown result or lost fail prevents carry.
+async fn carry_objections(
     ctx: &DaemonContext,
     stages: &[StageRun],
-    carried: &[Read],
+    carried: &mut Carried,
     not_reviewers: &[String],
 ) -> Result<Option<String>, ArchonError> {
     assert!(
         not_reviewers
             .iter()
-            .all(|a| carried.iter().all(|(c, _)| c != a)),
+            .all(|a| carried.reads.iter().all(|(c, _)| c != a)),
         "a child is carried as a reviewer or listed in another role, not both"
     );
     for earlier in stages {
         let tallied = rounds::attempt_children(ctx, &earlier.id).await?;
-        let mut failed = tallied.children.into_iter().filter(|(agent, head)| {
-            head.is_some()
-                || (!tallied.reports.contains_key(agent)
-                    && !matches!(
-                        tallied.uncounted.get(agent),
-                        Some(rounds::UncountedRead::NoFail)
-                    ))
-        });
-        let unread = |agent: &String| {
-            carried.iter().all(|(a, _)| a != agent) && !not_reviewers.contains(agent)
-        };
-        if let Some((agent, _)) = failed.find(|(agent, _)| unread(agent)) {
+        for (agent, head) in tallied.children {
             assert!(!agent.is_empty(), "a tallied child names its agent");
-            return Ok(Some(agent));
+            let mut known = carried.reads.iter().chain(&carried.objections);
+            if not_reviewers.contains(&agent) || known.any(|(a, _)| a == &agent) {
+                continue;
+            }
+            if head.is_some() {
+                return Ok(Some(agent));
+            }
+            let report = tallied.reports.get(&agent);
+            let uncounted = tallied.uncounted.get(&agent);
+            let saved = report
+                .and_then(record::Report::verdict)
+                .filter(has_dispositions)
+                .or_else(|| uncounted.and_then(rounds::UncountedRead::open_verdict));
+            match saved {
+                Some(read) if read.pass && keeps_review_open(&read) => {
+                    carried.objections.push((agent, read));
+                }
+                Some(read) if read.pass => {}
+                None if report.is_none()
+                    && matches!(uncounted, Some(rounds::UncountedRead::NoFail)) => {}
+                _ => return Ok(Some(agent)),
+            }
         }
     }
     Ok(None)
@@ -1698,7 +1781,7 @@ async fn left_out_reads(
         .aether_agent
         .as_ref()
         .expect("a checked stage has its agent");
-    assert!(!picked.is_empty(), "a review names its reviewers");
+    assert!(picked.iter().all(|child| &child.parent == lead));
     let mut tallied = rounds::attempt_children(ctx, &stage.id).await?;
     let mut reads = Vec::with_capacity(tallied.children.len());
     for (agent, tallied_head) in tallied.children {
@@ -2464,7 +2547,8 @@ async fn open_before_reviewer(
     if carried.lost {
         return Ok(BTreeSet::new());
     }
-    Ok(Box::pin(open_ids(ctx, (&run, stage), attempt, &carried.reads)).await)
+    let past = (&carried.reads[..], &carried.objections[..]);
+    Ok(Box::pin(open_ids(ctx, (&run, stage), attempt, past)).await)
 }
 
 /// The reads of the `reports` by reviewers created before `reviewer`, or whose order Aether
@@ -2497,7 +2581,7 @@ async fn open_ids(
     ctx: &DaemonContext,
     (run, stage): (&PipelineRun, &StageRun),
     attempt: Vec<Read>,
-    carried: &[Read],
+    (carried, objections): (&[Read], &[Read]),
 ) -> BTreeSet<String> {
     assert!(
         attempt.is_empty() || stage.run == run.id,
@@ -2505,10 +2589,10 @@ async fn open_ids(
     );
     let union = async {
         let handed_on = same_run_blockers(&*ctx.store.lock().await, stage)?;
-        if !holds_fail_commits(run, attempt.iter().chain(carried))? {
+        if !holds_fail_commits(run, attempt.iter().chain(carried).chain(objections))? {
             return Ok(Err("a failed read names a commit not held".to_owned()));
         }
-        let open = open_list(ctx, run, attempt, carried.to_vec()).await?;
+        let open = open_list(ctx, run, attempt, (carried.to_vec(), objections.to_vec())).await?;
         Ok::<_, ArchonError>(open.map(|open| {
             let gate = open.into_iter().map(|blocker| blocker.id);
             gate.chain(handed_on).collect::<BTreeSet<String>>()
@@ -2612,12 +2696,12 @@ async fn note_blockers(
         .expect("a reviewed stage has its lead");
     assert!(!reports.is_empty(), "a note follows a read verdict");
     let run = ctx.store.lock().await.run(&stage.run)?;
-    let carried = carried_reads(ctx, &run, stage, lead).await?.reads;
+    let carried = carried_reads(ctx, &run, stage, lead).await?;
     let attempt: Vec<Read> = reports
         .iter()
         .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
         .collect();
-    open_list(ctx, &run, attempt, carried).await
+    open_list(ctx, &run, attempt, (carried.reads, carried.objections)).await
 }
 
 /// The gate's open blockers over `attempt` and `carried` reads of `run`; it reads no
@@ -2626,7 +2710,7 @@ async fn open_list(
     ctx: &DaemonContext,
     run: &PipelineRun,
     attempt: Vec<Read>,
-    carried: Vec<Read>,
+    (carried, objections): (Vec<Read>, Vec<Read>),
 ) -> Result<Result<Vec<OpenBlocker>, String>, ArchonError> {
     let resolved = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved,
@@ -2639,7 +2723,8 @@ async fn open_list(
             onto_head: resolved.onto_head.as_deref(),
             merged_from: resolved.merged_from.as_deref(),
         };
-        coverage::note_blockers(&mut History::new(&workspace), base, &attempt, &carried)
+        let history = &mut History::new(&workspace);
+        coverage::note_blockers(history, base, &attempt, (&carried, &objections))
     });
     open.await
         .map_err(|e| ArchonError::io("open blockers task", std::io::Error::other(e)))?

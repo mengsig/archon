@@ -22,16 +22,21 @@
   pass's verified reviewers in any order. The delivery is refused once the
   pull request's base no longer starts its change where those reviewers read
   from; a `--fresh` retry then reviews again, unless the pull request was
-  retargeted or shares no history with its base, which only a new `review`
-  item can review. Items stacked on the review keep its pass meanwhile and
-  ship nothing once a retry lost it, however that retry ended and up to
-  the push itself, and a `--fresh` retry, which drops the pass as it
+  retargeted, which only a new `review` item can review, or GitHub shows
+  no base its head shares history with, which nothing can review until it
+  does. Items stacked on the review keep its pass meanwhile and ship
+  nothing once a retry lost it, however that retry ended and up to the
+  push itself, whose credentials are read before the last look at the
+  pass; a review that succeeded stands for them only on a pass its own run
+  verified, and a retry of one that holds none is taken. A `--fresh`
+  retry, which drops the pass as it
   queues, is refused while they depend on it; on a moved head the retry is
   refused, so a new `review` item reviews the new head. A retry whose kept
   review a finishing run changed after the retry weighed it is refused
   with nothing queued, and a fresh one before it tears anything down. A
   run that fails keeps no pass its own reviewers made, nor one it or a
-  lead it replaced reviewed again; a worker the lead delegates is not
+  lead it replaced reviewed again, and neither does a run that succeeds
+  past its skipped review stage; a worker the lead delegates is not
   counted as a reviewer, nor its own failing check as a review. A lead
   replaced in the run that kept the pass reviews again. `publication` is a
   review post only in a pipeline that declares a review and delivers

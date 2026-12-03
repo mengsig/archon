@@ -1266,17 +1266,24 @@ retry is refused: queue a new `review` item to review the new head. If the
 pull request's base branch moved since, so its change no longer starts
 where the reviewers read from, the delivery is refused and the lead posts
 nothing: `archon queue retry <item> --fresh` reviews it again from the new
-start. If the pull request was retargeted to another base branch, or its
-head no longer shares history with its base, no retry can review it, as a
-retry keeps the head and base branch the item was queued with: queue a new
-`review` item. A `--fresh` retry drops the kept review and reviews again,
-so it is refused while another item depends on the review. A retry is
-refused with nothing queued, to be run again, only when a run finishing
+start. If the pull request was retargeted to another base branch, no retry
+can review it, as a retry keeps the base branch the item was queued with:
+queue a new `review` item. If GitHub shows no base commit for it, or its
+head shares no history with its base, nothing can review it, by a retry or
+a new item, until GitHub shows a base its head shares history with; retry
+the item then. A `--fresh` retry drops the kept review and reviews again,
+so it is refused while another item depends on a pass the review holds. A
+retry is refused with nothing queued, to be run again, when a run finishing
 meanwhile kept, changed or dropped the review the retry had weighed; a
-finish that leaves that review as it was does not refuse it.
+finish that leaves that review as it was does not refuse it on that count.
+A `--fresh` retry is refused the same way while worktree gc or a stack
+teardown, as a finish runs one, still works in the item's worktree.
 A run that fails keeps no pass its own reviewers made, and a retry whose
 lead, or a lead replaced during it, reviews again and then fails drops the
-kept one; a worker the lead delegates is not a reviewer, and its own
+kept one, as does one that then succeeds past its skipped review stage; a
+review that succeeded stands for the items stacked on it only on a pass its
+own run verified, and `archon queue retry` of one that holds none reviews
+it again. A worker the lead delegates is not a reviewer, and its own
 failing check is not a review. If the
 lead's final report of the post cannot be read, the item still succeeds
 but its completion notice is a "Review passed, post refused or

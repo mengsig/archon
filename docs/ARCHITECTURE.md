@@ -3070,9 +3070,15 @@ by reviewing again and failing or by dropping the kept post, an item
 stacked on it stays held to the review as its run history recorded it
 (`onto::passed`), and its delivery is refused until the review item passes
 again: a later run that succeeded with no verified review of its own does
-not release it. That delivery reads the pass once more under the store
-lock right before it pushes (`ship/deliver.rs`), so a pass lost or replaced
-while its checks ran ships nothing. The head is read with no lock
+not release it, whether or not a pass is still kept, as a succeeded review
+stands only on the pass its own run verified. Finishing such a run drops
+another run's kept pass once its lead had reviewers of its own, as a
+failed run does. A retry of a review that holds no pass (`onto::holds_pass`)
+is not refused for its dependents. That delivery reads the pass once more
+under the store lock right before it pushes (`ship/deliver.rs`), with the
+push's token and destination already read (`remote::prepare`), so a pass
+lost or replaced while its checks ran ships nothing. The head is read with
+no lock
 held, so the retry confirms, under the store lock that queues it, that the
 kept post is still the one it planned for: a finish that kept, changed or
 dropped a pass meanwhile refuses the retry as unavailable, and nothing is
@@ -3096,10 +3102,13 @@ reviewer. It names the kept pass's reviewers, in any order. Its branch must
 still be at the kept head, and the pull request must still start, on its
 base branch as GitHub shows it, at the fork the reviewers read from: a
 base branch that moved is refused, the lead is told to post nothing, and
-a `--fresh` retry reviews again. A pull request retargeted since, or one
-whose head shares no history with its base, is refused the same way, but a
-retry keeps the frozen head and base branch, so the lead is told that only
-a new `review` item reviews it. A lead with reviewers of its own, or whose
+a `--fresh` retry reviews again. A pull request retargeted since is refused
+the same way, but a retry keeps the frozen base branch, so the lead is told
+that only a new `review` item reviews it. One GitHub shows no base commit
+for, or whose head shares no history with its base, has no start for any
+item to review from: the lead is told that nothing reviews it until GitHub
+shows a base its head shares history with, and to retry the item then. A
+lead with reviewers of its own, or whose
 run's replaced lead had them, is judged by them alone. Archon never posts
 the comment itself.
 

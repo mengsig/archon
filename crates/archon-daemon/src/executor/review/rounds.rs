@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::aether_ids::AetherAgentId;
-use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::{Descendant, DescendantState};
@@ -14,6 +13,7 @@ use archon_pipeline::contract::{REVIEW_CAP_WAIT_MINUTES, REVIEW_ROUND_CAP};
 use archon_pipeline::review::{ReviewFinding, Verdict};
 use serde::{Deserialize, Serialize};
 
+use super::admission::is_reviewer;
 use super::confirm::{self, Confirmation, Eligibility, Status};
 use super::handoff;
 use super::record::{self, Finding, RecordedIds, Report, Rounds};
@@ -259,6 +259,7 @@ pub(super) fn open_verdict(read: &UncountedRead) -> Option<Verdict> {
         blocking_findings: Vec::new(),
         listed_findings: Vec::new(),
         resolved_findings: Vec::new(),
+        withdrawn_findings: Vec::new(),
         open_findings: Some(ids.clone()),
     })
 }
@@ -467,6 +468,14 @@ async fn tally_children(
     let beneath = ctx.backend.descendants(lead).await?;
     let mut tally = load(ctx, &stage.id).await?;
     update_reports(ctx, stage, (lead, &beneath), (fresh, trigger), &mut tally).await?;
+    if matches!(trigger, Trigger::Finished) {
+        let settled = confirm::reviewers(lead, &beneath)
+            .filter(|d| d.state != DescendantState::Live && d.task.is_some())
+            .filter(|d| tally.attempt_holds(&d.agent, fresh, None))
+            .collect();
+        super::restate::replay_availability(ctx, &stage.id, &beneath, settled, &tally.reports)
+            .await?;
+    }
     if let Some(reason) = tally.stopped {
         return Ok(Some(Capped {
             stage: stage.id.clone(),
@@ -520,8 +529,9 @@ async fn update_reports(
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
     assert!(!stage.state.is_terminal());
     remember_named(ctx, stage, (fresh, trigger), tally).await?;
+    let purged = forget_other_roles(tally, beneath);
     let recovered = backfill_reports(ctx, stage, beneath, tally).await?;
-    let mut changed = recovered;
+    let mut changed = recovered || purged;
     let mut read = Ok(());
     for child in unread_children(tally, beneath, lead, (fresh, trigger)) {
         // Stop here: a later verdict must not be read without this one's finding IDs.
@@ -538,6 +548,30 @@ async fn update_reports(
     }
     // An unread child is still owed: the event or settle is retried.
     read
+}
+
+/// Earlier tallies could store a worker's result without a reviewer report.
+fn forget_other_roles(tally: &mut Tally, beneath: &[Descendant]) -> bool {
+    let other: BTreeSet<&str> = beneath
+        .iter()
+        .filter(|child| !is_reviewer(&child.role))
+        .map(|child| child.agent.as_str())
+        .collect();
+    let before = (tally.read.len(), tally.fails.len(), tally.other_fails.len());
+    tally.read.retain(|agent| !other.contains(agent.as_str()));
+    tally.reread.retain(|agent| !other.contains(agent.as_str()));
+    tally
+        .fails
+        .retain(|fail| !other.contains(fail.agent.as_str()));
+    tally
+        .other_fails
+        .retain(|(agent, _)| !other.contains(agent.as_str()));
+    tally
+        .uncounted
+        .retain(|agent, _| !other.contains(agent.as_str()));
+    let after = (tally.read.len(), tally.fails.len(), tally.other_fails.len());
+    assert!(after.0 <= before.0 && after.1 <= before.1 && after.2 <= before.2);
+    before != after
 }
 
 /// A lead resumed before its children were recorded: keep each child an event names, so a
@@ -573,7 +607,7 @@ fn uncounted_before<'a: 'b, 'b>(
         .take_while(move |d| d.agent != child.agent)
         .filter(move |d| d.parent == child.parent && d.task.is_some())
         .filter(|d| matches!(d.state, DescendantState::Live | DescendantState::Completed))
-        .filter(|d| d.role.eq_ignore_ascii_case(REVIEWER_ROLE) && !tally.has_read(&d.agent))
+        .filter(|d| is_reviewer(&d.role) && !tally.has_read(&d.agent))
         .filter(move |d| fresh || !earlier.iter().any(|a| a == d.agent.as_str()))
 }
 
@@ -638,9 +672,7 @@ async fn read_child(
     let reports = Some(tally.reports.as_slice());
     let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, reports);
     let verdict = verdict_of(ctx, child, &recorded, open).await?;
-    if let Ok(Some(verdict)) = &verdict
-        && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
-    {
+    if let Ok(Some(verdict)) = &verdict {
         let seen = super::seen_when_settled(ctx, child, beneath).await?;
         if tally.reports.is_empty() {
             tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
@@ -1250,9 +1282,8 @@ async fn lead_is_fresh(
 
 /// The direct children of `lead` that completed a task, in the order Aether lists them.
 fn settled_children<'a>(beneath: &'a [Descendant], lead: &AetherAgentId) -> Vec<&'a Descendant> {
-    beneath
-        .iter()
-        .filter(|d| d.parent == *lead && d.state == DescendantState::Completed)
+    confirm::reviewers(lead, beneath)
+        .filter(|d| d.state == DescendantState::Completed)
         .filter(|d| d.task.is_some())
         .collect()
 }
@@ -1332,7 +1363,7 @@ async fn backfill_reports(
             continue;
         }
         let child = beneath.iter().find(|d| d.agent.as_str() == fail.agent);
-        if child.is_some_and(|d| !d.role.eq_ignore_ascii_case(REVIEWER_ROLE)) {
+        if child.is_some_and(|d| !is_reviewer(&d.role)) {
             continue;
         }
         let report = match child {
@@ -1398,6 +1429,7 @@ impl Fail {
                 })
                 .collect(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: None,
             seen: None,
         }
@@ -1639,7 +1671,7 @@ impl ReviewersRead {
             beneath
                 .iter()
                 .filter(|d| d.agent.as_str() == agent)
-                .any(|d| !d.role.eq_ignore_ascii_case(REVIEWER_ROLE))
+                .any(|d| !is_reviewer(&d.role))
         };
         self.unreported.iter().any(|agent| !worker(agent))
     }
@@ -1973,6 +2005,7 @@ mod tests {
             blocking_findings: vec!["drops the tail".into()],
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         };
         tally.record(&old, Ok(Some(blocking)));

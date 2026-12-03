@@ -4,6 +4,7 @@
 
 use archon_aether::events::{AetherEvent, EventKind};
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_daemon::executor;
 use serde_json::json;
@@ -116,19 +117,75 @@ async fn a_reviewer_whose_task_failed_is_replaced_then_stops_the_stage() {
     );
     assert!(stop.contains("Delegate no other reviewer"), "{stop}");
 
-    failed_reviewer(&h, &lead, &named).await;
-    let read = h.backend.delegate(&lead, &named);
-    let verdict = json!({"verdict": "pass", "head": "0000003abcdef", "findings": []});
-    h.backend.complete_delegated(&read, verdict);
-    executor::reviewer_settled(&h.ctx, &lead, &read)
-        .await
-        .expect("a readable reviewer after the stop is read");
-    assert_eq!(
-        h.backend.messages().len(),
-        2,
-        "a later one is left to the gate"
-    );
+    assert_reviewer_dispatch_refused(&h, &lead, &named).await;
     assert!(h.backend.interrupts().is_empty(), "no note interrupts");
+}
+
+async fn assert_reviewer_dispatch_refused(h: &Harness, parent: &AetherAgentId, model: &str) {
+    let aether = crate::common::connect_aether_for_delegations(h).await;
+    let third = h.backend.delegate(parent, model);
+    let mut held = archon_aether::fake::agent(third.as_str(), None);
+    held["role"] = json!("reviewer");
+    held["config"] = json!({"effort": "high"});
+    aether.set_responder(
+        "get_agent",
+        std::sync::Arc::new(move |_| archon_aether::fake::Scripted::reply("agent", held.clone())),
+    );
+    aether.set_default("cancel", archon_aether::fake::Scripted::ok());
+    let kind = EventKind::AgentCreated {
+        model: model.parse().unwrap(),
+        name: "reviewer".into(),
+    };
+    handle(h, &stopped(parent, &third, kind)).await;
+    let cancelled = aether.received_named("cancel");
+    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+    assert_eq!(cancelled[0]["agent"], third.as_str());
+    assert!(
+        cancelled[0]
+            .to_string()
+            .contains("exhausted its reviewer replacements"),
+        "{cancelled:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pass_cannot_settle_past_exhaustion_even_when_events_were_missed() {
+    for replay in [false, true] {
+        let mut h = Harness::new().await;
+        let item = adaptive_item(&h).await;
+        let stage = h.running().await.remove(0);
+        let parent = stage.aether_agent.as_ref().unwrap();
+        for _ in 0..2 {
+            if replay {
+                let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+                h.backend
+                    .complete_delegated(&reviewer, json!({"verdict": "unable", "reason": BWRAP}));
+            } else {
+                failed_reviewer(&h, parent, REVIEW_MODEL).await;
+            }
+        }
+        h.restart();
+        executor::recover(&h.ctx).await.unwrap();
+        assert!(still_running(&h, &stage).await);
+        finish_with_third_pass(&h, &item, &stage).await;
+    }
+}
+
+async fn finish_with_third_pass(h: &Harness, item: &QueueItem, stage: &StageRun) {
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let third = h.backend.delegate(parent, REVIEW_MODEL);
+    let passed = crate::common::delivery::reviewed_by(h, stage, "Reviewed", &[third]).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        h.settle_running(|_| passed.clone()),
+    )
+    .await
+    .expect("exhaustion settles without waiting for a child");
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the third reviewer must not deliver after exhaustion");
+    };
+    assert!(error.contains("REVIEWER INFRASTRUCTURE:"), "{error}");
+    assert!(!still_running(h, stage).await);
 }
 
 /// A record an earlier archond kept, of agents alone, still reads: the next

@@ -2420,18 +2420,8 @@ mod tests {
         git(&repo, &["checkout", "-q", "run"]);
         git(&repo, &["merge", "-q", "--no-edit", &upstream]);
         let head = git(&repo, &["rev-parse", "HEAD"]);
-        let verdict = Verdict {
-            pass: true,
-            head: head.clone(),
-            base: Some(upstream.clone()),
-            scope_known: true,
-            findings: None,
-            blocking: None,
-            blocking_findings: Vec::new(),
-            listed_findings: Vec::new(),
-            resolved_findings: Vec::new(),
-            open_findings: Some(Vec::new()),
-        };
+        let data = serde_json::json!({"verdict": "pass", "head": head, "base": upstream});
+        let verdict = Verdict::read_result("", Some(&data), &BTreeSet::new()).unwrap();
         let named = [("agt_r".to_owned(), verdict)];
 
         let mut history = History::new(&repo);
@@ -2497,6 +2487,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         };
         let named = [("agt_r".to_owned(), verdict)];
@@ -2525,6 +2516,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         };
         (agent.to_owned(), verdict)
@@ -2748,6 +2740,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         };
         let base = Base {
@@ -2796,6 +2789,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         };
         let named = [("agt_r".to_owned(), verdict)];

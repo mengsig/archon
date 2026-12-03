@@ -962,7 +962,7 @@ pub(crate) async fn assert_ends_after_the_bound(h: &Harness, lead: &StageRun, wh
 /// A child Aether lists as completed whose task never settles.
 fn never_settling_child(h: &Harness, lead: &StageRun) {
     let parent = lead.aether_agent.as_ref().unwrap();
-    let child = h.backend.delegate_as(parent, REVIEW_MODEL, "worker");
+    let child = h.backend.delegate(parent, REVIEW_MODEL);
     h.backend.unsettle_delegated(&child);
 }
 

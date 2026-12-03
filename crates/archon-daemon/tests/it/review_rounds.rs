@@ -379,6 +379,75 @@ async fn partial_commit_evidence_still_escalates_at_the_cap() {
 }
 
 #[tokio::test]
+async fn a_capped_dispute_only_commit_ships_with_explicit_withdrawals() {
+    for restart in [false, true] {
+        capped_dispute(restart, true).await;
+    }
+}
+
+#[tokio::test]
+async fn a_capped_dispute_only_commit_cannot_claim_code_fixes() {
+    capped_dispute(true, false).await;
+}
+
+async fn capped_dispute(restart: bool, withdraw: bool) {
+    let mut review = Loop::at_cap(Fixes::None).await;
+    let workspace = review.workspace().await;
+    let old_tree = review.fixed["tree"].clone();
+    let trailers = format!(
+        "Review-Fix: {}\nReview-Fix: {}",
+        review.first_id, review.new_id
+    );
+    git(
+        &workspace,
+        &[
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Dispute the blockers: the request says to preserve existing inputs",
+            "-m",
+            &trailers,
+        ],
+    );
+    review.fixed = record(&workspace);
+    assert_ne!(review.fixed["commit"], review.capped_head);
+    assert_eq!(review.fixed["tree"], old_tree);
+    review.h.dispatch().await;
+    assert_eq!(confirmation_notes(&review.h), 1);
+    let ids = [&review.first_id, &review.new_id];
+    let resolved = if withdraw {
+        json!(ids.map(|id| json!({"id": id, "status": "withdrawn"})))
+    } else {
+        json!(ids)
+    };
+    if restart {
+        review.h.restart();
+        archon_daemon::executor::recover(&review.h.ctx)
+            .await
+            .unwrap();
+    }
+    review.confirm("pass", resolved, json!([])).await;
+    if withdraw {
+        if restart {
+            review.h.restart();
+            archon_daemon::executor::recover(&review.h.ctx)
+                .await
+                .unwrap();
+        }
+        review.finish().await;
+        assert!(matches!(
+            review.h.state(&review.item.id).await,
+            QueueState::Succeeded { .. }
+        ));
+    } else {
+        let StageState::Failed { error } = review.stage().await.state else {
+            panic!("a bare resolution does not withdraw a capped finding");
+        };
+        assert!(error.contains("must explicitly withdraw"), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn a_sweep_recovers_a_cap_handoff_after_the_event_delivery_times_out() {
     let (review, third) = Loop::pending_cap(Fixes::None).await;
     review

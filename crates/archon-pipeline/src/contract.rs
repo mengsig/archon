@@ -71,23 +71,7 @@ pub fn instructions(
     {
         out.push_str(&run_tree_rule(branch));
     }
-    if needs_verdict(stage) {
-        out.push_str(VERDICT_RULES);
-        if stage.kind == StageKind::Review && mode != WorkspaceMode::Scratch {
-            out.push_str("- In a Git workspace, include the reviewed commit as `head`.\n");
-        }
-    }
-    if owed.review.is_some_and(|duty| duty.records_verdict) {
-        out.push_str(LEAD_VERDICT_RULES);
-    }
-    if holds_verdict(stage, owed) {
-        out.push_str(SUBMIT_VERDICT_RULE);
-        if owed.requires_records() {
-            out.push_str("- Check your records with it too. Fix and resubmit any refused record (a malformed one gets 2 corrections per head). If asked to restate, keep `restating: true` on the corrected submission.\n");
-        }
-    } else if owed.requires_records() {
-        out.push_str(SUBMIT_RECORDS_RULE);
-    }
+    append_verdict_rules(&mut out, stage, mode, owed);
     if stage.scenarios == Scenarios::Strict {
         out.push_str(STRICT_SCENARIO_RULES);
         out.push_str(&strict_fail_route(stage));
@@ -112,6 +96,36 @@ pub fn instructions(
         out.push_str(EVIDENCE_RULES);
     }
     out
+}
+
+fn append_verdict_rules(out: &mut String, stage: &StageSpec, mode: WorkspaceMode, owed: Owed) {
+    assert!(
+        stage.fan_out >= 1,
+        "verdict rules are issued to a stage agent"
+    );
+    if needs_verdict(stage) {
+        out.push_str(VERDICT_RULES);
+        if stage.kind == StageKind::Review {
+            out.push_str(STANDALONE_PROOF_RULE);
+            if mode != WorkspaceMode::Scratch {
+                out.push_str("- In a Git workspace, include the reviewed commit as `head`.\n");
+            }
+        } else {
+            out.push_str(VERDICT_CITATION_RULE);
+        }
+        out.push_str(VERDICT_SUMMARY_RULE);
+    }
+    if owed.review.is_some_and(|duty| duty.records_verdict) {
+        out.push_str(LEAD_VERDICT_RULES);
+    }
+    if holds_verdict(stage, owed) {
+        out.push_str(SUBMIT_VERDICT_RULE);
+        if owed.requires_records() {
+            out.push_str("- Check your records with it too. Fix and resubmit any refused record (a malformed one gets 2 corrections per head). If asked to restate, keep `restating: true` on the corrected submission.\n");
+        }
+    } else if owed.requires_records() {
+        out.push_str(SUBMIT_RECORDS_RULE);
+    }
 }
 
 /// The section naming when Archon stops a stage of `kind` in `mode` at its
@@ -1316,7 +1330,9 @@ or rebase needs whole-change reads. List all open findings and their IDs \
 Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward \
 unless a pass covered the committed fix. The last pass reads the final head. \
 Use the merge base for a whole read. After 3 heads fail with blockers, commit all fixes and wait \
-for Archon's one final confirmation. Use its base and head. On pass, precheck and complete. \
+for Archon's one final confirmation. An empty dispute commit with the finding's trailer can \
+qualify for that confirmation. Its reviewer must explicitly withdraw the disputed ID to pass. \
+Use the confirmation's base and head. On pass, precheck and complete. \
 The stage ends after 30 minutes with no new commit or running child. If you cannot commit every fix, fail.\n";
 
 /// A review-only lead's rounds: one, whose findings it records rather than fixes.
@@ -1627,11 +1643,32 @@ finding and always fails; a review with only advice is a `pass`.\n\
 - Mark each finding `\"blocking\": true` when that rule makes it fail the verdict, \
 else `false`: a pass beside a blocking finding counts as a fail, and an unmarked \
 finding blocks when its severity is critical or high.\n\
-- A blocker quotes the request, or a spec or doc line with its path, in `citation`, \
-or gives `evidence`: a test name, command output or code line.\n\
+";
+
+const VERDICT_CITATION_RULE: &str = "- A blocker quotes the request, or a spec or doc line with \
+its path, in `citation`, or gives `evidence`: a test name, command output or code line.\n";
+
+const STANDALONE_PROOF_RULE: &str = "- Each blocking review finding gives a `citation` (a verbatim \
+quote of the request, or a spec or doc line with its path) and a rerunnable `probe` with \
+`command`, `expected`, and `observed` all filled. Archon refuses a blocker lacking either.\n";
+
+const VERDICT_SUMMARY_RULE: &str = "\
 - End the `summary` with a final line that is exactly `VERDICT: PASS` or \
 `VERDICT: FAIL`, matching the structured verdict. A missing or unreadable verdict \
 counts as a fail.\n";
+
+/// Whether the review stage was issued the rule requiring a citation and a probe.
+pub fn standalone_review_requires_proof(instructions: &str) -> bool {
+    let Some((_, verdict)) = instructions.split_once("\n## Verdict\n") else {
+        return false;
+    };
+    let section = verdict
+        .split_once(SECTION_HEADING)
+        .map_or(verdict, |(own, _)| own);
+    section
+        .lines()
+        .any(|line| line == STANDALONE_PROOF_RULE.trim_end())
+}
 
 /// The verdict of a review-only run's lead: the review is the run's whole
 /// outcome, so a fail is recorded, not reported as a stage failure.

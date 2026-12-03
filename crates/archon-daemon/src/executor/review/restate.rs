@@ -25,18 +25,17 @@ use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::review::UNABLE_REFUSAL;
+use archon_queue::Store;
 
 use self::unable::{Told, Unable, record_readable, record_unable};
-use super::record::RecordedIds;
+use super::admission::is_reviewer;
+use super::record::{RecordedIds, Report};
 use super::{open_before_reviewer, own_children, read_settling, result_of, seen_when_settled};
 use crate::context::DaemonContext;
 use crate::executor::resume;
 
 /// Unreadable reviewers one stage attempt's lead is told about; later ones are left to the gate.
 pub(in crate::executor) const MAX_NOTES: usize = 2;
-
-/// The role a lead delegates its reviewers with, as its contract asks.
-const REVIEWER_ROLE: &str = "reviewer";
 
 /// What a blocking finding must give, as the contracts issued now state it.
 const PROVEN: &str = "\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) and \"probe\" \
@@ -158,7 +157,7 @@ fn settled_reviewer<'a>(
         .iter()
         .find(|d| d.agent == *reviewer && d.parent == *lead)?;
     let settled = child.state != DescendantState::Live && child.task.is_some();
-    (settled && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)).then_some(child)
+    (settled && is_reviewer(&child.role)).then_some(child)
 }
 
 /// Send `lead` the note `text` on `reviewer`, unless it was told about it already
@@ -197,19 +196,10 @@ async fn tell_unable(
     reviewer: &Descendant,
     why: &str,
 ) -> Result<(), ArchonError> {
-    let key = unable_key(&stage.id);
-    let mut list: Vec<Unable> = load(ctx, &key).await?;
-    let recorded = list.len();
-    let at = created_at(beneath, reviewer);
-    let seen = seen_when_settled(ctx, reviewer, beneath).await?;
-    let told = record_unable(&mut list, reviewer.agent.as_str(), (at, seen));
+    let told = keep_unable(ctx, &stage.id, beneath, reviewer).await?;
     if told == Told::Gate {
         tracing::info!(stage = %stage.id, reviewer = %reviewer.agent, "reviewer that could not run left to the gate");
         return Ok(());
-    }
-    // A replay, or a stop past a full record, records nothing new.
-    if list.len() > recorded {
-        save(ctx, &key, &list, unable::MAX_UNABLE).await?;
     }
     let retry = retry_models(ctx, stage, &reviewer.model).await?;
     let model = reviewer.model.to_string();
@@ -225,16 +215,80 @@ async fn replaced_unable(
     beneath: &[Descendant],
     reviewer: &Descendant,
 ) -> Result<(), ArchonError> {
-    let key = unable_key(stage);
-    let mut list: Vec<Unable> = load(ctx, &key).await?;
-    if list.is_empty() {
-        return Ok(());
-    }
+    let mut store = ctx.store.lock().await;
+    let mut list = unavailable(&store, stage)?;
     let at = created_at(beneath, reviewer);
-    if !record_readable(&mut list, reviewer.agent.as_str(), at) {
+    if record_readable(&mut list, reviewer.agent.as_str(), at) {
+        keep_availability(&mut store, stage, &list)?;
+    }
+    Ok(())
+}
+
+async fn keep_unable(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    beneath: &[Descendant],
+    reviewer: &Descendant,
+) -> Result<Told, ArchonError> {
+    assert!(is_reviewer(&reviewer.role));
+    let at = created_at(beneath, reviewer);
+    let seen = seen_when_settled(ctx, reviewer, beneath).await?;
+    let mut store = ctx.store.lock().await;
+    if store.stage_run(stage)?.state.is_terminal() {
+        return Ok(Told::Gate);
+    }
+    let mut list = unavailable(&store, stage)?;
+    let recorded = list.len();
+    let told = record_unable(&mut list, reviewer.agent.as_str(), (at, seen));
+    if list.len() != recorded {
+        keep_availability(&mut store, stage, &list)?;
+    }
+    Ok(told)
+}
+
+/// Replay missed availability events before a finished lead can use a review.
+pub(super) async fn replay_availability(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    beneath: &[Descendant],
+    settled: Vec<&Descendant>,
+    reports: &[Report],
+) -> Result<(), ArchonError> {
+    if settled.len() < 2 || exhausted(&*ctx.store.lock().await, stage)? {
         return Ok(());
     }
-    save(ctx, &key, &list, unable::MAX_UNABLE).await
+    for child in settled {
+        assert_ne!(child.state, DescendantState::Live);
+        if reports
+            .iter()
+            .any(|report| report.agent == child.agent.as_str())
+        {
+            replaced_unable(ctx, stage, beneath, child).await?;
+            continue;
+        }
+        let outcome = match result_of(ctx, child).await? {
+            Ok(outcome) => outcome,
+            Err(why) => {
+                tracing::info!(reviewer = %child.agent, %why, "availability could not be replayed");
+                continue;
+            }
+        };
+        if was_unavailable(&outcome) && keep_unable(ctx, stage, beneath, child).await? == Told::Stop
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn was_unavailable(outcome: &StageOutcome) -> bool {
+    match outcome {
+        StageOutcome::Completed {
+            summary,
+            structured,
+        } => archon_pipeline::review::unable_to_run(summary, structured.as_ref()).is_some(),
+        _ => task_failed(outcome).is_some(),
+    }
 }
 
 /// Where `reviewer` stands among its lead's own children, oldest first: the
@@ -362,6 +416,34 @@ fn key(stage: &StageRunId) -> String {
 
 fn unable_key(stage: &StageRunId) -> String {
     format!("review_unable:{stage}")
+}
+
+pub(crate) fn exhausted(store: &Store, stage: &StageRunId) -> Result<bool, ArchonError> {
+    Ok(unable::exhausted(&unavailable(store, stage)?))
+}
+
+fn unavailable(store: &Store, stage: &StageRunId) -> Result<Vec<Unable>, ArchonError> {
+    let key = unable_key(stage);
+    let Some(raw) = store.kv_get(&key)? else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {e}")))
+}
+
+fn keep_availability(
+    store: &mut Store,
+    stage: &StageRunId,
+    list: &[Unable],
+) -> Result<(), ArchonError> {
+    assert!(
+        !list.is_empty(),
+        "availability is recorded after an unavailable review"
+    );
+    assert!(
+        list.len() <= unable::MAX_UNABLE + 1,
+        "the record is bounded"
+    );
+    store.kv_set(&unable_key(stage), &serde_json::to_string(list)?)
 }
 
 async fn load<T: serde::de::DeserializeOwned>(

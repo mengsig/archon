@@ -6,8 +6,12 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The reviewers that could not run one stage attempt records; any more stop the stage.
+/// How many unavailable reviewers get a replacement opportunity.
 pub(super) const MAX_UNABLE: usize = 8;
+
+pub(super) fn exhausted(list: &[Unable]) -> bool {
+    list.iter().any(|entry| entry.ends)
+}
 
 /// A reviewer of one stage attempt that could not run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,17 +84,14 @@ pub(super) fn record_unable(
     if let Some(told) = list.iter().find(|u| u.agent == agent) {
         return if told.ends { Told::Stop } else { Told::Retry };
     }
-    if list.iter().any(|u| u.ends) {
+    if exhausted(list) {
         return Told::Gate;
     }
-    // A full record keeps no more: each later failure stops the stage, a replay alike.
-    if list.len() >= MAX_UNABLE {
-        return Told::Stop;
-    }
+    let full = list.len() >= MAX_UNABLE;
     let replaced = list
         .iter_mut()
         .find(|u| u.replaced_by.is_none() && at >= u.seen);
-    let ends = replaced.is_some();
+    let ends = full || replaced.is_some();
     if let Some(earlier) = replaced {
         earlier.replaced_by = Some(agent.to_owned());
     }
@@ -100,7 +101,10 @@ pub(super) fn record_unable(
         ends,
         replaced_by: None,
     });
-    assert!(list.len() <= MAX_UNABLE, "the record is bounded");
+    assert!(
+        list.len() <= MAX_UNABLE + 1,
+        "the record includes at most one stop"
+    );
     if ends { Told::Stop } else { Told::Retry }
 }
 
@@ -111,7 +115,7 @@ pub(super) fn record_readable(list: &mut [Unable], agent: &str, at: usize) -> bo
     let by = Some(agent.to_owned());
     // A replayed verdict closes nothing more, and after a stop nothing is replaced.
     let replay = list.iter().any(|u| u.replaced_by == by || u.agent == agent);
-    if replay || list.iter().any(|u| u.ends) {
+    if replay || exhausted(list) {
         return false;
     }
     let Some(earlier) = list
@@ -184,7 +188,8 @@ mod tests {
         }
         let told = record_unable(&mut list, "agt_r", (MAX_UNABLE, MAX_UNABLE + 1));
         assert_eq!(told, Told::Stop, "a replacement that failed");
-        assert_eq!(list.len(), MAX_UNABLE, "the record stays bounded");
+        assert_eq!(list.len(), MAX_UNABLE + 1, "the record keeps the stop");
+        assert!(exhausted(&list));
     }
 
     /// A reviewer read after the lead was told to stop closes nothing.

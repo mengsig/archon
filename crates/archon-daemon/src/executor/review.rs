@@ -8,6 +8,7 @@
 //! by other leads, count while it still holds their heads; a lead that delegated no
 //! reviewer rests on them alone while they cover its head.
 
+pub(crate) mod admission;
 mod confirm;
 mod coverage;
 mod handoff;
@@ -20,7 +21,6 @@ use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 
 use archon_core::aether_ids::AetherAgentId;
-use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::protocol::Reply;
@@ -39,6 +39,7 @@ use crate::context::DaemonContext;
 use crate::worktree;
 use crate::worktree::shadow::Shadow;
 use crate::worktree::stack::{self, is_commit_id};
+use admission::is_reviewer;
 use coverage::{Base, Held, History, Verdicts};
 pub(super) use handoff::{FindingsFile, write_report};
 use record::{RecordedIds, Report, same_run_blockers};
@@ -230,6 +231,9 @@ pub(super) async fn check_submission(
         "a lead cannot check a child verdict as its own"
     );
     assert!(!stage.state.is_terminal());
+    if admission::exhausted(&*ctx.store.lock().await, &stage.id)? {
+        return Err(ArchonError::Forbidden(admission::EXHAUSTED.into()));
+    }
     let beneath = ctx.backend.descendants(lead).await?;
     let live = confirm::reviewers(lead, &beneath).any(|child| {
         child.agent == *agent && child.state == DescendantState::Live && child.task.is_some()
@@ -429,6 +433,16 @@ async fn reviewers(
         "reviewers belong to the run being verified"
     );
     assert!(owed > 0, "a review is owed before checking reviewers");
+    if admission::exhausted(&*ctx.store.lock().await, &stage.id)? {
+        return Ok(Err(Refusal::work(admission::EXHAUSTED)));
+    }
+    if let Some(record) = stage.stopped_review_handoff()
+        && !recovery::holds_handoff_tree(run, record).await?
+    {
+        return Ok(Err(Refusal::work(
+            "the worktree no longer holds the clean reviewed commit of the handoff",
+        )));
+    }
     let lead = lead_of(stage)?;
     let beneath = match lead_descendants(ctx, lead).await? {
         Ok(beneath) => beneath,
@@ -816,6 +830,7 @@ async fn one_new_read_settles(
         blocking_findings: Vec::new(),
         listed_findings: Vec::new(),
         resolved_findings: Vec::new(),
+        withdrawn_findings: Vec::new(),
         open_findings: Some(Vec::new()),
     };
     let read = (
@@ -1549,7 +1564,7 @@ async fn carry_lead(
     };
     let children = beneath.iter().filter(|d| d.parent == *earlier);
     let (reviewers, others): (Vec<&Descendant>, Vec<&Descendant>) =
-        children.partition(|d| d.role.eq_ignore_ascii_case(REVIEWER_ROLE));
+        children.partition(|d| is_reviewer(&d.role));
     let done = reviewers
         .into_iter()
         .filter(|d| d.state == DescendantState::Completed && d.task.is_some());
@@ -1678,7 +1693,7 @@ async fn carry_objections(
         for (agent, head) in tallied.children {
             assert!(!agent.is_empty(), "a tallied child names its agent");
             let mut known = carried.reads.iter().chain(&carried.objections);
-            if known.any(|(a, _)| a == &agent) {
+            if known.any(|(a, _)| a == &agent) || not_reviewers.contains(&agent) {
                 continue;
             }
             let uncounted = tallied.uncounted.get(&agent);
@@ -1686,9 +1701,6 @@ async fn carry_objections(
                 && let Some(notice) = uncounted.and_then(rounds::open_verdict)
             {
                 carried.objections.push((agent, notice));
-                continue;
-            }
-            if not_reviewers.contains(&agent) {
                 continue;
             }
             if head.is_some() {
@@ -1785,7 +1797,10 @@ async fn left_out_reads(
     let mut tallied = rounds::attempt_children(ctx, &stage.id).await?;
     let mut reads = Vec::with_capacity(tallied.children.len());
     for (agent, tallied_head) in tallied.children {
-        if picked.iter().any(|p| p.agent.as_str() == agent) {
+        let listed = beneath.iter().find(|d| d.agent.as_str() == agent);
+        if picked.iter().any(|p| p.agent.as_str() == agent)
+            || listed.is_some_and(|d| d.parent != *lead || !is_reviewer(&d.role))
+        {
             continue;
         }
         let saved = tallied.reports.remove(&agent);
@@ -1810,10 +1825,7 @@ async fn left_out_reads(
         if !legacy_pass && matches!(uncounted, Some(rounds::UncountedRead::NoFail)) {
             continue;
         }
-        let listed = beneath
-            .iter()
-            .find(|d| d.parent == *lead && d.agent.as_str() == agent && d.task.is_some());
-        let Some(child) = listed else {
+        let Some(child) = listed.filter(|d| d.task.is_some()) else {
             return Ok(Err(forgotten_reviewer(&agent, uncounted)));
         };
         match omitted_verdict(ctx, child, recorded).await? {
@@ -1907,6 +1919,7 @@ fn tallied_fail(head: String, report: Option<record::Report>) -> Verdict {
         blocking_findings: Vec::new(),
         listed_findings: Vec::new(),
         resolved_findings: Vec::new(),
+        withdrawn_findings: Vec::new(),
         open_findings: None,
     }
 }
@@ -2025,8 +2038,7 @@ async fn choose<'a>(
 fn needs_known_id_rewrite(lead: &AetherAgentId, beneath: &[Descendant], named: &[String]) -> bool {
     beneath.iter().any(|child| {
         child.parent == *lead
-            && (child.state == DescendantState::Stopped
-                || !child.role.eq_ignore_ascii_case(REVIEWER_ROLE))
+            && (child.state == DescendantState::Stopped || !is_reviewer(&child.role))
             && named.iter().any(|id| id == child.agent.as_str())
     })
 }
@@ -2095,9 +2107,7 @@ async fn completed_readers<'a>(
             "a reviewer still runs, so Archon cannot pick among them; wait for it or cancel it",
         )));
     }
-    let done: Vec<&Descendant> = children
-        .iter()
-        .copied()
+    let done: Vec<&Descendant> = confirm::reviewers(lead, beneath)
         .filter(|d| d.state == DescendantState::Completed && d.task.is_some())
         .collect();
     let reads = match earlier_verdicts(ctx, &done, attempt).await? {
@@ -2149,7 +2159,11 @@ fn correct_names(children: &[&Descendant], named: &[String]) -> (Vec<String>, Ve
             }
             let near: Vec<&&Descendant> = children
                 .iter()
-                .filter(|d| d.state == DescendantState::Completed && d.task.is_some())
+                .filter(|d| {
+                    is_reviewer(&d.role)
+                        && d.state == DescendantState::Completed
+                        && d.task.is_some()
+                })
                 .filter(|d| !named.iter().any(|n| n == d.agent.as_str()))
                 .filter(|d| resembles(name, d.agent.as_str()))
                 .collect();
@@ -2210,6 +2224,10 @@ async fn verdicts_of(
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(picked.len());
     for child in picked {
+        assert!(
+            is_reviewer(&child.role),
+            "a picked read has the reviewer role"
+        );
         if let Some(saved) = recorded
             .verdicts
             .get(child.agent.as_str())
@@ -2248,6 +2266,10 @@ async fn earlier_verdicts(
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
+        assert!(
+            is_reviewer(&child.role),
+            "an earlier read has the reviewer role"
+        );
         if let Some(saved) = recorded
             .verdicts
             .get(child.agent.as_str())
@@ -2322,7 +2344,7 @@ fn earlier_reviewers<'a>(
             listed(&running)
         ));
     }
-    let earlier: Vec<&Descendant> = children()
+    let earlier: Vec<&Descendant> = confirm::reviewers(lead, beneath)
         .filter(|d| d.state == DescendantState::Completed && d.task.is_some())
         .filter(|d| picked.iter().all(|p| p.agent != d.agent))
         .collect();
@@ -2353,7 +2375,7 @@ fn pick_named<'a>(
     let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
     let finished = |d: &Descendant| d.state == DescendantState::Completed && d.task.is_some();
     // A wrong list is a rewrite's to answer only with reviewers enough to name.
-    let reviewer = |d: &&&Descendant| finished(d) && d.role.eq_ignore_ascii_case(REVIEWER_ROLE);
+    let reviewer = |d: &&&Descendant| finished(d) && is_reviewer(&d.role);
     let enough = children.iter().filter(reviewer).count() >= owed as usize;
     let wrong_list = |why: String| {
         let remedy = if enough {
@@ -2383,6 +2405,12 @@ fn pick_named<'a>(
         let Some(child) = children.iter().find(|d| d.agent.as_str() == name) else {
             return Err(wrong_list(missing(&children, name)));
         };
+        if !is_reviewer(&child.role) {
+            return Err(wrong_list(format!(
+                "{name} was delegated with role `{}`, so it cannot count as a reviewer",
+                child.role
+            )));
+        }
         if !finished(child) {
             let action = match (&child.state, &child.task) {
                 (DescendantState::Live, Some(task)) => format!("Call `wait_for` with tasks [\"{task}\"]"),
@@ -2402,6 +2430,10 @@ async fn result_of(
     ctx: &DaemonContext,
     reviewer: &Descendant,
 ) -> Result<Result<StageOutcome, String>, ArchonError> {
+    assert!(
+        is_reviewer(&reviewer.role),
+        "only a reviewer supplies a review result"
+    );
     let task = reviewer.task.as_ref().expect("picked with a task");
     match ctx.backend.task_outcome(task).await {
         Ok(Some(outcome)) => Ok(Ok(outcome)),
@@ -3313,6 +3345,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         }
     }
@@ -3575,6 +3608,7 @@ mod tests {
             finding_count: Some(0),
             findings: Vec::new(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
             seen: None,
         };

@@ -86,6 +86,8 @@ pub struct Verdict {
     pub blocking_findings: Vec<String>,
     pub listed_findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
+    /// Resolved IDs explicitly withdrawn by the reviewer.
+    pub withdrawn_findings: Vec<String>,
     /// IDs explicitly held open. None when an older tally omitted this disposition.
     pub open_findings: Option<Vec<String>>,
 }
@@ -153,6 +155,10 @@ impl ReviewFinding {
     /// Finding IDs explicitly held open in a `resolved_findings` list.
     pub fn held_open(value: Option<&Value>) -> Vec<String> {
         resolved::dispositions(value, &[]).1
+    }
+
+    pub fn withdrawn(value: Option<&Value>, listed: &[Self]) -> Vec<String> {
+        resolved::dispositions(value, listed).2
     }
 
     fn from_value(value: &Value) -> Self {
@@ -401,6 +407,7 @@ impl Verdict {
         // As in a single result, an ID it lists again is open, never resolved.
         let held = |id: &String| listed.iter().any(|f| f.id.as_ref() == Some(id));
         self.resolved_findings.retain(|id| !held(id));
+        self.withdrawn_findings.retain(|id| !held(id));
         if !listed.is_empty() {
             self.findings = Some(listed.len());
             self.blocking = Some(listed.iter().filter(|f| f.blocking).count());
@@ -658,7 +665,8 @@ impl Verdict {
         if pass && !blocking_findings.is_empty() {
             return Err("its verdict passes but lists a blocking finding".to_owned());
         }
-        let (resolved_findings, open_findings) = resolved::dispositions(resolved, &listed_findings);
+        let (resolved_findings, open_findings, withdrawn_findings) =
+            resolved::dispositions(resolved, &listed_findings);
         let read = Self {
             pass,
             head,
@@ -669,6 +677,7 @@ impl Verdict {
             blocking_findings,
             listed_findings,
             resolved_findings,
+            withdrawn_findings,
             open_findings: Some(open_findings),
         };
         assert!(
@@ -858,6 +867,42 @@ block: a blocking finding gives `citation` (a short verbatim quote of the reques
 doc line with its path) or, for a defect that needs no spec (a crash, failing test, data loss or \
 security hole), `evidence` (a test name, command output or code line); restate it with one, or \
 mark it `\"blocking\": false`";
+
+/// Standalone reviews use the same finding evidence as delegated reviews.
+/// Their gate reads its own verdict and keeps a valid fail verbatim.
+pub fn standalone_refusal(
+    summary: &str,
+    structured: Option<&Value>,
+    probes: bool,
+) -> Option<String> {
+    let json = summary_json(summary);
+    let wrapped = wrapped_summary(summary).as_deref().and_then(summary_json);
+    for data in [structured, json.as_ref(), wrapped.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let findings = data.get("findings").and_then(Value::as_array);
+        if let Err(why) = validate_findings(findings) {
+            return Some(why);
+        }
+        if !probes && let Some(finding) = uncited_blocker(data) {
+            return Some(format!("{UNCITED_BLOCKER_REFUSAL}: {finding}"));
+        }
+        if probes
+            && let Some(finding) = findings
+                .into_iter()
+                .flatten()
+                .find(|finding| lacks_proof(finding))
+        {
+            assert!(!Said::is_advisory(finding));
+            let described = describe(finding).expect("proof is required for a readable blocker");
+            return Some(format!(
+                "blocking review finding needs a citation and a probe with command, expected and observed: {described}"
+            ));
+        }
+    }
+    None
+}
 
 /// Why a reviewer could not run, when its result says `"verdict": "unable"` in
 /// `structured` or else its summary's JSON: an infrastructure failure, not a verdict.
@@ -3397,6 +3442,7 @@ mod tests {
             blocking_findings: vec!["a".into(), "b".into(), "c".into()],
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         };
         record_reads(&mut result, &[("agt_r".into(), read)]);

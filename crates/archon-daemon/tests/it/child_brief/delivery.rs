@@ -11,12 +11,12 @@ use archon_pipeline::child_brief::{child_brief_note, one_line};
 use super::*;
 
 /// A request too long for a note, so the note points at its file.
-fn long_brief() -> String {
+pub(super) fn long_brief() -> String {
     format!("{}tail", "a".repeat(CHILD_BRIEF_LIMIT))
 }
 
 /// One dispatch pass that must fail, as when a child's brief is retried.
-async fn failing_pass(h: &Harness) -> ArchonError {
+pub(super) async fn failing_pass(h: &Harness) -> ArchonError {
     executor::coordination::reconcile(&h.ctx)
         .await
         .expect("coordination");
@@ -311,7 +311,7 @@ async fn a_plain_frozen_note_is_sent_only_while_its_request_file_is_there() {
     amend(&h, &item, "Also keep the old flag.").await;
     let error = failing_pass(&h).await;
     assert!(
-        error.to_string().contains("missing request file"),
+        error.to_string().contains("does not hold its request"),
         "{error}"
     );
     assert!(

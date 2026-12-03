@@ -11,11 +11,12 @@
 //! child nothing more.
 
 mod create;
+mod plain;
 
 pub(super) use create::settle_preamble;
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use archon_aether::wire::Command;
@@ -508,43 +509,9 @@ async fn deliver(
         let whole = whole_request_at(ctx, stage, &original, &workspace).await?;
         assert!(note.note.contains(&whole), "the note names its file");
     } else if note.plain {
-        check_legacy_pointer(ctx, child, stage, (&item, &workspace), &note.note).await?;
+        plain::check_pointer(ctx, child, stage, (&item, &workspace), &note.note).await?;
     }
     send(ctx, child, (&item, stage), &note.note).await
-}
-
-/// Check that a note an earlier build froze without its request names a file
-/// that is there, writing it again from the item when it names the item's;
-/// otherwise the child stays pending, shown by `get_stage`.
-async fn check_legacy_pointer(
-    ctx: &DaemonContext,
-    child: &AetherAgentId,
-    stage: &StageRun,
-    (item, workspace): (&QueueItem, &Path),
-    note: &str,
-) -> Result<(), ArchonError> {
-    assert!(!note.trim().is_empty(), "a frozen note says something");
-    let Some(pointer) = child_brief::pointer(note) else {
-        return Ok(());
-    };
-    let path = pointer.file;
-    assert!(!path.contains('\n'), "a pointer is one line");
-    if Path::new(path).is_file() {
-        return Ok(());
-    }
-    if whole_request_at(ctx, stage, item, workspace).await? == path {
-        return Ok(());
-    }
-    let text = format!(
-        "Archon has not sent child {child} its item's request: the note an earlier build \
-         froze for it names {path}, which is gone, and the item's request is no longer the \
-         one it held. Give the child the request yourself."
-    );
-    let purpose = format!("request-missing:{child}");
-    stage_note::warn(&mut *ctx.store.lock().await, &stage.id, &purpose, &text)?;
-    Err(ArchonError::Unavailable(format!(
-        "child {child}'s frozen note names a missing request file {path}"
-    )))
 }
 
 /// Freeze `composed` under `key` unless an earlier or concurrent attempt
@@ -675,15 +642,18 @@ fn note_key(stage: &StageRunId, child: &AetherAgentId) -> String {
     format!("child-brief:{stage}:{child}")
 }
 
+/// How many hex digits a [`digest`] has.
+const DIGEST_HEX: usize = 16;
+
 /// The first 16 hex digits of `text`'s SHA-256, enough to tell apart every
 /// version of one item's request or note.
 fn digest(text: &str) -> String {
     let hex: String = Sha256::digest(text.as_bytes())
         .iter()
-        .take(8)
+        .take(DIGEST_HEX / 2)
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    assert_eq!(hex.len(), 16, "eight bytes, two digits each");
+    assert_eq!(hex.len(), DIGEST_HEX, "eight bytes, two digits each");
     hex
 }
 
@@ -723,11 +693,26 @@ fn write_whole_request(workspace: &Path, item: &QueueItem) -> std::io::Result<St
         !item.brief.trim().is_empty(),
         "an empty request is not written"
     );
-    let name = format!("request-{}-{}.txt", item.id, digest(&item.brief));
+    let named = digest(&item.brief);
+    let name = request_file_name(&item.id, &named);
     review::write_report(workspace, &name, &item.brief)?;
-    let path = workspace.join(".archon/reports").join(&name);
-    assert!(path.is_absolute(), "a child in any workspace can read it");
+    let path = request_path(workspace, &item.id, &named);
     Ok(child_brief::one_line(&path.display().to_string()))
+}
+
+/// The report file name of `item`'s whole request whose [`digest`] is `named`.
+fn request_file_name(item: &QueueItemId, named: &str) -> String {
+    assert_eq!(named.len(), DIGEST_HEX, "a request's digest names it");
+    format!("request-{item}-{named}.txt")
+}
+
+/// Where `workspace`'s reports hold `item`'s whole request whose [`digest`]
+/// is `named`.
+fn request_path(workspace: &Path, item: &QueueItemId, named: &str) -> PathBuf {
+    let name = request_file_name(item, named);
+    let path = workspace.join(".archon/reports").join(name);
+    assert!(path.is_absolute(), "a child in any workspace can read it");
+    path
 }
 
 /// A note Aether refused, which no retry changes: a child still live is left

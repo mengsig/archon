@@ -1,4 +1,4 @@
-//! The built-in `swarm` pipeline against the scripted backend: a planner
+//! The `swarm` example pipeline, installed in the repository, against the scripted backend: a planner
 //! commits `.archon/swarm-plan.json`, archond checks it and gives `build`
 //! one worker per task, and the integrator sends tasks back at most twice.
 
@@ -21,6 +21,12 @@ use serde_json::{Value, json};
 
 const TASKS: [&str; 3] = ["api", "cli", "docs"];
 const SIX_TASKS: [&str; 6] = ["api", "cli", "docs", "parse", "render", "store"];
+
+async fn swarm_harness() -> Harness {
+    let h = Harness::new().await;
+    h.install_example("swarm");
+    h
+}
 
 fn swarm_model_plan() -> ModelPlan {
     let stages = ["plan", "build", "integrate"]
@@ -85,7 +91,7 @@ async fn planned(h: &Harness, title: &str, plan: Option<&Value>) -> (QueueItem, 
     let item = h
         .enqueue_in("swarm", title, swarm_model_plan())
         .await
-        .expect("the swarm built-in enqueues");
+        .expect("the swarm example enqueues");
     h.dispatch().await;
     let run = h.run(&item.id).await;
     let running = h.running().await;
@@ -213,7 +219,7 @@ fn assert_worker_prompts(h: &Harness, run: &PipelineRun) {
 
 #[tokio::test]
 async fn a_written_plan_gives_each_task_a_worker_with_its_task_and_peers() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     let (_, run) = planned(&h, "split three ways", Some(&swarm_plan(&TASKS))).await;
     let workers = running_workers(&h, 1, TASKS.len()).await;
     assert_worker_prompts(&h, &run);
@@ -249,7 +255,7 @@ async fn a_written_plan_gives_each_task_a_worker_with_its_task_and_peers() {
 /// and its worker is told to use that module as it is.
 #[tokio::test]
 async fn a_task_may_consume_a_file_already_in_the_repository() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     commit_file(&h.repo, "greet.py", "def greet():\n    return 'hi'\n");
     let mut plan = swarm_plan(&TASKS);
     plan["tasks"][2]["consumes"] = json!(["greet.py"]);
@@ -270,7 +276,7 @@ async fn a_task_may_consume_a_file_already_in_the_repository() {
 /// A restart rebuilds the run from the recorded assignment, never the file.
 #[tokio::test]
 async fn a_restart_keeps_the_assigned_workers() {
-    let mut h = Harness::new().await;
+    let mut h = swarm_harness().await;
     let (_, run) = planned(&h, "restart mid-swarm", Some(&swarm_plan(&TASKS))).await;
     running_workers(&h, 1, TASKS.len()).await;
     let created = h.backend.created();
@@ -284,7 +290,7 @@ async fn a_restart_keeps_the_assigned_workers() {
 
 #[tokio::test]
 async fn the_integrator_sends_tasks_back_at_most_twice() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     let (item, run) = planned(&h, "loop the swarm", Some(&swarm_plan(&TASKS))).await;
     for attempt in 1..=3 {
         build_round(&h, &run, attempt, &TASKS).await;
@@ -327,6 +333,7 @@ async fn six_worker_swarm() -> (Harness, QueueItem, PipelineRun) {
     config.limits.max_parallel_agents = SIX_TASKS.len() as u32;
     config.limits.max_per_repo = SIX_TASKS.len() as u32;
     let h = Harness::with_config(config).await;
+    h.install_example("swarm");
     let (item, run) = planned(&h, "retry named workers", Some(&swarm_plan(&SIX_TASKS))).await;
     build_round(&h, &run, 1, &SIX_TASKS).await;
     running_integrator(&h, 1).await;
@@ -521,7 +528,7 @@ async fn corrected(h: &Harness, refused: &Value, problem: &str) {
 
 #[tokio::test]
 async fn a_task_objective_over_the_limit_is_corrected_in_the_plan_stage() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     let mut plan = swarm_plan(&TASKS);
     plan["tasks"][1]["objective"] = json!("x".repeat(8001));
     corrected(&h, &plan, "has more than 8000 bytes").await;
@@ -529,7 +536,7 @@ async fn a_task_objective_over_the_limit_is_corrected_in_the_plan_stage() {
 
 #[tokio::test]
 async fn more_tasks_than_the_agent_caps_allow_are_corrected_in_the_plan_stage() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     h.repo_config("[limits]\nmax_per_repo = 3\n");
     let plan = swarm_plan(&["a", "b", "c", "d"]);
     corrected(&h, &plan, "its plan has 4 tasks").await;
@@ -546,7 +553,7 @@ async fn more_tasks_than_the_agent_caps_allow_are_corrected_in_the_plan_stage() 
 
 #[tokio::test]
 async fn an_interface_written_as_a_string_is_corrected_in_the_plan_stage() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     let mut plan = swarm_plan(&TASKS);
     plan["tasks"][0]["provides"] = json!(["parse"]);
     corrected(&h, &plan, "it is not a plan").await;
@@ -556,11 +563,11 @@ async fn an_interface_written_as_a_string_is_corrected_in_the_plan_stage() {
 /// say "passed, but" ends the stage.
 #[tokio::test]
 async fn a_planner_s_own_failure_is_never_sent_back() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     let item = h
         .enqueue_in("swarm", "planner gives up", swarm_model_plan())
         .await
-        .expect("the swarm built-in enqueues");
+        .expect("the swarm example enqueues");
     h.dispatch().await;
     let failure = StageOutcome::Failed {
         error: "FAILED: tests passed, but packaging failed".into(),
@@ -575,11 +582,11 @@ async fn a_planner_s_own_failure_is_never_sent_back() {
 
 #[tokio::test]
 async fn a_committed_plan_is_refused() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     let item = h
         .enqueue_in("swarm", "plan committed", swarm_model_plan())
         .await
-        .expect("the swarm built-in enqueues");
+        .expect("the swarm example enqueues");
     h.dispatch().await;
     let run = h.run(&item.id).await;
     let text = serde_json::to_string_pretty(&swarm_plan(&TASKS)).expect("json");
@@ -597,11 +604,11 @@ async fn a_committed_plan_is_refused() {
 /// Committing the plan and then untracking it still leaves it in history.
 #[tokio::test]
 async fn a_plan_committed_then_untracked_is_refused() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     let item = h
         .enqueue_in("swarm", "plan untracked", swarm_model_plan())
         .await
-        .expect("the swarm built-in enqueues");
+        .expect("the swarm example enqueues");
     h.dispatch().await;
     let run = h.run(&item.id).await;
     let text = serde_json::to_string_pretty(&swarm_plan(&TASKS)).expect("json");
@@ -627,11 +634,11 @@ async fn a_plan_committed_then_untracked_is_refused() {
 
 #[tokio::test]
 async fn a_staged_plan_is_refused() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     let item = h
         .enqueue_in("swarm", "plan staged", swarm_model_plan())
         .await
-        .expect("the swarm built-in enqueues");
+        .expect("the swarm example enqueues");
     h.dispatch().await;
     let run = h.run(&item.id).await;
     let text = serde_json::to_string_pretty(&swarm_plan(&TASKS)).expect("json");
@@ -650,7 +657,7 @@ async fn a_staged_plan_is_refused() {
 /// A merged role branch a crash left behind goes when the run ends.
 #[tokio::test]
 async fn a_run_that_ends_deletes_the_role_branches_left_merged() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     let (item, run) = planned(&h, "branch left", Some(&swarm_plan(&TASKS))).await;
     for attempt in 1..=3 {
         build_round(&h, &run, attempt, &TASKS).await;
@@ -669,7 +676,7 @@ async fn a_run_that_ends_deletes_the_role_branches_left_merged() {
 
 #[tokio::test]
 async fn an_invalid_or_missing_plan_fails_the_plan_stage_with_every_problem() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     let mut overlapping = swarm_plan(&TASKS);
     overlapping["tasks"][2]["paths"] = json!(["api/docs.md"]);
     overlapping["checks"] = json!([]);
@@ -690,7 +697,7 @@ async fn an_invalid_or_missing_plan_fails_the_plan_stage_with_every_problem() {
 /// A team is admitted whole: more tasks than may run at once would wait forever.
 #[tokio::test]
 async fn a_plan_beyond_the_agent_caps_is_refused() {
-    let h = Harness::new().await;
+    let h = swarm_harness().await;
     h.repo_config("[limits]\nmax_per_repo = 2\n");
     let error = plan_refusal(&h, Some(&swarm_plan(&TASKS)), "its plan has 3 tasks").await;
     assert!(error.contains("run at most 2 at once here"), "{error}");

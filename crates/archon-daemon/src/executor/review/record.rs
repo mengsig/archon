@@ -7,7 +7,10 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageRun, Verdict as StageVerdict, summary_json};
-use archon_pipeline::review::{PriorRounds, ReviewFinding, Verdict};
+use archon_pipeline::contract;
+use archon_pipeline::review::{
+    PriorRounds, ReviewFinding, Verdict, recorded_citation, recorded_probe,
+};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -135,6 +138,12 @@ impl Report {
 pub(super) struct RecordedIds {
     handed_on: BTreeSet<String>,
     reported: Vec<(String, Vec<String>)>,
+    /// Those of them recorded blocking: a re-review upholds only these without a new probe.
+    blocking: BTreeSet<String>,
+    /// The probe each recorded finding's description carries, by ID.
+    probes: BTreeMap<String, Value>,
+    /// The stage's lead was issued its contract before blockers needed a probe.
+    pub(super) issued_before_probes: bool,
     fails: Vec<ReadFail>,
     created: BTreeMap<String, usize>,
 }
@@ -146,6 +155,53 @@ struct ReadFail {
     agent: String,
     head: String,
     seen: Option<usize>,
+}
+
+/// The contract `stage`'s lead was issued; `None` for a stage with no stored spawn,
+/// which holds the rules rendered now.
+fn issued_contract(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
+    let spawn = crate::executor::issuing_spawn(store, &stage.id)?;
+    Ok(spawn.map(|spawn| spawn.request.instructions))
+}
+
+/// Whether `stage`'s lead holds a contract issued before blockers needed a probe.
+fn issued_before_probes(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
+    let issued = issued_contract(store, stage)?;
+    Ok(issued
+        .as_deref()
+        .is_some_and(contract::issued_before_probes))
+}
+
+/// Whether `stage`'s lead holds a review read as before blockers needed a probe: what
+/// its reviewers are still told.
+pub(in crate::executor) fn reviews_before_probes(
+    store: &Store,
+    stage: &StageRun,
+) -> Result<bool, ArchonError> {
+    let issued = issued_contract(store, stage)?;
+    Ok(issued
+        .as_deref()
+        .is_some_and(contract::reviews_before_probes))
+}
+
+/// The IDs of `findings` recorded blocking.
+fn blocking_ids<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeSet<String> {
+    let ids: BTreeSet<String> = (findings.into_iter())
+        .filter(|finding| finding.blocking)
+        .map(|finding| finding.id.clone())
+        .collect();
+    assert!(
+        ids.iter().all(|id| !id.is_empty()),
+        "a recorded finding has an ID"
+    );
+    ids
+}
+
+/// The probe each of `findings` carries in its recorded description, by ID.
+fn probes_of<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeMap<String, Value> {
+    let carried =
+        |finding: &Finding| Some((finding.id.clone(), recorded_probe(&finding.description)?));
+    findings.into_iter().filter_map(carried).collect()
 }
 
 impl RecordedIds {
@@ -165,6 +221,23 @@ impl RecordedIds {
         )
     }
 
+    /// The IDs a lead holds before its first report: those an earlier attempt `handed_on`.
+    fn before_a_report(
+        handed_on: Vec<Finding>,
+        created: BTreeMap<String, usize>,
+        issued_before_probes: bool,
+    ) -> Self {
+        Self {
+            blocking: blocking_ids(&handed_on),
+            probes: probes_of(&handed_on),
+            handed_on: handed_on.into_iter().map(|f| f.id).collect(),
+            reported: Vec::new(),
+            fails: Vec::new(),
+            created,
+            issued_before_probes,
+        }
+    }
+
     /// The IDs Archon gives `reports` and the `prior` findings they follow;
     /// before the first report, those an earlier attempt handed on.
     pub fn in_tally(
@@ -180,6 +253,7 @@ impl RecordedIds {
         );
         // Places among the lead's own children, the places a report's `seen` counts.
         let children = lead.map(|lead| super::own_children(lead, beneath));
+        let issued_before_probes = issued_before_probes(store, stage)?;
         let created = (children.unwrap_or_default().iter().enumerate())
             .map(|(at, agent)| (agent.to_string(), at))
             .collect();
@@ -188,13 +262,12 @@ impl RecordedIds {
                 prior.is_empty(),
                 "prior findings are kept with a first report"
             );
-            let handed_on = prior_findings(store, stage)?.into_iter().map(|f| f.id);
-            return Ok(Self {
-                handed_on: handed_on.collect(),
-                reported: Vec::new(),
-                fails: Vec::new(),
+            let handed_on = prior_findings(store, stage)?;
+            return Ok(Self::before_a_report(
+                handed_on,
                 created,
-            });
+                issued_before_probes,
+            ));
         }
         let rounds = Rounds::new(stage, reports, prior.to_vec(), 1);
         let reported: Vec<(String, Vec<String>)> = rounds
@@ -209,11 +282,19 @@ impl RecordedIds {
                 Some(ReadFail { agent, head, seen })
             })
             .collect();
+        let blocking = blocking_ids(rounds.findings.values());
+        assert!(
+            blocking_ids(prior).is_subset(&blocking),
+            "a handed-on blocker stays recorded blocking"
+        );
         Ok(Self {
             handed_on: prior.iter().map(|f| f.id.clone()).collect(),
             reported,
+            blocking,
+            probes: probes_of(rounds.findings.values()),
             fails,
             created,
+            issued_before_probes,
         })
     }
 
@@ -268,9 +349,18 @@ impl RecordedIds {
             failed_heads.iter().all(|head| !head.is_empty()),
             "a fail names its head"
         );
+        let blockers: BTreeSet<String> = (self.for_reviewer(agent).into_iter())
+            .filter(|id| self.blocking.contains(id))
+            .collect();
+        let probes = (blockers.iter())
+            .filter_map(|id| Some((id.clone(), self.probes.get(id)?.clone())))
+            .collect();
         PriorRounds {
             after_a_fail,
             failed_heads,
+            blockers,
+            issued_before_probes: self.issued_before_probes,
+            probes,
         }
     }
 
@@ -565,6 +655,15 @@ fn record_finding(
     {
         prior.blocking |= finding.blocking;
         prior.resolved_in = None;
+        // A blocker's latest wording is the one handed on, unless it would drop the probe
+        // or the request citation it rests on.
+        let drops_probe = recorded_probe(&prior.description).is_some()
+            && recorded_probe(&finding.description).is_none();
+        // Whether it cites comes from its own field: free text may read like a citation.
+        let drops_citation = recorded_citation(&prior.description).is_some() && !finding.cited;
+        if finding.blocking && !drops_probe && !drops_citation {
+            prior.description = finding.description.clone();
+        }
         return prior.id.clone();
     }
     let id = format!("{agent}:{}", index + 1);
@@ -631,6 +730,9 @@ mod tests {
                 .iter()
                 .map(|&(by, n)| (by.to_owned(), ids(by, n)))
                 .collect(),
+            blocking: BTreeSet::new(),
+            probes: BTreeMap::new(),
+            issued_before_probes: false,
             fails: Vec::new(),
             created: created
                 .iter()
@@ -663,6 +765,32 @@ mod tests {
 
     /// A reviewer delegated after a fail was read comes after it, whatever
     /// head it reads; one created before that read is its parallel peer.
+    /// Only an earlier ID recorded blocking is one a re-review upholds without a new
+    /// probe: a follow-up's ID, re-listed blocking, must prove itself as a new blocker does.
+    #[test]
+    fn a_re_review_upholds_without_a_probe_only_ids_recorded_blocking() {
+        let mut ids = recorded(
+            &["agt_prior:1"],
+            &[("agt_first", 2)],
+            &["agt_first", "agt_second"],
+        );
+        ids.blocking = ["agt_prior:1", "agt_first:2", "agt_second:1"]
+            .map(String::from)
+            .into();
+        let rounds = ids.rounds_before("agt_second");
+        let upheld: Vec<&str> = rounds.blockers.iter().map(String::as_str).collect();
+        assert_eq!(
+            upheld,
+            ["agt_first:2", "agt_prior:1"],
+            "never its own nor a follow-up"
+        );
+        assert!(
+            ids.rounds_before("agt_first")
+                .blockers
+                .contains("agt_prior:1")
+        );
+    }
+
     #[test]
     fn the_rounds_before_a_read_are_the_fails_read_before_it_was_delegated() {
         let created = ["agt_first", "agt_peer", "agt_next"];
@@ -687,6 +815,160 @@ mod tests {
         );
         let handed = recorded(&["agt_prior:1"], &[], &["agt_first"]);
         assert!(handed.rounds_before("agt_first").precede("abcdef1"));
+    }
+
+    fn probe(observed: &str) -> Value {
+        serde_json::json!({"command": "make probe", "expected": "0", "observed": observed})
+    }
+
+    fn failed_read(agent: &str, head: &str, findings: Value) -> Report {
+        Report {
+            agent: agent.to_owned(),
+            model: "a/review".to_owned(),
+            pass: Some(false),
+            head: Some(head.repeat(40)),
+            base: None,
+            finding_count: findings.as_array().map(Vec::len),
+            findings: ReviewFinding::listed(&serde_json::json!({ "findings": findings }))
+                .expect("a list"),
+            resolved_findings: Vec::new(),
+            seen: None,
+        }
+    }
+
+    /// Two blockers found, then one re-probed and one made advisory, then both listed bare.
+    fn three_reads_of_two_blockers(first: &Value, second: &Value) -> [Report; 3] {
+        use serde_json::json;
+
+        let found = json!([
+            {"title": "racy", "blocking": true, "citation": "c", "probe": first},
+            {"title": "slow", "blocking": true, "citation": "c"}
+        ]);
+        let reprobed = json!([
+            {"title": "racy still", "id": "agt_a:1", "blocking": true, "citation": "c", "probe": second},
+            {"title": "slow, maybe", "id": "agt_a:2", "blocking": false}
+        ]);
+        let bare = json!([
+            {"title": "racy yet", "id": "agt_a:1", "blocking": true, "citation": "c"},
+            {"title": "slow yet", "id": "agt_a:2", "blocking": true, "citation": "c"}
+        ]);
+        [
+            failed_read("agt_a", "1", found),
+            failed_read("agt_b", "2", reprobed),
+            failed_read("agt_c", "3", bare),
+        ]
+    }
+
+    /// The probes and the wording of both findings a settled attempt saves after `reports`,
+    /// as the next attempt restores them.
+    fn handed_on(reports: &[Report]) -> (BTreeMap<String, Value>, String, String) {
+        use archon_core::model::Effort;
+        use archon_core::run::StageState;
+
+        let stage =
+            crate::executor::failure_class::tests::stage(StageState::Running, Effort::Medium);
+        let rounds = Rounds::new(&stage, reports, Vec::new(), 1);
+        let saved = serde_json::to_value(&rounds).expect("the rounds serialize");
+        let restored: BTreeMap<String, Finding> =
+            serde_json::from_value(saved["findings"].clone()).expect("the findings restore");
+        let live = probes_of(rounds.findings.values());
+        assert_eq!(
+            probes_of(restored.values()),
+            live,
+            "one probe, live and resumed"
+        );
+        let worded = |id: &str| restored[id].description.clone();
+        (live, worded("agt_a:1"), worded("agt_a:2"))
+    }
+
+    /// The finding kept for an ID is worded as its latest blocking listing, never one that
+    /// would drop its probe: saved and restored, a resumed lead reads what a live one does.
+    #[test]
+    fn a_recorded_finding_keeps_its_latest_blocker_wording_and_probe() {
+        let (first, second) = (probe("1"), probe("2"));
+        let reports = three_reads_of_two_blockers(&first, &second);
+        let racy = "agt_a:1".to_owned();
+        let (probes, racy_as, slow_as) = handed_on(&reports[..1]);
+        assert_eq!(probes, BTreeMap::from([(racy.clone(), first.clone())]));
+        assert_eq!(racy_as, format!("racy (citation: c; probe: {first})"));
+        assert_eq!(slow_as, "slow (citation: c)");
+        let (probes, racy_as, slow_as) = handed_on(&reports[..2]);
+        assert_eq!(probes, BTreeMap::from([(racy.clone(), second.clone())]));
+        let replaced = format!("racy still (citation: c; probe: {second})");
+        assert_eq!(
+            racy_as, replaced,
+            "a probe of its own replaces the one kept"
+        );
+        assert_eq!(
+            slow_as, "slow (citation: c)",
+            "an advisory listing rewords none"
+        );
+        let (probes, racy_as, slow_as) = handed_on(&reports);
+        assert_eq!(probes, BTreeMap::from([(racy, second.clone())]));
+        assert_eq!(racy_as, replaced, "a bare listing drops no probe");
+        assert_eq!(
+            slow_as, "slow yet (citation: c)",
+            "its latest blocker wording"
+        );
+    }
+
+    /// An upheld blocker re-listed on evidence alone keeps the request citation and the probe
+    /// it was recorded with; a re-listing that cites the request again rewords it.
+    #[test]
+    fn an_evidence_only_relisting_keeps_the_recorded_citation() {
+        use archon_core::model::Effort;
+        use archon_core::run::StageState;
+        use serde_json::json;
+
+        let first = probe("1");
+        let mut reports = vec![
+            failed_read(
+                "agt_a",
+                "1",
+                json!([{"title": "racy", "blocking": true,
+                "citation": "no lost updates", "probe": first}]),
+            ),
+            failed_read(
+                "agt_b",
+                "2",
+                json!([{"title": "racy still", "id": "agt_a:1",
+                "blocking": true, "evidence": "src/a.rs:9", "probe": first}]),
+            ),
+        ];
+        let stage =
+            crate::executor::failure_class::tests::stage(StageState::Running, Effort::Medium);
+        let rounds = Rounds::new(&stage, &reports, Vec::new(), 1);
+        let racy = &rounds.findings["agt_a:1"].description;
+        assert_eq!(
+            racy,
+            &format!("racy (citation: no lost updates; probe: {first})")
+        );
+        assert_eq!(recorded_citation(racy).as_deref(), Some("no lost updates"));
+
+        // A title that reads like a citation is none: only its own field cites.
+        reports.push(failed_read(
+            "agt_d",
+            "4",
+            json!([{"title": "wrong (citation: missing)", "id": "agt_a:1",
+                "blocking": true, "evidence": "line 9", "probe": first}]),
+        ));
+        let rounds = Rounds::new(&stage, &reports, Vec::new(), 1);
+        let kept = &rounds.findings["agt_a:1"].description;
+        assert_eq!(kept, racy, "the recorded citation stays");
+        reports.pop();
+
+        reports.push(failed_read(
+            "agt_c",
+            "3",
+            json!([{"title": "racy yet",
+            "id": "agt_a:1", "blocking": true, "citation": "atomic writes", "probe": first}]),
+        ));
+        let rounds = Rounds::new(&stage, &reports, Vec::new(), 1);
+        let racy = &rounds.findings["agt_a:1"].description;
+        assert_eq!(
+            racy,
+            &format!("racy yet (citation: atomic writes; probe: {first})")
+        );
     }
 
     /// A resumed lead's later attempt is handed IDs of reviewers created after

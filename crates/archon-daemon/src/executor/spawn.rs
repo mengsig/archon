@@ -179,7 +179,7 @@ pub(crate) fn issuing_spawn(
     store: &Store,
     id: &StageRunId,
 ) -> Result<Option<StoredSpawn>, ArchonError> {
-    let mut spawn = match load_spawn(store, id) {
+    let spawn = match load_spawn(store, id) {
         Ok(spawn) => spawn,
         Err(ArchonError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
@@ -187,7 +187,15 @@ pub(crate) fn issuing_spawn(
     if spawn.resume.is_none() {
         return Ok(Some(spawn));
     }
-    let mut stage = store.stage_run(id)?;
+    first_issuing(store, store.stage_run(id)?, spawn)
+}
+
+/// [`issuing_spawn`] for `spawn`, the request of `stage`, which need not be stored yet.
+fn first_issuing(
+    store: &Store,
+    mut stage: StageRun,
+    mut spawn: StoredSpawn,
+) -> Result<Option<StoredSpawn>, ArchonError> {
     let stages = store.stage_runs(&stage.run)?;
     // Each step goes strictly earlier, so the walk ends within the run.
     for _ in 0..stages.len() {
@@ -968,8 +976,22 @@ impl Target<'_> {
                 effort.sized(),
             ),
         };
+        let builders = self.builder_rules(plan, workers);
         let workers = workers.map(contract::worker_rule).unwrap_or_default();
-        format!("{contract}{rules}{workers}")
+        format!("{contract}{rules}{workers}{builders}")
+    }
+
+    /// The Builders section, for a work lead in a worktree whose pipeline
+    /// declares builders; empty for any other agent, a `direct` one included.
+    fn builder_rules(&self, plan: &SpawnPlan, workers: Option<&Narrowed>) -> String {
+        if !plan.offers_builders || plan.workspace != WorkspaceMode::Worktree {
+            return String::new();
+        }
+        assert_eq!(plan.kind, StageKind::Work, "only a work lead builds");
+        let staffed = workers.is_some_and(|narrowed| !narrowed.policy.workers.is_empty());
+        let tier = self.catalog.tier_of(&plan.choice.model);
+        let peer_messaging = staffed && self.config.limits.peer_messaging;
+        contract::builder_rules(&plan.choice, tier, staffed, peer_messaging)
     }
 }
 
@@ -1167,6 +1189,12 @@ fn reserve_one(
     let id = StageRunId::new();
     let nth = retry.as_ref().map(|r| r.nth);
     let workers = delegation_policy(target, plan);
+    if let Some(narrowed) = workers.as_ref().filter(|n| !n.policy.workers.is_empty())
+        && plan.kind == StageKind::Work
+        && target.item.intent.is_some()
+    {
+        super::acceptance::record_builders(store, &id, &narrowed.policy, target.catalog)?;
+    }
     // Decided once, here: the request's words and the record of them agree.
     let effort = EffortContract::of(target.config.models.effort_sizing());
     let issued = (&id, workers.as_ref(), effort);
@@ -1223,7 +1251,7 @@ fn bind_takeover(
         "a retry waits until later"
     );
     // An infrastructure replacement is a fresh agent: the kept one was lost.
-    let (resume, replaces) = match resume::takeover(store, run, plan, retry.is_some())? {
+    let (resume, replaces) = match resume::takeover(store, run, (plan, spawn), retry.is_some())? {
         Takeover::Fresh => (None, None),
         Takeover::Resume(kept) => (
             Some(resume::with_deadline(kept, spawn.request.deadline)),
@@ -1364,7 +1392,14 @@ fn save_review_spawn(
     reviews: bool,
     replacing: Option<&StageRun>,
 ) -> Result<(), ArchonError> {
-    if let Some(handoff) = super::review::prior_handoff(store, stage, reviews, replacing)? {
+    // A resumed agent keeps the contract first issued to it, not the one rendered now.
+    let held = match spawn.resume {
+        None => Some(spawn.request.instructions.clone()),
+        Some(_) => first_issuing(store, stage.clone(), spawn.clone())?
+            .map(|issuing| issuing.request.instructions),
+    };
+    let handed = (reviews, held.as_deref());
+    if let Some(handoff) = super::review::prior_handoff(store, stage, handed, replacing)? {
         assert!(!spawn.request.objective.is_empty());
         spawn.request.objective.push_str(&handoff.text);
         if let Some(resume) = &mut spawn.resume {

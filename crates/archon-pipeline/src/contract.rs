@@ -7,6 +7,7 @@ use std::path::Path;
 use archon_core::catalog::{Gate, StageKind, WorkspaceMode};
 use archon_core::deadline;
 use archon_core::model::{EFFORT_RUBRIC, Effort, EffortContract, ModelChoice, ModelRef};
+use archon_core::model_tier::Tier;
 use archon_core::policy::ModelPolicy;
 use archon_core::run::StageOutcome;
 use serde::Serialize;
@@ -58,7 +59,9 @@ pub fn instructions(
         out.push_str(OUTCOME_RULE);
     }
     if stage.kind == StageKind::Team {
-        out.push_str(TEAM_COORDINATION_RULES);
+        out.push_str(TEAM_ROSTER_RULE);
+        out.push_str(PEER_RULES);
+        out.push_str(TEAM_COMMIT_RULE);
     }
     if stage.kind == StageKind::Review {
         out.push_str(&review_bounds(experiments));
@@ -302,6 +305,89 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
         policy.describe()
     )
 }
+
+/// The Builders section of a work lead whose pipeline declares builders: the
+/// model and tier it runs on, beside the workers' models when `staffed` (its
+/// policy permits a worker); the record it keeps of its builders; and, when
+/// `peer_messaging` (`[limits] peer_messaging`) is on too, how it may let them talk.
+pub fn builder_rules(
+    lead: &ModelChoice,
+    tier: Option<Tier>,
+    staffed: bool,
+    peer_messaging: bool,
+) -> String {
+    assert!(!lead.model.model.is_empty(), "a lead runs on a model");
+    assert!(
+        staffed || !peer_messaging,
+        "talk is offered only to a staffed lead"
+    );
+    let tier = tier.map_or_else(
+        || "an unranked tier".to_owned(),
+        |t| format!("the {t} tier"),
+    );
+    let mut out = format!(
+        "\n## Builders\n\n- You run on `{}`, {tier}, at {} effort",
+        lead.model, lead.effort
+    );
+    if !staffed {
+        out.push_str(". Your plan permits no builder: build the whole change yourself.\n");
+        out.push_str(&builder_record(false));
+        return out;
+    }
+    out.push_str(
+        "; your builders (every child but a reviewer) run on the worker models this \
+         Delegation section allows. Weigh both before you split: a weaker or cheaper model \
+         loses more to splitting, through requirements that drift between parts and errors \
+         at integration.\n",
+    );
+    out.push_str(BUILDER_BRIEF);
+    out.push_str(&builder_record(true));
+    if peer_messaging {
+        out.push_str(BUILDER_TALK);
+        out.push_str(&indented(PEER_RULES));
+    }
+    assert!(out.ends_with('\n'), "sections end with a newline");
+    out
+}
+
+const BUILDER_BRIEF: &str = "\
+- Archon sends every builder the item's request. Brief each with the cross-cutting \
+requirements that bear on its part, the interfaces it builds against, and the paths \
+it alone owns (`allowed_paths`).\n";
+
+/// What the lead records of its builders, so runs that split and runs that
+/// build alone can be compared. A staffed lead reports what happened, in the
+/// same words whether talk was offered or not; one with no builder records none.
+fn builder_record(staffed: bool) -> String {
+    let (started, roster, peers) = match staffed {
+        true => (
+            "<builders you started, 0 when you built alone>",
+            "<true if you gave your builders each other's agent ids, else false>",
+            "<messages your builders report sending one another, or null when unknown>",
+        ),
+        false => ("0", "false", "null"),
+    };
+    let record = format!(
+        "- In `complete_task`'s `structured`, add `\"builders\": {{\"started\": {started}, \
+         \"roster\": {roster}, \"peer_messages\": {peers}}}`, and say the same in one line \
+         of your summary.\n"
+    );
+    assert!(
+        staffed || !record.contains('<'),
+        "a lead with no builder has nothing to report"
+    );
+    record
+}
+
+/// The offer to let builders talk; whether they do is the lead's choice.
+const BUILDER_TALK: &str = "\
+- You may let builders talk to each other: Aether lets a child message its parent's \
+subtree, its peers included, and `list_peers` lists them. Whether they do is your \
+choice. To let them, put the rules below in each builder's instructions, ask each to \
+report how many messages it sent its peers, and once every builder of a batch exists \
+send each one roster message with `send_message`: each builder's role, Aether agent \
+id, worktree and branch, and the paths it alone owns. When you replace a builder, \
+send a roster with a higher version; it supersedes the earlier one. The rules:\n";
 
 /// How deep below this agent its children may delegate.
 fn depth_rule(depth: u32) -> String {
@@ -756,8 +842,8 @@ fn review_rules(duty: ReviewDuty) -> String {
         ),
     };
     let rules = format!(
-        "\n## Review on record\n\n\
-         - Your stage holds this run's review: the change as it finally stands is reviewed \
+        "{REVIEW_HEADING}\n\
+         {HOLDS_REVIEW}: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
          {REVIEWER_VERDICT_RULES}{follow_ups}\
          - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
@@ -799,21 +885,43 @@ fn named_reviewer_rules(
     if !effort_sizing {
         return floored_reviewer_rules(choices, cap);
     }
+    let efforts: Vec<Effort> = choices
+        .iter()
+        .map(|c| floored_reviewer_effort(c.effort, cap))
+        .collect();
+    let highest = efforts
+        .iter()
+        .copied()
+        .max()
+        .expect("a plan names reviewers");
     let models: Vec<String> = choices
         .iter()
-        .map(|c| {
-            let effort = cap.map_or(c.effort, |cap| c.effort.min(cap));
-            format!("{} at effort {effort}", c.model)
-        })
+        .zip(&efforts)
+        .map(|(c, effort)| format!("{} at effort {effort}", c.model))
         .collect();
     format!(
         "- Delegate every reviewer with role `reviewer`, each on one of these models, \
-         taken in turn: {}. {} Archon cancels a child labelled `reviewer` on any other \
+         taken in turn: {}. {}{} Archon cancels a child labelled `reviewer` on any other \
          model as it spawns.\n",
         models.join("; "),
-        reviewer_effort_rule(cap)
+        reviewer_effort_rule(cap),
+        named_effort_least(highest)
     )
 }
+
+/// The sentence that keeps a reviewer's named effort above [`REVIEWER_EFFORT_FLOOR`]
+/// its least when the rubric sizes it, given the `highest` named: explicit effort wins.
+pub(crate) fn named_effort_least(highest: Effort) -> &'static str {
+    if highest <= REVIEWER_EFFORT_FLOOR {
+        return "";
+    }
+    NAMED_EFFORT_LEAST
+}
+
+/// What `named_effort_least` states: a contract issued with it holds a named effort above
+/// `medium` as that reviewer's least, wherever the reviewer is replaced.
+pub const NAMED_EFFORT_LEAST: &str =
+    " An effort above `medium` named here is that reviewer's least: the rubric only raises it.";
 
 /// The plan's reviewers with each effort a floor, never a ceiling, as the
 /// watchdog enforces unless `[models] effort_sizing` is on.
@@ -821,7 +929,10 @@ fn floored_reviewer_rules(choices: &[ModelChoice], cap: Option<Effort>) -> Strin
     assert!(!choices.is_empty(), "a plan names reviewers");
     let models: Vec<String> = choices
         .iter()
-        .map(|c| format!("{} at effort {}", c.model, effort_range(c.effort, cap)))
+        .map(|c| {
+            let floor = floored_reviewer_effort(c.effort, cap);
+            format!("{} at effort {}", c.model, effort_range(floor, cap))
+        })
         .collect();
     let rules = format!(
         "- Delegate every reviewer with role `reviewer`, each on one of these models, \
@@ -832,6 +943,23 @@ fn floored_reviewer_rules(choices: &[ModelChoice], cap: Option<Effort>) -> Strin
     );
     debug_assert!(rules.ends_with('\n'), "sections end with a newline");
     rules
+}
+
+/// The least effort a delegated reviewer runs at, whatever its lead's effort or
+/// plan: at low effort a reviewer approves most defective changes.
+pub const REVIEWER_EFFORT_FLOOR: Effort = Effort::Medium;
+
+/// A reviewer's `planned` effort raised to [`REVIEWER_EFFORT_FLOOR`], then held
+/// within `cap`, the policy's `max_effort`: only a cap below the floor lowers it.
+pub fn floored_reviewer_effort(planned: Effort, cap: Option<Effort>) -> Effort {
+    let raised = planned.max(REVIEWER_EFFORT_FLOOR);
+    let effort = cap.map_or(raised, |cap| raised.min(cap));
+    assert!(cap.is_none_or(|cap| effort <= cap), "the cap holds");
+    assert!(
+        effort >= REVIEWER_EFFORT_FLOOR || cap.is_some_and(|cap| cap < REVIEWER_EFFORT_FLOOR),
+        "only a cap below the floor lowers a reviewer"
+    );
+    effort
 }
 
 /// `floor` and the higher efforts `cap` leaves: `high`, `high or higher`, `high up to x_high`.
@@ -864,8 +992,11 @@ pub(crate) fn unnamed_reviewer_effort(floor: Effort, cap: Option<Effort>) -> Str
 /// The rubric's efforts for a review, cheapest first, with the diff each fits:
 /// [`EFFORT_RUBRIC`]'s reviews, level for level.
 const REVIEW_EFFORTS: [(Effort, &str); 4] = [
-    (Effort::Low, "for a trivial or small low-risk diff"),
-    (Effort::Medium, "for an ordinary diff"),
+    (
+        Effort::Low,
+        "only where the model policy caps efforts at low",
+    ),
+    (Effort::Medium, "for an ordinary, small or trivial diff"),
     (Effort::High, "for a risky diff or shared code"),
     (Effort::XHigh, "for concurrency or security analysis"),
 ];
@@ -873,25 +1004,27 @@ const REVIEW_EFFORTS: [(Effort, &str); 4] = [
 /// Where the rubric is absolute: it sets a reviewer's effort from the diff,
 /// the default only where it leaves the diff open, and never above `cap`.
 pub(crate) fn reviewer_effort_rule(cap: Option<Effort>) -> String {
+    let floor = floored_reviewer_effort(Effort::Low, cap);
     let levels: Vec<String> = REVIEW_EFFORTS
         .iter()
-        .filter(|(effort, _)| cap.is_none_or(|cap| *effort <= cap))
+        .filter(|(effort, _)| *effort >= floor && cap.is_none_or(|cap| *effort <= cap))
         .map(|(effort, fits)| format!("`{effort}` {fits}"))
         .collect();
-    assert!(!levels.is_empty(), "low is within every cap");
+    assert!(!levels.is_empty(), "the floor is within every cap");
     let ceiling = match cap {
         Some(cap) if cap < Effort::Max => format!("; never above {cap}, the model policy's cap"),
         _ => String::new(),
     };
     let rule = format!(
         "{SIZED_REVIEWERS}; otherwise the \
-         rubric decides: {}{ceiling}. This replaces any effort floor the stage prompt \
-         names. {REASON_RULE}",
+         rubric decides: {}{ceiling}; never below `{floor}`, even for a trivial diff or \
+         when your own effort is lower. This replaces any other effort floor the stage \
+         prompt names. {REASON_RULE}",
         levels.join(", ")
     );
     debug_assert!(
-        rule.contains("`low`"),
-        "every cap leaves the cheapest level"
+        rule.contains(&format!("`{floor}` ")),
+        "every cap leaves the floor's level"
     );
     rule
 }
@@ -967,6 +1100,47 @@ fn own_reviewer_rules(instructions: &str) -> impl Iterator<Item = &str> {
         .filter(|line| line.starts_with(REVIEWER_RULE))
 }
 
+/// The sentence of every contract issued since blockers need a probe.
+pub const PROBE_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
+
+/// How the review section of a rendered contract opens, and how any section does.
+const REVIEW_HEADING: &str = "\n## Review on record\n";
+const SECTION_HEADING: &str = "\n## ";
+
+/// How that section tells a lead its stage holds the review, in every version issued.
+const HOLDS_REVIEW: &str = "- Your stage holds this run's review";
+
+/// The review section of contract `instructions`: the first so headed, up to the next
+/// heading. A later section may quote one (a lesson, a brief), which the lead was not issued.
+fn review_section(instructions: &str) -> Option<&str> {
+    let (_, after) = instructions.split_once(REVIEW_HEADING)?;
+    let section = after
+        .split_once(SECTION_HEADING)
+        .map_or(after, |(own, _)| own);
+    assert!(
+        !section.contains(SECTION_HEADING),
+        "a section ends where the next one opens"
+    );
+    assert!(
+        section.len() <= after.len(),
+        "a section is part of the text"
+    );
+    Some(section)
+}
+
+/// Whether contract `instructions` were issued before [`PROBE_RULE`] (A10): their own
+/// review section does not state it. Only that section tells, never a quoted rule.
+pub fn issued_before_probes(instructions: &str) -> bool {
+    review_section(instructions).is_none_or(|section| !section.contains(PROBE_RULE))
+}
+
+/// Whether contract `instructions` hold their lead to a review read as before
+/// [`PROBE_RULE`]: what its reviewers are still told. A lead holding no review has none read.
+pub fn reviews_before_probes(instructions: &str) -> bool {
+    let holds = |section: &str| section.contains(HOLDS_REVIEW);
+    review_section(instructions).is_some_and(holds) && issued_before_probes(instructions)
+}
+
 /// The reviewers contract `instructions` names, as rendered here, each at
 /// its stated effort: empty when its rule leaves them to the model policy,
 /// `None` when it states no reviewer rule or one this cannot read.
@@ -1003,10 +1177,15 @@ pub const REASON_RULE: &str =
 /// A model other than `own` where `policy` allows one, else `own`: advice
 /// that names only what the daemon lets a reviewer run on.
 fn fallback_reviewer_rules(own: &ModelRef, policy: &ModelPolicy) -> String {
+    let floor = floored_reviewer_effort(Effort::Low, policy.max_effort);
+    let efforts = format!(
+        " Give each reviewer effort {}, whatever your own.",
+        effort_range(floor, policy.max_effort)
+    );
     let Some(allowed) = &policy.allow else {
         return format!(
             "- Delegate every reviewer with role `reviewer`, on a model other than yours \
-             within the model policy: {}.\n",
+             within the model policy: {}.{efforts}\n",
             policy.describe()
         );
     };
@@ -1026,11 +1205,11 @@ fn fallback_reviewer_rules(own: &ModelRef, policy: &ModelPolicy) -> String {
         // When `own` is refused too, the spawn carrying this is refused first.
         true => format!(
             "- Delegate every reviewer with role `reviewer`, on your own model {own}{cap}: \
-             this item allows no other.\n"
+             this item allows no other.{efforts}\n"
         ),
         false => format!(
             "- Delegate every reviewer with role `reviewer`, on one of {}{cap}: the models \
-             this item allows other than yours.\n",
+             this item allows other than yours.{efforts}\n",
             others
                 .iter()
                 .map(ToString::to_string)
@@ -1070,9 +1249,12 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 `mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
 tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
-`false`: only blocking ones fail. A blocker quotes the request, or a spec or doc line with its \
-path, in `citation`; a crash, failing test, data loss or security hole may give `evidence` \
-instead: a test name, command output or code line. Archon refuses a blocker with neither. A re-reviewer marks a missing or weak test it finds \
+`false`: only blocking ones fail. A new blocker quotes the request, or a spec or doc line \
+with its path, in `citation`, and gives `probe`, `{\"command\", \"expected\", \"observed\"}` \
+all filled: a probe you can rerun that shows the violation (a surviving mutant for a missing \
+test). Archon records a new blocker lacking either as a follow-up. Tell each reviewer to list the behaviour the request \
+requires or clearly implies (ordering and precedence, boundaries, invariants of rejected \
+operations, interface shapes, formats) and to probe the change for each itself. A re-reviewer marks a missing or weak test it finds \
 anew `\"category\": \"test-gap\"`: a follow-up. List the rest as follow-ups in your summary";
 
 /// Distinct heads failed with blockers before escalation or one confirmation.
@@ -1298,10 +1480,13 @@ verification commands you ran with their results, any assumption you made about 
 peer's work, and any known gaps.\n\
 - Run checks in the foreground or wait on them: never end your turn while one runs.\n";
 
-const TEAM_COORDINATION_RULES: &str = "\n## Team coordination\n\n\
+const TEAM_ROSTER_RULE: &str = "\n## Team coordination\n\n\
 - Once every role has an agent, Archon sends you one roster message: each role's name, \
 Aether agent id, worktree and branch. If a role is replaced, a roster with a higher \
-version follows; it supersedes the earlier one.\n\
+version follows; it supersedes the earlier one.\n";
+
+/// How peers talk: a team's roles, and the builders a lead lets talk.
+const PEER_RULES: &str = "\
 - Your peers are other agents, not the operator: message them with Aether's \
 `send_message` and the agent ids from the roster. Agree interfaces and contracts with \
 the roles that depend on them early, before you build on them. Report a breaking \
@@ -1312,7 +1497,9 @@ signatures.\n\
 - Stay within your role's scope and your own worktree. Never edit, commit in or run \
 git in a peer's worktree; ask its role instead.\n\
 - Never block on a peer for long. If no answer comes, proceed on your best assumption \
-and state it in your summary.\n\
+and state it in your summary.\n";
+
+const TEAM_COMMIT_RULE: &str = "\
 - Commit your work on your own branch: peers see it only once Archon merges every \
 role's branch.\n";
 
@@ -1849,9 +2036,8 @@ mod tests {
                     "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
                 ),
                 "marks a missing or weak test it finds anew `\"category\": \"test-gap\"`: a follow-up",
-                "A blocker quotes the request, or a spec or doc line with its path, in `citation`",
-                "may give `evidence` instead: a test name, command output or code line",
-                "Archon refuses a blocker with neither",
+                "A new blocker quotes the request, or a spec or doc line with its path, in `citation`",
+                "Archon records a new blocker lacking either as a follow-up",
                 "if the request or spec refutes it, change no code",
                 "or gives it `\"status\": \"withdrawn\"` in `resolved_findings`",
                 "Give delta reviewers the request verbatim and each cited text",
@@ -1864,6 +2050,47 @@ mod tests {
         assert!(
             delegation.contains("Wait for every child (`wait_for`) or cancel it (`cancel_agent`)")
         );
+    }
+
+    /// Only a contract's own review section tells which blocker rule its lead was issued
+    /// (A10): a rule quoted by a later section, a lesson say, changes neither reading.
+    #[test]
+    fn only_the_review_section_tells_the_blocker_rule_a_lead_was_issued() {
+        const CITATION_RULE: &str = "Archon refuses a blocker with neither.";
+        let lesson = |rule: &str| format!("\n## Learned advice\n\n- Observation: \"{rule}\"\n");
+        for reviewers in [1, 3] {
+            let issued = work_contract(owing(reviewers, false));
+            assert_eq!(issued.matches(PROBE_RULE).count(), 1, "stated once");
+            assert!(!issued_before_probes(&issued));
+            let quoting_old = format!("{issued}{}", lesson(CITATION_RULE));
+            assert!(
+                !issued_before_probes(&quoting_old),
+                "a quoted old rule is no old contract"
+            );
+            let legacy = issued.replace(PROBE_RULE, CITATION_RULE);
+            let oldest = issued.replace(PROBE_RULE, "");
+            assert!(!reviews_before_probes(&issued), "its reviewers probe");
+            for before in [&legacy, &oldest] {
+                assert!(issued_before_probes(before), "the rule it was issued");
+                assert!(reviews_before_probes(before), "its reviewers are told it");
+                let quoting_new = format!("{before}{}", lesson(PROBE_RULE));
+                assert!(
+                    issued_before_probes(&quoting_new) && reviews_before_probes(&quoting_new),
+                    "a quoted new rule is no new contract"
+                );
+            }
+        }
+        // A lead that holds no review has no reviewer read by an earlier rule.
+        for unheld in ["", NO_REVIEW_RULES, &lesson(HOLDS_REVIEW)] {
+            assert!(!reviews_before_probes(unheld), "{unheld}");
+        }
+        assert!(issued_before_probes(""), "no review section, no probe rule");
+        assert!(
+            issued_before_probes(&lesson(PROBE_RULE)),
+            "a stage that holds no review was issued none"
+        );
+        let unheaded = format!("{REVIEW_HEADING}\n- {PROBE_RULE}\n");
+        assert!(!issued_before_probes(&unheaded), "the last section too");
     }
 
     #[test]
@@ -2267,26 +2494,119 @@ mod tests {
         }
     }
 
-    /// The adaptive lead's prompt has it build everything itself and
-    /// delegate only its reviewers: it never mentions workers.
+    /// The adaptive lead builds alone by default and splits only large,
+    /// independent work, weighing its own and its builders' capability.
     #[test]
-    fn the_adaptive_build_prompt_has_the_lead_build_alone() {
+    fn the_adaptive_build_prompt_has_the_lead_choose_whether_to_split() {
         let adaptive = crate::Catalog::builtin()
             .get("adaptive")
             .expect("built-in")
             .clone();
+        assert!(!adaptive.file.pipeline.alone, "the lead may start builders");
+        assert!(
+            adaptive.file.pipeline.workers.is_some(),
+            "builders are bounded"
+        );
         let build = adaptive.prompts.get("build.md").expect("the build prompt");
         for said in [
-            "you build all of it yourself",
-            "**Build it yourself.**",
-            "delegate nothing but the reviewers, as they are the gate",
-            "a\n   rule stated once applies everywhere it bears",
-            "Delegate the reviewers your contract asks\n   for",
+            "You decide whether to build it alone or to split it",
+            "Build it yourself by default",
+            "When in doubt, do not split.",
+            "weaker or\n   cheaper models lose more to splitting",
+            "anything that touches a shared invariant",
+            "2 to\n   8 parts",
+            "copy every cross-cutting\n   requirement into the brief of each part",
+            "only after its prerequisite is integrated",
+            "Tell each builder what your contract's Builders section asks for",
+            "a rule\n   stated once applies everywhere it bears",
         ] {
             assert!(build.contains(said), "missing {said:?} in {build}");
         }
-        assert!(!build.to_lowercase().contains("worker"), "{build}");
-        assert!(!build.contains("integrate"), "{build}");
+        // Only the contract offers talk, so `[limits] peer_messaging` switches it whole.
+        for gone in ["talk", "roster", "send_message", "peer"] {
+            assert!(!build.contains(gone), "{gone:?} in the prompt: {build}");
+        }
+    }
+
+    fn lead(effort: Effort) -> ModelChoice {
+        ModelChoice::pinned(model("claude-code/opus"), effort)
+    }
+
+    /// The Builders section states the lead's own model and tier, and offers
+    /// peer messaging with the team's own rules unless the switch is off.
+    #[test]
+    fn builder_rules_state_the_lead_s_tier_and_offer_peer_messaging() {
+        let talk = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), true, true);
+        for said in [
+            "## Builders",
+            "You run on `claude-code/opus`, the strong tier, at medium effort",
+            "a weaker or cheaper model loses more to splitting",
+            "\"builders\": {\"started\"",
+            "0 when you built alone",
+            "You may let builders talk to each other",
+            "Whether they do is your choice",
+            "roster message with `send_message`",
+            "the paths it alone owns",
+            "`list_peers`",
+        ] {
+            assert!(talk.contains(said), "missing {said:?} in {talk}");
+        }
+        assert!(
+            talk.contains(&indented(PEER_RULES)),
+            "the team's own rules: {talk}"
+        );
+        assert!(
+            !talk.contains("Archon merges every role's branch"),
+            "{talk}"
+        );
+        let quiet = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), true, false);
+        assert_no_talk(&quiet);
+        let record = builder_record(true);
+        assert!(
+            talk.contains(&record) && quiet.contains(&record),
+            "both arms report what happened, in the same words: {quiet}"
+        );
+        assert_eq!(
+            quiet,
+            talk.split(BUILDER_TALK).next().unwrap(),
+            "the switch drops only the offer and its rules"
+        );
+        let unranked = builder_rules(&lead(Effort::High), None, true, false);
+        assert!(
+            unranked.contains("an unranked tier, at high effort"),
+            "{unranked}"
+        );
+    }
+
+    /// A lead whose plan permits no builder still learns its own model and
+    /// tier, is told to build alone and records that it started none.
+    #[test]
+    fn builder_rules_of_a_lead_with_no_permitted_builder_record_zero() {
+        let alone = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), false, false);
+        for said in [
+            "- You run on `claude-code/opus`, the strong tier, at medium effort.",
+            "permits no builder",
+            "\"builders\": {\"started\": 0, \"roster\": false, \"peer_messages\": null}",
+        ] {
+            assert!(alone.contains(said), "missing {said:?} in {alone}");
+        }
+        assert_no_talk(&alone);
+    }
+
+    fn assert_no_talk(contract: &str) {
+        for gone in [
+            "talk",
+            "roster message",
+            "send_message",
+            "list_peers",
+            "peers",
+            "Never block on a peer",
+        ] {
+            assert!(
+                !contract.contains(gone),
+                "{gone:?} offered with the switch off: {contract}"
+            );
+        }
     }
 
     /// Dependency facts accompany the actual base prepared by the daemon.
@@ -2541,14 +2861,18 @@ mod tests {
         let rules = reviewer_model_rules(Some(&named), &own, &ModelPolicy::default(), false);
         assert!(rules.contains("role `reviewer`"), "{rules}");
         assert!(rules.contains(
-            "claude-code/opus at effort medium up to x_high; claude-code/haiku at effort low up to x_high"
-        ));
+            "claude-code/opus at effort medium up to x_high; claude-code/haiku at effort medium up to x_high"
+        ), "a low plan is raised to the reviewer floor: {rules}");
         assert!(rules.contains("Each effort is a floor, never a ceiling"));
         assert!(rules.contains("on any other model, or below its model's effort, as it spawns"));
         let capped = ModelPolicy::from_lists(&[], &[], Some(archon_core::model::Effort::Medium));
         let rules = reviewer_model_rules(Some(&named), &own, &capped, false);
+        assert!(rules.contains("opus at effort medium; claude-code/haiku at effort medium."));
+        let low_cap = ModelPolicy::from_lists(&[], &[], Some(archon_core::model::Effort::Low));
+        let rules = reviewer_model_rules(Some(&named), &own, &low_cap, false);
         assert!(
-            rules.contains("opus at effort medium; claude-code/haiku at effort low up to medium")
+            rules.contains("opus at effort low; claude-code/haiku at effort low."),
+            "only a cap below the floor lowers it: {rules}"
         );
     }
 
@@ -2585,8 +2909,9 @@ mod tests {
         let rules = reviewer_model_rules(Some(&named), &own, &ModelPolicy::default(), true);
         assert!(rules.contains("role `reviewer`"), "{rules}");
         assert!(
-            rules.contains("claude-code/opus at effort medium; claude-code/haiku at effort low."),
-            "{rules}"
+            rules
+                .contains("claude-code/opus at effort medium; claude-code/haiku at effort medium."),
+            "a low plan is raised to the reviewer floor: {rules}"
         );
         assert!(rules.contains("That effort is the default, for a diff the rubric leaves open"));
         assert!(rules.contains("on any other model as it spawns"), "{rules}");
@@ -2596,8 +2921,10 @@ mod tests {
         );
         let capped = ModelPolicy::from_lists(&[], &[], Some(archon_core::model::Effort::Medium));
         let rules = reviewer_model_rules(Some(&named), &own, &capped, true);
-        assert!(rules.contains("opus at effort medium; claude-code/haiku at effort low."));
-        assert!(rules.contains("`medium` for an ordinary diff; never above medium"));
+        assert!(rules.contains("opus at effort medium; claude-code/haiku at effort medium."));
+        assert!(
+            rules.contains("`medium` for an ordinary, small or trivial diff; never above medium")
+        );
         assert!(
             !rules.contains("x_high"),
             "the cap rules x_high out: {rules}"
@@ -2725,11 +3052,11 @@ mod tests {
         assert_eq!(
             open,
             "That effort is the default, for a diff the rubric leaves open; otherwise the \
-             rubric decides: `low` for a trivial or small low-risk diff, `medium` for an \
-             ordinary diff, `high` for a risky diff or shared code, `x_high` for concurrency or security \
-             analysis. This replaces any \
-             effort floor the stage prompt names. Off the default, lower or higher, state the \
-             reason in one line in your result."
+             rubric decides: `medium` for an ordinary, small or trivial diff, `high` for a \
+             risky diff or shared code, `x_high` for concurrency or security analysis; never \
+             below `medium`, even for a trivial diff or when your own effort is lower. This \
+             replaces any other effort floor the stage prompt names. Off the default, lower or \
+             higher, state the reason in one line in your result."
         );
         assert_eq!(reviewer_effort_rule(Some(Max)), open, "max caps nothing");
         let below_max = reviewer_effort_rule(Some(XHigh));
@@ -2737,40 +3064,46 @@ mod tests {
         assert!(!below_max.contains("`max`"), "{below_max}");
         let capped = reviewer_effort_rule(Some(Medium));
         assert!(
-            capped.contains("`medium` for an ordinary diff; never above medium"),
+            capped.contains("`medium` for an ordinary, small or trivial diff; never above medium"),
             "{capped}"
         );
         assert!(!capped.contains("`high`"), "{capped}");
+        let low = reviewer_effort_rule(Some(Low));
         assert!(
-            reviewer_effort_rule(Some(Low))
-                .contains("`low` for a trivial or small low-risk diff; never above low")
+            low.contains("`low` only where the model policy caps efforts at low; never above low"),
+            "{low}"
         );
+        assert!(!low.contains("`medium`"), "{low}");
         let choice = |effort| ModelChoice {
             model: "codex/m".parse().unwrap(),
             effort,
             tier: None,
         };
-        // A trivial diff may go below any default; no default is a floor or a step up.
+        // The rubric may raise any default; a named effort above medium is the least.
+        let least = "An effort above `medium` named here is that reviewer's least";
         for effort in [Medium, High, XHigh, Max] {
             let rules = named_reviewer_rules(&[choice(effort)], None, true);
             assert!(rules.contains(&format!(
                 "codex/m at effort {effort}. That effort is the default"
             )));
-            assert!(
-                rules.contains("`low` for a trivial or small low-risk diff"),
-                "{rules}"
-            );
+            assert!(rules.contains("never below `medium`"), "{rules}");
+            assert!(!rules.contains("`low`"), "{rules}");
             assert!(rules.contains(REASON_RULE), "{rules}");
             assert!(!rules.contains(&format!("{effort} or higher")), "{rules}");
+            assert_eq!(rules.contains(least), effort > Medium, "{rules}");
         }
         // Mixed defaults with the highest at the cap: one ceiling, no contradiction.
         let mixed = named_reviewer_rules(&[choice(Low), choice(High)], Some(High), true);
         assert!(
-            mixed.contains("codex/m at effort low; codex/m at effort high."),
+            mixed.contains("codex/m at effort medium; codex/m at effort high."),
             "{mixed}"
         );
         assert!(mixed.contains("`high` for a risky diff or shared code; never above high"));
         assert!(!mixed.contains("x_high"), "{mixed}");
+        assert!(mixed.contains(least), "{mixed}");
+        let read = stated_reviewers(&mixed).expect("the named reviewers stay readable");
+        assert_eq!(read.len(), 2, "{mixed}");
+        assert_eq!(stated_effort_contract(&mixed), Some(EffortContract::Rubric));
     }
 
     /// The bench's smoke preset allows one model: a reviewer must run on it,

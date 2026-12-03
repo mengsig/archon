@@ -2,7 +2,7 @@
   "pipelines": [
     {
       "name": "adaptive",
-      "description": "One lead keeps its context through the whole change and its fixes, has it reviewed, and Archon ships it",
+      "description": "One lead that builds alone or splits large independent work, has it reviewed, and Archon ships it",
       "source": "builtin",
       "path": null,
       "workspace": "worktree",
@@ -10,7 +10,7 @@
       "nudges": {
         "tier": "balanced",
         "independent_reviewers": true,
-        "notes": "For a repository change where one lead that keeps its context through the whole change and its fixes saves restarts; the lead builds it alone and delegates only its reviewers. A change one author can make and check belongs in direct, independent parts built at once by workers in swarm, and unrelated changes are never bundled to fit here. The item's review level sets how many independent reviewers the lead owes: none, standard (one) or strict (three)."
+        "notes": "For a repository change where one lead that keeps its context through the whole change and its fixes saves restarts. The lead builds it alone by default and splits only large work whose parts are independent, in disjoint files and meet at interfaces it can state, and may let its builders message each other. A change one author can make and check belongs in direct, and unrelated changes are never bundled to fit here. The item's review level sets how many independent reviewers the lead owes: none, standard (one) or strict (three)."
       },
       "stages": [
         {
@@ -20,7 +20,7 @@
           "gate": "none",
           "timeout_minutes": 120,
           "effort": "medium",
-          "nudge": "The strong tier at medium effort (the default); high for hard multi-file work. x_high only for a reasoning problem you can name that inspecting the code left unresolved: that the operator prefers strong models is not one. The lead builds the change itself and chooses its reviewer at runtime within model policy.",
+          "nudge": "The strong tier at medium effort (the default); high for hard multi-file work. x_high only for a reasoning problem you can name that inspecting the code left unresolved: that the operator prefers strong models is not one. The lead decides at runtime whether to split, and chooses its reviewer within model policy. Its builders run on the balanced tier at medium, at most 4 at once ([pipeline.workers]): give `build.workers` only when the parts need another model or effort.",
           "loops_to": null,
           "max_loops": 0,
           "delegates_reviewers": true
@@ -535,59 +535,6 @@
           "nudge": "The balanced tier at medium effort leads; the reviewers carry the depth. The lead chooses its reviewers' models and efforts within model policy; any other worker runs on the balanced tier at medium, at most 2 at once, unless `review.workers` names others.",
           "loops_to": null,
           "max_loops": 0,
-          "delegates_reviewers": true
-        }
-      ]
-    },
-    {
-      "name": "swarm",
-      "description": "For a large request whose parts are independent (such as a frontend and a backend): a strong planner splits it into 2 to 8 tasks, cheap workers build them in parallel, one lead integrates, has it reviewed and Archon ships it",
-      "source": "builtin",
-      "path": null,
-      "workspace": "worktree",
-      "requires_repo": true,
-      "nudges": {
-        "tier": "balanced",
-        "independent_reviewers": true,
-        "notes": "Only for a large request that splits into 3 or more independent parts (such as a frontend, a backend and their API) with disjoint files and interfaces a planner can state exactly: a strong planner writes the plan, one cheap worker per task builds it in parallel with the whole request as reference and may message its peers, and a strong lead integrates, re-dispatches failed tasks at most twice and owes the item's review. Never for a small or ordinary request: a change one author can make, or parts too coupled to split, belongs in direct or adaptive."
-      },
-      "stages": [
-        {
-          "id": "plan",
-          "kind": "work",
-          "fan_out": 1,
-          "gate": "none",
-          "timeout_minutes": 120,
-          "effort": "medium",
-          "nudge": "The strong tier at medium effort (the default): it researches the change and writes the plan the workers build from, no product code.",
-          "loops_to": null,
-          "max_loops": 0,
-          "tier": "strong"
-        },
-        {
-          "id": "build",
-          "kind": "team",
-          "fan_out": 8,
-          "gate": "none",
-          "timeout_minutes": 120,
-          "effort": "medium",
-          "nudge": "The fast tier at medium effort (the default): one worker per task of the plan, each in its own worktree and branch. List up to 8 choices to vary engines; tasks take them in turn.",
-          "loops_to": null,
-          "max_loops": 0,
-          "roles_from": "plan",
-          "tier": "fast"
-        },
-        {
-          "id": "integrate",
-          "kind": "work",
-          "fan_out": 1,
-          "gate": "none",
-          "timeout_minutes": 120,
-          "effort": "medium",
-          "nudge": "The strong tier at medium effort (the default): it checks the merged tasks, sends failed ones back to the workers at most twice, fixes the glue no task owns and owes the item's review.",
-          "loops_to": "build",
-          "max_loops": 2,
-          "tier": "strong",
           "delegates_reviewers": true
         }
       ]

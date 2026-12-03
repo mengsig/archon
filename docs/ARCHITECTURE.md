@@ -1942,7 +1942,7 @@ replays the same after a restart.
 `run_edits` table (`Store::append_run_edit`), numbered per run:
 `InsertStage`, `SwitchPipeline` and `AbortStage {stage, attempt, then}`
 from steers, and `AssignRoles {stage, roles, role_prompts}` from archond
-itself: when a planner stage passes, `executor::swarm` reads its committed
+itself: when a planner stage of a user pipeline passes, `executor::swarm` reads its committed
 swarm plan, checks it (`swarm::parse`, the agent caps) and records the
 roles it gives the team stage with `roles_from`, then has `decide` rebuild
 the driver from the store. An insert, a switch or an assignment carries
@@ -2008,6 +2008,24 @@ note. `model_plan` replaces the plan for the agents started from now, and
 each live stage run whose slot gets another model or effort is patched as
 above. While an item is dispatching both are refused.
 
+**Adoption.** A steer or `update_item` that changes a running item's model
+plan replies `ItemSteered` (feature `steer_adoption`): the item, and for each
+plan key the whole request changed (the steer, a stage it inserted, a resize
+of the stages not started, and the update after it) whether the running
+attempt adopts it `now` or from the `next_attempt`. `now` means a live stage
+run of that key, not stopped by the same steer, is retuned and Aether took the
+update, or its model step is still owed and retried; one Aether refused for
+good is `next_attempt`, and a second steer record says so. A refused model is
+dropped from its owed step, so a note owed beside it is retried alone. A key
+the request put back as it found it is not listed; an update that only
+re-sizes the stages not started (new tags, say) lists the keys it changed as
+`next_attempt`, in its reply and its history record alike. Every `<stage>.review` and
+`<stage>.workers` key is `next_attempt`: the lead's contract and delegation
+policy were fixed at spawn, so a kept agent whose reviewers or worker policy
+changed is replaced, not resumed (§6.7). The steer record's `what` says the
+same, so `archon queue steer`, `queue show` and the MCP tools show it. A client that did not declare `steer_adoption` gets `Item` or
+`ItemBudgetsOff` as before.
+
 **Audit.** Every steer is a `SteerRecord {at, by, what, note}` kept with
 the item (`kv.steers:<item>`, the newest 100), a progress entry in the
 feed (`Steered <item> (<by>): <what>.`), and a line in `archon queue show`
@@ -2069,7 +2087,9 @@ stage are created as before, a fresh agent per attempt.
   `## Feedback to address` and the digest of the last attempt (§6.5), when
   the kept one cannot go on: Aether no longer holds it live, Aether refuses
   the deadline or the message, the attempt plans another model or effort
-  than the kept agent runs now (a live retune counts), the stage is
+  than the kept agent runs now (a live retune counts), other reviewers or
+  another worker delegation policy than the kept agent was created with (a
+  policy where it had none counts), the stage is
   re-entered without findings (a steer's `goto`), or the resumed attempt
   was lost to an infrastructure failure. The kept agent
   is stopped before the fresh one is created, so the fresh one has the
@@ -2388,9 +2408,10 @@ which available model and effort are the cheapest plausible choices. With
 `[models] effort_sizing` (on unless the global config sets it `false`) one
 effort rubric (`archon_core::model::EFFORT_RUBRIC`) sizes every effort Archon
 asks an agent to choose, word for word in the orchestrator prompt and in every
-stage contract that may delegate: `low` for lookups, listing, formatting,
-mechanical edits and reviews of trivial or small low-risk diffs; `medium` for
-routine changes and reviews of ordinary diffs; `high` for non-trivial design, risky diffs and reviews of shared code;
+stage contract that may delegate: `low` for lookups, listing, formatting and
+mechanical edits, never a review; `medium` for routine changes and reviews of
+ordinary, small or trivial diffs; `high` for non-trivial design, risky diffs
+and reviews of shared code;
 `x_high` for hard reasoning, such as root-causing a regression, concurrency or
 security analysis, or a fix that failed twice. Take the cheapest that fits.
 With it off (1.6.3's rules), the highest effort (`x_high`) is for a reasoning
@@ -2548,8 +2569,9 @@ groups attempts by class and source for display; routing reads neither.
 
 **Workers.** Every stage takes the key `<stage>.workers` in `model_plan` and
 `model_reasons`: up to four `{model|tier, effort}` choices for the workers its
-lead delegates to, else the pipeline's `[pipeline.workers]` default; none in
-a pipeline that sets `alone = true`, whatever the key names. Archon
+lead delegates to, else the pipeline's `[pipeline.workers]` default (`adaptive`
+declares balanced tier, medium effort, at most 4 at once); none in a user
+pipeline that sets `alone = true`, whatever the key names. Archon
 sends it with the lead's `create_agent` as Aether's `config.delegation_policy`,
 exempting role `reviewer` and naming the reviewer models the contract names
 in `exempt_models`, so Aether's
@@ -2568,8 +2590,8 @@ on another model or below its model's effort as it spawns, before it does
 any work, and the contract states the floor so the lead delegates at it, when
 the lead was issued 1.6.3's rule (`effort_sizing = false`). Under the rubric,
 the default, each effort is instead the default for its reviewer, kept where the rubric leaves the diff open. Otherwise the rubric
-decides the review's level (`low` for a trivial or small low-risk diff,
-`medium` for an ordinary one, `high` for a risky diff or shared code, `x_high` for concurrency
+decides the review's level (`medium` for an ordinary, small or trivial diff,
+`high` for a risky diff or shared code, `x_high` for concurrency
 or security analysis), and the lead states the reason in one line in its result,
 lower or higher; the watchdog then cancels only a reviewer on another model. This check relies on the lead using
 the required reviewer role; children with other roles follow the general model
@@ -2582,8 +2604,31 @@ lead's, or the lead's own when the policy allows no other, and the watchdog hold
 reviewers only to the model policy. The `[review]` profile's contract asks such
 reviewers for at least medium effort, and at least high when the lead rates the
 change's risk medium or high, within the policy's `max_effort`. With effort
-sizing on it names its `default_effort` (default `medium`; `low` is honoured)
-as such a reviewer's default, sized to the diff the same way.
+sizing on it names its `default_effort` (default `medium`)
+as such a reviewer's default, sized to the diff the same way. No contract
+names a reviewer effort below `medium` (`REVIEWER_EFFORT_FLOOR`): a planned or
+configured `low` is raised, whatever the lead's own effort, and only a policy
+`max_effort` of `low` lowers it.
+
+A reviewer plan no stage can use is refused before a run is spent on it
+(`PipelineSpec::check_reviewer_plan`). `enqueue` and `update_item` refuse a
+`<stage>.review` key they name when the pipeline declares no review, when
+another stage holds it, or when the item's review level has its stage delegate
+no reviewers (level `none`). `enqueue`, `update_item` (one that
+leaves the plan as it is included), `steer_item` (a live note included) and
+dispatch also refuse a stored or named reviewer whose model the item's policy
+denies or whose effort is over its `max_effort`; a new plan that replaces it is
+taken. A live `update_item` checks a reviewer key it names at the item's review
+level, which a steer that removed the review's holder lowered, and refuses
+a `<stage>.review` key for a stage a steer removed even when other gated
+stages keep the level. A reviewer whose
+model or tier does not resolve in the catalog is refused naming its key and slot. Under 1.6.3's rule a planned
+effort is the reviewer's floor, so a floor over the cap is refused too. The
+error names the key, the reviewer's number, its model and effort, and the
+policy rule it breaks. A stored key whose stage has since stopped delegating
+reviewers (a steer lowered the level) is left alone: no reviewer is started
+from it. Dispatch fails the item with the same message when the policy changed
+after it was queued.
 
 **Stage timeouts (deprecated).** `enqueue`, `update_item` and `steer_item` take
 `stage_timeouts`, a `{"<stage-id>": minutes}` map for the item, within
@@ -2871,15 +2916,37 @@ answers that fail's IDs, a fail whose
 blockers are all new, none a test gap, and none states a `failure_scenario`
 (the input and the wrong result or crash) is refused as no verdict and
 counts for no round. A later round thus fails only on an open finding or a
-concrete new failure. In any round, a blocking finding, an earlier ID listed
-again included, gives `citation` (a short verbatim quote of the request, or a
-spec or doc line with its path) or, for a defect that needs no spec (a crash,
-failing test, data loss or security hole), `evidence` (a test name, command
-output or code line). A fail listing a blocker with neither is refused as
-malformed, at the reviewer's `submit_verdict` and at the gate, and counts for
-no round, so a reviewer's own opinion of the expected behaviour never starts
-a fix (`uncited_blocker` in `review.rs`). A finding's recorded description
-ends with what it cites (`(citation: …)` or `(evidence: …)`), so every list
+concrete new failure. In any round, a new blocking finding gives `citation`
+(a short verbatim quote of the request, or a spec or doc line with its path)
+and `probe` (`{"command", "expected", "observed"}`, all filled). Before any
+other check, at the reviewer's `submit_verdict` and at the gate (both also reading a
+later round's new test gap as a follow-up), one lacking
+either is marked `"blocking": false`, a follow-up, never a refused record
+(`unproven_blockers` in `review.rs`), so a reviewer's own opinion of the
+expected behaviour never starts a fix. An ID recorded blocking that a
+re-review lists again needs no new probe, but still `citation` or `evidence`.
+Only the first finding of a list to give an ID upholds it, the one Archon records
+as continuing that finding (`continued_ids`): a later finding under the same ID
+is a new one and needs its own citation and probe. The upheld finding keeps the
+probe recorded for it when it states none (`keep_recorded_probes`, from
+`PriorRounds.probes`, which `recorded_probe` reads back from the finding as
+recorded). That record is reworded by each later blocking listing of its ID, but
+never by one that would drop its probe (`record_finding`), and it is what a
+settled attempt saves: a resumed lead is handed the wording and probe a live one is.
+Both read one classification (`Classified` in `review.rs`), so a head written in
+capitals or abbreviated, or an earlier ID answered only in the summary's JSON, puts the
+live check and the gate in the same round.
+A lead whose contract was issued before probes (`issued_before_probes`: the review
+section of its stored contract lacks the probe rule every such section now states; the
+rule quoted in a later section, a lesson or a brief, is none it was issued) keeps
+its rule: a blocker gives `citation` or `evidence`, and one with neither is
+refused as malformed and counts for no round (`uncited_blocker`). Its reviewers
+are told that rule too (`reviews_before_probes`: its review section holds it to a
+review): the order beneath the request is the earlier one
+(`REVIEWER_ORDER_BEFORE_PROBES`), and so is the shape an unreadable reviewer's
+replacement is given (`restate.rs`). A finding's
+recorded description ends with what it cites and its probe, the probe's fields
+as exact JSON (`(citation: …; probe: {"command": …})` or `(evidence: …)`), so every list
 of open findings Archon hands a lead, live, resumed or for a capped
 confirmation, carries the cited text. Each report keeps `seen`, how many children the lead
 had when its task settled by Aether's event order (`created_before_settled`),
@@ -3109,8 +3176,7 @@ literal `{{`.
 | Name | Stages | Nudges |
 | --- | --- | --- |
 | `direct` | implement (work, holds the review) | tier = balanced. The pipeline an item that names none runs. One agent implements a change one author can make and check, whatever its size, runs the affected checks, commits and returns the ship record; the cheapest path to a shipped change. Review level `none` unless the item asks (§8.2); the agent escalates what turns out risky. |
-| `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (work, strong, holds the review, goto build ×2) | tier = balanced, independent_reviewers. Only for a large request that splits into 3 or more independent parts with disjoint files: a planner writes the plan, cheap workers build the tasks in parallel and a strong lead integrates. Review level `standard` unless the item asks (§8.2). |
-| `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers. For a change where one lead that keeps its context through the whole change and its fixes saves restarts: it sizes and builds all of it with no workers (`alone = true`) and has the diff reviewed by as many reviewers as the item's review level asks. Review level `standard` unless the item asks (§8.2). |
+| `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers, `[pipeline.workers]` balanced/medium/at most 4. One lead that builds alone or splits large independent work, has it reviewed by as many reviewers as the item's review level asks, and Archon ships it: it builds itself by default and splits only a large change whose parts are independent, in disjoint files, with interfaces it can state first. Review level `standard` unless the item asks (§8.2). |
 | `refactor` | baseline/characterize → refactor → verify (test, all_pass, goto refactor ×3) → review (1, all_pass, goto refactor ×2) | tier = balanced, independent_reviewers. Structure-only changes; use `direct` for behaviour changes. |
 | `performance` | measure → optimize → verify (test, all_pass, goto optimize ×3) → review (1, all_pass, goto optimize ×2) | tier = strong, independent_reviewers. For a specific slow path with a measurable goal; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (fan_out 2, report) → report | Agents drive the product as a user would and report defects. workspace = worktree |
@@ -3123,7 +3189,7 @@ literal `{{`.
 | `errand` | errand (report) | workspace = scratch, requires_repo = false, tier = balanced. A small job answered in its summary and optionally as one self-contained Lavish page. No repository changes or outward side effects; read an attached checkout only, and run code on a throwaway copy in scratch. Other files are temporary and collected after `worktrees.gc_after` (default 7d; §13.2). |
 | `design-doc` | research → critique (1, all_pass, goto research ×2) → report (HTML design/RFC) | workspace = worktree, requires_repo = true, tier = strong, independent_reviewers. Before a large or ambiguous change; no product-code changes or shipping. Use `proposal: lavish` for design and implementation in one item. |
 
-The first five change a repository. Each declares `[pipeline.ship]`, so
+The first four change a repository. Each declares `[pipeline.ship]`, so
 archond delivers its change once the last stage passed (§8.7) and none has
 a ship agent: each takes the ship record from its last committing stage.
 The `propose` and change-report stages the autonomy knobs insert (§18.1)
@@ -3135,6 +3201,15 @@ use the shared prompts in `pipelines/_shared/`.
 Naming one fails with its replacement unless a user or repository pipeline
 of that name exists, and a run already going keeps its frozen pipeline
 (§6.6). `team-pr` lives on as `docs/examples/pipelines/team-pr/`.
+
+`swarm` was removed after that: enqueueing it with no user or repository
+pipeline of that name is refused with the message "swarm" was a built-in that
+Archon removed; use adaptive, whose lead splits large independent work itself,
+or docs/examples/pipelines/swarm as a user pipeline. An item queued on it
+before the upgrade fails at start with that reason and blocks nothing else.
+Its files are the example user pipeline `docs/examples/pipelines/swarm/`, which
+keeps the team-stage machinery (`kind = "team"`, `roles_from`,
+`.archon/swarm-plan.json`, roster messages) available to user pipelines.
 
 `direct` and `adaptive` have no review stage: the stage agent delegates the
 review, and the item's review level decides how many reviewers that is
@@ -3219,6 +3294,16 @@ states:
   pays to read whatever it is not told; and for a reviewer the exact base
   and head commits, the changed paths, the checks run with their results
   and the commit they ran on, the known risks and the repository guidance;
+- for a lead that may start workers, its own model and tier beside the worker
+  models allowed, and an offer, the lead's choice and never required, to let
+  its builders talk: it puts the Team coordination rules a team role gets into
+  each builder's instructions and sends each a roster message (role, agent id,
+  worktree and branch, owned paths) with Aether's `send_message`, which lets a
+  delegated agent message its parent's subtree; builders can also use
+  `list_peers`. The lead's `complete_task` structured data carries
+  `builders: {started, roster, peer_messages}` (`peer_messages` null when
+  unknown) and its summary says the same in one line. `[limits]
+  peer_messaging = false` omits the offer and the roster guidance;
 - the rules each child's `instructions` must carry. Aether copies nothing of
   a parent's instructions to a delegated child (§17), so the contract does
   not reach one: work only in the workspace it is given and never touch
@@ -4065,6 +4150,7 @@ count_estimated_cost = true    # budgets count API-equivalent estimates, e.g. Co
 infra_retries = 1
 min_free_gb = 10               # hold dispatch below this much free disk; 0 = off
 max_delegation_depth = 2       # delegations below a stage agent or the orchestrator; 1..=4
+peer_messaging = true          # false: a lead's contract omits the peer-messaging offer
 max_stage_timeout_minutes = 1440  # deprecated: bounds an item's stage_timeouts, which stop nothing; 1..=43200
 max_agent_messages = 20        # counted message_orchestrator calls per agent; questions exempt; 1..=200
 clarification_timeout_minutes = 30 # unanswered clarification fallback; 1..=43200

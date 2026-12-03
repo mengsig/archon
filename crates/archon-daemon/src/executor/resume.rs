@@ -62,7 +62,7 @@ pub(super) enum Takeover {
 pub(super) fn takeover(
     store: &Store,
     run: &PipelineRunId,
-    plan: &SpawnPlan,
+    (plan, issuing): (&SpawnPlan, &spawn::StoredSpawn),
     lost: bool,
 ) -> Result<Takeover, ArchonError> {
     assert!(plan.attempt >= 1, "attempts are 1-based");
@@ -80,7 +80,7 @@ pub(super) fn takeover(
     let (Some(message), Some(parked_at)) = (&plan.resume, last.finished_at) else {
         return Ok(Takeover::Replace(agent));
     };
-    if lost || !same_model {
+    if lost || !same_model || delegates_otherwise(store, &last, issuing)? {
         return Ok(Takeover::Replace(agent));
     }
     // Notes steered in while it was parked reached the reviewers, not it.
@@ -98,6 +98,25 @@ pub(super) fn takeover(
         asked_record: None,
         notes,
     }))
+}
+
+/// Whether the spawn `issuing` now gives the slot other reviewers or worker
+/// policy than the kept agent of `last` was created with: a steer changed its
+/// `<stage>.review` or `<stage>.workers`, which a resumed agent would not see.
+fn delegates_otherwise(
+    store: &Store,
+    last: &StageRun,
+    issuing: &spawn::StoredSpawn,
+) -> Result<bool, ArchonError> {
+    assert!(last.aether_agent.is_some(), "a kept attempt has its agent");
+    let Some(created) = spawn::issuing_spawn(store, &last.id)? else {
+        return Ok(false);
+    };
+    assert!(created.resume.is_none(), "the spawn that created the agent");
+    // A policy added where there was none counts: the kept agent runs unbounded.
+    let workers = created.request.delegation_policy != issuing.request.delegation_policy;
+    let reviewers = created.issued_reviewers != issuing.issued_reviewers;
+    Ok(workers || reviewers)
 }
 
 /// The earlier attempt of `plan`'s slot whose kept agent still waits for it,

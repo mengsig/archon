@@ -271,6 +271,10 @@ pub(crate) fn invalid_pin(
     if catalog.not_ready_reason().is_some() {
         return None;
     }
+    // No re-plan revives a retired built-in: its start fails naming the replacement.
+    if spec.is_none() && archon_pipeline::builtin::retired(&item.pipeline).is_some() {
+        return None;
+    }
     let origins = item.model_plan.origins(&item.id);
     // The acceptance entry is a placeholder its judge selection replaces.
     let executed = item

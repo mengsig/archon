@@ -142,6 +142,8 @@ pub mod feature {
     pub const GITHUB_IMPORT: &str = "github_import";
     pub const DEVICE_ROLES: &str = "device_roles";
     pub const ENQUEUE_ADVICE: &str = "enqueue_advice";
+    /// A steer or update of a running item's plan says when it takes effect.
+    pub const STEER_ADOPTION: &str = "steer_adoption";
     pub const DESIGN_SESSIONS: &str = "design_sessions";
     pub const DESIGN_UNSUBSCRIBE: &str = "design_unsubscribe";
     pub const DESIGN_ITERATIONS: &str = "design_iterations";
@@ -149,7 +151,7 @@ pub mod feature {
     /// `steer_restart`: cancel or advance a pending restart.
     pub const RESTART_CONTROL: &str = "restart_control";
     /// Every feature this release serves.
-    pub const ALL: [&str; 15] = [
+    pub const ALL: [&str; 16] = [
         CHANGES,
         TASK_GRAPH,
         RUN_PLAN,
@@ -160,6 +162,7 @@ pub mod feature {
         GITHUB_IMPORT,
         DEVICE_ROLES,
         ENQUEUE_ADVICE,
+        STEER_ADOPTION,
         DESIGN_SESSIONS,
         DESIGN_ITERATIONS,
         DESIGN_UNSUBSCRIBE,
@@ -404,6 +407,10 @@ pub enum Request {
     /// Like `ListItems`, each item with its live stage, spend and PR URL.
     ListItemSummaries(ItemQuery),
     GetItem {
+        item: QueueItemId,
+    },
+    /// Observe an item for queue wait without marking it viewed.
+    GetItemStatus {
         item: QueueItemId,
     },
     /// Current lifecycle of delegated descendants of this item's recorded stage agents.
@@ -1220,6 +1227,7 @@ impl Request {
             | Self::ListItems(_)
             | Self::ListItemSummaries(_)
             | Self::GetItem { .. }
+            | Self::GetItemStatus { .. }
             | Self::ItemAgentStates { .. }
             | Self::GetStage(_)
             | Self::ResolveItem { .. }
@@ -1661,6 +1669,39 @@ impl EnqueueNotice {
     }
 }
 
+/// When a steer or update of a running item's model plan reaches one key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Adoption {
+    /// The stage's running attempt is retuned to it now.
+    Now,
+    /// The running attempt keeps what it was started with; the stage's next
+    /// attempt (its first, when it has not started) runs the change.
+    NextAttempt,
+}
+
+/// How one changed plan key (`<stage>`, `<stage>.review`, `<stage>.workers`)
+/// of a running item takes effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanAdoption {
+    pub key: String,
+    pub adoption: Adoption,
+}
+
+impl PlanAdoption {
+    /// One line for the operator, naming the key and when it applies.
+    pub fn text(&self) -> String {
+        match self.adoption {
+            Adoption::Now => format!("`{}`: the running attempt adopts it now", self.key),
+            Adoption::NextAttempt => format!(
+                "`{}`: applies from the next attempt; the running attempt keeps its own",
+                self.key
+            ),
+        }
+    }
+}
+
 /// Adjacently tagged like Aether's replies: `{"reply":"item","data":{...}}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "reply", content = "data", rename_all = "snake_case")]
@@ -1689,6 +1730,15 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         budgets_off: bool,
     },
+    /// A steer or update that changed a running item's model plan, with
+    /// when each changed key takes effect.
+    ItemSteered {
+        #[serde(flatten)]
+        item: Box<QueueItem>,
+        adoption: Vec<PlanAdoption>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        budgets_off: bool,
+    },
     Items(Vec<QueueItem>),
     ItemSummaries(Vec<ItemSummary>),
     /// `list_item_summaries` asked `with_as_of`: the summaries and the last
@@ -1698,6 +1748,11 @@ pub enum Reply {
         as_of: u64,
     },
     ItemDetail(Box<ItemDetail>),
+    ItemStatus {
+        item: Box<QueueItem>,
+        /// The failed or cancelled dependency that prevents the item from finishing.
+        failed_dependency: Option<String>,
+    },
     ItemAgentStates(ItemAgentStates),
     StageDetail(Box<StageDetail>),
     Catalog(CatalogListing),

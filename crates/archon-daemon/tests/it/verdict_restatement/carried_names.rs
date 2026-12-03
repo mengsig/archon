@@ -357,7 +357,7 @@ async fn a_review_no_record_names_is_told_the_one_new_read_that_settles_it() {
 }
 
 /// The same change at a level owing three: the amended-away pass leaves a new lead's review
-/// no carried read to count, so one new read is refused and the refusal asks for three.
+/// no carried read to count, so the refusal asks for three and one new read alone is refused.
 #[tokio::test]
 async fn a_review_no_record_names_beside_an_amended_away_read_is_told_the_level_s_reads() {
     let h = Harness::new().await;
@@ -372,17 +372,18 @@ async fn a_review_no_record_names_beside_an_amended_away_read_is_told_the_level_
         told.contains("For 3 whole-change review(s) of this head"),
         "{told}"
     );
-    let own: Vec<AetherAgentId> = (0..3)
-        .map(|_| h.backend.delegate(&lead_agent(&cold), REVIEW_MODEL))
-        .collect();
-    let head = unreviewed["commit"].clone();
-    for reviewer in &own {
-        let pass = json!({"verdict": "pass", "head": head, "findings": []});
-        h.backend.complete_delegated(reviewer, pass);
-    }
-    unreviewed["review"] = pass_by(&own[..1])["review"].clone();
+    let pass = json!({"verdict": "pass", "head": unreviewed["commit"], "findings": []});
+    let mut own = vec![h.backend.delegate(&lead_agent(&cold), REVIEW_MODEL)];
+    h.backend.complete_delegated(&own[0], pass.clone());
+    unreviewed["review"] = pass_by(&own)["review"].clone();
     let one = refusal(precheck(&h, &cold, unreviewed.clone()).await);
     assert!(one.contains("review level needs 3"), "{one}");
+    // The lead's other reads would stand beside the one it names: they run after the refusal.
+    for _ in 0..2 {
+        own.push(h.backend.delegate(&lead_agent(&cold), REVIEW_MODEL));
+        h.backend
+            .complete_delegated(&own[own.len() - 1], pass.clone());
+    }
     unreviewed["review"] = pass_by(&own)["review"].clone();
     let accepted = precheck(&h, &cold, unreviewed.clone()).await;
     assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");

@@ -11,9 +11,10 @@ use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, StageRunId};
 use archon_core::notify::NotificationKind;
+use archon_core::ports::SpawnRequest;
 use archon_core::queue::QueueItem;
 use archon_core::run::{StageRun, StageState};
-use archon_pipeline::child_brief::{self, CHILD_PREAMBLE_LIMIT, ReviewerOrder};
+use archon_pipeline::child_brief::{self, ReviewerOrder, ScopeNote};
 use archon_queue::Store;
 use serde_json::Value;
 
@@ -21,7 +22,7 @@ use super::{resume, review};
 use crate::context::DaemonContext;
 use crate::feed;
 
-pub(super) use scope::write_attachment;
+pub(super) use scope::{WorkOrderFile, write_attachment};
 
 /// `kv` prefix of the children run `run`'s request reached.
 pub(super) fn delivered_prefix(run: &PipelineRunId) -> String {
@@ -90,26 +91,27 @@ pub(super) fn for_spawn(
     scope::render(store, &item, workspace)
 }
 
-/// Replace the rendered work order with a file while preserving its surrounding prompt.
-pub(super) fn attach_work_order(
+/// Freeze the referenced work order while reserving the request.
+pub(super) fn prepare_work_order(
     item: &QueueItem,
-    workspace: &Path,
-    objective: String,
-) -> Result<String, ArchonError> {
+    request: &mut SpawnRequest,
+) -> Option<WorkOrderFile> {
+    let scope = ScopeNote {
+        item: item.id.as_str(),
+        version: item.scope.version(),
+        provenance: item.scope.source.label(),
+        text: &item.brief,
+    };
     let brief = item.brief.trim_end();
-    if brief.len() < CHILD_PREAMBLE_LIMIT || !objective.contains(brief) {
-        return Ok(objective);
+    if brief.is_empty() || !scope.attachment_needed() || !request.objective.contains(brief) {
+        return None;
     }
-    assert!(workspace.is_absolute());
-    assert!(item.brief.starts_with(brief));
-    let file = write_attachment(
-        workspace,
-        item.id.as_str(),
-        item.scope.version(),
-        "work-order",
-        &item.brief,
-    )?;
-    Ok(objective.replace(brief, &format!("Read the work order in {file}.")))
+    assert!(request.workspace.is_absolute());
+    let file = WorkOrderFile::new(item);
+    let pointer = file.prompt(&request.workspace);
+    request.objective = request.objective.replace(brief, &pointer);
+    assert!(request.objective.contains(&pointer));
+    Some(file)
 }
 
 /// Record the request `stage`'s lead `lead` was created with as its

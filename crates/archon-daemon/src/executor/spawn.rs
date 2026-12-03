@@ -131,6 +131,8 @@ pub(crate) struct StoredSpawn {
     pub wake_retune: Option<ModelChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_findings: Option<super::review::FindingsFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_order: Option<super::child_brief::WorkOrderFile>,
     /// The item's deadline as the spawn was reserved: no move of
     /// `request.deadline` (a wake, a hold, a steer, a delayed retry) passes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +144,25 @@ pub(crate) struct StoredSpawn {
 }
 
 impl StoredSpawn {
+    pub(super) fn scope_in_create(&self) -> bool {
+        self.parent == ParentBinding::Pending && self.resume.is_none()
+    }
+
+    fn install_handoffs(&self, workspace: Option<&Path>) -> Result<(), String> {
+        let Some(workspace) = workspace else {
+            return Ok(());
+        };
+        assert_eq!(workspace, self.request.workspace);
+        assert!(workspace.is_absolute());
+        if let Some(file) = &self.review_findings {
+            file.install(workspace).map_err(|error| error.to_string())?;
+        }
+        if let Some(file) = &self.work_order {
+            file.install(workspace).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Whether its agent is kept past its attempt for a later one (§6.7); one
     /// that only [`Self::outlives_task`] for a warm resume is not.
     pub(crate) fn keeps_agent(&self) -> bool {
@@ -1250,7 +1271,8 @@ fn reserve_one(
     // Decided once, here: the request's words and the record of them agree.
     let effort = EffortContract::of(target.config.models.effort_sizing());
     let issued = (&id, workers.as_ref(), effort);
-    let mut request = build_request(target, plan, issued, budget, window, nth)?;
+    let mut request = build_request(target, plan, issued, budget, window, nth);
+    let work_order = super::child_brief::prepare_work_order(target.item, &mut request);
     let observes = super::acceptance::observes_requirements(store, target.run, &plan.stage_id)?;
     let intent = (target.references, plan.reports_requirements || observes);
     super::acceptance::attach(store, target.item, &mut request, intent)?;
@@ -1279,6 +1301,7 @@ fn reserve_one(
         issued_reviewers: plan.reviewers.clone(),
         wake_retune,
         review_findings: None,
+        work_order,
         item_deadline: target.item.deadline,
         hang_guarded: true,
     };
@@ -1492,7 +1515,7 @@ fn build_request(
     budget: Option<f64>,
     window: Option<deadline::Effective>,
     retry: Option<usize>,
-) -> Result<SpawnRequest, ArchonError> {
+) -> SpawnRequest {
     let (run, item) = (target.run, target.item);
     assert!(run.workspace.is_absolute(), "run workspaces are absolute");
     let workspace = match &plan.team {
@@ -1510,16 +1533,14 @@ fn build_request(
         until == item.deadline || until.is_none(),
         "only an item deadline binds"
     );
-    let objective =
-        super::child_brief::attach_work_order(item, &workspace, objective(target, plan))?;
-    Ok(SpawnRequest {
+    SpawnRequest {
         references: Vec::new(),
         host_context: Default::default(),
         idempotency_key: id.as_str().to_owned(),
         role: format!("archon-stage:{}/{}", run.pipeline, plan.stage_id),
         // Every reserved spawn is bound to the run's node before it is sent.
         name: naming::stage_agent_name(naming::Placement::UnderRunNode, plan, retry),
-        objective,
+        objective: objective(target, plan),
         instructions: target.instructions(plan, window, (workers, effort)),
         choice: plan.choice.clone(),
         workspace,
@@ -1538,7 +1559,7 @@ fn build_request(
         keep: plan.keep || plan.outlives_task,
         delegation_policy: workers.map(|narrowed| narrowed.policy.clone()),
         child_preamble: None,
-    })
+    }
 }
 
 /// What the agent of `plan` is asked: its stage's prompt, or, for a lead that
@@ -1854,12 +1875,7 @@ async fn issue_claimed(ctx: &DaemonContext, id: &StageRunId) -> Result<FollowUp,
     let worker = worker.filter(|_| prepare);
     let ready = ready_to_spawn(ctx, id, (worker, workspace), reviews, &item)
         .await
-        .and_then(|()| {
-            if let (Some(file), Some(workspace)) = (&spawn.review_findings, workspace) {
-                file.install(workspace).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        });
+        .and_then(|()| spawn.install_handoffs(workspace));
     if let Err(error) = ready {
         let mut table = ctx.runs.lock().await;
         let was_claimed = table.in_flight.remove(id);

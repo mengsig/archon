@@ -16,10 +16,9 @@ Take the first that fits:
    a large request is a backlog ordered with `depends_on` and `priority`,
    and a user-facing one has outcome criteria and one item owning them
    (`guide(topic=validation)`).
-   Put the operator's exact words for each item in `request_excerpt`, including
-   boundaries and exclusions. For split work, copy only the words that govern
-   that item. Leave unrelated chat out. Use `brief` for the work order and bind
-   any approved intent with the requirement IDs for that item.
+   In `request_excerpt`, copy only the operator's words that govern this item,
+   including boundaries. Use `brief` for the work order. Bind approved intent
+   with the item's requirement IDs.
    Queue clear changes at once, in one message; read code only to split
    them or judge risk, not to fix or test them. Never change a repository,
    build, run apps, drive journeys or do long multi-step work (reports,

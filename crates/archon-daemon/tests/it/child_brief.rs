@@ -576,6 +576,43 @@ async fn a_long_brief_without_an_excerpt_is_also_attached_instead_of_inlined() {
     );
 }
 
+#[tokio::test]
+async fn new_team_worktrees_receive_their_attachments_at_the_framed_cutoff() {
+    use common::team::{TEAM_PIPELINE, TEAM_TOML, team_request};
+    let h = Harness::new().await;
+    h.add_pipeline(TEAM_PIPELINE, TEAM_TOML);
+    let Request::Enqueue(mut request) = team_request("team parser change") else {
+        panic!("team enqueue")
+    };
+    let boundary = "Retain the existing flag.\n";
+    let brief = format!(
+        "{boundary}{}",
+        "x".repeat(CHILD_PREAMBLE_LIMIT - 1 - boundary.len())
+    );
+    request.brief.clone_from(&brief);
+    assert!(matches!(
+        h.cli(Request::Enqueue(request)).await.unwrap(),
+        Reply::Item(_)
+    ));
+    h.dispatch().await;
+    h.settle_running(|_| common::completed("split role assignments"))
+        .await;
+    h.dispatch().await;
+
+    let mut requests = h.backend.requests();
+    let roles = requests.split_off(1);
+    assert_eq!(roles.len(), 2);
+    for role in roles {
+        assert!(!role.objective.contains(boundary));
+        let assigned = linked_attachment(&role.objective, "Read the work order in ");
+        let scope = attachment_path(&role.objective);
+        for path in [assigned, scope] {
+            assert!(path.starts_with(&role.workspace));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), brief);
+        }
+    }
+}
+
 fn attachment_path(note: &str) -> std::path::PathBuf {
     linked_attachment(note, "Read the complete request and any amendments in ")
 }

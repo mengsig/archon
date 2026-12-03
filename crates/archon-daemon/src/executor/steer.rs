@@ -516,8 +516,11 @@ fn owe_live(
             owed::owe(store, id, lead)?;
         }
         if let Some(note) = &change.note {
-            let text = notices.remove(id).expect("notice prepared for live stage");
-            owe_note(store, id, note, by, text)?;
+            if let Some(text) = notices.remove(id) {
+                owe_note(store, id, note, by, text)?;
+            } else {
+                assert!(stored.scope_in_create(), "a fresh create carries the scope");
+            }
         }
         owing.push(id.clone());
     }
@@ -543,6 +546,9 @@ fn scope_notices(
     let mut notices = BTreeMap::new();
     for id in change.live.keys().filter(|id| !change.cancel.contains(id)) {
         let spawn = load_spawn(store, id)?;
+        if spawn.scope_in_create() {
+            continue;
+        }
         let location = (&item.id, spawn.request.workspace.as_path());
         let text = note_message(note, by, Some(item.scope.version()), location)?;
         notices.insert(id.clone(), text);

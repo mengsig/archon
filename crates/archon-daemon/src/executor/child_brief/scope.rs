@@ -1,11 +1,12 @@
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use archon_core::brief::BriefSource;
 use archon_core::error::ArchonError;
 use archon_core::queue::QueueItem;
 use archon_pipeline::child_brief::{CHILD_PREAMBLE_LIMIT, ScopeNote};
 use archon_queue::Store;
+use serde::{Deserialize, Serialize};
 
 use crate::executor::review;
 
@@ -97,13 +98,56 @@ pub(in crate::executor) fn write_attachment(
     kind: &str,
     text: &str,
 ) -> Result<String, ArchonError> {
+    let name = attachment_name(item, version, kind, text);
+    let path = install_attachment(workspace, &name, text)?;
+    Ok(format!("{path:?}"))
+}
+
+fn attachment_name(item: &str, version: usize, kind: &str, text: &str) -> String {
     assert!(!text.trim().is_empty());
     assert!(version > 0);
     let digest = review::report_digest(text);
-    let name = format!("{kind}-{item}.v{version}-{digest}.txt");
-    let path = workspace.join(".archon/reports").join(&name);
-    review::write_report(workspace, &name, text).map_err(|error| {
+    format!("{kind}-{item}.v{version}-{digest}.txt")
+}
+
+fn attachment_path(workspace: &Path, name: &str) -> PathBuf {
+    workspace.join(".archon/reports").join(name)
+}
+
+fn install_attachment(workspace: &Path, name: &str, text: &str) -> Result<PathBuf, ArchonError> {
+    let path = attachment_path(workspace, name);
+    review::write_report(workspace, name, text).map_err(|error| {
         ArchonError::io(format!("write scope attachment {}", path.display()), error)
     })?;
-    Ok(format!("{path:?}"))
+    Ok(path)
+}
+
+/// A work order can be reserved before the agent's workspace exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::executor) struct WorkOrderFile {
+    name: String,
+    text: String,
+}
+
+impl WorkOrderFile {
+    pub(super) fn new(item: &QueueItem) -> Self {
+        Self {
+            name: attachment_name(
+                item.id.as_str(),
+                item.scope.version(),
+                "work-order",
+                &item.brief,
+            ),
+            text: item.brief.clone(),
+        }
+    }
+
+    pub(super) fn prompt(&self, workspace: &Path) -> String {
+        let path = attachment_path(workspace, &self.name);
+        format!("Read the work order in {path:?}.")
+    }
+
+    pub(in crate::executor) fn install(&self, workspace: &Path) -> Result<(), ArchonError> {
+        install_attachment(workspace, &self.name, &self.text).map(drop)
+    }
 }

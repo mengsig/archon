@@ -258,6 +258,39 @@ async fn a_retry_on_an_unchanged_head_posts_the_kept_comment_without_a_new_revie
 }
 
 #[tokio::test]
+async fn a_kept_post_cannot_bypass_a_pruned_fail_in_its_retry() {
+    let (mut h, _gh, head, item, earlier) = refused_post().await;
+    h.cli(retry_with(&item, None)).await.expect("retried");
+    h.dispatch().await;
+    let retry = h.running().await.remove(0);
+    let findings = json!([{"title": "the callback drops records", "blocking": true,
+        "citation": "the request", "failure_scenario": "an empty batch drops the next row",
+        "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    let event = crate::review_rounds::fail(&h, &retry, &json!(head), None, findings);
+    crate::review_rounds::handle(&h, &event).await;
+    let failed = event.agent.unwrap();
+    let tally = crate::review_rounds::read_tally(&h, &retry).await;
+    assert_eq!(tally["fails"][0]["agent"], failed.as_str());
+    h.backend.forget_delegated(&failed);
+    h.restart();
+    archon_daemon::executor::recover(&h.ctx).await.unwrap();
+    h.dispatch().await;
+
+    let prepared = record(
+        &earlier,
+        json!({"state": "prepared", "body": comment(&head)}),
+    );
+    assert!(try_submit(&h, &retry, prepared).await.is_err());
+    let posted = record(&earlier, json!({"state": "posted", "url": FORK_PR}));
+    settle(&h, posted).await;
+    assert!(!matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    assert!(kept(&h, &item).await.is_none());
+}
+
+#[tokio::test]
 async fn a_retry_after_the_head_moved_is_refused_and_a_new_item_reviews_again() {
     let (h, gh, head, item, _) = refused_post().await;
     let moved = push_after_review(&h, &gh);

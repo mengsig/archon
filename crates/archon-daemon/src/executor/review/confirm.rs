@@ -227,7 +227,8 @@ impl Confirmation {
             .is_some_and(|head| same_commit(head, &self.head))
             && report
                 .base
-                .as_deref()
+                .as_ref()
+                .and_then(Option::as_deref)
                 .is_some_and(|base| same_commit(base, &self.base))
     }
 

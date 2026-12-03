@@ -7,14 +7,18 @@ use crate::common;
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::autonomy::{AutonomyPatch, MergeMode, ReviewLevel};
 use archon_core::error::ArchonError;
 use archon_core::notify::NotificationKind;
+use archon_core::ops::{DEFAULT_DRAIN_SECS, UpgradeRequest};
 use archon_core::outcome::{Correction, FailureClass};
 use archon_core::ports::resumed_reply_outcome;
-use archon_core::protocol::{EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
+use archon_core::protocol::{
+    Clearable, EnqueueRequest, Reply, RepoPatch, RepoRef, Request, TiersPatch,
+};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::{Attribution, ShipMode};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
@@ -28,6 +32,104 @@ use common::{Harness, REPO_NAME, REVIEW_MODEL, REVIEWED, REVIEWED_TOML, git, ver
 use serde_json::{Value, json};
 
 const PR_ONE: &str = "https://github.com/o/r/pull/1";
+
+#[tokio::test]
+async fn a_restart_drains_the_fast_check_and_closes_delivery_admission() {
+    let (h, gh) = delivering().await;
+    let started_check = h.dir.path().join("check-started");
+    let release = h.dir.path().join("release-check");
+    let finished = h.dir.path().join("check-finished");
+    install_held_check(&h, &started_check, &release, &finished).await;
+    let (_, run) = started(&h, "direct").await;
+    settle_changed(&h, json!({})).await;
+    wait_until(|| started_check.is_file()).await;
+    assert!(h.ctx.runs.lock().await.shipping.is_empty());
+
+    let worker = tokio::spawn(archon_daemon::ops::run(h.ctx.clone()));
+    let reply = h
+        .cli(Request::Upgrade(UpgradeRequest {
+            archon: None,
+            aether: None,
+            drain_secs: DEFAULT_DRAIN_SECS,
+            requeue: false,
+            keep_aether: true,
+        }))
+        .await;
+    assert!(
+        matches!(reply, Ok(Reply::UpgradeStarted { .. })),
+        "{reply:?}"
+    );
+    tokio::select! {
+        () = h.ctx.ops.stopping() => panic!("archond stopped during the fast check"),
+        () = wait_for_drain(&h) => {}
+    }
+    assert!(!finished.exists(), "the check still holds the drain");
+    std::fs::write(release, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), h.ctx.ops.stopping())
+        .await
+        .expect("a finished check releases the drain even with its verdict unread");
+
+    h.dispatch().await;
+    assert!(finished.is_file(), "the check finished before handover");
+    assert!(h.ctx.runs.lock().await.ships.contains_key(&run.id));
+    assert_eq!(
+        gh.count("pr create"),
+        0,
+        "delivery cannot claim during handover"
+    );
+    worker.abort();
+}
+
+async fn install_held_check(h: &Harness, started: &Path, release: &Path, finished: &Path) {
+    assert!(started.is_absolute() && release.is_absolute() && finished.is_absolute());
+    assert_ne!(started, finished);
+    let check = format!(
+        "touch '{}' && while [ ! -e '{}' ]; do sleep 0.02; done && touch '{}'",
+        started.display(),
+        release.display(),
+        finished.display()
+    );
+    update_repo(
+        h,
+        RepoPatch {
+            tiers: TiersPatch {
+                fast_check: Clearable::Set(check),
+                ..TiersPatch::default()
+            },
+            ..RepoPatch::default()
+        },
+    )
+    .await;
+}
+
+async fn wait_until(mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the gate started");
+}
+
+async fn wait_for_drain(h: &Harness) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let Ok(Reply::Status(status)) = h.cli(Request::Status(Default::default())).await else {
+                panic!("the test daemon did not report status");
+            };
+            if status
+                .upgrade
+                .is_some_and(|phase| phase.contains("draining, 1 still running"))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fast check was counted by the drain");
+}
 
 #[tokio::test]
 async fn validation_failures_refuse_delivery_without_retry() {

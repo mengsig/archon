@@ -65,6 +65,23 @@ fn parse(key: &str, raw: &str) -> Result<OwedStop, ArchonError> {
 /// `woken` in place keeps its own life. Call it before storing the settle: a crash
 /// leaves a stop too many, not too few.
 pub(super) fn owe(store: &mut Store, settled: &StageRun, woken: bool) -> Result<bool, ArchonError> {
+    owe_stop(store, settled, woken, false)
+}
+
+/// Owe the stop of an early-ended lead no warm resume goes on in, with what it
+/// delegated: it outlived its task only for that resume, so even a leaf is stopped.
+pub(super) fn owe_unresumed(store: &mut Store, ended: &StageRun) -> Result<bool, ArchonError> {
+    assert!(ended.ended_early(), "only an early end awaited a resume");
+    assert!(ended.aether_agent.is_some(), "an early end had a lead");
+    owe_stop(store, ended, false, true)
+}
+
+fn owe_stop(
+    store: &mut Store,
+    settled: &StageRun,
+    woken: bool,
+    unresumed: bool,
+) -> Result<bool, ArchonError> {
     assert!(
         settled.state.is_terminal(),
         "only a settled stage owes a stop"
@@ -78,7 +95,7 @@ pub(super) fn owe(store: &mut Store, settled: &StageRun, woken: bool) -> Result<
         Err(ArchonError::NotFound(_)) => (false, false, false),
         Err(error) => return Err(error),
     };
-    if leaf {
+    if leaf && !(unresumed && outlives) {
         return Ok(false);
     }
     let owed = OwedStop {
@@ -148,10 +165,14 @@ pub(super) async fn stop(ctx: &DaemonContext, stage: &StageRunId) -> Result<Foll
     let Some(beneath) = beneath(ctx, &owed.agent).await? else {
         return Ok(FollowUp::default());
     };
+    let Some(root_runs) = root_still_runs(ctx, &owed).await? else {
+        return Ok(FollowUp::default());
+    };
     let live: Vec<AetherAgentId> = beneath
         .iter()
         .filter(|descendant| descendant.state == DescendantState::Live)
         .map(|descendant| descendant.agent.clone())
+        .chain(root_runs.then(|| owed.agent.clone()))
         .collect();
     if !live.is_empty() {
         return still_owed(ctx, &key, stage, owed, &live, now).await;
@@ -244,7 +265,34 @@ async fn beneath(
     Ok(Some(found))
 }
 
-/// Agents the ended one delegated to are still ending, so its run creates
+/// Whether the cancelled agent itself still runs: one that outlived its task for a
+/// resume is live until its cancel lands. `None` when Aether did not answer.
+async fn root_still_runs(
+    ctx: &DaemonContext,
+    owed: &OwedStop,
+) -> Result<Option<bool>, ArchonError> {
+    assert!(
+        owed.cancelled_at.is_some(),
+        "only a cancelled agent is waited for"
+    );
+    if owed.keep || !owed.outlives {
+        return Ok(Some(false));
+    }
+    match ctx.backend.is_stopped(&owed.agent).await {
+        Ok(stopped) => Ok(Some(!stopped)),
+        Err(
+            error @ (ArchonError::Unavailable(_)
+            | ArchonError::Protocol(_)
+            | ArchonError::Io { .. }),
+        ) => {
+            tracing::info!(agent = %owed.agent, %error, "cannot confirm a stage agent's stop; the next sweep asks again");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The ended agent, or agents it delegated to, are still ending, so its run creates
 /// none. Past `SLOW_STOP_SECS` the operator is told once what it waits for.
 async fn still_owed(
     ctx: &DaemonContext,
@@ -275,9 +323,9 @@ async fn still_owed(
     };
     let names: Vec<&str> = live.iter().map(AetherAgentId::as_str).collect();
     let text = format!(
-        "Stage `{stage_id}` ended {} s ago, but {} it delegated to still run in Aether after their cancel ({}). The item waits for them to end; `archon aether agents` shows them.",
+        "Stage `{stage_id}` ended {} s ago, but {} still run in Aether after their cancel ({}). The item waits for them to end; `archon aether agents` shows them.",
         (now - since).num_seconds(),
-        agents(live.len()),
+        still_running(&owed.agent, live),
         names.join(", ")
     );
     feed::notify(
@@ -291,10 +339,17 @@ async fn still_owed(
     Ok(FollowUp::default())
 }
 
-fn agents(count: usize) -> String {
-    match count {
-        1 => "1 agent".to_owned(),
-        n => format!("{n} agents"),
+/// Who of `live` still runs: the stage's own `lead`, agents it delegated to, or both.
+fn still_running(lead: &AetherAgentId, live: &[AetherAgentId]) -> String {
+    let delegated = live.iter().filter(|agent| *agent != lead).count();
+    let agents = match delegated {
+        1 => "1 agent it delegated to".to_owned(),
+        n => format!("{n} agents it delegated to"),
+    };
+    match (delegated == live.len(), delegated) {
+        (true, _) => agents,
+        (false, 0) => "its lead".to_owned(),
+        (false, _) => format!("its lead and {agents}"),
     }
 }
 

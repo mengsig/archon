@@ -562,7 +562,7 @@ async fn apply(
             Phase::Orchestrator
         }
         Phase::Orchestrator => {
-            handover::orchestrator(state, data, config, details).await?;
+            handover::orchestrator(state, data, config, instance, details).await?;
             Phase::Remote
         }
         Phase::Remote => {
@@ -662,7 +662,7 @@ async fn resolve_release(state: &mut State, source: &Source) -> anyhow::Result<V
     Ok(wanted)
 }
 
-fn handover_plan(state: &State) -> anyhow::Result<state::Handover> {
+fn handover_plan(state: &State) -> anyhow::Result<update_progress::Handover> {
     state.handover.context("archond's handover was not planned")
 }
 

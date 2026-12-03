@@ -69,6 +69,8 @@ pub const FLEET_EVENT_TYPES: &[&str] = &[
     "agent.completed",
     // A kept agent resumed for a fix answers by ending its turn (§6.7).
     "agent.turn_completed",
+    // A lead whose turn leaves it waiting on its inbox alone may be parked (§6.7).
+    "agent.waiting",
     "agent.usage_updated",
     "question.asked",
 ];

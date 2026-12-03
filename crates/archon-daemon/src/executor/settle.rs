@@ -40,11 +40,23 @@ pub(super) async fn settle(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<FollowUp, ArchonError> {
+    // Boxed: inline, the settlement's future overflows a 2 MB stack in debug.
+    let settled = Box::pin(settle_or_leave(ctx, id, outcome)).await?;
+    Ok(settled.unwrap_or_default())
+}
+
+/// [`settle`], saying `None` when this call settled nothing: another settlement holds
+/// `id`'s verification now, or the retry of an earlier one is not yet due.
+pub(super) async fn settle_or_leave(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    outcome: StageOutcome,
+) -> Result<Option<FollowUp>, ArchonError> {
     let _claim = if matches!(outcome, StageOutcome::Completed { .. })
         || handoff::reported(&outcome).is_some()
     {
         let Some(claim) = claim_verification(ctx, id).await else {
-            return Ok(FollowUp::default());
+            return Ok(None);
         };
         Some(claim)
     } else {
@@ -52,7 +64,7 @@ pub(super) async fn settle(
     };
     let outcome = failure_at_review_cap(ctx, id, outcome).await?;
     // Keep the large verification future out of its callers' debug stack frames.
-    match Box::pin(settle_verified(ctx, id, outcome)).await {
+    let settled = match Box::pin(settle_verified(ctx, id, outcome)).await {
         Err(error) if super::gh::is_failure(&error) => {
             hold_for_retry(
                 ctx,
@@ -77,7 +89,8 @@ pub(super) async fn settle(
             }
             Ok(follow)
         }
-    }
+    };
+    settled.map(Some)
 }
 
 async fn failure_at_review_cap(
@@ -301,12 +314,12 @@ async fn settle_verified(
         );
         // Only a pass the review gate held may later anchor a refresh's waiver.
         let completed = matches!(outcome, StageOutcome::Completed { .. });
-        if let Some(verified) = verified.as_ref().filter(|_| completed) {
+        if let Some(review) = verified.review.as_ref().filter(|_| completed) {
             assert!(
                 was_completed,
                 "only a completed stage holds a verified review"
             );
-            store.record_run_review(&current_run.id, &verified.review)?;
+            store.record_run_review(&current_run.id, review)?;
         }
         assert!(
             all.iter().any(|s| s.id == current_stage.id),
@@ -325,14 +338,13 @@ async fn settle_verified(
     }
     // Other verification failures are final stage outcomes, not infrastructure
     // failures from Aether: they must not enter the stage's retry path.
-    let inferred = verified.as_ref().map(|verified| &verified.inferred);
     Box::pin(persist(
         ctx,
         &mut table,
         stage,
         run,
         &all,
-        (outcome, inferred),
+        (outcome, verified.decisions.as_deref()),
     ))
     .await
 }
@@ -369,7 +381,8 @@ async fn resume_premature(
         return Ok(None);
     }
     assert_eq!(stage.run, run.id, "a stage settles into its own run");
-    let error = super::premature::failure(summary);
+    let unfinished = archon_pipeline::ship::says_unfinished(structured.as_ref());
+    let error = super::premature::failure(summary, unfinished);
     let ended = StageOutcome::Failed {
         error: error.clone(),
         infra: false,
@@ -415,12 +428,21 @@ pub(super) async fn settle_unresumed(
     let StageState::Failed { error } = &ended.state else {
         unreachable!("an early end is a failure")
     };
-    tracing::info!(stage = %id, "lead that ended early cannot go on; its end settles as sent");
+    // The early end kept its lead's subtree for the resume: with none, it is stopped.
+    let owes_stop = descendants::owe_unresumed(&mut *ctx.store.lock().await, ended)?;
+    tracing::info!(stage = %id, lead = ?ended.aether_agent, owes_stop,
+        "lead that ended early cannot go on; its end settles as sent and its tree is stopped");
+    // Unfinished work stays unfinished: the record repair tells the next lead to finish it.
+    let unfinished = super::premature::said_unfinished(error);
     let sent = StageOutcome::Completed {
         summary: error.clone(),
-        structured: None,
+        structured: unfinished.then(|| serde_json::json!({ "unfinished": true })),
     };
-    Box::pin(persist(ctx, table, stage, run, &all, (sent, None))).await
+    let mut follow = Box::pin(persist(ctx, table, stage, run, &all, (sent, None))).await?;
+    if owes_stop {
+        follow.descendant_stops.push(ended.id.clone());
+    }
+    Ok(follow)
 }
 
 /// Settle a completion of a stage whose review already failed the round
@@ -669,7 +691,10 @@ async fn persist(
     stage: StageRun,
     run: PipelineRun,
     all: &[StageRun],
-    (outcome, inferred): (StageOutcome, Option<&super::review::InferredResolutions>),
+    (outcome, decisions): (
+        StageOutcome,
+        Option<&archon_pipeline::review::BlockerDecisions>,
+    ),
 ) -> Result<FollowUp, ArchonError> {
     let design_end =
         (stage.kind == Some(archon_core::catalog::StageKind::Design)).then_some(match &outcome {
@@ -687,7 +712,7 @@ async fn persist(
         let mut store = ctx.store.lock().await;
         // A final restated verdict that is no pass stands over the result.
         let mut settled = restatement::bound(&store, settled)?;
-        let previous_review = super::review::attach_rounds(&store, &mut settled, inferred)?;
+        let previous_review = super::review::attach_rounds(&store, &mut settled, decisions)?;
         let kept = resume::after_settle(&store, &settled)?;
         let owes_stop = descendants::owe(&mut store, &settled, false)?;
         if let Some((stage, rounds)) = previous_review {

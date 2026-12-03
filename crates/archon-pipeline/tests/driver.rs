@@ -240,6 +240,55 @@ fn majority_gate_fails_with_one_of_three_reviewers() {
     );
 }
 
+/// A pass whose result says its work is `unfinished` is no pass: the gate
+/// counts it apart and says why.
+#[test]
+fn an_unfinished_pass_never_counts_toward_a_gate() {
+    let mut sim = majority_sim();
+    sim.start();
+    sim.settle("build", 0, Agent::Done("built"));
+    sim.settle("review", 0, Agent::Pass);
+    sim.settle("review", 1, Agent::Fail("wrong"));
+    let unfinished = serde_json::json!({"verdict": "pass", "unfinished": true});
+    let actions = sim.settle("review", 2, Agent::Recorded("Half read.", unfinished));
+    let (stage, error) = failed(&actions);
+    assert_eq!(stage, "review");
+    let first = error.lines().next().unwrap();
+    assert!(
+        first.contains("1 of 3 passed: 1 unfinished, 1 failing verdict"),
+        "{first}"
+    );
+    assert!(first.contains("`\"unfinished\": true`"), "{first}");
+}
+
+/// A ship record beside `"unfinished": true` names a change that is not done:
+/// it never ships, whatever else the record holds. One repair turn may
+/// finish it; a second unfinished record fails the run, saying why.
+#[test]
+fn a_record_that_says_it_is_unfinished_never_ships() {
+    let mut sim = sim_reviewed("direct", ReviewLevel::None);
+    sim.start();
+    let unfinished =
+        || Agent::DoneStructured("Half done.", serde_json::json!({"unfinished": true}));
+    let repair = sim.settle("implement", 0, unfinished());
+    assert!(ship_plans(&repair).is_empty(), "nothing ships: {repair:#?}");
+    assert_eq!(spawned(&repair), slots(&[("implement", 2, 0)]));
+    let prompt = &spawn_plans(&repair)[0].prompt;
+    assert!(prompt.contains("says its work is unfinished"), "{prompt}");
+    assert!(prompt.contains("finish what is left"), "{prompt}");
+    assert!(!prompt.contains("change no code"), "{prompt}");
+    assert!(
+        prompt.contains("Half done."),
+        "the repair quotes the summary"
+    );
+
+    let done = sim.settle("implement", 0, unfinished());
+    assert!(ship_plans(&done).is_empty(), "nothing ships: {done:#?}");
+    let (stage, error) = failed(&done);
+    assert_eq!(stage, "implement");
+    assert!(error.contains("says its work is unfinished"), "{error}");
+}
+
 #[test]
 fn an_unreadable_verdict_fails_the_gate_quoting_what_it_said() {
     let mut sim = majority_sim();
@@ -1203,6 +1252,31 @@ fn a_refused_merge_loops_back_with_its_reason_and_branches() {
     assert!(prompt.contains("`feature` checked out"), "{prompt}");
     let ui = role_branch(&sim, "ui", 1);
     assert!(prompt.contains(&format!("`ui`: `{ui}`")), "{prompt}");
+}
+
+/// A team role whose result says its work is unfinished fails the team like a
+/// failed role, named as such, though every role completed.
+#[test]
+fn a_team_role_that_hands_in_unfinished_work_fails_the_team() {
+    let mut sim = team_sim("");
+    sim.settle("plan", 0, Agent::Done("planned"));
+    sim.settle("build", 0, Agent::Done("api"));
+    let unfinished = serde_json::json!({"unfinished": true});
+    let actions = sim.settle("build", 1, Agent::DoneStructured("half the ui", unfinished));
+    assert!(
+        ship_plans(&actions).is_empty(),
+        "nothing ships: {actions:#?}"
+    );
+    let (stage, error) = failed(&actions);
+    assert_eq!(stage, "build");
+    assert!(
+        error.contains("role `ui` handed in unfinished work"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("role `api`"),
+        "the finished role passed: {error}"
+    );
 }
 
 #[test]
@@ -3001,6 +3075,37 @@ fn delivery_work_failure_names_its_review_duty() {
         "{error}"
     );
     assert_eq!(sim.stages.last().unwrap().only_reviews, Some(false));
+}
+
+/// A review-only lead's verified pass that says its work is unfinished is a
+/// broken record: the precheck refuses it and the lead gets its repair turn.
+#[test]
+fn a_review_lead_s_unfinished_pass_gets_the_repair_turn() {
+    let mut result = reviewed_by("codex/astra");
+    result["unfinished"] = serde_json::Value::Bool(true);
+    let duty = archon_pipeline::spec::ReviewDuty {
+        reviewers: 1,
+        may_skip: false,
+        records_verdict: true,
+    };
+    let owed = archon_pipeline::spec::Owed {
+        review: Some(duty),
+        ship_record: false,
+    };
+    let mut finished = result.clone();
+    finished["unfinished"] = serde_json::Value::Bool(false);
+    assert!(archon_pipeline::check_records(owed, Some(&finished)).is_ok());
+    let refused = archon_pipeline::check_records(owed, Some(&result)).unwrap_err();
+    assert!(refused.why.contains("unfinished"), "{}", refused.why);
+    assert_eq!(refused.remedy, archon_pipeline::Remedy::Work);
+
+    let mut sim = sim("review");
+    sim.start();
+    let actions = sim.settle("review", 0, Agent::Recorded("Read half.", result));
+    assert_eq!(finish_state(&actions), None, "no run end: {actions:#?}");
+    assert_eq!(spawned(&actions), slots(&[("review", 2, 0)]));
+    let prompt = &spawn_plans(&actions)[0].prompt;
+    assert!(prompt.contains("finish what is left"), "{prompt}");
 }
 
 /// A review-only lead's pass that its own findings dispute is no pass: the run

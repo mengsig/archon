@@ -1949,6 +1949,10 @@ async fn resume_or_spawn(
         Ok(catalog) => catalog,
         // A wake goes on in its own agent or not at all: no other model takes it.
         Err(ArchonError::Invalid(_)) if spawn.deadline_wake => return Ok(Issued::NotWoken),
+        // So does a lead that ended early: its end settles, and the record repair follows.
+        Err(ArchonError::Invalid(why) | ArchonError::Policy(why)) if spawn.premature_resume => {
+            return Ok(unresumed_by_catalog(stage, &spawn, &why));
+        }
         Err(ArchonError::Invalid(reason)) => return landed_or_refused(ctx, &spawn, reason).await,
         Err(error) => return Err(error),
     };
@@ -2010,6 +2014,19 @@ async fn resume_or_spawn(
         }
     }
     spawn_bound(ctx, stage, spawn, &checked).await
+}
+
+/// A warm resume whose lead's model the catalog or policy now refuses for
+/// `why`: no other model may take over its context, so it is not resumed.
+fn unresumed_by_catalog(stage: &StageRun, spawn: &StoredSpawn, why: &str) -> Issued {
+    assert!(spawn.premature_resume, "only a warm resume is unresumed");
+    assert!(
+        spawn.resume.is_some() && stage.aether_agent.is_none(),
+        "a warm resume holds its lead, not yet bound to the stage"
+    );
+    tracing::info!(stage = %stage.id, %why,
+        "the lead that ended early runs a model now refused; its end settles as sent");
+    Issued::NotResumed
 }
 
 /// What becomes of a frozen create the catalog refuses for `reason`: the agent
@@ -2351,7 +2368,7 @@ async fn cancel_unsent(
 
 async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonError> {
     let mut table = ctx.runs.lock().await;
-    if table.in_flight.contains(id) {
+    if ctx.ops.draining() || table.in_flight.contains(id) {
         return Ok(Claimed::Skip);
     }
     let (stage, spawn, repo, run, ready) = {
@@ -2366,11 +2383,9 @@ async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonEr
         if !run.state.is_terminal() && descendants::holds(&store, &run.id)? {
             return Ok(Claimed::Skip);
         }
-        let item = store.item(&run.item)?;
-        let repo = item
-            .repo
-            .as_ref()
-            .map(|r| store.repo(&resolve::repo_ref(r)))
+        let repo = store.item(&run.item)?.repo;
+        let repo = repo
+            .map(|r| store.repo(&resolve::repo_ref(&r)))
             .transpose()?;
         (stage, load_spawn(&store, id), repo, run, ready)
     };
@@ -2378,23 +2393,13 @@ async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonEr
         Ok(spawn) => spawn,
         Err(ArchonError::NotFound(what)) => {
             let error = format!("cannot spawn: {what} is missing from the store");
-            let refused = StageOutcome::Failed {
-                error,
-                infra: false,
-            };
-            let follow = settle::settle_locked(ctx, &mut table, id, refused).await?;
-            return Ok(Claimed::Settled(Box::new(follow)));
+            return refuse_claim(ctx, &mut table, id, error).await;
         }
         Err(e) => return Err(e),
     };
     if let Some(at) = passed_item_deadline(&spawn, &run, archon_core::now()) {
         let error = format!("{ITEM_DEADLINE_PASSED} at {at}; no stage starts after it");
-        let refused = StageOutcome::Failed {
-            error,
-            infra: false,
-        };
-        let follow = settle::settle_locked(ctx, &mut table, id, refused).await?;
-        return Ok(Claimed::Settled(Box::new(follow)));
+        return refuse_claim(ctx, &mut table, id, error).await;
     }
     let worker = spawn.team.as_ref().map(|slot| team::Worker {
         item: run.item.clone(),
@@ -2410,7 +2415,8 @@ async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonEr
         .and_then(|env| {
             claim_policy_check(&ctx.config, &env, ready.as_ref(), &spawn.request.choice)
         });
-    table.in_flight.insert(id.clone());
+    assert_eq!(stage.run, run.id, "the claim uses its own run");
+    assert!(table.in_flight.insert(id.clone()), "a spawn has one claim");
     Ok(Claimed::Issue(Box::new(Claim {
         stage,
         spawn,
@@ -2419,6 +2425,25 @@ async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonEr
         worker,
         item: run.item,
     })))
+}
+
+async fn refuse_claim(
+    ctx: &DaemonContext,
+    table: &mut RunTable,
+    id: &StageRunId,
+    error: String,
+) -> Result<Claimed, ArchonError> {
+    assert!(
+        !table.in_flight.contains(id),
+        "the refused spawn never issued"
+    );
+    assert!(!error.is_empty(), "a refused spawn says why");
+    let refused = StageOutcome::Failed {
+        error,
+        infra: false,
+    };
+    let follow = settle::settle_locked(ctx, table, id, refused).await?;
+    Ok(Claimed::Settled(Box::new(follow)))
 }
 
 /// The item deadline `spawn` would start at or after at `now`, while its

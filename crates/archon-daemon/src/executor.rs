@@ -48,6 +48,7 @@ mod pages;
 pub(crate) mod plan_view;
 mod premature;
 mod proposal;
+mod prose_turn;
 mod provenance;
 pub mod pull_requests;
 pub mod quota_wait;
@@ -139,6 +140,12 @@ pub struct RunTable {
     /// Completed stages whose verification failed on a `gh` call, to be
     /// settled again once their wait has passed.
     pub settle_retries: BTreeMap<StageRunId, SettleRetry>,
+    /// Spawned stages whose check for a lead parked before binding could not read
+    /// Aether, and when the sweep checks again; never a hold on their settlement.
+    pub park_checks: BTreeMap<StageRunId, std::time::Instant>,
+    /// Per-stage locks of the look that reminds a parked lead, so its park event and
+    /// a late bind look one at a time; weak, so a look that ended releases its own.
+    pub park_looks: BTreeMap<StageRunId, std::sync::Weak<tokio::sync::Mutex<()>>>,
     /// When the sweep last counted each running stage's review.
     pub review_counts: BTreeMap<StageRunId, std::time::Instant>,
     /// Per-stage verification claims, weak so cancelled attempts release them.
@@ -481,6 +488,17 @@ pub async fn turn_ended(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<()
         return Ok(());
     };
     let follow = resume::check(ctx, &stage.id).await?;
+    run_follow_up(ctx, follow).await
+}
+
+/// Called by the event pump when `agent`'s turn left it waiting on its inbox alone, as
+/// event `seq` says: a lead parked with its task open is reminded once, then stopped.
+pub(crate) async fn lead_idle(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    seq: u64,
+) -> Result<(), ArchonError> {
+    let follow = prose_turn::idle(ctx, agent, seq).await?;
     run_follow_up(ctx, follow).await
 }
 

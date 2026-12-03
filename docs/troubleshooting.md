@@ -60,7 +60,7 @@ The daemon did not answer the change within the MCP call's 15 s budget, but may 
 - **"create_agent failed on a full disk"** Aether's disk is full; Archon's had room. Free space where Aether runs, then `archon queue retry <id>`.
 - **"refused at spawn"** The stage's model is outside your model policy. Change `[models]` in the config or steer the stage to an allowed model (`archon queue steer <id> --stage <stage> --model <PROVIDER/MODEL>`), then `archon queue retry <id>`.
 - **"so the run does not go on beside them"** Aether refused to stop the agents a stage had delegated to. Run `archon aether agents` to see them, then `archon queue retry <id>`.
-- **"still run in Aether after their cancel"** A stage ended, but agents it delegated to are still running. The item waits for them; `archon aether agents` shows them.
+- **"still run in Aether after their cancel"** A stage ended, but its lead or agents it delegated to are still running. The item waits for them; `archon aether agents` shows them.
 - **"merging the team's branches failed"** The branches of a team stage could not be merged. Run `archon queue show <id> --full` for the git error, fix the branch, then `archon queue retry <id>`.
 - **"resumed … that Aether blocked for inspection"** (a progress notice) A command of the stage agent lost its outcome, most likely because aetherd restarted. Archon told the agent to check the state before repeating the command, and resumed it. Nothing to do.
 - **"Aether blocked it for inspection … and refused to resume it"** The stage failed as infrastructure, and `limits.infra_retries` wakes or replaces its agent. If it fails again, `archon aether agents` shows the agent's state. Then `archon queue retry <id>`.
@@ -133,17 +133,19 @@ store. Archon starts archond as soon as Aether answers and reports the
 backup or migration progress when Aether provides it. You can close the
 terminal while you wait.
 
-- While archond drains a spawn, merge or delivery, `archon daemon restart
-  --now` advances it and `archon daemon restart --cancel` returns dispatch
-  to normal.
+- While archond drains a spawn, merge, delivery or delivery fast check,
+  `archon daemon restart --now` advances it and
+  `archon daemon restart --cancel` returns dispatch to normal. During an
+  update, add `--keep-aether` to advance only if Aether stays running.
 - **"Dispatch resumed. To restart now"** The drain expired. Run the command
   in the blocker. During a release handover it is `archon update --yes
   --requeue`.
 - **"Update stopped at"** `archon status` shows the failed step and last
   observed components. Run `archon update --yes` to resume after addressing
-  the reported error. Before archond is stopped, `archon update --yes
-  --version <release>` switches to another release instead; `update.log` in
-  the data directory holds the updater's full output. After a pinned
+  the reported error. Before handover or after archond releases a
+  cancelled or expired drain, `archon update --yes --version <release>`
+  switches to another release. `update.log` in the data directory holds
+  the updater's full output. After a pinned
   downgrade the message names a kept copy of the updater instead
   (`<data>/update-worker/<version>/archon update --yes`): resume with it,
   since the older `archon` may not read the update's record.

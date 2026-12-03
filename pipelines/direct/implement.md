@@ -30,7 +30,8 @@ Attempt {{attempt}}: build on what the branch already holds.
    with" line.
 6. When review is required, delegate with `wait: false` on committed changes:
    the base (`{{base_commit}}`) and head commits,
-   changed paths, checks and the verdict shape. Use medium effort or higher.
+   changed paths, checks and the verdict your contract shows. Use medium effort or higher.
+   Apply its command bounds, its blocking class and its one-reviewer re-review of only the fix.
    Have a whole-change reviewer probe the request and return every finding.
    For a fix, use the contract's delta order, open IDs and requirements, original
    request, and first head for paired evidence. Dispute a blocker with the

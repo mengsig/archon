@@ -85,8 +85,8 @@ again.
    verdict your contract shows, on the head it read, with actionable
    findings (path, issue, impact, remedy), each blocking one with the
    `citation` and the rerunnable `probe` your contract names.
-   Tell it to read the whole change, probe the required and implied behaviour,
-   and return every finding in one verdict, even after finding a blocker.
+   Tell it to read the whole change, list the behaviour the request requires or clearly implies,
+   probe that behaviour and return every finding in one verdict, even after finding a blocker.
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
    contract allows one; otherwise use your own and say so in the summary.
@@ -102,11 +102,11 @@ again.
    pass: Archon delivers only commits a passing reviewer read, so batch
    fixes. Only the first whole-change read takes as many reviewers as your
    contract asks; each re-review is ONE new agent that reads only the fix
-   (`base` the last reviewed head). Use the contract's fix review order and send
-   each open ID and what it requires beside its fix or dispute and cited text.
-   Give the original request for reference and the first head for paired evidence.
-   The reviewer verifies each open finding and classifies each new blocker it
-   finds. No new whole-change read is owed once coverage
+   (`base` the head the earlier reviews read), given the request verbatim for reference.
+   Use the contract's fix review order. Send the open IDs and what they require,
+   each beside its fix or dispute and the text it cites. Give the first head for paired evidence.
+   Verify each mandate with no other requested or documented behaviour changed,
+   and classify each new blocker. No new whole-change read is owed once coverage
    holds. A new commit after a pass needs a delta review. Any missing
    whole-change read starts at the merge base.
    Run any review the precheck names as missing. If the

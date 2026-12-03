@@ -145,6 +145,19 @@ mod tests {
         job
     }
 
+    /// A FIFO at `path`, made by the system's `mkfifo`, as every Unix has one.
+    fn make_fifo(path: &Path) {
+        use std::os::unix::fs::FileTypeExt as _;
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(path)
+            .status()
+            .expect("running mkfifo");
+        assert!(made.success(), "mkfifo {}: {made}", path.display());
+        let kind = std::fs::symlink_metadata(path).unwrap().file_type();
+        assert!(kind.is_fifo(), "{} is a FIFO", path.display());
+    }
+
     #[test]
     fn a_receipt_carries_the_job_its_updater_ended_and_nothing_before() {
         let data = tempfile::tempdir().unwrap();
@@ -208,8 +221,7 @@ mod tests {
         );
 
         std::fs::remove_file(&path).unwrap();
-        let fifo = Mode::from_raw_mode(0o600);
-        rustix::fs::mknodat(rustix::fs::CWD, &path, rustix::fs::FileType::Fifo, fifo, 0).unwrap();
+        make_fifo(&path);
         let refused = write(data.path(), &path, made, &job).unwrap_err();
         assert!(format!("{refused:#}").contains("opening"), "{refused:#}");
         assert!(

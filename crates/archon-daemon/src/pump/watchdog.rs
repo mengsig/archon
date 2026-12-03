@@ -53,6 +53,12 @@ fn unchecked_key(agent: &AetherAgentId) -> String {
     format!("link_unchecked_{agent}")
 }
 
+/// `kv`: set, as `unchecked_key` is cleared, once the policy admitted a child:
+/// the positive proof a brief needs, which builds before it never wrote.
+fn admitted_key(agent: &AetherAgentId) -> String {
+    format!("link_admitted_{agent}")
+}
+
 /// `kv`: set once a child was cancelled for its model, so a replay does not
 /// report it twice.
 fn cancelled_key(agent: &AetherAgentId) -> String {
@@ -130,7 +136,9 @@ async fn admitted(
         None => violation(ctx, (agent, parent), (model, aliases), item.as_ref()).await?,
     };
     let Some(refusal) = refusal else {
-        ctx.store.lock().await.kv_delete(&unchecked_key(agent))?;
+        let (admitted, unchecked) = (admitted_key(agent), unchecked_key(agent));
+        let mut store = ctx.store.lock().await;
+        store.kv_update(&[(admitted.as_str(), "1")], &[unchecked.as_str()])?;
         return Ok(true);
     };
     assert!(!refusal.trim().is_empty(), "a refusal names its reason");
@@ -222,7 +230,7 @@ async fn verdict(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Option<bo
 /// allowed for a stage agent (checked when Archon spawned it) or a child whose
 /// check ended. `None` for one never checked or still `unchecked`: its check
 /// failed with Aether unreachable and is retried with its event.
-pub(crate) fn admission(store: &Store, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
+fn admission(store: &Store, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
     if store.kv_get(&cancelled_key(agent))?.is_some() {
         return Ok(Some(false));
     }
@@ -232,6 +240,39 @@ pub(crate) fn admission(store: &Store, agent: &AetherAgentId) -> Result<Option<b
     let owned = store.kv_get(&child_key(agent))?.is_some();
     let checked = owned && store.kv_get(&unchecked_key(agent))?.is_none();
     Ok(checked.then_some(true))
+}
+
+/// What the store proves about briefing child `agent` the item's request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BriefAdmission {
+    /// The policy admitted it, or it is a stage agent Archon spawned.
+    Admitted,
+    /// The policy refused it.
+    Refused,
+    /// Its check has not ended; its replayed event ends it.
+    Unchecked,
+    /// Owned and not unchecked, yet with no record of a passed check, as an
+    /// adoption an earlier build interrupted leaves it: never proof.
+    Unproven,
+}
+
+/// Whether child `agent` may be sent its item's request: only on positive
+/// proof the policy admitted it, which [`admission`]'s replay rule is not.
+pub(crate) fn brief_admission(
+    store: &Store,
+    agent: &AetherAgentId,
+) -> Result<BriefAdmission, ArchonError> {
+    if store.kv_get(&cancelled_key(agent))?.is_some() {
+        return Ok(BriefAdmission::Refused);
+    }
+    if store.kv_get(&admitted_key(agent))?.is_some() || store.stage_run_by_agent(agent)?.is_some() {
+        return Ok(BriefAdmission::Admitted);
+    }
+    let owned = store.kv_get(&child_key(agent))?.is_some();
+    if !owned || store.kv_get(&unchecked_key(agent))?.is_some() {
+        return Ok(BriefAdmission::Unchecked);
+    }
+    Ok(BriefAdmission::Unproven)
 }
 
 /// Record the child of `parent` as Archon's, pending its verdict. Returns how
@@ -787,6 +828,7 @@ async fn forget_child(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), 
     let mut store = ctx.store.lock().await;
     store.kv_delete(&child_key(agent))?;
     store.kv_delete(&unchecked_key(agent))?;
+    store.kv_delete(&admitted_key(agent))?;
     store.kv_delete(&cancelled_key(agent))?;
     store.kv_delete(&depth_key(agent))?;
     store.kv_delete(&ended_key(agent))

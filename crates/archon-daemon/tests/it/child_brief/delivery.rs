@@ -180,19 +180,26 @@ async fn a_pending_child_is_briefed_only_once_admitted() {
     let lead = h.running().await.remove(0).aether_agent.expect("a lead");
     let run = h.run(&item.id).await.id;
     let delegate = || h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
-    let (refused, unchecked) = (delegate(), delegate());
+    let (refused, unchecked, unproven) = (delegate(), delegate(), delegate());
     hold_children(
         &aether,
-        Held::from([held(&refused, "worker"), held(&unchecked, "worker")]),
+        Held::from([
+            held(&refused, "worker"),
+            held(&unchecked, "worker"),
+            held(&unproven, "worker"),
+        ]),
     );
     // Rows an earlier build queued before the policy's check, which for one
-    // child refused it and for the other had not ended.
+    // child refused it and for another had not ended; the third's adoption
+    // was interrupted before its unchecked mark, so it only looks checked.
     let pending = |child: &AetherAgentId| format!("child_brief_pending/{run}/{lead}/{child}");
     {
         let mut store = h.ctx.store.lock().await;
         for (key, value) in [
             (pending(&refused), "1".to_owned()),
             (pending(&unchecked), "1".to_owned()),
+            (pending(&unproven), "1".to_owned()),
+            (format!("link_child_{unproven}"), json!(item.id).to_string()),
             (format!("link_cancelled_{refused}"), "1".to_owned()),
             (
                 format!("link_child_{unchecked}"),
@@ -208,6 +215,13 @@ async fn a_pending_child_is_briefed_only_once_admitted() {
     assert!(notes_to(&h, &unchecked).is_empty(), "not admitted yet");
     assert_eq!(h.kv(&pending(&refused)).await, None, "dropped");
     assert!(h.kv(&pending(&unchecked)).await.is_some(), "kept");
+    assert!(
+        notes_to(&h, &unproven).is_empty(),
+        "no proof it was admitted"
+    );
+    assert_eq!(h.kv(&pending(&unproven)).await, None, "dropped, shown");
+    let [shown] = stage_warnings(&h, &item).await.try_into().expect("shown");
+    assert!(shown.contains(unproven.as_str()), "{shown}");
     // Its replayed event checks it, admits it and briefs it.
     handle(&h, &created(&lead, &unchecked, 35)).await;
     let [note] = notes_to(&h, &unchecked).try_into().expect("briefed");

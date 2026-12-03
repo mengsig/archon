@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 use super::{resume, review, stage_note};
 use crate::context::DaemonContext;
 use crate::feed;
+use crate::pump::BriefAdmission;
 
 /// `kv` prefix of the children run `run`'s request reached.
 pub(super) fn delivered_prefix(run: &PipelineRunId) -> String {
@@ -389,20 +390,39 @@ async fn brief_pending(
     assert_ne!(lead, child, "a child is not its lead");
     let key = format!("{}{child}", pending_prefix(&stage.run, lead));
     // An entry an earlier build queued before the policy's check proves nothing.
-    let admitted = crate::pump::admission(&*ctx.store.lock().await, child)?;
-    match admitted {
-        Some(true) => {}
-        Some(false) => {
+    let admission = crate::pump::brief_admission(&*ctx.store.lock().await, child)?;
+    match admission {
+        BriefAdmission::Admitted => {}
+        BriefAdmission::Refused => {
             tracing::info!(%child, "a refused child's pending request dropped unsent");
             return ctx.store.lock().await.kv_delete(&key);
         }
-        None => {
+        BriefAdmission::Unchecked => {
             tracing::info!(%child, "child not admitted yet; its request waits for its check");
             return Ok(());
         }
+        BriefAdmission::Unproven => return drop_unproven(ctx, stage, child, &key).await,
     }
     deliver(ctx, child, stage).await?;
     ctx.store.lock().await.kv_delete(&key)
+}
+
+/// Drop `child`'s pending entry `key` unsent: no record shows the policy
+/// admitted it, so it is not sent the request, and `stage` shows why.
+async fn drop_unproven(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &AetherAgentId,
+    key: &str,
+) -> Result<(), ArchonError> {
+    assert!(key.ends_with(child.as_str()), "the child's own entry");
+    let text = format!(
+        "Archon did not send child {child} its item's request: an earlier archond recorded          it without the record of a passed delegation-policy check, which an interrupted          adoption also leaves. Give it the request yourself if the policy admits it."
+    );
+    tracing::warn!(%child, stage = %stage.id, "no proof the policy admitted the child; its request dropped unsent");
+    let mut store = ctx.store.lock().await;
+    stage_note::warn(&mut store, &stage.id, &format!("unproven:{child}"), &text)?;
+    store.kv_delete(key)
 }
 
 /// Send `child` of the running `stage` its item's request unless it was sent.

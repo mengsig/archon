@@ -1167,6 +1167,49 @@ fn a_resume_after_another_install_replaced_archon_stops_no_daemon() {
     );
 }
 
+/// Reopen the finished update as one an interrupted worker left at
+/// `phase`; its job id.
+fn reopen_at(installed: &Installed, phase: &str) -> String {
+    let path = update_progress::path(&installed.path("data"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["progress"]["phase"], "done", "{record}");
+    record["progress"]["phase"] = phase.into();
+    record["progress"]["error"] = "the updater was stopped".into();
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    record["progress"]["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_resume_at_the_last_step_after_another_install_replaced_archon_never_records_done() {
+    let installed = shared_handover_fixture();
+    let first = installed.update(&["--yes"]);
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(installed.version(), "archon 9.9.9");
+    let job = reopen_at(&installed, "remote");
+    // As `archon update --no-restart` would: this build is installed over the release.
+    std::fs::remove_file(installed.archon()).unwrap();
+    std::fs::hard_link(BUILT, installed.archon()).unwrap();
+
+    let resumed = installed.update(&["--yes"]);
+    assert!(!resumed.status.success(), "{resumed:?}");
+    let record = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (record.phase, &record.id),
+        (Phase::Remote, &job),
+        "{record:?}"
+    );
+    let error = record.error.unwrap();
+    assert!(
+        error.contains(&format!(
+            "is now archon {CURRENT}, not the 9.9.9 this update installed"
+        )),
+        "{error}"
+    );
+}
+
 /// A pinned downgrade to 0.9.0 that stops after the swap, the latest
 /// release being this build's; the kept updater and the stopped record.
 fn stopped_downgrade(installed: &Installed) -> (PathBuf, Snapshot) {

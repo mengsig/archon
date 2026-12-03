@@ -8,19 +8,20 @@ use super::handover;
 use super::state::{AetherBuild, State};
 
 /// That the installed archon is still the release this job installed, and
-/// the installed Aether still the build it checked; before the handover is
-/// planned, an Aether that changed but still serves the release is taken.
+/// the installed Aether a build that serves it: still the build it checked,
+/// or, before the handover is planned, one that changed but serves it.
 pub(super) async fn installed(state: &mut State) -> anyhow::Result<()> {
     archon(state).await?;
     aether(state).await
 }
 
-async fn archon(state: &State) -> anyhow::Result<()> {
+/// That the installed archon is still the release this job installed.
+pub(super) async fn archon(state: &State) -> anyhow::Result<()> {
     assert!(state.archon.is_absolute(), "the installation is located");
     let target: Version = state.target()?.parse()?;
     let found = reported_version(&state.archon)
         .await
-        .with_context(|| format!("checking {} before the handover", state.archon.display()))?;
+        .with_context(|| format!("checking {} before this step", state.archon.display()))?;
     anyhow::ensure!(
         found == target,
         "{} is now archon {found}, not the {target} this update installed, so this step stopped \
@@ -31,25 +32,32 @@ async fn archon(state: &State) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Its protocols are checked even when its version is unchanged: an older
+/// updater's checkpoint never checked them, and a rebuild may change them.
 async fn aether(state: &mut State) -> anyhow::Result<()> {
     let recorded = state.aether.as_ref().context("Aether was not updated")?;
-    let program = recorded.program.clone();
+    let (program, checked) = (recorded.program.clone(), recorded.version.clone());
     assert!(program.is_absolute(), "the checked Aether is located");
     let served = aether::served_by(&program).await?;
     let found = aether::release_from_version_line(&served.version)?.to_string();
-    if found == recorded.version {
+    let archon = format!("archon {}", state.target()?);
+    let needed = handover::requirement(state).await?;
+    let (compatible, verdict) = aether::verdict(&archon, needed, Some(&served));
+    if found == checked {
+        anyhow::ensure!(
+            compatible,
+            "{} (aether {found}) does not serve {archon}, so this step stopped and started \
+             nothing. {verdict}",
+            program.display()
+        );
         return Ok(());
     }
-    let checked = recorded.version.clone();
     anyhow::ensure!(
         state.handover.is_none(),
         "{} is now aether {found}, not the {checked} this handover planned on, so this step \
          stopped and started nothing. Reinstall aether {checked} first",
         program.display()
     );
-    let archon = format!("archon {}", state.target()?);
-    let needed = handover::requirement(state).await?;
-    let (compatible, verdict) = aether::verdict(&archon, needed, Some(&served));
     anyhow::ensure!(
         compatible,
         "{} changed from aether {checked} to {found} since the update checked it, so this step \
@@ -129,6 +137,49 @@ mod tests {
                 && refused.contains("`archon update --no-restart --version v1.6.8`"),
             "{refused}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_aether_that_does_not_serve_the_release_stops_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = checked_job(dir.path());
+        // The same release, rebuilt with protocols archon 1.6.8 never spoke.
+        aether_serving(&dir.path().join("aether"), "1.5.1", 99, 99);
+        let refused = format!("{:#}", installed(&mut job).await.unwrap_err());
+        assert!(
+            refused.contains("(aether 1.5.1) does not serve archon 1.6.8")
+                && refused.contains("newer than archon 1.6.8 supports"),
+            "{refused}"
+        );
+        assert_eq!(job.aether.as_ref().unwrap().version, "1.5.1");
+    }
+
+    #[tokio::test]
+    async fn an_older_checkpoint_asks_the_installed_archon_what_aether_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = checked_job(dir.path());
+        job.requirement = None;
+        let needs = r#"{"min":18,"max":26,"minimum_version":"0.9.0"}"#;
+        write_script(
+            &job.archon,
+            &format!(
+                "#!/bin/sh
+case \"$*\" in
+--version) echo 'archon 1.6.8' ;;
+'--json update --requirements') echo '{needs}' ;;
+*) exit 64 ;;
+esac
+"
+            ),
+        );
+        let refused = format!("{:#}", installed(&mut job).await.unwrap_err());
+        assert!(
+            refused.contains("does not serve archon 1.6.8") && refused.contains("18 to 26"),
+            "{refused}"
+        );
+        assert_eq!(job.requirement.as_ref().map(|needed| needed.min), Some(18));
+        aether_serving(&dir.path().join("aether"), "1.5.1", 18, 26);
+        installed(&mut job).await.unwrap();
     }
 
     #[tokio::test]

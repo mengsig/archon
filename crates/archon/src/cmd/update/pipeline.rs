@@ -415,11 +415,15 @@ async fn apply(
     instance: &crate::instance::Instance,
     details: watch::Sender<Option<String>>,
 ) -> anyhow::Result<()> {
-    if matches!(
-        state.progress.phase,
-        Phase::StopArchond | Phase::StartAether | Phase::StartArchond
-    ) {
-        recheck::installed(state).await?;
+    match state.progress.phase {
+        Phase::Release | Phase::Done => {}
+        // Steps that run the installed archon, or record the job as done on it.
+        Phase::UpdateAether | Phase::Orchestrator | Phase::Remote => {
+            recheck::archon(state).await?;
+        }
+        Phase::StopArchond | Phase::StartAether | Phase::StartArchond => {
+            recheck::installed(state).await?;
+        }
     }
     let next = match state.progress.phase {
         Phase::Release => {

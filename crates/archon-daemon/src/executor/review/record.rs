@@ -227,11 +227,12 @@ fn probes_of<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeMap<St
 }
 
 impl RecordedIds {
-    /// An untallied review has its lead's proof policy and no recorded findings.
-    pub(super) fn proof_policy_only(&self) -> Self {
+    /// An untallied review keeps its proof and scope rules without gaining authority over IDs.
+    pub(super) fn untallied(&self, agent: &str) -> Self {
         Self {
             issued_before_probes: self.issued_before_probes,
             admits_inspection: self.admits_inspection,
+            prior_delta: self.rounds_before(agent).delta,
             ..Self::default()
         }
     }

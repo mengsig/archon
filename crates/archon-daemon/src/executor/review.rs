@@ -1519,11 +1519,6 @@ async fn carried_read(
         Ok(outcome) => outcome,
         Err(why) => return Ok(Err(why)),
     };
-    // Resumed attempts use the original lead's issued contract.
-    let unread = attempts
-        .first()
-        .expect("the carried lead has an attempt")
-        .proof_policy_only();
     let recorded = RecordedIds::reading(attempts, child.agent.as_str());
     // A result no tallied attempt read, or of leads out of order, settles nothing.
     let read_in = recorded.filter(|_| *in_order).and_then(|recorded| {
@@ -1536,7 +1531,23 @@ async fn carried_read(
             None => BTreeSet::new(),
         })
     };
-    read_settling(outcome, (&child.agent, recorded.unwrap_or(&unread)), open).await
+    let untallied;
+    let ids = match recorded {
+        Some(ids) => ids,
+        None => {
+            // Only ordered resumes can add review history to the issuing attempt.
+            let attempt = if *in_order {
+                attempts.last()
+            } else {
+                attempts.first()
+            };
+            untallied = attempt
+                .expect("the carried lead has an attempt")
+                .untallied(child.agent.as_str());
+            &untallied
+        }
+    };
+    read_settling(outcome, (&child.agent, ids), open).await
 }
 
 /// Whether each lead's attempts in `stages` run unbroken, so that walking lead by lead walks

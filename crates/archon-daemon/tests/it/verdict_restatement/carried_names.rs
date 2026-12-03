@@ -27,6 +27,7 @@ use crate::early_end::{
     cold_after_reads_of_a_fix_from_the_merge_base, cold_after_separately_answered_blockers,
     retire_model_of,
 };
+use crate::review_rounds::{handle, read_tally, reporter};
 
 const SUMMARY: &str = "Shipped the reviewed head.";
 
@@ -85,6 +86,58 @@ async fn an_untallied_review_uses_its_leads_issued_proof_policy() {
             "{told}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_untallied_fix_review_keeps_its_previously_reviewed_base() {
+    let h = Harness::new().await;
+    let item = reviewed_item(&h, ReviewLevel::Standard).await;
+    let first = h.running().await.remove(0);
+    let lead = lead_agent(&first);
+    let workspace = h.run(&item.id).await.workspace;
+    let base = git(&workspace, &["rev-parse", "HEAD"]);
+    let original = change(&workspace);
+    let whole = reporter(
+        &h,
+        &first,
+        json!({"verdict": "pass", "head": original["commit"], "base": base, "findings": []}),
+    );
+    handle(&h, &whole).await;
+    let tally = read_tally(&h, &first).await;
+    assert_eq!(tally["reports"][0]["head"], original["commit"]);
+
+    let fixed = change(&workspace);
+    let late = h.backend.delegate(&lead, REVIEW_MODEL);
+    retire_model_of(&h, &first).await;
+    h.settle_running(|_| completed("The change is ready."))
+        .await;
+    h.backend.complete_delegated(
+        &late,
+        json!({
+            "verdict": "fail", "head": fixed["commit"], "base": original["commit"],
+            "findings": [{
+                "title": "Missing completion label",
+                "blocking": true,
+                "classification": "pre-existing",
+                "failure_scenario": "Reading the first entry shows a change instead of complete.",
+                "citation": "Each entry must show its completion label.",
+                "evidence": {"path": "change.txt", "line": 1, "quote": "a change"},
+                "paired_heads": {
+                    "path": "change.txt",
+                    "first": {"head": original["commit"], "line": 1, "quote": "a change"},
+                    "delivered": {"head": fixed["commit"], "line": 1, "quote": "a change"}
+                }
+            }]
+        }),
+    );
+    h.dispatch().await;
+    h.dispatch().await;
+    let cold = h.running().await.remove(0);
+    assert_eq!(cold.attempt, 2);
+    assert_ne!(lead_agent(&cold), lead);
+    let told = refusal(precheck(&h, &cold, fixed).await);
+    let (_, names) = offered(&told);
+    assert_eq!(names, [whole.agent.unwrap().to_string(), late.to_string()]);
 }
 
 /// What Archon logs each time the carried reads it judged make a review.

@@ -157,6 +157,9 @@ terminal while you wait.
 - **"another update, to …, is running"** `archon update --version` found an
   update to another release running. Follow it with `archon status`, then
   run your update again.
+- **"was kept to finish the update of the Archon whose data is in …"** The
+  kept updater of a downgrade ran with another `ARCHON_DATA_DIR`. Run it
+  again with the paths of the instance it names.
 - **"archond kept refusing to replace the orchestrator"** archond's Aether
   link stayed down for two minutes after the handover. Check `archon status`
   for the link, then run `archon update --yes`.

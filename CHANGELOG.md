@@ -119,20 +119,33 @@
     and names the running release. It succeeds only when the job it followed
     ends done on the release it asked for. Before, concurrent `--version A`
     and `--version B` callers could both exit 0 after only A was installed.
-  - Before a step stops or starts a daemon, the updater checks again, under
-    the install lock, that the installed archon is the release the update
-    installed and the installed Aether the build it checked. When another
-    install replaced archon in between, for example `archon update
-    --no-restart`, the step stops and starts nothing and names the command
-    that reinstalls the release. An Aether that changed before the handover
-    was planned is taken when it still serves the release.
+    A finished or failed record is never followed, even when the process it
+    names still answers (an unreaped earlier updater, or a reused pid).
+  - `--version` is matched against the release an update installs, not the
+    one it selected. An unpinned update whose latest release is older than
+    the installed one keeps the installed release, so `--version` of that
+    latest release no longer resumes it and exits 0 without the downgrade.
+    A command whose own updater ends succeeds only when that updater's job
+    is done on the release it asked for.
+  - Before each step after the release is installed, the updater checks
+    again, under the install lock, that the installed archon is the release
+    the update installed; before a step stops or starts a daemon, also that
+    the installed Aether serves it. When another install replaced archon in
+    between, for example `archon update --no-restart`, the step stops and
+    starts nothing, the update is not recorded as done, and the message
+    names the command that reinstalls the release. Aether's protocols are
+    checked even when its version did not change: a record an older updater
+    wrote never checked them. An Aether that changed before the handover was
+    planned is taken when it still serves the release.
   - A pinned downgrade keeps a copy of the updater under
     `update-worker/<version>/` in the data directory before it installs the
     older release, which may not read the update record. A failure then says
     to resume with that copy (`<copy> update --yes`), and `archon status`
     names it too. The copy only finishes the update it was kept for, never
     another release, and is removed when that update is done. Before, a
-    retry with the older `archon` could select the latest release.
+    retry with the older `archon` could select the latest release. The copy
+    knows itself by its own location: run for another instance's data
+    directory, it refuses before it opens a job.
   - `archon daemon upgrade --archon` runs `archon update --no-restart` for an
     installer's binary, so with `[update] auto_update` it no longer starts a
     handover of its own beside archond's restart.
@@ -140,7 +153,8 @@
     the handover when the installed Aether serves the release: its minimum
     version and its protocol range. The release's supported Aether protocol
     range, not only its minimum version, is checked before either daemon
-    stops.
+    stops. When that check fails after a failed `aether update`, both
+    errors are kept.
   - A configured remote `trusted_origins` with capitals (say
     `https://Box.ts.net`) no longer leaves every retry stopped at
     'Reapplying the remote configuration': the configuration is normalized

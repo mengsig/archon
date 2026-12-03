@@ -140,6 +140,9 @@ pub struct RunTable {
     /// Spawned stages whose check for a lead parked before binding could not read
     /// Aether, and when the sweep checks again; never a hold on their settlement.
     pub park_checks: BTreeMap<StageRunId, std::time::Instant>,
+    /// Per-stage locks of the look that reminds a parked lead, so its park event and
+    /// a late bind look one at a time; weak, so a look that ended releases its own.
+    pub park_looks: BTreeMap<StageRunId, std::sync::Weak<tokio::sync::Mutex<()>>>,
     /// When the sweep last counted each running stage's review.
     pub review_counts: BTreeMap<StageRunId, std::time::Instant>,
     /// Per-stage verification claims, weak so cancelled attempts release them.

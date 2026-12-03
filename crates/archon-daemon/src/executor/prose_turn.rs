@@ -2,11 +2,15 @@
 //! running and no question out waits on an inbox nobody writes to. Archon
 //! reminds it once; parked like that again, its stage is stopped with a reason.
 
-use archon_core::aether_ids::AetherAgentId;
+use std::sync::Arc;
+
+use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::DescendantState;
 use archon_core::run::{StageRun, StageState};
+use archon_queue::Store;
+use tokio::sync::OwnedMutexGuard;
 
 use super::{FollowUp, stall, sweep};
 use crate::context::DaemonContext;
@@ -33,6 +37,38 @@ fn key(stage: &StageRunId) -> String {
     format!("{KEY_PREFIX}{stage}")
 }
 
+/// The event `stage`'s lead was reminded at, when it was.
+fn mark(store: &Store, stage: &StageRunId) -> Result<Option<u64>, ArchonError> {
+    let key = key(stage);
+    let Some(raw) = store.kv_get(&key)? else {
+        return Ok(None);
+    };
+    let at = raw
+        .parse::<u64>()
+        .map_err(|error| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {error}")))?;
+    Ok(Some(at))
+}
+
+/// Wait to look at `stage`'s lead alone. Its park event and a late bind both look,
+/// and one that reminds holds this from its checks until its event is recorded.
+async fn look_alone(ctx: &DaemonContext, stage: &StageRunId) -> OwnedMutexGuard<()> {
+    let lock = {
+        let mut table = ctx.runs.lock().await;
+        let held = table
+            .park_looks
+            .get(stage)
+            .and_then(std::sync::Weak::upgrade);
+        held.unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            table
+                .park_looks
+                .insert(stage.clone(), Arc::downgrade(&lock));
+            lock
+        })
+    };
+    lock.lock_owned().await
+}
+
 /// `agent`'s turn left it waiting on its inbox alone, as event `seq` says: a lead
 /// parked with its task open is reminded once and stopped the next time.
 pub(super) async fn idle(
@@ -40,20 +76,22 @@ pub(super) async fn idle(
     agent: &AetherAgentId,
     seq: u64,
 ) -> Result<FollowUp, ArchonError> {
-    let Some(stage) = parked(ctx, agent).await? else {
+    // Most waits are of agents that lead no running stage: those end here.
+    let Some((seen, _)) = led(ctx, agent).await? else {
         return Ok(FollowUp::default());
     };
-    assert_eq!(stage.aether_agent.as_ref(), Some(agent), "the stage's lead");
-    let key = key(&stage.id);
-    let reminded = ctx.store.lock().await.kv_get(&key)?;
-    let reminded_at = match reminded.as_deref().map(str::parse::<u64>) {
-        None => return remind(ctx, &stage, agent, seq).await,
-        Some(Ok(at)) => at,
-        Some(Err(error)) => {
-            return Err(ArchonError::Corrupt(format!(
-                "kv {key} = {reminded:?}: {error}"
-            )));
-        }
+    let (stage, reminded_at) = {
+        let alone = look_alone(ctx, &seen.id).await;
+        // A lead that passed to another stage meanwhile is that stage's bind to check.
+        let Some(stage) = parked(ctx, agent).await?.filter(|s| s.id == seen.id) else {
+            return Ok(FollowUp::default());
+        };
+        assert_eq!(stage.aether_agent.as_ref(), Some(agent), "the stage's lead");
+        let reminded = mark(&*ctx.store.lock().await, &stage.id)?;
+        let Some(at) = reminded else {
+            return remind(ctx, &stage, agent, seq, &alone).await;
+        };
+        (stage, at)
     };
     // The reminder's own event, read again, is no second park.
     if seq <= reminded_at || !still_parked(ctx, agent).await? {
@@ -73,6 +111,7 @@ pub(super) async fn bound(
     ctx: &DaemonContext,
     stage: &StageRunId,
 ) -> Result<FollowUp, ArchonError> {
+    let alone = look_alone(ctx, stage).await;
     let Some(agent) = ctx.store.lock().await.stage_run(stage)?.aether_agent else {
         return Ok(FollowUp::default());
     };
@@ -84,7 +123,8 @@ pub(super) async fn bound(
         parked.aether_task.is_some(),
         "a parked lead has its own task"
     );
-    if ctx.store.lock().await.kv_get(&key(stage))?.is_some() {
+    let reminded = mark(&*ctx.store.lock().await, stage)?;
+    if reminded.is_some() {
         // Its event was read after all: that reminder, or the stop after it, stands.
         return Ok(FollowUp::default());
     }
@@ -93,15 +133,17 @@ pub(super) async fn bound(
         return Ok(FollowUp::default());
     };
     // Any event of this park is at or before the log's head, so none counts twice.
-    remind(ctx, &parked, &agent, seq).await
+    remind(ctx, &parked, &agent, seq, &alone).await
 }
 
-/// Remind the lead once, then record the event that did so.
+/// Remind the lead, then record `seq` as the event that did so. The caller looks
+/// `alone` and found no mark, so this is the stage's one reminder.
 async fn remind(
     ctx: &DaemonContext,
     stage: &StageRun,
     agent: &AetherAgentId,
     seq: u64,
+    _alone: &OwnedMutexGuard<()>,
 ) -> Result<FollowUp, ArchonError> {
     assert_eq!(
         stage.state,
@@ -112,14 +154,9 @@ async fn remind(
     ctx.backend.send_note(agent, REMINDER, &note_key).await?;
     tracing::info!(stage = %stage.id, %agent, seq, "lead parked with its task open; reminded it once");
     let mut store = ctx.store.lock().await;
-    // A reminder recorded meanwhile keeps its own event, so a later park still stops the lead.
-    if store.kv_get(&key(&stage.id))?.is_none() {
-        store.kv_set(&key(&stage.id), &seq.to_string())?;
-    }
-    assert!(
-        store.kv_get(&key(&stage.id))?.is_some(),
-        "the reminder is recorded"
-    );
+    let earlier = mark(&store, &stage.id)?;
+    assert_eq!(earlier, None, "a stage's one reminder is recorded once");
+    store.kv_set(&key(&stage.id), &seq.to_string())?;
     Ok(FollowUp::default())
 }
 
@@ -143,12 +180,7 @@ async fn parked(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
 ) -> Result<Option<StageRun>, ArchonError> {
-    let stage = ctx.store.lock().await.stage_run_by_agent(agent)?;
-    // A resumed lead has no task of its own: its turn end settles it instead.
-    let Some((stage, task)) = stage
-        .filter(|s| s.state == StageState::Running)
-        .and_then(|s| s.aether_task.clone().map(|task| (s, task)))
-    else {
+    let Some((stage, task)) = led(ctx, agent).await? else {
         return Ok(None);
     };
     // The event may be old: only what Aether shows now says the lead still waits.
@@ -167,4 +199,16 @@ async fn parked(
     }
     assert!(!stage.state.is_terminal(), "a parked lead still runs");
     Ok(Some(stage))
+}
+
+/// The running stage `agent` leads and the task it leads it with. A resumed lead
+/// has no task of its own: its turn end settles it instead.
+async fn led(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+) -> Result<Option<(StageRun, AetherTaskId)>, ArchonError> {
+    let stage = ctx.store.lock().await.stage_run_by_agent(agent)?;
+    Ok(stage
+        .filter(|s| s.state == StageState::Running)
+        .and_then(|s| s.aether_task.clone().map(|task| (s, task))))
 }

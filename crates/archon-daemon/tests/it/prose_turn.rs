@@ -2,6 +2,8 @@
 //! and nothing it delegated running, is reminded once; parked like that again,
 //! its stage is stopped with a reason, never left parked.
 
+use std::time::{Duration, Instant};
+
 use crate::capped_retry::{lead_agent, strict_item};
 use crate::common;
 
@@ -10,7 +12,8 @@ use archon_aether::events::EventKind;
 use archon_core::error::ArchonError;
 use archon_core::ports::{DescendantState, TreePulse};
 use archon_core::run::{StageRun, StageState};
-use archon_daemon::pump;
+use archon_daemon::executor::SettleRetry;
+use archon_daemon::{dispatcher, pump};
 use common::{Harness, REVIEW_MODEL};
 
 /// How the error of a stage stopped for parking twice starts.
@@ -22,9 +25,8 @@ async fn parks(h: &Harness, stage: &StageRun, seq: u64) {
     waiting_event(h, stage, seq).await;
 }
 
-/// Aether's `agent.waiting` on the inbox alone for `stage`'s lead, as event `seq`,
-/// whatever the lead does now: a replayed event can be older than its state.
-async fn waiting_event(h: &Harness, stage: &StageRun, seq: u64) {
+/// Aether's `agent.waiting` on the inbox alone for `stage`'s lead, as event `seq`.
+fn idle_event(stage: &StageRun, seq: u64) -> AetherEvent {
     let event = AetherEvent {
         seq,
         at: archon_core::now(),
@@ -39,7 +41,13 @@ async fn waiting_event(h: &Harness, stage: &StageRun, seq: u64) {
         pump::FLEET_EVENT_TYPES.contains(&label),
         "the fleet stream subscribes to {label}"
     );
-    pump::handle_fleet_event(&h.ctx, &event)
+    event
+}
+
+/// The pump reads the lead's idle event `seq`, whatever the lead does now: a
+/// replayed event can be older than its state.
+async fn waiting_event(h: &Harness, stage: &StageRun, seq: u64) {
+    pump::handle_fleet_event(&h.ctx, &idle_event(stage, seq))
         .await
         .expect("the event is handled");
 }
@@ -257,4 +265,284 @@ async fn a_lead_whose_wait_went_unread_once_bound_is_checked_again() {
     assert!(!checked, "a check that read Aether is done");
     let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
     assert_eq!(stored.state, StageState::Running, "a reminded lead goes on");
+}
+
+/// How many times the reminder of `stage`'s lead was sent to Aether, repeats included.
+fn reminder_sends(h: &Harness, stage: &StageRun) -> usize {
+    let key = format!("archon:prose-turn:{}", stage.id);
+    let calls = h.backend.message_calls();
+    calls.iter().filter(|call| **call == key).count()
+}
+
+/// The pump reads the lead's idle event `seq` from a task of its own.
+fn idle_event_in_background(
+    h: &Harness,
+    stage: &StageRun,
+    seq: u64,
+) -> tokio::task::JoinHandle<()> {
+    let (ctx, event) = (h.ctx.clone(), idle_event(stage, seq));
+    tokio::spawn(async move {
+        pump::handle_fleet_event(&ctx, &event)
+            .await
+            .expect("the event is handled");
+    })
+}
+
+/// The sweep's check of whether `stage`'s lead parked before it was bound is due.
+async fn park_check_due(h: &Harness, stage: &StageRun) {
+    let due = Instant::now();
+    let mut table = h.ctx.runs.lock().await;
+    table.park_checks.insert(stage.id.clone(), due);
+}
+
+/// The sweep checks whether `stage`'s lead parked before it was bound, from a
+/// task of its own, as a dispatch pass does once such a check is due.
+async fn bind_check_in_background(h: &Harness, stage: &StageRun) -> tokio::task::JoinHandle<()> {
+    park_check_due(h, stage).await;
+    let ctx = h.ctx.clone();
+    tokio::spawn(async move {
+        dispatcher::dispatch_once(&ctx)
+            .await
+            .expect("the dispatch pass");
+    })
+}
+
+/// Wait, for seconds at most, until the first look's reminder is held on its way.
+async fn until_reminder_held(h: &Harness) {
+    for _ in 0..3000 {
+        if h.backend.messages_held() == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no reminder reached its hold");
+}
+
+/// Wait, for seconds at most, until `second` got as far as it can while the first
+/// look is held: it ended, or it waits for the look at the lead the first one has.
+async fn until_ended_or_waiting(
+    h: &Harness,
+    stage: &StageRun,
+    second: &tokio::task::JoinHandle<()>,
+) {
+    for _ in 0..3000 {
+        let table = h.ctx.runs.lock().await;
+        let looks = table
+            .park_looks
+            .get(&stage.id)
+            .map_or(0, |look| look.strong_count());
+        drop(table);
+        if second.is_finished() || looks >= 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the second look neither ended nor waited for the first");
+}
+
+/// `look`, which must end within seconds once nothing holds it.
+async fn ended(look: tokio::task::JoinHandle<()>) {
+    let joined = tokio::time::timeout(Duration::from_secs(30), look).await;
+    joined
+        .expect("the look ends in time")
+        .expect("the look does not panic");
+}
+
+/// The lead's park event reminds it while its late bind's check looks too: one
+/// reminder, recorded at that event, so a park before the log's head still stops it.
+#[tokio::test]
+async fn a_bind_check_during_a_park_events_reminder_leaves_the_events_record() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let lead = h.running().await.remove(0);
+    h.backend.set_event_watermark(40);
+    h.backend.set_waits_on_inbox(&lead_agent(&lead), true);
+    let gate = h.backend.hold_next_message(&lead_agent(&lead));
+
+    let event = idle_event_in_background(&h, &lead, 10);
+    until_reminder_held(&h).await;
+    let bind = bind_check_in_background(&h, &lead).await;
+    until_ended_or_waiting(&h, &lead, &bind).await;
+    gate.add_permits(1);
+    ended(event).await;
+    ended(bind).await;
+
+    assert_eq!(reminder_sends(&h, &lead), 1, "sent once");
+    assert_eq!(reminders(&h, &lead).len(), 1, "one reminder");
+    let key = format!("prose_turn:{}", lead.id);
+    assert_eq!(
+        h.kv(&key).await.as_deref(),
+        Some("10"),
+        "recorded at the event that reminded"
+    );
+
+    parks(&h, &lead, 12).await;
+    h.dispatch().await;
+    let stopped = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert!(failed_error(&stopped).starts_with(STOPPED));
+}
+
+/// A late bind's check reminds the lead while its park event is read too: one
+/// reminder, recorded at the log's head, so that event is no second park.
+#[tokio::test]
+async fn a_park_event_during_a_bind_checks_reminder_leaves_the_checks_record() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let lead = h.running().await.remove(0);
+    h.backend.set_event_watermark(40);
+    h.backend.set_waits_on_inbox(&lead_agent(&lead), true);
+    let gate = h.backend.hold_next_message(&lead_agent(&lead));
+
+    let bind = bind_check_in_background(&h, &lead).await;
+    until_reminder_held(&h).await;
+    let event = idle_event_in_background(&h, &lead, 10);
+    until_ended_or_waiting(&h, &lead, &event).await;
+    gate.add_permits(1);
+    ended(bind).await;
+    ended(event).await;
+
+    assert_eq!(reminder_sends(&h, &lead), 1, "sent once");
+    assert_eq!(reminders(&h, &lead).len(), 1, "one reminder");
+    let key = format!("prose_turn:{}", lead.id);
+    assert_eq!(
+        h.kv(&key).await.as_deref(),
+        Some("40"),
+        "recorded at the head the check that reminded read"
+    );
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert_eq!(stored.state, StageState::Running, "a reminded lead goes on");
+
+    parks(&h, &lead, 41).await;
+    h.dispatch().await;
+    let stopped = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert!(failed_error(&stopped).starts_with(STOPPED));
+}
+
+/// A due park check finds the task with its result while the stage's settlement
+/// waits out a retry: the check is dropped, and the sweep asks Aether no more.
+#[tokio::test]
+async fn a_due_park_check_is_dropped_once_the_task_has_its_result() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let task = lead.aether_task.clone().expect("a lead's task");
+    h.backend.settle_task(&task, common::completed("done"));
+    let now = Instant::now();
+    {
+        let mut table = h.ctx.runs.lock().await;
+        table.park_checks.insert(lead.id.clone(), now);
+        let waits = SettleRetry {
+            failures: 1,
+            not_before: now + Duration::from_secs(3600),
+        };
+        table.settle_retries.insert(lead.id.clone(), waits);
+    }
+    h.dispatch().await;
+    let asked = h.backend.outcome_reads(&task);
+    {
+        let table = h.ctx.runs.lock().await;
+        assert!(
+            !table.park_checks.contains_key(&lead.id),
+            "a task with its result is no parked lead"
+        );
+        let waits = table.settle_retries.get(&lead.id);
+        assert_eq!(waits.map(|r| r.failures), Some(1), "its settlement waits");
+    }
+
+    h.dispatch().await;
+    assert_eq!(
+        h.backend.outcome_reads(&task),
+        asked,
+        "nothing asks about the task while its settlement waits"
+    );
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert_eq!(
+        stored.state,
+        StageState::Running,
+        "its settlement still waits"
+    );
+}
+
+/// Aether failed to read the task of a just-bound lead, so nothing said whether
+/// it parked: the sweep asks again after a wait, without asking on every pass.
+#[tokio::test]
+async fn a_lead_whose_task_went_unread_once_bound_is_checked_again() {
+    let h = Harness::new().await;
+    h.backend.set_event_watermark(40);
+    h.backend.every_agent_waits_on_inbox();
+    h.backend
+        .fail_next_outcome(ArchonError::Aether("aether did not answer".into()));
+    strict_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let task = lead.aether_task.clone().expect("a lead's task");
+    assert!(reminders(&h, &lead).is_empty(), "nothing read");
+    assert_eq!(h.backend.outcome_reads(&task), 1, "asked once");
+
+    h.dispatch().await;
+    assert_eq!(h.backend.outcome_reads(&task), 1, "not before its wait");
+    {
+        let mut table = h.ctx.runs.lock().await;
+        let due = table
+            .park_checks
+            .get_mut(&lead.id)
+            .expect("a check owed again");
+        *due = Instant::now();
+    }
+    h.dispatch().await;
+    assert_eq!(reminders(&h, &lead).len(), 1, "reminded on the retry");
+    let checked = h.ctx.runs.lock().await.park_checks.contains_key(&lead.id);
+    assert!(!checked, "a check that read Aether is done");
+}
+
+/// A reminder mark that is no event number is a corrupt record, not an answer
+/// Aether may give later: the check fails its pass once and is not made again.
+#[tokio::test]
+async fn a_corrupt_reminder_mark_fails_the_park_check_instead_of_retrying_it() {
+    let h = Harness::new().await;
+    strict_item(&h).await;
+    let lead = h.running().await.remove(0);
+    h.backend.set_event_watermark(40);
+    h.backend.set_waits_on_inbox(&lead_agent(&lead), true);
+    let key = format!("prose_turn:{}", lead.id);
+    {
+        let mut store = h.ctx.store.lock().await;
+        store.kv_set(&key, "not an event").expect("stored");
+    }
+    park_check_due(&h, &lead).await;
+
+    let pass = dispatcher::dispatch_once(&h.ctx).await;
+    let error = pass.expect_err("the pass fails on the corrupt mark");
+    assert!(matches!(error, ArchonError::Corrupt(_)), "{error}");
+    assert!(error.to_string().contains(&key), "names the mark: {error}");
+    let owed = h.ctx.runs.lock().await.park_checks.contains_key(&lead.id);
+    assert!(!owed, "a corrupt mark is not asked about again");
+    assert!(reminders(&h, &lead).is_empty(), "nothing is sent on it");
+}
+
+/// A store failure met while the park check looks is the store's, not an answer
+/// Aether may give later: the pass fails with it and the check is not made again.
+#[tokio::test]
+async fn a_store_failure_fails_the_park_check_instead_of_retrying_it() {
+    let failures = [
+        ArchonError::Store("database is locked".into()),
+        ArchonError::DiskFull("read the stage run".into()),
+    ];
+    for failure in failures {
+        let h = Harness::new().await;
+        strict_item(&h).await;
+        let lead = h.running().await.remove(0);
+        let told = failure.to_string();
+        h.backend.fail_next_waits_on_inbox(failure);
+        park_check_due(&h, &lead).await;
+
+        let pass = dispatcher::dispatch_once(&h.ctx).await;
+        let error = pass.expect_err("the pass fails on the store");
+        assert!(error.is_store(), "{error}");
+        assert!(
+            error.to_string().contains(&told),
+            "the failure itself: {error}"
+        );
+        let owed = h.ctx.runs.lock().await.park_checks.contains_key(&lead.id);
+        assert!(!owed, "a store failure is not asked about again");
+    }
 }

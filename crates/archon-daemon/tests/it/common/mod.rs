@@ -910,6 +910,8 @@ struct FakeState {
     /// Agents whose accepted cancel leaves them live until `kill`.
     slow_cancels: BTreeSet<AetherAgentId>,
     outcome_failures: VecDeque<ArchonError>,
+    /// Every task `task_outcome` was asked about, in order.
+    outcome_reads: Vec<AetherTaskId>,
     /// Tasks whose `task_outcome` always fails with this Aether error.
     unreadable: BTreeMap<AetherTaskId, String>,
     lost_replies: u32,
@@ -1137,6 +1139,12 @@ impl FakeBackend {
     /// The next `task_outcome` calls fail with these errors, in order.
     pub fn fail_next_outcome(&self, error: ArchonError) {
         self.state().outcome_failures.push_back(error);
+    }
+
+    /// How many times `task_outcome` was asked about `task`, failed calls included.
+    pub fn outcome_reads(&self, task: &AetherTaskId) -> usize {
+        let state = self.state();
+        state.outcome_reads.iter().filter(|t| *t == task).count()
     }
 
     /// The next `spawn` creates its agent but the reply is lost
@@ -2234,6 +2242,7 @@ impl AgentBackend for FakeBackend {
 
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError> {
         let mut state = self.state();
+        state.outcome_reads.push(task.clone());
         if let Some(error) = state.outcome_failures.pop_front() {
             return Err(error);
         }

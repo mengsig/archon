@@ -336,10 +336,10 @@ async fn a_restack_fix_is_issued_its_own_effort_rule() {
 }
 
 /// A11 check 3: a restack fix carries its child's plan whole, so it keeps the
-/// child's frozen sizing: its own title would class it ordinary.
+/// child's frozen sizing even when the original assessment is no longer tagged.
 #[tokio::test]
 async fn a_restack_fix_keeps_its_child_s_frozen_sizing() {
-    use archon_core::effort_sizing::RiskClass;
+    use archon_core::effort_sizing::{ELEVATED_TAG, RiskClass};
     use archon_core::model::Effort;
     let (h, parent, child) = stack_pair().await;
     let parent_run = h.run(&parent.id).await;
@@ -347,8 +347,9 @@ async fn a_restack_fix_keeps_its_child_s_frozen_sizing() {
     commit(&child_run.workspace, "parent.txt", "child edits\n");
     finish_item(&h, &child.id).await;
     let mut risky = h.item(&child.id).await;
-    risky.title = "Fix the deadlock in the pump".into();
+    risky.tags.push(ELEVATED_TAG.into());
     assert!(risky.resize_unstarted((Effort::XHigh, true, archon_core::now()), &|_| false));
+    risky.tags.retain(|tag| tag != ELEVATED_TAG);
     h.ctx.store.lock().await.update_item(&risky).unwrap();
     let child = h.item(&child.id).await;
     let frozen = child
@@ -363,6 +364,7 @@ async fn a_restack_fix_keeps_its_child_s_frozen_sizing() {
     assert_eq!(fixes.len(), 1, "{fixes:?}");
     let fix = h.item(&QueueItemId::parse(&fixes[0].1).unwrap()).await;
     assert!(fix.title.starts_with("Restack "), "{}", fix.title);
+    assert!(fix.tags.iter().all(|tag| tag != ELEVATED_TAG));
     assert_eq!(fix.model_plan.sizing(), Some(&frozen), "not sized again");
     assert_eq!(*fix.model_plan.plan(), *child.model_plan.plan());
     let implement = fix.model_plan.slot_sizing(&fix.id, "implement", 0).unwrap();

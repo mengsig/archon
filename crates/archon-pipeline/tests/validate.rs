@@ -920,18 +920,25 @@ fn assert_sizes_reviews_by_the_rubric(name: &str, text: &str) {
     }
 }
 
-/// Both reviewer-delegating templates keep 1.4.12's reviewer efforts, the
-/// contract's floor, as the default reviewer rules do.
+/// The templates refer to their contract's reviewer effort policy.
 #[test]
 fn reviewer_delegating_templates_keep_the_contract_s_effort_floor() {
     let catalog = Catalog::builtin();
     let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for (pipeline, prompt) in [("adaptive", "build.md"), ("review", "review.md")] {
+    for (pipeline, prompt, guidance) in [
+        (
+            "adaptive",
+            "build.md",
+            "Follow the effort policy in your contract",
+        ),
+        (
+            "review",
+            "review.md",
+            "never below one your contract names: medium for ordinary risk",
+        ),
+    ] {
         let text = flat(&catalog.get(pipeline).unwrap().prompts[prompt]);
-        assert!(
-            text.contains("never below one your contract names: medium for ordinary risk"),
-            "{prompt}: {text}"
-        );
+        assert!(text.contains(guidance), "{prompt}: {text}");
         assert!(!text.contains("rubric"), "{prompt}: {text}");
     }
     let rule = profile_reviewers(&"codex/m".parse().unwrap(), &Default::default(), false);

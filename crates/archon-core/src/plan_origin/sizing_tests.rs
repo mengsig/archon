@@ -279,7 +279,10 @@ fn with_sizing_off_a_new_stage_gets_no_record_beside_frozen_ones() {
         "no stale class"
     );
     assert_eq!(effort(&grown, "build"), Effort::Medium, "frozen");
-    assert_eq!(reason(&grown, &item, "build"), "sizer: ordinary -> medium");
+    assert_eq!(
+        reason(&grown, &item, "build"),
+        "sizer: ordinary -> medium; unchanged"
+    );
 }
 
 fn critical_build(item: &QueueItemId) -> PlannedPlan {
@@ -449,7 +452,10 @@ fn a_copy_keeps_frozen_keys_and_sizes_pending_ones_for_its_own_item() {
     let frozen = sized(&owner, &["build"], Effort::Medium, "Fix the mutex");
     let copied = frozen.copy_for(&owner, &copy, Some("copied"));
     assert_eq!(effort(&copied, "build"), Effort::Medium);
-    assert_eq!(reason(&copied, &copy, "build"), "sizer: ordinary -> medium");
+    assert_eq!(
+        reason(&copied, &copy, "build"),
+        "sizer: ordinary -> medium; unchanged"
+    );
     let mut again = copied.clone();
     assert!(!again.settle(&copy, input("Add a button", &[]), crate::now()));
     let pending = filled(&owner, &["build"], Effort::Medium, PlanSource::Fallback);

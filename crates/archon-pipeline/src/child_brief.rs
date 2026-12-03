@@ -97,9 +97,15 @@ impl ReviewerOrder {
             Self::Inspection => ("", true),
             Self::Initial { inspection } => ("Initial review. ", inspection),
         };
-        let mut order = format!(
-            "{opening}{REVIEW_PRINCIPLES} {WHOLE_READ} {BLOCKER_CITATION} {BLOCKER_PROBE} "
-        );
+        let mut order = format!("{opening}{REVIEW_PRINCIPLES} ");
+        if self != Self::Probes {
+            order.push_str(WHOLE_READ);
+            order.push(' ');
+        }
+        order.push_str(BLOCKER_CITATION);
+        order.push(' ');
+        order.push_str(BLOCKER_PROBE);
+        order.push(' ');
         if inspection {
             order.push_str(INSPECTION_RULE);
             order.push(' ');
@@ -299,7 +305,9 @@ mod tests {
             );
         }
         for legacy in [ReviewerOrder::Probes, ReviewerOrder::BeforeProbes] {
-            assert_eq!(legacy.for_instructions(&delegation), legacy);
+            let order = legacy.for_instructions(&delegation);
+            assert_eq!(order, legacy);
+            assert!(!reviewer_order_note("qi_1", order).contains(WHOLE_READ));
         }
     }
 

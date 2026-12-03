@@ -534,10 +534,7 @@ async fn a_steer_of_a_running_item_sizes_only_the_stages_not_yet_started() {
         reason(&steered, "implement"),
         "sizer: ordinary -> medium; unchanged"
     );
-    assert_eq!(
-        reason(&steered, "review"),
-        "sizer: ordinary -> medium; unchanged"
-    );
+    assert_eq!(reason(&steered, "review"), "sizer: ordinary -> medium");
 
     let tagged = ItemPatch {
         tags: Some(vec!["risk:critical".into()]),

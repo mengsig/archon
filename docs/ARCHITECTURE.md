@@ -3071,9 +3071,13 @@ stacked on it stays held to the review as its run history recorded it
 (`onto::passed`), and its delivery is refused until the review item passes
 again: a later run that succeeded with no verified review of its own does
 not release it, whether or not a pass is still kept, as a succeeded review
-stands only on the pass its own run verified. Finishing such a run drops
-another run's kept pass once its lead had reviewers of its own, as a
-failed run does. A retry of a review that holds no pass (`onto::holds_pass`)
+stands only on the pass its own run verified. A pass the run went back on
+is not one: a later attempt of the review stage that ended with no
+verified pass, as a steer that sends the run back and then skips it
+leaves, outdates the earlier attempt's (`review_post::newest_review`,
+`onto::standing_fork`). Finishing such a run drops its own kept pass, and
+another run's once its lead had reviewers of its own, as a failed run
+does. A retry of a review that holds no pass (`onto::holds_pass`)
 is not refused for its dependents. That delivery reads the pass once more
 under the store lock right before it pushes (`ship/deliver.rs`), with the
 push's token and destination already read (`remote::prepare`), so a pass

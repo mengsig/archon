@@ -174,7 +174,7 @@ fn passed(
     };
     // A succeeded run stands only on the pass it verified, never on an older kept one.
     let standing = match &dependency.state {
-        QueueState::Succeeded { run, .. } => passed_fork(&store.stage_runs(run)?, onto),
+        QueueState::Succeeded { run, .. } => standing_fork(&store.stage_runs(run)?, onto),
         _ => super::review_post::standing_pass(store, dependency)?.map(|(_, fork)| fork),
     };
     if let Some(fork) = standing {
@@ -200,6 +200,28 @@ fn passed_fork(stages: &[StageRun], onto: &OntoPullRequest) -> Option<String> {
         return None;
     }
     reviewed_fork(stages)
+}
+
+/// [`passed_fork`] for a succeeded run, which stands on a pass only while it
+/// never went back on one: no stage that passed was attempted again with none.
+fn standing_fork(stages: &[StageRun], onto: &OntoPullRequest) -> Option<String> {
+    assert!(stack::is_commit_id(&onto.head_sha), "frozen at enqueue");
+    let one_run = stages.windows(2).all(|pair| pair[0].run == pair[1].run);
+    assert!(one_run, "attempts are compared within one run");
+    let passes: Vec<&StageRun> = stages
+        .iter()
+        .filter(|s| s.state == StageState::Completed)
+        .filter(|s| archon_pipeline::review::reviewed_head(s.structured.as_ref()).is_some())
+        .collect();
+    let went_back = stages.iter().any(|later| {
+        let passed = passes.iter().filter(|pass| pass.stage_id == later.stage_id);
+        let newest = passed.map(|pass| pass.attempt).max();
+        newest.is_some_and(|newest| newest < later.attempt)
+    });
+    if went_back {
+        return None;
+    }
+    passed_fork(stages, onto)
 }
 
 /// The reviewed pull request whose commits `item`'s branch carries beneath
@@ -513,4 +535,87 @@ fn review_section(onto: &OntoPullRequest) -> String {
         onto.base_ref,
         onto.base_ref
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use archon_core::model::Effort;
+    use archon_pipeline::review::{self, Reviewer};
+    use serde_json::json;
+
+    use super::*;
+
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const FORK: &str = "76543210fedcba9876543210fedcba9876543210";
+
+    /// A review pull request frozen at [`HEAD`].
+    fn reviewed_pr() -> OntoPullRequest {
+        let pr = "https://github.com/o/r/pull/7";
+        OntoPullRequest {
+            target: archon_core::pull_request::OntoTarget::Pr(7),
+            pr: archon_core::pull_request::PullRequestRef::from_url(pr).expect("a pull request"),
+            node_id: None,
+            head_repository: "o/r".to_owned(),
+            head_ref: "patch".to_owned(),
+            base_ref: "main".to_owned(),
+            head_sha: HEAD.to_owned(),
+            review_only: true,
+        }
+    }
+
+    /// `attempt` of `stage_id`: completed on a pass Archon verified from
+    /// [`FORK`] to [`HEAD`], or completed or cancelled with none.
+    fn attempt(stage_id: &str, attempt: u32, state: StageState, passed: bool) -> StageRun {
+        let mut stage = crate::executor::failure_class::tests::stage(state, Effort::High);
+        (stage.stage_id, stage.attempt) = (stage_id.to_owned(), attempt);
+        if !passed {
+            return stage;
+        }
+        assert_eq!(
+            stage.state,
+            StageState::Completed,
+            "only a completed stage passes"
+        );
+        let mut structured = json!({"review": {"verdict": "pass", "reviewers": ["agt_r"]}});
+        let reviewer = Reviewer {
+            model: "a/1".to_owned(),
+            agent: "agt_r".to_owned(),
+        };
+        review::record_check(&mut structured, Some(Ok(vec![reviewer])));
+        review::record_reviewed_head(&mut structured, HEAD);
+        review::record_reviewed_fork(&mut structured, FORK);
+        stage.structured = Some(structured);
+        stage
+    }
+
+    #[test]
+    fn a_succeeded_run_stands_on_no_pass_it_went_back_on() {
+        let onto = reviewed_pr();
+        let fork = Some(FORK.to_owned());
+        let run = archon_core::id::PipelineRunId::new();
+        let of_run = |stage_id: &str, n: u32, state: StageState, passed: bool| {
+            let mut stage = attempt(stage_id, n, state, passed);
+            stage.run = run.clone();
+            stage
+        };
+        let pass = |n| of_run("review", n, StageState::Completed, true);
+        let skipped = |n| of_run("review", n, StageState::Cancelled, false);
+        let check = |n| of_run("check", n, StageState::Completed, false);
+        let stopped = of_run("check", 1, StageState::Cancelled, false);
+
+        assert_eq!(standing_fork(&[pass(1), check(1)], &onto), fork);
+        assert_eq!(standing_fork(&[skipped(1), pass(2), check(1)], &onto), fork);
+        assert_eq!(standing_fork(&[pass(1), pass(2), check(1)], &onto), fork);
+
+        // Sent back from its check, the run skipped past a second review.
+        let went_back = [pass(1), stopped, skipped(2), check(2)];
+        assert_eq!(standing_fork(&went_back, &onto), None);
+        assert_eq!(
+            passed_fork(&went_back, &onto),
+            fork,
+            "still the pass a stack carries"
+        );
+        let unreviewed = [pass(1), of_run("review", 2, StageState::Completed, false)];
+        assert_eq!(standing_fork(&unreviewed, &onto), None);
+    }
 }

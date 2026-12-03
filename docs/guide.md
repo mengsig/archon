@@ -1282,8 +1282,9 @@ A run that fails keeps no pass its own reviewers made, and a retry whose
 lead, or a lead replaced during it, reviews again and then fails drops the
 kept one, as does one that then succeeds past its skipped review stage; a
 review that succeeded stands for the items stacked on it only on a pass its
-own run verified, and `archon queue retry` of one that holds none reviews
-it again. A worker the lead delegates is not a reviewer, and its own
+own run verified and did not go back on (a later attempt of the review
+stage that ended without one outdates it, and the run keeps no post for
+it), and `archon queue retry` of one that holds none reviews it again. A worker the lead delegates is not a reviewer, and its own
 failing check is not a review. If the
 lead's final report of the post cannot be read, the item still succeeds
 but its completion notice is a "Review passed, post refused or

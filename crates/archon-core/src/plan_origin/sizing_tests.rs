@@ -267,7 +267,7 @@ fn a_stage_added_to_a_carried_plan_is_the_only_one_sized() {
 fn with_sizing_off_a_new_stage_gets_no_record_beside_frozen_ones() {
     let item = QueueItemId::new();
     let first = sized(&item, &["build"], Effort::Medium, "Fix the mutex");
-    assert_eq!(effort(&first, "build"), Effort::High);
+    assert_eq!(effort(&first, "build"), Effort::Medium);
     let mut kept = PlanWriter::new(&item, crate::now());
     kept.carry(&first, &item, None, |_| Some(usize::MAX));
     add(&mut kept, &["check"], Effort::XHigh, PlanSource::Fallback);
@@ -278,8 +278,11 @@ fn with_sizing_off_a_new_stage_gets_no_record_beside_frozen_ones() {
         grown.slot_sizing(&item, "check", 0).is_none(),
         "no stale class"
     );
-    assert_eq!(effort(&grown, "build"), Effort::High, "frozen");
-    assert_eq!(reason(&grown, &item, "build"), "sizer: elevated -> high");
+    assert_eq!(effort(&grown, "build"), Effort::Medium, "frozen");
+    assert_eq!(
+        reason(&grown, &item, "build"),
+        "sizer: ordinary -> medium; unchanged"
+    );
 }
 
 fn critical_build(item: &QueueItemId) -> PlannedPlan {
@@ -448,8 +451,11 @@ fn a_copy_keeps_frozen_keys_and_sizes_pending_ones_for_its_own_item() {
     let (owner, copy) = (QueueItemId::new(), QueueItemId::new());
     let frozen = sized(&owner, &["build"], Effort::Medium, "Fix the mutex");
     let copied = frozen.copy_for(&owner, &copy, Some("copied"));
-    assert_eq!(effort(&copied, "build"), Effort::High);
-    assert_eq!(reason(&copied, &copy, "build"), "sizer: elevated -> high");
+    assert_eq!(effort(&copied, "build"), Effort::Medium);
+    assert_eq!(
+        reason(&copied, &copy, "build"),
+        "sizer: ordinary -> medium; unchanged"
+    );
     let mut again = copied.clone();
     assert!(!again.settle(&copy, input("Add a button", &[]), crate::now()));
     let pending = filled(&owner, &["build"], Effort::Medium, PlanSource::Fallback);
@@ -481,7 +487,7 @@ fn a_sized_effort_s_origin_keeps_its_writer_s_note_and_one_was() {
     let risky = tags(&["risk:critical"]);
     let now = (Effort::XHigh, true, crate::now());
     assert!(copied.resize(&copy, input("Fix the mutex", &risky), now, &|_| false));
-    assert_eq!(note(&copied), "for the refresh; was sizer: high");
+    assert_eq!(note(&copied), "for the refresh; was sizer: medium");
     let mut plain = sized(&owner, &["build"], Effort::Medium, "Fix the mutex");
     assert_eq!(
         plain.origin(&owner, "build", 0).effort.note.unwrap(),
@@ -490,7 +496,7 @@ fn a_sized_effort_s_origin_keeps_its_writer_s_note_and_one_was() {
     assert!(plain.resize(&owner, input("Fix the mutex", &risky), now, &|_| false));
     assert_eq!(
         plain.origin(&owner, "build", 0).effort.note.unwrap(),
-        "was sizer: high"
+        "was sizer: medium"
     );
 }
 

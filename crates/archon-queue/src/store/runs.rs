@@ -13,8 +13,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::codec::{SqlContext, from_json, to_json, ts, write_tx};
 use super::stacks::{StackFork, StackParent};
-use super::{gates, items};
 use super::{FinishWrites, FinishedRun};
+use super::{gates, items};
 
 fn read_rows<T: serde::de::DeserializeOwned>(
     conn: &Connection,

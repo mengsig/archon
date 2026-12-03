@@ -9,11 +9,14 @@
 use std::path::Path;
 
 use archon_core::error::ArchonError;
+use archon_queue::Store;
 use serde::Deserialize;
+use tokio::sync::MutexGuard;
 
 use archon_core::repo::Repo;
 
 use super::super::gh::{self, needs_operator};
+use crate::context::DaemonContext;
 use crate::gh_account::{self, Token};
 use crate::worktree::shadow::Shadow;
 use crate::worktree::stack;
@@ -60,27 +63,29 @@ pub(super) async fn prepare(
         .map_err(|e| ArchonError::io("preparing the push", std::io::Error::other(e)))?
 }
 
-/// What a push asks as the last thing before `git push` starts, from the
-/// worker that starts it and off the runtime: why not to push, if anything.
-pub(super) type Refused = Box<dyn FnOnce() -> Result<Option<String>, ArchonError> + Send>;
+type PushGuard<'a> = Result<Result<Option<MutexGuard<'a, Store>>, String>, ArchonError>;
+
+/// The blocking worker's last check. A successful check may hold the store
+/// lock until the Git process starts.
+pub(super) type PushCheck = Box<dyn for<'a> FnOnce(&'a DaemonContext) -> PushGuard<'a> + Send>;
 
 /// Push `commit`, the one the checks proved, to `branch` on `repo`'s `origin` as
-/// `prepared`, never forced, unless `refused` gives a reason then; what `origin`
+/// `prepared`, never forced, unless `check` refuses; what `origin`
 /// already has is a success, so a repeated delivery pushes once.
 pub(super) async fn push(
-    data_dir: &Path,
+    ctx: &DaemonContext,
     repo: &Repo,
     prepared: Prepared,
     (branch, commit): (&str, &str),
-    refused: Refused,
+    check: PushCheck,
 ) -> Result<Result<(), String>, ArchonError> {
     assert!(!branch.is_empty(), "a run has a branch");
     assert!(stack::is_commit_id(commit), "the checked commit is pushed");
-    let (data_dir, path) = (data_dir.to_owned(), repo.path.clone());
+    let (ctx, path) = (ctx.arc(), repo.path.clone());
     let (branch, commit) = (branch.to_owned(), commit.to_owned());
     let pushing = move || {
         let delivered = (branch.as_str(), commit.as_str());
-        push_now(&data_dir, &path, delivered, prepared, refused)
+        push_now(&ctx, &path, delivered, prepared, check)
     };
     tokio::task::spawn_blocking(pushing)
         .await
@@ -88,16 +93,17 @@ pub(super) async fn push(
 }
 
 fn push_now(
-    data_dir: &Path,
+    ctx: &DaemonContext,
     repo: &Path,
     (branch, commit): (&str, &str),
     prepared: Prepared,
-    refused: Refused,
+    check: PushCheck,
 ) -> Result<Result<(), String>, ArchonError> {
     let Prepared { url, token } = prepared;
-    let shadow = Shadow::of(data_dir, repo)?;
+    let shadow = Shadow::of(&ctx.paths.data_dir, repo)?;
     let delivered = (branch, commit);
-    let pushed = match stack::push_unless(&shadow, &url, delivered, token.as_ref(), refused)? {
+    let pushed = match stack::push_unless(&shadow, &url, delivered, token.as_ref(), || check(ctx))?
+    {
         Ok(pushed) => pushed,
         Err(refusal) => return Ok(Err(refusal)),
     };

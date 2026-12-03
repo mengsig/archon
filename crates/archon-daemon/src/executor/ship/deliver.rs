@@ -638,15 +638,18 @@ async fn pass_revoked(
 
 /// [`revoked_now`] for `claimed`, as its push asks when `git push` is about to
 /// start: under the store lock, taken by the push's own worker off the runtime.
-fn revoked_at_push(ctx: &DaemonContext, claimed: &Claimed) -> remote::Refused {
+fn revoked_at_push(claimed: &Claimed) -> remote::PushCheck {
     let Some(proved) = claimed.stacked_on.clone() else {
-        return Box::new(|| Ok(None));
+        return Box::new(|_| Ok(Ok(None)));
     };
     assert!(proved.pr.review_only, "stacked on a reviewed pull request");
-    let (ctx, run) = (ctx.arc(), claimed.run.clone());
-    Box::new(move || {
+    let run = claimed.run.clone();
+    Box::new(move |ctx| {
         let store = ctx.store.blocking_lock();
-        revoked_now(&store, &run, &proved)
+        match revoked_now(&store, &run, &proved)? {
+            Some(why) => Ok(Err(why)),
+            None => Ok(Ok(Some(store))),
+        }
     })
 }
 
@@ -770,14 +773,14 @@ async fn deliver_pr(
         Err(ArchonError::Invalid(why)) => return Ok(Err(why)),
         Err(error) => return Err(error),
     }
-    let (gh, data_dir) = (&ctx.config.github.binary, &ctx.paths.data_dir);
+    let gh = &ctx.config.github.binary;
     let prepared = match remote::prepare(gh, repo).await? {
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
     // The push asks last, as its git starts: a pass a finish dropped ships nothing.
-    let (pushed, lost) = ((run.branch.as_str(), commit), revoked_at_push(ctx, claimed));
-    if let Err(refusal) = remote::push(data_dir, repo, prepared, pushed, lost).await? {
+    let (pushed, check) = ((run.branch.as_str(), commit), revoked_at_push(claimed));
+    if let Err(refusal) = remote::push(ctx, repo, prepared, pushed, check).await? {
         return Ok(Err(refusal));
     }
     let pr = match remote::pull_request_with_times(gh, repo, request).await? {
@@ -1151,11 +1154,7 @@ mod tests {
     }
 
     /// Pull request #7 as a review passed it, from `fork` to its frozen head.
-    fn reviewed(
-        review: &QueueItemId,
-        fork: char,
-        lost: bool,
-    ) -> crate::executor::onto::ReviewedPr {
+    fn reviewed(review: &QueueItemId, fork: char, lost: bool) -> crate::executor::onto::ReviewedPr {
         let url = "https://github.com/o/r/pull/7";
         let pr = OntoPullRequest {
             target: archon_core::pull_request::OntoTarget::Pr(7),

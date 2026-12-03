@@ -914,7 +914,7 @@ pub(super) async fn held_for_review(
     child_head: Option<&str>,
 ) -> Result<bool, ArchonError> {
     assert_eq!(parent.item, item.id, "one of the item's own parents");
-    let reviewed = super::onto::reviewed_ancestry(&*ctx.store.lock().await, item)?;
+    let reviewed = super::onto::reviewed_ancestry(&*ctx.store.lock().await, item, branch)?;
     let Some(reviewed) = reviewed else {
         return Ok(false);
     };

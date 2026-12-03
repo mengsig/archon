@@ -256,12 +256,14 @@ fn standing_pass_fork(
     onto: &OntoPullRequest,
 ) -> Result<Option<String>, ArchonError> {
     assert!(onto.review_only, "only a review item passes a pull request");
-    assert_eq!(review.onto.as_deref(), Some(onto), "the item's own pull request");
+    assert_eq!(
+        review.onto.as_deref(),
+        Some(onto),
+        "the item's own pull request"
+    );
     Ok(match &review.state {
         QueueState::Succeeded { run, .. } => standing_fork(&store.stage_runs(run)?, onto),
-        _ => super::review_post::standing_pass(store, review)?
-            .filter(|(head, _)| head == &onto.head_sha)
-            .map(|(_, fork)| fork),
+        _ => super::review_post::standing_pass(store, review)?.map(|(_, fork)| fork),
     })
 }
 
@@ -338,16 +340,9 @@ fn standing_fork(stages: &[StageRun], onto: &OntoPullRequest) -> Option<String> 
 pub(crate) fn reviewed_ancestry(
     store: &Store,
     item: &QueueItem,
+    branch: &str,
 ) -> Result<Option<OntoPullRequest>, ArchonError> {
-    let owner = branch_owner(store, item.clone())?;
-    let branch = match store.stack_fix(&item.id)? {
-        Some(fix) => Some(fix.branch),
-        None => newest_branch(store, &owner.id)?,
-    };
-    let Some(branch) = branch.filter(|_| item.onto.is_none() && owner.onto.is_none()) else {
-        return Ok(None);
-    };
-    Ok(branch_carries(store, &owner, &branch)?.map(|reviewed| reviewed.pr))
+    Ok(carried_by(store, item, branch)?.map(|reviewed| reviewed.pr))
 }
 
 /// The review recorded for this run's branch, and whether it still stands.
@@ -357,18 +352,17 @@ pub(crate) fn reviewed_ancestry_pass(
     run: &PipelineRun,
 ) -> Result<Option<ReviewedPr>, ArchonError> {
     assert_eq!(run.item, item.id, "the item's own run");
-    if item.onto.is_some() || run.branch.is_empty() {
+    if run.branch.is_empty() {
         return Ok(None);
     }
-    let owner = branch_owner(store, item.clone())?;
-    if owner.onto.is_some() {
-        return Ok(None);
-    }
-    let Some(mut carried) = branch_carries(store, &owner, &run.branch)? else {
+    let Some(mut carried) = carried_by(store, item, &run.branch)? else {
         return Ok(None);
     };
     let review = store.item(&carried.review)?;
-    assert_eq!(review.id, carried.review, "the review recorded with the fork");
+    assert_eq!(
+        review.id, carried.review,
+        "the review recorded with the fork"
+    );
     carried.lost = if review.onto.as_deref() == Some(&carried.pr) {
         standing_pass_fork(store, &review, &carried.pr)?.as_ref() != Some(&carried.fork)
     } else {
@@ -377,12 +371,21 @@ pub(crate) fn reviewed_ancestry_pass(
     Ok(Some(carried))
 }
 
-/// The branch of `item`'s newest run that checked one out; `None` before any did.
-fn newest_branch(store: &Store, item: &QueueItemId) -> Result<Option<String>, ArchonError> {
-    let runs = store.runs_for_item(item)?;
-    assert!(runs.iter().all(|r| &r.item == item), "the item's own runs");
-    let newest = runs.into_iter().rev().find(|r| !r.branch.is_empty());
-    Ok(newest.map(|run| run.branch))
+/// A refresh or restack fix carries the review recorded for its owner's branch.
+fn carried_by(
+    store: &Store,
+    item: &QueueItem,
+    branch: &str,
+) -> Result<Option<ReviewedPr>, ArchonError> {
+    assert!(!branch.is_empty(), "a branch has a name");
+    if item.onto.is_some() {
+        return Ok(None);
+    }
+    let owner = branch_owner(store, item.clone())?;
+    if owner.onto.is_some() {
+        return Ok(None);
+    }
+    branch_carries(store, &owner, branch)
 }
 
 /// The review `owner`'s `branch` carries, as its fork recorded. With no

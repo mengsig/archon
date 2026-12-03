@@ -442,8 +442,9 @@ fn delete_chosen(
 /// The per-item `kv` families: an item's steers, steered stages, kept review
 /// post and restack index entries, a run's applied mark, review, plan, kept
 /// base, ship mode and delivery, and leftover verdict restatements, and how
-/// a pull request only pruned runs delivered to ended. A reshaped run's outcome keeps saying so
-/// once its run edits are gone, as learning leaves reshaped runs out.
+/// a pull request only pruned runs delivered to ended. A reshaped run's
+/// outcome keeps saying so once its run edits are gone, as learning leaves
+/// reshaped runs out.
 fn prune_item_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
     tx.execute(
         "INSERT OR IGNORE INTO kv (key, value)

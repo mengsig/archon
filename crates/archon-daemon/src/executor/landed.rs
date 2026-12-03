@@ -99,7 +99,7 @@ pub(super) async fn for_refresh(
     assert!(item.onto.is_none(), "an onto item has no stack parents");
     let (parents, reviewed) = {
         let store = ctx.store.lock().await;
-        let reviewed = super::onto::reviewed_ancestry(&store, item)?;
+        let reviewed = super::onto::reviewed_ancestry(&store, item, &run.branch)?;
         (store.stack_parents(&item.id)?, reviewed)
     };
     if reviewed.is_some() {

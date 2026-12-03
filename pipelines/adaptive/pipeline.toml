@@ -1,11 +1,9 @@
 [pipeline]
 name = "adaptive"
-description = "One lead keeps its context through the whole change and its fixes, has it reviewed, and Archon ships it"
+description = "One lead that builds alone or splits large independent work, has it reviewed, and Archon ships it"
 version = 1
 workspace = "worktree"
 requires_repo = true
-# The lead builds the whole change itself: its only children are its reviewers.
-alone = true
 
 # The lead holds the review: an item's review level says how many reviewers.
 [pipeline.review]
@@ -16,14 +14,21 @@ stage = "build"
 [pipeline.ship]
 stage = "build"
 
+# What the lead's builders run on unless the item's plan names `build.workers`;
+# Aether refuses a builder outside it. Reviewers follow the review contract.
+[pipeline.workers]
+tier = "balanced"
+effort = "medium"
+max_parallel = 4
+
 [nudges]
 tier = "balanced"
 independent_reviewers = true
-notes = "For a repository change where one lead that keeps its context through the whole change and its fixes saves restarts; the lead builds it alone and delegates only its reviewers. A change one author can make and check belongs in direct, independent parts built at once by workers in swarm, and unrelated changes are never bundled to fit here. The item's review level sets how many independent reviewers the lead owes: none, standard (one) or strict (three)."
+notes = "For a repository change where one lead that keeps its context through the whole change and its fixes saves restarts. The lead builds it alone by default and splits only large work whose parts are independent, in disjoint files and meet at interfaces it can state, and may let its builders message each other. A change one author can make and check belongs in direct, and unrelated changes are never bundled to fit here. The item's review level sets how many independent reviewers the lead owes: none, standard (one) or strict (three)."
 
 [[stage]]
 id = "build"
 kind = "work"
 prompt = "build.md"
 allow_delegation = true
-nudge = "The strong tier at medium effort (the default); high for hard multi-file work. x_high only for a reasoning problem you can name that inspecting the code left unresolved: that the operator prefers strong models is not one. The lead builds the change itself and chooses its reviewer at runtime within model policy."
+nudge = "The strong tier at medium effort (the default); high for hard multi-file work. x_high only for a reasoning problem you can name that inspecting the code left unresolved: that the operator prefers strong models is not one. The lead decides at runtime whether to split, and chooses its reviewer within model policy. Its builders run on the balanced tier at medium, at most 4 at once ([pipeline.workers]): give `build.workers` only when the parts need another model or effort."

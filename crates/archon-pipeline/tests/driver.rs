@@ -1870,19 +1870,18 @@ fn adaptive_keeps_one_build_lead_and_archond_ships_its_reviewed_change() {
     assert_eq!(lead.workspace, WorkspaceMode::Worktree);
     assert!(!lead.prompt.contains("{{"));
     // Archon adds the rules for children where it decides who delegates.
-    assert!(
-        lead.prompt
-            .contains("its Delegation section says how they are created")
-    );
+    assert!(lead.prompt.contains("Its Delegation and Builders"));
+    assert!(lead.prompt.contains("say how children are created"));
     assert!(
         lead.prompt
             .contains("Do not touch the operator's checkout at `")
     );
-    assert_eq!(
-        lead.workers,
-        Some(archon_core::delegation::WorkerPolicy::alone()),
-        "the lead builds alone; its reviewers are its only children"
+    let builders = lead.workers.as_ref().expect("the lead may start builders");
+    assert!(
+        !builders.workers.is_empty(),
+        "the lead may split: {builders:?}"
     );
+    assert_eq!(builders.max_parallel, Some(4));
     assert!(lead.instructions.contains("## Review on record"));
     assert!(
         lead.instructions
@@ -2772,9 +2771,11 @@ fn adaptive_never_ships_a_failed_or_blocked_build() {
     }
 }
 
-/// The `swarm` built-in, started: its plan stage is live.
+/// The `swarm` example pipeline, started: its plan stage is live.
 fn swarm_sim() -> Sim {
-    let mut sim = sim("swarm");
+    let spec = Arc::new(support::example("swarm"));
+    let plan = support::plan_for(&spec, &["claude-code/opus", "codex/astra"]);
+    let mut sim = Sim::new(spec, plan);
     assert_eq!(spawned(&sim.start()), slots(&[("plan", 1, 0)]));
     sim
 }

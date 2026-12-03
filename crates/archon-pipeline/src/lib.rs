@@ -20,6 +20,7 @@ pub mod proposals;
 mod record;
 pub mod reshape;
 pub mod review;
+pub mod reviewer_plan;
 pub mod risk;
 mod scenarios;
 mod sections;

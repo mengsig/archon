@@ -9,11 +9,14 @@ mod owed;
 mod plan;
 mod shape;
 
+use std::collections::BTreeSet;
+
 use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::{NotificationId, QueueItemId, StageRunId};
-use archon_core::model::ModelReasons;
+use archon_core::model::{ModelPlan, ModelReasons};
 use archon_core::plan_origin::PlannedPlan;
+use archon_core::protocol::{Adoption, PlanAdoption};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
 use archon_core::steer::{RunEdit, Steer, SteerRecord, SteeredBy};
@@ -32,6 +35,7 @@ pub(crate) use shape::{Current, Sources, kept_shape};
 pub(crate) use shape::{correct_shaped, reshape, shaped, shaped_in, switched_to};
 
 use owed::Delivery;
+pub(crate) use plan::adoptions;
 use plan::{Change, Tune};
 
 /// The least Aether is told an agent may still spend: zero would lift its cap.
@@ -66,22 +70,113 @@ pub(crate) fn note_message(note: &str, by: SteeredBy) -> String {
     )
 }
 
+/// An item as a steer left it, with when each plan key the steer changed
+/// takes effect on its live run; empty for an item that waits.
+#[derive(Debug, Clone)]
+pub(crate) struct Steered {
+    pub item: QueueItem,
+    pub adoption: Vec<PlanAdoption>,
+    /// The live retunes a `Now` adoption rests on, until delivery confirms them.
+    pub retuned: Vec<plan::Retuned>,
+    /// The model plan the steer found, read under the run table it changed it under.
+    pub original: ModelPlan,
+    /// The model plan the steer stored, which a later writer may have changed since.
+    pub wrote: ModelPlan,
+}
+
+impl Steered {
+    /// An item steered with no live run: nothing is adopted now.
+    pub(crate) fn waiting(item: QueueItem) -> Self {
+        Self {
+            original: item.model_plan.plan().clone(),
+            wrote: item.model_plan.plan().clone(),
+            item,
+            adoption: Vec::new(),
+            retuned: Vec::new(),
+        }
+    }
+}
+
 /// Steer the live run of item `id`. `None` when the item has no live run
 /// (any more), so nothing changed.
 pub(crate) async fn steer_run(
     ctx: &DaemonContext,
     asked: &Asked<'_>,
     id: &QueueItemId,
-) -> Result<Option<QueueItem>, ArchonError> {
+) -> Result<Option<Steered>, ArchonError> {
     let stored = {
         let mut table = ctx.runs.lock().await;
         steer_stored(ctx, &mut table, asked, id).await?
     };
-    let Some((follow, item)) = stored else {
+    let Some((follow, mut steered)) = stored else {
         return Ok(None);
     };
     follow_steer(ctx, id, follow).await;
-    Ok(Some(item))
+    confirm_adoption(ctx, &mut steered, asked.by).await?;
+    Ok(Some(steered))
+}
+
+/// The stages of `run` a steer removed before they started.
+pub(crate) async fn removed_stages(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+) -> Result<BTreeSet<String>, ArchonError> {
+    let blueprint = recover::blueprint(ctx, run).await?;
+    let removed = plan::removed(&blueprint);
+    assert!(
+        removed.iter().all(|id| blueprint.spec.stage(id).is_some()),
+        "only stages of the run's pipeline are removed"
+    );
+    Ok(removed)
+}
+
+/// After delivery, turn each `Now` adoption whose every live retune Aether
+/// refused for good (the old choice kept, nothing owed) to the next attempt,
+/// and say so in the item's history. A retune still owed is retried, so stays.
+pub(crate) async fn confirm_adoption(
+    ctx: &DaemonContext,
+    steered: &mut Steered,
+    by: SteeredBy,
+) -> Result<(), ArchonError> {
+    if steered.retuned.is_empty() {
+        return Ok(());
+    }
+    let mut store = ctx.store.lock().await;
+    let mut took = BTreeSet::new();
+    for retune in &steered.retuned {
+        let stage = store.stage_run(&retune.stage)?;
+        assert_eq!(stage.stage_id, retune.key, "a retune of its own key");
+        let now = stage.current_choice();
+        let adopted = (&now.model, now.effort) == (&retune.choice.model, retune.choice.effort);
+        if adopted || owed::owes_choice(&store, &retune.stage, &retune.choice)? {
+            took.insert(retune.key.clone());
+        }
+    }
+    let refused = steered
+        .adoption
+        .iter_mut()
+        .filter(|a| a.adoption == Adoption::Now && !took.contains(&a.key));
+    let mut what = Vec::new();
+    for adopted in refused {
+        adopted.adoption = Adoption::NextAttempt;
+        what.push(format!(
+            "Aether refused the live retune; {}",
+            adopted.text()
+        ));
+    }
+    if what.is_empty() {
+        return Ok(());
+    }
+    let QueueState::Running { run } = &steered.item.state else {
+        return Ok(());
+    };
+    let record = SteerRecord {
+        at: archon_core::now(),
+        by,
+        what: what.join("; "),
+        note: None,
+    };
+    audit::record(&mut store, &steered.item.id, Some(run), record)
 }
 
 /// Store the steer of item `id`'s live run with the caller's run table, and
@@ -91,7 +186,7 @@ pub(crate) async fn steer_stored(
     table: &mut RunTable,
     asked: &Asked<'_>,
     id: &QueueItemId,
-) -> Result<Option<(FollowUp, QueueItem)>, ArchonError> {
+) -> Result<Option<(FollowUp, Steered)>, ArchonError> {
     let repo = ctx.store.lock().await.item(id)?.repo;
     let per_item_cap = crate::resolve::item_caps(ctx, repo.as_ref()).budget_usd_per_item;
     let Some((run, stages)) = live_run(ctx, id).await? else {
@@ -104,10 +199,21 @@ pub(crate) async fn steer_stored(
     }
     let delivering = super::ship::delivering(table, &*ctx.store.lock().await, &run.id)?;
     let change = plan::plan(ctx, asked, &run, &stages, per_item_cap, delivering).await?;
+    let adoption = change.adoption.clone();
+    let retuned = change.retuned.clone();
+    let original = change.original.clone();
+    let wrote = change.blueprint.item.model_plan.plan().clone();
     let follow = apply(ctx, table, run, change, asked.by).await?;
     let item = ctx.store.lock().await.item(id)?;
     assert_eq!(&item.id, id, "the store returns the item asked for");
-    Ok(Some((follow, item)))
+    let steered = Steered {
+        item,
+        adoption,
+        retuned,
+        original,
+        wrote,
+    };
+    Ok(Some((follow, steered)))
 }
 
 /// A boxed future whose type nests too deep for the compiler to check it
@@ -148,14 +254,22 @@ pub(crate) async fn resizable_run(
 }
 
 /// Say in the history of `run`'s item that an update sized its later stages
-/// again; stored with the item, before [`rebuild_resized`].
+/// again, each key it changed from `before` to `after` applying from its next
+/// attempt; stored with the item, before [`rebuild_resized`].
 pub(crate) fn record_resized(
     store: &mut Store,
     run: &PipelineRun,
     by: SteeredBy,
+    (before, after): (&ModelPlan, &ModelPlan),
 ) -> Result<(), ArchonError> {
     assert!(!run.state.is_terminal(), "only a live run is sized again");
-    let (at, what, note) = (archon_core::now(), crate::sizing::RESIZED.to_owned(), None);
+    let adoption = plan::adoptions(before, after, &[]);
+    assert!(adoption.iter().all(|a| a.adoption == Adoption::NextAttempt));
+    let what = std::iter::once(crate::sizing::RESIZED.to_owned())
+        .chain(adoption.iter().map(PlanAdoption::text))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let (at, note) = (archon_core::now(), None);
     let record = SteerRecord { at, by, what, note };
     audit::record(store, &run.item, Some(&run.id), record)
 }

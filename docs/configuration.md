@@ -235,7 +235,9 @@ acceptance when no permitted, connected model apart from every builder can
 judge it. Approved reference images need a vision model. Off, the strongest
 permitted model judges it, and readiness says `acceptance: not independent`,
 including a live design item's pinned judge when it shares a builder's model
-or vendor. Turning this setting on refuses these runs.
+or vendor. A builder is every work or team stage's agent and, for a lead that
+may delegate builders, every model its worker policy permitted them, a whole
+tier standing for its catalog models. Turning this setting on refuses these runs.
 
 ```toml
 [review]                       # reviewers with no explicit <stage>.review plan
@@ -534,7 +536,7 @@ reads, and to `[models]` alone when it reads none. It may delegate once
 more, and no deeper ([`max_delegation_depth`](#structural-limits)).
 Helpers' spend counts toward the daily and total
 budgets. `max_parallel_agents` and the other caps count stage agents
-only (the `swarm` pipeline needs a cap of at least 2, and is refused at
+only (a pipeline with a team stage needs a cap of at least 2, and is refused at
 enqueue under a lower one), so the orchestrator is told to keep its helpers within them. If your
 Aether config sets `[scheduler] run_budget_usd`, Archon's instance inherits
 it, and it is cumulative: once the orchestrator's run has spent it, Aether
@@ -576,6 +578,7 @@ go past:
 ```toml
 [limits]
 max_delegation_depth = 2         # 1..=4
+peer_messaging = true            # false: no peer-messaging offer in a lead's contract
 max_stage_timeout_minutes = 1440 # 1..=43200; deprecated, stops nothing
 learned_stage_timeouts = false   # deprecated, stops nothing
 refresh_stage_timeout_minutes = 30 # 1..=43200; deprecated, stops nothing
@@ -590,6 +593,13 @@ initiative_contract_bytes = 2048 # 1..=16384
   every child a leaf. Every level adds agents that run outside
   `max_parallel_agents`. The orchestrator's prompt and each delegating
   stage's contract state the configured depth.
+- `peer_messaging`: a measurement switch, `true` by default, read from
+  Archon's global `config.toml` only. The contract of a lead that may start
+  workers offers, as the lead's choice, to let its builders talk: the lead puts
+  the Team coordination rules into each builder's instructions and sends each a
+  roster message with Aether's `send_message`. With `false` the contract omits
+  that offer and the roster guidance; builders may still be started. It lets a
+  benchmark compare talk on and off without a separate pipeline.
 - Stages have no wall-clock time limit. The **hang guard**
   (`hang_minutes`, above) stops a stage only when no agent of its tree, its
   lead or any agent it delegated to at any depth, has shown progress for

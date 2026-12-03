@@ -293,6 +293,7 @@ impl Observer {
         let Some((mut published, job)) = attach::running_job(data).await? else {
             return Ok(Followed::Ended);
         };
+        wanted.check_installation(&job)?;
         if let Some(job) = attach::decided(data, &published, job, wanted).await? {
             wanted.check(&job)?;
         }

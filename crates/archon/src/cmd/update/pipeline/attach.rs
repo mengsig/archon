@@ -37,9 +37,14 @@ impl Wanted {
         })
     }
 
+    /// Why the running `job` does not update this command's installation.
+    pub fn check_installation(&self, job: &State) -> anyhow::Result<()> {
+        job.check_installation(&self.archon, &self.config, &self.socket)
+    }
+
     /// Why the running `job` is not this command's to follow.
     pub fn check(&self, job: &State) -> anyhow::Result<()> {
-        job.check_installation(&self.archon, &self.config, &self.socket)?;
+        self.check_installation(job)?;
         let Some(wanted) = &self.release else {
             return Ok(());
         };
@@ -144,10 +149,12 @@ pub(super) async fn decided(
         }
         tokio::time::sleep(POLL).await;
         let id = published.id();
-        // Its updater, which alone writes the record, still runs it.
-        job = State::load(data)?
-            .filter(|latest| latest.progress.id == id)
-            .with_context(|| format!("the record of the running job {id} was replaced"))?;
+        match State::load(data)?.filter(|latest| latest.progress.id == id) {
+            Some(latest) => job = latest,
+            // Another job's record only once this job's updater ended.
+            None if !running(published)? => return Ok(None),
+            None => anyhow::bail!("the record of the running job {id} was replaced"),
+        }
     }
     Ok(Some(job))
 }
@@ -354,7 +361,7 @@ mod tests {
         wanted.release = Some("1.6.8".parse().unwrap());
         running_job.save(data.path()).unwrap();
         let updater = update_progress::publish_job(data.path(), &running_job.progress.id).unwrap();
-        let (published, bound) = published(data.path()).unwrap().unwrap();
+        let (handle, bound) = published(data.path()).unwrap().unwrap();
         assert!(bound.installs().unwrap().is_none(), "still choosing");
 
         let path = data.path().to_owned();
@@ -365,14 +372,34 @@ mod tests {
             chosen.target = Some("1.6.8".into());
             chosen.save(&path).unwrap();
         });
-        let waited = decided(data.path(), &published, bound, &wanted).await;
+        let waited = decided(data.path(), &handle, bound, &wanted).await;
         let waited = waited.unwrap().expect("chosen while it ran");
         choose.await.unwrap();
         wanted.check(&waited).unwrap();
 
         running_job.save(data.path()).unwrap();
         drop(updater);
-        let undecided = decided(data.path(), &published, running_job, &wanted).await;
+        let undecided = decided(data.path(), &handle, running_job, &wanted).await;
         assert!(undecided.unwrap().is_none(), "it ended before it chose");
+
+        let first = another(data.path());
+        first.save(data.path()).unwrap();
+        let updater = update_progress::publish_job(data.path(), &first.progress.id).unwrap();
+        let (handle, bound) = published(data.path()).unwrap().unwrap();
+        let path = data.path().to_owned();
+        let replace = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(updater);
+            while update_progress::published_job(&path).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            another(&path).save(&path).unwrap();
+        });
+        let replaced = decided(data.path(), &handle, bound, &wanted).await;
+        replace.await.unwrap();
+        assert!(
+            replaced.unwrap().is_none(),
+            "a later job's record once this one ended is its end, not an error"
+        );
     }
 }

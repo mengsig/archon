@@ -382,6 +382,56 @@ pub(crate) async fn cold_after_an_amend_and_a_fail_one_delta_answered(
     (cold, failed, answer)
 }
 
+/// A failed whole-change reviewer needs a different delta to answer each blocker.
+/// Two later whole-change passes of that commit make an alternative to naming the fail.
+pub(crate) async fn cold_after_separately_answered_blockers(
+    h: &Harness,
+) -> (StageRun, AetherAgentId, AetherAgentId) {
+    use archon_pipeline::review::MAX_NAMED_REVIEWERS;
+
+    let stage = h.running().await.remove(0);
+    let agent = lead_agent(&stage);
+    let start = amended_after_passes(h, &stage, MAX_NAMED_REVIEWERS).await;
+    let failed = h.backend.delegate(&agent, REVIEW_MODEL);
+    let findings: Vec<_> = (1..=MAX_NAMED_REVIEWERS)
+        .map(|n| json!({"title": format!("missing output {n}"), "blocking": true}))
+        .collect();
+    let fail = json!({"verdict": "fail", "head": start, "findings": findings});
+    h.backend.complete_delegated(&failed, fail);
+    for _ in 0..2 {
+        let reader = h.backend.delegate(&agent, REVIEW_MODEL);
+        assert!(
+            failed < reader,
+            "the fail ranks before the alternative whole reads"
+        );
+        h.backend.complete_delegated(
+            &reader,
+            json!({"verdict": "pass", "head": start, "findings": []}),
+        );
+    }
+    let fixed = shipped_by(h, &stage, "the fix", json!({})).await;
+    let final_reader = h.backend.delegate(&agent, REVIEW_MODEL);
+    let pass = verdict_on(&fixed, "pass");
+    h.backend.complete_delegated(&final_reader, pass.clone());
+    for n in 1..=MAX_NAMED_REVIEWERS {
+        let reader = h.backend.delegate(&agent, REVIEW_MODEL);
+        let mut delta = pass.clone();
+        delta["base"] = start.clone();
+        delta["resolved_findings"] = json!([format!("{failed}:{n}")]);
+        h.backend.complete_delegated(&reader, delta);
+    }
+    h.settle_running(|_| prose_only()).await;
+    h.dispatch().await;
+    resumed_ends(h, &agent, prose_only()).await;
+    let cold = h.running().await.remove(0);
+    assert_ne!(
+        lead_agent(&cold),
+        agent,
+        "the new lead carries the earlier review"
+    );
+    (cold, failed, final_reader)
+}
+
 fn recorded_reviewers(structured: &Value) -> Vec<String> {
     let review = &structured["review"];
     let mut found: Vec<String> = serde_json::from_value(review["reviewer_agents"].clone())

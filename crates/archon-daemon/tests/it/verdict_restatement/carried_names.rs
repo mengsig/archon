@@ -24,7 +24,7 @@ use crate::early_end::{
     cold_after_an_amend_and_a_fail_one_delta_answered, cold_after_an_amend_and_a_fix_many_read,
     cold_after_an_amend_and_a_standing_fail, cold_after_fixes_each_read_from_the_one_before,
     cold_after_fixes_one_reviewer_also_read_together,
-    cold_after_reads_of_a_fix_from_the_merge_base,
+    cold_after_reads_of_a_fix_from_the_merge_base, cold_after_separately_answered_blockers,
 };
 
 const SUMMARY: &str = "Shipped the reviewed head.";
@@ -353,6 +353,31 @@ async fn an_offer_cut_to_a_record_s_limit_names_no_fail_without_its_only_answer(
     let accepted = precheck(&h, &cold, unreviewed.clone()).await;
     assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");
     settle(&h, SUMMARY, unreviewed).await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+#[tokio::test]
+async fn precheck_finds_a_bounded_review_after_a_greedy_choice_runs_out_of_names() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let (cold, failed, final_reader) = cold_after_separately_answered_blockers(&h).await;
+    let mut proposed = naming(&h, &cold, &[]).await;
+    proposed.as_object_mut().unwrap().remove("review");
+
+    let told = refusal(precheck(&h, &cold, proposed.clone()).await);
+    let (review, names) = offered(&told);
+    assert!(names.len() <= MAX_NAMED_REVIEWERS, "{told}");
+    assert!(names.contains(&final_reader.to_string()), "{told}");
+    assert!(
+        !names.contains(&failed.to_string()),
+        "its answers alone fill a record: {told}"
+    );
+
+    proposed["review"] = review;
+    let accepted = precheck(&h, &cold, proposed.clone()).await;
+    assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");
+    settle(&h, SUMMARY, proposed).await;
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }

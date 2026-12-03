@@ -7,9 +7,10 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageRun, Verdict as StageVerdict, summary_json};
+use archon_pipeline::child_brief::ReviewerOrder;
 use archon_pipeline::contract;
 use archon_pipeline::review::{
-    PriorRounds, ReviewFinding, Verdict, recorded_citation, recorded_probe,
+    DeltaHistory, PriorRounds, ReviewFinding, Verdict, recorded_citation, recorded_probe,
 };
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ use serde_json::Value;
 use super::InferredResolutions;
 use super::rounds::{load_from, same_commit};
 pub(in crate::executor) use previous::prior_handoff;
-use previous::{previous, update_previous};
+use previous::{Prior, previous, update_previous};
 pub(super) use previous::{prior_findings, same_run_blockers};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -144,17 +145,19 @@ pub(super) struct RecordedIds {
     probes: BTreeMap<String, Value>,
     /// The stage's lead was issued its contract before blockers needed a probe.
     pub(super) issued_before_probes: bool,
-    fails: Vec<ReadFail>,
+    reads: Vec<ReadHead>,
+    pub(super) prior_delta: Option<DeltaHistory>,
     created: BTreeMap<String, usize>,
 }
 
-/// A recorded fail: its reviewer, the head it read, and how many children its
+/// A recorded review: its reviewer, the head it read, and how many children its
 /// lead had when its task settled.
 #[derive(Debug, Clone)]
-struct ReadFail {
+struct ReadHead {
     agent: String,
     head: String,
     seen: Option<usize>,
+    failed: bool,
 }
 
 /// The contract `stage`'s lead was issued; `None` for a stage with no stored spawn,
@@ -164,24 +167,38 @@ fn issued_contract(store: &Store, stage: &StageRun) -> Result<Option<String>, Ar
     Ok(spawn.map(|spawn| spawn.request.instructions))
 }
 
-/// Whether `stage`'s lead holds a contract issued before blockers needed a probe.
-fn issued_before_probes(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
-    let issued = issued_contract(store, stage)?;
-    Ok(issued
-        .as_deref()
-        .is_some_and(contract::issued_before_probes))
-}
-
-/// Whether `stage`'s lead holds a review read as before blockers needed a probe: what
-/// its reviewers are still told.
-pub(in crate::executor) fn reviews_before_probes(
+pub(in crate::executor) fn reviewer_order(
     store: &Store,
     stage: &StageRun,
-) -> Result<bool, ArchonError> {
+) -> Result<ReviewerOrder, ArchonError> {
     let issued = issued_contract(store, stage)?;
-    Ok(issued
-        .as_deref()
-        .is_some_and(contract::reviews_before_probes))
+    let Some(issued) = issued.as_deref() else {
+        return Ok(ReviewerOrder::Probes);
+    };
+    if contract::has_fix_review_order(issued) {
+        return Ok(ReviewerOrder::Initial);
+    }
+    Ok(ReviewerOrder::issued(contract::reviews_before_probes(
+        issued,
+    )))
+}
+
+pub(super) fn review_history(
+    store: &Store,
+    stage: &StageRun,
+    reports: &[Report],
+) -> Result<DeltaHistory, ArchonError> {
+    Ok(history_with(previous(store, stage)?.as_ref(), reports))
+}
+
+fn history_with(prior: Option<&Prior>, reports: &[Report]) -> DeltaHistory {
+    let mut history = prior.map_or_else(DeltaHistory::default, Prior::history);
+    for report in reports {
+        if let (Some(head), Some(pass)) = (report.head.as_deref(), report.pass) {
+            history.record(head, !pass);
+        }
+    }
+    history
 }
 
 /// The IDs of `findings` recorded blocking.
@@ -221,23 +238,6 @@ impl RecordedIds {
         )
     }
 
-    /// The IDs a lead holds before its first report: those an earlier attempt `handed_on`.
-    fn before_a_report(
-        handed_on: Vec<Finding>,
-        created: BTreeMap<String, usize>,
-        issued_before_probes: bool,
-    ) -> Self {
-        Self {
-            blocking: blocking_ids(&handed_on),
-            probes: probes_of(&handed_on),
-            handed_on: handed_on.into_iter().map(|f| f.id).collect(),
-            reported: Vec::new(),
-            fails: Vec::new(),
-            created,
-            issued_before_probes,
-        }
-    }
-
     /// The IDs Archon gives `reports` and the `prior` findings they follow;
     /// before the first report, those an earlier attempt handed on.
     pub fn in_tally(
@@ -253,33 +253,57 @@ impl RecordedIds {
         );
         // Places among the lead's own children, the places a report's `seen` counts.
         let children = lead.map(|lead| super::own_children(lead, beneath));
-        let issued_before_probes = issued_before_probes(store, stage)?;
+        let issued = issued_contract(store, stage)?;
+        let scoped = issued
+            .as_deref()
+            .is_some_and(contract::has_fix_review_order);
+        let previous = if scoped || reports.is_empty() {
+            previous(store, stage)?
+        } else {
+            None
+        };
         let created = (children.unwrap_or_default().iter().enumerate())
             .map(|(at, agent)| (agent.to_string(), at))
             .collect();
-        if reports.is_empty() {
+        let handed_on = if reports.is_empty() {
             assert!(
                 prior.is_empty(),
                 "prior findings are kept with a first report"
             );
-            let handed_on = prior_findings(store, stage)?;
-            return Ok(Self::before_a_report(
-                handed_on,
-                created,
-                issued_before_probes,
-            ));
-        }
+            previous.as_ref().map_or(&[][..], |p| p.findings.as_slice())
+        } else {
+            prior
+        };
+        let mut recorded = Self::from_reports(stage, reports, handed_on);
+        recorded.created = created;
+        recorded.issued_before_probes = issued
+            .as_deref()
+            .is_some_and(contract::issued_before_probes);
+        recorded.prior_delta = scoped.then(|| {
+            previous
+                .as_ref()
+                .map_or_else(DeltaHistory::default, Prior::history)
+        });
+        Ok(recorded)
+    }
+
+    fn from_reports(stage: &StageRun, reports: &[Report], prior: &[Finding]) -> Self {
         let rounds = Rounds::new(stage, reports, prior.to_vec(), 1);
         let reported: Vec<(String, Vec<String>)> = rounds
             .reviews()
             .map(|review| (review.agent.to_owned(), review.finding_ids.clone()))
             .collect();
         assert_eq!(reported.len(), reports.len(), "one review per report");
-        let failed = reports.iter().filter(|r| r.pass == Some(false));
-        let fails = failed
+        let reads = reports
+            .iter()
             .filter_map(|r| {
                 let (agent, head, seen) = (r.agent.clone(), r.head.clone()?, r.seen);
-                Some(ReadFail { agent, head, seen })
+                Some(ReadHead {
+                    agent,
+                    head,
+                    seen,
+                    failed: !r.pass?,
+                })
             })
             .collect();
         let blocking = blocking_ids(rounds.findings.values());
@@ -287,15 +311,14 @@ impl RecordedIds {
             blocking_ids(prior).is_subset(&blocking),
             "a handed-on blocker stays recorded blocking"
         );
-        Ok(Self {
+        Self {
             handed_on: prior.iter().map(|f| f.id.clone()).collect(),
             reported,
             blocking,
             probes: probes_of(rounds.findings.values()),
-            fails,
-            created,
-            issued_before_probes,
-        })
+            reads,
+            ..Self::default()
+        }
     }
 
     /// The attempt among one lead's `attempts`, oldest first, that read `agent`:
@@ -333,18 +356,33 @@ impl RecordedIds {
     /// was read or findings were handed on, and the heads earlier reviewers failed.
     pub fn rounds_before(&self, agent: &str) -> PriorRounds {
         assert!(!agent.is_empty(), "a reviewer's agent id");
-        let before: Vec<&ReadFail> = self
-            .fails
+        let mut before: Vec<&ReadHead> = self
+            .reads
             .iter()
             .filter(|fail| self.precedes(&fail.agent, agent) == Some(true))
             .collect();
         let own = self.created.get(agent);
         // A fail read when its lead had `seen` children came before the `seen`-th.
-        let read_first =
-            |fail: &&ReadFail| fail.seen.zip(own).is_some_and(|(seen, own)| *own >= seen);
-        let after_a_fail = !self.handed_on.is_empty() || before.iter().any(read_first);
-        let failed_heads: BTreeSet<String> = before.iter().map(|f| f.head.clone()).collect();
-        assert!(failed_heads.len() <= self.fails.len());
+        let settled_before =
+            |read: &ReadHead| read.seen.zip(own).is_some_and(|(seen, own)| *own >= seen);
+        let after_a_fail = !self.handed_on.is_empty()
+            || before
+                .iter()
+                .any(|read| read.failed && settled_before(read));
+        let failed_heads: BTreeSet<String> = before
+            .iter()
+            .filter(|r| r.failed)
+            .map(|r| r.head.clone())
+            .collect();
+        let delta = self.prior_delta.clone().map(|mut history| {
+            // Missing fleet timing does not erase a recorded base on a distinct head.
+            before.sort_by_key(|read| self.created[&read.agent]);
+            for read in before {
+                history.record(&read.head, read.failed);
+            }
+            history
+        });
+        assert!(failed_heads.len() <= self.reads.len());
         assert!(
             failed_heads.iter().all(|head| !head.is_empty()),
             "a fail names its head"
@@ -361,6 +399,7 @@ impl RecordedIds {
             blockers,
             issued_before_probes: self.issued_before_probes,
             probes,
+            delta,
         }
     }
 
@@ -705,6 +744,7 @@ pub(in crate::executor) fn attach(
         (tally.reports.as_slice(), 1)
     };
     let prior = previous(store, stage)?;
+    let history = history_with(prior.as_ref(), reports);
     let findings = prior.as_ref().map_or_else(Vec::new, |p| p.findings.clone());
     let rounds = Rounds::build(stage, reports, findings, first, inferred);
     let previous = prior.and_then(|p| update_previous(p, stage, &rounds));
@@ -713,7 +753,10 @@ pub(in crate::executor) fn attach(
         Some(value) => serde_json::Map::from_iter([("result".into(), value)]),
         None => serde_json::Map::new(),
     };
-    structured.insert("review_rounds".into(), serde_json::to_value(rounds)?);
+    let mut record = serde_json::to_value(rounds)?;
+    record["first_reviewed_head"] = serde_json::to_value(history.first_reviewed)?;
+    record["first_failed_head"] = serde_json::to_value(history.first_failed)?;
+    structured.insert("review_rounds".into(), record);
     stage.structured = Some(Value::Object(structured));
     Ok(previous)
 }
@@ -733,7 +776,8 @@ mod tests {
             blocking: BTreeSet::new(),
             probes: BTreeMap::new(),
             issued_before_probes: false,
-            fails: Vec::new(),
+            reads: Vec::new(),
+            prior_delta: None,
             created: created
                 .iter()
                 .enumerate()
@@ -795,14 +839,23 @@ mod tests {
     fn the_rounds_before_a_read_are_the_fails_read_before_it_was_delegated() {
         let created = ["agt_first", "agt_peer", "agt_next"];
         let mut ids = recorded(&[], &[("agt_first", 1)], &created);
+        ids.prior_delta = Some(DeltaHistory::default());
         let (agent, head) = ("agt_first".to_owned(), "abcdef1".to_owned());
-        ids.fails.push(ReadFail {
+        ids.reads.push(ReadHead {
             agent,
             head,
             seen: Some(2),
+            failed: true,
         });
         let peer = ids.rounds_before("agt_peer");
         assert_eq!(peer.failed_heads, BTreeSet::from(["abcdef1".to_owned()]));
+        assert!(
+            peer.delta
+                .as_ref()
+                .unwrap()
+                .reviewed_heads
+                .contains("abcdef1")
+        );
         assert!(!peer.after_a_fail && !peer.precede("abcdef1234") && peer.precede("1234567"));
         let next = ids.rounds_before("agt_next");
         assert!(
@@ -815,6 +868,29 @@ mod tests {
         );
         let handed = recorded(&["agt_prior:1"], &[], &["agt_first"]);
         assert!(handed.rounds_before("agt_first").precede("abcdef1"));
+    }
+
+    #[test]
+    fn a_late_parallel_result_does_not_replace_the_latest_reviewed_head() {
+        let created = ["agt_first", "agt_peer", "agt_fix", "agt_next"];
+        let mut ids = recorded(&[], &[], &created);
+        ids.prior_delta = Some(DeltaHistory::default());
+        ids.reads = [
+            ("agt_first", "abcdef1", true),
+            ("agt_fix", "abcdef2", false),
+            ("agt_peer", "abcdef1", true),
+        ]
+        .into_iter()
+        .map(|(agent, head, failed)| ReadHead {
+            agent: agent.to_owned(),
+            head: head.to_owned(),
+            seen: None,
+            failed,
+        })
+        .collect();
+        let history = ids.rounds_before("agt_next").delta.unwrap();
+        assert_eq!(history.comparison_head(), Some("abcdef1"));
+        assert_eq!(history.latest_reviewed.as_deref(), Some("abcdef2"));
     }
 
     fn probe(observed: &str) -> Value {

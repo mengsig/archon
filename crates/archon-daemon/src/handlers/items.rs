@@ -1883,8 +1883,8 @@ mod tests {
         );
     }
 
-    /// A cancelled `review` item of pull request #7, frozen at `head`.
-    fn cancelled_review(head: &str) -> QueueItem {
+    /// A cancelled `review` item of pull request #7, frozen at `head`, in `store`.
+    fn cancelled_review(store: &mut archon_queue::Store, head: &str) -> QueueItem {
         let pr = "https://github.com/o/r/pull/7";
         let onto = archon_core::pull_request::OntoPullRequest {
             target: archon_core::pull_request::OntoTarget::Pr(7),
@@ -1896,7 +1896,7 @@ mod tests {
             head_sha: head.to_owned(),
             review_only: true,
         };
-        QueueItem {
+        let item = QueueItem {
             intent: None,
             onto: Some(Box::new(onto)),
             id: QueueItemId::new(),
@@ -1920,17 +1920,23 @@ mod tests {
             provider_switch: None,
             initiative: None,
             risk: None,
-            state: QueueState::Cancelled { reason: None },
+            state: QueueState::Queued,
             created_at: archon_core::now(),
             updated_at: archon_core::now(),
-        }
+        };
+        store.insert_item(&item, None).expect("a queued item");
+        let cancelled = QueueState::Cancelled { reason: None };
+        store
+            .transition_item(&item.id, cancelled, archon_core::now())
+            .expect("a queued item is cancelled")
     }
 
     #[test]
     fn a_fresh_retry_whose_plan_went_stale_is_refused_before_it_reserves_anything() {
         let mut store = archon_queue::Store::open_in_memory().unwrap();
         let head = "a".repeat(40);
-        let item = cancelled_review(&head);
+        let item = cancelled_review(&mut store, &head);
+        assert!(store.dependents(&item.id).unwrap().is_empty(), "persisted");
         check_fresh_retry(&store, &item, None).expect("nothing kept, nothing planned");
 
         // A finish keeps a pass after the retry planned for none.

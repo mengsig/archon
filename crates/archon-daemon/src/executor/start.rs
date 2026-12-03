@@ -1079,6 +1079,12 @@ async fn parents(
     assert_eq!(target.branch, branch, "a fix works on its owner's branch");
     assert_ne!(target.owner, item.id, "a fix works for another item");
     let owner = ctx.store.lock().await.item(&target.owner)?;
+    // Where the owner's next start goes, by its count of fresh retries: a run
+    // need not have started there yet for the owner to have left `branch`.
+    let now = worktree_branch(&manager(ctx), &owner, None);
+    if now != branch {
+        return Err(super::provenance::left_branch(&owner.id, branch, &now));
+    }
     super::restack::fix_parents(ctx, &owner, repo, branch).await
 }
 

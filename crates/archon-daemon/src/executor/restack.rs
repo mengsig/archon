@@ -117,7 +117,7 @@ pub(super) async fn parents(
 /// The parents a refresh or restack fix of `owner`'s `branch` works over: the
 /// owner's, kept under the checks a start of the owner on that branch gets.
 /// A branch no run of the owner started on is refused: a fix forks nothing.
-/// So is one the owner left for a fresh retry's: its rows are the newer one's.
+/// So is one the owner forked anew since: its rows are the newer fork's.
 pub(super) async fn fix_parents(
     ctx: &DaemonContext,
     owner: &QueueItem,
@@ -125,11 +125,6 @@ pub(super) async fn fix_parents(
     branch: &str,
 ) -> Result<Forked, ArchonError> {
     assert!(!branch.is_empty(), "a worktree branch");
-    let newest = ctx.store.lock().await.runs_for_item(&owner.id)?.pop();
-    if let Some(now) = newest.filter(|run| run.branch != branch) {
-        assert_eq!(now.item, owner.id, "the owner's own run");
-        return Err(provenance::left_branch(&owner.id, branch, &now.branch));
-    }
     let Some(kept) = kept_parents(ctx, owner, repo, branch).await? else {
         return Err(ArchonError::Invalid(format!(
             "no run of {} started on `{branch}`, so nothing records what a fix of it would work on",
@@ -1064,24 +1059,52 @@ async fn retarget(
     if repo.ship != ShipMode::Pr {
         return Ok(());
     }
-    let stacked = target_base(&*ctx.store.lock().await, &run.item)?;
-    let Some(base) = stacked else {
+    assert_eq!(pr.head_ref_name, run.branch, "the run's own pull request");
+    assert!(!pr.url.is_empty(), "a pull request has a URL");
+    // Held through the edit: no start forks the item anew under it.
+    let Some((_held, base)) = held_base(ctx, run, &pr).await? else {
         return Ok(());
     };
-    assert!(is_plain_branch(&base));
-    assert_eq!(pr.head_ref_name, run.branch);
-    if !pr.is_open() || pr.base_ref_name == base {
-        return Ok(());
-    }
-    // A row that names no delivery proves no base to move the pull request to.
-    let rows = ctx.store.lock().await.stack_parents(&run.item)?;
-    if rows.iter().any(|p| p.parent_run.is_none()) {
-        return Err(provenance::unproven_stack(&run.item, &run.branch));
-    }
     let args = ["pr", "edit", &pr.url, "--base", &base];
     gh::text(&ctx.config.github.binary, repo, &args)
         .await
         .map(drop)
+}
+
+/// The base `run`'s open pull request `pr` is to be moved to, with its item
+/// held against a new start. `pr` was read with no lock held, so the base is
+/// read here, under the locks, with the proof that the rows naming it are
+/// `run`'s branch's: `run` is still the item's last, on the branch it forked
+/// last. `None` when that is so no more, the base is right, or another holds the item.
+async fn held_base(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    pr: &PullRequest,
+) -> Result<Option<(crate::gc::Mark, String)>, ArchonError> {
+    let _table = ctx.runs.lock().await;
+    let store = ctx.store.lock().await;
+    if store.runs_for_item(&run.item)?.last().map(|r| &r.id) != Some(&run.id) {
+        return Ok(None);
+    }
+    let forked = store.stack_fork(&run.item)?;
+    if forked.is_some_and(|fork| fork.branch != run.branch) {
+        return Ok(None);
+    }
+    let Some(base) = target_base(&store, &run.item)? else {
+        return Ok(None);
+    };
+    assert!(is_plain_branch(&base), "a base is a branch");
+    if !pr.is_open() || pr.base_ref_name == base {
+        return Ok(None);
+    }
+    let rows = store.stack_parents(&run.item)?;
+    assert!(rows.iter().all(|p| p.item == run.item), "the item's rows");
+    // A row that names no delivery proves no base to move the pull request to.
+    if rows.iter().any(|p| p.parent_run.is_none()) {
+        return Err(provenance::unproven_stack(&run.item, &run.branch));
+    }
+    let held = ctx.collecting.mark(run.item.clone());
+    Ok(held.map(|mark| (mark, base)))
 }
 
 #[cfg(test)]

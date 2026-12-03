@@ -303,6 +303,78 @@ async fn a_refresh_retried_after_its_owner_s_fresh_retry_is_refused() {
     assert_eq!(git(&h.repo, &["rev-parse", &newer.branch]), now);
 }
 
+/// A fresh retry leaves the owner's branch when it is accepted, before a run
+/// starts on the new one: cancelled while it waits, the owner's next start
+/// still takes the new branch, so a refresh of the old one is refused.
+#[tokio::test]
+async fn a_refresh_retried_after_a_fresh_retry_that_never_started_is_refused() {
+    let (h, _gh) = delivering().await;
+    let (owner, run) = shipped(&h, "the change").await;
+    advance_origin(&h, "upstream.txt", "merged on GitHub\n");
+    let fix = refresh(&h, &owner).await.expect("queued");
+    h.dispatch().await;
+    give_up(&h).await;
+
+    h.cli(retry(&owner, true)).await.expect("retried fresh");
+    let cancel = Request::CancelItem {
+        item: owner.id.clone(),
+        reason: None,
+    };
+    h.cli(cancel).await.expect("cancelled before it started");
+    let runs = h.ctx.store.lock().await.runs_for_item(&owner.id).unwrap();
+    let newest = runs.last().expect("the owner's delivery");
+    assert_eq!(newest.branch, run.branch, "no run on the new branch");
+    let left = git(&h.repo, &["rev-parse", &run.branch]);
+    let spawned = h.backend.requests().len();
+
+    h.cli(retry(&fix, false)).await.expect("a finished fix");
+    h.dispatch().await;
+    let QueueState::Failed { error, .. } = h.state(&fix.id).await else {
+        panic!("the refresh of a branch its owner left was not refused");
+    };
+    let works_on = format!("works on `{}-fresh1`", run.branch);
+    assert!(error.contains(&works_on), "{error}");
+    let recover = format!("archon queue retry {}", owner.id);
+    assert!(error.contains(&recover), "names the recovery: {error}");
+    let runs = h.ctx.store.lock().await.runs_for_item(&fix.id).unwrap();
+    assert_eq!(runs.len(), 1, "no second run of the refresh: {runs:?}");
+    assert_eq!(h.backend.requests().len(), spawned, "no agent was started");
+    assert_eq!(git(&h.repo, &["rev-parse", &run.branch]), left);
+}
+
+/// An owner whose newest run had no branch, as one of a scratch pipeline has
+/// none, left no branch: the refresh of its worktree branch starts as before.
+#[tokio::test]
+async fn a_refresh_starts_though_its_owner_s_newest_run_had_no_branch() {
+    let (h, _gh) = delivering().await;
+    let (owner, run) = shipped(&h, "the change").await;
+    advance_origin(&h, "upstream.txt", "merged on GitHub\n");
+    let fix = refresh(&h, &owner).await.expect("queued");
+    h.dispatch().await;
+    give_up(&h).await;
+    let delivered = h.run(&owner.id).await;
+    assert_eq!(delivered.branch, run.branch, "the owner's worktree run");
+    let branchless = PipelineRun {
+        id: archon_core::id::PipelineRunId::new(),
+        shipped: false,
+        workspace: h.dir.path().join("scratch"),
+        team_root: None,
+        branch: String::new(),
+        ..delivered
+    };
+    h.ctx.store.lock().await.insert_run(&branchless).unwrap();
+    let spawned = h.backend.requests().len();
+
+    h.cli(retry(&fix, false)).await.expect("a finished fix");
+    h.dispatch().await;
+    let state = h.state(&fix.id).await;
+    assert!(matches!(state, QueueState::Running { .. }), "{state:?}");
+    let runs = h.ctx.store.lock().await.runs_for_item(&fix.id).unwrap();
+    assert_eq!(runs.len(), 2, "the refresh ran again: {runs:?}");
+    assert_eq!(runs[1].branch, run.branch, "on its owner's branch");
+    assert!(h.backend.requests().len() > spawned, "its agent started");
+}
+
 /// A refresh merges the moved base into the same branch, its conflict
 /// resolved by its agent; a review read only from the new base covers it,
 /// and it ships into the pull request the branch already has.

@@ -312,7 +312,7 @@ async fn prepare(
     check_dispatch_plan(ctx, &env, catalog, (&spec, item))?;
     let team = spec.file.stages.iter().any(|s| s.kind == StageKind::Team);
     let workspace = workspace(ctx, &env, item, header.workspace, team).await?;
-    let (added, created) = (workspace.added.clone(), workspace.created.clone());
+    let made = (workspace.added.clone(), workspace.created.clone());
     let experiments = crate::experiments::item_dir(&ctx.paths, &item.id);
     let approved =
         super::proposal::approved_before(&*ctx.store.lock().await, item, &workspace.branch);
@@ -325,10 +325,7 @@ async fn prepare(
     });
     match assembled {
         Ok(prepared) => Ok(Some(prepared)),
-        Err(error) => {
-            abandon_worktree(ctx, added, created).await?;
-            Err(error)
-        }
+        Err(error) => Err(give_up(ctx, made, error).await),
     }
 }
 
@@ -1050,7 +1047,7 @@ async fn start_new_branch(
     assert!(workspace.created.is_none(), "known to be created only here");
     if forked.is_none() {
         let error = unowned_branch(&item.id, &workspace.branch);
-        return Err(give_up(ctx, &workspace, error).await);
+        return Err(give_up(ctx, (workspace.added, workspace.created), error).await);
     }
     let (tree, branch) = (workspace.path.clone(), workspace.branch.clone());
     let mut owned = forked;
@@ -1069,7 +1066,7 @@ async fn start_new_branch(
         Err(error) => Err(error),
     };
     if let Err(error) = checked {
-        return Err(give_up(ctx, &workspace, error).await);
+        return Err(give_up(ctx, (workspace.added, workspace.created), error).await);
     }
     workspace.fork = Some(new);
     Ok(workspace)
@@ -1086,11 +1083,14 @@ fn unowned_branch(item: &QueueItemId, branch: &str) -> ArchonError {
     ))
 }
 
-/// `error`, once the start that hit it took back what it made in `workspace`;
+/// `error`, once the start that hit it took back what it made;
 /// a cleanup that failed too is added to it, never shown in its place.
-async fn give_up(ctx: &DaemonContext, workspace: &Workspace, error: ArchonError) -> ArchonError {
-    let made = (workspace.added.clone(), workspace.created.clone());
-    match abandon_worktree(ctx, made.0, made.1).await {
+async fn give_up(
+    ctx: &DaemonContext,
+    (added, created): (Option<AddedWorktree>, Option<CreatedBranch>),
+    error: ArchonError,
+) -> ArchonError {
+    match abandon_worktree(ctx, added, created).await {
         Ok(()) => error,
         Err(cleanup) => error.with_detail(&format!("worktree cleanup also failed: {cleanup}")),
     }
@@ -1319,10 +1319,11 @@ async fn merge_stack(
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) => Err(give_up(ctx, workspace, error).await),
+    if let Err(error) = result {
+        let made = (workspace.added.clone(), workspace.created.clone());
+        return Err(give_up(ctx, made, error).await);
     }
+    Ok(())
 }
 
 fn worktree_workspace(
@@ -1446,7 +1447,7 @@ async fn launch(
         if let Err(error) = insert_run(&mut store, &run, fork.as_ref()) {
             drop(store);
             frozen::discard(&ctx.paths.data_dir, &run.id);
-            abandon_worktree(ctx, added, created).await?;
+            let error = give_up(ctx, (added, created), error).await;
             let message = format!("inserting its run failed: {error}");
             return fail_unstarted_locked(ctx, &run.item, &message).await;
         }

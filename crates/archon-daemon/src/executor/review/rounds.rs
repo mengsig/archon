@@ -18,6 +18,7 @@ use super::handoff;
 use super::record::{self, Finding, RecordedIds, Report, Rounds};
 use super::result_of;
 use crate::context::DaemonContext;
+pub(super) use archon_core::run::UncountedRead;
 
 /// Finding lines an escalation lists before it points to the reviewers' results.
 const MAX_LISTED: usize = 20;
@@ -238,40 +239,27 @@ pub(super) struct Tallied {
     pub reports: BTreeMap<String, Report>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) enum UncountedRead {
-    NoFail,
-    Unreadable(String),
-    Open {
-        head: String,
-        base: Option<String>,
-        ids: Vec<String>,
-    },
-}
-
-impl UncountedRead {
-    pub(super) fn open_verdict(&self) -> Option<Verdict> {
-        let Self::Open { head, base, ids } = self else {
-            return None;
-        };
-        assert!(!head.is_empty() && !ids.is_empty());
-        assert!(
-            ids.iter().all(|id| !id.is_empty()),
-            "each objection has an ID"
-        );
-        Some(Verdict {
-            pass: true,
-            head: head.clone(),
-            base: base.clone(),
-            scope_known: true,
-            findings: None,
-            blocking: None,
-            blocking_findings: Vec::new(),
-            listed_findings: Vec::new(),
-            resolved_findings: Vec::new(),
-            open_findings: Some(ids.clone()),
-        })
-    }
+pub(super) fn open_verdict(read: &UncountedRead) -> Option<Verdict> {
+    let UncountedRead::Open { head, base, ids } = read else {
+        return None;
+    };
+    assert!(!head.is_empty() && !ids.is_empty());
+    assert!(
+        ids.iter().all(|id| !id.is_empty()),
+        "each objection has an ID"
+    );
+    Some(Verdict {
+        pass: true,
+        head: head.clone(),
+        base: base.clone(),
+        scope_known: true,
+        findings: None,
+        blocking: None,
+        blocking_findings: Vec::new(),
+        listed_findings: Vec::new(),
+        resolved_findings: Vec::new(),
+        open_findings: Some(ids.clone()),
+    })
 }
 
 /// The settled children `stage`'s attempt read, each with the head of the fail it
@@ -2004,7 +1992,9 @@ mod tests {
         };
         let tally = Tally {
             fails: vec![failed],
-            read: vec![agent(1), agent(2)],
+            read: vec![agent(1), agent(2), agent(3)],
+            uncounted: BTreeMap::from([(agent(3), UncountedRead::NoFail)]),
+            named: BTreeSet::from([agent(3)]),
             earlier: Some(vec![agent(9)]),
             other_fails: vec![(agent(2), "bbbbbbb1".into())],
             every_fail_kept: true,
@@ -2028,6 +2018,8 @@ mod tests {
         };
         let stored = serde_json::to_string(&tally).unwrap();
         let fields = [
+            "uncounted",
+            "named",
             "findings_notes",
             "lead_wait",
             "lead_wait_head",

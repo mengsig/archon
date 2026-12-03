@@ -1443,6 +1443,19 @@ impl TalliedFails {
     }
 }
 
+/// A saved result for a child whose tally has no fail head.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum UncountedRead {
+    NoFail,
+    Unreadable(String),
+    Open {
+        head: String,
+        base: Option<String>,
+        ids: Vec<String>,
+    },
+}
+
 /// Every field archond has kept in a tally, each in the type it wrote: `told`
 /// by 1.4 alone, the rest as they were added.
 #[derive(Debug, Deserialize)]
@@ -1457,6 +1470,8 @@ struct StoredTally {
     told: bool,
     #[serde(default)]
     read: Vec<TalliedAgent>,
+    #[serde(default)]
+    uncounted: std::collections::BTreeMap<TalliedAgent, UncountedRead>,
     #[serde(default)]
     earlier: Option<Vec<TalliedAgent>>,
     #[serde(default)]
@@ -1490,6 +1505,8 @@ struct StoredTally {
     failing_since: Option<crate::Timestamp>,
     #[serde(default)]
     untold: Vec<TalliedAgent>,
+    #[serde(default)]
+    named: Vec<TalliedAgent>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1523,7 +1540,7 @@ enum StoredFail {
 
 /// A reviewer as archond names one in a tally: the id Aether gave it, `agt_`
 /// and a ULID in the 26 characters Aether writes.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(try_from = "String")]
 #[expect(dead_code, reason = "decoding it is the check")]
 struct TalliedAgent(String);
@@ -3041,6 +3058,13 @@ mod tests {
                 "head": "abc1234",
                 "findings": ["a bug"]
             }],
+            "uncounted": {
+                "agt_01JB000000000000000000000S": {
+                    "Open": {"head": "def1234", "base": "abc1234", "ids": ["agt_01JB000000000000000000000R:1"]}
+                },
+                "agt_01JB000000000000000000000Q": {"Unreadable": "no result"}
+            },
+            "named": ["agt_01JB000000000000000000000S"],
             "reports": [{"pass": false}],
             "prior_findings": [{"blocking": true}],
             "confirm": {"base": "abc1234", "head": "def1234"},
@@ -3053,6 +3077,8 @@ mod tests {
             ("prior_findings", serde_json::json!([0])),
             ("confirm", serde_json::json!([])),
             ("stopped", serde_json::json!(9)),
+            ("uncounted", serde_json::json!(["NoFail"])),
+            ("named", serde_json::json!(["agt_invalid"])),
         ] {
             let mut bad = tally.clone();
             bad[key] = invalid;

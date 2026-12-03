@@ -1683,7 +1683,7 @@ async fn carry_objections(
             }
             let uncounted = tallied.uncounted.get(&agent);
             if head.is_none()
-                && let Some(notice) = uncounted.and_then(rounds::UncountedRead::open_verdict)
+                && let Some(notice) = uncounted.and_then(rounds::open_verdict)
             {
                 carried.objections.push((agent, notice));
                 continue;
@@ -1800,7 +1800,7 @@ async fn left_out_reads(
         let kept = saved
             .and_then(|report| report.verdict())
             .filter(has_dispositions)
-            .or_else(|| uncounted.and_then(rounds::UncountedRead::open_verdict));
+            .or_else(|| uncounted.and_then(rounds::open_verdict));
         if let Some(verdict) = kept {
             if keeps_review_open(&verdict) {
                 reads.push((agent, verdict));

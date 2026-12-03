@@ -8,7 +8,7 @@ use crate::common;
 use archon_core::dependency::DependencyLink;
 use archon_core::id::QueueItemId;
 use archon_core::model::ModelPlan;
-use archon_core::protocol::{EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
+use archon_core::protocol::{Clearable, EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
 use archon_core::run::StageOutcome;
@@ -392,49 +392,86 @@ async fn a_retried_parent_leaves_the_pull_request_its_child_stacked_on() {
 }
 
 /// Make `child`'s fork look as one made before forks were recorded: no fork
-/// record, and stack rows that name no producing run or pull request.
+/// record under either key, and stack rows that name no producing run or
+/// pull request.
 async fn as_unrecorded(h: &Harness, child: &QueueItem) {
     let mut store = h.ctx.store.lock().await;
+    let runs = store.runs_for_item(&child.id).unwrap();
+    assert!(!runs.is_empty(), "a run started on the branch");
     store
         .kv_delete(&format!("stack_fork:{}", child.id))
         .unwrap();
-    for run in store.runs_for_item(&child.id).unwrap() {
+    for run in &runs {
         let key = format!("stack_fork:{}@{}", child.id, run.branch);
         store.kv_delete(&key).unwrap();
+        let left = store.branch_stack_fork(&child.id, &run.branch).unwrap();
+        assert_eq!(left, None, "no record of `{}` is left", run.branch);
     }
     for mut row in store.stack_parents(&child.id).unwrap() {
         row.parent_run = None;
         row.pull_request = None;
         store.save_stack_parent(&row).unwrap();
     }
-    assert_eq!(store.stack_fork(&child.id).unwrap(), None);
 }
 
-/// A stack recorded before forks kept their delivery still shows the pull
-/// request its parent delivered after that parent is retried on its branch.
+/// The blocker a refused start left `item` failed with.
+async fn refused(h: &Harness, item: &QueueItem) -> String {
+    match h.state(&item.id).await {
+        QueueState::Failed { error, .. } => error,
+        other => panic!("{} was not refused: {other:?}", item.title),
+    }
+}
+
+/// The branch a run of `item` starts on after `fresh` fresh retries.
+fn branch_of(h: &Harness, item: &QueueItem, fresh: u32) -> String {
+    let manager = archon_daemon::worktree::WorktreeManager::new(
+        h.ctx.paths.worktrees.clone(),
+        h.ctx.config.worktrees.branch_prefix.clone(),
+    );
+    manager.branch_name(&item.id, &item.title, fresh)
+}
+
+/// A branch forked before forks were recorded shows the stack rows Archon
+/// keeps with no pull request claimed for them, and any other dependency in
+/// its repository as unrecorded: nothing says what the branch carries of it.
 #[tokio::test]
-async fn a_retried_parent_leaves_the_pull_request_an_unrecorded_stack_shows() {
+async fn an_unrecorded_branch_claims_no_pull_request_and_no_other_dependency() {
     let (h, _gh) = delivering().await;
-    let (parent, child) = stacked_child(&h).await;
-    as_unrecorded(&h, &child).await;
-    h.cli(retry(&parent, false)).await.expect("retried");
+    let measured = enqueue_after(&h, "Measure", &[]).await;
     h.dispatch().await;
-    let rerun = newest_run(&h, &parent).await;
-    let delivered = h.ctx.store.lock().await.run_pull_request(&rerun.id);
-    assert!(delivered.unwrap().is_none(), "nothing delivered yet");
+    settle(&h, &measured, no_change).await;
+    succeeded(&h, &measured).await;
+    let built = enqueue_after(&h, "Build", &[]).await;
+    h.dispatch().await;
+    settle(&h, &built, change).await;
+    succeeded(&h, &built).await;
+    let child = enqueue_after(&h, "Child", &[&measured, &built]).await;
+    h.dispatch().await;
+    running(&h, &child).await;
+    as_unrecorded(&h, &child).await;
 
     let shown = links(&h, &child.id).await;
-    let [DependencyLink::Stacks { pull_request, .. }] = shown.as_slice() else {
-        panic!("still stacked on its parent: {shown:?}");
+    let [
+        DependencyLink::Unrecorded { item: unknown },
+        DependencyLink::Stacks {
+            item, pull_request, ..
+        },
+    ] = shown.as_slice()
+    else {
+        panic!("one unrecorded, one stack row: {shown:?}");
     };
-    let number = pull_request.as_ref().map(|pr| pr.number);
-    assert_eq!(number, Some(1), "the pull request it forked from");
+    assert_eq!((unknown, item), (&measured.id, &built.id));
+    assert_eq!(pull_request, &None, "its row pins no pull request");
+    let start = DependencyLink::starts_from(&shown).expect("said once");
+    assert!(start.contains("retry it fresh"), "{start}");
 }
 
-/// A branch that forked from the base before forks were recorded keeps
-/// stacking on nothing when retried, though its parent delivered since.
+/// A branch forked before forks were recorded is not started on again while
+/// its item has a dependency it could have built on: nothing proves which of
+/// their changes it carries, though the parent delivered since. The retry is
+/// refused and says to retry fresh, which forks a branch that records it.
 #[tokio::test]
-async fn an_unrecorded_branch_that_stacked_on_nothing_keeps_to_it_on_retry() {
+async fn an_unrecorded_branch_with_a_dependency_is_refused_until_retried_fresh() {
     let (h, _gh) = delivering().await;
     let parent = enqueue_after(&h, "Measure", &[]).await;
     let child = enqueue_after(&h, "Act on it", &[&parent]).await;
@@ -451,18 +488,64 @@ async fn an_unrecorded_branch_that_stacked_on_nothing_keeps_to_it_on_retry() {
 
     h.cli(retry(&child, false)).await.expect("child retried");
     h.dispatch().await;
+    let error = refused(&h, &child).await;
+    assert!(error.contains("forked before Archon recorded"), "{error}");
+    assert!(error.contains("--fresh"), "{error}");
+    assert_eq!(newest_run(&h, &child).await.id, first.id, "no run started");
+    let unknown = DependencyLink::Unrecorded {
+        item: parent.id.clone(),
+    };
+    assert_eq!(links(&h, &child.id).await, vec![unknown]);
+
+    h.cli(retry(&child, true)).await.expect("retried fresh");
+    h.dispatch().await;
     running(&h, &child).await;
-    let again = newest_run(&h, &child).await;
+    let fresh = newest_run(&h, &child).await;
+    assert_eq!(fresh.branch, branch_of(&h, &child, 1), "a new branch");
+    let parent_branch = newest_run(&h, &parent).await.branch;
+    let parent_head = git(&h.repo, &["rev-parse", &parent_branch]);
+    assert_eq!(git(&fresh.workspace, &["rev-parse", "HEAD"]), parent_head);
+    let shown = links(&h, &child.id).await;
+    let [
+        DependencyLink::Stacks {
+            item, pull_request, ..
+        },
+    ] = shown.as_slice()
+    else {
+        panic!("the fresh branch records its stack: {shown:?}");
+    };
+    assert_eq!(item, &parent.id);
+    assert!(pull_request.is_some(), "pinned with the fork: {shown:?}");
+}
+
+/// A branch forked before forks were recorded whose item has no dependency
+/// provably builds on nothing: it is retried on as it always was, and
+/// nothing is recorded for it after the fact.
+#[tokio::test]
+async fn an_unrecorded_branch_with_no_dependency_is_retried_on() {
+    let (h, _gh) = delivering().await;
+    let item = enqueue_after(&h, "Alone", &[]).await;
+    h.dispatch().await;
+    running(&h, &item).await;
+    let first = h.run(&item.id).await;
+    as_unrecorded(&h, &item).await;
+    cancel(&h, &item).await;
+
+    h.cli(retry(&item, false)).await.expect("retried");
+    h.dispatch().await;
+    running(&h, &item).await;
+    let again = newest_run(&h, &item).await;
+    assert_ne!(again.id, first.id, "a run started");
     assert_eq!(
         (&again.branch, &again.workspace),
         (&first.branch, &first.workspace)
     );
-    let stacked = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
-    assert!(stacked.is_empty(), "{stacked:?}");
-    assert!(
-        !again.workspace.join("change.txt").exists(),
-        "none merged in"
-    );
+    let store = h.ctx.store.lock().await;
+    let fork = store.branch_stack_fork(&item.id, &first.branch).unwrap();
+    assert_eq!(fork, None, "nothing is recorded after the fact");
+    drop(store);
+    settle(&h, &item, change).await;
+    succeeded(&h, &item).await;
 }
 
 /// A queued fresh retry shows what its new branch will do, not what the old
@@ -541,24 +624,31 @@ async fn a_retry_on_a_branch_carrying_an_open_pull_request_refuses_local_deliver
     assert_eq!(kept[0].parent_item, parent.id);
 }
 
-/// A stack recorded before forks kept their delivery is held to its parent's
-/// open pull request too: a retry on its branch that now ships locally is refused.
+/// A stack kept from before forks were recorded is refused on retry whatever
+/// the repository ships by: its rows pin no delivery to check a mode against,
+/// so no mode is guessed for it from what its parent delivered since.
 #[tokio::test]
-async fn an_unrecorded_stack_on_an_open_pull_request_refuses_local_delivery_on_retry() {
-    let (h, _gh) = delivering().await;
-    let (_, child) = stacked_child(&h).await;
-    let started = h.run(&child.id).await.id;
-    as_unrecorded(&h, &child).await;
-    cancel(&h, &child).await;
-    ship_by(&h, ShipMode::Local).await;
+async fn an_unrecorded_stack_is_refused_on_retry_in_either_ship_mode() {
+    for local in [false, true] {
+        let (h, _gh) = delivering().await;
+        let (parent, child) = stacked_child(&h).await;
+        let started = h.run(&child.id).await.id;
+        as_unrecorded(&h, &child).await;
+        cancel(&h, &child).await;
+        if local {
+            ship_by(&h, ShipMode::Local).await;
+        }
 
-    h.cli(retry(&child, false)).await.expect("retried");
-    h.dispatch().await;
-    let QueueState::Failed { error, .. } = h.state(&child.id).await else {
-        panic!("refused: {:?}", h.state(&child.id).await);
-    };
-    assert!(error.contains("https://github.com/o/r/pull/1"), "{error}");
-    assert_eq!(newest_run(&h, &child).await.id, started, "no run started");
+        h.cli(retry(&child, false)).await.expect("retried");
+        h.dispatch().await;
+        let error = refused(&h, &child).await;
+        assert!(error.contains("forked before Archon recorded"), "{error}");
+        assert!(error.contains("--fresh"), "{error}");
+        assert_eq!(newest_run(&h, &child).await.id, started, "no run started");
+        let kept = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
+        assert_eq!(kept.len(), 1, "its rows stay: {kept:?}");
+        assert_eq!(kept[0].parent_item, parent.id);
+    }
 }
 
 /// A retry on a branch carrying a parent's pull request ships locally once
@@ -571,7 +661,8 @@ async fn a_retry_on_a_branch_whose_parent_merged_unseen_ships_locally() {
     let forked = h.run(&child.id).await.branch;
     cancel(&h, &child).await;
     ship_by(&h, ShipMode::Local).await;
-    gh.merge_unseen(1, &h.run(&parent.id).await.branch);
+    let delivered = h.run(&parent.id).await.branch;
+    gh.merge_unseen(1, &delivered, &git(&h.repo, &["rev-parse", &delivered]));
     gh.fail_next("pr list", "no git remotes found");
 
     h.cli(retry(&child, false)).await.expect("retried");
@@ -595,55 +686,197 @@ async fn a_retry_on_a_branch_whose_parent_merged_unseen_ships_locally() {
     );
     let kept = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
     assert!(kept[0].merged && !kept[0].is_open(), "settled: {kept:?}");
+
+    // The settled row then delivers the child locally and reconciles quietly.
+    settle(&h, &child, change).await;
+    succeeded(&h, &child).await;
+    archon_daemon::executor::coordination::reconcile(&h.ctx)
+        .await
+        .expect("a settled row asks GitHub nothing");
+    let shown = links(&h, &child.id).await;
+    let [DependencyLink::Stacks { item, merged, .. }] = shown.as_slice() else {
+        panic!("still the stack its branch carries: {shown:?}");
+    };
+    assert_eq!((item, *merged), (&parent.id, true));
+    let start = DependencyLink::starts_from(&shown).expect("said once");
+    assert!(start.starts_with("is for the base"), "{start}");
+}
+
+/// A parent that delivered pull request #1, which then merged on GitHub
+/// unseen by Archon, in a repository that ships locally since. Returns the
+/// parent, its branch and the head the pull request merged at.
+async fn merged_unseen_parent(h: &Harness, gh: &FakeGh) -> (QueueItem, String, String) {
+    let parent = enqueue_after(h, "Parent", &[]).await;
+    h.dispatch().await;
+    settle(h, &parent, change).await;
+    succeeded(h, &parent).await;
+    ship_by(h, ShipMode::Local).await;
+    let branch = h.run(&parent.id).await.branch;
+    let head = git(&h.repo, &["rev-parse", &branch]);
+    gh.merge_unseen(1, &branch, &head);
+    (parent, branch, head)
 }
 
 /// A new local child of a parent whose pull request merged on GitHub is
-/// refused while the local base lacks that merge: it would start without it.
+/// refused while the commit it would start from lacks that merge, and the
+/// branch that start made is deleted with its worktree. Once the local base
+/// holds the change, here squashed, an ordinary retry starts from it.
 #[tokio::test]
 async fn a_local_child_of_a_merge_its_local_base_lacks_is_refused() {
+    let (h, gh) = delivering().await;
+    let (parent, delivered, _head) = merged_unseen_parent(&h, &gh).await;
+
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    h.dispatch().await;
+    let error = refused(&h, &child).await;
+    assert!(error.contains("does not hold it yet"), "{error}");
+    assert!(error.contains("https://github.com/o/r/pull/1"), "{error}");
+    let runs = h.ctx.store.lock().await.runs_for_item(&child.id).unwrap();
+    assert!(runs.is_empty(), "no run started: {runs:?}");
+    let branch = branch_of(&h, &child, 0);
+    let left = git(&h.repo, &["branch", "--list", &branch]);
+    assert!(left.is_empty(), "the branch the start made is gone: {left}");
+    let trees = git(&h.repo, &["worktree", "list", "--porcelain"]);
+    assert!(!trees.contains(&branch), "and its worktree: {trees}");
+
+    git(&h.repo, &["merge", "--quiet", "--squash", &delivered]);
+    git(
+        &h.repo,
+        &["commit", "--quiet", "-m", "Change the thing (#1)"],
+    );
+    h.cli(retry(&child, false)).await.expect("retried");
+    h.dispatch().await;
+    running(&h, &child).await;
+    let started = newest_run(&h, &child).await;
+    assert_eq!(started.branch, branch, "the same branch, forked anew");
+    let base = git(&h.repo, &["rev-parse", "main"]);
+    assert_eq!(git(&started.workspace, &["rev-parse", "HEAD"]), base);
+    let waits = DependencyLink::Waits { item: parent.id };
+    assert_eq!(links(&h, &child.id).await, vec![waits]);
+}
+
+/// The landing check reads the commit the child's worktree checked out, not
+/// a branch name: a remote-tracking base that holds the merge starts the
+/// child, though the local `main` beside it lacks that merge.
+#[tokio::test]
+async fn a_local_child_starts_from_a_remote_tracking_base_that_holds_the_merge() {
+    let (h, gh) = delivering().await;
+    let (parent, _delivered, head) = merged_unseen_parent(&h, &gh).await;
+    let landed = format!("{head}:refs/heads/main");
+    git(&h.repo, &["push", "--quiet", "origin", &landed]);
+    git(&h.repo, &["fetch", "--quiet", "origin"]);
+    assert_ne!(git(&h.repo, &["rev-parse", "main"]), head, "main is stale");
+    let patch = RepoPatch {
+        base_branch: Clearable::Set("origin/main".into()),
+        ..RepoPatch::default()
+    };
+    let update = Request::RepoUpdate {
+        repo: RepoRef(REPO_NAME.into()),
+        patch,
+    };
+    h.cli(update).await.expect("a remote-tracking base");
+
+    let child = enqueue_after(&h, "Child", &[&parent]).await;
+    h.dispatch().await;
+    running(&h, &child).await;
+    let started = h.run(&child.id).await;
+    assert_eq!(git(&started.workspace, &["rev-parse", "HEAD"]), head);
+    let waits = DependencyLink::Waits { item: parent.id };
+    assert_eq!(links(&h, &child.id).await, vec![waits]);
+}
+
+/// A local child starts once its base holds a merged parent's change as a
+/// squash, though the head the pull request merged at was pushed from
+/// another checkout and is no object here: it is fetched by the pull
+/// request's own ref and compared.
+#[tokio::test]
+async fn a_local_child_starts_on_a_squash_of_a_head_only_origin_holds() {
     let (h, gh) = delivering().await;
     let parent = enqueue_after(&h, "Parent", &[]).await;
     h.dispatch().await;
     settle(&h, &parent, change).await;
     succeeded(&h, &parent).await;
     ship_by(&h, ShipMode::Local).await;
-    gh.merge_unseen(1, &h.run(&parent.id).await.branch);
+    let delivered = h.run(&parent.id).await.branch;
+    let other = h.dir.path().join("other-clone");
+    let (origin, clone) = (origin_of(&h), other.to_str().expect("utf-8"));
+    git(
+        &h.repo,
+        &["clone", "--quiet", origin.to_str().unwrap(), clone],
+    );
+    git(&other, &["checkout", "--quiet", &delivered]);
+    std::fs::write(other.join("late.txt"), "pushed from elsewhere\n").unwrap();
+    git(&other, &["add", "late.txt"]);
+    git(&other, &["commit", "--quiet", "-m", "Add a late change"]);
+    let head = git(&other, &["rev-parse", "HEAD"]);
+    git(
+        &other,
+        &["push", "--quiet", "origin", "HEAD:refs/pull/1/head"],
+    );
+    git(&other, &["checkout", "--quiet", "main"]);
+    git(&other, &["merge", "--quiet", "--squash", &head]);
+    git(
+        &other,
+        &["commit", "--quiet", "-m", "Change the thing (#1)"],
+    );
+    git(&other, &["push", "--quiet", "origin", "main"]);
+    git(&h.repo, &["pull", "--quiet", "--ff-only", "origin", "main"]);
+    gh.merge_unseen(1, &delivered, &head);
+    let known = git(&h.repo, &["rev-list", "--all"]);
+    assert!(!known.contains(&head), "the merged head is no commit here");
 
     let child = enqueue_after(&h, "Child", &[&parent]).await;
     h.dispatch().await;
-    let QueueState::Failed { error, .. } = h.state(&child.id).await else {
-        panic!("refused: {:?}", h.state(&child.id).await);
-    };
-    assert!(error.contains("does not hold it yet"), "{error}");
-    assert!(error.contains("https://github.com/o/r/pull/1"), "{error}");
-    let runs = h.ctx.store.lock().await.runs_for_item(&child.id).unwrap();
-    assert!(runs.is_empty(), "no run started: {runs:?}");
+    running(&h, &child).await;
+    let started = h.run(&child.id).await;
+    let base = git(&h.repo, &["rev-parse", "main"]);
+    assert_eq!(git(&started.workspace, &["rev-parse", "HEAD"]), base);
+    assert!(started.workspace.join("late.txt").exists(), "the squash");
+    let waits = DependencyLink::Waits { item: parent.id };
+    assert_eq!(links(&h, &child.id).await, vec![waits]);
 }
 
-/// A branch a start abandoned before its run began, left at a commit the
-/// child's fork no longer makes and other refs hold, is forked anew.
+/// A branch of the child's name that no run of it started on, as an
+/// interrupted start may leave, is never forked over or deleted: nothing
+/// records what it holds or whose it is. The start is refused with the
+/// branch as it was, and a fresh retry runs on a new one.
 #[tokio::test]
-async fn a_branch_an_abandoned_start_left_is_forked_anew() {
+async fn a_branch_no_run_started_on_is_kept_and_its_start_refused() {
     let (h, _gh) = delivering().await;
     let parent = enqueue_after(&h, "Parent", &[]).await;
     let child = enqueue_after(&h, "Child", &[&parent]).await;
-    let manager = archon_daemon::worktree::WorktreeManager::new(
-        h.ctx.paths.worktrees.clone(),
-        h.ctx.config.worktrees.branch_prefix.clone(),
-    );
-    let branch = manager.branch_name(&child.id, &child.title, 0);
+    let branch = branch_of(&h, &child, 0);
     let stale = git(&h.repo, &["rev-parse", "main"]);
     git(&h.repo, &["branch", &branch, &stale]);
 
     h.dispatch().await;
     settle(&h, &parent, change).await;
     succeeded(&h, &parent).await;
+    let error = refused(&h, &child).await;
+    assert!(error.contains("exists, but no run of"), "{error}");
+    assert!(error.contains("--fresh"), "{error}");
+    assert_eq!(
+        git(&h.repo, &["rev-parse", &branch]),
+        stale,
+        "kept as it was"
+    );
+    let store = h.ctx.store.lock().await;
+    let runs = store.runs_for_item(&child.id).unwrap();
+    assert!(runs.is_empty(), "no run started: {runs:?}");
+    let fork = store.branch_stack_fork(&child.id, &branch).unwrap();
+    assert_eq!(fork, None, "no fork is recorded for it");
+    let rows = store.stack_parents(&child.id).unwrap();
+    assert!(rows.is_empty(), "nor a stack: {rows:?}");
+    drop(store);
+
+    h.cli(retry(&child, true)).await.expect("retried fresh");
+    h.dispatch().await;
     running(&h, &child).await;
-    let started = newest_run(&h, &child).await;
-    assert_eq!(started.branch, branch, "the branch the start left");
+    let fresh = newest_run(&h, &child).await;
+    assert_eq!(fresh.branch, branch_of(&h, &child, 1), "a new branch");
     let parent_head = git(&h.repo, &["rev-parse", &h.run(&parent.id).await.branch]);
-    let head = git(&started.workspace, &["rev-parse", "HEAD"]);
-    assert_eq!(head, parent_head, "forked from the parent, not {stale}");
+    assert_eq!(git(&fresh.workspace, &["rev-parse", "HEAD"]), parent_head);
+    assert_eq!(git(&h.repo, &["rev-parse", &branch]), stale, "still kept");
 }
 
 /// A ship that writes `text` to the one file every such parent edits.

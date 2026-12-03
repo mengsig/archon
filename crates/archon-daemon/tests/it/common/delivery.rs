@@ -20,7 +20,8 @@ pub const FAKE_LOGIN: &str = "devfake";
 /// `fail-<command>` fails it once, `lose-create-reply` loses a create's reply,
 /// `checks` and `annotations` are what `pr checks` and the annotations API say.
 /// `pr view` shows the `view-*` files; a merge at that head marks it merged.
-/// `pr view <url>` of the plain fields shows `shown-<n>.json`.
+/// `pr view <url>` of the plain fields shows `shown-<n>.json`, else the open
+/// pull request of that number.
 /// Labels: `labels` lists the repository's, `labels-<n>` and `body-<n>` hold
 /// pull request n's, and `refuse-labels` makes every `label create` fail.
 const STATEFUL_GH: &str = r#"#!/bin/sh
@@ -81,9 +82,17 @@ if [ "$1 $2 $4 $5" = "pr view --json id,number,url,state,headRefName,headRefOid,
 fi
 if [ "$1 $2 $4 $5" = "pr view --json id,number,url,state,headRefName,headRefOid,baseRefName,body,isDraft,reviewDecision,createdAt,mergedAt" ]; then
     shown="$state/shown-${3##*/}.json"
-    [ -f "$shown" ] || { echo "GraphQL: Could not resolve to a PullRequest" >&2; exit 1; }
-    cat "$shown"
-    exit 0
+    [ -f "$shown" ] && { cat "$shown"; exit 0; }
+    for pr in "$state"/pr-*; do
+        [ -f "$pr" ] || continue
+        read -r number base head < "$pr"
+        [ "$number" = "${3##*/}" ] || continue
+        printf '{"url":"%s","number":%s,"headRefName":"%s","state":"OPEN","baseRefName":"%s"}' \
+            "$3" "$number" "$head" "$base"
+        exit 0
+    done
+    echo "GraphQL: Could not resolve to a PullRequest" >&2
+    exit 1
 fi
 case "$1 $2" in
 "label list")
@@ -294,9 +303,11 @@ impl FakeGh {
         std::fs::write(file, pr.to_string()).expect("pull request");
     }
 
-    /// Pull request `number` of `branch` merges on GitHub, unseen by Archon:
-    /// no longer listed open, and `gh pr view <url>` shows it merged.
-    pub fn merge_unseen(&self, number: u64, branch: &str) {
+    /// Pull request `number` of `branch` merges on GitHub at the commit `head`,
+    /// unseen by Archon: no longer listed open, and `gh pr view <url>` shows
+    /// it merged.
+    pub fn merge_unseen(&self, number: u64, branch: &str, head: &str) {
+        assert!(head.len() >= 40, "a full commit id: {head}");
         let slot = self.state.join(format!("pr-{}", branch.replace('/', "_")));
         let listed = std::fs::read_to_string(&slot).expect("an open pull request");
         assert!(listed.starts_with(&format!("{number} ")), "{listed}");
@@ -306,6 +317,7 @@ impl FakeGh {
             "url": format!("https://github.com/o/r/pull/{number}"),
             "state": "MERGED",
             "headRefName": branch,
+            "headRefOid": head,
             "baseRefName": "main",
         });
         let file = self.state.join(format!("shown-{number}.json"));

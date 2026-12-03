@@ -1171,22 +1171,91 @@ async fn a_review_added_after_a_branch_stacked_leaves_its_fork() {
     };
     h.cli(update).await.expect("a passed review added");
 
-    let retry = Request::RetryItem {
-        item: child.id.clone(),
-        model_plan: None,
-        model_reasons: None,
-        fresh: false,
-        brief_append: None,
-        stage_timeouts: Default::default(),
-    };
-    h.cli(retry).await.expect("retried");
+    h.cli(retry(&child, false)).await.expect("retried");
     h.dispatch().await;
     let state = h.state(&child.id).await;
     assert_eq!(state.kind(), "running", "{state:?}");
-    let runs = h.ctx.store.lock().await.runs_for_item(&child.id).unwrap();
-    let again = runs.last().expect("ran");
+    let again = newest_run(&h, &child).await;
     assert_ne!(again.id, started.id, "a new run");
     assert_eq!(again.branch, started.branch, "on the branch it forked");
+    // Its agent and `get_item` go by that fork too, not by the review added since.
+    let requests = h.backend.requests();
+    let told = &requests.last().expect("its stage was spawned").instructions;
+    let stacked = told.contains("## Stacked on a reviewed pull request");
+    assert!(!stacked, "its branch began on no review: {told}");
+    let shown = Request::GetItem {
+        item: child.id.clone(),
+    };
+    let Reply::ItemDetail(detail) = h.cli(shown).await.expect("get_item") else {
+        panic!("get_item replied no detail");
+    };
+    let [
+        DependencyLink::Stacks { item: on, .. },
+        DependencyLink::Waits { item: waited },
+    ] = detail.dependencies.as_slice()
+    else {
+        panic!("stacked on its parent only: {:?}", detail.dependencies);
+    };
+    assert_eq!((on, waited), (&parent.id, &review.id));
+}
+
+/// Forget what `item`'s branches recorded of their forks, as a branch forked
+/// before forks were recorded has it.
+async fn as_unrecorded(h: &Harness, item: &QueueItem) {
+    let mut store = h.ctx.store.lock().await;
+    let runs = store.runs_for_item(&item.id).unwrap();
+    assert!(!runs.is_empty(), "a run started on the branch");
+    let key = format!("stack_fork:{}", item.id);
+    store.kv_delete(&key).unwrap();
+    for run in &runs {
+        let key = format!("stack_fork:{}@{}", item.id, run.branch);
+        store.kv_delete(&key).unwrap();
+        let left = store.branch_stack_fork(&item.id, &run.branch).unwrap();
+        assert_eq!(left, None, "no record of `{}` is left", run.branch);
+    }
+}
+
+/// The blocker `item` failed with.
+async fn blocker(h: &Harness, item: &QueueItem) -> String {
+    match h.state(&item.id).await {
+        QueueState::Failed { error, .. } => error,
+        other => panic!("refused: {other:?}"),
+    }
+}
+
+/// A branch forked before forks were recorded, whose item depends on a passed
+/// review, is given no review Archon picks for it now: nothing proves whether
+/// it carries the reviewed commits. Its delivery and an ordinary retry are
+/// refused, saying so; a fresh retry starts on the reviewed head, recorded.
+#[tokio::test]
+async fn an_unrecorded_branch_after_a_review_is_refused_until_retried_fresh() {
+    let (h, gh, head, review) = reviewed_fork().await;
+    let item = stacked_on(&h, &review, &head).await;
+    let first = h.run(&item.id).await;
+    as_unrecorded(&h, &item).await;
+
+    settle_stacked(&h, &item, own_commit).await;
+    let error = blocker(&h, &item).await;
+    assert!(error.contains("forked before Archon recorded"), "{error}");
+    assert!(error.contains("--fresh"), "{error}");
+    assert!(!gh.calls().iter().any(|c| c.starts_with("pr create")));
+    nothing_pushed_to_the_fork(&h, &gh, &head);
+
+    h.cli(retry(&item, false)).await.expect("retried");
+    h.dispatch().await;
+    let error = blocker(&h, &item).await;
+    assert!(error.contains("forked before Archon recorded"), "{error}");
+    assert_eq!(newest_run(&h, &item).await.id, first.id, "no run started");
+
+    h.cli(retry(&item, true)).await.expect("retried fresh");
+    h.dispatch().await;
+    let fresh = newest_run(&h, &item).await;
+    assert_ne!(fresh.branch, first.branch, "a new branch");
+    assert_eq!(git(&fresh.workspace, &["rev-parse", "HEAD"]), head);
+    let store = h.ctx.store.lock().await;
+    let fork = store.branch_stack_fork(&item.id, &fresh.branch).unwrap();
+    let carried = fork.and_then(|fork| fork.review).expect("recorded");
+    assert_eq!((&carried.item, carried.direct), (&review.id, true));
 }
 
 /// Of two review items of one pull request, only the one that passed and

@@ -1182,6 +1182,21 @@ stacked on that pull request (see
 Other parents are merged in. A parent's merge retargets the child PR; later parent commits are merged
 forward. Conflicts create a fix item on the child branch, visible in the queue.
 
+A branch a run started on under Archon 1.7.0 or earlier has no record of
+what it was forked from, and Archon does not guess. An ordinary retry on
+such a branch is refused when the item has a dependency in its repository,
+and so is its delivery when a `review` item is among what it may build on.
+Both say to run `archon queue retry <item> --fresh`, which forks a new
+branch from the dependencies as they are now and records it. Until then
+`queue show` says of such a dependency that whether the branch builds on
+its code was never recorded. An item with no dependency in its repository
+is retried on its branch as before. A branch of the item's name that no run
+started on (an interrupted start can leave one) is likewise never adopted
+or deleted: the start is refused until you delete it, with its worktree, or
+retry `--fresh`. With `ship = local`, an item queued after a dependency
+whose pull request merged starts only when the commit it checks out holds
+that merge; otherwise the start says to update the base and retry.
+
 A parent merged on GitHub as a squash or a rebase leaves the base holding its
 content under commits of its own, which a plain merge into the child would
 conflict with. Once the child's last parent settles, `archond` checks that a

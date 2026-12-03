@@ -3765,39 +3765,63 @@ inserts the run, so a start that fails records nothing and no run is ever
 recovered without its fork. Every later run on that branch keeps them, an
 empty set included, whatever the parents delivered since, and restacking
 follows the pull request each parent row recorded; a fresh retry's new
-branch decides anew, and a branch no run began on, left by an abandoned
-start, is deleted and forked again when no worktree has it checked out and
-other refs hold all its commits; otherwise it is kept as it is. A start on a recorded branch begins on
-the reviewed pull request its fork started on, never one added since; a
-branch forked before forks were recorded only one it began on. A
-retry on the same branch is refused, as a new fork
+branch decides anew. A start on a recorded branch begins on the reviewed
+pull request its fork started on, never one added since, and its agents are
+told of that one. A retry on the same branch is refused, as a new fork
 would be, when the repository's mode can no longer carry an open parent
 that branch carries; GitHub is asked about that very pull request when
 Archon has not seen it settle, and a settled one settles the row;
 reconciliation never settles a row that carries a local delivery by a pull
-request of its branch. A new local fork over a parent whose pull request
-merged is refused while no ref it starts from or merges (its open parents'
-forks, else the base, made from the release branch when missing, else
-`HEAD`) holds that pull request's head as GitHub shows it, nor a squash or
-rebase of it. A branch forked before forks were recorded keeps
-the rows a run on it started with, none included, each held to the newest
-delivery its parent's branch made before the branch forked. `get_item`
-(`ItemDetail.dependencies`) shows each dependency
+request of its branch.
+
+A fork is recorded only for a branch the start itself created
+(`Worktree.forked`). A branch of the item's name that no run started on is
+neither adopted nor deleted, since nothing says what it was forked from or
+whose it is: the start is refused, saying to delete the branch or retry
+`--fresh`. A start that gives up after creating its branch removes the
+worktree it added, then deletes the branch only while it still names the
+commit the start left it at (`worktree::delete_created_branch`, one
+compare-and-delete), so an ordinary retry forks it again. A daemon stopped
+between creating a branch and recording its run leaves such a branch, with
+its worktree; the next start says so rather than guess.
+
+A new local fork over a dependency whose pull request merged is checked
+once its worktree exists (`restack::require_landed`): the commit it checked
+out, whatever base name that came from, must hold the pull request's head
+as GitHub shows it, or a squash or rebase of it. The head is fetched from
+`origin` by `refs/pull/<n>/head` when the repository lacks the object.
+Otherwise the start is refused, and the branch it created removed.
+
+Recorded or refused (`executor/provenance.rs`): a branch a run started on
+that has no `stack_fork` record was forked before forks were recorded, and
+nothing durable says which dependencies' commits it holds. Archon does not
+reconstruct that from run times, saved bases or the item's current
+dependencies. A start on such a branch is refused, naming `archon queue
+retry <item> --fresh`, unless the item has no stack row and no
+same-repository dependency: then it built on nothing and is retried with
+no parents. Its stack rows stay and are restacked as before, by the pull
+request GitHub lists for each parent's branch. Where the review such a
+branch carries is asked for (the delivery hold, a refresh, a restack, a
+child stacked on it), the answer is none only when no `review` item is
+reachable through the same-repository dependencies and stack rows of its
+item and of every item below; otherwise the question is refused with the
+same advice. Delivery then fails for good with that blocker and pushes
+nothing, and an agent on the branch is told of no reviewed pull request.
+
+`get_item` (`ItemDetail.dependencies`) shows each dependency
 of the current branch's fork as `stacks` (with its branch, the pull request
 it forked from, and whether it merged or closed) or `waits`; before a run
 started on the current branch, `undecided` for a dependency that may still
 deliver one, `waits` for the rest, and only `waits` for a pipeline that
 checks no branch out, or once the item's current run checked none out,
-whatever its pipeline says now. A passed `review` item whose reviewed head a worktree
-item starts from shows as `stacks` on that pull request. The review a branch
-carries is recorded with its fork: the one it starts on, else the one the
-first stack parent's own fork carries. The delivery hold reads that record;
-for a branch forked before Archon recorded forks it walks only recorded stack
-parents, never an edge a dependency was only waited for on. A parent's
-older branch carries what its own fork recorded; one forked before forks
-were recorded counts only its item's own passed review dependency, and only
-when its first run saved that review's head as its `base_commit`, never the
-stack of the item's newer branch. A refresh or restack fix is held by
+whatever its pipeline says now. For a branch forked before forks were
+recorded it shows each stack row as `stacks` with no pull request, and
+every other same-repository dependency as `unrecorded`. A passed `review`
+item whose reviewed head a worktree item starts from shows as `stacks` on
+that pull request. The review a branch carries is recorded with its fork:
+the one it starts on, else the one the first stack parent's own fork
+carries. The delivery hold reads that record, and a parent's older branch
+carries what its own fork recorded. A refresh or restack fix is held by
 the fork of the branch it works on. A parent
 is open until its pull request merges or closes unmerged; one already
 settled at the fork is no stack parent. `stacks` persists each parent's

@@ -83,6 +83,9 @@ struct Claimed {
     /// The reviewed pull request the item is stacked on, if any, directly or
     /// through the items it stacks on: its branch holds that reviewed head.
     stacked_on: Option<super::super::onto::ReviewedPr>,
+    /// Why nothing proves which reviewed pull request the item's branch
+    /// carries, forked before forks were recorded: its delivery is refused.
+    unproven: Option<String>,
     vars: BTreeMap<String, String>,
     /// The outcome persisted already, if any.
     recorded: Option<ShipOutcome>,
@@ -178,10 +181,12 @@ async fn claim(
         .transpose()
         .map_err(|e| ArchonError::Corrupt(format!("delivery outcome of run {run_id}: {e}")))?;
     let item = store.item(&run.item)?;
+    let held = held_to(&store, &item)?;
     let claimed = Claimed {
         plan,
         repo: repo_of(&store, &run)?,
-        stacked_on: super::super::onto::reviewed_ancestry_pass(&store, &item)?,
+        unproven: held.as_ref().err().cloned(),
+        stacked_on: held.ok().flatten(),
         onto: item.onto,
         vars: recover::load_run_vars(&store, run_id)?,
         recorded,
@@ -195,6 +200,20 @@ async fn claim(
     let unclaimed = table.shipping.insert(run_id.clone());
     assert!(unclaimed, "a run has one delivery in flight");
     Ok(Some(claimed))
+}
+
+/// The reviewed pull request `item`'s delivery is held to, or why nothing
+/// proves which one its branch carries: that refuses the delivery for good,
+/// where a failed lookup is an `Err` another try may pass.
+fn held_to(
+    store: &Store,
+    item: &archon_core::queue::QueueItem,
+) -> Result<Result<Option<super::super::onto::ReviewedPr>, String>, ArchonError> {
+    match super::super::onto::reviewed_ancestry_pass(store, item) {
+        Ok(reviewed) => Ok(Ok(reviewed)),
+        Err(ArchonError::Invalid(unproven)) => Ok(Err(unproven)),
+        Err(error) => Err(error),
+    }
 }
 
 /// The repository of `run`'s item; `None` once it is unregistered.
@@ -267,6 +286,10 @@ async fn carry_out(
 ) -> Result<Carried, ArchonError> {
     let refused = |error: String| Ok(Carried::Done(ShipOutcome::Failed { error }, None));
     let run = &claimed.run;
+    if let Some(why) = &claimed.unproven {
+        assert!(claimed.stacked_on.is_none(), "unproven, so held to none");
+        return refused(why.clone());
+    }
     let Some(repo) = claimed.repo.clone() else {
         return refused("the item's repository is no longer registered with Archon".into());
     };
@@ -545,7 +568,11 @@ pub(in crate::executor) async fn prove_unchanged(
         let base = base_of(&store, run, &vars)?;
         let forked = forked_from(&vars, &base);
         let item = store.item(&run.item)?;
-        let stacked = super::super::onto::reviewed_ancestry(&store, &item)?;
+        // Nothing proves where an unrecorded branch's own change starts.
+        let stacked = match held_to(&store, &item)? {
+            Ok(held) => held.map(|reviewed| reviewed.pr),
+            Err(unproven) => return Ok(Err(unproven)),
+        };
         let since = item.onto.map(|onto| onto.head_sha);
         (
             repo_of(&store, run)?,

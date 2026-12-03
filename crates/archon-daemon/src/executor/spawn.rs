@@ -770,7 +770,7 @@ fn run_sections(
             super::onto::section(item.onto.as_deref())
         }
         WorkspaceMode::Worktree => {
-            let reviewed = super::onto::reviewed_dependency(store, item)?;
+            let reviewed = super::onto::run_start_review(store, item, run)?;
             let stacked = super::onto::stacked_section(reviewed.as_ref());
             stacked + &super::onto::local::section(store, &item.id)?
         }

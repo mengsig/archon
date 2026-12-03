@@ -15,6 +15,7 @@ use archon_queue::Store;
 use archon_queue::store::stacks::StackParent;
 
 use super::dependencies::is_plain_branch;
+use super::provenance::{self, Provenance};
 use super::ship::LOCAL_COMMIT_KEY;
 
 /// What a dependency's newest run delivered, as its own record says: never
@@ -135,7 +136,8 @@ pub(crate) fn incompatible(
 /// started on `branch`, the item's current one, as that branch's fork
 /// recorded, and only waits after a branchless run; before, as far as each
 /// dependency's delivery and the item's pipeline `workspace` (`None` when
-/// unknown) decide it now.
+/// unknown) decide it now. A branch forked before forks were recorded shows
+/// its stack rows and claims nothing more.
 pub(crate) fn links(
     store: &Store,
     item: &QueueItem,
@@ -146,18 +148,13 @@ pub(crate) fn links(
         let waits = item.dependencies.iter().cloned();
         return Ok(waits.map(|id| DependencyLink::Waits { item: id }).collect());
     }
-    let started_on = match store.stack_fork(&item.id)? {
-        Some(fork) if fork.branch == branch => {
-            Some(fork.review.filter(|r| r.direct).map(|r| r.item))
+    let links = match provenance::of(store, &item.id, branch)? {
+        Provenance::Recorded(fork) => {
+            let review = fork.review.filter(|r| r.direct).map(|r| r.item);
+            forked(store, item, review.as_ref())?
         }
-        Some(_) => None,
-        // Forked before Archon recorded forks: a run on the branch tells.
-        None if ran_on(store, item, branch)? => Some(legacy_review(store, item, workspace)?),
-        None => None,
-    };
-    let links = match started_on {
-        Some(review) => forked(store, item, review.as_ref())?,
-        None => unforked(store, item, workspace)?,
+        Provenance::Unforked => unforked(store, item, workspace)?,
+        Provenance::Unrecorded => unrecorded(store, item)?,
     };
     assert_eq!(
         links.len(),
@@ -185,23 +182,25 @@ fn ran_branchless(store: &Store, item: &QueueItem) -> Result<bool, ArchonError> 
     Ok(current && newest.branch.is_empty())
 }
 
-fn ran_on(store: &Store, item: &QueueItem, branch: &str) -> Result<bool, ArchonError> {
-    let runs = store.runs_for_item(&item.id)?;
-    assert!(runs.iter().all(|r| r.item == item.id), "the item's runs");
-    Ok(runs.iter().any(|r| r.branch == branch))
-}
-
-/// The review an item forked before Archon recorded forks started on: its
-/// passed review dependency, for a pipeline that checks a branch out.
-fn legacy_review(
-    store: &Store,
-    item: &QueueItem,
-    workspace: Option<WorkspaceMode>,
-) -> Result<Option<QueueItemId>, ArchonError> {
-    if workspace.is_some_and(|mode| mode != WorkspaceMode::Worktree) {
-        return Ok(None);
+/// The links of an item whose branch forked before forks were recorded: the
+/// stack rows Archon keeps restacking, with no pull request claimed for
+/// them, and for any other dependency in its repository, nothing known.
+fn unrecorded(store: &Store, item: &QueueItem) -> Result<Vec<DependencyLink>, ArchonError> {
+    let stacked = store.stack_parents(&item.id)?;
+    assert!(stacked.iter().all(|p| p.item == item.id), "the item's own");
+    let mut links = Vec::with_capacity(item.dependencies.len());
+    for id in &item.dependencies {
+        assert_ne!(id, &item.id, "no item depends on itself");
+        let link = match stacked.iter().find(|p| &p.parent_item == id) {
+            Some(parent) => stacks(parent),
+            None if store.item(id)?.repo == item.repo => {
+                DependencyLink::Unrecorded { item: id.clone() }
+            }
+            None => DependencyLink::Waits { item: id.clone() },
+        };
+        links.push(link);
     }
-    super::onto::reviewed_dependency_item(store, item)
+    Ok(links)
 }
 
 /// The links of an item whose branch forked: its stack parents, the review
@@ -220,7 +219,7 @@ fn forked(
     let mut links = Vec::with_capacity(item.dependencies.len());
     for id in &item.dependencies {
         let link = match stacked.iter().find(|p| &p.parent_item == id) {
-            Some(parent) => stacks(store, parent)?,
+            Some(parent) => stacks(parent),
             None if review == Some(id) => reviewed_link(&store.item(id)?),
             None => DependencyLink::Waits { item: id.clone() },
         };
@@ -271,86 +270,21 @@ fn repo_ship(store: &Store, repo: &RepoId) -> Result<Option<ShipMode>, ArchonErr
     }
 }
 
-/// A recorded stack parent, with the pull request its run had delivered to
-/// when the item forked: a later run of the parent changes nothing here.
-fn stacks(store: &Store, parent: &StackParent) -> Result<DependencyLink, ArchonError> {
+/// A stack `parent` row, with the pull request pinned to it when the item
+/// forked: a later run of the parent changes nothing here. A row kept from
+/// before forks pinned them names none.
+fn stacks(parent: &StackParent) -> DependencyLink {
     assert!(!parent.parent_branch.is_empty(), "recorded at the fork");
-    let pull_request = pinned_pull_request(store, parent)?;
-    Ok(DependencyLink::Stacks {
+    assert_ne!(parent.item, parent.parent_item, "no item stacks on itself");
+    // A pull request counts only as pinned with the run that delivered it.
+    let pinned = parent.parent_run.as_ref().and(parent.pull_request.as_ref());
+    DependencyLink::Stacks {
         item: parent.parent_item.clone(),
         branch: parent.parent_branch.clone(),
-        pull_request,
+        pull_request: pinned.cloned(),
         merged: parent.merged,
         closed: parent.closed,
-    })
-}
-
-/// The pull request a stack `parent` row forked from: as recorded with it,
-/// none after a local delivery, else as [`unrecorded_carried`] finds it.
-pub(crate) fn pinned_pull_request(
-    store: &Store,
-    parent: &StackParent,
-) -> Result<Option<PullRequestRef>, ArchonError> {
-    assert!(!parent.parent_branch.is_empty(), "recorded at the fork");
-    match (&parent.pull_request, &parent.parent_run) {
-        (Some(pr), _) => Ok(Some(pr.clone())),
-        (None, Some(_)) => Ok(None),
-        (None, None) => match unrecorded_carried(store, parent, ShipMode::Pr)? {
-            Some(Delivered::PullRequest { pr, .. }) => Ok(Some(pr)),
-            _ => Ok(None),
-        },
     }
-}
-
-/// What a stack `parent` recorded before forks kept their delivery carried:
-/// the newest delivery its branch made before the child's branch forked, a
-/// pull request or a shipped run's local one, a run with no recorded mode read
-/// by `unrecorded`; `None` if none.
-pub(crate) fn unrecorded_carried(
-    store: &Store,
-    parent: &StackParent,
-    unrecorded: ShipMode,
-) -> Result<Option<Delivered>, ArchonError> {
-    assert!(parent.parent_run.is_none(), "a row with no recorded run");
-    let forked = child_forked_at(store, &parent.item)?;
-    let runs = store.runs_for_item(&parent.parent_item)?;
-    for run in runs.into_iter().rev() {
-        assert_eq!(run.item, parent.parent_item, "the parent's own run");
-        let after_fork = forked.is_some_and(|forked| run.started_at >= forked);
-        if run.branch != parent.parent_branch || after_fork {
-            continue;
-        }
-        if let Some(recorded) = store.run_pull_request(&run.id)? {
-            let run = Box::new(run);
-            return Ok(Some(Delivered::PullRequest {
-                run,
-                pr: recorded.pr,
-            }));
-        }
-        if run.shipped && delivered_locally(store, &run, unrecorded)? {
-            return Ok(Some(Delivered::Local(Box::new(run))));
-        }
-    }
-    Ok(None)
-}
-
-/// When `child`'s first run on the branch of its newest run started: when its
-/// stack rows were recorded; `None` before it ran on a branch.
-fn child_forked_at(
-    store: &Store,
-    child: &QueueItemId,
-) -> Result<Option<archon_core::Timestamp>, ArchonError> {
-    let runs = store.runs_for_item(child)?;
-    assert!(
-        runs.iter().all(|r| &r.item == child),
-        "the child's own runs"
-    );
-    let Some(newest) = runs.iter().rev().find(|r| !r.branch.is_empty()) else {
-        return Ok(None);
-    };
-    let first = runs.iter().find(|r| r.branch == newest.branch);
-    assert!(first.is_some(), "the newest run is on its own branch");
-    Ok(first.map(|run| run.started_at))
 }
 
 /// The passed review `parent` whose reviewed head the item started from:

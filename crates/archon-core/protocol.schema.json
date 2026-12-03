@@ -5819,7 +5819,7 @@
             },
             "merged": {
               "default": false,
-              "description": "Merged or closed unmerged since: the item is for the base then.",
+              "description": "Merged or closed unmerged since: a parent open no more.",
               "type": "boolean"
             },
             "pull_request": {
@@ -5865,6 +5865,23 @@
             },
             "kind": {
               "const": "undecided",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Not known: the item's branch forked before Archon recorded what a\nbranch builds on. A fresh retry forks a new branch and decides it.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "kind": {
+              "const": "unrecorded",
               "type": "string"
             }
           },

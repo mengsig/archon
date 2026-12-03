@@ -2409,9 +2409,10 @@ which available model and effort are the cheapest plausible choices. With
 `[models] effort_sizing` (on unless the global config sets it `false`) one
 effort rubric (`archon_core::model::EFFORT_RUBRIC`) sizes every effort Archon
 asks an agent to choose, word for word in the orchestrator prompt and in every
-stage contract that may delegate: `low` for lookups, listing, formatting,
-mechanical edits and reviews of trivial or small low-risk diffs; `medium` for
-routine changes and reviews of ordinary diffs; `high` for non-trivial design, risky diffs and reviews of shared code;
+stage contract that may delegate: `low` for lookups, listing, formatting and
+mechanical edits, never a review; `medium` for routine changes and reviews of
+ordinary, small or trivial diffs; `high` for non-trivial design, risky diffs
+and reviews of shared code;
 `x_high` for hard reasoning, such as root-causing a regression, concurrency or
 security analysis, or a fix that failed twice. Take the cheapest that fits.
 With it off (1.6.3's rules), the highest effort (`x_high`) is for a reasoning
@@ -2590,8 +2591,8 @@ on another model or below its model's effort as it spawns, before it does
 any work, and the contract states the floor so the lead delegates at it, when
 the lead was issued 1.6.3's rule (`effort_sizing = false`). Under the rubric,
 the default, each effort is instead the default for its reviewer, kept where the rubric leaves the diff open. Otherwise the rubric
-decides the review's level (`low` for a trivial or small low-risk diff,
-`medium` for an ordinary one, `high` for a risky diff or shared code, `x_high` for concurrency
+decides the review's level (`medium` for an ordinary, small or trivial diff,
+`high` for a risky diff or shared code, `x_high` for concurrency
 or security analysis), and the lead states the reason in one line in its result,
 lower or higher; the watchdog then cancels only a reviewer on another model. This check relies on the lead using
 the required reviewer role; children with other roles follow the general model
@@ -2604,8 +2605,11 @@ lead's, or the lead's own when the policy allows no other, and the watchdog hold
 reviewers only to the model policy. The `[review]` profile's contract asks such
 reviewers for at least medium effort, and at least high when the lead rates the
 change's risk medium or high, within the policy's `max_effort`. With effort
-sizing on it names its `default_effort` (default `medium`; `low` is honoured)
-as such a reviewer's default, sized to the diff the same way.
+sizing on it names its `default_effort` (default `medium`)
+as such a reviewer's default, sized to the diff the same way. No contract
+names a reviewer effort below `medium` (`REVIEWER_EFFORT_FLOOR`): a planned or
+configured `low` is raised, whatever the lead's own effort, and only a policy
+`max_effort` of `low` lowers it.
 
 A reviewer plan no stage can use is refused before a run is spent on it
 (`PipelineSpec::check_reviewer_plan`). `enqueue` and `update_item` refuse a
@@ -2913,15 +2917,37 @@ answers that fail's IDs, a fail whose
 blockers are all new, none a test gap, and none states a `failure_scenario`
 (the input and the wrong result or crash) is refused as no verdict and
 counts for no round. A later round thus fails only on an open finding or a
-concrete new failure. In any round, a blocking finding, an earlier ID listed
-again included, gives `citation` (a short verbatim quote of the request, or a
-spec or doc line with its path) or, for a defect that needs no spec (a crash,
-failing test, data loss or security hole), `evidence` (a test name, command
-output or code line). A fail listing a blocker with neither is refused as
-malformed, at the reviewer's `submit_verdict` and at the gate, and counts for
-no round, so a reviewer's own opinion of the expected behaviour never starts
-a fix (`uncited_blocker` in `review.rs`). A finding's recorded description
-ends with what it cites (`(citation: …)` or `(evidence: …)`), so every list
+concrete new failure. In any round, a new blocking finding gives `citation`
+(a short verbatim quote of the request, or a spec or doc line with its path)
+and `probe` (`{"command", "expected", "observed"}`, all filled). Before any
+other check, at the reviewer's `submit_verdict` and at the gate (both also reading a
+later round's new test gap as a follow-up), one lacking
+either is marked `"blocking": false`, a follow-up, never a refused record
+(`unproven_blockers` in `review.rs`), so a reviewer's own opinion of the
+expected behaviour never starts a fix. An ID recorded blocking that a
+re-review lists again needs no new probe, but still `citation` or `evidence`.
+Only the first finding of a list to give an ID upholds it, the one Archon records
+as continuing that finding (`continued_ids`): a later finding under the same ID
+is a new one and needs its own citation and probe. The upheld finding keeps the
+probe recorded for it when it states none (`keep_recorded_probes`, from
+`PriorRounds.probes`, which `recorded_probe` reads back from the finding as
+recorded). That record is reworded by each later blocking listing of its ID, but
+never by one that would drop its probe (`record_finding`), and it is what a
+settled attempt saves: a resumed lead is handed the wording and probe a live one is.
+Both read one classification (`Classified` in `review.rs`), so a head written in
+capitals or abbreviated, or an earlier ID answered only in the summary's JSON, puts the
+live check and the gate in the same round.
+A lead whose contract was issued before probes (`issued_before_probes`: the review
+section of its stored contract lacks the probe rule every such section now states; the
+rule quoted in a later section, a lesson or a brief, is none it was issued) keeps
+its rule: a blocker gives `citation` or `evidence`, and one with neither is
+refused as malformed and counts for no round (`uncited_blocker`). Its reviewers
+are told that rule too (`reviews_before_probes`: its review section holds it to a
+review): the order beneath the request is the earlier one
+(`REVIEWER_ORDER_BEFORE_PROBES`), and so is the shape an unreadable reviewer's
+replacement is given (`restate.rs`). A finding's
+recorded description ends with what it cites and its probe, the probe's fields
+as exact JSON (`(citation: …; probe: {"command": …})` or `(evidence: …)`), so every list
 of open findings Archon hands a lead, live, resumed or for a capped
 confirmation, carries the cited text. Each report keeps `seen`, how many children the lead
 had when its task settled by Aether's event order (`created_before_settled`),

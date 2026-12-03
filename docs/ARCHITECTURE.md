@@ -1778,7 +1778,8 @@ in a new worktree off the base branch (§13).
   and the stages that waited issued. No answer or a transport error, to
   the `cancel` or to the listing, leaves it owed, for the next dispatcher
   pass or the next `archond`. A stop still unconfirmed 120 s after the
-  cancel posts one `Blocker` naming the agents that still run; the run
+  cancel posts one `Blocker` naming the agents that still run, the lead
+  among them when it is an unresumed lead still running (§6.7); the run
   keeps waiting and a `System` entry says when it goes on. Any other
   refusal of the `cancel` fails the run with a `Blocker`, and the run
   node's retirement then cancels the whole subtree. A leaf stage agent
@@ -2122,7 +2123,11 @@ out. The slot gets this once: a second early end, or one the lead cannot be
 told of (`Issued::NotResumed`, also when the catalog now refuses the lead's
 model), settles as sent and takes the record repair with a fresh agent. An
 unresumed lead's whole tree is stopped first (`descendants::owe_unresumed`),
-the lead too when it delegated nothing, and the repair waits for that stop. An
+the lead too when it delegated nothing, and the repair waits for that stop.
+Aether's answer to the cancel does not mean the lead has ended, so the stop
+stays owed until Aether shows the lead itself in a final state
+(`descendants::root_still_runs`): no repair shares the worktree with a lead
+still running. An
 early end whose result said `"unfinished": true` stays unfinished, so its repair
 is told to finish the work. Any other end of such a lead ends its agent with
 its attempt.
@@ -2137,13 +2142,19 @@ still running and no question or gate holding it, waits on an inbox nobody
 writes to. On Aether's `agent.waiting` for the inbox alone, Archon reads the
 lead again (`waits_on_inbox`) and, only while Aether still shows it waiting on
 its inbox alone, reminds it once (`prose_turn`); the next such wait stops the
-stage. A lead that parked before its spawn was bound to its stage is reminded
+stage. Before that stop Archon reads the lead's tree (`pulse`) and then, last,
+the lead's own wait again: a lead a message made ready meanwhile is not
+stopped. A lead that parked before its spawn was bound to its stage is reminded
 once bound, at the event log's head. The park event and that check look at a
 stage's lead one at a time (`RunTable::park_looks`): whichever comes first
 reminds and records the event it acted on, and the other finds the reminder, so
 a lead is reminded once and its next park is always a later event. A check
-Aether did not answer is made again after 30 seconds, and dropped once the task
-has its result. The stop is marked before its cancel, so the sweep retries a
+Aether did not answer is made again after 30 seconds. One that finds the
+task's result leaves it to settlement, which keeps its own retry; when that
+settlement fails on Aether and records no retry, the check stays owed and
+reads the task again. Owed checks live in memory, so start-up recovery owes
+one to every running lead bound to a task (`recover::owe_park_checks`). The
+stop is marked before its cancel, so the sweep retries a
 cancel that failed. The stage fails with an error that starts "The lead ended
 its turn without its stage result", and the gate decides the retry.
 
@@ -3020,7 +3031,14 @@ as well; the contract says so. A carried
 fail stands as one of the run's own would, until a pass reads past it. A run
 whose own named reads make the level by themselves is judged without the
 carried ones, as on a fresh branch: that is how an accepted head ships. The
-record lists the carried reviewers after the named ones. An earlier review
+record lists the carried reviewers after the named ones. A lead that delegated
+no reviewer ships on the carried reads alone (`carried_only`): the reviewers
+its record names, at most 12, must make the pass themselves beside the carried
+reads it leaves out, so one of them passed the final head. A refusal gives the
+review to record: every carried reader when a record holds them, else up to 12
+of those the review rests on, readers of the final head first, checked to make
+the pass alone (`carried_offer`); when none does, one whole-change review of
+the head is owed. An earlier review
 Aether cannot return is logged and carries nothing; when it is a fail an
 earlier attempt's round tally recorded, nothing at all is carried, so that
 fail cannot go unanswered. Aether 1.4.1 and 1.4.2

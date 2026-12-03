@@ -540,14 +540,16 @@ async fn cancel_restart(json: bool) -> anyhow::Result<ExitCode> {
 /// Restart controls need an archond that serves them. An earlier protocol-27
 /// build gets the immediate restart it understands, and cannot cancel one.
 fn negotiated(welcome: &Welcome, request: Request) -> anyhow::Result<Request> {
-    let served = welcome
-        .features
-        .iter()
-        .any(|f| f == feature::RESTART_CONTROL);
     let Request::SteerRestart { control } = request else {
         return Ok(request);
     };
-    if served {
+    let serves = |feature| welcome.features.iter().any(|f| f == feature);
+    // Older handovers cannot honor this condition. Their ordinary upgrade
+    // request checks for an existing updater or pending restart atomically.
+    let unsafe_advance = matches!(control, RestartControl::Now { keep_aether: true })
+        && serves(feature::UPDATE_HANDOVER)
+        && !serves(feature::RESTART_AETHER_PLAN);
+    if serves(feature::RESTART_CONTROL) && !unsafe_advance {
         return Ok(Request::SteerRestart { control });
     }
     let version = &welcome.daemon_version;
@@ -642,8 +644,15 @@ mod tests {
         let now = Request::SteerRestart {
             control: RestartControl::Now { keep_aether: true },
         };
-        let served = negotiated(&welcome(&[feature::RESTART_CONTROL]), now.clone()).unwrap();
+        let current = [
+            feature::UPDATE_HANDOVER,
+            feature::RESTART_CONTROL,
+            feature::RESTART_AETHER_PLAN,
+        ];
+        let served = negotiated(&welcome(&current), now.clone()).unwrap();
         assert_eq!(served, now, "a current archond is steered");
+        let released = [feature::UPDATE_HANDOVER, feature::RESTART_CONTROL];
+        let legacy = negotiated(&welcome(&released), now.clone()).unwrap();
         let Request::Upgrade(fallback) = negotiated(&welcome(&[]), now).unwrap() else {
             panic!("an earlier archond gets an upgrade request");
         };
@@ -654,6 +663,11 @@ mod tests {
         );
         assert!(fallback.keep_aether, "the keep-Aether choice is kept");
         assert!(fallback.archon.is_none() && fallback.aether.is_none());
+        assert_eq!(
+            legacy,
+            Request::Upgrade(fallback),
+            "a released handover cannot be advanced conditionally"
+        );
 
         let cancel = Request::SteerRestart {
             control: RestartControl::Cancel,

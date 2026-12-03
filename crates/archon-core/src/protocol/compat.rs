@@ -7,6 +7,7 @@ use super::{
 };
 use crate::autonomy::{AutonomyPatch, AutonomyPolicy, ProposalMode};
 use crate::catalog::{StageKind, StageSummary};
+use crate::ops::DEFAULT_DRAIN_SECS;
 use crate::queue::QueueItem;
 use crate::repo::Repo;
 use crate::settings::OperatorSettings;
@@ -140,11 +141,16 @@ impl ClientFeatures {
         while let Request::Tracked { request, .. } | Request::ForAgent { request, .. } = inner {
             inner = request;
         }
-        if let Request::SetSettings {
-            legacy_proposals, ..
-        } = inner
-        {
-            *legacy_proposals = self.legacy_design_types;
+        match inner {
+            Request::SetSettings {
+                legacy_proposals, ..
+            } => *legacy_proposals = self.legacy_design_types,
+            // Both releases speak 27, and the earlier one always sent its
+            // default explicitly. The current CLI cannot send this wait.
+            Request::Upgrade(upgrade) if upgrade.drain_secs == 30 * 60 => {
+                upgrade.drain_secs = DEFAULT_DRAIN_SECS;
+            }
+            _ => {}
         }
         match request {
             Request::TaskGraph { mut filter, limit } if !self.onto_edges => {

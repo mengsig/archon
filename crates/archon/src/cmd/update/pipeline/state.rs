@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use archon_core::ops::DEFAULT_DRAIN_SECS;
-use archon_core::update_progress::{self, Phase, Snapshot};
+use archon_core::update_progress::{self, Handover, Phase, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -28,7 +28,15 @@ pub(super) struct State {
     pub requirement: Option<Requirement>,
     pub aether: Option<AetherBuild>,
     pub handover: Option<Handover>,
+    /// The last drain's confirmed result. An in-progress or legacy drain is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutdown: Option<Shutdown>,
+    /// This handover started dedicated Aether with the installed tools.
+    #[serde(default)]
+    pub aether_started: bool,
     pub prior_generation: Option<u64>,
+    #[serde(default)]
+    pub tools_refreshed: bool,
     pub wait: u64,
     pub requeue: bool,
     /// The kept updater that finishes this job after an older release was
@@ -43,12 +51,11 @@ pub(super) struct AetherBuild {
     pub version: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub(super) struct Handover {
-    pub archond: bool,
-    pub restart_archond: bool,
-    pub aetherd: bool,
-    pub restart_aetherd: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Shutdown {
+    Released,
+    Committed,
 }
 
 impl State {
@@ -75,6 +82,7 @@ impl State {
         installed: &str,
     ) -> anyhow::Result<Self> {
         assert!(!installed.is_empty(), "the installed release is known");
+        assert!(archon.is_absolute(), "the installed program is resolved");
         let config = std::path::absolute(archon_core::paths::config_dir())?;
         let socket = std::path::absolute(archon_client::default_socket())?;
         let switched = match Self::load(data)? {
@@ -104,7 +112,10 @@ impl State {
             requirement: None,
             aether: None,
             handover: None,
+            shutdown: None,
+            aether_started: false,
             prior_generation: None,
+            tools_refreshed: false,
             wait: args.wait,
             requeue: args.requeue,
             recovery: None,
@@ -170,10 +181,12 @@ impl State {
             return Ok(None);
         }
         let shown = pending.map_or_else(|| "the latest release".to_owned(), |v| v.to_string());
+        let phase = self.progress.phase;
         anyhow::ensure!(
-            matches!(self.progress.phase, Phase::Release | Phase::UpdateAether),
+            matches!(phase, Phase::Release | Phase::UpdateAether)
+                || (phase == Phase::StopArchond && self.shutdown == Some(Shutdown::Released)),
             "the pending update to {shown} already reached ‘{}’; finish it with `archon update --yes`, then choose {version}",
-            self.progress.phase.describe()
+            phase.describe()
         );
         Ok(Some(format!(
             "Switched the pending update from {shown} to {version} before archond was stopped."
@@ -296,6 +309,8 @@ mod tests {
             program: data.path().join("bin/aether"),
             version: "1.4.4".into(),
         });
+        state.aether_started = true;
+        state.tools_refreshed = true;
         state.prior_generation = Some(2);
         for phase in [
             Phase::Release,
@@ -316,6 +331,7 @@ mod tests {
             assert!(resumed.progress.lines.starts_with(&state.progress.lines));
             assert_eq!(resumed.target().unwrap(), "1.6.8");
             assert_eq!(resumed.aether.unwrap().version, "1.4.4");
+            assert!(resumed.aether_started && resumed.tools_refreshed);
             assert_eq!(resumed.prior_generation, Some(2));
         }
         state.progress.phase = Phase::Done;
@@ -364,6 +380,35 @@ mod tests {
         let resumed = State::open(data.path(), program, &pinned, true, "1.6.7").unwrap();
         assert_eq!(resumed.progress.id, state.progress.id);
         assert_eq!(resumed.progress.phase, Phase::StartAether);
+    }
+
+    #[test]
+    fn a_pin_cannot_replace_a_committed_or_unconfirmed_shutdown() {
+        let data = tempfile::tempdir().unwrap();
+        let program = data.path().join("archon");
+        let args = UpdateArgs::everything();
+        let mut job = State::open(data.path(), program.clone(), &args, true, "1.6.7").unwrap();
+        job.target = Some("1.6.8".into());
+        job.progress.phase = Phase::StopArchond;
+        let pinned = UpdateArgs {
+            version: Some("1.6.9".into()),
+            ..args
+        };
+        for shutdown in [None, Some(Shutdown::Committed)] {
+            job.shutdown = shutdown;
+            job.save(data.path()).unwrap();
+            let error = State::open(data.path(), program.clone(), &pinned, true, "1.6.7")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("pending update to 1.6.8 already reached"),
+                "{error}"
+            );
+            assert_eq!(
+                State::load(data.path()).unwrap().unwrap().progress.id,
+                job.progress.id
+            );
+        }
     }
 
     #[test]

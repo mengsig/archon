@@ -11,7 +11,7 @@ use archon_core::id::{NotificationId, QuestionId};
 use archon_core::notify::{FeedEntry, Notification, NotificationKind, Question};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::StageState;
-use archon_queue::store::stacks::{Refresh, StackParent};
+use archon_queue::store::stacks::{Refresh, StackFork, StackParent};
 use archon_queue::store::{SpendRow, WAL_SIZE_LIMIT, keys};
 use archon_queue::{Checkpointer, DataLock, Store};
 use common::*;
@@ -170,7 +170,7 @@ fn old_settled_items_go_with_their_history_and_learning_and_budgets_stay() {
 /// A crash between a stage's settlement and its key's removal leaves a
 /// verdict restatement behind. Restatements and swarm carry records go with their run.
 #[test]
-fn a_pruned_run_takes_its_verdict_restatements_and_swarm_carry_records() {
+fn a_pruned_run_takes_its_verdict_restatements_swarm_carry_and_kept_run_records() {
     let mut store = store();
     let old = settled_item(&mut store, 1, 2.0, 30, 50);
     let recent = settled_item(&mut store, 2, 1.0, 31 * DAY, 31 * DAY);
@@ -180,10 +180,13 @@ fn a_pruned_run_takes_its_verdict_restatements_and_swarm_carry_records() {
         format!("verdict_restatement:{}:1:0:e2e", old_run.id),
         format!("verdict_restatement:{}:2:1:odd:stage", old_run.id),
         format!("swarm_carry:{}:build:2", old_run.id),
+        format!("run_base:{}", old_run.id),
+        format!("run_ship:{}", old_run.id),
     ];
     let stays = [
         format!("verdict_restatement:{}:1:0:e2e", recent_run.id),
         format!("swarm_carry:{}:build:2", recent_run.id),
+        format!("run_ship:{}", recent_run.id),
     ];
     for key in left.iter().chain(&stays) {
         store.kv_set(key, "{}").unwrap();
@@ -317,21 +320,27 @@ fn a_cycle_through_a_stack_and_an_edited_dependency_goes_whole() {
     let mut new_b = item(Some(&repo), "B");
     new_b.dependencies = vec![a.id.clone()];
     let mut b = store.insert_item(&new_b, None).unwrap();
-    store
-        .save_stack_parent(&StackParent {
-            item: b.id.clone(),
-            parent_item: a.id.clone(),
-            parent_branch: "archon/a".into(),
-            parent_sha: "a".repeat(40),
-            position: 0,
-            repository_base: None,
-            merged: true,
-            closed: false,
-            conflict: None,
-            needs_attention: None,
-            landed: None,
-        })
-        .unwrap();
+    let fork = StackFork {
+        branch: "archon/b".into(),
+        review: None,
+    };
+    let parent = StackParent {
+        item: b.id.clone(),
+        parent_item: a.id.clone(),
+        parent_branch: "archon/a".into(),
+        parent_sha: "a".repeat(40),
+        position: 0,
+        repository_base: None,
+        merged: true,
+        closed: false,
+        conflict: None,
+        needs_attention: None,
+        landed: None,
+        parent_run: None,
+        pull_request: None,
+    };
+    store.record_stack_fork(&b.id, &fork, &[parent]).unwrap();
+    assert_eq!(store.stack_fork(&b.id).unwrap(), Some(fork));
     b.dependencies.clear();
     store.update_item(&b).unwrap();
     let mut a = store.item(&a.id).unwrap();
@@ -350,6 +359,72 @@ fn a_cycle_through_a_stack_and_an_edited_dependency_goes_whole() {
     let pruned = store.prune_history(cutoff(), 2, |_, _| false).unwrap();
     assert_eq!(pruned.items, 2);
     assert!(gone(store.item(&a.id)) && gone(store.item(&b.id)));
+    assert_eq!(
+        store.stack_fork(&b.id).unwrap(),
+        None,
+        "its fork goes with it"
+    );
+}
+
+/// A fresh retry's new branch records its own fork beside the old one, whose
+/// record stays readable by branch until the item is pruned.
+#[test]
+fn each_branch_s_fork_stays_until_its_item_is_pruned() {
+    let (mut store, repo, _) = seeded(0);
+    let a = store.insert_item(&item(Some(&repo), "A"), None).unwrap();
+    let old = StackFork {
+        branch: "archon/a".into(),
+        review: None,
+    };
+    let fresh = StackFork {
+        branch: "archon/a-fresh1".into(),
+        review: None,
+    };
+    store.record_stack_fork(&a.id, &old, &[]).unwrap();
+    store.record_stack_fork(&a.id, &fresh, &[]).unwrap();
+    assert_eq!(store.stack_fork(&a.id).unwrap().as_ref(), Some(&fresh));
+    let kept = store.branch_stack_fork(&a.id, "archon/a").unwrap();
+    assert_eq!(kept, Some(old), "the old branch's own fork");
+    let never = store.branch_stack_fork(&a.id, "archon/a-fresh2").unwrap();
+    assert_eq!(never, None, "no run started on it");
+    let cancelled = QueueState::Cancelled { reason: None };
+    store.transition_item(&a.id, cancelled, t(20)).unwrap();
+
+    let pruned = store.prune_history(cutoff(), 1, |_, _| false).unwrap();
+    assert_eq!(pruned.items, 1);
+    for branch in ["archon/a", "archon/a-fresh1"] {
+        let left = store.branch_stack_fork(&a.id, branch).unwrap();
+        assert_eq!(left, None, "{branch}'s fork goes with its item");
+    }
+}
+
+/// A fork recorded only under the item's key, before branch keys, stays
+/// readable by its branch once a fresh retry's new fork replaces it.
+#[test]
+fn a_fork_recorded_before_branch_keys_survives_the_next_fork() {
+    let (mut store, repo, _) = seeded(0);
+    let a = store.insert_item(&item(Some(&repo), "A"), None).unwrap();
+    let old = StackFork {
+        branch: "archon/a".into(),
+        review: None,
+    };
+    store.record_stack_fork(&a.id, &old, &[]).unwrap();
+    store
+        .kv_delete(&format!("stack_fork:{}@archon/a", a.id))
+        .unwrap();
+    let fresh = StackFork {
+        branch: "archon/a-fresh1".into(),
+        review: None,
+    };
+
+    store.record_stack_fork(&a.id, &fresh, &[]).unwrap();
+    assert_eq!(store.stack_fork(&a.id).unwrap().as_ref(), Some(&fresh));
+    let kept = store.branch_stack_fork(&a.id, "archon/a").unwrap();
+    assert_eq!(
+        kept,
+        Some(old),
+        "the older record moved to its branch's key"
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use crate::common;
+use crate::{common, feedback_common};
 use archon_core::model::{Effort, ModelChoice};
 use archon_core::model_tier::{CatalogModel, ModelCatalog, Tier};
 use archon_core::outcome::{Outcome, OutcomeResult, OutcomeStage};
@@ -157,49 +157,105 @@ fn routing_sample_catalog() -> ModelCatalog {
     )
 }
 
-#[tokio::test]
-async fn learned_routing_filters_declared_floors_but_keeps_advice_and_explicit_choices() {
-    let h = Harness::new().await;
-    h.set_catalog(routing_sample_catalog()).await;
-    let fast = common::choice("codex/cheap", Effort::Low);
-    let low = common::choice("codex/expensive", Effort::Low);
-    let strong = common::choice("codex/expensive", Effort::High);
-    let unknown = common::choice("codex/unpriced", Effort::High);
-    for (choice, cost) in [(&fast, 0.1), (&low, 0.2), (&strong, 0.5), (&unknown, 0.0)] {
-        samples_of(&h, choice, cost, 5).await;
-    }
+fn routing_manifest(h: &Harness, stage_settings: &str) -> String {
     let path = h
         .repo
         .join(format!(".archon/pipelines/{PIPELINE}/pipeline.toml"));
-    let pipeline = std::fs::read_to_string(&path).unwrap().replace(
+    std::fs::read_to_string(&path).unwrap().replace(
         "prompt = \"implement.md\"",
-        "prompt = \"implement.md\"\ntier = \"strong\"\neffort = \"high\"",
-    );
+        &format!("prompt = \"implement.md\"\n{stage_settings}"),
+    )
+}
+
+async fn routing_cohort(h: &Harness) -> PipelineRun {
+    let fast = common::choice("codex/cheap", Effort::Low);
+    let cheap_run = feedback_common::sample(h, &fast, 0.1).await;
+    samples_of(h, &fast, 0.1, 4).await;
+    for (model, effort, cost) in [
+        ("codex/expensive", Effort::Low, 0.2),
+        ("codex/expensive", Effort::Medium, 0.7),
+        ("codex/expensive", Effort::High, 0.5),
+        ("codex/unpriced", Effort::High, 0.0),
+    ] {
+        samples_of(h, &common::choice(model, effort), cost, 5).await;
+    }
+    cheap_run
+}
+
+#[tokio::test]
+async fn advisory_tier_and_effort_leave_learned_choices_eligible() {
+    let h = Harness::new().await;
+    h.set_catalog(routing_sample_catalog()).await;
+    let pipeline = routing_manifest(&h, "tier = \"strong\"\neffort = \"high\"");
     h.add_pipeline(PIPELINE, &pipeline);
+    routing_cohort(&h).await;
     let advisory = h
         .enqueue_with("only advice", Default::default())
         .await
         .unwrap();
-    assert_eq!(advisory.model_plan.0["implement"], [fast.clone()]);
+    assert_eq!(
+        advisory.model_plan.0["implement"],
+        [common::choice("codex/cheap", Effort::Low)]
+    );
+    let why = h.ctx.store.lock().await.lesson_why(&advisory.id).unwrap();
+    assert!(why.routing["implement"].contains("median $0.1000"));
+}
 
-    let pipeline = pipeline.replace(
-        "tier = \"strong\"",
-        "tier = \"strong\"\nmin_tier = \"strong\"\nmin_effort = \"medium\"",
+#[tokio::test]
+async fn learned_defaults_and_reports_apply_the_same_minima_and_caps() {
+    let h = Harness::new().await;
+    h.set_catalog(routing_sample_catalog()).await;
+    let pipeline = routing_manifest(
+        &h,
+        "tier = \"strong\"\nmin_tier = \"strong\"\nmin_effort = \"high\"",
     );
     h.add_pipeline(PIPELINE, &pipeline);
     h.repo_config("[models]\nmax_effort = \"medium\"\n");
+    let cheap_run = routing_cohort(&h).await;
     let required = h
         .enqueue_with("declared minima", Default::default())
         .await
         .unwrap();
-    assert_eq!(
-        required.model_plan.0["implement"],
-        [common::choice("codex/expensive", Effort::Medium)]
-    );
+    let expected = common::choice("codex/expensive", Effort::Medium);
+    assert_eq!(required.model_plan.0["implement"], [expected.clone()]);
     let why = h.ctx.store.lock().await.lesson_why(&required.id).unwrap();
     assert!(why.routing["implement"].starts_with("codex/expensive medium:"));
     assert!(why.routing["implement"].contains("median $0.5000"));
 
+    let correction = feedback_common::request(
+        &cheap_run,
+        "implement",
+        archon_core::outcome::CorrectionCause::Quality,
+    );
+    let receipt = feedback_common::correct(&h, correction).await.unwrap();
+    assert_eq!(receipt.view.selected.unwrap().choice, expected);
+    assert_eq!(
+        receipt.view.corrected.unwrap().choice.model.to_string(),
+        "codex/cheap"
+    );
+
+    let baseline = archon_core::model::ModelPlan(std::collections::BTreeMap::from([(
+        "implement".into(),
+        vec![expected.clone()],
+    )]));
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_static_plan(required.repo.as_ref(), PIPELINE, &baseline)
+        .unwrap();
+    let stats = routing_stats(&h).await;
+    let selected = stats
+        .routes
+        .iter()
+        .find(|row| row.stage == "implement")
+        .unwrap();
+    assert_eq!(selected.choice, expected);
+    assert_eq!(stats.pipelines[0].estimated_saving_usd, Some(0.0));
+    assert_explicit_routing_override(&h).await;
+}
+
+async fn assert_explicit_routing_override(h: &Harness) {
     let mut explicit = plan();
     explicit.0.insert(
         "implement".into(),
@@ -212,6 +268,14 @@ async fn learned_routing_filters_declared_floors_but_keeps_advice_and_explicit_c
     assert_eq!(*pinned.model_plan, explicit);
     let why = h.ctx.store.lock().await.lesson_why(&pinned.id).unwrap();
     assert!(!why.routing.contains_key("implement"));
+}
+
+async fn routing_stats(h: &Harness) -> archon_core::lesson::LessonStats {
+    let Reply::LessonStats(stats) = h.cli(Request::LessonStats { repo: None }).await.unwrap()
+    else {
+        panic!("stats");
+    };
+    *stats
 }
 
 #[tokio::test]
@@ -494,42 +558,27 @@ async fn savings_require_a_measured_static_baseline() {
     let h = Harness::new().await;
     samples(&h, "codex/expensive", 2.0, 5).await;
     samples(&h, "codex/cheap", 0.2, 5).await;
-    let store = h.ctx.store.lock().await;
-    let repo = store
-        .repo(&archon_core::protocol::RepoRef(common::REPO_NAME.into()))
-        .unwrap();
     assert_eq!(
-        store
-            .estimated_model_saving(Some(&repo.id), PIPELINE, &Default::default())
-            .unwrap(),
+        routing_stats(&h).await.pipelines[0].estimated_saving_usd,
         None
     );
     let baseline = archon_core::model::ModelPlan(std::collections::BTreeMap::from([(
         "implement".into(),
-        vec![ModelChoice {
-            model: "codex/expensive".parse().unwrap(),
-            effort: Effort::Low,
-            tier: None,
-        }],
+        vec![common::choice("codex/expensive", Effort::Low)],
     )]));
-    store
-        .record_static_plan(Some(&repo.id), PIPELINE, &baseline)
-        .unwrap();
-    assert!(
-        (store
-            .estimated_model_saving(Some(&repo.id), PIPELINE, &Default::default())
-            .unwrap()
-            .unwrap()
-            - 1.8)
-            .abs()
-            < 1e-9
+    {
+        let store = h.ctx.store.lock().await;
+        let repo = store
+            .repo(&archon_core::protocol::RepoRef(common::REPO_NAME.into()))
+            .unwrap();
+        store
+            .record_static_plan(Some(&repo.id), PIPELINE, &baseline)
+            .unwrap();
+    }
+    assert_eq!(
+        routing_stats(&h).await.pipelines[0].estimated_saving_usd,
+        Some(1.8)
     );
-    drop(store);
-    let Reply::LessonStats(stats) = h.cli(Request::LessonStats { repo: None }).await.unwrap()
-    else {
-        panic!("stats");
-    };
-    assert_eq!(stats.pipelines[0].estimated_saving_usd, Some(1.8));
 }
 
 #[tokio::test]

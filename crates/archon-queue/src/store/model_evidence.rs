@@ -735,9 +735,10 @@ impl RouteEvidence {
         )
     }
 
-    fn quality_cost_score(&self) -> Option<f64> {
-        let cost = self.median_cost_usd?;
-        Some(self.quality_interval().0 / (1.0 + 0.05 * cost.ln_1p()))
+    fn quality_cost_score(&self, highest_known: Option<f64>) -> f64 {
+        let cost = self.median_cost_usd.or(highest_known);
+        let penalty = cost.map_or(1.0, |cost| 1.0 + 0.05 * cost.ln_1p());
+        self.quality_interval().0 / penalty
     }
 
     /// Ascending cost, with unpriced routes after measured ones.
@@ -750,17 +751,19 @@ impl RouteEvidence {
 }
 
 pub fn preferred_route(evidence: &[RouteEvidence]) -> Option<&RouteEvidence> {
-    evidence
+    let candidates = evidence
         .iter()
-        .filter(|e| e.route.runs >= 5 && e.quality_interval().1 >= 0.3)
-        .max_by(|a, b| {
-            match (a.quality_cost_score(), b.quality_cost_score()) {
-                (Some(a), Some(b)) => a.total_cmp(&b),
-                (None, None) => a.quality_interval().0.total_cmp(&b.quality_interval().0),
-                (a, b) => a.is_some().cmp(&b.is_some()),
-            }
+        .filter(|e| e.route.runs >= 5 && e.quality_interval().1 >= 0.3);
+    // Use the same conservative penalty for all unpriced candidates.
+    let highest_known = candidates
+        .clone()
+        .filter_map(|e| e.median_cost_usd)
+        .max_by(f64::total_cmp);
+    candidates.max_by(|a, b| {
+        a.quality_cost_score(highest_known)
+            .total_cmp(&b.quality_cost_score(highest_known))
             .then_with(|| b.cmp_cost(a))
-        })
+    })
 }
 
 /// One stage's routing cohort: whose finished runs a learned default reads.
@@ -990,7 +993,7 @@ impl super::Store {
         &self,
         repo: Option<&archon_core::id::RepoId>,
         pipeline: &str,
-        policy: &archon_core::policy::ModelPolicy,
+        selected: &[archon_core::outcome::LearnedRoute],
     ) -> Result<Option<f64>, ArchonError> {
         let key = format!(
             "learning/static/{}/{pipeline}",
@@ -1000,24 +1003,42 @@ impl super::Store {
             return Ok(None);
         };
         let plan: archon_core::model::ModelPlan = from_json(&raw, "static model baseline")?;
+        let by_stage: BTreeMap<_, _> = selected
+            .iter()
+            .map(|route| (route.stage.as_str(), route))
+            .collect();
+        assert_eq!(
+            by_stage.len(),
+            selected.len(),
+            "one selected route per stage"
+        );
+        assert!(
+            selected
+                .iter()
+                .all(|route| route.pipeline == pipeline && route.repo.as_ref() == repo)
+        );
         let mut saving = 0.0;
         let mut measured = false;
         for (stage, choices) in plan.0 {
-            let mut evidence = self.route_evidence(repo, pipeline, &stage, None)?;
-            evidence.retain(|e| policy.check(&e.route.choice).is_ok());
-            let Some(selected) = preferred_route(&evidence) else {
+            let Some(selected) = by_stage.get(stage.as_str()) else {
                 continue;
             };
-            for choice in choices {
-                let Some(baseline) = evidence
+            let evidence = self.route_evidence(repo, pipeline, &stage, None)?;
+            let price = |choice: &ModelChoice| {
+                evidence
                     .iter()
-                    .find(|e| e.route.runs >= 5 && e.route.choice == choice)
-                else {
-                    return Ok(None);
-                };
-                let (Some(baseline), Some(selected)) =
-                    (baseline.median_cost_usd, selected.median_cost_usd)
-                else {
+                    .find(|e| {
+                        e.route.runs >= 5
+                            && e.route.choice.model == choice.model
+                            && e.route.choice.effort == choice.effort
+                    })
+                    .and_then(|e| e.median_cost_usd)
+            };
+            let Some(selected) = price(&selected.choice) else {
+                return Ok(None);
+            };
+            for choice in choices {
+                let Some(baseline) = price(&choice) else {
                     return Ok(None);
                 };
                 saving += baseline - selected;

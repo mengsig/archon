@@ -120,23 +120,21 @@ pub(super) async fn stats(
             .map(|id| store.repo(&crate::resolve::repo_ref(id)))
             .transpose()?;
         let env = crate::resolve::RepoEnv::new(repo)?;
+        let catalog = env.catalog()?;
+        // A missing or disabled pipeline still has history, but has no current defaults.
+        let Ok(spec) = catalog.get(&pipeline.pipeline) else {
+            continue;
+        };
         let policy = env.resolved_policy(ctx);
+        let limits = crate::learned::RoutingLimits::new(
+            &ctx.config,
+            &policy,
+            env.max_default_tier(&ctx.config),
+        );
+        let routes = crate::learned::pooled_routes(&store, pipeline.repo.as_ref(), spec, limits)?;
         pipeline.estimated_saving_usd =
-            store.estimated_model_saving(pipeline.repo.as_ref(), &pipeline.pipeline, &policy)?;
-        let outcomes = store.outcomes(pipeline.repo.as_ref())?;
-        let stages: std::collections::BTreeSet<_> = outcomes
-            .iter()
-            .filter(|o| o.pipeline == pipeline.pipeline)
-            .flat_map(|o| o.stages.iter().map(|s| s.stage.clone()))
-            .collect();
-        for stage in stages {
-            let mut choices =
-                store.route_evidence(pipeline.repo.as_ref(), &pipeline.pipeline, &stage, None)?;
-            choices.retain(|choice| policy.check(&choice.route.choice).is_ok());
-            if let Some(chosen) = archon_queue::store::preferred_route(&choices) {
-                stats.routes.push(chosen.route.clone());
-            }
-        }
+            store.estimated_model_saving(pipeline.repo.as_ref(), &pipeline.pipeline, &routes)?;
+        stats.routes.extend(routes);
     }
     assert!(stats.corrected <= stats.outcomes);
     assert!(stats.merged <= stats.outcomes);

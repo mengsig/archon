@@ -1765,7 +1765,7 @@ pub(super) async fn filled_plan(
     store.record_static_plan(repo, spec.name(), &baseline)?;
     let asked = writer.plan();
     let limits = learned::RoutingLimits::new(&ctx.config, &policy, max_tier);
-    let learned = learned::plan_for_item(&store, id, repo, spec, limits, asked)?;
+    let learned = learned::plan_for_item(&store, id, repo, spec, limits, (asked, carried))?;
     let mut plan = asked.clone();
     plan.0.extend(learned.0);
     writer.filled(plan, (PlanSource::Learned, PlanSource::Learned));

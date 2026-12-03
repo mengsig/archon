@@ -4,13 +4,13 @@ use archon_core::feedback::ChoiceStanding;
 use archon_core::id::{QueueItemId, RepoId};
 use archon_core::model::{Effort, ModelChoice, ModelPlan, ModelRef};
 use archon_core::model_tier::{ModelCatalog, Tier};
-use archon_core::outcome::DiffSize;
+use archon_core::outcome::{DiffSize, LearnedRoute};
 use archon_core::policy::ModelPolicy;
 use archon_pipeline::PipelineSpec;
 use archon_pipeline::spec::StageSpec;
 use archon_queue::Store;
 use archon_queue::store::{CohortEvidence, RouteEvidence, RouteQuery};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The caps on learned choices. With sizing enabled, evidence above the
 /// effort cap may still supply a model, whose effort is held to the cap.
@@ -42,7 +42,7 @@ impl<'a> Limits<'a> {
         }
     }
 
-    fn effective_effort(self, choice: &ModelChoice) -> Effort {
+    pub(crate) fn effective_effort(self, choice: &ModelChoice) -> Effort {
         let Some(cap) = self.sizing_cap else {
             return choice.effort;
         };
@@ -104,7 +104,7 @@ pub(crate) fn default_plan(
     spec: &PipelineSpec,
     limits: Limits<'_>,
 ) -> Result<ModelPlan, ArchonError> {
-    let (plan, _) = select_plan(store, repo, spec, limits, None, None)?;
+    let (plan, _) = select_plan(store, repo, spec, limits, None, None, |_| true)?;
     assert!(
         plan.0.keys().all(|stage| spec.stage(stage).is_some()),
         "evidence is read per stage of the pipeline"
@@ -120,15 +120,15 @@ pub(crate) fn plan_for_item(
     repo: Option<&RepoId>,
     spec: &PipelineSpec,
     limits: Limits<'_>,
-    explicit: &ModelPlan,
+    (explicit, carried): (&ModelPlan, Option<&ModelPlan>),
 ) -> Result<ModelPlan, ArchonError> {
     if !store.learning_config()?.enabled {
         return Ok(ModelPlan::default());
     }
     let key = format!("learning/routing/{item}");
     let saved_key = format!("learning/choices/{item}");
-    let saved = saved_selection(store, &saved_key, spec, limits)?;
-    let (plan, mut reasons) = match saved {
+    let saved = saved_selection(store, &saved_key, (repo, spec), limits, item)?;
+    let (plan, reasons) = match saved {
         Some(saved) => saved,
         _ => select_plan(
             store,
@@ -137,46 +137,69 @@ pub(crate) fn plan_for_item(
             limits,
             Some(item),
             item_size(store, item)?,
+            |_| true,
         )?,
     };
-    reasons.retain(|stage, _| plan.0.contains_key(stage));
+    let mut effective = limits.cap_plan(plan.clone())?;
+    let reported = effective_reasons(&effective, &reasons, explicit, carried);
     store.save_learning_value(
         &saved_key,
-        &serde_json::to_string(&(&plan, &reasons))
+        &serde_json::to_string(&(plan, reasons))
             .map_err(|e| ArchonError::Corrupt(format!("encode learned plan: {e}")))?,
     )?;
-    let mut plan = limits.cap_plan(plan)?;
-    reasons.retain(|stage, reason| {
-        let choice = &plan.0[stage][0];
-        if explicit
+    effective
+        .0
+        .retain(|stage, _| !explicit.0.contains_key(stage));
+    assert!(
+        effective
             .0
-            .get(stage)
-            .is_some_and(|choices| choices != &plan.0[stage])
-        {
-            return false;
-        }
-        let effective = format!("{} {}", choice.model, choice.effort);
-        if !reason.starts_with(&format!("{effective}:")) {
-            *reason =
-                format!("{effective}: effective choice within current caps. Evidence: {reason}");
-        }
-        true
-    });
-    plan.0.retain(|stage, _| !explicit.0.contains_key(stage));
-    assert!(plan.0.keys().all(|stage| !explicit.0.contains_key(stage)));
+            .keys()
+            .all(|stage| !explicit.0.contains_key(stage))
+    );
     store.save_learning_value(
         &key,
-        &serde_json::to_string(&reasons)
+        &serde_json::to_string(&reported)
             .map_err(|e| ArchonError::Corrupt(format!("encode routing evidence: {e}")))?,
     )?;
-    Ok(plan)
+    Ok(effective)
+}
+
+fn effective_reasons(
+    effective: &ModelPlan,
+    reasons: &BTreeMap<String, String>,
+    explicit: &ModelPlan,
+    carried: Option<&ModelPlan>,
+) -> BTreeMap<String, String> {
+    assert!(reasons.keys().all(|stage| effective.0.contains_key(stage)));
+    let mut reported = BTreeMap::new();
+    for (stage, choices) in &effective.0 {
+        assert_eq!(choices.len(), 1, "one learned choice per stage");
+        if let Some(asked) = explicit.0.get(stage)
+            && (asked != choices || carried.is_none_or(|plan| !plan.0.contains_key(stage)))
+        {
+            continue;
+        }
+        let prefix = format!("{} {}:", choices[0].model, choices[0].effort);
+        let detail = match reasons.get(stage) {
+            Some(reason) if reason.starts_with(&prefix) => reason.clone(),
+            Some(reason) => {
+                format!("{prefix} effective choice within current caps. Evidence: {reason}")
+            }
+            None => format!(
+                "{prefix} reused the saved learned choice. Historical explanation unavailable."
+            ),
+        };
+        reported.insert(stage.clone(), detail);
+    }
+    reported
 }
 
 fn saved_selection(
     store: &Store,
     key: &str,
-    spec: &PipelineSpec,
+    (repo, spec): (Option<&RepoId>, &PipelineSpec),
     limits: Limits<'_>,
+    item: &QueueItemId,
 ) -> Result<Option<Selection>, ArchonError> {
     let Some(raw) = store.kv_get(key)? else {
         return Ok(None);
@@ -184,13 +207,35 @@ fn saved_selection(
     let mut saved: Selection = serde_json::from_str(&raw)
         .map_err(|e| ArchonError::Corrupt(format!("stored model defaults: {e}")))?;
     let (plan, reasons) = &mut saved;
-    plan.0.retain(|stage, _| spec.stage(stage).is_some());
-    reasons.retain(|stage, _| plan.0.contains_key(stage));
     let catalog = store.model_catalog();
-    let eligible = plan.0.iter().all(|(stage, choices)| {
-        choices.len() == 1 && limits.allows(&catalog, spec.stage(stage), &choices[0])
+    let mut invalid = BTreeSet::new();
+    plan.0.retain(|id, choices| {
+        let Some(stage) = spec.stage(id) else {
+            return false;
+        };
+        let eligible = choices.len() == 1 && limits.allows(&catalog, Some(stage), &choices[0]);
+        if !eligible {
+            invalid.insert(id.clone());
+        }
+        eligible
     });
-    Ok(eligible.then_some(saved))
+    reasons.retain(|stage, _| plan.0.contains_key(stage));
+    if !invalid.is_empty() {
+        let (replacements, explanations) = select_plan(
+            store,
+            repo,
+            spec,
+            limits,
+            Some(item),
+            item_size(store, item)?,
+            |stage| invalid.contains(&stage.id),
+        )?;
+        assert!(replacements.0.keys().all(|id| invalid.contains(id)));
+        assert!(replacements.0.keys().all(|id| !plan.0.contains_key(id)));
+        plan.0.extend(replacements.0);
+        reasons.extend(explanations);
+    }
+    Ok(Some(saved))
 }
 
 pub(crate) fn item_size(
@@ -244,6 +289,7 @@ fn select_plan(
     limits: Limits<'_>,
     item: Option<&QueueItemId>,
     size: Option<DiffSize>,
+    include: impl Fn(&StageSpec) -> bool,
 ) -> Result<Selection, ArchonError> {
     let config = store.learning_config()?;
     let mut plan = ModelPlan::default();
@@ -253,7 +299,7 @@ fn select_plan(
     }
     let as_of = archon_core::now();
     let context = route_context(store, item)?;
-    for stage in &spec.file.stages {
+    for stage in spec.file.stages.iter().filter(|stage| include(stage)) {
         let query = RouteQuery {
             repo,
             pipeline: spec.name(),
@@ -261,7 +307,7 @@ fn select_plan(
             size,
             context: context.as_ref(),
         };
-        let mut cohort = stage_evidence(store, &query, limits, Some(stage), as_of)?;
+        let mut cohort = stage_evidence(store, &query, limits, stage, as_of)?;
         if let Some(item) = item {
             cohort.routes.sort_by_key(|e| {
                 super::routing_context::fingerprint(&format!(
@@ -307,12 +353,12 @@ fn stage_evidence(
     store: &Store,
     query: &RouteQuery<'_>,
     limits: Limits<'_>,
-    stage: Option<&StageSpec>,
+    stage: &StageSpec,
     as_of: Timestamp,
 ) -> Result<CohortEvidence, ArchonError> {
     let mut cohort = store.cohort_evidence(query, as_of)?;
     let catalog = store.model_catalog();
-    let eligible = |e: &RouteEvidence| limits.allows(&catalog, stage, &e.route.choice);
+    let eligible = |e: &RouteEvidence| limits.allows(&catalog, Some(stage), &e.route.choice);
     cohort.routes.retain(eligible);
     let thin = !cohort.routes.iter().any(|e| e.route.runs >= 5);
     if thin && query.repo.is_some() && !cohort.feedback_history {
@@ -324,6 +370,7 @@ fn stage_evidence(
         cohort.routes.retain(eligible);
     }
     seed(&catalog, &mut cohort.routes, query, limits, stage);
+    assert_eq!(stage.id, query.stage);
     assert!(cohort.routes.iter().all(|e| e.route.stage == query.stage));
     assert!(cohort.routes.iter().all(|e| e.route.passed <= e.route.runs));
     let local = cohort.routes.iter().all(|e| e.route.repo.is_some());
@@ -348,12 +395,46 @@ fn eligible_model(catalog: &ModelCatalog, model: &ModelRef, max_tier: Tier) -> O
     }
 }
 
+/// The pooled defaults of the pipeline, including the effective efforts.
+pub(crate) fn pooled_routes(
+    store: &Store,
+    repo: Option<&RepoId>,
+    spec: &PipelineSpec,
+    limits: Limits<'_>,
+) -> Result<Vec<LearnedRoute>, ArchonError> {
+    let as_of = archon_core::now();
+    let mut routes = Vec::new();
+    for stage in &spec.file.stages {
+        let query = RouteQuery {
+            repo,
+            pipeline: spec.name(),
+            stage: &stage.id,
+            size: None,
+            context: None,
+        };
+        let cohort = stage_evidence(store, &query, limits, stage, as_of)?;
+        if let Some(chosen) = archon_queue::store::preferred_route(&cohort.routes) {
+            let mut route = chosen.route.clone();
+            route.choice.effort = limits.effective_effort(&route.choice);
+            route.repo = repo.cloned();
+            routes.push(route);
+        }
+    }
+    assert!(routes.iter().all(|r| r.runs >= 5 && r.passed <= r.runs));
+    assert!(
+        routes
+            .iter()
+            .all(|r| r.pipeline == spec.name() && spec.stage(&r.stage).is_some())
+    );
+    Ok(routes)
+}
+
 /// The corrected choice's samples in its cohort, read past the policy, and
 /// what a new default of the cohort selects now.
 pub(crate) fn standings(
     store: &Store,
     query: &RouteQuery<'_>,
-    (policy, max_tier): (&ModelPolicy, Tier),
+    (limits, stage): (Limits<'_>, Option<&StageSpec>),
     corrected: Option<&ModelChoice>,
     as_of: Timestamp,
 ) -> Result<(Option<ChoiceStanding>, Option<ChoiceStanding>), ArchonError> {
@@ -372,13 +453,16 @@ pub(crate) fn standings(
         }
         None => None,
     };
-    let limits = Limits {
-        policy,
-        max_tier,
-        sizing_cap: None,
+    let selected = if let Some(stage) = stage {
+        let cohort = stage_evidence(store, query, limits, stage, as_of)?;
+        archon_queue::store::preferred_route(&cohort.routes).map(|e| {
+            let mut selected = standing(e);
+            selected.choice.effort = limits.effective_effort(&selected.choice);
+            selected
+        })
+    } else {
+        None
     };
-    let cohort = stage_evidence(store, query, limits, None, as_of)?;
-    let selected = archon_queue::store::preferred_route(&cohort.routes).map(standing);
     assert!(corrected.as_ref().is_none_or(|c| c.passed <= c.runs));
     assert!(selected.as_ref().is_none_or(|s| s.runs >= 5));
     Ok((corrected, selected))
@@ -389,9 +473,8 @@ fn seed(
     evidence: &mut Vec<RouteEvidence>,
     query: &RouteQuery<'_>,
     limits: Limits<'_>,
-    stage: Option<&StageSpec>,
+    stage: &StageSpec,
 ) {
-    use archon_core::outcome::LearnedRoute;
     let mut models: Vec<_> = catalog.models().iter().map(|row| &row.model).collect();
     models.sort();
     for model in models {
@@ -404,7 +487,7 @@ fn seed(
                 .min(Effort::Medium),
             tier: None,
         };
-        if !limits.allows(catalog, stage, &choice)
+        if !limits.allows(catalog, Some(stage), &choice)
             || evidence
                 .iter()
                 .any(|e| e.route.choice.model == choice.model)
@@ -468,7 +551,7 @@ fn explanation(
         if explored {
             "bounded uncertainty exploration"
         } else if e.median_cost_usd.is_none() {
-            "conservative quality bound among unpriced routes"
+            "conservative quality bound with unknown cost"
         } else {
             "conservative quality bound with cost"
         },
@@ -618,33 +701,81 @@ mod tests {
     }
 
     #[test]
-    fn exploration_and_cached_choices_use_the_same_stage_floors() {
-        use archon_core::model_tier::CatalogModel;
+    fn unknown_cost_keeps_quality_comparable() {
+        let failed = evidence("failed", 1.0, 5, 0);
+        let reliable = RouteEvidence {
+            median_cost_usd: None,
+            ..evidence("reliable", 0.0, 100, 100)
+        };
+        let options = [failed, reliable];
+        assert!(options[0].quality_interval().1 >= 0.3);
+        assert_eq!(choose(&options, false).unwrap().0.route, options[1].route);
+    }
 
+    fn seed_fixture() -> (Store, PipelineSpec) {
+        use archon_core::model_tier::CatalogModel;
         let store = Store::open_in_memory().unwrap();
         store.configure_learning(&Default::default()).unwrap();
-        let choice =
-            |name| ModelChoice::pinned(format!("codex/{name}").parse().unwrap(), Effort::Medium);
-        let fast = choice("fast");
-        let strong = choice("strong");
-        let models = [(&fast, Tier::Fast), (&strong, Tier::Strong)];
         store.set_model_catalog(ModelCatalog::new(
-            models
-                .map(|(choice, tier)| CatalogModel {
-                    model: choice.model.clone(),
+            [("codex/fast", Tier::Fast), ("codex/strong", Tier::Strong)]
+                .into_iter()
+                .map(|(model, tier)| CatalogModel {
+                    model: model.parse().unwrap(),
                     tier: Some(tier),
                     is_default: false,
                 })
-                .into(),
+                .collect(),
         ));
         let mut spec = archon_pipeline::Catalog::builtin()
-            .get("ask")
+            .get("refactor")
             .unwrap()
             .clone();
-        let stage = &mut spec.file.stages[0];
-        stage.min_tier = Some(Tier::Frontier);
-        stage.min_effort = Some(Effort::High);
-        let stage = stage.id.clone();
+        spec.file.stages[0].min_tier = Some(Tier::Frontier);
+        spec.file.stages[0].min_effort = Some(Effort::High);
+        (store, spec)
+    }
+
+    #[test]
+    fn exploration_seeds_must_meet_both_floors_within_the_caps() {
+        let (store, spec) = seed_fixture();
+        let stage = &spec.file.stages[0];
+        let query = RouteQuery {
+            repo: None,
+            pipeline: spec.name(),
+            stage: &stage.id,
+            size: None,
+            context: None,
+        };
+        let seed_choices = |policy| {
+            let limits = Limits {
+                max_tier: Tier::Strong,
+                ..limits(policy)
+            };
+            stage_evidence(&store, &query, limits, stage, archon_core::now())
+                .unwrap()
+                .routes
+                .into_iter()
+                .map(|e| e.route.choice)
+                .collect::<Vec<_>>()
+        };
+        let capped = ModelPolicy {
+            max_effort: Some(Effort::Medium),
+            ..Default::default()
+        };
+        let strong = ModelChoice::pinned("codex/strong".parse().unwrap(), Effort::Medium);
+        assert_eq!(seed_choices(&capped), [strong], "tier floor limits seeds");
+        let uncapped = ModelPolicy::default();
+        assert!(
+            seed_choices(&uncapped).is_empty(),
+            "medium seeds cannot meet a high floor"
+        );
+    }
+
+    #[test]
+    fn replay_replaces_only_ineligible_choices_and_explains_legacy_choices() {
+        let (store, spec) = seed_fixture();
+        let stage = &spec.file.stages[0].id;
+        let second = &spec.file.stages[1].id;
         let policy = ModelPolicy {
             max_effort: Some(Effort::Medium),
             ..Default::default()
@@ -653,63 +784,62 @@ mod tests {
             max_tier: Tier::Strong,
             ..limits(&policy)
         };
-        let query = RouteQuery {
-            repo: None,
-            pipeline: spec.name(),
-            stage: &stage,
-            size: None,
-            context: None,
-        };
-        let seed_choices = |limits| {
-            stage_evidence(
-                &store,
-                &query,
-                limits,
-                spec.stage(&stage),
-                archon_core::now(),
-            )
-            .unwrap()
-            .routes
-            .into_iter()
-            .map(|e| e.route.choice)
-            .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            seed_choices(limits),
-            [strong.clone()],
-            "tier floor limits seeds"
-        );
-        assert!(
-            seed_choices(Limits {
-                policy: &ModelPolicy::default(),
-                ..limits
-            })
-            .is_empty(),
-            "medium seeds cannot meet a high floor"
-        );
         let item = (0..1000)
             .map(|n| QueueItemId::parse(&format!("qi_{n:026}")).unwrap())
             .find(|id| exploration(id, 0.1))
             .unwrap();
-        let mut low = strong.clone();
-        low.effort = Effort::Low;
-        for rejected in [fast, low] {
-            let cached = ModelPlan(BTreeMap::from([(stage.clone(), vec![rejected])]));
-            let raw =
-                serde_json::to_string(&(cached, BTreeMap::from([(&stage, "stale")]))).unwrap();
+        let choice = |name: &str, effort| {
+            ModelChoice::pinned(format!("codex/{name}").parse().unwrap(), effort)
+        };
+        let fast = choice("fast", Effort::Medium);
+        let low = choice("strong", Effort::Low);
+        let strong = choice("strong", Effort::Medium);
+        let asked = ModelPlan(BTreeMap::from([(second.clone(), vec![fast.clone()])]));
+        let why = || item_explanation(&store, &item);
+        for (rejected, saved_reason) in [
+            (fast, Some("codex/strong low: frozen evidence")),
+            (low.clone(), None),
+        ] {
+            let saved = ModelPlan(BTreeMap::from([
+                (stage.clone(), vec![rejected]),
+                (second.clone(), vec![low.clone()]),
+            ]));
+            let reasons: BTreeMap<_, _> = saved_reason.map(|r| (second, r)).into_iter().collect();
+            let raw = serde_json::to_string(&(saved, reasons)).unwrap();
             store
                 .save_learning_value(&format!("learning/choices/{item}"), &raw)
                 .unwrap();
-            let learned =
-                plan_for_item(&store, &item, None, &spec, limits, &ModelPlan::default()).unwrap();
-            assert_eq!(learned.0[&stage], [strong.clone()]);
-            let why = store
-                .kv_get(&format!("learning/routing/{item}"))
-                .unwrap()
-                .unwrap();
-            assert!(why.contains("codex/strong medium") && why.contains("cost unknown"));
-            assert!(!why.contains("stale"));
+            let pinned = plan_for_item(&store, &item, None, &spec, limits, (&asked, None)).unwrap();
+            assert_eq!(pinned.0.len(), 1);
+            assert_eq!(pinned.0[stage], [strong.clone()]);
+            assert!(!why().contains_key(second));
+            let learned = plan_for_item(
+                &store,
+                &item,
+                None,
+                &spec,
+                limits,
+                (&ModelPlan::default(), None),
+            )
+            .unwrap();
+            assert_eq!(learned.0[second], [low.clone()]);
+            let why = why();
+            assert!(
+                why[stage].starts_with("codex/strong medium:")
+                    && why[stage].contains("cost unknown")
+            );
+            assert!(why[second].starts_with(
+                saved_reason.unwrap_or("codex/strong low: reused the saved learned choice")
+            ));
         }
+    }
+
+    fn item_explanation(store: &Store, item: &QueueItemId) -> BTreeMap<String, String> {
+        let explanation = store
+            .kv_get(&format!("learning/routing/{item}"))
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&explanation).unwrap()
     }
 
     #[test]

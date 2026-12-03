@@ -420,9 +420,9 @@ no note with the request; a `reviewer` is sent only its order to check each
 requirement. Archon counts on that only while it still holds the very
 connection to Aether, with the feature, that the lead's create first went out
 on and was answered on; Aether restarting drops that connection. A child seen
-after any reconnect or restart of Aether or Archon, or under a lead recovered
-on a later connection, gets the note above, since Archon cannot tell which
-Aether created it; at worst it holds the request twice. A workspace path so long that the pointer leaves the request no
+after any reconnect or restart of Aether or Archon, under a lead recovered
+on a later connection, or under one whose create an earlier build sent, gets
+the note above, since Archon cannot tell which Aether created it; at worst it holds the request twice. A workspace path so long that the pointer leaves the request no
 room in the preamble creates the lead without one, shown by `get_stage`, and
 its children get the note. Once the item's brief is amended, a child created after it gets
 the current request as the note above, since its preamble holds the earlier

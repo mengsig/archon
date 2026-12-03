@@ -47,7 +47,8 @@
   trusted to carry its lead's preamble only while Archon holds the connection,
   to an Aether with the feature, that the lead's create went out and was
   answered on; any child seen after a reconnect or restart, or under a lead
-  recovered later, is sent the request as a note.
+  recovered later or created by an earlier build's create, is sent the
+  request as a note.
 - Archon sends a child the item's request only once the delegation policy
   admits it, and its brief stays pending until settled, so neither the event
   that announced it nor a sibling whose brief keeps failing loses it. A pending

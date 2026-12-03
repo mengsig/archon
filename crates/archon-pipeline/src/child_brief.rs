@@ -42,7 +42,19 @@ pub fn preamble_is_cut(item: &str, brief: &str) -> bool {
     render(item, (brief, 0), false, "").len() > CHILD_PREAMBLE_LIMIT
 }
 
-/// The `child_preamble` of item `item`'s stage lead: the worker's note, its
+/// Whether item `item`'s request `brief`, naming `whole` when cut, fits a
+/// preamble: a pointer so long its framing leaves no room for the request
+/// does not, and that lead gets none.
+pub fn preamble_fits(item: &str, brief: &str, whole: &str) -> bool {
+    assert!(!whole.contains('\n'), "the pointer is one line");
+    if !preamble_is_cut(item, brief) {
+        return true;
+    }
+    render(item, ("", brief.len()), false, whole).len() < CHILD_PREAMBLE_LIMIT / 2
+}
+
+/// The `child_preamble` of item `item`'s stage lead, which must fit
+/// ([`preamble_fits`]): the worker's note, its
 /// request cut on a character boundary so the whole stays within
 /// [`CHILD_PREAMBLE_LIMIT`], with the bytes omitted and `whole` named.
 pub fn child_preamble(item: &str, brief: &str, whole: &str) -> String {
@@ -242,6 +254,30 @@ mod tests {
                 &preamble[preamble.len() - 300..]
             );
         }
+    }
+
+    #[test]
+    fn a_pointer_too_long_for_the_framing_does_not_fit_a_preamble() {
+        let brief = "x".repeat(CHILD_PREAMBLE_LIMIT);
+        assert!(preamble_fits(
+            "qi_s",
+            "short",
+            &"p".repeat(CHILD_PREAMBLE_LIMIT)
+        ));
+        let framing = render("qi_p", ("", brief.len()), false, "").len();
+        let room = CHILD_PREAMBLE_LIMIT / 2 - framing;
+        let longest = "p".repeat(room - 1);
+        assert!(preamble_fits("qi_p", &brief, &longest), "just inside");
+        let preamble = child_preamble("qi_p", &brief, &longest);
+        assert!(preamble.len() <= CHILD_PREAMBLE_LIMIT);
+        assert!(
+            !preamble_fits("qi_p", &brief, &"p".repeat(room)),
+            "at the bound"
+        );
+        // Escaping a path's control characters can push it past the bound.
+        let escaped = one_line(&"\u{1}".repeat(room / 4));
+        assert!(escaped.len() >= room);
+        assert!(!preamble_fits("qi_p", &brief, &escaped));
     }
 
     #[test]

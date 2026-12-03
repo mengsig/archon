@@ -115,18 +115,31 @@ pub(super) async fn preamble_for(
             ArchonError::io("writing the whole request a lead's preamble names", error)
         })?,
     };
+    if !child_brief::preamble_fits(id, &item.brief, &whole) {
+        let text = format!(
+            "The path of item {id}'s whole request is too long for the preamble of this \
+             stage's lead, so the lead was created without one; Archon sends each child the \
+             request as a note instead."
+        );
+        let mut store = ctx.store.lock().await;
+        stage_note::warn(&mut store, &stage.id, "preamble-too-long", &text)?;
+        tracing::warn!(stage = %stage.id, "request pointer too long for a preamble; children get the note");
+        return Ok(None);
+    }
     let preamble = child_brief::child_preamble(id, &item.brief, &whole);
     assert!(preamble.len() <= child_brief::CHILD_PREAMBLE_LIMIT);
     Ok(Some((preamble, item.brief)))
 }
 
 /// Record the request `stage`'s lead `lead` was created with as its
-/// `child_preamble`, before any child of it is briefed. Idempotent: the frozen
-/// request stays until the run ends, so a replayed spawn reply marks it again.
+/// `child_preamble`, and `aether`, the process it was marked on, before any
+/// child of it is briefed. Idempotent: the frozen request stays until the run
+/// ends, and a replayed spawn reply keeps the process first marked.
 pub(super) fn mark_preamble(
     store: &mut Store,
     stage: &StageRun,
     lead: &AetherAgentId,
+    aether: Option<&str>,
 ) -> Result<(), ArchonError> {
     assert_eq!(
         stage.aether_agent.as_ref(),

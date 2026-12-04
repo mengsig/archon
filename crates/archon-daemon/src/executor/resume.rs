@@ -429,7 +429,7 @@ async fn update_kept(
     assert_eq!(stage.state, StageState::Spawning);
     let cost_budget_usd = {
         let store = ctx.store.lock().await;
-        regranted_cap(&store, stage, agent, stored.request.cost_budget_usd)?
+        regranted_cap(&store, stage, agent, stored.granted_budget())?
     };
     let park = stored
         .item_deadline

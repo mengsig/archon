@@ -156,6 +156,15 @@ pub(super) fn owe(
     stage: &StageRunId,
     delivery: Delivery,
 ) -> Result<(), ArchonError> {
+    let (key, raw) = appended(store, stage, delivery)?;
+    store.kv_set(&key, &raw)
+}
+
+pub(super) fn appended(
+    store: &Store,
+    stage: &StageRunId,
+    delivery: Delivery,
+) -> Result<(String, String), ArchonError> {
     assert!(!delivery.is_empty(), "a delivery brings something");
     assert!(!delivery.key.is_empty(), "a delivery is keyed");
     assert!(
@@ -164,7 +173,7 @@ pub(super) fn owe(
     );
     let mut all = load(store, stage)?;
     all.push(delivery);
-    store.kv_set(&key(stage), &serde_json::to_string(&all)?)
+    Ok((key(stage), serde_json::to_string(&all)?))
 }
 
 /// Whether stage run `stage` is still owed a model step for `choice`, which
@@ -468,16 +477,16 @@ fn current_limits(
         return Ok(delivery.clone());
     }
     let stored = match crate::executor::load_spawn(store, stage) {
-        Ok(spawn) => spawn.request,
+        Ok(spawn) => spawn,
         Err(ArchonError::NotFound(_)) => return Ok(delivery.clone()),
         Err(error) => return Err(error),
     };
     let deadline = delivery
         .deadline
-        .map(|asked| stored.deadline.map_or(asked, |now| now.max(asked)));
+        .map(|asked| stored.request.deadline.map_or(asked, |now| now.max(asked)));
     let cost_budget_usd = delivery
         .cost_budget_usd
-        .map(|asked| stored.cost_budget_usd.unwrap_or(asked));
+        .map(|asked| stored.granted_budget().unwrap_or(asked));
     assert!(
         deadline >= delivery.deadline,
         "a deadline is only ever raised"

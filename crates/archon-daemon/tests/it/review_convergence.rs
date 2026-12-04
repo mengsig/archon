@@ -324,38 +324,25 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
             ]
         }),
     );
-    let defect_id = format!("{}:1", still_open.agent.as_ref().unwrap());
     handle(&h, &still_open).await;
+    let tally = read_tally(&h, &lead).await;
+    assert_eq!(rounds(&tally), 2, "the re-review is a round");
+    let blocking = tally["fails"][1]["findings"].as_array().unwrap();
     assert_eq!(
-        rounds(&read_tally(&h, &lead).await),
+        blocking.len(),
         2,
-        "the re-review is a round"
+        "both the defect and the open ID block: {tally}"
     );
-    // The second round caps the review: the cap's note lists what blocks.
-    let (_, last) = h.backend.messages().pop().unwrap();
-    assert!(last.starts_with("The review reached the cap"), "{last}");
-    assert!(
-        last.contains(&defect_id) && last.contains(&first_id),
-        "{last}"
-    );
+    // The second round caps the review: the lead finishes, then Archon escalates.
+    assert!(tally["lead_wait"].is_string(), "{tally}");
     assert_eq!(stage_of(&h, &lead).await.state, StageState::Running);
 }
 
-/// Inbox report: a capped lead said it was "waiting for Archon's one final
-/// confirmation request" and sat idle for hours. Archon names the trailers it
-/// still owes, then ends the stage itself once the bound passes.
+/// Inbox report: a capped lead sat idle for hours instead of finishing.
+/// Archon ends the stage itself once the bound passes.
 #[tokio::test]
-async fn a_capped_lead_missing_trailers_is_told_and_then_ended() {
+async fn a_capped_lead_that_never_finishes_is_ended() {
     let review = Loop::at_cap(Fixes::OnlyOne).await;
-    let told = review.h.backend.messages().pop().unwrap().1;
-    assert!(
-        told.contains("(1 in all)") && told.contains(&format!("- {}: ", review.new_id)),
-        "the lead is told which trailer it owes: {told}"
-    );
-    assert!(
-        !told.contains(&format!("- {}: ", review.first_id)),
-        "{told}"
-    );
     review.h.dispatch().await;
     assert_eq!(
         review.stage().await.state,
@@ -369,81 +356,18 @@ async fn a_capped_lead_missing_trailers_is_told_and_then_ended() {
     };
     assert!(error.starts_with("ESCALATE:"), "{error}");
     assert!(
-        error.contains("no commit carried a `Review-Fix` trailer"),
+        error.contains("the lead neither finished nor committed"),
         "{error}"
     );
     assert!(error.contains(&review.new_id), "{error}");
 }
 
-/// Fixes committed and the confirmation instructions sent, but no reviewer
-/// follows: the bound starts again at the instructions and then ends the stage.
+/// The capped lead keeps committing its fixes: a commit just before the
+/// deadline is progress, so the next sweep starts the bound again.
 #[tokio::test]
-async fn a_capped_lead_that_never_delegates_the_confirmation_is_ended() {
-    let review = Loop::at_cap(Fixes::All).await;
-    let told = review.h.backend.messages();
-    assert!(
-        told.iter()
-            .any(|(_, note)| note.contains("exactly one reviewer"))
-    );
-    review.h.dispatch().await;
-    assert_eq!(review.stage().await.state, StageState::Running);
-    let tally = read_tally(&review.h, &review.lead).await;
-    assert!(
-        tally["fix_wait"].is_null(),
-        "the instructions were delivered"
-    );
-    age_lead_wait(&review.h, &review.lead).await;
-    review.h.dispatch().await;
-    let StageState::Failed { error } = review.stage().await.state else {
-        panic!("the sweep ends a stage left waiting");
-    };
-    assert!(
-        error.contains("no confirmation reviewer passed or failed"),
-        "{error}"
-    );
-    assert_eq!(
-        review.h.backend.messages().len(),
-        told.len(),
-        "the sweep resends no instructions"
-    );
-}
-
-/// A tally saved before the bound existed, its confirmation instructions
-/// delivered: the sweep still revisits it, starts the bound and ends the stage.
-#[tokio::test]
-async fn a_confirmation_delivered_before_the_upgrade_is_still_ended() {
+async fn a_commit_during_the_cap_wait_restarts_the_bound() {
     let review = Loop::at_cap(Fixes::All).await;
     review.h.dispatch().await;
-    let mut tally = read_tally(&review.h, &review.lead).await;
-    assert!(
-        tally["fix_wait"].is_null() && tally["confirm"].is_object(),
-        "{tally}"
-    );
-    let legacy = tally.as_object_mut().unwrap();
-    legacy.remove("lead_wait");
-    legacy.remove("lead_wait_head");
-    write_tally(&review.h, &review.lead, &tally).await;
-
-    review.h.dispatch().await;
-    assert_eq!(review.stage().await.state, StageState::Running);
-    age_lead_wait(&review.h, &review.lead).await;
-    review.h.dispatch().await;
-    let StageState::Failed { error } = review.stage().await.state else {
-        panic!("the sweep ends a legacy stage left waiting");
-    };
-    assert!(
-        error.contains("no confirmation reviewer passed or failed"),
-        "{error}"
-    );
-}
-
-/// The lead keeps committing while the confirmation is awaited: a commit just
-/// before the deadline is progress, so the next sweep starts the bound again.
-#[tokio::test]
-async fn a_commit_during_the_confirmation_wait_restarts_the_bound() {
-    let review = Loop::at_cap(Fixes::All).await;
-    review.h.dispatch().await;
-    assert!(read_tally(&review.h, &review.lead).await["fix_wait"].is_null());
     age_lead_wait(&review.h, &review.lead).await;
     let workspace = review
         .h
@@ -470,98 +394,8 @@ async fn a_commit_during_the_confirmation_wait_restarts_the_bound() {
         panic!("with no further commit the bound still ends the stage");
     };
     assert!(
-        error.contains("no confirmation reviewer passed or failed"),
+        error.contains("the lead neither finished nor committed"),
         "{error}"
-    );
-}
-
-/// The confirmation instructions fail to arrive at first and reach the lead
-/// on a later sweep: the bound starts at that delivery, not before it.
-#[tokio::test]
-async fn a_retried_confirmation_delivery_starts_the_bound_when_it_arrives() {
-    let (review, third) = Loop::pending_cap(Fixes::All).await;
-    let h = &review.h;
-    h.backend
-        .fail_next_message(ArchonError::Unavailable("no delivery receipt".into()));
-    let failed = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        pump::handle_fleet_event(&h.ctx, &third),
-    )
-    .await
-    .expect("the review event responds");
-    assert!(matches!(failed, Err(ArchonError::Unavailable(_))));
-    let mut tally = read_tally(h, &review.lead).await;
-    assert!(
-        tally["fix_wait"].is_object() && tally["lead_wait"].is_null(),
-        "no bound runs before the instructions arrive: {tally}"
-    );
-    // The delivery stayed refused for longer than the bound.
-    let stale = archon_core::now() - chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES + 1);
-    tally["lead_wait"] = json!(stale);
-    write_tally(h, &review.lead, &tally).await;
-
-    h.dispatch().await;
-    assert_eq!(review.stage().await.state, StageState::Running);
-    let tally = read_tally(h, &review.lead).await;
-    assert!(tally["fix_wait"].is_null(), "delivered on retry: {tally}");
-    let started = tally["lead_wait"].clone();
-    let since: archon_core::Timestamp = serde_json::from_value(started.clone()).unwrap();
-    assert!(since > stale, "the bound starts at delivery: {tally}");
-    h.dispatch().await;
-    assert_eq!(
-        read_tally(h, &review.lead).await["lead_wait"],
-        started,
-        "a later sweep does not start it again"
-    );
-    let confirmations = h.backend.messages();
-    let confirmations = confirmations
-        .iter()
-        .filter(|(_, note)| note.contains("exactly one reviewer"));
-    assert_eq!(confirmations.count(), 1, "the lead is told once");
-}
-
-/// Aether keeps no receipt, so a send whose acknowledgement was lost, or that
-/// archond died before saving, is sent again. The first send's time is kept
-/// before any send, even for a tally saved before that field, and no retry moves
-/// it: once the bound passes with no send acknowledged, the stage ends.
-#[tokio::test]
-async fn unacknowledged_confirmation_sends_end_the_stage_after_the_bound() {
-    let (review, third) = Loop::pending_cap(Fixes::All).await;
-    let h = &review.h;
-    let lost_send = || async {
-        h.backend
-            .fail_next_message(ArchonError::Unavailable("no delivery receipt".into()));
-        let lost = pump::handle_fleet_event(&h.ctx, &third).await;
-        assert!(matches!(lost, Err(ArchonError::Unavailable(_))), "{lost:?}");
-        read_tally(h, &review.lead).await
-    };
-    let mut tally = lost_send().await;
-    assert!(
-        tally["confirm_sent"].is_string(),
-        "kept before the send: {tally}"
-    );
-    tally.as_object_mut().unwrap().remove("confirm_sent");
-    write_tally(h, &review.lead, &tally).await;
-    let kept = lost_send().await["confirm_sent"].clone();
-    assert!(kept.is_string(), "a legacy pending send keeps one too");
-    let mut tally = lost_send().await;
-    assert_eq!(tally["confirm_sent"], kept, "a retry does not move it");
-
-    let first = archon_core::now() - chrono::Duration::minutes(REVIEW_CAP_WAIT_MINUTES + 1);
-    tally["confirm_sent"] = json!(first);
-    write_tally(h, &review.lead, &tally).await;
-    h.dispatch().await;
-    let StageState::Failed { error } = review.stage().await.state else {
-        panic!("sends unacknowledged for the bound end the stage");
-    };
-    assert!(error.starts_with("ESCALATE:"), "{error}");
-    assert!(error.contains("no send was acknowledged"), "{error}");
-    let told = h.backend.messages();
-    assert!(
-        !told
-            .iter()
-            .any(|(_, note)| note.contains("exactly one reviewer")),
-        "no send after the deadline"
     );
 }
 
@@ -595,80 +429,25 @@ async fn a_capping_fail_no_event_counted_is_found_by_the_sweep() {
 
     h.dispatch().await;
 
-    assert_eq!(rounds(&read_tally(&h, &lead).await), 2);
-    let told = h.backend.messages();
-    let capped = told
-        .iter()
-        .filter(|(_, note)| note.starts_with("The review reached the cap"));
-    let notes: Vec<_> = capped.collect();
-    assert_eq!(notes.len(), 1, "{told:?}");
-    assert!(notes[0].1.contains(&format!("{reviewer}:1")), "{told:?}");
+    let tally = read_tally(&h, &lead).await;
+    assert_eq!(rounds(&tally), 2);
+    assert_eq!(tally["fails"][1]["agent"], reviewer.as_str(), "{tally}");
+    assert!(
+        tally["lead_wait"].is_string(),
+        "the cap waits on the lead: {tally}"
+    );
     assert_eq!(stage_of(&h, &lead).await.state, StageState::Running);
 }
 
-/// The note on missing trailers lists every capped ID still lacking one and
-/// the head after which they count, and goes again whenever that set changes,
-/// back to an earlier set included.
+/// A capping review whose count keeps failing would leave its lead waiting
+/// on nothing: past the bound the stage escalates instead.
 #[tokio::test]
-async fn the_lead_is_told_each_time_the_missing_trailers_change() {
-    let review = Loop::at_cap(Fixes::None).await;
-    let workspace = review
-        .h
-        .ctx
-        .store
-        .lock()
-        .await
-        .run(&review.lead.run)
-        .unwrap()
-        .workspace;
-    let both = [review.first_id.as_str(), review.new_id.as_str()];
-    let names = |note: &str, owed: &[&str]| {
-        let head = format!("No commit after `{}` counts", review.capped_head);
-        let listed = |id: &&str| note.contains(&format!("- {id}: "));
-        note.contains(&head)
-            && note.contains(&format!("({} in all)", owed.len()))
-            && both.iter().all(|id| listed(id) == owed.contains(id))
-    };
-    let cap_notes = || {
-        let told = review.h.backend.messages().into_iter();
-        told.map(|(_, note)| note)
-            .filter(|note| note.starts_with("The review reached the cap"))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(cap_notes().len(), 1);
-    assert!(names(&cap_notes()[0], &both), "{:?}", cap_notes());
-
-    let trailer = format!("Review-Fix: {}", review.first_id);
-    for round in 0..2 {
-        std::fs::write(workspace.join("fix.txt"), "fixed\n").unwrap();
-        git(&workspace, &["add", "fix.txt"]);
-        git(&workspace, &["commit", "-qm", "Fix one", "-m", &trailer]);
-        review.h.dispatch().await;
-        review.h.dispatch().await;
-        assert_eq!(cap_notes().len(), 2 + 2 * round, "told once per change");
-        let last = cap_notes().pop().unwrap();
-        assert!(names(&last, &both[1..]), "{last}");
-
-        git(&workspace, &["reset", "-q", "--hard", "HEAD~1"]);
-        review.h.dispatch().await;
-        assert_eq!(
-            cap_notes().len(),
-            3 + 2 * round,
-            "an earlier set is told again"
-        );
-        assert!(names(&cap_notes().pop().unwrap(), &both));
-    }
-}
-
-/// A capped review whose handoff keeps failing would leave its lead with no
-/// instructions: past the bound the stage escalates instead.
-#[tokio::test]
-async fn a_cap_handoff_that_keeps_failing_ends_the_stage() {
+async fn a_cap_count_that_keeps_failing_ends_the_stage() {
     let (review, third) = Loop::pending_cap(Fixes::None).await;
     let h = &review.h;
     let refuse = || {
         h.backend
-            .fail_next_message(ArchonError::Unavailable("no delivery receipt".into()));
+            .fail_next_outcome(ArchonError::Unavailable("no delivery receipt".into()));
     };
     refuse();
     let failed = pump::handle_fleet_event(&h.ctx, &third).await;
@@ -686,24 +465,24 @@ async fn a_cap_handoff_that_keeps_failing_ends_the_stage() {
     h.dispatch().await;
 
     let StageState::Failed { error } = review.stage().await.state else {
-        panic!("a handoff failing past the bound ends the stage");
+        panic!("a count failing past the bound ends the stage");
     };
     assert!(error.starts_with("ESCALATE:"), "{error}");
     assert!(error.contains("no delivery receipt"), "{error}");
 }
 
-/// A handoff that succeeds on a later try starts no bound.
+/// A count that succeeds on a later try starts no bound.
 #[tokio::test]
-async fn a_cap_handoff_that_recovers_forgets_its_failure() {
+async fn a_cap_count_that_recovers_forgets_its_failure() {
     let (review, third) = Loop::pending_cap(Fixes::None).await;
     let h = &review.h;
     h.backend
-        .fail_next_message(ArchonError::Unavailable("no delivery receipt".into()));
+        .fail_next_outcome(ArchonError::Unavailable("no delivery receipt".into()));
     assert!(pump::handle_fleet_event(&h.ctx, &third).await.is_err());
     h.dispatch().await;
     let tally = read_tally(h, &review.lead).await;
     assert!(tally["failing_since"].is_null(), "{tally}");
-    assert!(tally["fix_wait"]["delivered"].is_string(), "{tally}");
+    assert!(tally["lead_wait"].is_string(), "{tally}");
 }
 
 /// archond died after saving the cap's stop and before stopping the agent:
@@ -717,7 +496,7 @@ async fn a_saved_stop_that_never_reached_the_stage_is_issued_by_the_sweep() {
         }
         let mut tally = read_tally(&review.h, &review.lead).await;
         let kept = tally.as_object_mut().unwrap();
-        for wait in ["fix_wait", "lead_wait", "lead_wait_head"] {
+        for wait in ["lead_wait", "lead_wait_head"] {
             kept.remove(wait);
         }
         tally["stopped"] = json!("ESCALATE: the review reached the cap");
@@ -972,7 +751,7 @@ async fn stage_of(h: &Harness, lead: &StageRun) -> StageRun {
 }
 
 /// Move the cap's wait on the lead past the bound, as if it had sat idle.
-async fn age_lead_wait(h: &Harness, lead: &StageRun) {
+pub(crate) async fn age_lead_wait(h: &Harness, lead: &StageRun) {
     let mut tally = read_tally(h, lead).await;
     assert!(
         tally["lead_wait"].is_string(),

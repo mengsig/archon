@@ -20,7 +20,9 @@ use archon_core::notify::NotificationKind;
 use archon_core::ports::{DescendantState, NetworkPolicy};
 use archon_core::protocol::{PauseTarget, Reply, Request};
 use archon_core::queue::QueueState;
-use archon_core::run::{PipelineRun, RunState, StageOutcome, StageRun, StageState};
+use archon_core::run::{
+    PipelineRun, RunState, StageOutcome, StageRun, StageState, review_tally_key,
+};
 use archon_daemon::{dispatcher, executor, pump};
 use common::delivery::{
     FakeGh, add_origin, origin_of, pass_by, pushed, record, reviewed_by, shipped_by, verdict_on,
@@ -4415,8 +4417,19 @@ async fn escalated(h: &Harness, lead: &StageRun) -> Option<String> {
     }
 }
 
-/// One failing round goes on; the second stops the stage with an escalation that
-/// lists the latest blocking findings, which ends the run for the orchestrator.
+/// The capped lead commits its fixes and finishes: its completion escalates.
+async fn capped_lead_finishes(h: &Harness, lead: &StageRun) -> String {
+    assert_eq!(escalated(h, lead).await, None, "the cap waits on the lead");
+    let tally = h.kv(&review_tally_key(&lead.id)).await.unwrap_or_default();
+    assert!(tally.contains("lead_wait"), "{tally}");
+    h.settle_running(|_| completed("implemented")).await;
+    escalated(h, lead)
+        .await
+        .expect("the capped completion escalates")
+}
+
+/// One failing round goes on; after the second the lead finishes, and its stage fails
+/// with an escalation that lists the latest blocking findings, ending the run.
 #[tokio::test]
 async fn the_second_failing_review_round_stops_the_stage_and_escalates() {
     let h = Harness::new().await;
@@ -4425,9 +4438,7 @@ async fn the_second_failing_review_round_stops_the_stage_and_escalates() {
     review_round_fails(&h, &lead, 1).await;
     assert_eq!(escalated(&h, &lead).await, None, "one round goes on");
     review_round_fails(&h, &lead, 2).await;
-    let error = escalated(&h, &lead)
-        .await
-        .expect("the second round stops it");
+    let error = capped_lead_finishes(&h, &lead).await;
     assert!(error.starts_with("ESCALATE:"), "{error}");
     assert!(error.contains("failed 2 rounds"), "{error}");
     let (latest, earlier) = error
@@ -4438,8 +4449,6 @@ async fn the_second_failing_review_round_stops_the_stage_and_escalates() {
         "{error}"
     );
     assert!(earlier.contains("finding 1"), "{error}");
-    let cancelled = h.backend.cancelled();
-    assert!(cancelled.contains(&lead_agent(&lead)), "{cancelled:?}");
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
         panic!("an escalation ends the run");
     };
@@ -4486,9 +4495,7 @@ async fn a_fail_an_earlier_archond_could_not_read_counts_as_a_round_after_the_up
         .kv_set(&key, &legacy.to_string())
         .unwrap();
     review_round_fails(&h, &lead, 2).await;
-    let error = escalated(&h, &lead)
-        .await
-        .expect("the reread fail is the first of two rounds");
+    let error = capped_lead_finishes(&h, &lead).await;
     assert!(error.contains("failed 2 rounds"), "{error}");
     assert!(error.contains("finding 1"), "{error}");
 }
@@ -4561,9 +4568,7 @@ async fn a_woken_lead_s_earlier_read_fails_count_when_their_events_replay_after_
     );
     pump::handle_fleet_event(&h.ctx, &old[0]).await.unwrap();
     pump::handle_fleet_event(&h.ctx, &old[0]).await.unwrap();
-    let error = escalated(&h, &woken)
-        .await
-        .expect("the earlier-read fail is a round");
+    let error = capped_lead_finishes(&h, &woken).await;
     assert!(error.contains("failed 2 rounds"), "{error}");
     assert_eq!(
         error.matches("finding 1").count(),
@@ -4618,9 +4623,7 @@ async fn a_fail_with_no_blocking_finding_adds_no_round() {
         "nothing blocking was named"
     );
     review_round_fails(&h, &lead, 5).await;
-    let error = escalated(&h, &lead)
-        .await
-        .expect("a second blocking round stops it");
+    let error = capped_lead_finishes(&h, &lead).await;
     assert!(error.contains("failed 2 rounds"), "{error}");
 }
 
@@ -4828,15 +4831,17 @@ async fn only_a_live_fresh_lead_owing_a_review_is_told_of_an_unreadable_reviewer
     );
 }
 
-/// The cap's cancel went unanswered: the next sweep stops the stage.
+/// The cap's cancel of a lead past its wait went unanswered: the next sweep stops the stage.
 #[tokio::test]
 async fn a_capped_stage_whose_cancel_went_unanswered_is_stopped_by_the_sweep() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
     review_round_fails(&h, &lead, 1).await;
-    h.backend.fail_next_cancel(unreachable_aether());
     review_round_fails(&h, &lead, 2).await;
+    crate::review_convergence::age_lead_wait(&h, &lead).await;
+    h.backend.fail_next_cancel(unreachable_aether());
+    h.dispatch().await;
     assert_eq!(
         escalated(&h, &lead).await,
         None,
@@ -4892,7 +4897,7 @@ async fn the_round_cap_replaces_a_stall_whose_cancel_went_unanswered() {
         "the stall's cancel went unanswered"
     );
     review_round_fails_quietly(&h, &lead, 2).await;
-    let error = escalated(&h, &lead).await.expect("the cap stops it");
+    let error = capped_lead_finishes(&h, &lead).await;
     assert!(
         error.starts_with("ESCALATE:") && error.contains("finding 2"),
         "{error}"
@@ -4907,8 +4912,15 @@ async fn a_stall_found_while_the_caps_cancel_is_owed_keeps_the_escalation() {
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
     review_round_fails_quietly(&h, &lead, 1).await;
-    h.backend.fail_next_cancel(unreachable_aether());
     review_round_fails_quietly(&h, &lead, 2).await;
+    crate::review_convergence::age_lead_wait(&h, &lead).await;
+    h.backend.fail_next_cancel(unreachable_aether());
+    h.dispatch().await;
+    assert_eq!(
+        escalated(&h, &lead).await,
+        None,
+        "the cap's cancel went unanswered"
+    );
     lead_looks_stalled(&h, &lead);
     h.backend.fail_next_cancel(unreachable_aether());
     h.dispatch().await;
@@ -4954,7 +4966,8 @@ async fn a_cap_marked_while_a_completion_is_verified_still_escalates() {
 }
 
 /// The events of the reviewers that failed two rounds were all missed: the
-/// next reviewer's event, or else the lead's completion, finds them.
+/// next reviewer's event, or else the lead's completion, finds them, and the
+/// lead's completion escalates.
 #[tokio::test]
 async fn failed_rounds_whose_events_were_missed_still_cap_the_stage() {
     for completes in [false, true] {
@@ -4975,6 +4988,7 @@ async fn failed_rounds_whose_events_were_missed_still_cap_the_stage() {
             executor::reviewer_settled(&h.ctx, &lead_id, &next)
                 .await
                 .unwrap();
+            capped_lead_finishes(&h, &lead).await;
         }
         let error = escalated(&h, &lead)
             .await
@@ -5030,7 +5044,7 @@ async fn a_fail_read_late_is_ordered_by_its_reviewer_s_creation() {
             .await
             .unwrap();
     }
-    let error = escalated(&h, &lead).await.expect("two rounds cap it");
+    let error = capped_lead_finishes(&h, &lead).await;
     let (latest, earlier) = error
         .split_once("Earlier rounds")
         .expect("earlier rounds are listed apart");
@@ -5059,9 +5073,7 @@ async fn a_restart_in_the_middle_of_a_round_counts_it_once() {
     h.restart();
     executor::recover(&h.ctx).await.expect("recover");
     pump::handle_fleet_event(&h.ctx, &event).await.unwrap();
-    let error = escalated(&h, &lead)
-        .await
-        .expect("the second round caps it");
+    let error = capped_lead_finishes(&h, &lead).await;
     assert!(error.contains("failed 2 rounds"), "{error}");
     let (findings, reviewers) = error
         .split_once("The reviewers' results (")

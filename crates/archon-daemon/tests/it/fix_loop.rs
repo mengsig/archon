@@ -887,6 +887,17 @@ async fn a_resumed_attempt_counts_its_own_missed_rounds_and_no_earlier_ones() {
         .await
         .unwrap();
     let capped = h.ctx.store.lock().await.stage_run(&fix.id).unwrap();
+    assert_eq!(
+        capped.state,
+        StageState::Running,
+        "a capped lead may still commit"
+    );
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "could not fix every blocker".into(),
+        infra: false,
+    })
+    .await;
+    let capped = h.ctx.store.lock().await.stage_run(&fix.id).unwrap();
     let StageState::Failed { error } = capped.state else {
         panic!("its own three rounds cap it: {:?}", capped.state);
     };

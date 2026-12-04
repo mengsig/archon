@@ -1318,8 +1318,8 @@ In a re-review, a new missing or weak test is a follow-up with `\"category\": \"
 /// Parallel reviewers of one head count as one round in the stage attempt.
 pub const REVIEW_ROUND_CAP: usize = 2;
 
-/// Minutes archond waits on a capped lead with no reviewer reading, for its
-/// fix trailers and then for its confirmation reviewer, before it ends the stage.
+/// Minutes archond waits on a capped lead to finish, from the cap or its last
+/// commit, with nothing it delegated running, before it ends the stage.
 pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
 
 const REVIEW_ROUNDS_RULE: &str = "\

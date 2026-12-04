@@ -1613,14 +1613,7 @@ and has it reviewed:
   `REVIEWER INFRASTRUCTURE:`. At two failed rounds, commit fixes for every
   open blocker with `Review-Fix: <id>` trailers and finish: Archon escalates,
   with no third round, or ends the stage after 30 minutes
-  with no new commit and nothing the lead delegated running. While trailers are
-  missing it names the IDs and the head they must follow, and says so again when
-  either changes. Large finding lists are linked from the handoff.
-  For a dispute, a distinct empty commit can carry the trailer and quote
-  the text that refutes the finding. The confirmation must explicitly
-  withdraw every finding addressed only by such a commit. An unchanged
-  tree provides no evidence of a code fix.
-  Missing fixes, a failed confirmation, or early completion escalates. A
+  with no new commit and nothing the lead delegated running. A
   retry on the same branch keeps the earlier runs' reviews while the branch
   holds their heads, so its new lead owes only the whole reads they lack and
   a delta review of its own commits; a

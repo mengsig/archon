@@ -3027,24 +3027,17 @@ and a stop saved but never issued is issued, whether or not the count
 succeeds. A child whose result cannot be read keeps every later child unread,
 so no verdict is read without the finding IDs before it; what was read up to
 it is saved. One that cites a finding ID of an earlier reviewer not read yet,
-still listed live or with its event still to come, waits for it the same way.
-While trailers are missing,
-archond tells the lead which capped IDs have none after which head, and tells
-it again each time that changes, back to an earlier list included. A stage
+still listed live or with its event still to come, waits for it the same way. A stage
 whose count or handoff fails (git, Aether) for `REVIEW_CAP_WAIT_MINUTES`
 without one success, while its review is capped or its unread children could
 cap it, is ended too, the error in its reason. A reviewer still listed live
 that one of them waits on counts as unread here. If the children cannot even
 be listed, a review one round short of the cap is bounded the same way.
-After `REVIEW_CAP_WAIT_MINUTES` (30) with no
-child of the lead running, counted for the trailers from the cap or the
-lead's last commit, and for the confirmation reviewer from its instructions,
-archond ends the stage itself with the `ESCALATE:` error below, naming what
-it waited for. A tally saved before the bound existed, with its confirmation
-instructions delivered, is swept too until its confirmation passes, and its
-bound starts at that sweep. The reviewer must explicitly resolve every capped ID and pass the
-delta. A new or unresolved blocker ends the stage. The normal branch and
-coverage checks still apply. When a finding list is too large for an inbox
+When the capped lead finishes, fails or times out,
+its settle counts the same rounds and fails the stage with the `ESCALATE:`
+error below, whatever a later reviewer said. After `REVIEW_CAP_WAIT_MINUTES` (30) with no
+child of the lead running and no new commit since the cap or the lead's last
+one, archond ends the stage itself with that error, naming what it waited for. When a finding list is too large for an inbox
 message or a resumed objective, it is written in full to an ignored file
 under `.archon/reports/` in the shared worktree.
 When the cap stops the stage, it fails with an

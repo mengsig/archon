@@ -23,6 +23,16 @@ pub(crate) fn is_reviewer(role: &str) -> bool {
     role.eq_ignore_ascii_case(REVIEWER_ROLE)
 }
 
+/// The reviewers `lead` delegated directly, in the order Aether lists them.
+pub(super) fn reviewers<'a>(
+    lead: &AetherAgentId,
+    beneath: &'a [Descendant],
+) -> impl Iterator<Item = &'a Descendant> {
+    beneath
+        .iter()
+        .filter(move |d| &d.parent == lead && is_reviewer(&d.role))
+}
+
 /// A stage attempt's review as a new reviewer child of its lead finds it.
 pub(crate) struct AttemptReview {
     /// `kv`: the reviewers admitted, by agent, under the attempt so a warm resume keeps them.

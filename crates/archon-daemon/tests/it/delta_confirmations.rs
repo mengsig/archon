@@ -299,8 +299,8 @@ async fn a_confirmation_that_skips_the_fix_keeps_the_change_from_shipping() {
     }
 }
 
-/// Fail, fix one, a delta fail that confirms it and lists the other again,
-/// fix that, and a delta pass from the second fail confirming it: the change ships.
+/// Fail, fix one, a delta pass that confirms it and keeps the other open, fix that,
+/// and a delta pass from the second head confirming it: the change ships.
 #[tokio::test]
 async fn a_chain_of_delta_reviews_settles_each_blocker_where_it_was_confirmed() {
     let h = Harness::new().await;
@@ -309,18 +309,16 @@ async fn a_chain_of_delta_reviews_settles_each_blocker_where_it_was_confirmed() 
     let workspace = h.run(&item.id).await.workspace;
     let fixed = failed_then_fixed(&h, &lead, &workspace).await;
     let [one, two] = fixed.ids.clone();
-    let still = json!([{"id": two, "title": "lock still held", "blocking": true,
-        "failure_scenario": "two callers still deadlock", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     let second_head = fixed.shipped["commit"].clone();
-    let relisting = json!({"verdict": "fail", "base": fixed.failed_head, "head": second_head,
-        "findings": still, "resolved_findings": [one]});
-    let event = reporter(&h, &lead, relisting);
+    // A pass keeps the other blocker open explicitly: a second fail would cap the review.
+    let keeping = json!({"verdict": "pass", "base": fixed.failed_head, "head": second_head,
+        "findings": [], "resolved_findings": [one, {"id": two, "status": "open"}]});
+    let event = reporter(&h, &lead, keeping);
     handle(&h, &event).await;
     let second = event.agent.unwrap();
-    let relisted = format!("{second}:1");
-    let shipped = commit_fix(&workspace, "unlocked", &[two.clone(), relisted.clone()]);
+    let shipped = commit_fix(&workspace, "unlocked", std::slice::from_ref(&two));
     let confirm = json!({"verdict": "pass", "base": second_head, "head": shipped["commit"],
-        "findings": [], "resolved_findings": [two, {"id": relisted}]});
+        "findings": [], "resolved_findings": [two]});
     let third = delta_review(&h, &lead, PASS, confirm).await;
     lead_passes(&h, &fixed, &shipped, &[&fixed.first, &second, &third]).await;
     let state = h.state(&item.id).await;

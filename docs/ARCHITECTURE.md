@@ -3057,7 +3057,7 @@ a non-fresh `retry_item`; accept the head with a `retry_item` whose
 `brief_append` moves the open findings to follow-ups, and whose new lead has
 the head read whole again by as many reviewers as the level needs; or stop by
 leaving the item failed. The cap is per stage attempt, so the retry's run gets
-three rounds of its own.
+two rounds of its own.
 
 Reviews carry across runs on one branch. When it checks a stage, archond also
 reads the completed `reviewer` children of the same stage's leads in the item's

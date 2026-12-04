@@ -11,6 +11,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
+use archon_core::run::StageRun;
 use serde_json::Value;
 
 use crate::context::DaemonContext;
@@ -67,7 +68,8 @@ pub(super) async fn alone_violation(
 }
 
 /// Reviewers are exempt from Aether's worker slots. A lead owing one review
-/// has a single active reviewer slot of its own.
+/// has a single active reviewer slot of its own, and an attempt admits at
+/// most the reviewers it owes and one verifier.
 pub(super) async fn round_violation(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
@@ -104,23 +106,36 @@ pub(super) async fn round_violation(
         .drivers
         .get(&stage.run)
         .map_or(0, |driver| driver.reviewers_owed(&stage.stage_id));
-    if owed == 0 {
+    if owed == 0 || review_admission::was_admitted(&*ctx.store.lock().await, &stage.id, agent)? {
         return Ok(None);
     }
     let children = ctx.backend.descendants(lead).await?;
     if review_admission::exhausted_at_dispatch(ctx, &stage, &children).await? {
         return Ok(Some(review_admission::EXHAUSTED.into()));
     }
-    if owed != 1 {
-        return Ok(None);
+    if owed == 1
+        && let Some(why) = standard_refusal(ctx, &stage, (lead, agent), &children).await?
+    {
+        return Ok(Some(why));
     }
-    if let Some(why) = standard_round_refusal(lead, agent, &children) {
+    let mut store = ctx.store.lock().await;
+    review_admission::admit_reviewer(&mut store, &stage.id, agent, owed)
+}
+
+/// Why a standard review's one reviewer slot refuses `agent` now.
+async fn standard_refusal(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (lead, agent): (&AetherAgentId, &AetherAgentId),
+    children: &[Descendant],
+) -> Result<Option<String>, ArchonError> {
+    if let Some(why) = standard_round_refusal(lead, agent, children) {
         return Ok(Some(why));
     }
     if stage.aether_agent.is_none() {
         return Ok(None);
     }
-    executor::standard_review_already_read(ctx, &stage, lead, &children).await
+    executor::standard_review_already_read(ctx, stage, lead, children).await
 }
 
 fn standard_round_refusal(

@@ -214,8 +214,8 @@ async fn assert_rejects_fix(case: RejectedFix) {
 }
 
 /// Each fix round's re-review finds one more test to ask for, as small models
-/// did until the stage timed out. The gaps become follow-ups: the defect the
-/// second round found is fixed, the third round passes and the change ships.
+/// did until the stage timed out. The gaps become follow-ups: the first round's
+/// defect is fixed, no gap adds a round and the change ships.
 #[tokio::test]
 async fn successive_new_test_gaps_converge_as_follow_ups() {
     let h = Harness::new().await;
@@ -232,35 +232,23 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
     );
     let first_id = format!("{}:1", whole.agent.as_ref().unwrap());
     handle(&h, &whole).await;
+    let notes = findings_notes(&h);
+    assert!(notes.last().unwrap().contains(&first_id), "{notes:?}");
 
     let second = change(&workspace);
-    let gap_and_defect = reporter(
+    let first_gap_only = reporter(
         &h,
         &lead,
         json!({
             "verdict": "fail", "head": second["commit"], "base": first["commit"],
             "resolved_findings": [first_id],
             "findings": [
-                {"title": "the fix releases the lock twice", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}},
                 {"title": "no test for the lock timeout", "blocking": true, "category": "test-gap", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}
             ]
         }),
     );
-    let defect_id = format!("{}:1", gap_and_defect.agent.as_ref().unwrap());
-    let first_gap = format!("{}:2", gap_and_defect.agent.as_ref().unwrap());
-    handle(&h, &gap_and_defect).await;
-    assert_eq!(
-        rounds(&read_tally(&h, &lead).await),
-        2,
-        "the defect is a round"
-    );
-    let notes = findings_notes(&h);
-    let last = notes.last().expect("the open defect is told");
-    assert!(last.contains(&defect_id), "{last}");
-    assert!(
-        !last.contains(&first_gap),
-        "a new test gap is no blocker: {last}"
-    );
+    let first_gap = format!("{}:1", first_gap_only.agent.as_ref().unwrap());
+    handle(&h, &first_gap_only).await;
 
     let third = change(&workspace);
     let gap_only = reporter(
@@ -268,7 +256,6 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
         &lead,
         json!({
             "verdict": "fail", "head": third["commit"], "base": second["commit"],
-            "resolved_findings": [defect_id],
             "findings": [
                 {"title": "no test for a poisoned lock", "blocking": true, "category": "Test-Gap", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}
             ]
@@ -278,7 +265,7 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
     handle(&h, &gap_only).await;
     assert_eq!(
         rounds(&read_tally(&h, &lead).await),
-        2,
+        1,
         "a gap adds no round"
     );
     assert_eq!(
@@ -287,7 +274,7 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
         "nothing is open to tell"
     );
 
-    let reviewers = [whole, gap_and_defect, gap_only].map(|e| e.agent.unwrap());
+    let reviewers = [whole, first_gap_only, gap_only].map(|e| e.agent.unwrap());
     finish(&h, &record(&workspace), &reviewers).await;
     let stage = stage_of(&h, &lead).await;
     assert_eq!(stage.state, StageState::Completed, "the change ships");
@@ -298,7 +285,7 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
             "{gap} is a follow-up: {findings}"
         );
     }
-    assert_eq!(findings[&defect_id]["blocking"], true, "{findings}");
+    assert_eq!(findings[&first_id]["blocking"], true, "{findings}");
 }
 
 /// A re-review's new defect blocks, and so does an earlier ID it still
@@ -344,8 +331,9 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
         2,
         "the re-review is a round"
     );
-    let notes = findings_notes(&h);
-    let last = notes.last().unwrap();
+    // The second round caps the review: the cap's note lists what blocks.
+    let (_, last) = h.backend.messages().pop().unwrap();
+    assert!(last.starts_with("The review reached the cap"), "{last}");
     assert!(
         last.contains(&defect_id) && last.contains(&first_id),
         "{last}"
@@ -577,26 +565,21 @@ async fn unacknowledged_confirmation_sends_end_the_stage_after_the_bound() {
     );
 }
 
-/// The run seen on 1.6.5: the third reviewer's `task.completed` arrives while
+/// The run seen on 1.6.5: the capping reviewer's `task.completed` arrives while
 /// Aether still lists it live, and its `agent.completed` is never handled. No
-/// wait was recorded yet, so only the sweep can still count the third round.
+/// wait was recorded yet, so only the sweep can still count the capping round.
 #[tokio::test]
 async fn a_capping_fail_no_event_counted_is_found_by_the_sweep() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
-    let mut base = Value::Null;
-    for title in ["first defect", "second defect"] {
-        let head = change(&workspace)["commit"].clone();
-        let blocker = json!([{"title": title, "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
-        let earlier = (!base.is_null()).then_some(&base);
-        handle(&h, &fail(&h, &lead, &head, earlier, blocker)).await;
-        base = head;
-    }
-    let third = change(&workspace)["commit"].clone();
+    let base = change(&workspace)["commit"].clone();
+    let blocker = json!([{"title": "first defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    handle(&h, &fail(&h, &lead, &base, None, blocker)).await;
+    let second = change(&workspace)["commit"].clone();
     let verdict = json!({
-        "verdict": "fail", "head": third, "base": base,
+        "verdict": "fail", "head": second, "base": base,
         "findings": [{"title": "third defect", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]
     });
     let parent = lead.aether_agent.as_ref().unwrap();
@@ -605,14 +588,14 @@ async fn a_capping_fail_no_event_counted_is_found_by_the_sweep() {
     handle(&h, &task_completed(&lead, &reviewer, &verdict)).await;
     assert_eq!(
         rounds(&read_tally(&h, &lead).await),
-        2,
+        1,
         "a live agent is not read"
     );
     h.backend.complete_delegated(&reviewer, verdict);
 
     h.dispatch().await;
 
-    assert_eq!(rounds(&read_tally(&h, &lead).await), 3);
+    assert_eq!(rounds(&read_tally(&h, &lead).await), 2);
     let told = h.backend.messages();
     let capped = told
         .iter()

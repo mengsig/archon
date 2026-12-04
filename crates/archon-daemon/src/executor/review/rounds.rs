@@ -71,18 +71,21 @@ pub(in crate::executor) async fn capped_at_completion(
     count(ctx, stage, lead, Trigger::Finished).await
 }
 
+/// The cap a failing or timed-out stage reached, counted as [`capped_at_completion`]
+/// counts it, so a settled fail whose event was missed still escalates.
 pub(in crate::executor) async fn capped_on_failure(
     ctx: &DaemonContext,
     stage: &StageRunId,
 ) -> Result<Option<Capped>, ArchonError> {
     let store = ctx.store.lock().await;
     let tally = load_from(&store, stage)?;
-    if rounds_of(&tally.fails) < REVIEW_ROUND_CAP && tally.stopped.is_none() {
-        return Ok(None);
-    }
     let stage = store.stage_run(stage)?;
     drop(store);
     if stage.state.is_terminal() {
+        return Ok(None);
+    }
+    let below_cap = rounds_of(&tally.fails) < REVIEW_ROUND_CAP && tally.stopped.is_none();
+    if below_cap && !owes_review(ctx, &stage).await {
         return Ok(None);
     }
     if let Some(reason) = tally.stopped {
@@ -92,6 +95,12 @@ pub(in crate::executor) async fn capped_on_failure(
         }));
     }
     capped_at_completion(ctx, &stage).await
+}
+
+async fn owes_review(ctx: &DaemonContext, stage: &StageRun) -> bool {
+    let runs = ctx.runs.lock().await;
+    let driver = runs.drivers.get(&stage.run);
+    driver.is_some_and(|driver| driver.reviewers_owed(&stage.stage_id) > 0)
 }
 
 pub(in crate::executor) async fn confirmation_reviewer_stopped(

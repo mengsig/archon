@@ -641,7 +641,7 @@ every outcome to the feed itself and wakes the orchestrator for:
 - an item tagged `notify` (`archon queue add --tag notify`, or the
   orchestrator's own choice when it wants to act on the result);
 - an item a GitHub thread asked for, to post the result there;
-- a review-fix loop that has failed three rounds (commits a reviewer failed
+- a review-fix loop that has failed two rounds (commits a reviewer failed
   with a blocking finding) in one stage attempt: Archon stops the stage with an
   `ESCALATE:` failure that lists the open blocking findings and the last failed
   head, which ends the run. The orchestrator decides: it continues with

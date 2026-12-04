@@ -917,13 +917,12 @@ async fn assert_legacy_fail_needs_confirmation(forgotten: bool) {
     }
     restart(&mut h).await;
     lead_completes(&h, &delivered, &[&pass]).await;
+    // The legacy delta fail is the second failed round, so the review escalates.
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
         panic!("a legacy fail with unknown dispositions cannot clear {open}");
     };
-    assert!(
-        error.contains(&format!("Open blocking finding IDs: {open}.")),
-        "{error}"
-    );
+    assert!(error.contains("failed 2 rounds"), "{error}");
+    assert!(error.contains(&new), "{error}");
 }
 
 async fn assert_scope_survives_pruning(forgotten: bool, legacy: bool, skips_fix: bool) {
@@ -965,21 +964,12 @@ async fn assert_scope_survives_pruning(forgotten: bool, legacy: bool, skips_fix:
     }
     restart(&mut h).await;
     lead_completes(&h, &delivered, &[&pass]).await;
-    let state = h.state(&item.id).await;
-    if legacy || skips_fix {
-        let QueueState::Failed { error, .. } = state else {
-            panic!(
-                "forgotten={forgotten}, legacy={legacy}: the delta cannot prove it read the fixes"
-            );
-        };
-        let [one, two] = &fixed.ids;
-        assert!(
-            error.contains(&format!("Open blocking finding IDs: {one}, {two}.")),
-            "{error}"
-        );
-    } else {
-        assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
-    }
+    // Whatever its scope confirms, the delta fail is the second failed round.
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("forgotten={forgotten}, legacy={legacy}: two failed rounds escalate");
+    };
+    assert!(error.contains("failed 2 rounds"), "{error}");
+    assert!(error.contains(&id), "{error}");
 }
 
 async fn restart(h: &mut Harness) {

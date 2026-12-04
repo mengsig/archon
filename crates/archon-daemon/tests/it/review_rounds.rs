@@ -46,8 +46,8 @@ impl Loop {
         let item = adaptive_item(&h).await;
         let lead = h.running().await.remove(0);
         let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
-        let (first_id, second_head, [first_read, second_read]) =
-            first_two_reviews(&h, &lead, &workspace, fixes == Fixes::OmittedEarlier).await;
+        let (first_id, first_head, first_read) =
+            first_review(&h, &lead, &workspace, fixes == Fixes::OmittedEarlier).await;
         let third = change(&workspace);
         let mut findings = vec![
             json!({"title": "null check still bypassed", "blocking": true, "id": first_id, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}),
@@ -61,7 +61,7 @@ impl Loop {
             &h,
             &lead,
             &third["commit"],
-            Some(&second_head),
+            Some(&first_head),
             json!(findings),
         );
         let reviewer = third_read.agent.as_ref().unwrap();
@@ -85,7 +85,7 @@ impl Loop {
             first_id,
             new_id,
             capped_head: third["commit"].as_str().unwrap().into(),
-            reports: [first_read, second_read, third_read.clone()]
+            reports: [first_read, third_read.clone()]
                 .into_iter()
                 .map(|e| e.agent.unwrap())
                 .collect(),
@@ -154,12 +154,12 @@ pub(crate) async fn finish(h: &Harness, fixed: &Value, approvals: &[AetherAgentI
     h.settle_running(|_| result.clone()).await;
 }
 
-async fn first_two_reviews(
+async fn first_review(
     h: &Harness,
     lead: &StageRun,
     workspace: &Path,
     omit_earlier: bool,
-) -> (String, Value, [AetherEvent; 2]) {
+) -> (String, Value, AetherEvent) {
     let first = change(workspace);
     let mut findings = vec![
         json!({"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}),
@@ -170,23 +170,7 @@ async fn first_two_reviews(
     let first_read = fail(h, lead, &first["commit"], None, json!(findings));
     let first_id = format!("{}:1", first_read.agent.as_ref().unwrap());
     handle(h, &first_read).await;
-
-    let second = change(workspace);
-    let second_read = fail(
-        h,
-        lead,
-        &second["commit"],
-        Some(&first["commit"]),
-        json!([
-            {"title": "null check still bypassed", "blocking": true, "id": first_id, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}
-        ]),
-    );
-    handle(h, &second_read).await;
-    (
-        first_id,
-        second["commit"].clone(),
-        [first_read, second_read],
-    )
+    (first_id, first["commit"].clone(), first_read)
 }
 
 fn commit_fixes(workspace: &Path, ids: &[&str]) {
@@ -345,23 +329,23 @@ async fn committed_fixes_get_one_confirmation_and_ship_in_the_same_run() {
 
 fn assert_confirmation_record(history: &Value, first_id: &str, new_id: &str) {
     let rounds = history["rounds"].as_array().unwrap();
-    assert_eq!(rounds.len(), 4);
+    assert_eq!(rounds.len(), 3);
     let first = &rounds[0]["reviews"][0];
-    let third = &rounds[2]["reviews"][0];
-    let confirmation = &rounds[3]["reviews"][0];
+    let capping = &rounds[1]["reviews"][0];
+    let confirmation = &rounds[2]["reviews"][0];
     assert_eq!(first["finding_count"], 1);
     assert_eq!(first["model"], REVIEW_MODEL);
     assert_eq!(first["verdict"], "fail");
     assert_eq!(first["next_round_resolved"], false);
-    assert_eq!(third["finding_count"], 2);
-    assert_eq!(third["next_round_resolved"], true);
+    assert_eq!(capping["finding_count"], 2);
+    assert_eq!(capping["next_round_resolved"], true);
     assert_eq!(confirmation["verdict"], "pass");
     let finding = &history["findings"][first_id];
     assert_eq!(finding["found_in"]["number"], 1);
-    assert_eq!(finding["resolved_in"]["number"], 4);
+    assert_eq!(finding["resolved_in"]["number"], 3);
     let new = &history["findings"][new_id];
-    assert_eq!(new["found_in"]["number"], 3);
-    assert_eq!(new["resolved_in"]["number"], 4);
+    assert_eq!(new["found_in"]["number"], 2);
+    assert_eq!(new["resolved_in"]["number"], 3);
 }
 
 #[tokio::test]
@@ -374,7 +358,7 @@ async fn partial_commit_evidence_still_escalates_at_the_cap() {
     let StageState::Failed { error } = review.stage().await.state else {
         panic!("a partial fix must escalate");
     };
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    assert!(error.contains("failed 2 rounds"), "{error}");
     assert!(
         !review
             .h
@@ -501,7 +485,7 @@ async fn a_new_blocker_in_confirmation_still_escalates() {
     assert!(error.contains("new blocker outside fix delta"), "{error}");
     assert!(error.contains("final confirmation did not pass"), "{error}");
     assert_eq!(
-        stage.structured.unwrap()["review_rounds"]["rounds"][3]["reviews"][0]["verdict"],
+        stage.structured.unwrap()["review_rounds"]["rounds"][2]["reviews"][0]["verdict"],
         "fail"
     );
 }
@@ -557,7 +541,7 @@ async fn omitted_blockers_stay_in_the_prompt_and_count_at_the_cap() {
     let StageState::Failed { error } = stage.state else {
         panic!("the omitted blocker still needs a committed fix");
     };
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    assert!(error.contains("failed 2 rounds"), "{error}");
     let history = &stage.structured.unwrap()["review_rounds"];
     assert!(history["findings"][&prior_id]["resolved_in"].is_null());
     assert_eq!(
@@ -887,9 +871,9 @@ async fn an_upheld_blocker_keeps_its_probe_and_a_repeat_of_its_id_follows_up() {
     let blocker = format!("{}:1", failed.agent.as_ref().unwrap());
     handle(&h, &failed).await;
 
-    let second = change(&workspace);
+    // A second read of the same head: one round, short of the cap.
     let verdict = json!({
-        "verdict": "fail", "head": second["commit"], "base": first["commit"],
+        "verdict": "fail", "head": first["commit"],
         "findings": [
             {"title": "still missing", "id": blocker, "blocking": true, "citation": "the request"},
             {"title": "UNRELATED NEW DEFECT", "id": blocker, "blocking": true, "citation": "a different rule", "failure_scenario": "another input panics"}
@@ -918,10 +902,10 @@ async fn an_upheld_blocker_keeps_its_probe_and_a_repeat_of_its_id_follows_up() {
     assert_eq!(listed[1]["blocking"], json!(false), "{tally}");
 }
 
-/// A lead resumed after a re-review replaced a blocker's probe is handed that finding as
+/// A lead capped after a re-review replaced a blocker's probe is handed that finding as
 /// last worded, with the probe it then carried: never the first wording's stale one.
 #[tokio::test]
-async fn a_resumed_lead_is_handed_a_blockers_latest_wording_and_probe() {
+async fn a_capped_lead_is_handed_a_blockers_latest_wording_and_probe() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
@@ -944,24 +928,16 @@ async fn a_resumed_lead_is_handed_a_blockers_latest_wording_and_probe() {
     );
     handle(&h, &upheld).await;
 
-    h.backend.fail_agent(lead.aether_agent.as_ref().unwrap());
-    h.settle_running(|_| StageOutcome::Failed {
-        error: "engine died".into(),
-        infra: true,
-    })
-    .await;
-    h.dispatch().await;
-    let resumed = h.running().await.remove(0);
-    assert_ne!(lead.id, resumed.id);
-    let prompt = h.backend.resumed_with(&resumed);
+    let (_, handed) = h.backend.messages().pop().expect("the capped lead is told");
+    assert!(handed.starts_with("The review reached the cap"), "{handed}");
     let latest = r#"still missing (citation: the request; probe: {"command":"cargo test","expected":"ok","observed":"FAILED twice"})"#;
     assert!(
-        prompt.contains(&format!("- {blocker}: {latest}")),
-        "{prompt}"
+        handed.contains(&format!("- {blocker}: {latest}")),
+        "{handed}"
     );
     assert!(
-        !prompt.contains("FAILED once"),
-        "the replaced probe is not handed on: {prompt}"
+        !handed.contains("FAILED once"),
+        "the replaced probe is not handed on: {handed}"
     );
 }
 
@@ -1095,15 +1071,9 @@ async fn a_replay_after_the_open_list_changed_sends_no_second_note() {
     let first_read = fail(&h, &lead, &first["commit"], None, findings);
     handle(&h, &first_read).await;
 
-    let second = change(&workspace);
+    // A second read of the same head: one round, short of the cap.
     let findings = json!([{"title": "malformed record panics", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
-    let second_read = fail(
-        &h,
-        &lead,
-        &second["commit"],
-        Some(&first["commit"]),
-        findings,
-    );
+    let second_read = fail(&h, &lead, &first["commit"], None, findings);
     let new_blocker = format!("{}:1", second_read.agent.as_ref().unwrap());
     handle(&h, &first_read).await;
     let notes = findings_notes(&h);
@@ -1138,9 +1108,9 @@ async fn a_verdict_read_when_its_agent_completes_is_told_then() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains(&format!("{reviewer}:1")), "{}", notes[0]);
 
-    let second = change(&workspace);
+    // A second read of the same head: one round, short of the cap.
     let findings = json!([{"title": "malformed record panics", "blocking": true, "failure_scenario": "a crafted input reaches it", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
-    let verdict = json!({"verdict": "fail", "head": second["commit"], "base": first["commit"], "findings": findings});
+    let verdict = json!({"verdict": "fail", "head": first["commit"], "findings": findings});
     let later = review_settling_live(&h, &lead, verdict).await;
     assert_eq!(
         findings_notes(&h).len(),
@@ -1213,13 +1183,14 @@ async fn a_resolution_on_a_diverged_head_leaves_the_blocker_open() {
     let kept = change(&workspace);
     let resolving = diverged_commit(&workspace, first["commit"].as_str().unwrap());
     git(&workspace, &["merge", "--no-edit", "--quiet", &resolving]);
-    let still_open = json!([{"title": "null check still bypassed", "blocking": true, "id": blocker, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
-    let continued = fail(
+    // A pass that keeps the blocker open explicitly: a second fail would cap the review.
+    let continued = reporter(
         &h,
         &lead,
-        &kept["commit"],
-        Some(&first["commit"]),
-        still_open,
+        json!({
+            "verdict": "pass", "head": kept["commit"], "base": first["commit"],
+            "resolved_findings": [{"id": blocker, "status": "open"}], "findings": []
+        }),
     );
     let verdict = json!({
         "verdict": "pass", "head": resolving, "base": first["commit"],
@@ -1234,11 +1205,10 @@ async fn a_resolution_on_a_diverged_head_leaves_the_blocker_open() {
     assert!(last.contains(&blocker), "the blocker stays open: {last}");
 }
 
-/// A fail continues an earlier ID only from an ancestor head, as the gate
-/// names it. One on a diverged head keeps its own ID, so resolving only the
-/// earlier ID after the merge leaves that one open.
+/// A fail on a diverged head that claims an earlier ID caps the review. Resolving
+/// only the earlier blocker after the merge leaves the diverged claim owed at the cap.
 #[tokio::test]
-async fn a_continuation_from_a_diverged_head_keeps_its_own_id() {
+async fn a_continuation_from_a_diverged_head_stays_owed_at_the_cap() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
@@ -1256,7 +1226,6 @@ async fn a_continuation_from_a_diverged_head_keeps_its_own_id() {
     let merged = git(&workspace, &["rev-parse", "HEAD"]).trim().to_owned();
     let claimed = json!([{"title": "side path skips the check", "blocking": true, "id": original, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     let second = fail(&h, &lead, &json!(side), Some(&root["commit"]), claimed);
-    let own = format!("{}:1", second.agent.as_ref().unwrap());
     let verdict = json!({
         "verdict": "pass", "head": merged, "base": root["commit"],
         "resolved_findings": [original], "findings": []
@@ -1264,14 +1233,15 @@ async fn a_continuation_from_a_diverged_head_keeps_its_own_id() {
     let resolution = reporter(&h, &lead, verdict);
     handle(&h, &second).await;
     handle(&h, &resolution).await;
-    let notes = findings_notes(&h);
-    let last = notes.last().unwrap();
+    // The second fail caps the review: the cap's note lists what stays owed.
+    let (_, last) = h.backend.messages().pop().unwrap();
+    assert!(last.starts_with("The review reached the cap"), "{last}");
     assert!(
-        last.contains(&own),
-        "the diverged fail's own ID stays open: {last}"
+        last.contains("side path skips the check"),
+        "the diverged claim stays open: {last}"
     );
     assert!(
-        !last.contains(&format!("{original}:")),
+        !last.contains("missing null check"),
         "the original is resolved: {last}"
     );
 }
@@ -1364,7 +1334,7 @@ async fn a_partly_fixed_oversized_cap_links_the_findings_still_owed() {
     let owed = full_handoff(&workspace, note);
     assert!(!owed.contains(&format!("{}: ", review.first_id)), "fixed");
     for n in 2..=22 {
-        let id = format!("{}:{n}: ", review.reports[2]);
+        let id = format!("{}:{n}: ", review.reports[1]);
         assert!(owed.contains(&id), "still owed: {n}");
     }
 }
@@ -1387,7 +1357,7 @@ async fn oversized_caps_link_to_the_complete_confirmation_list() {
     );
     let mut ids = vec![review.first_id.clone()];
     for n in 2..=22 {
-        let id = format!("{}:{n}", review.reports[2]);
+        let id = format!("{}:{n}", review.reports[1]);
         assert!(full.contains(&format!("{id}: ")), "missing ID {n}");
         ids.push(id);
     }

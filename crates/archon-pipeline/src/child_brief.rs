@@ -9,27 +9,28 @@ pub const CHILD_PREAMBLE_LIMIT: usize = 16 * 1024;
 pub const BRIEF_BEGIN: &str = "<<<ARCHON ITEM REQUEST: BEGIN>>>";
 pub const BRIEF_END: &str = "<<<ARCHON ITEM REQUEST: END>>>";
 
-/// What a reviewer child is told beneath the request.
-pub const REVIEWER_ORDER: &str = "As a reviewer: read the request and list the behaviour it \
-    requires or clearly implies, including ordering and precedence, boundaries and windows, \
-    invariants that hold when an operation is rejected, interface and return shapes, and \
-    formats. Write and run your own small probes of the change for each, and report every \
-    behaviour the change misses as a finding that quotes the request in `citation` and gives \
-    the probe in `probe`: `{\"command\", \"expected\", \"observed\"}`, all filled, a command your \
-    parent can rerun. Only such a finding blocks: mark one you cannot reproduce, or the \
-    request does not require, `\"blocking\": false`, a follow-up.";
+pub const REVIEW_PRINCIPLES: &str = "Read the full request and the specs it relies on. Identify \
+    the behaviour changed, the guarantees that must hold, and plausible ways the change could \
+    violate them. Run focused independent checks where possible. Ground each blocker in the \
+    applicable requirement and include evidence another reviewer can verify, with expected and \
+    observed behaviour for any executed check.";
 
-/// [`REVIEWER_ORDER`] as it read before a blocker needed a probe.
+/// The wording shared by the child order and its lead's contract.
+pub const BLOCKER_CITATION: &str = "Give each new blocker a verbatim `citation` from the \
+    request or from a spec or doc with its path.";
+pub const BLOCKER_PROBE: &str = "Give a rerunnable `probe` object with non-empty `command`, \
+    `expected`, and `observed` strings that show the violation.";
+pub const INSPECTION_RULE: &str = "For a violation provable by inspection, a code citation in \
+    `evidence` with `path`, positive `line`, and verbatim `quote` can stand in place of the probe.";
+pub const DEMOTION_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
+
+/// The rule for a contract issued before blockers needed a probe.
 pub const REVIEWER_ORDER_BEFORE_PROBES: &str = "As a reviewer: check each requirement the \
     request states against the change, and report every one the change misses as a finding \
-    that cites it.";
+    with a `citation` or, for a defect that needs no spec, `evidence` another reviewer can verify.";
 
-pub const INITIAL_REVIEW_ORDER: &str = "Initial review. Read the whole change against the \
-    original request, including required and implied behavior, boundaries, invariants, and \
-    interface shapes. Run your own probes. Complete the read and return every finding in one \
-    verdict, including follow-ups, even after you find a blocker. Give each blocker a verbatim \
-    `citation` and a rerunnable `probe` with `command`, `expected`, and `observed`. A finding \
-    without both is a follow-up.";
+pub const WHOLE_READ: &str = "Read the whole change and return every finding in one verdict, \
+    including follow-ups, even after you find a blocker.";
 
 /// The lead includes this standalone line when delegating a fix review.
 pub const FIX_REVIEW_SCOPE: &str = "Archon review scope: fix delta";
@@ -55,16 +56,15 @@ pub const FIX_REVIEW_ORDER: &str = "Fix review. Read the delta from the last rev
 /// what it marks blocking is what the gate holds that lead to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewerOrder {
-    /// [`REVIEWER_ORDER`]: only a finding with a citation and a probe blocks.
     Probes,
-    /// [`REVIEWER_ORDER_BEFORE_PROBES`], for a lead issued its contract before that rule.
     BeforeProbes,
-    Initial,
+    Inspection,
+    Initial { inspection: bool },
     FixDelta,
 }
 
 impl ReviewerOrder {
-    /// The order for a lead whose contract was `issued_before_probes`.
+    /// The order for a lead issued a contract with neither inspection nor a fix order.
     pub fn issued(issued_before_probes: bool) -> Self {
         match issued_before_probes {
             true => Self::BeforeProbes,
@@ -73,7 +73,7 @@ impl ReviewerOrder {
     }
 
     pub fn for_instructions(self, instructions: &str) -> Self {
-        if self != Self::Initial {
+        if !matches!(self, Self::Initial { .. }) {
             return self;
         }
         let marks_delta = |text: &str| text.lines().any(|line| line.trim() == FIX_REVIEW_SCOPE);
@@ -88,13 +88,31 @@ impl ReviewerOrder {
     }
 
     /// The order's words, as the note states them.
-    pub fn text(self) -> &'static str {
-        match self {
-            Self::Probes => REVIEWER_ORDER,
-            Self::BeforeProbes => REVIEWER_ORDER_BEFORE_PROBES,
-            Self::Initial => INITIAL_REVIEW_ORDER,
-            Self::FixDelta => FIX_REVIEW_ORDER,
+    pub fn text(self) -> String {
+        let (opening, inspection) = match self {
+            Self::BeforeProbes => return REVIEWER_ORDER_BEFORE_PROBES.to_owned(),
+            Self::FixDelta => return FIX_REVIEW_ORDER.to_owned(),
+            Self::Probes => ("", false),
+            Self::Inspection => ("", true),
+            Self::Initial { inspection } => ("Initial review. ", inspection),
+        };
+        let mut order = format!("{opening}{REVIEW_PRINCIPLES} ");
+        if self != Self::Probes {
+            order.push_str(WHOLE_READ);
+            order.push(' ');
         }
+        order.push_str(BLOCKER_CITATION);
+        order.push(' ');
+        order.push_str(BLOCKER_PROBE);
+        order.push(' ');
+        if inspection {
+            order.push_str(INSPECTION_RULE);
+            order.push(' ');
+        }
+        order.push_str(DEMOTION_RULE);
+        assert!(order.contains(BLOCKER_PROBE));
+        assert_eq!(order.contains(INSPECTION_RULE), inspection);
+        order
     }
 }
 
@@ -196,19 +214,45 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewer_is_told_the_order_its_leads_contract_was_issued_with() {
+        let blocking_rule = DEMOTION_RULE;
+        assert!(ReviewerOrder::Probes.text().contains(blocking_rule));
+        assert!(!ReviewerOrder::Probes.text().contains(INSPECTION_RULE));
+        assert!(ReviewerOrder::Inspection.text().contains(INSPECTION_RULE));
+        assert_eq!(ReviewerOrder::issued(false), ReviewerOrder::Probes);
+        let before = ReviewerOrder::issued(true);
+        assert_eq!(before.text(), REVIEWER_ORDER_BEFORE_PROBES);
+        let note = reviewer_order_note("qi_1", before);
+        assert!(note.ends_with(&format!("\n{REVIEWER_ORDER_BEFORE_PROBES}\n")));
+        assert!(!note.contains(blocking_rule), "{note}");
+        assert!(!note.contains("probe"), "{note}");
+    }
+
+    #[test]
     fn the_fix_scope_is_taken_from_the_delegation_and_only_for_new_contracts() {
         let request = scope(FIX_REVIEW_SCOPE).render(None);
-        assert_eq!(
-            ReviewerOrder::Initial.for_instructions(&request),
-            ReviewerOrder::Initial
-        );
         let delegation = format!("{request}\n{FIX_REVIEW_SCOPE}\nVerify agt_first:1");
-        assert_eq!(
-            ReviewerOrder::Initial.for_instructions(&delegation),
-            ReviewerOrder::FixDelta
-        );
-        for legacy in [ReviewerOrder::Probes, ReviewerOrder::BeforeProbes] {
-            assert_eq!(legacy.for_instructions(&delegation), legacy);
+        for inspection in [true, false] {
+            let initial = ReviewerOrder::Initial { inspection };
+            assert_eq!(initial.for_instructions(&request), initial);
+            assert_eq!(
+                initial.for_instructions(&delegation),
+                ReviewerOrder::FixDelta
+            );
         }
+        for legacy in [ReviewerOrder::Probes, ReviewerOrder::BeforeProbes] {
+            let order = legacy.for_instructions(&delegation);
+            assert_eq!(order, legacy);
+            assert!(!reviewer_order_note("qi_1", order).contains(WHOLE_READ));
+        }
+    }
+
+    #[test]
+    fn a_reviewer_order_note_never_repeats_the_request() {
+        let note = reviewer_order_note("qi_1", ReviewerOrder::Probes);
+        assert!(note.contains(REVIEW_PRINCIPLES), "{note}");
+        assert!(note.contains("qi_1"), "{note}");
+        let block = format!("{BRIEF_BEGIN}\n");
+        assert!(!note.contains(&block), "never the request's block: {note}");
     }
 }

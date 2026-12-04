@@ -1923,7 +1923,7 @@ async fn a_refused_review_is_repaired_by_one_automatic_retry_that_passes() {
     let brief = brief_of(&h, &item).await;
     assert!(brief.contains(REPAIR_OPENING), "{brief}");
     assert!(brief.contains(TOO_FEW), "{brief}");
-    assert!(brief.contains("Repair the record only."), "{brief}");
+    assert!(brief.contains("owes 1 whole-change read."), "{brief}");
     let notices = h.notices(NotificationKind::Progress).await;
     let line = notices
         .iter()
@@ -1941,7 +1941,10 @@ async fn a_refused_review_is_repaired_by_one_automatic_retry_that_passes() {
         (&second.branch, &second.workspace),
         (&first.branch, &first.workspace)
     );
-    settle_reviewed_by(&h, 3, 3).await;
+    let repair = h.running().await.remove(0);
+    let record = record(&second.workspace);
+    let readers = passing_readers(&h, &repair, &record, 1);
+    settle_repaired_record(&h, record, &readers).await;
     succeeded(&h, &item).await;
     let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
     assert_eq!(runs.len(), 2, "the failed run stays in the history");
@@ -1952,16 +1955,19 @@ async fn a_refused_review_is_repaired_by_one_automatic_retry_that_passes() {
     assert_eq!(gh.count("pr create"), 1, "{:?}", gh.calls());
 }
 
-/// The repair run keeps the first run's two reads, so it is refused for a fail it names.
+/// The repair keeps the first two reads and spends the item retry across a restart.
 #[tokio::test]
-async fn a_second_refusal_fails_the_item_with_both_reasons() {
-    let (h, _gh) = delivering_repairing(true).await;
+async fn a_second_refusal_after_restart_fails_the_item_with_both_reasons() {
+    let (mut h, _gh) = delivering_repairing(true).await;
     let item = enqueue(&h, "adaptive", asking(ReviewLevel::Strict))
         .await
         .unwrap();
     h.dispatch().await;
     refused_lead(&h, &item).await;
     assert_eq!(h.state(&item.id).await.kind(), "running");
+    h.restart();
+    executor::recover(&h.ctx).await.unwrap();
+    h.dispatch().await;
     let repair = h.running().await.remove(0);
     let reviewer = h
         .backend
@@ -1996,11 +2002,172 @@ async fn a_second_refusal_fails_the_item_with_both_reasons() {
     assert!(error.contains(&second), "both reasons: {error}");
     let brief = brief_of(&h, &item).await;
     assert_eq!(brief.matches(REPAIR_OPENING).count(), 1, "repaired once");
+    let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
+    assert_eq!(runs.len(), 2, "restart grants no additional retry");
     assert_eq!(
         h.notices(NotificationKind::Outcome).await.len(),
         1,
         "told once"
     );
+}
+
+const SPLIT_RECORD: &str = "split-record";
+const SPLIT_RECORD_TOML: &str = r#"[pipeline]
+name = "split-record"
+description = "Review a change, then record it for delivery"
+version = 1
+workspace = "worktree"
+requires_repo = true
+
+[pipeline.review]
+stage = "implement"
+level = "strict"
+
+[pipeline.ship]
+stage = "record"
+
+[[stage]]
+id = "implement"
+kind = "work"
+prompt = "implement.md"
+
+[[stage]]
+id = "record"
+kind = "test"
+prompt = "implement.md"
+gate = "all_pass"
+"#;
+
+#[tokio::test]
+async fn an_item_repair_tells_the_review_holder_what_a_separate_ship_record_can_reuse() {
+    let (h, gh) = delivering_repairing(true).await;
+    h.add_pipeline(SPLIT_RECORD, SPLIT_RECORD_TOML);
+    let item = enqueue(&h, SPLIT_RECORD, asking(ReviewLevel::Strict))
+        .await
+        .unwrap();
+    h.dispatch().await;
+    let run = h.run(&item.id).await;
+    let mut record = change(&run.workspace);
+    let lead = h.running().await.remove(0);
+    assert_eq!(lead.stage_id, "implement");
+    let carried = passing_readers(&h, &lead, &record, 3);
+    settle_repaired_record(&h, record.clone(), &carried).await;
+    for attempt in 1..=2 {
+        let holder = h.running().await.remove(0);
+        assert_eq!(
+            (holder.stage_id.as_str(), holder.attempt),
+            ("record", attempt)
+        );
+        h.settle_running(|_| StageOutcome::Completed {
+            summary: "PASS: checked the change.".into(),
+            structured: None,
+        })
+        .await;
+        h.dispatch().await;
+    }
+
+    let repair = h.running().await.remove(0);
+    assert_eq!(repair.stage_id, "implement");
+    assert_ne!(repair.run, run.id);
+    let requests = h.backend.requests();
+    let prompt = &requests.last().unwrap().objective;
+    assert!(prompt.contains(REPAIR_OPENING), "{prompt}");
+    assert!(prompt.contains("For stage `implement`."), "{prompt}");
+    assert!(prompt.contains("Record only"), "{prompt}");
+    assert!(
+        carried.iter().all(|id| prompt.contains(id.as_str())),
+        "{prompt}"
+    );
+    settle_repaired_record(&h, record.clone(), &carried).await;
+    record["verdict"] = json!("pass");
+    settle_with(&h, record).await;
+    succeeded(&h, &item).await;
+    assert_eq!(gh.count("pr create"), 1);
+}
+
+fn passing_readers(h: &Harness, stage: &StageRun, record: &Value, n: u32) -> Vec<AetherAgentId> {
+    let lead = stage.aether_agent.as_ref().expect("the active lead");
+    let head = record["commit"].as_str().expect("a committed head");
+    assert!(matches!(head.len(), 40 | 64));
+    assert!(head.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    (0..n)
+        .map(|_| {
+            let reader = h.backend.delegate(lead, REVIEW_MODEL);
+            h.backend.complete_delegated(
+                &reader,
+                json!({"verdict": "pass", "head": head, "findings": []}),
+            );
+            reader
+        })
+        .collect()
+}
+
+async fn settle_repaired_record(h: &Harness, mut record: Value, readers: &[AetherAgentId]) {
+    assert!(!readers.is_empty());
+    assert!(record["tree"].is_string());
+    record["review"] = pass_by(readers)["review"].clone();
+    settle_with(h, record).await;
+}
+
+#[tokio::test]
+async fn a_strict_record_repair_reports_and_uses_exactly_the_whole_reads_owed() {
+    for (previous, dirty) in [(0, false), (1, false), (2, false), (3, false), (3, true)] {
+        let (h, gh) = delivering_repairing(true).await;
+        let item = enqueue(&h, "adaptive", asking(ReviewLevel::Strict))
+            .await
+            .unwrap();
+        h.dispatch().await;
+        let run = h.run(&item.id).await;
+        let record = change(&run.workspace);
+        let first = h.running().await.remove(0);
+        let carried = passing_readers(&h, &first, &record, previous);
+        let pending = run.workspace.join("pending.txt");
+        if dirty {
+            std::fs::write(&pending, "uncommitted work").unwrap();
+        }
+        settle_with(&h, record.clone()).await;
+        let prompt = in_repair_turn(&h, &item, "no `review` object").await;
+        let repair = h.running().await.remove(0);
+        let owed = 3 - previous;
+        if dirty {
+            assert!(prompt.contains("has verified coverage"), "{prompt}");
+            std::fs::remove_file(pending).unwrap();
+        } else {
+            let duty = format!("owes {owed} whole-change read");
+            assert!(prompt.contains(&duty), "{prompt}");
+        }
+        assert!(
+            prompt.contains(record["commit"].as_str().unwrap()),
+            "{prompt}"
+        );
+        assert_eq!(
+            prompt.contains("Record only"),
+            owed == 0 && !dirty,
+            "{prompt}"
+        );
+        let readers = if owed == 0 {
+            assert!(
+                carried.iter().all(|id| prompt.contains(id.as_str())),
+                "{prompt}"
+            );
+            carried
+        } else {
+            passing_readers(&h, &repair, &record, owed)
+        };
+        settle_repaired_record(&h, record, &readers).await;
+        succeeded(&h, &item).await;
+        assert_eq!(gh.count("pr create"), 1);
+        assert_eq!(
+            h.ctx
+                .store
+                .lock()
+                .await
+                .runs_for_item(&item.id)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }
 
 #[tokio::test]

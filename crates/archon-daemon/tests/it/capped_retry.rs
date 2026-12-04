@@ -338,7 +338,7 @@ async fn a_recorded_fail_aether_forgot_stops_the_carry() {
     assert!(error.contains("names 1 reviewer"), "{error}");
 }
 
-/// A worker's fail the first run's tally recorded is no lost review while Aether still
+/// A worker's fail an older daemon tallied is no lost review while Aether still
 /// lists the worker: the three whole passes carry, and one delta pass ships the fix.
 #[tokio::test]
 async fn a_listed_workers_recorded_fail_keeps_the_carry() {
@@ -354,8 +354,16 @@ async fn a_listed_workers_recorded_fail_keeps_the_carry() {
     let mut failing = verdict_on(&read, "fail");
     failing["findings"] = json!([{"title": "its own check failed", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
     h.backend.complete_delegated(&worker, failing);
-    archon_daemon::executor::reviewer_settled(&h.ctx, &agent, &worker)
+    let head = verdict_on(&read, "fail")["head"].clone();
+    let key = archon_core::run::review_tally_key(&lead.id);
+    let legacy = json!({"fails": [{
+        "agent": worker, "head": head, "findings": ["its own check failed"]
+    }]});
+    h.ctx
+        .store
+        .lock()
         .await
+        .kv_set(&key, &legacy.to_string())
         .unwrap();
     for passing in &reviewers {
         h.backend

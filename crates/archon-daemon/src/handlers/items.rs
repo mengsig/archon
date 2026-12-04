@@ -225,7 +225,7 @@ async fn enqueue_plan(
     let given = resolve_draft(ctx, (env, route), spec, (draft, reasons), (by, legacy)).await?;
     check_stage_timeouts(ctx, &resolved.spec, &req.stage_timeouts)?;
     check_item_deadline(req.deadline, archon_core::now())?;
-    let plan = filled_plan(ctx, route, env, &resolved.base, spec, given, legacy).await?;
+    let plan = filled_new_plan(ctx, route, env, &resolved.base, spec, given, legacy).await?;
     check_plan(ctx, env, &resolved.spec, &plan)?;
     let budgeted = Budgeted {
         budget_usd: req.budget_usd,
@@ -821,7 +821,7 @@ fn check_patch_values(patch: &ItemPatch) -> Result<(), ArchonError> {
 struct Prepared {
     patch: ItemPatch,
     detail_view: Option<ItemDetailView>,
-    plan: Option<PlannedPlan>,
+    plan: Option<learned::FilledPlan>,
     revision: Option<revise::Revision>,
     resizing: Option<RepoEnv>,
     replaces_plan: bool,
@@ -877,7 +877,7 @@ async fn check_update_plan(
     current: &QueueItem,
     patch: &mut ItemPatch,
     (review, by): (archon_core::autonomy::ReviewLevel, Authority),
-) -> Result<Option<PlannedPlan>, ArchonError> {
+) -> Result<Option<learned::FilledPlan>, ArchonError> {
     let replaces_plan = patch.model_plan.is_some();
     let budget_changes =
         patch.budget_usd.is_some() || replaces_plan || review != current.autonomy.review;
@@ -896,7 +896,7 @@ async fn check_update_plan(
         let reasons = patch.model_reasons.as_ref();
         let given = resolve_draft(ctx, (&env, route), &spec, (draft, reasons), (by, None)).await?;
         let filled = filled_plan(ctx, route, &env, &base, &spec, given, None).await?;
-        check_plan(ctx, &env, &spec, &filled)?;
+        check_plan(ctx, &env, &spec, &filled.plan)?;
         plan = Some(filled);
     }
     if budget_changes {
@@ -905,7 +905,9 @@ async fn check_update_plan(
             review,
             repo: env.repo.as_ref(),
         };
-        let checked = plan.as_ref().unwrap_or(&current.model_plan);
+        let checked = plan
+            .as_ref()
+            .map_or(&current.model_plan, |filled| &filled.plan);
         check_budget_models(ctx, &env, &current.id, &spec, (checked, &budgeted))?;
     }
     check_reasons(&spec, patch.model_reasons.as_ref())?;
@@ -1000,7 +1002,7 @@ struct Update<'a> {
     patch: ItemPatch,
     detail_view: Option<&'a ItemDetailView>,
     /// The patch's `model_plan`, resolved and filled.
-    plan: Option<PlannedPlan>,
+    plan: Option<learned::FilledPlan>,
     revision: Option<&'a revise::Revision>,
     /// Set when the patch changes what the sizer reads of the item.
     resizing: Option<&'a RepoEnv>,
@@ -1077,7 +1079,11 @@ fn write_update(
     if let Some(revision) = update.revision {
         revise::apply(store, table, &mut item, revision)?;
     }
-    apply_patch(&mut item, update.patch, update.plan)?;
+    let (plan, routing) = update
+        .plan
+        .map(|filled| (Some(filled.plan), filled.routing))
+        .unwrap_or_default();
+    apply_patch(&mut item, update.patch, plan)?;
     item.settle_sizing(archon_core::now());
     // The run starting a dispatching item has read its plan: it is sized as it stands.
     let started = match &item.state {
@@ -1098,8 +1104,8 @@ fn write_update(
         check_amended_detail(view.project_amendment(ctx, store, item.clone(), None)?)?;
     }
     match update.revision {
-        Some(revision) => revision.save(store, &item)?,
-        None => store.update_item(&item)?,
+        Some(revision) => revision.save(store, &item, &routing)?,
+        None => store.update_item_with_kv(&item, &routing.entries())?,
     }
     assert!(!item.model_plan.has_unsized(), "a stored plan is sized");
     Ok((item, resized))
@@ -1230,7 +1236,7 @@ async fn after_success(
         }
         item.autonomy = revision.after;
         item.updated_at = archon_core::now().max(item.updated_at);
-        revision.save(&mut store, &item)?;
+        revision.save(&mut store, &item, &Default::default())?;
         item
     };
     post_note(ctx, id, &note).await;
@@ -1351,7 +1357,14 @@ pub(super) async fn retry(
     by: Authority,
 ) -> Result<Reply, ArchonError> {
     let kept_catalog = match retry.model_plan {
-        None => Some(learned::request_catalog(ctx).await?),
+        None => {
+            let catalog = learned::request_catalog(ctx).await?;
+            Some(if catalog.not_ready_reason().is_some() {
+                learned::catalog(ctx).await?
+            } else {
+                catalog
+            })
+        }
         Some(_) => None,
     };
     let current = ctx.store.lock().await.item(id)?;
@@ -1376,7 +1389,8 @@ pub(super) async fn retry(
             kept_plan_writer(ctx, &current, catalog, (&env, &spec)).await?
         }
     };
-    let plan = filled_plan(ctx, route, &env, &base, &spec, plan, None).await?;
+    let learned::FilledPlan { plan, routing } =
+        filled_plan(ctx, route, &env, &base, &spec, plan, None).await?;
     check_plan(ctx, &env, &spec, &plan)?;
     if replaces_plan {
         let budgeted = Budgeted {
@@ -1443,7 +1457,7 @@ pub(super) async fn retry(
         // to deliver a pass, the one planned for or one a finish kept meanwhile.
         let dropped = executor::review_post::confirm_retry(&store, &item, review_plan.as_ref())?;
         let mut queued = store
-            .requeue_item(&item, now, &dropped)
+            .requeue_item_with_kv(&item, now, &dropped, &routing.entries())
             .map_err(|error| match kept {
                 Some(kept) => error.with_detail(&format!("the retry was not queued, but: {kept}")),
                 None => error,
@@ -1475,6 +1489,10 @@ async fn kept_plan_writer(
     let mut kept = current.clone();
     // A 1.0 item names the ship agent its built-in no longer has; the retry stores the repair.
     spec.drop_retired_ship(&mut kept.model_plan, None);
+    let policy = env.resolved_policy(ctx);
+    let limits =
+        learned::RoutingLimits::new(&ctx.config, &policy, env.max_default_tier(&ctx.config));
+    limits.release_below_minima(catalog, spec, &kept.id, &mut kept.model_plan)?;
     let mut moves = Vec::new();
     let plan = if catalog.not_ready_reason().is_some() {
         kept.model_plan.checked_request_catalog(catalog, None)?
@@ -1493,7 +1511,7 @@ async fn kept_plan_writer(
         repaired.model_plan
     };
     let mut writer = PlanWriter::new(&kept.id, archon_core::now());
-    let cap = sizing::carried_cap(&ctx.config, &env.resolved_policy(ctx));
+    let cap = sizing::carried_cap(&ctx.config, &policy);
     writer.carry(&plan, &kept.id, cap, |_| Some(usize::MAX));
     Ok((writer, moves))
 }
@@ -1823,8 +1841,23 @@ pub(super) async fn resolve_tiers(
     Ok(plan)
 }
 
-/// `plan` with what it leaves out filled for `env`'s repository and routed
-/// for `item`.
+/// Fill a fresh item's plan and keep its routing evidence under its new ID.
+pub(super) async fn filled_new_plan(
+    ctx: &DaemonContext,
+    item: ItemRoute<'_>,
+    env: &RepoEnv,
+    base: &PipelineSpec,
+    spec: &PipelineSpec,
+    writer: PlanWriter,
+    carried: Option<&ModelPlan>,
+) -> Result<PlannedPlan, ArchonError> {
+    let learned::FilledPlan { plan, routing } =
+        filled_plan(ctx, item, env, base, spec, writer, carried).await?;
+    routing.save_new(&*ctx.store.lock().await)?;
+    Ok(plan)
+}
+
+/// Fill the missing slots and prepare the evidence for the accepting write.
 pub(super) async fn filled_plan(
     ctx: &DaemonContext,
     item: ItemRoute<'_>,
@@ -1833,7 +1866,7 @@ pub(super) async fn filled_plan(
     spec: &PipelineSpec,
     mut writer: PlanWriter,
     carried: Option<&ModelPlan>,
-) -> Result<PlannedPlan, ArchonError> {
+) -> Result<learned::FilledPlan, ArchonError> {
     let id = item.id;
     let policy = env.resolved_policy(ctx);
     let catalog = learned::catalog(ctx).await?;
@@ -1855,9 +1888,10 @@ pub(super) async fn filled_plan(
     let baseline = knobs::fill_static_stages(base, spec, unnamed, fallback)?;
     store.record_static_plan(repo, spec.name(), &baseline)?;
     let asked = writer.plan();
-    let advice = learned::advice_policy(&policy, ctx.config.models.effort_sizing());
-    let learned = learned::plan_for_item(&store, id, repo, spec, (&advice, max_tier), asked)?;
-    let learned = learned::held_to(learned, policy.max_effort);
+    let limits = learned::RoutingLimits::new(&ctx.config, &policy, max_tier);
+    let kept_learned = |key: &str| writer.model_source(key, 0) == Some(PlanSource::Learned);
+    let (learned, routing) =
+        learned::plan_for_item(&store, id, repo, spec, limits, (asked, kept_learned))?;
     let mut plan = asked.clone();
     plan.0.extend(learned.0);
     writer.filled(plan, (PlanSource::Learned, PlanSource::Learned));
@@ -1866,8 +1900,9 @@ pub(super) async fn filled_plan(
     let fallen = knobs::fill_static_stages(base, spec, writer.plan().clone(), fallback)?;
     writer.filled(fallen, (PlanSource::Fallback, PlanSource::Fallback));
     let measured = || learned::measured_size(&store, id);
-    sizing::finish((&ctx.config, &policy), spec, measured, writer)?
-        .checked_request_catalog(&catalog, carried)
+    let plan = sizing::finish((&ctx.config, &policy), spec, measured, writer)?
+        .checked_request_catalog(&catalog, carried)?;
+    Ok(learned::FilledPlan { plan, routing })
 }
 
 /// `spec` as it runs at review `level`, as [`archon_pipeline::autonomy::augment`]

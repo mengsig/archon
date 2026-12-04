@@ -317,8 +317,17 @@ async fn committed_fixes_get_one_confirmation_and_ship_in_the_same_run() {
         note.contains(&review.first_id) && note.contains(&review.new_id),
         "{note}"
     );
+    let head = review.fixed["commit"].as_str().unwrap();
     assert!(
-        note.contains("scope line and paired-head evidence"),
+        note.contains(&format!(
+            "from base `{}` at head `{head}`",
+            review.capped_head
+        )),
+        "{note}"
+    );
+    assert!(note.contains("verify every finding below"), "{note}");
+    assert!(
+        note.contains("fix review order, including the scope line and paired-head evidence"),
         "{note}"
     );
     let resolved = json!([review.first_id, review.new_id]);
@@ -327,6 +336,14 @@ async fn committed_fixes_get_one_confirmation_and_ship_in_the_same_run() {
     let stage = review.stage().await;
     assert_eq!(stage.state, StageState::Completed);
     let history = &stage.structured.unwrap()["review_rounds"];
+    assert_confirmation_record(history, &review.first_id, &review.new_id);
+    assert!(matches!(
+        review.h.state(&review.item.id).await,
+        archon_core::queue::QueueState::Succeeded { .. }
+    ));
+}
+
+fn assert_confirmation_record(history: &Value, first_id: &str, new_id: &str) {
     let rounds = history["rounds"].as_array().unwrap();
     assert_eq!(rounds.len(), 4);
     let first = &rounds[0]["reviews"][0];
@@ -339,16 +356,12 @@ async fn committed_fixes_get_one_confirmation_and_ship_in_the_same_run() {
     assert_eq!(third["finding_count"], 2);
     assert_eq!(third["next_round_resolved"], true);
     assert_eq!(confirmation["verdict"], "pass");
-    let finding = &history["findings"][&review.first_id];
+    let finding = &history["findings"][first_id];
     assert_eq!(finding["found_in"]["number"], 1);
     assert_eq!(finding["resolved_in"]["number"], 4);
-    let new = &history["findings"][&review.new_id];
+    let new = &history["findings"][new_id];
     assert_eq!(new["found_in"]["number"], 3);
     assert_eq!(new["resolved_in"]["number"], 4);
-    assert!(matches!(
-        review.h.state(&review.item.id).await,
-        archon_core::queue::QueueState::Succeeded { .. }
-    ));
 }
 
 #[tokio::test]
@@ -370,6 +383,75 @@ async fn partial_commit_evidence_still_escalates_at_the_cap() {
             .iter()
             .any(|(_, note)| note.contains("exactly one reviewer"))
     );
+}
+
+#[tokio::test]
+async fn a_capped_dispute_only_commit_ships_with_explicit_withdrawals() {
+    for restart in [false, true] {
+        capped_dispute(restart, true).await;
+    }
+}
+
+#[tokio::test]
+async fn a_capped_dispute_only_commit_cannot_claim_code_fixes() {
+    capped_dispute(true, false).await;
+}
+
+async fn capped_dispute(restart: bool, withdraw: bool) {
+    let mut review = Loop::at_cap(Fixes::None).await;
+    let workspace = review.workspace().await;
+    let old_tree = review.fixed["tree"].clone();
+    let trailers = format!(
+        "Review-Fix: {}\nReview-Fix: {}",
+        review.first_id, review.new_id
+    );
+    git(
+        &workspace,
+        &[
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Dispute the blockers: the request says to preserve existing inputs",
+            "-m",
+            &trailers,
+        ],
+    );
+    review.fixed = record(&workspace);
+    assert_ne!(review.fixed["commit"], review.capped_head);
+    assert_eq!(review.fixed["tree"], old_tree);
+    review.h.dispatch().await;
+    assert_eq!(confirmation_notes(&review.h), 1);
+    let ids = [&review.first_id, &review.new_id];
+    let resolved = if withdraw {
+        json!(ids.map(|id| json!({"id": id, "status": "withdrawn"})))
+    } else {
+        json!(ids)
+    };
+    if restart {
+        review.h.restart();
+        archon_daemon::executor::recover(&review.h.ctx)
+            .await
+            .unwrap();
+    }
+    review.confirm("pass", resolved, json!([])).await;
+    if withdraw {
+        if restart {
+            review.h.restart();
+            archon_daemon::executor::recover(&review.h.ctx)
+                .await
+                .unwrap();
+        }
+        review.finish().await;
+        assert!(matches!(
+            review.h.state(&review.item.id).await,
+            QueueState::Succeeded { .. }
+        ));
+    } else {
+        let StageState::Failed { error } = review.stage().await.state else {
+            panic!("a bare resolution does not withdraw a capped finding");
+        };
+        assert!(error.contains("must explicitly withdraw"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -655,7 +737,9 @@ pub(crate) async fn use_issued_probe_rules(h: &Harness, lead: &StageRun) {
     let issued = spawn["request"]["instructions"].as_str().unwrap();
     let marker = archon_pipeline::contract::FIX_REVIEW_RULE;
     assert!(issued.contains(marker));
-    let prior = issued.replace(marker, "");
+    let prior = issued
+        .replace(marker, "")
+        .replace(archon_pipeline::child_brief::INSPECTION_RULE, "");
     assert!(!archon_pipeline::contract::has_fix_review_order(&prior));
     crate::link_common::amend_spawn_request(&h.ctx, lead, "instructions", json!(prior)).await;
 }
@@ -1321,6 +1405,8 @@ async fn oversized_caps_link_to_the_complete_confirmation_list() {
 #[tokio::test]
 async fn a_fresh_lead_on_the_same_branch_gets_the_complete_oversized_findings() {
     let first = Loop::at_cap(Fixes::Large).await;
+    let tally = read_tally(&first.h, &first.lead).await;
+    let first_head = tally["reports"][0]["head"].as_str().unwrap();
     let workspace = first.workspace().await;
     let notes = first.h.backend.messages();
     let original = full_handoff(&workspace, &notes.last().unwrap().1);
@@ -1338,11 +1424,17 @@ async fn a_fresh_lead_on_the_same_branch_gets_the_complete_oversized_findings() 
     let objective = request.objective.split_whitespace().collect::<Vec<_>>();
     let objective = objective.join(" ");
     assert!(
+        objective.contains(&format!("The last review read `{}`", first.capped_head)),
+        "{objective}"
+    );
+    assert!(
         objective.contains("Use your contract's fix review order for this delta."),
         "{objective}"
     );
     assert!(
-        objective.contains("as the first head for paired evidence."),
+        objective.contains(&format!(
+            "Use `{first_head}` as the first head for paired evidence."
+        )),
         "{objective}"
     );
     let handed = full_handoff(&workspace, &request.objective);

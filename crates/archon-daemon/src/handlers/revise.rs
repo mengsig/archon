@@ -21,6 +21,7 @@ use crate::authority::item_grants;
 use crate::context::DaemonContext;
 use crate::executor::{self, RunTable};
 use crate::knobs;
+use crate::learned::{FilledPlan, RoutingUpdate};
 use crate::resolve::RepoEnv;
 
 /// Whether the ceiling bounds the change. Only an operator's confirmed
@@ -41,6 +42,7 @@ pub(super) struct Restaged {
     from: PlannedPlan,
     plan: PlannedPlan,
     reasons: Option<ModelReasons>,
+    routing: RoutingUpdate,
 }
 
 /// A validated autonomy change, worked out before the store is locked.
@@ -52,8 +54,23 @@ pub(super) struct Revision {
 }
 
 impl Revision {
-    pub fn save(&self, store: &mut Store, item: &QueueItem) -> Result<(), ArchonError> {
-        item_grants::save(store, item, self.before, self.approved)
+    pub fn save(
+        &self,
+        store: &mut Store,
+        item: &QueueItem,
+        routing: &RoutingUpdate,
+    ) -> Result<(), ArchonError> {
+        let entries = match &self.restaged {
+            Some(restaged) => {
+                assert!(
+                    routing.entries().is_empty(),
+                    "a restage and replacement are separate"
+                );
+                restaged.routing.entries()
+            }
+            None => routing.entries(),
+        };
+        item_grants::save(store, item, self.before, self.approved, &entries)
     }
     /// Whether the item's stages and plan change with it.
     pub fn restages(&self) -> bool {
@@ -229,7 +246,8 @@ async fn restage(
         spec.is_plan_key(key).then_some(usize::MAX)
     });
     let route = crate::knobs::ItemRoute::new(item);
-    let plan = items::filled_plan(ctx, route, env, base, &spec, kept, Some(current.plan())).await?;
+    let FilledPlan { plan, routing } =
+        items::filled_plan(ctx, route, env, base, &spec, kept, Some(current.plan())).await?;
     items::check_plan(ctx, env, &spec, &plan)?;
     let reasons = item.model_reasons.clone().map(|mut reasons| {
         reasons.retain(|key, _| spec.is_plan_key(key));
@@ -239,6 +257,7 @@ async fn restage(
         from: item.model_plan.clone(),
         plan,
         reasons,
+        routing,
     })
 }
 

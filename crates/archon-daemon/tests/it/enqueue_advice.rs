@@ -2,33 +2,26 @@ use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
 use archon_core::protocol::{ClientFeatures, EnqueueNotice, Reply, Request};
 use archon_core::queue::{Caps, QueueState};
 
-use crate::common::{Harness, PIPELINE, REPO_NAME, enqueue_request, plan};
+use crate::common::{Harness, PIPELINE, REPO_NAME, enqueue_request};
 
 #[tokio::test]
-async fn direct_enqueues_advise_on_each_risk_category() {
+async fn direct_enqueues_advise_on_assessed_risk() {
     let h = Harness::new().await;
-    let cases = [
-        ("Fix a concurrency bug", "Concurrent writes lose updates."),
+    for (title, brief, tag) in [
         (
-            "Change the writer's locking order",
-            "Cover the writer path.",
+            "Prevent lost updates",
+            "Parallel requests can overwrite changes already saved by another requester.",
+            "risk:elevated",
         ),
         (
-            "Change account storage",
-            "Add a transactional database migration.",
+            "Backfill account owners",
+            "A wrong mapping would expose one customer's records to another.",
+            "risk:critical",
         ),
-        (
-            "Fix an authorization bypass",
-            "Limit reads to the current tenant.",
-        ),
-        (
-            "Change the client response",
-            "Make a breaking change to the public JSON format.",
-        ),
-    ];
-    for (title, brief) in cases {
+    ] {
         let mut request = enqueue_request(REPO_NAME, "direct", title, Default::default());
         request.brief = brief.into();
+        request.tags.push(tag.into());
         request.autonomy = AutonomyPatch {
             review: Some(ReviewLevel::None),
             ..Default::default()
@@ -53,60 +46,31 @@ async fn direct_enqueues_advise_on_each_risk_category() {
 }
 
 #[tokio::test]
-async fn distinct_fix_entries_or_labels_get_bundle_advice_on_any_pipeline() {
+async fn wording_and_coupled_fix_lists_do_not_trigger_advice() {
     let h = Harness::new().await;
-    for brief in [
-        "1. Fix the missing tooltip.\n2. Correct the stale icon.",
-        "- Fix the empty form state.\n- Repair the broken footer link.",
-        "R2-3: Restore the selector.\nR2-4: Correct the date.\nR2-5: Improve the empty state.",
-        "### R2-3: Restore the selector.\n### R2-4: Correct the date.",
-        "Fix R2-3..R2-5 from the last review.",
-    ] {
-        let mut request = enqueue_request(REPO_NAME, PIPELINE, "Review follow-ups", plan());
-        request.brief = brief.into();
-        let reply = h.cli(Request::Enqueue(request)).await.unwrap();
-        let Reply::EnqueueAdvised { item, notices, .. } = reply else {
-            panic!("{brief}: {reply:?}");
-        };
-        assert_eq!(notices, [EnqueueNotice::BundledFixes], "{brief}");
-        assert_eq!(item.brief, brief);
-        assert_eq!(item.pipeline, PIPELINE);
-        assert_eq!(h.item(&item.id).await, *item);
-    }
-}
-
-#[tokio::test]
-async fn passing_risk_words_and_validation_steps_do_not_trigger_advice() {
-    let h = Harness::new().await;
-    for (pipeline, title, brief) in [
+    for (pipeline, title, brief, tags) in [
         (
             "direct",
-            "Correct welcome text",
-            "The docs mention security in passing.",
+            "Update the security banner",
+            "Change the authorization help link to point at the current page.",
+            vec![],
         ),
         (
             "direct",
-            "Polish wording",
-            "Fix the typo in the migration banner.",
-        ),
-        (
-            "direct",
-            "Fix one issue",
-            "1. Fix the dropdown.\n2. Verify the dropdown.\n3. Run tests.",
-        ),
-        (
-            "direct",
-            "Fix R2-3",
-            "R2-3: Fix the menu.\nSee R2-4 for context.",
+            "Correct the retry flow",
+            "1. Fix the retry button handler.\n2. Fix its state reset after the handler runs.",
+            vec![],
         ),
         (
             PIPELINE,
-            "Replace the writer's locking strategy",
-            "Cover the writer path.",
+            "Prevent lost updates",
+            "Parallel requests can overwrite a record after reading the same version.",
+            vec!["risk:elevated".into()],
         ),
     ] {
         let mut request = enqueue_request(REPO_NAME, pipeline, title, Default::default());
         request.brief = brief.into();
+        request.tags = tags;
         let reply = h.cli(Request::Enqueue(request)).await.unwrap();
         let Reply::Item(item) = reply else {
             panic!("{title} on {pipeline}: {reply:?}");
@@ -127,10 +91,11 @@ async fn notices_coexist_with_budget_advice_and_replay_on_the_same_item() {
     let mut request = enqueue_request(
         REPO_NAME,
         "direct",
-        "Fix concurrency and labels",
+        "Prevent lost updates",
         Default::default(),
     );
-    request.brief = "- Fix the writer's locking order.\n- Fix a broken button.".into();
+    request.brief = "Two simultaneous updates can discard a saved user change.".into();
+    request.tags.push("risk:elevated".into());
     request.budget_usd = Some(3.0);
     request.idempotency_key = Some("advice-replay".into());
     let request = Request::Enqueue(request);
@@ -145,10 +110,7 @@ async fn notices_coexist_with_budget_advice_and_replay_on_the_same_item() {
     else {
         panic!("expected both types of advice: {first:?}");
     };
-    assert_eq!(
-        notices,
-        &[EnqueueNotice::DirectRisk, EnqueueNotice::BundledFixes]
-    );
+    assert_eq!(notices, &[EnqueueNotice::DirectRisk]);
     assert_eq!(item.budget_usd, Some(3.0));
     let wire = serde_json::to_value(&first).unwrap();
     assert_eq!(wire["data"]["id"], item.id.as_str());

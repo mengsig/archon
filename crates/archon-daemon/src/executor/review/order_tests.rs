@@ -93,8 +93,7 @@ fn predecessors_tied_on_their_start_are_selected_in_order() {
         store.upsert_stage_run(stage).unwrap();
     }
 
-    let lead = current.aether_agent.clone().expect("the cold lead");
-    let carried_from = earlier_stages(&store, &run, &current, &lead).unwrap();
+    let carried_from = earlier_stages(&store, &run, &current.stage_id, Some(&current)).unwrap();
     let ids: Vec<_> = carried_from.iter().map(|stage| &stage.id).collect();
     assert_eq!(
         ids,

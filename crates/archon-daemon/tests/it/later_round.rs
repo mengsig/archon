@@ -1,5 +1,5 @@
-//! A reviewer the lead delegated after a fail was read is a later round,
-//! whatever head it reads and whether or not it answers that fail's IDs.
+//! Under the issued contract before separate fix reviews, delegation after a
+//! failed read starts a later round, even on the same head.
 //! Parallel reads delegated before that fail was read are one round.
 
 use archon_core::aether_ids::AetherAgentId;

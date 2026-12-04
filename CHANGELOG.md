@@ -29,6 +29,22 @@
 
 ### Fixed
 
+- Independent review counts only agents delegated with role `reviewer`.
+  Exhausted reviewer replacements block further reviewer dispatches and
+  settlement as a pass. Replay keeps valid legacy replacements after
+  earlier children and settlement events are pruned. Standalone review
+  stages apply the citation and proof rules of their issued contracts at
+  submission and settlement.
+- Record-only review handoff refuses non-ignored untracked product files
+  and honors explicit fail verdicts. An empty dispute commit can reach
+  capped confirmation when it carries the finding trailers, and the
+  confirmation must explicitly withdraw the disputed findings.
+
+- Immediate and timed clarification fallbacks use a durable, keyed note.
+  The daemon retries delivery after a lost receipt, disconnect or restart,
+  and keeps the asking stage exempt from the stall watchdog until Aether
+  acknowledges the note.
+
 - A drained restart waits for delivery fast checks already in flight. New
   spawn, team merge and delivery claims wait until the drain is released or
   the replacement daemon takes over. A protocol-27 client with the old
@@ -38,7 +54,6 @@
   can be replaced by another pinned update. The updater waits for live
   orchestrator status and refreshes `archon mcp` on the configured Aether
   endpoint when that daemon survives the Archon swap.
-
 - An item queued `onto` a pull request that is merged while it runs now
   ships: its change is merged over the updated base and delivered as a new
   pull request from its own branch, with the usual description, a line
@@ -211,6 +226,18 @@
 
 ### Fixed
 
+- Stage hang and stall detection uses fleet progress, including descendants'
+  tool events, and checks again before cancelling a stalled lead. Aether
+  lease renewals no longer reset the idle timer. Zero stall minutes disables
+  the watchdog independently of the hang guard. Only nonblank assistant text
+  refreshes an open call through transcript messages, and a repeat hung call
+  must still be overdue when rechecked before cancellation.
+- Legacy stage deadlines migrate in place. A lead woken past an obsolete
+  timeout keeps its model and effort, and resuming without an item deadline
+  renews and records the seven-day park. Deadline reserve calculations handle
+  large minute windows without overflowing. The same sweep can retry a
+  pending helper deadline cap and extend a held lead's deadline. A legacy
+  migration stays pending if a live helper refuses its deadline raise.
 - Review coverage checks inferred fixes through the delivered head and honors
   explicit open IDs. Settlement replays the saved review scope and verdict
   across restarts and upgrades. Same-branch retry prompts include the IDs the

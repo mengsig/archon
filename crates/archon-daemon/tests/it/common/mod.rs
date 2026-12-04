@@ -1019,6 +1019,7 @@ struct FakeState {
     update_hook: Option<Box<dyn FnOnce() + Send>>,
     /// Runs once, as the next `interrupt` is made.
     interrupt_hook: Option<Box<dyn FnOnce() + Send>>,
+    open_call_hook: Option<Box<dyn FnOnce() + Send>>,
     /// Runs once, as the next `network_default` is read.
     host_context_hook: Option<(usize, Box<dyn FnOnce() + Send>)>,
     network_hook: Option<Box<dyn FnOnce() + Send>>,
@@ -1410,6 +1411,11 @@ impl FakeBackend {
         self.state().interrupt_hook = Some(Box::new(hook));
     }
 
+    /// Run `hook` after the next open call snapshot was read.
+    pub fn after_next_open_call(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state().open_call_hook = Some(Box::new(hook));
+    }
+
     /// `pulse` reports `pulse` for `agent`'s tree from now on.
     pub fn set_pulse(&self, agent: &AetherAgentId, pulse: TreePulse) {
         self.state().pulses.insert(agent.clone(), pulse);
@@ -1472,6 +1478,13 @@ impl FakeBackend {
     /// interrupted.
     pub fn set_open_call(&self, agent: &AetherAgentId, call: OpenToolCall) {
         self.state().open_calls.insert(agent.clone(), call);
+    }
+
+    pub fn finish_open_call(&self, agent: &AetherAgentId) {
+        assert!(
+            self.state().open_calls.remove(agent).is_some(),
+            "the call was open"
+        );
     }
 
     /// `is_live` reports the delegated `agent` live, as Aether does while it works.
@@ -1597,8 +1610,8 @@ impl FakeBackend {
         agent
     }
 
-    /// The delegated `agent` completed its task with `structured` as its
-    /// result, as a reviewer returns its verdict.
+    /// The delegated `agent` completed its task with only a structured result.
+    /// Use `complete_delegated_with` to test a reviewer's prose.
     pub fn complete_delegated(&self, agent: &AetherAgentId, structured: serde_json::Value) {
         self.complete_delegated_with(
             agent,
@@ -1711,6 +1724,20 @@ impl FakeBackend {
         let before = state.delegated.len();
         state.delegated.retain(|d| d.agent != *agent);
         assert_eq!(state.delegated.len() + 1, before, "a delegated agent");
+    }
+
+    pub fn forget_settlement_order(&self, agent: &AetherAgentId) {
+        let mut state = self.state();
+        let task = state
+            .delegated
+            .iter()
+            .find(|child| child.agent == *agent)
+            .and_then(|child| child.task.clone())
+            .expect("a delegated task");
+        assert!(state.outcomes.contains_key(&task));
+        state
+            .event_order
+            .retain(|event| *event != Event::Settled(task.clone()));
     }
 
     /// The next `descendants` calls fail with these errors, in order.
@@ -2090,11 +2117,14 @@ impl AgentBackend for FakeBackend {
                 "aether: no live agent {agent}"
             )));
         }
-        if let Some(choice) = &update.choice
-            && let Some(child) = state.delegated.iter_mut().find(|d| d.agent == *agent)
-        {
-            child.model = choice.model.clone();
-            child.effort = Some(choice.effort);
+        if let Some(child) = state.delegated.iter_mut().find(|d| d.agent == *agent) {
+            if let Some(choice) = &update.choice {
+                child.model = choice.model.clone();
+                child.effort = Some(choice.effort);
+            }
+            if let Some(deadline) = update.deadline {
+                child.deadline = Some(deadline);
+            }
         }
         state.updates.push((agent.clone(), update));
         let hook = state.update_hook.take();
@@ -2244,7 +2274,17 @@ impl AgentBackend for FakeBackend {
         &self,
         agent: &AetherAgentId,
     ) -> Result<Option<OpenToolCall>, ArchonError> {
-        Ok(self.state().open_calls.get(agent).cloned())
+        let (open, hook) = {
+            let mut state = self.state();
+            (
+                state.open_calls.get(agent).cloned(),
+                state.open_call_hook.take(),
+            )
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(open)
     }
 
     /// The lead is the blocked agent; its pulse no longer reports one.

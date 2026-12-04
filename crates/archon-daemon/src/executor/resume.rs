@@ -19,7 +19,7 @@ use archon_pipeline::contract::SHIP_RECORD_JSON;
 use archon_pipeline::{ShipRecord, SpawnPlan};
 use archon_queue::Store;
 
-use super::spawn::{self, KeptAgent, ParkedNote};
+use super::spawn::{self, KeptAgent, ParkedNote, StoredSpawn};
 use super::{FollowUp, load_spawn, run_node, settle, ship, stall, steer, sweep};
 use crate::context::DaemonContext;
 
@@ -381,12 +381,12 @@ async fn bind_spend_window(
 
 /// Give the kept agent its deadline, new grant, the choice a woken one is
 /// `retune`d to, and its findings, keyed by the stage run; `false` when it
-/// cannot go on and a fresh agent takes the attempt (`request` is never spawned).
+/// cannot go on and a fresh agent takes the attempt.
 pub(super) async fn hand_over(
     ctx: &DaemonContext,
     stage: &StageRun,
     kept: &KeptAgent,
-    (request, retune): (&SpawnRequest, Option<ModelChoice>),
+    (stored, retune): (&StoredSpawn, Option<ModelChoice>),
 ) -> Result<bool, ArchonError> {
     assert!(
         retune.as_ref().is_none_or(|choice| *choice == stage.choice),
@@ -401,18 +401,8 @@ pub(super) async fn hand_over(
         tracing::info!(stage = %stage.id, %agent, "slot agent cannot go on; spawning a fresh one");
         return Ok(false);
     }
-    let cost_budget_usd = {
-        let store = ctx.store.lock().await;
-        regranted_cap(&store, stage, agent, request.cost_budget_usd)?
-    };
-    // Without an item deadline the stage has none: lift the park's own limit.
-    let deadline = request.deadline.or_else(parked_until);
-    let update = AgentUpdate {
-        choice: retune,
-        deadline,
-        cost_budget_usd,
-    };
-    let handed = match ctx.backend.update_agent(agent, update).await {
+    let handed = update_kept(ctx, stage, agent, stored, retune).await;
+    let handed = match handed {
         Ok(()) => {
             bind_spend_window(ctx, stage, agent).await?;
             tell_kept(ctx, stage, kept).await
@@ -421,12 +411,57 @@ pub(super) async fn hand_over(
     };
     let refusal = match handed {
         Ok(()) => return Ok(true),
-        Err(error) if unanswered(&error) => return Err(error),
+        Err(error) if unanswered(&error) || error.is_store() => return Err(error),
         Err(refusal) => refusal,
     };
     tracing::info!(stage = %stage.id, %agent, %refusal, "kept agent cannot be resumed; spawning a fresh one");
     replace(ctx, agent).await?;
     Ok(false)
+}
+
+async fn update_kept(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    agent: &AetherAgentId,
+    stored: &StoredSpawn,
+    choice: Option<ModelChoice>,
+) -> Result<(), ArchonError> {
+    assert_eq!(stage.state, StageState::Spawning);
+    let cost_budget_usd = {
+        let store = ctx.store.lock().await;
+        regranted_cap(&store, stage, agent, stored.request.cost_budget_usd)?
+    };
+    let park = stored
+        .item_deadline
+        .is_none()
+        .then(|| parked_until(archon_core::now()));
+    let deadline = park.or(stored.request.deadline);
+    assert!(
+        stored
+            .item_deadline
+            .is_none_or(|item| deadline.is_some_and(|at| at <= item))
+    );
+    ctx.backend
+        .update_agent(
+            agent,
+            AgentUpdate {
+                choice,
+                deadline,
+                cost_budget_usd,
+            },
+        )
+        .await?;
+    if let Some(until) = park {
+        let mut store = ctx.store.lock().await;
+        let mut current = load_spawn(&store, &stage.id)?;
+        assert!(
+            current.item_deadline.is_none(),
+            "a park is not bound by an item"
+        );
+        current.request.deadline = Some(until);
+        spawn::save_spawn(&mut store, &stage.id, &current)?;
+    }
+    Ok(())
 }
 
 /// Tell the kept agent its findings as Archon's note keyed by the stage run, then
@@ -554,6 +589,7 @@ pub(super) async fn resumed_ok(
         "a resume continues an earlier attempt"
     );
     current.host_context = previous.host_context;
+    ctx.activity.saw(&agent, archon_core::now());
     current.aether_agent = Some(agent);
     current.state = StageState::Running;
     // Running and the note it settles on commit together, so a crash keeps both or neither.
@@ -975,15 +1011,16 @@ pub(super) async fn settle_kept(ctx: &DaemonContext, kept: Kept) -> Result<Follo
 
 /// The deadline a parked agent, or one resumed with no item deadline, is
 /// given: far enough ahead never to stop work that still progresses.
-pub(super) fn parked_until() -> Option<Timestamp> {
-    Some(archon_core::now() + chrono::Duration::days(PARKED_DAYS))
+pub(super) fn parked_until(now: Timestamp) -> Timestamp {
+    now.checked_add_signed(chrono::Duration::days(PARKED_DAYS))
+        .unwrap_or(Timestamp::MAX_UTC)
 }
 
 /// Move the agent's deadline past the reviews it now waits for. One that
 /// cannot be parked ends at its stage deadline and is replaced: slower only.
 async fn park(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), ArchonError> {
     let update = AgentUpdate {
-        deadline: parked_until(),
+        deadline: Some(parked_until(archon_core::now())),
         ..AgentUpdate::default()
     };
     if let Err(error) = ctx.backend.update_agent(agent, update).await {

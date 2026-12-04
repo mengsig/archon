@@ -10,8 +10,8 @@ use archon_core::run::{StageRun, Verdict as StageVerdict, summary_json};
 use archon_pipeline::child_brief::ReviewerOrder;
 use archon_pipeline::contract;
 use archon_pipeline::review::{
-    BlockerDecisions, DeltaHistory, PriorRounds, ReviewFinding, Verdict, recorded_citation,
-    recorded_probe,
+    BlockerDecisions, DeltaHistory, PriorRounds, ReviewFinding, Verdict, has_recorded_inspection,
+    recorded_citation, recorded_probe,
 };
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,8 @@ pub(super) struct Report {
     pub finding_count: Option<usize>,
     pub findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn_findings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_findings: Option<Vec<String>>,
     /// How many children the lead had when its task settled: a reviewer created
@@ -63,6 +65,7 @@ fn read_base<'de, D: serde::Deserializer<'de>>(
 impl Report {
     /// `child`'s `verdict`, settled when its lead had `seen` children.
     pub fn new(child: &Descendant, verdict: &Verdict, seen: usize) -> Self {
+        assert!(super::admission::is_reviewer(&child.role));
         assert!(!verdict.head.is_empty(), "a verdict identifies its head");
         assert!(seen > 0, "the child is among those its lead had");
         assert_eq!(verdict.findings.unwrap_or(0), verdict.listed_findings.len());
@@ -77,6 +80,7 @@ impl Report {
             finding_count: verdict.findings,
             findings: verdict.listed_findings.clone(),
             resolved_findings: verdict.resolved_findings.clone(),
+            withdrawn_findings: verdict.withdrawn_findings.clone(),
             open_findings: verdict.open_findings.clone(),
             seen: Some(seen),
         }
@@ -114,6 +118,11 @@ impl Report {
             listed_findings: self.findings.clone(),
             resolved_findings: if scope_known {
                 self.resolved_findings.clone()
+            } else {
+                Vec::new()
+            },
+            withdrawn_findings: if scope_known {
+                self.withdrawn_findings.clone()
             } else {
                 Vec::new()
             },
@@ -171,6 +180,10 @@ impl Report {
                 field("resolved_findings"),
                 listed.as_deref().unwrap_or_default(),
             ),
+            withdrawn_findings: ReviewFinding::withdrawn(
+                field("resolved_findings"),
+                listed.as_deref().unwrap_or_default(),
+            ),
             open_findings: Some(ReviewFinding::held_open(field("resolved_findings"))),
             findings: listed.unwrap_or_default(),
             // A review stage is no child of a lead.
@@ -192,10 +205,12 @@ pub(super) struct RecordedIds {
     probes: BTreeMap<String, Value>,
     /// The stage's lead was issued its contract before blockers needed a probe.
     pub(super) issued_before_probes: bool,
+    pub(super) admits_inspection: bool,
     reads: Vec<ReadHead>,
     pub(super) prior_delta: Option<DeltaHistory>,
     pub verdicts: BTreeMap<String, Verdict>,
     created: BTreeMap<String, usize>,
+    earlier: Option<Vec<String>>,
 }
 
 /// A recorded review: its reviewer, the head it read, and how many children its
@@ -210,7 +225,10 @@ struct ReadHead {
 
 /// The contract `stage`'s lead was issued; `None` for a stage with no stored spawn,
 /// which holds the rules rendered now.
-fn issued_contract(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
+pub(super) fn issued_contract(
+    store: &Store,
+    stage: &StageRun,
+) -> Result<Option<String>, ArchonError> {
     let spawn = crate::executor::issuing_spawn(store, &stage.id)?;
     Ok(spawn.map(|spawn| spawn.request.instructions))
 }
@@ -223,12 +241,15 @@ pub(in crate::executor) fn reviewer_order(
     let Some(issued) = issued.as_deref() else {
         return Ok(ReviewerOrder::Probes);
     };
-    if contract::has_fix_review_order(issued) {
-        return Ok(ReviewerOrder::Initial);
-    }
-    Ok(ReviewerOrder::issued(contract::reviews_before_probes(
-        issued,
-    )))
+    let inspection = contract::admits_inspection(issued);
+    let order = if contract::has_fix_review_order(issued) {
+        ReviewerOrder::Initial { inspection }
+    } else if inspection {
+        ReviewerOrder::Inspection
+    } else {
+        ReviewerOrder::issued(contract::reviews_before_probes(issued))
+    };
+    Ok(order)
 }
 
 pub(super) fn review_history(
@@ -270,6 +291,46 @@ fn probes_of<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeMap<St
 }
 
 impl RecordedIds {
+    /// Whether this resume's recorded child boundary puts `agent` in its own attempt.
+    pub(super) fn started_before(&self, agent: &str) -> bool {
+        self.earlier
+            .as_ref()
+            .is_some_and(|earlier| !earlier.iter().any(|child| child == agent))
+    }
+
+    /// Apply the issuing proof rules and the delegating attempt's earlier review heads.
+    pub(super) fn untallied(
+        &self,
+        store: &Store,
+        (stage, history): (&StageRun, &Self),
+        agent: &str,
+    ) -> Result<Self, ArchonError> {
+        assert!(
+            history.created.contains_key(agent),
+            "the lead delegated this reviewer"
+        );
+        assert_eq!(
+            history.created.get(agent),
+            self.created.get(agent),
+            "the attempts share a child order"
+        );
+        let prior_delta = if self.prior_delta.is_some() {
+            let delta = match &history.prior_delta {
+                Some(delta) => delta.clone(),
+                None => review_history(store, stage, &[])?,
+            };
+            Some(history.extend_delta(delta, &mut history.reads_before(agent)))
+        } else {
+            None
+        };
+        Ok(Self {
+            issued_before_probes: self.issued_before_probes,
+            admits_inspection: self.admits_inspection,
+            prior_delta,
+            ..Self::default()
+        })
+    }
+
     /// The IDs `stage`'s saved tally records; `beneath` lists its lead's
     /// descendants, each child of the lead in creation order.
     pub fn of(
@@ -289,6 +350,7 @@ impl RecordedIds {
             .iter()
             .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
             .collect();
+        recorded.earlier = tally.earlier;
         Ok(recorded)
     }
 
@@ -333,6 +395,7 @@ impl RecordedIds {
         recorded.issued_before_probes = issued
             .as_deref()
             .is_some_and(contract::issued_before_probes);
+        recorded.admits_inspection = issued.as_deref().is_some_and(contract::admits_inspection);
         recorded.prior_delta = scoped.then(|| {
             previous
                 .as_ref()
@@ -410,11 +473,7 @@ impl RecordedIds {
     /// was read or findings were handed on, and the heads earlier reviewers failed.
     pub fn rounds_before(&self, agent: &str) -> PriorRounds {
         assert!(!agent.is_empty(), "a reviewer's agent id");
-        let mut before: Vec<&ReadHead> = self
-            .reads
-            .iter()
-            .filter(|fail| self.precedes(&fail.agent, agent) == Some(true))
-            .collect();
+        let mut before = self.reads_before(agent);
         let own = self.created.get(agent);
         // A fail read when its lead had `seen` children came before the `seen`-th.
         let settled_before =
@@ -428,14 +487,10 @@ impl RecordedIds {
             .filter(|r| r.failed)
             .map(|r| r.head.clone())
             .collect();
-        let delta = self.prior_delta.clone().map(|mut history| {
-            // Missing fleet timing does not erase a recorded base on a distinct head.
-            before.sort_by_key(|read| self.created[&read.agent]);
-            for read in before {
-                history.record(&read.head, read.failed);
-            }
-            history
-        });
+        let delta = self
+            .prior_delta
+            .clone()
+            .map(|delta| self.extend_delta(delta, &mut before));
         assert!(failed_heads.len() <= self.reads.len());
         assert!(
             failed_heads.iter().all(|head| !head.is_empty()),
@@ -452,9 +507,26 @@ impl RecordedIds {
             failed_heads,
             blockers,
             issued_before_probes: self.issued_before_probes,
+            admits_inspection: self.admits_inspection,
             probes,
             delta,
         }
+    }
+
+    fn reads_before(&self, agent: &str) -> Vec<&ReadHead> {
+        self.reads
+            .iter()
+            .filter(|read| self.precedes(&read.agent, agent) == Some(true))
+            .collect()
+    }
+
+    fn extend_delta(&self, mut history: DeltaHistory, before: &mut [&ReadHead]) -> DeltaHistory {
+        // Missing fleet timing does not erase a recorded base on a distinct head.
+        before.sort_by_key(|read| self.created[&read.agent]);
+        for read in before {
+            history.record(&read.head, read.failed);
+        }
+        history
     }
 
     /// Whether reviewer `by` was created before `agent`; `None` for a reviewer
@@ -853,13 +925,15 @@ fn record_finding(
     {
         prior.blocking |= finding.blocking;
         prior.reopen();
-        // A blocker's latest wording is the one handed on, unless it would drop the probe
-        // or the request citation it rests on.
-        let drops_probe = recorded_probe(&prior.description).is_some()
-            && recorded_probe(&finding.description).is_none();
+        // Keep the support for an open blocker when a later report gives less.
+        let has_probe = recorded_probe(&finding.description).is_some();
+        let drops_proof = !has_probe
+            && (recorded_probe(&prior.description).is_some()
+                || (has_recorded_inspection(&prior.description)
+                    && !has_recorded_inspection(&finding.description)));
         // Whether it cites comes from its own field: free text may read like a citation.
         let drops_citation = recorded_citation(&prior.description).is_some() && !finding.cited;
-        if finding.blocking && !drops_probe && !drops_citation {
+        if finding.blocking && !drops_proof && !drops_citation {
             prior.description = finding.description.clone();
         }
         return prior.id.clone();
@@ -1078,6 +1152,7 @@ mod tests {
             findings: ReviewFinding::listed(&serde_json::json!({ "findings": findings }))
                 .expect("a list"),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
             seen: None,
         }
@@ -1216,6 +1291,37 @@ mod tests {
             racy,
             &format!("racy yet (citation: atomic writes; probe: {first})")
         );
+    }
+
+    #[test]
+    fn a_relisting_without_evidence_keeps_the_inspected_code_citation() {
+        use archon_core::model::Effort;
+        use archon_core::run::StageState;
+        use serde_json::json;
+
+        let first = json!([{
+            "title": "Required option is rejected",
+            "blocking": true,
+            "citation": "accept empty values",
+            "evidence": {"path": "src/parse.rs", "line": 9, "quote": "assert!(!value.is_empty())"}
+        }]);
+        let open = json!([{
+            "title": "Still rejects the option",
+            "id": "agt_a:1",
+            "blocking": true,
+            "citation": "accept empty values"
+        }]);
+        let reports = [
+            failed_read("agt_a", "1", first),
+            failed_read("agt_b", "2", open),
+        ];
+        let stage =
+            crate::executor::failure_class::tests::stage(StageState::Running, Effort::Medium);
+        let rounds = Rounds::new(&stage, &reports, Vec::new(), 1);
+        let finding = &rounds.findings["agt_a:1"];
+        assert!(finding.blocking);
+        assert!(has_recorded_inspection(&finding.description));
+        assert!(finding.description.contains("src/parse.rs"));
     }
 
     /// A resumed lead's later attempt is handed IDs of reviewers created after

@@ -338,11 +338,11 @@ fn amend(change: &mut Change, steer: &Steer, at: &At<'_>) -> Result<(), ArchonEr
 /// sized as the item stood `before` the steer; `resize` then gives the steer's
 /// own note or tags to the stages not yet started.
 fn replan(change: &mut Change, asked: &Asked<'_>, at: &At<'_>, before: &crate::sizing::Inputs) {
-    let Some((plan, reasons)) = &asked.plan else {
+    let Some((filled, reasons)) = &asked.plan else {
         return;
     };
     let item = &mut change.blueprint.item;
-    item.model_plan = plan.clone();
+    item.model_plan = filled.plan.clone();
     item.model_reasons = reasons.clone();
     // Sized before a live agent is retuned: it gets the effort the plan is stored with.
     crate::sizing::settle_as(item, before, archon_core::now());

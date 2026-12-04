@@ -144,7 +144,13 @@ async fn a_pass_naming_blockers_is_judged_by_the_ids_open_before_it() {
         let refused = refusal(&h, &lead, &workspace, &[pass]).await;
         match resolved {
             2 => assert_eq!(refused, None),
-            _ => assert!(refused.is_some_and(|why| why.contains("it passes but"))),
+            _ => {
+                let why = refused.expect("the delta could not claim both blockers were fixed");
+                assert!(
+                    why.contains("its fix-review prose disputes the pass"),
+                    "{why}"
+                );
+            }
         }
     }
 }
@@ -234,7 +240,7 @@ fn re_review(
         "findings": if passes { json!([]) } else { json!([gap]) },
         "resolved_findings": [format!("{earlier}:1")]
     });
-    let summary = if passes { FIXED } else { "reviewed" };
+    let summary = if passes { FIXED } else { "VERDICT: FAIL" };
     let outcome = StageOutcome::Completed {
         summary: summary.into(),
         structured: Some(verdict.clone()),

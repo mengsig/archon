@@ -27,7 +27,7 @@ effort = "medium"
 [nudges]
 tier = "balanced"
 independent_reviewers = true
-notes = "Only for a large request that splits into 3 or more independent parts (such as a frontend, a backend and their API) with disjoint files and interfaces a planner can state exactly: a strong planner writes the plan, one cheap worker per task builds it in parallel with the whole request as reference and may message its peers, and a strong lead integrates, re-dispatches failed tasks at most twice and owes the item's review. Never for a small or ordinary request: a change one author can make, or parts too coupled to split, belongs in direct or adaptive, whose lead splits large independent work itself."
+notes = "Only for a large request that splits into 3 or more independent parts (such as a frontend, a backend and their API) with disjoint files and interfaces a planner can state exactly: a strong planner writes the plan, one cheap worker per task builds it in parallel with the whole request as reference and may message its peers, and a strong lead integrates, re-dispatches failed tasks at most twice and owes the item's review. Never for a small or ordinary request: a change one author can make, or parts too coupled to split, belongs in direct or adaptive, whose lead can delegate independent parts."
 
 [[stage]]
 id = "plan"

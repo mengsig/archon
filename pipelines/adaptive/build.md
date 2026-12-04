@@ -22,27 +22,22 @@ again.
    hold. Where the change alters something visible or measurable, capture
    its `before` now, on the unchanged tree: a screenshot saved under
    `.archon/evidence/` (never committed), the numbers, or the decisive output.
-2. **Decide, then build.** Build it yourself by default: one lead holding the
-   whole request builds most changes best, multi-file and multi-module ones
-   included. Split only when all of these hold: the change is large; its
-   parts are independent, live in disjoint files and meet at interfaces you
-   can state exactly before anyone starts; and running them at once saves
-   more than briefing the builders, integrating their work and the context
-   they lack. When in doubt, do not split. Weigh your own capability and
-   your builders' (your contract's Builders section names both): weaker or
-   cheaper models lose more to splitting, through requirements that drift
-   between parts and errors at integration, so they should split less.
-   Keep tightly coupled work, and anything that touches a shared invariant,
-   yourself. The request's explicit constraints outrank this step: where it
+2. **Decide, then build.** Split when independent work can run in parallel
+   with clear ownership, interfaces and end-to-end acceptance. Prefer one
+   lead when shared context, integration or validation dominates. Check
+   capacity and the capabilities of the agents available for this request.
+   Compare time saved with the cost of briefing and integrating the parts.
+   The request's explicit constraints outrank this step. Where it
    forbids sub-agents or limits the process, follow it.
 
    Build what you keep in this context: the implementation, the research it
    needs and its tests; do each bounded read yourself. Hold every
    requirement of the request across all the parts it touches: a rule
-   stated once applies everywhere it bears. If you split, plan first: 2 to
-   8 parts, each built by a leaf builder in an isolated workspace that owns
-   paths no other part touches; write each interface exactly (signature,
-   types, error cases) before the builders start; copy every cross-cutting
+   stated once applies everywhere it bears. If you split, use the operational
+   limit of 2 to 8 parts and plan them first. Each leaf builder works in an
+   isolated workspace and owns paths no other part touches. Write each
+   interface exactly (signature, types, error cases) before the builders
+   start, copy every cross-cutting
    requirement into the brief of each part it affects; and start a part
    that depends on another only after its prerequisite is integrated.
    Tell each builder what your contract's Builders section asks for. Wait
@@ -79,14 +74,10 @@ again.
    - the repository guidance it must apply and only the parts of a spec that
      bear on the change: no conversation, no project history.
 
-   Choose its effort yourself, never below medium even when your own is
-   lower, and never below one your contract names: medium for ordinary risk, high where the change's risk is medium or more,
-   security or an invariant is at stake, or the brief asks for depth. Require the
-   verdict your contract shows, on the head it read, with actionable
-   findings (path, issue, impact, remedy), each blocking one with the
-   `citation` and the rerunnable `probe` your contract names.
-   Tell it to read the whole change, list the behaviour the request requires or clearly implies,
-   probe that behaviour and return every finding in one verdict, even after finding a blocker.
+   Size its effort to what the change could break and how serious or
+   reversible that impact would be. Follow the effort policy in your contract.
+   Require the verdict your contract shows, on the head it read, with actionable
+   findings (path, issue, impact, remedy) and the evidence its review order requires.
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
    contract allows one; otherwise use your own and say so in the summary.

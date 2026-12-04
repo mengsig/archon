@@ -178,6 +178,7 @@ fn inserted(id: &str, kind: StageKind, prompt: &str) -> StageSpec {
         gate: Gate::None,
         timeout_minutes: INSERTED_TIMEOUT_MINUTES,
         effort: Effort::Medium,
+        min_effort: None,
         min_tier: None,
         tier: None,
         allow_delegation: false,

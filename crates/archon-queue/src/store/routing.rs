@@ -89,7 +89,21 @@ impl Store {
         at: Timestamp,
         dropped: &[String],
     ) -> Result<QueueItem, ArchonError> {
+        self.requeue_item_with_kv(item, at, dropped, &[])
+    }
+
+    /// Queue the checked retry and store its routing evidence in the same transaction.
+    pub fn requeue_item_with_kv(
+        &mut self,
+        item: &QueueItem,
+        at: Timestamp,
+        dropped: &[String],
+        updates: &[(&str, &str)],
+    ) -> Result<QueueItem, ArchonError> {
         for key in dropped {
+            super::intent::check_public_key(key)?;
+        }
+        for (key, _) in updates {
             super::intent::check_public_key(key)?;
         }
         let min_uses = self.learning_config()?.retire_min_uses;
@@ -101,6 +115,9 @@ impl Store {
         assert_eq!(queued.state, QueueState::Queued);
         for key in dropped {
             settings::kv_delete(&tx, key)?;
+        }
+        for (key, value) in updates {
+            settings::kv_set(&tx, key, value)?;
         }
         tx.commit().ctx("commit item retry")?;
         Ok(queued)

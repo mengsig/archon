@@ -160,15 +160,10 @@ fn repair_duties(owed: Owed) -> (&'static str, &'static str) {
     };
     let review = match owed.review.is_some_and(|duty| duty.reviewers > 0) {
         true => {
-            " Archon counts only reviewers the agent handing in the record delegated \
-                 itself, and checks every agent id against Aether: name in \
-                 `review.reviewers` each review the pass relies on, including earlier failures \
-                 whose fixes were confirmed. Copy the agent IDs exactly. If no review ran, call `mcp__aether__delegate` for the \
-                 required whole-change reviewers, then `wait_for` and record their results. If \
-                 the refusal owes one more review, delegate exactly one reviewer of the whole \
-                 change from the merge base at the branch head, give it the open finding IDs, \
-                 and name it beside the reviewers named before. Its fail stands like any \
-                 other; with only follow-ups it passes."
+            " Archon checks every agent id against Aether. Follow the gate's outstanding review \
+                 coverage for the current head. If no current guidance is available, call \
+                 `submit_verdict` on your draft record before delegating. Copy the reviewer \
+                 IDs the gate asks you to name into `structured.review.reviewers`."
         }
         false => "",
     };

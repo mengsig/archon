@@ -17,7 +17,6 @@ use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::{NotificationId, QueueItemId, StageRunId};
 use archon_core::model::{ModelPlan, ModelReasons};
-use archon_core::plan_origin::PlannedPlan;
 use archon_core::protocol::{Adoption, ItemPatch, MAX_FRAME_BYTES, PlanAdoption};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
@@ -28,6 +27,7 @@ use super::spawn::StoredSpawn;
 use super::{FollowUp, RunTable, load_spawn, recover, run_follow_up, settle, siblings, spawn};
 use crate::context::DaemonContext;
 use crate::handlers::{ItemDetailView, check_amended_detail};
+use crate::learned::{FilledPlan, RoutingUpdate};
 use crate::resolve::RepoEnv;
 
 pub(crate) use audit::{append_record, history_update, notes_since, records};
@@ -56,7 +56,7 @@ pub(crate) struct Asked<'a> {
     pub steer: &'a Steer,
     pub catalog: Option<&'a archon_core::model_tier::ModelCatalog>,
     /// A whole new, checked model plan (`update_item` on a running item).
-    pub plan: Option<(PlannedPlan, Option<ModelReasons>)>,
+    pub plan: Option<(FilledPlan, Option<ModelReasons>)>,
     pub detail_view: Option<&'a ItemDetailView>,
     /// The rest of an update whose brief change is applied as a live steer.
     pub reply_patch: Option<&'a ItemPatch>,
@@ -358,7 +358,8 @@ async fn apply(
             )?;
         }
         let notices = scope_notices(&change, by, workspaces)?;
-        store_blueprint(&mut store, &run, &change, now)?;
+        let routing = asked.plan.as_ref().map(|(filled, _)| &filled.routing);
+        store_blueprint(&mut store, &run, &change, now, routing)?;
         follow.merge(cancel_group(&mut store, table, &change, by, now)?);
         follow.steers = owe_live(&mut store, &change, by, notices)?;
         audit::record(&mut store, &run.item, Some(&run.id), record)?;
@@ -403,14 +404,16 @@ fn store_blueprint(
     run: &PipelineRun,
     change: &Change,
     now: Timestamp,
+    routing: Option<&RoutingUpdate>,
 ) -> Result<(), ArchonError> {
     let stored = store.item(&run.item)?;
     let mut item = change.blueprint.item.clone();
     assert_eq!(stored.id, item.id, "a steer changes its own item");
     assert_eq!(stored.state, item.state, "a steer leaves the item's state");
-    if item != stored {
+    if item != stored || routing.is_some() {
         item.updated_at = now.max(stored.updated_at);
-        store.update_item(&item)?;
+        let entries = routing.map_or_else(Vec::new, RoutingUpdate::entries);
+        store.update_item_with_kv(&item, &entries)?;
     }
     recover::save_run_vars(store, &run.id, &change.blueprint.vars)?;
     for edit in &change.edits {

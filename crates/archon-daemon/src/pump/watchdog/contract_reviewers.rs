@@ -6,7 +6,7 @@
 //! that list as its tier rule, so Archon holds the lead to working alone.
 
 use archon_core::aether_ids::AetherAgentId;
-use archon_core::delegation::{REVIEWER_ROLE, WorkerPolicy};
+use archon_core::delegation::WorkerPolicy;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::model::ModelRef;
@@ -14,7 +14,7 @@ use archon_core::ports::{Descendant, DescendantState};
 use serde_json::Value;
 
 use crate::context::DaemonContext;
-use crate::executor::{self, StoredSpawn};
+use crate::executor::{self, StoredSpawn, review_admission};
 
 /// Why a child with role `reviewer` of stage agent `parent` breaks the
 /// reviewer models its contract named; `None` for any other child, or when
@@ -26,7 +26,7 @@ pub(super) async fn violation(
     held: &Value,
 ) -> Result<Option<String>, ArchonError> {
     let role = role_of(held);
-    if !role.eq_ignore_ascii_case(archon_core::delegation::REVIEWER_ROLE) {
+    if !review_admission::is_reviewer(role) {
         return Ok(None);
     }
     let Some(named) = named_models(ctx, parent, aliases).await? else {
@@ -75,13 +75,20 @@ pub(super) async fn round_violation(
     held: &Value,
 ) -> Result<Option<String>, ArchonError> {
     assert_ne!(agent, lead, "a reviewer is a child of the lead");
-    if !role_of(held).eq_ignore_ascii_case(REVIEWER_ROLE) {
+    if !review_admission::is_reviewer(role_of(held)) {
         return Ok(None);
     }
     let Some(id) = stage_run_of(ctx, lead).await? else {
         return Ok(None);
     };
-    let stage = ctx.store.lock().await.stage_run(&id)?;
+    let stage = {
+        let store = ctx.store.lock().await;
+        let stage = store.stage_run(&id)?;
+        if review_admission::exhausted(&store, &id)? {
+            return Ok(Some(review_admission::EXHAUSTED.into()));
+        }
+        stage
+    };
     if stage.state.is_terminal()
         || stage
             .aether_agent
@@ -97,10 +104,16 @@ pub(super) async fn round_violation(
         .drivers
         .get(&stage.run)
         .map_or(0, |driver| driver.reviewers_owed(&stage.stage_id));
-    if owed != 1 {
+    if owed == 0 {
         return Ok(None);
     }
     let children = ctx.backend.descendants(lead).await?;
+    if review_admission::exhausted_at_dispatch(ctx, &stage, &children).await? {
+        return Ok(Some(review_admission::EXHAUSTED.into()));
+    }
+    if owed != 1 {
+        return Ok(None);
+    }
     if let Some(why) = standard_round_refusal(lead, agent, &children) {
         return Ok(Some(why));
     }
@@ -118,7 +131,7 @@ fn standard_round_refusal(
     assert_ne!(agent, lead);
     let mut live = children.iter().filter(|child| {
         child.parent == *lead
-            && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
+            && review_admission::is_reviewer(&child.role)
             && child.state == DescendantState::Live
     });
     let first = live.next()?;

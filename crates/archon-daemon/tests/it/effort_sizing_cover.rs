@@ -94,7 +94,11 @@ async fn a_plan_sized_for_the_first_time_reads_the_size_its_run_measured() {
         replanned.model_plan.sizing().unwrap().size,
         Some(DiffSize::Large)
     );
-    assert_eq!(class(&replanned), Some(RiskClass::Elevated));
+    assert_eq!(class(&replanned), Some(RiskClass::Ordinary));
+    assert_eq!(
+        replanned.model_plan.sizing().unwrap().risk_signals,
+        ["size:large"]
+    );
 }
 
 const CHECKER: &str = "sized-checker";

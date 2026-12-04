@@ -1,5 +1,7 @@
 //! Durable stage questions, explicitly linked answers and replayable fallback delivery.
 
+use std::collections::BTreeSet;
+
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::agent_message::{Clarification, ClarificationOptions, ClarificationResolution};
@@ -17,8 +19,8 @@ pub(crate) fn key(id: &NotificationId) -> String {
     format!("{PREFIX}{id}")
 }
 
-/// The marker that the lead was told its assumption, by note or in its reply.
-pub(crate) fn delivered_key(id: &NotificationId) -> String {
+/// Aether's acknowledgement of the keyed note, also used as its delivery key.
+fn delivered_key(id: &NotificationId) -> String {
     format!("clarification_delivered:{id}")
 }
 
@@ -115,17 +117,7 @@ pub(crate) fn records(
 ) -> Result<Vec<Clarification>, ArchonError> {
     let mut records = Vec::new();
     for (stored_key, raw) in store.kv_prefix(PREFIX)? {
-        let record: Clarification = serde_json::from_str(&raw)
-            .map_err(|e| ArchonError::Corrupt(format!("kv {stored_key}: {e}")))?;
-        if stored_key != key(&record.id)
-            || record.deadline <= record.asked_at
-            || record.question.trim().is_empty()
-            || record.fallback.trim().is_empty()
-        {
-            return Err(ArchonError::Corrupt(format!(
-                "invalid clarification {stored_key}"
-            )));
-        }
+        let record = decode(&stored_key, &raw)?;
         if item.is_some_and(|id| *id != record.item) || (open_only && record.resolution.is_some()) {
             continue;
         }
@@ -134,6 +126,54 @@ pub(crate) fn records(
     records.sort_by(|a, b| (a.asked_at, &a.id).cmp(&(b.asked_at, &b.id)));
     assert!(records.iter().all(|r| !open_only || r.resolution.is_none()));
     Ok(records)
+}
+
+fn decode(stored_key: &str, raw: &str) -> Result<Clarification, ArchonError> {
+    let record: Clarification = serde_json::from_str(raw)
+        .map_err(|e| ArchonError::Corrupt(format!("kv {stored_key}: {e}")))?;
+    if stored_key != key(&record.id)
+        || record.deadline <= record.asked_at
+        || record.question.trim().is_empty()
+        || record.fallback.trim().is_empty()
+    {
+        return Err(ArchonError::Corrupt(format!(
+            "invalid clarification {stored_key}"
+        )));
+    }
+    Ok(record)
+}
+
+/// An open question or an unacknowledged fallback holds the current lead.
+pub(crate) fn waiting_askers(
+    store: &Store,
+    leads: &BTreeSet<&AetherAgentId>,
+) -> Result<BTreeSet<AetherAgentId>, ArchonError> {
+    let mut askers = BTreeSet::new();
+    if leads.is_empty() {
+        return Ok(askers);
+    }
+    for (stored_key, raw) in store.kv_prefix(PREFIX)? {
+        let record = decode(&stored_key, &raw)?;
+        if !leads.contains(&record.agent) || askers.contains(&record.agent) {
+            continue;
+        }
+        let waiting = match record.resolution {
+            None => true,
+            Some(ClarificationResolution::Assumed { .. }) => {
+                store.kv_get(&delivered_key(&record.id))?.is_none()
+            }
+            Some(ClarificationResolution::Answered { .. }) => false,
+        };
+        if waiting {
+            let inserted = askers.insert(record.agent);
+            assert!(inserted, "one hold per lead is sufficient");
+        }
+    }
+    assert!(
+        askers.iter().all(|agent| leads.contains(agent)),
+        "only current leads can be held"
+    );
+    Ok(askers)
 }
 
 /// Only a marked answer to this agent's question resolves it; ordinary notes do not.
@@ -175,7 +215,8 @@ pub(crate) fn apply_answer(
     true
 }
 
-/// Record choices before delivery; retry the same idempotent notification after failure.
+/// Assumed records without a delivery marker are the outbox, including immediate fallbacks.
+/// Persist newly due choices, then retry each pending note with its original key.
 pub async fn expire(ctx: &DaemonContext, now: Timestamp) -> Result<(), ArchonError> {
     let records = {
         let mut store = ctx.store.lock().await;

@@ -123,16 +123,17 @@ fn confirming(fixed: &Fixed, resolved: Value) -> Value {
 /// The delta reviewer's result for `fixed`: its `summary` and `structured`.
 type Shape = fn(&Fixed) -> (String, Value);
 
+const PASS: &str = "VERDICT: PASS";
+
 fn id_strings(fixed: &Fixed) -> (String, Value) {
-    ("Verdict: PASS.".into(), confirming(fixed, json!(fixed.ids)))
+    (PASS.into(), confirming(fixed, json!(fixed.ids)))
 }
 
 fn summaries(fixed: &Fixed) -> (String, Value) {
     let [one, two] = &fixed.ids;
     let resolved = json!([{"id": one, "summary": "null check added"},
         {"id": two, "summary": "lock released before the await"}]);
-    let summary = "VERDICT: PASS".into();
-    (summary, confirming(fixed, resolved))
+    (PASS.into(), confirming(fixed, resolved))
 }
 
 fn resolutions_with_checks(fixed: &Fixed) -> (String, Value) {
@@ -141,7 +142,7 @@ fn resolutions_with_checks(fixed: &Fixed) -> (String, Value) {
         {"id": two, "resolution": "released", "risk": "low"}]);
     let mut verdict = confirming(fixed, resolved);
     verdict["checks"] = json!(["cargo test -p archon-daemon: ok"]);
-    ("VERDICT: PASS".into(), verdict)
+    (PASS.into(), verdict)
 }
 
 /// Only `status` is read: a note beside a `"resolved"` or absent status is not.
@@ -149,7 +150,7 @@ fn status_beside_notes(fixed: &Fixed) -> (String, Value) {
     let [one, two] = &fixed.ids;
     let resolved = json!([{"id": one, "status": "resolved", "summary": "was open"},
         {"id": two, "disposition": "reopened, then fixed"}]);
-    ("VERDICT: PASS".into(), confirming(fixed, resolved))
+    (PASS.into(), confirming(fixed, resolved))
 }
 
 /// As one run's reviewer returned it: no `verdict` in `structured`, which a
@@ -159,7 +160,7 @@ fn no_structured_verdict(fixed: &Fixed) -> (String, Value) {
     verdict.as_object_mut().unwrap().remove("verdict");
     let (head, base) = (&verdict["head"], &verdict["base"]);
     let summary = format!(
-        "head: {}\nbase: {}\nVERDICT: PASS",
+        "head: {}\nbase: {}\n{PASS}",
         head.as_str().unwrap(),
         base.as_str().unwrap()
     );
@@ -233,33 +234,37 @@ async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
         }),
     ];
     for (name, second) in seconds {
-        let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
-        let lead = h.running().await.remove(0);
-        let workspace = h.run(&item.id).await.workspace;
-        let fixed = failed_then_fixed(&h, &lead, &workspace).await;
-        let open = &fixed.ids[1];
-        let first = json!({"id": fixed.ids[0], "summary": "null check added"});
-        let mut structured = confirming(&fixed, json!([first]));
-        second(open, &mut structured);
-        let delta = delta_review(&h, &lead, "VERDICT: PASS", structured).await;
-        lead_passes(&h, &fixed, &fixed.shipped, &[&fixed.first, &delta]).await;
-        let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-            panic!("{name}: an unconfirmed blocker must keep the change from shipping")
-        };
-        assert!(
-            error.contains(&format!("Open blocking finding IDs: {open}.")),
-            "{name}: {error}"
-        );
-        let why = format!(
-            "`{open}`: reviewer {delta} passed {} (a delta from {}; its `resolved_findings` \
-             gives {}) without confirming it in `resolved_findings`",
-            &fixed.shipped["commit"].as_str().unwrap()[..12],
-            &fixed.failed_head.as_str().unwrap()[..12],
-            fixed.ids[0]
-        );
-        assert!(error.contains(&why), "{name}: {error}");
+        assert_unconfirmed_blocker_held(name, second).await;
     }
+}
+
+async fn assert_unconfirmed_blocker_held(name: &str, second: Unconfirmed) {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let fixed = failed_then_fixed(&h, &lead, &workspace).await;
+    let open = &fixed.ids[1];
+    let first = json!({"id": fixed.ids[0], "summary": "null check added"});
+    let mut structured = confirming(&fixed, json!([first]));
+    second(open, &mut structured);
+    let delta = delta_review(&h, &lead, PASS, structured).await;
+    lead_passes(&h, &fixed, &fixed.shipped, &[&fixed.first, &delta]).await;
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("{name}: an unconfirmed blocker must keep the change from shipping")
+    };
+    assert!(
+        error.contains(&format!("Open blocking finding IDs: {open}.")),
+        "{name}: {error}"
+    );
+    let why = format!(
+        "`{open}`: reviewer {delta} passed {} (a delta from {}; its `resolved_findings` \
+         gives {}) without confirming it in `resolved_findings`",
+        &fixed.shipped["commit"].as_str().unwrap()[..12],
+        &fixed.failed_head.as_str().unwrap()[..12],
+        fixed.ids[0]
+    );
+    assert!(error.contains(&why), "{name}: {error}");
 }
 
 /// A confirmation whose delta starts after the fix, so it never read the fix
@@ -275,7 +280,7 @@ async fn a_confirmation_that_skips_the_fix_keeps_the_change_from_shipping() {
     let mut structured = confirming(&fixed, json!(fixed.ids));
     structured["base"] = fixed.shipped["commit"].clone();
     structured["head"] = later["commit"].clone();
-    let delta = delta_review(&h, &lead, "VERDICT: PASS", structured).await;
+    let delta = delta_review(&h, &lead, PASS, structured).await;
     lead_passes(&h, &fixed, &later, &[&fixed.first, &delta]).await;
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
         panic!("a confirmation that skips the fix must keep the change from shipping")
@@ -316,7 +321,7 @@ async fn a_chain_of_delta_reviews_settles_each_blocker_where_it_was_confirmed() 
     let shipped = commit_fix(&workspace, "unlocked", &[two.clone(), relisted.clone()]);
     let confirm = json!({"verdict": "pass", "base": second_head, "head": shipped["commit"],
         "findings": [], "resolved_findings": [two, {"id": relisted}]});
-    let third = delta_review(&h, &lead, "VERDICT: PASS", confirm).await;
+    let third = delta_review(&h, &lead, PASS, confirm).await;
     lead_passes(&h, &fixed, &shipped, &[&fixed.first, &second, &third]).await;
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
@@ -377,8 +382,9 @@ async fn a_disputed_blocker_the_next_reviewer_withdraws_lets_the_change_ship() {
     let workspace = h.run(&item.id).await.workspace;
     let (failed_head, id, first, shipped) = failed_then_disputed(&h, &lead, &workspace).await;
     let withdrawn = json!({"verdict": "pass", "base": failed_head, "head": shipped["commit"],
-        "findings": [], "resolved_findings": [{"id": id, "status": "withdrawn"}]});
-    let delta = delta_review(&h, &lead, "VERDICT: PASS", withdrawn).await;
+        "findings": [], "resolved_findings": [{"id": id, "status": "withdrawn",
+            "summary": "The request asks for 400."}]});
+    let delta = delta_review(&h, &lead, PASS, withdrawn).await;
     lead_completes(&h, &shipped, &[&first, &delta]).await;
     let state = h.state(&item.id).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
@@ -641,12 +647,12 @@ async fn assert_explicit_open_stands(named: bool, forgotten: bool) {
 
 #[tokio::test]
 async fn a_cold_retry_keeps_saved_open_notices_beside_the_old_passes() {
-    for (worker, forgotten) in [(false, true), (true, false), (true, true)] {
-        assert_cold_retry_keeps_open(worker, forgotten).await;
+    for (reportless, forgotten) in [(false, true), (true, false), (true, true)] {
+        assert_cold_retry_keeps_open(reportless, forgotten).await;
     }
 }
 
-async fn assert_cold_retry_keeps_open(worker: bool, forgotten: bool) {
+async fn assert_cold_retry_keeps_open(reportless: bool, forgotten: bool) {
     let mut h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
@@ -654,8 +660,8 @@ async fn assert_cold_retry_keeps_open(worker: bool, forgotten: bool) {
     let fixed = failed_then_fixed_at(&h, &lead, &workspace, Some("change.txt")).await;
     let [open, closed] = &fixed.ids;
     let notice = confirming(&fixed, json!([closed, {"id": open, "status": "open"}]));
-    let omitted = if worker {
-        worker_open_notice(&h, &lead, notice, open).await
+    let omitted = if reportless {
+        reportless_open_notice(&h, &lead, notice, open).await
     } else {
         delta_review(&h, &lead, "VERDICT: PASS", notice).await
     };
@@ -797,7 +803,7 @@ async fn assert_open_without_report(legacy: bool, forgotten: bool) {
     let omitted = if legacy {
         legacy_open_pass(&h, &lead, verdict).await
     } else {
-        worker_open_notice(&h, &lead, verdict, open).await
+        reportless_open_notice(&h, &lead, verdict, open).await
     };
     let verdict = confirming(&fixed, json!([resolved]));
     let pass = delta_review(&h, &lead, "VERDICT: PASS", verdict).await;
@@ -815,33 +821,24 @@ async fn assert_open_without_report(legacy: bool, forgotten: bool) {
     );
 }
 
-async fn worker_open_notice(
+async fn reportless_open_notice(
     h: &Harness,
     lead: &StageRun,
     verdict: Value,
     open: &str,
 ) -> AetherAgentId {
-    let parent = lead.aether_agent.as_ref().unwrap();
-    let worker = h
-        .backend
-        .delegate_as(parent, crate::common::REVIEW_MODEL, "worker");
-    h.backend.complete_delegated(&worker, verdict);
-    archon_daemon::executor::reviewer_settled(&h.ctx, parent, &worker)
-        .await
-        .unwrap();
-    let tally = read_tally(h, lead).await;
-    assert!(
-        tally["reports"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["agent"] != worker.as_str())
-    );
+    let reviewer = delta_review(h, lead, "VERDICT: PASS", verdict).await;
+    let mut tally = read_tally(h, lead).await;
     assert_eq!(
-        tally["uncounted"][worker.as_str()]["Open"]["ids"],
+        tally["uncounted"][reviewer.as_str()]["Open"]["ids"],
         json!([open])
     );
-    worker
+    let reports = tally["reports"].as_array_mut().unwrap();
+    let before = reports.len();
+    reports.retain(|report| report["agent"] != reviewer.as_str());
+    assert_eq!(reports.len() + 1, before, "forget exactly the open pass");
+    save_tally(h, lead, &tally).await;
+    reviewer
 }
 
 async fn legacy_open_pass(h: &Harness, lead: &StageRun, verdict: Value) -> AetherAgentId {

@@ -1324,6 +1324,8 @@ pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
 
 const REVIEW_ROUNDS_RULE: &str = "\
 - Delegate with `wait: false`, then use `wait_for`. Wait for all readers before editing. \
+Fix the whole finding list in one batch and record each finding as fixed, disputed with why, or a follow-up. \
+When Archon refuses a review record's format, correct the record; never delegate another reviewer for it. \
 Replace cancelled readers with whole-change reads. Commit a `Review-Fix: <id>` trailer per blocker. \
 Reread its citation first. If the request or spec refutes it, dispute it and commit its trailer with \
 the refuting text and no code change. The reviewer upholds it with `id` and `citation` or gives it \
@@ -2108,6 +2110,9 @@ mod tests {
             for said in [
                 "Delegate with `wait: false`, then use `wait_for`",
                 "Wait for all readers before editing",
+                "Fix the whole finding list in one batch",
+                "fixed, disputed with why, or a follow-up",
+                "correct the record; never delegate another reviewer for it",
                 "Replace cancelled readers with whole-change reads",
                 "Commit a `Review-Fix: <id>` trailer per blocker",
                 "One new reviewer verifies the fixes",

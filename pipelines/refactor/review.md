@@ -48,7 +48,16 @@ Treat these reports as claims to check against the code and evidence.
    assertion was weakened to hide a difference. Run relevant repository
    checks yourself if evidence is incomplete or a code path looks suspect.
 4. On retries, verify that each prior finding was resolved or rebutted with
-   evidence. Confirm `git status` is clean so reviewed work is what ships.
+   evidence, checking only the fixes and what they touched: a new blocking
+   finding only where a fix caused it or it is a security or data-loss
+   defect, anything else advisory. Confirm `git status` is clean so
+   reviewed work is what ships.
+
+On the first attempt, read every changed file once and report every
+finding in one verdict, general and design ones included, naming the files
+you covered. Name a recurring pattern once and list every instance. Give
+each finding its evidence: a failing command with its output, a
+`path:line` or quote, an artifact path, a doc reference or a URL.
 
 ## Severity and verdict
 

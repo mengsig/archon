@@ -35,7 +35,8 @@ moves off that head.
    is touched. Require the verdict your
    contract shows, on the head it read, with actionable findings (path,
    issue, impact, remedy), each marked blocking or not by your contract's
-   blocking class.
+   blocking class, all from one exhaustive read: every changed file, every
+   finding at once, each with its evidence.
 3. **Verify.** While they read, run the project's build, lint and tests on
    this head once, read-only: build output goes to the cache your contract
    names, never into the tree. A failing check is a blocking finding.

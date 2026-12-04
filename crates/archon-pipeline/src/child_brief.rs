@@ -29,14 +29,23 @@ pub const REVIEWER_ORDER_BEFORE_PROBES: &str = "As a reviewer: check each requir
     request states against the change, and report every one the change misses as a finding \
     with a `citation` or, for a defect that needs no spec, `evidence` another reviewer can verify.";
 
-pub const WHOLE_READ: &str = "Read the whole change and return every finding in one verdict, \
-    including follow-ups, even after you find a blocker.";
+/// Round 1: one exhaustive read, so a change needs as few review rounds as possible.
+pub const WHOLE_READ: &str = "Read the whole change: every changed file, and say which files \
+    you covered. Return every finding in one verdict, general, design and UX ones and \
+    follow-ups included, even after you find a blocker. Name a recurring pattern once and list \
+    every instance. Give each finding evidence of any kind in its description: a failing \
+    command with its output, a file:line or code quote, an artifact or screenshot path, a doc \
+    reference or a URL; a blocker has at least one. Block by impact: wrong, unsafe, not what \
+    was asked, or worse than an approved design. Style nits and problems the change did not \
+    introduce are non-blocking follow-ups.";
 
 /// The lead includes this standalone line when delegating a fix review.
 pub const FIX_REVIEW_SCOPE: &str = "Archon review scope: fix delta";
 
 pub const FIX_REVIEW_ORDER: &str = "Fix review. Read the delta from the last reviewed head \
-    and check each finding in the fix mandate. Return verified IDs in `resolved_findings` \
+    and check each finding in the fix mandate. Check only the fixes and what they touched: \
+    a new would-be blocker stays blocking when a fix caused it, when it is serious, or when \
+    the comparison below is inconclusive; only a proven pre-existing non-serious one is a follow-up. Return verified IDs in `resolved_findings` \
     and list any still open with its `id`. Use the original request for reference when \
     checking the fixes and their effects. For each new would-be blocker give the input and wrong \
     result in `failure_scenario` and set `classification` to `regression` (cite changed lines in \
@@ -245,6 +254,29 @@ mod tests {
             assert_eq!(order, legacy);
             assert!(!reviewer_order_note("qi_1", order).contains(WHOLE_READ));
         }
+    }
+
+    #[test]
+    fn round_one_reads_exhaustively_and_round_two_verifies_only_the_fixes() {
+        for inspection in [true, false] {
+            let order = ReviewerOrder::Initial { inspection }.text();
+            for said in [
+                "every changed file, and say which files you covered",
+                "general, design and UX ones",
+                "Name a recurring pattern once and list every instance",
+                "a blocker has at least one",
+                "Style nits and problems the change did not introduce are non-blocking",
+            ] {
+                assert!(order.contains(said), "{said}: {order}");
+            }
+        }
+        let fix = ReviewerOrder::FixDelta.text();
+        assert!(
+            fix.contains("Check only the fixes and what they touched"),
+            "{fix}"
+        );
+        assert!(fix.contains("stays blocking when a fix caused it"), "{fix}");
+        assert!(!fix.contains(WHOLE_READ), "{fix}");
     }
 
     #[test]

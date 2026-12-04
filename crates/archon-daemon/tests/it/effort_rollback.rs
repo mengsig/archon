@@ -16,7 +16,8 @@
 //! the adaptive lead that decides whether to split (its catalog text, worker line
 //! and Builders section) with `swarm` retired as a built-in, and for reviewers
 //! held to medium effort or higher, with separate whole-change and fix review
-//! orders, and for the current guidance on risk, splitting and blocker evidence.
+//! orders, and for the current guidance on risk, splitting and blocker evidence,
+//! and for exhaustive whole-change reads and batched fixes.
 //! These changes apply with and without effort sizing. One input differs since:
 //! dispatch holds an item while the catalog lists no model, so the harness
 //! lists some.

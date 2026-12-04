@@ -14,11 +14,13 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::notify::{FeedEntry, FeedItem, NotificationKind};
 use archon_core::protocol::{
-    Clearable, ClientFrame, ClientKind, ErrorCode, ErrorReply, ItemPatch, MIN_WEB_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, Reply, RepoPatch, RepoRef, Request, ServerFrame, feature,
+    Clearable, ClientFrame, ClientKind, ErrorCode, ErrorReply, ItemDetail, ItemPatch,
+    MIN_WEB_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, RepoPatch, RepoRef, Request, ServerFrame,
+    feature,
 };
-use archon_core::queue::MAX_BRIEF_BYTES;
+use archon_core::queue::{MAX_BRIEF_BYTES, QueueItem};
 use archon_core::repo::{Repo, ShipMode};
+use archon_core::steer::Steer;
 use archon_daemon::server;
 use archon_queue::store::keys;
 use common::{Harness, PIPELINE, REPO_NAME};
@@ -27,6 +29,127 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 const WAIT: Duration = Duration::from_secs(5);
+const LARGE_REPLY_WAIT: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+async fn a_socket_amendment_accounts_for_existing_and_patched_tags() {
+    let h = Harness::new().await;
+    let (listener, _lock) = server::bind(&h.ctx).expect("bind");
+    let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
+    let mut client = Client::hello(&h.ctx.paths.socket, ClientKind::ArchonCli).await;
+    client.reply_wait = LARGE_REPLY_WAIT;
+    let tags = vec!["t".repeat(8 * MAX_BRIEF_BYTES)];
+    let text = "x".repeat(MAX_BRIEF_BYTES);
+    for existing_tags in [true, false] {
+        let mut feed = Vec::new();
+        let mut request =
+            common::enqueue_request(REPO_NAME, PIPELINE, "parser scope", common::plan());
+        if existing_tags {
+            request.tags.clone_from(&tags);
+        }
+        let Reply::Item(mut kept) = h.cli(Request::Enqueue(request)).await.unwrap() else {
+            panic!("enqueue replies with the item");
+        };
+        for version in 2..=4 {
+            let update = append_request(&kept, &text, None);
+            let Reply::Item(updated) = h.cli(update).await.unwrap() else {
+                panic!("append replies with the item");
+            };
+            assert_eq!(updated.scope.version(), version);
+            kept = updated;
+        }
+        let update = append_request(&kept, &text, (!existing_tags).then(|| tags.clone()));
+        let result = client.call(update, &mut feed).await;
+        read_after_refused_amendment(&mut client, &mut feed, &kept, result).await;
+    }
+    serving.abort();
+}
+
+fn append_request(item: &QueueItem, text: &str, tags: Option<Vec<String>>) -> Request {
+    Request::UpdateItem {
+        item: item.id.clone(),
+        patch: ItemPatch {
+            brief_append: Some(text.to_owned()),
+            tags,
+            ..ItemPatch::default()
+        },
+    }
+}
+
+async fn read_after_refused_amendment(
+    client: &mut Client,
+    feed: &mut Vec<FeedItem>,
+    kept: &QueueItem,
+    result: Result<Reply, ErrorReply>,
+) -> Box<ItemDetail> {
+    let request = Request::GetItem {
+        item: kept.id.clone(),
+    };
+    let read = client.call(request, feed).await;
+    let Ok(Reply::ItemDetail(detail)) = read else {
+        panic!("item became unreadable: {:?}", read.err());
+    };
+    assert!(detail.item == *kept, "the item changed on refusal");
+    assert!(matches!(result, Err(ref err) if err.code == ErrorCode::InvalidArgument));
+    detail
+}
+
+#[tokio::test]
+async fn a_socket_amendment_accounts_for_live_clarification_answers() {
+    let (h, stage) = crate::clarifications::running(Default::default()).await;
+    let item = h.ctx.store.lock().await.run(&stage.run).unwrap().item;
+    let (listener, _lock) = server::bind(&h.ctx).expect("bind");
+    let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
+    let mut client = Client::hello(&h.ctx.paths.socket, ClientKind::ArchonCli).await;
+    client.reply_wait = LARGE_REPLY_WAIT;
+    let mut feed = Vec::new();
+    let mut kept = h.item(&item).await;
+    for version in 2..=5 {
+        if version == 4 {
+            let tags = vec!["t".repeat(8 * MAX_BRIEF_BYTES)];
+            let update = append_request(&kept, "Keep the format.", Some(tags));
+            let result = client.call(update, &mut feed).await;
+            read_after_refused_amendment(&mut client, &mut feed, &kept, result).await;
+        }
+        let question = crate::clarifications::ask(&h, &stage, None).await;
+        assert!(question.resolution.is_none());
+        let mark = format!("[clarification:{}] ", question.id);
+        let note = format!("{mark}{}", "x".repeat(MAX_BRIEF_BYTES - mark.len()));
+        let result = client
+            .call(
+                Request::SteerItem {
+                    item: item.clone(),
+                    steer: Steer {
+                        note: Some(note),
+                        ..Steer::default()
+                    },
+                },
+                &mut feed,
+            )
+            .await;
+        if version < 5 {
+            let Reply::Item(updated) = result.unwrap() else {
+                panic!("steer replies with the item")
+            };
+            assert_eq!(updated.scope.version(), version);
+            kept = updated;
+            continue;
+        }
+        let detail = read_after_refused_amendment(&mut client, &mut feed, &kept, result).await;
+        assert_eq!(detail.steers.len(), 3);
+        assert!(
+            detail.clarifications[..3]
+                .iter()
+                .all(|record| record.resolution.is_some())
+        );
+        assert_eq!(
+            detail.clarifications.last(),
+            Some(&question),
+            "the refused amendment didn't answer"
+        );
+    }
+    serving.abort();
+}
 
 #[tokio::test]
 async fn a_socket_amendment_that_would_overflow_item_replies_is_refused_before_commit() {
@@ -34,7 +157,7 @@ async fn a_socket_amendment_that_would_overflow_item_replies_is_refused_before_c
     let (listener, _lock) = server::bind(&h.ctx).expect("bind");
     let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
     let mut client = Client::hello(&h.ctx.paths.socket, ClientKind::ArchonCli).await;
-    client.reply_wait = Duration::from_secs(15);
+    client.reply_wait = LARGE_REPLY_WAIT;
     for (fill, accepted) in [('x', 4), ('"', 2)] {
         let mut feed = Vec::new();
         let request = common::enqueue_request(REPO_NAME, PIPELINE, "parser scope", common::plan());

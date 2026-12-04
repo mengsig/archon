@@ -51,17 +51,22 @@ pub(crate) fn record(
 pub(crate) fn history_update(
     store: &Store,
     item: &QueueItemId,
-    mut record: SteerRecord,
+    record: SteerRecord,
 ) -> Result<(String, String), ArchonError> {
-    assert!(!record.what.trim().is_empty(), "a steer changed something");
     let mut all = records(store, item)?;
+    append_record(&mut all, record);
+    Ok((key(item), serde_json::to_string(&all)?))
+}
+
+pub(crate) fn append_record(all: &mut Vec<SteerRecord>, mut record: SteerRecord) {
+    assert!(!record.what.trim().is_empty(), "a steer changed something");
+    assert!(all.len() <= MAX_STEER_RECORDS, "the history is capped");
     // The wall clock may step back; the history stays in recorded order.
     record.at = all.last().map_or(record.at, |last| record.at.max(last.at));
     all.push(record);
     let excess = all.len().saturating_sub(MAX_STEER_RECORDS);
     all.drain(..excess);
     assert!(all.len() <= MAX_STEER_RECORDS);
-    Ok((key(item), serde_json::to_string(&all)?))
 }
 
 /// The notes steered into `item` after `since` and who steered each, oldest

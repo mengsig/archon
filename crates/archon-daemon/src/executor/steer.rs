@@ -11,13 +11,14 @@ mod plan;
 mod shape;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::{NotificationId, QueueItemId, StageRunId};
 use archon_core::model::{ModelPlan, ModelReasons};
 use archon_core::plan_origin::PlannedPlan;
-use archon_core::protocol::{Adoption, PlanAdoption};
+use archon_core::protocol::{Adoption, ItemPatch, MAX_FRAME_BYTES, PlanAdoption};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
 use archon_core::steer::{RunEdit, Steer, SteerRecord, SteeredBy};
@@ -26,9 +27,10 @@ use archon_queue::Store;
 use super::spawn::StoredSpawn;
 use super::{FollowUp, RunTable, load_spawn, recover, run_follow_up, settle, siblings, spawn};
 use crate::context::DaemonContext;
+use crate::handlers::{ItemDetailView, check_amended_detail};
 use crate::resolve::RepoEnv;
 
-pub(crate) use audit::{history_update, notes_since, records};
+pub(crate) use audit::{append_record, history_update, notes_since, records};
 pub(super) use notice::note_message;
 pub(super) use owed::{Locks, tell};
 pub(crate) use owed::{deliver, owed};
@@ -55,6 +57,9 @@ pub(crate) struct Asked<'a> {
     pub catalog: Option<&'a archon_core::model_tier::ModelCatalog>,
     /// A whole new, checked model plan (`update_item` on a running item).
     pub plan: Option<(PlannedPlan, Option<ModelReasons>)>,
+    pub detail_view: Option<&'a ItemDetailView>,
+    /// The rest of an update whose brief change is applied as a live steer.
+    pub reply_patch: Option<&'a ItemPatch>,
 }
 
 /// An item as a steer left it, with when each plan key the steer changed
@@ -191,7 +196,7 @@ pub(crate) async fn steer_stored(
     let retuned = change.retuned.clone();
     let original = change.original.clone();
     let wrote = change.blueprint.item.model_plan.plan().clone();
-    let follow = apply(ctx, table, run, change, asked.by).await?;
+    let follow = apply(ctx, table, run, change, asked).await?;
     let item = ctx.store.lock().await.item(id)?;
     assert_eq!(&item.id, id, "the store returns the item asked for");
     let steered = Steered {
@@ -321,29 +326,41 @@ async fn apply(
     table: &mut RunTable,
     run: PipelineRun,
     change: Change,
-    by: SteeredBy,
+    asked: &Asked<'_>,
 ) -> Result<FollowUp, ArchonError> {
     assert!(!run.state.is_terminal(), "only a live run is steered");
     assert!(!change.what.is_empty(), "a steer changes something");
     let now = archon_core::now();
+    let by = asked.by;
     let what = change.what.join("; ");
+    let record = SteerRecord {
+        at: now,
+        by,
+        what: what.clone(),
+        note: change.note.clone(),
+        scope_version: change
+            .note
+            .as_ref()
+            .map(|_| change.blueprint.item.scope.version()),
+    };
     let mut follow = FollowUp::poke();
     {
         let mut store = ctx.store.lock().await;
-        let notices = scope_notices(&store, &change, by)?;
+        let workspaces = notice_workspaces(&store, &change)?;
+        if record.note.is_some() {
+            check_live_amendment(
+                ctx,
+                &store,
+                asked,
+                &change.blueprint.item,
+                &record,
+                &workspaces,
+            )?;
+        }
+        let notices = scope_notices(&change, by, workspaces)?;
         store_blueprint(&mut store, &run, &change, now)?;
         follow.merge(cancel_group(&mut store, table, &change, by, now)?);
         follow.steers = owe_live(&mut store, &change, by, notices)?;
-        let record = SteerRecord {
-            at: now,
-            by,
-            what: what.clone(),
-            note: change.note.clone(),
-            scope_version: change
-                .note
-                .as_ref()
-                .map(|_| change.blueprint.item.scope.version()),
-        };
         audit::record(&mut store, &run.item, Some(&run.id), record)?;
     }
     let text = history_line(&run.item, by, &what, change.note.as_deref());
@@ -492,10 +509,78 @@ fn owe_live(
 
 type ScopeNotice = (String, Option<notice::AmendmentNotice>);
 
-fn scope_notices(
+fn notice_workspaces(
     store: &Store,
     change: &Change,
+) -> Result<BTreeMap<StageRunId, PathBuf>, ArchonError> {
+    if change.note.is_none() {
+        return Ok(BTreeMap::new());
+    }
+    let mut workspaces = BTreeMap::new();
+    for id in change.live.keys().filter(|id| !change.cancel.contains(id)) {
+        let spawn = load_spawn(store, id)?;
+        if !spawn.scope_in_create() {
+            assert!(spawn.request.workspace.is_absolute());
+            workspaces.insert(id.clone(), spawn.request.workspace);
+        }
+    }
+    assert!(workspaces.len() <= change.live.len());
+    Ok(workspaces)
+}
+
+fn check_live_amendment(
+    ctx: &DaemonContext,
+    store: &Store,
+    asked: &Asked<'_>,
+    item: &QueueItem,
+    record: &SteerRecord,
+    workspaces: &BTreeMap<StageRunId, PathBuf>,
+) -> Result<(), ArchonError> {
+    assert_eq!(record.scope_version, Some(item.scope.version()));
+    let view = asked
+        .detail_view
+        .expect("the reply view was read before the steer");
+    let text = record
+        .note
+        .as_deref()
+        .expect("a scope amendment carries a note");
+    let mut recipients = Vec::new();
+    if text.contains("[clarification:") {
+        for id in workspaces.keys() {
+            if let Some(agent) = store.stage_run(id)?.aether_agent {
+                recipients.push(agent);
+            }
+        }
+    }
+    // A combined update stores the steer before applying the rest of the patch.
+    let patch_after = asked
+        .reply_patch
+        .filter(|patch| **patch != ItemPatch::default());
+    for patch in std::iter::once(None).chain(patch_after.map(Some)) {
+        let mut detail = view.project_amendment(ctx, store, item.clone(), patch)?;
+        let mut answer_bytes = 0;
+        for agent in &recipients {
+            for question in &mut detail.clarifications {
+                if crate::clarifications::apply_answer(question, agent, text, record.at) {
+                    answer_bytes += text.len();
+                    if answer_bytes > MAX_FRAME_BYTES {
+                        return Err(ArchonError::Invalid(
+                            "amendment answers would exceed the item scope reply limit".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        append_record(&mut detail.steers, record.clone());
+        check_amended_detail(detail)?;
+    }
+    Ok(())
+}
+
+fn scope_notices(
+    change: &Change,
     by: SteeredBy,
+    workspaces: BTreeMap<StageRunId, PathBuf>,
 ) -> Result<BTreeMap<StageRunId, ScopeNotice>, ArchonError> {
     let Some(note) = &change.note else {
         return Ok(BTreeMap::new());
@@ -507,14 +592,10 @@ fn scope_notices(
         Some((item.scope.version(), note.as_str()))
     );
     let mut notices = BTreeMap::new();
-    for id in change.live.keys().filter(|id| !change.cancel.contains(id)) {
-        let spawn = load_spawn(store, id)?;
-        if spawn.scope_in_create() {
-            continue;
-        }
-        let location = (&item.id, spawn.request.workspace.as_path());
+    for (id, workspace) in workspaces {
+        let location = (&item.id, workspace.as_path());
         let delivery = notice::prepare(note, by, Some(item.scope.version()), location)?;
-        notices.insert(id.clone(), delivery);
+        notices.insert(id, delivery);
     }
     Ok(notices)
 }

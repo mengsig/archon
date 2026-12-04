@@ -16,6 +16,7 @@ use crate::context::DaemonContext;
 use crate::dispatcher;
 use crate::executor;
 
+#[derive(Debug)]
 pub(super) struct WaitingView {
     snapshot: DispatchSnapshot,
     connected: bool,

@@ -257,6 +257,39 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const _: () =
     assert!(crate::attachment::MAX_MESSAGE_IMAGE_BYTES / 3 * 4 + (1 << 20) < MAX_FRAME_BYTES);
 
+/// Room for reply decoration and view metadata that can change after the write.
+const AMENDMENT_REPLY_LIMIT: usize = MAX_FRAME_BYTES - crate::queue::MAX_BRIEF_BYTES;
+
+/// Check a candidate item or projected frame before storing a scope amendment.
+pub fn check_amendment_reply(value: &impl Serialize) -> Result<(), ArchonError> {
+    let bytes = encoded_json_size(value)?;
+    if bytes > AMENDMENT_REPLY_LIMIT {
+        return Err(ArchonError::Invalid(format!(
+            "amendment would make the item scope reply exceed {AMENDMENT_REPLY_LIMIT} encoded bytes"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn encoded_json_size(value: &impl Serialize) -> Result<usize, ArchonError> {
+    let mut size = JsonBytes(0);
+    serde_json::to_writer(&mut size, value)?;
+    Ok(size.0)
+}
+
+struct JsonBytes(usize);
+
+impl std::io::Write for JsonBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Who is on the other end. Guards against mistakes, not attacks: the
 /// socket's file mode is the security boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

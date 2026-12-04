@@ -850,6 +850,9 @@ fn check_scope_update(stored: &QueueItem, item: &QueueItem) -> Result<(), Archon
         )));
     }
     assert!(item.scope.version() >= stored.scope.version());
+    if item.scope.version() > stored.scope.version() {
+        archon_core::protocol::check_amendment_reply(item)?;
+    }
     Ok(())
 }
 

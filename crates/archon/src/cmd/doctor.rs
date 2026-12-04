@@ -564,7 +564,7 @@ fn check_host_context(
             "host context",
             Level::Warn,
             format!(
-                "configured lean; effective full: Aether version {} lacks host_context; pending lean creations fall back to full; existing agents keep their context",
+                "configured lean with effective full context for new agents. Aether version {} lacks host_context. Frozen lean stage creates wait for support. Pending lean run nodes can fall back to full.",
                 welcome.daemon_version,
             ),
         ),
@@ -1096,6 +1096,7 @@ mod tests {
                 .contains("Aether version 1.5.1 lacks host_context")
         );
         assert!(lacking.detail.contains("effective full"));
+        assert!(lacking.detail.contains("Frozen lean stage creates wait"));
         welcome.features.push("host_context".into());
         let lean = check_host_context(HostContext::Lean, Some(&welcome));
         assert_eq!(lean.level, Level::Ok);

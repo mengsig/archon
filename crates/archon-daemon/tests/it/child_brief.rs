@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::common;
 
@@ -175,8 +176,8 @@ fn notes_to(h: &Harness, agent: &AetherAgentId) -> Vec<String> {
 }
 
 /// A pipeline whose first stage's lead may delegate, so it gets a preamble.
-const DELEGATING: &str = "brief-delegating";
-const DELEGATING_TOML: &str = r#"[pipeline]
+pub(super) const DELEGATING: &str = "brief-delegating";
+pub(super) const DELEGATING_TOML: &str = r#"[pipeline]
 name = "brief-delegating"
 description = "an implementer with helpers"
 version = 1
@@ -526,7 +527,13 @@ async fn with_child_preamble_the_lead_carries_the_request_and_only_a_reviewer_ge
     let grandchild = h
         .backend
         .delegate_as(&worker, common::REVIEW_MODEL, "worker");
-    let held = |child: &AetherAgentId, role| (child.to_string(), (role, String::new()));
+    let held = |child: &AetherAgentId, role| {
+        // The fake recipient exposes the instructions Aether would prepend to.
+        (
+            child.to_string(),
+            (role, format!("{preamble}\nCheck the parser.")),
+        )
+    };
     hold_children(
         &aether,
         Held::from([
@@ -554,6 +561,60 @@ async fn with_child_preamble_the_lead_carries_the_request_and_only_a_reviewer_ge
     );
     assert!(!note.contains(&format!("{BRIEF_BEGIN}\n")), "{note}");
     assert!(notes_to(&h, &lead).is_empty(), "nothing to warn of");
+}
+
+#[tokio::test]
+async fn a_crash_after_freezing_a_full_create_reuses_it_after_aether_gains_preambles() {
+    let mut h = Harness::new().await;
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = h
+        .enqueue_in(DELEGATING, "frozen before send", common::plan())
+        .await
+        .unwrap();
+    let gate = h.backend.stall_spawns(&item.brief);
+    let frozen = {
+        let frozen = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(stage) = h.live_stages().await.first() {
+                    let raw = h.kv(&format!("spawn_request:{}", stage.id)).await.unwrap();
+                    let stored: Value = serde_json::from_str(&raw).unwrap();
+                    if stored["parent"] == "bound" {
+                        assert_eq!(stored["request"]["idempotency_key"], stage.id.as_str());
+                        assert_eq!(stage.state, archon_core::run::StageState::Spawning);
+                        break stored["request"].clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        tokio::select! {
+            _ = h.dispatch() => panic!("stage create passed the gate"),
+            frozen = frozen => frozen.expect("create frozen before sending"),
+        }
+    };
+    assert!(h.backend.requests().is_empty(), "the create was never sent");
+    assert!(frozen.get("child_preamble").is_none());
+
+    h.restart();
+    aether.set_features(vec![CHILD_PREAMBLE_FEATURE.into()]);
+    let client = archon_aether::AetherClient::connect(&aether.endpoint())
+        .await
+        .unwrap();
+    h.ctx.aether.replace(Some(Arc::new(client))).unwrap();
+    executor::recover(&h.ctx).await.unwrap();
+    steer_scope(&h, &item, "Keep the original flag.", 2).await;
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), h.dispatch())
+        .await
+        .unwrap();
+    let [sent] = h
+        .backend
+        .requests()
+        .try_into()
+        .expect("one create after restart");
+    assert_eq!(serde_json::to_value(sent).unwrap(), frozen);
+    assert!(h.running().await[0].aether_agent.is_some());
 }
 
 /// A lead issued its contract before blockers needed a probe has its review read by the

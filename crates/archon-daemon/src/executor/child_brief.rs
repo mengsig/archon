@@ -42,30 +42,9 @@ fn delivered_key(run: &PipelineRunId, stage: &StageRunId, child: &AetherAgentId)
     format!("{}{stage}/{child}", delivered_prefix(run))
 }
 
-/// Holds the request `lead` was created with as its `child_preamble`; under
-/// [`delivered_prefix`], so it goes with the run.
-fn preamble_key(run: &PipelineRunId, lead: &AetherAgentId) -> String {
+/// Holds the lead's issued preamble across warm resumes, until the run ends.
+pub(super) fn preamble_key(run: &PipelineRunId, lead: &AetherAgentId) -> String {
     format!("{}preamble/{lead}", delivered_prefix(run))
-}
-
-/// Holds the request stage run `stage`'s frozen preamble carries, until its
-/// lead exists to be marked.
-fn frozen_key(run: &PipelineRunId, stage: &StageRunId) -> String {
-    format!("{}frozen/{stage}", delivered_prefix(run))
-}
-
-/// Record that `stage`'s create carries `brief` as its preamble.
-pub(super) fn freeze_preamble(
-    store: &mut Store,
-    stage: &StageRun,
-    brief: &str,
-) -> Result<(), ArchonError> {
-    assert!(!brief.trim().is_empty(), "an empty request is no preamble");
-    assert!(
-        stage.aether_agent.is_none(),
-        "frozen before the lead exists"
-    );
-    store.kv_set(&frozen_key(&stage.run, &stage.id), brief)
 }
 
 /// The current item scope for a fresh stage create, before the create is stored.
@@ -124,29 +103,6 @@ pub(super) fn prepare_work_order(
         request.objective.replace_range(span.clone(), &pointer);
     }
     Some(file)
-}
-
-/// Record the request `stage`'s lead `lead` was created with as its
-/// `child_preamble`, before any child of it is briefed. Idempotent: the frozen
-/// request stays until the run ends, so a replayed spawn reply marks it again.
-pub(super) fn mark_preamble(
-    store: &mut Store,
-    stage: &StageRun,
-    lead: &AetherAgentId,
-) -> Result<(), ArchonError> {
-    assert_eq!(
-        stage.aether_agent.as_ref(),
-        Some(lead),
-        "the stage's own lead"
-    );
-    let frozen = frozen_key(&stage.run, &stage.id);
-    let Some(brief) = store.kv_get(&frozen)? else {
-        // The carried request is unknown, so its children get the full note.
-        tracing::warn!(stage = %stage.id, %lead, "preamble's request not recorded; children get the note");
-        return Ok(());
-    };
-    assert!(!brief.trim().is_empty(), "an empty request is no preamble");
-    store.kv_set(&preamble_key(&stage.run, lead), &brief)
 }
 
 fn pending_prefix(run: &PipelineRunId, lead: &AetherAgentId) -> String {
@@ -460,67 +416,4 @@ pub(super) async fn recipient(
     }
     assert!(agent.is_object(), "a reply with an agent id is an object");
     Ok(Some(agent))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use archon_core::model::{Effort, ModelChoice};
-
-    fn stage(lead: &AetherAgentId) -> StageRun {
-        StageRun {
-            only_reviews: None,
-            id: StageRunId::new(),
-            run: PipelineRunId::new(),
-            stage_id: "implement".into(),
-            kind: None,
-            attempt: 1,
-            fan_index: 0,
-            choice: ModelChoice::pinned("claude-code/opus".parse().unwrap(), Effort::High),
-            model_segments: Vec::new(),
-            infrastructure_failure: false,
-            record_repair: None,
-            host_context: Default::default(),
-            aether_agent: Some(lead.clone()),
-            aether_task: None,
-            finished_at: None,
-            state: StageState::Running,
-            verdict: None,
-            verdict_note: None,
-            sizing: Default::default(),
-            restatement: None,
-            summary: None,
-            structured: None,
-            cost_usd: 0.0,
-            started_at: archon_core::now(),
-        }
-    }
-
-    #[test]
-    fn marking_a_preamble_is_idempotent_and_keeps_its_frozen_request() {
-        let mut store = Store::open_in_memory().unwrap();
-        let lead = AetherAgentId::parse(&format!("agt_{:026}", 7)).unwrap();
-        let stage = stage(&lead);
-        let frozen = frozen_key(&stage.run, &stage.id);
-        store.kv_set(&frozen, "Fix the parser.").unwrap();
-        for _ in 0..2 {
-            mark_preamble(&mut store, &stage, &lead).expect("a replay marks again");
-        }
-        let marked = store.kv_get(&preamble_key(&stage.run, &lead)).unwrap();
-        assert_eq!(marked.as_deref(), Some("Fix the parser."));
-        assert!(
-            store.kv_get(&frozen).unwrap().is_some(),
-            "kept for a replay"
-        );
-    }
-
-    #[test]
-    fn a_preamble_without_its_frozen_request_leaves_children_the_note() {
-        let mut store = Store::open_in_memory().unwrap();
-        let lead = AetherAgentId::parse(&format!("agt_{:026}", 8)).unwrap();
-        let stage = stage(&lead);
-        mark_preamble(&mut store, &stage, &lead).expect("no error to strand the stage");
-        let marked = store.kv_get(&preamble_key(&stage.run, &lead)).unwrap();
-        assert_eq!(marked, None, "unmarked: deliver sends the full note");
-    }
 }

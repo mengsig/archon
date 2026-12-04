@@ -14,7 +14,7 @@
 mod create;
 mod plain;
 
-pub(super) use create::settle_preamble;
+pub(super) use create::settle_frozen;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -158,6 +158,12 @@ fn frozen_key(run: &PipelineRunId, stage: &StageRunId) -> String {
 /// never sent: it is cleared before the create first goes out.
 fn unsent_key(run: &PipelineRunId, stage: &StageRunId) -> String {
     format!("{}unsent/{stage}", delivered_prefix(run))
+}
+
+/// Set once stage run `stage`'s create dropped its frozen preamble, in the
+/// write that saved it so, before it first goes out: only replayed unchanged.
+fn stripped_key(run: &PipelineRunId, stage: &StageRunId) -> String {
+    format!("{}stripped/{stage}", delivered_prefix(run))
 }
 
 /// Record that `stage`'s create carries `brief` as its preamble and was not sent.
@@ -445,8 +451,15 @@ async fn brief_pending(
     let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
     assert_ne!(lead, child, "a child is not its lead");
     let key = format!("{}{child}", pending_prefix(&stage.run, lead));
-    // An entry an earlier build queued before the policy's check proves nothing.
-    let admission = crate::pump::brief_admission(&*ctx.store.lock().await, child)?;
+    let admission = {
+        let mut store = ctx.store.lock().await;
+        if delivered_to(&store, stage, child)? {
+            // Its receipt settles it, whatever record of its admission remains.
+            return store.kv_delete(&key);
+        }
+        // An entry an earlier build queued before the policy's check proves nothing.
+        crate::pump::brief_admission(&store, child)?
+    };
     match admission {
         BriefAdmission::Admitted => {}
         BriefAdmission::Refused => {
@@ -463,6 +476,18 @@ async fn brief_pending(
     ctx.store.lock().await.kv_delete(&key)
 }
 
+/// Whether a note reached `child` of `stage`, by the receipt of `stage` or of
+/// an earlier stage run of its lead.
+fn delivered_to(
+    store: &Store,
+    stage: &StageRun,
+    child: &AetherAgentId,
+) -> Result<bool, ArchonError> {
+    let keyed = note_stage(store, stage, child)?;
+    let receipt = delivered_key(&stage.run, &keyed, child);
+    Ok(store.kv_get(&receipt)?.is_some())
+}
+
 /// Drop `child`'s pending entry `key` unsent: no record shows the policy
 /// admitted it, so it is not sent the request, and `stage` shows why.
 async fn drop_unproven(
@@ -473,7 +498,9 @@ async fn drop_unproven(
 ) -> Result<(), ArchonError> {
     assert!(key.ends_with(child.as_str()), "the child's own entry");
     let text = format!(
-        "Archon did not send child {child} its item's request: an earlier archond recorded          it without the record of a passed delegation-policy check, which an interrupted          adoption also leaves. Give it the request yourself if the policy admits it."
+        "Archon did not send child {child} its item's request: an earlier archond recorded \
+         it without the record of a passed delegation-policy check, which an interrupted \
+         adoption also leaves. Give it the request yourself if the policy admits it."
     );
     tracing::warn!(%child, stage = %stage.id, "no proof the policy admitted the child; its request dropped unsent");
     let mut store = ctx.store.lock().await;

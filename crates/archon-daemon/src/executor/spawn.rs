@@ -290,8 +290,18 @@ pub(super) fn save_spawn(
     id: &StageRunId,
     spawn: &StoredSpawn,
 ) -> Result<(), ArchonError> {
+    let (key, value) = spawn_entry(id, spawn)?;
+    store.kv_set(&key, &value)
+}
+
+/// The `kv` key and value `spawn` is stored under for stage run `id`, for a
+/// caller that saves it in one write with other keys.
+pub(super) fn spawn_entry(
+    id: &StageRunId,
+    spawn: &StoredSpawn,
+) -> Result<(String, String), ArchonError> {
     assert_eq!(spawn.request.idempotency_key, id.as_str());
-    store.kv_set(&request_key(id), &serde_json::to_string(spawn)?)
+    Ok((request_key(id), serde_json::to_string(spawn)?))
 }
 
 /// Which retry of its slot a replacement is, the time before which it is
@@ -2199,10 +2209,8 @@ async fn spawn_bound(
     }
     // Held or recovered against the create as frozen: a fallback saved first
     // would record the wrong context, or resend it changed under its key.
-    if spawn.request.child_preamble.is_some()
-        && let Some(landed) =
-            super::child_brief::settle_preamble(ctx, stage, &mut spawn, (connection, effective))
-                .await?
+    if let Some(landed) =
+        super::child_brief::settle_frozen(ctx, stage, &mut spawn, (connection, effective)).await?
     {
         let created_with = spawn.request.host_context;
         record_host_context(&mut *ctx.store.lock().await, &stage.id, created_with)?;

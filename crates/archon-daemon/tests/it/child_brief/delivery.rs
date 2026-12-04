@@ -655,3 +655,39 @@ async fn an_early_child_that_keeps_failing_never_holds_back_its_sibling() {
         assert_eq!(notes_to(&h, child).len(), 1, "{child}: once each");
     }
 }
+
+/// A child a note reached, as an earlier build delivered it, whose record of
+/// admission and frozen note are gone: its replayed event finds its receipt
+/// and settles it unsent, with nothing for the operator to redo.
+#[tokio::test]
+async fn a_delivered_child_without_its_admission_record_is_settled_silently() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = h.enqueue("delivered before admission records").await;
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    let lead = stage.aether_agent.clone().expect("a lead");
+    let run = stage.run.clone();
+    let worker = h.backend.delegate_as(&lead, common::REVIEW_MODEL, "worker");
+    hold_children(&aether, Held::from([held(&worker, "worker")]));
+    handle(&h, &created(&lead, &worker, 37)).await;
+    let [note] = notes_to(&h, &worker).try_into().expect("delivered");
+    let receipt = format!("child_brief/{run}/{}/{worker}", stage.id);
+    assert!(h.kv(&receipt).await.is_some(), "its delivery is recorded");
+    {
+        let mut store = h.ctx.store.lock().await;
+        store.kv_delete(&format!("link_admitted_{worker}")).unwrap();
+        store
+            .kv_delete(&format!("child_brief/{run}/note/{}/{worker}", stage.id))
+            .unwrap();
+    }
+    handle(&h, &created(&lead, &worker, 38)).await;
+    h.dispatch().await;
+    assert_eq!(notes_to(&h, &worker), vec![note], "still exactly one note");
+    let pending = format!("child_brief_pending/{run}/{lead}/{worker}");
+    assert_eq!(h.kv(&pending).await, None, "settled");
+    assert!(
+        stage_warnings(&h, &item).await.is_empty(),
+        "nothing to redo"
+    );
+}

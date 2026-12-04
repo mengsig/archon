@@ -524,3 +524,93 @@ async fn a_never_sent_create_losing_both_features_is_saved_full_without_its_prea
     assert!(warning.contains("created without"), "{warning}");
     assert_eq!(stage.host_context, HostContext::Full);
 }
+
+/// A lean create Aether lost `child_preamble` for after it was bound, so it
+/// went out lean without its preamble; `fail` is how that first call ended.
+async fn stripped_lean_create(
+    h: &Harness,
+    fail: impl FnOnce(&common::FakeBackend),
+) -> (FakeAether, QueueItem, SpawnRequest) {
+    h.backend.set_host_context_supported(true);
+    h.add_pipeline(DELEGATING, DELEGATING_TOML);
+    let aether = common::connect_aether_featuring(h, &[CHILD_PREAMBLE_FEATURE]).await;
+    aether.set_features(Vec::new());
+    let featureless = AetherClient::connect(&aether.endpoint())
+        .await
+        .expect("connects");
+    let (ctx, backend) = (h.ctx.clone(), h.backend.clone());
+    h.backend.on_host_context(3, move || {
+        backend.set_child_preamble_supported(false);
+        ctx.aether
+            .replace(Some(Arc::new(featureless)))
+            .expect("reconnected");
+        let connection = ctx.aether.generation().expect("a generation");
+        let store = ctx.store.try_lock().expect("no store lock is held");
+        store.record_model_catalog(store.model_catalog(), archon_core::now(), Some(connection));
+    });
+    fail(&h.backend);
+    let item = item_in(h, DELEGATING, "Fix the parser.").await;
+    let [sent] = h.backend.requests().try_into().expect("one create");
+    assert_eq!(sent.child_preamble, None, "sent without the lost preamble");
+    assert_eq!(sent.host_context, HostContext::Lean, "sent lean");
+    assert!(h.running().await.is_empty(), "no reply bound it");
+    (aether, item, sent)
+}
+
+/// The create sent lean without its preamble landed, but its reply was lost,
+/// and Aether lost lean: the lead it left is bound, never a full create sent
+/// under its key.
+#[tokio::test]
+async fn a_landed_create_sent_without_its_preamble_is_recovered_after_aether_lost_lean() {
+    let h = Harness::with_config(lean_harness_config()).await;
+    let (aether, item, sent) = stripped_lean_create(&h, |b| b.lose_next_reply()).await;
+    let landed = h
+        .backend
+        .created_for(&sent.idempotency_key)
+        .expect("landed");
+    h.backend.set_host_context_supported(false);
+    reconnect(&h, &aether, false).await;
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    assert_eq!(stage.aether_agent, Some(landed), "the lead it left");
+    assert_eq!(stage.host_context, HostContext::Lean, "as it was created");
+    assert_eq!(h.backend.requests(), vec![sent], "no changed create");
+    let [warning] = stage_warnings(&h, &item).await.try_into().expect("one");
+    assert!(warning.contains("created without"), "{warning}");
+}
+
+/// The same create may still land: it is held while Aether lacks lean, then
+/// sent again unchanged once Aether has lean back.
+#[tokio::test]
+async fn a_create_sent_without_its_preamble_is_held_until_it_can_go_out_unchanged() {
+    let h = Harness::with_config(lean_harness_config()).await;
+    let reset = ArchonError::Unavailable("aether: connection reset".into());
+    let (aether, item, sent) = stripped_lean_create(&h, |b| b.fail_next(reset)).await;
+    h.backend.set_host_context_supported(false);
+    reconnect(&h, &aether, false).await;
+    h.dispatch().await;
+    assert_eq!(h.backend.requests(), vec![sent.clone()], "held");
+    let stage = h.stages(&item.id).await.remove(0);
+    assert_eq!(stage.state, StageState::Spawning);
+    let raw = h.kv(&format!("spawn_request:{}", stage.id)).await.unwrap();
+    let stored: Value = serde_json::from_str(&raw).expect("the stored create");
+    assert_eq!(stored["request"]["host_context"], "lean", "never rewritten");
+    let warnings = stage_warnings(&h, &item).await;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("held this stage's create")),
+        "{warnings:?}"
+    );
+    h.backend.set_host_context_supported(true);
+    reconnect(&h, &aether, false).await;
+    h.dispatch().await;
+    let [first, retry] = h.backend.requests().try_into().expect("one retry");
+    assert_eq!(
+        (first, &retry),
+        (sent.clone(), &sent),
+        "unchanged under its key"
+    );
+    let stage = h.running().await.remove(0);
+    assert_eq!(stage.host_context, HostContext::Lean);
+}

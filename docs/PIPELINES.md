@@ -470,7 +470,11 @@ left Archon; and otherwise holds the stage, which `get_stage` shows, until the
 earlier create lands or an Aether with the feature takes it again. That
 Aether lacking lean host context too changes neither: the held create keeps
 its frozen context, a lead it left is recorded with it, and it stays held
-until an Aether with both features takes it. A changed
+until an Aether with both features takes it. The create sent without the
+preamble is replayed alike: once it may have left Archon, it is never sent
+again with another host context; Archon recovers the lead it left, recorded
+with its saved context, or holds the stage until an Aether with that context
+takes it unchanged. A changed
 create never goes out beside one that may still land; the one exception is
 older than this hold: when the catalog no longer lists the frozen create's
 model, its stage is replaced as for any such create.

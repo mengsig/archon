@@ -15,7 +15,7 @@ use archon_pipeline::child_brief::{self, Pointer};
 
 use super::{DIGEST_HEX, digest, request_path, whole_request_at};
 use crate::context::DaemonContext;
-use crate::executor::stage_note;
+use crate::executor::{review, stage_note};
 
 /// Check that plain `note`, frozen for `child` of `stage`, points at a file
 /// holding the request it omits, writing it again from `item` while that is
@@ -33,7 +33,10 @@ pub(super) async fn check_pointer(
     };
     assert!(!pointer.file.contains('\n'), "a pointer is one line");
     if let Some((path, named)) = pointed_report(workspace, &item.id, &pointer) {
-        match std::fs::read_to_string(&path) {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let name = name.expect("a report file is named in UTF-8");
+        let length = pointer.shown.len() + pointer.omitted;
+        match review::read_report(workspace, name, length) {
             Ok(held) if is_pointed_request(&held, &pointer, &named) => return Ok(()),
             Ok(_) => tracing::warn!(%child, "a frozen note's request file holds other bytes"),
             Err(error) => tracing::warn!(%child, %error, "a frozen note's request file not read"),

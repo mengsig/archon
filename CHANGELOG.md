@@ -193,13 +193,15 @@
   recovered later or created by an earlier build's create, is sent the
   request as a note. A held or recovered lean create keeps its lean host
   context when that Aether lacks lean too, and stays held while it does,
-  even once `child_preamble` is back.
+  even once `child_preamble` is back. The create sent without its preamble is
+  replayed alike: once it may have left Archon it never goes out again with
+  another host context, but its lead is recovered or the stage held.
 - Archon sends a child the item's request only once the delegation policy
   admits it, and its brief stays pending until settled, so neither the event
   that announced it nor a sibling whose brief keeps failing loses it. A pending
   entry an earlier build queued before the check waits for it, a refused
-  child's is dropped, and one with no record of a passed check is dropped
-  unsent and shown by `get_stage`. A child's adoption is recorded in one transaction, so an
+  child's is dropped, one a note already reached is settled silently, and one
+  with no record of a passed check is dropped unsent and shown by `get_stage`. A child's adoption is recorded in one transaction, so an
   interrupted one is checked again, and its brief is owed in the same write
   that records the policy admitted it. Early children are briefed outside the run
   table's lock.
@@ -207,7 +209,9 @@
   first written, and every retry, or attempt racing it, repeats it under the
   key earlier builds used, even after its lead is resumed warm under a new
   stage run, so a child never gets the request twice or an older version
-  last; each retry writes the file the note points at again.
+  last; each retry writes the file the note points at again. A note an
+  earlier build froze as plain text is sent only once its request file, opened
+  without following links, is a regular file of the request's exact length.
 - A cut request's pointer names a file keyed by the request's content, never
   the item as later amended, and stays one line when the workspace path holds
   a newline; a path too long for a preamble leaves the lead without one

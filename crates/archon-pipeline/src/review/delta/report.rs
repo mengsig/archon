@@ -56,7 +56,8 @@ impl PassEvidence {
             .into_iter()
             .filter_map(|key| record.get(key));
         let clear_summary = ["summary", "explanation"].into_iter().all(|key| {
-            record.get(key).is_none_or(|value| {
+            let given = record.get(key).filter(|value| !value.is_null());
+            given.is_none_or(|value| {
                 value
                     .as_str()
                     .is_some_and(|text| text.lines().all(|line| self.clear_line(line)))

@@ -684,6 +684,9 @@ mod tests {
                 let before = (&rounds.blockers, &rounds);
                 let read = Verdict::read_result_settling(&summary, Some(&warned), before, before.0);
                 assert!(read.is_err(), "an explanation is read as prose: {warned}");
+                warned["explanation"] = Value::Null;
+                let read = Verdict::read_result_settling(&summary, Some(&warned), before, before.0);
+                assert!(read.unwrap().pass, "a null explanation is absent: {warned}");
             }
         }
     }

@@ -677,7 +677,13 @@ mod tests {
                     assert_eq!(read(settled).is_ok_and(|v| v.pass), confirmed, "{report}");
                 }
                 assert!(read("No blockers remain.").unwrap().pass);
-                assert!(read("All tests passed.").unwrap().pass, "{report}");
+                assert!(read("All tests passed!").unwrap().pass, "{report}");
+                let mut warned = report.clone();
+                warned["explanation"] = json!("Do not ship. One blocker remains.");
+                let summary = format!("head: {HEAD}\nbase: {BASE}\nVERDICT: PASS");
+                let before = (&rounds.blockers, &rounds);
+                let read = Verdict::read_result_settling(&summary, Some(&warned), before, before.0);
+                assert!(read.is_err(), "an explanation is read as prose: {warned}");
             }
         }
     }

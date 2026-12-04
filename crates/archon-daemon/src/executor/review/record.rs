@@ -984,11 +984,13 @@ fn with_evidence(label: &str, entries: &[Value], description: &str) -> String {
     led
 }
 
-/// Whether a recorded description renders evidence, as `grounds` writes it.
+/// Whether a recorded description renders evidence or an inspection; a probe is no
+/// evidence, as a later probe replaces it.
 fn recorded_evidence(description: &str) -> bool {
-    [" (evidence: ", "; evidence: "]
+    let marked = [" (evidence: ", "; evidence: "]
         .iter()
-        .any(|mark| description.contains(mark))
+        .any(|mark| description.contains(mark));
+    marked || has_recorded_inspection(description)
 }
 
 pub(in crate::executor) fn attach(
@@ -1407,34 +1409,46 @@ mod tests {
     #[test]
     fn a_relisting_of_a_finding_stored_before_evidence_keeps_its_description() {
         use serde_json::json;
-        let stored = "cropped (evidence: before.png)";
-        let legacy = json!({"id": "agt_a:1", "description": stored, "blocking": true,
-            "found_in": {"stage": "review", "number": 1}, "resolved_in": null});
-        let legacy: Finding = serde_json::from_value(legacy).expect("a pre-upgrade finding");
-        assert!(
-            legacy.evidence.is_empty(),
-            "stored without an evidence list"
-        );
-        let mut findings = BTreeMap::from([("agt_a:1".to_owned(), legacy)]);
-        let relisted = ReviewFinding {
-            description: "still cropped (evidence: after.png)".into(),
-            blocking: true,
-            id: Some("agt_a:1".into()),
-            path: None,
-            category: None,
-            cited: false,
-            evidence: vec![json!("after.png")],
+        let inspected = |path: &str| {
+            let quote = json!({"path": path, "line": 8, "quote": "let x = 1;"});
+            format!("cropped (citation: the spec; inspection: {quote})")
         };
-        let at = RoundId {
-            stage: "review".into(),
-            number: 2,
-        };
-        let id = record_finding(&mut findings, "agt_b", 0, &relisted, &at, &[]);
-        let kept = &findings[&id].description;
-        assert!(
-            kept.contains(stored) && kept.contains("after.png"),
-            "{kept}"
-        );
-        assert_eq!(findings[&id].evidence.len(), 2, "both attachments are kept");
+        for (stored, relisted, cited) in [
+            (
+                "cropped (evidence: before.png)".to_owned(),
+                "still cropped".to_owned(),
+                false,
+            ),
+            (inspected("old.rs"), inspected("new.rs"), true),
+        ] {
+            let legacy = json!({"id": "agt_a:1", "description": stored, "blocking": true,
+                "found_in": {"stage": "review", "number": 1}, "resolved_in": null});
+            let legacy: Finding = serde_json::from_value(legacy).expect("a pre-upgrade finding");
+            assert!(
+                legacy.evidence.is_empty(),
+                "stored without an evidence list"
+            );
+            let mut findings = BTreeMap::from([("agt_a:1".to_owned(), legacy)]);
+            let relisted = ReviewFinding {
+                description: format!("{relisted} (evidence: after.png)"),
+                blocking: true,
+                id: Some("agt_a:1".into()),
+                path: None,
+                category: None,
+                cited,
+                evidence: vec![json!("after.png")],
+            };
+            let at = RoundId {
+                stage: "review".into(),
+                number: 2,
+            };
+            let id = record_finding(&mut findings, "agt_b", 0, &relisted, &at, &[]);
+            let kept = &findings[&id].description;
+            assert!(
+                kept.contains(&stored) && kept.contains("after.png"),
+                "{kept}"
+            );
+            assert_eq!(findings[&id].evidence.len(), 2, "both attachments are kept");
+        }
     }
 }

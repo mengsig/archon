@@ -1604,11 +1604,14 @@ and has it reviewed:
   record with a `verdict` (the whole summary, its one fenced block, or the
   whole `{summary, structured}` arguments), which moves into `structured`,
   its absent `head` and `base` filled as the gate fills a summary verdict's.
-  A record beside other text in any other form, or two different records,
-  are refused; JSON without a `verdict`, such as a test report, stays in the
-  summary as evidence. The `verdict`
+  A record beside other text in any other form, two different records, a
+  `structured` without a verdict naming other values, or summary JSON giving
+  `findings` or `resolved_findings` outside the one record are refused; other
+  JSON without a `verdict`, such as a test report, stays in the summary as
+  evidence. The `verdict`
   is the word `pass` or `fail` in any case or padding and nothing else; an
-  explanation belongs in the prose or an `explanation` field. Unknown fields
+  explanation belongs in the prose or an `explanation` field, which a fix
+  review's pass reads as it reads the prose. Unknown fields
   are ignored and a null optional field is absent. A finding whose `status` is
   `withdrawn`, `resolved`, `fixed`, `superseded` or `closed` (any case) never
   blocks, and with an `id`, even alone, it settles that ID unless an open entry
@@ -1618,9 +1621,11 @@ and has it reviewed:
   recorded blocker's ID continues it without support of its own. `evidence`
   is a list of strings, numbers, flags or objects kept whole with the finding
   through retries and handoffs, and a relisting keeps the evidence recorded
-  before. A fix-scope `classification` is read in any case; on a fix review an
+  before (for a finding recorded before evidence lists, its described
+  evidence or inspection). A fix-scope `classification` is read in any case; on a fix review an
   open finding's label naming two fix scopes is refused. A known field of the
-  wrong type, a null or blank evidence entry, or an unknown `status` is
+  wrong type (a `line` is a number or text), a null or blank evidence entry,
+  or an unknown `status` is
   refused, naming the field to correct in the same record: no new reviewer is
   needed.
 - **Already-issued contracts.** A lead issued its contract before the two

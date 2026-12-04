@@ -28,6 +28,13 @@ const OPEN: &str = "open";
 const TWICE: &str = "and `structured` give more than one review record: give it once, in \
                      `structured`, with any explanation as prose or an `explanation` field";
 
+/// Why a review record given in the summary in any other form is refused.
+const ELSEWHERE: &str = "gives review fields outside one record: give the record (with its \
+                         `verdict` and any `findings`) as the whole summary, or in one fenced \
+                         `json` block with the prose outside it";
+/// The fields that make summary JSON a review record rather than evidence.
+const RECORD_FIELDS: [&str; 3] = ["verdict", "findings", "resolved_findings"];
+
 /// A finding's fields read as text; a null one is read as absent.
 const TEXT_FIELDS: [&str; 8] = [
     "id",
@@ -81,6 +88,15 @@ pub fn normalize_submission(
         .filter(|given| given.get("verdict").is_none());
     let mut record = Verdict::json_fields(record, summary, verdictless);
     normalize(&mut record)?;
+    let differs = |(key, value): (&String, &Value)| {
+        !value.is_null() && record.get(key).is_some_and(|kept| kept != value)
+    };
+    if verdictless
+        .and_then(Value::as_object)
+        .is_some_and(|meta| meta.iter().any(differs))
+    {
+        return Err(refusal("summary", TWICE));
+    }
     if structured
         .as_ref()
         .is_some_and(|given| verdictless.is_none() && *given != record)
@@ -108,25 +124,27 @@ fn whole_wrapper(summary: &str) -> Option<(String, Value)> {
         .remove("structured")
         .expect("a wrapper carries `structured`");
     assert!(given.is_object(), "a wrapper's `structured` is an object");
-    Some((inner, given))
+    // Without a verdict the wrapper is read as summary JSON, which states none.
+    given.get("verdict").is_some().then_some((inner, given))
 }
 
 /// The review record the summary carries, whole or as its one fenced block, and the prose
 /// outside it. JSON without a `verdict` (a test report) is no record; `Err` refuses a
 /// record in any other form or beside a second one.
 fn summary_record(summary: &str) -> Result<Option<(Value, String)>, String> {
-    let (Some(record), prose) = summary_json_and_prose(summary) else {
-        return Ok(None);
+    let (record, prose) = summary_json_and_prose(summary);
+    let Some(record) = record.filter(|record| record.get("verdict").is_some()) else {
+        let why = "is missing: a summary record giving `findings` states \"pass\" or \"fail\"";
+        return match holds_record(summary) {
+            true if serde_json::from_str::<Value>(summary).is_ok() => Err(refusal("verdict", why)),
+            true => Err(refusal("summary", ELSEWHERE)),
+            false => Ok(None),
+        };
     };
-    if record.get("verdict").is_none() {
-        return Ok(None);
-    }
     let whole = serde_json::from_str::<Value>(summary).is_ok();
     let leading = summary.trim_start().starts_with('{');
     if !whole && (leading || wrapped_summary(summary).is_some()) {
-        let why = "gives its review record beside other text: give the record as the whole \
-                   summary, or in one fenced `json` block with the prose outside it";
-        return Err(refusal("summary", why));
+        return Err(refusal("summary", ELSEWHERE));
     }
     let prose = prose.join("\n");
     if holds_record(&prose) {
@@ -136,13 +154,12 @@ fn summary_record(summary: &str) -> Result<Option<(Value, String)>, String> {
     Ok(Some((record, prose)))
 }
 
-/// Whether `prose` holds a JSON object with a `verdict` anywhere, fenced or not.
+/// Whether `prose` holds a JSON object giving a review field anywhere, fenced or not.
 fn holds_record(prose: &str) -> bool {
+    let record = |value: Value| RECORD_FIELDS.iter().any(|key| value.get(key).is_some());
     prose.match_indices('{').any(|(at, _)| {
         let mut values = serde_json::Deserializer::from_str(&prose[at..]).into_iter::<Value>();
-        values
-            .next()
-            .is_some_and(|value| value.is_ok_and(|value| value.get("verdict").is_some()))
+        values.next().is_some_and(|value| value.is_ok_and(record))
     })
 }
 
@@ -340,6 +357,12 @@ fn known_types(field: &str, fields: &mut Map<String, Value>) -> Result<(), Strin
     {
         let why = format!("is {}, not text", quoted(&fields[key]));
         return Err(refusal(&format!("{field}.{key}"), &why));
+    }
+    fields.retain(|key, value| !(value.is_null() && key == "line"));
+    let line = |line: &Value| line.is_u64() || line.as_str().is_some_and(|l| !l.trim().is_empty());
+    if let Some(given) = fields.get("line").filter(|given| !line(given)) {
+        let why = format!("is {}, not a line number", quoted(given));
+        return Err(refusal(&format!("{field}.line"), &why));
     }
     if let Some(mark) = fields.get("blocking").filter(|mark| !mark.is_boolean()) {
         let why = format!("is {}, not `true` or `false`", quoted(mark));
@@ -726,6 +749,32 @@ mod tests {
     }
 
     #[test]
+    fn a_second_record_wrapper_without_verdict_or_other_head_is_refused_or_left() {
+        let given = json!({"verdict": "pass", "head": HEAD, "resolved_findings": ["agt_a:1"]});
+        let held = json!({"verdict": "fail", "findings": [{"id": "agt_a:1", "status": "open"}]});
+        let report = json!({"tests": 1, "findings": [{"title": "t", "blocking": true}]});
+        for summary in [
+            format!("```json\n{held}\n```\n\n```json\n{given}\n```"),
+            format!("Tests ran.\n```json\n{report}\n```"),
+        ] {
+            let why = normalize_submission(&mut summary.clone(), &mut Some(given.clone()));
+            assert!(why.unwrap_err().starts_with("`summary`"), "{summary}");
+        }
+        let wrapper = json!({"summary": "", "structured": {"status": "approved", "head": HEAD}});
+        let (mut summary, mut record) = (wrapper.to_string(), None);
+        normalize_submission(&mut summary, &mut record).unwrap();
+        assert_eq!(
+            (summary, record),
+            (wrapper.to_string(), None),
+            "no verdict, not moved"
+        );
+        let pass = json!({"verdict": "pass", "head": HEAD}).to_string();
+        let other = json!({"head": FIRST});
+        let why = normalize_submission(&mut pass.clone(), &mut Some(other)).unwrap_err();
+        assert!(why.starts_with("`summary`"), "{why}");
+    }
+
+    #[test]
     fn numeric_and_flag_evidence_survive_persistence_and_a_retry() {
         let code = json!({"path": "src/run.rs", "line": 9, "quote": "Ok(())"});
         let finding = json!({"title": "exit status lost", "blocking": true, "evidence": [2, false,
@@ -804,6 +853,10 @@ mod tests {
             (
                 json!({"findings": [{"title": "t", "paired_heads": {"path": 1}}]}),
                 "`findings[0].paired_heads`",
+            ),
+            (
+                json!({"findings": [{"title": "t", "path": "p", "line": {}}]}),
+                "`findings[0].line`",
             ),
             (
                 json!({"resolved_findings": [{}]}),

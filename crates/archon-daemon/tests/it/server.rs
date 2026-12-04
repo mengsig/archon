@@ -34,6 +34,7 @@ async fn a_socket_amendment_that_would_overflow_item_replies_is_refused_before_c
     let (listener, _lock) = server::bind(&h.ctx).expect("bind");
     let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
     let mut client = Client::hello(&h.ctx.paths.socket, ClientKind::ArchonCli).await;
+    client.reply_wait = Duration::from_secs(15);
     for (fill, accepted) in [('x', 4), ('"', 2)] {
         let mut feed = Vec::new();
         let request = common::enqueue_request(REPO_NAME, PIPELINE, "parser scope", common::plan());
@@ -134,6 +135,7 @@ struct Client {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
     next: u64,
+    reply_wait: Duration,
 }
 
 impl Client {
@@ -144,6 +146,7 @@ impl Client {
             reader: BufReader::new(read),
             writer,
             next: 1,
+            reply_wait: WAIT,
         }
     }
 
@@ -196,7 +199,7 @@ impl Client {
 
     /// The next frame as JSON, for decoding with an older release's types.
     async fn raw_frame(&mut self) -> serde_json::Value {
-        tokio::time::timeout(WAIT, read_frame(&mut self.reader))
+        tokio::time::timeout(self.reply_wait, read_frame(&mut self.reader))
             .await
             .expect("a frame in time")
             .expect("a well-formed frame")

@@ -23,7 +23,7 @@ use super::{resume, review};
 use crate::context::DaemonContext;
 use crate::feed;
 
-pub(super) use scope::{WorkOrderFile, write_attachment};
+pub(super) use scope::{WorkOrderFile, recipient_workspace, write_attachment};
 
 /// `kv` prefix of the children run `run`'s request reached.
 pub(super) fn delivered_prefix(run: &PipelineRunId) -> String {
@@ -89,7 +89,7 @@ pub(super) fn for_spawn(
                 .as_ref()
                 .is_some_and(|root| workspace.starts_with(root))
     );
-    scope::render(store, &item, workspace)
+    scope::render(store, &item, workspace, None)
 }
 
 /// Freeze the referenced work order while reserving the request.
@@ -299,13 +299,19 @@ async fn deliver(
     if ctx.store.lock().await.kv_get(&key)?.is_some() {
         return Ok(());
     }
-    let Some((role, instructions)) = child_role(ctx, child).await? else {
+    let Some(agent) = recipient(ctx, child).await? else {
         tracing::info!(%child, "child ended before its request could be sent");
         return Ok(());
     };
-    let reviewer = role.eq_ignore_ascii_case(REVIEWER_ROLE);
-    let review_instructions = reviewer.then_some(instructions.as_str());
-    let (item, note) = frozen_note(ctx, stage, child, review_instructions).await?;
+    let reviewer = agent
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| role.eq_ignore_ascii_case(REVIEWER_ROLE));
+    let (item, note) = frozen_note(ctx, stage, child, &agent, reviewer).await?;
+    let note = match note {
+        FrozenNote::Ready(note) => note,
+        FrozenNote::Refused(error) => return refused(ctx, child, (&item, stage), &error).await,
+    };
     if note.is_empty() {
         return Ok(());
     }
@@ -322,14 +328,20 @@ async fn deliver(
     }
 }
 
+enum FrozenNote {
+    Ready(String),
+    Refused(ArchonError),
+}
+
 /// Reserve the delivery before calling Aether. An empty record means the
 /// inherited preamble already covered this child and it needed no note.
 async fn frozen_note(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &AetherAgentId,
-    review_instructions: Option<&str>,
-) -> Result<(QueueItem, String), ArchonError> {
+    agent: &Value,
+    reviewer: bool,
+) -> Result<(QueueItem, FrozenNote), ArchonError> {
     let key = format!(
         "{}issued/{}/{child}",
         delivered_prefix(&stage.run),
@@ -340,19 +352,27 @@ async fn frozen_note(
     let item = store.item(&run.item)?;
     assert_eq!(item.id, run.item);
     if let Some(note) = store.kv_get(&key)? {
-        return Ok((item, note));
+        return Ok((item, FrozenNote::Ready(note)));
     }
     let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
     assert_ne!(lead, child);
     let workspace = super::issuing_spawn(&store, &stage.id)?
         .map_or(run.workspace, |spawn| spawn.request.workspace);
-    let scope = scope::render(&store, &item, &workspace)?;
+    let scope = match scope::render(&store, &item, &workspace, Some(agent)) {
+        Ok(scope) => scope,
+        Err(error @ ArchonError::Invalid(_)) => return Ok((item, FrozenNote::Refused(error))),
+        Err(error) => return Err(error),
+    };
     let inherited = store.kv_get(&preamble_key(&stage.run, lead))?.as_deref() == Some(&scope);
-    let order = review_instructions
-        .map(|instructions| {
-            review::reviewer_order(&store, stage).map(|order| order.for_instructions(instructions))
-        })
-        .transpose()?;
+    let order = if reviewer {
+        let instructions = agent
+            .pointer("/config/instructions")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Some(review::reviewer_order(&store, stage)?.for_instructions(instructions))
+    } else {
+        None
+    };
     let note = match (inherited, order) {
         (true, None) => String::new(),
         (true, Some(order)) => child_brief::reviewer_order_note(item.id.as_str(), order),
@@ -360,7 +380,7 @@ async fn frozen_note(
         (false, Some(order)) => format!("{scope}\n{}\n", order.text()),
     };
     store.kv_set(&key, &note)?;
-    Ok((item, note))
+    Ok((item, FrozenNote::Ready(note)))
 }
 
 /// A refused note: a safe skip only for a child Aether confirms ended or no
@@ -419,11 +439,11 @@ async fn warn_lead(
     Ok(())
 }
 
-/// `child`'s role and instructions, or `None` once Aether no longer knows it.
-async fn child_role(
+/// The recipient as Aether holds it, or `None` once Aether no longer knows it.
+pub(super) async fn recipient(
     ctx: &DaemonContext,
     child: &AetherAgentId,
-) -> Result<Option<(String, String)>, ArchonError> {
+) -> Result<Option<Value>, ArchonError> {
     let client = ctx.aether.client()?;
     let agent = match client
         .request(Command::GetAgent { id: child.clone() }, "agent")
@@ -433,16 +453,13 @@ async fn child_role(
         Err(ArchonError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    assert!(agent.is_object(), "Aether answers an agent");
-    let role = agent
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let instructions = agent
-        .pointer("/config/instructions")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    Ok(Some((role.to_owned(), instructions.to_owned())))
+    if agent.get("id").and_then(Value::as_str) != Some(child.as_str()) {
+        return Err(ArchonError::Protocol(format!(
+            "Aether did not return recipient {child}"
+        )));
+    }
+    assert!(agent.is_object(), "a reply with an agent id is an object");
+    Ok(Some(agent))
 }
 
 #[cfg(test)]

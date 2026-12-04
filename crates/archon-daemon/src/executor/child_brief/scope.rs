@@ -7,13 +7,16 @@ use archon_core::queue::QueueItem;
 use archon_pipeline::child_brief::{CHILD_PREAMBLE_LIMIT, ScopeNote};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::executor::review;
+use crate::worktree::{self, team};
 
 pub(super) fn render(
     store: &Store,
     item: &QueueItem,
     workspace: &Path,
+    recipient: Option<&Value>,
 ) -> Result<String, ArchonError> {
     assert!(workspace.is_absolute());
     let (provenance, mut text) = source(store, item)?;
@@ -31,8 +34,11 @@ pub(super) fn render(
         text: &text,
     };
     let attachment = if scope.attachment_needed() {
+        let destination = recipient
+            .map(|agent| recipient_workspace(workspace, agent))
+            .transpose()?;
         Some(write_attachment(
-            workspace,
+            destination.as_deref().unwrap_or(workspace),
             scope.item,
             scope.version,
             "request",
@@ -49,6 +55,45 @@ pub(super) fn render(
     }
     assert!(note.contains(item.id.as_str()));
     Ok(note)
+}
+
+pub(in crate::executor) fn recipient_workspace(
+    lead: &Path,
+    agent: &Value,
+) -> Result<PathBuf, ArchonError> {
+    assert!(lead.is_absolute());
+    assert!(agent.get("id").and_then(Value::as_str).is_some());
+    let root = agent
+        .pointer("/scope/workspace_root")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .filter(|root| root.is_absolute())
+        .ok_or_else(|| ArchonError::Invalid("recipient has no absolute workspace scope".into()))?;
+    let resolve = |path: &Path| {
+        path.canonicalize()
+            .map_err(|error| ArchonError::io(format!("resolving workspace {path:?}"), error))
+    };
+    let resolved = resolve(root)?;
+    let lead_root = resolve(lead)?;
+    let expected = match root.strip_prefix(lead) {
+        Ok(relative) => lead_root.join(relative),
+        Err(_) => root.to_owned(),
+    };
+    if resolved != expected || !resolved.is_dir() {
+        return Err(ArchonError::Invalid(format!(
+            "recipient workspace {root:?} is not a plain directory in its resolved scope"
+        )));
+    }
+    if !resolved.starts_with(&lead_root) {
+        let top = worktree::toplevel(&resolved)?;
+        if !resolved.starts_with(&top) {
+            return Err(ArchonError::Invalid(format!(
+                "recipient workspace {root:?} is outside its reported worktree {top:?}"
+            )));
+        }
+        team::check_worktree(&top, &team::common_dir(&lead_root)?)?;
+    }
+    Ok(root.to_owned())
 }
 
 fn source(store: &Store, item: &QueueItem) -> Result<(String, String), ArchonError> {

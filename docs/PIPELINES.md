@@ -109,6 +109,7 @@ fan_out = 2                  # default 1; parallel agents, 1..=16 (a team's is i
 gate = "all_pass"            # default none; none | all_pass | majority | any
 timeout_minutes = 60         # deprecated, stops nothing: default 120, 1..=43200 (30 days); the hang guard stops a stage
 effort = "medium"            # default medium; what a model_plan gets without an effort, above it needs a model_reasons entry
+min_effort = "medium"        # optional minimum effort for learned routing
 min_tier = "strong"          # default: the tier asked for; the lowest tier a weighted provider may offer here
 tier = "strong"              # default: the pipeline's default choice; this stage's tier when the plan names no model
 allow_delegation = false     # true lets the stage agent delegate, whatever the item's tools
@@ -1449,6 +1450,13 @@ policy allows it, at the effort the tier suggests: `fast` low, `balanced`
 medium, `strong` high, never above the policy's `max_effort`. Archon refuses a plan that names a stage the pipeline does
 not have, lists more choices than a stage has agents, or picks a model the
 policy does not allow.
+
+Learned routing honors the stage's `min_tier` and `min_effort` when set.
+Archon applies the configured tier and effort caps first. The stage's
+ordinary `tier` and `effort` defaults are advisory for learning. An explicit
+plan still takes precedence, and the usual defaults fill any stage without
+an eligible learned route. `archon lessons why` shows the selected learned
+model and effort, the evidence behind it, and whether its cost is unknown.
 
 ## Overriding a built-in
 

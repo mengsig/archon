@@ -280,13 +280,13 @@ fn projected_plan(
             .map_or(usize::MAX, |s| s.choice_limit() as usize);
         new.is_plan_key(id).then_some(limit)
     });
-    let bounds = (policy, max_tier);
+    let limits = crate::learned::RoutingLimits::new(config, policy, max_tier);
     knobs::fill_plan(
         store,
         repo,
         (new, new),
         &mut kept,
-        bounds,
+        limits,
         (fallback.as_ref(), fill),
     )?;
     let measured = || crate::learned::measured_size(store, &item.id);

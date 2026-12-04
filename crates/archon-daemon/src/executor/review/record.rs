@@ -933,10 +933,8 @@ fn record_finding(
                     && !has_recorded_inspection(&finding.description)));
         // Whether it cites comes from its own field: free text may read like a citation.
         let drops_citation = recorded_citation(&prior.description).is_some() && !finding.cited;
-        let drops_evidence =
-            finding.evidence.is_empty() && prior.description.contains("evidence: ");
-        if finding.blocking && !drops_proof && !drops_citation && !drops_evidence {
-            prior.description = finding.description.clone();
+        if finding.blocking && !drops_proof && !drops_citation {
+            prior.description = with_earlier_evidence(&prior.description, &finding.description);
         }
         return prior.id.clone();
     }
@@ -954,6 +952,38 @@ fn record_finding(
     );
     assert!(prior.is_none(), "a reporter uses its own id space once");
     id
+}
+
+/// `relisted`, carrying the evidence `prior` recorded when the relisting does not repeat it.
+/// It goes before the grounds, so a probe or inspection still ends the description.
+fn with_earlier_evidence(prior: &str, relisted: &str) -> String {
+    let Some(start) = prior.find("evidence: ") else {
+        return relisted.to_owned();
+    };
+    let rest = &prior[start + "evidence: ".len()..];
+    let end = ["; probe: ", "; inspection: ", ")"]
+        .into_iter()
+        .filter_map(|mark| rest.find(mark))
+        .min()
+        .unwrap_or(rest.len());
+    let earlier = &rest[..end];
+    if earlier.trim().is_empty() || relisted.contains(earlier) {
+        return relisted.to_owned();
+    }
+    let marks = [
+        " (citation: ",
+        " (evidence: ",
+        " (probe: ",
+        " (inspection: ",
+    ];
+    let grounds = marks
+        .into_iter()
+        .filter_map(|mark| relisted.find(mark))
+        .min();
+    let (described, grounds) = relisted.split_at(grounds.unwrap_or(relisted.len()));
+    let merged = format!("{described} [earlier evidence: {earlier}]{grounds}");
+    assert!(merged.ends_with(grounds) && merged.contains(earlier));
+    merged
 }
 
 pub(in crate::executor) fn attach(
@@ -1348,5 +1378,19 @@ mod tests {
         let later = RecordedIds::reading(&attempts, "agt_later").expect("read once");
         assert_eq!(answerable(later, "agt_later"), ["agt_first:1"]);
         assert!(RecordedIds::reading(&attempts, "agt_never").is_none());
+    }
+
+    #[test]
+    fn a_relisting_carries_the_evidence_recorded_before_its_grounds() {
+        let prior = "button cropped (evidence: before.png)";
+        let merged = with_earlier_evidence(prior, "button cropped (evidence: stderr.log)");
+        assert_eq!(
+            merged,
+            "button cropped [earlier evidence: before.png] (evidence: stderr.log)"
+        );
+        assert_eq!(with_earlier_evidence(prior, prior), prior, "repeated");
+        let probed = r#"hangs (probe: {"command":"x"})"#;
+        let kept = with_earlier_evidence(prior, probed);
+        assert!(kept.ends_with(r#"(probe: {"command":"x"})"#), "{kept}");
     }
 }

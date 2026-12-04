@@ -88,13 +88,9 @@ impl PassEvidence {
 
     fn clear_statement(&self, text: &str) -> bool {
         let statement = text.trim();
-        match statement
-            .strip_suffix('.')
-            .unwrap_or(statement)
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "" | "no blockers" | "no blockers remain" | "no blocking findings" => true,
+        let statement = statement.trim_end_matches(['.', '!']).to_ascii_lowercase();
+        match statement.as_str() {
+            plain if super::PLAIN_PASSES.contains(&plain) => true,
             "the blocker was fixed" | "remaining blockers: none" => self.all_open_ids_settled,
             _ => false,
         }

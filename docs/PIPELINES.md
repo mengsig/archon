@@ -1601,24 +1601,30 @@ and has it reviewed:
   about a completed fix needs confirmation in `resolved_findings`.
 - **Review record intake.** Archon normalizes each reviewer's record once,
   where it enters the daemon (`structured`, or a summary that is only the
-  JSON record, or a wrapper of one), and every reader takes that form. A
-  verdict word is read trimmed and in any case (`" PASS "`); prose set off
-  after it by punctuation is kept as `"pass. <prose>"` for the gate to read.
-  Unknown fields are ignored, null `findings` are none, and a `blocking` of
-  `"true"` or `"false"` is read as the flag. A fix review reads the
-  `resolved_findings` of every representation together, so an open entry in
-  any of them wins. A finding whose `status` is `withdrawn`,
-  `resolved`, `fixed` or `superseded` (any case) is closed: it never blocks,
-  whatever its fix scope, and with an `id`, even alone, it settles that ID
-  unless an open entry lists the same ID. `evidence` is a list of strings,
-  numbers, flags or objects kept with the finding through retries and
-  handoffs, beside its citation. A fix-scope `classification` is read in any
-  case; an initial review's other labels are kept as written. A null or blank
-  evidence entry, a finding that is not an object or text, another `blocking`
-  value (null included), a `resolved_findings` entry with no ID or an unknown
-  status, a classification that is not text, or, on a fix review's evidenced
-  blocker, one naming two fix scopes is refused, naming the field to correct
-  in the same record: no new reviewer is needed.
+  JSON record, or a wrapper of one), and every reader takes that form. A bare
+  verdict word is read trimmed and in any case (`" PASS "`); prose beside it
+  is kept as written, and a fix review's pass may explain itself only plainly
+  (`"PASS — no blockers"`, `"PASS: All tests passed."`), never with a
+  condition. Unknown fields are ignored, null `findings` or `classification`
+  are none, and a `blocking` of `"true"` or `"false"` is read as the flag. A
+  fix review reads the findings and `resolved_findings` of every
+  representation together, so an open entry in any of them wins, and the
+  precheck's follow-up notices cover each of them. A finding whose `status` is
+  `withdrawn`, `resolved`, `fixed` or `superseded` (any case) is closed: it
+  never blocks, whatever its fix scope, and with an `id`, even alone, it
+  settles that ID unless an open entry lists the same ID. A file location is
+  a `path`, `file`, `delta_lines` or `paired_heads` path; only the first
+  listing of a recorded blocker's ID continues it without support of its own.
+  `evidence` is a list of strings, numbers, flags or objects kept whole with
+  the finding through retries and handoffs, beside its citation, and a
+  relisting keeps the evidence recorded before. A fix-scope `classification`
+  is read in any case; an initial review's other labels are kept as written.
+  A null or blank evidence entry, a finding that is not an object or text,
+  another `blocking` value (null included), a `resolved_findings` entry with
+  no ID or an unknown status, a classification that is not text, or, on a fix
+  review's evidenced blocker in any representation, one naming two fix
+  scopes is refused, naming the field to correct in the same record: no new
+  reviewer is needed.
 - **Already-issued contracts.** A lead issued its contract before the two
   orders keeps its original reviewer instructions on both reads; the gate
   holds every record to the evidence-or-location rule above.

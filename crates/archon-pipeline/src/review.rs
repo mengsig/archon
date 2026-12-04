@@ -730,14 +730,11 @@ pub fn could_settle(structured: &Value) -> bool {
 /// Whether a verdict is `pass` alone, or with prose that only says no blockers remain.
 fn passes_plainly(verdict: &str) -> bool {
     let (word, prose) = delta::verdict_and_prose(verdict);
-    let prose = prose.trim().trim_end_matches('.').to_ascii_lowercase();
-    let plain = [
-        "",
-        "no blockers",
-        "no blockers remain",
-        "no blocking findings",
-    ];
-    word.trim().eq_ignore_ascii_case("pass") && plain.contains(&prose.as_str())
+    let prose = prose
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .to_ascii_lowercase();
+    word.trim().eq_ignore_ascii_case("pass") && delta::PLAIN_PASSES.contains(&prose.as_str())
 }
 
 /// What precedes a reviewer's read: the finding IDs Archon recorded for other reviewers,
@@ -1013,19 +1010,38 @@ fn evidence_text(finding: &Value, shown_apart: Option<&Value>) -> Option<String>
     let texts: Vec<String> = entries
         .iter()
         .filter(|entry| !intake::is_blank(entry) && Some(**entry) != shown_apart)
-        .map(|entry| grounding(Some(entry)).unwrap_or_else(|| one_line(&entry.to_string())))
+        .map(|entry| quote_only(entry).unwrap_or_else(|| one_line(&entry.to_string())))
         .collect();
     assert!(texts.len() <= entries.len(), "one line per entry at most");
     Some(texts.join("; ")).filter(|line| !line.is_empty())
 }
 
+/// An evidence entry as [`grounding`] reads it when that loses nothing: text, or an
+/// object giving only a `quote` or `text` and its `path`. Others are shown whole.
+fn quote_only(entry: &Value) -> Option<String> {
+    let quoted = |fields: &serde_json::Map<String, Value>| {
+        fields
+            .keys()
+            .all(|key| ["quote", "text", "path"].contains(&key.as_str()))
+    };
+    match entry {
+        Value::String(_) => grounding(Some(entry)),
+        Value::Object(fields) if quoted(fields) => grounding(Some(entry)),
+        _ => None,
+    }
+}
+
 /// Whether a finding rests on something another reader can check: an evidence entry of
 /// any kind, a citation, a probe, or a file location. Only a supported finding blocks.
 pub fn supported(finding: &Value) -> bool {
-    let location = ["path", "file", "delta_lines"].into_iter().any(|key| {
-        let place = finding.get(key);
-        place.is_some_and(|place| place.is_string() && !intake::is_blank(place))
-    });
+    let paired = finding
+        .get("paired_heads")
+        .and_then(|pair| pair.get("path"));
+    let places = ["path", "file", "delta_lines"].map(|key| finding.get(key));
+    let location = places
+        .into_iter()
+        .chain([paired])
+        .any(|place| place.is_some_and(|place| place.is_string() && !intake::is_blank(place)));
     let evidence = evidence_text(finding, None).is_some();
     let proof = grounded(finding.get(CITATION)) || probed(finding.get(PROBE));
     location || evidence || proof

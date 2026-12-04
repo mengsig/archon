@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use super::{
     EVIDENCE, PriorRounds, Said, UNABLE, delta, describe, finding_id, one_line, resolved,
-    summary_json, unproven_blockers, wrapped_summary,
+    summary_json, supported, unproven_blockers, wrapped_summary,
 };
 
 /// Ends every refusal: the reviewer that wrote the record corrects it.
@@ -160,66 +160,58 @@ fn readable_resolutions(structured: &Value) -> Result<(), String> {
     }
 }
 
-/// What the precheck tells a reviewer of the record the gate reads, `structured` or else
-/// the summary's: a notice per blocker it reads as a follow-up for want of evidence and
-/// location, decided as the gate decides it. `Err` names a fix scope a fix review gives
-/// ambiguously, which could pass or block wrongly.
-pub fn follow_ups(
-    summary: &str,
-    structured: Option<&Value>,
-    rounds: &PriorRounds,
-) -> Result<Vec<String>, String> {
-    let record = structured.cloned().or_else(|| summary_record(summary));
-    let Some(findings) = record
-        .as_ref()
-        .and_then(|r| r.get("findings")?.as_array().cloned())
-    else {
-        return Ok(Vec::new());
-    };
-    let fix_review = delta::read(summary, record.as_ref(), rounds, &BTreeSet::new()).is_some();
-    let unproven = match fix_review {
-        true => fix_review_follow_ups(&findings, rounds)?,
-        false => unproven_blockers(&findings, rounds),
-    };
-    assert_eq!(unproven.len(), findings.len(), "one answer per finding");
-    let notice = |finding: &Value| {
-        let described = describe(finding).expect("a finding lacking proof is readable");
-        format!(
-            "{described}: marked blocking with no `evidence` and no `path`, so Archon reads \
-             it as a follow-up; give either if it should block"
-        )
-    };
-    let read = findings.iter().zip(unproven);
-    Ok(read
-        .filter(|(_, unproven)| *unproven)
-        .map(|(finding, _)| notice(finding))
-        .collect())
+/// The precheck's notice for each blocker the gate reads as a follow-up for want of
+/// evidence and location, from `structured` and the summary's record alike, decided as the
+/// gate decides it for a whole or fix read.
+pub fn follow_ups(summary: &str, structured: Option<&Value>, rounds: &PriorRounds) -> Vec<String> {
+    let in_summary = summary_record(summary);
+    let fix_review = delta::read(summary, structured, rounds, &BTreeSet::new()).is_some();
+    let mut notices = Vec::new();
+    for source in [structured, in_summary.as_ref()].into_iter().flatten() {
+        let Some(findings) = source.get("findings").and_then(Value::as_array) else {
+            continue;
+        };
+        let unproven = match fix_review {
+            true => delta::unsupported_blockers(findings, rounds),
+            false => unproven_blockers(findings, rounds),
+        };
+        assert_eq!(unproven.len(), findings.len(), "one answer per finding");
+        for (finding, _) in findings
+            .iter()
+            .zip(unproven)
+            .filter(|(_, unproven)| *unproven)
+        {
+            let described = describe(finding).expect("a finding lacking proof is readable");
+            let notice = format!(
+                "{described}: marked blocking with no `evidence` and no `path`, so Archon \
+                 reads it as a follow-up; give either if it should block"
+            );
+            if !notices.contains(&notice) {
+                notices.push(notice);
+            }
+        }
+    }
+    notices
 }
 
-/// For each finding of a fix review, whether the gate reads its blocking mark as a
-/// follow-up; `Err` for a supported blocker whose label names two fix scopes.
-fn fix_review_follow_ups(findings: &[Value], rounds: &PriorRounds) -> Result<Vec<bool>, String> {
-    let named = |text: &str| {
-        let names = |words: &[&str]| words.iter().any(|word| text.contains(word));
-        SCOPE_WORDS.into_iter().filter(|words| names(words)).count()
+/// `Err` naming `findings[at].classification` when a fix review's supported blocker
+/// gives a label naming two fix scopes: read as either, it could pass or block wrongly.
+pub(super) fn single_fix_scope(at: usize, finding: &Value) -> Result<(), String> {
+    let Some(label) = finding.get("classification").and_then(Value::as_str) else {
+        return Ok(());
     };
-    let mut read = Vec::with_capacity(findings.len());
-    for (at, finding) in findings.iter().enumerate() {
-        let blocker = !Said::is_advisory(finding) && !closed(finding);
-        let unproven = blocker && delta::unsupported(finding, rounds);
-        let label = finding.get("classification").and_then(Value::as_str);
-        if blocker && !unproven && label.is_some_and(|text| named(&scope_words(text)) > 1) {
-            let why = format!(
-                "is {}, which names no one fix scope: give exactly one of {}",
-                quoted(&finding["classification"]),
-                FIX_SCOPES.map(|scope| format!("\"{scope}\"")).join(", ")
-            );
-            return Err(refusal(&format!("findings[{at}].classification"), &why));
-        }
-        read.push(unproven);
+    let label = scope_words(label);
+    let names = |words: &[&str]| words.iter().any(|word| label.contains(word));
+    let named = SCOPE_WORDS.into_iter().filter(|words| names(words)).count();
+    if named < 2 || Said::is_advisory(finding) || closed(finding) || !supported(finding) {
+        return Ok(());
     }
-    assert_eq!(read.len(), findings.len(), "one answer per finding");
-    Ok(read)
+    let why = format!(
+        "is {}, which names no one fix scope: give exactly one of {}",
+        quoted(&finding["classification"]),
+        FIX_SCOPES.map(|scope| format!("\"{scope}\"")).join(", ")
+    );
+    Err(refusal(&format!("findings[{at}].classification"), &why))
 }
 
 /// A bare verdict word in any case or padding, as the word alone. Prose beside it is
@@ -287,7 +279,8 @@ fn canonical_finding(at: usize, finding: Value) -> Result<Value, String> {
     if is_closed(&fields) {
         fields.insert("blocking".into(), Value::Bool(false));
     }
-    let mut finding = Value::Object(fields);
+    canonical_scope(&field, &mut fields)?;
+    let finding = Value::Object(fields);
     if disposition(&finding).is_some() {
         return Ok(finding);
     }
@@ -295,7 +288,6 @@ fn canonical_finding(at: usize, finding: Value) -> Result<Value, String> {
         let why = "gives no `title`, `path` or `remedy` to read it by";
         return Err(refusal(&field, why));
     }
-    canonical_scope(&field, &mut finding)?;
     assert!(finding.is_object(), "a canonical finding is an object");
     Ok(finding)
 }
@@ -358,9 +350,13 @@ pub(super) fn is_blank(entry: &Value) -> bool {
 
 /// A fix-scope label as text in canonical words when it names one of [`FIX_SCOPES`];
 /// any other text is kept, as an initial review describes its findings freely.
-fn canonical_scope(field: &str, finding: &mut Value) -> Result<(), String> {
+fn canonical_scope(field: &str, finding: &mut Map<String, Value>) -> Result<(), String> {
     let label = match finding.get("classification") {
-        None | Some(Value::Null) => return Ok(()),
+        None => return Ok(()),
+        Some(Value::Null) => {
+            finding.remove("classification");
+            return Ok(());
+        }
         Some(Value::String(label)) => scope_words(label),
         Some(other) => {
             let why = format!("is {}, not a text label", quoted(other));
@@ -476,7 +472,12 @@ mod tests {
         let mut prose = json!({"verdict": "FAIL. Do not merge."});
         normalize(&mut prose).unwrap();
         assert_eq!(prose["verdict"], "FAIL. Do not merge.", "prose is kept");
-        for plain in ["PASS. No blockers.", "PASS — no blockers"] {
+        for plain in [
+            "PASS. No blockers.",
+            "PASS — no blockers",
+            "PASS: All tests passed.",
+            "PASS! No blockers.",
+        ] {
             assert!(
                 crate::review::could_settle(&json!({"verdict": plain})),
                 "{plain}"
@@ -485,8 +486,17 @@ mod tests {
                 "resolved_findings": [PRIOR]});
             assert!(read_in("", record, &fix_rounds()).pass, "{plain}");
         }
-        let qualified = json!({"verdict": "PASS — but the login is broken"});
-        assert!(!crate::review::could_settle(&qualified));
+        for qualified in [
+            "PASS — but the login is broken",
+            "PASS, contingent on CI passing",
+        ] {
+            let record = json!({"verdict": qualified, "head": HEAD, "base": FIRST,
+                "resolved_findings": [PRIOR]});
+            assert!(!crate::review::could_settle(&record), "{qualified}");
+            let (rounds, open) = (fix_rounds(), BTreeSet::from([PRIOR.to_owned()]));
+            let gate = Verdict::read_result_settling("", Some(&record), (&open, &rounds), &open);
+            assert!(gate.is_err(), "{qualified}");
+        }
     }
 
     #[test]
@@ -538,15 +548,15 @@ mod tests {
         let bare = json!({"title": "feels slow", "blocking": true});
         let given = json!({"title": "lags", "id": "agt_unseen:1", "blocking": true});
         let record = json!({"verdict": "fail", "head": HEAD, "findings": [bare, given]});
-        let notices = follow_ups("", Some(&record), &rounds(&[])).unwrap();
+        let notices = follow_ups("", Some(&record), &rounds(&[]));
         assert_eq!(notices.len(), 2, "{notices:?}");
         assert!(notices[0].contains("feels slow") && notices[0].contains("follow-up"));
         let verdict = read(record.clone(), &[]);
         assert_eq!(verdict.blocking, Some(0));
         assert!(!verdict.listed_findings[0].blocking);
-        let upheld = follow_ups("", Some(&record), &rounds(&["agt_unseen:1"])).unwrap();
+        let upheld = follow_ups("", Some(&record), &rounds(&["agt_unseen:1"]));
         assert_eq!(upheld.len(), 1, "a recorded blocker is upheld: {upheld:?}");
-        let summary_only = follow_ups(&record.to_string(), None, &rounds(&[])).unwrap();
+        let summary_only = follow_ups(&record.to_string(), None, &rounds(&[]));
         assert_eq!(
             summary_only, notices,
             "a record in the summary is told alike"
@@ -562,13 +572,47 @@ mod tests {
             "blocking": false});
         let record = json!({"verdict": "fail", "head": HEAD, "base": FIRST,
             "resolved_findings": [PRIOR], "findings": [fixed, bare, unmarked]});
-        let notices = follow_ups("", Some(&record), &fix_rounds()).unwrap();
+        let notices = follow_ups("", Some(&record), &fix_rounds());
         assert!(
             notices.len() == 1 && notices[0].starts_with("new crash"),
             "{notices:?}"
         );
         let verdict = read_in("", record, &fix_rounds());
         assert!(verdict.pass && verdict.blocking == Some(0), "{verdict:?}");
+        let split = json!({"verdict": "pass", "head": HEAD, "base": FIRST,
+            "resolved_findings": [PRIOR], "findings": []});
+        let in_summary =
+            json!({"findings": [{"id": "agt_new:1", "title": "hangs", "blocking": true}]});
+        let told = follow_ups(&in_summary.to_string(), Some(&split), &fix_rounds());
+        assert!(told.len() == 1 && told[0].starts_with("hangs"), "{told:?}");
+        let repeated = json!({"verdict": "fail", "head": HEAD, "base": FIRST, "findings": [
+            {"id": PRIOR, "title": "races", "blocking": false, "path": "src/a.rs"},
+            {"id": PRIOR, "title": "also hangs", "blocking": true}]});
+        let told = follow_ups("", Some(&repeated), &fix_rounds());
+        assert!(
+            told.len() == 1 && told[0].starts_with("also hangs"),
+            "{told:?}"
+        );
+        assert_eq!(read_in("", repeated, &fix_rounds()).blocking, Some(0));
+        let located = [
+            json!({"delta_lines": "src/list.rs:8"}),
+            json!({"paired_heads": {"path": "src/list.rs"}}),
+        ];
+        for place in located {
+            let mut regression = json!({"title": "empty input panics", "blocking": true,
+                "classification": "regression"});
+            regression
+                .as_object_mut()
+                .unwrap()
+                .extend(place.as_object().unwrap().clone());
+            let record = json!({"verdict": "fail", "head": HEAD, "base": FIRST,
+                "resolved_findings": [PRIOR], "findings": [regression]});
+            assert_eq!(
+                read_in("", record, &fix_rounds()).blocking,
+                Some(1),
+                "{place}"
+            );
+        }
         let advisory = json!({"title": "rename x", "blocking": false});
         let warned = json!({"verdict": "FAIL. One blocker remains.", "head": HEAD, "base": FIRST,
             "resolved_findings": [PRIOR], "findings": [advisory]});
@@ -684,6 +728,10 @@ mod tests {
                 json!({"findings": [{"title": "t", "blocking": false, "classification": 3}]}),
                 "`findings[0].classification`",
             ),
+            (
+                json!({"findings": [{"id": PRIOR, "status": "fixed", "classification": 7}]}),
+                "`findings[0].classification`",
+            ),
             (json!({"resolved_findings": 5}), "`resolved_findings`"),
             (
                 json!({"resolved_findings": [{}]}),
@@ -706,6 +754,13 @@ mod tests {
             json!({"verdict": "pass"}),
             "null findings are no list"
         );
+        let mut unlabelled = json!({"findings": [{"title": "t", "classification": null}]});
+        normalize(&mut unlabelled).unwrap();
+        assert_eq!(
+            unlabelled["findings"][0],
+            json!({"title": "t"}),
+            "a null label is none"
+        );
     }
 
     #[test]
@@ -722,13 +777,23 @@ mod tests {
         let ambiguous = labelled(json!("security regression"));
         let mut initial = ambiguous.clone();
         normalize(&mut initial).expect("an initial review labels freely");
-        follow_ups("", Some(&initial), &rounds(&[])).expect("no fix scope to name");
-        let why = follow_ups("", Some(&initial), &fix_rounds()).unwrap_err();
-        assert!(why.starts_with("`findings[0].classification`"), "{why}");
+        assert!(
+            !read(initial.clone(), &[]).pass,
+            "an initial review reads it as a blocker"
+        );
+        let rounds = fix_rounds();
+        let open = &rounds.blockers;
+        let split = json!({"verdict": "fail", "head": HEAD, "base": FIRST, "findings": []});
+        for (summary, record) in [(String::new(), &initial), (initial.to_string(), &split)] {
+            let gate = Verdict::read_result_settling(&summary, Some(record), (open, &rounds), open);
+            let why = gate.expect_err("a fix review refuses it from any source");
+            assert!(why.contains("`findings[0].classification`"), "{why}");
+        }
         for one in [json!("bug"), json!("security")] {
             let mut kept = labelled(one);
             normalize(&mut kept).unwrap();
-            follow_ups("", Some(&kept), &fix_rounds()).expect("one scope or none");
+            let gate = Verdict::read_result_settling("", Some(&kept), (open, &rounds), open);
+            gate.expect("one scope or none");
         }
     }
 }

@@ -1,9 +1,9 @@
 mod report;
 
-use super::intake::{canonical, closed};
+use super::intake::{canonical, closed, single_fix_scope};
 use super::{
-    BlockerMentions, PriorRounds, Said, Value, Verdict, commit_of, describe, finding_id,
-    is_new_test_gap, keep_recorded_probes, labelled_lines, states_failure, supported,
+    BlockerMentions, PriorRounds, Said, Value, Verdict, commit_of, continued_ids, describe,
+    finding_id, is_new_test_gap, keep_recorded_probes, labelled_lines, states_failure, supported,
     validate_findings, wrapped_summary,
 };
 use archon_core::run::summary_json_and_prose;
@@ -98,7 +98,9 @@ pub(super) fn read(
         let (mut data, [primary, secondary]) =
             primary_result(summary, structured, json.as_ref())
                 .ok_or("a fix review gives a readable pass or fail verdict")?;
-        let classify = |finding: &Value| blocks(finding, rounds, (first, comparison_base, head));
+        let classify = |finding: &Value, continued: Option<&str>| {
+            blocks(finding, continued, rounds, (first, comparison_base, head))
+        };
         let findings = gathered_findings([primary, secondary, inner_json.as_ref()], classify)?;
         let fields = data.as_object_mut().expect("a review result is an object");
         fields.insert("base".into(), Value::from(base));
@@ -300,7 +302,7 @@ fn finding_matches(earlier: &[Value], later: &[Value]) -> Vec<Option<usize>> {
 
 fn gathered_findings(
     sources: [Option<&Value>; 3],
-    classify: impl Fn(&Value) -> bool,
+    classify: impl Fn(&Value, Option<&str>) -> bool,
 ) -> Result<Vec<Value>, String> {
     let mut findings = Vec::new();
     for data in sources.into_iter().flatten() {
@@ -312,8 +314,10 @@ fn gathered_findings(
             .ok_or("a fix review gives `findings` as an array")?;
         validate_findings(Some(list))?;
         let matches = finding_matches(&findings, list);
-        for (stated, matched) in list.iter().zip(matches) {
-            let blocks = classify(stated);
+        let continued = continued_ids(list);
+        for (at, (stated, matched)) in list.iter().zip(matches).enumerate() {
+            single_fix_scope(at, stated)?;
+            let blocks = classify(stated, continued[at]);
             let mut finding = match stated {
                 Value::String(title) => serde_json::json!({"title": title}),
                 _ => stated.clone(),
@@ -371,9 +375,15 @@ fn judge(data: &mut Value, findings: Vec<Value>, rounds: &PriorRounds) -> Result
     Ok(verdict)
 }
 
-fn blocks(finding: &Value, rounds: &PriorRounds, heads: (Option<&str>, &str, &str)) -> bool {
-    let continued = finding.get("id").and_then(finding_id);
-    if closed(finding) || unsupported(finding, rounds) {
+/// Whether a fix review's finding blocks; `continued` is the ID it is the first in its
+/// list to give, the one listing that may continue a recorded blocker.
+fn blocks(
+    finding: &Value,
+    continued: Option<&str>,
+    rounds: &PriorRounds,
+    heads: (Option<&str>, &str, &str),
+) -> bool {
+    if closed(finding) || unsupported(finding, continued, rounds) {
         return false;
     }
     let class = finding.get("classification").and_then(Value::as_str);
@@ -388,11 +398,23 @@ fn blocks(finding: &Value, rounds: &PriorRounds, heads: (Option<&str>, &str, &st
 }
 
 /// Whether a fix review reads a finding, whatever its fix scope, as a follow-up for want
-/// of evidence and location; one continuing a recorded blocker needs none of its own.
-pub(super) fn unsupported(finding: &Value, rounds: &PriorRounds) -> bool {
-    let continued = finding.get("id").and_then(finding_id);
+/// of evidence and location; one `continued` from a recorded blocker needs none of its own.
+fn unsupported(finding: &Value, continued: Option<&str>, rounds: &PriorRounds) -> bool {
     let reopens = continued.is_some_and(|id| rounds.blockers.contains(id));
     !reopens && !closed(finding) && !supported(finding)
+}
+
+/// For each of a fix review's `findings`, whether it is marked blocking and the gate
+/// reads it as a follow-up for want of evidence and location.
+pub(super) fn unsupported_blockers(findings: &[Value], rounds: &PriorRounds) -> Vec<bool> {
+    let continued = continued_ids(findings);
+    let read: Vec<bool> = findings
+        .iter()
+        .zip(continued)
+        .map(|(finding, id)| !Said::is_advisory(finding) && unsupported(finding, id, rounds))
+        .collect();
+    assert_eq!(read.len(), findings.len(), "one answer per finding");
+    read
 }
 
 fn paired(finding: &Value, (first, base, head): (Option<&str>, &str, &str)) -> bool {
@@ -440,10 +462,21 @@ fn quote<'a>(pair: &'a Value, key: &str, expected: &str) -> Option<(u64, &'a str
     (!quote.trim().is_empty() && !quote.contains('\n')).then_some((line, quote))
 }
 
-/// A verdict split at its first `.`, `:`, `;`, `,` or dash into its word and the prose
-/// after it, as in `"PASS — no blockers"`.
+/// What a pass's explanation may say alone: it neither qualifies the pass nor names a blocker.
+pub(super) const PLAIN_PASSES: [&str; 7] = [
+    "",
+    "no blockers",
+    "no blockers remain",
+    "no blocking findings",
+    "all tests passed",
+    "all tests pass",
+    "all checks passed",
+];
+
+/// A verdict split at its first `.`, `!`, `:`, `;`, `,` or dash into its word and the
+/// prose after it, as in `"PASS — no blockers"`.
 pub(super) fn verdict_and_prose(verdict: &str) -> (&str, &str) {
-    let split = verdict.split_once(['.', ':', ';', ',', '-', '–', '—']);
+    let split = verdict.split_once(['.', '!', ':', ';', ',', '-', '–', '—']);
     let (word, prose) = split.unwrap_or((verdict, ""));
     assert!(word.len() + prose.len() < verdict.len() || prose.is_empty());
     (word, prose)
@@ -814,7 +847,8 @@ mod tests {
             "findings": [{"title": "Check the list", "blocking": false}]});
         let first_named = json!({"verdict": "fail", "head": HEAD, "base": BASE, "findings": [
             {"id": ID, "title": "Check the list", "blocking": false},
-            {"id": ID, "title": "The list loses an item", "classification": "regression"}
+            {"id": ID, "title": "The list loses an item", "classification": "regression",
+                "path": "src/list.rs"}
         ]});
         let summary = first_named.to_string();
         for (text, structured) in [("", &first_named), (summary.as_str(), &first)] {
@@ -949,6 +983,7 @@ mod tests {
             assert_eq!(located.blocking, Some(1), "a file location supports it");
             let mut bare = existing();
             bare.as_object_mut().unwrap().remove("path");
+            bare.as_object_mut().unwrap().remove("paired_heads");
             let unproven = verdict(rounds, vec![bare]);
             assert!(unproven.pass, "the evidence rule still applies");
             assert_eq!(unproven.blocking, Some(0));

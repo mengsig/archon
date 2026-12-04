@@ -131,6 +131,8 @@ pub(crate) struct StoredSpawn {
     pub wake_retune: Option<ModelChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_findings: Option<super::review::FindingsFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_order: Option<super::child_brief::WorkOrderFile>,
     /// The item's deadline as the spawn was reserved: no move of
     /// `request.deadline` (a wake, a hold, a steer, a delayed retry) passes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +148,25 @@ pub(crate) struct StoredSpawn {
 }
 
 impl StoredSpawn {
+    pub(super) fn scope_in_create(&self) -> bool {
+        self.parent == ParentBinding::Pending && self.resume.is_none()
+    }
+
+    fn install_handoffs(&self, workspace: Option<&Path>) -> Result<(), String> {
+        let Some(workspace) = workspace else {
+            return Ok(());
+        };
+        assert_eq!(workspace, self.request.workspace);
+        assert!(workspace.is_absolute());
+        if let Some(file) = &self.review_findings {
+            file.install(workspace).map_err(|error| error.to_string())?;
+        }
+        if let Some(file) = &self.work_order {
+            file.install(workspace).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Whether its agent is kept past its attempt for a later one (§6.7); one
     /// that only [`Self::outlives_task`] for a warm resume is not.
     pub(crate) fn keeps_agent(&self) -> bool {
@@ -1264,11 +1285,25 @@ fn reserve_one(
     let effort = EffortContract::of(target.config.models.effort_sizing());
     let issued = (&id, workers.as_ref(), effort);
     let mut request = build_request(target, plan, issued, budget, window, nth);
+    let work_order = match &target.told.delivery {
+        Some(_) => None,
+        None => {
+            super::child_brief::prepare_work_order(target.item, &mut request, &plan.brief_spans)
+        }
+    };
     let observes = super::acceptance::observes_requirements(store, target.run, &plan.stage_id)?;
     let intent = (target.references, plan.reports_requirements || observes);
     super::acceptance::attach(store, target.item, &mut request, intent)?;
     omit_oversized_references(&mut request)?;
-    let mut spawn = stored_request(target, plan, request, timing, effort, wake_retune);
+    let mut spawn = stored_request(
+        target,
+        plan,
+        request,
+        timing,
+        effort,
+        wake_retune,
+        work_order,
+    );
     bind_takeover(store, &target.run.id, plan, &mut spawn, now, retry)?;
     let note = workers.and_then(|narrowed| narrowed.note);
     record_reserved_stage(store, target, plan, &id, now, note.as_deref(), &mut spawn)?;
@@ -1282,6 +1317,7 @@ fn stored_request(
     timing: Option<StageTiming>,
     effort: EffortContract,
     wake_retune: Option<ModelChoice>,
+    work_order: Option<super::child_brief::WorkOrderFile>,
 ) -> StoredSpawn {
     assert!(plan.timeout_minutes > 0, "a stage has an expected duration");
     assert_eq!(
@@ -1312,6 +1348,7 @@ fn stored_request(
         issued_reviewers: plan.reviewers.clone(),
         wake_retune,
         review_findings: None,
+        work_order,
         item_deadline: target.item.deadline,
         hang_guarded: true,
         deadline_cap_pending: false,
@@ -1882,12 +1919,7 @@ async fn issue_claimed(ctx: &DaemonContext, id: &StageRunId) -> Result<FollowUp,
     let worker = worker.filter(|_| prepare);
     let ready = ready_to_spawn(ctx, id, (worker, workspace), reviews, &item)
         .await
-        .and_then(|()| {
-            if let (Some(file), Some(workspace)) = (&spawn.review_findings, workspace) {
-                file.install(workspace).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        });
+        .and_then(|()| spawn.install_handoffs(workspace));
     if let Err(error) = ready {
         let mut table = ctx.runs.lock().await;
         let was_claimed = table.in_flight.remove(id);
@@ -2333,11 +2365,8 @@ async fn bind_pending(
         .backend
         .host_context(ctx.config.aether.host_context.for_model(model))
         .await?;
-    let preamble =
-        match !spawn.request.leaf && ctx.aether.client()?.welcome().supports_child_preamble() {
-            true => super::child_brief::preamble_for(ctx, stage).await?,
-            false => None,
-        };
+    let inherits_scope =
+        !spawn.request.leaf && ctx.aether.client()?.welcome().supports_child_preamble();
     let mut store = ctx.store.lock().await;
     if still_checked(ctx, &store, checked)? != read_on || ctx.aether.generation()? != read_on {
         return Err(ArchonError::Unavailable(
@@ -2345,10 +2374,14 @@ async fn bind_pending(
         ));
     }
     spawn.request.host_context = host_context;
-    if let Some((_, brief)) = &preamble {
-        super::child_brief::freeze_preamble(&mut store, stage, brief)?;
+    let scope = super::child_brief::for_spawn(&store, stage, &spawn.request.workspace)?;
+    let objective = &mut spawn.request.objective;
+    objective.push_str("\n\n");
+    objective.push_str(&scope);
+    if inherits_scope {
+        super::child_brief::freeze_preamble(&mut store, stage, &scope)?;
+        spawn.request.child_preamble = Some(scope);
     }
-    spawn.request.child_preamble = preamble.map(|(text, _)| text);
     (spawn.request.repository, spawn.request.repository_root) = node.repository.parts();
     spawn.request.parent = Some(node.agent);
     spawn.request.network = Some(node.network.narrower(default));

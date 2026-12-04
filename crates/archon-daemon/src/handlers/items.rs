@@ -13,7 +13,10 @@ use archon_core::model::{
 };
 use archon_core::notify::NotificationKind;
 use archon_core::plan_origin::{Authority, CatalogCheck, PlanSource, PlanWriter, PlannedPlan};
-use archon_core::protocol::{EnqueueRequest, ItemDetail, ItemPatch, ItemQuery, Reply};
+use archon_core::protocol::{
+    EnqueueRequest, ItemDetail, ItemPatch, ItemQuery, Reply, ServerFrame, StageWarning,
+    check_amendment_reply,
+};
 use archon_core::pull_request::{OntoPullRequest, OntoTarget};
 use archon_core::queue::{
     QueueItem, QueueState, check_enqueue, check_item_budget, check_tags, check_title,
@@ -62,7 +65,7 @@ pub(super) async fn enqueue_item(
     mut req: EnqueueRequest,
     by: Authority,
 ) -> Result<QueueItem, ArchonError> {
-    check_enqueue(&req.title, &req.brief, &req.tags, req.budget_usd)?;
+    check_enqueue_request(&req)?;
     let (env, mut resolved) = enqueue_context(ctx, &req).await?;
     let key = req
         .idempotency_key
@@ -108,6 +111,7 @@ pub(super) async fn enqueue_item(
     if let Some((key, replay)) = replay {
         return required_replay(ctx, target.0, &item, (key, &asked), &replay.item).await;
     }
+    require_scope_source(by, req.request_excerpt.is_some() || req.intent.is_some())?;
     let stored = store_enqueued(ctx, (&env, &resolved.spec), target, &item, (key, &asked)).await?;
     assert!(
         stored.id == item.id || key.is_some(),
@@ -115,6 +119,23 @@ pub(super) async fn enqueue_item(
     );
     ctx.dispatch.notify_one();
     Ok(stored)
+}
+
+fn check_enqueue_request(req: &EnqueueRequest) -> Result<(), ArchonError> {
+    check_enqueue(&req.title, &req.brief, &req.tags, req.budget_usd)?;
+    if let Some(excerpt) = &req.request_excerpt {
+        archon_core::queue::check_scope_text("request_excerpt", excerpt)?;
+    }
+    Ok(())
+}
+
+pub(super) fn require_scope_source(by: Authority, retained: bool) -> Result<(), ArchonError> {
+    if by == Authority::Orchestrator && !retained {
+        return Err(ArchonError::Invalid(
+            "an orchestrator enqueue needs request_excerpt with the exact relevant request text, or a bound approved intent".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Only a fresh enqueue consults the destination for an inherited intent.
@@ -156,6 +177,9 @@ fn unplanned_item(
     );
     let now = archon_core::now();
     QueueItem {
+        scope: Box::new(archon_core::brief::BriefScope::submitted(
+            req.request_excerpt.clone(),
+        )),
         intent: req.intent.clone().map(Box::new),
         onto: onto.map(Box::new),
         id: QueueItemId::new(),
@@ -523,73 +547,127 @@ async fn mark_viewed(ctx: &DaemonContext, id: &QueueItemId) -> Result<(), Archon
     Ok(())
 }
 
-/// Run costs include stages and descendants, whose ledger costs remain current even
-/// after they settle. Persisted finish-time snapshots are not authoritative.
 pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, ArchonError> {
     mark_viewed(ctx, id).await?;
-    let waiting = super::waiting::WaitingView::read(ctx).await?;
-    let estimates = ctx.config.limits.count_estimated_cost;
-    let (default_efforts, worker_policies, workspace) = plan_defaults(ctx, id).await?;
-    let stage_warnings = crate::inbox_health::warnings(ctx, archon_core::now(), Some(id)).await?;
-    // Read before this view takes its reader: readiness runs git and takes one of its own.
-    let viewed = ctx.read_store().await?.item(id)?;
-    let acceptance = executor::acceptance::readiness(ctx, &viewed, ReadOn::Reader).await?;
+    let view = ItemDetailView::read(ctx, id).await?;
     let store = ctx.read_store().await?;
-    let item = store.item(id)?;
-    let mut runs = store.runs_for_item(id)?;
-    let mut stages = Vec::new();
-    let mut delegations = BTreeMap::new();
-    for run in &mut runs {
-        let mut run_stages = store.stage_runs(&run.id)?;
-        for stage in &mut run_stages {
-            if let Some(delegation) = super::stages::charge(&store, stage, estimates)? {
-                delegations.insert(stage.id.clone(), delegation);
-            }
-        }
-        run.cost_usd = store.spend_for_run(&run.id, estimates)?;
-        stages.extend(run_stages);
+    let detail = view.build(ctx, &store, store.item(id)?)?;
+    Ok(Reply::ItemDetail(Box::new(detail)))
+}
+
+/// Gather the parts of item detail that need async reads before holding the store.
+#[derive(Debug)]
+pub(crate) struct ItemDetailView {
+    waiting: super::waiting::WaitingView,
+    defaults: PlanDefaults,
+    stage_warnings: Vec<StageWarning>,
+    acceptance: archon_core::acceptance::AcceptanceReadiness,
+}
+
+impl ItemDetailView {
+    async fn read(ctx: &DaemonContext, id: &QueueItemId) -> Result<Self, ArchonError> {
+        let waiting = super::waiting::WaitingView::read(ctx).await?;
+        let defaults = plan_defaults(ctx, id).await?;
+        let stage_warnings =
+            crate::inbox_health::warnings(ctx, archon_core::now(), Some(id)).await?;
+        assert!(stage_warnings.iter().all(|warning| &warning.item == id));
+        let item = ctx.read_store().await?.item(id)?;
+        assert_eq!(&item.id, id);
+        let acceptance = executor::acceptance::readiness(ctx, &item, ReadOn::Reader).await?;
+        Ok(Self {
+            waiting,
+            defaults,
+            stage_warnings,
+            acceptance,
+        })
     }
-    let spent_usd = store.spend_for_item(id, estimates)?;
-    let gates = store.gates_for_item(id)?;
-    let merges = store.merges_for_item(id)?;
-    assert!(
-        runs.iter().all(|r| r.item == item.id),
-        "runs belong to their item"
-    );
-    assert!(
-        gates.iter().all(|g| g.item == item.id),
-        "gates belong to their item"
-    );
-    let waiting_on = super::item_views::waiting_on(&store, &item, &runs, &stages)?;
-    let waiting_reason = waiting.reason(&store, &item, waiting_on.as_ref())?;
-    let steers = executor::steer::records(&store, id)?;
-    let switched_to = executor::steer::switched_to(&store, &item)?;
-    let message_caps = crate::agent_messages::caps(&store, Some(id))?;
-    let stage_notes = executor::stage_note::read(&store, &stages)?;
-    let branch = run_branch(ctx, &store, &item, runs.last())?;
-    let dependencies = executor::dependency_kind::links(&store, &item, (&branch, workspace))?;
-    Ok(Reply::ItemDetail(Box::new(ItemDetail {
-        dependencies,
-        acceptance,
-        plan_origins: item.model_plan.origins(&item.id),
-        default_efforts,
-        worker_policies,
-        stage_notes,
-        switched_to,
-        steers,
-        waiting_reason,
-        waiting_on,
-        item,
-        runs,
-        stages,
-        spent_usd,
-        gates,
-        delegations,
-        merges,
-        stage_warnings,
-        clarifications: crate::clarifications::records(&store, Some(id), false)?,
-        message_caps,
-    })))
+
+    pub(crate) async fn for_amendment(
+        ctx: &DaemonContext,
+        id: &QueueItemId,
+        text: Option<&str>,
+    ) -> Result<Option<Self>, ArchonError> {
+        if text.is_some() {
+            return Self::read(ctx, id).await.map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn project_amendment(
+        &self,
+        ctx: &DaemonContext,
+        store: &archon_queue::Store,
+        mut item: QueueItem,
+        patch: Option<&ItemPatch>,
+    ) -> Result<ItemDetail, ArchonError> {
+        assert!(item.scope.version() >= 2);
+        if let Some(patch) = patch {
+            assert!(patch.brief_append.is_none() && patch.model_plan.is_none());
+            apply_patch(&mut item, patch.clone(), None)?;
+        }
+        self.build(ctx, store, item)
+    }
+
+    /// Read the stored detail while substituting an item that is still being planned.
+    fn build(
+        &self,
+        ctx: &DaemonContext,
+        store: &archon_queue::Store,
+        item: QueueItem,
+    ) -> Result<ItemDetail, ArchonError> {
+        let id = &item.id;
+        let estimates = ctx.config.limits.count_estimated_cost;
+        let mut runs = store.runs_for_item(id)?;
+        let mut stages = Vec::new();
+        let mut delegations = BTreeMap::new();
+        // Ledger costs include stage descendants, even after the run has settled.
+        for run in &mut runs {
+            let mut run_stages = store.stage_runs(&run.id)?;
+            for stage in &mut run_stages {
+                if let Some(delegation) = super::stages::charge(store, stage, estimates)? {
+                    delegations.insert(stage.id.clone(), delegation);
+                }
+            }
+            run.cost_usd = store.spend_for_run(&run.id, estimates)?;
+            stages.extend(run_stages);
+        }
+        let gates = store.gates_for_item(id)?;
+        assert!(runs.iter().all(|run| &run.item == id));
+        assert!(gates.iter().all(|gate| &gate.item == id));
+        let waiting_on = super::item_views::waiting_on(store, &item, &runs, &stages)?;
+        let (default_efforts, worker_policies, workspace) = &self.defaults;
+        let branch = run_branch(ctx, store, &item, runs.last())?;
+        Ok(ItemDetail {
+            dependencies: executor::dependency_kind::links(store, &item, (&branch, *workspace))?,
+            acceptance: self.acceptance.clone(),
+            plan_origins: item.model_plan.origins(id),
+            default_efforts: default_efforts.clone(),
+            worker_policies: worker_policies.clone(),
+            stage_notes: executor::stage_note::read(store, &stages)?,
+            switched_to: executor::steer::switched_to(store, &item)?,
+            steers: executor::steer::records(store, id)?,
+            waiting_reason: self.waiting.reason(store, &item, waiting_on.as_ref())?,
+            waiting_on,
+            spent_usd: store.spend_for_item(id, estimates)?,
+            merges: store.merges_for_item(id)?,
+            stage_warnings: self.stage_warnings.clone(),
+            clarifications: crate::clarifications::records(store, Some(id), false)?,
+            message_caps: crate::agent_messages::caps(store, Some(id))?,
+            item,
+            runs,
+            stages,
+            gates,
+            delegations,
+        })
+    }
+}
+
+pub(crate) fn check_amended_detail(detail: ItemDetail) -> Result<(), ArchonError> {
+    assert!(detail.item.scope.version() >= 2);
+    check_amendment_reply(&ServerFrame::Reply {
+        id: u64::MAX,
+        result: Ok(Reply::ItemDetail(Box::new(detail))),
+    })
 }
 
 type PlanDefaults = (
@@ -742,6 +820,7 @@ fn check_patch_values(patch: &ItemPatch) -> Result<(), ArchonError> {
 /// A checked update of an item, owning what it was checked with.
 struct Prepared {
     patch: ItemPatch,
+    detail_view: Option<ItemDetailView>,
     plan: Option<learned::FilledPlan>,
     revision: Option<revise::Revision>,
     resizing: Option<RepoEnv>,
@@ -778,8 +857,11 @@ async fn prepare_update(
     );
     assert_eq!(plan.is_some(), replaces_plan, "a given plan is filled");
     let resizing = resizing_env(ctx, &current, &patch, review).await?;
+    let detail_view =
+        ItemDetailView::for_amendment(ctx, &current.id, patch.brief_append.as_deref()).await?;
     Ok(Prepared {
         patch,
+        detail_view,
         plan,
         revision,
         resizing,
@@ -871,6 +953,7 @@ async fn store_prepared(
     let set_budget = prepared.patch.budget_usd.is_some();
     let update = Update {
         patch: prepared.patch,
+        detail_view: prepared.detail_view.as_ref(),
         plan: prepared.plan,
         revision: prepared.revision.as_ref(),
         resizing: prepared.resizing.as_ref(),
@@ -917,6 +1000,7 @@ pub(super) async fn finish_update(ctx: &DaemonContext, id: &QueueItemId, stored:
 /// A checked update of an item, ready to store.
 struct Update<'a> {
     patch: ItemPatch,
+    detail_view: Option<&'a ItemDetailView>,
     /// The patch's `model_plan`, resolved and filled.
     plan: Option<learned::FilledPlan>,
     revision: Option<&'a revise::Revision>,
@@ -1016,6 +1100,9 @@ fn write_update(
         _ => false,
     };
     item.updated_at = archon_core::now().max(item.updated_at);
+    if let Some(view) = update.detail_view {
+        check_amended_detail(view.project_amendment(ctx, store, item.clone(), None)?)?;
+    }
     match update.revision {
         Some(revision) => revision.save(store, &item, &routing)?,
         None => store.update_item_with_kv(&item, &routing.entries())?,
@@ -1316,6 +1403,7 @@ pub(super) async fn retry(
     check_reasons(&spec, retry.model_reasons.as_ref())?;
     check_stage_timeouts(ctx, &spec, &retry.stage_timeouts)?;
     check_runs_here(ctx, &env, &spec).await?;
+    let detail_view = ItemDetailView::for_amendment(ctx, id, retry.brief_append.as_deref()).await?;
     let review_plan = executor::review_post::plan_retry(ctx, &current, retry.fresh).await?;
     let reserved = match retry.fresh {
         true => {
@@ -1338,7 +1426,6 @@ pub(super) async fn retry(
             }
             check_plan_unchanged(id, &read, &loaded.model_plan)?;
         }
-        drop(store);
         let mut item = loaded.clone();
         item.model_plan = plan;
         item.routed_provider = provider;
@@ -1350,6 +1437,10 @@ pub(super) async fn retry(
         if let Some(text) = &retry.brief_append {
             item.amend_brief(text, archon_core::now())?;
         }
+        if let Some(view) = detail_view {
+            check_amended_detail(view.project_amendment(ctx, &store, item.clone(), None)?)?;
+        }
+        drop(store);
         // Git runs under the run table on purpose, so run starts and gc passes wait for this one
         // move; without it a gc pass could remove the worktree mid-move, or a second retry move it.
         let fresh = match &reserved {
@@ -2030,6 +2121,7 @@ mod tests {
             review_only: true,
         };
         let item = QueueItem {
+            scope: Default::default(),
             intent: None,
             onto: Some(Box::new(onto)),
             id: QueueItemId::new(),

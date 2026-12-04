@@ -125,6 +125,7 @@ fn request(repo: &Repo, state: &BranchState, red: &Red) -> EnqueueRequest {
         .take(MAX_TITLE_CHARS)
         .collect();
     EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         repo: Some(RepoRef(repo.name.clone())),
         pipeline: None,

@@ -630,6 +630,7 @@ fn what_cannot_be_read_is_noted_and_the_rest_still_collected() {
 fn item_in(state: QueueState, updated_secs_ago: i64) -> QueueItem {
     let at = ago(updated_secs_ago);
     QueueItem {
+        scope: Default::default(),
         intent: None,
         onto: None,
         id: QueueItemId::new(),

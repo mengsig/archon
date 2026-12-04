@@ -167,6 +167,7 @@ async fn set_orchestrator(h: &Harness, agent: &str) {
 
 async fn enqueue(h: &Harness, title: &str, autonomy: AutonomyPatch) -> QueueItem {
     let request = EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

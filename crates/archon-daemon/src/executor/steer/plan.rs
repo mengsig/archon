@@ -327,7 +327,7 @@ fn amend(change: &mut Change, steer: &Steer, at: &At<'_>) -> Result<(), ArchonEr
     for stage in at.live() {
         change.live.entry(stage.id.clone()).or_default();
     }
-    change.note = Some(note.trim().to_owned());
+    change.note = Some(note.to_owned());
     change.what.push("amended the brief".to_owned());
     change.rebuild = true;
     Ok(())

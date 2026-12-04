@@ -16,6 +16,7 @@ use crate::context::DaemonContext;
 use crate::dispatcher;
 use crate::executor;
 
+#[derive(Debug)]
 pub(super) struct WaitingView {
     snapshot: DispatchSnapshot,
     connected: bool,
@@ -472,6 +473,7 @@ mod tests {
             connected: true,
         };
         let item = QueueItem {
+            scope: Default::default(),
             intent: None,
             onto: None,
             id: QueueItemId::new(),

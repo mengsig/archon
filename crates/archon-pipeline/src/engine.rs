@@ -74,6 +74,8 @@ pub struct SpawnPlan {
     pub choice: ModelChoice,
     /// Rendered stage prompt (task objective).
     pub prompt: String,
+    /// Byte ranges of each rendered `task.brief` substitution in `prompt`.
+    pub brief_spans: Vec<std::ops::Range<usize>>,
     /// Stage contract (ARCHITECTURE §8.6) for `config.instructions`.
     pub instructions: String,
     pub timeout_minutes: u32,
@@ -1534,7 +1536,8 @@ impl RunDriver {
                 assert!(fan < stage.fan_out, "slot {fan} outside fan_out");
                 let team = self.team_slot(stage, at.attempt, fan);
                 let vars = self.spawn_vars(stage, at, fan, team.as_ref());
-                let prompt = self.spawn_prompt(stage, &vars, team.as_ref(), &context);
+                let (prompt, brief_spans) =
+                    self.spawn_prompt(stage, &vars, team.as_ref(), &context);
                 EngineAction::Spawn(SpawnPlan {
                     stage_id: stage.id.clone(),
                     kind: stage.kind,
@@ -1545,6 +1548,7 @@ impl RunDriver {
                     carried_slots: at.carried_slots.clone(),
                     choice: choices[fan as usize % choices.len()].clone(),
                     prompt,
+                    brief_spans,
                     instructions: contract::instructions(
                         stage,
                         mode,
@@ -1577,16 +1581,17 @@ impl RunDriver {
         vars: &BTreeMap<String, String>,
         team: Option<&TeamSlot>,
         context: &str,
-    ) -> String {
+    ) -> (String, Vec<std::ops::Range<usize>>) {
         assert_eq!(vars.get("stage.id"), Some(&stage.id));
         assert_eq!(team.is_some(), stage.kind == StageKind::Team);
-        let mut prompt = template::render(&self.spec.prompts[&stage.prompt], vars)
-            .expect("RunDriver::new test-rendered every prompt");
+        let (mut prompt, spans) =
+            template::render_with_brief_spans(&self.spec.prompts[&stage.prompt], vars)
+                .expect("RunDriver::new test-rendered every prompt");
         prompt.push_str(context);
         if let Some(extra) = team.and_then(|slot| stage.role_prompts.get(&slot.role)) {
             prompt.push_str(&format!("\n\n## Your role\n\n{}\n", extra.trim()));
         }
-        prompt
+        (prompt, spans)
     }
 
     /// Base variables plus the per-spawn ones. `fan.index` is 1-based for

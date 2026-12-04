@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use archon_core::error::ArchonError;
 use archon_core::id::ReportId;
-use rustix::fs::{Mode, OFlags, mkdirat, open, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, linkat, mkdirat, open, openat, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -64,7 +64,7 @@ impl FindingsFile {
     }
 }
 
-pub(super) fn digest(text: &str) -> String {
+pub(in crate::executor) fn digest(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -72,7 +72,7 @@ pub(super) fn digest(text: &str) -> String {
 }
 
 /// Write `text` to `.archon/reports/<name>` in `workspace` whole or not at all:
-/// a reader never sees part of it, and concurrent writers of one name agree.
+/// a reader never sees part of it, and an existing name keeps its contents.
 pub(in crate::executor) fn write_report(
     workspace: &Path,
     name: &str,
@@ -83,23 +83,51 @@ pub(in crate::executor) fn write_report(
     let worktree = open(workspace, DIRECTORY, Mode::empty())?;
     let archon = subdirectory(&File::from(worktree), ".archon")?;
     let reports = subdirectory(&archon, "reports")?;
+    match verify_report(&reports, name, text) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let temporary = format!(".{name}-{}", ReportId::new());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-    let mut file = File::from(openat(
-        &reports,
-        temporary.as_str(),
-        flags,
-        Mode::RUSR | Mode::WUSR,
-    )?);
+    let mut file = File::from(openat(&reports, temporary.as_str(), flags, Mode::RUSR)?);
     let result = file.write_all(text.as_bytes()).and_then(|()| {
-        renameat(&reports, temporary.as_str(), &reports, name).map_err(io::Error::from)
+        match linkat(
+            &reports,
+            temporary.as_str(),
+            &reports,
+            name,
+            AtFlags::empty(),
+        ) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::EXIST) => verify_report(&reports, name, text),
+            Err(error) => Err(error.into()),
+        }
     });
-    if result.is_err()
-        && let Err(error) = unlinkat(&reports, temporary.as_str(), rustix::fs::AtFlags::empty())
-    {
-        tracing::warn!(%error, %temporary, "could not remove an incomplete report file");
+    if let Err(error) = unlinkat(&reports, temporary.as_str(), AtFlags::empty()) {
+        tracing::warn!(%error, %temporary, "could not remove temporary report file");
     }
     result
+}
+
+fn verify_report(reports: &File, name: &str, text: &str) -> io::Result<()> {
+    assert!(!name.is_empty() && !name.contains('/'));
+    assert!(!text.is_empty());
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = File::from(openat(reports, name, flags, Mode::empty())?);
+    let metadata = file.metadata()?;
+    let len = text.len() as u64;
+    if metadata.is_file() && metadata.len() == len {
+        let mut bytes = Vec::with_capacity(text.len());
+        file.take(len + 1).read_to_end(&mut bytes)?;
+        if bytes == text.as_bytes() {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("report {name} already holds different contents"),
+    ))
 }
 
 fn subdirectory(parent: &File, name: &str) -> io::Result<File> {
@@ -116,6 +144,19 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn a_report_cannot_be_replaced_under_an_issued_name() {
+        let workspace = tempfile::tempdir().unwrap();
+        write_report(workspace.path(), "request.txt", "first").unwrap();
+        write_report(workspace.path(), "request.txt", "first").unwrap();
+        let error = write_report(workspace.path(), "request.txt", "other").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join(".archon/reports/request.txt")).unwrap(),
+            "first"
+        );
+    }
 
     #[test]
     fn concurrent_publication_leaves_one_complete_file_per_list() {

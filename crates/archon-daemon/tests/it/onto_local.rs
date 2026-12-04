@@ -33,6 +33,7 @@ async fn local() -> Harness {
 /// A `direct` change whose review owes one reviewer, `onto` the target given.
 fn request(title: &str, onto: Option<OntoTarget>, depends_on: &[&QueueItem]) -> EnqueueRequest {
     EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto,
         stage_timeouts: Default::default(),

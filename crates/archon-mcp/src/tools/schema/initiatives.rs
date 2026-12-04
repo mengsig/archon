@@ -11,6 +11,7 @@ pub(super) fn enqueue_initiative() -> ToolDefinition {
         json!({
             "repo": repo_ref("Where this member's change is made."),
             "brief": {"type": "string", "minLength": 1, "description": "This member's task. Its agents also read the shared contract."},
+            "request_excerpt": {"type": "string", "description": "Verbatim request and boundaries for this member only. Required without approved intent."},
             "title": {"type": "string", "minLength": 1},
             "pipeline": {"type": "string", "minLength": 1},
             "model_plan": described_model_plan("As in enqueue: an effort above a stage's default needs model_reasons."),

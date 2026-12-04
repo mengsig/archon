@@ -42,7 +42,7 @@ use crate::worktree::shadow::Shadow;
 use crate::worktree::stack::{self, is_commit_id};
 use admission::is_reviewer;
 use coverage::{Base, Held, History, Verdicts};
-pub(super) use handoff::{FindingsFile, write_report};
+pub(super) use handoff::{FindingsFile, digest as report_digest, write_report};
 use record::{RecordedIds, Report, same_run_blockers};
 pub(super) use record::{attach as attach_rounds, prior_handoff, reviewer_order};
 pub(super) use repair::repair_advice;

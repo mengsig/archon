@@ -44,6 +44,7 @@ fn balanced(keys: &[&str]) -> ModelPlanDraft {
 
 fn request(pipeline: &str, plan: ModelPlanDraft, list: &str) -> EnqueueRequest {
     EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

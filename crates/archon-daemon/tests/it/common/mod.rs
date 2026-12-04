@@ -1616,7 +1616,7 @@ impl FakeBackend {
         self.complete_delegated_with(
             agent,
             StageOutcome::Completed {
-                summary: String::new(),
+                summary: reviewer_summary(&structured).into(),
                 structured: Some(structured),
             },
         );
@@ -1638,7 +1638,7 @@ impl FakeBackend {
             .clone()
             .expect("a delegated agent has a task");
         let outcome = StageOutcome::Completed {
-            summary: String::new(),
+            summary: reviewer_summary(&structured).into(),
             structured: Some(structured),
         };
         state.settle(task, outcome);
@@ -1805,6 +1805,14 @@ impl FakeBackend {
     }
 }
 
+pub(crate) fn reviewer_summary(verdict: &serde_json::Value) -> &'static str {
+    match verdict["verdict"].as_str() {
+        Some("pass") => "Verdict: PASS",
+        Some("fail") => "Verdict: FAIL",
+        _ => "reviewed",
+    }
+}
+
 /// A plain enqueue of `title` into `pipeline` of the repository `repo`.
 pub fn enqueue_request(
     repo: &str,
@@ -1813,6 +1821,7 @@ pub fn enqueue_request(
     model_plan: ModelPlan,
 ) -> EnqueueRequest {
     EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

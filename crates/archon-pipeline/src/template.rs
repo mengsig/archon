@@ -2,6 +2,7 @@
 //! Literal replacement: no logic, no escaping; `{{{{` yields `{{`.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 
 use archon_core::error::ArchonError;
@@ -189,6 +190,33 @@ pub fn placeholders(template: &str) -> Result<Vec<String>, ArchonError> {
 /// a prompt can never ship with a raw `{{...}}` in it. Values are inserted
 /// verbatim and never re-scanned, so a brief containing `{{` is safe.
 pub fn render(template: &str, vars: &BTreeMap<String, String>) -> Result<String, ArchonError> {
+    render_with(template, vars, |_, _| {})
+}
+
+pub(crate) fn render_with_brief_spans(
+    template: &str,
+    vars: &BTreeMap<String, String>,
+) -> Result<(String, Vec<Range<usize>>), ArchonError> {
+    let mut spans = Vec::new();
+    let prompt = render_with(template, vars, |name, range| {
+        if name == "task.brief" {
+            spans.push(range);
+        }
+    })?;
+    assert!(
+        spans
+            .iter()
+            .all(|span| prompt.get(span.clone()) == vars.get("task.brief").map(String::as_str))
+    );
+    assert!(spans.windows(2).all(|pair| pair[0].end <= pair[1].start));
+    Ok((prompt, spans))
+}
+
+fn render_with(
+    template: &str,
+    vars: &BTreeMap<String, String>,
+    mut on_value: impl FnMut(&str, Range<usize>),
+) -> Result<String, ArchonError> {
     let mut out = String::with_capacity(template.len());
     for segment in segments(template)? {
         match segment {
@@ -199,7 +227,9 @@ pub fn render(template: &str, vars: &BTreeMap<String, String>) -> Result<String,
                         "unknown placeholder `{{{{{name}}}}}` at byte {offset}"
                     )));
                 };
+                let start = out.len();
                 out.push_str(value);
+                on_value(name, start..out.len());
             }
         }
     }
@@ -238,6 +268,18 @@ mod tests {
     fn values_are_never_rescanned() {
         let out = render("{{task.brief}}", &vars(&[("task.brief", "use {{x}} {{")])).unwrap();
         assert_eq!(out, "use {{x}} {{");
+    }
+
+    #[test]
+    fn brief_spans_cover_only_the_exact_brief_substitutions() {
+        let brief = "é  ";
+        let vars = vars(&[("task.title", brief), ("task.brief", brief)]);
+        let (prompt, spans) =
+            render_with_brief_spans("é  {{task.title}}/{{task.brief}}/{{task.brief}}", &vars)
+                .unwrap();
+        assert_eq!(prompt, "é  é  /é  /é  ");
+        assert_eq!(spans, [9..13, 14..18]);
+        assert!(spans.into_iter().all(|range| &prompt[range] == brief));
     }
 
     #[test]

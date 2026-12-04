@@ -16,6 +16,7 @@ pub mod agent_message;
 pub mod attachment;
 pub mod authority;
 pub mod autonomy;
+pub mod brief;
 pub mod catalog;
 pub mod config;
 pub mod config_files;

@@ -14,6 +14,11 @@ use crate::views;
 
 pub async fn run(args: QueueAddArgs, json: bool) -> anyhow::Result<()> {
     let brief = read_text(&args.brief_file, "brief")?;
+    let request_excerpt = args
+        .request_excerpt_file
+        .as_deref()
+        .map(|path| read_text(path, "request excerpt"))
+        .transpose()?;
     let model_plan = args.model_plan_file.as_deref().map(read_map).transpose()?;
     let model_plan = model_plan.unwrap_or_default();
     let model_reasons = args
@@ -35,6 +40,7 @@ pub async fn run(args: QueueAddArgs, json: bool) -> anyhow::Result<()> {
         None => None,
     };
     let request = EnqueueRequest {
+        request_excerpt,
         intent: None,
         onto,
         stage_timeouts: args.stage_timeout.iter().cloned().collect(),

@@ -37,6 +37,7 @@ fn enqueue_initiative() -> Request {
         contract: "The field is `account_id`.".into(),
         atomic: false,
         members: vec![InitiativeMember {
+            request_excerpt: Some("Rename it to account_id.".into()),
             intent: None,
             onto: None,
             repo: RepoRef(REPO_NAME.into()),
@@ -92,6 +93,21 @@ async fn initiatives_are_the_orchestrators_to_change_and_anyones_to_read() {
         .await,
     );
     assert_orchestrators_alone(as_helper(&h, Request::RetryInitiative { initiative }).await);
+}
+
+#[tokio::test]
+async fn an_orchestrator_initiative_requires_a_source_for_each_member() {
+    let h = Harness::new().await;
+    let Request::EnqueueInitiative(mut request) = enqueue_initiative() else {
+        panic!("initiative")
+    };
+    request.members[0].request_excerpt = None;
+    let error = h
+        .orchestrator(Request::EnqueueInitiative(request))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ArchonError::Invalid(_)));
+    assert!(error.to_string().contains("request_excerpt"), "{error}");
 }
 
 #[tokio::test]

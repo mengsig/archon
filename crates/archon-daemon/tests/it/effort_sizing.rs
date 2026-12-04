@@ -124,6 +124,7 @@ pub(crate) fn pinned(stage: &str, effort: Effort) -> ModelPlanDraft {
 
 pub(crate) fn request(title: &str, tags: &[&str], plan: ModelPlanDraft) -> EnqueueRequest {
     EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
@@ -841,6 +842,7 @@ async fn an_initiative_member_is_sized_with_its_own_title() {
     use archon_core::initiative::{EnqueueInitiative, InitiativeMember};
     let h = harness(raising()).await;
     let member = |title: &str| InitiativeMember {
+        request_excerpt: None,
         intent: None,
         onto: None,
         repo: RepoRef(REPO_NAME.into()),

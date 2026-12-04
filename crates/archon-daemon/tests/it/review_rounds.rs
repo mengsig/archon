@@ -11,7 +11,7 @@ use archon_daemon::pump;
 use serde_json::{Value, json};
 
 use crate::common::delivery::{change, pass_by, record};
-use crate::common::{Harness, REVIEW_MODEL, git};
+use crate::common::{Harness, REVIEW_MODEL, git, reviewer_summary};
 use crate::executor::adaptive_item;
 
 pub(crate) struct Loop {
@@ -239,7 +239,7 @@ fn report_event(
         run: None,
         kind: EventKind::TaskCompleted {
             result: TaskResult {
-                summary: String::new(),
+                summary: reviewer_summary(&verdict).into(),
                 structured: Some(verdict),
                 artifacts: Vec::new(),
             },
@@ -1299,7 +1299,7 @@ async fn review_settling_live(h: &Harness, lead: &StageRun, verdict: Value) -> A
     let mut event = child_event(lead, &reviewer);
     event.kind = EventKind::TaskCompleted {
         result: TaskResult {
-            summary: String::new(),
+            summary: reviewer_summary(&verdict).into(),
             structured: Some(verdict),
             artifacts: Vec::new(),
         },

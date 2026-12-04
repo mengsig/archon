@@ -4,7 +4,7 @@
 use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId};
-use archon_core::steer::{MAX_STEER_RECORDS, SteerRecord, SteeredBy};
+use archon_core::steer::{MAX_STEER_RECORDS, SteerRecord};
 use archon_queue::Store;
 
 /// `kv`: `steers:<item>` → the JSON list of [`SteerRecord`], oldest first.
@@ -51,17 +51,22 @@ pub(crate) fn record(
 pub(crate) fn history_update(
     store: &Store,
     item: &QueueItemId,
-    mut record: SteerRecord,
+    record: SteerRecord,
 ) -> Result<(String, String), ArchonError> {
-    assert!(!record.what.trim().is_empty(), "a steer changed something");
     let mut all = records(store, item)?;
+    append_record(&mut all, record);
+    Ok((key(item), serde_json::to_string(&all)?))
+}
+
+pub(crate) fn append_record(all: &mut Vec<SteerRecord>, mut record: SteerRecord) {
+    assert!(!record.what.trim().is_empty(), "a steer changed something");
+    assert!(all.len() <= MAX_STEER_RECORDS, "the history is capped");
     // The wall clock may step back; the history stays in recorded order.
     record.at = all.last().map_or(record.at, |last| record.at.max(last.at));
     all.push(record);
     let excess = all.len().saturating_sub(MAX_STEER_RECORDS);
     all.drain(..excess);
     assert!(all.len() <= MAX_STEER_RECORDS);
-    Ok((key(item), serde_json::to_string(&all)?))
 }
 
 /// The notes steered into `item` after `since` and who steered each, oldest
@@ -70,12 +75,17 @@ pub(crate) fn notes_since(
     store: &Store,
     item: &QueueItemId,
     since: Timestamp,
-) -> Result<Vec<(SteeredBy, String)>, ArchonError> {
-    let notes: Vec<(SteeredBy, String)> = records(store, item)?
+) -> Result<Vec<SteerRecord>, ArchonError> {
+    let notes: Vec<_> = records(store, item)?
         .into_iter()
-        .filter(|record| record.at > since)
-        .filter_map(|record| record.note.map(|note| (record.by, note)))
+        .filter(|record| record.at > since && record.note.is_some())
         .collect();
-    assert!(notes.iter().all(|(_, note)| !note.trim().is_empty()));
+    assert!(notes.iter().all(|record| {
+        record
+            .note
+            .as_ref()
+            .is_some_and(|note| !note.trim().is_empty())
+    }));
+    assert!(notes.is_sorted_by_key(|record| record.at));
     Ok(notes)
 }

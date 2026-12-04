@@ -23,6 +23,7 @@ pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
 pub(crate) async fn reviewed_item(h: &Harness, level: ReviewLevel) -> QueueItem {
     add_origin(h);
     let request = EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

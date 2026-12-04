@@ -743,6 +743,7 @@ async fn item_override_needs_verified_consent_and_preserves_the_repository_ceili
     let mut h = harness(AetherMode::Dedicated).await;
     let item = match h
         .cli(Request::Enqueue(EnqueueRequest {
+            request_excerpt: None,
             intent: None,
             onto: None,
             repo: Some(RepoRef(REPO_NAME.into())),

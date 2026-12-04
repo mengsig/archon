@@ -81,7 +81,9 @@ use crate::timing_report::{TimingQuery, TimingReport};
 /// 27: `enqueue` and `update_item` may carry an item `deadline`, which an
 /// older archond would drop, silently lifting the caller's wall limit; and
 /// `withdraw_question`, which an older archond does not know.
-pub const PROTOCOL_VERSION: u32 = 27;
+/// 28: enqueues may carry an exact request excerpt. An older archond would
+/// drop it, so the item and its reviewers would lose the source.
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// The oldest protocol archond accepts from `archon-web`; every other client
 /// ships in archond's own binary and must match exactly.
@@ -92,6 +94,7 @@ pub const FIRST_FEATURE_PROTOCOL_VERSION: u32 = 24;
 
 const DESIGN_PROTOCOL_VERSION: u32 = 25;
 const DESIGN_ITERATIONS_PROTOCOL_VERSION: u32 = 26;
+const UPDATE_CONTROL_PROTOCOL_VERSION: u32 = 27;
 
 pub mod changes;
 pub mod compat;
@@ -226,7 +229,7 @@ pub fn negotiate(
                 feature::DESIGN_ITERATIONS => DESIGN_ITERATIONS_PROTOCOL_VERSION,
                 feature::UPDATE_HANDOVER
                 | feature::RESTART_CONTROL
-                | feature::RESTART_AETHER_PLAN => PROTOCOL_VERSION,
+                | feature::RESTART_AETHER_PLAN => UPDATE_CONTROL_PROTOCOL_VERSION,
                 _ => FIRST_FEATURE_PROTOCOL_VERSION,
             };
             protocol_version >= introduced
@@ -253,6 +256,39 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 // A `say` with all the image bytes one message takes, as base64, still fits.
 const _: () =
     assert!(crate::attachment::MAX_MESSAGE_IMAGE_BYTES / 3 * 4 + (1 << 20) < MAX_FRAME_BYTES);
+
+/// Room for reply decoration and view metadata that can change after the write.
+const AMENDMENT_REPLY_LIMIT: usize = MAX_FRAME_BYTES - crate::queue::MAX_BRIEF_BYTES;
+
+/// Check a candidate item or projected frame before storing a scope amendment.
+pub fn check_amendment_reply(value: &impl Serialize) -> Result<(), ArchonError> {
+    let bytes = encoded_json_size(value)?;
+    if bytes > AMENDMENT_REPLY_LIMIT {
+        return Err(ArchonError::Invalid(format!(
+            "amendment would make the item scope reply exceed {AMENDMENT_REPLY_LIMIT} encoded bytes"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn encoded_json_size(value: &impl Serialize) -> Result<usize, ArchonError> {
+    let mut size = JsonBytes(0);
+    serde_json::to_writer(&mut size, value)?;
+    Ok(size.0)
+}
+
+struct JsonBytes(usize);
+
+impl std::io::Write for JsonBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Who is on the other end. Guards against mistakes, not attacks: the
 /// socket's file mode is the security boundary.
@@ -1541,6 +1577,9 @@ pub struct EnqueueRequest {
     pub pipeline: Option<String>,
     pub title: String,
     pub brief: String,
+    /// Verbatim text relevant to this item, excluding unrelated conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_excerpt: Option<String>,
     #[serde(default)]
     pub priority: Priority,
     #[serde(default)]
@@ -3281,6 +3320,7 @@ mod tests {
     #[test]
     fn item_summaries_carry_the_items_own_fields_at_the_top() {
         let item = QueueItem {
+            scope: Default::default(),
             intent: None,
             onto: None,
             id: QueueItemId::new(),

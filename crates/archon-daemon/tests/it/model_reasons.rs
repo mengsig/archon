@@ -12,6 +12,7 @@ fn reasons(stage: &str, reason: &str) -> Option<ModelReasons> {
 
 fn enqueue(model_reasons: Option<ModelReasons>) -> Request {
     Request::Enqueue(EnqueueRequest {
+        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

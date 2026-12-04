@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
 use crate::autonomy::Autonomy;
+use crate::brief::BriefScope;
 use crate::effort_sizing::{self, RiskInput};
 use crate::error::ArchonError;
 use crate::github::GithubThread;
@@ -16,6 +17,15 @@ use crate::pull_request::OntoPullRequest;
 
 /// The longest brief an enqueue accepts, well under the protocol frame cap.
 pub const MAX_BRIEF_BYTES: usize = 1024 * 1024;
+
+pub fn check_scope_text(field: &str, text: &str) -> Result<(), ArchonError> {
+    if text.trim().is_empty() || text.contains('\0') || text.len() > MAX_BRIEF_BYTES {
+        return Err(ArchonError::Invalid(format!(
+            "{field} must be nonempty, contain no NUL, and be at most {MAX_BRIEF_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
 
 /// Characters that reorder how the rest of a line displays (Trojan Source).
 pub(crate) fn is_bidi_control(c: char) -> bool {
@@ -224,6 +234,9 @@ pub struct QueueItem {
     pub title: String,
     /// The full brief handed to stage prompts as `{{task.brief}}`.
     pub brief: String,
+    /// Provenance and immutable versions of the item's scope.
+    #[serde(default)]
+    pub scope: Box<BriefScope>,
     pub priority: Priority,
     /// Items that must have succeeded before this one dispatches.
     pub dependencies: Vec<QueueItemId>,
@@ -314,27 +327,31 @@ impl QueueItem {
         Ok(())
     }
 
-    /// Append `text` to the brief under a heading dated `at`, so the stages
-    /// of the item's next run read it in `{{task.brief}}`.
+    /// Keep the exact text at the next scope version and append it under a
+    /// dated heading for later `{{task.brief}}` prompts.
     pub fn amend_brief(&mut self, text: &str, at: Timestamp) -> Result<(), ArchonError> {
-        let text = text.trim();
-        if text.is_empty() {
+        let display_text = text.trim();
+        if display_text.is_empty() {
             return Err(ArchonError::Invalid(
                 "brief_append is empty; give the text to add to the brief".into(),
             ));
         }
-        let before = self.brief.len();
         let mut brief = self.brief.trim_end().to_owned();
         if !brief.is_empty() {
             brief.push_str("\n\n");
         }
+        let before = brief.len();
         let stamp = at.format("%Y-%m-%d %H:%M UTC");
-        brief.push_str(&format!("## Amendment ({stamp})\n\n{text}\n"));
+        brief.push_str(&format!("## Amendment ({stamp})\n\n{display_text}\n"));
         assert!(brief.len() > before, "an amendment adds to the brief");
         assert!(
-            brief.ends_with(&format!("{text}\n")),
+            brief.ends_with(&format!("{display_text}\n")),
             "the amendment comes last"
         );
+        let mut scope = self.scope.clone();
+        scope.append(&self.brief, text);
+        scope.check_amended_size(&brief)?;
+        self.scope = scope;
         self.brief = brief;
         Ok(())
     }
@@ -479,6 +496,7 @@ mod tests {
 
     fn item() -> QueueItem {
         QueueItem {
+            scope: Default::default(),
             intent: None,
             onto: None,
             id: QueueItemId::new(),
@@ -625,6 +643,28 @@ mod tests {
         let err = it.amend_brief(" \n\t", crate::now()).unwrap_err();
         assert!(matches!(err, ArchonError::Invalid(_)), "{err:?}");
         assert_eq!(it.brief, "b");
+    }
+
+    #[test]
+    fn an_item_without_scope_is_marked_legacy_and_keeps_its_baseline() {
+        let mut stored = serde_json::to_value(item()).unwrap();
+        stored.as_object_mut().unwrap().remove("scope");
+        stored["brief"] = serde_json::json!("Existing work order.\n\n");
+        let mut legacy: QueueItem = serde_json::from_value(stored).unwrap();
+        assert_eq!(legacy.scope.source, crate::brief::BriefSource::Legacy);
+        let at = crate::now();
+        legacy
+            .amend_brief("  Preserve the old layout.  \n", at)
+            .unwrap();
+        let upgraded = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(upgraded["scope"]["source"]["kind"], "legacy");
+        let read: QueueItem = serde_json::from_value(upgraded).unwrap();
+        assert_eq!(read.scope.version(), 2);
+        assert_eq!(read.scope.original(&read.brief), "Existing work order.\n\n");
+        assert_eq!(
+            read.scope.amendments().next(),
+            Some((2, "  Preserve the old layout.  \n"))
+        );
     }
 
     #[test]

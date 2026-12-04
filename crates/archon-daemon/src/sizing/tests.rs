@@ -31,6 +31,7 @@ fn each_plan_key_is_sized_from_its_own_stage() {
 fn critical_item() -> QueueItem {
     let at = archon_core::now();
     QueueItem {
+        scope: Default::default(),
         intent: None,
         onto: None,
         id: archon_core::id::QueueItemId::new(),
@@ -162,6 +163,7 @@ fn spawn_of(model: &str, effort: Effort) -> SpawnPlan {
         carried_slots: Default::default(),
         choice: ModelChoice::pinned(model.parse().unwrap(), effort),
         prompt: "do it".into(),
+        brief_spans: Vec::new(),
         instructions: "contract".into(),
         timeout_minutes: 30,
         allow_delegation: false,

@@ -239,6 +239,7 @@ impl Canned {
     fn new() -> Self {
         let now = archon_core::now();
         let item = QueueItem {
+            scope: Default::default(),
             intent: None,
             onto: None,
             id: QueueItemId::new(),
@@ -324,6 +325,7 @@ impl Canned {
                 worker_policies: Default::default(),
                 stage_notes: Default::default(),
                 steers: vec![SteerRecord {
+                    scope_version: None,
                     at: self.item.created_at,
                     by: SteeredBy::Operator,
                     what: "amended the brief".into(),

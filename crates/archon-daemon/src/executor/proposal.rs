@@ -204,6 +204,7 @@ mod tests {
         let item = store
             .insert_item(
                 &QueueItem {
+                    scope: Default::default(),
                     intent: None,
                     onto: None,
                     id: archon_core::id::QueueItemId::new(),

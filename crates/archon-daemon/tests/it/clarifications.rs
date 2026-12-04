@@ -24,7 +24,7 @@ async fn running_alone(config: Config) -> (Harness, StageRun) {
 }
 
 /// A running stage, with a live orchestrator that can answer its questions.
-async fn running(config: Config) -> (Harness, StageRun) {
+pub(super) async fn running(config: Config) -> (Harness, StageRun) {
     let (h, stage) = running_alone(config).await;
     h.ctx
         .store
@@ -53,7 +53,7 @@ fn notes_naming(h: &Harness, record: &Clarification) -> Vec<String> {
         .collect()
 }
 
-async fn ask(
+pub(super) async fn ask(
     h: &Harness,
     stage: &StageRun,
     options: Option<ClarificationOptions>,

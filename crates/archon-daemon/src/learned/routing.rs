@@ -5,6 +5,7 @@ use archon_core::id::{QueueItemId, RepoId};
 use archon_core::model::{Effort, ModelChoice, ModelPlan, ModelRef};
 use archon_core::model_tier::{ModelCatalog, Tier};
 use archon_core::outcome::{DiffSize, LearnedRoute};
+use archon_core::plan_origin::{PlanSource, PlannedPlan};
 use archon_core::policy::ModelPolicy;
 use archon_pipeline::PipelineSpec;
 use archon_pipeline::spec::StageSpec;
@@ -59,30 +60,60 @@ impl<'a> Limits<'a> {
         stage: Option<&StageSpec>,
         choice: &ModelChoice,
     ) -> bool {
-        let effort = self.effective_effort(choice);
         let listed = eligible_model(catalog, &choice.model, self.max_tier);
         if listed.as_ref() != Some(&choice.model)
             || !self.policy.permits_model(&choice.model)
             || !catalog.picks_unasked(&choice.model, self.policy)
-            || self.policy.check_effort(effort).is_err()
+            || self
+                .policy
+                .check_effort(self.effective_effort(choice))
+                .is_err()
         {
             return false;
         }
-        let Some(stage) = stage else {
-            return true;
-        };
+        stage.is_none_or(|stage| self.meets_minima(catalog, stage, choice))
+    }
+
+    fn meets_minima(self, catalog: &ModelCatalog, stage: &StageSpec, choice: &ModelChoice) -> bool {
+        let effort = self.effective_effort(choice);
         let min_tier = stage.min_tier.map(|floor| floor.min(self.max_tier));
         let cap = self.sizing_cap.or(self.policy.max_effort);
         let min_effort = stage
             .min_effort
             .map(|floor| cap.map_or(floor, |cap| floor.min(cap)));
         assert!(effort <= choice.effort);
-        assert!(cap.is_none_or(|cap| effort <= cap));
+        assert!(self.sizing_cap.is_none_or(|cap| effort <= cap));
         min_tier.is_none_or(|floor| {
-            catalog
-                .tier_of(&choice.model)
-                .is_some_and(|tier| tier >= floor)
+            catalog.not_ready_reason().is_some()
+                || catalog
+                    .tier_of(&choice.model)
+                    .is_some_and(|tier| tier >= floor)
         }) && min_effort.is_none_or(|floor| effort >= floor)
+    }
+
+    /// Retry can fill a learned slot again if its current stage requires more.
+    pub(crate) fn release_below_minima(
+        self,
+        catalog: &ModelCatalog,
+        spec: &PipelineSpec,
+        item: &QueueItemId,
+        plan: &mut PlannedPlan,
+    ) {
+        for (key, origins) in plan.origins(item) {
+            let ([origin], Some(stage)) = (origins.as_slice(), spec.stage(&key)) else {
+                continue;
+            };
+            let choices = &plan.0[&key];
+            assert_eq!(choices.len(), 1, "the origins describe the carried plan");
+            if origin.model.source == PlanSource::Learned
+                && origin.model.is_movable()
+                && origin.effort.is_movable()
+                && !self.meets_minima(catalog, stage, &choices[0])
+            {
+                let removed = plan.remove_key(&key);
+                assert!(removed, "the rejected slot is released for filling");
+            }
+        }
     }
 
     fn cap_plan(self, mut plan: ModelPlan) -> Result<ModelPlan, ArchonError> {
@@ -95,6 +126,26 @@ impl<'a> Limits<'a> {
 }
 
 type Selection = (ModelPlan, BTreeMap<String, String>);
+
+/// Store these values with the item plan they describe.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RoutingUpdate(Vec<(String, String)>);
+
+impl RoutingUpdate {
+    pub(crate) fn entries(&self) -> Vec<(&str, &str)> {
+        self.0
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect()
+    }
+
+    pub(crate) fn save_new(&self, store: &Store) -> Result<(), ArchonError> {
+        for (key, value) in &self.0 {
+            store.save_learning_value(key, value)?;
+        }
+        Ok(())
+    }
+}
 
 /// What the evidence of `repo` picks for the stages of `spec` within
 /// `policy`, pooled over every diff size; empty when nothing is learned.
@@ -121,9 +172,9 @@ pub(crate) fn plan_for_item(
     spec: &PipelineSpec,
     limits: Limits<'_>,
     (prefilled, kept_learned): (&ModelPlan, impl Fn(&str) -> bool),
-) -> Result<ModelPlan, ArchonError> {
+) -> Result<(ModelPlan, RoutingUpdate), ArchonError> {
     if !store.learning_config()?.enabled {
-        return Ok(ModelPlan::default());
+        return Ok(Default::default());
     }
     let key = format!("learning/routing/{item}");
     let saved_key = format!("learning/choices/{item}");
@@ -142,11 +193,6 @@ pub(crate) fn plan_for_item(
     };
     let mut effective = limits.cap_plan(plan.clone())?;
     let reported = effective_reasons(&effective, &reasons, prefilled, kept_learned);
-    store.save_learning_value(
-        &saved_key,
-        &serde_json::to_string(&(plan, reasons))
-            .map_err(|e| ArchonError::Corrupt(format!("encode learned plan: {e}")))?,
-    )?;
     effective
         .0
         .retain(|stage, _| !prefilled.0.contains_key(stage));
@@ -156,12 +202,14 @@ pub(crate) fn plan_for_item(
             .keys()
             .all(|stage| !prefilled.0.contains_key(stage))
     );
-    store.save_learning_value(
-        &key,
-        &serde_json::to_string(&reported)
-            .map_err(|e| ArchonError::Corrupt(format!("encode routing evidence: {e}")))?,
-    )?;
-    Ok(effective)
+    let saved = serde_json::to_string(&(plan, reasons))
+        .map_err(|e| ArchonError::Corrupt(format!("encode learned plan: {e}")))?;
+    let report = serde_json::to_string(&reported)
+        .map_err(|e| ArchonError::Corrupt(format!("encode routing evidence: {e}")))?;
+    Ok((
+        effective,
+        RoutingUpdate(vec![(saved_key, saved), (key, report)]),
+    ))
 }
 
 fn effective_reasons(
@@ -828,12 +876,13 @@ mod tests {
             store
                 .save_learning_value(&format!("learning/choices/{item}"), &raw)
                 .unwrap();
-            let pinned =
+            let (pinned, routing) =
                 plan_for_item(&store, &item, None, &spec, limits, (&asked, |_| false)).unwrap();
+            routing.save_new(&store).unwrap();
             assert_eq!(pinned.0.len(), 1);
             assert_eq!(pinned.0[stage].as_slice(), std::slice::from_ref(&strong));
             assert!(!why().contains_key(second));
-            let learned = plan_for_item(
+            let (learned, routing) = plan_for_item(
                 &store,
                 &item,
                 None,
@@ -842,6 +891,7 @@ mod tests {
                 (&ModelPlan::default(), |_| false),
             )
             .unwrap();
+            routing.save_new(&store).unwrap();
             assert_eq!(learned.0[second].as_slice(), std::slice::from_ref(&low));
             let why = why();
             assert!(

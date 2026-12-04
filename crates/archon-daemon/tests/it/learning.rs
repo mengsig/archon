@@ -313,6 +313,67 @@ async fn retry_without_a_replacement_plan_keeps_the_learned_explanation() {
 }
 
 #[tokio::test]
+async fn retry_replaces_a_learned_choice_below_new_minima() {
+    let h = Harness::new().await;
+    h.set_catalog(routing_sample_catalog()).await;
+    routing_cohort(&h).await;
+    let item = h
+        .enqueue_with(
+            "retry after raising minima",
+            feedback_common::without_implement(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        item.model_plan.0["implement"],
+        [common::choice("codex/cheap", Effort::Low)]
+    );
+    let pipeline = routing_manifest(&h, "min_tier = \"strong\"\nmin_effort = \"high\"");
+    h.add_pipeline(PIPELINE, &pipeline);
+    crate::effort_sizing::cancel(&h, &item.id).await;
+    let retried = crate::effort_sizing::retry(&h, &item.id).await.unwrap();
+    assert_eq!(
+        retried.model_plan.0["implement"],
+        [common::choice("codex/expensive", Effort::High)]
+    );
+    assert_eq!(retried.model_plan.0["review"], item.model_plan.0["review"]);
+    let why = h.ctx.store.lock().await.lesson_why(&item.id).unwrap();
+    assert!(why.routing["implement"].starts_with("codex/expensive high:"));
+    assert!(why.routing["implement"].contains("n=5"));
+    assert!(!why.routing.contains_key("review"));
+}
+
+#[tokio::test]
+async fn rejected_update_keeps_the_active_route_explanation() {
+    let h = Harness::new().await;
+    samples(&h, "codex/cheap", 0.1, 5).await;
+    let item = h
+        .enqueue_with(
+            "active learned choice",
+            feedback_common::without_implement(),
+        )
+        .await
+        .unwrap();
+    let before = h.ctx.store.lock().await.lesson_why(&item.id).unwrap();
+    assert!(before.routing["implement"].starts_with("codex/cheap low:"));
+    let error = h
+        .cli(Request::UpdateItem {
+            item: item.id.clone(),
+            patch: archon_core::protocol::ItemPatch {
+                model_plan: Some(plan().into()),
+                stage_timeouts: [("absent".into(), 1)].into(),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stage_timeouts names stage"));
+    let store = h.ctx.store.lock().await;
+    assert_eq!(store.item(&item.id).unwrap().model_plan, item.model_plan);
+    assert_eq!(store.lesson_why(&item.id).unwrap().routing, before.routing);
+}
+
+#[tokio::test]
 async fn learned_default_respects_repository_policy_and_disabled_config() {
     let h = Harness::new().await;
     samples(&h, "codex/expensive", 2.0, 5).await;

@@ -120,10 +120,28 @@ pub(super) async fn stats(
             .map(|id| store.repo(&crate::resolve::repo_ref(id)))
             .transpose()?;
         let env = crate::resolve::RepoEnv::new(repo)?;
-        let catalog = env.catalog()?;
-        // A missing or disabled pipeline still has history, but has no current defaults.
-        let Ok(spec) = catalog.get(&pipeline.pipeline) else {
-            continue;
+        let resolved = match crate::knobs::resolve(
+            ctx,
+            &env,
+            Some(pipeline.pipeline.clone()),
+            &Default::default(),
+        ) {
+            Ok(resolved) => resolved,
+            // Unavailable pipelines still have history.
+            Err(
+                ArchonError::NotFound(_) | ArchonError::Pipeline(_) | ArchonError::Forbidden(_),
+            ) => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let spec = if matches!(
+            resolved.autonomy.proposal,
+            archon_core::autonomy::ProposalMode::Lavish | archon_core::autonomy::ProposalMode::Live
+        ) {
+            archon_pipeline::acceptance::augment(&resolved.spec)?
+        } else {
+            resolved.spec
         };
         let policy = env.resolved_policy(ctx);
         let limits = crate::learned::RoutingLimits::new(
@@ -131,7 +149,7 @@ pub(super) async fn stats(
             &policy,
             env.max_default_tier(&ctx.config),
         );
-        let routes = crate::learned::pooled_routes(&store, pipeline.repo.as_ref(), spec, limits)?;
+        let routes = crate::learned::pooled_routes(&store, pipeline.repo.as_ref(), &spec, limits)?;
         pipeline.estimated_saving_usd =
             store.estimated_model_saving(pipeline.repo.as_ref(), &pipeline.pipeline, &routes)?;
         stats.routes.extend(routes);

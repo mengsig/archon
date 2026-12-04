@@ -53,6 +53,18 @@ async fn feedback_looks_up_added_stages_in_the_items_effective_pipeline() {
     let selected = receipt.view.selected.unwrap();
     assert_eq!(selected.choice, choice);
     assert_eq!((selected.passed, selected.runs), (5, 5));
+
+    let Reply::LessonStats(stats) = h.cli(Request::LessonStats { repo: None }).await.unwrap()
+    else {
+        panic!("stats");
+    };
+    let route = stats
+        .routes
+        .iter()
+        .find(|route| route.stage == "report")
+        .expect("pooled stats include the default report stage");
+    assert_eq!(route.choice, choice);
+    assert_eq!((route.passed, route.runs), (5, 5));
 }
 
 #[tokio::test]

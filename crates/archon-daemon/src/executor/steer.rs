@@ -15,7 +15,6 @@ use archon_core::Timestamp;
 use archon_core::error::ArchonError;
 use archon_core::id::{NotificationId, QueueItemId, StageRunId};
 use archon_core::model::{ModelPlan, ModelReasons};
-use archon_core::plan_origin::PlannedPlan;
 use archon_core::protocol::{Adoption, PlanAdoption};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
@@ -25,6 +24,7 @@ use archon_queue::Store;
 use super::spawn::StoredSpawn;
 use super::{FollowUp, RunTable, load_spawn, recover, run_follow_up, settle, siblings, spawn};
 use crate::context::DaemonContext;
+use crate::learned::{FilledPlan, RoutingUpdate};
 use crate::resolve::RepoEnv;
 
 pub(crate) use audit::{history_update, notes_since, records};
@@ -52,7 +52,7 @@ pub(crate) struct Asked<'a> {
     pub steer: &'a Steer,
     pub catalog: Option<&'a archon_core::model_tier::ModelCatalog>,
     /// A whole new, checked model plan (`update_item` on a running item).
-    pub plan: Option<(PlannedPlan, Option<ModelReasons>)>,
+    pub plan: Option<(FilledPlan, Option<ModelReasons>)>,
 }
 
 /// What an agent is told when a steer amended its task's brief, naming who
@@ -203,7 +203,8 @@ pub(crate) async fn steer_stored(
     let retuned = change.retuned.clone();
     let original = change.original.clone();
     let wrote = change.blueprint.item.model_plan.plan().clone();
-    let follow = apply(ctx, table, run, change, asked.by).await?;
+    let routing = asked.plan.as_ref().map(|(filled, _)| &filled.routing);
+    let follow = apply(ctx, table, run, change, asked.by, routing).await?;
     let item = ctx.store.lock().await.item(id)?;
     assert_eq!(&item.id, id, "the store returns the item asked for");
     let steered = Steered {
@@ -328,6 +329,7 @@ async fn apply(
     run: PipelineRun,
     change: Change,
     by: SteeredBy,
+    routing: Option<&RoutingUpdate>,
 ) -> Result<FollowUp, ArchonError> {
     assert!(!run.state.is_terminal(), "only a live run is steered");
     assert!(!change.what.is_empty(), "a steer changes something");
@@ -336,7 +338,7 @@ async fn apply(
     let mut follow = FollowUp::poke();
     {
         let mut store = ctx.store.lock().await;
-        store_blueprint(&mut store, &run, &change, now)?;
+        store_blueprint(&mut store, &run, &change, now, routing)?;
         follow.merge(cancel_group(&mut store, table, &change, by, now)?);
         follow.steers = owe_live(&mut store, &change, by)?;
         let record = SteerRecord {
@@ -387,14 +389,16 @@ fn store_blueprint(
     run: &PipelineRun,
     change: &Change,
     now: Timestamp,
+    routing: Option<&RoutingUpdate>,
 ) -> Result<(), ArchonError> {
     let stored = store.item(&run.item)?;
     let mut item = change.blueprint.item.clone();
     assert_eq!(stored.id, item.id, "a steer changes its own item");
     assert_eq!(stored.state, item.state, "a steer leaves the item's state");
-    if item != stored {
+    if item != stored || routing.is_some() {
         item.updated_at = now.max(stored.updated_at);
-        store.update_item(&item)?;
+        let entries = routing.map_or_else(Vec::new, RoutingUpdate::entries);
+        store.update_item_with_kv(&item, &entries)?;
     }
     recover::save_run_vars(store, &run.id, &change.blueprint.vars)?;
     for edit in &change.edits {

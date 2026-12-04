@@ -203,7 +203,10 @@ async fn check_standalone_blocker(citation: bool, probe: bool, legacy: bool) {
     if citation && (probe || legacy) {
         assert_eq!(checked.unwrap().reading.verdict, Verdict::Fail);
         assert_eq!(saved.verdict, Some(Verdict::Fail));
-        assert_eq!(saved.structured, Some(data));
+        let recorded = saved.structured.expect("settlement keeps the valid fail");
+        assert_eq!(recorded["verdict"], data["verdict"]);
+        assert_eq!(recorded["findings"], data["findings"]);
+        assert!(recorded["review_rounds"]["rounds"].is_array());
     } else {
         let rejected = checked.expect_err("the blocking finding needs evidence");
         assert!(rejected.to_string().contains("citation"), "{rejected}");

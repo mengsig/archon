@@ -440,6 +440,15 @@ fn quote<'a>(pair: &'a Value, key: &str, expected: &str) -> Option<(u64, &'a str
     (!quote.trim().is_empty() && !quote.contains('\n')).then_some((line, quote))
 }
 
+/// A verdict split at its first `.`, `:`, `;`, `,` or dash into its word and the prose
+/// after it, as in `"PASS — no blockers"`.
+pub(super) fn verdict_and_prose(verdict: &str) -> (&str, &str) {
+    let split = verdict.split_once(['.', ':', ';', ',', '-', '–', '—']);
+    let (word, prose) = split.unwrap_or((verdict, ""));
+    assert!(word.len() + prose.len() < verdict.len() || prose.is_empty());
+    (word, prose)
+}
+
 fn same_commit(a: &str, b: &str) -> bool {
     a == b || (!full_commit(a) && b.starts_with(a)) || (!full_commit(b) && a.starts_with(b))
 }
@@ -505,8 +514,7 @@ mod tests {
     #[test]
     fn a_mixed_delta_records_follow_ups_and_keeps_each_blocker() {
         let regression = json!({"title": "One item is skipped", "blocking": false,
-            "classification": "regression", "delta_lines": "src/list.rs:8",
-            "evidence": ["list_skips_none: FAILED"]});
+            "classification": "regression", "delta_lines": "src/list.rs:8"});
         let serious = json!({"title": "The saved list is deleted", "blocking": false,
             "classification": "serious-security-or-data-loss", "evidence": ["save.log"]});
         let read = verdict(&rounds(), vec![existing(), regression, serious]);

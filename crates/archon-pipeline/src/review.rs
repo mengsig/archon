@@ -729,7 +729,7 @@ pub fn could_settle(structured: &Value) -> bool {
 
 /// Whether a verdict is `pass` alone, or with prose that only says no blockers remain.
 fn passes_plainly(verdict: &str) -> bool {
-    let (word, prose) = verdict.split_once('.').unwrap_or((verdict, ""));
+    let (word, prose) = delta::verdict_and_prose(verdict);
     let prose = prose.trim().trim_end_matches('.').to_ascii_lowercase();
     let plain = [
         "",
@@ -1022,9 +1022,9 @@ fn evidence_text(finding: &Value, shown_apart: Option<&Value>) -> Option<String>
 /// Whether a finding rests on something another reader can check: an evidence entry of
 /// any kind, a citation, a probe, or a file location. Only a supported finding blocks.
 pub fn supported(finding: &Value) -> bool {
-    let location = ["path", "file"].into_iter().any(|key| {
-        let text = finding.get(key).and_then(Value::as_str);
-        text.is_some_and(|text| !text.trim().is_empty())
+    let location = ["path", "file", "delta_lines"].into_iter().any(|key| {
+        let place = finding.get(key);
+        place.is_some_and(|place| place.is_string() && !intake::is_blank(place))
     });
     let evidence = evidence_text(finding, None).is_some();
     let proof = grounded(finding.get(CITATION)) || probed(finding.get(PROBE));

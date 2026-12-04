@@ -326,7 +326,7 @@ mod handoff_rule_tests {
         ] {
             let rule = handoff_rule(delegates, issued.map(String::as_str));
             assert!(!rule.contains(PROBE_DEMOTION), "{delegates} {issued:?}");
-            assert!(rule.contains("gives `citation`"), "{rule}");
+            assert!(rule.contains("gives `evidence` of any kind"), "{rule}");
         }
     }
 }

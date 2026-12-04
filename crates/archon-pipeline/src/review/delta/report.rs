@@ -77,7 +77,7 @@ impl PassEvidence {
     }
 
     fn clear_verdict(&self, text: &str) -> bool {
-        let (word, explanation) = text.split_once('.').unwrap_or((text, ""));
+        let (word, explanation) = super::verdict_and_prose(text);
         let allowed = match Said::of_phrase(word.trim().trim_matches('*')) {
             Some(Said::Pass) => true,
             Some(Said::Fail) => self.only_follow_ups && word.trim().eq_ignore_ascii_case("fail"),

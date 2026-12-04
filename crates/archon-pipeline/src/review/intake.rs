@@ -222,30 +222,18 @@ fn fix_review_follow_ups(findings: &[Value], rounds: &PriorRounds) -> Result<Vec
     Ok(read)
 }
 
-/// A verdict word in any case or padding as the word alone, and prose after it set off
-/// by punctuation as `"<word>. <prose>"`: readers take the word, a fix review the prose.
+/// A bare verdict word in any case or padding, as the word alone. Prose beside it is
+/// kept as written: readers take the leading word, and a fix review reads the prose.
 fn canonical_verdict(fields: &mut Map<String, Value>) {
-    const SEPARATORS: &str = ".:;,-–—";
-    let Some(Value::String(verdict)) = fields.get_mut("verdict") else {
+    let Some(Value::String(word)) = fields.get_mut("verdict") else {
         return;
     };
-    let text = verdict.trim();
-    let lead = text
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or("");
-    let word = lead.to_ascii_lowercase();
-    let after = text[lead.len()..].trim_start();
-    let set_off = after.chars().next().is_none_or(|c| SEPARATORS.contains(c));
-    if !["pass", "fail", UNABLE].contains(&word.as_str()) || !set_off {
+    let bare = word.trim().to_ascii_lowercase();
+    if !["pass", "fail", UNABLE].contains(&bare.as_str()) {
         return;
     }
-    let prose = after.trim_start_matches(|c: char| c.is_whitespace() || SEPARATORS.contains(c));
-    *verdict = match prose.trim_end() {
-        "" => word,
-        prose => format!("{word}. {prose}"),
-    };
-    assert!(!verdict.trim().is_empty(), "a verdict word leads");
+    *word = bare;
+    assert!(!word.is_empty(), "a verdict word");
 }
 
 /// `resolved_findings` entries with their `status` in canonical words; `Err` when it is no list.
@@ -485,17 +473,20 @@ mod tests {
         let mut unable = json!({"verdict": " UNABLE ", "reason": "no shell"});
         normalize(&mut unable).unwrap();
         assert_eq!(unable["verdict"], "unable");
-        for (said, kept) in [
-            ("FAIL. Do not merge.", "fail. Do not merge."),
-            ("PASS — no blockers", "pass. no blockers"),
-            ("unable to review", "unable to review"),
-        ] {
-            let mut prose = json!({"verdict": said});
-            normalize(&mut prose).unwrap();
-            assert_eq!(prose["verdict"], kept, "prose is kept");
+        let mut prose = json!({"verdict": "FAIL. Do not merge."});
+        normalize(&mut prose).unwrap();
+        assert_eq!(prose["verdict"], "FAIL. Do not merge.", "prose is kept");
+        for plain in ["PASS. No blockers.", "PASS — no blockers"] {
+            assert!(
+                crate::review::could_settle(&json!({"verdict": plain})),
+                "{plain}"
+            );
+            let record = json!({"verdict": plain, "head": HEAD, "base": FIRST,
+                "resolved_findings": [PRIOR]});
+            assert!(read_in("", record, &fix_rounds()).pass, "{plain}");
         }
-        let settles = json!({"verdict": "PASS. No blockers.", "findings": []});
-        assert!(crate::review::could_settle(&canonical(settles)));
+        let qualified = json!({"verdict": "PASS — but the login is broken"});
+        assert!(!crate::review::could_settle(&qualified));
     }
 
     #[test]

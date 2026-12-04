@@ -180,7 +180,7 @@ mod tests {
         assert!(read_report(root, "dir.txt", 64).is_err(), "a directory");
         let fifo = rustix::fs::FileType::Fifo;
         let mode = Mode::RUSR | Mode::WUSR;
-        rustix::fs::mknodat(rustix::fs::CWD, &reports.join("pipe.txt"), fifo, mode, 0).unwrap();
+        rustix::fs::mknodat(rustix::fs::CWD, reports.join("pipe.txt"), fifo, mode, 0).unwrap();
         let pipe = read_report(root, "pipe.txt", 64).unwrap_err();
         assert_eq!(pipe.kind(), io::ErrorKind::InvalidData, "never waited on");
         std::fs::rename(&reports, root.join("moved")).unwrap();

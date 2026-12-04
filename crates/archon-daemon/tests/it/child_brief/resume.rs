@@ -140,9 +140,8 @@ async fn a_pending_note_waits_while_an_earlier_stage_run_of_its_lead_is_unreadab
     assert!(notes_to(&h, &child).len() <= 1, "never two notes");
 }
 
-/// An earlier build froze a child's note under its lead's first stage run and
-/// recorded its delivery under the run it resumed warm as: the later receipt
-/// settles the child's replayed event, though its admission record is gone.
+/// A note frozen under the lead's first stage run, delivered under its warm
+/// resume: that receipt settles the replayed child without an admission record.
 #[tokio::test]
 async fn a_receipt_under_a_later_stage_run_settles_a_child_frozen_under_an_earlier_one() {
     let h = Harness::new().await;

@@ -109,18 +109,19 @@ pub(super) async fn round_violation(
     if owed == 0 {
         return Ok(None);
     }
-    let review = {
+    {
         let store = ctx.store.lock().await;
         let review = review_admission::AttemptReview::of(&store, &stage, owed)?;
         if review.was_admitted(&store, agent)? {
             return Ok(None);
         }
-        review
-    };
+    }
     let children = ctx.backend.descendants(lead).await?;
     if review_admission::exhausted_at_dispatch(ctx, &stage, &children).await? {
         return Ok(Some(review_admission::EXHAUSTED.into()));
     }
+    // Read after reconciling, so a round counted meanwhile is seen.
+    let review = review_admission::AttemptReview::of(&*ctx.store.lock().await, &stage, owed)?;
     // A spent attempt says so before a standard slot could ask for a successor.
     if let Some(why) = review.refusal(&*ctx.store.lock().await)? {
         return Ok(Some(why));

@@ -55,12 +55,16 @@ impl AttemptReview {
         self.owed as usize + 1
     }
 
+    /// The recorded admissions and every reviewer the tally read, which an
+    /// attempt begun before the record admitted without recording.
     fn admitted(&self, store: &Store) -> Result<BTreeSet<String>, ArchonError> {
         let Some(raw) = store.kv_get(&self.key)? else {
             return Ok(self.read.clone());
         };
-        serde_json::from_str(&raw)
-            .map_err(|e| ArchonError::Corrupt(format!("kv {} = {raw:?}: {e}", self.key)))
+        let mut admitted: BTreeSet<String> = serde_json::from_str(&raw)
+            .map_err(|e| ArchonError::Corrupt(format!("kv {} = {raw:?}: {e}", self.key)))?;
+        admitted.extend(self.read.iter().cloned());
+        Ok(admitted)
     }
 
     /// Whether the attempt already admitted `agent`, so its creation is a replay.
@@ -306,6 +310,14 @@ mod tests {
         assert!(
             refused.is_some(),
             "the reviewers read before the record count"
+        );
+        let mut later = review(1);
+        assert_eq!(later.admit(&mut store, &agent("agt_new")).unwrap(), None);
+        later.read.insert("agt_running_at_upgrade".into());
+        let refused = later.admit(&mut store, &agent("agt_next")).unwrap();
+        assert!(
+            refused.is_some(),
+            "one read after the record began counts too"
         );
     }
 }

@@ -103,8 +103,7 @@ async fn could_cap(
     stage: &StageRun,
     tally: &Tally,
 ) -> Result<bool, ArchonError> {
-    let rounds = rounds_of(&tally.fails);
-    if rounds >= REVIEW_ROUND_CAP {
+    if rounds_of(&tally.fails) >= REVIEW_ROUND_CAP {
         return Ok(true);
     }
     let Some(lead) = &stage.aether_agent else {
@@ -118,14 +117,9 @@ async fn could_cap(
     if !owes_review {
         return Ok(false);
     }
-    match may_be_capped(ctx, stage, lead, tally).await {
-        Ok(could) => Ok(could),
-        // As at completion: one round short, an unlisted child may cap it.
-        Err(error) => {
-            tracing::warn!(stage = %stage.id, %error, "cannot tell whether a failed review is capped");
-            Ok(rounds + 1 >= REVIEW_ROUND_CAP)
-        }
-    }
+    // Counted as settling counts, so a result readable again is a round; an
+    // unlisted child leaves the settle to be retried.
+    may_be_capped(ctx, stage, lead, (tally, Trigger::Finished)).await
 }
 
 pub(in crate::executor) async fn confirmation_reviewer_stopped(
@@ -400,7 +394,7 @@ async fn bound_failures(
     if tally.confirmed {
         return Err(error);
     }
-    match may_be_capped(ctx, stage, lead, &tally).await {
+    match may_be_capped(ctx, stage, lead, (&tally, Trigger::Sweep)).await {
         Ok(true) => {}
         Ok(false) => return Err(error),
         // How many children are unread is unknown: one round short, a fail may cap it.
@@ -432,12 +426,12 @@ async fn bound_failures(
     stop(ctx, stage, &mut tally, reason).await.map(Some)
 }
 
-/// Whether the cap is reached, or could be by the children not read yet.
+/// Whether the cap is reached, or could be by the children a count on `trigger` reads.
 async fn may_be_capped(
     ctx: &DaemonContext,
     stage: &StageRun,
     lead: &AetherAgentId,
-    tally: &Tally,
+    (tally, trigger): (&Tally, Trigger<'_>),
 ) -> Result<bool, ArchonError> {
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
     let rounds = rounds_of(&tally.fails);
@@ -447,7 +441,7 @@ async fn may_be_capped(
     let fresh = lead_is_fresh(ctx, stage, lead).await?;
     let beneath = ctx.backend.descendants(lead).await?;
     // A child of any role is read, and a fail of its own is a round.
-    let unread = unread_children(tally, &beneath, lead, (fresh, Trigger::Sweep));
+    let unread = unread_children(tally, &beneath, lead, (fresh, trigger));
     // A reviewer still listed live is a round too once a later one waits on it.
     let awaited = unread.last().map_or(0, |last| {
         uncounted_before(tally, &beneath, last, fresh)

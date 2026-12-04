@@ -5114,6 +5114,34 @@ async fn a_lead_ending_after_a_missed_second_round_escalates() {
     }
 }
 
+/// The second reviewer's result could not be read at its event, then can: a
+/// lead failing before any later event still escalates on that second round.
+#[tokio::test]
+async fn a_failed_lead_counts_a_second_round_read_again_after_it_was_unreadable() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    review_round_fails(&h, &lead, 1).await;
+    let event = review_round_event(&h, &lead, 2);
+    h.backend.fail_next_outcome(unreachable_aether());
+    let handled = pump::handle_fleet_event(&h.ctx, &event).await;
+    assert_eq!(
+        escalated(&h, &lead).await,
+        None,
+        "{handled:?}: not read yet"
+    );
+    let failed = StageOutcome::Failed {
+        error: "gave up".into(),
+        infra: false,
+    };
+    executor::stage_settled(&h.ctx, &lead_agent(&lead), failed)
+        .await
+        .unwrap();
+    let error = escalated(&h, &lead).await.expect("the failure settles");
+    assert!(error.contains("failed 2 rounds"), "{error}");
+    assert!(error.contains("finding 2"), "{error}");
+}
+
 /// A lead fails beside one reviewer whose result Aether cannot show: one round
 /// cannot reach the cap, so the failure settles without waiting on that result.
 #[tokio::test]

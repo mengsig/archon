@@ -2034,6 +2034,7 @@ prompt = "implement.md"
 id = "record"
 kind = "test"
 prompt = "implement.md"
+gate = "all_pass"
 "#;
 
 #[tokio::test]
@@ -2045,7 +2046,7 @@ async fn an_item_repair_tells_the_review_holder_what_a_separate_ship_record_can_
         .unwrap();
     h.dispatch().await;
     let run = h.run(&item.id).await;
-    let record = change(&run.workspace);
+    let mut record = change(&run.workspace);
     let lead = h.running().await.remove(0);
     assert_eq!(lead.stage_id, "implement");
     let carried = passing_readers(&h, &lead, &record, 3);
@@ -2057,7 +2058,7 @@ async fn an_item_repair_tells_the_review_holder_what_a_separate_ship_record_can_
             ("record", attempt)
         );
         h.settle_running(|_| StageOutcome::Completed {
-            summary: "Checked the change.".into(),
+            summary: "PASS: checked the change.".into(),
             structured: None,
         })
         .await;
@@ -2077,6 +2078,7 @@ async fn an_item_repair_tells_the_review_holder_what_a_separate_ship_record_can_
         "{prompt}"
     );
     settle_repaired_record(&h, record.clone(), &carried).await;
+    record["verdict"] = json!("pass");
     settle_with(&h, record).await;
     succeeded(&h, &item).await;
     assert_eq!(gh.count("pr create"), 1);
@@ -2122,8 +2124,8 @@ async fn a_strict_record_repair_reports_and_uses_exactly_the_whole_reads_owed() 
         if dirty {
             std::fs::write(&pending, "uncommitted work").unwrap();
         }
-        settle_with(&h, json!({})).await;
-        let prompt = in_repair_turn(&h, &item, "ship record").await;
+        settle_with(&h, record.clone()).await;
+        let prompt = in_repair_turn(&h, &item, "no `review` object").await;
         let repair = h.running().await.remove(0);
         let owed = 3 - previous;
         if dirty {

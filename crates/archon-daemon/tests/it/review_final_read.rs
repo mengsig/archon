@@ -154,7 +154,7 @@ async fn a_record_repair_names_the_blocker_its_delta_must_check() {
     let fixed = change(&workspace);
     h.settle_running(|_| StageOutcome::Completed {
         summary: "Finished the fix.".into(),
-        structured: Some(json!({})),
+        structured: Some(fixed.clone()),
     })
     .await;
     h.dispatch().await;

@@ -1,6 +1,6 @@
 mod report;
 
-use super::intake::{canonical, closed, single_fix_scope};
+use super::intake::{closed, single_fix_scope};
 use super::{
     BlockerMentions, PriorRounds, Said, Value, Verdict, commit_of, continued_ids, describe,
     finding_id, is_new_test_gap, keep_recorded_probes, labelled_lines, states_failure, supported,
@@ -68,7 +68,6 @@ pub(super) fn read(
         .as_deref()
         .map(summary_json_and_prose)
         .unwrap_or_default();
-    let (json, inner_json) = (json.map(canonical), inner_json.map(canonical));
     let sources = [structured, json.as_ref(), inner_json.as_ref()];
     let summaries = [Some(summary), inner.as_deref()];
     let bases = commit_claims("base", sources, summaries);
@@ -105,17 +104,6 @@ pub(super) fn read(
         let fields = data.as_object_mut().expect("a review result is an object");
         fields.insert("base".into(), Value::from(base));
         fields.insert("head".into(), Value::from(head));
-        // Every representation's dispositions are read together, so an open entry wins.
-        let resolutions: Vec<Value> = sources
-            .into_iter()
-            .flatten()
-            .filter_map(|source| source.get("resolved_findings")?.as_array())
-            .flatten()
-            .cloned()
-            .collect();
-        if !resolutions.is_empty() {
-            fields.insert("resolved_findings".into(), Value::Array(resolutions));
-        }
         let verdict = judge(&mut data, findings, rounds)?;
         if verdict.pass {
             report::check_pass(
@@ -460,26 +448,6 @@ fn quote<'a>(pair: &'a Value, key: &str, expected: &str) -> Option<(u64, &'a str
     }
     let quote = location.get("quote")?.as_str()?;
     (!quote.trim().is_empty() && !quote.contains('\n')).then_some((line, quote))
-}
-
-/// What a pass's explanation may say alone: it neither qualifies the pass nor names a blocker.
-pub(super) const PLAIN_PASSES: [&str; 7] = [
-    "",
-    "no blockers",
-    "no blockers remain",
-    "no blocking findings",
-    "all tests passed",
-    "all tests pass",
-    "all checks passed",
-];
-
-/// A verdict split at its first `.`, `!`, `:`, `;`, `,` or dash into its word and the
-/// prose after it, as in `"PASS — no blockers"`.
-pub(super) fn verdict_and_prose(verdict: &str) -> (&str, &str) {
-    let split = verdict.split_once(['.', '!', ':', ';', ',', '-', '–', '—']);
-    let (word, prose) = split.unwrap_or((verdict, ""));
-    assert!(word.len() + prose.len() < verdict.len() || prose.is_empty());
-    (word, prose)
 }
 
 fn same_commit(a: &str, b: &str) -> bool {

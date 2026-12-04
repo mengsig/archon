@@ -165,7 +165,7 @@ fn standing(
         ));
     }
     let (mut summary, mut record) = (sent.summary.to_owned(), sent.structured.cloned());
-    if let Some(why) = super::review::admission::standalone(&stage, &mut summary, record.as_mut()) {
+    if let Some(why) = super::review::admission::standalone(&stage, &mut summary, &mut record) {
         return Err(ArchonError::Invalid(format!(
             "In your verdict, {why}. Call `submit_verdict` again with the corrected verdict before `complete_task`."
         )));

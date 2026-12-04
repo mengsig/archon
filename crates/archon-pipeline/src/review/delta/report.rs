@@ -77,7 +77,7 @@ impl PassEvidence {
     }
 
     fn clear_verdict(&self, text: &str) -> bool {
-        let (word, explanation) = super::verdict_and_prose(text);
+        let (word, explanation) = text.split_once('.').unwrap_or((text, ""));
         let allowed = match Said::of_phrase(word.trim().trim_matches('*')) {
             Some(Said::Pass) => true,
             Some(Said::Fail) => self.only_follow_ups && word.trim().eq_ignore_ascii_case("fail"),
@@ -88,9 +88,13 @@ impl PassEvidence {
 
     fn clear_statement(&self, text: &str) -> bool {
         let statement = text.trim();
-        let statement = statement.trim_end_matches(['.', '!']).to_ascii_lowercase();
-        match statement.as_str() {
-            plain if super::PLAIN_PASSES.contains(&plain) => true,
+        match statement
+            .strip_suffix('.')
+            .unwrap_or(statement)
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "no blockers" | "no blockers remain" | "no blocking findings" => true,
             "the blocker was fixed" | "remaining blockers: none" => self.all_open_ids_settled,
             _ => false,
         }

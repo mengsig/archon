@@ -253,7 +253,7 @@ pub(super) async fn check_submission(
         ));
     }
     let (mut summary, mut record) = (sent.summary.to_owned(), sent.structured.cloned());
-    if let Err(why) = review::normalize_submission(&mut summary, record.as_mut()) {
+    if let Err(why) = review::normalize_submission(&mut summary, &mut record) {
         return Err(ArchonError::Invalid(format!(
             "In your verdict, {why}. Call `submit_verdict` again before `complete_task`."
         )));
@@ -2571,7 +2571,7 @@ fn normalized(mut outcome: StageOutcome) -> Result<StageOutcome, String> {
         structured,
     } = &mut outcome
     {
-        review::normalize_submission(summary, structured.as_mut())?;
+        review::normalize_submission(summary, structured)?;
     }
     Ok(outcome)
 }

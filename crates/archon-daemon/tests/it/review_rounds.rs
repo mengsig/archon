@@ -1000,7 +1000,7 @@ async fn a_resumed_lead_is_handed_the_blocker_rule_it_was_issued() {
         assert_ne!(lead.id, resumed.id);
         let prompt = h.backend.resumed_with(&resumed);
         assert!(prompt.contains("missing null check"), "{prompt}");
-        assert!(prompt.contains("gives `citation`"), "{prompt}");
+        assert!(prompt.contains("gives `evidence` of any kind"), "{prompt}");
         assert_eq!(
             prompt.contains(DEMOTION),
             !legacy,

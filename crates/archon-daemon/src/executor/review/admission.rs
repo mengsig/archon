@@ -91,14 +91,13 @@ pub(in crate::executor) fn exhausted_outcome() -> StageOutcome {
 pub(in crate::executor) fn standalone(
     stage: &StageRun,
     summary: &mut String,
-    structured: Option<&mut Value>,
+    structured: &mut Option<Value>,
 ) -> Option<String> {
     if stage.kind != Some(StageKind::Review) {
         return None;
     }
-    let mut structured = structured;
-    if let Err(why) = review::normalize_submission(summary, structured.as_deref_mut()) {
+    if let Err(why) = review::normalize_submission(summary, structured) {
         return Some(why);
     }
-    review::standalone_refusal(summary, structured.as_deref())
+    review::standalone_refusal(summary, structured.as_ref())
 }

@@ -907,7 +907,7 @@ fn standalone_review_outcome(stage: &StageRun, mut outcome: StageOutcome) -> Sta
         summary,
         structured,
     } = &mut outcome
-        && let Some(why) = super::review::admission::standalone(stage, summary, structured.as_mut())
+        && let Some(why) = super::review::admission::standalone(stage, summary, structured)
     {
         assert!(!why.is_empty(), "a refused verdict explains the defect");
         return StageOutcome::Failed {

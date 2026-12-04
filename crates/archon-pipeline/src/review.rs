@@ -6,7 +6,6 @@ mod intake;
 mod resolved;
 
 pub use delta::DeltaHistory;
-use intake::summary_record;
 pub use intake::{follow_ups, normalize, normalize_submission};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -310,7 +309,7 @@ impl Verdict {
             return Ok(read.with_summary_findings(summary, &follow_up));
         }
         // The same findings as stated: any blocker among them was demoted to a follow-up.
-        let stated = Self::read_stated(summary, structured, summary_record(summary))?;
+        let stated = Self::read_stated(summary, structured, summary_json(summary))?;
         assert_eq!(stated.findings, read.findings, "both reads judge one list");
         Ok(read.passed_beside_new_test_gaps(stated.blocking.unwrap_or(0)))
     }
@@ -399,8 +398,8 @@ impl Verdict {
             blocker_lines(&self.listed_findings),
             "each handoff line is a listed blocker's"
         );
-        let json = summary_record(summary);
-        let inner = wrapped_summary(summary).as_deref().and_then(summary_record);
+        let json = summary_json(summary);
+        let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
         let stated: Vec<Value> = [json, inner]
             .into_iter()
             .flatten()
@@ -596,7 +595,7 @@ impl Verdict {
     /// `Err` when any top-level `head:`/`base:` line of the summary, its JSON
     /// or `structured` names another commit than this verdict read.
     fn claims_agree(&self, summary: &str, structured: Option<&Value>) -> Result<(), String> {
-        let json = summary_record(summary);
+        let json = summary_json(summary);
         for (label, read) in [("head", Some(&self.head)), ("base", self.base.as_ref())] {
             for line in labelled_lines(summary, label) {
                 same_commit(
@@ -713,7 +712,7 @@ pub fn unread_resolutions(structured: &Value) -> Option<String> {
 /// is `"pass"` and each finding it lists is [advisory](Said::is_advisory).
 pub fn could_settle(structured: &Value) -> bool {
     let verdict = structured.get("verdict").and_then(Value::as_str);
-    let passes = verdict.is_some_and(passes_plainly);
+    let passes = verdict.is_some_and(|word| word.trim().eq_ignore_ascii_case("pass"));
     let findings = match structured.get("findings") {
         None | Some(Value::Null) => Some(&[][..]),
         Some(listed) => listed.as_array().map(Vec::as_slice),
@@ -725,16 +724,6 @@ pub fn could_settle(structured: &Value) -> bool {
         "a verdict that could settle blockers lists none"
     );
     could
-}
-
-/// Whether a verdict is `pass` alone, or with prose that only says no blockers remain.
-fn passes_plainly(verdict: &str) -> bool {
-    let (word, prose) = delta::verdict_and_prose(verdict);
-    let prose = prose
-        .trim()
-        .trim_end_matches(['.', '!'])
-        .to_ascii_lowercase();
-    word.trim().eq_ignore_ascii_case("pass") && delta::PLAIN_PASSES.contains(&prose.as_str())
 }
 
 /// What precedes a reviewer's read: the finding IDs Archon recorded for other reviewers,
@@ -759,8 +748,8 @@ struct Classified {
 
 impl Classified {
     fn of(summary: &str, structured: Option<&Value>, (earlier, rounds): Before<'_>) -> Self {
-        let json = summary_record(summary);
-        let inner = wrapped_summary(summary).as_deref().and_then(summary_record);
+        let json = summary_json(summary);
+        let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
         let stated = [structured, json.as_ref(), inner.as_ref()];
         let answers = |data: &Value| answers_earlier(data, earlier);
         let re_review = stated.into_iter().flatten().any(answers);
@@ -884,8 +873,8 @@ path, command and output, exit status, file:line, code quote, doc reference, URL
 /// Standalone reviews use the same finding evidence as delegated reviews.
 /// Their gate reads its own verdict and keeps a valid fail verbatim.
 pub fn standalone_refusal(summary: &str, structured: Option<&Value>) -> Option<String> {
-    let json = summary_record(summary);
-    let wrapped = wrapped_summary(summary).as_deref().and_then(summary_record);
+    let json = summary_json(summary);
+    let wrapped = wrapped_summary(summary).as_deref().and_then(summary_json);
     for data in [structured, json.as_ref(), wrapped.as_ref()]
         .into_iter()
         .flatten()
@@ -911,7 +900,7 @@ pub fn standalone_refusal(summary: &str, structured: Option<&Value>) -> Option<S
 /// Why a reviewer could not run, when its result says `"verdict": "unable"` in
 /// `structured` or else its summary's JSON: an infrastructure failure, not a verdict.
 pub fn unable_to_run(summary: &str, structured: Option<&Value>) -> Option<String> {
-    let json = summary_record(summary);
+    let json = summary_json(summary);
     let stated = [structured, json.as_ref()].into_iter().flatten();
     let data = stated
         .into_iter()
@@ -972,19 +961,10 @@ fn grounded(value: Option<&Value>) -> bool {
 
 /// What `finding` rests on as one line, `citation: …` or `evidence: …`; `None` for neither.
 fn grounds(finding: &Value) -> Option<String> {
-    let cited = grounding(finding.get(CITATION));
-    // An inspection beside a citation is its proof, shown once as that.
-    let shown_apart = cited
-        .is_some()
-        .then(|| {
-            probe_line(finding.get(PROBE))
-                .is_none()
-                .then(|| inspection(finding))
-        })
-        .flatten()
-        .flatten();
-    let evidenced = evidence_text(finding, shown_apart);
-    let parts = [(CITATION, cited), (EVIDENCE, evidenced)];
+    let parts = [
+        (CITATION, grounding(finding.get(CITATION))),
+        (EVIDENCE, evidence_text(finding)),
+    ];
     let parts: Vec<String> = parts
         .into_iter()
         .filter_map(|(key, text)| Some(format!("{key}: {}", text?)))
@@ -1003,48 +983,51 @@ fn evidence_entries(finding: &Value) -> Vec<&Value> {
     }
 }
 
-/// Every evidence entry of `finding` but `shown_apart` on one line: text as [`grounding`]
-/// reads it, any other value (a number, a flag, an object) as JSON. `None` for none.
-fn evidence_text(finding: &Value, shown_apart: Option<&Value>) -> Option<String> {
+/// Every evidence entry of `finding` on one line: text as written, any other value (a
+/// number, a flag, an object) as JSON. `None` for none.
+fn evidence_text(finding: &Value) -> Option<String> {
     let entries = evidence_entries(finding);
     let texts: Vec<String> = entries
         .iter()
-        .filter(|entry| !intake::is_blank(entry) && Some(**entry) != shown_apart)
-        .map(|entry| quote_only(entry).unwrap_or_else(|| one_line(&entry.to_string())))
+        .filter(|entry| !intake::is_blank(entry))
+        .map(|entry| match entry {
+            Value::String(text) => one_line(text),
+            other => one_line(&other.to_string()),
+        })
         .collect();
     assert!(texts.len() <= entries.len(), "one line per entry at most");
     Some(texts.join("; ")).filter(|line| !line.is_empty())
 }
 
-/// An evidence entry as [`grounding`] reads it when that loses nothing: text, or an
-/// object giving only a `quote` or `text` and its `path`. Others are shown whole.
-fn quote_only(entry: &Value) -> Option<String> {
-    let quoted = |fields: &serde_json::Map<String, Value>| {
-        fields
-            .keys()
-            .all(|key| ["quote", "text", "path"].contains(&key.as_str()))
-    };
-    match entry {
-        Value::String(_) => grounding(Some(entry)),
-        Value::Object(fields) if quoted(fields) => grounding(Some(entry)),
-        _ => None,
-    }
+/// `entries` on one line as a finding's description shows them; `None` for none.
+pub fn evidence_line(entries: &[Value]) -> Option<String> {
+    evidence_text(&serde_json::json!({ EVIDENCE: entries }))
 }
 
 /// Whether a finding rests on something another reader can check: an evidence entry of
 /// any kind, a citation, a probe, or a file location. Only a supported finding blocks.
 pub fn supported(finding: &Value) -> bool {
-    let paired = finding
-        .get("paired_heads")
-        .and_then(|pair| pair.get("path"));
-    let places = ["path", "file", "delta_lines"].map(|key| finding.get(key));
-    let location = places
-        .into_iter()
-        .chain([paired])
-        .any(|place| place.is_some_and(|place| place.is_string() && !intake::is_blank(place)));
-    let evidence = evidence_text(finding, None).is_some();
+    let evidence = evidence_text(finding).is_some();
     let proof = grounded(finding.get(CITATION)) || probed(finding.get(PROBE));
-    location || evidence || proof
+    location(finding).is_some() || evidence || proof
+}
+
+/// Where a finding points: its `path` or `file`, else a fix review's `delta_lines` or
+/// `paired_heads` path, so the place that supports it is also handed on.
+fn location(finding: &Value) -> Option<String> {
+    let text = |place: Option<&Value>| match place? {
+        Value::String(text) => Some(one_line(text)).filter(|text| !text.is_empty()),
+        other if !intake::is_blank(other) => Some(one_line(&other.to_string())),
+        _ => None,
+    };
+    let paired = finding.pointer("/paired_heads/path");
+    let named = ["path", "file", "delta_lines"].map(|key| finding.get(key));
+    let place = named.into_iter().chain([paired]).find_map(text)?;
+    assert!(
+        !place.is_empty() && !place.contains('\n'),
+        "a location is one line"
+    );
+    Some(place)
 }
 
 /// The text of a [`CITATION`] or [`EVIDENCE`] field: a non-empty string, or an object
@@ -1225,6 +1208,9 @@ pub fn recorded_citation(description: &str) -> Option<String> {
         None => body,
     };
     let text = &grounds[grounds.rfind(MARK)? + MARK.len()..];
+    let text = text
+        .split_once("; evidence: ")
+        .map_or(text, |(cited, _)| cited);
     assert!(!text.contains('\n'), "a description is one line");
     Some(text.to_owned()).filter(|text| !text.trim().is_empty())
 }
@@ -1327,8 +1313,8 @@ fn demote_unproven_blockers(data: &mut Value, rounds: &PriorRounds) -> usize {
 /// Whether the summary's JSON, or a wrapped summary's, lists a finding a fail counts as
 /// blocking (marked so, or unmarked and not advisory) that is no `follow_up`.
 fn summary_blocker(summary: &str, follow_up: &dyn Fn(&Value) -> bool) -> bool {
-    let json = summary_record(summary);
-    let inner = wrapped_summary(summary).as_deref().and_then(summary_record);
+    let json = summary_json(summary);
+    let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
     let blocks = |finding: &Value| !Said::is_advisory(finding) && !follow_up(finding);
     [json, inner]
         .iter()
@@ -1391,7 +1377,7 @@ fn describe(finding: &Value) -> Option<String> {
             .into_iter()
             .find_map(field)
         });
-    let path = field("path").or_else(|| field("file"));
+    let path = location(finding);
     let remedy = ["remedy", "recommendation", "fix", "suggestion"]
         .into_iter()
         .find_map(field);

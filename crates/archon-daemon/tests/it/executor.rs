@@ -3144,7 +3144,7 @@ async fn a_luna_summary_json_verdict_still_needs_to_pass_the_current_commit() {
             let error = refused_review(&h, &item).await;
             let why = match verdict {
                 "fail" => "0 of the reviewers named passed",
-                "missing" => "no `verdict`",
+                "missing" => "no readable verdict",
                 "stale" => "read the base branch, not the change",
                 _ => unreachable!(),
             };
@@ -4470,8 +4470,7 @@ async fn the_third_failing_review_round_stops_the_stage_and_escalates() {
     );
 }
 
-/// An earlier archond read a `changes_requested` fail as no verdict and kept
-/// only that it read it. Upgraded, the tally reads it again once: it is a round.
+/// An earlier archond read a fail as no verdict and kept only that it read it. Upgraded, the tally reads it again once: it is a round.
 #[tokio::test]
 async fn a_fail_an_earlier_archond_could_not_read_counts_as_a_round_after_the_upgrade() {
     let h = Harness::new().await;
@@ -4479,9 +4478,7 @@ async fn a_fail_an_earlier_archond_could_not_read_counts_as_a_round_after_the_up
     let lead = h.running().await.remove(0);
     let lead_id = lead_agent(&lead);
     let unread = h.backend.delegate(&lead_id, REVIEW_MODEL);
-    let mut fail = round_fail(1);
-    fail["verdict"] = serde_json::json!("changes_requested");
-    h.backend.complete_delegated(&unread, fail);
+    h.backend.complete_delegated(&unread, round_fail(1));
     let legacy = serde_json::json!({"fails": [], "read": [unread.as_str()]});
     let key = format!("review_rounds:{}", lead.id);
     h.ctx
@@ -4525,8 +4522,8 @@ fn settled_event(
 }
 
 /// A lead an earlier archond woke without recording its earlier children
-/// counts only the reviewer each event names. Its two `changes_requested`
-/// fails that archond read as nothing are read again when their events
+/// counts only the reviewer each event names. Its two fails that archond
+/// read as nothing are read again when their events
 /// replay after a newer reviewer's, and count as rounds once each.
 #[tokio::test]
 async fn a_woken_lead_s_earlier_read_fails_count_when_their_events_replay_after_the_upgrade() {
@@ -4546,8 +4543,7 @@ async fn a_woken_lead_s_earlier_read_fails_count_when_their_events_replay_after_
     let mut old = Vec::new();
     for n in 1..=2 {
         let reviewer = h.backend.delegate(&agent, REVIEW_MODEL);
-        let mut fail = round_fail(n);
-        fail["verdict"] = serde_json::json!("changes_requested");
+        let fail = round_fail(n);
         h.backend.complete_delegated(&reviewer, fail.clone());
         old.push(settled_event(&agent, &reviewer, fail, n as u64));
     }

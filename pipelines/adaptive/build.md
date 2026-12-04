@@ -77,7 +77,8 @@ again.
    Size its effort to what the change could break and how serious or
    reversible that impact would be. Follow the effort policy in your contract.
    Require the verdict your contract shows, on the head it read, with actionable
-   findings (path, issue, impact, remedy) and the evidence its review order requires.
+   findings (path, issue, impact, remedy) and the evidence its review order requires,
+   all from one exhaustive read: every changed file, every finding at once.
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
    contract allows one; otherwise use your own and say so in the summary.
@@ -85,8 +86,10 @@ again.
    text it cites. If the finding contradicts it, dispute it as your contract
    says, quoting that text, and change no code for it. Fix the other
    blocking findings and failed checks yourself while context is
-   warm, in new commits, and rerun the checks the fix affects. Run the full
-   suite again only for a fix whose broad impact you can name, or where the
+   warm, the whole list in one batch, in new commits, and rerun the checks
+   the fix affects. Record each finding as fixed, disputed with why, or a
+   follow-up. When the precheck refuses a review record's format, correct
+   the record; delegate no reviewer for it. Run the full suite again only for a fix whose broad impact you can name, or where the
    project's policy demands it; never because a tree that passed was
    committed. Leave follow-ups open and list them in the `pr.body`.
    A second look is owed after a failed verdict and for any commit after a

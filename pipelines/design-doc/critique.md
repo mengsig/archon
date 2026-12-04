@@ -43,7 +43,15 @@ do not run commands that rewrite files.
    `.archon/design-doc/` using `git diff {{base_commit}}...HEAD`, `git diff`,
    `git diff --cached` and `git status --short`. Unexpected product-code or
    other repository changes are high findings. On later attempts, verify
-   each claimed resolution of earlier findings against the revised design.
+   each claimed resolution of earlier findings against the revised design,
+   checking only the revisions and what they touched: a new blocking finding
+   only where a revision caused it, anything else advice.
+
+Read every file of the design once and report every finding in one verdict,
+general and design ones included, naming the files you covered. Name a
+recurring pattern once and list every instance. Give each finding its
+evidence: a failing command with its output, a `path:line` or quote, an
+artifact path, a doc reference or a URL.
 
 ## Severity and verdict
 

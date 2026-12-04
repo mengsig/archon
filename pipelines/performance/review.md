@@ -44,8 +44,16 @@ is preserved and the measured gain justifies the readability cost.
    meeting the original target with no other measured regression beyond
    noise. Check that complexity and readability costs are justified by this
    demonstrated benefit; request a simpler approach when they are not.
-5. Verify every earlier finding was addressed on retries. Check `git status`
-   is clean; uncommitted changes are a finding.
+5. Verify every earlier finding was addressed on retries, checking only the
+   fixes and what they touched: a new blocking finding only where a fix
+   caused it, anything else advice. Check `git status` is clean;
+   uncommitted changes are a finding.
+
+Read every changed file once and report every finding in one verdict,
+general and design ones included, naming the files you covered. Name a
+recurring pattern once and list every instance. Give each finding its
+evidence: a failing command with its output, a `path:line` or quote, an
+artifact path, a doc reference or a URL.
 
 ## Severity, verdict and report
 

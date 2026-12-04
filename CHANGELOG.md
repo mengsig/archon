@@ -135,6 +135,13 @@
 
 ### Changed
 
+- A whole-change reviewer is told to read every changed file and say which it covered, to
+  report every finding at once with evidence (general, design and UX ones
+  included, a recurring pattern once with every instance), and to block by
+  impact only; a fix reviewer checks only the fixes and what they touched.
+  The lead fixes the whole finding list in one batch, records each finding as
+  fixed, disputed or a follow-up, and corrects a refused review record instead
+  of delegating another reviewer.
 - Every reviewer a stage delegates (direct, adaptive, swarm integrate; whole
   reads and re-reviews) runs at `medium` effort or higher, even when its lead
   runs at `low` or the item's plan names a `low` reviewer; an explicit higher

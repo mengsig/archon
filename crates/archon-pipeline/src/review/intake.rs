@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 use archon_core::run::{summary_json_and_prose, wrapped_summary};
 
 use super::{
-    EVIDENCE, PriorRounds, Said, UNABLE, Verdict, delta, describe, finding_id, one_line, resolved,
-    unproven_blockers,
+    EVIDENCE, PriorRounds, Said, UNABLE, Verdict, commit_of, delta, describe, finding_id, one_line,
+    resolved, unproven_blockers,
 };
 
 /// Ends every refusal: the reviewer that wrote the record corrects it.
@@ -129,9 +129,9 @@ pub fn normalize_submission(
 /// gate reads them.
 fn same_claim(key: &str, kept: &Value, given: &Value) -> bool {
     let commits = matches!(key, "head" | "base");
-    match (kept.as_str(), given.as_str()) {
-        (Some(kept), Some(given)) if commits && kept.len().min(given.len()) >= 7 => {
-            kept.starts_with(given) || given.starts_with(kept)
+    match (commit_of(Some(kept)), commit_of(Some(given))) {
+        (Some(kept), Some(given)) if commits => {
+            kept.starts_with(&given) || given.starts_with(&kept)
         }
         _ => kept == given,
     }
@@ -822,6 +822,11 @@ mod tests {
             (record["commit"].as_str(), record["pr"]["title"].as_str()),
             (Some(HEAD), Some("t"))
         );
+        for abbreviated in [format!("{}...", &HEAD[..7]), HEAD[..7].to_ascii_uppercase()] {
+            let mut given = Some(json!({"head": abbreviated}));
+            normalize_submission(&mut pass.to_string(), &mut given)
+                .expect("the gate's commit form");
+        }
         let other = Some(json!({"head": FIRST}));
         let why = normalize_submission(&mut pass.to_string(), &mut other.clone()).unwrap_err();
         assert!(

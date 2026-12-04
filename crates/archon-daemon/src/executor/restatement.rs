@@ -149,6 +149,18 @@ fn standing(
         });
     };
     let contract = contract(table, &stage)?;
+    if contract.owed.review.is_some() && super::review::admission::exhausted(store, &stage.id)? {
+        return Err(ArchonError::Forbidden(
+            super::review::admission::EXHAUSTED.into(),
+        ));
+    }
+    if let Some(why) =
+        super::review::admission::standalone(store, &stage, sent.summary, sent.structured)?
+    {
+        return Err(ArchonError::Invalid(format!(
+            "In your verdict, {why}. Call `submit_verdict` again with the corrected verdict before `complete_task`."
+        )));
+    }
     let run = store.run(&stage.run)?;
     refuse_unowned_post(table, store, &stage, sent, contract.owed.review.is_some())?;
     if contract.owed.requires_records() && records_can_pass(store, &stage, sent, contract.verdict)?

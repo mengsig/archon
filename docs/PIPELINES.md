@@ -542,15 +542,19 @@ missing `pr`, an empty `pr.body`, a short commit hash): finished, reviewed
 work is not lost to a record-format slip. The stage is entered once more with
 the refusal quoted.
 The reviewers it then names are checked as above, so they must be agents it
-delegated itself. The repair attempt is marked as one on its stage run: a
+delegated itself with role `reviewer`. A lead stopped by a record refusal
+can reuse an independently verified pass in the repair turn when the
+reviewed head is still checked out and the worktree has no pending tracked
+changes or non-ignored untracked product files. Untracked files under
+`.archon/evidence/` and `.archon/reports/` are allowed. An explicit
+`FAIL` still fails the run. The repair attempt is marked as one on its stage run: a
 second broken record fails the run, with no fix loop, as does an invalid
 ship record on that attempt, and a kept agent is not asked for its record
 again. Where `[review] auto_repair` is on, the
 item's one automatic retry may still follow that failed run. In a stage that
-owes a record, a stated failure always wins over it: a fail verdict in
-`structured` or in the summary's last `VERDICT:` line, or a summary that
-opens with `ESCALATE:` or `BLOCKED:`, fails the stage as sent, with or
-without a gate, gets no repair turn and ships nothing. When a resumed agent
+owes a record, a fail verdict in `structured` or in the summary's last
+`VERDICT:` line fails the stage as sent, with or without a gate. Other
+operator blockers and escalations end the stage as reported. When a resumed agent
 writes more after its record block, its whole reply is its summary. A stage
 whose outcome was recorded before repair turns existed keeps the decision
 taken then. At `none` the contract tells the agent to delegate no
@@ -1096,6 +1100,10 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   `VERDICT: FAIL`. Each finding is marked `"blocking": true` when the stage
   prompt's rule makes it fail the verdict, else `false`; an unmarked finding
   blocks when its severity is `blocking`, `blocker`, `critical` or `high`.
+  A standalone `kind = "review"` stage gives each blocking finding a
+  verbatim `citation` and a rerunnable `probe` with `command`, `expected`,
+  and `observed`. Submission and settlement both enforce the evidence rule
+  in the issued contract. Earlier contracts allow a citation or evidence.
   Archon stores why a verdict reads as unknown beside it (`verdict_note`:
   `disputed_pass`, `missing_verdict_line` or `hedged_verdict`). Before it
   finishes, the agent calls `submit_verdict` with the result it is about to
@@ -1596,14 +1604,18 @@ and has it reviewed:
   `"verdict": "unable"` with a `reason`: no verdict and no round, as is a
   reviewer whose task failed. Its lead replaces it once, on another reviewer
   model its contract names. If that fails too, or more than eight
-  reviewers of the attempt could not run, the lead ends the stage with
-  `REVIEWER INFRASTRUCTURE:`, an infrastructure failure that is not a
-  review failure. At three failed rounds, finish committing fixes for every
+  reviewers of the attempt could not run, Archon records exhaustion,
+  cancels further reviewer dispatches, and settles the stage as
+  `REVIEWER INFRASTRUCTURE:`. At three failed rounds, finish committing fixes for every
   open blocker with `Review-Fix: <id>` trailers and wait for Archon to request
   one final confirmation; Archon sends it, or ends the stage after 30 minutes
   with no new commit and nothing the lead delegated running. While trailers are
   missing it names the IDs and the head they must follow, and says so again when
   either changes. Large finding lists are linked from the handoff.
+  For a dispute, a distinct empty commit can carry the trailer and quote
+  the text that refutes the finding. The confirmation must explicitly
+  withdraw every finding addressed only by such a commit. An unchanged
+  tree provides no evidence of a code fix.
   Missing fixes, a failed confirmation, or early completion escalates. A
   retry on the same branch keeps the earlier runs' reviews while the branch
   holds their heads, so its new lead owes only the whole reads they lack and

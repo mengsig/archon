@@ -98,6 +98,7 @@ pub(crate) use discard::item_stopped;
 pub(crate) use finish::{notification, notify};
 pub(crate) use late_child::lift_new_child;
 pub(crate) use recover::{prune_finished_run_vars, set_run_auto_merge};
+pub(crate) use review::admission as review_admission;
 pub(crate) use review::standard_review_already_read;
 pub(crate) use revive::revived;
 pub(crate) use roster::prune_settled_rosters;
@@ -623,7 +624,8 @@ pub(crate) async fn run_follow_up(
     // Each round settles or spawns something, so chains end (a spawn's check
     // can settle it, whose driver only queues pending spawns).
     while !follow.is_empty() {
-        let (next, error) = follow_up_round(ctx, follow).await;
+        let round: steer::Erased<'_, _> = Box::pin(follow_up_round(ctx, follow));
+        let (next, error) = round.await;
         poke |= next.poke;
         if let Some(error) = error {
             match first_error {

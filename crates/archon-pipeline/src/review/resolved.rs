@@ -22,8 +22,9 @@ const OPEN: &str = "open";
 /// What one `resolved_findings` entry says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry<'a> {
-    /// It confirms the finding with this ID fixed, or withdraws it.
+    /// It confirms the finding with this ID fixed.
     Confirmed(&'a str),
+    Withdrawn(&'a str),
     /// An object naming this ID with `"status": "open"`.
     Open(&'a str),
     /// An object naming this ID whose `status` is not [`RESOLVED`], [`WITHDRAWN`] or [`OPEN`].
@@ -36,15 +37,22 @@ enum Entry<'a> {
 pub(super) fn dispositions(
     value: Option<&Value>,
     listed: &[ReviewFinding],
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Vec<String>) {
     let entries = value
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let mut confirmed = Vec::new();
     let mut open = Vec::new();
+    let mut withdrawn = Vec::new();
     for said in entries.iter().map(entry) {
         let (ids, id) = match said {
             Entry::Confirmed(id) => (&mut confirmed, id),
+            Entry::Withdrawn(id) => {
+                if !withdrawn.iter().any(|known| known == id) {
+                    withdrawn.push(id.to_owned());
+                }
+                (&mut confirmed, id)
+            }
             Entry::Open(id) | Entry::UnknownStatus(id, _) => (&mut open, id),
             Entry::Unread => continue,
         };
@@ -56,12 +64,15 @@ pub(super) fn dispositions(
         confirmed.len() + open.len() <= entries.len(),
         "one ID per entry at most"
     );
-    confirmed.retain(|id| !open.contains(id) && !listed.iter().any(|f| f.id.as_ref() == Some(id)));
+    let closed =
+        |id: &String| !open.contains(id) && !listed.iter().any(|f| f.id.as_ref() == Some(id));
+    confirmed.retain(closed);
+    withdrawn.retain(|id| confirmed.contains(id));
     assert!(
         confirmed.iter().all(|id| !open.contains(id)),
         "dispositions are disjoint"
     );
-    (confirmed, open)
+    (confirmed, open, withdrawn)
 }
 
 pub(super) fn confirmed(value: Option<&Value>, listed: &[ReviewFinding]) -> Vec<String> {
@@ -127,9 +138,8 @@ fn entry(value: &Value) -> Entry<'_> {
     };
     match value.get("status") {
         None => Entry::Confirmed(id),
-        Some(Value::String(status)) if status == RESOLVED || status == WITHDRAWN => {
-            Entry::Confirmed(id)
-        }
+        Some(Value::String(status)) if status == RESOLVED => Entry::Confirmed(id),
+        Some(Value::String(status)) if status == WITHDRAWN => Entry::Withdrawn(id),
         Some(Value::String(status)) if status == OPEN => Entry::Open(id),
         Some(status) => Entry::UnknownStatus(id, status),
     }

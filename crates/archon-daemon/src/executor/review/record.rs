@@ -46,6 +46,8 @@ pub(super) struct Report {
     pub finding_count: Option<usize>,
     pub findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn_findings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_findings: Option<Vec<String>>,
     /// How many children the lead had when its task settled: a reviewer created
@@ -63,6 +65,7 @@ fn read_base<'de, D: serde::Deserializer<'de>>(
 impl Report {
     /// `child`'s `verdict`, settled when its lead had `seen` children.
     pub fn new(child: &Descendant, verdict: &Verdict, seen: usize) -> Self {
+        assert!(super::admission::is_reviewer(&child.role));
         assert!(!verdict.head.is_empty(), "a verdict identifies its head");
         assert!(seen > 0, "the child is among those its lead had");
         assert_eq!(verdict.findings.unwrap_or(0), verdict.listed_findings.len());
@@ -77,6 +80,7 @@ impl Report {
             finding_count: verdict.findings,
             findings: verdict.listed_findings.clone(),
             resolved_findings: verdict.resolved_findings.clone(),
+            withdrawn_findings: verdict.withdrawn_findings.clone(),
             open_findings: verdict.open_findings.clone(),
             seen: Some(seen),
         }
@@ -114,6 +118,11 @@ impl Report {
             listed_findings: self.findings.clone(),
             resolved_findings: if scope_known {
                 self.resolved_findings.clone()
+            } else {
+                Vec::new()
+            },
+            withdrawn_findings: if scope_known {
+                self.withdrawn_findings.clone()
             } else {
                 Vec::new()
             },
@@ -171,6 +180,10 @@ impl Report {
                 field("resolved_findings"),
                 listed.as_deref().unwrap_or_default(),
             ),
+            withdrawn_findings: ReviewFinding::withdrawn(
+                field("resolved_findings"),
+                listed.as_deref().unwrap_or_default(),
+            ),
             open_findings: Some(ReviewFinding::held_open(field("resolved_findings"))),
             findings: listed.unwrap_or_default(),
             // A review stage is no child of a lead.
@@ -212,7 +225,10 @@ struct ReadHead {
 
 /// The contract `stage`'s lead was issued; `None` for a stage with no stored spawn,
 /// which holds the rules rendered now.
-fn issued_contract(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
+pub(super) fn issued_contract(
+    store: &Store,
+    stage: &StageRun,
+) -> Result<Option<String>, ArchonError> {
     let spawn = crate::executor::issuing_spawn(store, &stage.id)?;
     Ok(spawn.map(|spawn| spawn.request.instructions))
 }
@@ -1136,6 +1152,7 @@ mod tests {
             findings: ReviewFinding::listed(&serde_json::json!({ "findings": findings }))
                 .expect("a list"),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
             seen: None,
         }

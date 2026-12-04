@@ -1726,6 +1726,20 @@ impl FakeBackend {
         assert_eq!(state.delegated.len() + 1, before, "a delegated agent");
     }
 
+    pub fn forget_settlement_order(&self, agent: &AetherAgentId) {
+        let mut state = self.state();
+        let task = state
+            .delegated
+            .iter()
+            .find(|child| child.agent == *agent)
+            .and_then(|child| child.task.clone())
+            .expect("a delegated task");
+        assert!(state.outcomes.contains_key(&task));
+        state
+            .event_order
+            .retain(|event| *event != Event::Settled(task.clone()));
+    }
+
     /// The next `descendants` calls fail with these errors, in order.
     pub fn fail_next_descendants(&self, error: ArchonError) {
         self.state().descendant_failures.push_back(error);

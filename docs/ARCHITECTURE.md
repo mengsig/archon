@@ -3318,10 +3318,17 @@ on the same one when it names no other. Aether does not say which reviewer
 replaces which, so a reviewer delegated after a failure settled (each record
 keeps how many children the lead had then, as reports do) stands for its
 replacement: if it cannot run either, the note asks the lead to `fail_task`
-with `REVIEWER INFRASTRUCTURE:`, and later ones are left to the gate; a
-readable one closes that failure alone, and after a stop closes nothing. A
-parallel reviewer delegated before gets its own replacement. The record holds
-eight failures; each one past it gets the stop note too. An earlier archond's
+with `REVIEWER INFRASTRUCTURE:`. The stop persists and blocks further
+reviewer dispatches, a passing settlement and a retry of that assignment.
+The stage's keyed stop note can follow an earlier retry note and stays owed
+until delivered or the stage ends. A readable reviewer closes its failure
+alone, and a parallel reviewer delegated before the failure gets its own
+replacement. The record holds the identities of the reviewers present at
+settlement, so pruning an earlier child cannot shift the boundary. Replay
+keeps legacy closures without recorded reviewer identities when event order
+is unavailable. Measured order can reopen a legacy closure if it shows the
+reader was parallel. The record grants up to eight replacement
+opportunities and records the first further failure as exhaustion. An earlier archond's
 record (agents alone) reads as failures any later one replaces. That prefix
 ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a
 sandbox. The run is classed `infrastructure`, never `review`. When

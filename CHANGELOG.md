@@ -29,10 +29,22 @@
 
 ### Fixed
 
+- Independent review counts only agents delegated with role `reviewer`.
+  Exhausted reviewer replacements block further reviewer dispatches and
+  settlement as a pass. Replay keeps valid legacy replacements after
+  earlier children and settlement events are pruned. Standalone review
+  stages apply the citation and proof rules of their issued contracts at
+  submission and settlement.
+- Record-only review handoff refuses non-ignored untracked product files
+  and honors explicit fail verdicts. An empty dispute commit can reach
+  capped confirmation when it carries the finding trailers, and the
+  confirmation must explicitly withdraw the disputed findings.
+
 - Immediate and timed clarification fallbacks use a durable, keyed note.
   The daemon retries delivery after a lost receipt, disconnect or restart,
   and keeps the asking stage exempt from the stall watchdog until Aether
   acknowledges the note.
+
 - A drained restart waits for delivery fast checks already in flight. New
   spawn, team merge and delivery claims wait until the drain is released or
   the replacement daemon takes over. A protocol-27 client with the old

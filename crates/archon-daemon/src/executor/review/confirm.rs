@@ -1,7 +1,6 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
 
 use archon_core::aether_ids::AetherAgentId;
-use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{PipelineRun, StageRun};
@@ -18,6 +17,8 @@ pub(super) struct Confirmation {
     pub head: String,
     findings: Vec<(String, String)>,
     existing: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    disputes: BTreeSet<String>,
 }
 
 pub(super) enum Status {
@@ -54,12 +55,17 @@ impl Confirmation {
             .map_err(|e| {
                 ArchonError::io("check committed review fixes", std::io::Error::other(e))
             })??;
-        let Some((base, head, fixes)) = fixes else {
+        let Some(Committed {
+            base,
+            head,
+            trailers,
+        }) = fixes
+        else {
             return Ok(Eligibility::NoBranch);
         };
         let missing: Vec<String> = findings
             .iter()
-            .filter(|(id, _)| !fixes.contains(*id))
+            .filter(|(id, _)| !trailers.fixes.contains(*id) && !trailers.disputes.contains(*id))
             .map(|(id, _)| (*id).to_owned())
             .collect();
         if !missing.is_empty() {
@@ -70,6 +76,11 @@ impl Confirmation {
             });
         }
         assert_ne!(base, head, "trailer evidence requires a later commit");
+        let disputes = findings
+            .iter()
+            .filter(|(id, _)| trailers.disputes.contains(*id) && !trailers.fixes.contains(*id))
+            .map(|(id, _)| (*id).to_owned())
+            .collect();
         let findings = findings
             .iter()
             .map(|(id, text)| ((*id).to_owned(), (*text).to_owned()))
@@ -79,6 +90,7 @@ impl Confirmation {
             head,
             findings,
             existing: None,
+            disputes,
         }))
     }
 
@@ -217,6 +229,15 @@ impl Confirmation {
                 "the confirmation reviewer did not pass and resolve every capped finding",
             );
         }
+        if self
+            .disputes
+            .iter()
+            .any(|id| !report.withdrawn_findings.contains(id))
+        {
+            return Status::Refused(
+                "a confirmation must explicitly withdraw each capped finding addressed by an empty dispute commit",
+            );
+        }
         Status::Passed
     }
 
@@ -253,7 +274,10 @@ impl Confirmation {
             Err(error) => return Ok(Some(error.to_string())),
         };
         let order = super::reviewer_order(&*ctx.store.lock().await, stage)?;
-        let note = note(&self.base, &self.head, &findings, order);
+        let mut note = note(&self.base, &self.head, &findings, order);
+        if !self.disputes.is_empty() {
+            note.insert_str(0, "For each Review-Fix ID addressed only by an empty dispute commit, verify the dispute against the cited text and explicitly give `status: \"withdrawn\"` to pass.\n\n");
+        }
         super::rounds::tell(
             ctx,
             lead,
@@ -320,18 +344,27 @@ fn legacy_note(base: &str, head: &str, findings: &str, grounds: &str) -> String 
 }
 
 pub(super) fn reviewers<'a>(
-    lead: &'a AetherAgentId,
+    lead: &AetherAgentId,
     beneath: &'a [Descendant],
 ) -> impl Iterator<Item = &'a Descendant> {
     beneath
         .iter()
-        .filter(move |d| &d.parent == lead && d.role.eq_ignore_ascii_case(REVIEWER_ROLE))
+        .filter(move |d| &d.parent == lead && super::admission::is_reviewer(&d.role))
 }
 
-fn committed_fixes(
-    run: &PipelineRun,
-    failed: &str,
-) -> Result<Option<(String, String, BTreeSet<String>)>, ArchonError> {
+struct Committed {
+    base: String,
+    head: String,
+    trailers: Trailers,
+}
+
+#[derive(Default)]
+struct Trailers {
+    fixes: BTreeSet<String>,
+    disputes: BTreeSet<String>,
+}
+
+fn committed_fixes(run: &PipelineRun, failed: &str) -> Result<Option<Committed>, ArchonError> {
     let path = &run.workspace;
     if run.branch.is_empty()
         || !path.join(".git").exists()
@@ -348,15 +381,33 @@ fn committed_fixes(
     if base != head && !worktree::is_ancestor(path, &base, &head)? {
         return Ok(None);
     }
-    if base == head
-        || worktree::stack::tree_of(path, &head)? == worktree::stack::tree_of(path, &base)?
-    {
-        return Ok(Some((base, head, BTreeSet::new())));
-    }
-    assert!(
-        head.len() == base.len(),
-        "commits use the same hash algorithm"
+    assert_eq!(
+        head.len(),
+        base.len(),
+        "one repository uses one hash algorithm"
     );
+    let trailers = if base == head {
+        Trailers::default()
+    } else {
+        let withdrawals_only =
+            worktree::stack::tree_of(path, &head)? == worktree::stack::tree_of(path, &base)?;
+        confirmation_trailers(path, &base, &head, withdrawals_only)?
+    };
+    Ok(Some(Committed {
+        base,
+        head,
+        trailers,
+    }))
+}
+
+fn confirmation_trailers(
+    path: &Path,
+    base: &str,
+    head: &str,
+    withdrawals_only: bool,
+) -> Result<Trailers, ArchonError> {
+    assert_ne!(base, head, "trailers require a later revision");
+    assert!(worktree::stack::is_commit_id(base) && worktree::stack::is_commit_id(head));
     let range = format!("{base}..{head}");
     let trailers = worktree::git(
         path,
@@ -364,18 +415,33 @@ fn committed_fixes(
             "log",
             "--no-merges",
             "--ancestry-path",
-            "--format=%(trailers:key=Review-Fix,valueonly,unfold,separator=%x0a)",
+            "--format=%x00%T %P%n%(trailers:key=Review-Fix,valueonly,unfold,separator=%x0a)",
             &range,
             "--",
         ],
     )?;
-    let fixes = trailers
-        .lines()
+    let mut ids = Trailers::default();
+    for entry in trailers
+        .split('\0')
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .collect();
-    Ok(Some((base, head, fixes)))
+        .filter(|entry| !entry.is_empty())
+    {
+        let mut lines = entry.lines();
+        let (tree, parent) = lines
+            .next()
+            .and_then(|header| header.split_once(' '))
+            .expect("git log gives the tree and parent of each descendant");
+        let mut trailers = lines.map(str::trim).filter(|id| !id.is_empty()).peekable();
+        if trailers.peek().is_none() {
+            continue;
+        }
+        if worktree::stack::tree_of(path, parent)? == tree {
+            ids.disputes.extend(trailers.map(str::to_owned));
+        } else if !withdrawals_only {
+            ids.fixes.extend(trailers.map(str::to_owned));
+        }
+    }
+    Ok(ids)
 }
 
 #[cfg(test)]

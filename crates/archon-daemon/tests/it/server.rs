@@ -14,9 +14,10 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::notify::{FeedEntry, FeedItem, NotificationKind};
 use archon_core::protocol::{
-    Clearable, ClientFrame, ClientKind, ErrorCode, ErrorReply, MIN_WEB_PROTOCOL_VERSION,
+    Clearable, ClientFrame, ClientKind, ErrorCode, ErrorReply, ItemPatch, MIN_WEB_PROTOCOL_VERSION,
     PROTOCOL_VERSION, Reply, RepoPatch, RepoRef, Request, ServerFrame, feature,
 };
+use archon_core::queue::MAX_BRIEF_BYTES;
 use archon_core::repo::{Repo, ShipMode};
 use archon_daemon::server;
 use archon_queue::store::keys;
@@ -26,6 +27,63 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 const WAIT: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn a_socket_amendment_that_would_overflow_item_replies_is_refused_before_commit() {
+    let h = Harness::new().await;
+    let (listener, _lock) = server::bind(&h.ctx).expect("bind");
+    let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
+    let mut client = Client::hello(&h.ctx.paths.socket, ClientKind::ArchonCli).await;
+    for (fill, accepted) in [('x', 4), ('"', 2)] {
+        let mut feed = Vec::new();
+        let request = common::enqueue_request(REPO_NAME, PIPELINE, "parser scope", common::plan());
+        let Reply::Item(mut kept) = client
+            .call(Request::Enqueue(request), &mut feed)
+            .await
+            .unwrap()
+        else {
+            panic!("enqueue replies with the item");
+        };
+        let amendment = fill.to_string().repeat(MAX_BRIEF_BYTES);
+        let refusal = loop {
+            assert!(kept.scope.version() <= 8, "an oversized append succeeded");
+            let update = Request::UpdateItem {
+                item: kept.id.clone(),
+                patch: ItemPatch {
+                    brief_append: Some(amendment.clone()),
+                    ..ItemPatch::default()
+                },
+            };
+            match client.call(update, &mut feed).await {
+                Ok(Reply::Item(updated)) => {
+                    assert_eq!(updated.scope.version(), kept.scope.version() + 1);
+                    assert_eq!(updated.scope.amendments().last().unwrap().1, amendment);
+                    kept = updated;
+                }
+                Err(error) => break error,
+                Ok(_) => panic!("update replies with the item"),
+            }
+        };
+        let get = Request::GetItem {
+            item: kept.id.clone(),
+        };
+        let read = client.call(get, &mut feed).await;
+        let Ok(Reply::ItemDetail(detail)) = read else {
+            panic!(
+                "item unreadable after amendment refusal {refusal:?}: {:?}",
+                read.err()
+            );
+        };
+        assert!(
+            detail.item == kept,
+            "the refused amendment must leave the item unchanged"
+        );
+        assert_eq!(refusal.code, ErrorCode::InvalidArgument, "{refusal:?}");
+        assert!(refusal.message.contains("scope"), "{refusal:?}");
+        assert_eq!(kept.scope.version(), 1 + accepted);
+    }
+    serving.abort();
+}
 
 #[tokio::test]
 async fn only_protocol_27_web_accepts_the_old_restart_default_at_the_socket() {

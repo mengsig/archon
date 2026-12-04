@@ -348,7 +348,10 @@ impl QueueItem {
             brief.ends_with(&format!("{display_text}\n")),
             "the amendment comes last"
         );
-        self.scope.append(&self.brief, text);
+        let mut scope = self.scope.clone();
+        scope.append(&self.brief, text);
+        scope.check_amended_size(&brief)?;
+        self.scope = scope;
         self.brief = brief;
         Ok(())
     }

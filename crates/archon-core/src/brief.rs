@@ -3,6 +3,13 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::error::ArchonError;
+use crate::protocol::MAX_FRAME_BYTES;
+use crate::queue::MAX_BRIEF_BYTES;
+
+// Leave room in an item reply for the envelope, plan, and run metadata.
+const MAX_SCOPE_WIRE_BYTES: usize = MAX_FRAME_BYTES - 2 * MAX_BRIEF_BYTES;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BriefSource {
@@ -82,5 +89,33 @@ impl BriefScope {
         }
         self.amendments.push(text.to_owned());
         assert_eq!(self.amendments.last().map(String::as_str), Some(text));
+    }
+
+    pub(crate) fn check_amended_size(&self, brief: &str) -> Result<(), ArchonError> {
+        assert!(!brief.is_empty());
+        assert!(!self.amendments.is_empty());
+        // Item detail can also echo steer text in its audit records.
+        let mut size = JsonBytes::default();
+        serde_json::to_writer(&mut size, &(brief, self, &self.amendments))?;
+        if size.0 > MAX_SCOPE_WIRE_BYTES {
+            return Err(ArchonError::Invalid(format!(
+                "amendment would make the item scope exceed {MAX_SCOPE_WIRE_BYTES} encoded bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct JsonBytes(usize);
+
+impl std::io::Write for JsonBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

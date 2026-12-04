@@ -35,7 +35,12 @@ pub(super) async fn reconnect(h: &Harness, aether: &FakeAether) {
 }
 
 pub(super) async fn restart(h: &mut Harness, aether: &FakeAether) {
-    h.restart();
+    let config = h.ctx.config.clone();
+    restart_with(h, aether, config).await;
+}
+
+pub(super) async fn restart_with(h: &mut Harness, aether: &FakeAether, config: Config) {
+    h.restart_with(config);
     let ctx = Arc::get_mut(&mut h.ctx).unwrap();
     ctx.backend = Arc::new(AetherBackend::new(
         ctx.aether.clone(),

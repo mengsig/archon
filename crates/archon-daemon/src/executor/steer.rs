@@ -359,9 +359,14 @@ async fn apply(
         }
         let notices = scope_notices(&change, by, workspaces)?;
         let routing = asked.plan.as_ref().map(|(filled, _)| &filled.routing);
-        store_blueprint(&mut store, &run, &change, now, routing)?;
+        let updates = live_updates(&store, &change, by)?;
+        store_blueprint(&mut store, &run, &change, now, routing, &updates)?;
         follow.merge(cancel_group(&mut store, table, &change, by, now)?);
-        follow.steers = owe_live(&mut store, &change, by, notices)?;
+        for (id, text) in notices {
+            let note = change.note.as_deref().expect("the notice has an amendment");
+            owe_note(&mut store, &id, note, by, text)?;
+        }
+        follow.steers = stage_tunes(&change).map(|(id, _)| id.clone()).collect();
         audit::record(&mut store, &run.item, Some(&run.id), record)?;
     }
     let text = history_line(&run.item, by, &what, change.note.as_deref());
@@ -405,14 +410,20 @@ fn store_blueprint(
     change: &Change,
     now: Timestamp,
     routing: Option<&RoutingUpdate>,
+    updates: &[(String, String)],
 ) -> Result<(), ArchonError> {
     let stored = store.item(&run.item)?;
     let mut item = change.blueprint.item.clone();
     assert_eq!(stored.id, item.id, "a steer changes its own item");
     assert_eq!(stored.state, item.state, "a steer leaves the item's state");
-    if item != stored || routing.is_some() {
+    if item != stored || routing.is_some() || !updates.is_empty() {
         item.updated_at = now.max(stored.updated_at);
-        let entries = routing.map_or_else(Vec::new, RoutingUpdate::entries);
+        let mut entries = routing.map_or_else(Vec::new, RoutingUpdate::entries);
+        entries.extend(
+            updates
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
         store.update_item_with_kv(&item, &entries)?;
     }
     recover::save_run_vars(store, &run.id, &change.blueprint.vars)?;
@@ -465,20 +476,16 @@ fn cancel_group(
     Ok(follow)
 }
 
-/// Put the steer on the stored request of every live stage run it reaches
-/// and owe its agents the rest. Returns the stage runs owed something.
-fn owe_live(
-    store: &mut Store,
+/// Commit the item budget, stage grants, and their lead patches together.
+fn live_updates(
+    store: &Store,
     change: &Change,
     by: SteeredBy,
-    mut notices: BTreeMap<StageRunId, ScopeNotice>,
-) -> Result<Vec<StageRunId>, ArchonError> {
-    let mut owing = Vec::new();
-    for (id, tune) in &change.live {
-        if change.cancel.contains(id) {
-            continue;
-        }
+) -> Result<Vec<(String, String)>, ArchonError> {
+    let mut updates = Vec::new();
+    for (id, tune) in stage_tunes(change) {
         let mut stored = load_spawn(store, id)?;
+        let before = stored.granted_budget();
         let lead = Delivery {
             key: NotificationId::new().as_str().to_owned(),
             choice: tune.choice.clone(),
@@ -492,22 +499,25 @@ fn owe_live(
             helpers: None,
             relay: false,
         };
-        spawn::save_spawn(store, id, &stored)?;
+        if stored.granted_budget() != before {
+            updates.push((spawn::request_key(id), serde_json::to_string(&stored)?));
+        }
         if !lead.is_empty() {
-            owed::owe(store, id, lead)?;
+            updates.push(owed::appended(store, id, lead)?);
         }
-        if let Some(note) = &change.note {
-            if let Some(text) = notices.remove(id) {
-                owe_note(store, id, note, by, text)?;
-            } else {
-                assert!(stored.scope_in_create(), "a fresh create carries the scope");
-            }
-        }
-        owing.push(id.clone());
     }
-    assert!(owing.len() <= change.live.len(), "one entry per stage run");
-    assert!(notices.is_empty(), "each prepared notice was owed");
-    Ok(owing)
+    assert!(
+        updates.len() <= 2 * change.live.len(),
+        "one grant and one patch per stage"
+    );
+    Ok(updates)
+}
+
+fn stage_tunes(change: &Change) -> impl Iterator<Item = (&StageRunId, &Tune)> {
+    change
+        .live
+        .iter()
+        .filter(|(id, _)| !change.cancel.contains(*id))
 }
 
 type ScopeNotice = (String, Option<notice::AmendmentNotice>);
@@ -520,7 +530,7 @@ fn notice_workspaces(
         return Ok(BTreeMap::new());
     }
     let mut workspaces = BTreeMap::new();
-    for id in change.live.keys().filter(|id| !change.cancel.contains(id)) {
+    for (id, _) in stage_tunes(change) {
         let spawn = load_spawn(store, id)?;
         if !spawn.scope_in_create() {
             assert!(spawn.request.workspace.is_absolute());

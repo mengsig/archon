@@ -156,6 +156,15 @@ pub(super) fn owe(
     stage: &StageRunId,
     delivery: Delivery,
 ) -> Result<(), ArchonError> {
+    let (key, raw) = appended(store, stage, delivery)?;
+    store.kv_set(&key, &raw)
+}
+
+pub(super) fn appended(
+    store: &Store,
+    stage: &StageRunId,
+    delivery: Delivery,
+) -> Result<(String, String), ArchonError> {
     assert!(!delivery.is_empty(), "a delivery brings something");
     assert!(!delivery.key.is_empty(), "a delivery is keyed");
     assert!(
@@ -164,7 +173,7 @@ pub(super) fn owe(
     );
     let mut all = load(store, stage)?;
     all.push(delivery);
-    store.kv_set(&key(stage), &serde_json::to_string(&all)?)
+    Ok((key(stage), serde_json::to_string(&all)?))
 }
 
 /// Whether stage run `stage` is still owed a model step for `choice`, which

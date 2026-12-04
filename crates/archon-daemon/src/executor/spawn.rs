@@ -2268,6 +2268,14 @@ async fn spawn_bound(
     mut spawn: StoredSpawn,
     checked: &archon_core::model_tier::ModelCatalog,
 ) -> Result<Issued, ArchonError> {
+    if spawn.parent == ParentBinding::Bound
+        && spawn.request.cost_budget_usd.is_some()
+        && !ctx.config.limits.count_estimated_cost
+    {
+        // Check today's accounting policy without modifying the frozen create.
+        let mut budget_check = spawn.request.clone();
+        ctx.backend.prepare_spawn(&mut budget_check, false).await?;
+    }
     if spawn.parent == ParentBinding::Pending
         && let Some(refused) = bind_pending(ctx, stage, &mut spawn, checked).await?
     {

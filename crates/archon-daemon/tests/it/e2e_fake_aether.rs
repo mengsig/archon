@@ -1053,13 +1053,21 @@ async fn a_lost_preamble_create_replays_the_same_wire_payload_after_a_restart() 
 
     let dir = tempfile::tempdir().unwrap();
     let aether = start_aether(dir.path()).await;
-    let (mut h, item, original) = pending_preamble_create(&aether).await;
+    let grant = 9.61656196729238e-20;
+    let (mut h, item, original) = pending_preamble_create(&aether, grant).await;
     let [stage] = h.stages(&item.id).await.try_into().unwrap();
     assert_eq!(stage.state, StageState::Spawning);
     assert_eq!(original["idempotency_key"], stage.id.as_str());
     let preamble = original["config"]["child_preamble"].as_str().unwrap();
     assert_eq!(preamble.matches(&item.brief).count(), 1);
-    assert_eq!(original["config"]["cost_budget"], 2.0);
+    assert_eq!(original["config"]["cost_budget"], grant);
+
+    let payload = |frame| serde_json::to_vec(&repository_root::without_request_id(frame)).unwrap();
+    aether.script("create_agent", Scripted::Silent);
+    h.dispatch().await;
+    let [_, _, replay] = aether.received_named("create_agent").try_into().unwrap();
+    assert_eq!(payload(original.clone()), payload(replay));
+    assert_eq!(h.stages(&item.id).await[0].state, StageState::Spawning);
 
     aether.set_features(vec![]);
     repository_root::restart(&mut h, &aether).await;
@@ -1076,14 +1084,13 @@ async fn a_lost_preamble_create_replays_the_same_wire_payload_after_a_restart() 
         .unwrap();
     assert!(matches!(reply, Reply::Item(item) if item.budget_usd == Some(4.0)));
     h.dispatch().await;
-    assert_eq!(aether.received_named("create_agent").len(), 2);
+    assert_eq!(aether.received_named("create_agent").len(), 3);
     assert_eq!(h.stages(&item.id).await[0].state, StageState::Spawning);
 
     aether.set_features(vec![CHILD_PREAMBLE_FEATURE.into()]);
     repository_root::reconnect(&h, &aether).await;
     h.dispatch().await;
-    let [_, _, replay] = aether.received_named("create_agent").try_into().unwrap();
-    let payload = |frame| serde_json::to_vec(&repository_root::without_request_id(frame)).unwrap();
+    let [_, _, _, replay] = aether.received_named("create_agent").try_into().unwrap();
     assert_eq!(payload(original), payload(replay));
     let [running] = h.running().await.try_into().unwrap();
     assert_eq!(running.id, stage.id);
@@ -1094,6 +1101,7 @@ async fn a_lost_preamble_create_replays_the_same_wire_payload_after_a_restart() 
 
 async fn pending_preamble_create(
     aether: &FakeAether,
+    grant: f64,
 ) -> (Harness, archon_core::queue::QueueItem, Value) {
     use super::child_brief::{DELEGATING, DELEGATING_TOML};
     use archon_aether::wire::CHILD_PREAMBLE_FEATURE;
@@ -1115,7 +1123,7 @@ async fn pending_preamble_create(
     fleet.lock().unwrap().lose_next_reply = true;
     let mut config = Config::default();
     config.design.enabled = false;
-    config.limits.budget_usd_per_item = 2.0;
+    config.limits.budget_usd_per_item = grant;
     let h = harness_with_config(aether, ClientOptions::default(), config).await;
     h.add_pipeline(DELEGATING, DELEGATING_TOML);
     repository_root::reconnect(&h, aether).await;
@@ -1131,6 +1139,50 @@ async fn pending_preamble_create(
         "the create landed"
     );
     (h, item, original)
+}
+
+#[tokio::test]
+async fn a_frozen_stage_rechecks_the_accounting_policy_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let aether = start_aether(dir.path()).await;
+    let fleet = script_fleet(&aether);
+    script_budget_models(&aether);
+    aether.script(
+        "create_agent",
+        Scripted::reply("agent", fake::agent(&node_id(1), None)),
+    );
+    aether.script("create_agent", Scripted::Silent);
+    let mut config = Config::default();
+    config.design.enabled = false;
+    config.limits.budget_usd_per_item = 2.0;
+    let mut h = harness_with_config(&aether, ClientOptions::default(), config.clone()).await;
+    repository_root::reconnect(&h, &aether).await;
+    let mut plan = common::plan();
+    plan.0.get_mut("implement").unwrap()[0] = common::choice(REVIEW_MODEL, Effort::Low);
+    let item = h
+        .enqueue_with("restart with estimates disabled", plan)
+        .await
+        .unwrap();
+    h.dispatch().await;
+    let [stage] = h.stages(&item.id).await.try_into().unwrap();
+    assert_eq!(stage.state, StageState::Spawning);
+    assert!(
+        fleet.lock().unwrap().by_key.is_empty(),
+        "no agent accepted the create"
+    );
+    assert_eq!(aether.received_named("create_agent").len(), 2);
+
+    config.limits.count_estimated_cost = false;
+    repository_root::restart_with(&mut h, &aether, config).await;
+    h.dispatch().await;
+    let StageState::Failed { error } = &h.stages(&item.id).await[0].state else {
+        panic!("the frozen create must obey the current accounting policy");
+    };
+    assert!(
+        error.contains("count_estimated_cost is disabled"),
+        "{error}"
+    );
+    assert_eq!(aether.received_named("create_agent").len(), 2);
 }
 
 #[tokio::test]

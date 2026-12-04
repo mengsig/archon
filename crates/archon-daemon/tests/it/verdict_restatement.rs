@@ -157,7 +157,7 @@ requires_repo = false
 [[stage]]
 id = "review"
 kind = "review"
-prompt = "review.md"
+prompt = "check-deliverable.md"
 gate = "all_pass"
 "#;
 
@@ -219,9 +219,15 @@ async fn check_standalone_blocker(citation: bool, probe: bool, legacy: bool) {
 
 async fn at_standalone_review(h: &Harness) -> (QueueItem, StageRun) {
     h.add_pipeline("standalone-review", STANDALONE);
+    std::fs::write(
+        h.repo
+            .join(".archon/pipelines/standalone-review/check-deliverable.md"),
+        "Check the deliverable and record your verdict.",
+    )
+    .expect("write the standalone review prompt");
     let plan = ModelPlan([("review".into(), vec![choice(MODEL, Effort::Medium)])].into());
     let item = h
-        .enqueue_in("standalone-review", "independent review", plan)
+        .enqueue_in("standalone-review", "Check a deliverable", plan)
         .await
         .unwrap();
     h.dispatch().await;

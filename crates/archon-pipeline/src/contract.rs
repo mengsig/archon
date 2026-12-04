@@ -336,9 +336,8 @@ pub fn builder_rules(
     }
     out.push_str(
         "; your builders (every child but a reviewer) run on the worker models this \
-         Delegation section allows. Weigh both before you split: a weaker or cheaper model \
-         loses more to splitting, through requirements that drift between parts and errors \
-         at integration.\n",
+         Delegation section allows. Check their capacity and capabilities against the work \
+         each would own and what you must integrate and verify.\n",
     );
     out.push_str(BUILDER_BRIEF);
     out.push_str(&builder_record(true));
@@ -813,14 +812,11 @@ pub fn without_review_rules(instructions: &str) -> Option<String> {
     Some(kept)
 }
 
-/// What the stage holding its run's review does and records, for `duty`.
-fn review_rules(duty: ReviewDuty) -> String {
-    assert!(
-        !duty.may_skip || duty.reviewers == 1,
-        "a skip stands in for one reviewer"
-    );
-    let (who, named) = match duty.reviewers {
-        0 => return NO_REVIEW_RULES.to_owned(),
+/// Who the lead delegates and how the ship record lists their IDs.
+fn review_delegates(duty: ReviewDuty) -> (String, String) {
+    assert!(duty.reviewers > 0, "this stage owes a review");
+    assert!(!duty.may_skip || duty.reviewers == 1);
+    match duty.reviewers {
         1 => (
             "an agent you delegate to that wrote none of it".to_owned(),
             "\"<agent id>\"".to_owned(),
@@ -836,7 +832,16 @@ fn review_rules(duty: ReviewDuty) -> String {
                 .collect::<Vec<_>>()
                 .join(", "),
         ),
-    };
+    }
+}
+
+/// What the stage holding its run's review does and records, for `duty`.
+fn review_rules(duty: ReviewDuty) -> String {
+    if duty.reviewers == 0 {
+        assert!(!duty.may_skip, "a skip stands in for one reviewer");
+        return NO_REVIEW_RULES.to_owned();
+    }
+    let (who, named) = review_delegates(duty);
     let skip = match duty.may_skip {
         true => REVIEW_SKIP_RULE,
         false => "",
@@ -868,11 +873,14 @@ fn review_rules(duty: ReviewDuty) -> String {
              with only follow-ups before ordering more fixes.\n"
         )
     };
+    let whole_order = crate::child_brief::ReviewerOrder::Inspection.text();
     let rules = format!(
         "{REVIEW_HEADING}\n\
          {HOLDS_REVIEW}: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
-         {REVIEWER_VERDICT_RULES}{follow_ups}\
+         {REVIEWER_VERDICT_RULES}\
+         - For whole-change reviewers: {whole_order}\n\
+         - List follow-ups in your summary{follow_ups}\
          - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
          (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
          ```json\n{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [{named}]}}}}\n```\n\n\
@@ -1128,7 +1136,7 @@ fn own_reviewer_rules(instructions: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The sentence of every contract issued since blockers need a probe.
-pub const PROBE_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
+pub use crate::child_brief::DEMOTION_RULE as PROBE_RULE;
 
 pub const FIX_REVIEW_RULE: &str = "Fix reviews classify each new blocker independently.";
 
@@ -1174,6 +1182,13 @@ pub fn reviews_before_probes(instructions: &str) -> bool {
 pub fn has_fix_review_order(instructions: &str) -> bool {
     review_section(instructions)
         .is_some_and(|section| section.contains(FIX_REVIEW_RULE) && section.contains(PROBE_RULE))
+}
+
+/// Whether the issued contract allows inspection evidence on a whole-change read.
+pub fn admits_inspection(instructions: &str) -> bool {
+    review_section(instructions).is_some_and(|section| {
+        section.contains(PROBE_RULE) && section.contains(crate::child_brief::INSPECTION_RULE)
+    })
 }
 
 /// The reviewers contract `instructions` names, as rendered here, each at
@@ -1273,24 +1288,17 @@ pub const REVIEWER_COUNT_RULE: &str =
     "No more, not even to confirm a pass: another only for a read the rules below require.";
 
 const REVIEWER_VERDICT_RULES: &str = "\
-- Paste this JSON verbatim into each reviewer's instructions as its `complete_task` `structured`, \
-never prose alone. Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
+- Paste this `complete_task` `structured` JSON verbatim into each reviewer's instructions. \
+Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
 ```json\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
 ```\n\n\
-Use `\"fail\"` with findings for failures. The `verdict` is exactly `\"pass\"` or \
-`\"fail\"`, or `\"unable\"` with a `reason` when tools prevent review. An unable review counts \
-for no round. A pass lists only follow-ups. Ask it to check its verdict with \
-`mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n\
-- Blocking findings are correctness bugs, security or safety issues, failing or missing \
-tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
-`false`: only blocking ones fail. On whole-change reads, a new blocker quotes the request, or a spec or doc line \
-with its path, in `citation`, and gives `probe`, `{\"command\", \"expected\", \"observed\"}` \
-all filled: a probe you can rerun that shows the violation (a surviving mutant for a missing \
-test). Archon records a new blocker lacking either as a follow-up. Tell whole-change reviewers to list the behaviour the request \
-requires or clearly implies (ordering and precedence, boundaries, invariants of rejected \
-operations, interface shapes, formats), probe the change themselves, and report every finding in one verdict. A re-reviewer marks a missing or weak test it finds \
-anew `\"category\": \"test-gap\"`: a follow-up. List the rest as follow-ups in your summary";
+A pass lists only follow-ups. Use `\"fail\"` with blockers or `\"unable\"` with a `reason` if tools prevent review. \
+Unable counts for no round. Ask reviewers to precheck with `mcp__archon__submit_verdict` if available. \
+If `structured` is unavailable, return only the JSON.\n\n\
+- Mark every finding `\"blocking\": true` or `false`. Blockers are correctness, security or safety \
+defects, failing or missing tests for changed behaviour, or broken documented behaviour in scope. \
+In a re-review, a new missing or weak test is a follow-up with `\"category\": \"test-gap\"`.\n";
 
 /// Distinct heads failed with blockers before escalation or one confirmation.
 /// Parallel reviewers of one head count as one round in the stage attempt.
@@ -1302,22 +1310,17 @@ pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
 
 const REVIEW_ROUNDS_RULE: &str = "\
 - Delegate with `wait: false`, then use `wait_for`. Wait for all readers before editing. \
-Replace any cancelled reader with a whole-change read. Commit fixes with a \
-`Review-Fix: <id>` trailer per blocker. Reread the text a blocker cites first; if the request \
-or spec refutes it, change no code: commit its trailer (empty if need be) quoting the refuting \
-text, and list it as disputed. The next reviewer upholds it, listed with its `id` and a \
-`citation`, or gives it `\"status\": \"withdrawn\"` in `resolved_findings`. Give delta reviewers \
-the request verbatim, the first failed head (or first reviewed head if none failed), and a fix \
-mandate of each open finding's ID, required change, cited text, and what changed to address it. \
-Have one new reviewer verify each open finding's \
-fix and read only the delta from the last reviewed head, including after a pass. Amend \
-or rebase needs whole-change reads. List all open findings and their IDs \
-(`reviewer-agent:1-based position in findings`) in the prompt. \
-Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward \
-unless a pass covered the committed fix. The last pass reads the final head. \
-Use the merge base for a whole read. After 3 heads fail with blockers, commit all fixes and wait \
-for Archon's one final confirmation. Use its base and head. On pass, precheck and complete. \
-The stage ends after 30 minutes with no new commit or running child. If you cannot commit every fix, fail.\n";
+Replace cancelled readers with whole-change reads. Commit a `Review-Fix: <id>` trailer per blocker. \
+Reread its citation first. If the request or spec refutes it, dispute it and commit its trailer with \
+the refuting text and no code change. The reviewer upholds it with `id` and `citation` or gives it \
+`\"status\": \"withdrawn\"` in `resolved_findings`. Give delta reviewers the request verbatim, the first failed \
+head (or first reviewed head if none failed), and each open finding's ID (`reviewer-agent:1-based position in findings`), \
+required fix, cited text and how you addressed it. One new reviewer verifies the fixes and reads only the delta \
+from the last reviewed head, including after a pass. Use the merge base for whole reads. Ask for \
+`resolved_findings` and open `findings[].id`. Carry omissions forward unless a pass covered the committed fix. \
+After 3 heads fail with blockers, commit all fixes and wait for Archon's one final confirmation. Use its base and head. \
+On pass, precheck and complete. The stage ends after 30 minutes with no new commit or running child. \
+Fail if any required fix cannot be committed.\n";
 
 /// A review-only lead's rounds: one, whose findings it records rather than fixes.
 const REVIEW_ONLY_ROUNDS_RULE: &str = "\
@@ -2052,18 +2055,18 @@ mod tests {
             for said in [
                 "Delegate with `wait: false`, then use `wait_for`",
                 "Wait for all readers before editing",
-                "Replace any cancelled reader with a whole-change read",
-                "Commit fixes with a `Review-Fix: <id>` trailer per blocker",
-                "one new reviewer verify each open finding's fix",
-                "read only the delta from the last reviewed head, including after a pass",
-                "Amend or rebase needs whole-change reads",
-                "List all open findings and their IDs",
-                "Ask for `resolved_findings` and `findings[].id` for open issues",
+                "Replace cancelled readers with whole-change reads",
+                "Commit a `Review-Fix: <id>` trailer per blocker",
+                "One new reviewer verifies the fixes",
+                "reads only the delta from the last reviewed head, including after a pass",
+                "After amend or rebase, get a whole-change pass",
+                "each open finding's ID",
+                "Ask for `resolved_findings` and open `findings[].id`",
                 "Carry omissions forward",
                 "On pass, precheck and complete",
                 FIX_REVIEW_RULE,
                 crate::child_brief::FIX_REVIEW_SCOPE,
-                "If you cannot commit every fix, fail",
+                "Fail if any required fix cannot be committed",
                 "As many as the review asks must have read the whole change",
                 "must have passed the branch head itself, whole or as a delta from a reviewed base",
                 "stands until a pass read past it",
@@ -2073,10 +2076,14 @@ mod tests {
                 &format!(
                     "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
                 ),
-                "marks a missing or weak test it finds anew `\"category\": \"test-gap\"`: a follow-up",
-                "On whole-change reads, a new blocker quotes the request, or a spec or doc line with its path, in `citation`",
+                "a new missing or weak test is a follow-up with `\"category\": \"test-gap\"`",
+                crate::child_brief::REVIEW_PRINCIPLES,
+                crate::child_brief::BLOCKER_CITATION,
+                crate::child_brief::BLOCKER_PROBE,
+                crate::child_brief::INSPECTION_RULE,
                 "Archon records a new blocker lacking either as a follow-up",
-                "if the request or spec refutes it, change no code",
+                "If the request or spec refutes it, dispute it",
+                "with the refuting text and no code change",
                 "or gives it `\"status\": \"withdrawn\"` in `resolved_findings`",
                 "Give delta reviewers the request verbatim, the first failed head",
             ] {
@@ -2100,6 +2107,15 @@ mod tests {
             let issued = work_contract(owing(reviewers, false));
             assert_eq!(issued.matches(PROBE_RULE).count(), 1, "stated once");
             assert!(!issued_before_probes(&issued));
+            assert!(admits_inspection(&issued));
+            let probe_only = issued.replace(crate::child_brief::INSPECTION_RULE, "");
+            assert!(!issued_before_probes(&probe_only));
+            assert!(has_fix_review_order(&probe_only));
+            assert!(!admits_inspection(&probe_only));
+            assert!(!admits_inspection(&format!(
+                "{probe_only}{}",
+                lesson(crate::child_brief::INSPECTION_RULE)
+            )));
             let quoting_old = format!("{issued}{}", lesson(CITATION_RULE));
             assert!(
                 !issued_before_probes(&quoting_old),
@@ -2111,6 +2127,7 @@ mod tests {
             for before in [&legacy, &oldest] {
                 assert!(issued_before_probes(before), "the rule it was issued");
                 assert!(reviews_before_probes(before), "its reviewers are told it");
+                assert!(!admits_inspection(before));
                 let quoting_new = format!("{before}{}", lesson(PROBE_RULE));
                 assert!(
                     issued_before_probes(&quoting_new) && reviews_before_probes(&quoting_new),
@@ -2532,8 +2549,7 @@ mod tests {
         }
     }
 
-    /// The adaptive lead builds alone by default and splits only large,
-    /// independent work, weighing its own and its builders' capability.
+    /// The adaptive lead splits according to the work and available capacity.
     #[test]
     fn the_adaptive_build_prompt_has_the_lead_choose_whether_to_split() {
         let adaptive = crate::Catalog::builtin()
@@ -2548,11 +2564,10 @@ mod tests {
         let build = adaptive.prompts.get("build.md").expect("the build prompt");
         for said in [
             "You decide whether to build it alone or to split it",
-            "Build it yourself by default",
-            "When in doubt, do not split.",
-            "weaker or\n   cheaper models lose more to splitting",
-            "anything that touches a shared invariant",
-            "2 to\n   8 parts",
+            "with clear ownership, interfaces and end-to-end acceptance",
+            "lead when shared context, integration or validation dominates",
+            "capacity and the capabilities of the agents available",
+            "limit of 2 to 8 parts",
             "copy every cross-cutting\n   requirement into the brief of each part",
             "only after its prerequisite is integrated",
             "Tell each builder what your contract's Builders section asks for",
@@ -2578,7 +2593,7 @@ mod tests {
         for said in [
             "## Builders",
             "You run on `claude-code/opus`, the strong tier, at medium effort",
-            "a weaker or cheaper model loses more to splitting",
+            "Check their capacity and capabilities against the work",
             "\"builders\": {\"started\"",
             "0 when you built alone",
             "You may let builders talk to each other",
@@ -2802,7 +2817,7 @@ mod tests {
         assert_eq!(reviewing.matches("## Verdict").count(), 1);
         let building = work_contract(owing(1, false));
         assert!(building.contains("with a blocking finding open, call `fail_task` and say which."));
-        assert!(building.contains("Commit fixes with a `Review-Fix: <id>` trailer per blocker"));
+        assert!(building.contains("Commit a `Review-Fix: <id>` trailer per blocker."));
         assert!(building.contains("a failed one whose findings you fixed included:"));
         assert!(building.contains("follow-ups in your summary and `pr.body`.\n"));
         assert!(!building.contains("## Verdict"));
@@ -3208,22 +3223,20 @@ mod tests {
             "reviewed by an agent you delegate to that wrote none of it",
             "{\"review\": {\"verdict\": \"pass\", \"reviewers\": [\"<agent id>\"]}}",
             "{\"review\": {\"verdict\": \"skipped\", \"reason\": \"<why this change needed none>\"}}",
-            "Paste this JSON verbatim into each reviewer's instructions",
-            "never prose alone",
+            "Paste this `complete_task` `structured` JSON verbatim into each reviewer's instructions",
             "{\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\"",
-            "Use `\"fail\"` with findings for failures",
-            "The `verdict` is exactly `\"pass\"` or `\"fail\"`",
+            "Use `\"fail\"` with blockers or `\"unable\"` with a `reason`",
             "A pass lists only follow-ups",
-            "check its verdict with `mcp__archon__submit_verdict`",
-            "its last message is the JSON alone",
+            "precheck with `mcp__archon__submit_verdict`",
+            "If `structured` is unavailable, return only the JSON",
             "`wait_for` takes `tsk_…` IDs",
             "Give full hashes for `head` (reviewed commit) and `base` (diff start)",
             "Name distinct reviewers you delegated, earlier whole reads included",
             "must have passed the branch head itself",
             "Name each reviewer the pass rests on, a failed one whose findings you fixed included",
-            "Blocking findings are correctness bugs, security or safety issues",
-            "mark every finding `\"blocking\": true` or `false`",
-            "List the rest as follow-ups",
+            "Blockers are correctness, security or safety defects",
+            "Mark every finding `\"blocking\": true` or `false`",
+            "List follow-ups in your summary and `pr.body`",
             "write no `REVIEW:` line yourself",
         ] {
             assert!(rules.contains(said), "missing {said:?} in {rules}");

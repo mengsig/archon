@@ -1,0 +1,19 @@
+{
+  "note": "Synthetic reviewer results with a complete_task payload in the summary.",
+  "reviewers": [
+    {
+      "agent": "reviewer-01",
+      "result": {
+        "summary": "{\"summary\":\"Reviewed inventory.py. The report lists shelf labels in alphabetical order. The sample output matches.\",\"structured\":{\"verdict\":\"pass\",\"head\":\"000001a00000000000000000000000000000000a\",\"base\":\"000001b\",\"findings\":[]}}",
+        "artifacts": []
+      }
+    },
+    {
+      "agent": "reviewer-02",
+      "result": {
+        "summary": "{\"summary\":\"Reviewed inventory.py and test_inventory.py. Empty shelves appear in the report with a count of zero. The inventory tests passed.\",\"structured\":{\"verdict\":\"pass\",\"head\":\"000001c00000000000000000000000000000000a\",\"base\":\"000001d00000000000000000000000000000000a\",\"findings\":[]}}",
+        "artifacts": []
+      }
+    }
+  ]
+}

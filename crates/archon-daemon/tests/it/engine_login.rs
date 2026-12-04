@@ -203,20 +203,8 @@ async fn a_restart_keeps_holding_the_engine_without_a_second_blocker() {
     assert_eq!(h.kv(archon_daemon::engine_login::HOLDS_KEY).await, None);
 }
 
-/// The stored deadline of the stage run `id`'s spawn.
-async fn stored_deadline(
-    h: &Harness,
-    id: &archon_core::id::StageRunId,
-) -> Option<archon_core::Timestamp> {
-    let raw = h.kv(&format!("spawn_request:{id}")).await.expect("stored");
-    let spawn: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    serde_json::from_value(spawn["request"]["deadline"].clone()).expect("a deadline or null")
-}
-
-/// A stage has no deadline, so a wake that waited on its engine is given
-/// none for the wait and told none.
 #[tokio::test]
-async fn a_waiting_wake_is_given_no_deadline() {
+async fn a_login_wait_acquires_a_park_deadline_only_on_resume() {
     let h = Harness::new().await;
     h.enqueue("waits on its login").await;
     h.dispatch().await;
@@ -226,16 +214,23 @@ async fn a_waiting_wake_is_given_no_deadline() {
     h.settle_running(login_failed).await;
     h.dispatch().await;
     let waiting = h.live_stages().await.remove(0);
-    assert_eq!(stored_deadline(&h, &waiting.id).await, None);
+    assert_eq!(common::stored_deadline(&h, &waiting).await, None);
 
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     h.backend.log_in(ENGINE);
+    let before = archon_core::now();
     h.dispatch().await;
-    assert_eq!(h.backend.woken(), [agent]);
-    assert_eq!(
-        stored_deadline(&h, &waiting.id).await,
-        None,
-        "nothing to move"
+    assert_eq!(h.backend.woken(), std::slice::from_ref(&agent));
+    let until = common::stored_deadline(&h, &waiting)
+        .await
+        .expect("the resumed agent's park");
+    let park = chrono::Duration::days(7);
+    assert!((before + park..=archon_core::now() + park).contains(&until));
+    assert!(
+        h.backend
+            .updates()
+            .iter()
+            .any(|(target, update)| { target == &agent && update.deadline == Some(until) })
     );
     let woken = h.ctx.store.lock().await.stage_run(&waiting.id).unwrap();
     let told = h.backend.resumed_with(&woken);

@@ -59,7 +59,7 @@ pub struct RiskInput<'a> {
     pub size: Option<DiffSize>,
 }
 
-/// An item's class and the signals that produced it.
+/// An item's class and the recorded policy inputs and inspection cues.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemRisk {
     pub class: RiskClass,
@@ -68,6 +68,7 @@ pub struct ItemRisk {
 
 /// The tag that makes work critical whatever else it says.
 pub const CRITICAL_TAG: &str = "risk:critical";
+pub const ELEVATED_TAG: &str = "risk:elevated";
 
 /// The signal an ordinary item of a small diff carries.
 const SMALL_SIGNAL: &str = "size:small";
@@ -90,7 +91,7 @@ const DOMAIN_STEMS: [(&str, &str); 13] = [
     ("migrat", "migration"),
 ];
 
-/// Tags and title words that make work mechanical when nothing else is risky.
+/// Tags and title words that indicate mechanical work absent assessed risk.
 const MECHANICAL_WORDS: [&str; 9] = [
     "docs",
     "documentation",
@@ -108,7 +109,7 @@ const MECHANICAL_PREFIXES: [&str; 5] =
     ["docs:", "docs(", "style:", "chore(release)", "chore(deps)"];
 
 /// Tags and title words naming release, CI or public-API work.
-const ELEVATED_WORDS: [&str; 5] = ["release", "ci", "public-api", "api", "workflow"];
+const SCOPE_WORDS: [&str; 5] = ["release", "ci", "public-api", "api", "workflow"];
 
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     let is_word = |c: char| c.is_alphanumeric() || c == '-';
@@ -161,6 +162,23 @@ pub fn tagged_size(tags: &[String]) -> Option<DiffSize> {
     })
 }
 
+/// Risk explicitly assessed on the item, independent of its wording.
+pub fn tagged_risk(tags: &[String]) -> Option<RiskClass> {
+    if tags
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case(CRITICAL_TAG))
+    {
+        Some(RiskClass::Critical)
+    } else if tags
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case(ELEVATED_TAG))
+    {
+        Some(RiskClass::Elevated)
+    } else {
+        None
+    }
+}
+
 /// The item's risk class from its recorded signals (7.6).
 pub fn classify(input: RiskInput<'_>) -> ItemRisk {
     let tags: Vec<String> = input.tags.iter().map(|t| t.to_lowercase()).collect();
@@ -175,28 +193,26 @@ pub fn classify(input: RiskInput<'_>) -> ItemRisk {
     if large {
         signals.push("size:large".to_owned());
     }
-    // A mechanical title names its release ("chore(release)"): the word alone makes it
-    // no release work, a tag does. Its other scope words count as in any title.
+    // Omit release as a scope cue when it only names a mechanical changelog or bump.
     let mechanical_named = mechanical_title(input.title);
     let scoped =
-        |w: &String| ELEVATED_WORDS.contains(&w.as_str()) && !(mechanical_named && w == "release");
-    let scope = tagged(&ELEVATED_WORDS).or_else(|| words(input.title).find(scoped));
+        |w: &String| SCOPE_WORDS.contains(&w.as_str()) && !(mechanical_named && w == "release");
+    let scope = tagged(&SCOPE_WORDS).or_else(|| words(input.title).find(scoped));
     signals.extend(scope.iter().map(|word| format!("scope:{word}")));
-    let tagged_critical = tags.iter().any(|t| t == CRITICAL_TAG);
-    if tagged_critical {
-        signals.push(CRITICAL_TAG.to_owned());
-    }
-    let domain = !found.is_empty();
-    let class = if tagged_critical || (domain && (strict || large)) {
-        RiskClass::Critical
-    } else if domain || strict || large || scope.is_some() {
-        RiskClass::Elevated
-    } else if mechanical_named || tagged(&MECHANICAL_WORDS).is_some() {
-        signals.push("mechanical".to_owned());
-        RiskClass::Mechanical
-    } else {
-        RiskClass::Ordinary
-    };
+    signals.extend(
+        [CRITICAL_TAG, ELEVATED_TAG]
+            .into_iter()
+            .filter_map(|tag| tagged(&[tag])),
+    );
+    let declared = tagged_risk(input.tags).or(strict.then_some(RiskClass::Elevated));
+    let class = declared.unwrap_or_else(|| {
+        if mechanical_named || tagged(&MECHANICAL_WORDS).is_some() {
+            signals.push("mechanical".to_owned());
+            RiskClass::Mechanical
+        } else {
+            RiskClass::Ordinary
+        }
+    });
     if class == RiskClass::Ordinary && input.size == Some(DiffSize::Small) {
         signals.push(SMALL_SIGNAL.to_owned());
     }
@@ -204,6 +220,7 @@ pub fn classify(input: RiskInput<'_>) -> ItemRisk {
         class == RiskClass::Ordinary || !signals.is_empty(),
         "every class but ordinary names the signal that made it"
     );
+    assert_eq!(class >= RiskClass::Elevated, declared.is_some());
     ItemRisk { class, signals }
 }
 

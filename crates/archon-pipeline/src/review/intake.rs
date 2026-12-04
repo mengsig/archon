@@ -113,7 +113,10 @@ pub fn normalize_submission(
             .iter()
             .filter(|(key, _)| !RECORD_FIELDS.contains(&key.as_str()))
         {
-            fields.entry(key.clone()).or_insert_with(|| value.clone());
+            let kept = fields.entry(key.clone()).or_insert_with(|| value.clone());
+            if longer_commit(key, value, kept) {
+                *kept = value.clone();
+            }
         }
     }
     *summary = prose;
@@ -123,6 +126,13 @@ pub fn normalize_submission(
         "one record, in `structured`"
     );
     Ok(())
+}
+
+/// Whether `given` spells an agreeing head or base more fully than `kept`, so the gate
+/// keeps the full commit that full-commit checks need.
+fn longer_commit(key: &str, given: &Value, kept: &Value) -> bool {
+    let size = |value| commit_of(Some(value)).map_or(0, |commit| commit.len());
+    matches!(key, "head" | "base") && size(given) > size(kept)
 }
 
 /// Whether two values of `key` say the same; a commit and its abbreviation agree, as the
@@ -821,6 +831,16 @@ mod tests {
         assert_eq!(
             (record["commit"].as_str(), record["pr"]["title"].as_str()),
             (Some(HEAD), Some("t"))
+        );
+        let short = json!({"verdict": "pass", "head": &HEAD[..7], "base": &FIRST[..7]});
+        let mut record = Some(json!({"head": HEAD, "base": FIRST}));
+        normalize_submission(&mut short.to_string(), &mut record)
+            .expect("the full spelling agrees");
+        let record = record.unwrap();
+        assert_eq!(
+            (record["head"].as_str(), record["base"].as_str()),
+            (Some(HEAD), Some(FIRST)),
+            "the full commit is kept over its abbreviation"
         );
         for abbreviated in [format!("{}...", &HEAD[..7]), HEAD[..7].to_ascii_uppercase()] {
             let mut given = Some(json!({"head": abbreviated}));

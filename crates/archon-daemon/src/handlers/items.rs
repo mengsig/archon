@@ -1270,7 +1270,14 @@ pub(super) async fn retry(
     by: Authority,
 ) -> Result<Reply, ArchonError> {
     let kept_catalog = match retry.model_plan {
-        None => Some(learned::request_catalog(ctx).await?),
+        None => {
+            let catalog = learned::request_catalog(ctx).await?;
+            Some(if catalog.not_ready_reason().is_some() {
+                learned::catalog(ctx).await?
+            } else {
+                catalog
+            })
+        }
         Some(_) => None,
     };
     let current = ctx.store.lock().await.item(id)?;
@@ -1394,7 +1401,7 @@ async fn kept_plan_writer(
     let policy = env.resolved_policy(ctx);
     let limits =
         learned::RoutingLimits::new(&ctx.config, &policy, env.max_default_tier(&ctx.config));
-    limits.release_below_minima(catalog, spec, &kept.id, &mut kept.model_plan);
+    limits.release_below_minima(catalog, spec, &kept.id, &mut kept.model_plan)?;
     let mut moves = Vec::new();
     let plan = if catalog.not_ready_reason().is_some() {
         kept.model_plan.checked_request_catalog(catalog, None)?

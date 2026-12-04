@@ -293,6 +293,28 @@ async fn routing_stats(h: &Harness) -> archon_core::lesson::LessonStats {
 }
 
 #[tokio::test]
+async fn stats_keep_history_when_pipeline_requires_explicit_autonomy() {
+    let h = Harness::with_config(crate::design_gate::live_config()).await;
+    samples(&h, "codex/cheap", 0.1, 5).await;
+    let before = routing_stats(&h).await;
+    assert!(before.routes.iter().any(|route| route.stage == "implement"));
+    let pipeline = routing_manifest(&h, "").replacen(
+        "[[stage]]",
+        "[[stage]]\nid = \"design\"\nkind = \"design\"\nprompt = \"implement.md\"\n\n[[stage]]",
+        1,
+    );
+    h.add_pipeline(PIPELINE, &pipeline);
+    let accepted = crate::design_gate::enqueue(&h, crate::design_gate::live(), None)
+        .await
+        .unwrap();
+    assert!(accepted.model_plan.0.contains_key("design"));
+    let after = routing_stats(&h).await;
+    assert_eq!(after.outcomes, before.outcomes);
+    assert_eq!(after.pipelines.len(), before.pipelines.len());
+    assert!(after.routes.is_empty());
+}
+
+#[tokio::test]
 async fn retry_without_a_replacement_plan_keeps_the_learned_explanation() {
     let h = Harness::new().await;
     samples(&h, "codex/cheap", 0.1, 5).await;
@@ -371,6 +393,35 @@ async fn rejected_update_keeps_the_active_route_explanation() {
     let store = h.ctx.store.lock().await;
     assert_eq!(store.item(&item.id).unwrap().model_plan, item.model_plan);
     assert_eq!(store.lesson_why(&item.id).unwrap().routing, before.routing);
+}
+
+#[tokio::test]
+async fn retry_checks_the_learned_tier_floor_after_catalog_recovers() {
+    let h = Harness::new().await;
+    h.set_catalog(routing_sample_catalog()).await;
+    routing_cohort(&h).await;
+    let (item, model, _) = feedback_common::default_route(&h).await;
+    assert_eq!(model, "codex/cheap");
+    let pipeline = routing_manifest(&h, "min_tier = \"strong\"");
+    h.add_pipeline(PIPELINE, &pipeline);
+    crate::effort_sizing::cancel(&h, &item.id).await;
+    let unavailable =
+        || archon_aether::fake::Scripted::refuse("internal", "catalog temporarily unavailable");
+    for _ in 0..2 {
+        h.catalog_server.script("list_models", unavailable());
+    }
+    let error = crate::effort_sizing::retry(&h, &item.id).await.unwrap_err();
+    assert!(error.to_string().contains("minimum tier strong"));
+    assert_eq!(h.item(&item.id).await.model_plan, item.model_plan);
+
+    h.catalog_server.script("list_models", unavailable());
+    let retried = crate::effort_sizing::retry(&h, &item.id).await.unwrap();
+    assert_eq!(
+        retried.model_plan.0["implement"],
+        [common::choice("codex/expensive", Effort::Low)]
+    );
+    let why = h.ctx.store.lock().await.lesson_why(&item.id).unwrap();
+    assert!(why.routing["implement"].starts_with("codex/expensive low:"));
 }
 
 #[tokio::test]

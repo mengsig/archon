@@ -84,10 +84,9 @@ impl<'a> Limits<'a> {
         assert!(effort <= choice.effort);
         assert!(self.sizing_cap.is_none_or(|cap| effort <= cap));
         min_tier.is_none_or(|floor| {
-            catalog.not_ready_reason().is_some()
-                || catalog
-                    .tier_of(&choice.model)
-                    .is_some_and(|tier| tier >= floor)
+            catalog
+                .tier_of(&choice.model)
+                .is_some_and(|tier| tier >= floor)
         }) && min_effort.is_none_or(|floor| effort >= floor)
     }
 
@@ -98,22 +97,32 @@ impl<'a> Limits<'a> {
         spec: &PipelineSpec,
         item: &QueueItemId,
         plan: &mut PlannedPlan,
-    ) {
+    ) -> Result<(), ArchonError> {
         for (key, origins) in plan.origins(item) {
             let ([origin], Some(stage)) = (origins.as_slice(), spec.stage(&key)) else {
                 continue;
             };
             let choices = &plan.0[&key];
             assert_eq!(choices.len(), 1, "the origins describe the carried plan");
-            if origin.model.source == PlanSource::Learned
-                && origin.model.is_movable()
-                && origin.effort.is_movable()
-                && !self.meets_minima(catalog, stage, &choices[0])
+            if origin.model.source != PlanSource::Learned
+                || !origin.model.is_movable()
+                || !origin.effort.is_movable()
             {
+                continue;
+            }
+            if let Some(tier) = stage.min_tier
+                && let Some(reason) = catalog.not_ready_reason()
+            {
+                return Err(ArchonError::Unavailable(format!(
+                    "check the minimum tier {tier} for stage {key:?} of {item} on retry: {reason}"
+                )));
+            }
+            if !self.meets_minima(catalog, stage, &choices[0]) {
                 let removed = plan.remove_key(&key);
                 assert!(removed, "the rejected slot is released for filling");
             }
         }
+        Ok(())
     }
 
     fn cap_plan(self, mut plan: ModelPlan) -> Result<ModelPlan, ArchonError> {

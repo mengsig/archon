@@ -120,28 +120,16 @@ pub(super) async fn stats(
             .map(|id| store.repo(&crate::resolve::repo_ref(id)))
             .transpose()?;
         let env = crate::resolve::RepoEnv::new(repo)?;
-        let resolved = match crate::knobs::resolve(
-            ctx,
-            &env,
-            Some(pipeline.pipeline.clone()),
-            &Default::default(),
-        ) {
-            Ok(resolved) => resolved,
-            // Unavailable pipelines still have history.
+        let spec = match default_enqueue_spec(ctx, &env, &pipeline.pipeline) {
+            Ok(spec) => spec,
+            // Pipelines without an admissible default still have history.
             Err(
-                ArchonError::NotFound(_) | ArchonError::Pipeline(_) | ArchonError::Forbidden(_),
-            ) => {
-                continue;
-            }
+                ArchonError::NotFound(_)
+                | ArchonError::Pipeline(_)
+                | ArchonError::Forbidden(_)
+                | ArchonError::Invalid(_),
+            ) => continue,
             Err(error) => return Err(error),
-        };
-        let spec = if matches!(
-            resolved.autonomy.proposal,
-            archon_core::autonomy::ProposalMode::Lavish | archon_core::autonomy::ProposalMode::Live
-        ) {
-            archon_pipeline::acceptance::augment(&resolved.spec)?
-        } else {
-            resolved.spec
         };
         let policy = env.resolved_policy(ctx);
         let limits = crate::learned::RoutingLimits::new(
@@ -157,4 +145,28 @@ pub(super) async fn stats(
     assert!(stats.corrected <= stats.outcomes);
     assert!(stats.merged <= stats.outcomes);
     Ok(Reply::LessonStats(Box::new(stats)))
+}
+
+fn default_enqueue_spec(
+    ctx: &DaemonContext,
+    env: &crate::resolve::RepoEnv,
+    name: &str,
+) -> Result<archon_pipeline::PipelineSpec, ArchonError> {
+    use archon_core::autonomy::ProposalMode;
+
+    let resolved = crate::knobs::resolve(ctx, env, Some(name.into()), &Default::default())?;
+    if matches!(
+        resolved.autonomy.proposal,
+        ProposalMode::Lavish | ProposalMode::Live
+    ) {
+        let spec = archon_pipeline::acceptance::augment(&resolved.spec)?;
+        assert_eq!(
+            spec.name(),
+            name,
+            "augmentation preserves the pipeline name"
+        );
+        assert!(spec.stage(archon_pipeline::acceptance::STAGE).is_some());
+        return Ok(spec);
+    }
+    Ok(resolved.spec)
 }

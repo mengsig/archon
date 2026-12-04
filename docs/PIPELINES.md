@@ -1571,8 +1571,9 @@ and has it reviewed:
   verbatim `quote` can replace the probe. Unsupported claims are follow-ups.
   On a fix review, use the full original request for reference and the list
   of open IDs and required fixes as the mandate, and check only the fixes and
-  what they touched: a new blocker only where a fix caused it (or a serious
-  security or data-loss defect), anything else a follow-up. The lead fixes
+  what they touched: a new blocker stays blocking when a fix caused it, when
+  it is a serious security or data-loss defect, or when the comparison is
+  inconclusive; only a proven pre-existing, non-serious one is a follow-up. The lead fixes
   the whole list in one batch, records each finding as fixed, disputed with
   why, or a follow-up, and corrects a refused review record itself rather
   than delegating another reviewer for it. Read the delta from the

@@ -44,8 +44,8 @@ pub const FIX_REVIEW_SCOPE: &str = "Archon review scope: fix delta";
 
 pub const FIX_REVIEW_ORDER: &str = "Fix review. Read the delta from the last reviewed head \
     and check each finding in the fix mandate. Check only the fixes and what they touched: \
-    raise a new blocker only where a fix caused it or under the serious classification below, \
-    and note anything else as a follow-up. Return verified IDs in `resolved_findings` \
+    a new would-be blocker stays blocking when a fix caused it, when it is serious, or when \
+    the comparison below is inconclusive; only a proven pre-existing non-serious one is a follow-up. Return verified IDs in `resolved_findings` \
     and list any still open with its `id`. Use the original request for reference when \
     checking the fixes and their effects. For each new would-be blocker give the input and wrong \
     result in `failure_scenario` and set `classification` to `regression` (cite changed lines in \
@@ -275,7 +275,7 @@ mod tests {
             fix.contains("Check only the fixes and what they touched"),
             "{fix}"
         );
-        assert!(fix.contains("only where a fix caused it"), "{fix}");
+        assert!(fix.contains("stays blocking when a fix caused it"), "{fix}");
         assert!(!fix.contains(WHOLE_READ), "{fix}");
     }
 

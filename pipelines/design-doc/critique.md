@@ -45,13 +45,14 @@ do not run commands that rewrite files.
    other repository changes are high findings. On later attempts, verify
    each claimed resolution of earlier findings against the revised design,
    checking only the revisions and what they touched: a new blocking finding
-   only where a revision caused it, anything else advice.
+   only where a revision caused it or it is a security or data-loss defect,
+   anything else advice.
 
-Read every file of the design once and report every finding in one verdict,
-general and design ones included, naming the files you covered. Name a
-recurring pattern once and list every instance. Give each finding its
-evidence: a failing command with its output, a `path:line` or quote, an
-artifact path, a doc reference or a URL.
+On the first attempt, read every file of the design once and report every
+finding in one verdict, general and design ones included, naming the files
+you covered. Name a recurring pattern once and list every instance. Give
+each finding its evidence: a failing command with its output, a
+`path:line` or quote, an artifact path, a doc reference or a URL.
 
 ## Severity and verdict
 

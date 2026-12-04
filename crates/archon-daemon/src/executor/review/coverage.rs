@@ -12,6 +12,8 @@
 //! a carried fail, anchored or not, stands as one of this attempt would.
 
 mod cut;
+mod repair;
+pub(super) use repair::{Missing, outstanding};
 mod fixes;
 mod unconfirmed;
 
@@ -635,22 +637,28 @@ pub(super) fn one_read_settles(
     }
     // Named reads lead `placed`, so the final read joins them last, before the unnamed.
     let mut with_final = placed.to_vec();
-    with_final.insert(
-        named_count(placed),
-        Placed {
-            agent: FINAL_READ.to_owned(),
-            named: true,
-            left_out: false,
-            carried: false,
-            pass: true,
-            head: head.to_owned(),
-            base: None,
-            scope_known: true,
-            superseded: false,
-            claims: Arc::default(),
-        },
-    );
+    with_final.insert(named_count(placed), passing_probe(FINAL_READ, head, None));
     Ok(counted(history, &with_final, head, owed)?.is_ok())
+}
+
+fn passing_probe(agent: &str, head: &str, base: Option<&str>) -> Placed {
+    assert!(!agent.is_empty());
+    assert!(
+        base.is_none_or(|base| base != head),
+        "a delta must have a diff"
+    );
+    Placed {
+        agent: agent.to_owned(),
+        named: true,
+        left_out: false,
+        carried: false,
+        pass: true,
+        head: head.to_owned(),
+        base: base.map(str::to_owned),
+        scope_known: true,
+        superseded: false,
+        claims: Arc::default(),
+    }
 }
 
 /// The readers a record of at most `limit` names keeps of `placed`, or `None`.

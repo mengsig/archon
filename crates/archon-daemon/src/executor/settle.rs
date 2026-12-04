@@ -2147,15 +2147,50 @@ async fn queue_spawns(
             store.update_run(&run)?;
         }
     }
+    let owed = table
+        .drivers
+        .get(&run.id)
+        .map_or(0, |driver| driver.reviewers_owed(&first.stage_id));
     let queue = table.pending.entry(run.id.clone()).or_default();
-    for plan in spawns {
+    for mut plan in spawns {
         let queued = queue.iter().any(|q| {
             (q.stage_id.as_str(), q.attempt, q.fan_index)
                 == (plan.stage_id.as_str(), plan.attempt, plan.fan_index)
         });
         if !queued {
+            Box::pin(brief_record_repair(ctx, &run, &mut plan, owed)).await?;
             queue.push(plan);
         }
+    }
+    Ok(())
+}
+
+async fn brief_record_repair(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    plan: &mut SpawnPlan,
+    owed: u32,
+) -> Result<(), ArchonError> {
+    if plan.record_repair != RecordRepair::Spent || owed == 0 {
+        return Ok(());
+    }
+    assert!(plan.attempt > 1, "an attempt precedes a repair");
+    assert!(
+        plan.reviewers.is_some(),
+        "the repair holds the stage's review"
+    );
+    let stages = ctx.store.lock().await.stage_runs(&run.id)?;
+    let repair = stages.iter().any(|prior| {
+        prior.stage_id == plan.stage_id
+            && prior.fan_index == plan.fan_index
+            && prior.attempt == plan.attempt - 1
+            && prior.record_repair == Some(RecordRepair::Open)
+            && prior.stopped_review_handoff().is_none()
+    });
+    if repair {
+        let advice = super::review::repair_advice(ctx, run, &plan.stage_id, owed).await?;
+        plan.prompt
+            .push_str(&super::repair::advice_section(&advice));
     }
     Ok(())
 }

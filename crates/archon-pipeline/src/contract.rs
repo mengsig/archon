@@ -796,17 +796,12 @@ fn delegate_all(many: u32, records_verdict: bool) -> String {
              count for nothing, and naming fewer fails the run"
         );
     }
-    let rule = format!(
-        "Delegate all {many} yourself; naming fewer fails the run. Where earlier runs of \
-         this item reviewed this branch, each whole-change read they made still counts \
-         toward the {many}: delegate only the whole-change reviewers they lack, and one \
-         delta reviewer of the commits after their last reviewed head"
-    );
-    assert!(
-        rule.contains("only the whole-change reviewers they lack"),
-        "partial carry"
-    );
-    rule
+    format!(
+        "Delegate all {many} yourself; naming fewer fails the run. When Archon carries \
+         reviews from earlier attempts or runs, those whole-change reads count toward the \
+         {many}. Follow the gate's outstanding review coverage for the head and delegate \
+         only the reads it still requires"
+    )
 }
 
 /// `instructions` without the section saying how its stage reviews and whom it
@@ -3334,10 +3329,9 @@ mod tests {
             "reviewed by 3 agents you delegate to, each working alone and none of which wrote any of it",
             "\"reviewers\": [\"<reviewer 1 agent id>\", \"<reviewer 2 agent id>\", \"<reviewer 3 agent id>\"]",
             "Delegate all 3 yourself; naming fewer fails the run",
-            // A run continuing a capped review owes the whole reads earlier runs lack, and a delta.
-            "each whole-change read they made still counts toward the 3: delegate only the \
-             whole-change reviewers they lack, and one delta reviewer of the commits after \
-             their last reviewed head",
+            "those whole-change reads count toward the 3",
+            "Follow the gate's outstanding review coverage for the head and delegate \
+             only the reads it still requires",
         ] {
             assert!(strict.contains(said), "missing {said:?} in {strict}");
         }

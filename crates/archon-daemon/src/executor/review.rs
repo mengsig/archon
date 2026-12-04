@@ -14,6 +14,7 @@ mod coverage;
 mod handoff;
 mod record;
 pub(super) mod recovery;
+mod repair;
 mod restate;
 mod rounds;
 
@@ -44,6 +45,7 @@ use coverage::{Base, Held, History, Verdicts};
 pub(super) use handoff::{FindingsFile, write_report};
 use record::{RecordedIds, Report, same_run_blockers};
 pub(super) use record::{attach as attach_rounds, prior_handoff, reviewer_order};
+pub(super) use repair::repair_advice;
 pub(super) use restate::reviewer_unreadable;
 pub(super) use rounds::{
     Capped, attempt_resumed, capped_at_completion, capped_on_failure,
@@ -1227,7 +1229,10 @@ pub(super) async fn missing_review_precheck(
     let all = CarriedSelection::All { shipped: None };
     let found = match carried_alone(ctx, run, &carried, all, owed).await? {
         Ok(found) => found,
-        Err(refusal) => return Ok(Some(refusal)),
+        Err(mut refusal) => {
+            refusal.why = repair::missing(ctx, run, &carried, owed).await?;
+            return Ok(Some(refusal));
+        }
     };
     let Some(review) = carried_offer(ctx, run, &carried, &found, owed).await? else {
         return Ok(Some(unnameable(ctx, run, &carried, &found, owed).await?));
@@ -1527,7 +1532,22 @@ async fn carried_reads(
     lead: &AetherAgentId,
 ) -> Result<Carried, ArchonError> {
     assert_eq!(stage.run, run.id, "a stage's own run");
-    let stages = earlier_stages(&*ctx.store.lock().await, run, stage, lead)?;
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    let stages = earlier_stages(&*ctx.store.lock().await, run, &stage.stage_id, Some(stage))?;
+    carry_stages(ctx, run, &stages).await
+}
+
+async fn carry_stages(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stages: &[StageRun],
+) -> Result<Carried, ArchonError> {
+    assert!(stages.iter().all(|stage| stage.aether_agent.is_some()));
+    debug_assert!(
+        stages
+            .iter()
+            .all(|stage| stage.state.is_terminal() || stage.run != run.id)
+    );
     let mut leads: Vec<&AetherAgentId> = Vec::new();
     for agent in stages.iter().filter_map(|s| s.aether_agent.as_ref()) {
         if !leads.contains(&agent) {
@@ -1547,7 +1567,7 @@ async fn carried_reads(
             }
         };
         let lead = (earlier, beneath.as_slice());
-        let others = carry_lead(ctx, (run, &stages), lead, &mut carried).await?;
+        let others = carry_lead(ctx, (run, stages), lead, &mut carried).await?;
         not_reviewers.extend(others);
     }
     assert_eq!(
@@ -1555,15 +1575,15 @@ async fn carried_reads(
         carried.reviewers.len(),
         "one reviewer per read"
     );
-    if let Some(lost) = carry_objections(ctx, &stages, &mut carried, &not_reviewers).await? {
-        tracing::warn!(stage = %stage.id, reviewer = %lost, "an earlier run's reviewer result is still unknown, so nothing is carried");
+    if let Some(lost) = carry_objections(ctx, stages, &mut carried, &not_reviewers).await? {
+        tracing::warn!(run = %run.id, reviewer = %lost, "an earlier run's reviewer result is still unknown, so nothing is carried");
         return Ok(Carried {
             lost: true,
             ..Carried::default()
         });
     }
     if !carried.reads.is_empty() {
-        tracing::info!(stage = %stage.id, reads = carried.reads.len(), "carrying earlier runs' reviews");
+        tracing::info!(run = %run.id, reads = carried.reads.len(), "carrying earlier runs' reviews");
     }
     Ok(carried)
 }
@@ -1790,17 +1810,16 @@ async fn carry_objections(
     Ok(None)
 }
 
-/// The attempts of `stage` in the item's earlier runs on `run`'s branch and in its worktree,
-/// then the settled earlier attempts of `run` itself, whose lead is not `lead`: a passing
-/// review a cold retry's predecessor left on record still counts. A review item's frozen
-/// head carries none.
+/// Predecessors on the same branch and worktree, then this run's settled attempts
+/// before `current`. A repair with no lead yet carries every settled attempt here.
 fn earlier_stages(
     store: &archon_queue::Store,
     run: &PipelineRun,
-    stage: &StageRun,
-    lead: &AetherAgentId,
+    stage_id: &str,
+    current: Option<&StageRun>,
 ) -> Result<Vec<StageRun>, ArchonError> {
-    assert_eq!(stage.run, run.id, "the stage is of the run");
+    assert!(!stage_id.is_empty());
+    assert!(current.is_none_or(|stage| stage.run == run.id && stage.stage_id == stage_id));
     if store
         .item(&run.item)?
         .onto
@@ -1810,6 +1829,10 @@ fn earlier_stages(
     }
     let same_branch =
         |r: &PipelineRun| r.id != run.id && r.branch == run.branch && r.workspace == run.workspace;
+    let lead = current.and_then(|stage| stage.aether_agent.as_ref());
+    let predecessor = |stage: &StageRun| {
+        stage.stage_id == stage_id && stage.aether_agent.as_ref().is_some_and(|a| Some(a) != lead)
+    };
     let mut stages = Vec::new();
     for earlier in store
         .runs_for_item(&run.item)?
@@ -1817,17 +1840,16 @@ fn earlier_stages(
         .filter(|r| same_branch(r))
     {
         let attempts = store.stage_runs(&earlier.id)?.into_iter();
-        stages.extend(attempts.filter(|s| {
-            s.stage_id == stage.stage_id && s.aether_agent.as_ref().is_some_and(|a| a != lead)
-        }));
+        stages.extend(attempts.filter(predecessor));
     }
     let carried_runs = stages.len();
     let mut own: Vec<StageRun> = store
         .stage_runs(&run.id)?
         .into_iter()
-        .filter(|s| s.stage_id == stage.stage_id && s.id != stage.id)
-        .filter(|s| s.state.is_terminal() && run_order(s) < run_order(stage))
-        .filter(|s| s.aether_agent.as_ref().is_some_and(|a| a != lead))
+        .filter(predecessor)
+        .filter(|s| {
+            s.state.is_terminal() && current.is_none_or(|stage| run_order(s) < run_order(stage))
+        })
         .collect();
     own.sort_by(|a, b| run_order(a).cmp(&run_order(b)));
     stages.extend(own);
@@ -1836,7 +1858,7 @@ fn earlier_stages(
         "earlier runs come first, the stage's own run after them"
     );
     assert!(
-        stages.iter().all(|s| s.id != stage.id),
+        current.is_none_or(|stage| stages.iter().all(|s| s.id != stage.id)),
         "the stage does not carry itself"
     );
     Ok(stages)

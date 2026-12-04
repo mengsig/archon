@@ -90,7 +90,10 @@ pub fn normalize_submission(
     let mut record = Verdict::json_fields(record, summary, verdictless);
     normalize(&mut record)?;
     let differs = |(key, value): (&String, &Value)| {
-        !value.is_null() && record.get(key).is_some_and(|kept| kept != value)
+        !value.is_null()
+            && record
+                .get(key)
+                .is_some_and(|kept| !same_claim(key, kept, value))
     };
     if verdictless
         .and_then(Value::as_object)
@@ -104,6 +107,15 @@ pub fn normalize_submission(
     {
         return Err(refusal("summary", TWICE));
     }
+    // Metadata beside the verdict, such as a stage's ship record, stays with it.
+    if let (Some(Value::Object(meta)), Value::Object(fields)) = (verdictless, &mut record) {
+        for (key, value) in meta
+            .iter()
+            .filter(|(key, _)| !RECORD_FIELDS.contains(&key.as_str()))
+        {
+            fields.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
     *summary = prose;
     *structured = Some(record);
     assert!(
@@ -111,6 +123,18 @@ pub fn normalize_submission(
         "one record, in `structured`"
     );
     Ok(())
+}
+
+/// Whether two values of `key` say the same; a commit and its abbreviation agree, as the
+/// gate reads them.
+fn same_claim(key: &str, kept: &Value, given: &Value) -> bool {
+    let commits = matches!(key, "head" | "base");
+    match (kept.as_str(), given.as_str()) {
+        (Some(kept), Some(given)) if commits && kept.len().min(given.len()) >= 7 => {
+            kept.starts_with(given) || given.starts_with(kept)
+        }
+        _ => kept == given,
+    }
 }
 
 /// The record standing for one intake refused: its verdict, the refusal, reads as
@@ -780,6 +804,30 @@ mod tests {
         let (mut output, mut record) = (format!("{{\"tests\": 12}}\n```json\n{fenced}\n```"), None);
         normalize_submission(&mut output, &mut record).expect("leading test output is no record");
         assert_eq!(record.as_ref().and_then(|r| r["head"].as_str()), Some(HEAD));
+    }
+
+    #[test]
+    fn promoting_a_summary_verdict_keeps_agreeing_metadata_and_the_ship_record() {
+        let pass = json!({"verdict": "pass", "head": HEAD, "findings": []});
+        let ship = json!({"head": &HEAD[..7], "commit": HEAD, "tree": FIRST,
+            "pr": {"title": "t", "body": "b"}, "checks": ["make ci"]});
+        let (mut summary, mut record) = (pass.to_string(), Some(ship));
+        normalize_submission(&mut summary, &mut record).expect("an abbreviation agrees");
+        let record = record.unwrap();
+        assert_eq!(
+            (record["verdict"].as_str(), record["head"].as_str()),
+            (Some("pass"), Some(HEAD))
+        );
+        assert_eq!(
+            (record["commit"].as_str(), record["pr"]["title"].as_str()),
+            (Some(HEAD), Some("t"))
+        );
+        let other = Some(json!({"head": FIRST}));
+        let why = normalize_submission(&mut pass.to_string(), &mut other.clone()).unwrap_err();
+        assert!(
+            why.starts_with("`summary`"),
+            "another commit is refused: {why}"
+        );
     }
 
     #[test]

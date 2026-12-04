@@ -1653,6 +1653,10 @@ its path, in `citation`, or gives `evidence`: a test name, command output or cod
 const STANDALONE_PROOF_RULE: &str = "- Each blocking review finding needs a verbatim `citation` \
 (request or spec/doc with path) and a rerunnable `probe` (`command`, `expected`, `observed`).\n";
 
+const STANDALONE_PROOF_RULE_LONG: &str = "- Each blocking review finding gives a `citation` (a verbatim \
+quote of the request, or a spec or doc line with its path) and a rerunnable `probe` with \
+`command`, `expected`, and `observed` all filled. Archon refuses a blocker lacking either.\n";
+
 const VERDICT_SUMMARY_RULE: &str = "\
 - End the `summary` with a final line that is exactly `VERDICT: PASS` or \
 `VERDICT: FAIL`, matching the structured verdict. A missing or unreadable verdict \
@@ -1666,9 +1670,8 @@ pub fn standalone_review_requires_proof(instructions: &str) -> bool {
     let section = verdict
         .split_once(SECTION_HEADING)
         .map_or(verdict, |(own, _)| own);
-    section
-        .lines()
-        .any(|line| line == STANDALONE_PROOF_RULE.trim_end())
+    let proof_rules = [STANDALONE_PROOF_RULE, STANDALONE_PROOF_RULE_LONG].map(str::trim_end);
+    section.lines().any(|line| proof_rules.contains(&line))
 }
 
 /// The verdict of a review-only run's lead: the review is the run's whole
@@ -1958,6 +1961,17 @@ mod tests {
             ] {
                 assert!(text.contains(said), "{kind:?}: missing {said:?}");
             }
+        }
+    }
+
+    #[test]
+    fn standalone_review_retains_its_issued_proof_rule() {
+        for rule in [STANDALONE_PROOF_RULE, STANDALONE_PROOF_RULE_LONG] {
+            let issued = format!("\n## Verdict\n\n{rule}");
+            assert!(standalone_review_requires_proof(&issued));
+
+            let legacy = format!("\n## Verdict\n\n{VERDICT_CITATION_RULE}\n## Example\n\n{rule}");
+            assert!(!standalone_review_requires_proof(&legacy));
         }
     }
 

@@ -2552,7 +2552,7 @@ async fn result_of(
     );
     let task = reviewer.task.as_ref().expect("picked with a task");
     match ctx.backend.task_outcome(task).await {
-        Ok(Some(outcome)) => Ok(normalized(outcome)),
+        Ok(Some(outcome)) => Ok(Ok(normalized(outcome))),
         // Aether shows the agent completed before its task settles.
         Ok(None) => Err(ArchonError::Unavailable(format!(
             "reviewer {}'s task {task} has not settled in Aether",
@@ -2563,17 +2563,18 @@ async fn result_of(
     }
 }
 
-/// A reviewer's `outcome` with its record in the canonical form every reader takes,
-/// or the refusal that names the field its reviewer must correct.
-fn normalized(mut outcome: StageOutcome) -> Result<StageOutcome, String> {
+/// A reviewer's `outcome` with its record in the canonical form every reader takes. A
+/// refused record reads as an invalid verdict naming the field to correct.
+fn normalized(mut outcome: StageOutcome) -> StageOutcome {
     if let StageOutcome::Completed {
         summary,
         structured,
     } = &mut outcome
+        && let Err(why) = review::normalize_submission(summary, structured)
     {
-        review::normalize_submission(summary, structured)?;
+        *structured = Some(review::refused_record(&why));
     }
-    Ok(outcome)
+    outcome
 }
 
 /// `lead`'s own children among its descendants `beneath`, in creation order. Aether

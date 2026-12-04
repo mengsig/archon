@@ -6,7 +6,7 @@ mod intake;
 mod resolved;
 
 pub use delta::DeltaHistory;
-pub use intake::{follow_ups, normalize, normalize_submission};
+pub use intake::{follow_ups, normalize, normalize_submission, refused_record};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -984,15 +984,16 @@ fn evidence_entries(finding: &Value) -> Vec<&Value> {
 }
 
 /// Every evidence entry of `finding` on one line: text as written, any other value (a
-/// number, a flag, an object) as JSON. `None` for none.
+/// number, a flag, an object) as JSON, whole however long. `None` for none.
 fn evidence_text(finding: &Value) -> Option<String> {
     let entries = evidence_entries(finding);
+    let whole = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let texts: Vec<String> = entries
         .iter()
         .filter(|entry| !intake::is_blank(entry))
         .map(|entry| match entry {
-            Value::String(text) => one_line(text),
-            other => one_line(&other.to_string()),
+            Value::String(text) => whole(text),
+            other => whole(&other.to_string()),
         })
         .collect();
     assert!(texts.len() <= entries.len(), "one line per entry at most");

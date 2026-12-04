@@ -71,7 +71,7 @@ pub fn normalize_submission(
     if structured.as_ref().is_some_and(Value::is_null) {
         *structured = None;
     }
-    if let Some((inner, given)) = whole_wrapper(summary) {
+    if let Some((inner, given)) = whole_wrapper(summary)? {
         if structured.as_ref().is_some_and(|outer| *outer != given) {
             return Err(refusal("summary", TWICE));
         }
@@ -83,9 +83,10 @@ pub fn normalize_submission(
     let Some((record, prose)) = summary_record(summary)? else {
         return Ok(());
     };
+    // A `status` or `result` the gate reads as a verdict makes `structured` a record.
     let verdictless = structured
         .as_ref()
-        .filter(|given| given.get("verdict").is_none());
+        .filter(|given| Said::as_worded(given).is_none());
     let mut record = Verdict::json_fields(record, summary, verdictless);
     normalize(&mut record)?;
     let differs = |(key, value): (&String, &Value)| {
@@ -112,20 +113,34 @@ pub fn normalize_submission(
     Ok(())
 }
 
-/// The `{summary, structured}` arguments written out as the whole summary, unwrapped.
-fn whole_wrapper(summary: &str) -> Option<(String, Value)> {
-    let inner = wrapped_summary(summary)?;
-    let whole = serde_json::from_str::<Value>(summary).ok()?;
-    let mut fields = match whole {
-        Value::Object(fields) => fields,
-        _ => return None,
+/// The record standing for one intake refused: its verdict, the refusal, reads as
+/// neither pass nor fail, so every reader treats it as an invalid verdict.
+pub fn refused_record(why: &str) -> Value {
+    assert!(!why.is_empty(), "a refusal says why");
+    let record = serde_json::json!({ "verdict": format!("refused: {why}") });
+    assert_eq!(Said::as_worded(&record), Some(Said::Unknown), "{why}");
+    record
+}
+
+/// The `{summary, structured}` arguments written out as the whole summary, unwrapped;
+/// `Err` for review fields beside `structured`, which unwrapping would drop.
+fn whole_wrapper(summary: &str) -> Result<Option<(String, Value)>, String> {
+    let Some(inner) = wrapped_summary(summary) else {
+        return Ok(None);
+    };
+    let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(summary) else {
+        return Ok(None);
     };
     let given = fields
         .remove("structured")
         .expect("a wrapper carries `structured`");
     assert!(given.is_object(), "a wrapper's `structured` is an object");
+    if let Some(key) = RECORD_FIELDS.iter().find(|key| fields.contains_key(**key)) {
+        let why = "is beside `structured`, not in it: move it into `structured`";
+        return Err(refusal(key, why));
+    }
     // Without a verdict the wrapper is read as summary JSON, which states none.
-    given.get("verdict").is_some().then_some((inner, given))
+    Ok(given.get("verdict").is_some().then_some((inner, given)))
 }
 
 /// The review record the summary carries, whole or as its one fenced block, and the prose
@@ -359,6 +374,10 @@ fn known_types(field: &str, fields: &mut Map<String, Value>) -> Result<(), Strin
         return Err(refusal(&format!("{field}.{key}"), &why));
     }
     fields.retain(|key, value| !(value.is_null() && key == "line"));
+    let text = fields.get("line").and_then(Value::as_str);
+    if let Some(number) = text.and_then(|line| line.trim().parse::<u64>().ok()) {
+        fields.insert("line".into(), Value::from(number));
+    }
     let line = |line: &Value| line.is_u64() || line.as_str().is_some_and(|l| !l.trim().is_empty());
     if let Some(given) = fields.get("line").filter(|given| !line(given)) {
         let why = format!("is {}, not a line number", quoted(given));
@@ -382,6 +401,10 @@ fn canonical_evidence(field: &str, fields: &mut Map<String, Value>) -> Result<()
         Some(Value::Array(entries)) => (entries, true),
         Some(one) => (vec![one], false),
     };
+    if let Some(at) = entries.iter().position(Value::is_array).filter(|_| listed) {
+        let why = "is a list inside the evidence list: give each entry once, in `evidence`";
+        return Err(refusal(&format!("{field}.evidence[{at}]"), why));
+    }
     if let Some(at) = entries.iter().position(is_blank) {
         let name = match listed {
             true => format!("{field}.evidence[{at}]"),
@@ -772,6 +795,45 @@ mod tests {
         let other = json!({"head": FIRST});
         let why = normalize_submission(&mut pass.clone(), &mut Some(other)).unwrap_err();
         assert!(why.starts_with("`summary`"), "{why}");
+    }
+
+    #[test]
+    fn outer_fields_status_verdicts_line_text_and_nested_evidence_are_read_strictly() {
+        let wrapper = json!({"summary": "Reviewed.", "structured": {"verdict": "pass"},
+            "findings": [{"title": "t", "blocking": true, "path": "src/lib.rs"}]});
+        let why = normalize_submission(&mut wrapper.to_string(), &mut None).unwrap_err();
+        assert!(why.starts_with("`findings`"), "{why}");
+        let pass = json!({"verdict": "pass", "head": HEAD, "findings": []}).to_string();
+        let failed = Some(json!({"status": "fail", "head": HEAD}));
+        let why = normalize_submission(&mut pass.clone(), &mut failed.clone()).unwrap_err();
+        assert!(why.starts_with("`summary`"), "{why}");
+        let mut lined = json!({"findings": [{"title": "t", "path": "a.rs", "line": " 8 "}]});
+        normalize(&mut lined).unwrap();
+        assert_eq!(
+            lined["findings"][0]["line"],
+            json!(8),
+            "text and number read alike"
+        );
+        let mut nested =
+            json!({"findings": [{"title": "t", "blocking": true, "evidence": [[null]]}]});
+        let why = normalize(&mut nested).unwrap_err();
+        assert!(why.starts_with("`findings[0].evidence[0]`"), "{why}");
+        let long = format!("https://example.test/shot.png?sig={}", "a".repeat(600));
+        let line = crate::review::evidence_line(&[json!(long.clone())]).unwrap();
+        assert!(line.contains(&long), "evidence is rendered whole");
+    }
+
+    #[test]
+    fn a_refused_record_reads_as_an_invalid_verdict_naming_the_field() {
+        let why = normalize(&mut json!({"verdict": "PASS. No blockers."})).unwrap_err();
+        let record = refused_record(&why);
+        let read = Verdict::read_result("VERDICT: PASS", Some(&record), &BTreeSet::new());
+        let read = read.unwrap_err();
+        assert!(read.starts_with("its `verdict` is \"refused: "), "{read}");
+        assert!(
+            read.contains(CORRECT_IN_PLACE),
+            "the correction is kept: {read}"
+        );
     }
 
     #[test]

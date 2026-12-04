@@ -194,6 +194,7 @@ async fn settle_verified(
 ) -> Result<FollowUp, ArchonError> {
     let outcome =
         super::review::admission::enforce_exhaustion(&*ctx.store.lock().await, id, outcome)?;
+    let outcome = canonical_standalone(&ctx.store.lock().await.stage_run(id)?, outcome);
     if let Some(error) = handoff::reported(&outcome) {
         match handoff::decide(ctx, id).await? {
             handoff::Disposition::AsReported => {}
@@ -898,6 +899,25 @@ async fn settle_design(
         tracing::warn!(%error, stage = %settled.id, "design session did not settle");
     }
     Ok(())
+}
+
+/// A standalone review's `outcome` with its record canonical before settlement reads it;
+/// a refused record is left as given, for [`standalone_review_outcome`] to refuse.
+fn canonical_standalone(stage: &StageRun, mut outcome: StageOutcome) -> StageOutcome {
+    if stage.kind != Some(archon_core::catalog::StageKind::Review) {
+        return outcome;
+    }
+    if let StageOutcome::Completed {
+        summary,
+        structured,
+    } = &mut outcome
+    {
+        let (mut text, mut record) = (summary.clone(), structured.clone());
+        if archon_pipeline::review::normalize_submission(&mut text, &mut record).is_ok() {
+            (*summary, *structured) = (text, record);
+        }
+    }
+    outcome
 }
 
 /// A standalone review's `outcome` with its record in canonical form, or why it is refused.
@@ -2252,6 +2272,32 @@ mod tests {
             cost_usd: 0.0,
             started_at: now,
             finished_at: None,
+        }
+    }
+
+    /// A standalone review's summary record is canonical before settlement reads it; a
+    /// refused one is left for the refusal, and another stage's record is untouched.
+    #[test]
+    fn a_standalone_review_is_canonical_before_settlement_reads_it() {
+        let given = |verdict: &str| StageOutcome::Completed {
+            summary: serde_json::json!({"verdict": verdict, "findings": []}).to_string(),
+            structured: None,
+        };
+        let mut review = running("review");
+        review.kind = Some(archon_core::catalog::StageKind::Review);
+        let StageOutcome::Completed { structured, .. } =
+            canonical_standalone(&review, given(" PASS "))
+        else {
+            panic!("a completion stays one");
+        };
+        assert_eq!(
+            structured.unwrap()["verdict"],
+            "pass",
+            "moved and canonical"
+        );
+        for (stage, verdict) in [(&review, "PASS. No blockers."), (&running("build"), "pass")] {
+            let kept = canonical_standalone(stage, given(verdict));
+            assert_eq!(kept, given(verdict), "left as given");
         }
     }
 

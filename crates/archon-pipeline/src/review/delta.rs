@@ -900,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_read_or_legacy_contract_keeps_its_original_evidence_rules() {
+    fn a_whole_read_or_legacy_contract_keeps_one_evidence_rule() {
         let mut current = rounds();
         let mut proven = existing();
         proven["citation"] = json!("Handle empty lists");
@@ -912,8 +912,12 @@ mod tests {
             let first_read = verdict(rounds, vec![proven.clone()]);
             assert!(!first_read.pass);
             assert_eq!(first_read.blocking, Some(1));
-            let unproven = verdict(rounds, vec![existing()]);
-            assert!(unproven.pass, "the probe rule still applies");
+            let located = verdict(rounds, vec![existing()]);
+            assert_eq!(located.blocking, Some(1), "a file location supports it");
+            let mut bare = existing();
+            bare.as_object_mut().unwrap().remove("path");
+            let unproven = verdict(rounds, vec![bare]);
+            assert!(unproven.pass, "the evidence rule still applies");
             assert_eq!(unproven.blocking, Some(0));
         }
     }

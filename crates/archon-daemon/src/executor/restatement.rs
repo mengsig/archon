@@ -154,9 +154,8 @@ fn standing(
             super::review::admission::EXHAUSTED.into(),
         ));
     }
-    if let Some(why) =
-        super::review::admission::standalone(store, &stage, sent.summary, sent.structured)?
-    {
+    let mut record = sent.structured.cloned();
+    if let Some(why) = super::review::admission::standalone(&stage, sent.summary, record.as_mut()) {
         return Err(ArchonError::Invalid(format!(
             "In your verdict, {why}. Call `submit_verdict` again with the corrected verdict before `complete_task`."
         )));

@@ -1461,6 +1461,7 @@ impl Fail {
                     path: None,
                     category: None,
                     cited: false,
+                    evidence: Vec::new(),
                 })
                 .collect(),
             resolved_findings: Vec::new(),
@@ -2118,6 +2119,43 @@ mod tests {
         let none = serde_json::to_string(&Tally::default()).unwrap();
         let read: archon_core::run::TalliedFails = serde_json::from_str(&none).unwrap();
         assert_eq!(read.reviewers(), 0, "a tally lists no pass: {none}");
+    }
+
+    /// Evidence of any JSON kind travels with its finding into the stored report and back
+    /// out of it, as the next attempt's handoff reads it.
+    #[test]
+    fn evidence_survives_the_stored_report_and_its_reread() {
+        let mut record = serde_json::json!({"verdict": " FAIL ", "head": "aaaaaaa1",
+            "findings": [{"title": "wrong exit", "blocking": true, "evidence": [2, false]}]});
+        archon_pipeline::review::normalize(&mut record).unwrap();
+        let verdict = Verdict::read(Some(&record)).unwrap();
+        let reviewer = Descendant {
+            agent: AetherAgentId::parse("agt_r").unwrap(),
+            parent: AetherAgentId::parse("agt_lead").unwrap(),
+            model: "a/review".parse().unwrap(),
+            role: "reviewer".into(),
+            effort: None,
+            state: DescendantState::Completed,
+            task: None,
+            deadline: None,
+            cost_budget_usd: None,
+        };
+        let stored = serde_json::to_string(&Report::new(&reviewer, &verdict, 1)).unwrap();
+        let reread = serde_json::from_str::<Report>(&stored)
+            .unwrap()
+            .verdict()
+            .unwrap();
+        let kept = &reread.listed_findings[0];
+        assert_eq!(
+            kept.evidence,
+            [serde_json::json!(2), serde_json::json!(false)]
+        );
+        assert!(
+            kept.description.contains("evidence: 2; false"),
+            "{}",
+            kept.description
+        );
+        assert_eq!(reread.blocking_findings, verdict.blocking_findings);
     }
 
     #[test]

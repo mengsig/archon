@@ -23,6 +23,9 @@ pub const BLOCKER_PROBE: &str = "Give a rerunnable `probe` object with non-empty
 pub const INSPECTION_RULE: &str = "For a violation provable by inspection, a code citation in \
     `evidence` with `path`, positive `line`, and verbatim `quote` can stand in place of the probe.";
 pub const DEMOTION_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
+/// Follows [`DEMOTION_RULE`], which marks an issued contract and so keeps its words.
+pub const EVIDENCE_SUPPORT: &str = "Any other `evidence` entry or a file location also \
+    supports a blocker.";
 
 /// The rule for a contract issued before blockers needed a probe.
 pub const REVIEWER_ORDER_BEFORE_PROBES: &str = "As a reviewer: check each requirement the \
@@ -33,9 +36,9 @@ pub const REVIEWER_ORDER_BEFORE_PROBES: &str = "As a reviewer: check each requir
 pub const WHOLE_READ: &str = "Read the whole change: every changed file, and say which files \
     you covered. Return every finding in one verdict, general, design and UX ones and \
     follow-ups included, even after you find a blocker. Name a recurring pattern once and list \
-    every instance. Give each finding evidence of any kind in its description: a failing \
-    command with its output, a file:line or code quote, an artifact or screenshot path, a doc \
-    reference or a URL; a blocker has at least one. Block by impact: wrong, unsafe, not what \
+    every instance. Attach each finding's evidence as an `evidence` list of any kind: a failing \
+    command with its output or stderr, an exit status, a file:line or code quote, a screenshot \
+    or artifact path, a doc reference, a URL or text; a `path` is optional. Block by impact: wrong, unsafe, not what \
     was asked, or worse than an approved design. Style nits and problems the change did not \
     introduce are non-blocking follow-ups.";
 
@@ -119,6 +122,8 @@ impl ReviewerOrder {
             order.push(' ');
         }
         order.push_str(DEMOTION_RULE);
+        order.push(' ');
+        order.push_str(EVIDENCE_SUPPORT);
         assert!(order.contains(BLOCKER_PROBE));
         assert_eq!(order.contains(INSPECTION_RULE), inspection);
         order
@@ -264,7 +269,7 @@ mod tests {
                 "every changed file, and say which files you covered",
                 "general, design and UX ones",
                 "Name a recurring pattern once and list every instance",
-                "a blocker has at least one",
+                "a `path` is optional",
                 "Style nits and problems the change did not introduce are non-blocking",
             ] {
                 assert!(order.contains(said), "{said}: {order}");

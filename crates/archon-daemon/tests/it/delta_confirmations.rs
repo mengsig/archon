@@ -217,7 +217,7 @@ async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
                 .extend(entries);
         }),
         ("unknown status", |open, structured| {
-            let entry = json!({"id": open, "status": "fixed"});
+            let entry = json!({"id": open, "status": "pending"});
             structured["resolved_findings"]
                 .as_array_mut()
                 .unwrap()
@@ -435,25 +435,28 @@ async fn an_uncited_blocker_blocks_nothing() {
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }
 
-/// A whole read whose only blocker cites the request but gives no probe the lead
-/// can rerun is a pass with a follow-up: the stage gains no refused record, and
-/// the change ships on that reviewer alone, with no fix and no second read.
+/// A blocker with no `path` that attaches a URL and a screenshot blocks: its notes
+/// hand that evidence on, and the head it failed never ships.
 #[tokio::test]
-async fn an_unprobed_blocker_is_recorded_as_a_follow_up() {
+async fn a_pathless_blocker_with_evidence_keeps_the_change_from_shipping() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.run(&item.id).await.workspace;
     let shipped = change(&workspace);
-    let opinion = json!([{"title": "should answer 404", "blocking": true,
-        "citation": "the request: \"answer 404 for an unknown id\""}]);
+    let opinion = json!([{"title": "the frontend looks bad", "blocking": true,
+        "evidence": ["https://example.test/pr/1", ".archon/evidence/after.png"]}]);
     let event = fail(&h, &lead, &shipped["commit"], None, opinion);
     handle(&h, &event).await;
     let reviewer = event.agent.unwrap();
-    assert!(findings_notes(&h).is_empty(), "no blocker is handed on");
+    let notes = findings_notes(&h);
+    assert!(
+        notes.iter().any(|note| note.contains("after.png")),
+        "{notes:?}"
+    );
     lead_completes(&h, &shipped, &[&reviewer]).await;
     let state = h.state(&item.id).await;
-    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert!(matches!(state, QueueState::Failed { .. }), "{state:?}");
 }
 
 /// A lead issued its contract before blockers needed a probe keeps that rule (A10):

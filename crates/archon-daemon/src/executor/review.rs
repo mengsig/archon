@@ -252,10 +252,20 @@ pub(super) async fn check_submission(
             "only a live reviewer can submit its verdict".into(),
         ));
     }
+    let mut record = sent.structured.cloned();
+    let notices = match record.as_mut().map(review::normalize) {
+        Some(Err(why)) => {
+            return Err(ArchonError::Invalid(format!(
+                "In your verdict, {why}. Call `submit_verdict` again before `complete_task`."
+            )));
+        }
+        Some(Ok(notices)) => notices,
+        None => Vec::new(),
+    };
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
     let earlier = recorded.for_reviewer(agent.as_str());
     let rounds = recorded.rounds_before(agent.as_str());
-    if let Some(data) = sent.structured
+    if let Some(data) = record.as_ref()
         && review::pass_with_open_blockers(sent.summary, data, (&earlier, &rounds))
     {
         return Err(ArchonError::Invalid(
@@ -265,7 +275,7 @@ pub(super) async fn check_submission(
                 .into(),
         ));
     }
-    if let Some(why) = sent.structured.and_then(review::unread_resolutions) {
+    if let Some(why) = record.as_ref().and_then(review::unread_resolutions) {
         return Err(ArchonError::Invalid(format!(
             "In your verdict, {why}. Call `submit_verdict` again with the corrected verdict \
              before `complete_task`."
@@ -274,12 +284,30 @@ pub(super) async fn check_submission(
     let open = open_before_reviewer(ctx, (stage, &beneath), agent, None);
     let outcome = StageOutcome::Completed {
         summary: sent.summary.to_owned(),
-        structured: sent.structured.cloned(),
+        structured: record,
     };
     read_settling(outcome, (agent, &recorded), open)
         .await?
-        .map(|_| Reply::Ok)
+        .map(|_| precheck_reply(&notices))
         .map_err(ArchonError::Invalid)
+}
+
+/// The answer to an accepted reviewer verdict: each blocking finding Archon reads as a
+/// follow-up for want of evidence and location is named, so the reviewer can add either.
+fn precheck_reply(notices: &[String]) -> Reply {
+    if notices.is_empty() {
+        return Reply::Ok;
+    }
+    let text = format!(
+        "Precheck complete; the verdict reads as submitted, except: {}. Finish as your \
+         instructions say, or add the evidence and call `submit_verdict` again.",
+        notices.join("; ")
+    );
+    assert!(
+        notices.iter().all(|notice| text.contains(notice)),
+        "every notice is told"
+    );
+    Reply::Guide { text }
 }
 
 /// The verdicts of the reviewers earlier leads of a stage delegated to on its run's
@@ -2527,7 +2555,7 @@ async fn result_of(
     );
     let task = reviewer.task.as_ref().expect("picked with a task");
     match ctx.backend.task_outcome(task).await {
-        Ok(Some(outcome)) => Ok(Ok(outcome)),
+        Ok(Some(outcome)) => Ok(normalized(outcome)),
         // Aether shows the agent completed before its task settles.
         Ok(None) => Err(ArchonError::Unavailable(format!(
             "reviewer {}'s task {task} has not settled in Aether",
@@ -2536,6 +2564,19 @@ async fn result_of(
         Err(error) if transient(&error) => Err(error),
         Err(error) => Ok(Err(format!("has a result Aether could not show: {error}"))),
     }
+}
+
+/// A reviewer's `outcome` with its record in the canonical form every reader takes,
+/// or the refusal that names the field its reviewer must correct.
+fn normalized(mut outcome: StageOutcome) -> Result<StageOutcome, String> {
+    if let StageOutcome::Completed {
+        structured: Some(data),
+        ..
+    } = &mut outcome
+    {
+        review::normalize(data)?;
+    }
+    Ok(outcome)
 }
 
 /// `lead`'s own children among its descendants `beneath`, in creation order. Aether

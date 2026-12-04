@@ -200,7 +200,7 @@ async fn check_standalone_blocker(citation: bool, probe: bool, legacy: bool) {
     settle(&h, "VERDICT: FAIL", data.clone()).await;
     let saved = stored(&h, &item, &review).await;
     assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
-    if citation && (probe || legacy) {
+    if citation || probe {
         assert_eq!(checked.unwrap().reading.verdict, Verdict::Fail);
         assert_eq!(saved.verdict, Some(Verdict::Fail));
         let recorded = saved.structured.expect("settlement keeps the valid fail");
@@ -209,7 +209,8 @@ async fn check_standalone_blocker(citation: bool, probe: bool, legacy: bool) {
         assert!(recorded["review_rounds"]["rounds"].is_array());
     } else {
         let rejected = checked.expect_err("the blocking finding needs evidence");
-        assert!(rejected.to_string().contains("citation"), "{rejected}");
+        let why = rejected.to_string();
+        assert!(why.contains("no evidence and no location"), "{why}");
         let archon_core::run::StageState::Failed { error } = saved.state else {
             panic!("settlement accepted a malformed review: {saved:?}");
         };
@@ -251,12 +252,12 @@ async fn a_standalone_pass_cannot_hide_a_blocker_in_a_malformed_findings_field()
         .await
         .expect_err("findings must be a list");
     assert!(
-        refusal.to_string().contains("`findings` must be a list"),
+        refusal.to_string().contains("not a list of findings"),
         "{refusal}"
     );
     settle(&h, "VERDICT: PASS", data).await;
     let error = failure(&h, &item).await;
-    assert!(error.contains("`findings` must be a list"), "{error}");
+    assert!(error.contains("not a list of findings"), "{error}");
 }
 
 async fn settle(h: &Harness, summary: &'static str, structured: Value) {

@@ -800,7 +800,7 @@ async fn persist(
     assert!(!stage.state.is_terminal(), "a stage settles once");
     let (settled, owes_stop, kept, design_end) = {
         let mut store = ctx.store.lock().await;
-        let outcome = standalone_review_outcome(&store, &stage, outcome)?;
+        let outcome = standalone_review_outcome(&stage, outcome);
         let outcome = admit_outcome(&store, &mut stage, outcome)?;
         let design_end = design_end(&stage, &outcome);
         let mut settled = settled_stage(stage, outcome, archon_core::now());
@@ -900,26 +900,22 @@ async fn settle_design(
     Ok(())
 }
 
-fn standalone_review_outcome(
-    store: &archon_queue::Store,
-    stage: &StageRun,
-    outcome: StageOutcome,
-) -> Result<StageOutcome, ArchonError> {
+/// A standalone review's `outcome` with its record in canonical form, or why it is refused.
+fn standalone_review_outcome(stage: &StageRun, mut outcome: StageOutcome) -> StageOutcome {
     assert!(!stage.state.is_terminal());
     if let StageOutcome::Completed {
         summary,
         structured,
-    } = &outcome
-        && let Some(why) =
-            super::review::admission::standalone(store, stage, summary, structured.as_ref())?
+    } = &mut outcome
+        && let Some(why) = super::review::admission::standalone(stage, summary, structured.as_mut())
     {
         assert!(!why.is_empty(), "a refused verdict explains the defect");
-        return Ok(StageOutcome::Failed {
+        return StageOutcome::Failed {
             error: format!("standalone review verdict refused: {why}"),
             infra: false,
-        });
+        };
     }
-    Ok(outcome)
+    outcome
 }
 
 /// Drop the `missing_verdict_line` note of a stage whose contract asks for no

@@ -1560,15 +1560,20 @@ and has it reviewed:
   original request and its specs: every changed file, naming the files
   covered, and report every finding in one verdict, general, design and UX
   ones included, a recurring pattern named once with every instance listed.
-  Each finding carries evidence of any kind in its description (a failing
-  command and its output, a file:line or code quote, an artifact path, a doc
-  reference or a URL). Findings block by impact: wrong, unsafe, not what was
-  asked, or worse than an approved design; style nits and problems the change
-  did not introduce are follow-ups.
-  Each blocker needs a verbatim requirement `citation` and a rerunnable
-  `probe` with `command`, `expected`, and `observed`. For a defect provable by
-  inspection, `evidence` containing the code `path`, positive `line`, and
-  verbatim `quote` can replace the probe. Unsupported claims are follow-ups.
+  Each finding attaches any evidence it has as an `evidence` list of strings
+  or objects (a failing command and its output or stderr, an exit status, a
+  file:line or code quote, a screenshot or artifact path, a doc reference, a
+  URL or text); a `path` is optional. Findings block by impact: wrong,
+  unsafe, not what was asked, or worse than an approved design; style nits
+  and problems the change did not introduce are follow-ups.
+  Each blocker should give a verbatim requirement `citation` and a rerunnable
+  `probe` with `command`, `expected`, and `observed`, or for a defect provable
+  by inspection, `evidence` with the code `path`, positive `line`, and
+  verbatim `quote`. Archon blocks on a finding marked blocking that has at
+  least one evidence entry (a citation or probe counts) or a file location;
+  one with neither is a follow-up, and the reviewer's precheck says so. A
+  standalone review stage has no later round, so its gate refuses such a
+  blocker instead.
   On a fix review, use the full original request for reference and the list
   of open IDs and required fixes as the mandate, and check only the fixes and
   what they touched: a new blocker stays blocking when a fix caused it, when
@@ -1594,11 +1599,20 @@ and has it reviewed:
   and use a bare verdict in the summary. A positive blocker count, an open
   blocker, or ambiguous prose anywhere in the report holds a pass. A note
   about a completed fix needs confirmation in `resolved_findings`.
+- **Review record intake.** Archon normalizes each reviewer's `structured`
+  record once, where it enters the daemon, and every reader takes that form.
+  The verdict is read trimmed and in any case (`" PASS "`); unknown fields are
+  ignored. A finding whose `status` is `withdrawn`, `resolved`, `fixed` or
+  `superseded` (any case) is closed: it never blocks, and with an `id` it
+  settles that ID unless an open entry lists the same ID. `evidence` is a list
+  of strings, numbers, flags or objects kept with the finding through retries
+  and handoffs. A fix review's `classification` is read in any case. A null or
+  blank evidence entry, a finding that is not an object or text, or a fix-scope
+  label that names no one scope on an evidenced blocker is refused, naming the
+  field to correct in the same record: no new reviewer is needed.
 - **Already-issued contracts.** A lead issued its contract before the two
-  orders keeps its original reviewer instructions and evidence rules on
-  both reads. Under the probe rule a new blocker missing a citation or a
-  complete probe becomes a follow-up. Under the earlier rule a blocker
-  needs a citation or evidence, and a finding missing both is refused.
+  orders keeps its original reviewer instructions on both reads; the gate
+  holds every record to the evidence-or-location rule above.
   The lead rereads the cited text before fixing; a finding the request or spec
   refutes it disputes, quoting that text, instead of changing code, and the
   next reviewer upholds it with a citation or withdraws it with

@@ -206,7 +206,14 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     assert_eq!(refusal(submit(unclassified).await.unwrap()), why);
     // Without its probe the blocker is a follow-up, so the live check accepts the pass.
     let unproven = without(verdict.clone(), "probe");
-    assert!(matches!(submit(unproven).await.unwrap(), Ok(Reply::Ok)));
+    assert!(matches!(
+        submit(unproven.clone()).await.unwrap(),
+        Ok(Reply::Ok)
+    ));
+    let mut inspected = unproven;
+    inspected["findings"][0]["evidence"] =
+        json!({"path": "src/lib.rs", "line": 42, "quote": "return Ok(())"});
+    assert_eq!(refusal(submit(inspected).await.unwrap()), why);
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(
         submit(verdict.clone()).await.unwrap(),

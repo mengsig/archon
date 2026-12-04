@@ -472,21 +472,21 @@ delta:
 Each finding is marked `"blocking": true` or `false`. Blocking findings are
 correctness bugs, security or safety issues, failing or missing tests for
 changed behaviour, and broken documented behaviour; a brief may narrow or
-extend the class. A new blocker quotes the request (or a spec or doc line) in
-`citation` and gives `probe`, `{"command", "expected", "observed"}` all
-filled: a probe of the reviewer's own that the lead can rerun to see the
-violation. Archon records a new blocker lacking either as a follow-up rather
-than refusing the result, and an earlier blocker a re-review upholds needs no
-new probe: the finding that lists its ID first keeps the probe recorded for it,
-and any other finding under that ID is a new one. The finding is handed on as its
-latest blocking listing words it, to a resumed lead as well. Every reviewer runs at `medium` effort or
-higher, whatever its lead's effort, and is told to list the behaviour the
-request requires or clearly implies and to probe the change for each. The rest are follow-ups the lead lists in its summary and
-`pr.body`: a `pass` beside follow-ups passes, and a `pass` with a finding
-marked `"blocking": true` that cites and probes it is refused. A `fail` fails, but only its blocking
-ones (a finding with no mark among them) count as a review round; a `fail`
-whose blockers were all recorded as follow-ups for want of a citation or
-probe passes with them, as does a re-review's whose were all new test gaps.
+extend the class. On whole-change reads, ground each new blocker in a
+verbatim `citation` from the request or the applicable spec or doc, with its
+path. Give a rerunnable `probe` with `command`, `expected`, and `observed`,
+all filled. For a defect provable by inspection, the code `path`, positive
+`line`, and verbatim `quote` in `evidence` can stand in for a probe if the
+issued contract allows it. The gate records unsupported blockers as
+follow-ups. A re-review can uphold an earlier blocker by ID and retain its
+proof. Any other finding under the same ID is new. The lead sizes reviewers
+by risk within the effort policy set out in the contract and reports
+follow-ups in its summary and `pr.body`.
+
+A `pass` with a supported blocker is refused. A `fail` counts as a review
+round when it has a blocker. A `fail` whose blockers all became follow-ups
+passes with those findings, including when a re-review lists only new test
+gaps.
 A `verdict` (or `result`, `status`) that is exactly
 `approve_with_nonblocking_finding(s)` or `pass_with_nonblocking_finding(s)`
 reads as `pass`, with every rule of a pass: it needs its `head`, and a
@@ -1469,7 +1469,7 @@ back to the built-in.
 | Name | Stages | Nudges |
 | --- | --- | --- |
 | `direct` | implement | balanced tier; review level `none` unless the item asks. The pipeline an item runs when it names none. One agent implements, runs the affected tests, commits and returns the ship record. The cheapest path for a change one author can make and check, whatever its size; the agent escalates risky work. |
-| `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead that builds alone or splits large independent work, has it reviewed by as many independent reviewers as the item's review level asks for, and Archon ships it. |
+| `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead that builds alone or delegates independent parts, has it reviewed by as many independent reviewers as the item's review level asks for, and Archon ships it. |
 | `refactor` | baseline/characterize → refactor → verify (`all_pass`, back to refactor ×3) → review (1, `all_pass`, back to refactor ×2) | balanced tier, independent reviewer. Structure-only changes; use `direct` for behaviour changes. |
 | `performance` | measure → optimize → verify (`all_pass`, back to optimize ×3) → review (1, `all_pass`, back to optimize ×2) | strong tier, independent reviewer. For a specific slow path with a measurable goal, not speculative micro-optimization; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (2 exploratory testers) → report (HTML) | balanced tier, independent testers |
@@ -1505,10 +1505,9 @@ independent reviewers of its committed change, and Archon verifies them
 (see "A declared review"). Under an operator ceiling of `standard` or
 `strict`, every `direct` item is reviewed at least at that level.
 
-The agent does not stretch the pipeline. A task that turns out risky
-(security, concurrency, a data migration, a public API break) or reaches
-beyond the task into code it depends on fails with `ESCALATE:` and what it
-needs instead, before anything is committed. Size alone is no risk.
+The agent escalates before committing if the change's potential impact
+calls for a lead who can coordinate fixes and verification, or if the
+change reaches beyond the request's scope.
 
 ### `adaptive`
 
@@ -1519,19 +1518,14 @@ review level its risk calls for. It is one build pipeline: the lead decides
 whether to build alone or split, implements, verifies and fixes the change,
 and has it reviewed:
 
-- **Alone by default, builders when it pays.** Most changes, multi-file and
-  multi-module ones included, the lead builds itself. It splits only when the
-  change is large and has parts that are independent, live in disjoint files
-  and meet at interfaces the lead can state before starting, and running them
-  at once saves more than briefing, integrating and the context the builders
-  lack. When in doubt, it does not split. It weighs its own capability and its
-  builders': weaker or cheaper models lose more to splitting (requirements
-  drift between parts, integration errors) and should split less. Tightly
-  coupled work and anything touching shared invariants stays with the lead.
-  When it does split, it makes 2 to 8 parts, each with the paths it alone owns
-  and the interface contract, copies every cross-cutting requirement into each
-  affected part, and sequences dependent parts after their prerequisites. Every
-  builder, like every child, gets the item's request verbatim from Archon.
+- **Split by how the work fits.** Independent work can run in parallel when
+  the lead can define ownership, interfaces and end-to-end acceptance. One
+  lead builds when shared context, integration or validation dominates. The
+  lead checks available capacity and capabilities and weighs time saved
+  against briefing and integration. The operational limit is 2 to 8 parts,
+  each with its own paths and interface contract. The lead passes on
+  cross-cutting requirements and sequences dependent parts after their
+  prerequisites. Archon sends each builder the request verbatim.
 - **Builders are bounded.** The pipeline declares `[pipeline.workers]`:
   balanced tier, medium effort, at most 4 at once. An item's `build.workers`
   plan key replaces that (see the model plan above). The lead's contract states its
@@ -1551,12 +1545,9 @@ and has it reviewed:
   allowed model. It runs the full build, lint and test suite once while
   they read. A reviewer is handed the acceptance criteria, the exact base
   and head commits, the changed paths, the checks with their results and
-  the known risks, not the conversation. Its effort is the lead's choice,
-  never below the effort its contract names: medium for ordinary risk,
-  high where the risk is medium or more, or security or an invariant is at
-  stake, when `[models] effort_sizing = false`. By default the contract's
-  effort is a default instead and its effort rubric decides, the lead stating the reason
-  for a move in one line in its result.
+  the known risks. The lead sizes the review by what the change could break
+  and how serious or reversible the impact would be, within the floor and
+  cap in its issued contract. See the [reviewer effort policy](configuration.md).
 - **Fixes.** Blocking findings are fixed in new commits and the affected
   checks rerun; the full suite runs again only for a fix with broad impact
   or where the project's policy demands it. A second look, by new children
@@ -1567,9 +1558,11 @@ and has it reviewed:
   three where the level asks for three. Follow-ups (non-blocking findings)
   are listed in the `pr.body` and left.
 - **Review orders.** On the initial read, review the whole change against the
-  original request and report every finding in one verdict. Each blocker
-  needs a verbatim `citation` and a rerunnable `probe` giving the command,
-  expected result and observed result. Findings missing either are follow-ups.
+  original request and its specs and report every finding in one verdict.
+  Each blocker needs a verbatim requirement `citation` and a rerunnable
+  `probe` with `command`, `expected`, and `observed`. For a defect provable by
+  inspection, `evidence` containing the code `path`, positive `line`, and
+  verbatim `quote` can replace the probe. Unsupported claims are follow-ups.
   On a fix review, use the full original request for reference and the list
   of open IDs and required fixes as the mandate. Read the delta from the
   last reviewed head. Return confirmed IDs in `resolved_findings` and keep
@@ -1643,9 +1636,9 @@ requested report revision returns to `build`.
 ### Team stages and swarm plans
 
 `swarm` was a built-in until this release and is retired: `adaptive`'s lead
-now splits large independent work itself. Enqueueing `swarm` with no user or
+now can delegate independent parts. Enqueueing `swarm` with no user or
 repository pipeline of that name is refused with: "swarm" was a built-in that
-Archon removed; use adaptive, whose lead splits large independent work itself,
+Archon removed; use adaptive, whose lead can delegate independent parts,
 or docs/examples/pipelines/swarm as a user pipeline. An item queued on `swarm`
 before the upgrade fails at start with that reason and blocks nothing else.
 

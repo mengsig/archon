@@ -61,7 +61,7 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
         stages
     };
     clear_settled_blockers(ctx).await?;
-    // Lifted first: a hold of a near deadline would take the same once-a-minute read.
+    // A legacy lift shares the deadline read and must run before a hold.
     held::lift(ctx, &stages.unbound, now).await?;
     follow.time_out = held::sweep(ctx, stages.expired, &stages.nearing, now).await?;
     forewarn::sweep(ctx, &stages.running, now).await?;
@@ -129,9 +129,8 @@ struct LiveStages {
     running: Vec<StageRun>,
     expired: Vec<StageRun>,
     nearing: Vec<StageRun>,
-    /// Running with a deadline earlier than its item's, which Aether is to
-    /// lift to the deadline paired with it.
-    unbound: Vec<(StageRun, Timestamp)>,
+    /// Running stages whose Aether deadline needs lifting or migration.
+    unbound: Vec<StageRun>,
     waiting_on_review: BTreeSet<StageRunId>,
 }
 
@@ -143,7 +142,6 @@ fn scan_stages(
     retry: &[StageRunId],
     follow: &mut FollowUp,
 ) -> Result<LiveStages, ArchonError> {
-    let grace = chrono::Duration::seconds(DEADLINE_GRACE_SECS);
     let mut finished: BTreeMap<PipelineRunId, bool> = BTreeMap::new();
     let mut stages = LiveStages::default();
     for stage in store.live_stage_runs()? {
@@ -179,36 +177,59 @@ fn scan_stages(
         if stage.aether_agent.is_some() && stage.aether_task.is_none() {
             follow.resumed.push(stage.id.clone());
         }
-        let spawn = stored_spawn(store, &stage)?;
-        let (deadline, lift) = spawn
-            .as_ref()
-            .map_or((None, None), |spawn| held::deadline_of(spawn, now));
-        if stage.state == StageState::Running
-            && let Some(until) = lift
-        {
-            stages.unbound.push((stage.clone(), until));
-        }
-        if stage.state == StageState::Running
-            && let Some(spawn) = spawn
-            && let Err(error) = super::stage_timing::report_overrun(ctx, store, &stage, spawn, now)
-        {
-            tracing::warn!(%error, stage = %stage.id, "stage overrun news not recorded");
-        }
-        if deadline.is_some_and(|d| d + grace < now) {
-            stages.expired.push(stage);
-            continue;
-        }
-        if stage.state == StageState::Running {
-            if deadline.is_some_and(|d| held::near(d, now)) {
-                stages.nearing.push(stage.clone());
-            }
-            if review::review_fix_waiting(store, &stage.id)? {
-                stages.waiting_on_review.insert(stage.id.clone());
-            }
-            stages.running.push(stage);
-        }
+        track_deadline(ctx, store, &mut stages, stage, now)?;
     }
     Ok(stages)
+}
+
+fn track_deadline(
+    ctx: &DaemonContext,
+    store: &mut Store,
+    stages: &mut LiveStages,
+    stage: StageRun,
+    now: Timestamp,
+) -> Result<(), ArchonError> {
+    assert!(
+        !stage.state.is_terminal(),
+        "only live stages have a deadline to enforce"
+    );
+    assert_ne!(
+        stage.state,
+        StageState::Spawning,
+        "spawns are issued separately"
+    );
+    let spawn = stored_spawn(store, &stage)?;
+    let (deadline, lift) = spawn
+        .as_ref()
+        .map_or((None, None), |spawn| held::deadline_of(spawn, now));
+    let running = stage.state == StageState::Running;
+    if running && lift.is_some() {
+        stages.unbound.push(stage.clone());
+    }
+    if running
+        && let Some(spawn) = spawn
+        && let Err(error) = super::stage_timing::report_overrun(ctx, store, &stage, spawn, now)
+    {
+        tracing::warn!(%error, stage = %stage.id, "stage overrun news not recorded");
+    }
+    if expired(deadline, now) {
+        stages.expired.push(stage);
+        return Ok(());
+    }
+    if running {
+        if deadline.is_some_and(|d| held::near(d, now)) {
+            stages.nearing.push(stage.clone());
+        }
+        if review::review_fix_waiting(store, &stage.id)? {
+            stages.waiting_on_review.insert(stage.id.clone());
+        }
+        stages.running.push(stage);
+    }
+    Ok(())
+}
+
+fn expired(deadline: Option<Timestamp>, now: Timestamp) -> bool {
+    deadline.is_some_and(|at| now - at > chrono::Duration::seconds(DEADLINE_GRACE_SECS))
 }
 
 async fn clear_settled_blockers(ctx: &DaemonContext) -> Result<(), ArchonError> {
@@ -298,11 +319,11 @@ async fn settle_stalled(
             }
         }
     }
-    for (stage, reason) in stall::scan(ctx, &watched, now).await? {
-        match stall(ctx, &stage, &reason).await {
+    for (stage, stop) in stall::scan(ctx, &watched, now).await? {
+        match stall(ctx, &stage, stop, now).await {
             Ok(more) => follow.merge(more),
             Err(error) => {
-                tracing::error!(stage = %stage, %error, "settling a stalled stage failed");
+                tracing::error!(stage = %stage.id, %error, "settling a stalled stage failed");
                 first_error.get_or_insert(error);
             }
         }
@@ -441,13 +462,15 @@ pub(super) async fn time_out(
     ctx: &DaemonContext,
     id: &StageRunId,
 ) -> Result<FollowUp, ArchonError> {
-    let stage = ctx.store.lock().await.stage_run(id)?;
-    if stage.state != StageState::Running {
+    if expired_stage(ctx, id, archon_core::now()).await?.is_none() {
         return Ok(FollowUp::default());
     }
     if let Some(capped) = review::capped_on_failure(ctx, id).await? {
         return stop_review_loop(ctx, id, &capped.reason).await;
     }
+    let Some(stage) = expired_stage(ctx, id, archon_core::now()).await? else {
+        return Ok(FollowUp::default());
+    };
     let reason = "stage deadline passed";
     match (&stage.aether_agent, &stage.aether_task) {
         (Some(agent), Some(task)) => {
@@ -458,15 +481,33 @@ pub(super) async fn time_out(
     }
 }
 
+async fn expired_stage(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    now: Timestamp,
+) -> Result<Option<StageRun>, ArchonError> {
+    let store = ctx.store.lock().await;
+    let stage = store.stage_run(id)?;
+    assert_eq!(&stage.id, id);
+    if stage.state != StageState::Running {
+        return Ok(None);
+    }
+    let deadline = stored_spawn(&store, &stage)?.and_then(|spawn| held::deadline_of(&spawn, now).0);
+    Ok(expired(deadline, now).then_some(stage))
+}
+
 /// Fail a `running` stage whose agents the watchdog found stalled: an
 /// infrastructure failure, which the stage's retry budget may re-spawn.
 async fn stall(
     ctx: &DaemonContext,
-    id: &StageRunId,
-    reason: &str,
+    stage: &StageRun,
+    stop: stall::Stop,
+    scanned_at: Timestamp,
 ) -> Result<FollowUp, ArchonError> {
-    tracing::warn!(stage = %id, reason, "stage watchdog fired");
-    stop_marked(ctx, id, reason).await
+    let Some(confirmed) = stop.confirm(ctx, stage, scanned_at).await? else {
+        return Ok(FollowUp::default());
+    };
+    stop_if(ctx, &stage.id, &stop.reason, Some(confirmed)).await
 }
 
 /// Fail a `running` stage whose review failed too many rounds with the
@@ -494,6 +535,15 @@ pub(super) async fn stop_marked(
     id: &StageRunId,
     reason: &str,
 ) -> Result<FollowUp, ArchonError> {
+    stop_if(ctx, id, reason, None).await
+}
+
+async fn stop_if(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    reason: &str,
+    confirmed: Option<stall::Confirmation>,
+) -> Result<FollowUp, ArchonError> {
     assert!(!reason.trim().is_empty(), "a stop names its reason");
     let (stage, reason) = {
         let _table = ctx.runs.lock().await;
@@ -503,6 +553,14 @@ pub(super) async fn stop_marked(
             return Ok(FollowUp::default());
         }
         let reason = stall::prevailing(&store, id, reason)?;
+        if let Some(confirmed) = confirmed
+            && stall::is_stall(&reason)
+        {
+            if stall::waits_on_answer_in(&store, &stage)? || !confirmed.still_quiet(ctx, &stage) {
+                return Ok(FollowUp::default());
+            }
+            tracing::warn!(stage = %id, reason, "stage watchdog fired");
+        }
         stall::mark_intent(&mut store, id, &reason)?;
         (stage, reason)
     };

@@ -42,7 +42,7 @@ use crate::executor::resume;
 /// Unreadable reviewers one stage attempt's lead is told about; later ones are left to the gate.
 pub(in crate::executor) const MAX_NOTES: usize = 2;
 
-/// What a blocking finding must give, as the contracts issued now state it.
+/// What a blocking finding must give under a probe-only contract.
 const PROVEN: &str = "\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) and \"probe\" \
 ({\"command\", \"expected\", \"observed\"}, all filled, one your parent can rerun; a new finding \
 lacking either is a follow-up)";
@@ -50,6 +50,10 @@ lacking either is a follow-up)";
 /// [`PROVEN`] as a contract issued before blockers needed a probe states it.
 const CITED: &str = "\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) or \"evidence\" \
 (a test name, command output or code line)";
+
+const INSPECTED: &str = "\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) and either \
+\"probe\" (a rerunnable command with \"command\", \"expected\", and \"observed\", all filled) or \
+\"evidence\" (a code citation with \"path\", positive \"line\", and verbatim \"quote\"). A new finding without that support is a follow-up";
 
 /// What the replacement reviewer returns, with the evidence rule for its scope.
 fn shape(grounded: &str) -> String {
@@ -108,10 +112,12 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let grounds = match (
         recorded.prior_delta.is_some(),
         recorded.issued_before_probes,
+        recorded.admits_inspection,
     ) {
-        (true, _) => "the evidence the contract's order for this scope asks for",
-        (false, true) => CITED,
-        (false, false) => PROVEN,
+        (true, _, _) => "the evidence the contract's order for this scope asks for",
+        (false, true, _) => CITED,
+        (false, false, true) => INSPECTED,
+        (false, false, false) => PROVEN,
     };
     let text = note(reviewer, &why, &shape(grounds));
     tell(ctx, &stage, lead, reviewer, &text).await

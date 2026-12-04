@@ -523,7 +523,7 @@ at-least-once, so every handler is idempotent.
 | Subscription | Query | Handles |
 | --- | --- | --- |
 | `orchestrator` | `{agent: <orchestrator>, types:["agent.message","agent.turn_completed","custom","agent.started","question.asked","agent.failed","agent.cancelled","agent.completed","agent.restarted","agent.usage_updated","inbox.delivered","inbox.consumed","compaction.completed","compaction.native"]}` | Waking conversation reads (§12), questions, supervisor, adopting an Aether restart (§16), orchestrator spend, restating the directives after a compaction (§18.5). |
-| `fleet` | `{types:["agent.created","task.completed","task.failed","task.cancelled","agent.failed","agent.cancelled","agent.completed","agent.turn_completed","agent.waiting","agent.usage_updated","question.asked","inbox.delivered","inbox.consumed"]}` | Stage completion, spend ledger, stage questions, model-policy watchdog, run-node inbox forwarding, authenticated relay provenance and unread-inbox health. A kept agent resumed for a fix answers with `agent.turn_completed` (§6.7); a lead whose `agent.waiting` is on its inbox alone may be parked with its task open (§6.7). A child's `agent.completed` also counts its lead's review (§8.2, review notes). An agent's end (`agent.completed`, `agent.failed`, `agent.cancelled`) also wakes the dispatcher, which stops what a settled stage agent delegated (§6.3). |
+| `fleet` | `{types:["agent.created","agent.started","task.completed","task.failed","task.cancelled","agent.failed","agent.cancelled","agent.completed","agent.turn_completed","agent.waiting","agent.message","agent.usage_updated","tool.requested","tool.started","tool.retried","tool.succeeded","tool.failed","tool.cancelled","tool.denied","tool.replayed","question.asked","inbox.delivered","inbox.consumed"]}` | Stage progress (§6.3), including tool events from descendants and nonblank assistant messages. Also handles stage completion, spend, questions, model policy, run-node inbox forwarding, authenticated relay provenance and unread-inbox health. A kept agent resumed for a fix answers with `agent.turn_completed` (§6.7); a lead whose `agent.waiting` is on its inbox alone may be parked with its task open (§6.7). A child's `agent.completed` also counts its lead's review (§8.2, review notes). An agent's end (`agent.completed`, `agent.failed`, `agent.cancelled`) also wakes the dispatcher, which stops what a settled stage agent delegated (§6.3). |
 
 When Aether records `turn_ended_after_tool_error` for the current orchestrator,
 Archon sends one keyed trigger with the failed tool and error. A second
@@ -1653,16 +1653,17 @@ in a new worktree off the base branch (§13).
   `stage_timeouts`, `[limits] max_stage_timeout_minutes`,
   `learned_stage_timeouts` and `refresh_stage_timeout_minutes` still parse
   but stop nothing, and `steer_item`'s `extend_minutes` is refused with why.
-  Each sweep stops a `running` stage none of whose agents (the lead or any
-  live agent beneath it) has shown progress for `limits.hang_minutes`
-  (default 30; 0 turns it off). Progress is any event archond's `fleet`
-  stream (§4.6) hears of those agents, delivered mail aside: an agent
-  created, a turn completed, a usage update (model output), a question, a
-  task or an agent changing state, and Aether's own newest event of the
-  tree. A tool call still open, read from Aether
+  Each sweep stops a `running` stage whose lead and descendants have shown
+  no progress for `limits.hang_minutes` (default 30; 0 turns it off). The
+  `fleet` stream (§4.6) records turn and tool events, usage, questions,
+  nonblank assistant messages, inbox consumption, and task and agent
+  state changes. Lease renewals do not count. Archon rechecks the tree and
+  its latest progress before recording a stall and cancelling the lead.
+  A tool call still open, read from Aether
   for each agent of the tree, is progress up to its own
   limit (`hung_tool_minutes`, or `hung_check_minutes` for a known long
-  check), and a tree with an operator gate or question open, or that Aether
+  check). Of its transcript messages, only nonblank assistant text refreshes
+  that timer. A tree with an operator gate or question open, or that Aether
   holds (an approval, a quota or credentials block, an inspection), is not
   judged. The guard reads the lead's tree at most once a minute, and only
   once the lead itself was silent for the window. The stop is a stall: the
@@ -1677,14 +1678,17 @@ in a new worktree off the base branch (§13).
   the tree for the window and no other call of it is open within its
   limit (Aether's `last_event_at` is not asked: lease renewals advance it).
   Hung again, the stage stops with the guard's reason above. Only an item's `deadline` stops a stage on
-  time. A stage deadline an archond before the guard stored is never
-  enforced: the sweep lifts it, in Aether and in store, to the item's
-  deadline, or with none to the park's seven-day horizon; a park with no
-  item deadline is lifted again a day before it would lapse.
+  time. The sweep migrates legacy stage deadlines to the item's deadline, or
+  without one to a seven-day Aether park. A lead stopped by an obsolete
+  deadline wakes in place on its existing model and effort. Archon renews
+  the park on resume and again when it has at most a day left, and stores
+  the resulting deadline for future sweeps. Retrying a pending child
+  deadline cap leaves the lead eligible for a held extension on the same
+  sweep.
 - **Stage watchdog.** Each sweep checks every `running` stage's agent tree.
   A tree is stalled when Aether holds one of its agents `running`, none of
-  its engines is alive, and no Aether event of the tree (archond's stream or
-  Aether's `last_event_at`) came for `limits.stall_minutes` (default 20). An
+  its engines is alive, and the fleet stream heard no progress from the
+  tree for `limits.stall_minutes` (default 20). An
   Aether that does not report `engine_alive` cannot tell a turn in flight
   from a dead one, so its trees are judged by silence alone, for
   `limits.stall_fallback_minutes` (default 45). A tree is never stalled
@@ -2577,9 +2581,9 @@ its tier.
 **Effort sizer.** With `[models] effort_sizing` on, every effort a plan does
 not name is sized (lowered only, unless `sizer_max_effort` is set) by the daemon (`archon_core::effort_sizing`, pure functions
 over what the item records). `classify` gives the item a risk class,
-`mechanical`, `ordinary`, `elevated` or `critical`, from its tags, title
-prefix and words, brief, review level and known diff size; `size_effort` maps
-the class to an effort from the stage's own declared default (`low` for
+`mechanical`, `ordinary`, `elevated` or `critical`. A strict review or an
+explicit risk tag can raise the class. Risk and scope words and diff size
+are stored cues for inspection. `size_effort` maps the class to an effort from the stage's own declared default (`low` for
 mechanical work, the default otherwise; with `sizer_max_effort` set, at least
 `high` for elevated and `x_high` for critical), within the policy's
 `max_effort` and that setting, never above the stage default when it is unset. `x_high` is
@@ -2966,7 +2970,9 @@ blockers are all new, none a test gap, and none states a `failure_scenario`
 counts for no round. A later round thus fails only on an open finding or a
 concrete new failure. Under the probe rule, a new blocking finding gives `citation`
 (a short verbatim quote of the request, or a spec or doc line with its path)
-and `probe` (`{"command", "expected", "observed"}`, all filled). Before any
+and `probe` (`{"command", "expected", "observed"}`, all filled). If the issued
+contract permits inspection proof, a code `evidence` object with `path`, a
+positive `line`, and a verbatim `quote` can replace the probe. Before any
 other check, at the reviewer's `submit_verdict` and at the gate (both also reading a
 later round's new test gap as a follow-up), one lacking
 either is marked `"blocking": false`, a follow-up, never a refused record
@@ -2975,12 +2981,12 @@ expected behaviour never starts a fix. An ID recorded blocking that a
 re-review lists again needs no new probe, but still `citation` or `evidence`.
 Only the first finding of a list to give an ID upholds it, the one Archon records
 as continuing that finding (`continued_ids`): a later finding under the same ID
-is a new one and needs its own citation and probe. The upheld finding keeps the
+is a new one and needs its own citation and proof. The upheld finding keeps the
 probe recorded for it when it states none (`keep_recorded_probes`, from
 `PriorRounds.probes`, which `recorded_probe` reads back from the finding as
-recorded). That record is reworded by each later blocking listing of its ID, but
-never by one that would drop its probe (`record_finding`), and it is what a
-settled attempt saves: a resumed lead is handed the wording and probe a live one is.
+recorded). Each later blocking listing of the ID can reword that record if
+it preserves the probe or inspection proof (`record_finding`). A resumed
+lead receives the same evidence a live lead receives.
 Both read one classification (`Classified` in `review.rs`), so a head written in
 capitals or abbreviated, or an earlier ID answered only in the summary's JSON, puts the
 live check and the gate in the same round.
@@ -2993,10 +2999,9 @@ are told that rule too (`reviews_before_probes`: its review section holds it to 
 review): the order beneath the request is the earlier one
 (`REVIEWER_ORDER_BEFORE_PROBES`), and so is the shape an unreadable reviewer's
 replacement is given (`restate.rs`). A finding's
-recorded description ends with what it cites and its probe, the probe's fields
-as exact JSON (`(citation: …; probe: {"command": …})` or `(evidence: …)`), so every list
-of open findings Archon hands a lead, live, resumed or for a capped
-confirmation, carries the cited text. Each report keeps `seen`, how many children the lead
+recorded description carries the citation and the probe or inspection proof
+as JSON. Every list of open findings Archon hands a lead carries that text.
+Each report keeps `seen`, how many children the lead
 had when its task settled by Aether's event order (`created_before_settled`),
 however late Archon reads it, so a reviewer created at or past it was delegated
 after that fail. Only the lead's own children count: Aether lists every
@@ -3382,7 +3387,7 @@ literal `{{`.
 | Name | Stages | Nudges |
 | --- | --- | --- |
 | `direct` | implement (work, holds the review) | tier = balanced. The pipeline an item that names none runs. One agent implements a change one author can make and check, whatever its size, runs the affected checks, commits and returns the ship record; the cheapest path to a shipped change. Review level `none` unless the item asks (§8.2); the agent escalates what turns out risky. |
-| `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers, `[pipeline.workers]` balanced/medium/at most 4. One lead that builds alone or splits large independent work, has it reviewed by as many reviewers as the item's review level asks, and Archon ships it: it builds itself by default and splits only a large change whose parts are independent, in disjoint files, with interfaces it can state first. Review level `standard` unless the item asks (§8.2). |
+| `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers, `[pipeline.workers]` balanced/medium/at most 4. One lead builds or delegates independent work with clear ownership and interfaces, verifies the integrated result, and has it read by as many reviewers as the item's review level asks. Review level `standard` unless the item asks (§8.2). |
 | `refactor` | baseline/characterize → refactor → verify (test, all_pass, goto refactor ×3) → review (1, all_pass, goto refactor ×2) | tier = balanced, independent_reviewers. Structure-only changes; use `direct` for behaviour changes. |
 | `performance` | measure → optimize → verify (test, all_pass, goto optimize ×3) → review (1, all_pass, goto optimize ×2) | tier = strong, independent_reviewers. For a specific slow path with a measurable goal; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (fan_out 2, report) → report | Agents drive the product as a user would and report defects. workspace = worktree |
@@ -3410,7 +3415,7 @@ of that name exists, and a run already going keeps its frozen pipeline
 
 `swarm` was removed after that: enqueueing it with no user or repository
 pipeline of that name is refused with the message "swarm" was a built-in that
-Archon removed; use adaptive, whose lead splits large independent work itself,
+Archon removed; use adaptive, whose lead can delegate independent parts,
 or docs/examples/pipelines/swarm as a user pipeline. An item queued on it
 before the upgrade fails at start with that reason and blocks nothing else.
 Its files are the example user pipeline `docs/examples/pipelines/swarm/`, which

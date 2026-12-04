@@ -239,7 +239,7 @@ fn report_event(
         run: None,
         kind: EventKind::TaskCompleted {
             result: TaskResult {
-                summary: "Reviewed".into(),
+                summary: String::new(),
                 structured: Some(verdict),
                 artifacts: Vec::new(),
             },
@@ -317,14 +317,17 @@ async fn committed_fixes_get_one_confirmation_and_ship_in_the_same_run() {
         note.contains(&review.first_id) && note.contains(&review.new_id),
         "{note}"
     );
+    let head = review.fixed["commit"].as_str().unwrap();
     assert!(
-        note.contains(
-            "fails only on a defect in the commits it reads, or an open finding left unfixed"
-        ),
+        note.contains(&format!(
+            "from base `{}` at head `{head}`",
+            review.capped_head
+        )),
         "{note}"
     );
+    assert!(note.contains("verify every finding below"), "{note}");
     assert!(
-        note.contains("a new finding in code a pass already read is `\"blocking\": false`"),
+        note.contains("fix review order, including the scope line and paired-head evidence"),
         "{note}"
     );
     let resolved = json!([review.first_id, review.new_id]);
@@ -333,6 +336,14 @@ async fn committed_fixes_get_one_confirmation_and_ship_in_the_same_run() {
     let stage = review.stage().await;
     assert_eq!(stage.state, StageState::Completed);
     let history = &stage.structured.unwrap()["review_rounds"];
+    assert_confirmation_record(history, &review.first_id, &review.new_id);
+    assert!(matches!(
+        review.h.state(&review.item.id).await,
+        archon_core::queue::QueueState::Succeeded { .. }
+    ));
+}
+
+fn assert_confirmation_record(history: &Value, first_id: &str, new_id: &str) {
     let rounds = history["rounds"].as_array().unwrap();
     assert_eq!(rounds.len(), 4);
     let first = &rounds[0]["reviews"][0];
@@ -345,16 +356,12 @@ async fn committed_fixes_get_one_confirmation_and_ship_in_the_same_run() {
     assert_eq!(third["finding_count"], 2);
     assert_eq!(third["next_round_resolved"], true);
     assert_eq!(confirmation["verdict"], "pass");
-    let finding = &history["findings"][&review.first_id];
+    let finding = &history["findings"][first_id];
     assert_eq!(finding["found_in"]["number"], 1);
     assert_eq!(finding["resolved_in"]["number"], 4);
-    let new = &history["findings"][&review.new_id];
+    let new = &history["findings"][new_id];
     assert_eq!(new["found_in"]["number"], 3);
     assert_eq!(new["resolved_in"]["number"], 4);
-    assert!(matches!(
-        review.h.state(&review.item.id).await,
-        archon_core::queue::QueueState::Succeeded { .. }
-    ));
 }
 
 #[tokio::test]
@@ -655,7 +662,7 @@ pub(crate) fn findings_notes(h: &Harness) -> Vec<String> {
     notes.into_iter().filter(findings).collect()
 }
 
-async fn use_issued_probe_rules(h: &Harness, lead: &StageRun) {
+pub(crate) async fn use_issued_probe_rules(h: &Harness, lead: &StageRun) {
     let spawn = h.kv(&format!("spawn_request:{}", lead.id)).await.unwrap();
     let spawn: Value = serde_json::from_str(&spawn).unwrap();
     let issued = spawn["request"]["instructions"].as_str().unwrap();
@@ -1223,7 +1230,7 @@ async fn review_settling_live(h: &Harness, lead: &StageRun, verdict: Value) -> A
     let mut event = child_event(lead, &reviewer);
     event.kind = EventKind::TaskCompleted {
         result: TaskResult {
-            summary: "Reviewed".into(),
+            summary: String::new(),
             structured: Some(verdict),
             artifacts: Vec::new(),
         },
@@ -1329,6 +1336,8 @@ async fn oversized_caps_link_to_the_complete_confirmation_list() {
 #[tokio::test]
 async fn a_fresh_lead_on_the_same_branch_gets_the_complete_oversized_findings() {
     let first = Loop::at_cap(Fixes::Large).await;
+    let tally = read_tally(&first.h, &first.lead).await;
+    let first_head = tally["reports"][0]["head"].as_str().unwrap();
     let workspace = first.workspace().await;
     let notes = first.h.backend.messages();
     let original = full_handoff(&workspace, &notes.last().unwrap().1);
@@ -1346,9 +1355,17 @@ async fn a_fresh_lead_on_the_same_branch_gets_the_complete_oversized_findings() 
     let objective = request.objective.split_whitespace().collect::<Vec<_>>();
     let objective = objective.join(" ");
     assert!(
-        objective.contains(
-            "fails only on a defect in the commits it reads, or an open finding left unfixed",
-        ) && objective.contains("a pass already read is `\"blocking\": false`"),
+        objective.contains(&format!("The last review read `{}`", first.capped_head)),
+        "{objective}"
+    );
+    assert!(
+        objective.contains("Use your contract's fix review order for this delta."),
+        "{objective}"
+    );
+    assert!(
+        objective.contains(&format!(
+            "Use `{first_head}` as the first head for paired evidence."
+        )),
         "{objective}"
     );
     let handed = full_handoff(&workspace, &request.objective);

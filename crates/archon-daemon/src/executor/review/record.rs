@@ -710,11 +710,6 @@ impl<'a> Rounds<'a> {
         }
     }
 
-    pub fn blocking_at(&self, head: &str) -> Vec<(&str, &str)> {
-        self.at_head(head)
-            .map_or_else(Vec::new, |round| round.open_findings(true))
-    }
-
     pub fn reported_blockers(&self, head: &str) -> Vec<(&str, &str)> {
         let Some(round) = self.at_head(head) else {
             return Vec::new();
@@ -801,32 +796,6 @@ fn group(reports: &[Report]) -> Vec<Vec<&Report>> {
 }
 
 impl<'a> Round<'a> {
-    fn open_findings(&self, blocking_only: bool) -> Vec<(&str, &str)> {
-        let mut unlisted: BTreeMap<&str, &str> = self
-            .open
-            .iter()
-            .filter(|f| !blocking_only || f.blocking)
-            .map(|f| (f.id.as_str(), f.description.as_str()))
-            .collect();
-        let mut findings: BTreeSet<_> = self
-            .reviews
-            .iter()
-            .flat_map(Review::findings)
-            .filter(|(id, _)| unlisted.contains_key(id))
-            .map(|(id, f)| (id, f.description.as_str()))
-            .collect();
-        for (id, _) in &findings {
-            unlisted.remove(id);
-        }
-        findings.extend(unlisted);
-        assert!(
-            findings
-                .iter()
-                .all(|(id, text)| !id.is_empty() && !text.is_empty())
-        );
-        findings.into_iter().collect()
-    }
-
     fn record(
         &mut self,
         findings: &mut BTreeMap<String, Finding>,

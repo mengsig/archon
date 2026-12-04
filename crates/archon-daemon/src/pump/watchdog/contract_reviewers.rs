@@ -11,6 +11,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
+use archon_core::run::StageRun;
 use serde_json::Value;
 
 use crate::context::DaemonContext;
@@ -67,7 +68,8 @@ pub(super) async fn alone_violation(
 }
 
 /// Reviewers are exempt from Aether's worker slots. A lead owing one review
-/// has a single active reviewer slot of its own.
+/// has a single active reviewer slot of its own, and an attempt admits at
+/// most the reviewers it owes and one verifier.
 pub(super) async fn round_violation(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
@@ -107,20 +109,45 @@ pub(super) async fn round_violation(
     if owed == 0 {
         return Ok(None);
     }
+    {
+        let store = ctx.store.lock().await;
+        let review = review_admission::AttemptReview::of(&store, &stage, owed)?;
+        if review.was_admitted(&store, agent)? {
+            return Ok(None);
+        }
+    }
     let children = ctx.backend.descendants(lead).await?;
     if review_admission::exhausted_at_dispatch(ctx, &stage, &children).await? {
         return Ok(Some(review_admission::EXHAUSTED.into()));
     }
-    if owed != 1 {
-        return Ok(None);
+    // Read after reconciling, so a round counted meanwhile is seen.
+    let review = review_admission::AttemptReview::of(&*ctx.store.lock().await, &stage, owed)?;
+    // A spent attempt says so before a standard slot could ask for a successor.
+    if let Some(why) = review.refusal(&*ctx.store.lock().await)? {
+        return Ok(Some(why));
     }
-    if let Some(why) = standard_round_refusal(lead, agent, &children) {
+    if owed == 1
+        && let Some(why) = standard_refusal(ctx, &stage, (lead, agent), &children).await?
+    {
+        return Ok(Some(why));
+    }
+    review.admit(&mut *ctx.store.lock().await, agent)
+}
+
+/// Why a standard review's one reviewer slot refuses `agent` now.
+async fn standard_refusal(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (lead, agent): (&AetherAgentId, &AetherAgentId),
+    children: &[Descendant],
+) -> Result<Option<String>, ArchonError> {
+    if let Some(why) = standard_round_refusal(lead, agent, children) {
         return Ok(Some(why));
     }
     if stage.aether_agent.is_none() {
         return Ok(None);
     }
-    executor::standard_review_already_read(ctx, &stage, lead, &children).await
+    executor::standard_review_already_read(ctx, stage, lead, children).await
 }
 
 fn standard_round_refusal(

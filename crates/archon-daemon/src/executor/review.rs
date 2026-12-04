@@ -9,7 +9,6 @@
 //! reviewer rests on them alone while they cover its head.
 
 pub(crate) mod admission;
-mod confirm;
 mod coverage;
 mod handoff;
 mod record;
@@ -48,8 +47,8 @@ pub(super) use record::{attach as attach_rounds, prior_handoff, reviewer_order};
 pub(super) use repair::repair_advice;
 pub(super) use restate::reviewer_unreadable;
 pub(super) use rounds::{
-    Capped, attempt_resumed, capped_at_completion, capped_on_failure,
-    confirmation_reviewer_stopped, recount, review_fix_waiting, reviewer_settled,
+    Capped, attempt_resumed, capped_at_completion, capped_on_failure, recount, review_fix_waiting,
+    reviewer_settled,
 };
 
 /// Agents named in a refusal: enough to see what the lead delegated to.
@@ -244,7 +243,7 @@ pub(super) async fn check_submission(
         return Err(ArchonError::Forbidden(admission::EXHAUSTED.into()));
     }
     let beneath = ctx.backend.descendants(lead).await?;
-    let live = confirm::reviewers(lead, &beneath).any(|child| {
+    let live = admission::reviewers(lead, &beneath).any(|child| {
         child.agent == *agent && child.state == DescendantState::Live && child.task.is_some()
     });
     if !live {
@@ -513,7 +512,7 @@ async fn reviewers(
     {
         return Ok(Err(refusal));
     }
-    if !carried.reads.is_empty() && confirm::reviewers(lead, &beneath).next().is_none() {
+    if !carried.reads.is_empty() && admission::reviewers(lead, &beneath).next().is_none() {
         if let Err(refusal) = add_attempt_objections(ctx, stage, &beneath, &mut carried).await? {
             return Ok(Err(refusal));
         }
@@ -590,7 +589,7 @@ async fn add_attempt_objections(
         "an older review would stand alone"
     );
     let lead = lead_of(stage)?;
-    assert!(confirm::reviewers(lead, beneath).next().is_none());
+    assert!(admission::reviewers(lead, beneath).next().is_none());
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
     let reads = match left_out_reads(ctx, (stage, &recorded), beneath, &[]).await? {
         Ok(reads) => reads,
@@ -961,7 +960,7 @@ async fn kept_pass(
     let Some((kept, reviewers)) = deliverable else {
         return Ok(None);
     };
-    let reviewing = confirm::reviewers(lead, beneath).next().is_some()
+    let reviewing = admission::reviewers(lead, beneath).next().is_some()
         || lead_tallied_review(ctx, run, stage, beneath).await?;
     if reviewing || replaced_lead_reviewed(ctx, run, stage).await? {
         return Ok(None);
@@ -1164,7 +1163,7 @@ pub(super) async fn delegated_reviewers(
         beneath.iter().all(|d| &d.agent != lead),
         "a lead is not its own descendant"
     );
-    Ok(confirm::reviewers(lead, &beneath).next().is_some() || read.fail_stands(&beneath))
+    Ok(admission::reviewers(lead, &beneath).next().is_some() || read.fail_stands(&beneath))
 }
 
 fn review_rewrite(found: Finding, mut original: Refusal) -> Refusal {
@@ -1244,7 +1243,7 @@ pub(super) async fn missing_review_precheck(
     if carried.reads.is_empty() {
         return unrun_review(ctx, run, stage, &beneath, owed).await;
     }
-    if confirm::reviewers(lead, &beneath).next().is_some() {
+    if admission::reviewers(lead, &beneath).next().is_some() {
         return Ok(None);
     }
     if let Err(refusal) = add_attempt_objections(ctx, stage, &beneath, &mut carried).await? {
@@ -1303,7 +1302,7 @@ async fn unrun_review(
     assert!(owed > 0);
     assert_eq!(stage.run, run.id);
     let lead = lead_of(stage)?;
-    if confirm::reviewers(lead, beneath).next().is_some() {
+    if admission::reviewers(lead, beneath).next().is_some() {
         return Ok(None);
     }
     let tally = rounds::attempt_children(ctx, &stage.id).await?;
@@ -1323,7 +1322,7 @@ pub(crate) async fn standard_review_already_read(
 ) -> Result<Option<String>, ArchonError> {
     assert!(!stage.state.is_terminal());
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
-    let completed: Vec<_> = confirm::reviewers(lead, beneath)
+    let completed: Vec<_> = admission::reviewers(lead, beneath)
         .filter(|child| child.state == DescendantState::Completed && child.task.is_some())
         .collect();
     if completed.is_empty() {
@@ -1381,7 +1380,7 @@ async fn recover_whole_pass<'a>(
     if !matches!(&checked, Checked::Refused(_)) {
         return Ok((chosen, checked));
     }
-    let omitted: Vec<_> = confirm::reviewers(lead, beneath)
+    let omitted: Vec<_> = admission::reviewers(lead, beneath)
         .filter(|child| child.state == DescendantState::Completed && child.task.is_some())
         .filter(|child| {
             chosen
@@ -2177,7 +2176,7 @@ async fn settled_choice<'a>(
             "wait for all delegated agents before recording the review",
         )));
     }
-    let completed: Vec<_> = confirm::reviewers(lead, beneath)
+    let completed: Vec<_> = admission::reviewers(lead, beneath)
         .filter(|child| child.state == DescendantState::Completed && child.task.is_some())
         .collect();
     let reads = earlier_verdicts(ctx, &completed, (stage, beneath, recorded)).await?;
@@ -2223,7 +2222,7 @@ async fn completed_readers<'a>(
             "a reviewer still runs, so Archon cannot pick among them; wait for it or cancel it",
         )));
     }
-    let done: Vec<&Descendant> = confirm::reviewers(lead, beneath)
+    let done: Vec<&Descendant> = admission::reviewers(lead, beneath)
         .filter(|d| d.state == DescendantState::Completed && d.task.is_some())
         .collect();
     let reads = match earlier_verdicts(ctx, &done, attempt).await? {
@@ -2460,7 +2459,7 @@ fn earlier_reviewers<'a>(
             listed(&running)
         ));
     }
-    let earlier: Vec<&Descendant> = confirm::reviewers(lead, beneath)
+    let earlier: Vec<&Descendant> = admission::reviewers(lead, beneath)
         .filter(|d| d.state == DescendantState::Completed && d.task.is_some())
         .filter(|d| picked.iter().all(|p| p.agent != d.agent))
         .collect();

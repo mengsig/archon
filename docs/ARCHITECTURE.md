@@ -3013,13 +3013,12 @@ blockers with it, so no stated defect is lost. Nothing passes by that
 refusal: the lead must replace the reviewer, and the gate reads the
 replacement as before. A delta re-review must confirm each blocking ID before
 the change ships. An explicit still-open disposition after a resolution
-requires another confirmation. At `REVIEW_ROUND_CAP` (three), the lead stays
-live while it commits fixes for all open blockers. The live-stage sweep checks for a descendant
-commit on the run branch and a `Review-Fix: <id>` trailer for every blocker.
-Once those commits exist, the lead delegates one final review of that exact
-delta. Archon can adopt one already-started confirmation and checks its base,
-head, and explicit dispositions against the authorized scope. The cap never
-leaves the lead waiting on a message that does not come.
+requires another confirmation. At `REVIEW_ROUND_CAP` (two), the lead commits
+fixes for all open blockers and finishes, and Archon escalates: no third round. The
+watchdog's reviewer admission refuses any further reviewer once an attempt has failed
+two rounds, or has delegated the reviewers its review asks for and one verifier
+(`review_admitted:` per run, stage, attempt and slot; replays count once). The cap
+never leaves the lead waiting on a message that does not come.
 Events start the count, but a reviewer's `task.completed` arrives while Aether
 still lists it live and the event after it can be lost, so the sweep counts
 too: each pass for a stage waiting on its lead, and once a minute for every
@@ -3028,24 +3027,17 @@ and a stop saved but never issued is issued, whether or not the count
 succeeds. A child whose result cannot be read keeps every later child unread,
 so no verdict is read without the finding IDs before it; what was read up to
 it is saved. One that cites a finding ID of an earlier reviewer not read yet,
-still listed live or with its event still to come, waits for it the same way.
-While trailers are missing,
-archond tells the lead which capped IDs have none after which head, and tells
-it again each time that changes, back to an earlier list included. A stage
+still listed live or with its event still to come, waits for it the same way. A stage
 whose count or handoff fails (git, Aether) for `REVIEW_CAP_WAIT_MINUTES`
 without one success, while its review is capped or its unread children could
 cap it, is ended too, the error in its reason. A reviewer still listed live
 that one of them waits on counts as unread here. If the children cannot even
 be listed, a review one round short of the cap is bounded the same way.
-After `REVIEW_CAP_WAIT_MINUTES` (30) with no
-child of the lead running, counted for the trailers from the cap or the
-lead's last commit, and for the confirmation reviewer from its instructions,
-archond ends the stage itself with the `ESCALATE:` error below, naming what
-it waited for. A tally saved before the bound existed, with its confirmation
-instructions delivered, is swept too until its confirmation passes, and its
-bound starts at that sweep. The reviewer must explicitly resolve every capped ID and pass the
-delta. A new or unresolved blocker ends the stage. The normal branch and
-coverage checks still apply. When a finding list is too large for an inbox
+When the capped lead finishes, fails or times out,
+its settle counts the same rounds and fails the stage with the `ESCALATE:`
+error below, whatever a later reviewer said. After `REVIEW_CAP_WAIT_MINUTES` (30) with no
+child of the lead running and no new commit since the cap or the lead's last
+one, archond ends the stage itself with that error, naming what it waited for. When a finding list is too large for an inbox
 message or a resumed objective, it is written in full to an ignored file
 under `.archon/reports/` in the shared worktree.
 When the cap stops the stage, it fails with an
@@ -3057,7 +3049,7 @@ a non-fresh `retry_item`; accept the head with a `retry_item` whose
 `brief_append` moves the open findings to follow-ups, and whose new lead has
 the head read whole again by as many reviewers as the level needs; or stop by
 leaving the item failed. The cap is per stage attempt, so the retry's run gets
-three rounds of its own.
+two rounds of its own.
 
 Reviews carry across runs on one branch. When it checks a stage, archond also
 reads the completed `reviewer` children of the same stage's leads in the item's

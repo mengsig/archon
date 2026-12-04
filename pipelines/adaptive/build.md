@@ -106,7 +106,7 @@ again.
    Run any review the precheck names as missing. If the
    operator adds scope while a review runs, let it finish, keep its verdict
    for the commit it read, and have the whole change read again with the
-   addition. After three failed rounds, follow the contract's cap rule.
+   addition. After two failed rounds, follow the contract's cap rule.
    Settle disputed findings with evidence.
 6. **Finish or fail.** When checks and review pass on the committed head,
    precheck the record, apply any correction it asks for, and complete the

@@ -20,7 +20,9 @@ use archon_core::notify::NotificationKind;
 use archon_core::ports::{DescendantState, NetworkPolicy};
 use archon_core::protocol::{PauseTarget, Reply, Request};
 use archon_core::queue::QueueState;
-use archon_core::run::{PipelineRun, RunState, StageOutcome, StageRun, StageState};
+use archon_core::run::{
+    PipelineRun, RunState, StageOutcome, StageRun, StageState, review_tally_key,
+};
 use archon_daemon::{dispatcher, executor, pump};
 use common::delivery::{
     FakeGh, add_origin, origin_of, pass_by, pushed, record, reviewed_by, shipped_by, verdict_on,
@@ -4415,43 +4417,45 @@ async fn escalated(h: &Harness, lead: &StageRun) -> Option<String> {
     }
 }
 
-/// Two failing rounds go on; the third stops the stage with an escalation that
-/// lists the latest blocking findings, which ends the run for the orchestrator.
+/// The capped lead commits its fixes and finishes: its completion escalates.
+async fn capped_lead_finishes(h: &Harness, lead: &StageRun) -> String {
+    assert_eq!(escalated(h, lead).await, None, "the cap waits on the lead");
+    let tally = h.kv(&review_tally_key(&lead.id)).await.unwrap_or_default();
+    assert!(tally.contains("lead_wait"), "{tally}");
+    h.settle_running(|_| completed("implemented")).await;
+    escalated(h, lead)
+        .await
+        .expect("the capped completion escalates")
+}
+
+/// One failing round goes on; after the second the lead finishes, and its stage fails
+/// with an escalation that lists the latest blocking findings, ending the run.
 #[tokio::test]
-async fn the_third_failing_review_round_stops_the_stage_and_escalates() {
+async fn the_second_failing_review_round_stops_the_stage_and_escalates() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    for n in 1..=2 {
-        review_round_fails(&h, &lead, n).await;
-    }
-    assert_eq!(escalated(&h, &lead).await, None, "two rounds go on");
-    review_round_fails(&h, &lead, 3).await;
-    let error = escalated(&h, &lead)
-        .await
-        .expect("the third round stops it");
+    review_round_fails(&h, &lead, 1).await;
+    assert_eq!(escalated(&h, &lead).await, None, "one round goes on");
+    review_round_fails(&h, &lead, 2).await;
+    let error = capped_lead_finishes(&h, &lead).await;
     assert!(error.starts_with("ESCALATE:"), "{error}");
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    assert!(error.contains("failed 2 rounds"), "{error}");
     let (latest, earlier) = error
         .split_once("Earlier rounds")
         .expect("earlier rounds' findings are listed apart");
     assert!(
-        latest.contains("finding 3") && !latest.contains("finding 2"),
+        latest.contains("finding 2") && !latest.contains("finding 1"),
         "{error}"
     );
-    assert!(
-        earlier.contains("finding 1") && earlier.contains("finding 2"),
-        "{error}"
-    );
-    let cancelled = h.backend.cancelled();
-    assert!(cancelled.contains(&lead_agent(&lead)), "{cancelled:?}");
+    assert!(earlier.contains("finding 1"), "{error}");
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
         panic!("an escalation ends the run");
     };
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    assert!(error.contains("failed 2 rounds"), "{error}");
     let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
     for said in [
-        "the last at head `0000003abcdef`",
+        "the last at head `0000002abcdef`",
         "continue with `retry_item` (not `fresh`)",
         "a `brief_append` that names this head and the open findings",
         "delta-reviews only the commits after this head, since earlier reviews still count, \
@@ -4488,12 +4492,8 @@ async fn a_fail_an_earlier_archond_could_not_read_counts_as_a_round_after_the_up
         .kv_set(&key, &legacy.to_string())
         .unwrap();
     review_round_fails(&h, &lead, 2).await;
-    assert_eq!(escalated(&h, &lead).await, None, "two rounds go on");
-    review_round_fails(&h, &lead, 3).await;
-    let error = escalated(&h, &lead)
-        .await
-        .expect("the reread fail is the first of three rounds");
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    let error = capped_lead_finishes(&h, &lead).await;
+    assert!(error.contains("failed 2 rounds"), "{error}");
     assert!(error.contains("finding 1"), "{error}");
 }
 
@@ -4522,9 +4522,9 @@ fn settled_event(
 }
 
 /// A lead an earlier archond woke without recording its earlier children
-/// counts only the reviewer each event names. Its two fails that archond
-/// read as nothing are read again when their events
-/// replay after a newer reviewer's, and count as rounds once each.
+/// counts only the reviewer each event names. Its fail that archond read as
+/// nothing is read again when its event replays after a newer reviewer's, and
+/// counts as a round once.
 #[tokio::test]
 async fn a_woken_lead_s_earlier_read_fails_count_when_their_events_replay_after_the_upgrade() {
     let h = Harness::new().await;
@@ -4540,13 +4540,10 @@ async fn a_woken_lead_s_earlier_read_fails_count_when_their_events_replay_after_
     h.dispatch().await;
     let woken = h.running().await.remove(0);
     assert_eq!(woken.aether_agent.as_ref(), Some(&agent), "woken in place");
-    let mut old = Vec::new();
-    for n in 1..=2 {
-        let reviewer = h.backend.delegate(&agent, REVIEW_MODEL);
-        let fail = round_fail(n);
-        h.backend.complete_delegated(&reviewer, fail.clone());
-        old.push(settled_event(&agent, &reviewer, fail, n as u64));
-    }
+    let reviewer = h.backend.delegate(&agent, REVIEW_MODEL);
+    let fail = round_fail(1);
+    h.backend.complete_delegated(&reviewer, fail.clone());
+    let old = [settled_event(&agent, &reviewer, fail, 1)];
     let read: Vec<&str> = old
         .iter()
         .map(|e| e.agent.as_ref().unwrap().as_str())
@@ -4567,12 +4564,13 @@ async fn a_woken_lead_s_earlier_read_fails_count_when_their_events_replay_after_
     );
     pump::handle_fleet_event(&h.ctx, &old[0]).await.unwrap();
     pump::handle_fleet_event(&h.ctx, &old[0]).await.unwrap();
-    assert_eq!(escalated(&h, &woken).await, None, "a replay counts once");
-    pump::handle_fleet_event(&h.ctx, &old[1]).await.unwrap();
-    let error = escalated(&h, &woken)
-        .await
-        .expect("both earlier-read fails are rounds");
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    let error = capped_lead_finishes(&h, &woken).await;
+    assert!(error.contains("failed 2 rounds"), "{error}");
+    assert_eq!(
+        error.matches("finding 1").count(),
+        1,
+        "a replay counts once: {error}"
+    );
 }
 
 /// A fail whose findings are all follow-ups still fails, but names nothing
@@ -4582,9 +4580,7 @@ async fn a_fail_listing_only_follow_ups_adds_no_round() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    for n in 1..=2 {
-        review_round_fails(&h, &lead, n).await;
-    }
+    review_round_fails(&h, &lead, 1).await;
     let lead_id = lead_agent(&lead);
     let reviewer = h.backend.delegate(&lead_id, REVIEW_MODEL);
     let verdict = serde_json::json!({
@@ -4600,15 +4596,13 @@ async fn a_fail_listing_only_follow_ups_adds_no_round() {
 }
 
 /// A fail that lists no finding, or gives no list, names nothing blocking:
-/// it adds no round, so two blocking rounds and such fails go on.
+/// it adds no round, so one blocking round and such fails go on.
 #[tokio::test]
 async fn a_fail_with_no_blocking_finding_adds_no_round() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    for n in 1..=2 {
-        review_round_fails(&h, &lead, n).await;
-    }
+    review_round_fails(&h, &lead, 1).await;
     let lead_id = lead_agent(&lead);
     let empty = serde_json::json!({"verdict": "fail", "head": "0000003abcdef", "findings": []});
     let unlisted = serde_json::json!({"verdict": "fail", "head": "0000004abcdef"});
@@ -4625,10 +4619,8 @@ async fn a_fail_with_no_blocking_finding_adds_no_round() {
         "nothing blocking was named"
     );
     review_round_fails(&h, &lead, 5).await;
-    let error = escalated(&h, &lead)
-        .await
-        .expect("a third blocking round stops it");
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    let error = capped_lead_finishes(&h, &lead).await;
+    assert!(error.contains("failed 2 rounds"), "{error}");
 }
 
 /// A reviewer of the lead's that finished with `summary` as its only result.
@@ -4835,17 +4827,17 @@ async fn only_a_live_fresh_lead_owing_a_review_is_told_of_an_unreadable_reviewer
     );
 }
 
-/// The cap's cancel went unanswered: the next sweep stops the stage.
+/// The cap's cancel of a lead past its wait went unanswered: the next sweep stops the stage.
 #[tokio::test]
 async fn a_capped_stage_whose_cancel_went_unanswered_is_stopped_by_the_sweep() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    for n in 1..=2 {
-        review_round_fails(&h, &lead, n).await;
-    }
+    review_round_fails(&h, &lead, 1).await;
+    review_round_fails(&h, &lead, 2).await;
+    crate::review_convergence::age_lead_wait(&h, &lead).await;
     h.backend.fail_next_cancel(unreachable_aether());
-    review_round_fails(&h, &lead, 3).await;
+    h.dispatch().await;
     assert_eq!(
         escalated(&h, &lead).await,
         None,
@@ -4884,16 +4876,14 @@ fn lead_looks_stalled(h: &Harness, lead: &StageRun) {
     h.backend.set_pulse(&agent, dead);
 }
 
-/// The watchdog's stop of a stalled lead went unanswered when its third
+/// The watchdog's stop of a stalled lead went unanswered when its second
 /// review round failed: the round cap replaces the stall and escalates.
 #[tokio::test]
 async fn the_round_cap_replaces_a_stall_whose_cancel_went_unanswered() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    for n in 1..=2 {
-        review_round_fails_quietly(&h, &lead, n).await;
-    }
+    review_round_fails_quietly(&h, &lead, 1).await;
     lead_looks_stalled(&h, &lead);
     h.backend.fail_next_cancel(unreachable_aether());
     h.dispatch().await;
@@ -4902,10 +4892,10 @@ async fn the_round_cap_replaces_a_stall_whose_cancel_went_unanswered() {
         None,
         "the stall's cancel went unanswered"
     );
-    review_round_fails_quietly(&h, &lead, 3).await;
-    let error = escalated(&h, &lead).await.expect("the cap stops it");
+    review_round_fails_quietly(&h, &lead, 2).await;
+    let error = capped_lead_finishes(&h, &lead).await;
     assert!(
-        error.starts_with("ESCALATE:") && error.contains("finding 3"),
+        error.starts_with("ESCALATE:") && error.contains("finding 2"),
         "{error}"
     );
 }
@@ -4917,11 +4907,16 @@ async fn a_stall_found_while_the_caps_cancel_is_owed_keeps_the_escalation() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    for n in 1..=2 {
-        review_round_fails_quietly(&h, &lead, n).await;
-    }
+    review_round_fails_quietly(&h, &lead, 1).await;
+    review_round_fails_quietly(&h, &lead, 2).await;
+    crate::review_convergence::age_lead_wait(&h, &lead).await;
     h.backend.fail_next_cancel(unreachable_aether());
-    review_round_fails_quietly(&h, &lead, 3).await;
+    h.dispatch().await;
+    assert_eq!(
+        escalated(&h, &lead).await,
+        None,
+        "the cap's cancel went unanswered"
+    );
     lead_looks_stalled(&h, &lead);
     h.backend.fail_next_cancel(unreachable_aether());
     h.dispatch().await;
@@ -4958,7 +4953,7 @@ async fn a_cap_marked_while_a_completion_is_verified_still_escalates() {
         .expect("the completion's verification reads the lead's tree");
     let at_hold = h.ctx.store.lock().await.stage_run(&lead.id).unwrap().state;
     assert_eq!(at_hold, StageState::Running, "held while it is verified");
-    let reason = "ESCALATE: the review failed 3 rounds";
+    let reason = "ESCALATE: the review failed 2 rounds";
     let key = format!("stall_intent:{}", lead.id);
     h.ctx.store.lock().await.kv_set(&key, reason).unwrap();
     gate.add_permits(1);
@@ -4966,15 +4961,16 @@ async fn a_cap_marked_while_a_completion_is_verified_still_escalates() {
     assert_eq!(escalated(&h, &lead).await.as_deref(), Some(reason));
 }
 
-/// The events of the reviewers that failed three rounds were all missed: the
-/// next reviewer's event, or else the lead's completion, finds them.
+/// The events of the reviewers that failed two rounds were all missed: the
+/// next reviewer's event, or else the lead's completion, finds them, and the
+/// lead's completion escalates.
 #[tokio::test]
 async fn failed_rounds_whose_events_were_missed_still_cap_the_stage() {
     for completes in [false, true] {
         let h = Harness::new().await;
         adaptive_item(&h).await;
         let lead = h.running().await.remove(0);
-        for n in 1..=3 {
+        for n in 1..=2 {
             review_round_event(&h, &lead, n);
         }
         assert_eq!(escalated(&h, &lead).await, None, "no event was seen");
@@ -4988,43 +4984,44 @@ async fn failed_rounds_whose_events_were_missed_still_cap_the_stage() {
             executor::reviewer_settled(&h.ctx, &lead_id, &next)
                 .await
                 .unwrap();
+            capped_lead_finishes(&h, &lead).await;
         }
         let error = escalated(&h, &lead)
             .await
             .expect("the missed rounds cap it");
         assert!(
-            error.contains("failed 3 rounds"),
+            error.contains("failed 2 rounds"),
             "completes={completes}: {error}"
         );
     }
 }
 
-/// The lead completes while its third failing reviewer's result is not
+/// The lead completes while its second failing reviewer's result is not
 /// readable yet: the settle fails to be retried, never completing past it.
 #[tokio::test]
 async fn a_completion_with_a_reviewer_result_not_readable_yet_is_retried() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    for n in 1..=2 {
-        review_round_fails(&h, &lead, n).await;
-    }
+    review_round_fails(&h, &lead, 1).await;
     let lead_id = lead_agent(&lead);
-    let third = h.backend.delegate(&lead_id, REVIEW_MODEL);
+    let second = h.backend.delegate(&lead_id, REVIEW_MODEL);
     // Aether shows it completed before its task's result settles.
-    h.backend.end_delegated(&third, DescendantState::Completed);
+    h.backend.end_delegated(&second, DescendantState::Completed);
     let settled = executor::stage_settled(&h.ctx, &lead_id, completed("implemented")).await;
     assert!(
         matches!(settled, Err(ArchonError::Unavailable(_))),
         "{settled:?}"
     );
     assert_eq!(escalated(&h, &lead).await, None, "the settle is retried");
-    h.backend.complete_delegated(&third, round_fail(3));
+    h.backend.complete_delegated(&second, round_fail(2));
     executor::stage_settled(&h.ctx, &lead_id, completed("implemented"))
         .await
         .unwrap();
-    let error = escalated(&h, &lead).await.expect("the third round caps it");
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    let error = escalated(&h, &lead)
+        .await
+        .expect("the second round caps it");
+    assert!(error.contains("failed 2 rounds"), "{error}");
 }
 
 /// Two reviewers read side by side and the later one settles first: the
@@ -5034,39 +5031,36 @@ async fn a_fail_read_late_is_ordered_by_its_reviewer_s_creation() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    review_round_fails(&h, &lead, 1).await;
     let lead_id = lead_agent(&lead);
     let older = h.backend.delegate(&lead_id, REVIEW_MODEL);
     let newer = h.backend.delegate(&lead_id, REVIEW_MODEL);
-    for (reviewer, n) in [(&newer, 3), (&older, 2)] {
+    for (reviewer, n) in [(&newer, 2), (&older, 1)] {
         h.backend.complete_delegated(reviewer, round_fail(n));
         executor::reviewer_settled(&h.ctx, &lead_id, reviewer)
             .await
             .unwrap();
     }
-    let error = escalated(&h, &lead).await.expect("three rounds cap it");
+    let error = capped_lead_finishes(&h, &lead).await;
     let (latest, earlier) = error
         .split_once("Earlier rounds")
         .expect("earlier rounds are listed apart");
     assert!(
-        latest.contains("finding 3") && !latest.contains("finding 2"),
+        latest.contains("finding 2") && !latest.contains("finding 1"),
         "{error}"
     );
-    assert!(earlier.contains("finding 2"), "{error}");
+    assert!(earlier.contains("finding 1"), "{error}");
 }
 
-/// archond restarts while the third failing reviewer's result is not
+/// archond restarts while the second failing reviewer's result is not
 /// readable yet: the repeated event counts it once, with the rounds before.
 #[tokio::test]
 async fn a_restart_in_the_middle_of_a_round_counts_it_once() {
     let mut h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    for n in 1..=2 {
-        review_round_fails(&h, &lead, n).await;
-    }
-    let event = review_round_event(&h, &lead, 3);
-    let third = event.agent.clone().expect("a reviewer's event");
+    review_round_fails(&h, &lead, 1).await;
+    let event = review_round_event(&h, &lead, 2);
+    let second = event.agent.clone().expect("a reviewer's event");
     h.backend.fail_next_outcome(unreachable_aether());
     let handled = pump::handle_fleet_event(&h.ctx, &event).await;
     assert!(handled.is_err(), "the round is left to the repeat");
@@ -5075,23 +5069,108 @@ async fn a_restart_in_the_middle_of_a_round_counts_it_once() {
     h.restart();
     executor::recover(&h.ctx).await.expect("recover");
     pump::handle_fleet_event(&h.ctx, &event).await.unwrap();
-    let error = escalated(&h, &lead).await.expect("the third round caps it");
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    let error = capped_lead_finishes(&h, &lead).await;
+    assert!(error.contains("failed 2 rounds"), "{error}");
     let (findings, reviewers) = error
         .split_once("The reviewers' results (")
         .expect("the escalation names the reviewers");
     let probe = r#"probe: {"command":"cargo test","expected":"ok","observed":"FAILED"}"#;
-    let finding = format!("finding 3 (citation: the request; {probe}) [{third}:1]");
+    let finding = format!("finding 2 (citation: the request; {probe}) [{second}:1]");
     assert_eq!(
         findings.matches(&finding).count(),
         1,
         "the finding is recorded once: {error}"
     );
     assert_eq!(
-        reviewers.matches(third.as_str()).count(),
+        reviewers.matches(second.as_str()).count(),
         1,
         "counted once: {error}"
     );
+}
+
+/// The lead fails, or stops at its deadline, after a second failed round whose
+/// event was missed: the failure counts the settled reviewers and escalates.
+#[tokio::test]
+async fn a_lead_ending_after_a_missed_second_round_escalates() {
+    let failed = StageOutcome::Failed {
+        error: "gave up".into(),
+        infra: false,
+    };
+    for ending in [None, Some(failed), Some(StageOutcome::TimedOut)] {
+        let h = Harness::new().await;
+        let item = adaptive_item(&h).await;
+        let lead = h.running().await.remove(0);
+        review_round_fails(&h, &lead, 1).await;
+        review_round_event(&h, &lead, 2);
+        assert_eq!(escalated(&h, &lead).await, None, "no event counted it");
+        let lead_id = lead_agent(&lead);
+        // `None` is the deadline sweep; a timeout settles after its cancel.
+        match ending.clone() {
+            None => executor::stage_deadline_stopped(&h.ctx, &lead_id).await,
+            Some(outcome) => executor::stage_settled(&h.ctx, &lead_id, outcome).await,
+        }
+        .unwrap();
+        let error = escalated(&h, &lead).await.expect("the failure escalates");
+        assert!(
+            error.starts_with("ESCALATE:") && error.contains("failed 2 rounds"),
+            "{ending:?}: {error}"
+        );
+        assert!(error.contains("finding 2"), "{ending:?}: {error}");
+        let QueueState::Failed { .. } = h.state(&item.id).await else {
+            panic!("an escalation ends the run, {ending:?}");
+        };
+    }
+}
+
+/// The second reviewer's result could not be read at its event, then can: a
+/// lead failing before any later event still escalates on that second round.
+#[tokio::test]
+async fn a_failed_lead_counts_a_second_round_read_again_after_it_was_unreadable() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    review_round_fails(&h, &lead, 1).await;
+    let event = review_round_event(&h, &lead, 2);
+    h.backend.fail_next_outcome(unreachable_aether());
+    let handled = pump::handle_fleet_event(&h.ctx, &event).await;
+    assert_eq!(
+        escalated(&h, &lead).await,
+        None,
+        "{handled:?}: not read yet"
+    );
+    let failed = StageOutcome::Failed {
+        error: "gave up".into(),
+        infra: false,
+    };
+    executor::stage_settled(&h.ctx, &lead_agent(&lead), failed)
+        .await
+        .unwrap();
+    let error = escalated(&h, &lead).await.expect("the failure settles");
+    assert!(error.contains("failed 2 rounds"), "{error}");
+    assert!(error.contains("finding 2"), "{error}");
+}
+
+/// A lead fails beside one reviewer whose result Aether cannot show: one round
+/// cannot reach the cap, so the failure settles without waiting on that result.
+#[tokio::test]
+async fn a_failed_lead_beside_one_unreadable_reviewer_settles() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    review_round_event(&h, &lead, 1);
+    for _ in 0..16 {
+        h.backend.fail_next_outcome(unreachable_aether());
+    }
+    let failed = StageOutcome::Failed {
+        error: "gave up".into(),
+        infra: false,
+    };
+    executor::stage_settled(&h.ctx, &lead_agent(&lead), failed)
+        .await
+        .unwrap();
+    let error = escalated(&h, &lead).await.expect("the failure settles");
+    assert!(error.contains("gave up"), "{error}");
+    assert!(!error.contains("ESCALATE"), "{error}");
 }
 
 /// The cap's cancel went unanswered and the lead then completed on its own:
@@ -5101,19 +5180,17 @@ async fn a_lead_that_completes_before_the_caps_cancel_lands_still_escalates() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    for n in 1..=2 {
-        review_round_fails(&h, &lead, n).await;
-    }
+    review_round_fails(&h, &lead, 1).await;
     h.backend.fail_next_cancel(unreachable_aether());
-    review_round_fails(&h, &lead, 3).await;
+    review_round_fails(&h, &lead, 2).await;
     h.settle_running(|_| completed("implemented")).await;
     let error = escalated(&h, &lead).await.expect("the cap stands");
     assert!(
-        error.starts_with("ESCALATE:") && error.contains("finding 3"),
+        error.starts_with("ESCALATE:") && error.contains("finding 2"),
         "{error}"
     );
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
         panic!("an escalation ends the run");
     };
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    assert!(error.contains("failed 2 rounds"), "{error}");
 }

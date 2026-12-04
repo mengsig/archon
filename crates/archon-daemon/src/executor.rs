@@ -458,16 +458,13 @@ pub async fn reviewer_settled(
 }
 
 /// Called by the event pump when `reviewer`, an agent `lead` delegated to, failed
-/// or was cancelled: stops a capped confirmation, else tells the lead when it could not run.
+/// or was cancelled: tells the lead when it could not run.
 pub(crate) async fn reviewer_stopped(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
 ) -> Result<(), ArchonError> {
-    let Some(capped) = review::confirmation_reviewer_stopped(ctx, lead, reviewer).await? else {
-        return review::reviewer_unreadable(ctx, lead, reviewer).await;
-    };
-    stop_capped_review(ctx, capped).await
+    review::reviewer_unreadable(ctx, lead, reviewer).await
 }
 
 async fn stop_capped_review(

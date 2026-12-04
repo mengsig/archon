@@ -1,9 +1,10 @@
 mod report;
 
+use super::intake::{canonical, closed};
 use super::{
     BlockerMentions, PriorRounds, Said, Value, Verdict, commit_of, describe, finding_id,
-    is_new_test_gap, keep_recorded_probes, labelled_lines, states_failure, validate_findings,
-    wrapped_summary,
+    is_new_test_gap, keep_recorded_probes, labelled_lines, lacks_proof, states_failure,
+    validate_findings, wrapped_summary,
 };
 use archon_core::run::summary_json_and_prose;
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,7 @@ pub(super) fn read(
         .as_deref()
         .map(summary_json_and_prose)
         .unwrap_or_default();
+    let (json, inner_json) = (json.map(canonical), inner_json.map(canonical));
     let sources = [structured, json.as_ref(), inner_json.as_ref()];
     let summaries = [Some(summary), inner.as_deref()];
     let bases = commit_claims("base", sources, summaries);
@@ -360,6 +362,9 @@ fn judge(data: &mut Value, findings: Vec<Value>, rounds: &PriorRounds) -> Result
 
 fn blocks(finding: &Value, rounds: &PriorRounds, heads: (Option<&str>, &str, &str)) -> bool {
     let continued = finding.get("id").and_then(finding_id);
+    if closed(finding) {
+        return false;
+    }
     let class = finding.get("classification").and_then(Value::as_str);
     match class {
         Some("pre-existing") => {
@@ -367,8 +372,25 @@ fn blocks(finding: &Value, rounds: &PriorRounds, heads: (Option<&str>, &str, &st
         }
         Some("regression" | "serious-security-or-data-loss") => true,
         None if is_new_test_gap(finding) => false,
-        _ => !Said::is_advisory(finding),
+        _ => !Said::is_advisory(finding) && !unsupported(finding, rounds),
     }
+}
+
+/// Whether a fix review reads a finding with no fix scope as a follow-up for want of
+/// evidence and location; one continuing a recorded blocker needs none of its own.
+pub(super) fn unsupported(finding: &Value, rounds: &PriorRounds) -> bool {
+    let class = finding.get("classification").and_then(Value::as_str);
+    let scoped = class.is_some_and(|class| {
+        [
+            "pre-existing",
+            "regression",
+            "serious-security-or-data-loss",
+        ]
+        .contains(&class)
+    });
+    let continued = finding.get("id").and_then(finding_id);
+    let reopens = continued.is_some_and(|id| rounds.blockers.contains(id));
+    !scoped && !reopens && !closed(finding) && lacks_proof(finding)
 }
 
 fn paired(finding: &Value, (first, base, head): (Option<&str>, &str, &str)) -> bool {

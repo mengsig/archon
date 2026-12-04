@@ -200,7 +200,7 @@ type Unconfirmed = fn(&str, &mut Value);
 /// change does not ship, and the refusal names the pass and what it confirmed.
 #[tokio::test]
 async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
-    let seconds: [(&str, Unconfirmed); 5] = [
+    let seconds: [(&str, Unconfirmed); 4] = [
         ("left out", |_, _| {}),
         ("status open", |open, structured| {
             let entry = json!({"id": open, "status": "open", "summary": "fixed"});
@@ -215,13 +215,6 @@ async fn a_blocker_no_delta_review_confirms_keeps_the_change_from_shipping() {
                 .as_array_mut()
                 .unwrap()
                 .extend(entries);
-        }),
-        ("unknown status", |open, structured| {
-            let entry = json!({"id": open, "status": "pending"});
-            structured["resolved_findings"]
-                .as_array_mut()
-                .unwrap()
-                .push(entry);
         }),
         ("listed again in findings", |open, structured| {
             let entry = json!({"id": open, "status": "resolved"});

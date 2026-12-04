@@ -154,12 +154,17 @@ fn standing(
             super::review::admission::EXHAUSTED.into(),
         ));
     }
-    let mut record = sent.structured.cloned();
-    if let Some(why) = super::review::admission::standalone(&stage, sent.summary, record.as_mut()) {
+    let (mut summary, mut record) = (sent.summary.to_owned(), sent.structured.cloned());
+    if let Some(why) = super::review::admission::standalone(&stage, &mut summary, record.as_mut()) {
         return Err(ArchonError::Invalid(format!(
             "In your verdict, {why}. Call `submit_verdict` again with the corrected verdict before `complete_task`."
         )));
     }
+    let sent = &Submitted {
+        summary: &summary,
+        structured: record.as_ref(),
+        ..*sent
+    };
     let run = store.run(&stage.run)?;
     refuse_unowned_post(table, store, &stage, sent, contract.owed.review.is_some())?;
     if contract.owed.requires_records() && records_can_pass(store, &stage, sent, contract.verdict)?

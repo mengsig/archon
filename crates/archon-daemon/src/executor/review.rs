@@ -252,21 +252,17 @@ pub(super) async fn check_submission(
             "only a live reviewer can submit its verdict".into(),
         ));
     }
-    let mut record = sent.structured.cloned();
-    let notices = match record.as_mut().map(review::normalize) {
-        Some(Err(why)) => {
-            return Err(ArchonError::Invalid(format!(
-                "In your verdict, {why}. Call `submit_verdict` again before `complete_task`."
-            )));
-        }
-        Some(Ok(notices)) => notices,
-        None => Vec::new(),
-    };
+    let (mut summary, mut record) = (sent.summary.to_owned(), sent.structured.cloned());
+    if let Err(why) = review::normalize_submission(&mut summary, record.as_mut()) {
+        return Err(ArchonError::Invalid(format!(
+            "In your verdict, {why}. Call `submit_verdict` again before `complete_task`."
+        )));
+    }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
     let earlier = recorded.for_reviewer(agent.as_str());
     let rounds = recorded.rounds_before(agent.as_str());
     if let Some(data) = record.as_ref()
-        && review::pass_with_open_blockers(sent.summary, data, (&earlier, &rounds))
+        && review::pass_with_open_blockers(&summary, data, (&earlier, &rounds))
     {
         return Err(ArchonError::Invalid(
             "Your verdict is pass and lists open blocking findings. Submit verdict fail with the \
@@ -282,8 +278,12 @@ pub(super) async fn check_submission(
         )));
     }
     let open = open_before_reviewer(ctx, (stage, &beneath), agent, None);
+    let notices = record
+        .as_ref()
+        .map(|data| review::follow_ups(&summary, data, &rounds))
+        .unwrap_or_default();
     let outcome = StageOutcome::Completed {
-        summary: sent.summary.to_owned(),
+        summary,
         structured: record,
     };
     read_settling(outcome, (agent, &recorded), open)
@@ -2570,11 +2570,11 @@ async fn result_of(
 /// or the refusal that names the field its reviewer must correct.
 fn normalized(mut outcome: StageOutcome) -> Result<StageOutcome, String> {
     if let StageOutcome::Completed {
-        structured: Some(data),
-        ..
+        summary,
+        structured,
     } = &mut outcome
     {
-        review::normalize(data)?;
+        review::normalize_submission(summary, structured.as_mut())?;
     }
     Ok(outcome)
 }

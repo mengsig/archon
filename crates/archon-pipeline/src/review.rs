@@ -6,7 +6,8 @@ mod intake;
 mod resolved;
 
 pub use delta::DeltaHistory;
-pub use intake::normalize;
+use intake::summary_record;
+pub use intake::{follow_ups, normalize, normalize_submission};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -309,7 +310,7 @@ impl Verdict {
             return Ok(read.with_summary_findings(summary, &follow_up));
         }
         // The same findings as stated: any blocker among them was demoted to a follow-up.
-        let stated = Self::read_stated(summary, structured, summary_json(summary))?;
+        let stated = Self::read_stated(summary, structured, summary_record(summary))?;
         assert_eq!(stated.findings, read.findings, "both reads judge one list");
         Ok(read.passed_beside_new_test_gaps(stated.blocking.unwrap_or(0)))
     }
@@ -398,8 +399,8 @@ impl Verdict {
             blocker_lines(&self.listed_findings),
             "each handoff line is a listed blocker's"
         );
-        let json = summary_json(summary);
-        let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
+        let json = summary_record(summary);
+        let inner = wrapped_summary(summary).as_deref().and_then(summary_record);
         let stated: Vec<Value> = [json, inner]
             .into_iter()
             .flatten()
@@ -595,7 +596,7 @@ impl Verdict {
     /// `Err` when any top-level `head:`/`base:` line of the summary, its JSON
     /// or `structured` names another commit than this verdict read.
     fn claims_agree(&self, summary: &str, structured: Option<&Value>) -> Result<(), String> {
-        let json = summary_json(summary);
+        let json = summary_record(summary);
         for (label, read) in [("head", Some(&self.head)), ("base", self.base.as_ref())] {
             for line in labelled_lines(summary, label) {
                 same_commit(
@@ -748,8 +749,8 @@ struct Classified {
 
 impl Classified {
     fn of(summary: &str, structured: Option<&Value>, (earlier, rounds): Before<'_>) -> Self {
-        let json = summary_json(summary);
-        let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
+        let json = summary_record(summary);
+        let inner = wrapped_summary(summary).as_deref().and_then(summary_record);
         let stated = [structured, json.as_ref(), inner.as_ref()];
         let answers = |data: &Value| answers_earlier(data, earlier);
         let re_review = stated.into_iter().flatten().any(answers);
@@ -873,8 +874,8 @@ path, command and output, exit status, file:line, code quote, doc reference, URL
 /// Standalone reviews use the same finding evidence as delegated reviews.
 /// Their gate reads its own verdict and keeps a valid fail verbatim.
 pub fn standalone_refusal(summary: &str, structured: Option<&Value>) -> Option<String> {
-    let json = summary_json(summary);
-    let wrapped = wrapped_summary(summary).as_deref().and_then(summary_json);
+    let json = summary_record(summary);
+    let wrapped = wrapped_summary(summary).as_deref().and_then(summary_record);
     for data in [structured, json.as_ref(), wrapped.as_ref()]
         .into_iter()
         .flatten()
@@ -900,7 +901,7 @@ pub fn standalone_refusal(summary: &str, structured: Option<&Value>) -> Option<S
 /// Why a reviewer could not run, when its result says `"verdict": "unable"` in
 /// `structured` or else its summary's JSON: an infrastructure failure, not a verdict.
 pub fn unable_to_run(summary: &str, structured: Option<&Value>) -> Option<String> {
-    let json = summary_json(summary);
+    let json = summary_record(summary);
     let stated = [structured, json.as_ref()].into_iter().flatten();
     let data = stated
         .into_iter()
@@ -961,10 +962,18 @@ fn grounded(value: Option<&Value>) -> bool {
 
 /// What `finding` rests on as one line, `citation: …` or `evidence: …`; `None` for neither.
 fn grounds(finding: &Value) -> Option<String> {
-    let cited = grounding(finding.get(CITATION)).map(|text| (CITATION, text));
-    let (key, text) = cited.or_else(|| Some((EVIDENCE, evidence_text(finding)?)))?;
-    assert!(!text.is_empty(), "only text grounds a finding");
-    let line = format!("{key}: {text}");
+    let cited = grounding(finding.get(CITATION));
+    // An inspection beside a citation is its proof, shown once as that.
+    let inspected = cited.is_some()
+        && probe_line(finding.get(PROBE)).is_none()
+        && inspection(finding).is_some();
+    let evidenced = evidence_text(finding).filter(|_| !inspected);
+    let parts = [(CITATION, cited), (EVIDENCE, evidenced)];
+    let parts: Vec<String> = parts
+        .into_iter()
+        .filter_map(|(key, text)| Some(format!("{key}: {}", text?)))
+        .collect();
+    let line = Some(parts.join("; ")).filter(|line| !line.is_empty())?;
     assert!(!line.contains('\n'), "a description stays one line");
     Some(line)
 }
@@ -1283,8 +1292,8 @@ fn demote_unproven_blockers(data: &mut Value, rounds: &PriorRounds) -> usize {
 /// Whether the summary's JSON, or a wrapped summary's, lists a finding a fail counts as
 /// blocking (marked so, or unmarked and not advisory) that is no `follow_up`.
 fn summary_blocker(summary: &str, follow_up: &dyn Fn(&Value) -> bool) -> bool {
-    let json = summary_json(summary);
-    let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
+    let json = summary_record(summary);
+    let inner = wrapped_summary(summary).as_deref().and_then(summary_record);
     let blocks = |finding: &Value| !Said::is_advisory(finding) && !follow_up(finding);
     [json, inner]
         .iter()

@@ -240,6 +240,24 @@ async fn at_standalone_review(h: &Harness) -> (QueueItem, StageRun) {
     (item, review)
 }
 
+/// A standalone pass beside a finding it withdrew, still marked blocking, reads as one
+/// pass at its precheck and at settlement: both read the canonical record.
+#[tokio::test]
+async fn a_standalone_withdrawal_passes_at_precheck_and_settlement() {
+    let h = Harness::new().await;
+    let (item, review) = at_standalone_review(&h).await;
+    let withdrawn = json!({"title": "A null input crashes", "status": " Withdrawn ",
+        "blocking": true});
+    let data = json!({"verdict": " PASS ", "findings": [withdrawn]});
+    let agent = review.aether_agent.as_ref().unwrap();
+    let request = call(Some(agent), "VERDICT: PASS", data.clone(), false);
+    let checked = forwarded(&h, agent, request).await.expect("accepted");
+    assert_eq!(checked.reading.verdict, Verdict::Pass);
+    settle(&h, "VERDICT: PASS", data).await;
+    let saved = stored(&h, &item, &review).await;
+    assert_eq!(saved.verdict, Some(Verdict::Pass), "{saved:?}");
+}
+
 #[tokio::test]
 async fn a_standalone_pass_cannot_hide_a_blocker_in_a_malformed_findings_field() {
     let h = Harness::new().await;

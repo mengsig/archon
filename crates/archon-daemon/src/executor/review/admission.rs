@@ -90,17 +90,15 @@ pub(in crate::executor) fn exhausted_outcome() -> StageOutcome {
 /// is. `Some` says why it is refused: with no later round, a bare blocker is refused.
 pub(in crate::executor) fn standalone(
     stage: &StageRun,
-    summary: &str,
+    summary: &mut String,
     structured: Option<&mut Value>,
 ) -> Option<String> {
     if stage.kind != Some(StageKind::Review) {
         return None;
     }
-    let Some(data) = structured else {
-        return review::standalone_refusal(summary, None);
-    };
-    if let Err(why) = review::normalize(data) {
+    let mut structured = structured;
+    if let Err(why) = review::normalize_submission(summary, structured.as_deref_mut()) {
         return Some(why);
     }
-    review::standalone_refusal(summary, Some(data))
+    review::standalone_refusal(summary, structured.as_deref())
 }

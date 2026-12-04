@@ -231,7 +231,7 @@ pub(in crate::executor) fn prior_handoff(
 }
 
 /// What the reviewer of a handoff returns. Only a delegated review under an `issued`
-/// contract stating the probe rule records a new blocker lacking a citation or probe as a
+/// contract stating the probe rule records a new blocker with no evidence or location as a
 /// follow-up; a standalone review stage's own verdict never demotes one.
 fn handoff_rule(delegates_review: bool, issued: Option<&str>) -> String {
     if delegates_review && issued.is_some_and(contract::has_fix_review_order) {
@@ -272,7 +272,7 @@ fn handoff_rule(delegates_review: bool, issued: Option<&str>) -> String {
 
 const HANDOFF_RULE: &str = "Return confirmed fixes in `resolved_findings`: each the ID string, or an object with that `id` and an optional `status` of `\"resolved\"`, `\"withdrawn\"` (a disputed finding it does not uphold) or `\"open\"`; notes beside it are not read. List each finding still open again in `findings` under its `id`: an ID listed there, or given `\"open\"` in any entry, stays open. A reviewer fails only on a defect in the commits it reads, or an open finding left unfixed: a new finding in code a pass already read is `\"blocking\": false`. A new blocking finding states its concrete failure in `failure_scenario`: the input and the wrong result or crash. Every blocking finding, an upheld one included, gives `citation` (a verbatim quote of the request, or a spec or doc line with its path) or `evidence` (a test name, command output or code line).";
 
-const PROBE_DEMOTION: &str = "A new blocking finding gives both `citation` and `probe` (`{\"command\", \"expected\", \"observed\"}`, all filled, a probe the lead can rerun), else Archon records it as a follow-up.";
+const PROBE_DEMOTION: &str = "A new blocking finding gives at least one `evidence` entry of any kind, a `citation`, a `probe` (`{\"command\", \"expected\", \"observed\"}`, all filled) or a `path`, else Archon records it as a follow-up.";
 
 pub(super) fn update_previous(
     mut previous: Prior,

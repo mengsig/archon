@@ -98,10 +98,14 @@ async fn failure_at_review_cap(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<StageOutcome, ArchonError> {
-    if matches!(
-        outcome,
-        StageOutcome::Failed { .. } | StageOutcome::TimedOut
-    ) && super::review::admission::exhausted_before_retry(ctx, id).await?
+    let terminal_stop = matches!(&outcome, StageOutcome::Failed { error, .. }
+        if StageOutcome::ends_run(error));
+    if !terminal_stop
+        && matches!(
+            outcome,
+            StageOutcome::Failed { .. } | StageOutcome::TimedOut
+        )
+        && super::review::admission::exhausted_before_retry(ctx, id).await?
     {
         return super::review::admission::enforce_exhaustion(&*ctx.store.lock().await, id, outcome);
     }

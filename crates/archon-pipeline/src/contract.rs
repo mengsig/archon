@@ -1650,9 +1650,8 @@ finding blocks when its severity is critical or high.\n\
 const VERDICT_CITATION_RULE: &str = "- A blocker quotes the request, or a spec or doc line with \
 its path, in `citation`, or gives `evidence`: a test name, command output or code line.\n";
 
-const STANDALONE_PROOF_RULE: &str = "- Each blocking review finding gives a `citation` (a verbatim \
-quote of the request, or a spec or doc line with its path) and a rerunnable `probe` with \
-`command`, `expected`, and `observed` all filled. Archon refuses a blocker lacking either.\n";
+const STANDALONE_PROOF_RULE: &str = "- Each blocking review finding needs a verbatim `citation` \
+(request or spec/doc with path) and a rerunnable `probe` (`command`, `expected`, `observed`).\n";
 
 const VERDICT_SUMMARY_RULE: &str = "\
 - End the `summary` with a final line that is exactly `VERDICT: PASS` or \
@@ -1981,7 +1980,11 @@ mod tests {
             assert!(text.contains("a review with only advice is a `pass`"));
             assert!(text.contains("\"blocking\": true | false"), "{kind:?}");
             assert!(text.contains("finding blocks when its severity is critical or high"));
-            assert!(text.contains(CITED_BLOCKER), "{kind:?}");
+            assert_eq!(text.contains(CITED_BLOCKER), kind == StageKind::Test);
+            assert_eq!(
+                standalone_review_requires_proof(&text),
+                kind == StageKind::Review
+            );
             assert!(text.contains("\"citation\": \"…\"}]"), "{kind:?}");
         }
         let work = instructions(

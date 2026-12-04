@@ -822,20 +822,19 @@ async fn reportless_open_notice(
     open: &str,
 ) -> AetherAgentId {
     let reviewer = delta_review(h, lead, "Reviewed the change.", verdict).await;
-    let mut tally = read_tally(h, lead).await;
-    let reports = tally["reports"].as_array_mut().unwrap();
-    let before = reports.len();
-    reports.retain(|report| report["agent"] != reviewer.as_str());
-    assert_eq!(
-        reports.len(),
-        before - 1,
-        "keep only the reportless open disposition"
+    let tally = read_tally(h, lead).await;
+    assert!(
+        tally["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|report| report["agent"] != reviewer.as_str()),
+        "the open disposition is stored without a report"
     );
     assert_eq!(
         tally["uncounted"][reviewer.as_str()]["Open"]["ids"],
         json!([open])
     );
-    save_tally(h, lead, &tally).await;
     reviewer
 }
 

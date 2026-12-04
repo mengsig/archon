@@ -2304,6 +2304,56 @@ async fn standard_admits_one_reviewer_then_a_single_successor() {
     pump.abort();
 }
 
+/// A standard attempt admits its reviewer and one verifier. A third is refused
+/// though Aether no longer lists the first two, and a replayed create is not.
+#[tokio::test]
+async fn standard_refuses_a_third_reviewer_with_the_cap_though_the_first_was_pruned() {
+    let harness = Harness::new().await;
+    let repo = tempfile::tempdir().unwrap();
+    let stage = running_stage(&harness.ctx, repo.path(), STAGE, STAGE_TASK).await;
+    standard_review_driver(&harness, &stage).await;
+    let (agents, pump) = running_pump_beside(&harness, &[STAGE]).await;
+    harness.fake.set_default("cancel", Scripted::ok());
+    let only_live = |ids: &[&str]| {
+        let live: Vec<Value> = ids.iter().map(|id| live_reviewer(&agents, id)).collect();
+        let listed = Scripted::reply("agents", json!(live));
+        harness.fake.set_default("list_agents", listed);
+    };
+    for reviewer in [CHILD, CHILD_2] {
+        only_live(&[reviewer]);
+        push(
+            &harness,
+            created(reviewer, STAGE, ALLOWED),
+            keys::CURSOR_FLEET,
+        )
+        .await;
+    }
+    push(
+        &harness,
+        created(CHILD_2, STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
+    assert!(
+        harness.fake.received_named("cancel").is_empty(),
+        "two reviewers and a replay are within the cap"
+    );
+    // The verifier still reads: the cap answers before the one-slot wait would.
+    let third = "agt_0103";
+    only_live(&[CHILD_2, third]);
+    push(&harness, created(third, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
+    pump.abort();
+    let cancels = harness.fake.received_named("cancel");
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    assert_eq!(cancels[0]["agent"], third);
+    let reason = cancels[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Finish with the reviews you have") && reason.contains("2 reviewers"),
+        "{reason}"
+    );
+    assert!(!reason.contains("wait_for"), "{reason}");
+}
+
 fn live_reviewer(agents: &Agents, id: &str) -> Value {
     let mut agent = agents.set(id, "running");
     agent["parent"] = json!(STAGE);

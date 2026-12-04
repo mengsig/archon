@@ -109,8 +109,10 @@ async fn failure_at_review_cap(
     {
         return super::review::admission::enforce_exhaustion(&*ctx.store.lock().await, id, outcome);
     }
-    if matches!(outcome, StageOutcome::Failed { .. })
-        && let Some(capped) = super::review::capped_on_failure(ctx, id).await?
+    if matches!(
+        outcome,
+        StageOutcome::Failed { .. } | StageOutcome::TimedOut
+    ) && let Some(capped) = super::review::capped_on_failure(ctx, id).await?
     {
         assert_eq!(capped.stage, *id, "the cap belongs to the failed stage");
         assert!(StageOutcome::ends_run(&capped.reason));

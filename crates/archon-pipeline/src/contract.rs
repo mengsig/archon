@@ -1314,12 +1314,12 @@ If `structured` is unavailable, return only the JSON.\n\n\
 defects, failing or missing tests for changed behaviour, or broken documented behaviour in scope. \
 In a re-review, a new missing or weak test is a follow-up with `\"category\": \"test-gap\"`.\n";
 
-/// Distinct heads failed with blockers before escalation or one confirmation.
+/// Distinct heads failed with blockers before the stage escalates.
 /// Parallel reviewers of one head count as one round in the stage attempt.
-pub const REVIEW_ROUND_CAP: usize = 3;
+pub const REVIEW_ROUND_CAP: usize = 2;
 
-/// Minutes archond waits on a capped lead with no reviewer reading, for its
-/// fix trailers and then for its confirmation reviewer, before it ends the stage.
+/// Minutes archond waits on a capped lead to finish, from the cap or its last
+/// commit, with nothing it delegated running, before it ends the stage.
 pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
 
 const REVIEW_ROUNDS_RULE: &str = "\
@@ -1334,7 +1334,7 @@ head (or first reviewed head if none failed), and each open finding's ID (`revie
 required fix, cited text and how you addressed it. One new reviewer verifies the fixes and reads only the delta \
 from the last reviewed head, including after a pass. Use the merge base for whole reads. Ask for \
 `resolved_findings` and open `findings[].id`. Carry omissions forward unless a pass covered the committed fix. \
-After 3 heads fail with blockers, commit all fixes and wait for Archon's one final confirmation. Use its base and head. \
+After 2 heads fail with blockers, commit all fixes and finish: Archon escalates, with no third round. \
 An empty dispute commit qualifies with its trailer and needs explicit withdrawal to pass. \
 On pass, precheck and complete. The stage ends after 30 minutes with no new commit or running child. \
 Fail if any required fix cannot be committed.\n";
@@ -2129,7 +2129,7 @@ mod tests {
                 "must have passed the branch head itself, whole or as a delta from a reviewed base",
                 "stands until a pass read past it",
                 &format!(
-                    "After {REVIEW_ROUND_CAP} heads fail with blockers, commit all fixes and wait for Archon's one final confirmation"
+                    "After {REVIEW_ROUND_CAP} heads fail with blockers, commit all fixes and finish: Archon escalates"
                 ),
                 &format!(
                     "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"

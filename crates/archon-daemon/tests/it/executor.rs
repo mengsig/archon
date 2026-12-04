@@ -3144,7 +3144,7 @@ async fn a_luna_summary_json_verdict_still_needs_to_pass_the_current_commit() {
             let error = refused_review(&h, &item).await;
             let why = match verdict {
                 "fail" => "0 of the reviewers named passed",
-                "missing" => "no readable verdict",
+                "missing" => "its summary's JSON carries no `verdict`",
                 "stale" => "read the base branch, not the change",
                 _ => unreachable!(),
             };

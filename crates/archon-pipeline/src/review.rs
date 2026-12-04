@@ -1015,9 +1015,13 @@ pub fn supported(finding: &Value) -> bool {
 /// Where a finding points: its `path` or `file`, else a fix review's `delta_lines` or
 /// `paired_heads` path, so the place that supports it is also handed on.
 fn location(finding: &Value) -> Option<String> {
+    let line = |text: &str| Some(one_line(text)).filter(|text| !text.is_empty());
     let text = |place: Option<&Value>| match place? {
-        Value::String(text) => Some(one_line(text)).filter(|text| !text.is_empty()),
-        other if !intake::is_blank(other) => Some(one_line(&other.to_string())),
+        Value::String(text) => line(text),
+        Value::Array(lines) => {
+            let lines: Vec<&str> = lines.iter().filter_map(Value::as_str).collect();
+            line(&lines.join(", "))
+        }
         _ => None,
     };
     let paired = finding.pointer("/paired_heads/path");

@@ -95,6 +95,7 @@ impl PassEvidence {
             .as_str()
         {
             "" | "no blockers" | "no blockers remain" | "no blocking findings" => true,
+            "all tests passed" | "all tests pass" | "all checks passed" => true,
             "the blocker was fixed" | "remaining blockers: none" => self.all_open_ids_settled,
             _ => false,
         }

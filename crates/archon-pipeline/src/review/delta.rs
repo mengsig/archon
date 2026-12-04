@@ -677,6 +677,7 @@ mod tests {
                     assert_eq!(read(settled).is_ok_and(|v| v.pass), confirmed, "{report}");
                 }
                 assert!(read("No blockers remain.").unwrap().pass);
+                assert!(read("All tests passed.").unwrap().pass, "{report}");
             }
         }
     }

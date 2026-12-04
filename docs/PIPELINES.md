@@ -479,7 +479,7 @@ A `pass` with a supported blocker is refused. A `fail` counts as a review
 round when it has a blocker. A `fail` whose blockers all became follow-ups
 passes with those findings, including when a re-review lists only new test
 gaps.
-A `verdict` (or `result`, `status`) that is exactly
+A `result` or `status` that is exactly
 `approve_with_nonblocking_finding(s)` or `pass_with_nonblocking_finding(s)`
 reads as `pass`, with every rule of a pass: it needs its `head`, and a
 blocking finding beside it refuses it. A `VERDICT:` line or prose saying so
@@ -493,12 +493,11 @@ agent cannot be asked again). Each reviewer gets one note and a stage
 attempt at most two; the gate still judges the record as before.
 
 For providers that auto-complete a task from final text, Archon also accepts
-this object as the entire `summary` when `structured` states no verdict, or the
-`complete_task` arguments `{"summary": "...", "structured": {...}}` written
-out as that summary, or this object opening the summary on lines of its own
-at column 0 followed by text, as long as that text holds no fenced block and
-no `{` and does not open with `[`, its final `VERDICT:` line (if any) agrees, and nothing
-else in it takes a pass back as text after a pass line would. A `head` or
+this object as the entire `summary`, as its one fenced `json` block with prose
+outside it, or the `complete_task` arguments `{"summary": "...", "structured":
+{...}}` written out as the whole summary; it then moves into `structured`
+(see Review record intake). The object opening the summary before other text
+is refused with a correction. A `head` or
 `base` the JSON leaves out or null comes from a `structured` without a
 verdict, else from the summary's `head:`/`base:` lines. A reviewer that
 cannot set `structured` is told to make the object its whole summary.
@@ -1602,15 +1601,20 @@ and has it reviewed:
 - **Review record intake.** Archon normalizes each reviewer's record once,
   where it enters the daemon, and the precheck and settlement both read the
   result. There is one record: `structured`, or a summary that is the JSON
-  record (whole, in one fenced block, or as `{summary, structured}`), which
-  moves into `structured`; two different records are refused. The `verdict`
+  record with a `verdict` (the whole summary, its one fenced block, or the
+  whole `{summary, structured}` arguments), which moves into `structured`,
+  its absent `head` and `base` filled as the gate fills a summary verdict's.
+  A record beside other text in any other form, or two different records,
+  are refused; JSON without a `verdict`, such as a test report, stays in the
+  summary as evidence. The `verdict`
   is the word `pass` or `fail` in any case or padding and nothing else; an
   explanation belongs in the prose or an `explanation` field. Unknown fields
   are ignored and a null optional field is absent. A finding whose `status` is
   `withdrawn`, `resolved`, `fixed`, `superseded` or `closed` (any case) never
   blocks, and with an `id`, even alone, it settles that ID unless an open entry
-  lists the same ID. A file location is a `path`, `file`, `delta_lines` or
-  `paired_heads` path, and the handoff names it; only the first listing of a
+  lists the same ID. A file location is a `path` or `file`, a fix review's
+  `delta_lines` (a changed line or a list of them) or its `paired_heads`
+  object's `path`, and the handoff names it; only the first listing of a
   recorded blocker's ID continues it without support of its own. `evidence`
   is a list of strings, numbers, flags or objects kept whole with the finding
   through retries and handoffs, and a relisting keeps the evidence recorded

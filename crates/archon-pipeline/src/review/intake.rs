@@ -7,10 +7,10 @@ use serde_json::{Map, Value};
 
 use std::collections::BTreeSet;
 
-use archon_core::run::{summary_json, summary_json_and_prose, wrapped_summary};
+use archon_core::run::{summary_json_and_prose, wrapped_summary};
 
 use super::{
-    EVIDENCE, PriorRounds, Said, UNABLE, delta, describe, finding_id, one_line, resolved,
+    EVIDENCE, PriorRounds, Said, UNABLE, Verdict, delta, describe, finding_id, one_line, resolved,
     unproven_blockers,
 };
 
@@ -23,6 +23,10 @@ const RESOLVED: &str = "resolved";
 /// Closed, and settled as a finding its reviewer no longer upholds.
 const WITHDRAWN: &str = "withdrawn";
 const OPEN: &str = "open";
+
+/// Why a submission giving two review records is refused.
+const TWICE: &str = "and `structured` give more than one review record: give it once, in \
+                     `structured`, with any explanation as prose or an `explanation` field";
 
 /// A finding's fields read as text; a null one is read as absent.
 const TEXT_FIELDS: [&str; 8] = [
@@ -50,9 +54,9 @@ const SCOPE_WORDS: [&[&str]; 3] = [
 ];
 
 /// Normalize a submission where it enters, for the precheck and settlement alike. The
-/// one record is left canonical in `structured`; a record the summary carries (whole, in
-/// one fenced block or as `{summary, structured}`) moves there and its prose stays the
-/// summary. Two different records, or a malformed field, are refused by name.
+/// one record is left canonical in `structured`. A review record (JSON with a `verdict`)
+/// that is the whole summary or its one fenced block moves there, its commits filled as
+/// the gate fills them, and the prose stays the summary. Any other form is refused.
 pub fn normalize_submission(
     summary: &mut String,
     structured: &mut Option<Value>,
@@ -60,30 +64,86 @@ pub fn normalize_submission(
     if structured.as_ref().is_some_and(Value::is_null) {
         *structured = None;
     }
+    if let Some((inner, given)) = whole_wrapper(summary) {
+        if structured.as_ref().is_some_and(|outer| *outer != given) {
+            return Err(refusal("summary", TWICE));
+        }
+        (*summary, *structured) = (inner, Some(given));
+    }
     if let Some(given) = structured.as_mut() {
         normalize(given)?;
     }
-    let (Some(mut record), prose) = summary_json_and_prose(summary) else {
+    let Some((record, prose)) = summary_record(summary)? else {
         return Ok(());
     };
-    if !record.is_object() {
-        return Ok(());
-    }
+    let verdictless = structured
+        .as_ref()
+        .filter(|given| given.get("verdict").is_none());
+    let mut record = Verdict::json_fields(record, summary, verdictless);
     normalize(&mut record)?;
-    let prose = wrapped_summary(summary).unwrap_or_else(|| prose.join("\n"));
-    let twice = structured.as_ref().is_some_and(|given| *given != record);
-    if twice || summary_json(&prose).is_some() {
-        let why = "and `structured` give more than one review record: give it once, in \
-                   `structured`, with any explanation as prose or an `explanation` field";
-        return Err(refusal("summary", why));
+    if structured
+        .as_ref()
+        .is_some_and(|given| verdictless.is_none() && *given != record)
+    {
+        return Err(refusal("summary", TWICE));
     }
     *summary = prose;
     *structured = Some(record);
     assert!(
-        summary_json(summary).is_none(),
+        summary_record(summary).is_ok_and(|record| record.is_none()),
         "one record, in `structured`"
     );
     Ok(())
+}
+
+/// The `{summary, structured}` arguments written out as the whole summary, unwrapped.
+fn whole_wrapper(summary: &str) -> Option<(String, Value)> {
+    let inner = wrapped_summary(summary)?;
+    let whole = serde_json::from_str::<Value>(summary).ok()?;
+    let mut fields = match whole {
+        Value::Object(fields) => fields,
+        _ => return None,
+    };
+    let given = fields
+        .remove("structured")
+        .expect("a wrapper carries `structured`");
+    assert!(given.is_object(), "a wrapper's `structured` is an object");
+    Some((inner, given))
+}
+
+/// The review record the summary carries, whole or as its one fenced block, and the prose
+/// outside it. JSON without a `verdict` (a test report) is no record; `Err` refuses a
+/// record in any other form or beside a second one.
+fn summary_record(summary: &str) -> Result<Option<(Value, String)>, String> {
+    let (Some(record), prose) = summary_json_and_prose(summary) else {
+        return Ok(None);
+    };
+    if record.get("verdict").is_none() {
+        return Ok(None);
+    }
+    let whole = serde_json::from_str::<Value>(summary).is_ok();
+    let leading = summary.trim_start().starts_with('{');
+    if !whole && (leading || wrapped_summary(summary).is_some()) {
+        let why = "gives its review record beside other text: give the record as the whole \
+                   summary, or in one fenced `json` block with the prose outside it";
+        return Err(refusal("summary", why));
+    }
+    let prose = prose.join("\n");
+    if holds_record(&prose) {
+        return Err(refusal("summary", TWICE));
+    }
+    assert!(record.is_object(), "a record with a `verdict` is an object");
+    Ok(Some((record, prose)))
+}
+
+/// Whether `prose` holds a JSON object with a `verdict` anywhere, fenced or not.
+fn holds_record(prose: &str) -> bool {
+    prose.match_indices('{').any(|(at, _)| {
+        let mut values = serde_json::Deserializer::from_str(&prose[at..]).into_iter::<Value>();
+        values
+            .next()
+            .is_some_and(|value| value.is_ok_and(|value| value.get("verdict").is_some()))
+    })
 }
 
 /// Normalize a reviewer's `structured` record in place; `Err` names the field to correct.
@@ -253,6 +313,7 @@ fn canonical_finding(at: usize, finding: Value) -> Result<Value, String> {
         return Err(refusal(&format!("{field}.status"), why));
     }
     canonical_evidence(&field, &mut fields)?;
+    delta_location(&field, &mut fields)?;
     if is_closed(&fields) {
         fields.insert("blocking".into(), Value::Bool(false));
     }
@@ -310,6 +371,37 @@ fn canonical_evidence(field: &str, fields: &mut Map<String, Value>) -> Result<()
     if !entries.is_empty() {
         fields.insert(EVIDENCE.into(), Value::Array(entries));
     }
+    Ok(())
+}
+
+/// `Err` for a fix review's location of the wrong shape: `delta_lines` is a changed line
+/// or a list of them, and `paired_heads` an object whose `path` is text. Null is absent.
+fn delta_location(field: &str, fields: &mut Map<String, Value>) -> Result<(), String> {
+    fields.retain(|key, value| {
+        !(value.is_null() && ["delta_lines", "paired_heads"].contains(&key.as_str()))
+    });
+    let line = |value: &Value| value.as_str().is_some_and(|line| !line.trim().is_empty());
+    if let Some(lines) = fields.get("delta_lines") {
+        let listed = lines
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty() && lines.iter().all(line));
+        if !line(lines) && !listed {
+            let why = format!(
+                "is {}, not a changed line such as \"src/lib.rs:8\" or a list of them",
+                quoted(lines)
+            );
+            return Err(refusal(&format!("{field}.delta_lines"), &why));
+        }
+    }
+    let Some(pair) = fields.get("paired_heads") else {
+        return Ok(());
+    };
+    let path = pair.get("path");
+    if !pair.is_object() || path.is_some_and(|path| !path.is_string()) {
+        let why = format!("is {}, not an object whose `path` is text", quoted(pair));
+        return Err(refusal(&format!("{field}.paired_heads"), &why));
+    }
+    assert!(pair.is_object(), "a paired location is an object");
     Ok(())
 }
 
@@ -386,10 +478,11 @@ fn quoted(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use archon_core::run::summary_json;
     use serde_json::json;
 
     use super::*;
-    use crate::review::{DeltaHistory, ReviewFinding, Verdict};
+    use crate::review::{DeltaHistory, ReviewFinding};
 
     const HEAD: &str = "3333333333333333333333333333333333333333";
     const FIRST: &str = "1111111111111111111111111111111111111111";
@@ -595,6 +688,44 @@ mod tests {
     }
 
     #[test]
+    fn only_a_whole_or_fenced_record_with_a_verdict_moves_and_its_commits_are_filled() {
+        let pass = json!({"verdict": "pass"});
+        let wrapped =
+            json!({"summary": "Reviewed.", "structured": {"verdict": "pass", "head": HEAD}});
+        for mixed in [
+            format!("{pass}\n\nDo not ship this yet."),
+            format!("Reviewed.\n```json\n{wrapped}\n```\nVERDICT: FAIL"),
+            format!("Reviewed.\n```json\n{pass}\n```\n\n{pass}"),
+        ] {
+            let why = normalize_submission(&mut mixed.clone(), &mut None).unwrap_err();
+            assert!(why.starts_with("`summary`"), "{mixed}: {why}");
+        }
+        let given = json!({"verdict": "pass", "head": HEAD});
+        for report in [
+            json!({"tests": 42}).to_string(),
+            "```json\n{\"tests\": 42}\n```".to_owned(),
+        ] {
+            let (mut summary, mut record) = (report.clone(), Some(given.clone()));
+            normalize_submission(&mut summary, &mut record).expect("a test report is no record");
+            assert_eq!((summary, record), (report, Some(given.clone())));
+        }
+        let approved = json!({"status": "approved", "head": HEAD}).to_string();
+        let (mut summary, mut record) = (approved.clone(), None);
+        normalize_submission(&mut summary, &mut record).unwrap();
+        assert_eq!((summary.as_str(), record), (approved.as_str(), None));
+        let no_rounds = PriorRounds::default();
+        let none = BTreeSet::new();
+        let read = Verdict::read_result_settling(&approved, None, (&none, &no_rounds), &none);
+        assert!(read.is_err(), "no verdict, no pass: {read:?}");
+        let (mut lines, mut record) = (format!("head: {HEAD}\n```json\n{pass}\n```"), None);
+        normalize_submission(&mut lines, &mut record).unwrap();
+        assert_eq!(record.as_ref().and_then(|r| r["head"].as_str()), Some(HEAD));
+        let (mut bare, mut record) = (pass.to_string(), Some(json!({"head": HEAD})));
+        normalize_submission(&mut bare, &mut record).unwrap();
+        assert_eq!(record, Some(json!({"verdict": "pass", "head": HEAD})));
+    }
+
+    #[test]
     fn numeric_and_flag_evidence_survive_persistence_and_a_retry() {
         let code = json!({"path": "src/run.rs", "line": 9, "quote": "Ok(())"});
         let finding = json!({"title": "exit status lost", "blocking": true, "evidence": [2, false,
@@ -662,6 +793,18 @@ mod tests {
                 "`findings[0].classification`",
             ),
             (json!({"resolved_findings": 5}), "`resolved_findings`"),
+            (
+                json!({"findings": [{"title": "t", "delta_lines": false}]}),
+                "`findings[0].delta_lines`",
+            ),
+            (
+                json!({"findings": [{"title": "t", "delta_lines": ["a.rs:1", 2]}]}),
+                "`findings[0].delta_lines`",
+            ),
+            (
+                json!({"findings": [{"title": "t", "paired_heads": {"path": 1}}]}),
+                "`findings[0].paired_heads`",
+            ),
             (
                 json!({"resolved_findings": [{}]}),
                 "1 `resolved_findings` entry",

@@ -292,6 +292,22 @@ struct Carried {
     lost: bool,
 }
 
+impl Carried {
+    fn keep_open_notice(&mut self, agent: String, notice: Verdict) {
+        assert!(notice.pass && keeps_review_open(&notice));
+        if let Some(at) = self.reads.iter().position(|(by, _)| by == &agent) {
+            assert_eq!(self.reviewers[at].agent, agent);
+            if has_dispositions(&self.reads[at].1) {
+                return;
+            }
+            // A reread without its report cannot override the saved objection.
+            self.reads.remove(at);
+            self.reviewers.remove(at);
+        }
+        self.objections.push((agent, notice));
+    }
+}
+
 /// What checking the verdicts against the branch came to.
 enum Checked {
     /// The passes hold for the branch at this head, a review item's change
@@ -1739,15 +1755,18 @@ async fn carry_objections(
         let tallied = rounds::attempt_children(ctx, &earlier.id).await?;
         for (agent, head) in tallied.children {
             assert!(!agent.is_empty(), "a tallied child names its agent");
-            let mut known = carried.reads.iter().chain(&carried.objections);
-            if known.any(|(a, _)| a == &agent) || not_reviewers.contains(&agent) {
+            if not_reviewers.contains(&agent) || carried.objections.iter().any(|(a, _)| a == &agent)
+            {
                 continue;
             }
             let uncounted = tallied.uncounted.get(&agent);
             if head.is_none()
                 && let Some(notice) = uncounted.and_then(rounds::open_verdict)
             {
-                carried.objections.push((agent, notice));
+                carried.keep_open_notice(agent, notice);
+                continue;
+            }
+            if carried.reads.iter().any(|(a, _)| a == &agent) {
                 continue;
             }
             if head.is_some() {

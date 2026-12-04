@@ -668,7 +668,9 @@ pub(crate) async fn use_issued_probe_rules(h: &Harness, lead: &StageRun) {
     let issued = spawn["request"]["instructions"].as_str().unwrap();
     let marker = archon_pipeline::contract::FIX_REVIEW_RULE;
     assert!(issued.contains(marker));
-    let prior = issued.replace(marker, "");
+    let prior = issued
+        .replace(marker, "")
+        .replace(archon_pipeline::child_brief::INSPECTION_RULE, "");
     assert!(!archon_pipeline::contract::has_fix_review_order(&prior));
     crate::link_common::amend_spawn_request(&h.ctx, lead, "instructions", json!(prior)).await;
 }

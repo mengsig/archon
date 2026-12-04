@@ -15,9 +15,9 @@
 //! text and its reviewer-only Delegation section, with no worker line), and for
 //! the adaptive lead that decides whether to split (its catalog text, worker line
 //! and Builders section) with `swarm` retired as a built-in, and for reviewers
-//! held to medium effort or higher, blockers that give a probe, and separate
-//! whole-change and fix review orders. These changes apply with and without
-//! effort sizing. One input differs since:
+//! held to medium effort or higher, with separate whole-change and fix review
+//! orders, and for the current guidance on risk, splitting and blocker evidence.
+//! These changes apply with and without effort sizing. One input differs since:
 //! dispatch holds an item while the catalog lists no model, so the harness
 //! lists some.
 use std::path::{Path, PathBuf};

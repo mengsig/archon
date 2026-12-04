@@ -104,19 +104,33 @@ pub(super) async fn agent_created(
         // First, so the request reaches the child early in its first turn.
         executor::brief_new_child(ctx, agent, parent).await?;
         record_effort(ctx, agent, parent, model).await?;
+    }
+    check_creation(ctx, (agent, parent), (model, &aliases), item.as_ref()).await?;
+    if belongs_to_run {
         executor::lift_new_child(ctx, agent, parent).await?;
     }
+    Ok(())
+}
+
+async fn check_creation(
+    ctx: &DaemonContext,
+    (agent, parent): (&AetherAgentId, &AetherAgentId),
+    (model, aliases): (&ModelRef, &Aliases),
+    item: Option<&QueueItemId>,
+) -> Result<(), ArchonError> {
+    assert_ne!(agent, parent, "an agent is not its own parent");
     if already_checked(ctx, agent).await? {
         return Ok(());
     }
-    let depth = adopt(ctx, agent, parent, item.as_ref()).await?;
+    let depth = adopt(ctx, agent, parent, item).await?;
+    assert!(depth > 0, "a delegated child is below its parent");
     let most = ctx.config.limits.max_delegation_depth;
     let refusal = match depth_refusal(depth, most, item.is_none()) {
         Some(refusal) => Some(refusal),
-        None => violation(ctx, (agent, parent), (model, &aliases), item.as_ref()).await?,
+        None => violation(ctx, (agent, parent), (model, aliases), item).await?,
     };
     match refusal {
-        Some(refusal) => cancel_child(ctx, agent, model, item, &refusal).await,
+        Some(refusal) => cancel_child(ctx, agent, model, item.cloned(), &refusal).await,
         None => ctx.store.lock().await.kv_delete(&unchecked_key(agent)),
     }
 }

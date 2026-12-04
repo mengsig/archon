@@ -293,7 +293,7 @@ async fn an_enqueue_sizes_each_stage_from_its_own_default_and_the_item_s_class()
     );
     assert_eq!(effort_source(&ordinary, "implement"), PlanSource::Sizer);
 
-    let elevated = enqueue(&h, "Fix the deadlock in the pump", &[]).await;
+    let elevated = enqueue(&h, "Prevent lost updates", &["risk:elevated"]).await;
     assert_eq!(class(&elevated), Some(RiskClass::Elevated));
     assert_eq!(
         efforts(&elevated),
@@ -301,7 +301,7 @@ async fn an_enqueue_sizes_each_stage_from_its_own_default_and_the_item_s_class()
     );
     assert_eq!(reason(&elevated, "implement"), "sizer: elevated -> high");
 
-    let critical = enqueue(&h, "Add a button", &["risk:critical"]).await;
+    let critical = enqueue(&h, "Prevent cross-account reads", &["risk:critical"]).await;
     assert_eq!(class(&critical), Some(RiskClass::Critical));
     assert_eq!(
         efforts(&critical),
@@ -411,20 +411,21 @@ async fn an_attempt_records_its_class_its_effort_source_and_the_reason() {
     assert_eq!(stored["effort_reasons"], why);
 }
 
-/// Check 1: sizing reads the item's current title, tags, brief and review level.
+/// Record wording cues and apply assessed risk and review policy on update.
 #[tokio::test]
 async fn an_update_or_a_steer_note_sizes_a_waiting_item_again() {
     let h = harness(raising()).await;
     let queued = enqueue(&h, "Add a button", &[]).await;
     let titled = ItemPatch {
-        title: Some("Fix the deadlock in the pump".into()),
+        title: Some("Update the security banner".into()),
         ..ItemPatch::default()
     };
     let renamed = update(&h, &queued.id, titled).await;
-    assert_eq!(class(&renamed), Some(RiskClass::Elevated));
+    assert_eq!(class(&renamed), Some(RiskClass::Ordinary));
+    assert_eq!(efforts(&renamed), efforts(&queued));
     assert_eq!(
-        efforts(&renamed),
-        [("implement", High), ("review", High), ("ship", High)]
+        renamed.model_plan.sizing().unwrap().risk_signals,
+        ["domain:security"]
     );
     let tagged = ItemPatch {
         tags: Some(vec!["risk:critical".into()]),
@@ -440,13 +441,14 @@ async fn an_update_or_a_steer_note_sizes_a_waiting_item_again() {
     let steered = steer(
         &h,
         &plain.id,
-        note("It changes how a credential is stored."),
+        note("Clarify the label on the credentials tab."),
     )
     .await;
-    assert_eq!(class(&steered), Some(RiskClass::Elevated));
+    assert_eq!(class(&steered), Some(RiskClass::Ordinary));
+    assert_eq!(efforts(&steered), efforts(&plain));
     assert_eq!(
-        efforts(&steered),
-        [("implement", High), ("review", High), ("ship", High)]
+        steered.model_plan.sizing().unwrap().risk_signals,
+        ["domain:security"]
     );
 
     // `direct` takes a review level per item; the daemon fills its whole plan.
@@ -524,15 +526,15 @@ async fn a_steer_of_a_running_item_sizes_only_the_stages_not_yet_started() {
         note("It changes how a credential is stored."),
     )
     .await;
-    assert_eq!(
-        efforts(&steered),
-        [("implement", Medium), ("review", High), ("ship", High)]
-    );
+    assert_eq!(efforts(&steered), efforts(&queued));
+    let sizing = steered.model_plan.sizing().unwrap();
+    assert!(sizing.keys["implement"].risk_signals.is_empty());
+    assert_eq!(sizing.keys["review"].risk_signals, ["domain:security"]);
     assert_eq!(
         reason(&steered, "implement"),
         "sizer: ordinary -> medium; unchanged"
     );
-    assert_eq!(reason(&steered, "review"), "sizer: elevated -> high");
+    assert_eq!(reason(&steered, "review"), "sizer: ordinary -> medium");
 
     let tagged = ItemPatch {
         tags: Some(vec!["risk:critical".into()]),
@@ -568,20 +570,17 @@ async fn a_retry_keeps_the_frozen_sizing_and_ignores_a_diff_size_learned_since()
     let key = format!("learning/size/{}", queued.id);
     h.ctx.store.lock().await.kv_set(&key, "\"large\"").unwrap();
     let retried = retry(&h, &queued.id).await.unwrap();
-    assert_eq!(
-        class(&retried),
-        Some(RiskClass::Ordinary),
-        "a large diff would be elevated"
-    );
+    assert_eq!(class(&retried), Some(RiskClass::Ordinary));
+    assert!(retried.model_plan.sizing().unwrap().risk_signals.is_empty());
     assert_eq!(
         retried.model_plan, queued.model_plan,
         "nothing was sized again"
     );
     let fresh = enqueue(&h, "Add a button", &["diff:large"]).await;
+    assert_eq!(class(&fresh), Some(RiskClass::Ordinary));
     assert_eq!(
-        class(&fresh),
-        Some(RiskClass::Elevated),
-        "the size does count when first sized"
+        fresh.model_plan.sizing().unwrap().risk_signals,
+        ["size:large"]
     );
 }
 
@@ -874,8 +873,8 @@ async fn an_initiative_member_is_sized_with_its_own_title() {
     let classes: Vec<_> = detail.members.iter().map(class).collect();
     assert_eq!(
         classes,
-        [Some(RiskClass::Mechanical), Some(RiskClass::Elevated)]
+        [Some(RiskClass::Mechanical), Some(RiskClass::Ordinary)]
     );
     assert_eq!(efforts(&detail.members[0])[0], ("implement", Low));
-    assert_eq!(efforts(&detail.members[1])[0], ("implement", High));
+    assert_eq!(efforts(&detail.members[1])[0], ("implement", Medium));
 }

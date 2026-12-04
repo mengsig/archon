@@ -76,21 +76,13 @@ async fn a_stalled_stage_is_retried_once_then_failed_as_infrastructure() {
     h.dispatch().await;
     let first = the_only_running(&h).await;
     went_silent(&h, &lead(&first), 21);
-    let recent = archon_core::now() - chrono::Duration::minutes(19);
-    let heard = TreePulse {
-        last_event_at: Some(recent),
-        ..DEAD
-    };
-    h.backend.set_pulse(&lead(&first), heard);
-    sweep(&h).await;
-    assert_eq!(
-        the_only_running(&h).await.id,
-        first.id,
-        "Aether heard from the tree 19 min ago: not yet stalled"
+    h.backend.set_pulse(
+        &lead(&first),
+        TreePulse {
+            last_event_at: Some(archon_core::now()),
+            ..DEAD
+        },
     );
-
-    h.backend.set_pulse(&lead(&first), DEAD);
-    went_silent(&h, &lead(&first), 21);
     sweep(&h).await;
     let retry = the_only_running(&h).await;
     assert_ne!(retry.id, first.id, "the stage was re-spawned");
@@ -143,10 +135,6 @@ async fn a_held_or_live_tree_never_stalls() {
         TreePulse { held: true, ..DEAD },
         TreePulse {
             engine_alive: Some(true),
-            ..DEAD
-        },
-        TreePulse {
-            last_event_at: Some(archon_core::now()),
             ..DEAD
         },
     ] {
@@ -256,7 +244,14 @@ async fn a_refused_inspection_resume_fails_the_stage_as_infrastructure() {
     let item = h.enqueue("Aether will not resume it").await;
     h.dispatch().await;
     let first = the_only_running(&h).await;
-    h.backend.set_pulse(&lead(&first), INSPECTED);
+    h.backend.set_pulse(
+        &lead(&first),
+        TreePulse {
+            held: true,
+            held_for_cause: true,
+            ..INSPECTED
+        },
+    );
     h.backend.fail_next_inspection(ArchonError::Aether(
         "invalid argument: agent is not under inspection".into(),
     ));
@@ -403,18 +398,45 @@ async fn the_cancels_own_event_settling_first_still_retries_the_stall() {
 }
 
 #[tokio::test]
-async fn zero_stall_minutes_leaves_a_dead_tree_to_its_timeout() {
-    let mut config = archon_core::config::Config::default();
-    config.review.auto_repair = false;
-    config.limits.stall_minutes = 0;
-    let h = Harness::with_config(config).await;
-    h.enqueue("watchdog off").await;
+async fn zero_stall_minutes_is_disabled_and_one_minute_is_enabled() {
+    for minutes in [0, 1] {
+        let mut config = archon_core::config::Config::default();
+        config.review.auto_repair = false;
+        config.limits.hang_minutes = 0;
+        config.limits.stall_minutes = minutes;
+        let h = Harness::with_config(config).await;
+        h.enqueue("watchdog boundary").await;
+        h.dispatch().await;
+        let stage = the_only_running(&h).await;
+        let agent = lead(&stage);
+        h.backend.set_pulse(&agent, DEAD);
+        went_silent(&h, &agent, 2);
+        sweep(&h).await;
+        assert_eq!(the_only_running(&h).await.id == stage.id, minutes == 0);
+        assert_eq!(h.backend.cancelled().contains(&agent), minutes == 1);
+    }
+}
+
+#[tokio::test]
+async fn an_engine_alive_at_the_stall_recheck_keeps_its_agent() {
+    let h = watchdog_alone().await;
+    h.enqueue("engine returns").await;
     h.dispatch().await;
     let stage = the_only_running(&h).await;
-    h.backend.set_pulse(&lead(&stage), DEAD);
-    went_silent(&h, &lead(&stage), 600);
+    let agent = lead(&stage);
+    went_silent(&h, &agent, 21);
+    h.backend.set_pulse(&agent, DEAD);
+    h.backend.set_pulse_after_reads(
+        &agent,
+        1,
+        TreePulse {
+            engine_alive: Some(true),
+            ..DEAD
+        },
+    );
     sweep(&h).await;
     assert_eq!(the_only_running(&h).await.id, stage.id);
+    assert!(!h.backend.cancelled().contains(&agent));
 }
 
 /// An agent Aether holds (`blocked` on a usage limit or credentials) is
@@ -513,6 +535,45 @@ async fn a_held_stage_past_its_deadline_is_not_timed_out() {
         h.state(&item.id).await,
         QueueState::Running { .. }
     ));
+}
+
+#[tokio::test]
+async fn a_held_stage_past_its_deadline_waits_for_a_refused_helper_raise() {
+    let h = Harness::new().await;
+    h.enqueue("held while a helper refuses a deadline raise once")
+        .await;
+    h.dispatch().await;
+    let stage = the_only_running(&h).await;
+    let lead = lead(&stage);
+    let past = common::expire_deadline(&h, &stage).await;
+    let helper = h.backend.delegate(&lead, common::MODEL);
+    h.backend.keep_live(&helper);
+    h.backend.limit_delegated(&helper, past);
+    h.backend.set_pulse(&lead, TreePulse { held: true, ..DEAD });
+    let backend = h.backend.clone();
+    h.backend.on_next_update(move || {
+        backend.fail_next_update(ArchonError::Invalid("helper refused once".into()));
+    });
+    sweep(&h).await;
+
+    assert_eq!(the_only_running(&h).await.id, stage.id);
+    assert_eq!(common::stored_deadline(&h, &stage).await, Some(past));
+    assert!(!h.backend.cancelled().contains(&lead));
+    assert_eq!(h.backend.updates().len(), 1, "the lead accepted its raise");
+
+    sweep(&h).await;
+    let moved = common::stored_deadline(&h, &stage)
+        .await
+        .expect("extended deadline");
+    assert!(moved > archon_core::now() + chrono::Duration::minutes(20));
+    assert!(
+        h.backend
+            .updates()
+            .iter()
+            .any(|(to, u)| *to == helper && u.deadline == Some(moved))
+    );
+    assert_eq!(the_only_running(&h).await.id, stage.id);
+    assert!(!h.backend.cancelled().contains(&lead));
 }
 
 /// An inspection holds the deadline only while the watchdog is there to
@@ -657,6 +718,46 @@ fn open_call(id: &str, command: &str, minutes: i64) -> OpenToolCall {
 }
 
 const STUCK: &str = "git status --short; git rev-parse HEAD HEAD^{tree}; kill 1227080";
+
+#[tokio::test]
+async fn a_repeat_hung_call_that_finishes_during_the_scan_does_not_cancel_the_lead() {
+    let h = watchdog_alone().await;
+    h.enqueue("second call finishes during the scan").await;
+    h.dispatch().await;
+    let stage = the_only_running(&h).await;
+    let agent = lead(&stage);
+    let interrupted_at = archon_core::now() - chrono::Duration::minutes(21);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(
+            &format!("hung_tool:{}", stage.id),
+            &interrupted_at.to_rfc3339(),
+        )
+        .unwrap();
+    h.backend.set_pulse(&agent, renewed());
+    h.backend
+        .set_open_call(&agent, open_call("call_2", STUCK, 21));
+    went_silent(&h, &agent, 21);
+
+    let (backend, finished) = (h.backend.clone(), agent.clone());
+    h.backend
+        .after_next_open_call(move || backend.finish_open_call(&finished));
+    sweep(&h).await;
+
+    assert!(
+        h.ctx
+            .backend
+            .open_tool_call(&agent)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(the_only_running(&h).await.id, stage.id);
+    assert!(h.backend.cancelled().is_empty());
+    assert!(h.kv(&format!("stall_intent:{}", stage.id)).await.is_none());
+}
 
 /// 2026-11-01: a stage agent sat 85 min in one Bash call while its engine
 /// lived and Aether renewed its lease; the watchdog never fired.

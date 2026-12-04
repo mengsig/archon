@@ -743,7 +743,7 @@ async fn an_early_end_whose_lead_model_is_retired_takes_the_record_repair() {
 }
 
 /// A catalog of every model but the one the item's first lead, `stage`'s, runs.
-async fn retire_model_of(h: &Harness, stage: &StageRun) {
+pub(crate) async fn retire_model_of(h: &Harness, stage: &StageRun) {
     assert_eq!(stage.attempt, 1, "the first lead");
     let retired = h.backend.requests()[0].choice.model.clone();
     let catalog = common::catalog::default_models();

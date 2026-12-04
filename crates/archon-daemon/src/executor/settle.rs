@@ -196,6 +196,7 @@ async fn settle_verified(
 ) -> Result<FollowUp, ArchonError> {
     let outcome =
         super::review::admission::enforce_exhaustion(&*ctx.store.lock().await, id, outcome)?;
+    let outcome = canonical_standalone(&ctx.store.lock().await.stage_run(id)?, outcome);
     if let Some(error) = handoff::reported(&outcome) {
         match handoff::decide(ctx, id).await? {
             handoff::Disposition::AsReported => {}
@@ -802,7 +803,7 @@ async fn persist(
     assert!(!stage.state.is_terminal(), "a stage settles once");
     let (settled, owes_stop, kept, design_end) = {
         let mut store = ctx.store.lock().await;
-        let outcome = standalone_review_outcome(&store, &stage, outcome)?;
+        let outcome = standalone_review_outcome(&stage, outcome);
         let outcome = admit_outcome(&store, &mut stage, outcome)?;
         let design_end = design_end(&stage, &outcome);
         let mut settled = settled_stage(stage, outcome, archon_core::now());
@@ -902,26 +903,41 @@ async fn settle_design(
     Ok(())
 }
 
-fn standalone_review_outcome(
-    store: &archon_queue::Store,
-    stage: &StageRun,
-    outcome: StageOutcome,
-) -> Result<StageOutcome, ArchonError> {
+/// A standalone review's `outcome` with its record canonical before settlement reads it;
+/// a refused record is left as given, for [`standalone_review_outcome`] to refuse.
+fn canonical_standalone(stage: &StageRun, mut outcome: StageOutcome) -> StageOutcome {
+    if stage.kind != Some(archon_core::catalog::StageKind::Review) {
+        return outcome;
+    }
+    if let StageOutcome::Completed {
+        summary,
+        structured,
+    } = &mut outcome
+    {
+        let (mut text, mut record) = (summary.clone(), structured.clone());
+        if archon_pipeline::review::normalize_submission(&mut text, &mut record).is_ok() {
+            (*summary, *structured) = (text, record);
+        }
+    }
+    outcome
+}
+
+/// A standalone review's `outcome` with its record in canonical form, or why it is refused.
+fn standalone_review_outcome(stage: &StageRun, mut outcome: StageOutcome) -> StageOutcome {
     assert!(!stage.state.is_terminal());
     if let StageOutcome::Completed {
         summary,
         structured,
-    } = &outcome
-        && let Some(why) =
-            super::review::admission::standalone(store, stage, summary, structured.as_ref())?
+    } = &mut outcome
+        && let Some(why) = super::review::admission::standalone(stage, summary, structured)
     {
         assert!(!why.is_empty(), "a refused verdict explains the defect");
-        return Ok(StageOutcome::Failed {
+        return StageOutcome::Failed {
             error: format!("standalone review verdict refused: {why}"),
             infra: false,
-        });
+        };
     }
-    Ok(outcome)
+    outcome
 }
 
 /// Drop the `missing_verdict_line` note of a stage whose contract asks for no
@@ -2258,6 +2274,32 @@ mod tests {
             cost_usd: 0.0,
             started_at: now,
             finished_at: None,
+        }
+    }
+
+    /// A standalone review's summary record is canonical before settlement reads it; a
+    /// refused one is left for the refusal, and another stage's record is untouched.
+    #[test]
+    fn a_standalone_review_is_canonical_before_settlement_reads_it() {
+        let given = |verdict: &str| StageOutcome::Completed {
+            summary: serde_json::json!({"verdict": verdict, "findings": []}).to_string(),
+            structured: None,
+        };
+        let mut review = running("review");
+        review.kind = Some(archon_core::catalog::StageKind::Review);
+        let StageOutcome::Completed { structured, .. } =
+            canonical_standalone(&review, given(" PASS "))
+        else {
+            panic!("a completion stays one");
+        };
+        assert_eq!(
+            structured.unwrap()["verdict"],
+            "pass",
+            "moved and canonical"
+        );
+        for (stage, verdict) in [(&review, "PASS. No blockers."), (&running("build"), "pass")] {
+            let kept = canonical_standalone(stage, given(verdict));
+            assert_eq!(kept, given(verdict), "left as given");
         }
     }
 

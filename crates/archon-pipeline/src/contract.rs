@@ -106,7 +106,7 @@ fn append_verdict_rules(out: &mut String, stage: &StageSpec, mode: WorkspaceMode
     if needs_verdict(stage) {
         out.push_str(VERDICT_RULES);
         if stage.kind == StageKind::Review {
-            out.push_str(STANDALONE_PROOF_RULE);
+            out.push_str(STANDALONE_EVIDENCE_RULE);
             if mode != WorkspaceMode::Scratch {
                 out.push_str("- In a Git workspace, include the reviewed commit as `head`.\n");
             }
@@ -1179,10 +1179,15 @@ fn review_section(instructions: &str) -> Option<&str> {
     Some(section)
 }
 
+/// Whether a review section states [`PROBE_RULE`] in the words of any contract issued since.
+fn states_probe_rule(section: &str) -> bool {
+    section.contains(PROBE_RULE) || section.contains(crate::child_brief::ISSUED_PROBE_RULE)
+}
+
 /// Whether contract `instructions` were issued before [`PROBE_RULE`] (A10): their own
 /// review section does not state it. Only that section tells, never a quoted rule.
 pub fn issued_before_probes(instructions: &str) -> bool {
-    review_section(instructions).is_none_or(|section| !section.contains(PROBE_RULE))
+    review_section(instructions).is_none_or(|section| !states_probe_rule(section))
 }
 
 /// Whether contract `instructions` hold their lead to a review read as before
@@ -1195,13 +1200,13 @@ pub fn reviews_before_probes(instructions: &str) -> bool {
 /// The lead was issued separate whole-change and fix review orders.
 pub fn has_fix_review_order(instructions: &str) -> bool {
     review_section(instructions)
-        .is_some_and(|section| section.contains(FIX_REVIEW_RULE) && section.contains(PROBE_RULE))
+        .is_some_and(|section| section.contains(FIX_REVIEW_RULE) && states_probe_rule(section))
 }
 
 /// Whether the issued contract allows inspection evidence on a whole-change read.
 pub fn admits_inspection(instructions: &str) -> bool {
     review_section(instructions).is_some_and(|section| {
-        section.contains(PROBE_RULE) && section.contains(crate::child_brief::INSPECTION_RULE)
+        states_probe_rule(section) && section.contains(crate::child_brief::INSPECTION_RULE)
     })
 }
 
@@ -1652,6 +1657,10 @@ finding blocks when its severity is critical or high.\n\
 const VERDICT_CITATION_RULE: &str = "- A blocker quotes the request, or a spec or doc line with \
 its path, in `citation`, or gives `evidence`: a test name, command output or code line.\n";
 
+const STANDALONE_EVIDENCE_RULE: &str = "- A blocking finding needs an `evidence` entry of any \
+kind (output, screenshot, file:line, URL, doc or text), a `citation`, a `probe` or a `path`; \
+Archon refuses one with none.\n";
+
 const STANDALONE_PROOF_RULE: &str = "- Each blocking review finding needs a verbatim `citation` \
 (request or spec/doc with path) and a rerunnable `probe` (`command`, `expected`, `observed`).\n";
 
@@ -1672,7 +1681,12 @@ pub fn standalone_review_requires_proof(instructions: &str) -> bool {
     let section = verdict
         .split_once(SECTION_HEADING)
         .map_or(verdict, |(own, _)| own);
-    let proof_rules = [STANDALONE_PROOF_RULE, STANDALONE_PROOF_RULE_LONG].map(str::trim_end);
+    let proof_rules = [
+        STANDALONE_EVIDENCE_RULE,
+        STANDALONE_PROOF_RULE,
+        STANDALONE_PROOF_RULE_LONG,
+    ]
+    .map(str::trim_end);
     section.lines().any(|line| proof_rules.contains(&line))
 }
 
@@ -1969,7 +1983,11 @@ mod tests {
 
     #[test]
     fn standalone_review_retains_its_issued_proof_rule() {
-        for rule in [STANDALONE_PROOF_RULE, STANDALONE_PROOF_RULE_LONG] {
+        for rule in [
+            STANDALONE_EVIDENCE_RULE,
+            STANDALONE_PROOF_RULE,
+            STANDALONE_PROOF_RULE_LONG,
+        ] {
             let issued = format!("\n## Verdict\n\n{rule}");
             assert!(standalone_review_requires_proof(&issued));
 
@@ -2139,7 +2157,7 @@ mod tests {
                 crate::child_brief::BLOCKER_CITATION,
                 crate::child_brief::BLOCKER_PROBE,
                 crate::child_brief::INSPECTION_RULE,
-                "Archon records a new blocker lacking either as a follow-up",
+                crate::child_brief::DEMOTION_RULE,
                 "If the request or spec refutes it, dispute it",
                 "with the refuting text and no code change",
                 "or gives it `\"status\": \"withdrawn\"` in `resolved_findings`",

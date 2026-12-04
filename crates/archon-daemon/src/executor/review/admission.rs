@@ -10,7 +10,7 @@ use archon_core::id::StageRunId;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::contract::REVIEW_ROUND_CAP;
-use archon_pipeline::{contract, review};
+use archon_pipeline::review;
 use archon_queue::Store;
 use serde_json::Value;
 
@@ -193,20 +193,20 @@ pub(in crate::executor) fn exhausted_outcome() -> StageOutcome {
     }
 }
 
+/// A standalone review stage's own record, normalized in place as every review record
+/// is. `Some` says why it is refused: with no later round, a bare blocker is refused.
 pub(in crate::executor) fn standalone(
-    store: &Store,
     stage: &StageRun,
-    summary: &str,
-    structured: Option<&Value>,
-) -> Result<Option<String>, ArchonError> {
+    summary: &mut String,
+    structured: &mut Option<Value>,
+) -> Option<String> {
     if stage.kind != Some(StageKind::Review) {
-        return Ok(None);
+        return None;
     }
-    let issued = super::record::issued_contract(store, stage)?;
-    let probes = issued
-        .as_deref()
-        .is_none_or(contract::standalone_review_requires_proof);
-    Ok(review::standalone_refusal(summary, structured, probes))
+    if let Err(why) = review::normalize_submission(summary, structured) {
+        return Some(why);
+    }
+    review::standalone_refusal(summary, structured.as_ref())
 }
 
 #[cfg(test)]

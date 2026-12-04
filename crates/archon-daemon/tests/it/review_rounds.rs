@@ -538,7 +538,7 @@ async fn a_later_review_leaving_a_blocker_open_tells_the_lead_again() {
 
 /// A delta review that upholds a blocker by ID and citation alone: the lead's next note
 /// and the stored round keep the probe recorded for it. A second finding it lists under
-/// that ID is a new one, a follow-up without a probe of its own, so no open blocker.
+/// that ID is a new one, a follow-up without evidence of its own, so no open blocker.
 #[tokio::test]
 async fn an_upheld_blocker_keeps_its_probe_and_a_repeat_of_its_id_follows_up() {
     let h = Harness::new().await;
@@ -557,7 +557,7 @@ async fn an_upheld_blocker_keeps_its_probe_and_a_repeat_of_its_id_follows_up() {
         "verdict": "fail", "head": first["commit"],
         "findings": [
             {"title": "still missing", "id": blocker, "blocking": true, "citation": "the request"},
-            {"title": "UNRELATED NEW DEFECT", "id": blocker, "blocking": true, "citation": "a different rule", "failure_scenario": "another input panics"}
+            {"title": "UNRELATED NEW DEFECT", "id": blocker, "blocking": true, "failure_scenario": "another input panics"}
         ]
     });
     handle(&h, &reporter(&h, &lead, verdict)).await;
@@ -661,7 +661,7 @@ async fn a_resumed_lead_is_handed_the_blocker_rule_it_was_issued() {
         assert_ne!(lead.id, resumed.id);
         let prompt = h.backend.resumed_with(&resumed);
         assert!(prompt.contains("missing null check"), "{prompt}");
-        assert!(prompt.contains("gives `citation`"), "{prompt}");
+        assert!(prompt.contains("gives `evidence` of any kind"), "{prompt}");
         assert_eq!(
             prompt.contains(DEMOTION),
             !legacy,

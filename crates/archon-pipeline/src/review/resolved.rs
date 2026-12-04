@@ -195,6 +195,7 @@ mod tests {
             path: None,
             category: None,
             cited: false,
+            evidence: Vec::new(),
         };
         let both = json!([ONE, {"id": TWO, "status": "resolved"}]);
         assert_eq!(confirmed(Some(&both), &[relisted]), [ONE]);

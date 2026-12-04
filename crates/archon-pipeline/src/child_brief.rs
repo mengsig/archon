@@ -16,13 +16,17 @@ pub const REVIEW_PRINCIPLES: &str = "Read the full request and the specs it reli
     observed behaviour for any executed check.";
 
 /// The wording shared by the child order and its lead's contract.
-pub const BLOCKER_CITATION: &str = "Give each new blocker a verbatim `citation` from the \
-    request or from a spec or doc with its path.";
-pub const BLOCKER_PROBE: &str = "Give a rerunnable `probe` object with non-empty `command`, \
-    `expected`, and `observed` strings that show the violation.";
+pub const BLOCKER_CITATION: &str = "Where a requirement is written, give the blocker a \
+    verbatim `citation` from the request or from a spec or doc with its path.";
+pub const BLOCKER_PROBE: &str = "Where a check can be rerun, give a `probe` object with \
+    non-empty `command`, `expected`, and `observed` strings that show the violation.";
 pub const INSPECTION_RULE: &str = "For a violation provable by inspection, a code citation in \
     `evidence` with `path`, positive `line`, and verbatim `quote` can stand in place of the probe.";
-pub const DEMOTION_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
+pub const DEMOTION_RULE: &str = "A blocker needs at least one `evidence` entry of any kind, a \
+    citation, a probe or a file location; Archon records a blocker with none as a follow-up.";
+/// The [`DEMOTION_RULE`] contracts were issued with while a blocker needed a citation and a
+/// probe: it still marks such a contract as issued after probes.
+pub const ISSUED_PROBE_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
 
 /// The rule for a contract issued before blockers needed a probe.
 pub const REVIEWER_ORDER_BEFORE_PROBES: &str = "As a reviewer: check each requirement the \
@@ -33,10 +37,10 @@ pub const REVIEWER_ORDER_BEFORE_PROBES: &str = "As a reviewer: check each requir
 pub const WHOLE_READ: &str = "Read the whole change: every changed file, and say which files \
     you covered. Return every finding in one verdict, general, design and UX ones and \
     follow-ups included, even after you find a blocker. Name a recurring pattern once and list \
-    every instance. Give each finding evidence of any kind in its description: a failing \
-    command with its output, a file:line or code quote, an artifact or screenshot path, a doc \
-    reference or a URL; a blocker has at least one. Block by impact: wrong, unsafe, not what \
-    was asked, or worse than an approved design. Style nits and problems the change did not \
+    every instance. Attach each finding's evidence as an `evidence` list of any kind: a failing \
+    command with its output or stderr, an exit status, a file:line or code quote, a screenshot \
+    or artifact path, a doc reference, a URL or text; a `path` is optional. Block by impact: \
+    wrong, unsafe, not what was asked, or worse than an approved design. Style nits and problems the change did not \
     introduce are non-blocking follow-ups.";
 
 /// The lead includes this standalone line when delegating a fix review.
@@ -100,7 +104,7 @@ impl ReviewerOrder {
     pub fn text(self) -> String {
         let (opening, inspection) = match self {
             Self::BeforeProbes => return REVIEWER_ORDER_BEFORE_PROBES.to_owned(),
-            Self::FixDelta => return FIX_REVIEW_ORDER.to_owned(),
+            Self::FixDelta => return format!("{FIX_REVIEW_ORDER} {DEMOTION_RULE}"),
             Self::Probes => ("", false),
             Self::Inspection => ("", true),
             Self::Initial { inspection } => ("Initial review. ", inspection),
@@ -264,7 +268,7 @@ mod tests {
                 "every changed file, and say which files you covered",
                 "general, design and UX ones",
                 "Name a recurring pattern once and list every instance",
-                "a blocker has at least one",
+                "a `path` is optional",
                 "Style nits and problems the change did not introduce are non-blocking",
             ] {
                 assert!(order.contains(said), "{said}: {order}");

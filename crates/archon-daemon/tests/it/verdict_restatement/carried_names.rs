@@ -33,8 +33,9 @@ use crate::review_rounds::{handle, read_tally, reporter};
 
 const SUMMARY: &str = "Shipped the reviewed head.";
 
+/// Whatever proof policy the lead was issued, an evidenced blocker stays open.
 #[tokio::test]
-async fn an_untallied_review_uses_its_leads_issued_proof_policy() {
+async fn an_untallied_review_holds_every_lead_to_one_evidence_rule() {
     for inspection in [true, false] {
         let h = Harness::new().await;
         let item = reviewed_item(&h, ReviewLevel::Standard).await;
@@ -82,11 +83,8 @@ async fn an_untallied_review_uses_its_leads_issued_proof_policy() {
         assert_eq!(cold.attempt, 2);
         assert_ne!(lead_agent(&cold), lead);
         let told = refusal(precheck(&h, &cold, unreviewed).await);
-        assert_eq!(
-            told.contains("Set `structured.review` to `"),
-            !inspection,
-            "{told}"
-        );
+        assert!(told.contains("Missing required label"), "{told}");
+        assert!(!told.contains("Set `structured.review` to `"), "{told}");
     }
 }
 

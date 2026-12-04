@@ -599,8 +599,7 @@ pub async fn decide_gate(
         let mut table = ctx.runs.lock().await;
         gates::decide(ctx, &mut table, &gates::key_of(gate), decision).await?
     };
-    let work: steer::Erased<'_, _> = Box::pin(run_follow_up(ctx, follow));
-    work.await
+    run_follow_up(ctx, follow).await
 }
 
 /// On daemon start: rebuild drivers for active runs with `RunDriver::resume`
@@ -625,7 +624,8 @@ pub(crate) async fn run_follow_up(
     // Each round settles or spawns something, so chains end (a spawn's check
     // can settle it, whose driver only queues pending spawns).
     while !follow.is_empty() {
-        let (next, error) = follow_up_round(ctx, follow).await;
+        let round: steer::Erased<'_, _> = Box::pin(follow_up_round(ctx, follow));
+        let (next, error) = round.await;
         poke |= next.poke;
         if let Some(error) = error {
             match first_error {

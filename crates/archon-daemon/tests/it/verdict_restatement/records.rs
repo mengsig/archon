@@ -204,12 +204,13 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
     let unclassified = without(verdict.clone(), "blocking");
     assert_eq!(refusal(submit(unclassified).await.unwrap()), why);
-    // Without its probe the blocker is a follow-up, so the live check accepts the pass.
-    let unproven = without(verdict.clone(), "probe");
-    assert!(matches!(
-        submit(unproven.clone()).await.unwrap(),
-        Ok(Reply::Ok)
-    ));
+    // With no evidence and no location the blocker is a follow-up: the pass stands, said so.
+    let unproven = without(without(verdict.clone(), "probe"), "citation");
+    let accepted = submit(unproven.clone()).await.unwrap();
+    assert!(
+        matches!(&accepted, Ok(Reply::Guide { text }) if text.contains("reads it as a follow-up")),
+        "{accepted:?}"
+    );
     let mut inspected = unproven;
     inspected["findings"][0]["evidence"] =
         json!({"path": "src/lib.rs", "line": 42, "quote": "return Ok(())"});
@@ -230,6 +231,38 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         h.state(&item.id).await,
         QueueState::Succeeded { .. }
     ));
+}
+
+/// A malformed field is refused by name for the same reviewer to correct; evidence of
+/// any kind, with no path, supports a blocking fail, whatever the verdict's letter case.
+#[tokio::test]
+async fn a_reviewer_corrects_a_malformed_finding_in_the_same_record() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
+        .unwrap();
+    let proposed = change(&h.run(&item.id).await.workspace);
+    let submit = |evidence: Value| {
+        let verdict = json!({"verdict": " Fail ", "head": proposed["commit"], "findings": [
+            {"title": "the frontend looks bad", "blocking": true, "evidence": evidence}]});
+        let request = call(Some(&reviewer), "Reviewed.", verdict, false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            forwarded_reply(&h, &reviewer, request),
+        )
+    };
+    let why = refusal(submit(json!(["https://example.test", null])).await.unwrap());
+    assert!(why.contains("`findings[0].evidence[1]`"), "{why}");
+    assert!(why.contains("no new reviewer is needed"), "{why}");
+    let shown = json!(["https://example.test/pr/1", ".archon/evidence/after.png"]);
+    assert!(matches!(submit(shown).await.unwrap(), Ok(Reply::Ok)));
 }
 
 /// A confirmation the gate cannot read, naming no finding or giving an unknown
@@ -264,13 +297,13 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
     );
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
     let why = refusal(
-        submit(json!([{"id": "agt_prior:1", "status": "fixed"}]))
+        submit(json!([{"id": "agt_prior:1", "status": "maybe"}]))
             .await
             .unwrap(),
     );
     assert!(
         why.contains(
-            "agt_prior:1 (`\"fixed\"`) is not `\"resolved\"`, `\"withdrawn\"` or `\"open\"`"
+            "agt_prior:1 (`\"maybe\"`) is not `\"resolved\"`, `\"withdrawn\"` or `\"open\"`"
         ),
         "{why}"
     );
@@ -279,13 +312,14 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
         json!([{"id": "agt_prior:1", "status": "resolved", "note": "not fixed"}]),
         json!([{"id": "agt_prior:1", "status": "open"}]),
         json!([{"id": "agt_prior:1", "status": "withdrawn"}]),
+        json!([{"id": "agt_prior:1", "status": " Fixed "}]),
     ] {
         assert!(matches!(submit(readable).await.unwrap(), Ok(Reply::Ok)));
     }
 }
 
-/// A reviewer's precheck accepts a blocker lacking a citation or a full probe: Archon
-/// records it as a follow-up, never a refusal to restate. A grounded one is accepted too.
+/// A reviewer's precheck accepts a blocker resting on nothing and says it reads as a
+/// follow-up, never a refusal to restate. Any citation, probe or evidence is accepted as is.
 #[tokio::test]
 async fn a_reviewer_s_unproven_blocker_is_accepted_as_a_follow_up() {
     let h = Harness::new().await;
@@ -310,8 +344,12 @@ async fn a_reviewer_s_unproven_blocker_is_accepted_as_a_follow_up() {
     };
     let probe = json!({"command": "curl -i /x", "expected": "404", "observed": "400"});
     let citation = "docs/api.md:12: \"an unknown id answers 404\"";
+    let bare = json!({"title": "should answer 404", "blocking": true, "failure_scenario": "GET /x answers 400"});
+    let Ok(Reply::Guide { text }) = submit(bare).await.unwrap() else {
+        panic!("a bare blocker is accepted with a notice");
+    };
+    assert!(text.contains("reads it as a follow-up"), "{text}");
     for finding in [
-        json!({"title": "should answer 404", "blocking": true, "failure_scenario": "GET /x answers 400"}),
         json!({"title": "should answer 404", "blocking": true, "probe": probe}),
         json!({"title": "should answer 404", "blocking": true, "citation": citation}),
         json!({"title": "should answer 404", "blocking": true, "citation": citation,

@@ -79,7 +79,14 @@ pub(crate) async fn submit(
         };
         match standing {
             Standing::Checked(check) => return Ok(check.map_or(Reply::Ok, Reply::VerdictCheck)),
-            Standing::Records(records) => return records.check(ctx, agent, &sent).await,
+            Standing::Records(records) => {
+                let canonical = Submitted {
+                    summary: &records.summary,
+                    structured: records.structured.as_ref(),
+                    ..sent
+                };
+                return records.check(ctx, agent, &canonical).await;
+            }
             Standing::Reviewer(stage) => {
                 return super::review::check_submission(ctx, &stage, agent, sent).await;
             }
@@ -119,6 +126,9 @@ struct RecordCheck {
     run: PipelineRun,
     stage: StageRun,
     contract: Contract,
+    /// The submission in the canonical form intake gave it.
+    summary: String,
+    structured: Option<serde_json::Value>,
 }
 
 /// Where `agent` stands, from one reading of the store: a binding recorded
@@ -154,13 +164,17 @@ fn standing(
             super::review::admission::EXHAUSTED.into(),
         ));
     }
-    if let Some(why) =
-        super::review::admission::standalone(store, &stage, sent.summary, sent.structured)?
-    {
+    let (mut summary, mut record) = (sent.summary.to_owned(), sent.structured.cloned());
+    if let Some(why) = super::review::admission::standalone(&stage, &mut summary, &mut record) {
         return Err(ArchonError::Invalid(format!(
             "In your verdict, {why}. Call `submit_verdict` again with the corrected verdict before `complete_task`."
         )));
     }
+    let sent = &Submitted {
+        summary: &summary,
+        structured: record.as_ref(),
+        ..*sent
+    };
     let run = store.run(&stage.run)?;
     refuse_unowned_post(table, store, &stage, sent, contract.owed.review.is_some())?;
     if contract.owed.requires_records() && records_can_pass(store, &stage, sent, contract.verdict)?
@@ -172,6 +186,8 @@ fn standing(
             run,
             stage,
             contract,
+            summary: sent.summary.to_owned(),
+            structured: sent.structured.cloned(),
         })));
     }
     let verdict = contract

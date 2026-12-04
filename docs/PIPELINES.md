@@ -482,7 +482,7 @@ A `pass` with a supported blocker is refused. A `fail` counts as a review
 round when it has a blocker. A `fail` whose blockers all became follow-ups
 passes with those findings, including when a re-review lists only new test
 gaps.
-A `verdict` (or `result`, `status`) that is exactly
+A `result` or `status` that is exactly
 `approve_with_nonblocking_finding(s)` or `pass_with_nonblocking_finding(s)`
 reads as `pass`, with every rule of a pass: it needs its `head`, and a
 blocking finding beside it refuses it. A `VERDICT:` line or prose saying so
@@ -496,12 +496,11 @@ agent cannot be asked again). Each reviewer gets one note and a stage
 attempt at most two; the gate still judges the record as before.
 
 For providers that auto-complete a task from final text, Archon also accepts
-this object as the entire `summary` when `structured` states no verdict, or the
-`complete_task` arguments `{"summary": "...", "structured": {...}}` written
-out as that summary, or this object opening the summary on lines of its own
-at column 0 followed by text, as long as that text holds no fenced block and
-no `{` and does not open with `[`, its final `VERDICT:` line (if any) agrees, and nothing
-else in it takes a pass back as text after a pass line would. A `head` or
+this object as the entire `summary`, as its one fenced `json` block with prose
+outside it, or the `complete_task` arguments `{"summary": "...", "structured":
+{...}}` written out as the whole summary; it then moves into `structured`
+(see Review record intake). The object opening the summary before other text
+is refused with a correction. A `head` or
 `base` the JSON leaves out or null comes from a `structured` without a
 verdict, else from the summary's `head:`/`base:` lines. A reviewer that
 cannot set `structured` is told to make the object its whole summary.
@@ -1563,15 +1562,20 @@ and has it reviewed:
   original request and its specs: every changed file, naming the files
   covered, and report every finding in one verdict, general, design and UX
   ones included, a recurring pattern named once with every instance listed.
-  Each finding carries evidence of any kind in its description (a failing
-  command and its output, a file:line or code quote, an artifact path, a doc
-  reference or a URL). Findings block by impact: wrong, unsafe, not what was
-  asked, or worse than an approved design; style nits and problems the change
-  did not introduce are follow-ups.
-  Each blocker needs a verbatim requirement `citation` and a rerunnable
-  `probe` with `command`, `expected`, and `observed`. For a defect provable by
-  inspection, `evidence` containing the code `path`, positive `line`, and
-  verbatim `quote` can replace the probe. Unsupported claims are follow-ups.
+  Each finding attaches any evidence it has as an `evidence` list of strings
+  or objects (a failing command and its output or stderr, an exit status, a
+  file:line or code quote, a screenshot or artifact path, a doc reference, a
+  URL or text); a `path` is optional. Findings block by impact: wrong,
+  unsafe, not what was asked, or worse than an approved design; style nits
+  and problems the change did not introduce are follow-ups.
+  Where a requirement is written, a blocker quotes it in `citation`; where a
+  check can be rerun, it gives a `probe` with `command`, `expected`, and
+  `observed`. Archon blocks on a finding marked blocking that has at least
+  one evidence entry (a citation or probe counts) or a file location; one
+  with neither is a follow-up, and the reviewer's precheck says so. On a fix
+  review, a finding that passes this rule is then judged by its fix-scope
+  `classification` as below. A standalone review stage has no later round,
+  so its gate refuses a blocker with neither.
   On a fix review, use the full original request for reference and the list
   of open IDs and required fixes as the mandate, and check only the fixes and
   what they touched: a new blocker stays blocking when a fix caused it, when
@@ -1597,11 +1601,42 @@ and has it reviewed:
   and use a bare verdict in the summary. A positive blocker count, an open
   blocker, or ambiguous prose anywhere in the report holds a pass. A note
   about a completed fix needs confirmation in `resolved_findings`.
+- **Review record intake.** Archon normalizes each reviewer's record once,
+  where it enters the daemon, and the precheck and settlement both read the
+  result. There is one record: `structured`, or a summary that is the JSON
+  record with a `verdict` (the whole summary, its one fenced block, or the
+  whole `{summary, structured}` arguments), which moves into `structured`,
+  its absent `head` and `base` filled as the gate fills a summary verdict's.
+  A record beside other text in any other form, two different records, a
+  `structured` without a verdict naming other values (a `status` or `result`
+  stating a verdict counts as one), or summary JSON giving `findings` or
+  `resolved_findings` outside the one record, beside a wrapper's
+  `structured` included, are refused; other
+  JSON without a `verdict`, such as a test report, stays in the summary as
+  evidence. The `verdict`
+  is the word `pass` or `fail` in any case or padding and nothing else; an
+  explanation belongs in the prose or an `explanation` field, which a fix
+  review's pass reads as it reads the prose. Unknown fields
+  are ignored and a null optional field is absent. A finding whose `status` is
+  `withdrawn`, `resolved`, `fixed`, `superseded` or `closed` (any case) never
+  blocks, and with an `id`, even alone, it settles that ID unless an open entry
+  lists the same ID. A file location is a `path` or `file`, a fix review's
+  `delta_lines` (a changed line or a list of them) or its `paired_heads`
+  object's `path`, and the handoff names it; only the first listing of a
+  recorded blocker's ID continues it without support of its own. `evidence`
+  is a list of strings, numbers, flags or objects kept whole with the finding
+  through retries and handoffs, rendered whole however long, and a relisting keeps the evidence recorded
+  before (for a finding recorded before evidence lists, its described
+  evidence or inspection). A fix-scope `classification` is read in any case; on a fix review an
+  open finding's label naming two fix scopes is refused. A known field of the
+  wrong type (a `line` is a number or text; text such as `"8"` reads as 8), a
+  null, blank or nested-list evidence entry, or an unknown `status` is
+  refused, naming the field to correct in the same record: no new reviewer is
+  needed. A reviewer's refused record reads to the gate as an invalid verdict
+  carrying that correction, never as a result Aether could not show.
 - **Already-issued contracts.** A lead issued its contract before the two
-  orders keeps its original reviewer instructions and evidence rules on
-  both reads. Under the probe rule a new blocker missing a citation or a
-  complete probe becomes a follow-up. Under the earlier rule a blocker
-  needs a citation or evidence, and a finding missing both is refused.
+  orders keeps its original reviewer instructions on both reads; the gate
+  holds every record to the evidence-or-location rule above.
   The lead rereads the cited text before fixing; a finding the request or spec
   refutes it disputes, quoting that text, instead of changing code, and the
   next reviewer upholds it with a citation or withdraws it with

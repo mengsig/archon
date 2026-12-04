@@ -39,8 +39,9 @@ const RECORD_PRECHECK_BUDGET: usize = 425;
 /// 2,650 before a reviewer that could not run said `unable` and a later blocker its scenario,
 /// 2,850 before blockers cited the request and leads disputed the ones it refutes,
 /// 3,050 before blockers gave a rerunnable probe and reviewers probed the request,
-/// 3,500 before whole reads were exhaustive and leads fixed findings in one batch.
-const REVIEW_HOLDER_BUDGET: usize = 4_250;
+/// 3,500 before whole reads were exhaustive and leads fixed findings in one batch,
+/// 4,250 before findings attached evidence of any kind and a path became optional.
+const REVIEW_HOLDER_BUDGET: usize = 4_400;
 /// What a work stage of a team pipeline adds: committing where the roles fork.
 const RUN_TREE_BUDGET: usize = 550;
 /// What judging the change's risk adds: the rubric, to the record stage and

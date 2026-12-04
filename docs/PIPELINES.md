@@ -1605,8 +1605,10 @@ and has it reviewed:
   whole `{summary, structured}` arguments), which moves into `structured`,
   its absent `head` and `base` filled as the gate fills a summary verdict's.
   A record beside other text in any other form, two different records, a
-  `structured` without a verdict naming other values, or summary JSON giving
-  `findings` or `resolved_findings` outside the one record are refused; other
+  `structured` without a verdict naming other values (a `status` or `result`
+  stating a verdict counts as one), or summary JSON giving `findings` or
+  `resolved_findings` outside the one record, beside a wrapper's
+  `structured` included, are refused; other
   JSON without a `verdict`, such as a test report, stays in the summary as
   evidence. The `verdict`
   is the word `pass` or `fail` in any case or padding and nothing else; an
@@ -1620,14 +1622,15 @@ and has it reviewed:
   object's `path`, and the handoff names it; only the first listing of a
   recorded blocker's ID continues it without support of its own. `evidence`
   is a list of strings, numbers, flags or objects kept whole with the finding
-  through retries and handoffs, and a relisting keeps the evidence recorded
+  through retries and handoffs, rendered whole however long, and a relisting keeps the evidence recorded
   before (for a finding recorded before evidence lists, its described
   evidence or inspection). A fix-scope `classification` is read in any case; on a fix review an
   open finding's label naming two fix scopes is refused. A known field of the
-  wrong type (a `line` is a number or text), a null or blank evidence entry,
-  or an unknown `status` is
+  wrong type (a `line` is a number or text; text such as `"8"` reads as 8), a
+  null, blank or nested-list evidence entry, or an unknown `status` is
   refused, naming the field to correct in the same record: no new reviewer is
-  needed.
+  needed. A reviewer's refused record reads to the gate as an invalid verdict
+  carrying that correction, never as a result Aether could not show.
 - **Already-issued contracts.** A lead issued its contract before the two
   orders keeps its original reviewer instructions on both reads; the gate
   holds every record to the evidence-or-location rule above.

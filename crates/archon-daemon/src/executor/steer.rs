@@ -23,7 +23,7 @@ use archon_core::run::{PipelineRun, StageOutcome, StageRun};
 use archon_core::steer::{RunEdit, Steer, SteerRecord, SteeredBy};
 use archon_queue::Store;
 
-use super::spawn::StoredSpawn;
+use super::spawn::{ParentBinding, StoredSpawn};
 use super::{FollowUp, RunTable, load_spawn, recover, run_follow_up, settle, siblings, spawn};
 use crate::context::DaemonContext;
 use crate::handlers::{ItemDetailView, check_amended_detail};
@@ -643,13 +643,17 @@ fn owe_note(
 /// `Some` when Aether enforces the cap and must be told.
 fn regranted(stored: &mut StoredSpawn, tune: &Tune) -> Option<f64> {
     let delta = tune.budget_delta?;
-    let granted = stored.request.cost_budget_usd?;
+    let granted = stored.granted_budget()?;
     assert!(
         delta.is_finite() && granted.is_finite(),
         "budgets are amounts"
     );
     let now = (granted + delta).max(MIN_GRANT_USD);
-    stored.request.cost_budget_usd = Some(now);
+    if stored.parent == ParentBinding::Pending {
+        stored.request.cost_budget_usd = Some(now);
+    } else {
+        stored.steered_cost_budget_usd = Some(now);
+    }
     (stored.request.aether_cost_budget == Some(true)).then_some(now)
 }
 

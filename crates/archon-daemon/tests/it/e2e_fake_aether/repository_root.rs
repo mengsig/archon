@@ -16,7 +16,7 @@ fn assert_identity(create: &Value, root: Option<&std::path::Path>) {
     }
 }
 
-async fn reconnect(h: &Harness, aether: &FakeAether) {
+pub(super) async fn reconnect(h: &Harness, aether: &FakeAether) {
     let client = AetherClient::connect_with(
         &aether.endpoint(),
         ClientOptions {
@@ -34,7 +34,7 @@ async fn reconnect(h: &Harness, aether: &FakeAether) {
     h.ctx.aether.replace(Some(Arc::new(client))).unwrap();
 }
 
-async fn restart(h: &mut Harness, aether: &FakeAether) {
+pub(super) async fn restart(h: &mut Harness, aether: &FakeAether) {
     h.restart();
     let ctx = Arc::get_mut(&mut h.ctx).unwrap();
     ctx.backend = Arc::new(AetherBackend::new(
@@ -47,7 +47,7 @@ async fn restart(h: &mut Harness, aether: &FakeAether) {
     assert!(!h.ctx.runs.lock().await.drivers.is_empty());
 }
 
-fn without_request_id(mut frame: Value) -> Value {
+pub(super) fn without_request_id(mut frame: Value) -> Value {
     frame.as_object_mut().unwrap().remove("req").unwrap();
     frame
 }

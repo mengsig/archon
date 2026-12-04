@@ -406,9 +406,12 @@ Reviewers get the order to check the scope under the rules issued to their lead.
 With Aether's `child_preamble` feature, a delegating lead's create includes
 this scope. Aether prepends it to the instructions of each child and its
 descendants. Archon sends reviewers their review order and sends the full scope
-note when the inherited version is older. On Aether without the feature,
-children receive the note when Archon sees them created. Deferred children are
-briefed when the stage runs. Archon freezes each note before sending it so a
+note when the inherited version is older. Archon fixes the choice in the lead's
+stored create and reuses that payload on retries. A create with a preamble
+waits for support if Aether reconnects without it. If the feature was absent
+when the lead's create was stored, its children receive the note when Archon
+sees them created. Deferred children are briefed when the stage runs.
+Archon freezes each note before sending it so a
 retry sends the same bytes. If Aether refuses delivery to a live child,
 Archon asks the lead to pass the scope on and informs the operator if that
 request is also refused.

@@ -236,6 +236,7 @@ fn superseded_in(stages: &[StageRun]) -> Vec<StageRunId> {
 pub(super) fn save_spawned(
     store: &mut Store,
     spawned: &StageRun,
+    preamble: Option<(&str, &str)>,
 ) -> Result<Vec<StageRunId>, ArchonError> {
     assert!(
         spawned.state == StageState::Running && spawned.aether_agent.is_some(),
@@ -255,7 +256,11 @@ pub(super) fn save_spawned(
         }
     }
     let keys: Vec<String> = owed.iter().map(mark_key).collect();
-    let marks: Vec<(&str, &str)> = keys.iter().map(|key| (key.as_str(), OWED)).collect();
+    let marks: Vec<(&str, &str)> = keys
+        .iter()
+        .map(|key| (key.as_str(), OWED))
+        .chain(preamble)
+        .collect();
     store.upsert_stage_run_with_kv(spawned, &marks)?;
     Ok(owed)
 }

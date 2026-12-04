@@ -557,7 +557,8 @@ async fn a_new_budget_reaches_the_running_agent() {
     assert_eq!(updates[0].1.choice, None);
     assert!(h.backend.interrupts().is_empty() && h.backend.messages().is_empty());
     let spawn = stored(h.kv(&key).await);
-    assert_eq!(spawn["request"]["cost_budget_usd"], 25.0);
+    assert_eq!(spawn["request"]["cost_budget_usd"], 10.0);
+    assert_eq!(spawn["steered_cost_budget_usd"], 25.0);
 }
 
 #[tokio::test]

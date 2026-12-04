@@ -468,16 +468,16 @@ fn current_limits(
         return Ok(delivery.clone());
     }
     let stored = match crate::executor::load_spawn(store, stage) {
-        Ok(spawn) => spawn.request,
+        Ok(spawn) => spawn,
         Err(ArchonError::NotFound(_)) => return Ok(delivery.clone()),
         Err(error) => return Err(error),
     };
     let deadline = delivery
         .deadline
-        .map(|asked| stored.deadline.map_or(asked, |now| now.max(asked)));
+        .map(|asked| stored.request.deadline.map_or(asked, |now| now.max(asked)));
     let cost_budget_usd = delivery
         .cost_budget_usd
-        .map(|asked| stored.cost_budget_usd.unwrap_or(asked));
+        .map(|asked| stored.granted_budget().unwrap_or(asked));
     assert!(
         deadline >= delivery.deadline,
         "a deadline is only ever raised"

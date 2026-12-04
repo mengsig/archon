@@ -157,7 +157,7 @@ fn summary_record(summary: &str) -> Result<Option<(Value, String)>, String> {
         };
     };
     let whole = serde_json::from_str::<Value>(summary).is_ok();
-    let leading = summary.trim_start().starts_with('{');
+    let leading = opens_with_record(summary.trim_start());
     if !whole && (leading || wrapped_summary(summary).is_some()) {
         return Err(refusal("summary", ELSEWHERE));
     }
@@ -171,11 +171,17 @@ fn summary_record(summary: &str) -> Result<Option<(Value, String)>, String> {
 
 /// Whether `prose` holds a JSON object giving a review field anywhere, fenced or not.
 fn holds_record(prose: &str) -> bool {
+    prose
+        .match_indices('{')
+        .any(|(at, _)| opens_with_record(&prose[at..]))
+}
+
+/// Whether `text` opens with a JSON object giving a review field; leading test output
+/// such as `{"tests": 12}` is no record.
+fn opens_with_record(text: &str) -> bool {
     let record = |value: Value| RECORD_FIELDS.iter().any(|key| value.get(key).is_some());
-    prose.match_indices('{').any(|(at, _)| {
-        let mut values = serde_json::Deserializer::from_str(&prose[at..]).into_iter::<Value>();
-        values.next().is_some_and(|value| value.is_ok_and(record))
-    })
+    let mut values = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    text.starts_with('{') && values.next().is_some_and(|value| value.is_ok_and(record))
 }
 
 /// Normalize a reviewer's `structured` record in place; `Err` names the field to correct.
@@ -498,7 +504,7 @@ pub(super) fn closed(finding: &Value) -> bool {
 /// closed one, or an open one that only names the ID, so it holds the ID open.
 fn disposition(finding: &Value) -> Option<Value> {
     let status = finding.get("status").and_then(Value::as_str)?;
-    let id = finding.get("id").and_then(finding_id)?;
+    finding.get("id").and_then(finding_id)?;
     let holds_open = status == OPEN && describe(finding).is_none();
     if !closed(finding) && !holds_open {
         return None;
@@ -507,7 +513,8 @@ fn disposition(finding: &Value) -> Option<Value> {
         holds_open || Said::is_follow_up(finding),
         "a closed finding never blocks"
     );
-    Some(serde_json::json!({ "id": id, "status": status }))
+    // The whole finding moves, so its summary and evidence persist with the resolution.
+    Some(finding.clone())
 }
 
 fn refusal(field: &str, why: &str) -> String {
@@ -769,6 +776,24 @@ mod tests {
         let (mut bare, mut record) = (pass.to_string(), Some(json!({"head": HEAD})));
         normalize_submission(&mut bare, &mut record).unwrap();
         assert_eq!(record, Some(json!({"verdict": "pass", "head": HEAD})));
+        let fenced = json!({"verdict": "pass", "head": HEAD, "findings": []});
+        let (mut output, mut record) = (format!("{{\"tests\": 12}}\n```json\n{fenced}\n```"), None);
+        normalize_submission(&mut output, &mut record).expect("leading test output is no record");
+        assert_eq!(record.as_ref().and_then(|r| r["head"].as_str()), Some(HEAD));
+    }
+
+    #[test]
+    fn a_closed_finding_keeps_its_summary_and_evidence_in_the_resolution() {
+        let fixed = json!({"id": PRIOR, "title": "fixed resize", "status": "resolved",
+            "blocking": false, "evidence": "fixed.png"});
+        let mut record = json!({"verdict": "pass", "head": HEAD, "findings": [fixed]});
+        normalize(&mut record).unwrap();
+        let entry = &record["resolved_findings"][0];
+        assert_eq!(
+            (entry["id"].as_str(), entry["title"].as_str()),
+            (Some(PRIOR), Some("fixed resize"))
+        );
+        assert_eq!(entry["evidence"], json!(["fixed.png"]), "{record}");
     }
 
     #[test]

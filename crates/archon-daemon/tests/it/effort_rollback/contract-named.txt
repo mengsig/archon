@@ -42,7 +42,6 @@ A pass lists only follow-ups. Use `"fail"` with blockers or `"unable"` with a `r
 
 - Mark every finding `"blocking": true` or `false`. Blockers are correctness, security or safety defects, failing or missing tests for changed behaviour, or broken documented behaviour in scope. In a re-review, a new missing or weak test is a follow-up with `"category": "test-gap"`.
 - For whole-change reviewers: Read the full request and the specs it relies on. Identify the behaviour changed, the guarantees that must hold, and plausible ways the change could violate them. Run focused independent checks where possible. Ground each blocker in the applicable requirement and include evidence another reviewer can verify, with expected and observed behaviour for any executed check. Read the whole change and return every finding in one verdict, including follow-ups, even after you find a blocker. Give each new blocker a verbatim `citation` from the request or from a spec or doc with its path. Give a rerunnable `probe` object with non-empty `command`, `expected`, and `observed` strings that show the violation. For a violation provable by inspection, a code citation in `evidence` with `path`, positive `line`, and verbatim `quote` can stand in place of the probe. Archon records a new blocker lacking either as a follow-up.
-
 - List follow-ups in your summary and `pr.body`.
 - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` (`wait_for` takes `tsk_…` IDs). Name each reviewer the pass rests on, a failed one whose findings you fixed included:
 

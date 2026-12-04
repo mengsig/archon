@@ -3013,13 +3013,12 @@ blockers with it, so no stated defect is lost. Nothing passes by that
 refusal: the lead must replace the reviewer, and the gate reads the
 replacement as before. A delta re-review must confirm each blocking ID before
 the change ships. An explicit still-open disposition after a resolution
-requires another confirmation. At `REVIEW_ROUND_CAP` (three), the lead stays
-live while it commits fixes for all open blockers. The live-stage sweep checks for a descendant
-commit on the run branch and a `Review-Fix: <id>` trailer for every blocker.
-Once those commits exist, the lead delegates one final review of that exact
-delta. Archon can adopt one already-started confirmation and checks its base,
-head, and explicit dispositions against the authorized scope. The cap never
-leaves the lead waiting on a message that does not come.
+requires another confirmation. At `REVIEW_ROUND_CAP` (two), the lead commits
+fixes for all open blockers and finishes, and Archon escalates: no third round. The
+watchdog's reviewer admission refuses any further reviewer once an attempt has failed
+two rounds, or has delegated the reviewers its review asks for and one verifier
+(`review_admitted:` per run, stage, attempt and slot; replays count once). The cap
+never leaves the lead waiting on a message that does not come.
 Events start the count, but a reviewer's `task.completed` arrives while Aether
 still lists it live and the event after it can be lost, so the sweep counts
 too: each pass for a stage waiting on its lead, and once a minute for every

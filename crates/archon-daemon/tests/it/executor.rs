@@ -5084,7 +5084,11 @@ async fn a_restart_in_the_middle_of_a_round_counts_it_once() {
 /// event was missed: the failure counts the settled reviewers and escalates.
 #[tokio::test]
 async fn a_lead_ending_after_a_missed_second_round_escalates() {
-    for deadline in [false, true] {
+    let failed = StageOutcome::Failed {
+        error: "gave up".into(),
+        infra: false,
+    };
+    for ending in [None, Some(failed), Some(StageOutcome::TimedOut)] {
         let h = Harness::new().await;
         let item = adaptive_item(&h).await;
         let lead = h.running().await.remove(0);
@@ -5092,29 +5096,45 @@ async fn a_lead_ending_after_a_missed_second_round_escalates() {
         review_round_event(&h, &lead, 2);
         assert_eq!(escalated(&h, &lead).await, None, "no event counted it");
         let lead_id = lead_agent(&lead);
-        if deadline {
-            executor::stage_deadline_stopped(&h.ctx, &lead_id)
-                .await
-                .unwrap();
-        } else {
-            let failed = StageOutcome::Failed {
-                error: "gave up".into(),
-                infra: false,
-            };
-            executor::stage_settled(&h.ctx, &lead_id, failed)
-                .await
-                .unwrap();
+        // `None` is the deadline sweep; a timeout settles after its cancel.
+        match ending.clone() {
+            None => executor::stage_deadline_stopped(&h.ctx, &lead_id).await,
+            Some(outcome) => executor::stage_settled(&h.ctx, &lead_id, outcome).await,
         }
+        .unwrap();
         let error = escalated(&h, &lead).await.expect("the failure escalates");
         assert!(
             error.starts_with("ESCALATE:") && error.contains("failed 2 rounds"),
-            "deadline={deadline}: {error}"
+            "{ending:?}: {error}"
         );
-        assert!(error.contains("finding 2"), "deadline={deadline}: {error}");
+        assert!(error.contains("finding 2"), "{ending:?}: {error}");
         let QueueState::Failed { .. } = h.state(&item.id).await else {
-            panic!("an escalation ends the run, deadline={deadline}");
+            panic!("an escalation ends the run, {ending:?}");
         };
     }
+}
+
+/// A lead fails beside one reviewer whose result Aether cannot show: one round
+/// cannot reach the cap, so the failure settles without waiting on that result.
+#[tokio::test]
+async fn a_failed_lead_beside_one_unreadable_reviewer_settles() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    review_round_event(&h, &lead, 1);
+    for _ in 0..16 {
+        h.backend.fail_next_outcome(unreachable_aether());
+    }
+    let failed = StageOutcome::Failed {
+        error: "gave up".into(),
+        infra: false,
+    };
+    executor::stage_settled(&h.ctx, &lead_agent(&lead), failed)
+        .await
+        .unwrap();
+    let error = escalated(&h, &lead).await.expect("the failure settles");
+    assert!(error.contains("gave up"), "{error}");
+    assert!(!error.contains("ESCALATE"), "{error}");
 }
 
 /// The cap's cancel went unanswered and the lead then completed on its own:

@@ -106,20 +106,31 @@ pub(super) async fn round_violation(
         .drivers
         .get(&stage.run)
         .map_or(0, |driver| driver.reviewers_owed(&stage.stage_id));
-    if owed == 0 || review_admission::was_admitted(&*ctx.store.lock().await, &stage.id, agent)? {
+    if owed == 0 {
         return Ok(None);
     }
+    let review = {
+        let store = ctx.store.lock().await;
+        let review = review_admission::AttemptReview::of(&store, &stage, owed)?;
+        if review.was_admitted(&store, agent)? {
+            return Ok(None);
+        }
+        review
+    };
     let children = ctx.backend.descendants(lead).await?;
     if review_admission::exhausted_at_dispatch(ctx, &stage, &children).await? {
         return Ok(Some(review_admission::EXHAUSTED.into()));
+    }
+    // A spent attempt says so before a standard slot could ask for a successor.
+    if let Some(why) = review.refusal(&*ctx.store.lock().await)? {
+        return Ok(Some(why));
     }
     if owed == 1
         && let Some(why) = standard_refusal(ctx, &stage, (lead, agent), &children).await?
     {
         return Ok(Some(why));
     }
-    let mut store = ctx.store.lock().await;
-    review_admission::admit_reviewer(&mut store, &stage.id, agent, owed)
+    review.admit(&mut *ctx.store.lock().await, agent)
 }
 
 /// Why a standard review's one reviewer slot refuses `agent` now.

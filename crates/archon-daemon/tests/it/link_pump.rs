@@ -2307,20 +2307,20 @@ async fn standard_admits_one_reviewer_then_a_single_successor() {
 /// A standard attempt admits its reviewer and one verifier. A third is refused
 /// though Aether no longer lists the first two, and a replayed create is not.
 #[tokio::test]
-async fn standard_refuses_a_third_reviewer_though_the_earlier_ones_were_pruned() {
+async fn standard_refuses_a_third_reviewer_with_the_cap_though_the_first_was_pruned() {
     let harness = Harness::new().await;
     let repo = tempfile::tempdir().unwrap();
     let stage = running_stage(&harness.ctx, repo.path(), STAGE, STAGE_TASK).await;
     standard_review_driver(&harness, &stage).await;
     let (agents, pump) = running_pump_beside(&harness, &[STAGE]).await;
     harness.fake.set_default("cancel", Scripted::ok());
-    let only_live = |id: &str| {
-        let live = live_reviewer(&agents, id);
-        let listed = Scripted::reply("agents", json!([live]));
+    let only_live = |ids: &[&str]| {
+        let live: Vec<Value> = ids.iter().map(|id| live_reviewer(&agents, id)).collect();
+        let listed = Scripted::reply("agents", json!(live));
         harness.fake.set_default("list_agents", listed);
     };
     for reviewer in [CHILD, CHILD_2] {
-        only_live(reviewer);
+        only_live(&[reviewer]);
         push(
             &harness,
             created(reviewer, STAGE, ALLOWED),
@@ -2338,8 +2338,9 @@ async fn standard_refuses_a_third_reviewer_though_the_earlier_ones_were_pruned()
         harness.fake.received_named("cancel").is_empty(),
         "two reviewers and a replay are within the cap"
     );
+    // The verifier still reads: the cap answers before the one-slot wait would.
     let third = "agt_0103";
-    only_live(third);
+    only_live(&[CHILD_2, third]);
     push(&harness, created(third, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
     pump.abort();
     let cancels = harness.fake.received_named("cancel");
@@ -2350,6 +2351,7 @@ async fn standard_refuses_a_third_reviewer_though_the_earlier_ones_were_pruned()
         reason.contains("Finish with the reviews you have") && reason.contains("2 reviewers"),
         "{reason}"
     );
+    assert!(!reason.contains("wait_for"), "{reason}");
 }
 
 fn live_reviewer(agents: &Agents, id: &str) -> Value {

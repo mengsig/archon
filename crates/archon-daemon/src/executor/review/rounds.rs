@@ -84,23 +84,48 @@ pub(in crate::executor) async fn capped_on_failure(
     if stage.state.is_terminal() {
         return Ok(None);
     }
-    let below_cap = rounds_of(&tally.fails) < REVIEW_ROUND_CAP && tally.stopped.is_none();
-    if below_cap && !owes_review(ctx, &stage).await {
-        return Ok(None);
-    }
     if let Some(reason) = tally.stopped {
         return Ok(Some(Capped {
             stage: stage.id,
             reason,
         }));
     }
+    if !could_cap(ctx, &stage, &tally).await? {
+        return Ok(None);
+    }
     capped_at_completion(ctx, &stage).await
 }
 
-async fn owes_review(ctx: &DaemonContext, stage: &StageRun) -> bool {
-    let runs = ctx.runs.lock().await;
-    let driver = runs.drivers.get(&stage.run);
-    driver.is_some_and(|driver| driver.reviewers_owed(&stage.stage_id) > 0)
+/// Whether `stage` reached the cap or its unread children could reach it, so a
+/// failure is recounted; an unreadable child that cannot cap it holds nothing.
+async fn could_cap(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    tally: &Tally,
+) -> Result<bool, ArchonError> {
+    let rounds = rounds_of(&tally.fails);
+    if rounds >= REVIEW_ROUND_CAP {
+        return Ok(true);
+    }
+    let Some(lead) = &stage.aether_agent else {
+        return Ok(false);
+    };
+    let owes_review = {
+        let runs = ctx.runs.lock().await;
+        let driver = runs.drivers.get(&stage.run);
+        driver.is_some_and(|driver| driver.reviewers_owed(&stage.stage_id) > 0)
+    };
+    if !owes_review {
+        return Ok(false);
+    }
+    match may_be_capped(ctx, stage, lead, tally).await {
+        Ok(could) => Ok(could),
+        // As at completion: one round short, an unlisted child may cap it.
+        Err(error) => {
+            tracing::warn!(stage = %stage.id, %error, "cannot tell whether a failed review is capped");
+            Ok(rounds + 1 >= REVIEW_ROUND_CAP)
+        }
+    }
 }
 
 pub(in crate::executor) async fn confirmation_reviewer_stopped(
@@ -1752,6 +1777,17 @@ pub(super) fn reviewers_read(
         reported: !tally.reports.is_empty(),
         unreported,
     })
+}
+
+/// The reviewers `stage`'s tally read and the rounds they failed.
+pub(super) fn read_so_far(
+    store: &archon_queue::Store,
+    stage: &StageRunId,
+) -> Result<(BTreeSet<String>, usize), ArchonError> {
+    let tally = load_from(store, stage)?;
+    let read: BTreeSet<String> = tally.reports.iter().map(|r| r.agent.clone()).collect();
+    assert!(read.len() <= tally.reports.len());
+    Ok((read, rounds_of(&tally.fails)))
 }
 
 pub(super) fn load_from(

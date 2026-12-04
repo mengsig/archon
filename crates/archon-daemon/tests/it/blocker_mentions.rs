@@ -54,14 +54,21 @@ async fn two_blockers(h: &Harness, lead: &StageRun, head: &Value) -> (AetherAgen
     (reviewer, ids)
 }
 
-/// The first lead of an adaptive item and its workspace.
+/// Use the probe-era contract for the legacy review cases.
 async fn led() -> (Harness, archon_core::queue::QueueItem, StageRun, PathBuf) {
+    let (h, item, lead, workspace) = lead_with_fix_order().await;
+    use_issued_probe_rules(&h, &lead).await;
+    (h, item, lead, workspace)
+}
+
+async fn lead_with_fix_order() -> (Harness, archon_core::queue::QueueItem, StageRun, PathBuf) {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    use_issued_probe_rules(&h, &lead).await;
-    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
-    (h, item, lead, workspace)
+    let run = h.ctx.store.lock().await.run(&lead.run).unwrap();
+    assert_eq!(run.item, item.id);
+    assert!(run.workspace.is_absolute());
+    (h, item, lead, run.workspace)
 }
 
 async fn stage_of(h: &Harness, lead: &StageRun) -> StageRun {
@@ -134,22 +141,27 @@ async fn a_carried_pass_leaving_a_blocker_open_resolves_nothing() {
 
 #[tokio::test]
 async fn a_pass_naming_blockers_is_judged_by_the_ids_open_before_it() {
-    for resolved in [2, 1] {
-        let (h, _, lead, workspace) = led().await;
+    for (legacy, resolved, expected_refusal) in [
+        (false, 2, None),
+        (false, 1, Some("its fix-review prose disputes the pass")),
+        (true, 2, None),
+        (true, 1, Some("it passes but")),
+    ] {
+        let (h, _, lead, workspace) = lead_with_fix_order().await;
+        if legacy {
+            use_issued_probe_rules(&h, &lead).await;
+        }
         let first = change(&workspace);
         let (_, ids) = two_blockers(&h, &lead, &first["commit"]).await;
         let second = change(&workspace);
         let heads = (&second["commit"], &first["commit"]);
         let pass = says_fixed(&h, &lead, heads, &ids[..resolved]).await;
         let refused = refusal(&h, &lead, &workspace, &[pass]).await;
-        match resolved {
-            2 => assert_eq!(refused, None),
-            _ => {
+        match expected_refusal {
+            None => assert_eq!(refused, None),
+            Some(expected) => {
                 let why = refused.expect("the delta could not claim both blockers were fixed");
-                assert!(
-                    why.contains("its fix-review prose disputes the pass"),
-                    "{why}"
-                );
+                assert!(why.contains(expected), "expected {expected:?}: {why}");
             }
         }
     }

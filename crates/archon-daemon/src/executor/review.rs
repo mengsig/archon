@@ -278,10 +278,11 @@ pub(super) async fn check_submission(
         )));
     }
     let open = open_before_reviewer(ctx, (stage, &beneath), agent, None);
-    let notices = record
-        .as_ref()
-        .map(|data| review::follow_ups(&summary, data, &rounds))
-        .unwrap_or_default();
+    let notices = review::follow_ups(&summary, record.as_ref(), &rounds).map_err(|why| {
+        ArchonError::Invalid(format!(
+            "In your verdict, {why}. Call `submit_verdict` again before `complete_task`."
+        ))
+    })?;
     let outcome = StageOutcome::Completed {
         summary,
         structured: record,

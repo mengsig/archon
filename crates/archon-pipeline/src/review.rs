@@ -713,7 +713,7 @@ pub fn unread_resolutions(structured: &Value) -> Option<String> {
 /// is `"pass"` and each finding it lists is [advisory](Said::is_advisory).
 pub fn could_settle(structured: &Value) -> bool {
     let verdict = structured.get("verdict").and_then(Value::as_str);
-    let passes = verdict.is_some_and(|word| word.trim().eq_ignore_ascii_case("pass"));
+    let passes = verdict.is_some_and(passes_plainly);
     let findings = match structured.get("findings") {
         None | Some(Value::Null) => Some(&[][..]),
         Some(listed) => listed.as_array().map(Vec::as_slice),
@@ -725,6 +725,19 @@ pub fn could_settle(structured: &Value) -> bool {
         "a verdict that could settle blockers lists none"
     );
     could
+}
+
+/// Whether a verdict is `pass` alone, or with prose that only says no blockers remain.
+fn passes_plainly(verdict: &str) -> bool {
+    let (word, prose) = verdict.split_once('.').unwrap_or((verdict, ""));
+    let prose = prose.trim().trim_end_matches('.').to_ascii_lowercase();
+    let plain = [
+        "",
+        "no blockers",
+        "no blockers remain",
+        "no blocking findings",
+    ];
+    word.trim().eq_ignore_ascii_case("pass") && plain.contains(&prose.as_str())
 }
 
 /// What precedes a reviewer's read: the finding IDs Archon recorded for other reviewers,
@@ -964,10 +977,16 @@ fn grounded(value: Option<&Value>) -> bool {
 fn grounds(finding: &Value) -> Option<String> {
     let cited = grounding(finding.get(CITATION));
     // An inspection beside a citation is its proof, shown once as that.
-    let inspected = cited.is_some()
-        && probe_line(finding.get(PROBE)).is_none()
-        && inspection(finding).is_some();
-    let evidenced = evidence_text(finding).filter(|_| !inspected);
+    let shown_apart = cited
+        .is_some()
+        .then(|| {
+            probe_line(finding.get(PROBE))
+                .is_none()
+                .then(|| inspection(finding))
+        })
+        .flatten()
+        .flatten();
+    let evidenced = evidence_text(finding, shown_apart);
     let parts = [(CITATION, cited), (EVIDENCE, evidenced)];
     let parts: Vec<String> = parts
         .into_iter()
@@ -987,13 +1006,13 @@ fn evidence_entries(finding: &Value) -> Vec<&Value> {
     }
 }
 
-/// Every evidence entry of `finding` on one line: text as [`grounding`] reads it, any
-/// other value (a number, a flag, an object without text) as JSON. `None` for none.
-fn evidence_text(finding: &Value) -> Option<String> {
+/// Every evidence entry of `finding` but `shown_apart` on one line: text as [`grounding`]
+/// reads it, any other value (a number, a flag, an object) as JSON. `None` for none.
+fn evidence_text(finding: &Value, shown_apart: Option<&Value>) -> Option<String> {
     let entries = evidence_entries(finding);
     let texts: Vec<String> = entries
         .iter()
-        .filter(|entry| !intake::is_blank(entry))
+        .filter(|entry| !intake::is_blank(entry) && Some(**entry) != shown_apart)
         .map(|entry| grounding(Some(entry)).unwrap_or_else(|| one_line(&entry.to_string())))
         .collect();
     assert!(texts.len() <= entries.len(), "one line per entry at most");
@@ -1007,7 +1026,7 @@ pub fn supported(finding: &Value) -> bool {
         let text = finding.get(key).and_then(Value::as_str);
         text.is_some_and(|text| !text.trim().is_empty())
     });
-    let evidence = evidence_text(finding).is_some();
+    let evidence = evidence_text(finding, None).is_some();
     let proof = grounded(finding.get(CITATION)) || probed(finding.get(PROBE));
     location || evidence || proof
 }

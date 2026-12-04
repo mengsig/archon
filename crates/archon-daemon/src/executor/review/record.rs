@@ -933,7 +933,9 @@ fn record_finding(
                     && !has_recorded_inspection(&finding.description)));
         // Whether it cites comes from its own field: free text may read like a citation.
         let drops_citation = recorded_citation(&prior.description).is_some() && !finding.cited;
-        if finding.blocking && !drops_proof && !drops_citation {
+        let drops_evidence =
+            finding.evidence.is_empty() && prior.description.contains("evidence: ");
+        if finding.blocking && !drops_proof && !drops_citation && !drops_evidence {
             prior.description = finding.description.clone();
         }
         return prior.id.clone();

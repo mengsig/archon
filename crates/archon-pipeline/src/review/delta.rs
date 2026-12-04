@@ -3,7 +3,7 @@ mod report;
 use super::intake::{canonical, closed};
 use super::{
     BlockerMentions, PriorRounds, Said, Value, Verdict, commit_of, describe, finding_id,
-    is_new_test_gap, keep_recorded_probes, labelled_lines, lacks_proof, states_failure,
+    is_new_test_gap, keep_recorded_probes, labelled_lines, states_failure, supported,
     validate_findings, wrapped_summary,
 };
 use archon_core::run::summary_json_and_prose;
@@ -103,6 +103,17 @@ pub(super) fn read(
         let fields = data.as_object_mut().expect("a review result is an object");
         fields.insert("base".into(), Value::from(base));
         fields.insert("head".into(), Value::from(head));
+        // Every representation's dispositions are read together, so an open entry wins.
+        let resolutions: Vec<Value> = sources
+            .into_iter()
+            .flatten()
+            .filter_map(|source| source.get("resolved_findings")?.as_array())
+            .flatten()
+            .cloned()
+            .collect();
+        if !resolutions.is_empty() {
+            fields.insert("resolved_findings".into(), Value::Array(resolutions));
+        }
         let verdict = judge(&mut data, findings, rounds)?;
         if verdict.pass {
             report::check_pass(
@@ -362,7 +373,7 @@ fn judge(data: &mut Value, findings: Vec<Value>, rounds: &PriorRounds) -> Result
 
 fn blocks(finding: &Value, rounds: &PriorRounds, heads: (Option<&str>, &str, &str)) -> bool {
     let continued = finding.get("id").and_then(finding_id);
-    if closed(finding) {
+    if closed(finding) || unsupported(finding, rounds) {
         return false;
     }
     let class = finding.get("classification").and_then(Value::as_str);
@@ -372,25 +383,16 @@ fn blocks(finding: &Value, rounds: &PriorRounds, heads: (Option<&str>, &str, &st
         }
         Some("regression" | "serious-security-or-data-loss") => true,
         None if is_new_test_gap(finding) => false,
-        _ => !Said::is_advisory(finding) && !unsupported(finding, rounds),
+        _ => !Said::is_advisory(finding),
     }
 }
 
-/// Whether a fix review reads a finding with no fix scope as a follow-up for want of
-/// evidence and location; one continuing a recorded blocker needs none of its own.
+/// Whether a fix review reads a finding, whatever its fix scope, as a follow-up for want
+/// of evidence and location; one continuing a recorded blocker needs none of its own.
 pub(super) fn unsupported(finding: &Value, rounds: &PriorRounds) -> bool {
-    let class = finding.get("classification").and_then(Value::as_str);
-    let scoped = class.is_some_and(|class| {
-        [
-            "pre-existing",
-            "regression",
-            "serious-security-or-data-loss",
-        ]
-        .contains(&class)
-    });
     let continued = finding.get("id").and_then(finding_id);
     let reopens = continued.is_some_and(|id| rounds.blockers.contains(id));
-    !scoped && !reopens && !closed(finding) && lacks_proof(finding)
+    !reopens && !closed(finding) && !supported(finding)
 }
 
 fn paired(finding: &Value, (first, base, head): (Option<&str>, &str, &str)) -> bool {
@@ -503,9 +505,10 @@ mod tests {
     #[test]
     fn a_mixed_delta_records_follow_ups_and_keeps_each_blocker() {
         let regression = json!({"title": "One item is skipped", "blocking": false,
-            "classification": "regression", "delta_lines": "src/list.rs:8"});
+            "classification": "regression", "delta_lines": "src/list.rs:8",
+            "evidence": ["list_skips_none: FAILED"]});
         let serious = json!({"title": "The saved list is deleted", "blocking": false,
-            "classification": "serious-security-or-data-loss"});
+            "classification": "serious-security-or-data-loss", "evidence": ["save.log"]});
         let read = verdict(&rounds(), vec![existing(), regression, serious]);
         assert!(!read.pass);
         assert_eq!(read.blocking, Some(2));
@@ -516,7 +519,7 @@ mod tests {
     #[test]
     fn alternate_and_split_results_keep_classified_blockers() {
         let serious = json!({"title": "Saved values disappear", "blocking": true,
-            "classification": "serious-security-or-data-loss"});
+            "classification": "serious-security-or-data-loss", "evidence": ["save.log"]});
         let status = json!({"status": "fail", "base": BASE, "head": HEAD, "findings": [serious]});
         let lines = format!("VERDICT: FAIL\nhead: {HEAD}\nbase: {BASE}");
         let blank = json!({"verdict": "pass", "base": BASE, "head": HEAD, "findings": []});
@@ -550,7 +553,7 @@ mod tests {
         let primary = json!({"verdict": "pass", "head": HEAD, "findings": []});
         let summary = json!({"head": HEAD, "base": BASE, "findings": [{
             "title": "Saved values disappear", "blocking": false,
-            "classification": "serious-security-or-data-loss"
+            "classification": "serious-security-or-data-loss", "evidence": ["save.log"]
         }]})
         .to_string();
         let rounds = rounds();

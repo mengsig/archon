@@ -48,6 +48,7 @@ pub fn augment(spec: &PipelineSpec) -> Result<PipelineSpec, ArchonError> {
             gate: Gate::AllPass,
             timeout_minutes: 45,
             effort: Effort::High,
+            min_effort: None,
             min_tier: Some(Tier::Balanced),
             tier: Some(Tier::Strong),
             allow_delegation: false,

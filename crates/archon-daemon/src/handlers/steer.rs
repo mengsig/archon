@@ -10,7 +10,6 @@ use archon_core::id::QueueItemId;
 use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::model::{ModelPlan, ModelPlanDraft, ModelReasons, REVIEWERS_KEY_SUFFIX};
-use archon_core::plan_origin::PlannedPlan;
 use archon_core::protocol::{Adoption, ItemPatch, PlanAdoption, Reply};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::steer::{RunEdit, Steer, SteerRecord, SteeredBy};
@@ -411,7 +410,7 @@ async fn running_plan(
     (env, by): (&RepoEnv, SteeredBy),
     run: &archon_core::id::PipelineRunId,
     patch: &mut ItemPatch,
-) -> Result<Option<(PlannedPlan, Option<ModelReasons>)>, ArchonError> {
+) -> Result<Option<(crate::learned::FilledPlan, Option<ModelReasons>)>, ArchonError> {
     let Some(plan) = patch.model_plan.take() else {
         return Ok(None);
     };
@@ -431,9 +430,12 @@ async fn running_plan(
     let given =
         items::resolve_draft(ctx, (env, route), &reviewed, asked, (by.into(), None)).await?;
     let plan = items::filled_plan(ctx, route, env, &spec, &spec, given, None).await?;
-    items::check_plan(ctx, env, &spec, &plan)?;
+    items::check_plan(ctx, env, &spec, &plan.plan)?;
     items::check_reasons(&spec, reasons.as_ref())?;
-    assert!(plan.0.len() >= spec.file.stages.len(), "a choice per stage");
+    assert!(
+        plan.plan.0.len() >= spec.file.stages.len(),
+        "a choice per stage"
+    );
     Ok(Some((plan, reasons)))
 }
 

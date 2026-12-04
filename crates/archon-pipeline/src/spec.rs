@@ -147,8 +147,12 @@ pub struct StageSpec {
     /// The effort a plan gets for this stage when it names none; a higher one
     /// needs a stated reason.
     pub effort: Effort,
+    /// The minimum effort for learned routing, within the configured caps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_effort: Option<Effort>,
     /// The lowest tier a tier-only choice for this stage may be routed to;
-    /// unset, the tier the choice asks for is the floor.
+    /// unset, the tier the choice asks for is the floor. Also the minimum
+    /// catalog tier for learned routing when set, within the default tier cap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_tier: Option<Tier>,
     /// The tier a stage the model plan leaves out is given, within policy;
@@ -212,6 +216,8 @@ struct StageToml {
     #[serde(default = "default_effort")]
     effort: Effort,
     #[serde(default)]
+    min_effort: Option<Effort>,
+    #[serde(default)]
     min_tier: Option<Tier>,
     #[serde(default)]
     tier: Option<Tier>,
@@ -246,6 +252,7 @@ impl From<StageToml> for StageSpec {
             gate: raw.gate,
             timeout_minutes: raw.timeout_minutes,
             effort: raw.effort,
+            min_effort: raw.min_effort,
             min_tier: raw.min_tier,
             tier: raw.tier,
             allow_delegation: raw.allow_delegation,

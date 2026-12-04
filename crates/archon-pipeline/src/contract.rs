@@ -1752,6 +1752,7 @@ mod tests {
             gate,
             timeout_minutes: 10,
             effort: archon_core::model::Effort::Medium,
+            min_effort: None,
             min_tier: None,
             tier: None,
             allow_delegation: false,

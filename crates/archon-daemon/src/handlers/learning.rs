@@ -16,8 +16,6 @@ use archon_core::feedback::{
     MemoryCuration, MemoryView, OperatorFeedback,
 };
 use archon_core::id::{FeedbackId, QueueItemId, RepoId};
-use archon_core::model_tier::Tier;
-use archon_core::policy::ModelPolicy;
 use archon_core::protocol::Reply;
 use archon_queue::store::{CorrectionFacts, RouteQuery, Store, keys};
 
@@ -420,7 +418,10 @@ async fn view(
         None => (None, None),
     };
     let attribution = &feedback.attribution;
-    let (policy, max_tier) = cohort_policy(ctx, attribution.repo.as_ref()).await?;
+    let env = cohort_env(ctx, attribution.repo.as_ref()).await?;
+    let policy = env.resolved_policy(ctx);
+    let limits =
+        crate::learned::RoutingLimits::new(&ctx.config, &policy, env.max_default_tier(&ctx.config));
     let as_of = archon_core::now();
     let query = RouteQuery {
         repo: attribution.repo.as_ref(),
@@ -432,8 +433,9 @@ async fn view(
     let corrected = feedback.penalized().map(|(_, choice)| choice);
     let (corrected, selected, frozen_explanation) = {
         let store = ctx.store.lock().await;
+        let stage = feedback_stage(&store, &env, &feedback)?;
         let (corrected, selected) =
-            crate::learned::standings(&store, &query, (&policy, max_tier), corrected, as_of)?;
+            crate::learned::standings(&store, &query, (limits, stage.as_ref()), corrected, as_of)?;
         let enabled = store.learning_config()?.enabled;
         let frozen = frozen_explanation(&store, &feedback)?;
         (corrected, selected.filter(|_| enabled), frozen)
@@ -454,22 +456,35 @@ async fn view(
     })
 }
 
-/// The model policy of the correction's repository; the global one once
-/// that repository is no longer registered.
-async fn cohort_policy(
-    ctx: &DaemonContext,
-    repo: Option<&RepoId>,
-) -> Result<(ModelPolicy, Tier), ArchonError> {
+fn feedback_stage(
+    store: &Store,
+    env: &RepoEnv,
+    feedback: &OperatorFeedback,
+) -> Result<Option<archon_pipeline::spec::StageSpec>, ArchonError> {
+    let item = match store.item(&feedback.item) {
+        Ok(item) => item,
+        Err(ArchonError::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    assert_eq!(item.id, feedback.item);
+    if item.pipeline != feedback.attribution.pipeline {
+        return Ok(None);
+    }
+    let spec = match crate::knobs::item_specs(env, &item) {
+        Ok((_, spec)) => spec,
+        Err(ArchonError::NotFound(_) | ArchonError::Pipeline(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let spec = crate::executor::steer::shaped_in(store, &item, spec)?;
+    assert_eq!(spec.name(), item.pipeline);
+    Ok(spec.stage(&feedback.stage).cloned())
+}
+
+/// The correction's repository; global defaults once it is no longer registered.
+async fn cohort_env(ctx: &DaemonContext, repo: Option<&RepoId>) -> Result<RepoEnv, ArchonError> {
     match RepoEnv::load(ctx, repo).await {
-        Ok(env) => Ok((env.resolved_policy(ctx), env.max_default_tier(&ctx.config))),
-        Err(ArchonError::NotFound(_)) => {
-            let global = &ctx.config.models;
-            Ok((
-                global.policy(),
-                global.max_default_tier(&Default::default()),
-            ))
-        }
-        Err(error) => Err(error),
+        Err(ArchonError::NotFound(_)) => RepoEnv::new(None),
+        env => env,
     }
 }
 

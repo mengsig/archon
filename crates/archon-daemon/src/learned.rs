@@ -9,15 +9,23 @@ pub(crate) use routing_context::{freeze_context, prepare_routing};
 pub use distill::maintenance;
 pub(crate) use distill::{finished, run};
 pub(crate) use routing::{
-    advice_policy, default_plan, held_to, measured_size, plan_for_item, standings,
+    Limits as RoutingLimits, RoutingUpdate, default_plan, measured_size, plan_for_item,
+    pooled_routes, standings,
 };
 
 use archon_core::error::ArchonError;
 use archon_core::lesson::{Lesson, ORCHESTRATOR_LESSONS};
 use archon_core::outcome::FailureClass;
+use archon_core::plan_origin::PlannedPlan;
 use archon_core::queue::QueueItem;
 use archon_core::run::PipelineRun;
 use archon_queue::Store;
+
+#[derive(Debug, Clone)]
+pub(crate) struct FilledPlan {
+    pub plan: PlannedPlan,
+    pub routing: RoutingUpdate,
+}
 
 pub(crate) fn lessons_for_run(
     store: &Store,

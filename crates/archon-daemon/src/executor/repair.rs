@@ -56,45 +56,31 @@ pub(super) struct Repair {
     pub item: QueueItemId,
     pub refusal: String,
     pub refused: Refused,
-    /// Whether the record stage owes a review, which the retry must show again.
-    pub owes_review: bool,
+    /// The gate's advice for the review-holding stage at the current head.
+    pub review_advice: Option<String>,
 }
 
 impl Repair {
     pub(super) fn note(&self) -> String {
         let refusal = &self.refusal;
         assert!(!refusal.trim().is_empty(), "a repair quotes its refusal");
-        let review = match (self.refused, self.owes_review) {
-            (Refused::Review | Refused::Observations, _) | (_, false) => "",
-            (Refused::Record | Refused::Requirements, true) => {
-                " Archon counts only a review by an agent this run delegates, so delegate one \
-                 reviewer over the whole change from the merge base as the branch holds it, copy \
-                 its agent id exactly, and hand in its review object beside the record."
-            }
-            (Refused::Delivery, true) => {
-                " Your fix changes the commits, so delegate one reviewer over the whole change \
-                 from the merge base, copy its agent id exactly, and hand in its review object \
-                 beside the record."
-            }
-        };
+        let review = self.review_advice.as_deref().unwrap_or_default();
         let note = match self.refused {
             Refused::Review => format!(
                 "{NOTE_OPENING} The gate refused your finished work: {refusal}\n\nRepair the \
-                 record only. Do not change code unless a reviewer finds a defect. Delegate one \
-                 reviewer over the whole change from the merge base, copy its agent id exactly, \
-                 and return the review object and ship record the gate requires."
+                 review and ship records. Do not change code unless a reviewer finds a defect."
             ),
             Refused::Record => format!(
                 "{NOTE_OPENING} The gate refused only the ship record your finished work handed \
                  in: {refusal}\n\nYour committed work stands: change no code and redo nothing. \
                  Read `git rev-parse HEAD` and `git rev-parse HEAD^{{tree}}` after your last \
-                 commit and hand in the ship record with those full hashes.{review}"
+                 commit and hand in the ship record with those full hashes."
             ),
             Refused::Delivery => format!(
                 "{NOTE_OPENING} Archon refused to deliver your finished work: {refusal}\n\nFix \
                  only what that names, in this worktree and on this branch, and commit the fix \
                  under the repository's own git identity, never one you set. Then hand in a new \
-                 ship record read after your last commit.{review}"
+                 ship record read after your last commit."
             ),
             Refused::Requirements => format!(
                 "{NOTE_OPENING} The approved-intent gate refused your finished build: \
@@ -103,7 +89,7 @@ impl Repair {
                  then hand in your result again with `requirement_results` in `structured`, one \
                  entry per approved requirement, exactly as your contract's \"Requirement results \
                  this stage owes\" section shows, beside the ship record your contract asks \
-                 for. Each `status` is exactly one of {statuses}.{review}",
+                 for. Each `status` is exactly one of {statuses}.",
                 statuses = archon_pipeline::acceptance::STATUSES
             ),
             Refused::Observations => format!(
@@ -116,7 +102,7 @@ impl Repair {
                 statuses = archon_pipeline::acceptance::STATUSES
             ),
         };
-        let note = format!("{note}\n\n{CHECK_RULE}");
+        let note = format!("{note}{review}\n\n{CHECK_RULE}");
         assert!(
             note.starts_with(NOTE_OPENING),
             "a repair note marks the item"
@@ -181,20 +167,21 @@ fn refusal_of(state: &RunState) -> Option<(Refused, &str)> {
     Some((refused, refusal))
 }
 
-/// Whether the stage `state` blames, or for a delivery the record stage,
-/// owes a review, as `run`'s driver has it; without one, assume it does.
-fn owes_review(table: &RunTable, run: &PipelineRun, state: &RunState) -> bool {
-    let RunState::Failed { stage_id, .. } = state else {
-        panic!("only a failed run is repaired")
-    };
-    let Some(driver) = table.drivers.get(&run.id) else {
-        return true;
-    };
-    let stage = match stage_id.as_str() {
-        SHIP_STEP => driver.spec().ship_record_stage().map(|s| s.id.as_str()),
-        stage => Some(stage),
-    };
-    stage.is_none_or(|stage| driver.reviewers_owed(stage) > 0)
+/// The stage whose review the whole item retry needs.
+fn review_stage<'a>(table: &'a RunTable, run: &PipelineRun) -> Option<(&'a str, u32)> {
+    let driver = table.drivers.get(&run.id)?;
+    let stage = driver.spec().file.pipeline.review.as_ref()?.stage.as_str();
+    let owed = driver.reviewers_owed(stage);
+    (owed > 0).then_some((stage, owed))
+}
+
+pub(super) fn advice_section(stage: &str, advice: &str) -> String {
+    assert!(!stage.is_empty() && !advice.trim().is_empty());
+    format!(
+        "\n\n## Outstanding review coverage\n\nFor stage `{stage}`.\n\n{advice}\n\n\
+         This gate result governs what to delegate for the stated head. If HEAD changes, \
+         precheck a record for the new head with `submit_verdict` before delegating."
+    )
 }
 
 /// Whether `run`, about to finish in `state`, gets its one repair retry.
@@ -221,11 +208,18 @@ pub(super) async fn decide(
     if !eligible {
         return Ok(Decision::Finish);
     }
+    drop(store);
+    let review_advice = if let Some((stage, owed)) = review_stage(table, run) {
+        let advice = Box::pin(super::review::repair_advice(ctx, run, stage, owed)).await?;
+        Some(advice_section(stage, &advice))
+    } else {
+        None
+    };
     Ok(Decision::Repair(Repair {
         item: item.id,
         refusal: refusal.to_owned(),
         refused,
-        owes_review: owes_review(table, run, state),
+        review_advice,
     }))
 }
 
@@ -283,7 +277,7 @@ mod tests {
                 item: QueueItemId::new(),
                 refusal: "the review on record is missing".into(),
                 refused,
-                owes_review: true,
+                review_advice: None,
             };
             let note = repair.note();
             assert!(note.starts_with(NOTE_OPENING), "{note}");

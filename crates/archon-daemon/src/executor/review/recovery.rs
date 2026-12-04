@@ -173,7 +173,10 @@ async fn eligible(
         .then_some((stage, run, duty.reviewers)))
 }
 
-async fn still_committed(run: &PipelineRun, reviewed: &str) -> Result<bool, ArchonError> {
+pub(super) async fn still_committed(
+    run: &PipelineRun,
+    reviewed: &str,
+) -> Result<bool, ArchonError> {
     assert!(run.workspace.is_absolute());
     assert!(worktree::stack::is_commit_id(reviewed));
     let (workspace, branch, reviewed) = (

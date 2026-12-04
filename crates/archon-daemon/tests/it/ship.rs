@@ -2010,6 +2010,78 @@ async fn a_second_refusal_after_restart_fails_the_item_with_both_reasons() {
     );
 }
 
+const SPLIT_RECORD: &str = "split-record";
+const SPLIT_RECORD_TOML: &str = r#"[pipeline]
+name = "split-record"
+description = "Review a change, then record it for delivery"
+version = 1
+workspace = "worktree"
+requires_repo = true
+
+[pipeline.review]
+stage = "implement"
+level = "strict"
+
+[pipeline.ship]
+stage = "record"
+
+[[stage]]
+id = "implement"
+kind = "work"
+prompt = "implement.md"
+
+[[stage]]
+id = "record"
+kind = "test"
+prompt = "implement.md"
+"#;
+
+#[tokio::test]
+async fn an_item_repair_tells_the_review_holder_what_a_separate_ship_record_can_reuse() {
+    let (h, gh) = delivering_repairing(true).await;
+    h.add_pipeline(SPLIT_RECORD, SPLIT_RECORD_TOML);
+    let item = enqueue(&h, SPLIT_RECORD, asking(ReviewLevel::Strict))
+        .await
+        .unwrap();
+    h.dispatch().await;
+    let run = h.run(&item.id).await;
+    let record = change(&run.workspace);
+    let lead = h.running().await.remove(0);
+    assert_eq!(lead.stage_id, "implement");
+    let carried = passing_readers(&h, &lead, &record, 3);
+    settle_repaired_record(&h, record.clone(), &carried).await;
+    for attempt in 1..=2 {
+        let holder = h.running().await.remove(0);
+        assert_eq!(
+            (holder.stage_id.as_str(), holder.attempt),
+            ("record", attempt)
+        );
+        h.settle_running(|_| StageOutcome::Completed {
+            summary: "Checked the change.".into(),
+            structured: None,
+        })
+        .await;
+        h.dispatch().await;
+    }
+
+    let repair = h.running().await.remove(0);
+    assert_eq!(repair.stage_id, "implement");
+    assert_ne!(repair.run, run.id);
+    let requests = h.backend.requests();
+    let prompt = &requests.last().unwrap().objective;
+    assert!(prompt.contains(REPAIR_OPENING), "{prompt}");
+    assert!(prompt.contains("For stage `implement`."), "{prompt}");
+    assert!(prompt.contains("Record only"), "{prompt}");
+    assert!(
+        carried.iter().all(|id| prompt.contains(id.as_str())),
+        "{prompt}"
+    );
+    settle_repaired_record(&h, record.clone(), &carried).await;
+    settle_with(&h, record).await;
+    succeeded(&h, &item).await;
+    assert_eq!(gh.count("pr create"), 1);
+}
+
 fn passing_readers(h: &Harness, stage: &StageRun, record: &Value, n: u32) -> Vec<AetherAgentId> {
     let lead = stage.aether_agent.as_ref().expect("the active lead");
     let head = record["commit"].as_str().expect("a committed head");

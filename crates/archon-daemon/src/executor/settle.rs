@@ -2190,7 +2190,7 @@ async fn brief_record_repair(
     if repair {
         let advice = super::review::repair_advice(ctx, run, &plan.stage_id, owed).await?;
         plan.prompt
-            .push_str(&super::repair::advice_section(&advice));
+            .push_str(&super::repair::advice_section(&plan.stage_id, &advice));
     }
     Ok(())
 }

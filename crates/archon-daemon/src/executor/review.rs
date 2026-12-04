@@ -1230,7 +1230,10 @@ pub(super) async fn missing_review_precheck(
     let found = match carried_alone(ctx, run, &carried, all, owed).await? {
         Ok(found) => found,
         Err(mut refusal) => {
-            refusal.why = repair::missing(ctx, run, &carried, owed).await?;
+            let advice = repair::missing(ctx, run, &carried, owed).await?;
+            refusal
+                .why
+                .push_str(&super::repair::advice_section(&stage.stage_id, &advice));
             return Ok(Some(refusal));
         }
     };

@@ -1333,8 +1333,7 @@ required fix, cited text and how you addressed it. One new reviewer verifies the
 from the last reviewed head, including after a pass. Use the merge base for whole reads. Ask for \
 `resolved_findings` and open `findings[].id`. Carry omissions forward unless a pass covered the committed fix. \
 After 3 heads fail with blockers, commit all fixes and wait for Archon's one final confirmation. Use its base and head. \
-An empty dispute commit with the finding's trailer can qualify for confirmation. \
-Its reviewer must explicitly withdraw the disputed ID to pass. \
+An empty dispute commit qualifies with its trailer and needs explicit withdrawal to pass. \
 On pass, precheck and complete. The stage ends after 30 minutes with no new commit or running child. \
 Fail if any required fix cannot be committed.\n";
 

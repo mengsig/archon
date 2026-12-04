@@ -476,16 +476,32 @@ async fn brief_pending(
     ctx.store.lock().await.kv_delete(&key)
 }
 
-/// Whether a note reached `child` of `stage`, by the receipt of `stage` or of
-/// an earlier stage run of its lead.
+/// Whether a note reached `child` of `stage`, by a receipt under any stage run
+/// of its lead: a note frozen under an earlier one never masks a later receipt.
 fn delivered_to(
     store: &Store,
     stage: &StageRun,
     child: &AetherAgentId,
 ) -> Result<bool, ArchonError> {
-    let keyed = note_stage(store, stage, child)?;
-    let receipt = delivered_key(&stage.run, &keyed, child);
-    Ok(store.kv_get(&receipt)?.is_some())
+    let lead = stage.aether_agent.as_ref().expect("a running stage's lead");
+    // Strict: a stage run left unreadable may hold the receipt, so the child waits.
+    let runs = store.stage_runs_strict(&stage.run)?;
+    assert!(
+        runs.iter().any(|other| other.id == stage.id),
+        "the stage is one of its run's"
+    );
+    for other in runs
+        .iter()
+        .filter(|other| other.aether_agent.as_ref() == Some(lead))
+    {
+        if store
+            .kv_get(&delivered_key(&stage.run, &other.id, child))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Drop `child`'s pending entry `key` unsent: no record shows the policy

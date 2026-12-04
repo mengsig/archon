@@ -139,3 +139,43 @@ async fn a_pending_note_waits_while_an_earlier_stage_run_of_its_lead_is_unreadab
     assert!(running.iter().any(|s| s.id == resumed.id), "{pass:?}");
     assert!(notes_to(&h, &child).len() <= 1, "never two notes");
 }
+
+/// An earlier build froze a child's note under its lead's first stage run and
+/// recorded its delivery under the run it resumed warm as: the later receipt
+/// settles the child's replayed event, though its admission record is gone.
+#[tokio::test]
+async fn a_receipt_under_a_later_stage_run_settles_a_child_frozen_under_an_earlier_one() {
+    let h = Harness::new().await;
+    let aether = common::connect_aether_for_delegations(&h).await;
+    let item = reviewed_item(&h).await;
+    let first = h.running().await.remove(0);
+    let lead = first.aether_agent.clone().expect("a lead");
+    let child = planned_reviewer(&h, &aether, &lead);
+    handle(&h, &created(&lead, &child, 41)).await;
+    let [note] = notes_to(&h, &child).try_into().expect("delivered");
+    h.settle_running(|_| early_end()).await;
+    h.dispatch().await;
+    let resumed = h.running().await.remove(0);
+    assert_ne!(resumed.id, first.id, "resumed under a new stage run");
+    let run = &first.run;
+    let receipt =
+        |stage: &archon_core::id::StageRunId| format!("child_brief/{run}/{stage}/{child}");
+    {
+        let mut store = h.ctx.store.lock().await;
+        let frozen = format!("child_brief/{run}/note/{}/{child}", first.id);
+        assert!(store.kv_get(&frozen).unwrap().is_some(), "frozen first");
+        let delivered = store.kv_get(&receipt(&first.id)).unwrap().expect("sent");
+        store.kv_delete(&receipt(&first.id)).unwrap();
+        store.kv_set(&receipt(&resumed.id), &delivered).unwrap();
+        store.kv_delete(&format!("link_admitted_{child}")).unwrap();
+    }
+    handle(&h, &created(&lead, &child, 42)).await;
+    h.dispatch().await;
+    assert_eq!(notes_to(&h, &child), vec![note], "still exactly one note");
+    let pending = format!("child_brief_pending/{run}/{lead}/{child}");
+    assert_eq!(h.kv(&pending).await, None, "settled");
+    assert!(
+        stage_warnings(&h, &item).await.is_empty(),
+        "nothing to redo"
+    );
+}

@@ -8,7 +8,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::PipelineRunId;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
-use archon_core::run::{PipelineRun, RECOVERY_STAGE, StageRun};
+use archon_core::run::{PipelineRun, RECOVERY_STAGE, StageRun, StageState};
 use archon_core::steer::{RunEdit, Then};
 use archon_pipeline::autonomy::OperatorGates;
 use archon_pipeline::{PipelineSpec, RunDriver};
@@ -285,6 +285,19 @@ pub(super) async fn recover(ctx: &DaemonContext) -> Result<FollowUp, ArchonError
     })
 }
 
+/// Owe each bound, running lead of a resumed run a look at whether it parked. A check owed
+/// after a failed read lived in memory only, and the lead's park event may be spent.
+fn owe_park_checks(table: &mut RunTable, stages: &[StageRun]) {
+    let now = std::time::Instant::now();
+    let bound = |stage: &&StageRun| stage.aether_agent.is_some() && stage.aether_task.is_some();
+    // Only the rows its run's recovery read: a row of a finished run is never looked at.
+    for stage in stages.iter().filter(bound) {
+        if stage.state == StageState::Running {
+            table.park_checks.insert(stage.id.clone(), now);
+        }
+    }
+}
+
 /// A cleanup sweep over stored records that runs before any run is recovered:
 /// a record it cannot read is listed and skipped (the sweep is retried at the
 /// next start), so it never keeps healthy runs from recovering.
@@ -458,8 +471,12 @@ async fn resume_isolated(
     let resumed =
         super::coordination::guarded(&subject, resume_run(ctx, table, run.clone(), stages));
     let error = match resumed.await {
-        Err(error) if !error.is_store() => error,
-        other => return other,
+        Ok(follow) => {
+            owe_park_checks(table, stages);
+            return Ok(follow);
+        }
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => error,
     };
     quarantine_run(ctx, &run, &error);
     let stage = run.state.live_stage().unwrap_or(RECOVERY_STAGE).to_owned();
@@ -636,7 +653,7 @@ pub(super) async fn driver_of(
     let store = ctx.store.lock().await;
     team::replay_merges(&store, &run.id, &mut driver)?;
     if driver.ships_by_daemon() {
-        ship::replay(&store, &run.id, &mut driver)?;
+        ship::replay(&store, run, &mut driver)?;
     }
     Ok(driver)
 }

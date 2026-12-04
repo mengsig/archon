@@ -7,7 +7,7 @@ use archon_core::repo::Attribution;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::record::RecordError;
+use crate::record::{RecordError, Remedy};
 
 pub use archon_core::run::SHIP_STEP;
 /// GitHub refuses a longer pull request title.
@@ -46,6 +46,9 @@ impl ShipRecord {
                  `pr` with `title` and `body`",
             ));
         };
+        if says_unfinished(Some(data)) {
+            return Err(unfinished_refusal());
+        }
         let commit = object_id(data, "commit")?;
         let tree = object_id(data, "tree")?;
         let (title, body) = pr_text_of(data)?;
@@ -62,6 +65,23 @@ impl ShipRecord {
     }
 }
 
+/// Whether a stage's `structured` result says its work is not done, by
+/// `"unfinished": true`: such a result never passes a gate nor ships.
+pub fn says_unfinished(structured: Option<&Value>) -> bool {
+    structured.and_then(|data| data.get("unfinished")) == Some(&Value::Bool(true))
+}
+
+/// The refusal of a record that says its work is unfinished: only more work answers it.
+fn unfinished_refusal() -> RecordError {
+    RecordError::new(
+        "unfinished",
+        "`unfinished` is true: the result says its work is not done, and unfinished work \
+         never ships",
+        "finish the work, then hand in the record without `unfinished`",
+    )
+    .remedied_by(Remedy::Work)
+}
+
 /// The high-level summary of a result's `pr.summary`, cut to
 /// [`MAX_SUMMARY_CHARS`]; `None` when it gives none.
 pub fn pr_summary(structured: Option<&Value>) -> Option<String> {
@@ -76,10 +96,11 @@ pub fn pr_summary(structured: Option<&Value>) -> Option<String> {
 
 /// The reason a record stage gives for leaving nothing to ship, from
 /// `structured.no_change.reason`; `None` when it claims no such thing.
-/// A ship record beside it wins: a claim never stands in for a change.
+/// A ship record beside it wins: a claim never stands in for a change, and
+/// a result that says it is `unfinished` claims nothing.
 pub fn no_change_reason(structured: Option<&Value>) -> Option<String> {
     let data = structured?;
-    if ShipRecord::read(Some(data)).is_ok() {
+    if says_unfinished(Some(data)) || ShipRecord::read(Some(data)).is_ok() {
         return None;
     }
     let reason = data.get("no_change")?.get("reason")?.as_str()?;
@@ -416,6 +437,29 @@ mod tests {
         short["tree"] = json!("89abcd");
         let refused = refusal(Some(&short));
         assert!(refused.contains("must be the full hash"), "{refused}");
+    }
+
+    #[test]
+    fn a_record_that_says_it_is_unfinished_never_ships_nor_claims_no_change() {
+        let mut unfinished = record();
+        unfinished["unfinished"] = json!(true);
+        let refused = ShipRecord::read(Some(&unfinished)).unwrap_err();
+        assert_eq!(refused.field, "unfinished");
+        assert_eq!(refused.remedy, Remedy::Work, "only more work answers it");
+        assert!(says_unfinished(Some(&unfinished)));
+        unfinished["no_change"] = json!({"reason": "nothing left to do"});
+        assert_eq!(no_change_reason(Some(&unfinished)), None);
+
+        let mut finished = record();
+        finished["unfinished"] = json!(false);
+        assert!(
+            ShipRecord::read(Some(&finished)).is_ok(),
+            "false is finished"
+        );
+        assert!(!says_unfinished(Some(&finished)));
+        finished["unfinished"] = json!("true");
+        assert!(!says_unfinished(Some(&finished)), "only the boolean counts");
+        assert!(!says_unfinished(None));
     }
 
     #[test]

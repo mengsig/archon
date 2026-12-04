@@ -139,6 +139,10 @@ pub(crate) struct StoredSpawn {
     /// only an item's deadline sets; an older one's stage deadline is lifted.
     #[serde(default)]
     pub hang_guarded: bool,
+    /// A late helper inherited a deadline after its item's. The sweep
+    /// reconciles the tree even if the creation event has advanced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) deadline_cap_pending: bool,
 }
 
 impl StoredSpawn {
@@ -331,8 +335,8 @@ pub(super) fn move_deadline(
     id: &StageRunId,
     until: Timestamp,
 ) -> Result<Timestamp, ArchonError> {
-    assert!(until > archon_core::now(), "a held deadline lies ahead");
     let mut spawn = load_spawn(store, id)?;
+    assert!(spawn.item_deadline.is_none_or(|item| until <= item));
     let kept = spawn
         .request
         .deadline
@@ -1234,12 +1238,21 @@ fn reserve_one(
     retry: Option<Retry>,
 ) -> Result<StageRunId, ArchonError> {
     let mut held = plan.clone();
-    let ran = match retry.as_ref().and_then(|r| r.wake.as_ref()) {
-        Some(kept) => hold_woken(store, target, kept, &mut held)?,
-        None => None,
+    let ran = if retry.as_ref().is_some_and(|r| r.timeout) {
+        assert!(retry.as_ref().is_some_and(|r| r.wake.is_some()));
+        assert_eq!(
+            Some(&held.choice),
+            target.replacing.map(StageRun::current_choice)
+        );
+        None
+    } else {
+        let ran = match retry.as_ref().and_then(|r| r.wake.as_ref()) {
+            Some(kept) => hold_woken(store, target, kept, &mut held)?,
+            None => None,
+        };
+        hold_new_agent(target, &mut held);
+        ran
     };
-    // Woken or fresh, the agent runs what a new one of its slot would.
-    hold_new_agent(target, &mut held);
     let timing = resolve_stage_timing(store, target, &mut held, retry.as_ref());
     // A delayed retry's window starts when it may be issued: it loses no working time.
     let start = retry.as_ref().and_then(|r| r.not_before).unwrap_or(now);
@@ -1265,7 +1278,27 @@ fn reserve_one(
     let intent = (target.references, plan.reports_requirements || observes);
     super::acceptance::attach(store, target.item, &mut request, intent)?;
     omit_oversized_references(&mut request)?;
-    let mut spawn = StoredSpawn {
+    let mut spawn = stored_request(target, plan, request, timing, effort, wake_retune);
+    bind_takeover(store, &target.run.id, plan, &mut spawn, now, retry)?;
+    let note = workers.and_then(|narrowed| narrowed.note);
+    record_reserved_stage(store, target, plan, &id, now, note.as_deref(), &mut spawn)?;
+    Ok(id)
+}
+
+fn stored_request(
+    target: &Target<'_>,
+    plan: &SpawnPlan,
+    request: SpawnRequest,
+    timing: Option<StageTiming>,
+    effort: EffortContract,
+    wake_retune: Option<ModelChoice>,
+) -> StoredSpawn {
+    assert!(plan.timeout_minutes > 0, "a stage has an expected duration");
+    assert_eq!(
+        request.choice, plan.choice,
+        "the stored choice matches the request"
+    );
+    StoredSpawn {
         request,
         timeout_minutes: plan.timeout_minutes,
         timing,
@@ -1291,11 +1324,8 @@ fn reserve_one(
         review_findings: None,
         item_deadline: target.item.deadline,
         hang_guarded: true,
-    };
-    bind_takeover(store, &target.run.id, plan, &mut spawn, now, retry)?;
-    let note = workers.and_then(|narrowed| narrowed.note);
-    record_reserved_stage(store, target, plan, &id, now, note.as_deref(), &mut spawn)?;
-    Ok(id)
+        deadline_cap_pending: false,
+    }
 }
 
 fn bind_takeover(
@@ -1963,10 +1993,15 @@ async fn resume_or_spawn(
     } else {
         usize::MAX
     };
+    let timeout_wake = spawn.deadline_wake || spawn.timeout_wake;
     let checked = match check_frozen_request(ctx, &spawn.request, stage, named).await {
         Ok(catalog) => catalog,
         // A wake goes on in its own agent or not at all: no other model takes it.
-        Err(ArchonError::Invalid(_)) if spawn.deadline_wake => return Ok(Issued::NotWoken),
+        Err(ArchonError::Invalid(_)) if timeout_wake => return Ok(Issued::NotWoken),
+        // So does a lead that ended early: its end settles, and the record repair follows.
+        Err(ArchonError::Invalid(why) | ArchonError::Policy(why)) if spawn.premature_resume => {
+            return Ok(unresumed_by_catalog(stage, &spawn, &why));
+        }
         Err(ArchonError::Invalid(reason)) => return landed_or_refused(ctx, &spawn, reason).await,
         Err(error) => return Err(error),
     };
@@ -1988,34 +2023,10 @@ async fn resume_or_spawn(
         spawn.request.aether_cost_budget = None;
         save_spawn(&mut *ctx.store.lock().await, &stage.id, &spawn)?;
     }
-    if let Some(kept) = spawn.resume.take() {
-        assert_eq!(
-            spawn.parent,
-            ParentBinding::Pending,
-            "a resume sends no create"
-        );
-        let retune = spawn.wake_retune.clone().filter(|_| spawn.woken);
-        if resume::hand_over(ctx, stage, &kept, (&spawn.request, retune)).await? {
-            return Ok(Issued::Resumed(kept.agent));
-        }
-        if spawn.premature_resume {
-            return Ok(Issued::NotResumed);
-        }
-        if spawn.deadline_wake {
-            return Ok(Issued::NotWoken);
-        }
-        // A fresh agent on another model is a fresh attempt, routed as one (I2).
-        if resume::moves_unkept(ctx, stage, &spawn.request).await? {
-            return Ok(Issued::Rerouted);
-        }
-        save_spawn(&mut *ctx.store.lock().await, &stage.id, &spawn)?;
-        match check_frozen_request(ctx, &spawn.request, stage, usize::MAX).await {
-            Ok(_) => {}
-            Err(ArchonError::Invalid(reason)) => {
-                return landed_or_refused(ctx, &spawn, reason).await;
-            }
-            Err(error) => return Err(error),
-        }
+    if let Some(kept) = spawn.resume.take()
+        && let Some(issued) = try_handover(ctx, stage, &spawn, kept).await?
+    {
+        return Ok(issued);
     }
     if let Some(agent) = spawn.replaces.take() {
         // Takeover found the kept agent unfit to resume (an effort steer or cap):
@@ -2028,6 +2039,57 @@ async fn resume_or_spawn(
         }
     }
     spawn_bound(ctx, stage, spawn, &checked).await
+}
+
+/// Try the reserved lead. `None` leaves a fresh request ready to send.
+async fn try_handover(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    spawn: &StoredSpawn,
+    kept: KeptAgent,
+) -> Result<Option<Issued>, ArchonError> {
+    assert_eq!(
+        spawn.parent,
+        ParentBinding::Pending,
+        "a resume sends no create"
+    );
+    assert!(
+        spawn.resume.is_none(),
+        "a fallback must persist the cleared resume"
+    );
+    let retune = spawn.wake_retune.clone().filter(|_| spawn.woken);
+    if resume::hand_over(ctx, stage, &kept, (spawn, retune)).await? {
+        return Ok(Some(Issued::Resumed(kept.agent)));
+    }
+    if spawn.premature_resume {
+        return Ok(Some(Issued::NotResumed));
+    }
+    if spawn.deadline_wake || spawn.timeout_wake {
+        return Ok(Some(Issued::NotWoken));
+    }
+    // A fresh agent on another model is a fresh attempt, routed as one (I2).
+    if resume::moves_unkept(ctx, stage, &spawn.request).await? {
+        return Ok(Some(Issued::Rerouted));
+    }
+    save_spawn(&mut *ctx.store.lock().await, &stage.id, spawn)?;
+    match check_frozen_request(ctx, &spawn.request, stage, usize::MAX).await {
+        Ok(_) => Ok(None),
+        Err(ArchonError::Invalid(reason)) => landed_or_refused(ctx, spawn, reason).await.map(Some),
+        Err(error) => Err(error),
+    }
+}
+
+/// A warm resume whose lead's model the catalog or policy now refuses for
+/// `why`: no other model may take over its context, so it is not resumed.
+fn unresumed_by_catalog(stage: &StageRun, spawn: &StoredSpawn, why: &str) -> Issued {
+    assert!(spawn.premature_resume, "only a warm resume is unresumed");
+    assert!(
+        spawn.resume.is_some() && stage.aether_agent.is_none(),
+        "a warm resume holds its lead, not yet bound to the stage"
+    );
+    tracing::info!(stage = %stage.id, %why,
+        "the lead that ended early runs a model now refused; its end settles as sent");
+    Issued::NotResumed
 }
 
 /// What becomes of a frozen create the catalog refuses for `reason`: the agent
@@ -2385,7 +2447,7 @@ async fn cancel_unsent(
 
 async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonError> {
     let mut table = ctx.runs.lock().await;
-    if table.in_flight.contains(id) {
+    if ctx.ops.draining() || table.in_flight.contains(id) {
         return Ok(Claimed::Skip);
     }
     let (stage, spawn, repo, run, ready) = {
@@ -2400,11 +2462,9 @@ async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonEr
         if !run.state.is_terminal() && descendants::holds(&store, &run.id)? {
             return Ok(Claimed::Skip);
         }
-        let item = store.item(&run.item)?;
-        let repo = item
-            .repo
-            .as_ref()
-            .map(|r| store.repo(&resolve::repo_ref(r)))
+        let repo = store.item(&run.item)?.repo;
+        let repo = repo
+            .map(|r| store.repo(&resolve::repo_ref(&r)))
             .transpose()?;
         (stage, load_spawn(&store, id), repo, run, ready)
     };
@@ -2412,23 +2472,13 @@ async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonEr
         Ok(spawn) => spawn,
         Err(ArchonError::NotFound(what)) => {
             let error = format!("cannot spawn: {what} is missing from the store");
-            let refused = StageOutcome::Failed {
-                error,
-                infra: false,
-            };
-            let follow = settle::settle_locked(ctx, &mut table, id, refused).await?;
-            return Ok(Claimed::Settled(Box::new(follow)));
+            return refuse_claim(ctx, &mut table, id, error).await;
         }
         Err(e) => return Err(e),
     };
     if let Some(at) = passed_item_deadline(&spawn, &run, archon_core::now()) {
         let error = format!("{ITEM_DEADLINE_PASSED} at {at}; no stage starts after it");
-        let refused = StageOutcome::Failed {
-            error,
-            infra: false,
-        };
-        let follow = settle::settle_locked(ctx, &mut table, id, refused).await?;
-        return Ok(Claimed::Settled(Box::new(follow)));
+        return refuse_claim(ctx, &mut table, id, error).await;
     }
     let worker = spawn.team.as_ref().map(|slot| team::Worker {
         item: run.item.clone(),
@@ -2444,7 +2494,8 @@ async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonEr
         .and_then(|env| {
             claim_policy_check(&ctx.config, &env, ready.as_ref(), &spawn.request.choice)
         });
-    table.in_flight.insert(id.clone());
+    assert_eq!(stage.run, run.id, "the claim uses its own run");
+    assert!(table.in_flight.insert(id.clone()), "a spawn has one claim");
     Ok(Claimed::Issue(Box::new(Claim {
         stage,
         spawn,
@@ -2453,6 +2504,25 @@ async fn claim(ctx: &DaemonContext, id: &StageRunId) -> Result<Claimed, ArchonEr
         worker,
         item: run.item,
     })))
+}
+
+async fn refuse_claim(
+    ctx: &DaemonContext,
+    table: &mut RunTable,
+    id: &StageRunId,
+    error: String,
+) -> Result<Claimed, ArchonError> {
+    assert!(
+        !table.in_flight.contains(id),
+        "the refused spawn never issued"
+    );
+    assert!(!error.is_empty(), "a refused spawn says why");
+    let refused = StageOutcome::Failed {
+        error,
+        infra: false,
+    };
+    let follow = settle::settle_locked(ctx, table, id, refused).await?;
+    Ok(Claimed::Settled(Box::new(follow)))
 }
 
 /// The item deadline `spawn` would start at or after at `now`, while its

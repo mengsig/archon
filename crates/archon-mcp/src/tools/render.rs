@@ -68,11 +68,17 @@ pub(super) fn reply(tool: &str, reply: &Reply) -> String {
         Reply::Status(status) => daemon_status(status),
         Reply::Repo(repo) => format!("{}{}", verb(tool), repo_line(repo)),
         Reply::Repos(repos) => listing("repositories", repos.iter().map(repo_line)),
-        Reply::Item(item) => format!("{}{}", item_verb(tool, item), item_line(item, CLIP_CHARS)),
+        Reply::Item(item) => format!(
+            "{}{}{}",
+            item_verb(tool, item),
+            item_line(item, CLIP_CHARS),
+            supersession(tool, item)
+        ),
         Reply::ItemBudgetsOff(item) => format!(
-            "{}{}\nNote: {}",
+            "{}{}{}\nNote: {}",
             verb(tool),
             item_line(item, CLIP_CHARS),
+            supersession(tool, item),
             archon_core::protocol::BUDGETS_OFF_NOTE
         ),
         Reply::EnqueueAdvised {
@@ -80,7 +86,12 @@ pub(super) fn reply(tool: &str, reply: &Reply) -> String {
             notices,
             budgets_off,
         } => {
-            let mut text = format!("{}{}", item_verb(tool, item), item_line(item, CLIP_CHARS));
+            let mut text = format!(
+                "{}{}{}",
+                item_verb(tool, item),
+                item_line(item, CLIP_CHARS),
+                supersession(tool, item)
+            );
             if *budgets_off {
                 let _ = write!(text, "\nNote: {}", archon_core::protocol::BUDGETS_OFF_NOTE);
             }
@@ -184,6 +195,14 @@ fn ok(tool: &str) -> &'static str {
             "Precheck complete. Finish as your instructions say with the submitted `summary` and `structured`."
         }
         _ => "Done.",
+    }
+}
+
+/// For a fresh enqueue, which earlier item it was linked to and why.
+fn supersession(tool: &str, item: &QueueItem) -> String {
+    match item.supersession_note() {
+        Some(note) if tool == "enqueue" => format!("\nNote: {note}"),
+        _ => String::new(),
     }
 }
 

@@ -22,8 +22,9 @@ const OPEN: &str = "open";
 /// What one `resolved_findings` entry says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry<'a> {
-    /// It confirms the finding with this ID fixed, or withdraws it.
+    /// It confirms the finding with this ID fixed.
     Confirmed(&'a str),
+    Withdrawn(&'a str),
     /// An object naming this ID with `"status": "open"`.
     Open(&'a str),
     /// An object naming this ID whose `status` is not [`RESOLVED`], [`WITHDRAWN`] or [`OPEN`].
@@ -32,38 +33,50 @@ enum Entry<'a> {
     Unread,
 }
 
-/// The IDs `value`, a `resolved_findings` list, confirms fixed, in order, less any
-/// ID another entry leaves open and any among the `listed` findings: both hold it open.
-pub(super) fn confirmed(value: Option<&Value>, listed: &[ReviewFinding]) -> Vec<String> {
-    let entries: Vec<Entry> = value
+/// Parse the claimed confirmations and the IDs explicitly held open.
+pub(super) fn dispositions(
+    value: Option<&Value>,
+    listed: &[ReviewFinding],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let entries = value
         .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice)
-        .iter()
-        .map(entry)
-        .collect();
-    let held_open = |id: &str| {
-        listed.iter().any(|f| f.id.as_deref() == Some(id))
-            || entries.iter().any(|said| match said {
-                Entry::Open(open) | Entry::UnknownStatus(open, _) => *open == id,
-                Entry::Confirmed(_) | Entry::Unread => false,
-            })
-    };
-    let mut ids: Vec<String> = Vec::new();
-    for said in &entries {
-        if let Entry::Confirmed(id) = said
-            && !held_open(id)
-            && !ids.iter().any(|known| known == id)
-        {
-            ids.push((*id).to_owned());
+        .map_or(&[][..], Vec::as_slice);
+    let mut confirmed = Vec::new();
+    let mut open = Vec::new();
+    let mut withdrawn = Vec::new();
+    for said in entries.iter().map(entry) {
+        let (ids, id) = match said {
+            Entry::Confirmed(id) => (&mut confirmed, id),
+            Entry::Withdrawn(id) => {
+                if !withdrawn.iter().any(|known| known == id) {
+                    withdrawn.push(id.to_owned());
+                }
+                (&mut confirmed, id)
+            }
+            Entry::Open(id) | Entry::UnknownStatus(id, _) => (&mut open, id),
+            Entry::Unread => continue,
+        };
+        if !ids.iter().any(|known| known == id) {
+            ids.push(id.to_owned());
         }
     }
-    assert!(ids.len() <= entries.len(), "one ID per entry at most");
     assert!(
-        ids.iter()
-            .all(|id| finding_id(&Value::from(id.as_str())).is_some()),
-        "only finding IDs are confirmed"
+        confirmed.len() + open.len() <= entries.len(),
+        "one ID per entry at most"
     );
-    ids
+    let closed =
+        |id: &String| !open.contains(id) && !listed.iter().any(|f| f.id.as_ref() == Some(id));
+    confirmed.retain(closed);
+    withdrawn.retain(|id| confirmed.contains(id));
+    assert!(
+        confirmed.iter().all(|id| !open.contains(id)),
+        "dispositions are disjoint"
+    );
+    (confirmed, open, withdrawn)
+}
+
+pub(super) fn confirmed(value: Option<&Value>, listed: &[ReviewFinding]) -> Vec<String> {
+    dispositions(value, listed).0
 }
 
 /// Why `structured`'s `resolved_findings` cannot be read as the contract says,
@@ -125,9 +138,8 @@ fn entry(value: &Value) -> Entry<'_> {
     };
     match value.get("status") {
         None => Entry::Confirmed(id),
-        Some(Value::String(status)) if status == RESOLVED || status == WITHDRAWN => {
-            Entry::Confirmed(id)
-        }
+        Some(Value::String(status)) if status == RESOLVED => Entry::Confirmed(id),
+        Some(Value::String(status)) if status == WITHDRAWN => Entry::Withdrawn(id),
         Some(Value::String(status)) if status == OPEN => Entry::Open(id),
         Some(status) => Entry::UnknownStatus(id, status),
     }

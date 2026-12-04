@@ -150,8 +150,10 @@ pub mod feature {
     pub const UPDATE_HANDOVER: &str = "update_handover";
     /// `steer_restart`: cancel or advance a pending restart.
     pub const RESTART_CONTROL: &str = "restart_control";
+    /// A conditional advance checks the detached updater's Aether plan.
+    pub const RESTART_AETHER_PLAN: &str = "restart_aether_plan";
     /// Every feature this release serves.
-    pub const ALL: [&str; 16] = [
+    pub const ALL: [&str; 17] = [
         CHANGES,
         TASK_GRAPH,
         RUN_PLAN,
@@ -168,6 +170,7 @@ pub mod feature {
         DESIGN_UNSUBSCRIBE,
         UPDATE_HANDOVER,
         RESTART_CONTROL,
+        RESTART_AETHER_PLAN,
     ];
 }
 
@@ -221,7 +224,9 @@ pub fn negotiate(
             let introduced = match **f {
                 feature::DESIGN_SESSIONS | feature::DESIGN_UNSUBSCRIBE => DESIGN_PROTOCOL_VERSION,
                 feature::DESIGN_ITERATIONS => DESIGN_ITERATIONS_PROTOCOL_VERSION,
-                feature::UPDATE_HANDOVER | feature::RESTART_CONTROL => PROTOCOL_VERSION,
+                feature::UPDATE_HANDOVER
+                | feature::RESTART_CONTROL
+                | feature::RESTART_AETHER_PLAN => PROTOCOL_VERSION,
                 _ => FIRST_FEATURE_PROTOCOL_VERSION,
             };
             protocol_version >= introduced
@@ -1660,10 +1665,10 @@ impl EnqueueNotice {
     pub const fn text(self) -> &'static str {
         match self {
             Self::DirectRisk => {
-                "This direct item describes risky work. Consider re-queueing it on the adaptive pipeline."
+                "This direct item has an explicit risk assessment. Consider the adaptive pipeline if resolving and verifying fixes calls for a lead who can coordinate them."
             }
             Self::BundledFixes => {
-                "This brief appears to bundle independent fixes. Consider one item per fix."
+                "Consider separating the work only if each part can be delivered and verified independently."
             }
         }
     }

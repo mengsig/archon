@@ -1,6 +1,6 @@
 //! The tool call an agent's current turn left open, read from its newest
-//! events. Archon's stream carries no tool events; the stage watchdog reads
-//! them from Aether only for a lead that has gone quiet.
+//! events. When a tree goes quiet, the stall watchdog checks the lead's
+//! call, and the hang guard checks calls across the live tree.
 
 use std::collections::BTreeSet;
 
@@ -11,10 +11,11 @@ use archon_core::ports::OpenToolCall;
 use serde_json::Value;
 
 use crate::client::AetherClient;
+use crate::events::agent_message;
 use crate::wire::EventQuery;
 
 /// The event types that show a turn moving: its tool calls, their outcomes,
-/// its messages and usage, and where it starts and ends.
+/// assistant text and usage, and where it starts and ends.
 const TURN_EVENT_TYPES: &[&str] = &[
     "tool.requested",
     "tool.succeeded",
@@ -66,12 +67,16 @@ pub(crate) fn open_in(
             "`events` before the latest did not come newest first".into(),
         ));
     }
-    let Some(newest) = own.first() else {
-        return Ok(None);
-    };
-    let last_event_at = newest.at;
+    let mut last_event_at = None;
     let mut settled = BTreeSet::new();
     for event in &own {
+        if event.type_name == "agent.message" {
+            let (assistant, text) = agent_message(event.kind)?;
+            if !assistant || text.trim().is_empty() {
+                continue;
+            }
+        }
+        let last_event_at = *last_event_at.get_or_insert(event.at);
         match event.type_name {
             "agent.started" | "agent.interrupted" | "agent.turn_completed" => return Ok(None),
             "tool.requested" => {
@@ -223,6 +228,48 @@ mod tests {
         assert_eq!(open.name, "Bash");
         assert_eq!(open.command.as_deref(), Some("git status; kill 1227080"));
         assert_eq!(open.requested_at, open.last_event_at);
+    }
+
+    #[test]
+    fn only_nonblank_assistant_messages_refresh_an_open_call() {
+        for (role, content, progress) in [
+            (
+                "system",
+                json!([{"type": "text", "text": "lease note"}]),
+                false,
+            ),
+            ("user", json!([{"type": "text", "text": "hello"}]), false),
+            (
+                "assistant",
+                json!([{"type": "text", "text": " \t\n"}]),
+                false,
+            ),
+            (
+                "assistant",
+                json!([{"type": "thinking", "text": "checking"}]),
+                false,
+            ),
+            (
+                "assistant",
+                json!([{"type": "text", "text": "I found the cause."}]),
+                true,
+            ),
+        ] {
+            let events = [
+                event(
+                    3,
+                    59,
+                    LEAD,
+                    json!({"type": "agent.message", "role": role, "content": content}),
+                ),
+                requested(2, 19, "call_a", "ls"),
+                started(1, 18),
+            ];
+            let open = open_in(&lead(), &events).unwrap().expect("call_a is open");
+            assert_eq!(open.id, "call_a");
+            let age = (open.last_event_at - open.requested_at).num_minutes();
+            assert_eq!(age, if progress { 40 } else { 0 }, "{role} {content}");
+        }
     }
 
     #[test]

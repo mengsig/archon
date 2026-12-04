@@ -41,6 +41,7 @@ pub(crate) fn save(
     item: &QueueItem,
     before: Autonomy,
     approved: AutonomyPatch,
+    updates: &[(&str, &str)],
 ) -> Result<(), ArchonError> {
     let old = read(store, &item.id)?;
     let after = item.autonomy;
@@ -59,7 +60,11 @@ pub(crate) fn save(
         merge: keep(old.merge, before.merge, after.merge, approved.merge),
         tools: keep(old.tools, before.tools, after.tools, approved.tools),
     };
-    store.update_item_with_kv(item, &[(&key(&item.id), &serde_json::to_string(&grant)?)])
+    let key = key(&item.id);
+    let value = serde_json::to_string(&grant)?;
+    let mut updates = updates.to_vec();
+    updates.push((&key, &value));
+    store.update_item_with_kv(item, &updates)
 }
 
 /// Check every unapproved knob against today's ceiling. An exact approved

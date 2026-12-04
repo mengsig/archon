@@ -493,6 +493,13 @@ pub trait AgentBackend: Send + Sync {
         Ok(self.pulse(agent).await?.map(|pulse| pulse.quota_blocked))
     }
 
+    /// Whether `agent` itself waits on its inbox alone, with no turn running, as
+    /// Aether shows it now; `None` when Aether no longer knows `agent`. A backend
+    /// that cannot tell says it does not, so nothing is stopped on a guess.
+    async fn waits_on_inbox(&self, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
+        Ok(self.pulse(agent).await?.map(|_| false))
+    }
+
     /// The tool call `agent`'s current turn left open; `None` when there is
     /// none, or the backend cannot tell.
     async fn open_tool_call(

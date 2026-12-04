@@ -83,6 +83,16 @@ if [ "$(id -u)" -ne 0 ]; then
     [ "$status" -eq 2 ] || fail "inaccessible host policy returned $status"
     grep -Fq "$blocked_policy" "$testdir/blocked.err" || fail "inaccessible host policy error did not name $blocked_policy"
     [ ! -e "$testdir/blocked-ran" ] || fail "command ran with an inaccessible host policy"
+
+    searchable_runtime="$testdir/searchable"
+    mkdir -p "$searchable_runtime/heavy-ci"
+    chmod 300 "$searchable_runtime/heavy-ci"
+    status=0
+    XDG_RUNTIME_DIR="$searchable_runtime" CI_HOST_SLOTS=0 timeout 5 "$shell" "$slot" \
+        touch "$testdir/searchable-ran" 2>"$testdir/searchable.err" || status=$?
+    chmod 700 "$searchable_runtime/heavy-ci"
+    [ "$status" -eq 0 ] || fail "absent policy in a searchable slot directory returned $status"
+    [ -e "$testdir/searchable-ran" ] || fail "command did not run without host policy"
 fi
 
 status=0

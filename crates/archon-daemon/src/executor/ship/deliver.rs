@@ -8,6 +8,7 @@
 //! the pull request GitHub lists. An auto-merge it owes is recorded first.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ use super::super::{
     FollowUp, RunTable, ShipRetry, descendants, fast_check, gh, initiative_ship, recover,
     repo_identity, restack, settle,
 };
+use super::rerouted::{self, Destination};
 use super::{auto_merge, checks, evidence, existing, gate, pr_checks, remote, risk};
 use crate::context::DaemonContext;
 use crate::resolve;
@@ -114,7 +116,10 @@ pub(in crate::executor) async fn deliver(
     };
     let gate = claimed.gate.take();
     let delivered = match claimed.recorded.clone() {
-        Some(outcome) => Ok(Carried::Done(outcome, None)),
+        // A crash may have come between persisting a reroute and adopting it.
+        Some(outcome) => adopt_reroute(ctx, &claimed, &outcome)
+            .await
+            .map(|()| Carried::Done(outcome, None)),
         None => fresh(ctx, &claimed, gate).await,
     };
     let Claimed { plan, run, .. } = claimed;
@@ -152,6 +157,9 @@ async fn claim(
     run_id: &PipelineRunId,
 ) -> Result<Option<Claimed>, ArchonError> {
     let mut table = ctx.runs.lock().await;
+    if ctx.ops.draining() {
+        return Ok(None);
+    }
     let Some(plan) = table.ships.get(run_id).cloned() else {
         return Ok(None);
     };
@@ -178,11 +186,7 @@ async fn claim(
         gate::Status::Idle => None,
         gate::Status::Finished(verdict) => Some(verdict),
     };
-    let recorded = store
-        .kv_get(&ship_key(run_id))?
-        .map(|raw| serde_json::from_str::<ShipOutcome>(&raw))
-        .transpose()
-        .map_err(|e| ArchonError::Corrupt(format!("delivery outcome of run {run_id}: {e}")))?;
+    let recorded = recorded_outcome(&store, run_id)?;
     let item = store.item(&run.item)?;
     let held = held_to(&store, &item, &run)?;
     let claimed = Claimed {
@@ -277,7 +281,100 @@ async fn fresh(
     }
     persist(&mut store, run, plan, &outcome, observed.as_deref())?;
     store.kv_delete(&retry_key(&run.id))?;
+    drop(store);
+    adopt_reroute(ctx, claimed, &outcome).await?;
     Ok(Carried::Done(outcome, None))
+}
+
+/// Settle a persisted delivery of an `onto` item in a pull request of its
+/// own: its run branch moves to the delivered merge and the item drops
+/// `onto`. Repeating it changes nothing; any other outcome needs nothing.
+async fn adopt_reroute(
+    ctx: &DaemonContext,
+    claimed: &Claimed,
+    outcome: &ShipOutcome,
+) -> Result<(), ArchonError> {
+    let Some(onto) = claimed.onto.as_deref() else {
+        return Ok(());
+    };
+    let (run, repo) = (&claimed.run, claimed.repo.as_ref());
+    let ShipOutcome::Shipped {
+        updated: false,
+        pr_url: Some(url),
+        commit,
+        ..
+    } = outcome
+    else {
+        return Ok(());
+    };
+    assert_ne!(*url, onto.pr.url(), "a pull request of its own");
+    let repo = repo.ok_or_else(|| {
+        ArchonError::Corrupt(format!(
+            "run {} delivered {url} but its repository is no longer registered",
+            run.id
+        ))
+    })?;
+    let (data_dir, path) = (ctx.paths.data_dir.clone(), repo.path.clone());
+    let worktrees = ctx.paths.worktrees.clone();
+    let (branch, commit) = (run.branch.clone(), commit.clone());
+    tokio::task::spawn_blocking(move || {
+        advance_to_delivered(&data_dir, &path, &worktrees, (&branch, &commit))
+    })
+    .await
+    .map_err(|e| ArchonError::io("the run branch update", std::io::Error::other(e)))??;
+    let mut store = ctx.store.lock().await;
+    forget_onto(&mut store, &run.item, onto)
+}
+
+/// Move the local run `branch`, and its worktree under `worktrees`, to the
+/// delivered `commit`, which holds it; nothing when it is there already.
+fn advance_to_delivered(
+    data_dir: &Path,
+    repo: &Path,
+    worktrees: &Path,
+    (branch, commit): (&str, &str),
+) -> Result<(), ArchonError> {
+    use crate::worktree::stack;
+    assert!(stack::is_commit_id(commit), "a delivered commit");
+    let local = stack::sha(repo, branch)?;
+    if local == commit {
+        return Ok(());
+    }
+    if !stack::contains(repo, &local, commit)? {
+        return Err(ArchonError::Protocol(format!(
+            "`{branch}` is at {local}, which the delivered {commit} does not hold"
+        )));
+    }
+    let shadow = crate::worktree::shadow::Shadow::of(data_dir, repo)?;
+    let why = match stack::advance(&shadow, repo, worktrees, branch, &local, commit) {
+        Ok(()) => return Ok(()),
+        Err(ArchonError::Invalid(why)) => why,
+        Err(error) => return Err(error),
+    };
+    // A crash may have come between moving the worktree and moving the branch.
+    match stack::finish_advance(&shadow, repo, worktrees, (branch, &local, commit))? {
+        true => Ok(()),
+        false => Err(ArchonError::Invalid(why)),
+    }
+}
+
+/// Drop `onto` from `item`, which delivered a pull request of its own after
+/// that one merged: it is an ordinary item with that pull request from now on.
+fn forget_onto(
+    store: &mut Store,
+    item: &QueueItemId,
+    onto: &OntoPullRequest,
+) -> Result<(), ArchonError> {
+    assert!(!onto.review_only, "a review item delivers nothing");
+    let mut now = store.item(item)?;
+    let Some(current) = now.onto.as_deref() else {
+        return Ok(());
+    };
+    assert_eq!(current, onto, "the onto it was delivered for");
+    tracing::info!(%item, merged = %onto.pr.url(), "rerouted; the item no longer delivers onto it");
+    now.onto = None;
+    now.updated_at = archon_core::now();
+    store.update_item(&now)
 }
 
 /// Prove the worktree and pass its fast check, then in `pr` mode push the
@@ -339,10 +436,116 @@ async fn carry_out(
         };
         return Ok(Carried::Done(shipped, None));
     }
-    if let Some(onto) = &claimed.onto {
-        return into_existing(ctx, claimed, &repo, onto, checked).await;
+    let Some(onto) = claimed.onto.as_deref() else {
+        let opening = Opening {
+            base: &base,
+            draft,
+            acceptance: &acceptance,
+            rerouted: None,
+        };
+        return open_for_delivery(ctx, claimed, &repo, &checked, opening).await;
+    };
+    deliver_onto(ctx, claimed, (&repo, onto), checked, (draft, &acceptance)).await
+}
+
+/// Deliver the `checked` change of an item queued `onto` a pull request: into
+/// it while it is open, in a pull request of its own once it merged.
+async fn deliver_onto(
+    ctx: &DaemonContext,
+    claimed: &Claimed,
+    (repo, onto): (&Repo, &OntoPullRequest),
+    checked: checks::Checked,
+    (draft, acceptance): (bool, &str),
+) -> Result<Carried, ArchonError> {
+    assert!(
+        claimed.onto.as_deref() == Some(onto),
+        "the item's own pull request"
+    );
+    if onto.review_only || onto.is_fork() {
+        // Refused there: Archon never pushes to such a head.
+        return into_existing(ctx, claimed, repo, onto, checked).await;
     }
-    open_for_delivery(ctx, claimed, &repo, &checked, &base, draft, &acceptance).await
+    let refused = |error: String| Ok(Carried::Done(ShipOutcome::Failed { error }, None));
+    let (base, head) = match rerouted::destination(ctx, repo, onto).await? {
+        Err(blocked) => return refused(blocked),
+        Ok(Destination::Open) => return into_existing(ctx, claimed, repo, onto, checked).await,
+        Ok(Destination::Closed) => return refused(rerouted::closed(onto, &claimed.run.branch)),
+        Ok(Destination::Merged { base, head }) => (base, head),
+    };
+    if base != onto.base_ref {
+        return refused(rerouted::retargeted(onto, &claimed.run.branch, &base));
+    }
+    if head == checked.commit {
+        // Pushed just before it merged: the merged pull request carries the change.
+        let shipped = ShipOutcome::Shipped {
+            commit: head,
+            pr_url: Some(onto.pr.url()),
+            updated: true,
+            risk: None,
+        };
+        return Ok(Carried::Done(shipped, None));
+    }
+    let rerouted = Rerouted {
+        onto,
+        merged: (&base, &head),
+        note: rerouted::note(onto, &base),
+    };
+    let opening = Opening {
+        base: &base,
+        draft,
+        acceptance,
+        rerouted: Some(&rerouted),
+    };
+    reroute(ctx, claimed, repo, checked, opening).await
+}
+
+/// How a run's own pull request opens: into `base`, and for a change first
+/// meant for a merged pull request, saying so.
+struct Opening<'a> {
+    base: &'a str,
+    draft: bool,
+    acceptance: &'a str,
+    rerouted: Option<&'a Rerouted<'a>>,
+}
+
+/// A change first meant for `onto`, whose pull request merged into the branch
+/// and at the head `merged` names before it shipped; `note` says so.
+struct Rerouted<'a> {
+    onto: &'a OntoPullRequest,
+    merged: (&'a str, &'a str),
+    note: String,
+}
+
+/// Deliver the checked change of an `onto` item whose pull request merged
+/// before it shipped: merged over that pull request's base, in a pull request
+/// of its own from the run branch.
+async fn reroute(
+    ctx: &DaemonContext,
+    claimed: &Claimed,
+    repo: &Repo,
+    checked: checks::Checked,
+    opening: Opening<'_>,
+) -> Result<Carried, ArchonError> {
+    let rerouted = opening
+        .rerouted
+        .expect("a rerouted delivery names its pull request");
+    assert_eq!(
+        opening.base, rerouted.merged.0,
+        "into the merged pull request's base"
+    );
+    let at = (claimed.run.branch.as_str(), checked.commit.as_str());
+    let merged =
+        match rerouted::merged_over(ctx, repo, at, (rerouted.onto, rerouted.merged)).await? {
+            Ok(merged) => merged,
+            Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
+        };
+    let review = ctx.store.lock().await.run_review(&claimed.run.id)?;
+    let merged = match checked_review_head(merged, review.as_ref()) {
+        Ok(merged) => merged,
+        Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
+    };
+    tracing::info!(run = %claimed.run.id, merged = %rerouted.onto.pr.url(), commit = %merged.commit, "onto pull request merged; delivering in a new one");
+    open_for_delivery(ctx, claimed, repo, &merged, opening).await
 }
 
 async fn open_for_delivery(
@@ -350,34 +553,53 @@ async fn open_for_delivery(
     claimed: &Claimed,
     repo: &Repo,
     checked: &checks::Checked,
-    base: &str,
-    draft: bool,
-    acceptance: &str,
+    opening: Opening<'_>,
 ) -> Result<Carried, ArchonError> {
     let (run, plan) = (&claimed.run, &claimed.plan);
     let commit = checked.commit.clone();
+    let base = opening.base;
     // The operator's policy as it stands at delivery, as the checks applied it.
     let has_intent = ctx.store.lock().await.item(&run.item)?.intent.is_some();
+    // First, so a body shortened for GitHub keeps it.
+    let body = match opening.rerouted {
+        Some(rerouted) => format!("{}\n\n{}", rerouted.note, plan.body),
+        None => plan.body.clone(),
+    };
     let body = if has_intent {
-        risk::acceptance_body(&plan.body, acceptance)
+        risk::acceptance_body(&body, opening.acceptance)
     } else {
-        plan.body.clone()
+        body
     };
     let body = archon_pipeline::pr_body(&body, run.item.as_str(), repo.attribution);
+    let bound = opening.rerouted.map(|rerouted| rerouted.onto);
     let request = remote::Request {
         branch: &run.branch,
         base,
         title: &plan.record.title,
         body: &body,
-        draft,
+        draft: opening.draft,
+        within: bound.map(|onto| (&onto.pr, commit.as_str())),
     };
-    let pr = match deliver_pr(ctx, claimed, repo, &commit, request).await? {
+    let (pr, destination) = match deliver_pr(ctx, claimed, repo, (&commit, bound), request).await? {
         Ok(pr) => pr,
         Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
     };
     let url = pr.url.clone();
     let against = format!("`{base}`");
-    let risk = label(ctx, claimed, repo, &url, checked, against, false).await?;
+    let labelling = labelling(claimed, checked, against, false);
+    let risk = match opening.rerouted {
+        Some(rerouted) => {
+            let rerouted = (labelling, rerouted, destination);
+            match label_rerouted(ctx, claimed, repo, (&url, &body), rerouted).await {
+                Ok(risk) => risk,
+                Err(ArchonError::Invalid(error)) => {
+                    return Ok(Carried::Done(ShipOutcome::Failed { error }, None));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        None => risk::label(ctx, repo, Some(&run.item), &url, labelling).await?,
+    };
     let outcome = ShipOutcome::Shipped {
         commit,
         pr_url: Some(url),
@@ -385,6 +607,41 @@ async fn open_for_delivery(
         risk: Some(risk),
     };
     Ok(Carried::Done(outcome, Some(Box::new(pr))))
+}
+
+/// Label the pull request at `url` of a rerouted change no lower than the
+/// merged one, then make sure GitHub shows that label and the reroute; a
+/// pull request that does not yet is delivered again by another try.
+async fn label_rerouted(
+    ctx: &DaemonContext,
+    claimed: &Claimed,
+    repo: &Repo,
+    (url, body): (&str, &str),
+    (mut labelling, rerouted, destination): (risk::Labelling<'_>, &Rerouted<'_>, remote::Prepared),
+) -> Result<String, ArchonError> {
+    let binary = &ctx.config.github.binary;
+    let merged = rerouted.onto.pr.url();
+    assert_ne!(url, merged, "a pull request of its own");
+    let before = risk::level_of(binary, repo, &merged).await?;
+    labelling.assessment = labelling.assessment.rerouted(&merged, before);
+    let decided = labelling.assessment.clone();
+    assert!(
+        before.is_none_or(|before| decided.level >= before),
+        "never lower than the merged pull request"
+    );
+    let labelled = risk::labelled(
+        ctx,
+        repo,
+        Some(&claimed.run.item),
+        url,
+        labelling,
+        Some((body, destination)),
+    )
+    .await?;
+    let written = labelled.body.as_deref();
+    risk::shows(binary, repo, url, (&decided, &merged), written).await?;
+    // The run summary records the reroute after the report its first line starts.
+    Ok(format!("{}\n\n{}", labelled.note, rerouted.note))
 }
 
 /// Push the checked commit into the existing pull request `onto` names, by
@@ -410,7 +667,8 @@ async fn into_existing(
                 "`{head}`, the head of {} when this change was queued",
                 onto.pr.url()
             );
-            let risk = label(ctx, claimed, repo, &url, &checked, against, true).await?;
+            let labelling = labelling(claimed, &checked, against, true);
+            let risk = risk::label(ctx, repo, Some(&claimed.run.item), &url, labelling).await?;
             let outcome = ShipOutcome::Shipped {
                 commit,
                 pr_url: Some(url),
@@ -428,24 +686,21 @@ async fn into_existing(
     Ok(Carried::Done(outcome, observed))
 }
 
-/// Label the pull request at `url` with the risk level `claimed`'s plan
+/// What a pull request is labelled by: the risk level `claimed`'s plan
 /// settled on, the `checked` diff against `against` as its evidence.
-async fn label(
-    ctx: &DaemonContext,
-    claimed: &Claimed,
-    repo: &Repo,
-    url: &str,
-    checked: &checks::Checked,
+fn labelling<'a>(
+    claimed: &'a Claimed,
+    checked: &'a checks::Checked,
     against: String,
     onto: bool,
-) -> Result<String, ArchonError> {
+) -> risk::Labelling<'a> {
     let plan = &claimed.plan;
-    assert_eq!(
-        onto,
-        claimed.onto.is_some(),
+    assert!(
+        !onto || claimed.onto.is_some(),
         "only an onto item adds to another's pull request"
     );
-    let labelling = risk::Labelling {
+    assert!(!against.is_empty(), "the diff's base is named");
+    risk::Labelling {
         assessment: plan.risk.clone(),
         onto,
         diff: checked.diff.as_ref(),
@@ -461,8 +716,7 @@ async fn label(
                 item: &claimed.run.item,
             }),
         },
-    };
-    risk::label(ctx, repo, Some(&claimed.run.item), url, labelling).await
+    }
 }
 
 /// The run branch's head once the worktree holds what the record names
@@ -519,13 +773,27 @@ async fn prove(
         Ok(checked) => checked,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let full = crate::worktree::stack::is_commit_id(&checked.commit);
-    assert!(
-        full,
-        "the checks prove a full commit id: {:?}",
-        checked.commit
-    );
-    Ok(Ok(checked))
+    let review = ctx.store.lock().await.run_review(&run.id)?;
+    Ok(checked_review_head(checked, review.as_ref()))
+}
+
+fn checked_review_head(
+    checked: checks::Checked,
+    review: Option<&archon_queue::RunReview>,
+) -> Result<checks::Checked, String> {
+    assert!(crate::worktree::stack::is_commit_id(&checked.commit));
+    let Some(review) = review else {
+        return Ok(checked);
+    };
+    assert!(crate::worktree::stack::is_commit_id(&review.head));
+    if review.allows_same_tree_commit || checked.commit == review.head {
+        return Ok(checked);
+    }
+    Err(format!(
+        "the delivery head {} differs from the reviewed head {}. A matching tree cannot \
+         verify the history of a Review-Fix. Review the delivery head before shipping",
+        checked.commit, review.head
+    ))
 }
 
 /// The reviewed head the commits of an item `stacked` on a reviewed pull
@@ -759,9 +1027,9 @@ async fn deliver_pr(
     ctx: &DaemonContext,
     claimed: &Claimed,
     repo: &Repo,
-    commit: &str,
+    (commit, bound): (&str, Option<&OntoPullRequest>),
     request: remote::Request<'_>,
-) -> Result<Result<super::super::gh::PullRequest, String>, ArchonError> {
+) -> Result<Result<(gh::PullRequest, remote::Prepared), String>, ArchonError> {
     let run = &claimed.run;
     assert_eq!(request.branch, run.branch, "the run branch is delivered");
     assert!(
@@ -774,21 +1042,37 @@ async fn deliver_pr(
         Err(error) => return Err(error),
     }
     let gh = &ctx.config.github.binary;
+    assert_eq!(
+        request.within,
+        bound.map(|onto| (&onto.pr, commit)),
+        "a bound delivery opens where it pushes"
+    );
+    // Before the push and anything `gh` creates or changes.
+    if let Some((within, _)) = request.within
+        && let Some(refusal) = remote::selects_elsewhere(gh, repo, within).await?
+    {
+        return Ok(Err(refusal));
+    }
     let prepared = match remote::prepare(gh, repo).await? {
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    // The push asks last, as its git starts: a pass a finish dropped ships nothing.
-    let (pushed, check) = ((run.branch.as_str(), commit), revoked_at_push(claimed));
-    if let Err(refusal) = remote::push(ctx, repo, prepared, pushed, check).await? {
-        return Ok(Err(refusal));
-    }
+    let push = remote::Push {
+        branch: &run.branch,
+        commit,
+        bound,
+    };
+    let destination =
+        match remote::push(ctx, repo, prepared, push, revoked_at_push(claimed)).await? {
+            Ok(destination) => destination,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
     let pr = match remote::pull_request_with_times(gh, repo, request).await? {
         Ok(pr) => pr,
         Err(refusal) => return Ok(Err(refusal)),
     };
     match initiative_ship::record(ctx, run, &pr.url).await {
-        Ok(()) => Ok(Ok(pr)),
+        Ok(()) => Ok(Ok((pr, destination))),
         Err(ArchonError::Invalid(why)) => Ok(Err(why)),
         Err(error) => Err(error),
     }
@@ -877,21 +1161,46 @@ fn persist(
             )));
         };
         let mut stage = record.clone();
-        let data = stage.structured.take();
-        let mut data = data
-            .and_then(|d| d.as_object().cloned())
-            .unwrap_or_default();
-        match pr_url {
-            Some(url) => data.insert("pr_url".into(), url.clone().into()),
-            None => data.insert(LOCAL_COMMIT_KEY.into(), commit.clone().into()),
-        };
-        stage.structured = Some(data.into());
+        let reviewed = &plan.record.commit;
+        let delivered = (pr_url.as_deref(), commit.as_str());
+        stage.structured = Some(delivered_record(
+            stage.structured.take(),
+            reviewed,
+            delivered,
+        ));
         store.upsert_stage_run(&stage)?;
         if let Some(url) = pr_url {
             super::super::pull_requests::record_delivery(store, &run.id, url, observed)?;
         }
     }
     store.kv_set(&ship_key(&run.id), &serde_json::to_string(outcome)?)
+}
+
+/// The record stage's `data` once its change is delivered as `pr_url`, or
+/// locally as `commit`. A pull request's record names `reviewed` in full.
+fn delivered_record(
+    data: Option<serde_json::Value>,
+    reviewed: &str,
+    (pr_url, commit): (Option<&str>, &str),
+) -> serde_json::Value {
+    use crate::worktree::stack::is_commit_id;
+    assert!(
+        is_commit_id(reviewed),
+        "a plan's record is read in full ids"
+    );
+    assert!(!commit.is_empty(), "a shipped outcome names its commit");
+    let mut data = data
+        .and_then(|d| d.as_object().cloned())
+        .unwrap_or_default();
+    let Some(url) = pr_url else {
+        data.insert(LOCAL_COMMIT_KEY.into(), commit.into());
+        return data.into();
+    };
+    // Never the delivered head: a merge request carries the review over to
+    // a head pushed since only as it proves (§18.6).
+    data.insert("commit".into(), reviewed.into());
+    data.insert("pr_url".into(), url.into());
+    data.into()
 }
 
 /// Let the driver finish the run with `outcome`, which is persisted.
@@ -928,20 +1237,27 @@ async fn retry_or_fail(
     plan: &ShipPlan,
     error: ArchonError,
 ) -> Result<FollowUp, ArchonError> {
-    let failures = table.ship_retries.get(&run.id).map_or(0, |r| r.failures) + 1;
-    assert!(
-        failures <= MAX_ATTEMPTS,
-        "a failed run is delivered no more"
-    );
-    if failures < MAX_ATTEMPTS {
+    let failures = table
+        .ship_retries
+        .get(&run.id)
+        .map_or(1, |r| r.failures + 1);
+    assert!(failures <= MAX_ATTEMPTS, "bounded retry backoff");
+    let mut store = ctx.store.lock().await;
+    // A receipt can already exist if local adoption or its bookkeeping failed.
+    let recorded = store.kv_get(&ship_key(&run.id))?.is_some();
+    if recorded || failures < MAX_ATTEMPTS {
+        let failures = failures.min(MAX_ATTEMPTS - 1);
         let wait = FIRST_RETRY_WAIT * 2u32.pow(failures - 1);
-        tracing::warn!(run = %run.id, %error, failures, ?wait, "delivery failed; retrying");
-        let not_before = Instant::now() + wait;
         let retry = ShipRetry {
             failures,
-            not_before,
+            not_before: Instant::now() + wait,
         };
-        save_retry(&mut *ctx.store.lock().await, &run.id, retry)?;
+        if recorded {
+            tracing::warn!(run = %run.id, %error, ?wait, "delivery receipt retained; retrying local settlement");
+        } else {
+            tracing::warn!(run = %run.id, %error, failures, ?wait, "delivery failed; retrying");
+        }
+        save_retry(&mut store, &run.id, retry)?;
         table.ship_retries.insert(run.id.clone(), retry);
         table.ships.insert(run.id.clone(), plan.clone());
         return Ok(FollowUp::default());
@@ -949,7 +1265,8 @@ async fn retry_or_fail(
     let outcome = ShipOutcome::Failed {
         error: format!("delivery failed {failures} times, last with: {error}"),
     };
-    persist(&mut *ctx.store.lock().await, &run, plan, &outcome, None)?;
+    persist(&mut store, &run, plan, &outcome, None)?;
+    drop(store);
     apply(ctx, table, run, outcome).await
 }
 
@@ -1020,16 +1337,26 @@ pub(in crate::executor) fn delivering(
     Ok(live || store.kv_get(&ship_key(run))?.is_some())
 }
 
-/// Feed `driver` the delivery outcome persisted for `run`, if any.
+/// Replay a receipt once the item has adopted its destination. A pending
+/// reroute leaves the driver at delivery, where the receipt retries adoption.
 pub(in crate::executor) fn replay(
     store: &Store,
-    run: &PipelineRunId,
+    run: &PipelineRun,
     driver: &mut RunDriver,
 ) -> Result<(), ArchonError> {
-    match recorded_outcome(store, run)? {
-        Some(outcome) => driver.record_ship(outcome),
-        None => Ok(()),
+    let Some(outcome) = recorded_outcome(store, &run.id)? else {
+        return Ok(());
+    };
+    if let ShipOutcome::Shipped {
+        updated: false,
+        pr_url: Some(_),
+        ..
+    } = &outcome
+        && store.item(&run.item)?.onto.is_some()
+    {
+        return Ok(());
     }
+    driver.record_ship(outcome)
 }
 
 /// The delivery outcome archond persisted for `run`, while it is still kept.
@@ -1202,6 +1529,32 @@ mod tests {
         assert!(!pushes(&vars(&[("ship.mode", "local")])).unwrap());
         assert!(pushes(&vars(&[("ship.mode", "force")])).is_err());
         assert!(pushes(&vars(&[])).is_err());
+    }
+
+    /// A record's own spelling of its commit (here a SHA-256 id with the
+    /// newline `git rev-parse` ends it with) is not what a merge request
+    /// reads, and neither is the delivered head: the reviewed id in full is.
+    #[test]
+    fn a_delivered_record_names_the_reviewed_commit_in_full() {
+        use crate::worktree::stack::is_commit_id;
+        let (reviewed, head) = ("ab".repeat(32), "cd".repeat(32));
+        let url = "https://github.com/o/r/pull/7";
+        let raw = serde_json::json!({"commit": format!("{reviewed}\n"), "tree": "t"});
+        assert!(!is_commit_id(raw["commit"].as_str().unwrap()), "as written");
+
+        let by_pr = delivered_record(Some(raw.clone()), &reviewed, (Some(url), &head));
+        assert_eq!(by_pr["commit"], reviewed.as_str(), "not {head}");
+        assert!(is_commit_id(by_pr["commit"].as_str().unwrap()));
+        assert_eq!(by_pr["pr_url"], url);
+        assert_eq!(by_pr["tree"], "t", "the rest of the record is kept");
+
+        let local = delivered_record(Some(raw.clone()), &reviewed, (None, &head));
+        assert_eq!(local[LOCAL_COMMIT_KEY], head.as_str());
+        assert_eq!(
+            local["commit"], raw["commit"],
+            "a local record is as written"
+        );
+        assert!(local.get("pr_url").is_none());
     }
 
     /// A failed delivery waits for its next try; one in flight is left alone.

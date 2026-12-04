@@ -67,7 +67,8 @@ fn repair_item_in(
     let route = ItemRoute::new(item).by(weights.as_ref(), quota.as_ref());
     let tiers = unrouted.routed(route);
     let learned = if catalog.not_ready_reason().is_none() {
-        crate::learned::default_plan(store, item.repo.as_ref(), spec, &policy, max_tier)?
+        let limits = crate::learned::RoutingLimits::new(&ctx.config, &policy, max_tier);
+        crate::learned::default_plan(store, item.repo.as_ref(), spec, limits)?
     } else {
         ModelPlan::default()
     };

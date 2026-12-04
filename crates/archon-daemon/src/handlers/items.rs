@@ -7,6 +7,7 @@ use archon_core::delegation::WorkerPolicy;
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::initiative::InitiativeState;
+use archon_core::intent::IntentBinding;
 use archon_core::model::{
     Effort, ModelPlan, ModelPlanDraft, ModelReasons, REVIEWERS_KEY_SUFFIX, check_reason_lengths,
 };
@@ -22,7 +23,7 @@ use archon_core::run::PipelineRun;
 use archon_pipeline::PipelineSpec;
 use archon_pipeline::reviewer_plan::{PolicyReach, ReviewerCheck};
 use archon_pipeline::spec::MIN_ROLES;
-use archon_queue::store::Asked;
+use archon_queue::store::{Asked, EnqueueReplay};
 
 use super::budget_cost::{Budgeted, check_budget_models};
 use super::revise::{self, Ceiling};
@@ -61,7 +62,6 @@ pub(super) async fn enqueue_item(
     mut req: EnqueueRequest,
     by: Authority,
 ) -> Result<QueueItem, ArchonError> {
-    req.intent = resolve_intent(ctx, req.intent.as_ref(), req.onto.as_ref()).await?;
     check_enqueue(&req.title, &req.brief, &req.tags, req.budget_usd)?;
     let (env, mut resolved) = enqueue_context(ctx, &req).await?;
     let key = req
@@ -69,8 +69,24 @@ pub(super) async fn enqueue_item(
         .as_deref()
         .filter(|k| !k.trim().is_empty());
     let target = (req.onto.as_ref(), !req.depends_on.is_empty());
-    let onto = enqueue_onto(ctx, &env, &resolved.spec, target, key).await?;
-    req.intent = resolve_pull_request_intent(ctx, req.intent.as_ref(), onto.as_ref()).await?;
+    let replay = match key {
+        Some(key) => ctx
+            .store
+            .lock()
+            .await
+            .enqueue_replay(key, target.0)?
+            .map(|r| (key, r)),
+        None => None,
+    };
+    let named_intent = req.intent.is_some();
+    let (intent, onto) = enqueue_destination(
+        ctx,
+        (&env, &resolved.spec),
+        &req,
+        replay.as_ref().map(|(_, r)| r),
+    )
+    .await?;
+    req.intent = intent;
     if req.intent.is_some()
         || matches!(
             resolved.autonomy.proposal,
@@ -82,32 +98,15 @@ pub(super) async fn enqueue_item(
     let asked = Asked {
         autonomy: req.autonomy,
         model_plan: req.model_plan.clone(),
+        inherited_intent: !named_intent && req.intent.is_some(),
     };
     let mut item = unplanned_item(&req, (&env, &resolved), onto);
-    let mut legacy = None;
-    if let Some(key) = key {
-        let local = local_onto(&env, target.0);
-        let replay = ctx.store.lock().await;
-        if let Some(stored) = replay.replayed_enqueue(&item, key, (&asked, local))? {
-            return Ok(stored);
-        }
-        legacy = replay.legacy_replay_plan(key)?;
+    let legacy = replay.as_ref().and_then(|(_, r)| r.legacy_plan.as_ref());
+    if replay.is_none() || legacy.is_some() {
+        plan_enqueued(ctx, &req, (&env, &resolved), &mut item, by, legacy).await?;
     }
-    crate::learned::prepare_routing(ctx, &item.id, &resolved, &req.tags).await?;
-    let unrouted = ItemRoute {
-        id: &item.id,
-        held: None,
-    };
-    item.routed_provider = routed_provider(ctx, &env, unrouted).await?;
-    let route = ItemRoute {
-        held: item.routed_provider.as_deref(),
-        ..unrouted
-    };
-    let scope = (&env, &resolved);
-    let (plan, replays) = keyed_plan(ctx, &req, scope, (route, by), legacy.as_ref()).await?;
-    item.model_plan = plan;
-    if let (Some(key), true) = (key, replays) {
-        return legacy_replay(ctx, (&env, target.0), &item, (key, &asked)).await;
+    if let Some((key, replay)) = replay {
+        return required_replay(ctx, target.0, &item, (key, &asked), &replay.item).await;
     }
     let stored = store_enqueued(ctx, (&env, &resolved.spec), target, &item, (key, &asked)).await?;
     assert!(
@@ -116,6 +115,32 @@ pub(super) async fn enqueue_item(
     );
     ctx.dispatch.notify_one();
     Ok(stored)
+}
+
+/// Only a fresh enqueue consults the destination for an inherited intent.
+async fn enqueue_destination(
+    ctx: &DaemonContext,
+    (env, spec): (&RepoEnv, &PipelineSpec),
+    req: &EnqueueRequest,
+    replay: Option<&EnqueueReplay>,
+) -> Result<(Option<IntentBinding>, Option<OntoPullRequest>), ArchonError> {
+    let (requested, target) = (req.intent.as_ref(), req.onto.as_ref());
+    if let Some(replay) = replay {
+        let intent = if requested.is_none() && target.is_some() {
+            replay.intent.clone()
+        } else {
+            resolve_intent(ctx, requested, None).await?
+        };
+        return Ok((intent, None));
+    }
+    let intent = resolve_intent(ctx, requested, target).await?;
+    let onto = if local_onto(env, target).is_some() {
+        None
+    } else {
+        freeze_onto(ctx, env, spec, target, !req.depends_on.is_empty()).await?
+    };
+    let intent = resolve_pull_request_intent(ctx, intent.as_ref(), onto.as_ref()).await?;
+    Ok((intent, onto))
 }
 
 /// The item `req` asks for, before routing and the model plan: what a
@@ -176,7 +201,7 @@ async fn enqueue_plan(
     let given = resolve_draft(ctx, (env, route), spec, (draft, reasons), (by, legacy)).await?;
     check_stage_timeouts(ctx, &resolved.spec, &req.stage_timeouts)?;
     check_item_deadline(req.deadline, archon_core::now())?;
-    let plan = filled_plan(ctx, route, env, &resolved.base, spec, given, legacy).await?;
+    let plan = filled_new_plan(ctx, route, env, &resolved.base, spec, given, legacy).await?;
     check_plan(ctx, env, &resolved.spec, &plan)?;
     let budgeted = Budgeted {
         budget_usd: req.budget_usd,
@@ -293,24 +318,6 @@ async fn enqueue_context(
     Ok((env, resolved))
 }
 
-/// The `onto` record of an enqueue asking for `target`, with or without
-/// dependencies: the one its idempotency `key` already froze, else frozen now.
-async fn enqueue_onto(
-    ctx: &DaemonContext,
-    env: &RepoEnv,
-    spec: &PipelineSpec,
-    (target, has_dependencies): (Option<&OntoTarget>, bool),
-    key: Option<&str>,
-) -> Result<Option<OntoPullRequest>, ArchonError> {
-    if local_onto(env, target).is_some() {
-        return Ok(None);
-    }
-    if let Some(frozen) = replayed_onto(ctx, key, target).await? {
-        return Ok(Some(frozen));
-    }
-    freeze_onto(ctx, env, spec, target, has_dependencies).await
-}
-
 /// The `onto` target of an enqueue into a `ship = local` repository: with no
 /// pull request to deliver into, the item works on the target item's branch.
 fn local_onto<'a>(env: &RepoEnv, target: Option<&'a OntoTarget>) -> Option<&'a OntoTarget> {
@@ -345,28 +352,39 @@ async fn store_enqueued(
     executor::onto::local::enqueue(ctx, repo, item, target, (key, asked)).await
 }
 
-/// The plan `req` gets, and whether it replays `legacy`, the plan a fingerprint
-/// from before `asked_plan` stored: its models skip the catalog check only when
-/// the whole filled plan is that one; any other plan is checked as any enqueue.
-async fn keyed_plan(
+/// Route and fill a new item, or compare a legacy fingerprint using its original filled plan.
+async fn plan_enqueued(
     ctx: &DaemonContext,
     req: &EnqueueRequest,
-    scope: (&RepoEnv, &knobs::Resolved),
-    (route, by): (ItemRoute<'_>, Authority),
+    (env, resolved): (&RepoEnv, &knobs::Resolved),
+    item: &mut QueueItem,
+    by: Authority,
     legacy: Option<&ModelPlan>,
-) -> Result<(PlannedPlan, bool), ArchonError> {
-    let Some(stored) = legacy else {
-        return Ok((
-            enqueue_plan(ctx, req, scope, (route, by), None).await?,
-            false,
-        ));
+) -> Result<(), ArchonError> {
+    assert!(
+        item.model_plan.plan().0.is_empty(),
+        "planning an unfilled item"
+    );
+    assert!(item.routed_provider.is_none(), "routing a new item");
+    crate::learned::prepare_routing(ctx, &item.id, resolved, &req.tags).await?;
+    let unrouted = ItemRoute {
+        id: &item.id,
+        held: None,
     };
-    let carried = enqueue_plan(ctx, req, scope, (route, by), Some(stored)).await?;
-    if same_plan(ctx, carried.plan(), stored).await? {
-        return Ok((carried, true));
+    item.routed_provider = routed_provider(ctx, env, unrouted).await?;
+    let route = ItemRoute {
+        held: item.routed_provider.as_deref(),
+        ..unrouted
+    };
+    let scope = (env, resolved);
+    let mut plan = enqueue_plan(ctx, req, scope, (route, by), legacy).await?;
+    if let Some(stored) = legacy
+        && !same_plan(ctx, plan.plan(), stored).await?
+    {
+        plan = enqueue_plan(ctx, req, scope, (route, by), None).await?;
     }
-    let checked = enqueue_plan(ctx, req, scope, (route, by), None).await?;
-    Ok((checked, false))
+    item.model_plan = plan;
+    Ok(())
 }
 
 /// Whether `filled` is the plan a fingerprint from before `asked_plan` stored,
@@ -389,52 +407,27 @@ async fn same_plan(
     Ok(canonical(filled) == canonical(stored))
 }
 
-/// The item a fingerprint from before `asked_plan` keeps under `key`, matched by
-/// `item`'s filled plan. Never an insert: that plan skipped the catalog check
-/// for the models the fingerprint holds, so it is only compared.
-async fn legacy_replay(
+/// Compare the full enqueue fingerprint and return the item with its current destination.
+async fn required_replay(
     ctx: &DaemonContext,
-    (env, target): (&RepoEnv, Option<&OntoTarget>),
+    target: Option<&OntoTarget>,
     item: &QueueItem,
     (key, asked): (&str, &Asked),
+    first: &QueueItemId,
 ) -> Result<QueueItem, ArchonError> {
-    assert!(
-        !item.model_plan.plan().0.is_empty(),
-        "matched by its filled plan"
-    );
-    let local = local_onto(env, target);
+    let target = target.filter(|_| item.onto.is_none());
     let stored = ctx
         .store
         .lock()
         .await
-        .replayed_enqueue(item, key, (asked, local))?;
-    let stored = stored.ok_or_else(|| {
+        .replayed_enqueue(item, key, (asked, target))?;
+    let stored = stored.filter(|stored| &stored.id == first).ok_or_else(|| {
         ArchonError::Unavailable(format!(
             "idempotency key {key:?} was released while its request was checked; send it again"
         ))
     })?;
     assert_ne!(stored.id, item.id, "a replay returns the earlier item");
     Ok(stored)
-}
-
-/// The `onto` record an earlier enqueue with idempotency `key` froze for
-/// `target`, so a replay returns that item even once the pull request moved on.
-async fn replayed_onto(
-    ctx: &DaemonContext,
-    key: Option<&str>,
-    target: Option<&OntoTarget>,
-) -> Result<Option<OntoPullRequest>, ArchonError> {
-    let (Some(key), Some(target)) = (key, target) else {
-        return Ok(None);
-    };
-    let Some(first) = ctx.store.lock().await.item_by_key(key)? else {
-        return Ok(None);
-    };
-    // Another target is no replay: freezing it and the store refuse the key.
-    Ok(first
-        .onto
-        .filter(|onto| onto.target == *target)
-        .map(|onto| *onto))
 }
 
 /// The pull request `target` names, frozen; `None` without a target. An
@@ -749,7 +742,7 @@ fn check_patch_values(patch: &ItemPatch) -> Result<(), ArchonError> {
 /// A checked update of an item, owning what it was checked with.
 struct Prepared {
     patch: ItemPatch,
-    plan: Option<PlannedPlan>,
+    plan: Option<learned::FilledPlan>,
     revision: Option<revise::Revision>,
     resizing: Option<RepoEnv>,
     replaces_plan: bool,
@@ -802,7 +795,7 @@ async fn check_update_plan(
     current: &QueueItem,
     patch: &mut ItemPatch,
     (review, by): (archon_core::autonomy::ReviewLevel, Authority),
-) -> Result<Option<PlannedPlan>, ArchonError> {
+) -> Result<Option<learned::FilledPlan>, ArchonError> {
     let replaces_plan = patch.model_plan.is_some();
     let budget_changes =
         patch.budget_usd.is_some() || replaces_plan || review != current.autonomy.review;
@@ -821,7 +814,7 @@ async fn check_update_plan(
         let reasons = patch.model_reasons.as_ref();
         let given = resolve_draft(ctx, (&env, route), &spec, (draft, reasons), (by, None)).await?;
         let filled = filled_plan(ctx, route, &env, &base, &spec, given, None).await?;
-        check_plan(ctx, &env, &spec, &filled)?;
+        check_plan(ctx, &env, &spec, &filled.plan)?;
         plan = Some(filled);
     }
     if budget_changes {
@@ -830,7 +823,9 @@ async fn check_update_plan(
             review,
             repo: env.repo.as_ref(),
         };
-        let checked = plan.as_ref().unwrap_or(&current.model_plan);
+        let checked = plan
+            .as_ref()
+            .map_or(&current.model_plan, |filled| &filled.plan);
         check_budget_models(ctx, &env, &current.id, &spec, (checked, &budgeted))?;
     }
     check_reasons(&spec, patch.model_reasons.as_ref())?;
@@ -923,7 +918,7 @@ pub(super) async fn finish_update(ctx: &DaemonContext, id: &QueueItemId, stored:
 struct Update<'a> {
     patch: ItemPatch,
     /// The patch's `model_plan`, resolved and filled.
-    plan: Option<PlannedPlan>,
+    plan: Option<learned::FilledPlan>,
     revision: Option<&'a revise::Revision>,
     /// Set when the patch changes what the sizer reads of the item.
     resizing: Option<&'a RepoEnv>,
@@ -1000,7 +995,11 @@ fn write_update(
     if let Some(revision) = update.revision {
         revise::apply(store, table, &mut item, revision)?;
     }
-    apply_patch(&mut item, update.patch, update.plan)?;
+    let (plan, routing) = update
+        .plan
+        .map(|filled| (Some(filled.plan), filled.routing))
+        .unwrap_or_default();
+    apply_patch(&mut item, update.patch, plan)?;
     item.settle_sizing(archon_core::now());
     // The run starting a dispatching item has read its plan: it is sized as it stands.
     let started = match &item.state {
@@ -1018,8 +1017,8 @@ fn write_update(
     };
     item.updated_at = archon_core::now().max(item.updated_at);
     match update.revision {
-        Some(revision) => revision.save(store, &item)?,
-        None => store.update_item(&item)?,
+        Some(revision) => revision.save(store, &item, &routing)?,
+        None => store.update_item_with_kv(&item, &routing.entries())?,
     }
     assert!(!item.model_plan.has_unsized(), "a stored plan is sized");
     Ok((item, resized))
@@ -1150,7 +1149,7 @@ async fn after_success(
         }
         item.autonomy = revision.after;
         item.updated_at = archon_core::now().max(item.updated_at);
-        revision.save(&mut store, &item)?;
+        revision.save(&mut store, &item, &Default::default())?;
         item
     };
     post_note(ctx, id, &note).await;
@@ -1271,7 +1270,14 @@ pub(super) async fn retry(
     by: Authority,
 ) -> Result<Reply, ArchonError> {
     let kept_catalog = match retry.model_plan {
-        None => Some(learned::request_catalog(ctx).await?),
+        None => {
+            let catalog = learned::request_catalog(ctx).await?;
+            Some(if catalog.not_ready_reason().is_some() {
+                learned::catalog(ctx).await?
+            } else {
+                catalog
+            })
+        }
         Some(_) => None,
     };
     let current = ctx.store.lock().await.item(id)?;
@@ -1296,7 +1302,8 @@ pub(super) async fn retry(
             kept_plan_writer(ctx, &current, catalog, (&env, &spec)).await?
         }
     };
-    let plan = filled_plan(ctx, route, &env, &base, &spec, plan, None).await?;
+    let learned::FilledPlan { plan, routing } =
+        filled_plan(ctx, route, &env, &base, &spec, plan, None).await?;
     check_plan(ctx, &env, &spec, &plan)?;
     if replaces_plan {
         let budgeted = Budgeted {
@@ -1359,7 +1366,7 @@ pub(super) async fn retry(
         // to deliver a pass, the one planned for or one a finish kept meanwhile.
         let dropped = executor::review_post::confirm_retry(&store, &item, review_plan.as_ref())?;
         let mut queued = store
-            .requeue_item(&item, now, &dropped)
+            .requeue_item_with_kv(&item, now, &dropped, &routing.entries())
             .map_err(|error| match kept {
                 Some(kept) => error.with_detail(&format!("the retry was not queued, but: {kept}")),
                 None => error,
@@ -1391,6 +1398,10 @@ async fn kept_plan_writer(
     let mut kept = current.clone();
     // A 1.0 item names the ship agent its built-in no longer has; the retry stores the repair.
     spec.drop_retired_ship(&mut kept.model_plan, None);
+    let policy = env.resolved_policy(ctx);
+    let limits =
+        learned::RoutingLimits::new(&ctx.config, &policy, env.max_default_tier(&ctx.config));
+    limits.release_below_minima(catalog, spec, &kept.id, &mut kept.model_plan)?;
     let mut moves = Vec::new();
     let plan = if catalog.not_ready_reason().is_some() {
         kept.model_plan.checked_request_catalog(catalog, None)?
@@ -1409,7 +1420,7 @@ async fn kept_plan_writer(
         repaired.model_plan
     };
     let mut writer = PlanWriter::new(&kept.id, archon_core::now());
-    let cap = sizing::carried_cap(&ctx.config, &env.resolved_policy(ctx));
+    let cap = sizing::carried_cap(&ctx.config, &policy);
     writer.carry(&plan, &kept.id, cap, |_| Some(usize::MAX));
     Ok((writer, moves))
 }
@@ -1739,8 +1750,23 @@ pub(super) async fn resolve_tiers(
     Ok(plan)
 }
 
-/// `plan` with what it leaves out filled for `env`'s repository and routed
-/// for `item`.
+/// Fill a fresh item's plan and keep its routing evidence under its new ID.
+pub(super) async fn filled_new_plan(
+    ctx: &DaemonContext,
+    item: ItemRoute<'_>,
+    env: &RepoEnv,
+    base: &PipelineSpec,
+    spec: &PipelineSpec,
+    writer: PlanWriter,
+    carried: Option<&ModelPlan>,
+) -> Result<PlannedPlan, ArchonError> {
+    let learned::FilledPlan { plan, routing } =
+        filled_plan(ctx, item, env, base, spec, writer, carried).await?;
+    routing.save_new(&*ctx.store.lock().await)?;
+    Ok(plan)
+}
+
+/// Fill the missing slots and prepare the evidence for the accepting write.
 pub(super) async fn filled_plan(
     ctx: &DaemonContext,
     item: ItemRoute<'_>,
@@ -1749,7 +1775,7 @@ pub(super) async fn filled_plan(
     spec: &PipelineSpec,
     mut writer: PlanWriter,
     carried: Option<&ModelPlan>,
-) -> Result<PlannedPlan, ArchonError> {
+) -> Result<learned::FilledPlan, ArchonError> {
     let id = item.id;
     let policy = env.resolved_policy(ctx);
     let catalog = learned::catalog(ctx).await?;
@@ -1771,9 +1797,10 @@ pub(super) async fn filled_plan(
     let baseline = knobs::fill_static_stages(base, spec, unnamed, fallback)?;
     store.record_static_plan(repo, spec.name(), &baseline)?;
     let asked = writer.plan();
-    let advice = learned::advice_policy(&policy, ctx.config.models.effort_sizing());
-    let learned = learned::plan_for_item(&store, id, repo, spec, (&advice, max_tier), asked)?;
-    let learned = learned::held_to(learned, policy.max_effort);
+    let limits = learned::RoutingLimits::new(&ctx.config, &policy, max_tier);
+    let kept_learned = |key: &str| writer.model_source(key, 0) == Some(PlanSource::Learned);
+    let (learned, routing) =
+        learned::plan_for_item(&store, id, repo, spec, limits, (asked, kept_learned))?;
     let mut plan = asked.clone();
     plan.0.extend(learned.0);
     writer.filled(plan, (PlanSource::Learned, PlanSource::Learned));
@@ -1782,8 +1809,9 @@ pub(super) async fn filled_plan(
     let fallen = knobs::fill_static_stages(base, spec, writer.plan().clone(), fallback)?;
     writer.filled(fallen, (PlanSource::Fallback, PlanSource::Fallback));
     let measured = || learned::measured_size(&store, id);
-    sizing::finish((&ctx.config, &policy), spec, measured, writer)?
-        .checked_request_catalog(&catalog, carried)
+    let plan = sizing::finish((&ctx.config, &policy), spec, measured, writer)?
+        .checked_request_catalog(&catalog, carried)?;
+    Ok(learned::FilledPlan { plan, routing })
 }
 
 /// `spec` as it runs at review `level`, as [`archon_pipeline::autonomy::augment`]

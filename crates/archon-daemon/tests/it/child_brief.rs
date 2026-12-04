@@ -23,8 +23,9 @@ use archon_core::protocol::{Reply, Request, StageQuery};
 use archon_core::queue::QueueItem;
 use archon_daemon::{dispatcher, executor, pump};
 use archon_pipeline::child_brief::{
-    BRIEF_BEGIN, BRIEF_END, CHILD_BRIEF_LIMIT, CHILD_PREAMBLE_LIMIT, REVIEWER_ORDER,
-    REVIEWER_ORDER_BEFORE_PROBES, ReviewerOrder, child_preamble, reviewer_order_note,
+    BRIEF_BEGIN, BRIEF_END, CHILD_BRIEF_LIMIT, CHILD_PREAMBLE_LIMIT, FIX_REVIEW_ORDER,
+    FIX_REVIEW_SCOPE, INSPECTION_RULE, REVIEW_PRINCIPLES, REVIEWER_ORDER_BEFORE_PROBES,
+    ReviewerOrder, child_preamble, reviewer_order_note,
 };
 use archon_pipeline::contract::PROBE_RULE;
 use common::Harness;
@@ -224,7 +225,7 @@ async fn every_new_child_gets_the_verbatim_request_once_and_a_reviewer_its_order
         assert!(note.contains(&block), "{note}");
         assert!(note.contains(item.id.as_str()), "{note}");
         let reviews = [&reviewer, &holding_reviewer].contains(&child);
-        assert_eq!(note.contains(REVIEWER_ORDER), reviews, "{child}: {note}");
+        assert_eq!(note.contains(REVIEW_PRINCIPLES), reviews, "{child}: {note}");
     }
     assert!(
         notes_to(&h, &lead).is_empty(),
@@ -316,9 +317,54 @@ async fn a_reviewer_of_a_lead_issued_before_probes_is_told_the_order_of_then() {
         let [note] = notes_to(&h, &reviewer).try_into().expect("one note");
         let order = format!("\n{REVIEWER_ORDER_BEFORE_PROBES}\n");
         assert!(note.ends_with(&order), "{note}");
-        assert!(!note.contains("Only such a finding blocks"), "{note}");
+        assert!(!note.contains(INSPECTION_RULE), "{note}");
         let whole = note.contains(&format!("{BRIEF_BEGIN}\n"));
         assert_eq!(whole, features.is_empty(), "the request once: {note}");
+    }
+}
+
+#[tokio::test]
+async fn the_child_receives_only_the_order_for_its_review_scope() {
+    for features in [&[CHILD_PREAMBLE_FEATURE][..], &[]] {
+        let h = Harness::new().await;
+        let aether = common::connect_aether_featuring(&h, features).await;
+        crate::capped_retry::strict_item(&h).await;
+        let lead = h.running().await.remove(0).aether_agent.expect("a lead");
+        let policy = h.backend.requests()[0].delegation_policy.clone().unwrap();
+        let model = policy.exempt_models.first().unwrap().to_string();
+        let first = h.backend.delegate_as(&lead, &model, "reviewer");
+        let fix = h.backend.delegate_as(&lead, &model, "reviewer");
+        hold_children(
+            &aether,
+            Held::from([
+                (
+                    first.to_string(),
+                    ("reviewer", "Read the whole change".to_owned()),
+                ),
+                (
+                    fix.to_string(),
+                    (
+                        "reviewer",
+                        format!("{FIX_REVIEW_SCOPE}\nVerify agt_first:1"),
+                    ),
+                ),
+            ]),
+        );
+        let initial = ReviewerOrder::Initial { inspection: true }.text();
+        assert!(initial.contains(INSPECTION_RULE));
+        for (seq, child, expected, other) in [
+            (71, &first, initial.as_str(), FIX_REVIEW_ORDER),
+            (72, &fix, FIX_REVIEW_ORDER, initial.as_str()),
+        ] {
+            handle(&h, &created_on(&model, &lead, child, seq)).await;
+            let [note] = notes_to(&h, child).try_into().expect("one note");
+            assert!(note.contains(expected), "{note}");
+            assert!(!note.contains(other), "{note}");
+            assert_eq!(
+                note.contains(&format!("{BRIEF_BEGIN}\n")),
+                features.is_empty()
+            );
+        }
     }
 }
 
@@ -430,7 +476,11 @@ async fn with_child_preamble_a_child_after_an_amendment_gets_the_current_request
     for child in [&worker, &reviewer] {
         let [note] = notes_to(&h, child).try_into().expect("the current request");
         assert!(note.contains(&block), "{note}");
-        assert_eq!(note.contains(REVIEWER_ORDER), child == &reviewer, "{note}");
+        assert_eq!(
+            note.contains(REVIEW_PRINCIPLES),
+            child == &reviewer,
+            "{note}"
+        );
     }
 }
 
@@ -604,7 +654,7 @@ fn assert_briefed_reviewer(h: &Harness, item: &QueueItem, lead: &AetherAgentId) 
         .expect("briefed once the stage runs");
     let block = format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}", item.brief);
     assert!(note.contains(&block), "{note}");
-    assert!(note.contains(REVIEWER_ORDER), "{note}");
+    assert!(note.contains(REVIEW_PRINCIPLES), "{note}");
     assert!(notes_to(h, lead).is_empty(), "nothing to warn the lead of");
 }
 

@@ -12,15 +12,14 @@ const SIZED_STAGE_NUDGES: [(&str, &str, &str); 3] = [
         "implement",
         "The balanced tier at medium effort for a routine change; high for non-trivial \
          design, a subtle change or a risky diff; low for lookups, docs, config, formatting \
-         and other mechanical edits. The agent escalates a \
-         change that turns out risky: concurrency, locking, security or a migration; re-queue \
-         that on adaptive.",
+         and other mechanical edits. If resolving and verifying fixes calls for a lead who \
+         can coordinate them, re-queue that on adaptive.",
     ),
     (
         "adaptive",
         "build",
-        "The strong tier at medium effort (the default); high for non-trivial design, hard \
-         multi-file work or a risky diff; x_high for hard reasoning, such as root-causing a \
+        "The strong tier at medium effort (the default); high for non-trivial design \
+         or a risky diff; x_high for hard reasoning, such as root-causing a \
          regression, concurrency or security analysis, or a fix that failed twice: that the \
          operator prefers strong models is not one. The lead decides at runtime whether to \
          split, and chooses its reviewer within model policy. Its builders run on the \

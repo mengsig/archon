@@ -314,10 +314,11 @@ async fn a_retried_create_keeps_the_preamble_it_froze_across_an_amendment() {
     handle(&h, &created(&lead, &worker, 120)).await;
     handle(&h, &created(&lead, &reviewer, 121)).await;
     let block = format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}\n", amended.brief);
+    let order = ReviewerOrder::Probes.text();
     for child in [&worker, &reviewer] {
         let [note] = notes_to(&h, child).try_into().expect("the current request");
         assert!(note.contains(&block), "{note}");
-        assert_eq!(note.contains(REVIEWER_ORDER), child == &reviewer, "{note}");
+        assert_eq!(note.contains(&order), child == &reviewer, "{note}");
     }
 }
 

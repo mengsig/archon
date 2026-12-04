@@ -27,6 +27,40 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 const WAIT: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn protocol_27_accepts_the_old_restart_default_at_the_socket() {
+    use archon_core::ops::{MAX_DRAIN_SECS, UpgradeRequest};
+
+    let h = Harness::new().await;
+    let (listener, _lock) = server::bind(&h.ctx).expect("bind");
+    let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
+    let welcome = first_reply(&h.ctx.paths.socket, ClientKind::ArchonCli, 27).await;
+    assert!(
+        matches!(welcome, Ok(Reply::Welcome(ref welcome)) if
+            welcome.features.iter().any(|feature| feature == feature::RESTART_AETHER_PLAN)),
+        "the daemon advertises plan-aware steering: {welcome:?}"
+    );
+    let mut old = Client::at_version(&h.ctx.paths.socket, ClientKind::ArchonCli, 27, &[]).await;
+    let restart = |drain_secs| {
+        Request::Upgrade(UpgradeRequest {
+            archon: None,
+            aether: None,
+            drain_secs,
+            requeue: false,
+            keep_aether: true,
+        })
+    };
+    let mut feed = Vec::new();
+    let invalid = old.call(restart(MAX_DRAIN_SECS + 1), &mut feed).await;
+    assert!(matches!(invalid, Err(ref error) if error.code == ErrorCode::InvalidArgument));
+    let old_default = old.call(restart(1_800), &mut feed).await;
+    assert!(
+        matches!(old_default, Ok(Reply::UpgradeStarted { .. })),
+        "{old_default:?}"
+    );
+    serving.abort();
+}
+
 struct Client {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
@@ -565,6 +599,7 @@ async fn enqueue_advice_is_opt_in_on_the_unix_wire() {
             Default::default(),
         );
         request.brief = "Add a transactional database migration.".into();
+        request.tags.push("risk:elevated".into());
         request.autonomy.review = Some(archon_core::autonomy::ReviewLevel::None);
         let reply = client.raw_call(Request::Enqueue(request)).await;
         assert_eq!(reply["reply"], expected, "{reply}");

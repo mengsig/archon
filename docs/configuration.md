@@ -125,14 +125,16 @@ changes an effort a plan sets (a request, retry, `update_item` or steer, or a
 default-effort stages of mechanical items. It first gives the item a risk class from what the item
 records, and nothing else: its tags, its title and brief, its review level and
 a known diff size (a `diff:small`, `diff:medium` or `diff:large` tag, or the
-size learned from an earlier run of the item).
+size learned from an earlier run of the item). Risk and scope words and diff
+size are recorded as inspection cues. Assess what can break and how serious
+or reversible the impact would be before choosing review, risk tags and effort.
 
 | Class | The item has | An unnamed effort (default-effort stage) becomes |
 | --- | --- | --- |
-| `mechanical` | a `docs:`, `style:`, `chore(release)` or `chore(deps)` title, a version bump, or a tag or title word such as `docs`, `changelog`, `lint`, `typo` or `formatting`, and nothing riskier | `low` |
+| `mechanical` | a `docs:`, `style:`, `chore(release)` or `chore(deps)` title, a version bump, or a tag or title word such as `docs`, `changelog`, `lint`, `typo` or `formatting`, with no risk tag and no strict review | `low` |
 | `ordinary` | none of the others | the stage's own default effort |
-| `elevated` | a security, concurrency, locking or migration word in the title or brief; `review = strict`; a large diff; or a `release`, `ci`, `api`, `public-api` or `workflow` tag or title word | the stage's default; at least `high` with `sizer_max_effort` set |
-| `critical` | the `risk:critical` tag, or one of those risk words together with a strict review or a large diff | the stage's default; `x_high` with `sizer_max_effort` set |
+| `elevated` | the `risk:elevated` tag or `review = strict` | the stage's default; at least `high` with `sizer_max_effort` set |
+| `critical` | the `risk:critical` tag | the stage's default; `x_high` with `sizer_max_effort` set |
 
 Each plan key is sized from its own stage: a stage that `insert_stage`, a
 refresh or a re-shaped pipeline adds starts from the default effort that stage
@@ -153,7 +155,7 @@ rule applied (`unchanged`, `default-lowered`, or the raised target). An effort h
 capped at high; consider a stronger tier`.
 
 The decision is stored with the plan and never made twice. Each item keeps the
-class, the signals that gave it and one reason per plan entry (`get_item` and
+class, its policy signals and inspection cues, and one reason per plan entry (`get_item` and
 `archon queue show` list them; a pinned entry reads `sizer: critical ->
 x_high; the plan pins medium`), and each attempt records its `risk_class`,
 `effort_source` and `effort_reasons`. `archon model-evidence` and the
@@ -607,9 +609,10 @@ initiative_contract_bytes = 2048 # 1..=16384
   (`hang_minutes`, above) stops a stage only when no agent of its tree, its
   lead or any agent it delegated to at any depth, has shown progress for
   that long. Progress is any Aether event archond's fleet stream hears of
-  those agents: an agent created, a turn completed, a usage update (model
-  output), a question, a task or an agent changing state; delivered mail
-  does not count. A tool call still open counts as progress up to its own limit
+  those agents that reflects work, such as a turn, a tool call or result,
+  model output, or a child's task changing state. Lease renewals and delivered
+  mail do not count. Archon checks for fresh progress before cancellation.
+  A tool call still open counts as progress up to its own limit
   (`hung_tool_minutes`, `hung_check_minutes` for a known long check), and a
   tree waiting on the operator (a gate or question) or held by Aether (an
   approval, a quota, an inspection) is never stopped. The stage watchdog

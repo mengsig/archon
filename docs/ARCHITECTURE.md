@@ -523,7 +523,7 @@ at-least-once, so every handler is idempotent.
 | Subscription | Query | Handles |
 | --- | --- | --- |
 | `orchestrator` | `{agent: <orchestrator>, types:["agent.message","agent.turn_completed","custom","agent.started","question.asked","agent.failed","agent.cancelled","agent.completed","agent.restarted","agent.usage_updated","inbox.delivered","inbox.consumed","compaction.completed","compaction.native"]}` | Waking conversation reads (§12), questions, supervisor, adopting an Aether restart (§16), orchestrator spend, restating the directives after a compaction (§18.5). |
-| `fleet` | `{types:["agent.created","task.completed","task.failed","task.cancelled","agent.failed","agent.cancelled","agent.completed","agent.usage_updated","question.asked","inbox.delivered","inbox.consumed"]}` | Stage completion, spend ledger, stage questions, model-policy watchdog, run-node inbox forwarding, authenticated relay provenance and unread-inbox health. A child's `agent.completed` also counts its lead's review (§8.2, review notes). An agent's end (`agent.completed`, `agent.failed`, `agent.cancelled`) also wakes the dispatcher, which stops what a settled stage agent delegated (§6.3). |
+| `fleet` | `{types:["agent.created","agent.started","task.completed","task.failed","task.cancelled","agent.failed","agent.cancelled","agent.completed","agent.turn_completed","agent.waiting","agent.message","agent.usage_updated","tool.requested","tool.started","tool.retried","tool.succeeded","tool.failed","tool.cancelled","tool.denied","tool.replayed","question.asked","inbox.delivered","inbox.consumed"]}` | Stage progress (§6.3), including tool events from descendants and nonblank assistant messages. Also handles stage completion, spend, questions, model policy, run-node inbox forwarding, authenticated relay provenance and unread-inbox health. A kept agent resumed for a fix answers with `agent.turn_completed` (§6.7); a lead whose `agent.waiting` is on its inbox alone may be parked with its task open (§6.7). A child's `agent.completed` also counts its lead's review (§8.2, review notes). An agent's end (`agent.completed`, `agent.failed`, `agent.cancelled`) also wakes the dispatcher, which stops what a settled stage agent delegated (§6.3). |
 
 When Aether records `turn_ended_after_tool_error` for the current orchestrator,
 Archon sends one keyed trigger with the failed tool and error. A second
@@ -1428,16 +1428,17 @@ a counted message is never a reason to wait or end it. Clarification questions
 transaction also persists `clarification:<id>` in Store kv. `get_item` lists the
 full history; status lists open questions. A marked live inbox answer or steer
 note resolves its question. A dispatch maintenance pass records an unanswered
-question's fallback after `clarification_timeout_minutes` (default 30) and
-retries its idempotent delivery until the live stage receives it: the asking
-agent's live attempt, which a kept agent (§6.7) may have moved on to, and each
-question's delivery apart, so one that fails holds back no other. A question no
-orchestrator can answer (none recorded, not live in Aether, or blocked on a
-spent quota) records its fallback at once with that reason; its receipt is its
-delivery. Open questions
-are valid watchdog waits. Active, operator-owned directives with typed
-`clarifications=proceed` record assumptions immediately, also when set after
-a question was opened; clearing or expiration revokes future authorization.
+question's fallback after `clarification_timeout_minutes` (default 30). A
+question no orchestrator can answer (none recorded, no live agent in Aether,
+or blocked on spent quota) records its fallback at once with the reason. Active
+operator directives with `clarifications=proceed` also settle questions
+immediately, including ones already open. Clearing or expiration revokes
+future authorization.
+An immediate assumption is in the receipt and in the same durable outbox as a
+timed fallback. The resolved record stays pending until Aether acknowledges
+its keyed note. Dispatch retries each pending note independently against the
+asking agent's current attempt, which a kept agent (§6.7) can move on to.
+Open questions and pending fallback deliveries keep the watchdog off their askers.
 These assumptions are retained for subsequent stage prompts and the final review.
 
 The fleet pump parses message content and sender from `inbox.delivered`.
@@ -1653,16 +1654,17 @@ in a new worktree off the base branch (§13).
   `stage_timeouts`, `[limits] max_stage_timeout_minutes`,
   `learned_stage_timeouts` and `refresh_stage_timeout_minutes` still parse
   but stop nothing, and `steer_item`'s `extend_minutes` is refused with why.
-  Each sweep stops a `running` stage none of whose agents (the lead or any
-  live agent beneath it) has shown progress for `limits.hang_minutes`
-  (default 30; 0 turns it off). Progress is any event archond's `fleet`
-  stream (§4.6) hears of those agents, delivered mail aside: an agent
-  created, a turn completed, a usage update (model output), a question, a
-  task or an agent changing state, and Aether's own newest event of the
-  tree. A tool call still open, read from Aether
+  Each sweep stops a `running` stage whose lead and descendants have shown
+  no progress for `limits.hang_minutes` (default 30; 0 turns it off). The
+  `fleet` stream (§4.6) records turn and tool events, usage, questions,
+  nonblank assistant messages, inbox consumption, and task and agent
+  state changes. Lease renewals do not count. Archon rechecks the tree and
+  its latest progress before recording a stall and cancelling the lead.
+  A tool call still open, read from Aether
   for each agent of the tree, is progress up to its own
   limit (`hung_tool_minutes`, or `hung_check_minutes` for a known long
-  check), and a tree with an operator gate or question open, or that Aether
+  check). Of its transcript messages, only nonblank assistant text refreshes
+  that timer. A tree with an operator gate or question open, or that Aether
   holds (an approval, a quota or credentials block, an inspection), is not
   judged. The guard reads the lead's tree at most once a minute, and only
   once the lead itself was silent for the window. The stop is a stall: the
@@ -1677,14 +1679,17 @@ in a new worktree off the base branch (§13).
   the tree for the window and no other call of it is open within its
   limit (Aether's `last_event_at` is not asked: lease renewals advance it).
   Hung again, the stage stops with the guard's reason above. Only an item's `deadline` stops a stage on
-  time. A stage deadline an archond before the guard stored is never
-  enforced: the sweep lifts it, in Aether and in store, to the item's
-  deadline, or with none to the park's seven-day horizon; a park with no
-  item deadline is lifted again a day before it would lapse.
+  time. The sweep migrates legacy stage deadlines to the item's deadline, or
+  without one to a seven-day Aether park. A lead stopped by an obsolete
+  deadline wakes in place on its existing model and effort. Archon renews
+  the park on resume and again when it has at most a day left, and stores
+  the resulting deadline for future sweeps. Retrying a pending child
+  deadline cap leaves the lead eligible for a held extension on the same
+  sweep.
 - **Stage watchdog.** Each sweep checks every `running` stage's agent tree.
   A tree is stalled when Aether holds one of its agents `running`, none of
-  its engines is alive, and no Aether event of the tree (archond's stream or
-  Aether's `last_event_at`) came for `limits.stall_minutes` (default 20). An
+  its engines is alive, and the fleet stream heard no progress from the
+  tree for `limits.stall_minutes` (default 20). An
   Aether that does not report `engine_alive` cannot tell a turn in flight
   from a dead one, so its trees are judged by silence alone, for
   `limits.stall_fallback_minutes` (default 45). A tree is never stalled
@@ -1779,7 +1784,8 @@ in a new worktree off the base branch (§13).
   and the stages that waited issued. No answer or a transport error, to
   the `cancel` or to the listing, leaves it owed, for the next dispatcher
   pass or the next `archond`. A stop still unconfirmed 120 s after the
-  cancel posts one `Blocker` naming the agents that still run; the run
+  cancel posts one `Blocker` naming the agents that still run, the lead
+  among them when it is an unresumed lead still running (§6.7); the run
   keeps waiting and a `System` entry says when it goes on. Any other
   refusal of the `cancel` fails the run with a `Blocker`, and the run
   node's retirement then cancels the whole subtree. A leaf stage agent
@@ -2116,11 +2122,49 @@ one whose result holds neither `commit` nor `no_change` or sets
 recorded `failed` under `run::EARLY_END`, and a run of the same attempt
 takes the agent over, told to finish (`premature::continuation_note`). This
 spends no retry and stops nothing the lead delegated, so its reviewers'
-reads still count. The slot gets this once: a second early end, or one the
-lead cannot be told of (`Issued::NotResumed`), settles as sent and takes the
-record repair with a fresh agent. Any other end of such a lead ends its agent with its attempt.
-A long-lived lead that ends in prose without completing its task leaves the
-task open, so the stall watchdog or its deadline catches it instead.
+reads still count. The warm resume goes on with the attempt's review tally
+(`rounds::attempt_resumed`): a blocking fail read before the early end still
+counts as a round, and still stands against a record that leaves its reviewer
+out. The slot gets this once: a second early end, or one the lead cannot be
+told of (`Issued::NotResumed`, also when the catalog now refuses the lead's
+model), settles as sent and takes the record repair with a fresh agent. An
+unresumed lead's whole tree is stopped first (`descendants::owe_unresumed`),
+the lead too when it delegated nothing, and the repair waits for that stop.
+Aether's answer to the cancel does not mean the lead has ended, so the stop
+stays owed until Aether shows the lead itself in a final state
+(`descendants::root_still_runs`): no repair shares the worktree with a lead
+still running. An
+early end whose result said `"unfinished": true` stays unfinished, so its repair
+is told to finish the work. Any other end of such a lead ends its agent with
+its attempt.
+
+A result that says `"unfinished": true` never passes a gate or ships, whatever
+else it holds (`ship::says_unfinished`). The gate's record repair tells the next
+agent the work is unfinished and to finish what is left, and a second one fails
+the run.
+
+A long-lived lead that ends a turn with its task open, nothing it delegated
+still running and no question or gate holding it, waits on an inbox nobody
+writes to. On Aether's `agent.waiting` for the inbox alone, Archon reads the
+lead again (`waits_on_inbox`) and, only while Aether still shows it waiting on
+its inbox alone, reminds it once (`prose_turn`); the next such wait stops the
+stage. Before that stop Archon reads the lead's tree (`pulse`) and then, last,
+the lead's own wait again: a lead a message made ready meanwhile is not
+stopped. A lead that parked before its spawn was bound to its stage is reminded
+once bound, at the event log's head. The park event and that check look at a
+stage's lead one at a time (`RunTable::park_looks`): whichever comes first
+reminds and records the event it acted on, and the other finds the reminder, so
+a lead is reminded once and its next park is always a later event. A check
+Aether did not answer is made again after 30 seconds. One that finds the
+task's result leaves it to settlement, which keeps its own retry; when that
+settlement fails on Aether and records no retry, or another settlement of
+the stage is still in flight, the check stays owed and reads the task again.
+Owed checks live in memory, so start-up recovery owes one to every running
+lead bound to a task, from the stage rows of each run it resumes
+(`recover::owe_park_checks`). The
+stop is marked before its cancel, so the sweep retries a
+cancel that failed. The stage fails with an error that starts "The lead ended
+its turn without its stage result", and the gate decides the retry.
 
 ## 7. Scheduling, caps and budgets
 
@@ -2538,9 +2582,9 @@ its tier.
 **Effort sizer.** With `[models] effort_sizing` on, every effort a plan does
 not name is sized (lowered only, unless `sizer_max_effort` is set) by the daemon (`archon_core::effort_sizing`, pure functions
 over what the item records). `classify` gives the item a risk class,
-`mechanical`, `ordinary`, `elevated` or `critical`, from its tags, title
-prefix and words, brief, review level and known diff size; `size_effort` maps
-the class to an effort from the stage's own declared default (`low` for
+`mechanical`, `ordinary`, `elevated` or `critical`. A strict review or an
+explicit risk tag can raise the class. Risk and scope words and diff size
+are stored cues for inspection. `size_effort` maps the class to an effort from the stage's own declared default (`low` for
 mechanical work, the default otherwise; with `sizer_max_effort` set, at least
 `high` for elevated and `x_high` for critical), within the policy's
 `max_effort` and that setting, never above the stage default when it is unset. `x_high` is
@@ -2899,7 +2943,15 @@ named reads make a shorter record is refused, as is one with fewer reads.
 Fewer fail the run with the reasons. Review rounds count commits with at least
 one blocking fail.
 
-Later rounds converge on what the first reads judged. The whole-change reads
+The initial review order calls for an exhaustive whole-change read against the
+original request, with all findings returned in one verdict. A fix review
+checks each open ID and required fix against the delta since the last reviewed
+head, with the full request for reference. For contracts issued with these
+orders, a verdict anchored to a previously reviewed base uses the per-finding
+delta rules below (`review/delta.rs`). Already-issued contracts retain their
+original order and evidence rules for every round.
+
+Outside that delta path, the whole-change reads
 judge the change's tests once; a later read (a re-review, a verdict that answers in
 `resolved_findings` or `findings[].id` an ID Archon recorded before it (handed
 on by an earlier attempt, or of a reviewer created before this one; never an
@@ -2917,9 +2969,11 @@ answers that fail's IDs, a fail whose
 blockers are all new, none a test gap, and none states a `failure_scenario`
 (the input and the wrong result or crash) is refused as no verdict and
 counts for no round. A later round thus fails only on an open finding or a
-concrete new failure. In any round, a new blocking finding gives `citation`
+concrete new failure. Under the probe rule, a new blocking finding gives `citation`
 (a short verbatim quote of the request, or a spec or doc line with its path)
-and `probe` (`{"command", "expected", "observed"}`, all filled). Before any
+and `probe` (`{"command", "expected", "observed"}`, all filled). If the issued
+contract permits inspection proof, a code `evidence` object with `path`, a
+positive `line`, and a verbatim `quote` can replace the probe. Before any
 other check, at the reviewer's `submit_verdict` and at the gate (both also reading a
 later round's new test gap as a follow-up), one lacking
 either is marked `"blocking": false`, a follow-up, never a refused record
@@ -2928,12 +2982,12 @@ expected behaviour never starts a fix. An ID recorded blocking that a
 re-review lists again needs no new probe, but still `citation` or `evidence`.
 Only the first finding of a list to give an ID upholds it, the one Archon records
 as continuing that finding (`continued_ids`): a later finding under the same ID
-is a new one and needs its own citation and probe. The upheld finding keeps the
+is a new one and needs its own citation and proof. The upheld finding keeps the
 probe recorded for it when it states none (`keep_recorded_probes`, from
 `PriorRounds.probes`, which `recorded_probe` reads back from the finding as
-recorded). That record is reworded by each later blocking listing of its ID, but
-never by one that would drop its probe (`record_finding`), and it is what a
-settled attempt saves: a resumed lead is handed the wording and probe a live one is.
+recorded). Each later blocking listing of the ID can reword that record if
+it preserves the probe or inspection proof (`record_finding`). A resumed
+lead receives the same evidence a live lead receives.
 Both read one classification (`Classified` in `review.rs`), so a head written in
 capitals or abbreviated, or an earlier ID answered only in the summary's JSON, puts the
 live check and the gate in the same round.
@@ -2946,10 +3000,9 @@ are told that rule too (`reviews_before_probes`: its review section holds it to 
 review): the order beneath the request is the earlier one
 (`REVIEWER_ORDER_BEFORE_PROBES`), and so is the shape an unreadable reviewer's
 replacement is given (`restate.rs`). A finding's
-recorded description ends with what it cites and its probe, the probe's fields
-as exact JSON (`(citation: …; probe: {"command": …})` or `(evidence: …)`), so every list
-of open findings Archon hands a lead, live, resumed or for a capped
-confirmation, carries the cited text. Each report keeps `seen`, how many children the lead
+recorded description carries the citation and the probe or inspection proof
+as JSON. Every list of open findings Archon hands a lead carries that text.
+Each report keeps `seen`, how many children the lead
 had when its task settled by Aether's event order (`created_before_settled`),
 however late Archon reads it, so a reviewer created at or past it was delegated
 after that fail. Only the lead's own children count: Aether lists every
@@ -3022,7 +3075,28 @@ as well; the contract says so. A carried
 fail stands as one of the run's own would, until a pass reads past it. A run
 whose own named reads make the level by themselves is judged without the
 carried ones, as on a fresh branch: that is how an accepted head ships. The
-record lists the carried reviewers after the named ones. An earlier review
+record lists the carried reviewers after the named ones. A lead that delegated
+no reviewer ships on the carried reads alone (`carried_only`): every carried
+read is judged first, so a fail the record leaves out still stands, and then
+the reviewers the record names, at most 12, must make the pass themselves
+beside the carried reads it leaves out, so one of them passed the final head.
+The full-history check pins the commit and checks its tree against the ship
+record. Both a named selection and a correction use that commit, including
+the diff Archon asks a new reviewer to read.
+
+If all carried readers fit in the record, a refusal offers their IDs.
+Otherwise `carried_cut` places the reads at the pinned commit. A read from
+the merge base counts as a whole-change read. The first candidate gives
+priority to a passing reader of the final head, its anchors, and whole-change
+readers. A reviewer can be omitted while the remaining names still pass
+coverage. Omitting a reader of a rewritten commit discards the unnamed
+evidence. Naming every such reader keeps the other carried evidence
+available. If removing readers in priority order cannot fit the record,
+Archon checks other combinations of reviewers for sufficient coverage.
+It verifies the resulting offer using the same named-review check as a
+submission. If no set fits, Archon checks whether one new whole-change
+pass would suffice. The refusal requests that review or the number of
+whole-change reviews the level requires. An earlier review
 Aether cannot return is logged and carries nothing; when it is a fail an
 earlier attempt's round tally recorded, nothing at all is carried, so that
 fail cannot go unanswered. Aether 1.4.1 and 1.4.2
@@ -3075,21 +3149,55 @@ gate holds a blocker open, its refusal says for each ID why: which passes
 read past the fail without confirming it, or why a confirmation does not
 count (the branch no longer holds its head, its pass does not hold for the
 branch head, it read the failing head or a commit not after it, a later read
-lists the ID open again, or its delta starts after the failing head). A
-delta reviewer fails only on a defect in the commits it reads, or an open
-finding left unfixed: a new finding in code a pass already read is
-`"blocking": false`.
+lists the ID open again, or its delta starts after the failing head).
+
+In a fix review under the new orders, each new would-be blocker states a
+`failure_scenario` and its own `classification`. A `regression` cites changed
+lines in `delta_lines`. A `serious-security-or-data-loss` finding blocks even
+if it predates the fix. A `pre-existing` finding becomes a follow-up only
+when `paired_heads` shows the same failure at the same location. It gives a
+shared path and a full commit, positive line number and matching code quote
+for the first failed head (first reviewed if none failed) and delivered head.
+When the latest reviewed base differs from the first head, the comparison
+also needs the matching line at that base. A mandated blocker or one with
+missing or inconclusive evidence stays blocking. The gate counts the
+classified findings individually, so follow-ups in a mixed list add no
+blockers. The delta gate checks prose on both sides of the verdict and
+outside its JSON record. A positive blocker count, an explicit remaining
+blocker, or ambiguous prose disputes a pass even when every open ID is
+confirmed. Only the structured record can establish settlement.
 Archon assigns each new finding an ID from its reviewer agent and ordinal.
 An anchored pass may settle an omitted disposition when the reviewed delta
 includes a retained, non-merge commit with that ID's `Review-Fix` trailer
-that changes the recorded finding path. Each reopening needs a later fix.
-Pathless findings and later edits to the fix's paths need explicit reviewer
-dispositions. Standard review's watchdog allows one active reviewer and
-refuses another on a head whose review already holds.
+that changes the recorded finding path. The fix must stay untouched through
+the delivered head, including when a later edit restores the fix's contents.
+An explicit `"status": "open"` vetoes inference, even on a covering pass with
+empty `findings`. The gate keeps explicit open IDs from omitted children
+without counting their passes, including results without a reviewer report.
+That includes saved open IDs when a retry carries the rest of the earlier
+review. A carried-only submission also answers the current attempt's
+persisted objections.
+Pathless findings and edits after a fix need
+explicit confirmation within review scope. Standard review's watchdog allows one
+active reviewer and refuses another on a head whose review already holds.
 The stage's `structured.review_rounds` records each review's verdict, model
 and finding count by round, and when each finding was discovered and resolved.
-A same-branch continuation carries forward the open IDs and records whether
-its first round resolved the preceding round's findings.
+The persisted delivery decision takes precedence over a reviewer's claim of
+resolution. A same-branch continuation gets every ID the gate held open.
+A refused precheck preserves those IDs if the lead subsequently fails.
+A resolution credited to a reviewer from an earlier attempt retains that
+reviewer's ID in the finding history.
+The review tally versions the interpreted verdict, its base and explicit open
+IDs. A saved fail stands across upgrades whether Aether still lists the child.
+An earlier blocker needs explicit confirmation if a later legacy fail could
+have held it open and its saved verdict has no open disposition data.
+The tally distinguishes unreadable results from readable results with no
+verdict. Pruning a child leaves any unreadable result owed. An older tally
+with unknown scope supplies no confirmation or whole-change coverage.
+If the gate inferred any blocker resolution, the stored approval binds
+delivery to the exact reviewed commit. A tree match alone cannot account for
+edits and restores after settlement. Legacy approvals without a record of
+whether inference was used also require the reviewed commit.
 
 A `review` item's required pull request comment is kept apart from its
 review (`executor/review_post.rs`). Only the stage that holds the item's
@@ -3210,10 +3318,17 @@ on the same one when it names no other. Aether does not say which reviewer
 replaces which, so a reviewer delegated after a failure settled (each record
 keeps how many children the lead had then, as reports do) stands for its
 replacement: if it cannot run either, the note asks the lead to `fail_task`
-with `REVIEWER INFRASTRUCTURE:`, and later ones are left to the gate; a
-readable one closes that failure alone, and after a stop closes nothing. A
-parallel reviewer delegated before gets its own replacement. The record holds
-eight failures; each one past it gets the stop note too. An earlier archond's
+with `REVIEWER INFRASTRUCTURE:`. The stop persists and blocks further
+reviewer dispatches, a passing settlement and a retry of that assignment.
+The stage's keyed stop note can follow an earlier retry note and stays owed
+until delivered or the stage ends. A readable reviewer closes its failure
+alone, and a parallel reviewer delegated before the failure gets its own
+replacement. The record holds the identities of the reviewers present at
+settlement, so pruning an earlier child cannot shift the boundary. Replay
+keeps legacy closures without recorded reviewer identities when event order
+is unavailable. Measured order can reopen a legacy closure if it shows the
+reader was parallel. The record grants up to eight replacement
+opportunities and records the first further failure as exhaustion. An earlier archond's
 record (agents alone) reads as failures any later one replaces. That prefix
 ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a
 sandbox. The run is classed `infrastructure`, never `review`. When
@@ -3273,7 +3388,7 @@ literal `{{`.
 | Name | Stages | Nudges |
 | --- | --- | --- |
 | `direct` | implement (work, holds the review) | tier = balanced. The pipeline an item that names none runs. One agent implements a change one author can make and check, whatever its size, runs the affected checks, commits and returns the ship record; the cheapest path to a shipped change. Review level `none` unless the item asks (§8.2); the agent escalates what turns out risky. |
-| `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers, `[pipeline.workers]` balanced/medium/at most 4. One lead that builds alone or splits large independent work, has it reviewed by as many reviewers as the item's review level asks, and Archon ships it: it builds itself by default and splits only a large change whose parts are independent, in disjoint files, with interfaces it can state first. Review level `standard` unless the item asks (§8.2). |
+| `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers, `[pipeline.workers]` balanced/medium/at most 4. One lead builds or delegates independent work with clear ownership and interfaces, verifies the integrated result, and has it read by as many reviewers as the item's review level asks. Review level `standard` unless the item asks (§8.2). |
 | `refactor` | baseline/characterize → refactor → verify (test, all_pass, goto refactor ×3) → review (1, all_pass, goto refactor ×2) | tier = balanced, independent_reviewers. Structure-only changes; use `direct` for behaviour changes. |
 | `performance` | measure → optimize → verify (test, all_pass, goto optimize ×3) → review (1, all_pass, goto optimize ×2) | tier = strong, independent_reviewers. For a specific slow path with a measurable goal; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (fan_out 2, report) → report | Agents drive the product as a user would and report defects. workspace = worktree |
@@ -3301,7 +3416,7 @@ of that name exists, and a run already going keeps its frozen pipeline
 
 `swarm` was removed after that: enqueueing it with no user or repository
 pipeline of that name is refused with the message "swarm" was a built-in that
-Archon removed; use adaptive, whose lead splits large independent work itself,
+Archon removed; use adaptive, whose lead can delegate independent parts,
 or docs/examples/pipelines/swarm as a user pipeline. An item queued on it
 before the upgrade fails at start with that reason and blocks nothing else.
 Its files are the example user pipeline `docs/examples/pipelines/swarm/`, which
@@ -3440,11 +3555,11 @@ A field that is exactly `approve_with_nonblocking_finding(s)` or
 `pass_disputed` and the head checks still hold it; a `VERDICT:` line or
 prose with those words is not read as one.
 
-One exception, for a reviewer's result only (§8.2): its prose's `blocker`,
+Outside the stricter fix-review order in §8.2, a reviewer's prose words `blocker`,
 `blockers` and `blocking` take nothing back when its `structured` result has
 `verdict` `"pass"`, lists no finding but `"blocking": false` ones, and names in
 `resolved_findings` every blocking finding ID open before that reviewer. Every
-other check of the prose holds, and a stage's own verdict is read as above.
+other check of the prose holds. A stage's own verdict follows the rules above.
 
 The open IDs are one set (`executor/review.rs`, `open_ids`): the gate's own
 open list (`coverage::note_blockers`, which defines what is open) over the
@@ -3731,6 +3846,73 @@ table and delivers it off every lock:
    its other members but never edits it or its draft state), and nothing
    is merged or owed auto-merge. The run ends with
    `SHIPPED: updated #<n> to <sha> (<url>)`.
+   Before any push, `gh pr view` reads that pull request's state
+   (`ship::rerouted`), and again under the per-pull-request lock; one
+   found merged there or after the push is a failure tried again. Closed
+   unmerged, delivery stops with a `BLOCKED:` error. If the branch had
+   already received the commit when confirmation saw the closure, the error
+   names that commit and branch.
+   Merged, nothing is pushed to its head branch: the checked commit is
+   delivered as a pull request of its own from the run branch into the
+   merged one's base, as in steps 3 and 4. It and its screenshots are
+   pushed only to `origin` as `insteadOf` rewrites it (a push-only
+   `pushInsteadOf` is not followed), only when that is the repository
+   holding the merged one, never a github.com repository of the same name
+   when the merged one is on another host. `gh` must work on that
+   repository, host, owner and name (`gh repo view`), before anything is
+   pushed; the pull request is opened there by name (`--repo
+   host/owner/name`), and one `gh` finds or opens in any other repository
+   or on another host is a `BLOCKED:` error before it is retargeted,
+   labelled or recorded. The listing must confirm the run branch, head repository
+   and exact pushed commit, including after creation. The base must match
+   after creating or retargeting the pull request. A push
+   refused because the pull request merged
+   meanwhile is tried again, and the retry takes this path. It must have
+   merged at the frozen head and into the base it targeted when queued,
+   and the base (fetched from `origin`) must hold that head or a squash or
+   rebase of it a tree or patch proves (§8.8); anything else is a
+   `BLOCKED:` error, decided before any shortcut. The checked commit is
+   merged (never rebased): over the base's current head at their merge
+   base when it holds the frozen head; over a squash or rebase as a
+   refresh merges a child over its parent's landing (§8.8), then over what
+   the base gained since; a change that had merged base commits newer than
+   the frozen head is not merged over a landing but blocked. A conflict is
+   a `BLOCKED:` error. When the
+   repository has a trusted fast check and the merge changes the checked
+   tree, delivery stops with a `BLOCKED:` error too, since that check
+   passed on the checked tree only; with none, the merge is not checked
+   again, as a refresh's merge done in place is not, and the pull request
+   says so. An approval that inferred a fix must still match the rerouted
+   commit before Archon can push it.
+   Merges earlier tries pushed are built on only when each, from
+   the oldest, is the merge a try makes again of the commit below it and
+   the base commit it names: a new merge commit of those two parents with
+   the same tree. A link whose try would have merged nothing, one side
+   holding the other, is none. The body is the usual one, led by a line
+   naming the merged
+   pull request; a reused pull request keeps its owner’s text alongside the
+   recorded technical detail. If both cannot fit, the body update is blocked. The risk section names it too, and the level never goes
+   below its label. Its diff counts only what changed from the fetched base
+   commit to the delivered head. Delivery fails for another try until GitHub shows that
+   label and exactly the body this delivery wrote, whose risk section
+   opens with that level and Archon's own line deciding it, which names
+   the merged pull request; a body edited since, or one only quoting that
+   line, does not count. Once the outcome is persisted, the run branch
+   moves to that merge and the item's `onto` is dropped, again on a replay
+   or a restart should a crash come between. A failed local update keeps
+   the shipped receipt and retries the local step with backoff. Once the
+   update succeeds, it is an ordinary item with
+   its own pull request for refresh, merge, dependents and initiatives. A keyed
+   enqueue replay still matches the original request and returns the current item.
+   A replay uses the recorded intent even if the original PR link has since
+   disappeared. New fingerprints distinguish an explicitly named intent from
+   an inherited one. Older fingerprints compare the effective binding they stored.
+   The branch moves only with a clean worktree under archond's worktrees
+   directory; one a crash left holding the merge in both index and files
+   has just its branch moved. The record stage's `commit` is the checked
+   commit its review read, written as its full id whatever the stage's own
+   spelling: a merge request carries that review to the delivered merge
+   only as far as §18.6 proves it.
 5. **Persist, then finish.** The `ShipOutcome` is written to `kv`
    `ship:<run>`, a pull request's URL to the record stage run's
    `structured.pr_url` and its identity (host, repository, number) to
@@ -3889,7 +4071,9 @@ one with `git push origin :refs/archon/evidence/<item>/<commit>`.
 At delivery, `executor::ship::risk::label` reads the pull request's labels
 and body (`gh pr view --json labels,body`), creates whichever of the three
 labels the repository lacks (`gh label create` with a colour and the
-level's meaning), sets the one label and removes other `risk:` labels,
+level's meaning; it and `gh label list` name the pull request's own
+repository with `--repo host/owner/name`, so no other one `gh` selects by
+then gets them), sets the one label and removes other `risk:` labels,
 hosts the evidence's screenshots, and rewrites only its own sections of the
 body. The diff evidence is
 `git diff --numstat` of the run's commits against the base it shipped to.
@@ -6058,6 +6242,7 @@ range over its prefix, so a pass costs what is still stored.
 | `descendant_stop:<stage run>` | Not by this pass: the dispatcher deletes it once Aether has confirmed the stop (§6.3). |
 | `archive:<stage run>` | Not by this pass: the archive worker deletes it once Aether archived the stage agent's tree and its run's node retired. |
 | `steer_owed:<stage run>` | Not by this pass: the sweep deletes each step once Aether took it, and the rest when the stage run settled (§6.6). |
+| `prose_turn:<stage run>` | Not by this pass: the stall scan deletes it once its stage run settled. It holds the event sequence of the one reminder sent to a lead parked with its task open (§6.7). |
 | `orchestrator_gave_up`, `orchestrator_failures` | At once: the give-up rule that wrote them was replaced by the revival backoff, and nothing reads them. |
 
 The retention keeps what late events still need: a watched child's entry

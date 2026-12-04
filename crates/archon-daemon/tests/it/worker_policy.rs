@@ -690,7 +690,7 @@ async fn an_adaptive_lead_is_offered_builders_and_peer_messaging_unless_switched
     let off = adaptive_contract(false).await;
     let objective = &off.objective;
     assert!(
-        objective.contains("Build it yourself by default"),
+        objective.contains("lead when shared context, integration or validation dominates"),
         "{objective}"
     );
     for gone in ["talk", "roster", "send_message", "peer"] {

@@ -4,20 +4,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::aether_ids::AetherAgentId;
-use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{StageOutcome, StageRun, review_tally_key};
+use archon_pipeline::child_brief::ReviewerOrder;
 use archon_pipeline::contract::{REVIEW_CAP_WAIT_MINUTES, REVIEW_ROUND_CAP};
 use archon_pipeline::review::{ReviewFinding, Verdict};
 use serde::{Deserialize, Serialize};
 
+use super::admission::is_reviewer;
 use super::confirm::{self, Confirmation, Eligibility, Status};
 use super::handoff;
 use super::record::{self, Finding, RecordedIds, Report, Rounds};
 use super::result_of;
 use crate::context::DaemonContext;
+pub(super) use archon_core::run::UncountedRead;
 
 /// Finding lines an escalation lists before it points to the reviewers' results.
 const MAX_LISTED: usize = 20;
@@ -117,6 +119,9 @@ pub(in crate::executor) fn review_fix_waiting(
     store: &archon_queue::Store,
     stage: &StageRunId,
 ) -> Result<bool, ArchonError> {
+    if super::restate::stop_note_pending(store, stage)? {
+        return Ok(true);
+    }
     let tally = load_from(store, stage)?;
     assert!(
         tally.stopped.is_none() || (tally.lead_wait.is_none() && tally.confirm_sent.is_none()),
@@ -137,6 +142,9 @@ pub(in crate::executor) async fn recount(
     ctx: &DaemonContext,
     stage: &StageRun,
 ) -> Result<Option<Capped>, ArchonError> {
+    if super::restate::notify_exhausted(ctx, stage).await? {
+        return Ok(None);
+    }
     let Some(lead) = &stage.aether_agent else {
         return Ok(None);
     };
@@ -166,6 +174,7 @@ impl<'a> Trigger<'a> {
 /// Record the children `lead` holds as `stage` resumes it: they are earlier
 /// attempts', and every later one is this attempt's. Recorded once, before
 /// the lead is told to go on, so a repeated hand-over keeps the first list.
+/// A warm resume of the same attempt goes on with that attempt's tally instead.
 pub(in crate::executor) async fn attempt_resumed(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -177,6 +186,11 @@ pub(in crate::executor) async fn attempt_resumed(
         return Ok(());
     }
     assert!(tally.fails.is_empty(), "an attempt counts after it resumes");
+    let same_attempt = same_attempt_tally(&*ctx.store.lock().await, stage, lead)?;
+    if let Some(going_on) = same_attempt {
+        tracing::info!(stage = %stage.id, %lead, read = going_on.read.len(), "a warm resume keeps its attempt's reviews");
+        return save(ctx, &stage.id, &going_on).await;
+    }
     let beneath = ctx.backend.descendants(lead).await?;
     let earlier: Vec<String> = beneath
         .iter()
@@ -187,14 +201,73 @@ pub(in crate::executor) async fn attempt_resumed(
     save(ctx, &stage.id, &tally).await
 }
 
+/// The tally a warm resume of `stage`'s attempt goes on with: that of the attempt's last
+/// run on `lead`, whose children stay this attempt's. `None` when the attempt starts here.
+fn same_attempt_tally(
+    store: &archon_queue::Store,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+) -> Result<Option<Tally>, ArchonError> {
+    assert!(!stage.state.is_terminal(), "a resume starts a live run");
+    let runs = store.stage_runs(&stage.run)?;
+    let slot = |s: &&StageRun| {
+        s.stage_id == stage.stage_id && s.attempt == stage.attempt && s.fan_index == stage.fan_index
+    };
+    let led = |s: &&StageRun| s.id != stage.id && s.aether_agent.as_ref() == Some(lead);
+    let before = runs
+        .iter()
+        .filter(slot)
+        .filter(led)
+        .filter(|s| s.state.is_terminal())
+        .max_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+    // Only an early end's warm resume goes on with its run; a lead woken after
+    // another end starts its own tally, held to what it delegates from here.
+    let Some(before) = before.filter(|before| before.ended_early()) else {
+        return Ok(None);
+    };
+    assert!(
+        before.started_at <= stage.started_at,
+        "the attempt ran before its resume"
+    );
+    // A lead no other attempt of the stage ran holds only this attempt's children.
+    let fresh = !runs.iter().any(|s| {
+        s.stage_id == stage.stage_id
+            && s.attempt != stage.attempt
+            && s.aether_agent.as_ref() == Some(lead)
+    });
+    Ok(load_from(store, &before.id)?.going_on(fresh))
+}
+
 /// The settled children a stage attempt read, and whether its tally kept each fail's head.
 pub(super) struct Tallied {
     /// Each child read, with the head of the fail it returned, blocking or not, if any.
     pub children: Vec<(String, Option<String>)>,
-    /// `false` for a tally an earlier archond began: it kept only blocking
-    /// fails' heads, so a child without one may still have failed.
-    pub every_fail_kept: bool,
+    pub uncounted: BTreeMap<String, UncountedRead>,
     pub reports: BTreeMap<String, Report>,
+}
+
+pub(super) fn open_verdict(read: &UncountedRead) -> Option<Verdict> {
+    let UncountedRead::Open { head, base, ids } = read else {
+        return None;
+    };
+    assert!(!head.is_empty() && !ids.is_empty());
+    assert!(
+        ids.iter().all(|id| !id.is_empty()),
+        "each objection has an ID"
+    );
+    Some(Verdict {
+        pass: true,
+        head: head.clone(),
+        base: base.clone(),
+        scope_known: true,
+        findings: None,
+        blocking: None,
+        blocking_findings: Vec::new(),
+        listed_findings: Vec::new(),
+        resolved_findings: Vec::new(),
+        withdrawn_findings: Vec::new(),
+        open_findings: Some(ids.clone()),
+    })
 }
 
 /// The settled children `stage`'s attempt read, each with the head of the fail it
@@ -204,9 +277,6 @@ pub(super) async fn attempt_children(
     stage: &StageRunId,
 ) -> Result<Tallied, ArchonError> {
     let tally = load(ctx, stage).await?;
-    // A tally an earlier archond began stays unsure of what it read then, even
-    // as it keeps the heads of the fails it reads now.
-    let every_fail_kept = tally.every_fail_kept;
     let mut children: Vec<(String, Option<String>)> =
         tally.read.into_iter().map(|agent| (agent, None)).collect();
     let other_fails = tally.other_fails.into_iter();
@@ -230,7 +300,7 @@ pub(super) async fn attempt_children(
     );
     Ok(Tallied {
         children,
-        every_fail_kept,
+        uncounted: tally.uncounted,
         reports: tally
             .reports
             .into_iter()
@@ -343,7 +413,7 @@ async fn may_be_capped(
     let fresh = lead_is_fresh(ctx, stage, lead).await?;
     let beneath = ctx.backend.descendants(lead).await?;
     // A child of any role is read, and a fail of its own is a round.
-    let unread = unread_children(tally, &beneath, lead, (fresh, None));
+    let unread = unread_children(tally, &beneath, lead, (fresh, Trigger::Sweep));
     // A reviewer still listed live is a round too once a later one waits on it.
     let awaited = unread.last().map_or(0, |last| {
         uncounted_before(tally, &beneath, last, fresh)
@@ -376,12 +446,18 @@ fn unread_children<'a>(
     tally: &Tally,
     beneath: &'a [Descendant],
     lead: &AetherAgentId,
-    (fresh, reviewer): (bool, Option<&AetherAgentId>),
+    (fresh, trigger): (bool, Trigger<'_>),
 ) -> Vec<&'a Descendant> {
     settled_children(beneath, lead)
         .into_iter()
-        .filter(|c| tally.attempt_holds(&c.agent, fresh, reviewer))
-        .filter(|c| !tally.has_read(&c.agent) || tally.owes_reread(&c.agent))
+        .filter(|c| tally.attempt_holds(&c.agent, fresh, trigger.reviewer()))
+        .filter(|c| {
+            let retry =
+                matches!(trigger, Trigger::Finished) || trigger.reviewer() == Some(&c.agent);
+            !tally.has_read(&c.agent)
+                || tally.owes_reread(&c.agent)
+                || (retry && tally.was_unreadable(&c.agent))
+        })
         .collect()
 }
 
@@ -398,6 +474,11 @@ async fn tally_children(
     let beneath = ctx.backend.descendants(lead).await?;
     let mut tally = load(ctx, &stage.id).await?;
     update_reports(ctx, stage, (lead, &beneath), (fresh, trigger), &mut tally).await?;
+    if matches!(trigger, Trigger::Finished)
+        && Box::pin(availability(ctx, stage, (lead, &beneath), (fresh, &tally))).await?
+    {
+        return Ok(None);
+    }
     if let Some(reason) = tally.stopped {
         return Ok(Some(Capped {
             stage: stage.id.clone(),
@@ -423,6 +504,35 @@ async fn tally_children(
         save(ctx, &stage.id, &tally).await?;
     }
     Ok(None)
+}
+
+pub(super) async fn reconcile_availability(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    beneath: &[Descendant],
+) -> Result<bool, ArchonError> {
+    let Some(lead) = &stage.aether_agent else {
+        return Ok(false);
+    };
+    assert!(!stage.state.is_terminal());
+    let fresh = lead_is_fresh(ctx, stage, lead).await?;
+    let tally = load(ctx, &stage.id).await?;
+    Box::pin(availability(ctx, stage, (lead, beneath), (fresh, &tally))).await
+}
+
+async fn availability(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (lead, beneath): (&AetherAgentId, &[Descendant]),
+    (fresh, tally): (bool, &Tally),
+) -> Result<bool, ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    assert!(!stage.state.is_terminal());
+    let settled = confirm::reviewers(lead, beneath)
+        .filter(|d| d.state != DescendantState::Live && d.task.is_some())
+        .filter(|d| tally.attempt_holds(&d.agent, fresh, None))
+        .collect();
+    super::restate::replay_availability(ctx, stage, beneath, settled, &tally.reports).await
 }
 
 /// The reviewer whose findings note is owed now: the event's, or on a sweep one
@@ -451,10 +561,11 @@ async fn update_reports(
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
     assert!(!stage.state.is_terminal());
     remember_named(ctx, stage, (fresh, trigger), tally).await?;
+    let purged = forget_other_roles(tally, beneath);
     let recovered = backfill_reports(ctx, stage, beneath, tally).await?;
-    let mut changed = recovered;
+    let mut changed = recovered || purged;
     let mut read = Ok(());
-    for child in unread_children(tally, beneath, lead, (fresh, trigger.reviewer())) {
+    for child in unread_children(tally, beneath, lead, (fresh, trigger)) {
         // Stop here: a later verdict must not be read without this one's finding IDs.
         read = read_child(ctx, stage, (child, beneath), fresh, tally).await;
         if read.is_err() {
@@ -469,6 +580,30 @@ async fn update_reports(
     }
     // An unread child is still owed: the event or settle is retried.
     read
+}
+
+/// Earlier tallies could store a worker's result without a reviewer report.
+fn forget_other_roles(tally: &mut Tally, beneath: &[Descendant]) -> bool {
+    let other: BTreeSet<&str> = beneath
+        .iter()
+        .filter(|child| !is_reviewer(&child.role))
+        .map(|child| child.agent.as_str())
+        .collect();
+    let before = (tally.read.len(), tally.fails.len(), tally.other_fails.len());
+    tally.read.retain(|agent| !other.contains(agent.as_str()));
+    tally.reread.retain(|agent| !other.contains(agent.as_str()));
+    tally
+        .fails
+        .retain(|fail| !other.contains(fail.agent.as_str()));
+    tally
+        .other_fails
+        .retain(|(agent, _)| !other.contains(agent.as_str()));
+    tally
+        .uncounted
+        .retain(|agent, _| !other.contains(agent.as_str()));
+    let after = (tally.read.len(), tally.fails.len(), tally.other_fails.len());
+    assert!(after.0 <= before.0 && after.1 <= before.1 && after.2 <= before.2);
+    before != after
 }
 
 /// A lead resumed before its children were recorded: keep each child an event names, so a
@@ -504,7 +639,7 @@ fn uncounted_before<'a: 'b, 'b>(
         .take_while(move |d| d.agent != child.agent)
         .filter(move |d| d.parent == child.parent && d.task.is_some())
         .filter(|d| matches!(d.state, DescendantState::Live | DescendantState::Completed))
-        .filter(|d| d.role.eq_ignore_ascii_case(REVIEWER_ROLE) && !tally.has_read(&d.agent))
+        .filter(|d| is_reviewer(&d.role) && !tally.has_read(&d.agent))
         .filter(move |d| fresh || !earlier.iter().any(|a| a == d.agent.as_str()))
 }
 
@@ -518,7 +653,11 @@ async fn await_cited(
     tally: &mut Tally,
 ) -> Result<(), ArchonError> {
     assert!(beneath.iter().any(|d| d.agent == child.agent));
-    assert!(!tally.has_read(&child.agent) || tally.owes_reread(&child.agent));
+    assert!(
+        !tally.has_read(&child.agent)
+            || tally.owes_reread(&child.agent)
+            || tally.was_unreadable(&child.agent)
+    );
     let unread: Vec<&Descendant> = uncounted_before(tally, beneath, child, fresh).collect();
     if unread.is_empty() {
         return Ok(());
@@ -565,9 +704,7 @@ async fn read_child(
     let reports = Some(tally.reports.as_slice());
     let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, reports);
     let verdict = verdict_of(ctx, child, &recorded, open).await?;
-    if let Some(verdict) = &verdict
-        && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
-    {
+    if let Ok(Some(verdict)) = &verdict {
         let seen = super::seen_when_settled(ctx, child, beneath).await?;
         if tally.reports.is_empty() {
             tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
@@ -1097,7 +1234,22 @@ async fn findings_note(
     };
     // Listed by ID, as a resumed lead's handoff lists them.
     open.sort_by(|a, b| a.id.cmp(&b.id));
-    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+    let (workspace, comparison) = {
+        let store = ctx.store.lock().await;
+        let workspace = store.run(&stage.run)?.workspace;
+        let comparison = if matches!(
+            record::reviewer_order(&store, stage)?,
+            ReviewerOrder::Initial { .. }
+        ) {
+            record::review_history(&store, stage, &tally.reports)?
+                .comparison_head()
+                .map(|head| format!(" Use `{head}` as the first head for paired evidence."))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (workspace, comparison)
+    };
     let findings: Vec<(&str, &str)> = open
         .iter()
         .map(|b| (b.id.as_str(), b.description.as_str()))
@@ -1110,7 +1262,7 @@ async fn findings_note(
         Err(error) => return Ok(Err(error.to_string())),
     };
     Ok(Ok(Some(format!(
-        "These blocking findings are open. For the next review, give the reviewer this list or its file path. Ask the reviewer to return each ID it confirms fixed in `resolved_findings` (the ID string, or an object with that `id` and an optional `status` of `\"resolved\"`, `\"withdrawn\"` or `\"open\"`), to list each finding still open again in `findings` with its `id` and a `citation` or `evidence` (an ID in both lists stays open), and to review the new delta. Give it the request verbatim and each finding's cited text, and mark each finding you dispute with the quote that refutes it: the reviewer upholds it with a citation or withdraws it (`\"status\": \"withdrawn\"`). Non-blocking findings are follow-ups for your result and need no further review.\n\n{list}"
+        "These blocking findings are open. For the next review, give the reviewer this list or its file path. Ask the reviewer to return each ID it confirms fixed in `resolved_findings` (the ID string, or an object with that `id` and an optional `status` of `\"resolved\"`, `\"withdrawn\"` or `\"open\"`), to list each finding still open again in `findings` with its `id` and a `citation` or `evidence` (an ID in both lists stays open), and to review the new delta. Give it the request verbatim and each finding's cited text, and mark each finding you dispute with the quote that refutes it: the reviewer upholds it with a citation or withdraws it (`\"status\": \"withdrawn\"`). Non-blocking findings are follow-ups for your result and need no further review.{comparison}\n\n{list}"
     ))))
 }
 
@@ -1165,9 +1317,8 @@ async fn lead_is_fresh(
 
 /// The direct children of `lead` that completed a task, in the order Aether lists them.
 fn settled_children<'a>(beneath: &'a [Descendant], lead: &AetherAgentId) -> Vec<&'a Descendant> {
-    beneath
-        .iter()
-        .filter(|d| d.parent == *lead && d.state == DescendantState::Completed)
+    confirm::reviewers(lead, beneath)
+        .filter(|d| d.state == DescendantState::Completed)
         .filter(|d| d.task.is_some())
         .collect()
 }
@@ -1216,22 +1367,22 @@ async fn recorded_in(
     RecordedIds::in_tally(&store, stage, reports, beneath)
 }
 
-/// `child`'s verdict; `None` for a result that is no verdict, which counts for nothing.
+/// `child`'s interpreted verdict or the reason its result was unreadable.
 async fn verdict_of(
     ctx: &DaemonContext,
     child: &Descendant,
     recorded: &RecordedIds,
     open: impl Future<Output = Result<BTreeSet<String>, ArchonError>>,
-) -> Result<Option<Verdict>, ArchonError> {
+) -> Result<Result<Option<Verdict>, String>, ArchonError> {
     let outcome = match result_of(ctx, child).await? {
         Ok(outcome) => outcome,
         Err(why) => {
-            tracing::debug!(agent = %child.agent, %why, "a reviewer's result counts for no round");
-            return Ok(None);
+            tracing::debug!(agent = %child.agent, %why, "a reviewer's result is unreadable");
+            return Ok(Err(why));
         }
     };
     let read = super::read_settling(outcome, (&child.agent, recorded), open).await?;
-    Ok(read.ok())
+    Ok(Ok(read.ok()))
 }
 
 async fn backfill_reports(
@@ -1247,22 +1398,21 @@ async fn backfill_reports(
             continue;
         }
         let child = beneath.iter().find(|d| d.agent.as_str() == fail.agent);
-        if child.is_some_and(|d| !d.role.eq_ignore_ascii_case(REVIEWER_ROLE)) {
+        if child.is_some_and(|d| !is_reviewer(&d.role)) {
             continue;
         }
         let report = match child {
             Some(child) if child.state == DescendantState::Completed && child.task.is_some() => {
                 // Read for its fail alone, which no settled blocker changes.
                 let unsettled = std::future::ready(Ok(BTreeSet::new()));
-                match verdict_of(ctx, child, &recorded, unsettled)
-                    .await?
-                    .filter(|v| blocks(v) && same_commit(&v.head, &fail.head))
-                {
-                    Some(verdict) => {
+                match verdict_of(ctx, child, &recorded, unsettled).await? {
+                    Ok(Some(verdict))
+                        if blocks(&verdict) && same_commit(&verdict.head, &fail.head) =>
+                    {
                         let seen = super::seen_when_settled(ctx, child, beneath).await?;
                         Report::new(child, &verdict, seen)
                     }
-                    None => fail.report(Some(child)),
+                    _ => fail.report(Some(child)),
                 }
             }
             _ => fail.report(child),
@@ -1294,6 +1444,7 @@ impl Fail {
         assert!(!self.agent.is_empty() && !self.head.is_empty());
         assert!(!self.findings.is_empty());
         Report {
+            version: None,
             agent: self.agent.clone(),
             model: child.map_or_else(|| "unknown".into(), |d| d.model.to_string()),
             pass: Some(false),
@@ -1313,6 +1464,8 @@ impl Fail {
                 })
                 .collect(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
+            open_findings: None,
             seen: None,
         }
     }
@@ -1325,9 +1478,12 @@ pub(super) struct Tally {
     /// Tallies written before children were rescanned kept fails alone.
     #[serde(default)]
     read: Vec<String>,
+    /// Reads without a fail head, distinguishing no fail from an unreadable result.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    uncounted: BTreeMap<String, UncountedRead>,
     /// For an attempt that resumed its lead, the children the lead held then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    earlier: Option<Vec<String>>,
+    pub(super) earlier: Option<Vec<String>>,
     /// Each fail read that names nothing blocking, as (agent, head): it adds
     /// no round, but stands for coverage once Aether no longer lists its agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1404,6 +1560,13 @@ impl Tally {
         self.read.iter().any(|a| a == agent) || self.fails.iter().any(|f| f.agent == agent)
     }
 
+    fn was_unreadable(&self, agent: &AetherAgentId) -> bool {
+        matches!(
+            self.uncounted.get(agent.as_str()),
+            Some(UncountedRead::Unreadable(_))
+        )
+    }
+
     /// Whether an earlier archond read `agent`, which may have failed in a word
     /// it did not know, kept no fail of it, and it was not read again yet.
     fn owes_reread(&self, agent: &AetherAgentId) -> bool {
@@ -1415,9 +1578,8 @@ impl Tally {
             && !self.other_fails.iter().any(|(a, _)| a == agent)
     }
 
-    /// Add child `agent`'s verdict, `None` for none: a blocking fail as a
-    /// round, any other fail by its head. A child read again is listed once.
-    fn record(&mut self, agent: &AetherAgentId, verdict: Option<Verdict>) {
+    /// Record a blocking fail as a round, any other fail by its head, or why no fail was read.
+    fn record(&mut self, agent: &AetherAgentId, result: Result<Option<Verdict>, String>) {
         let name = agent.to_string();
         assert!(!name.is_empty(), "a read child names its agent");
         assert!(
@@ -1426,8 +1588,8 @@ impl Tally {
         );
         if self.read.contains(&name) {
             assert!(
-                !self.every_fail_kept,
-                "a tally that kept every fail reads a child once"
+                !self.every_fail_kept || self.was_unreadable(agent),
+                "an interpreted result is recorded once"
             );
         } else {
             self.read.push(name.clone());
@@ -1435,9 +1597,28 @@ impl Tally {
         if !self.every_fail_kept {
             self.reread.push(name.clone());
         }
-        let Some(verdict) = verdict.filter(|v| !v.pass) else {
-            return;
+        let uncounted = match result {
+            Ok(Some(verdict)) if !verdict.pass => {
+                self.uncounted.remove(&name);
+                self.record_fail(name, verdict);
+                return;
+            }
+            Ok(Some(verdict)) => match verdict.open_findings {
+                Some(ids) if !ids.is_empty() => UncountedRead::Open {
+                    head: verdict.head,
+                    base: verdict.base,
+                    ids,
+                },
+                _ => UncountedRead::NoFail,
+            },
+            Ok(None) => UncountedRead::NoFail,
+            Err(why) => UncountedRead::Unreadable(why),
         };
+        self.uncounted.insert(name, uncounted);
+    }
+
+    fn record_fail(&mut self, name: String, verdict: Verdict) {
+        assert!(!verdict.pass && !name.is_empty());
         assert!(!verdict.head.is_empty(), "a read fail names its head");
         if !blocks(&verdict) {
             self.other_fails.push((name, verdict.head));
@@ -1452,6 +1633,35 @@ impl Tally {
             head: verdict.head,
             findings: verdict.blocking_findings,
         });
+    }
+
+    /// This attempt's tally as a warm resume of it goes on: what it read stays read and
+    /// its fails stand, while its waits start over. `None` when it never knew its earlier children.
+    fn going_on(self, fresh: bool) -> Option<Tally> {
+        // Children a wake in place set aside stay set aside; a fresh lead holds no other.
+        let earlier = match self.earlier {
+            Some(earlier) => earlier,
+            None if fresh => Vec::new(),
+            None => return None,
+        };
+        assert!(
+            self.fails.iter().all(|f| !earlier.contains(&f.agent)),
+            "an earlier attempt's child adds no round to this one"
+        );
+        Some(Tally {
+            fails: self.fails,
+            read: self.read,
+            uncounted: self.uncounted,
+            earlier: Some(earlier),
+            other_fails: self.other_fails,
+            every_fail_kept: self.every_fail_kept,
+            reread: self.reread,
+            reports: self.reports,
+            prior_findings: self.prior_findings,
+            findings_notes: self.findings_notes,
+            untold: self.untold,
+            ..Tally::default()
+        })
     }
 
     /// Whether child `agent` belongs to this attempt. A lead resumed before
@@ -1480,26 +1690,25 @@ async fn load(ctx: &DaemonContext, stage: &StageRunId) -> Result<Tally, ArchonEr
 pub(super) struct ReviewersRead {
     /// A child of the reviewer role returned a verdict.
     pub reported: bool,
-    /// The agents of the fails read beside no reviewer's report: a worker's
-    /// failing check, or a fail kept before reports were.
-    unreported_fails: Vec<String>,
+    /// Agents with a fail or unreadable outcome outside a reviewer's report.
+    unreported: BTreeSet<String>,
 }
 
 impl ReviewersRead {
-    /// Whether a fail read beside no report stands as a review: any but one of
-    /// an agent `beneath` lists under another role, a worker checking its own work.
+    /// Whether a fail or unreadable result stands as a review. A listed worker's
+    /// check belongs to that worker's own task.
     pub(super) fn fail_stands(&self, beneath: &[Descendant]) -> bool {
         assert!(
-            self.unreported_fails.iter().all(|agent| !agent.is_empty()),
-            "a read fail names its agent"
+            self.unreported.iter().all(|agent| !agent.is_empty()),
+            "an unreported child names its agent"
         );
         let worker = |agent: &String| {
             beneath
                 .iter()
                 .filter(|d| d.agent.as_str() == agent)
-                .any(|d| !d.role.eq_ignore_ascii_case(REVIEWER_ROLE))
+                .any(|d| !is_reviewer(&d.role))
         };
-        self.unreported_fails.iter().any(|agent| !worker(agent))
+        self.unreported.iter().any(|agent| !worker(agent))
     }
 }
 
@@ -1516,18 +1725,23 @@ pub(super) fn reviewers_read(
     );
     let reported = |agent: &String| tally.reports.iter().any(|report| &report.agent == agent);
     let failed = tally.fails.iter().map(|fail| &fail.agent);
-    let unreported_fails: Vec<String> = failed
+    let unknown = tally
+        .read
+        .iter()
+        .filter(|agent| !matches!(tally.uncounted.get(*agent), Some(UncountedRead::NoFail)));
+    let unreported: BTreeSet<String> = failed
         .chain(tally.other_fails.iter().map(|(agent, _)| agent))
+        .chain(unknown)
         .filter(|agent| !reported(agent))
         .cloned()
         .collect();
     assert!(
-        unreported_fails.iter().all(|agent| !agent.is_empty()),
-        "a read fail names its agent"
+        unreported.iter().all(|agent| !agent.is_empty()),
+        "an unreported child names its agent"
     );
     Ok(ReviewersRead {
         reported: !tally.reports.is_empty(),
-        unreported_fails,
+        unreported,
     })
 }
 
@@ -1692,6 +1906,35 @@ mod tests {
             findings: findings.iter().map(|t| (*t).to_owned()).collect(),
         }
     }
+    /// A run woken in place set an infra-failed run's reviewer aside; when it then ends
+    /// early, its warm resume keeps that reviewer set aside, so it is never read twice.
+    #[test]
+    fn a_warm_resume_keeps_the_children_a_wake_in_place_set_aside() {
+        let woken = Tally {
+            fails: vec![fail("aaaaaaa1", &["a"])],
+            read: vec!["agt_aaaaaaa1_1".into()],
+            earlier: Some(vec!["agt_old".into()]),
+            ..Tally::default()
+        };
+        let going_on = woken.going_on(true).expect("a woken run knew its children");
+        assert_eq!(going_on.earlier, Some(vec!["agt_old".to_owned()]));
+        assert_eq!(going_on.fails.len(), 1, "its fail stands");
+        assert_eq!(going_on.read, vec!["agt_aaaaaaa1_1".to_owned()]);
+
+        let spawned = Tally::default()
+            .going_on(true)
+            .expect("a fresh lead's tally");
+        assert_eq!(
+            spawned.earlier,
+            Some(Vec::new()),
+            "a fresh lead holds no other"
+        );
+        assert!(
+            Tally::default().going_on(false).is_none(),
+            "an unknown past stays unknown"
+        );
+    }
+
     #[test]
     fn parallel_reviewers_of_one_head_are_one_round() {
         let fails = [
@@ -1781,7 +2024,7 @@ mod tests {
         let mut tally: Tally = serde_json::from_str(legacy).unwrap();
         assert!(tally.owes_reread(&old) && tally.owes_reread(&other));
         // A resumed lead admits only the reviewer an event names: `old` waits its turn.
-        tally.record(&new, None);
+        tally.record(&new, Ok(None));
         assert!(
             !tally.owes_reread(&new),
             "a child read after the upgrade is read once"
@@ -1791,13 +2034,16 @@ mod tests {
             pass: false,
             head: "aaaaaaa1".into(),
             base: None,
+            scope_known: true,
             findings: Some(1),
             blocking: Some(1),
             blocking_findings: vec!["drops the tail".into()],
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            withdrawn_findings: Vec::new(),
+            open_findings: Some(Vec::new()),
         };
-        tally.record(&old, Some(blocking));
+        tally.record(&old, Ok(Some(blocking)));
         assert_eq!(rounds_of(&tally.fails), 1, "the reread fail is a round");
         assert!(!tally.owes_reread(&old), "read again once");
         assert!(tally.owes_reread(&other), "still owed until admitted");
@@ -1827,7 +2073,9 @@ mod tests {
         };
         let tally = Tally {
             fails: vec![failed],
-            read: vec![agent(1), agent(2)],
+            read: vec![agent(1), agent(2), agent(3)],
+            uncounted: BTreeMap::from([(agent(3), UncountedRead::NoFail)]),
+            named: BTreeSet::from([agent(3)]),
             earlier: Some(vec![agent(9)]),
             other_fails: vec![(agent(2), "bbbbbbb1".into())],
             every_fail_kept: true,
@@ -1851,6 +2099,8 @@ mod tests {
         };
         let stored = serde_json::to_string(&tally).unwrap();
         let fields = [
+            "uncounted",
+            "named",
             "findings_notes",
             "lead_wait",
             "lead_wait_head",
@@ -1886,7 +2136,7 @@ mod tests {
         };
         let failed = ReviewersRead {
             reported: false,
-            unreported_fails: vec!["agt_w".into()],
+            unreported: BTreeSet::from(["agt_w".into()]),
         };
         let as_worker = [listed("agt_w", "Worker"), listed("agt_r", "reviewer")];
         assert!(!failed.fail_stands(&as_worker), "a worker's own check");
@@ -1895,12 +2145,12 @@ mod tests {
         assert!(failed.fail_stands(&[]), "Aether forgot who made it");
         let two = ReviewersRead {
             reported: false,
-            unreported_fails: vec!["agt_w".into(), "agt_gone".into()],
+            unreported: BTreeSet::from(["agt_w".into(), "agt_gone".into()]),
         };
         assert!(two.fail_stands(&as_worker), "one fail stands for itself");
         let none = ReviewersRead {
             reported: false,
-            unreported_fails: Vec::new(),
+            unreported: BTreeSet::new(),
         };
         assert!(!none.fail_stands(&[]), "no fail, no review");
     }

@@ -29,6 +29,50 @@
 
 ### Fixed
 
+- Independent review counts only agents delegated with role `reviewer`.
+  Exhausted reviewer replacements block further reviewer dispatches and
+  settlement as a pass. Replay keeps valid legacy replacements after
+  earlier children and settlement events are pruned. Standalone review
+  stages apply the citation and proof rules of their issued contracts at
+  submission and settlement.
+- Record-only review handoff refuses non-ignored untracked product files
+  and honors explicit fail verdicts. An empty dispute commit can reach
+  capped confirmation when it carries the finding trailers, and the
+  confirmation must explicitly withdraw the disputed findings.
+
+- Immediate and timed clarification fallbacks use a durable, keyed note.
+  The daemon retries delivery after a lost receipt, disconnect or restart,
+  and keeps the asking stage exempt from the stall watchdog until Aether
+  acknowledges the note.
+
+- A drained restart waits for delivery fast checks already in flight. New
+  spawn, team merge and delivery claims wait until the drain is released or
+  the replacement daemon takes over. A protocol-27 client with the old
+  1,800-second default can request the restart and gets the 30-second drain.
+- The detached updater refuses `restart --now --keep-aether` if its plan
+  restarts Aether. A cancelled or expired drain that leaves archond running
+  can be replaced by another pinned update. The updater waits for live
+  orchestrator status and refreshes `archon mcp` on the configured Aether
+  endpoint when that daemon survives the Archon swap.
+- An item queued `onto` a pull request that is merged while it runs now
+  ships: its change is merged over the updated base and delivered as a new
+  pull request from its own branch, with the usual description, a line
+  linking the merged one, and a risk label never lower than that pull
+  request's; the item then counts as an ordinary item with that pull
+  request. One closed unmerged, retargeted, merged at another head, or whose
+  merge conflicts (or changes files a configured fast check has not passed)
+  stops with a `BLOCKED:` error. If it closes after the push, the blocker
+  identifies the commit already on the branch. A dirty local worktree
+  delays adoption without losing the delivery receipt on restart. Before, delivery pushed
+  to the merged pull request's branch and failed, so the work had to be
+  queued again from the base by hand.
+- Enqueue links a new item to an earlier one as a near-duplicate
+  (`supersedes`) only when both are for the same repository and pipeline and
+  their briefs share at least 80% of their words, besides a near-identical
+  title. The enqueue result (MCP `enqueue`, `archon queue add`) now names the
+  matched item and why, and says the link is advice only, so a wrong match
+  can be ignored. Before, a similar title alone linked an unrelated item, and
+  the new one was cancelled as a duplicate.
 - A dependency is built on only when it delivered a branch of its own. One
   whose run shipped nothing (a no-change or measurement item) or delivered
   into another pull request (`onto`) is now only waited for: its dependent
@@ -221,6 +265,61 @@
   lead or, once the lead refuses it, to the operator, so none is lost when
   archond stops partway; the operator is told each new text a warning holds,
   and each text owed stays owed until it is delivered itself.
+- Stage hang and stall detection uses fleet progress, including descendants'
+  tool events, and checks again before cancelling a stalled lead. Aether
+  lease renewals no longer reset the idle timer. Zero stall minutes disables
+  the watchdog independently of the hang guard. Only nonblank assistant text
+  refreshes an open call through transcript messages, and a repeat hung call
+  must still be overdue when rechecked before cancellation.
+- Legacy stage deadlines migrate in place. A lead woken past an obsolete
+  timeout keeps its model and effort, and resuming without an item deadline
+  renews and records the seven-day park. Deadline reserve calculations handle
+  large minute windows without overflowing. The same sweep can retry a
+  pending helper deadline cap and extend a held lead's deadline. A legacy
+  migration stays pending if a live helper refuses its deadline raise.
+- Review coverage checks inferred fixes through the delivered head and honors
+  explicit open IDs. Settlement replays the saved review scope and verdict
+  across restarts and upgrades. Same-branch retry prompts include the IDs the
+  delivery gate held open, including confirmations from deltas that skipped
+  their fixes. Carried reviews respect persisted objections even when Aether
+  prunes the reviewer. Delivery pins a trailer-based approval to the reviewed
+  commit, including on rerouted deliveries. A later edit and restore cannot
+  reuse that approval.
+- A stage result that says `"unfinished": true` never passes a gate or ships.
+  Before, a whole ship record that said it was unfinished still shipped, and an
+  unfinished reviewer pass still counted toward a majority. Such a result now
+  takes the record repair turn, which tells the next agent to finish what is
+  left, and a second one fails the run.
+- A lead that ended early and cannot be resumed, because it is gone or because
+  the catalog now refuses its model, has its whole tree stopped before the
+  record repair starts, the lead too when it delegated nothing. The repair
+  waits until Aether shows that lead ended, not only until its cancel is
+  accepted. Before,
+  reviewers it delegated kept running beside the fresh lead, and a resume onto
+  a refused model was not handled. If its result said `"unfinished": true`, the
+  repair is told to finish the work.
+- A reviewer's blocking fail read before a lead's early end still stands after
+  the warm resume. Before, the resumed lead could ship on its other reviewers'
+  passes by leaving that reviewer out of its record.
+- A cold repair lead can submit reviews from earlier leads. Archon checks the
+  full history for blockers and requires a distinct list of up to 12 reviewers
+  that includes a passing reader of the final head. When the list is missing
+  or invalid, the refusal offers names the lead can submit. If one choice
+  needs too many names, Archon checks alternative readers before asking for
+  more review. The record, its correction, and any requested review refer
+  to the same commit even if the worktree moves during verification.
+  Archon orders earlier stage runs by attempt, start time, and creation order
+  so it can carry reviewers from attempts with matching timestamps.
+- A long-lived lead that ends a turn with its task open and nothing it
+  delegated still running is reminded once, then stopped with a reason. Before,
+  it stayed parked until the stall watchdog or its deadline caught it. Archon
+  acts only while Aether still shows the lead waiting on its inbox alone,
+  reminds a lead that parked before its spawn was recorded, and retries a stop
+  whose cancel failed. The park event and that later check never both remind a
+  lead, so the reminder is sent once and the next park is always seen. A lead
+  that a message made ready while Archon checked is not stopped. A check still
+  owed when archond restarts, whose settlement Aether did not answer, or made
+  while another settlement of the stage was in flight, is made again.
 - A `review` item whose required pull request comment the engine's approval
   refused no longer fails and loses its passing verdict. Its lead hands
   Archon the verdict and the prepared comment, which names the reviewed head,

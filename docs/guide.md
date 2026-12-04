@@ -43,6 +43,11 @@ you ─ archon chat ─▶ archond ──▶ Aether ──▶ orchestrator agent
    request as a backlog of items.
 3. For queued work it calls `enqueue` once per unit of work, choosing a
    repository, the pipeline that fits and a model and effort for each stage.
+   An item queued for the same repository and pipeline as an unfinished or
+   failed one, with a near-identical title and a brief sharing at least 80%
+   of its words, is linked as superseding it (`supersedes`); a similar title
+   alone links nothing. The enqueue result names the matched item and why.
+   The link is advice only: nothing is cancelled by it.
 4. `archond` dispatches items as capacity allows. It creates a git worktree
    for each item and runs the pipeline's stages as Aether agents.
 5. The pipeline enforces its own review and test gates and fix loops.
@@ -75,23 +80,18 @@ Every change to a repository is an item, so the pipeline's
 gates, your ship mode, caps and autonomy ceiling apply. The orchestrator
 picks the cheapest pipeline that fits: `direct` for any change one author
 can make and check, whatever its size, where one agent does all of it,
-`adaptive` where one lead that keeps its context through fixes saves
-restarts and that decides itself whether to build alone or split large
-independent work, and a heavier one only when
-the work clearly calls for it. How much review an item gets is a choice of
+`adaptive` where one lead keeps its context through fixes and decides
+whether independent work can run in parallel, and a heavier one only when
+the work calls for it. How much review an item gets is a choice of
 its own, set by risk rather than size: see
 [Autonomy levels](#autonomy-levels). The orchestrator adds no review on top
 of a pipeline, and when work was split into parts it has the integrated
 result reviewed once, with a depth that follows the risk.
 
-Enqueue may return advice alongside the queued item. For `direct`, Archon
-suggests the `adaptive` pipeline when the title or brief puts a change verb near
-wording about concurrency, locking, migrations, security, or a breaking
-public format change. A risk word on its own is insufficient. For any
-pipeline, Archon suggests one item per fix when the title or brief lists
-at least two distinct numbered or bulleted fix entries, or distinct
-change labels such as `R2-3` and `R2-5`. The advice is part of the
-enqueue response only.
+Enqueue may return advice alongside a `direct` item explicitly tagged
+`risk:elevated` or `risk:critical`. Consider `adaptive` if a lead needs to
+coordinate fixes and verification. A list of fixes is a cue to check whether
+each part can be delivered and verified independently before separating them.
 
 What to know about helper agents:
 
@@ -359,7 +359,9 @@ After `[limits] clarification_timeout_minutes` (default 30), Archon records
 the fallback and delivers it to the stage, retrying delivery after disconnects.
 When no orchestrator can answer (none was created, it is not running, or it is
 blocked on a spent quota), Archon records the fallback at once with that
-reason, and the receipt tells the stage to proceed.
+reason, and the receipt tells the stage to proceed. Archon also queues a keyed
+fallback note so the stage can proceed if the receipt is lost. Pending fallback
+deliveries keep the watchdog from treating the wait as a stall.
 
 Archon writes the message to the feed itself, whole, with its stage, sender
 and kind (`archon log --item <id>`): an escalation shows in the chat as a
@@ -419,7 +421,7 @@ per stage. Add your own under `~/.config/archon/pipelines/` or
 | Pipeline | Stages | Leans toward |
 | --- | --- | --- |
 | `direct` | implement | balanced models; the default, and the cheapest path for a change one author can make and check, whatever its size: a fix, a feature, tests, docs or a dependency upgrade. One agent implements it, runs the affected checks and commits, and Archon ships. No review unless the item's `review` knob asks for one; the agent hands back work that turns out risky. See [`docs/PIPELINES.md`](PIPELINES.md#direct) |
-| `adaptive` | build (delegation enabled, holds the review) | balanced models; the orchestrator's choice where one lead that keeps its context through the whole change and its fixes saves restarts. One lead builds alone, or splits large independent work into 2 to 8 parts, built by up to four builders at once, when that saves more than briefing and integrating them, and has the diff reviewed by as many independent reviewers as the item's `review` knob asks for (one by default); Archon ships only a build with those reviewers verified. Chosen by name or as a repository's `default_pipeline`; see [`docs/PIPELINES.md`](PIPELINES.md#adaptive) |
+| `adaptive` | build (delegation enabled, holds the review) | balanced models. One lead builds alone or delegates independent work with clear ownership, interfaces, and end-to-end acceptance. The operational limits are 2 to 8 parts and up to four builders at once. Archon verifies as many reviewers as the item's `review` knob asks for (one by default). Choose by name or as a repository's `default_pipeline`. See [`docs/PIPELINES.md`](PIPELINES.md#adaptive) |
 | `refactor` | baseline/characterize → refactor → verify (gate, back to refactor ×3) → review (gate, back to refactor ×2) | balanced tier, independent reviewer; structure-only changes, use `direct` for behaviour changes |
 | `performance` | measure → optimize → verify (gate, back to optimize ×3) → review (gate, back to optimize ×2) | strong tier, independent reviewer. For a specific slow path with a measurable goal; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (fan-out) → report | agents using the product as a user would |
@@ -834,15 +836,17 @@ advice (`run archon update`) when a newer release exists.
 newer Archon or Aether exists: only your own message, typed here, starts it,
 never a GitHub request or an agent. (`archon update --yes` from a shell
 does the same, and also restarts the orchestrator: with archond running it
-exits 0 only once the orchestrator, if one runs, is in a generation the new
-version created, names the step that did not finish otherwise, and Ctrl-C ends it at any step with exit 130; see
+exits 0 only once the orchestrator, if one runs, is live in Aether in a
+generation the new version created. It names any step that did not finish.
+Ctrl-C ends the progress view at any step with exit 130. See
 [Updating](install.md#updating).) A restart Archon asked for itself is
 reported in the feed as `Archon's own aetherd restarted, as planned`, not
 as an aetherd that had stopped.
 
 `/upgrade` runs the same upgrade as `archon daemon upgrade` (or
 `archon daemon restart`). Archond installs what you named with dispatch
-open, then holds dispatch for its own spawns, merges and deliveries.
+open, then holds new spawn, team merge and delivery claims while those
+already in flight finish, including running delivery fast checks.
 The wait defaults to 30 seconds. A detached helper restarts archond and
 Archon's own aetherd, which recovers stage agents on startup. The next
 archond reports the old and new versions in the feed. An expired drain
@@ -1259,6 +1263,19 @@ and `pushInsteadOf` does not apply to it. A delivered `onto` item has no
 branch of its own on `origin`, so it is not refreshed and an item depending
 on it in the same repository does not start: queue that work `onto` the
 item instead.
+
+When the pull request is merged before the item ships, its work is kept:
+nothing is pushed to the merged branch, and the change is merged over the
+branch it merged into and opened as a pull request of its own from the
+item's branch, with the usual description, a line linking the merged pull
+request and a `risk:` label no lower than that pull request's. From then on
+the item is an ordinary one with that pull request, and its branch is the
+delivered merge. The item stops with a `BLOCKED:` error that keeps its
+commits on its branch and says what to do when the pull request was closed
+without being merged, retargeted to another base, merged at another head
+than the one the item was queued onto, or landed in a way Archon cannot
+prove; when the merge conflicts; or when it changes files and the
+repository has a fast check, which passed only on the unmerged change.
 
 ### Reviewing a contributor's pull request
 

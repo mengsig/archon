@@ -418,3 +418,35 @@ fn a_criss_cross_keeps_a_deletion_from_either_side() {
     restack_criss_cross("x.txt");
     restack_criss_cross("y.txt");
 }
+
+/// A merge of a named commit is of that commit, `Contained` included,
+/// whatever its branch has come to name since the commit was read.
+#[test]
+fn a_merge_at_a_commit_is_of_that_commit_whatever_its_branch_names_by_then() {
+    let f = fixture();
+    let squash = f.squash();
+    let landing = f.find(&squash).expect("landed");
+    let identity = Identity {
+        name: "Archon".into(),
+        email: "archon@localhost".into(),
+    };
+    let over = (f.dep.as_str(), &[][..], &landing);
+    let Merge::Merged { to: moved, .. } = f.merge(&landing) else {
+        panic!("a merge commit");
+    };
+    // The branch moves on, to a commit that holds the landing, after `child` was read.
+    git(&f.repo, &["update-ref", "refs/heads/child", &moved]);
+    let of_branch = merge(&f.shadow, &f.repo, "child", over, &identity).unwrap();
+    assert_eq!(of_branch, Merge::Contained, "the branch as it is now");
+
+    let at = ("child", f.child.as_str());
+    let Merge::Merged { from, to } = merge_at(&f.shadow, &f.repo, at, over, &identity).unwrap()
+    else {
+        panic!("the commit read holds no landing, so it is merged");
+    };
+    assert_eq!(from, f.child, "the commit handed in");
+    let (_, parents) = f.merged(&to, "dep.txt");
+    assert_eq!(parents, format!("{}\n{squash}", f.child));
+    let held = merge_at(&f.shadow, &f.repo, ("child", &moved), over, &identity).unwrap();
+    assert_eq!(held, Merge::Contained, "of the commit handed in");
+}

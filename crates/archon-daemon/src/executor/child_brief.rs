@@ -28,7 +28,7 @@ use archon_core::id::{PipelineRunId, QueueItemId, StageRunId};
 use archon_core::notify::NotificationKind;
 use archon_core::queue::QueueItem;
 use archon_core::run::{StageRun, StageState};
-use archon_pipeline::child_brief::{self, ReviewerOrder};
+use archon_pipeline::child_brief;
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -660,15 +660,13 @@ async fn compose(
         return Ok(None);
     }
     let preamble = carries_preamble(ctx, stage, item).await?;
-    let Some(role) = child_role(ctx, child).await? else {
+    let Some((role, instructions)) = child_role(ctx, child).await? else {
         tracing::info!(%child, "child ended before its request could be sent");
         return Ok(None);
     };
     let order = if role.eq_ignore_ascii_case(REVIEWER_ROLE) {
         let store = ctx.store.lock().await;
-        Some(ReviewerOrder::issued(review::reviews_before_probes(
-            &store, stage,
-        )?))
+        Some(review::reviewer_order(&store, stage)?.for_instructions(&instructions))
     } else {
         None
     };
@@ -684,6 +682,10 @@ async fn compose(
         }
     };
     assert!(note.contains(id), "the note names its item");
+    assert!(
+        order.is_none_or(|order| note.contains(&order.text())),
+        "a reviewer's note states its order"
+    );
     assert_eq!(
         source.is_some(),
         child_brief::pointer(&note).is_some(),
@@ -1002,11 +1004,11 @@ async fn post_legacy_notice(
     stage_note::settle_legacy_notice(&mut *ctx.store.lock().await, &stage.id, told)
 }
 
-/// `child`'s role, or `None` once Aether no longer knows it.
+/// `child`'s role and instructions, or `None` once Aether no longer knows it.
 async fn child_role(
     ctx: &DaemonContext,
     child: &AetherAgentId,
-) -> Result<Option<String>, ArchonError> {
+) -> Result<Option<(String, String)>, ArchonError> {
     let client = ctx.aether.client()?;
     let agent = match client
         .request(Command::GetAgent { id: child.clone() }, "agent")
@@ -1021,7 +1023,11 @@ async fn child_role(
         .get("role")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    Ok(Some(role.to_owned()))
+    let instructions = agent
+        .pointer("/config/instructions")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok(Some((role.to_owned(), instructions.to_owned())))
 }
 
 #[cfg(test)]

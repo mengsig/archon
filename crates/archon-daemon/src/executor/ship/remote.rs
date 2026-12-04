@@ -13,6 +13,7 @@ use archon_queue::Store;
 use serde::Deserialize;
 use tokio::sync::MutexGuard;
 
+use archon_core::pull_request::{OntoPullRequest, PullRequestRef};
 use archon_core::repo::Repo;
 
 use super::super::gh::{self, needs_operator};
@@ -30,13 +31,36 @@ pub(crate) struct Request<'a> {
     pub body: &'a str,
     /// Opened as a draft: a member of an atomic initiative, until all pass.
     pub draft: bool,
+    /// For a reroute, the original PR identifies the repository and the commit pins the head.
+    pub within: Option<(&'a PullRequestRef, &'a str)>,
+}
+
+/// What one delivery pushes: `commit` to `branch`, and, for a change first
+/// meant for the pull request `bound`, only to the repository holding it.
+pub(super) struct Push<'a> {
+    pub branch: &'a str,
+    pub commit: &'a str,
+    pub bound: Option<&'a OntoPullRequest>,
 }
 
 /// Where a push to `origin` goes and as whom, read ahead of the push: no
 /// credential lookup then stands between its last check and `git push`.
 pub(super) struct Prepared {
     url: String,
+    effective: Option<String>,
     token: Option<Token>,
+}
+
+impl Prepared {
+    fn target(&self) -> stack::PushUrl<'_> {
+        match self.effective.as_deref() {
+            Some(effective) => stack::PushUrl::Resolved {
+                origin: &self.url,
+                effective,
+            },
+            None => stack::PushUrl::Origin(&self.url),
+        }
+    }
 }
 
 /// The destination and credentials of a push to `repo`'s `origin`, as the
@@ -56,7 +80,11 @@ pub(super) async fn prepare(
         let url = push_target(&path, token.as_ref())?;
         let named = !matches!(&url, Ok(url) if url.is_empty());
         assert!(named, "a push destination is a URL");
-        Ok(url.map(|url| Prepared { url, token }))
+        Ok(url.map(|url| Prepared {
+            url,
+            effective: None,
+            token,
+        }))
     });
     prepared
         .await
@@ -71,21 +99,31 @@ pub(super) type PushCheck = Box<dyn for<'a> FnOnce(&'a DaemonContext) -> PushGua
 
 /// Push `commit`, the one the checks proved, to `branch` on `repo`'s `origin` as
 /// `prepared`, never forced, unless `check` refuses; what `origin`
-/// already has is a success, so a repeated delivery pushes once.
+/// already has is a success. Return the destination and credentials it used.
 pub(super) async fn push(
     ctx: &DaemonContext,
     repo: &Repo,
     prepared: Prepared,
-    (branch, commit): (&str, &str),
+    push: Push<'_>,
     check: PushCheck,
-) -> Result<Result<(), String>, ArchonError> {
+) -> Result<Result<Prepared, String>, ArchonError> {
+    let Push {
+        branch,
+        commit,
+        bound,
+    } = push;
     assert!(!branch.is_empty(), "a run has a branch");
     assert!(stack::is_commit_id(commit), "the checked commit is pushed");
     let (ctx, path) = (ctx.arc(), repo.path.clone());
     let (branch, commit) = (branch.to_owned(), commit.to_owned());
+    let bound = bound.cloned();
     let pushing = move || {
-        let delivered = (branch.as_str(), commit.as_str());
-        push_now(&ctx, &path, delivered, prepared, check)
+        let push = Push {
+            branch: &branch,
+            commit: &commit,
+            bound: bound.as_ref(),
+        };
+        push_now(&ctx, &path, push, prepared, check)
     };
     tokio::task::spawn_blocking(pushing)
         .await
@@ -95,22 +133,42 @@ pub(super) async fn push(
 fn push_now(
     ctx: &DaemonContext,
     repo: &Path,
-    (branch, commit): (&str, &str),
-    prepared: Prepared,
+    push: Push<'_>,
+    mut prepared: Prepared,
     check: PushCheck,
-) -> Result<Result<(), String>, ArchonError> {
-    let Prepared { url, token } = prepared;
+) -> Result<Result<Prepared, String>, ArchonError> {
+    let Push {
+        branch,
+        commit,
+        bound,
+    } = push;
     let shadow = Shadow::of(&ctx.paths.data_dir, repo)?;
-    let delivered = (branch, commit);
-    let pushed = match stack::push_unless(&shadow, &url, delivered, token.as_ref(), || check(ctx))?
-    {
+    if let Some(onto) = bound {
+        prepared.effective = match super::existing::bound_destination(
+            &shadow,
+            &prepared.url,
+            onto,
+            prepared.token.is_some(),
+        )? {
+            Ok(url) => Some(url),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+    }
+    let pushed = stack::push_unless(
+        &shadow,
+        prepared.target(),
+        (branch, commit),
+        prepared.token.as_ref(),
+        || check(ctx),
+    )?;
+    let pushed = match pushed {
         Ok(pushed) => pushed,
         Err(refusal) => return Ok(Err(refusal)),
     };
     if pushed.status.success() {
-        return Ok(Ok(()));
+        return Ok(Ok(prepared));
     }
-    let shown = |text: String| match &token {
+    let shown = |text: String| match &prepared.token {
         Some(token) => token.redact(&text),
         None => text,
     };
@@ -139,40 +197,47 @@ fn push_target(repo: &Path, token: Option<&Token>) -> Result<Result<String, Stri
 
 /// Push `commit`, the screenshots of a delivery, to `target` under
 /// [`stack::EVIDENCE_REFS`] on `repo`'s `origin`, as [`push`] would; the
-/// destination URL, or an inner `Err` saying why it was not taken.
+/// destination URL, or an inner `Err` saying why it was not taken. A reroute
+/// reuses the resolved destination and credentials from its branch push.
 pub(super) async fn push_evidence(
     binary: &Path,
     data_dir: &Path,
     repo: &Repo,
-    commit: &str,
-    target: &str,
+    (commit, target): (&str, &str),
+    rerouted: Option<Prepared>,
 ) -> Result<Result<String, String>, ArchonError> {
     assert!(stack::is_commit_id(commit), "an evidence commit");
     assert!(target.starts_with(stack::EVIDENCE_REFS), "an evidence ref");
-    let token = match gh::token(binary, repo).await {
-        Ok(token) => token,
-        Err(ArchonError::Invalid(blocked)) => return Ok(Err(blocked)),
-        Err(error) => return Err(error),
+    let prepared = match rerouted {
+        Some(prepared) => {
+            assert!(
+                prepared.effective.is_some(),
+                "a reroute used a verified destination"
+            );
+            prepared
+        }
+        None => match prepare(binary, repo).await? {
+            Ok(prepared) => prepared,
+            Err(refusal) => return Ok(Err(refusal)),
+        },
     };
     let (data_dir, path) = (data_dir.to_owned(), repo.path.clone());
     let (commit, target) = (commit.to_owned(), target.to_owned());
     let pushed = tokio::task::spawn_blocking(move || {
-        let url = match push_target(&path, token.as_ref())? {
-            Ok(url) => url,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
         let shadow = Shadow::of(&data_dir, &path)?;
-        let ran = stack::push_evidence(&shadow, &url, &commit, &target, token.as_ref())?;
+        let to = (commit.as_str(), target.as_str());
+        let ran = stack::push_evidence(&shadow, prepared.target(), to, prepared.token.as_ref())?;
         let said = format!(
             "{} {}",
             ran.stderr_text(),
             String::from_utf8_lossy(&ran.stdout)
         );
-        let said = token
+        let said = prepared
+            .token
             .as_ref()
             .map_or_else(|| said.clone(), |t| t.redact(&said));
         Ok(match ran.status.success() {
-            true => Ok(url),
+            true => Ok(prepared.effective.unwrap_or(prepared.url)),
             false => Err(format!("`origin` did not take `{target}`: {}", said.trim())),
         })
     });
@@ -265,17 +330,31 @@ pub(super) async fn pull_request_with_times(
         request.branch, request.base,
         "a change is for another branch"
     );
-    let found = match open_prs(binary, repo, request.branch).await? {
+    let found = match delivery_prs(binary, repo, request).await? {
         Ok(found) => found,
         Err(refusal) => return Ok(Err(refusal)),
     };
     match found.as_slice() {
         [] => create(binary, repo, request).await,
         [pr] => {
-            if pr.base_ref_name != request.base {
-                retarget(binary, repo, &pr.url, request.base).await?;
+            if pr.base_ref_name == request.base {
+                return Ok(Ok(pr.clone()));
             }
-            Ok(Ok(pr.clone()))
+            retarget(binary, repo, &pr.url, request.base).await?;
+            if request.within.is_none() {
+                return Ok(Ok(pr.clone()));
+            }
+            let after = match delivery_prs(binary, repo, request).await? {
+                Ok(after) => after,
+                Err(blocked) => return Ok(Err(blocked)),
+            };
+            match after.as_slice() {
+                [same] if same.url == pr.url => Ok(verified_base(same, request.base)),
+                _ => Ok(Err(format!(
+                    "BLOCKED: {} could not be confirmed after retargeting",
+                    pr.url
+                ))),
+            }
         }
         several => Ok(Err(format!(
             "GitHub lists {} open pull requests for `{}`; close all but one, then retry the item",
@@ -283,6 +362,80 @@ pub(super) async fn pull_request_with_times(
             request.branch
         ))),
     }
+}
+
+/// A rerouted delivery can only take a PR whose head is the branch and commit it pushed.
+async fn delivery_prs(
+    binary: &Path,
+    repo: &Repo,
+    request: Request<'_>,
+) -> Result<Result<Vec<gh::PullRequest>, String>, ArchonError> {
+    let branch = request.branch;
+    let Some((within, commit)) = request.within else {
+        return open_prs(binary, repo, branch).await;
+    };
+    assert!(stack::is_commit_id(commit), "pinned before the push");
+    let repository = repository_of(within);
+    let listed = match gh::open_headed_of_branch(binary, repo, branch, &repository).await {
+        Ok(listed) => listed,
+        Err(ArchonError::Invalid(blocked)) => return Ok(Err(blocked)),
+        Err(ArchonError::Protocol(why)) => {
+            return Ok(Err(format!(
+                "BLOCKED: cannot verify the pull request for `{branch}`: {why}"
+            )));
+        }
+        Err(ArchonError::Unavailable(why)) if why.to_lowercase().contains("unknown json field") => {
+            return Ok(Err(format!(
+                "BLOCKED: cannot verify the pull request for `{branch}`: {why}"
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+    if listed.len() > 1 {
+        return Ok(Err(format!(
+            "BLOCKED: GitHub lists {} open pull requests for `{branch}` in {repository}; close all but one and retry",
+            listed.len()
+        )));
+    }
+    let found = listed
+        .into_iter()
+        .map(|headed| verified_head(headed, within, branch, commit));
+    Ok(found.collect())
+}
+
+fn verified_head(
+    headed: gh::Headed,
+    within: &PullRequestRef,
+    branch: &str,
+    commit: &str,
+) -> Result<gh::PullRequest, String> {
+    let pr = &headed.pr;
+    assert!(pr.is_open(), "checked when listed");
+    assert_eq!(pr.head_ref_name, branch, "checked when listed");
+    if let Some(blocked) = outside(within, &pr.url) {
+        return Err(blocked);
+    }
+    let head_repo = headed.head_repository();
+    if headed.is_cross_repository
+        || !head_repo
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&within.repository))
+    {
+        return Err(format!(
+            "BLOCKED: GitHub did not confirm {} has its head branch `{branch}` in {} (reported head repository: {})",
+            pr.url,
+            repository_of(within),
+            head_repo.as_deref().unwrap_or("unknown")
+        ));
+    }
+    if pr.head_ref_oid.as_deref() != Some(commit) {
+        return Err(format!(
+            "BLOCKED: {} shows head {} for `{branch}`; the pushed commit was {commit}",
+            pr.url,
+            pr.head_ref_oid.as_deref().unwrap_or("unknown")
+        ));
+    }
+    Ok(headed.pr)
 }
 
 /// Open `request` and return its URL as GitHub then lists it. A refused
@@ -293,10 +446,7 @@ async fn create(
     request: Request<'_>,
 ) -> Result<Result<gh::PullRequest, String>, ArchonError> {
     assert!(!request.branch.is_empty() && !request.base.is_empty());
-    assert_ne!(
-        request.branch, request.base,
-        "a pull request is for another branch"
-    );
+    assert_ne!(request.branch, request.base);
     let mut args = vec![
         "pr",
         "create",
@@ -312,13 +462,22 @@ async fn create(
     if request.draft {
         args.push("--draft");
     }
+    let named = request.within.map(|(within, _)| repository_of(within));
+    if let Some(named) = &named {
+        // Named, so no other repository `gh` selects by now is written to.
+        args.extend(["--repo", named.as_str()]);
+    }
     let created = gh::run(binary, repo, &args, Some(request.body)).await?;
-    let listed = match open_prs(binary, repo, request.branch).await? {
+    let listed = match delivery_prs(binary, repo, request).await? {
         Ok(listed) => listed,
         Err(refusal) => return Ok(Err(refusal)),
     };
     if let [pr] = listed.as_slice() {
-        return Ok(Ok(pr.clone()));
+        return Ok(if request.within.is_some() {
+            verified_base(pr, request.base)
+        } else {
+            Ok(pr.clone())
+        });
     }
     let said = created.detail();
     if let Some(blocked) = needs_operator("opening the pull request", &said) {
@@ -339,6 +498,18 @@ async fn create(
         listed.len(),
         request.branch
     )))
+}
+
+fn verified_base(pr: &gh::PullRequest, base: &str) -> Result<gh::PullRequest, String> {
+    assert!(pr.is_open(), "verified open on this listing");
+    assert!(!base.is_empty(), "the requested destination");
+    if pr.base_ref_name == base {
+        return Ok(pr.clone());
+    }
+    Err(format!(
+        "BLOCKED: {} targets `{}` after the change, but delivery requires `{base}`",
+        pr.url, pr.base_ref_name
+    ))
 }
 
 fn create_refusal(request: Request<'_>, said: &str) -> Option<String> {
@@ -430,6 +601,66 @@ pub(in crate::executor) async fn auto_merge(
         .map_err(refusal)
 }
 
+/// The repository holding `pr` as `gh --repo` takes it, its host named too.
+pub(super) fn repository_of(pr: &PullRequestRef) -> String {
+    assert!(!pr.host.is_empty(), "a pull request is on a host");
+    assert!(pr.repository.contains('/'), "an `owner/name`");
+    format!("{}/{}", pr.host, pr.repository)
+}
+
+/// Why `gh` in `repo` is not asked to find, open or label anything for a
+/// change bound to the repository holding `within`: it works on another
+/// one, or on one of that name on another host. `None` when it selects it.
+pub(super) async fn selects_elsewhere(
+    binary: &Path,
+    repo: &Repo,
+    within: &PullRequestRef,
+) -> Result<Option<String>, ArchonError> {
+    let ours = format!("https://{}", repository_of(within));
+    let viewed = match gh::text(binary, repo, &["repo", "view", "--json", "url"]).await {
+        Ok(viewed) => viewed,
+        Err(ArchonError::Invalid(blocked)) => return Ok(Some(blocked)),
+        Err(error) => return Err(error),
+    };
+    let selected: Selected = serde_json::from_str(&viewed)
+        .map_err(|e| ArchonError::Protocol(format!("invalid `gh repo view` response: {e}")))?;
+    let theirs = selected.url.trim_end_matches('/');
+    if !theirs.starts_with("https://") {
+        return Err(ArchonError::Protocol(format!(
+            "`gh repo view` gave {theirs:?} for the repository's URL"
+        )));
+    }
+    if theirs.eq_ignore_ascii_case(&ours) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "BLOCKED: `gh` in this repository works on {theirs}, not on {ours}, where this change's \
+         pull request merged, so nothing was pushed, opened or changed there. Point `gh repo \
+         set-default` at {ours} and retry the item"
+    )))
+}
+
+#[derive(Deserialize)]
+struct Selected {
+    url: String,
+}
+
+/// Why the pull request at `url` is not taken for a change bound to the
+/// repository holding `within`: it is in another one, or on another host.
+pub(super) fn outside(within: &PullRequestRef, url: &str) -> Option<String> {
+    assert!(!url.is_empty(), "a pull request GitHub listed");
+    let ours = repository_of(within);
+    let inside = |pr: PullRequestRef| repository_of(&pr).eq_ignore_ascii_case(&ours);
+    if PullRequestRef::from_url(url).is_some_and(inside) {
+        return None;
+    }
+    Some(format!(
+        "BLOCKED: `gh` gave {url} for this change, which is not in {ours}, where its pull \
+         request merged; it was not changed, labelled or recorded. Point `gh repo set-default` \
+         at https://{ours} and retry the item"
+    ))
+}
+
 /// The `gh pr merge` flag of the first method the repository allows:
 /// squash, then a merge commit, then rebase.
 pub(in crate::executor) async fn merge_method(
@@ -501,6 +732,41 @@ mod tests {
         let ruled = "!\trefs/heads/a/b:refs/heads/a/b\t[remote rejected] (protected branch hook declined)\n";
         assert!(push_refusal("a/b", ruled).unwrap().starts_with("BLOCKED:"));
         assert_eq!(push_refusal("a/b", ""), None);
+    }
+
+    #[test]
+    fn only_a_pull_request_of_the_named_repository_is_inside_it() {
+        let within = PullRequestRef::from_url("https://github.com/o/r/pull/100").unwrap();
+        assert_eq!(outside(&within, "https://github.com/o/r/pull/7"), None);
+        assert_eq!(outside(&within, "https://github.com/O/R/pull/7"), None);
+        for foreign in [
+            "https://github.com/fork/r/pull/7",
+            "https://github.com/o/r-evil/pull/7",
+            "https://github.com/o/r/pull/",
+            "https://github.com/o/r/pull/7/files",
+            "https://evil.example/o/r/pull/7",
+            "https://github.com/o/r/pull\u{e9}",
+        ] {
+            let refusal = outside(&within, foreign).expect(foreign);
+            assert!(refusal.starts_with("BLOCKED:"), "{refusal}");
+            assert!(refusal.contains(foreign) && refusal.contains("not in github.com/o/r,"));
+        }
+    }
+
+    /// A repository of the same name on another host is another repository:
+    /// a github.com mirror of an Enterprise one, or the other way round.
+    #[test]
+    fn a_repository_is_named_with_its_host() {
+        let public = PullRequestRef::from_url("https://github.com/o/r/pull/100").unwrap();
+        let hosted = PullRequestRef::from_url("https://ghe.example.com/o/r/pull/100").unwrap();
+        assert_eq!(repository_of(&public), "github.com/o/r");
+        assert_eq!(repository_of(&hosted), "ghe.example.com/o/r");
+
+        assert_eq!(outside(&hosted, "https://ghe.example.com/o/r/pull/7"), None);
+        let mirror = outside(&hosted, "https://github.com/o/r/pull/7").expect("another host");
+        assert!(mirror.contains("not in ghe.example.com/o/r,"), "{mirror}");
+        let other = outside(&public, "https://ghe.example.com/o/r/pull/7").expect("another host");
+        assert!(other.contains("not in github.com/o/r,"), "{other}");
     }
 
     #[test]

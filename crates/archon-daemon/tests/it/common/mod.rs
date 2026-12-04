@@ -912,6 +912,8 @@ struct FakeState {
     /// Agents whose accepted cancel leaves them live until `kill`.
     slow_cancels: BTreeSet<AetherAgentId>,
     outcome_failures: VecDeque<ArchonError>,
+    /// Every task `task_outcome` was asked about, in order.
+    outcome_reads: Vec<AetherTaskId>,
     /// Tasks whose `task_outcome` always fails with this Aether error.
     unreadable: BTreeMap<AetherTaskId, String>,
     lost_replies: u32,
@@ -986,6 +988,8 @@ struct FakeState {
     lost_message_replies: u32,
     /// Agents a stage agent delegated to, as Aether holds them.
     delegated: Vec<Descendant>,
+    /// Children created, including any the fleet has since forgotten.
+    delegated_count: usize,
     /// Their creations and task settlements in Aether's event order.
     event_order: Vec<Event>,
     descendant_failures: VecDeque<ArchonError>,
@@ -1000,6 +1004,14 @@ struct FakeState {
     stalls: Vec<(String, Arc<tokio::sync::Semaphore>)>,
     /// What `pulse` reports of an agent's tree; an empty pulse otherwise.
     pulses: BTreeMap<AetherAgentId, TreePulse>,
+    /// Agents `waits_on_inbox` shows waiting on their inbox alone.
+    inbox_waits: BTreeSet<AetherAgentId>,
+    /// Every stage agent waits on its inbox alone, as one parked before its spawn was bound.
+    every_agent_waits_on_inbox: bool,
+    /// The next `waits_on_inbox` calls fail with these errors, in order.
+    inbox_wait_failures: VecDeque<ArchonError>,
+    /// How many more `waits_on_inbox` reads show an agent waiting before it stops.
+    inbox_wait_reads_left: BTreeMap<AetherAgentId, usize>,
     /// The pulse an agent reports once it was read this many more times.
     pulses_after_reads: BTreeMap<AetherAgentId, (usize, TreePulse)>,
     /// What `open_tool_call` reports of an agent until its turn is interrupted.
@@ -1013,6 +1025,7 @@ struct FakeState {
     update_hook: Option<Box<dyn FnOnce() + Send>>,
     /// Runs once, as the next `interrupt` is made.
     interrupt_hook: Option<Box<dyn FnOnce() + Send>>,
+    open_call_hook: Option<Box<dyn FnOnce() + Send>>,
     /// Runs once, as the next `network_default` is read.
     host_context_hook: Option<(usize, Box<dyn FnOnce() + Send>)>,
     network_hook: Option<Box<dyn FnOnce() + Send>>,
@@ -1162,6 +1175,12 @@ impl FakeBackend {
     /// The next `task_outcome` calls fail with these errors, in order.
     pub fn fail_next_outcome(&self, error: ArchonError) {
         self.state().outcome_failures.push_back(error);
+    }
+
+    /// How many times `task_outcome` was asked about `task`, failed calls included.
+    pub fn outcome_reads(&self, task: &AetherTaskId) -> usize {
+        let state = self.state();
+        state.outcome_reads.iter().filter(|t| *t == task).count()
     }
 
     /// The next `spawn` creates its agent but the reply is lost
@@ -1440,9 +1459,42 @@ impl FakeBackend {
         self.state().interrupt_hook = Some(Box::new(hook));
     }
 
+    /// Run `hook` after the next open call snapshot was read.
+    pub fn after_next_open_call(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state().open_call_hook = Some(Box::new(hook));
+    }
+
     /// `pulse` reports `pulse` for `agent`'s tree from now on.
     pub fn set_pulse(&self, agent: &AetherAgentId, pulse: TreePulse) {
         self.state().pulses.insert(agent.clone(), pulse);
+    }
+
+    /// `waits_on_inbox` shows `agent` waiting on its inbox alone, or not, from now on.
+    pub fn set_waits_on_inbox(&self, agent: &AetherAgentId, waits: bool) {
+        let mut state = self.state();
+        match waits {
+            true => drop(state.inbox_waits.insert(agent.clone())),
+            false => drop(state.inbox_waits.remove(agent)),
+        }
+    }
+
+    /// The next `waits_on_inbox` calls fail with these errors, in order.
+    pub fn fail_next_waits_on_inbox(&self, error: ArchonError) {
+        self.state().inbox_wait_failures.push_back(error);
+    }
+
+    /// `agent` waits on its inbox for `reads` more `waits_on_inbox` reads and then no
+    /// more, as when a message makes it ready between two of them.
+    pub fn stop_waiting_on_inbox_after_reads(&self, agent: &AetherAgentId, reads: usize) {
+        assert!(reads >= 1, "the current wait is read at least once");
+        let mut state = self.state();
+        assert!(state.inbox_waits.contains(agent), "only a wait ends");
+        state.inbox_wait_reads_left.insert(agent.clone(), reads);
+    }
+
+    /// Every stage agent, spawned or yet to be, waits on its inbox alone from now on.
+    pub fn every_agent_waits_on_inbox(&self) {
+        self.state().every_agent_waits_on_inbox = true;
     }
 
     /// `agent` reports `pulse` once its current pulse was read `reads` more
@@ -1474,6 +1526,13 @@ impl FakeBackend {
     /// interrupted.
     pub fn set_open_call(&self, agent: &AetherAgentId, call: OpenToolCall) {
         self.state().open_calls.insert(agent.clone(), call);
+    }
+
+    pub fn finish_open_call(&self, agent: &AetherAgentId) {
+        assert!(
+            self.state().open_calls.remove(agent).is_some(),
+            "the call was open"
+        );
     }
 
     /// `is_live` reports the delegated `agent` live, as Aether does while it works.
@@ -1588,10 +1647,12 @@ impl FakeBackend {
         let mut state = self.state();
         let known = state.knows(parent) || state.delegated.iter().any(|d| d.agent == *parent);
         assert!(known, "only a created agent delegates: {parent}");
-        let n = state.delegated.len() + 1;
+        state.delegated_count += 1;
+        let n = state.delegated_count;
         // As Aether names an agent: `agt_` and the 26 characters of a ULID.
         let agent = AetherAgentId::parse(&format!("agt_{n:026}")).expect("agent id");
         let task = AetherTaskId::parse(&format!("tsk_child{n:04}")).expect("task id");
+        assert!(!state.outcomes.contains_key(&task), "a new child task");
         state.event_order.push(Event::Created(agent.clone()));
         state.delegated.push(Descendant {
             agent: agent.clone(),
@@ -1607,13 +1668,13 @@ impl FakeBackend {
         agent
     }
 
-    /// The delegated `agent` completed its task with `structured` as its
-    /// result, as a reviewer returns its verdict.
+    /// The delegated `agent` completed its task with only a structured result.
+    /// Use `complete_delegated_with` to test a reviewer's prose.
     pub fn complete_delegated(&self, agent: &AetherAgentId, structured: serde_json::Value) {
         self.complete_delegated_with(
             agent,
             StageOutcome::Completed {
-                summary: "reviewed".into(),
+                summary: String::new(),
                 structured: Some(structured),
             },
         );
@@ -1635,7 +1696,7 @@ impl FakeBackend {
             .clone()
             .expect("a delegated agent has a task");
         let outcome = StageOutcome::Completed {
-            summary: "reviewed".into(),
+            summary: String::new(),
             structured: Some(structured),
         };
         state.settle(task, outcome);
@@ -1721,6 +1782,20 @@ impl FakeBackend {
         let before = state.delegated.len();
         state.delegated.retain(|d| d.agent != *agent);
         assert_eq!(state.delegated.len() + 1, before, "a delegated agent");
+    }
+
+    pub fn forget_settlement_order(&self, agent: &AetherAgentId) {
+        let mut state = self.state();
+        let task = state
+            .delegated
+            .iter()
+            .find(|child| child.agent == *agent)
+            .and_then(|child| child.task.clone())
+            .expect("a delegated task");
+        assert!(state.outcomes.contains_key(&task));
+        state
+            .event_order
+            .retain(|event| *event != Event::Settled(task.clone()));
     }
 
     /// The next `descendants` calls fail with these errors, in order.
@@ -2079,11 +2154,14 @@ impl AgentBackend for FakeBackend {
                 "aether: no live agent {agent}"
             )));
         }
-        if let Some(choice) = &update.choice
-            && let Some(child) = state.delegated.iter_mut().find(|d| d.agent == *agent)
-        {
-            child.model = choice.model.clone();
-            child.effort = Some(choice.effort);
+        if let Some(child) = state.delegated.iter_mut().find(|d| d.agent == *agent) {
+            if let Some(choice) = &update.choice {
+                child.model = choice.model.clone();
+                child.effort = Some(choice.effort);
+            }
+            if let Some(deadline) = update.deadline {
+                child.deadline = Some(deadline);
+            }
         }
         state.updates.push((agent.clone(), update));
         let hook = state.update_hook.take();
@@ -2174,6 +2252,29 @@ impl AgentBackend for FakeBackend {
         Ok(delegated.and_then(|d| d.effort))
     }
 
+    async fn waits_on_inbox(&self, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
+        let mut state = self.state();
+        if let Some(error) = state.inbox_wait_failures.pop_front() {
+            return Err(error);
+        }
+        if !state.knows(agent) {
+            return Ok(None);
+        }
+        let stage_agent = state.is_stage_agent(agent);
+        let waits =
+            state.inbox_waits.contains(agent) || (stage_agent && state.every_agent_waits_on_inbox);
+        let left = state.inbox_wait_reads_left.get_mut(agent);
+        let spent = left.is_some_and(|left| {
+            *left -= 1;
+            *left == 0
+        });
+        if spent {
+            state.inbox_wait_reads_left.remove(agent);
+            state.inbox_waits.remove(agent);
+        }
+        Ok(Some(waits))
+    }
+
     async fn pulse(&self, agent: &AetherAgentId) -> Result<Option<TreePulse>, ArchonError> {
         let delay = self.state().slow_answers.get(agent).copied();
         if let Some(delay) = delay {
@@ -2210,7 +2311,17 @@ impl AgentBackend for FakeBackend {
         &self,
         agent: &AetherAgentId,
     ) -> Result<Option<OpenToolCall>, ArchonError> {
-        Ok(self.state().open_calls.get(agent).cloned())
+        let (open, hook) = {
+            let mut state = self.state();
+            (
+                state.open_calls.get(agent).cloned(),
+                state.open_call_hook.take(),
+            )
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(open)
     }
 
     /// The lead is the blocked agent; its pulse no longer reports one.
@@ -2241,6 +2352,7 @@ impl AgentBackend for FakeBackend {
 
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError> {
         let mut state = self.state();
+        state.outcome_reads.push(task.clone());
         if let Some(error) = state.outcome_failures.pop_front() {
             return Err(error);
         }

@@ -3176,37 +3176,9 @@ lead with reviewers of its own, or whose
 run's replaced lead had them, is judged by them alone. Archon never posts
 the comment itself.
 
-A child of a live, owing lead delegated with role `reviewer` that
-completes with no verdict the gate reads (`executor/review/restate.rs`) is
-told to the lead at once: archond records the reviewer under
-`review_restate:<stage run>` and sends one note keyed
-`archon:restate:<stage run>:<reviewer>` with the reason and the result shape
-for a replacement reviewer. The note reaches a running turn at its next model
-call. It does not interrupt the turn: on codex an interrupted turn could end
-with the note read and the lead parked for mail that never came, until the
-item's deadline. A lead that completes first meets the record precheck, which
-refuses the same reviewer. A replayed event resends only the keyed note; a
-stage attempt gets at most `MAX_NOTES` (two) and a resumed one (§6.7) none.
-The note reads nothing as a verdict: the gate judges the record unchanged.
+The reviewer submits each verdict while its session is live. An unreadable verdict gets one restatement request in that session. Inbox replay uses the recipient sequence to recognize the original submission. If a terminal reviewer cannot restate, committed work can ship with an incomplete review.
 
-A reviewer whose tools could not run (a sandbox or mount failure) completes
-with `"verdict": "unable"` and a `reason`, never a fail: it read nothing, so
-`Verdict::read_result` refuses it as no verdict and it counts for no round.
-A reviewer whose task failed (not Aether's cost-budget stop) gave no verdict
-either and is read the same way. Its lead gets a distinct note, recorded
-under `review_unable:<stage run>`: replace that reviewer on one of the other
-reviewer models its contract names (the issuing spawn's `exempt_models`), or
-on the same one when it names no other. Aether does not say which reviewer
-replaces which, so a reviewer delegated after a failure settled (each record
-keeps how many children the lead had then, as reports do) stands for its
-replacement: if it cannot run either, the note asks the lead to `fail_task`
-with `REVIEWER INFRASTRUCTURE:`, and later ones are left to the gate; a
-readable one closes that failure alone, and after a stop closes nothing. A
-parallel reviewer delegated before gets its own replacement. The record holds
-eight failures; each one past it gets the stop note too. An earlier archond's
-record (agents alone) reads as failures any later one replaces. That prefix
-ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a
-sandbox. The run is classed `infrastructure`, never `review`. When
+An `unable` verdict reports an infrastructure failure and consumes no round or restatement. If capacity remains within the two-reviewer limit, the lead can start a replacement. If the replacement also cannot run, the incomplete review records the reviewer cap. When
 the same result is the ship record (§8.7), the branch head must hold the
 record's `tree`, the tree delivery later checks: what ships is what was read.
 

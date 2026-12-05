@@ -53,25 +53,9 @@ The workers report (claims to verify, not evidence):
    subject where it states none), with the configured Git identity, never
    overridden, and no model or tool attribution. Do not commit the plan
    file, which is not part of the change. Do not push.
-5. **Review.** Delegate the reviewers your contract's Review on record
-   section asks for, on the committed change, with `wait: false`: each a
-   fresh leaf that shares your workspace and only reads, on a model other
-   than yours where the policy allows, at medium effort or higher whatever
-   your own, told to probe the request's behaviour itself. Hand each the acceptance criteria,
-   the exact base and head commits (`{{base_commit}}`
-   and `git rev-parse HEAD`), the changed paths, the checks you ran with
-   their results, and the risks you know of. While they read, run the
-   project's build, lint and full test suite once (the fast checks
-   where your Checks section says so).
-6. **Fix findings.** Only blocking findings, as your contract defines them,
-   fail. Fix them in new commits, rerun the checks they affect, and
-   re-review as your contract says: one new reviewer reads only the fix,
-   given the open findings. Leave follow-ups open and list them in the
-   `pr.body`.
-7. **Finish or fail.** Use step 2 to request a worker retry. For any
-   other unresolved blocking finding, failed check or required review
-   that did not run, call `fail_task`. Use `BLOCKED:` for missing access.
-   Leave a clean working tree, with every child finished or cancelled.
+5. **Review.** Follow the level in the stage contract. Choose an allowed model and effort for the first reviewer, honoring the review pin, and state why. Give it the base, head, scope, checks and risks. Ask for every critique and evidence in round one. Start the second reviewer with the first findings when requested, or always at strict.
+6. **Fix findings.** Fix both lists, commit, rerun the affected checks and message the same reviewers. Each verifies its own findings plus regressions. Keep non-blocking follow-ups in the PR.
+7. **Finish.** After three rounds, two reviewers, or one unsuccessful restatement, deliver finished committed work with the incomplete reason and open blocking findings. Fail for failed checks, missing commits or unshippable work. Wait for parallel capacity when needed.
 
 Call `complete_task` with the `structured` data your contract requires:
 the ship record and, where reviewers were asked for, the review record

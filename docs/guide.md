@@ -641,16 +641,7 @@ every outcome to the feed itself and wakes the orchestrator for:
 - an item tagged `notify` (`archon queue add --tag notify`, or the
   orchestrator's own choice when it wants to act on the result);
 - an item a GitHub thread asked for, to post the result there;
-- a review-fix loop that has failed three rounds (commits a reviewer failed
-  with a blocking finding) in one stage attempt: Archon stops the stage with an
-  `ESCALATE:` failure that lists the open blocking findings and the last failed
-  head, which ends the run. The orchestrator decides: it continues with
-  `retry_item`, accepts the head with a `brief_append` that moves the open
-  findings to follow-ups and has it read whole again, or leaves it failed. A retry on the branch keeps the
-  earlier reviews, so its new lead reviews only the new commits once those
-  reviews make the level. Aether cannot
-  resume the lead that escalated, so the orchestrator's `brief_append` gives the
-  new lead the head and the open findings;
+- committed work delivered with an incomplete review. The stage result and PR give the reason, open blocking count and findings. The orchestrator decides what follows;
 - a stage agent's relay, escalation or question, a gate that opened, your
   answer to its question, feedback on a report, a budget that was reached, a
   cancelled helper.
@@ -1552,7 +1543,7 @@ risk and from what you told it, within a ceiling that only you can raise.
 
 | Knob | Values (default first) | What it changes |
 | --- | --- | --- |
-| `review` | `standard`, `strict`, `none` | how much independent checking the change gets. With no pipeline named the item runs `direct`; in `adaptive` or `direct` the stage agent delegates one, three or no reviewers and Archon verifies them. Any other pipeline has the level its gated stages give it, whatever its reviewer count: a gated review or test stage makes it `standard` and both make it `strict`, so `refactor` is `strict` with one reviewer |
+| `review` | `standard`, `strict`, `none` | how much independent checking the change gets. With no pipeline named the item runs `direct`; in `adaptive` or `direct` standard starts one reviewer who can request a second, strict requires two, and none uses zero. Any other pipeline has the level its gated stages give it, whatever its reviewer count: a gated review or test stage makes it `standard` and both make it `strict`, so `refactor` is `strict` with one reviewer |
 | `proposal` | `off`, `lavish` | `lavish`: a proposal page first, and nothing is built until you approve it |
 | `report` | `off`, `with-pr`, `before-pr` | a change report in the PR; `before-pr` waits for your approval before the PR |
 | `merge` | `manual`, `auto` | `auto`: Archon asks GitHub to merge the PR once its checks allow |

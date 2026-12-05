@@ -682,6 +682,20 @@ fn direct_is_one_work_stage_that_archond_ships() {
     );
 }
 
+#[test]
+fn a_separate_ship_stage_still_requires_the_standard_reviewer() {
+    let mut spec = support::builtin("adaptive");
+    spec.file.pipeline.ship = None;
+    let build = spec.stage("build").unwrap().clone();
+    let mut ship = build.clone();
+    ship.id = "ship".into();
+    ship.kind = StageKind::Ship;
+    spec.file.stages.push(ship);
+    let duty = spec.review_duty(&build).unwrap();
+    assert_eq!(duty.reviewers, 1);
+    assert!(!duty.may_skip);
+}
+
 /// Outcome evidence reads a review-only run's lead as the review: it fails
 /// through `fail_task`, with no review on record to say so.
 #[test]

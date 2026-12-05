@@ -118,8 +118,7 @@ pub fn reviewers(level: ReviewLevel) -> u32 {
 pub struct ReviewDuty {
     /// Independent reviewers that must pass the change; none at level `none`.
     pub reviewers: u32,
-    /// Whether a reasoned `skipped` stands in for the one reviewer: only where
-    /// a ship agent still judges it, as pipelines with a ship stage have.
+    /// Allows old records in which a ship agent judged a reasoned skip.
     pub may_skip: bool,
     /// Whether the review is all its run does (a review-only run's lead, with
     /// reviewers): its result records the verdict, a fail included, through `complete_task`.
@@ -418,18 +417,12 @@ impl PipelineSpec {
             return None;
         }
         let reviewers = reviewers(review.level);
-        let ship_agent = self.file.stages.iter().any(|s| s.kind == StageKind::Ship);
-        let duty = ReviewDuty {
+        Some(ReviewDuty {
             reviewers,
-            may_skip: ship_agent && reviewers == 1,
+            may_skip: false,
             // At level `none` nothing is reviewed, so there is no verdict to record.
             records_verdict: !self.delivers() && reviewers > 0,
-        };
-        assert!(
-            !(duty.may_skip && duty.records_verdict),
-            "a ship agent delivers"
-        );
-        Some(duty)
+        })
     }
 
     /// The effort a plan key gets when it names none: a stage's, or, for the

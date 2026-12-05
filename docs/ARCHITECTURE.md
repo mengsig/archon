@@ -3230,10 +3230,7 @@ level asks`, as the last line of the stage's summary, from the structured
 data, so a later stage and the pull request body carry the record rather than
 the lead's prose.
 
-A pipeline that still ends in a `ship` stage of its own may also record
-`{"review": {"verdict": "skipped", "reason": "…"}}` at `standard`, for that
-agent to judge (`REVIEW: skipped: <reason>`). Where archond ships, nothing
-judges a skip, so only a verified pass counts.
+The same reviewer counts apply when a separate `ship` stage delivers the work.
 
 ### 8.3 Stage prompt files
 

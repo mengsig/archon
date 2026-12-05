@@ -207,7 +207,7 @@ async fn accept_live_verdict(
     if let Some(req) = &verdict.escalate
         && refused.is_none()
     {
-        tally.record_escalation(&child.agent, &verdict.head, req.clone());
+        tally.record_escalation(child, (beneath, seen), &verdict.head, req.clone());
     }
     if let Some(seq) = inbox {
         tally.last_inbox = Some((seq, refused.clone()));
@@ -770,7 +770,7 @@ async fn read_child(
             .await?
             .is_none()
     {
-        tally.record_escalation(&child.agent, &verdict.head, req.clone());
+        tally.record_escalation(child, (beneath, seen), &verdict.head, req.clone());
     }
     tally.record(&child.agent, Ok(Some(verdict.clone())));
     Ok(Some(verdict))
@@ -985,6 +985,37 @@ pub(super) struct EscalationRecord {
     head: Option<String>,
     pub by: String,
     pub request: EscalationRequest,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    existing_children: Vec<String>,
+}
+
+impl EscalationRecord {
+    pub(super) fn accepts_reader(
+        &self,
+        agent: &str,
+        (later_attempt, reports): (bool, &[Report]),
+    ) -> bool {
+        assert!(!self.by.is_empty());
+        assert!(!agent.is_empty());
+        if self.by == agent || self.existing_children.iter().any(|id| id == agent) {
+            return false;
+        }
+        // Older journals can prove the requester was the only child only from its report.
+        later_attempt
+            || !self.existing_children.is_empty()
+            || reports
+                .iter()
+                .find(|report| {
+                    report.agent == self.by
+                        && self.head.as_deref().is_none_or(|head| {
+                            report
+                                .head
+                                .as_deref()
+                                .is_some_and(|reviewed| same_commit(head, reviewed))
+                        })
+                })
+                .is_some_and(|report| report.seen == Some(1))
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1107,15 +1138,27 @@ impl Tally {
         }
     }
 
-    fn record_escalation(&mut self, by: &AetherAgentId, head: &str, request: EscalationRequest) {
-        let by = by.to_string();
-        if !self.escalations.iter().any(|e| e.by == by) {
-            self.escalations.push(EscalationRecord {
-                by,
-                head: Some(head.into()),
-                request,
-            });
+    fn record_escalation(
+        &mut self,
+        child: &Descendant,
+        (beneath, seen): (&[Descendant], usize),
+        head: &str,
+        request: EscalationRequest,
+    ) {
+        let by = child.agent.to_string();
+        if self.escalations.iter().any(|e| e.by == by) {
+            return;
         }
+        let children = super::own_children(&child.parent, beneath);
+        assert!(seen <= children.len());
+        let existing_children: Vec<_> = children[..seen].iter().map(ToString::to_string).collect();
+        assert!(existing_children.contains(&by));
+        self.escalations.push(EscalationRecord {
+            by,
+            head: Some(head.into()),
+            request,
+            existing_children,
+        });
     }
 
     fn record_round(&mut self, agent: &AetherAgentId, verdict: &Verdict) {

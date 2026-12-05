@@ -503,7 +503,6 @@ fn unfulfilled_escalation(
     let mut admitted_since = BTreeSet::new();
     for stage in std::iter::once(source).chain(previous.iter().rev()) {
         let tally = rounds::load_from(store, &stage.id)?;
-        admitted_since.extend(tally.admitted_reviewers);
         for escalation in tally.escalations {
             if stage.id != source.id && !pass.reviewers.iter().any(|r| r.agent == escalation.by) {
                 continue;
@@ -513,8 +512,9 @@ fn unfulfilled_escalation(
                     ArchonError::Corrupt(format!("stored escalation model: {err}"))
                 })?;
             let secondary = pass.reviewers.iter().any(|reviewer| {
-                reviewer.agent != escalation.by
-                    && admitted_since.contains(&reviewer.agent)
+                let later = admitted_since.contains(&reviewer.agent);
+                (later || tally.admitted_reviewers.contains(&reviewer.agent))
+                    && escalation.accepts_reader(&reviewer.agent, (later, &tally.reports))
                     && reviewer.model.parse::<ModelRef>().is_ok_and(|model| {
                         catalog.canonical_alias(&model) == catalog.canonical_alias(&requested)
                     })
@@ -525,6 +525,7 @@ fn unfulfilled_escalation(
                 ))));
             }
         }
+        admitted_since.extend(tally.admitted_reviewers);
     }
     Ok(None)
 }
@@ -565,7 +566,29 @@ async fn incomplete_if_owed(
             return Ok(None);
         }
     }
-    rounds::incomplete_delivery(ctx, stage).await
+    let incomplete = rounds::incomplete_delivery(ctx, stage).await?;
+    Ok(incomplete.map(|(reason, mut open)| {
+        if let Some(Err(refusal)) = found
+            && let Some(decisions) = &refusal.review_decisions
+        {
+            append_open_blockers(&mut open, decisions);
+        }
+        (reason, open)
+    }))
+}
+
+fn append_open_blockers(open: &mut Vec<String>, decisions: &BlockerDecisions) {
+    let mut ids: BTreeSet<String> = open
+        .iter()
+        .filter_map(|finding| finding.split_once(": ").map(|(id, _)| id.to_owned()))
+        .collect();
+    for blocker in &decisions.open {
+        assert!(!blocker.id.is_empty());
+        assert!(is_commit_id(&blocker.head));
+        if ids.insert(blocker.id.clone()) {
+            open.push(format!("{}: {}", blocker.id, blocker.description));
+        }
+    }
 }
 
 async fn record_verified(
@@ -650,24 +673,6 @@ async fn reviewers(
     );
     assert!(owed > 0, "a review is owed before checking reviewers");
     let lead = lead_of(stage)?;
-    if let Selection::Named(names) = selection
-        && direct_reviewers(lead, beneath).next().is_some()
-        && names
-            .iter()
-            .any(|id| !direct_reviewers(lead, beneath).any(|child| child.agent.as_str() == id))
-    {
-        let tally = rounds::attempt_children(ctx, &stage.id).await?;
-        for child in direct_reviewers(lead, beneath) {
-            if let Some(rounds::UncountedRead::Unreadable(why)) =
-                tally.uncounted.get(child.agent.as_str())
-            {
-                return Ok(Err(Refusal::work(format!(
-                    "earlier reviewer {} {why}",
-                    child.agent
-                ))));
-            }
-        }
-    }
     if let Some(kept) = kept_pass(ctx, (run, stage), (lead, beneath), selection).await? {
         return Ok(kept);
     }
@@ -1377,7 +1382,7 @@ async fn verify_choice(
     (run, stage, recorded): (&PipelineRun, &StageRun, &RecordedIds),
     beneath: &[Descendant],
     (owed, carried): (u32, &Carried),
-    chosen: Chosen<'_>,
+    mut chosen: Chosen<'_>,
     shipped: Option<String>,
 ) -> Result<Finding, ArchonError> {
     assert!(
@@ -1385,6 +1390,9 @@ async fn verify_choice(
         "at least one reviewer was picked"
     );
     assert_eq!(chosen.picked.len(), chosen.verdicts.len());
+    if recorded.persistent {
+        restore_discarded_named_failures(ctx, stage, &mut chosen.verdicts).await?;
+    }
     let checked = check_chosen(
         ctx,
         (run, stage, recorded),
@@ -1403,6 +1411,28 @@ async fn verify_choice(
     .await?;
     let checked = beside_tree(&run.workspace, checked, shipped).await?;
     conclude(ctx, (lead_of(stage)?, beneath), carried, chosen, checked).await
+}
+
+async fn restore_discarded_named_failures(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reads: &mut [Read],
+) -> Result<(), ArchonError> {
+    let owner_passes = reads
+        .iter_mut()
+        .filter(|(_, verdict)| verdict.pass && !verdict.resolved_findings.is_empty());
+    for (agent, pass) in owner_passes {
+        assert!(!agent.is_empty());
+        assert!(!pass.head.is_empty());
+        if branch_contains_fix(ctx, stage, &pass.head).await? {
+            continue;
+        }
+        let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
+        if let Some(failure) = last_blocking_report(&tally.reports, agent) {
+            *pass = failure;
+        }
+    }
+    Ok(())
 }
 
 /// Why a record that claims no review is refused before it is sent: no review
@@ -1648,10 +1678,14 @@ async fn check_chosen(
     // A run whose own whole reviews read the final head judges it afresh.
     if !carried.reads.is_empty()
         && picked.len() >= owed as usize
-        && !carried.reads.iter().any(|(agent, read)| {
-            (recorded.persistent || carried.persistent_reviewers.contains(agent))
-                && keeps_review_open(read)
-        })
+        && !carried
+            .reads
+            .iter()
+            .chain(&carried.objections)
+            .any(|(agent, read)| {
+                (recorded.persistent || carried.persistent_reviewers.contains(agent))
+                    && keeps_review_open(read)
+            })
     {
         let alone = check_with(None, false).await?;
         if matches!(&alone, Checked::Held(held, ..) if held.whole_at_head >= owed as usize) {
@@ -1735,17 +1769,78 @@ async fn carried_reads(
         carried.reviewers.len(),
         "one reviewer per read"
     );
+    carry_persistent_failures(ctx, &stages, &mut carried).await?;
     if let Some(lost) = carry_objections(ctx, &stages, &mut carried, &not_reviewers).await? {
-        tracing::warn!(stage = %stage.id, reviewer = %lost, "an earlier run's reviewer result is still unknown, so nothing is carried");
-        return Ok(Carried {
-            lost: true,
-            ..Carried::default()
-        });
+        tracing::warn!(stage = %stage.id, reviewer = %lost, "an earlier run's reviewer result is still unknown; no carried review earns coverage");
+        carried.reads.clear();
+        carried.reviewers.clear();
+        carried.lost = true;
+        carry_persistent_failures(ctx, &stages, &mut carried).await?;
     }
     if !carried.reads.is_empty() {
         tracing::info!(stage = %stage.id, reads = carried.reads.len(), "carrying earlier runs' reviews");
     }
     Ok(carried)
+}
+
+async fn carry_persistent_failures(
+    ctx: &DaemonContext,
+    stages: &[StageRun],
+    carried: &mut Carried,
+) -> Result<(), ArchonError> {
+    let mut kept: BTreeSet<_> = carried
+        .objections
+        .iter()
+        .map(|(agent, _)| agent.clone())
+        .collect();
+    for stage in stages.iter().rev() {
+        let store = ctx.store.lock().await;
+        if record::reviewer_order(&store, stage)?
+            != archon_pipeline::child_brief::ReviewerOrder::Persistent
+        {
+            continue;
+        }
+        let tally = rounds::load_from(&store, &stage.id)?;
+        drop(store);
+        for latest in tally.reports.iter().rev() {
+            if !kept.insert(latest.agent.clone()) {
+                continue;
+            }
+            let Some(fail) = last_blocking_report(&tally.reports, &latest.agent) else {
+                continue;
+            };
+            let at = carried.reads.iter().position(|(by, _)| by == &latest.agent);
+            let read = at.map(|index| &carried.reads[index].1);
+            if read.is_some_and(|verdict| !verdict.pass) {
+                continue;
+            }
+            let saved = latest.verdict();
+            let pass = read.or(saved.as_ref()).filter(|verdict| verdict.pass);
+            if let Some(pass) = pass
+                && branch_contains_fix(ctx, stage, &pass.head).await?
+            {
+                continue;
+            }
+            if let Some(index) = at {
+                assert_eq!(carried.reviewers[index].agent, latest.agent);
+                carried.reads.remove(index);
+                carried.reviewers.remove(index);
+            }
+            assert!(!fail.pass && !fail.blocking_findings.is_empty());
+            carried.persistent_reviewers.insert(latest.agent.clone());
+            carried.objections.push((latest.agent.clone(), fail));
+        }
+    }
+    Ok(())
+}
+
+fn last_blocking_report(reports: &[Report], agent: &str) -> Option<Verdict> {
+    reports
+        .iter()
+        .rev()
+        .filter(|report| report.agent == agent && report.pass == Some(false))
+        .filter_map(Report::verdict)
+        .find(|verdict| !verdict.blocking_findings.is_empty())
 }
 
 /// Adds the completed reviews of the `earlier` lead's reviewers to `carried`, oldest first,
@@ -2048,41 +2143,37 @@ async fn left_out_reads(
     beneath: &[Descendant],
     picked: &[&Descendant],
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
-    let lead = stage
-        .aether_agent
-        .as_ref()
-        .expect("a checked stage has its agent");
+    let lead = lead_of(stage)?;
     assert!(picked.iter().all(|child| &child.parent == lead));
+    assert!(picked.iter().all(|child| child.task.is_some()));
     let mut tallied = rounds::attempt_children(ctx, &stage.id).await?;
     let mut reads = Vec::with_capacity(tallied.children.len());
     for (agent, tallied_head) in tallied.children {
         if picked.iter().any(|p| p.agent.as_str() == agent) {
             continue;
         }
+        let uncounted = tallied.uncounted.get(&agent);
+        if let Some(rounds::UncountedRead::Unreadable(why)) = uncounted {
+            return Ok(Err(format!(
+                "reviewer {agent} of this attempt, which the record leaves out, {why}"
+            )));
+        }
         let saved = tallied.reports.remove(&agent);
-        let tallied_head = match saved.as_ref().filter(|_| recorded.persistent) {
-            Some(report) if report.pass == Some(true) => {
-                if tallied_head.is_some()
-                    && let Some(fix) = &report.head
-                    && !branch_contains_fix(ctx, stage, fix).await?
-                {
-                    return Ok(Err(format!(
-                        "Reviewer {agent} verified a fix at {fix} that is no longer on the branch. Have the owner verify the delivered head."
-                    )));
-                }
-                None
-            }
-            Some(report) if report.pass == Some(false) => report.head.clone(),
-            _ => tallied_head,
-        };
-        if let Some(head) = tallied_head {
-            reads.push((agent, tallied_fail(head, saved)));
+        let failed = omitted_failure(
+            ctx,
+            stage,
+            &agent,
+            tallied_head,
+            (saved.as_ref(), recorded.persistent),
+        )
+        .await?;
+        if let Some(fail) = failed {
+            reads.push((agent, fail));
             continue;
         }
         let legacy_pass = saved
             .as_ref()
             .is_some_and(|r| r.pass == Some(true) && r.open_findings.is_none());
-        let uncounted = tallied.uncounted.get(&agent);
         let kept = saved
             .and_then(|report| report.verdict())
             .filter(has_dispositions)
@@ -2100,7 +2191,7 @@ async fn left_out_reads(
             .iter()
             .find(|d| d.parent == *lead && d.agent.as_str() == agent && d.task.is_some());
         let Some(child) = listed else {
-            return Ok(Err(forgotten_reviewer(&agent, uncounted)));
+            return Ok(Err(forgotten_unkept(&agent)));
         };
         match omitted_verdict(ctx, child, recorded).await? {
             Ok(Some(verdict)) => reads.push((agent, verdict)),
@@ -2115,6 +2206,34 @@ async fn left_out_reads(
     Ok(Ok(reads))
 }
 
+async fn omitted_failure(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    agent: &str,
+    failure: Option<String>,
+    (report, persistent): (Option<&Report>, bool),
+) -> Result<Option<Verdict>, ArchonError> {
+    let Some(owner) = report.filter(|_| persistent) else {
+        return Ok(failure.map(|head| tallied_fail(head, report)));
+    };
+    assert_eq!(owner.agent, agent);
+    assert!(failure.as_ref().is_none_or(|head| !head.is_empty()));
+    Ok(match owner.pass {
+        Some(true) => match (failure, &owner.head) {
+            (Some(head), Some(fix)) if !branch_contains_fix(ctx, stage, fix).await? => {
+                let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
+                Some(
+                    last_blocking_report(&tally.reports, agent)
+                        .unwrap_or_else(|| tallied_fail(head, None)),
+                )
+            }
+            _ => None,
+        },
+        Some(false) => owner.head.clone().map(|head| tallied_fail(head, report)),
+        None => failure.map(|head| tallied_fail(head, report)),
+    })
+}
+
 async fn branch_contains_fix(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -2122,9 +2241,14 @@ async fn branch_contains_fix(
 ) -> Result<bool, ArchonError> {
     let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
     let fix = fix.to_owned();
-    tokio::task::spawn_blocking(move || worktree::is_ancestor(&workspace, &fix, "HEAD"))
-        .await
-        .map_err(|err| ArchonError::io("reviewed fix ancestry", std::io::Error::other(err)))?
+    tokio::task::spawn_blocking(move || {
+        let Some(fix) = worktree::commit_id(&workspace, &fix)? else {
+            return Ok(false);
+        };
+        worktree::is_ancestor(&workspace, &fix, "HEAD")
+    })
+    .await
+    .map_err(|err| ArchonError::io("reviewed fix ancestry", std::io::Error::other(err)))?
 }
 
 async fn omitted_verdict(
@@ -2160,15 +2284,6 @@ fn has_dispositions(read: &Verdict) -> bool {
     !read.pass || read.open_findings.is_some()
 }
 
-fn forgotten_reviewer(agent: &str, uncounted: Option<&rounds::UncountedRead>) -> String {
-    match uncounted {
-        Some(rounds::UncountedRead::Unreadable(why)) => format!(
-            "reviewer {agent} of this attempt, which the record leaves out, is no longer listed by Aether and {why}"
-        ),
-        _ => forgotten_unkept(agent),
-    }
-}
-
 fn keeps_review_open(read: &Verdict) -> bool {
     !read.pass
         || read
@@ -2189,7 +2304,7 @@ fn forgotten_unkept(agent: &str) -> String {
 }
 
 /// The fail the attempt recorded, with legacy head-only failures earning no scope credit.
-fn tallied_fail(head: String, report: Option<record::Report>) -> Verdict {
+fn tallied_fail(head: String, report: Option<&Report>) -> Verdict {
     assert!(!head.is_empty(), "a counted fail names its head");
     if let Some(saved) = report.and_then(|r| r.verdict()) {
         assert!(!saved.pass && rounds::same_commit(&saved.head, &head));
@@ -2507,8 +2622,14 @@ async fn verdicts_of(
     picked: &[&Descendant],
     (stage, beneath, recorded): Attempt<'_>,
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
+    let tally = rounds::attempt_children(ctx, &stage.id).await?;
     let mut verdicts = Vec::with_capacity(picked.len());
     for child in picked {
+        if let Some(rounds::UncountedRead::Unreadable(why)) =
+            tally.uncounted.get(child.agent.as_str())
+        {
+            return Ok(Err(format!("reviewer {} {why}", child.agent)));
+        }
         if let Some(saved) = recorded
             .verdicts
             .get(child.agent.as_str())
@@ -2551,8 +2672,14 @@ async fn earlier_verdicts(
     earlier: &[&Descendant],
     (stage, beneath, recorded): Attempt<'_>,
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
+    let tally = rounds::attempt_children(ctx, &stage.id).await?;
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
+        if let Some(rounds::UncountedRead::Unreadable(why)) =
+            tally.uncounted.get(child.agent.as_str())
+        {
+            return Ok(Err(format!("earlier reviewer {} {why}", child.agent)));
+        }
         if let Some(saved) = recorded
             .verdicts
             .get(child.agent.as_str())

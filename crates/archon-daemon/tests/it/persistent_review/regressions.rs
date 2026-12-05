@@ -1,5 +1,7 @@
 use super::*;
 
+mod verification;
+
 #[tokio::test]
 async fn late_reviewer_wake_at_cap_one() {
     use archon_aether::events::{AetherEvent, EventKind};

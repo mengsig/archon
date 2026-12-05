@@ -14,7 +14,7 @@ pub const BRIEF_END: &str = "<<<ARCHON ITEM REQUEST: END>>>";
 pub const REVIEW_VERDICT_JSON: &str =
     r#"{"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}"#;
 pub const REVIEW_VERDICT_FORMAT: &str = "Use full `head` and `base` commit hashes. Use `\"pass\"` \
-    with only non-blocking follow-ups or `\"fail\"` with blockers. If review could not run, use `\"unable\"` with a reason. Set `blocking` on every finding \
+    with only non-blocking follow-ups or `\"fail\"` with blockers. If review could not run, use `\"unable\"` with a reason. Mark every finding `\"blocking\": true` or `false` \
     and include `resolved_findings` when verifying fixes.";
 
 pub const REVIEWER_ROUND_LIFECYCLE: &str = "Submit each round's JSON through the structured verdict \

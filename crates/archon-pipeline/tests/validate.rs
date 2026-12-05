@@ -827,7 +827,7 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
         "no `Co-Authored-By` or \"Generated with\" line",
         "choose the initial reviewer's model and effort from the allowed models",
         "state one line of why",
-        "Delegate ONE persistent read-only reviewer (two on `strict`) on the committed change with `wait: false`",
+        "Delegate ONE persistent read-only reviewer (on `strict`, start the second after the first sends its findings) on the committed change with `wait: false`",
         "full test suite once (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule",
         "With no reviewer owed, checks are the whole step",
         "never end your turn while a check runs",

@@ -2808,7 +2808,7 @@ fn guarded_hidden() -> Vec<String> {
 }
 
 /// An item on `pipeline` whose plan gives each of `stages` `MODEL`, dispatched.
-async fn planned_item(
+pub(crate) async fn planned_item(
     h: &Harness,
     pipeline: &str,
     stages: &[&str],

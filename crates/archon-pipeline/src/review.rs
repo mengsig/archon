@@ -1042,7 +1042,11 @@ fn lacks_proof(finding: &Value, admits_inspection: bool) -> bool {
     let readable = (finding.is_object() || finding.is_string()) && describe(finding).is_some();
     let evidence =
         probed(finding.get(PROBE)) || (admits_inspection && inspection(finding).is_some());
-    let proven = grounded(finding.get(CITATION)) && evidence;
+    let evidenced_list = admits_inspection
+        && finding
+            .get(EVIDENCE)
+            .is_some_and(|v| v.is_array() && grounded(Some(v)));
+    let proven = (grounded(finding.get(CITATION)) && evidence) || evidenced_list;
     readable && !Said::is_advisory(finding) && !proven
 }
 

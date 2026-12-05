@@ -43,7 +43,7 @@ use coverage::{Base, Held, History, Verdicts};
 pub(super) use handoff::{FindingsFile, write_report};
 use record::{RecordedIds, Report, same_run_blockers};
 pub(super) use record::{attach as attach_rounds, prior_handoff, reviewer_order};
-pub(crate) use admission::{admit_waiting, on_reviewer_created, on_reviewer_ended};
+pub use admission::{admit_waiting, on_reviewer_created, on_reviewer_ended};
 pub(super) use restate::reviewer_unreadable;
 pub(super) use rounds::{attempt_resumed, recount, reviewer_settled};
 
@@ -283,7 +283,7 @@ pub(super) async fn check_submission(
 }
 
 /// Process a verdict message sent directly from a live persistent reviewer to its lead.
-pub(crate) async fn reviewer_message(
+pub async fn reviewer_message(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
@@ -2273,7 +2273,7 @@ async fn verdicts_of(
         if let Some(saved) = recorded
             .verdicts
             .get(child.agent.as_str())
-            .filter(|v| v.pass && has_dispositions(v))
+            .filter(|v| has_dispositions(v))
         {
             let mut verdict = saved.clone();
             rounds::promote_persistent_base(ctx, &stage.id, child.agent.as_str(), &mut verdict)
@@ -2318,7 +2318,7 @@ async fn earlier_verdicts(
         if let Some(saved) = recorded
             .verdicts
             .get(child.agent.as_str())
-            .filter(|v| v.pass && has_dispositions(v))
+            .filter(|v| has_dispositions(v))
         {
             let mut verdict = saved.clone();
             rounds::promote_persistent_base(ctx, &stage.id, child.agent.as_str(), &mut verdict)

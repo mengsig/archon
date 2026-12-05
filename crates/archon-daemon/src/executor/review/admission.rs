@@ -37,7 +37,7 @@ struct ActiveReviewer {
 /// Returns `Some(reason)` only when the hard 2-reviewer cap is exceeded
 /// (so the watchdog cancels that 3rd reviewer). When blocked by
 /// `max_parallel_agents`, pauses `agent` in the waiting queue and returns `None`.
-pub(crate) async fn on_reviewer_created(
+pub async fn on_reviewer_created(
     ctx: &DaemonContext,
     stage: &StageRun,
     lead: &AetherAgentId,
@@ -113,7 +113,7 @@ fn decide_admission(
 
 /// Release any slot held by `agent` (or remove it from the wait queue if it
 /// ended while waiting) and resume waiting reviewers as slots open.
-pub(crate) async fn on_reviewer_ended(
+pub async fn on_reviewer_ended(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
 ) -> Result<(), ArchonError> {
@@ -138,7 +138,7 @@ pub(crate) async fn on_reviewer_ended(
 }
 
 /// Resume waiting reviewers in FIFO order while parallel-agent slots are free.
-pub(crate) async fn admit_waiting(ctx: &DaemonContext) -> Result<(), ArchonError> {
+pub async fn admit_waiting(ctx: &DaemonContext) -> Result<(), ArchonError> {
     let cap = resolve::caps(ctx).await.max_parallel_agents as usize;
     let (to_resume, to_cancel) = {
         let mut store = ctx.store.lock().await;
@@ -156,10 +156,10 @@ pub(crate) async fn admit_waiting(ctx: &DaemonContext) -> Result<(), ArchonError
             }
             rounds::record_admitted(&mut store, &entry.stage, &entry.agent)?;
             active.push(ActiveReviewer {
-                stage: entry.stage,
+                stage: entry.stage.clone(),
                 agent: entry.agent.clone(),
             });
-            to_resume.push(entry.agent);
+            to_resume.push(entry);
         }
         save_active(&mut store, &active)?;
         save_waiting(&mut store, &waiting)?;
@@ -173,11 +173,28 @@ pub(crate) async fn admit_waiting(ctx: &DaemonContext) -> Result<(), ArchonError
             tracing::warn!(%agent, %error, "could not cancel over-cap waiting reviewer");
         }
     }
-    for agent in to_resume {
-        tracing::info!(%agent, "admitting waiting reviewer as slot freed");
-        if let Err(error) = ctx.backend.resume_agent(&agent).await {
-            tracing::warn!(%agent, %error, "could not resume waiting reviewer");
+    let mut requeue = Vec::new();
+    for entry in to_resume {
+        tracing::info!(agent = %entry.agent, "admitting waiting reviewer as slot freed");
+        if let Err(error) = ctx.backend.resume_agent(&entry.agent).await {
+            tracing::warn!(agent = %entry.agent, %error, "could not resume waiting reviewer");
+            if crate::executor::resume::unanswered(&error) {
+                requeue.push(entry);
+            }
         }
+    }
+    if !requeue.is_empty() {
+        let mut store = ctx.store.lock().await;
+        let mut active = load_active(&store)?;
+        let mut waiting = load_waiting(&store)?;
+        for entry in requeue.into_iter().rev() {
+            active.retain(|a| a.agent != entry.agent);
+            if !waiting.iter().any(|w| w.agent == entry.agent) {
+                waiting.insert(0, entry);
+            }
+        }
+        save_active(&mut store, &active)?;
+        save_waiting(&mut store, &waiting)?;
     }
     Ok(())
 }

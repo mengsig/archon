@@ -35,7 +35,11 @@ pub(in crate::executor) async fn attempt_resumed(
         return Ok(());
     }
     assert!(tally.fails.is_empty(), "an attempt counts after it resumes");
-    if let Some(going_on) = same_attempt_tally(&*ctx.store.lock().await, stage, lead)? {
+    let going_on = {
+        let store = ctx.store.lock().await;
+        same_attempt_tally(&store, stage, lead)?
+    };
+    if let Some(going_on) = going_on {
         tracing::info!(stage = %stage.id, %lead, read = going_on.read.len(), "a warm resume keeps its attempt's reviews");
         return save(ctx, &stage.id, &going_on).await;
     }
@@ -299,14 +303,7 @@ pub(super) async fn incomplete_delivery(
     if rounds_of(&tally.fails) >= REVIEW_ROUND_CAP {
         return Ok(Some((format!("round cap ({REVIEW_ROUND_CAP} rounds)"), open)));
     }
-    let unresolved_restate = tally.restate_requested.iter().any(|(agent, &count)| {
-        count >= 1
-            && !tally
-                .reports
-                .iter()
-                .any(|r| r.agent == *agent && r.pass == Some(true))
-    });
-    if tally.unreadable_final.is_some() || unresolved_restate {
+    if tally.unreadable_final.is_some() {
         return Ok(Some(("unreadable verdict after restate".into(), open)));
     }
     if tally.reviewer_cap_hit {
@@ -381,17 +378,19 @@ pub(super) async fn promote_persistent_base(
 }
 
 /// If persistent reviewer `agent` passed a delta (`verdict.base.is_some()`) after
-/// already reading the whole change in an earlier round of this attempt and
-/// resolving all of its own prior blocking findings, return the earlier whole base
-/// (`Some(None)` for whole change) so coverage credits the same agent's full read.
+/// already reading from an earlier base in this attempt and resolving all of its
+/// own prior blocking findings, return that earlier base (`Some(None)` for whole
+/// change, or `Some(Some(base))` for an explicit fork point) so coverage credits
+/// the same agent's full read.
 pub(super) fn persistent_whole_base(
     tally: &Tally,
     agent: &str,
     verdict: &Verdict,
 ) -> Option<Option<String>> {
-    if !verdict.pass || verdict.base.is_none() {
+    if !verdict.pass {
         return None;
     }
+    let delta_base = verdict.base.as_deref()?;
     let earlier: Vec<&Report> = tally
         .reports
         .iter()
@@ -400,16 +399,41 @@ pub(super) fn persistent_whole_base(
     if earlier.is_empty() {
         return None;
     }
-    // Confirm an earlier round by this same reviewer covered the whole change.
-    let whole = earlier
-        .iter()
-        .find(|r| r.scope_known() && matches!(&r.base, Some(None)))?;
+    // Walk backward from verdict.base through earlier rounds by this same reviewer
+    // so there is no unreviewed gap and an explicit Round 1 fork-point base works.
+    let mut cur = delta_base;
+    let mut initial_base: Option<Option<String>> = None;
+    for _ in 0..earlier.len() {
+        let Some(prev) = earlier
+            .iter()
+            .rev()
+            .find(|r| r.scope_known() && r.head.as_deref().is_some_and(|h| same_commit(h, cur)))
+        else {
+            break;
+        };
+        match prev.base.as_ref()? {
+            None => {
+                initial_base = Some(None);
+                break;
+            }
+            Some(prev_base) => {
+                initial_base = Some(Some(prev_base.clone()));
+                cur = prev_base.as_str();
+            }
+        }
+    }
+    let initial_base = initial_base?;
     // Confirm none of this reviewer's earlier blocking findings remain unresolved.
-    let resolved: BTreeSet<&str> = verdict
+    let mut resolved: BTreeSet<&str> = verdict
         .resolved_findings
         .iter()
         .map(String::as_str)
         .collect();
+    for prev in &earlier {
+        for id in &prev.resolved_findings {
+            resolved.insert(id.as_str());
+        }
+    }
     let open_explicit: BTreeSet<&str> = verdict
         .open_findings
         .iter()
@@ -421,41 +445,59 @@ pub(super) fn persistent_whole_base(
             if !f.blocking {
                 continue;
             }
-            let id = format!("{agent}:{}", idx + 1);
-            if open_explicit.contains(id.as_str()) {
+            let generated;
+            let id = match f.id.as_deref() {
+                Some(id) => id,
+                None => {
+                    generated = format!("{agent}:{}", idx + 1);
+                    generated.as_str()
+                }
+            };
+            if open_explicit.contains(id) {
                 return None;
             }
-            if !resolved.is_empty() && !resolved.contains(id.as_str()) {
+            if !resolved.is_empty() && !resolved.contains(id) {
                 return None;
             }
         }
     }
-    assert!(whole.scope_known());
-    Some(None)
+    Some(initial_base)
 }
 
 /// Current open blocking finding descriptions across all reviewers in `tally`.
 pub(super) fn open_blocker_lines(tally: &Tally) -> Vec<String> {
     let mut resolved: BTreeSet<String> = BTreeSet::new();
-    let mut passed_agents: BTreeSet<&str> = BTreeSet::new();
+    let mut latest_pass: BTreeMap<&str, bool> = BTreeMap::new();
     for report in &tally.reports {
         for id in &report.resolved_findings {
             resolved.insert(id.clone());
         }
-        if report.pass == Some(true) {
-            passed_agents.insert(report.agent.as_str());
+        if let Some(pass) = report.pass {
+            latest_pass.insert(report.agent.as_str(), pass);
         }
     }
+    let passed_agents: BTreeSet<&str> = latest_pass
+        .into_iter()
+        .filter_map(|(agent, pass)| pass.then_some(agent))
+        .collect();
     let mut open: Vec<String> = Vec::new();
+    let mut seen_by_agent: BTreeMap<&str, usize> = BTreeMap::new();
     for report in &tally.reports {
         if report.pass != Some(false) || passed_agents.contains(report.agent.as_str()) {
             continue;
         }
-        for (idx, f) in report.findings.iter().enumerate() {
+        let next_seq = seen_by_agent.entry(report.agent.as_str()).or_insert(0);
+        for f in &report.findings {
             if !f.blocking {
                 continue;
             }
-            let id = format!("{}:{}", report.agent, idx + 1);
+            let id = match &f.id {
+                Some(id) => id.clone(),
+                None => {
+                    *next_seq += 1;
+                    format!("{}:{next_seq}", report.agent)
+                }
+            };
             if !resolved.contains(&id) && !open.contains(&f.description) {
                 open.push(f.description.clone());
             }
@@ -517,11 +559,11 @@ async fn count(
     let mut changed = false;
     let mut latest_verdict: Option<(AetherAgentId, Verdict)> = None;
     for child in unread_children(&tally, &beneath, lead, (fresh, trigger)) {
-        if let Some(verdict) = read_child(ctx, stage, (child, &beneath), &mut tally).await? {
-            if child.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
-                latest_verdict = Some((child.agent.clone(), verdict));
-            }
-            changed = true;
+        changed = true;
+        if let Some(verdict) = read_child(ctx, stage, (child, &beneath), &mut tally).await?
+            && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
+        {
+            latest_verdict = Some((child.agent.clone(), verdict));
         }
     }
     if changed {
@@ -724,7 +766,9 @@ async fn recorded_in(
 ) -> Result<RecordedIds, ArchonError> {
     let store = ctx.store.lock().await;
     let reports = (tally.reports.as_slice(), tally.prior_findings.as_slice());
-    RecordedIds::in_tally(&store, stage, reports, beneath)
+    let mut recorded = RecordedIds::in_tally(&store, stage, reports, beneath)?;
+    recorded.escalated_by = tally.escalations.iter().map(|e| e.by.clone()).collect();
+    Ok(recorded)
 }
 
 async fn verdict_of(
@@ -1100,6 +1144,7 @@ fn rounds_of(fails: &[Fail]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archon_pipeline::review::ReviewFinding;
 
     #[test]
     fn persistent_reviewer_failing_three_heads_reaches_round_cap() {

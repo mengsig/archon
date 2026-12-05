@@ -199,6 +199,8 @@ pub(super) struct RecordedIds {
     pub verdicts: BTreeMap<String, Verdict>,
     created: BTreeMap<String, usize>,
     earlier: Option<Vec<String>>,
+    /// Reviewers that requested escalation to a second reviewer in this attempt.
+    pub(super) escalated_by: BTreeSet<String>,
 }
 
 /// A recorded review: its reviewer, the head it read, and how many children its
@@ -336,6 +338,7 @@ impl RecordedIds {
             .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
             .collect();
         recorded.earlier = tally.earlier;
+        recorded.escalated_by = tally.escalations.iter().map(|e| e.by.clone()).collect();
         Ok(recorded)
     }
 
@@ -464,9 +467,11 @@ impl RecordedIds {
         let settled_before =
             |read: &ReadHead| read.seen.zip(own).is_some_and(|(seen, own)| *own >= seen);
         let after_a_fail = !self.handed_on.is_empty()
-            || before
-                .iter()
-                .any(|read| read.failed && settled_before(read));
+            || before.iter().any(|read| {
+                read.failed
+                    && settled_before(read)
+                    && !self.escalated_by.contains(&read.agent)
+            });
         let failed_heads: BTreeSet<String> = before
             .iter()
             .filter(|r| r.failed)
@@ -858,7 +863,23 @@ fn record_finding(
         }
         return prior.id.clone();
     }
-    let id = format!("{agent}:{}", index + 1);
+    let prefix = format!("{agent}:");
+    if let Some((existing_id, existing)) = findings.iter_mut().find(|(id, existing)| {
+        id.starts_with(&prefix)
+            && !seen.contains(*id)
+            && existing.description == finding.description
+    }) {
+        existing.reopen();
+        return existing_id.clone();
+    }
+    let mut seq = index + 1;
+    let id = loop {
+        let candidate = format!("{agent}:{seq}");
+        if !findings.contains_key(&candidate) {
+            break candidate;
+        }
+        seq += 1;
+    };
     let prior = findings.insert(
         id.clone(),
         Finding {
@@ -870,7 +891,7 @@ fn record_finding(
             resolved_by: None,
         },
     );
-    assert!(prior.is_none(), "a reporter uses its own id space once");
+    assert!(prior.is_none(), "each new finding uses a fresh id");
     id
 }
 

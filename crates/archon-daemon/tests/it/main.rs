@@ -107,6 +107,7 @@ mod operator_marker;
 mod operator_merge;
 mod operator_settings;
 mod ops;
+mod persistent_review;
 mod plan_origins;
 mod planning_controls;
 mod pr_evidence;

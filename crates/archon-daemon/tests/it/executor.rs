@@ -3715,10 +3715,12 @@ async fn an_ambiguous_reviewer_id_falls_back_to_the_completed_reviewers_with_a_v
 /// A named id no child resembles, and no completed child with a verdict to
 /// fall back on: refused, with the lead's real reviewer ids in the message.
 #[tokio::test]
-async fn an_absent_reviewer_id_is_refused_with_the_lead_s_reviewer_ids() {
+async fn an_issued_probe_contract_refuses_an_absent_id_with_the_leads_reviewer_ids() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
-    let lead = lead_agent(&h.running().await[0]);
+    let stage = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &stage).await;
+    let lead = lead_agent(&stage);
     let prose = h.backend.delegate(&lead, REVIEW_MODEL);
     let built = build_naming(&h, "agt_unrelatedname", &[(&prose, None)]).await;
     h.settle_running(|_| built.clone()).await;

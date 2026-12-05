@@ -187,7 +187,28 @@ impl Verdict {
         let lines = Self::plain_summary_verdict(summary, mentions);
         let said = [lines, json.and_then(Self::as_worded)];
         said.into_iter().flatten().any(|said| said != Self::Pass)
+            || Self::other_json_disputes(summary)
             || Self::json_taken_back_reading(summary, mentions)
+    }
+
+    /// An explicit non-pass still holds when the summary has competing JSON blocks.
+    fn other_json_disputes(summary: &str) -> bool {
+        if !summary.contains('{') {
+            return false;
+        }
+        let non_pass = |data| Self::as_worded(&unwrap_summary(data)) == Some(Self::Fail);
+        let mut rest = summary;
+        while let Some((data, after)) = opening_json_object(rest) {
+            assert!(data.is_object());
+            assert!(after.len() < rest.len(), "each object advances the reader");
+            if non_pass(data) {
+                return true;
+            }
+            rest = after;
+        }
+        fenced_blocks(summary)
+            .filter_map(|block| block.json())
+            .any(non_pass)
     }
 
     fn summary_worded(summary: &str) -> Option<Self> {
@@ -697,6 +718,18 @@ fn raw_summary_json(summary: &str) -> Option<(serde_json::Value, JsonSource<'_>)
 /// `None` when that text holds a fenced block or any `{` or opens a `[`: a
 /// second JSON value there could state another verdict, finding or commit.
 fn leading_json(summary: &str) -> Option<(serde_json::Value, &str)> {
+    let (data, rest) = opening_json_object(summary)?;
+    let another = rest.contains('{') || rest.trim_start().starts_with('[');
+    let fenced = markdown_lines(rest)
+        .any(|(kind, _)| matches!(kind, LineKind::FenceOpen | LineKind::NestedFenceOpen));
+    if rest.trim().is_empty() || another || fenced {
+        return None;
+    }
+    Some((data, rest))
+}
+
+/// A complete object at the start of the text, alone on its lines.
+fn opening_json_object(summary: &str) -> Option<(serde_json::Value, &str)> {
     let start = summary.find(|c: char| !c.is_whitespace())?;
     let at_line_start = start == 0 || summary[..start].ends_with('\n');
     let body = &summary[start..];
@@ -708,13 +741,8 @@ fn leading_json(summary: &str) -> Option<(serde_json::Value, &str)> {
     let rest = &body[values.byte_offset()..];
     assert!(data.is_object(), "a value opened by `{{` is an object");
     let line_ends = rest.trim_start_matches([' ', '\t', '\r']).starts_with('\n');
-    let another = rest.contains('{') || rest.trim_start().starts_with('[');
-    let fenced = markdown_lines(rest)
-        .any(|(kind, _)| matches!(kind, LineKind::FenceOpen | LineKind::NestedFenceOpen));
-    if rest.trim().is_empty() || !line_ends || another || fenced {
-        return None;
-    }
-    Some((data, rest))
+    debug_assert!(rest.len() < body.len(), "a JSON object was consumed");
+    (rest.is_empty() || line_ends).then_some((data, rest))
 }
 
 /// Whether `data` is the `complete_task` arguments `{summary, structured}`.
@@ -731,33 +759,51 @@ fn is_wrapper(data: &serde_json::Value) -> bool {
 /// The one fenced block of `text`, top level and untagged or tagged `json`,
 /// as JSON; `None` for no block or several. A nested or quoted example is none.
 fn fenced_json(text: &str) -> Option<(serde_json::Value, &str)> {
-    let mut blocks: Vec<(Option<&str>, String)> = Vec::new();
-    let mut after = "";
-    for (kind, line) in markdown_lines(text) {
-        match kind {
-            LineKind::FenceOpen => {
-                let info = line.trim_start_matches(['`', '~']).trim();
-                blocks.push((Some(info), String::new()));
-            }
-            LineKind::NestedFenceOpen => blocks.push((None, String::new())),
-            LineKind::Fenced => {
-                let (_, body) = blocks
-                    .last_mut()
-                    .expect("a fenced line follows its opening");
-                body.push_str(line);
-                body.push('\n');
-            }
-            LineKind::FenceClose => after = &text[line_end(text, line)..],
-            _ => {}
+    let mut blocks = fenced_blocks(text);
+    let block = blocks.next()?;
+    if blocks.next().is_some() {
+        return None;
+    }
+    Some((block.json()?, block.after))
+}
+
+struct FencedBlock<'a> {
+    info: Option<&'a str>,
+    body: &'a str,
+    after: &'a str,
+}
+
+impl FencedBlock<'_> {
+    fn json(&self) -> Option<serde_json::Value> {
+        let info = self.info?;
+        if !info.is_empty() && !info.eq_ignore_ascii_case("json") {
+            return None;
         }
+        serde_json::from_str(self.body.trim()).ok()
     }
-    let [(Some(info), body)] = blocks.as_slice() else {
-        return None;
-    };
-    if !info.is_empty() && !info.eq_ignore_ascii_case("json") {
-        return None;
-    }
-    Some((serde_json::from_str(body.trim()).ok()?, after))
+}
+
+fn fenced_blocks(text: &str) -> impl Iterator<Item = FencedBlock<'_>> {
+    let mut lines = markdown_lines(text);
+    std::iter::from_fn(move || {
+        let (kind, opening) = lines
+            .find(|(kind, _)| matches!(kind, LineKind::FenceOpen | LineKind::NestedFenceOpen))?;
+        let start = line_end(text, opening);
+        let (end, after) = lines
+            .find(|(kind, _)| *kind == LineKind::FenceClose)
+            .map_or((text.len(), text.len()), |(_, closing)| {
+                let after = line_end(text, closing);
+                (after - closing.len(), after)
+            });
+        assert!(start <= end && end <= after, "fence boundaries are ordered");
+        assert!(text.is_char_boundary(start) && text.is_char_boundary(end));
+        Some(FencedBlock {
+            info: (kind == LineKind::FenceOpen)
+                .then(|| opening.trim_start_matches(['`', '~']).trim()),
+            body: &text[start..end],
+            after: &text[after..],
+        })
+    })
 }
 
 struct VerdictLine<'a> {
@@ -2111,6 +2157,37 @@ mod tests {
             summary_json(&format!("{{draft\n```\n{fail}\n```")),
             Some(fail)
         );
+    }
+
+    #[test]
+    fn competing_json_verdicts_hold_a_pass() {
+        let pass = json!({"verdict": "pass"});
+        for word in ["fail", "incomplete"] {
+            let non_pass = json!({"verdict": word});
+            for summary in [
+                format!("{non_pass}\n```text\ncheck output\n```\nVERDICT: PASS"),
+                format!("~~~json\n{non_pass}\n~~~\n```json\n{pass}\n```\nVERDICT: PASS"),
+                format!("{pass}\n{non_pass}\nVERDICT: PASS"),
+            ] {
+                assert!(
+                    summary_json(&summary)
+                        .and_then(|v| Verdict::as_worded(&v))
+                        .is_none()
+                );
+                assert_eq!(
+                    Verdict::extract(&summary, None),
+                    Verdict::Unknown,
+                    "{summary}"
+                );
+                assert_eq!(
+                    Verdict::extract(&summary, Some(&pass)),
+                    Verdict::Unknown,
+                    "{summary}"
+                );
+            }
+            let example = format!("Example:\n\n  ```json\n  {non_pass}\n  ```\nVERDICT: PASS");
+            assert_eq!(Verdict::extract(&example, None), Verdict::Pass, "{example}");
+        }
     }
 
     #[test]

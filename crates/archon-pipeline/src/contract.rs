@@ -1291,12 +1291,10 @@ pub const REVIEWER_COUNT_RULE: &str =
 pub const REVIEW_ROUND_CAP: usize = 3;
 
 const REVIEW_ROUNDS_RULE: &str = "\
-- Delegate with `wait: false`, then `wait_for(message_from=<reviewer>)`. Reuse the same persistent reviewer across rounds: \
-send fix commits (`base`, new `head`) via `send_message` within the allowed models and efforts. \
-Round 1 is exhaustive; fix the whole list in one batch. Later rounds verify fixes plus regressions, \
-with no new unrelated findings unless severe. On escalation (or at `strict`, where a second reviewer \
-is mandatory), start ONE second reviewer with the first reviewer's findings, address both lists, \
-and let each verify its own findings. Return verified IDs in `resolved_findings`. If the owner ended, immediately delegate a replacement with its IDs and fix delta. Release reviewers, then await their tasks before precheck. Hard cap: 2 reviewers and 3 rounds per attempt. A reviewer \
+- Delegate with `wait: false`, then `wait_for(tasks=[<reviewer task>])` for a round message or task exit. Fix all Round 1 blockers in one batch. \
+Reuse the same persistent reviewer across rounds and send fix commits (`base`, new `head`) via `send_message`. \
+On escalation (or at `strict`), start ONE second reviewer with the first reviewer's findings. Address both lists and have each verify its own findings in `resolved_findings`. \
+If the owner ended, immediately delegate a replacement with its IDs and fix delta within the issued effort limit. Send each live reviewer an explicit release message, then await its task before precheck. Hard cap: 2 reviewers and 3 rounds per attempt. A reviewer \
 blocked by the parallel-agent cap waits for a slot and is never cancelled. Retry a full delegation slot when available. On an unreadable verdict, \
 ask the same reviewer once to restate. At round cap, reviewer cap, or unreadable verdict after one \
 restate with committed work, finish with your ship record so Archon delivers with \
@@ -1304,7 +1302,7 @@ restate with committed work, finish with your ship record so Archon delivers wit
 
 /// A review-only lead's rounds: one, whose findings it records rather than fixes.
 const REVIEW_ONLY_ROUNDS_RULE: &str = "\
-- Delegate with `wait: false`, then wait for its round message. Release each reviewer after its verdict and wait for its task. This run changes nothing: on a \
+- Delegate with `wait: false`, then `wait_for(tasks=[<reviewer task>])` for a round message or task exit. Send each live reviewer an explicit release message after its verdict, then await its task. This run changes nothing: on a \
 blocking fail, fix and commit nothing, and wait for the reviewers still reading (one \
 you cancel counts for nothing). Their blocking findings make your verdict `fail`.\n";
 
@@ -2027,13 +2025,14 @@ mod tests {
             let text = work_contract(owing(reviewers, false));
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             for said in [
-                "`wait_for(message_from=<reviewer>)`",
+                "`wait_for(tasks=[<reviewer task>])` for a round message or task exit",
                 "immediately delegate a replacement",
                 "Reuse the same persistent reviewer across rounds",
                 "send fix commits (`base`, new `head`) via `send_message`",
-                "Round 1 is exhaustive; fix the whole list in one batch",
-                "Later rounds verify fixes plus regressions",
+                "Fix all Round 1 blockers in one batch",
+                "Verify fixes and regressions",
                 "start ONE second reviewer with the first reviewer's findings",
+                "Send each live reviewer an explicit release message, then await its task before precheck",
                 "Hard cap: 2 reviewers and 3 rounds per attempt",
                 "A reviewer blocked by the parallel-agent cap waits for a slot and is never cancelled",
                 "On an unreadable verdict, ask the same reviewer once to restate",
@@ -3181,7 +3180,6 @@ mod tests {
             "{\"review\": {\"verdict\": \"pass\", \"reviewers\": [\"<agent id>\"]}}",
             "{\"review\": {\"verdict\": \"skipped\", \"reason\": \"<why this change needed none>\"}}",
             "Give each reviewer this order",
-            "{\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\"",
             crate::child_brief::REVIEWER_ROUND_LIFECYCLE,
             crate::child_brief::REVIEW_VERDICT_FORMAT,
             "`wait_for` takes `tsk_…` IDs",
@@ -3196,6 +3194,12 @@ mod tests {
         ] {
             assert!(rules.contains(said), "missing {said:?} in {rules}");
         }
+        assert_eq!(
+            rules
+                .matches(crate::child_brief::REVIEW_VERDICT_JSON)
+                .count(),
+            1
+        );
         assert!(rules.contains("REVIEW VERDICT:"));
         assert!(!rules.contains("end with a `VERDICT:` line"));
     }

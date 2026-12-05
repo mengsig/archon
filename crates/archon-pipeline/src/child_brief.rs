@@ -14,19 +14,16 @@ pub const BRIEF_END: &str = "<<<ARCHON ITEM REQUEST: END>>>";
 pub const REVIEW_VERDICT_JSON: &str =
     r#"{"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}"#;
 pub const REVIEW_VERDICT_FORMAT: &str = "Use full `head` and `base` commit hashes. Use `\"pass\"` \
-    with only non-blocking follow-ups or `\"fail\"` with blockers. If review could not run, use `\"unable\"` with a reason. Mark every finding `\"blocking\": true` or `false` \
-    and include `resolved_findings` when verifying fixes.";
+    with only non-blocking follow-ups or `\"fail\"` with blockers. If review could not run, use `\"unable\"` with a `reason`. Mark every finding `\"blocking\": true` or `false` \
+    and give a `summary`. In fix rounds, list verified IDs as strings in `resolved_findings`.";
 
-pub const REVIEWER_ROUND_LIFECYCLE: &str = "Submit each round via the structured verdict channel if available, then message the lead. Otherwise send `REVIEW VERDICT: <verdict JSON>`. Immediately call `wait_for(message_from=<parent>)`, even after a pass, for fixes, restatement, or release. Call `complete_task` with your last verdict only after \
-    the lead explicitly releases you. Use the structured result field when available or the JSON as your summary.";
+pub const REVIEWER_ROUND_LIFECYCLE: &str = "Submit each round through a structured round tool if exposed, then notify the lead. Otherwise use `send_message` with `REVIEW VERDICT: <verdict JSON>`. Call `wait_for(message_from=<parent>)` after every verdict for fixes, restatement, or release. On explicit release, call `complete_task` with the last verdict in `structured` or as the JSON summary.";
 
 pub const REVIEW_PRINCIPLES: &str = "Round 1 is exhaustive: inspect every changed file and return \
-    all critiques at once (design, behaviour, brief/operator rules) with evidence where possible \
-    (file:line, command+output, screenshot, brief/doc quote). Block by impact only on wrong \
-    behaviour reachable in normal operation; nits are non-blocking, and skip tampered persisted \
-    state or theoretical races without a reproducer. Stay alive across fix rounds via \
-    `send_message` + `wait_for` (verify fixes and regressions; no new unrelated findings unless \
-    severe). For risk or uncertain coverage request at most ONE extra reviewer on the same or a stronger allowed model via `escalate: {model, focus, reason}` \
+    all findings (design, behaviour, request) with evidence (file:line, output, screenshot, citation). Block by impact only on wrong \
+    behaviour reachable in normal operation. Treat nits as follow-ups and skip tampered persisted \
+    state or theoretical races without a reproducer. Verify fixes and regressions. Raise unrelated findings only if \
+    severe. For risk or uncertain coverage you may request one extra reviewer on the same or a stronger allowed model via `escalate: {model, focus, reason}` \
     (hard cap: 2 reviewers, 3 rounds).";
 
 pub const LEGACY_REVIEW_PRINCIPLES: &str = "Read the full request and the specs it relies on. Identify \
@@ -113,9 +110,9 @@ impl ReviewerOrder {
         let (opening, inspection) = match self {
             Self::Persistent => {
                 return format!(
-                    "{REVIEW_PRINCIPLES} {WHOLE_READ} Give the lead all findings and their evidence. \
+                    "{REVIEW_PRINCIPLES} \
                      Where applicable: {BLOCKER_CITATION} {BLOCKER_PROBE} {INSPECTION_RULE} \
-                     Judge blockers by impact. Use the JSON example `{REVIEW_VERDICT_JSON}`. \
+                     Use `{REVIEW_VERDICT_JSON}`. \
                      {REVIEW_VERDICT_FORMAT} {REVIEWER_ROUND_LIFECYCLE}"
                 );
             }
@@ -309,8 +306,11 @@ mod tests {
         let example: serde_json::Value = serde_json::from_str(REVIEW_VERDICT_JSON).unwrap();
         assert_eq!(example["verdict"], "pass");
         assert!(example["findings"].is_array());
-        assert!(note.contains(REVIEW_VERDICT_JSON));
+        assert_eq!(note.matches(REVIEW_VERDICT_JSON).count(), 1);
         assert!(note.contains(REVIEWER_ROUND_LIFECYCLE));
+        assert!(note.contains("`send_message` with `REVIEW VERDICT: <verdict JSON>`"));
+        assert!(note.contains("`wait_for(message_from=<parent>)` after every verdict"));
+        assert!(note.contains("On explicit release, call `complete_task`"));
         assert!(!note.contains("submit_verdict"));
     }
 

@@ -61,7 +61,10 @@ again.
    pins it). Delegate ONE persistent read-only reviewer (on `strict`, start the second after the first sends its findings) on
    the committed change with `wait: false`, sharing your workspace. While it
    reads, run the project's build, lint/format and full test suite once (the
-   fast checks where your Checks section says so), and wait for the reviewer’s round message. Wait for task completion only after releasing the reviewer. Run checks in the foreground or wait on them: never end
+   fast checks where your Checks section says so), and use
+   `wait_for(tasks=[<reviewer task>])` for a round message or task exit. Send
+   an explicit release message when review is done, then await the task. Run
+   checks in the foreground or wait on them: never end
    your turn while a check runs. With no reviewer owed, checks are the whole
    step. Hand the reviewer:
    - the acceptance criteria, in the few lines that settle what done means;

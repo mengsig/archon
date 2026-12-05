@@ -184,26 +184,34 @@ impl ReviewFinding {
             true => described,
             false => format!("{described} ({})", grounds.join("; ")),
         };
-        Self {
+        let path = ["path", "file"]
+            .into_iter()
+            .filter_map(|key| value.get(key).and_then(Value::as_str))
+            .map(str::trim)
+            .map(|path| path.strip_prefix("./").unwrap_or(path))
+            .find(|path| !path.is_empty());
+        debug_assert!(!description.is_empty() && !description.contains('\n'));
+        let finding = Self {
             description,
             blocking: !Said::is_advisory(value),
             id: value.get("id").and_then(finding_id).map(str::to_owned),
             recorded_id: None,
-            path: value
-                .get("path")
-                .and_then(Value::as_str)
-                .or_else(|| value.get("file").and_then(Value::as_str))
-                .map(str::trim)
-                .map(|path| path.strip_prefix("./").unwrap_or(path))
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned),
+            path: path.map(str::to_owned),
             category: value
                 .get("category")
                 .and_then(Value::as_str)
                 .map(|c| c.trim().to_ascii_lowercase())
                 .filter(|c| !c.is_empty()),
             cited: grounded(value.get(CITATION)),
-        }
+        };
+        debug_assert!(
+            value
+                .get("blocking")
+                .and_then(Value::as_bool)
+                .is_none_or(|mark| mark == finding.blocking),
+            "an explicit blocking mark takes priority"
+        );
+        finding
     }
 }
 
@@ -722,11 +730,10 @@ pub fn unread_resolutions(structured: &Value) -> Option<String> {
     resolved::unread(structured)
 }
 
-/// Whether a reviewer's `structured` result could settle blockers at all: its `verdict`
-/// is `"pass"` and each finding it lists is [advisory](Said::is_advisory).
+/// Whether a reviewer's `structured` result could settle blockers at all: it claims a
+/// pass and each finding it lists is [advisory](Said::is_advisory).
 pub fn could_settle(structured: &Value) -> bool {
-    let verdict = structured.get("verdict").and_then(Value::as_str);
-    let passes = verdict.is_some_and(|word| word.trim().eq_ignore_ascii_case("pass"));
+    let passes = Said::as_worded(structured) == Some(Said::Pass);
     let findings = match structured.get("findings") {
         None | Some(Value::Null) => Some(&[][..]),
         Some(listed) => listed.as_array().map(Vec::as_slice),
@@ -2407,12 +2414,28 @@ mod tests {
     }
 
     #[test]
+    fn approval_and_pass_settle_findings_under_the_same_rules() {
+        for (word, settles) in [
+            ("approve", true),
+            ("pass", true),
+            ("fail", false),
+            ("incomplete", false),
+        ] {
+            let mut verdict =
+                json!({"verdict": word, "findings": [], "resolved_findings": ["agt_prior:1"]});
+            assert_eq!(could_settle(&verdict), settles, "{word}");
+            verdict["findings"] = json!([{"severity": "blocker", "summary": "still open"}]);
+            assert!(!could_settle(&verdict), "{word}");
+        }
+    }
+
+    #[test]
     fn verdict_format_regression_keeps_fail_and_incomplete_findings() {
         for word in ["fAiL", "Incomplete"] {
             let record = json!({
                 "verdict": word, "head": HEAD, "base": "1234567", "risk": "medium",
                 "findings": [
-                    {"file": "src/parse.rs", "line": 12, "summary": "Drops final input",
+                    {"path": "", "file": "src/parse.rs", "line": 12, "summary": "Drops final input",
                      "blocking": true, "citation": "Process every input", "probe": {
                          "command": "test-last", "expected": "keeps input", "observed": "drops input"
                      }},
@@ -2431,6 +2454,11 @@ mod tests {
             assert_eq!(verdict.findings, Some(4));
             assert_eq!(verdict.blocking, Some(2));
             assert_eq!(verdict.resolved_findings, ["agt_prior:1"]);
+            assert_eq!(
+                verdict.listed_findings[0].path.as_deref(),
+                Some("src/parse.rs")
+            );
+            assert_eq!(verdict.listed_findings[0].recorded_id, None);
             assert!(
                 verdict.listed_findings[0]
                     .description

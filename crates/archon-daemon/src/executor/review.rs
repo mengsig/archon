@@ -1030,8 +1030,11 @@ async fn kept_pass(
     let Some((kept, reviewers)) = deliverable else {
         return Ok(None);
     };
-    let reviewing = direct_reviewers(lead, beneath).next().is_some()
-        || lead_tallied_review(ctx, run, stage, beneath).await?;
+    let delegated_review = direct_reviewers(lead, beneath).next().is_some();
+    if !delegated_review && beneath.iter().any(|child| &child.parent == lead) {
+        rounds::sync_at_completion(ctx, stage, Some(beneath)).await?;
+    }
+    let reviewing = delegated_review || lead_tallied_review(ctx, run, stage, beneath).await?;
     if reviewing || replaced_lead_reviewed(ctx, run, stage).await? {
         return Ok(None);
     }

@@ -46,6 +46,9 @@ pub(super) struct Report {
     pub base: Option<Option<String>>,
     pub finding_count: Option<usize>,
     pub findings: Vec<ReviewFinding>,
+    /// Daemon-assigned IDs, aligned with `findings` in submission order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_ids: Vec<String>,
     pub resolved_findings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_findings: Option<Vec<String>>,
@@ -77,6 +80,7 @@ impl Report {
             base: Some(verdict.base.clone()),
             finding_count: verdict.findings,
             findings: verdict.listed_findings.clone(),
+            finding_ids: Vec::new(),
             resolved_findings: verdict.resolved_findings.clone(),
             open_findings: verdict.open_findings.clone(),
             seen: Some(seen),
@@ -112,7 +116,7 @@ impl Report {
             findings: self.finding_count,
             blocking: self.finding_count.map(|_| blocking_findings.len()),
             blocking_findings,
-            listed_findings: self.findings.clone(),
+            listed_findings: self.listed_findings(),
             resolved_findings: if scope_known {
                 self.resolved_findings.clone()
             } else {
@@ -121,6 +125,18 @@ impl Report {
             open_findings: self.open_findings.clone(),
             escalate: None,
         })
+    }
+
+    fn listed_findings(&self) -> Vec<ReviewFinding> {
+        let mut findings = self.findings.clone();
+        if !self.finding_ids.is_empty() {
+            assert_eq!(findings.len(), self.finding_ids.len());
+            assert!(self.finding_ids.iter().all(|id| !id.is_empty()));
+            for (finding, id) in findings.iter_mut().zip(&self.finding_ids) {
+                finding.recorded_id = Some(id.clone());
+            }
+        }
+        findings
     }
 
     pub(super) fn scope_known(&self) -> bool {
@@ -175,6 +191,7 @@ impl Report {
             ),
             open_findings: Some(ReviewFinding::held_open(field("resolved_findings"))),
             findings: listed.unwrap_or_default(),
+            finding_ids: Vec::new(),
             // A review stage is no child of a lead.
             seen: None,
         })
@@ -427,35 +444,52 @@ impl RecordedIds {
     }
 
     pub(super) fn check_dispositions(&self, agent: &str, verdict: &Verdict) -> Result<(), String> {
+        assert!(!agent.is_empty());
+        assert!(!verdict.head.is_empty());
         if !self.persistent {
             return Ok(());
         }
+        let replacement = self.replacement.as_ref().filter(|r| r.successor == agent);
+        let answerable = replacement
+            .map(|_| self.for_reviewer(agent))
+            .unwrap_or_default();
         let ids = verdict
             .resolved_findings
             .iter()
             .chain(verdict.open_findings.iter().flatten())
             .chain(verdict.listed_findings.iter().filter_map(|f| f.id.as_ref()));
         for id in ids {
-            if !self.replacement.as_ref().is_some_and(|r| r.authorizes(agent, id)) {
+            if replacement.is_some_and(|r| r.authorizes(agent, id)) {
+                if !answerable.contains(id) {
+                    return Err(format!(
+                        "Reviewer {agent} must use an ID from the replacement handoff. Finding {id} is unknown."
+                    ));
+                }
+            } else {
                 check_owner(agent, id, |_| self.persistent)?;
             }
         }
-        if verdict.pass
-            && let Some(id) = self.open_blockers.iter().find(|id| {
-                self.owns(agent, id)
-                    && !verdict.resolved_findings.contains(id)
-            })
-        {
-            return Err(format!(
-                "Verify your open finding {id} and include its disposition before passing."
-            ));
+        if verdict.pass {
+            let resolved: BTreeSet<_> = verdict.resolved_findings.iter().collect();
+            if let Some(id) = self
+                .open_blockers
+                .iter()
+                .find(|id| self.owns(agent, id) && !resolved.contains(id))
+            {
+                return Err(format!(
+                    "Verify your open finding {id} and include its disposition before passing."
+                ));
+            }
         }
         Ok(())
     }
 
     fn owns(&self, agent: &str, id: &str) -> bool {
         id.split_once(':').is_some_and(|(owner, _)| owner == agent)
-            || self.replacement.as_ref().is_some_and(|r| r.authorizes(agent, id))
+            || self
+                .replacement
+                .as_ref()
+                .is_some_and(|r| r.authorizes(agent, id))
     }
 
     /// Blockers this owner must confirm, including those its live pass just closed on this head.
@@ -550,11 +584,17 @@ impl RecordedIds {
     pub fn for_reviewer(&self, agent: &str) -> BTreeSet<String> {
         assert!(!agent.is_empty(), "a reviewer's agent id");
         let precedes = |by: &str| self.precedes(by, agent);
-        let reported = self
-            .reported
-            .iter()
-            .filter(|(by, _)| precedes(by) == Some(true) || (self.persistent && by == agent))
-            .flat_map(|(_, found)| found);
+        let reported =
+            self.reported
+                .iter()
+                .filter(|(by, _)| {
+                    precedes(by) == Some(true)
+                        || (self.persistent && by == agent)
+                        || self.replacement.as_ref().is_some_and(|binding| {
+                            binding.owner == *by && binding.successor == agent
+                        })
+                })
+                .flat_map(|(_, found)| found);
         self.handed_on
             .iter()
             .chain(reported)
@@ -701,11 +741,54 @@ struct Review<'a> {
 
 impl<'a> Rounds<'a> {
     pub fn new(stage: &StageRun, reports: &'a [Report], prior: Vec<Finding>, first: usize) -> Self {
-        Self::build(stage, reports, prior, first, None)
+        Self::build(&stage.id, reports, prior, first, None)
+    }
+
+    pub(super) fn assign_ids(
+        &mut self,
+        stage: &StageRun,
+        report: &Report,
+        replacement: Option<&Replacement>,
+    ) -> Vec<String> {
+        assert!(report.finding_ids.is_empty());
+        assert!(!report.agent.is_empty());
+        let number = self
+            .rounds
+            .iter()
+            .find(|r| {
+                r.head
+                    .zip(report.head.as_deref())
+                    .is_some_and(|(a, b)| same_commit(a, b))
+            })
+            .map_or(self.rounds.len() + 1, |r| r.number);
+        let at = RoundId {
+            stage: stage.id.to_string(),
+            number,
+        };
+        let mut ids = Vec::with_capacity(report.findings.len());
+        for (index, mut finding) in report.findings.iter().cloned().enumerate() {
+            if let Some(id) = &finding.id
+                && replacement.is_some_and(|r| r.authorizes(&report.agent, id))
+                && self.findings.contains_key(id)
+                && !ids.contains(id)
+            {
+                finding.recorded_id = Some(id.clone());
+            }
+            let id = record_finding(
+                &mut self.findings,
+                &report.agent,
+                index,
+                &finding,
+                &at,
+                &ids,
+            );
+            ids.push(id);
+        }
+        ids
     }
 
     fn build(
-        stage: &StageRun,
+        stage: &StageRunId,
         reports: &'a [Report],
         prior: Vec<Finding>,
         first: usize,
@@ -715,11 +798,11 @@ impl<'a> Rounds<'a> {
             rounds: Vec::new(),
             findings: prior.into_iter().map(|f| (f.id.clone(), f)).collect(),
         };
-        let stage = stage.id.to_string();
+        let stage = stage.to_string();
         for reads in group(reports) {
             let mut round = Round {
                 number: result.rounds.len() + first,
-                head: reads[0].head.as_deref(),
+                head: reports[reads[0]].head.as_deref(),
                 reviews: Vec::new(),
                 open: Vec::new(),
                 resolved: BTreeSet::new(),
@@ -728,8 +811,8 @@ impl<'a> Rounds<'a> {
                 stage: stage.clone(),
                 number: round.number,
             };
-            let (open, resolved) =
-                round.record(&mut result.findings, reads.into_iter(), &at, decisions);
+            let reports = reads.into_iter().map(|index| &reports[index]);
+            let (open, resolved) = round.record(&mut result.findings, reports, &at, decisions);
             for id in resolved.difference(&open) {
                 let finding = result
                     .findings
@@ -808,6 +891,29 @@ impl<'a> Rounds<'a> {
     }
 }
 
+pub(super) fn fill_legacy_ids(stage: &StageRunId, reports: &mut [Report], prior: &[Finding]) {
+    if reports
+        .iter()
+        .all(|r| r.findings.len() == r.finding_ids.len())
+    {
+        return;
+    }
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.finding_ids.is_empty() || r.findings.len() == r.finding_ids.len())
+    );
+    let rounds = Rounds::build(stage, reports, prior.to_vec(), 1, None);
+    let mut assigned = vec![Vec::new(); reports.len()];
+    for (index, review) in group(reports).into_iter().flatten().zip(rounds.reviews()) {
+        assigned[index] = review.finding_ids.clone();
+    }
+    for (report, ids) in reports.iter_mut().zip(assigned) {
+        assert_eq!(report.findings.len(), ids.len(), "each finding has an ID");
+        report.finding_ids = ids;
+    }
+}
+
 fn clear_local_resolution(rounds: &mut [Round<'_>], stage: &str, finding: &mut Finding) {
     if let Some(at) = &finding.resolved_in
         && at.stage == stage
@@ -840,17 +946,18 @@ fn record_resolution(rounds: &mut [Round<'_>], stage: &str, finding: &mut Findin
     }
 }
 
-fn group(reports: &[Report]) -> Vec<Vec<&Report>> {
-    let mut rounds: Vec<Vec<&Report>> = Vec::new();
-    for report in reports {
+fn group(reports: &[Report]) -> Vec<Vec<usize>> {
+    let mut rounds: Vec<Vec<usize>> = Vec::new();
+    for (index, report) in reports.iter().enumerate() {
         match rounds.iter_mut().find(|r| {
-            r[0].head
+            reports[r[0]]
+                .head
                 .as_ref()
                 .zip(report.head.as_ref())
                 .is_some_and(|(a, b)| same_commit(a, b))
         }) {
-            Some(round) => round.push(report),
-            None => rounds.push(vec![report]),
+            Some(round) => round.push(index),
+            None => rounds.push(vec![index]),
         };
     }
     assert_eq!(rounds.iter().map(Vec::len).sum::<usize>(), reports.len());
@@ -893,7 +1000,7 @@ impl<'a> Round<'a> {
                 }
             }
             let mut finding_ids = Vec::with_capacity(report.findings.len());
-            for (index, finding) in report.findings.iter().enumerate() {
+            for (index, finding) in report.listed_findings().iter().enumerate() {
                 let id = record_finding(findings, &report.agent, index, finding, at, &finding_ids);
                 assert!(
                     !finding_ids.contains(&id),
@@ -953,8 +1060,10 @@ fn record_finding(
     seen: &[String],
 ) -> String {
     assert!(!agent.is_empty(), "the id names a reviewer");
-    if let Some(prior) = finding.id.as_ref().and_then(|id| findings.get_mut(id))
-        && (prior.found_in != *at
+    let named = finding.recorded_id.as_ref().or(finding.id.as_ref());
+    if let Some(prior) = named.and_then(|id| findings.get_mut(id))
+        && (finding.recorded_id.is_some()
+            || prior.found_in != *at
             || prior
                 .id
                 .split_once(':')
@@ -976,37 +1085,60 @@ fn record_finding(
         }
         return prior.id.clone();
     }
+    let id = match &finding.recorded_id {
+        Some(id) => id.clone(),
+        None => next_finding_id(findings, agent, index, finding, seen),
+    };
+    upsert_finding(findings, &id, finding, at);
+    id
+}
+
+fn next_finding_id(
+    findings: &BTreeMap<String, Finding>,
+    agent: &str,
+    index: usize,
+    finding: &ReviewFinding,
+    seen: &[String],
+) -> String {
+    assert!(!agent.is_empty());
     let prefix = format!("{agent}:");
-    if let Some((existing_id, existing)) = findings.iter_mut().find(|(id, existing)| {
-        id.starts_with(&prefix)
-            && !seen.contains(*id)
-            && existing.description == finding.description
+    if let Some(id) = findings.iter().find_map(|(id, existing)| {
+        (id.starts_with(&prefix)
+            && !seen.contains(id)
+            && existing.description == finding.description)
+            .then_some(id)
     }) {
-        existing.blocking |= finding.blocking;
-        existing.reopen();
-        return existing_id.clone();
+        return id.clone();
     }
     let mut seq = index + 1;
-    let id = loop {
+    loop {
         let candidate = format!("{agent}:{seq}");
         if !findings.contains_key(&candidate) {
-            break candidate;
+            assert!(!seen.contains(&candidate));
+            return candidate;
         }
         seq += 1;
-    };
-    let prior = findings.insert(
-        id.clone(),
-        Finding {
-            id: id.clone(),
-            description: finding.description.clone(),
-            blocking: finding.blocking,
-            found_in: at.clone(),
-            resolved_in: None,
-            resolved_by: None,
-        },
-    );
-    assert!(prior.is_none(), "each new finding uses a fresh id");
-    id
+    }
+}
+
+fn upsert_finding(
+    findings: &mut BTreeMap<String, Finding>,
+    id: &str,
+    finding: &ReviewFinding,
+    at: &RoundId,
+) {
+    assert!(!id.is_empty());
+    assert!(at.number > 0);
+    let entry = findings.entry(id.to_owned()).or_insert_with(|| Finding {
+        id: id.to_owned(),
+        description: finding.description.clone(),
+        blocking: finding.blocking,
+        found_in: at.clone(),
+        resolved_in: None,
+        resolved_by: None,
+    });
+    entry.blocking |= finding.blocking;
+    entry.reopen();
 }
 
 pub(in crate::executor) fn attach(
@@ -1044,7 +1176,7 @@ pub(in crate::executor) fn attach(
     let prior = previous(store, stage)?;
     let history = history_with(prior.as_ref(), reports);
     let findings = prior.as_ref().map_or_else(Vec::new, |p| p.findings.clone());
-    let rounds = Rounds::build(stage, reports, findings, first, decisions);
+    let rounds = Rounds::build(&stage.id, reports, findings, first, decisions);
     let previous = prior.and_then(|p| update_previous(p, stage, &rounds));
     let mut structured = match stage.structured.take() {
         Some(Value::Object(object)) => object,
@@ -1206,6 +1338,7 @@ mod tests {
             finding_count: findings.as_array().map(Vec::len),
             findings: ReviewFinding::listed(&serde_json::json!({ "findings": findings }))
                 .expect("a list"),
+            finding_ids: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
             seen: None,

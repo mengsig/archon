@@ -4,6 +4,7 @@
 //! delivery instead of failing committed work on review caps.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::REVIEWER_ROLE;
@@ -202,7 +203,7 @@ async fn accept_live_verdict(
     }
     let seen = super::own_children(&child.parent, beneath).len().max(1);
     let report = Report::new(child, &verdict, seen);
-    tally.push_report(report);
+    tally.push_report(stage, report);
     tally.record_round(&child.agent, &verdict);
     if let Some(req) = &verdict.escalate
         && refused.is_none()
@@ -249,8 +250,7 @@ async fn parse_submission(
     super::read_settling(outcome, (&child.agent, &recorded), open).await
 }
 
-/// A terminal reviewer cannot take another turn. Request its restatement once,
-/// then release committed work even when the lead settled before the child event.
+/// A terminal reviewer cannot restate. Spend the remaining admission on recovery.
 pub(super) async fn terminal_unreadable(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -260,19 +260,32 @@ pub(super) async fn terminal_unreadable(
 ) -> Result<(), ArchonError> {
     assert_ne!(lead, reviewer);
     assert!(!why.is_empty());
-    if tally.unreadable_final.is_some()
-        || tally.replacement.as_ref().is_some_and(|binding| binding.owner == reviewer.as_str())
+    if matches!(tally.uncounted.get(reviewer.as_str()), Some(UncountedRead::Unreadable(old)) if old == why)
     {
-        return Ok(());
+        return flush_notes(ctx, stage, lead, tally).await;
     }
-    if !tally.restate_requested.contains_key(reviewer.as_str()) {
-        let note = super::restate::restate_same_reviewer(reviewer, why);
-        let key = format!("archon:restate-reviewer:{}:{reviewer}", stage.id);
-        tell(ctx, reviewer, &note, &key).await?;
-        tally.restate_requested.insert(reviewer.to_string(), 1);
+    tally.admit(reviewer);
+    tally.record(reviewer, Err(why.to_owned()));
+    let replaced = tally
+        .replacement
+        .as_ref()
+        .is_some_and(|r| r.owner == reviewer.as_str());
+    if !replaced && tally.unreadable_final.is_none() {
+        let action = if tally.distinct_reviewer_count(reviewer.as_str()) < MAX_REVIEWERS_PER_ATTEMPT
+        {
+            "Delegate a replacement with the original findings and fix delta, and obtain its pass on the final head."
+        } else {
+            tally.reviewer_cap_hit = true;
+            "The reviewer cap is reached. Submit committed work with an incomplete review and its open findings."
+        };
+        let note =
+            format!("Reviewer {reviewer} ended with an unreadable verdict ({why}). {action}");
+        tally
+            .pending_notes
+            .push((format!("terminal-review:{reviewer}"), note));
     }
-    handle_unreadable(ctx, stage, lead, reviewer, why, tally, None).await?;
-    Ok(())
+    save(ctx, &stage.id, tally).await?;
+    flush_notes(ctx, stage, lead, tally).await
 }
 
 async fn handle_unreadable(
@@ -518,38 +531,67 @@ pub(super) async fn promote_persistent_base(
     if unresolved_by(stage, &tally, agent, verdict).is_some() {
         return Ok(());
     }
+    let owner = tally
+        .replacement
+        .as_ref()
+        .filter(|r| r.successor == agent)
+        .map(|r| r.owner.as_str());
     let chain: Vec<_> = tally
         .reports
         .into_iter()
         .rev()
-        .filter(|r| r.agent == agent && r.scope_known())
+        .filter(|r| (r.agent == agent || Some(r.agent.as_str()) == owner) && r.scope_known())
         .filter_map(|r| Some((r.head?, r.base?)))
         .collect();
     if chain.is_empty() {
         return Ok(());
     }
     let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
-    let mut head = verdict.head.clone();
-    let mut base = verdict.base.clone();
-    verdict.base = tokio::task::spawn_blocking(move || -> Result<_, ArchonError> {
-        for (reviewed, prior_base) in chain {
-            let Some(from) = &base else {
-                break;
-            };
-            if !same_commit(&reviewed, from) {
-                continue;
-            }
-            if !crate::worktree::is_ancestor(&workspace, from, &head)? {
-                break;
-            }
-            head = reviewed;
-            base = prior_base;
-        }
-        Ok(base)
-    })
-    .await
-    .map_err(|error| ArchonError::io("review ancestry", std::io::Error::other(error)))??;
+    let head = verdict.head.clone();
+    let base = verdict.base.clone();
+    verdict.base =
+        tokio::task::spawn_blocking(move || extend_scope(&workspace, (base, head), chain))
+            .await
+            .map_err(|error| ArchonError::io("review ancestry", std::io::Error::other(error)))??;
     Ok(())
+}
+
+fn extend_scope(
+    workspace: &Path,
+    (mut base, mut head): (Option<String>, String),
+    chain: Vec<(String, Option<String>)>,
+) -> Result<Option<String>, ArchonError> {
+    assert!(!head.is_empty());
+    assert!(!chain.is_empty());
+    for (reviewed, prior_base) in chain {
+        let Some(from) = &base else { break };
+        if !same_commit(&reviewed, from) {
+            continue;
+        }
+        if !strict_ancestor(workspace, from, &head)? {
+            break;
+        }
+        if let Some(prior) = &prior_base
+            && !strict_ancestor(workspace, prior, from)?
+        {
+            break;
+        }
+        head = reviewed;
+        base = prior_base;
+    }
+    Ok(base)
+}
+
+fn strict_ancestor(workspace: &Path, before: &str, after: &str) -> Result<bool, ArchonError> {
+    assert!(!before.is_empty());
+    assert!(!after.is_empty());
+    let Some(before) = crate::worktree::commit_id(workspace, before)? else {
+        return Ok(false);
+    };
+    let Some(after) = crate::worktree::commit_id(workspace, after)? else {
+        return Ok(false);
+    };
+    Ok(before != after && crate::worktree::is_ancestor(workspace, &before, &after)?)
 }
 
 /// The first blocker this reviewer still needs to verify on the proposed head.
@@ -706,7 +748,6 @@ async fn read_child(
 ) -> Result<Option<Verdict>, ArchonError> {
     assert_eq!(child.state, DescendantState::Completed);
     assert!(child.task.is_some(), "a settled child has a result");
-    let recorded = recorded_in(ctx, stage, tally, beneath).await?;
     let outcome = match result_of(ctx, child).await? {
         Ok(outcome) => outcome,
         Err(why) => {
@@ -714,34 +755,11 @@ async fn read_child(
             return Ok(None);
         }
     };
-    let open =
-        super::open_before_reviewer(ctx, (stage, beneath), &child.agent, Some(&tally.reports));
-    let verdict = match super::read_settling(outcome.clone(), (&child.agent, &recorded), open)
-        .await?
-    {
-        Ok(verdict) => verdict,
-        Err(why) if record::disposition_refusal(&why) => {
-            let Some(failure) = independent_failure(&outcome, &child.agent, &recorded) else {
-                tally.record(&child.agent, Ok(None));
-                return Ok(None);
-            };
-            failure
-        }
-        Err(why) => {
-            if recorded.persistent
-                && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
-                && !why.starts_with(archon_pipeline::review::UNABLE_REFUSAL)
-                && !record::disposition_refusal(&why)
-                && !tally
-                    .reports
-                    .iter()
-                    .any(|report| report.agent == child.agent.as_str())
-            {
-                terminal_unreadable(ctx, stage, (&child.parent, &child.agent), &why, tally).await?;
-            }
-            tally.record(&child.agent, Ok(None));
-            return Ok(None);
-        }
+    let recorded = recorded_in(ctx, stage, tally, beneath).await?;
+    let Some(verdict) =
+        read_completed(ctx, stage, (child, beneath), tally, &recorded, outcome).await?
+    else {
+        return Ok(None);
     };
     if !child.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
         tally.record(&child.agent, Ok(Some(verdict)));
@@ -756,7 +774,7 @@ async fn read_child(
         tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
     }
     tally.admit(&child.agent);
-    tally.push_report(Report::new(child, &verdict, seen));
+    tally.push_report(stage, Report::new(child, &verdict, seen));
     if let Some(req) = &verdict.escalate
         && check_escalation(ctx, stage, tally, child, &verdict)
             .await?
@@ -766,6 +784,45 @@ async fn read_child(
     }
     tally.record(&child.agent, Ok(Some(verdict.clone())));
     Ok(Some(verdict))
+}
+
+async fn read_completed(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (child, beneath): (&Descendant, &[Descendant]),
+    tally: &mut Tally,
+    recorded: &RecordedIds,
+    outcome: StageOutcome,
+) -> Result<Option<Verdict>, ArchonError> {
+    assert!(child.task.is_some());
+    assert_ne!(child.agent, child.parent);
+    let open =
+        super::open_before_reviewer(ctx, (stage, beneath), &child.agent, Some(&tally.reports));
+    let why = match super::read_settling(outcome.clone(), (&child.agent, recorded), open).await? {
+        Ok(verdict) => return Ok(Some(verdict)),
+        Err(why) => why,
+    };
+    if record::disposition_refusal(&why) {
+        if let Some(failure) = independent_failure(&outcome, &child.agent, recorded) {
+            return Ok(Some(failure));
+        }
+        tally.record(&child.agent, Err(why));
+        return Ok(None);
+    }
+    let saved = tally
+        .reports
+        .iter()
+        .any(|report| report.agent == child.agent.as_str());
+    if recorded.persistent
+        && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
+        && !why.starts_with(archon_pipeline::review::UNABLE_REFUSAL)
+        && !saved
+    {
+        terminal_unreadable(ctx, stage, (&child.parent, &child.agent), &why, tally).await?;
+    } else {
+        tally.record(&child.agent, Ok(None));
+    }
+    Ok(None)
 }
 
 fn independent_failure(
@@ -911,7 +968,7 @@ async fn recorded_in(
 pub(super) struct Tallied {
     pub children: Vec<(String, Option<String>)>,
     pub uncounted: BTreeMap<String, UncountedRead>,
-    pub reports: BTreeMap<String, Report>,
+    pub reports: BTreeMap<String, Vec<Report>>,
 }
 
 pub(super) fn open_verdict(read: &UncountedRead) -> Option<Verdict> {
@@ -952,9 +1009,12 @@ pub(super) async fn attempt_children(
             None => children.push((failed, Some(head))),
         }
     }
-    let mut reports = BTreeMap::new();
+    let mut reports: BTreeMap<String, Vec<Report>> = BTreeMap::new();
     for r in tally.reports {
-        reports.insert(r.agent.clone(), r);
+        if !children.iter().any(|(agent, _)| *agent == r.agent) {
+            children.push((r.agent.clone(), None));
+        }
+        reports.entry(r.agent.clone()).or_default().push(r);
     }
     Ok(Tallied {
         children,
@@ -1111,7 +1171,7 @@ impl Tally {
         set.len()
     }
 
-    fn push_report(&mut self, report: Report) {
+    fn push_report(&mut self, stage: &StageRun, mut report: Report) {
         let duplicate = self
             .reports
             .iter()
@@ -1126,6 +1186,9 @@ impl Tally {
                     && old.open_findings == report.open_findings
             });
         if !duplicate {
+            let mut rounds =
+                record::Rounds::new(stage, &self.reports, self.prior_findings.clone(), 1);
+            report.finding_ids = rounds.assign_ids(stage, &report, self.replacement.as_ref());
             self.reports.push(report);
         }
     }
@@ -1325,7 +1388,19 @@ pub(super) fn load_from(
             ..Tally::default()
         });
     };
-    serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {e}")))
+    let mut tally: Tally = serde_json::from_str(&raw)
+        .map_err(|e| ArchonError::Corrupt(format!("review journal {key}: {e}")))?;
+    if tally
+        .reports
+        .iter()
+        .any(|r| !r.finding_ids.is_empty() && r.finding_ids.len() != r.findings.len())
+    {
+        return Err(ArchonError::Corrupt(format!(
+            "review journal {key}: report finding and ID counts differ"
+        )));
+    }
+    record::fill_legacy_ids(stage, &mut tally.reports, &tally.prior_findings);
+    Ok(tally)
 }
 
 async fn save(ctx: &DaemonContext, stage: &StageRunId, tally: &Tally) -> Result<(), ArchonError> {
@@ -1363,6 +1438,7 @@ mod tests {
                     description: format!("bug at {head}"),
                     blocking: true,
                     id: None,
+                    recorded_id: None,
                     path: None,
                     category: None,
                     cited: false,
@@ -1380,6 +1456,7 @@ mod tests {
                 base: Some(None),
                 finding_count: Some(1),
                 findings: verdict.listed_findings.clone(),
+                finding_ids: vec![],
                 resolved_findings: vec![],
                 open_findings: None,
                 seen: Some(1),

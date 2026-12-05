@@ -75,7 +75,10 @@ impl FindingClaims {
             .iter()
             .enumerate()
             .map(|(index, finding)| FindingClaim {
-                id: finding.recorded_id.clone().unwrap_or_else(|| format!("{agent}:{}", index + 1)),
+                id: finding
+                    .recorded_id
+                    .clone()
+                    .unwrap_or_else(|| format!("{agent}:{}", index + 1)),
                 continued: finding
                     .id
                     .as_ref()
@@ -265,11 +268,7 @@ fn place_unnamed(
         left_out,
         carried,
     } = verdicts;
-    let is_left_out = |agent: &str| left_out.iter().any(|(a, _)| a == agent);
-    assert!(
-        named.iter().all(|(agent, _)| !is_left_out(agent)),
-        "a named reviewer is not left out"
-    );
+    assert!(named.iter().all(|(agent, _)| !agent.is_empty()));
     let omitted_fail = |agent: &str| {
         left_out
             .iter()
@@ -993,10 +992,14 @@ fn beside_play(placed: &[Placed], in_play: &[usize]) -> Vec<Placed> {
 /// that holds, or a fail, which [`open_fail`] has already found answered.
 fn whole_reads(reads: &[Placed], current: &[bool]) -> Vec<usize> {
     assert_eq!(reads.len(), current.len(), "one mark per read");
+    let mut readers = BTreeSet::new();
     let whole: Vec<usize> = (0..reads.len())
         .filter(|i| {
             let read = &reads[*i];
-            read.reads_whole() && !read.superseded && (!read.pass || current[*i])
+            read.reads_whole()
+                && !read.superseded
+                && (!read.pass || current[*i])
+                && readers.insert(&read.agent)
         })
         .collect();
     assert!(

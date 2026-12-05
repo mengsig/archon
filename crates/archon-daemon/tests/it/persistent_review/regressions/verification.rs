@@ -244,3 +244,138 @@ async fn a_named_owners_discarded_fix_still_leaves_its_blocker_open() {
         assert!(note.contains("missing boundary check"), "{note}");
     }
 }
+
+#[tokio::test]
+async fn a_replayed_head_keeps_other_finding_ids_and_does_not_accept_supplied_recorded_ids() {
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    let first = change(&workspace);
+    report_blocker(&h, lead, &owner, &first).await;
+    let second = change(&workspace);
+    let next = blocking_finding("second boundary check");
+    let second_fail = failing_verdict(
+        &second["commit"],
+        first["commit"].as_str(),
+        json!([next]),
+        None,
+    );
+    submit_round(&h, &owner, "found another blocker", second_fail).await;
+    let mut extra = blocking_finding("third boundary check");
+    extra["recorded_id"] = json!(format!("{owner}:2"));
+    let earlier_fail = failing_verdict(&first["commit"], None, json!([extra]), None);
+    submit_round(&h, &owner, "updated my first review", earlier_fail).await;
+
+    let latest = notes_for(&h, lead).pop().unwrap();
+    assert!(
+        latest.contains(&format!("{owner}:1: missing boundary check")),
+        "{latest}"
+    );
+    assert!(
+        latest.contains(&format!("{owner}:2: second boundary check")),
+        "{latest}"
+    );
+    assert!(
+        latest.contains(&format!("{owner}:3: third boundary check")),
+        "{latest}"
+    );
+}
+
+#[tokio::test]
+async fn replacement_confirmations_must_read_past_the_failed_head() {
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    let ship = change(&workspace);
+    report_blocker(&h, lead, &owner, &ship).await;
+    h.backend.end_delegated(&owner, DescendantState::Stopped);
+    let (successor, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    let id = format!("{owner}:1");
+    let same_head = passing_verdict(&ship["commit"], None, vec![id.clone()]);
+    h.backend.complete_delegated(&successor, same_head);
+    let claimed = ship_with(ship, pass_by(&[successor]));
+    let error = submit_verdict(&h, lead, "ship", Some(claimed))
+        .await
+        .unwrap_err();
+    let why = error.to_string();
+    assert!(why.contains(&id), "{why}");
+    assert!(why.contains("fix"), "{why}");
+}
+
+#[tokio::test]
+async fn a_terminal_unreadable_review_keeps_one_slot_for_a_replacement() {
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let ship = change(&workspace);
+    let (owner, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    h.backend
+        .complete_delegated(&owner, json!({"explanation": "no readable review"}));
+    executor::reviewer_settled(&h.ctx, lead, &owner)
+        .await
+        .unwrap();
+    assert!(notes_for(&h, &owner).is_empty());
+    let notes = notes_for(&h, lead);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("unreadable verdict") && n.contains("replacement")),
+        "{notes:?}"
+    );
+    assert!(notes.iter().all(|n| !n.contains("incomplete")), "{notes:?}");
+
+    let claimed = ship_with(ship, json!({"review": {"verdict": "incomplete"}}));
+    let error = submit_verdict(&h, lead, "ship", Some(claimed))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cap"), "{error}");
+}
+
+#[tokio::test]
+async fn retry_requires_all_journaled_blockers_when_the_owner_listing_is_lost() {
+    let (h, _, item, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    let first = change(&workspace);
+    report_blocker(&h, lead, &owner, &first).await;
+    let last = change(&workspace);
+    let another = failing_verdict(
+        &last["commit"],
+        first["commit"].as_str(),
+        json!([blocking_finding("missing edge validation")]),
+        None,
+    );
+    submit_round(&h, &owner, "found an additional blocker", another.clone()).await;
+    h.backend.complete_delegated(&owner, another);
+    executor::reviewer_settled(&h.ctx, lead, &owner)
+        .await
+        .unwrap();
+    let next = retry_after_escalation(&h, &item).await;
+    h.backend.forget_delegated(&owner);
+
+    let next_lead = next.aether_agent.as_ref().unwrap();
+    let (reviewer, refused) = admit_reviewer(&h, &next, next_lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    let ship = change(&workspace);
+    h.backend
+        .complete_delegated(&reviewer, passing_verdict(&ship["commit"], None, vec![]));
+    let claimed = ship_with(ship, pass_by(&[reviewer]));
+    let error = submit_verdict(&h, next_lead, "ship", Some(claimed))
+        .await
+        .unwrap_err();
+    let why = error.to_string();
+    let listed = why.split_once("Open blocking finding IDs: ").expect(&why).1;
+    let ids: std::collections::BTreeSet<_> =
+        listed.split('.').next().unwrap().split(", ").collect();
+    let first = format!("{owner}:1");
+    let second = format!("{owner}:2");
+    assert_eq!(
+        ids,
+        [first.as_str(), second.as_str()].into_iter().collect(),
+        "{why}"
+    );
+}

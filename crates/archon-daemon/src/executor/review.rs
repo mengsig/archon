@@ -334,7 +334,13 @@ impl Carried {
         let persistent =
             |agent: &str| self.persistent_reviewers.contains(agent) || persistent_local(agent);
         for (id, resolution) in &decisions.resolved {
-            if !resolution.inferred && self.replacements.iter().chain(replacement).any(|r| r.authorizes(&resolution.agent, id)) {
+            if !resolution.inferred
+                && self
+                    .replacements
+                    .iter()
+                    .chain(replacement)
+                    .any(|r| r.authorizes(&resolution.agent, id))
+            {
                 continue;
             }
             record::check_owner(&resolution.agent, id, persistent).map_err(Refusal::work)?;
@@ -515,6 +521,10 @@ fn unfulfilled_escalation(
                 let later = admitted_since.contains(&reviewer.agent);
                 (later || tally.admitted_reviewers.contains(&reviewer.agent))
                     && escalation.accepts_reader(&reviewer.agent, (later, &tally.reports))
+                    && !pass
+                        .reads
+                        .iter()
+                        .any(|(agent, read)| agent == &reviewer.agent && !read.pass)
                     && reviewer.model.parse::<ModelRef>().is_ok_and(|model| {
                         catalog.canonical_alias(&model) == catalog.canonical_alias(&requested)
                     })
@@ -742,23 +752,34 @@ async fn verify_local(
         shipped,
     )
     .await?;
-    let found = found.and_then(|pass| {
-        if recorded.persistent
-            && let Some(id) = recorded.unverified_prior(&pass.decisions)
-        {
-            return Err(Refusal::work(format!(
-                "The owning reviewer must verify its open finding {id}."
-            )));
-        }
-        carried.check_resolutions(&pass.decisions, |agent| {
-            recorded.persistent && beneath.iter().any(|child| child.agent.as_str() == agent)
-        }, recorded.replacement.as_ref())?;
-        Ok(pass)
-    });
-    let Some(refusal) = correction else {
-        return Ok(found);
-    };
-    Ok(Err(review_rewrite(found, refusal)))
+    let found = found.and_then(|pass| check_local_resolutions(pass, &recorded, carried, beneath));
+    Ok(match correction {
+        Some(refusal) => Err(review_rewrite(found, refusal)),
+        None => found,
+    })
+}
+
+fn check_local_resolutions(
+    pass: Found,
+    recorded: &RecordedIds,
+    carried: &Carried,
+    beneath: &[Descendant],
+) -> Finding {
+    assert!(!pass.reviewers.is_empty());
+    assert!(!pass.head.is_empty());
+    if recorded.persistent
+        && let Some(id) = recorded.unverified_prior(&pass.decisions)
+    {
+        return Err(Refusal::work(format!(
+            "The owning reviewer must verify its open finding {id}."
+        )));
+    }
+    carried.check_resolutions(
+        &pass.decisions,
+        |agent| recorded.persistent && beneath.iter().any(|child| child.agent.as_str() == agent),
+        recorded.replacement.as_ref(),
+    )?;
+    Ok(pass)
 }
 
 async fn add_attempt_objections(
@@ -1401,7 +1422,7 @@ async fn verify_choice(
         (owed, carried),
     );
     let checked = checked.await?;
-    let (chosen, checked) = recover_whole_pass(
+    let (chosen, mut checked) = recover_whole_pass(
         ctx,
         (run, stage, recorded),
         beneath,
@@ -1409,8 +1430,33 @@ async fn verify_choice(
         (chosen, checked),
     )
     .await?;
+    add_replacement_remedy(recorded, &chosen, &mut checked);
     let checked = beside_tree(&run.workspace, checked, shipped).await?;
     conclude(ctx, (lead_of(stage)?, beneath), carried, chosen, checked).await
+}
+
+fn add_replacement_remedy(recorded: &RecordedIds, chosen: &Chosen<'_>, checked: &mut Checked) {
+    let (Some(binding), Checked::Refused(refusal)) = (&recorded.replacement, checked) else {
+        return;
+    };
+    assert_ne!(binding.owner, binding.successor);
+    assert!(!refusal.why.is_empty());
+    if chosen
+        .picked
+        .iter()
+        .any(|child| child.agent.as_str() == binding.successor)
+        && refusal.review_decisions.as_ref().is_some_and(|decisions| {
+            decisions
+                .open
+                .iter()
+                .any(|finding| binding.authorizes(&binding.successor, &finding.id))
+        })
+    {
+        refusal.why.push_str(&format!(
+            ". Reviewer {} is the assigned replacement for {}. Ask {} to verify the fixes and include the open IDs in its final-head `resolved_findings`",
+            binding.successor, binding.owner, binding.successor,
+        ));
+    }
 }
 
 async fn restore_discarded_named_failures(
@@ -1675,18 +1721,7 @@ async fn check_chosen(
         let read = (verdicts.clone(), objections, earlier);
         holding(ctx, run, read, earlier_attempts, (owed, None))
     };
-    // A run whose own whole reviews read the final head judges it afresh.
-    if !carried.reads.is_empty()
-        && picked.len() >= owed as usize
-        && !carried
-            .reads
-            .iter()
-            .chain(&carried.objections)
-            .any(|(agent, read)| {
-                (recorded.persistent || carried.persistent_reviewers.contains(agent))
-                    && keeps_review_open(read)
-            })
-    {
+    if can_judge_afresh(carried, (recorded.persistent, picked.len(), owed)) {
         let alone = check_with(None, false).await?;
         if matches!(&alone, Checked::Held(held, ..) if held.whole_at_head >= owed as usize) {
             return Ok(alone);
@@ -1702,6 +1737,21 @@ async fn check_chosen(
         }
         checked => checked,
     })
+}
+
+fn can_judge_afresh(carried: &Carried, (persistent, picked, owed): (bool, usize, u32)) -> bool {
+    assert!(owed > 0);
+    assert_eq!(carried.reads.len(), carried.reviewers.len());
+    !carried.reads.is_empty()
+        && picked >= owed as usize
+        && !carried
+            .reads
+            .iter()
+            .chain(&carried.objections)
+            .any(|(agent, read)| {
+                (persistent || carried.persistent_reviewers.contains(agent))
+                    && keeps_review_open(read)
+            })
 }
 
 /// The verdicts of `stage`'s `lead`'s earlier reviewers that may anchor the
@@ -1806,12 +1856,16 @@ async fn carry_persistent_failures(
             if !kept.insert(latest.agent.clone()) {
                 continue;
             }
-            let Some(fail) = last_blocking_report(&tally.reports, &latest.agent) else {
+            let failures = blocking_reports(&tally.reports, &latest.agent);
+            if failures.clone().next().is_none() {
                 continue;
-            };
+            }
             let at = carried.reads.iter().position(|(by, _)| by == &latest.agent);
             let read = at.map(|index| &carried.reads[index].1);
             if read.is_some_and(|verdict| !verdict.pass) {
+                carried
+                    .objections
+                    .extend(failures.map(|fail| (latest.agent.clone(), fail)));
                 continue;
             }
             let saved = latest.verdict();
@@ -1826,21 +1880,29 @@ async fn carry_persistent_failures(
                 carried.reads.remove(index);
                 carried.reviewers.remove(index);
             }
-            assert!(!fail.pass && !fail.blocking_findings.is_empty());
             carried.persistent_reviewers.insert(latest.agent.clone());
-            carried.objections.push((latest.agent.clone(), fail));
+            carried
+                .objections
+                .extend(failures.map(|fail| (latest.agent.clone(), fail)));
         }
     }
     Ok(())
 }
 
 fn last_blocking_report(reports: &[Report], agent: &str) -> Option<Verdict> {
+    blocking_reports(reports, agent).next()
+}
+
+fn blocking_reports<'a>(
+    reports: &'a [Report],
+    agent: &'a str,
+) -> impl Iterator<Item = Verdict> + Clone + 'a {
     reports
         .iter()
         .rev()
-        .filter(|report| report.agent == agent && report.pass == Some(false))
+        .filter(move |report| report.agent == agent && report.pass == Some(false))
         .filter_map(Report::verdict)
-        .find(|verdict| !verdict.blocking_findings.is_empty())
+        .filter(|verdict| !verdict.blocking_findings.is_empty())
 }
 
 /// Adds the completed reviews of the `earlier` lead's reviewers to `carried`, oldest first,
@@ -1861,7 +1923,9 @@ async fn carry_lead(
     let led = stages
         .iter()
         .filter(|s| s.aether_agent.as_ref() == Some(earlier));
-    carried.replacements.extend(attempts.iter().filter_map(|a| a.replacement.clone()));
+    carried
+        .replacements
+        .extend(attempts.iter().filter_map(|a| a.replacement.clone()));
     let records = CarriedRecords {
         led: led.collect(),
         attempts,
@@ -2060,7 +2124,10 @@ async fn carry_objections(
             if head.is_some() {
                 return Ok(Some(agent));
             }
-            let report = tallied.reports.get(&agent);
+            let report = tallied
+                .reports
+                .get(&agent)
+                .and_then(|reports| reports.last());
             let saved = report
                 .and_then(record::Report::verdict)
                 .filter(has_dispositions);
@@ -2071,11 +2138,24 @@ async fn carry_objections(
                 Some(read) if read.pass => {}
                 None if report.is_none()
                     && matches!(uncounted, Some(rounds::UncountedRead::NoFail)) => {}
+                None if report.is_none()
+                    && matches!(uncounted, Some(rounds::UncountedRead::Unreadable(_)))
+                    && carries_replacement(carried, &agent) => {}
                 _ => return Ok(Some(agent)),
             }
         }
     }
     Ok(None)
+}
+
+fn carries_replacement(carried: &Carried, owner: &str) -> bool {
+    carried.replacements.iter().any(|binding| {
+        binding.owner == owner
+            && carried
+                .reads
+                .iter()
+                .any(|(reader, verdict)| *reader == binding.successor && verdict.pass)
+    })
 }
 
 /// The attempts of `stage` in the item's earlier runs on `run`'s branch and in its worktree,
@@ -2146,63 +2226,37 @@ async fn left_out_reads(
     let lead = lead_of(stage)?;
     assert!(picked.iter().all(|child| &child.parent == lead));
     assert!(picked.iter().all(|child| child.task.is_some()));
-    let mut tallied = rounds::attempt_children(ctx, &stage.id).await?;
+    let tallied = rounds::attempt_children(ctx, &stage.id).await?;
     let mut reads = Vec::with_capacity(tallied.children.len());
-    for (agent, tallied_head) in tallied.children {
+    for (agent, failed_head) in &tallied.children {
+        let replaced = replaced_by(recorded, picked, agent);
+        let reports = tallied.reports.get(agent).map_or(&[][..], Vec::as_slice);
         if picked.iter().any(|p| p.agent.as_str() == agent) {
-            continue;
-        }
-        let uncounted = tallied.uncounted.get(&agent);
-        let replaced = recorded.replacement.as_ref().is_some_and(|binding| {
-            binding.owner == agent && picked.iter().any(|c| c.agent.as_str() == binding.successor)
-        });
-        if let Some(rounds::UncountedRead::Unreadable(why)) = uncounted && !replaced {
-            return Ok(Err(format!(
-                "reviewer {agent} of this attempt, which the record leaves out, {why}"
-            )));
-        }
-        let saved = tallied.reports.remove(&agent);
-        let failed = omitted_failure(
-            ctx,
-            stage,
-            &agent,
-            tallied_head,
-            (saved.as_ref(), recorded.persistent),
-        )
-        .await?;
-        if let Some(fail) = failed {
-            reads.push((agent, fail));
-            continue;
-        }
-        let legacy_pass = saved
-            .as_ref()
-            .is_some_and(|r| r.pass == Some(true) && r.open_findings.is_none());
-        let kept = saved
-            .and_then(|report| report.verdict())
-            .filter(has_dispositions)
-            .or_else(|| uncounted.and_then(rounds::open_verdict));
-        if let Some(verdict) = kept {
-            if keeps_review_open(&verdict) {
-                reads.push((agent, verdict));
+            if replaced {
+                reads.extend(blocking_reports(reports, agent).map(|read| (agent.clone(), read)));
+            } else if recorded.persistent
+                && failed_head.is_some()
+                && let Some(failures) =
+                    persistent_omission(ctx, stage, (agent, failed_head.as_deref()), reports)
+                        .await?
+            {
+                reads.extend(failures.into_iter().map(|read| (agent.clone(), read)));
             }
             continue;
         }
-        if !legacy_pass && matches!(uncounted, Some(rounds::UncountedRead::NoFail)) {
-            continue;
-        }
-        if replaced && matches!(uncounted, Some(rounds::UncountedRead::Unreadable(_))) {
-            // The original result earns no coverage. The named successor must supply it.
-            continue;
-        }
-        let listed = beneath
+        let child = beneath
             .iter()
             .find(|d| d.parent == *lead && d.agent.as_str() == agent && d.task.is_some());
-        let Some(child) = listed else {
-            return Ok(Err(forgotten_unkept(&agent)));
-        };
-        match omitted_verdict(ctx, child, recorded).await? {
-            Ok(Some(verdict)) => reads.push((agent, verdict)),
-            Ok(None) => {}
+        let uncounted = tallied.uncounted.get(agent);
+        let verdicts = omitted_reads(
+            ctx,
+            (stage, recorded),
+            (agent, child, replaced),
+            (reports, failed_head.as_deref(), uncounted),
+        )
+        .await?;
+        match verdicts {
+            Ok(verdicts) => reads.extend(verdicts.into_iter().map(|read| (agent.clone(), read))),
             Err(why) => return Ok(Err(why)),
         }
     }
@@ -2213,32 +2267,92 @@ async fn left_out_reads(
     Ok(Ok(reads))
 }
 
-async fn omitted_failure(
+fn replaced_by(recorded: &RecordedIds, picked: &[&Descendant], owner: &str) -> bool {
+    recorded.replacement.as_ref().is_some_and(|binding| {
+        binding.owner == owner
+            && picked
+                .iter()
+                .any(|child| child.agent.as_str() == binding.successor)
+    })
+}
+
+async fn omitted_reads(
+    ctx: &DaemonContext,
+    (stage, recorded): (&StageRun, &RecordedIds),
+    (agent, child, replaced): (&str, Option<&Descendant>, bool),
+    (reports, failed_head, uncounted): (&[Report], Option<&str>, Option<&rounds::UncountedRead>),
+) -> Result<Result<Vec<Verdict>, String>, ArchonError> {
+    assert!(reports.iter().all(|report| report.agent == agent));
+    assert!(child.is_none_or(|child| child.agent.as_str() == agent));
+    if let Some(rounds::UncountedRead::Unreadable(why)) = uncounted
+        && !replaced
+    {
+        return Ok(Err(format!(
+            "reviewer {agent} of this attempt, which the record leaves out, {why}"
+        )));
+    }
+    let current = reports.last();
+    let failure = if recorded.persistent {
+        persistent_omission(ctx, stage, (agent, failed_head), reports).await?
+    } else {
+        failed_head.map(|head| vec![tallied_fail(head.to_owned(), current)])
+    };
+    if let Some(failures) = failure {
+        return Ok(Ok(failures));
+    }
+    let kept = current
+        .and_then(Report::verdict)
+        .filter(has_dispositions)
+        .or_else(|| uncounted.and_then(rounds::open_verdict));
+    if let Some(verdict) = kept {
+        return Ok(Ok(keeps_review_open(&verdict)
+            .then_some(verdict)
+            .into_iter()
+            .collect()));
+    }
+    let legacy_pass = current.is_some_and(|r| r.pass == Some(true) && r.open_findings.is_none());
+    if (!legacy_pass && matches!(uncounted, Some(rounds::UncountedRead::NoFail))) || replaced {
+        return Ok(Ok(Vec::new()));
+    }
+    let Some(child) = child else {
+        return Ok(Err(forgotten_unkept(agent)));
+    };
+    Ok(omitted_verdict(ctx, child, recorded)
+        .await?
+        .map(|read| read.into_iter().collect()))
+}
+
+async fn persistent_omission(
     ctx: &DaemonContext,
     stage: &StageRun,
-    agent: &str,
-    failure: Option<String>,
-    (report, persistent): (Option<&Report>, bool),
-) -> Result<Option<Verdict>, ArchonError> {
-    let Some(owner) = report.filter(|_| persistent) else {
-        return Ok(failure.map(|head| tallied_fail(head, report)));
-    };
-    assert_eq!(owner.agent, agent);
-    assert!(failure.as_ref().is_none_or(|head| !head.is_empty()));
-    Ok(match owner.pass {
-        Some(true) => match (failure, &owner.head) {
-            (Some(head), Some(fix)) if !branch_contains_fix(ctx, stage, fix).await? => {
-                let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
-                Some(
-                    last_blocking_report(&tally.reports, agent)
-                        .unwrap_or_else(|| tallied_fail(head, None)),
-                )
+    (agent, failed_head): (&str, Option<&str>),
+    reports: &[Report],
+) -> Result<Option<Vec<Verdict>>, ArchonError> {
+    assert!(!agent.is_empty());
+    assert!(reports.iter().all(|report| report.agent == agent));
+    match reports.last().and_then(Report::verdict) {
+        Some(read) if !read.pass => {
+            let mut failures: Vec<_> = blocking_reports(reports, agent).collect();
+            if read.blocking_findings.is_empty() {
+                failures.insert(0, read);
             }
-            _ => None,
-        },
-        Some(false) => owner.head.clone().map(|head| tallied_fail(head, report)),
-        None => failure.map(|head| tallied_fail(head, report)),
-    })
+            Ok(Some(failures))
+        }
+        Some(pass) => {
+            let Some(head) = failed_head else {
+                return Ok(None);
+            };
+            if branch_contains_fix(ctx, stage, &pass.head).await? {
+                return Ok(None);
+            }
+            let mut failures: Vec<_> = blocking_reports(reports, agent).collect();
+            if failures.is_empty() {
+                failures.push(tallied_fail(head.to_owned(), None));
+            }
+            Ok(Some(failures))
+        }
+        None => Ok(failed_head.map(|head| vec![tallied_fail(head.to_owned(), None)])),
+    }
 }
 
 async fn branch_contains_fix(
@@ -4018,6 +4132,7 @@ mod tests {
             base: Some(None),
             finding_count: Some(0),
             findings: Vec::new(),
+            finding_ids: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
             seen: None,

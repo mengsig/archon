@@ -421,12 +421,7 @@ impl RecordedIds {
             .iter()
             .chain(verdict.listed_findings.iter().filter_map(|f| f.id.as_ref()));
         for id in ids {
-            if let Some((owner, _)) = id.split_once(':')
-                && owner != agent
-                && self.reported.iter().any(|(reviewer, _)| reviewer == owner)
-            {
-                return Err(format!("Reviewer {owner} must verify its own findings."));
-            }
+            self.check_owner(agent, id)?;
         }
         if verdict.pass
             && let Some(id) = self.open_blockers.iter().find(|id| {
@@ -437,6 +432,17 @@ impl RecordedIds {
             return Err(format!(
                 "Verify your open finding {id} and include its disposition before passing."
             ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_owner(&self, agent: &str, id: &str) -> Result<(), String> {
+        if self.persistent
+            && let Some((owner, _)) = id.split_once(':')
+            && owner != agent
+            && self.reported.iter().any(|(reviewer, _)| reviewer == owner)
+        {
+            return Err(format!("Reviewer {owner} must verify its own findings."));
         }
         Ok(())
     }

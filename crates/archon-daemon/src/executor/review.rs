@@ -656,6 +656,14 @@ async fn verify_local(
         shipped,
     )
     .await?;
+    let found = found.and_then(|pass| {
+        for (id, resolution) in &pass.decisions.resolved {
+            recorded
+                .check_owner(&resolution.agent, id)
+                .map_err(Refusal::work)?;
+        }
+        Ok(pass)
+    });
     let Some(refusal) = correction else {
         return Ok(found);
     };

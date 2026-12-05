@@ -153,6 +153,7 @@ async fn a_resumed_lead_is_handed_a_blockers_latest_wording_and_probe() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
+    use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let probe =
         |observed: &str| json!({"command": "cargo test", "expected": "ok", "observed": observed});
@@ -303,6 +304,7 @@ async fn a_pass_must_confirm_the_blocker_even_if_the_lead_omits_its_reviewer() {
         let h = Harness::new().await;
         let item = adaptive_item(&h).await;
         let lead = h.running().await.remove(0);
+        use_issued_probe_rules(&h, &lead).await;
         let workspace = h.run(&item.id).await.workspace;
         let first = change(&workspace);
         let fail = fail(

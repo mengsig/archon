@@ -20,10 +20,19 @@ fn rounds(tally: &Value) -> usize {
 }
 
 #[tokio::test]
-async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
+async fn only_an_issued_successor_contract_infers_its_predecessors_resolution() {
+    for successor_contract in [false, true] {
+        check_inferred_resolution(successor_contract).await;
+    }
+}
+
+async fn check_inferred_resolution(successor_contract: bool) {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
+    if successor_contract {
+        crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
+    }
     let workspace = h.run(&item.id).await.workspace;
     let first = change(&workspace);
     let failed = fail(
@@ -61,6 +70,13 @@ async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
     let reviewers = [failed, passed].map(|event| event.agent.unwrap());
     finish(&h, &fixed, &reviewers).await;
     h.dispatch().await;
+    if !successor_contract {
+        let RunState::Failed { error, .. } = h.run(&item.id).await.state else {
+            panic!("a second reviewer cannot implicitly close its predecessor's blocker");
+        };
+        assert!(error.contains("must verify its own findings"), "{error}");
+        return;
+    }
     assert!(matches!(
         h.run(&item.id).await.state,
         RunState::Succeeded { .. }
@@ -305,6 +321,7 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
     let whole = fail(

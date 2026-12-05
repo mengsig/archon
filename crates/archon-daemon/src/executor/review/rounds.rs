@@ -276,7 +276,7 @@ async fn handle_unreadable(
     tally.unreadable_final = Some(why.to_owned());
     save(ctx, &stage.id, tally).await?;
     let note = format!(
-        "Reviewer {reviewer} returned an unreadable verdict after one restate request ({why}). \
+        "Archon cannot count reviewer {reviewer}: unreadable verdict after one restate request ({why}). \
          Commit your work and complete the task; Archon will deliver with `REVIEW: incomplete`."
     );
     let _ = tell_note(

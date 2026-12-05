@@ -2895,53 +2895,12 @@ included, whose `structured` `head`/`base`, summary JSON and top-level
 `head:`/`base:` lines name different commits is refused. Summary JSON with
 no `verdict` key is evidence, not a verdict. Prose is no verdict.
 
-A completion without the record, with any other verdict, or with a pass
-that names fewer reviewers than the level asks for fails the run at that
-stage with what is missing: nothing loops, no later stage starts and
-nothing ships. At `none` nothing is owed and the contract says to delegate
-no reviewer.
-
-A pass is checked against Aether and the run branch, not taken from the
-lead (`executor/review.rs`). When the stage settles, `archond` lists the
-lead's descendants once (`list_agents`, the call the owed stop of §6.3
-makes) and reads the task result of each named agent (`get_task`). Each
-must be a different direct child that completed with a verdict: a
-cancelled, failed or running child, a grandchild, or a child that returned
-no verdict (a builder) is refused. The verdicts are then placed on the
-branch in the run's workspace (`executor/review/coverage.rs`): every `head`
-must be a commit the branch holds; a `base` at or before the fork from the
-base branch, or none, means the whole change was read. The fork is the merge
-base of the head with the local base branch and `refs/remotes/origin/<base>`
-together, so after a refresh (§13) merged a newer base the change is read
-from that base, conflict resolutions included; a delta's `base`
-must be a head another named reviewer read. If none is, the lead's other
-direct children that completed a task are read and placed too, those not on
-the branch left out; the ones anchored with the named reads join the check,
-so their fails stand until answered, but only named passes count, and they
-are stored as `review.implicit_reviewer_agents`. Archon reads them only for
-a lead no other stage run of the run names (a kept agent's earlier reviews
-cannot be told from this attempt's), only once none of its direct children
-is still live, and a result Aether cannot show refuses the review rather
-than being left out. Whatever the record names, every fail returned by a
-reviewer of the stage attempt (from the review-round tally, so a resumed
-lead's earlier attempts are not read) stands as a named fail would: the
-review is refused, with the reason, until a counted pass reads past it. A
-fail fails whatever its findings; one listing only follow-ups adds no review
-round, but the tally keeps its head, so it stands after Aether forgets its
-reviewer. A tally an earlier archond began kept only blocking fails' heads:
-there a left-out reviewer Aether forgot refuses the review. A pass counts when it read the
-branch head, or when a counted pass read every commit after its head
-(`base` at or before it). A fail never counts and must be followed by such
-a pass, or by a later fail that read every commit after its head and was
-itself followed so (a fix of a fix, each reviewed as a delta). The level
-counts whole-change reads on the branch, each a pass that holds or an
-answered fail, and one named pass must have read the head: after a fix, an
-anchored delta pass of the final head completes the review. The record
-names the named passes and the named whole-change fails they answered, so
-a strict review whose first reads failed still names two; a review whose
-named reads make a shorter record is refused, as is one with fewer reads.
-Fewer fail the run with the reasons. Review rounds count commits with at least
-one blocking fail.
+At settlement Archon verifies a pass against the lead's direct reviewer
+children and the run branch. A whole-change read starts at the fork with the
+target branch. A persistent reviewer's delta advances its earlier read when the
+commits connect and it verifies its open findings. The level determines how
+many independent reviewers must cover the work. The daemon checks the final
+head against the submitted ship record. At `none` the lead verifies its own work.
 
 The initial review order calls for an exhaustive Round 1 against the original
 request, returning all critiques at once with concrete evidence where possible

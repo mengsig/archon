@@ -159,7 +159,7 @@ pub(super) async fn record_live_submission(
             "Verify your open finding {id} and include its disposition before passing."
         )));
     }
-    let refused = check_escalation(&mut tally, &child.agent, &verdict);
+    let refused = check_escalation(ctx, stage, &mut tally, child, &verdict).await?;
     tally.restate_requested.remove(child.agent.as_str());
     tally.admit(&child.agent);
     if tally.reports.is_empty() {
@@ -203,6 +203,24 @@ async fn parse_submission(
         }
         if let Some(why) = review::unread_resolutions(data) {
             return Ok(Err(why));
+        }
+        if let Some(others) = data
+            .get("resolved_findings")
+            .and_then(serde_json::Value::as_array)
+        {
+            for resolution in others {
+                let id = resolution
+                    .as_str()
+                    .or_else(|| resolution.get("id")?.as_str());
+                if let Some((owner, _)) = id.and_then(|id| id.split_once(':'))
+                    && owner != child.agent.as_str()
+                    && tally.admitted_reviewers.iter().any(|agent| agent == owner)
+                {
+                    return Ok(Err(format!(
+                        "Reviewer {owner} must verify its own findings."
+                    )));
+                }
+            }
         }
     }
     let reports = Some(tally.reports.as_slice());
@@ -298,26 +316,51 @@ async fn handle_unreadable(
 }
 
 /// Refuse an escalation request that would exceed the hard cap of 2 reviewers.
-fn check_escalation(
+async fn check_escalation(
+    ctx: &DaemonContext,
+    stage: &StageRun,
     tally: &mut Tally,
-    reviewer: &AetherAgentId,
+    child: &Descendant,
     verdict: &Verdict,
-) -> Option<String> {
-    verdict.escalate.as_ref()?;
-    let already_requested_by_same = tally.escalations.iter().any(|e| e.by == reviewer.as_str());
-    if already_requested_by_same {
-        return None;
+) -> Result<Option<String>, ArchonError> {
+    let Some(request) = &verdict.escalate else {
+        return Ok(None);
+    };
+    if tally
+        .escalations
+        .iter()
+        .any(|e| e.by == child.agent.as_str() && &e.request == request)
+    {
+        return Ok(None);
     }
-    let known = tally.distinct_reviewer_count(reviewer.as_str());
-    let exceeds = known >= MAX_REVIEWERS_PER_ATTEMPT || !tally.escalations.is_empty();
-    if exceeds {
+    if tally.distinct_reviewer_count(child.agent.as_str()) >= MAX_REVIEWERS_PER_ATTEMPT
+        || !tally.escalations.is_empty()
+    {
         tally.reviewer_cap_hit = true;
-        return Some(format!(
-            "reviewer cap reached (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers per stage attempt): \
-             third reviewer request refused"
-        ));
+        return Ok(Some("reviewer cap reached (max 2 reviewers per stage attempt): third reviewer request refused".into()));
     }
-    None
+    let Ok(model) = request.model.parse::<archon_core::model::ModelRef>() else {
+        return Ok(Some(
+            "Escalation must name a model from the allowed list.".into(),
+        ));
+    };
+    let store = ctx.store.lock().await;
+    let policy = crate::executor::issuing_spawn(&store, &stage.id)?
+        .and_then(|s| s.request.delegation_policy);
+    let catalog = store.model_catalog();
+    let model = catalog.canonical_alias(&model);
+    let forbidden = policy.is_some_and(|p| {
+        !p.exempt_models.is_empty()
+            && !p
+                .exempt_models
+                .iter()
+                .any(|m| catalog.canonical_alias(m) == model)
+    });
+    let weaker = catalog
+        .tier_of(model)
+        .zip(catalog.tier_of(&child.model))
+        .is_some_and(|(requested, first)| requested < first);
+    Ok((forbidden || weaker).then(|| format!("Escalation to {model} is unavailable. Request the same or a stronger model from the allowed list.")))
 }
 
 async fn notify_after_round(
@@ -329,7 +372,10 @@ async fn notify_after_round(
     tally: &mut Tally,
 ) -> Result<(), ArchonError> {
     if let Some(req) = &verdict.escalate
-        && !tally.reviewer_cap_hit
+        && tally
+            .escalations
+            .iter()
+            .any(|e| e.by == reviewer.as_str() && &e.request == req)
     {
         let note = format!(
             "Reviewer {reviewer} requested ONE additional reviewer (model `{}`, focus: {}, \
@@ -371,27 +417,28 @@ pub(super) async fn incomplete_delivery(
     ctx: &DaemonContext,
     stage: &StageRun,
 ) -> Result<Option<(String, Vec<String>)>, ArchonError> {
-    let tally = load(ctx, &stage.id).await?;
+    let store = ctx.store.lock().await;
+    let tally = load_from(&store, &stage.id)?;
+    let reason = if tally.round_count() >= REVIEW_ROUND_CAP {
+        format!("round cap ({REVIEW_ROUND_CAP} rounds)")
+    } else if tally.unreadable_final.is_some() {
+        "unreadable verdict after restate".to_owned()
+    } else if tally.reviewer_cap_hit {
+        format!("reviewer cap (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers)")
+    } else {
+        return Ok(None);
+    };
+    // A lead issued an earlier contract still settles by the delivery rules it received.
+    if record::reviewer_order(&store, stage)?
+        != archon_pipeline::child_brief::ReviewerOrder::Persistent
+    {
+        return Ok(None);
+    }
     let open = open_blockers(stage, &tally)
         .into_iter()
         .map(|f| format!("{}: {}", f.id, f.description))
         .collect();
-    if tally.round_count() >= REVIEW_ROUND_CAP {
-        return Ok(Some((
-            format!("round cap ({REVIEW_ROUND_CAP} rounds)"),
-            open,
-        )));
-    }
-    if tally.unreadable_final.is_some() {
-        return Ok(Some(("unreadable verdict after restate".into(), open)));
-    }
-    if tally.reviewer_cap_hit {
-        return Ok(Some((
-            format!("reviewer cap (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers)"),
-            open,
-        )));
-    }
-    Ok(None)
+    Ok(Some((reason, open)))
 }
 
 /// Whether Reviewer 1 requested escalation to a second reviewer in this attempt.
@@ -624,7 +671,9 @@ async fn read_child(
         tally.admit(&child.agent);
         tally.push_report(Report::new(child, verdict, seen));
         if let Some(req) = &verdict.escalate
-            && check_escalation(tally, &child.agent, verdict).is_none()
+            && check_escalation(ctx, stage, tally, child, verdict)
+                .await?
+                .is_none()
         {
             tally.record_escalation(&child.agent, req.clone());
         }
@@ -746,7 +795,7 @@ async fn verdict_of(
         Err(why) => return Ok(Err(why)),
     };
     let read = super::read_settling(outcome, (&child.agent, recorded), open).await?;
-    Ok(read.map(Some))
+    Ok(Ok(read.ok()))
 }
 
 /// The settled children a stage attempt read, and whether its tally kept each fail's head.

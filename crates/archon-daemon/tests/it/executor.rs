@@ -4471,24 +4471,33 @@ fn reviewer_said(h: &Harness, lead: &AetherAgentId, summary: &str) -> AetherAgen
 /// The YAML a Luna reviewer ended with at the 1.4.11 re-gate.
 const YAML_VERDICT: &str = "complete_task:\n  verdict: pass\n  head: 51fb6147\n  findings: []";
 
-/// The note changes nothing the gate reads: a lead that still names the
-/// unreadable reviewer is refused as before.
+/// A terminal unreadable result cannot establish a pass for the committed work.
 #[tokio::test]
-async fn a_lead_that_names_the_unreadable_reviewer_is_still_refused() {
+async fn a_lead_that_names_a_terminal_unreadable_reviewer_records_incomplete() {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
     let lead_id = lead_agent(&lead);
     let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
     executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
         .await
         .unwrap();
-    assert_eq!(h.backend.messages().len(), 1);
+    assert!(
+        h.backend
+            .notes()
+            .iter()
+            .any(|(to, note)| to == &unreadable && note.contains("Restate your verdict once"))
+    );
     let named = pass_by(std::slice::from_ref(&unreadable));
     let built = shipped_by(&h, &lead, "Reviewed", named).await;
     h.settle_running(|_| built.clone()).await;
-    let error = refused_review(&h, &item).await;
-    assert!(error.contains("no readable verdict"), "{error}");
+    let stage = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    let review = stage.structured.unwrap()["review"].clone();
+    assert_eq!(review["verdict"], "incomplete", "{review}");
+    assert_eq!(
+        review["incomplete_reason"],
+        "unreadable verdict after restate"
+    );
 }
 
 /// The cap stops the stage while its lead's completion is being verified:

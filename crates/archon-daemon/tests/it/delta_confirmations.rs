@@ -17,7 +17,12 @@ use serde_json::{Value, json};
 
 use crate::common::delivery::{change, record};
 use crate::common::{Harness, REPO_NAME, git};
-use crate::executor::adaptive_item;
+async fn adaptive_item(h: &Harness) -> QueueItem {
+    let item = crate::executor::adaptive_item(h).await;
+    let lead = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(h, &lead).await;
+    item
+}
 use crate::review_rounds::{
     fail, findings_notes, handle, read_tally, reporter, retry_on_branch_of,
 };

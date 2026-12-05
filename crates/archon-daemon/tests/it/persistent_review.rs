@@ -24,7 +24,7 @@ use crate::common::delivery::{FakeGh, add_origin, change, pass_by};
 use crate::common::{Harness, REPO_NAME, REVIEW_MODEL};
 use crate::executor::adaptive_item;
 
-const SECOND_REVIEW_MODEL: &str = "b/strong-review";
+const SECOND_REVIEW_MODEL: &str = "codex/sol";
 
 async fn submit_verdict(
     h: &Harness,
@@ -630,6 +630,31 @@ async fn reviewer_blocked_by_parallel_cap_waits_and_starts_when_slot_frees() {
         vec![r1.clone()],
         "waiting reviewer must resume once a parallel slot frees"
     );
+}
+
+#[tokio::test]
+async fn a_waiting_lead_lends_its_only_slot_to_the_reviewer() {
+    let mut config = Config::default();
+    config.limits.max_parallel_agents = 1;
+    let h = Harness::with_config(config).await;
+    crate::executor::planned_item(&h, "adaptive", &["build"]).await;
+    let stage = h.running().await.remove(0);
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (reviewer, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    assert_eq!(h.backend.paused_agents(), std::slice::from_ref(&reviewer));
+    let waiting = archon_aether::events::AetherEvent {
+        seq: 42,
+        at: archon_core::now(),
+        agent: Some(lead.clone()),
+        task: None,
+        parent: None,
+        run: None,
+        kind: archon_aether::events::EventKind::AgentWaiting { idle: false },
+    };
+    crate::review_rounds::handle(&h, &waiting).await;
+    assert_eq!(h.backend.resumed_agents(), [reviewer]);
+    assert!(h.backend.cancelled().is_empty());
 }
 
 /// 8. A pinned `<stage>.review` overrides the lead's agentic model choice.

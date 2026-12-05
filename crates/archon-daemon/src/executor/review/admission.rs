@@ -22,6 +22,8 @@ const ACTIVE_KEY: &str = "review_active";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct WaitingReviewer {
+    #[serde(default)]
+    lead_waiting: bool,
     pub stage: StageRunId,
     pub lead: AetherAgentId,
     pub agent: AetherAgentId,
@@ -111,32 +113,8 @@ fn decide_admission(
              third reviewer request refused"
         )));
     }
-    if owed == Some(0) {
-        return Ok(Decision::Refuse(
-            "Review level none permits no reviewer.".into(),
-        ));
-    }
-    if owed == Some(1) {
-        let tally = rounds::load_from(store, &stage.id)?;
-        let another = tally
-            .admitted_reviewers
-            .iter()
-            .any(|id| id != agent.as_str())
-            || waiting.iter().any(|entry| entry.stage == stage.id);
-        if another
-            && !tally
-                .admitted_reviewers
-                .iter()
-                .any(|id| id == agent.as_str())
-            && tally.escalations.is_empty()
-            && store
-                .kv_get(&super::restate::unable_key(&stage.id))?
-                .is_none()
-        {
-            return Ok(Decision::Refuse(
-                "A second standard reviewer requires the first reviewer's escalation.".into(),
-            ));
-        }
+    if let Some(reason) = level_refusal(store, &stage.id, agent, owed, &waiting)? {
+        return Ok(Decision::Refuse(reason));
     }
     if waiting.is_empty()
         && slot_available(cap, live.len(), active.iter().filter(|a| !a.idle).count())
@@ -152,6 +130,7 @@ fn decide_admission(
         return Ok(Decision::Admitted);
     }
     waiting.push(WaitingReviewer {
+        lead_waiting: false,
         stage: stage.id.clone(),
         lead: lead.clone(),
         agent: agent.clone(),
@@ -159,6 +138,39 @@ fn decide_admission(
     save_active(store, &active)?;
     save_waiting(store, &waiting)?;
     Ok(Decision::Wait)
+}
+
+fn level_refusal(
+    store: &Store,
+    stage: &StageRunId,
+    agent: &AetherAgentId,
+    owed: Option<u32>,
+    waiting: &[WaitingReviewer],
+) -> Result<Option<String>, ArchonError> {
+    if owed == Some(0) {
+        return Ok(Some("Review level none permits no reviewer.".into()));
+    }
+    if owed == Some(1) {
+        let tally = rounds::load_from(store, stage)?;
+        let another = tally
+            .admitted_reviewers
+            .iter()
+            .any(|id| id != agent.as_str())
+            || waiting.iter().any(|entry| &entry.stage == stage);
+        if another
+            && !tally
+                .admitted_reviewers
+                .iter()
+                .any(|id| id == agent.as_str())
+            && tally.escalations.is_empty()
+            && store.kv_get(&super::restate::unable_key(stage))?.is_none()
+        {
+            return Ok(Some(
+                "A second standard reviewer requires the first reviewer's escalation.".into(),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// Release any slot held by `agent` (or remove it from the wait queue if it
@@ -203,7 +215,15 @@ pub async fn admit_waiting(ctx: &DaemonContext) -> Result<(), ArchonError> {
             let waiting = prune_waiting(waiting, &live);
             save_waiting(&mut store, &waiting)?;
             let active = prune_active(load_active(&store)?, &live);
-            if !slot_available(cap, live.len(), active.iter().filter(|a| !a.idle).count()) {
+            let Some(first) = waiting.first() else {
+                return Ok(());
+            };
+            let running_leads = live.len() - usize::from(first.lead_waiting);
+            if !slot_available(
+                cap,
+                running_leads,
+                active.iter().filter(|a| !a.idle).count(),
+            ) {
                 return Ok(());
             }
             waiting.into_iter().next()
@@ -249,6 +269,27 @@ async fn resume_waiter(ctx: &DaemonContext, entry: &WaitingReviewer) -> Result<(
     save_waiting(&mut store, &waiting)
 }
 
+// A lead waiting for a queued child can lend it its execution slot, including at cap one.
+fn mark_waiting_lead(
+    store: &mut Store,
+    agent: &AetherAgentId,
+    idle: bool,
+) -> Result<bool, ArchonError> {
+    let mut queue = load_waiting(store)?;
+    let mut changed = false;
+    for entry in queue
+        .iter_mut()
+        .filter(|entry| entry.lead == *agent && entry.lead_waiting != idle)
+    {
+        entry.lead_waiting = idle;
+        changed = true;
+    }
+    if changed {
+        save_waiting(store, &queue)?;
+    }
+    Ok(changed)
+}
+
 /// Between rounds, an admitted reviewer keeps its identity and releases its execution slot.
 pub(crate) async fn reviewer_waits(
     ctx: &DaemonContext,
@@ -258,14 +299,15 @@ pub(crate) async fn reviewer_waits(
         let _queue = ctx.coordination.reviewer_admission.lock().await;
         let mut store = ctx.store.lock().await;
         let mut active = load_active(&store)?;
-        let Some(entry) = active
+        if let Some(entry) = active
             .iter_mut()
             .find(|entry| entry.agent == *agent && !entry.idle)
-        else {
+        {
+            entry.idle = true;
+            save_active(&mut store, &active)?;
+        } else if !mark_waiting_lead(&mut store, agent, true)? {
             return Ok(());
-        };
-        entry.idle = true;
-        save_active(&mut store, &active)?;
+        }
     }
     admit_waiting(ctx).await
 }
@@ -275,7 +317,9 @@ pub(crate) async fn reviewer_wakes(
     agent: &AetherAgentId,
 ) -> Result<(), ArchonError> {
     let stage = {
-        let store = ctx.store.lock().await;
+        let _queue = ctx.coordination.reviewer_admission.lock().await;
+        let mut store = ctx.store.lock().await;
+        mark_waiting_lead(&mut store, agent, false)?;
         let Some(entry) = load_active(&store)?
             .into_iter()
             .find(|entry| entry.agent == *agent && entry.idle)

@@ -56,6 +56,7 @@ async fn led() -> (Harness, archon_core::queue::QueueItem, StageRun, PathBuf) {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     (h, item, lead, workspace)
 }

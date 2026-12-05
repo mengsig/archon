@@ -88,7 +88,7 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
 
         if correct {
             assert!(why.contains("exactly one reviewer"), "{why}");
-            assert!(why.contains("`mcp__aether__delegate`"), "{why}");
+            assert!(why.contains("`send_message`"), "{why}");
             let repeat = refusal(precheck(&h, &lead, proposed.clone()).await);
             assert!(
                 repeat.contains("The required work is unchanged"),

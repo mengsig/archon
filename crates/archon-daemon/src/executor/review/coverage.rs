@@ -1188,8 +1188,7 @@ fn with_open_ids(
         let each = unconfirmed::reasons(history, (beside, &current), open)?;
         why.push_str(&format!(
             ". Open blocking finding IDs: {ids}. Why each is open: {each}. Commit fixes with \
-            `Review-Fix: <id>` trailers. Call `mcp__aether__delegate` with role `reviewer` and \
-            `wait: false` for one reviewer to read {step}. Give it the open IDs and ask it to \
+            `Review-Fix: <id>` trailers. Send {step} to each persistent reviewer with its own open IDs and ask it to \
             return each ID it confirms fixed in `resolved_findings` (`[\"<id>\"]`, or an object \
             with that `id` and an optional `status` of `\"resolved\"` or `\"open\"`) and to list \
             each finding still open again in `findings` with its `id` (an ID in both lists stays \

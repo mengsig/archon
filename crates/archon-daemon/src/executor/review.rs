@@ -349,12 +349,25 @@ pub(super) async fn verify(
     );
     let StageOutcome::Completed {
         summary,
-        structured: Some(mut structured),
+        structured,
     } = outcome
     else {
         return Ok((outcome, Verified::default()));
     };
-    // A missing ship record binds nothing: the stage's gate refuses it.
+    let delegated_ship = !owed.ship_record
+        && owed
+            .review
+            .is_some_and(|d| d.reviewers > 0 && !d.records_verdict);
+    if structured.is_none() && !delegated_ship {
+        return Ok((
+            StageOutcome::Completed {
+                summary,
+                structured,
+            },
+            Verified::default(),
+        ));
+    }
+    let mut structured = structured.unwrap_or_else(|| serde_json::json!({}));
     let record = owed
         .ship_record
         .then(|| ShipRecord::read(Some(&structured)));
@@ -393,8 +406,9 @@ pub(super) async fn verify(
         other => other,
     };
     if count > 0
-        && shipped.is_some()
+        && (shipped.is_some() || delegated_ship)
         && let Some((reason, open)) = incomplete_if_owed(ctx, stage, &found).await?
+        && (shipped.is_some() || has_deliverable_commit(ctx, run).await?)
     {
         review::record_incomplete(&mut structured, &reason, &open);
         return Ok((
@@ -415,6 +429,30 @@ pub(super) async fn verify(
     ))
 }
 
+// A separate ship stage still needs a commit on the item branch before review can release it.
+async fn has_deliverable_commit(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+) -> Result<bool, ArchonError> {
+    let Ok(base) = resolved_base(ctx, run).await? else {
+        return Ok(false);
+    };
+    let workspace = run.workspace.clone();
+    let branch = run.branch.clone();
+    tokio::task::spawn_blocking(move || {
+        if !worktree::head(&workspace)?.is_branch(&branch) {
+            return Ok(false);
+        }
+        let Some(head) = worktree::commit_id(&workspace, "HEAD")? else {
+            return Ok(false);
+        };
+        let starts = coverage::fork_points(&workspace, base.base(), &head)?;
+        Ok(!starts.is_empty() && !starts.contains(&head))
+    })
+    .await
+    .map_err(|error| ArchonError::io("reviewed commit task", std::io::Error::other(error)))?
+}
+
 async fn incomplete_if_owed(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -422,11 +460,15 @@ async fn incomplete_if_owed(
 ) -> Result<Option<(String, Vec<String>)>, ArchonError> {
     if let Some(Ok(pass)) = found {
         let store = ctx.store.lock().await;
-        if !rounds::load_from(&store, &stage.id)?.beyond_round_limit(&pass.head) {
+        let tally = rounds::load_from(&store, &stage.id)?;
+        if tally.unreadable_final.is_none() && !tally.beyond_round_limit(&pass.head) {
             return Ok(None);
         }
     }
     if found.is_none() {
+        if let Some(incomplete) = rounds::incomplete_delivery(ctx, stage).await? {
+            return Ok(Some(incomplete));
+        }
         rounds::sync_at_completion(ctx, stage, None).await?;
     }
     rounds::incomplete_delivery(ctx, stage).await
@@ -518,7 +560,15 @@ async fn reviewers(
         Ok(beneath) => beneath,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    rounds::sync_at_completion(ctx, stage, Some(&beneath)).await?;
+    // Unknown IDs already trigger a read of every completed reviewer below.
+    let named_local = match selection {
+        Selection::Named(names) => direct_reviewers(lead, &beneath)
+            .any(|child| names.iter().any(|name| name == child.agent.as_str())),
+        Selection::Settled => false,
+    };
+    if named_local {
+        rounds::sync_at_completion(ctx, stage, Some(&beneath)).await?;
+    }
     if let Some(kept) = kept_pass(ctx, (run, stage), (lead, &beneath), selection).await? {
         return Ok(kept);
     }
@@ -2988,7 +3038,7 @@ fn review_step(
         .contains("0 of the reviewers named passed the branch head")
     {
         format!(
-            "Call `mcp__aether__delegate` (role `reviewer`, `wait: false`) for one review of             `{head}`, whole or from the last reviewed head. Call `wait_for` and include its             result before calling `submit_verdict`"
+            "Send `{head}` to the persistent reviewer for verification from its last reviewed head. Wait for its verdict before calling `submit_verdict`"
         )
     } else {
         String::new()
@@ -3020,10 +3070,7 @@ fn final_review_step(
         |fork| format!("the whole diff `git diff {fork} {head}` from the merge base"),
     );
     Ok(format!(
-        "Every fail on record is answered, so one review settles this. Call \
-        `mcp__aether__delegate` (role `reviewer`, `wait: false`) for exactly one reviewer of \
-        {scope}, judging the fixes since the last reviewed head first. Call `wait_for`, list \
-        it among the reviewers beside {}, then call `submit_verdict`. Tell it a review \
+        "Every fail on record is answered. Ask exactly one reviewer already on record ({}) to verify {scope}, judging the fixes since its last reviewed head first. Send it the commits via `send_message`, wait for its report, then call `submit_verdict`. Tell it a review \
         with only follow-ups (`\"blocking\": false`) passes: its fail stands like any other",
         named.join(", ")
     ))

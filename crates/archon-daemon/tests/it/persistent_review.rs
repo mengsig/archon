@@ -286,20 +286,15 @@ async fn escalation_starts_one_second_reviewer_and_fixer_gets_both_lists() {
 
     // Fixer addresses both lists; each persistent reviewer verifies its own findings.
     let round2 = change(&workspace);
-    let pass1 = passing_verdict(
-        &round2["commit"],
-        round1["commit"].as_str(),
-        vec![format!("{r1}:1")],
-    );
-    let pass2 = passing_verdict(
-        &round2["commit"],
-        round1["commit"].as_str(),
-        vec![format!("{r2}:1")],
-    );
-    submit_round(&h, &r1, "r1 pass", pass1.clone()).await;
-    submit_round(&h, &r2, "r2 pass", pass2.clone()).await;
-    h.backend.complete_delegated(&r1, pass1);
-    h.backend.complete_delegated(&r2, pass2);
+    for reviewer in [&r1, &r2] {
+        let pass = passing_verdict(
+            &round2["commit"],
+            round1["commit"].as_str(),
+            vec![format!("{reviewer}:1")],
+        );
+        submit_round(&h, reviewer, "verified my fix", pass.clone()).await;
+        h.backend.complete_delegated(reviewer, pass);
+    }
 
     let outcome = finish_with_ship(round2, Some(pass_by(&[r1.clone(), r2.clone()])));
     h.settle_running(|_| outcome.clone()).await;
@@ -561,6 +556,7 @@ async fn a_waiting_lead_lends_its_only_slot_to_the_reviewer() {
     let mut config = Config::default();
     config.limits.max_parallel_agents = 1;
     let h = Harness::with_config(config).await;
+    add_origin(&h);
     crate::executor::planned_item(&h, "adaptive", &["build"]).await;
     let stage = h.running().await.remove(0);
     let lead = stage.aether_agent.as_ref().unwrap();

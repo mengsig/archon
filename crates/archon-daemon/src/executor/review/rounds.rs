@@ -665,7 +665,7 @@ async fn read_child(
     if let Ok(Some(verdict)) = &result
         && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
     {
-        if tally.beyond_round_limit(&verdict.head) {
+        if recorded.persistent && tally.beyond_round_limit(&verdict.head) {
             tally.record(&child.agent, Ok(None));
             return Ok(None);
         }

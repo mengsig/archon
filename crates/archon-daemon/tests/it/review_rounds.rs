@@ -360,6 +360,7 @@ async fn a_reopened_blocker_needs_a_resolution_after_the_reopening() {
         let h = Harness::new().await;
         let item = adaptive_item(&h).await;
         let lead = h.running().await.remove(0);
+        use_issued_probe_rules(&h, &lead).await;
         let workspace = h.run(&item.id).await.workspace;
         let initial = change(&workspace);
         let first = fail(

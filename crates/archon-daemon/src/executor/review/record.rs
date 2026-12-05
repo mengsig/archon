@@ -196,7 +196,7 @@ pub(super) struct RecordedIds {
     pub(super) admits_inspection: bool,
     reads: Vec<ReadHead>,
     pub(super) prior_delta: Option<DeltaHistory>,
-    persistent: bool,
+    pub(super) persistent: bool,
     pub verdicts: BTreeMap<String, Verdict>,
     created: BTreeMap<String, usize>,
     earlier: Option<Vec<String>>,
@@ -875,6 +875,7 @@ fn record_finding(
             && !seen.contains(*id)
             && existing.description == finding.description
     }) {
+        existing.blocking |= finding.blocking;
         existing.reopen();
         return existing_id.clone();
     }

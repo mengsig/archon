@@ -213,10 +213,11 @@ async fn assert_rejects_fix(case: RejectedFix) {
 /// did until the stage timed out. The gaps become follow-ups: the defect the
 /// second round found is fixed, the third round passes and the change ships.
 #[tokio::test]
-async fn successive_new_test_gaps_converge_as_follow_ups() {
+async fn an_issued_probe_order_keeps_successive_new_test_gaps_as_follow_ups() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
     let whole = fail(

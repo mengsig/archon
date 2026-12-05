@@ -94,8 +94,12 @@ pub struct DaemonShip {
     pub stage: String,
 }
 
-/// Independent reviewers a `strict` in-stage review needs; `standard` needs one.
-pub const STRICT_REVIEWERS: u32 = 3;
+/// Independent reviewers a `strict` in-stage review needs (second reviewer mandatory);
+/// `standard` starts with one and lets that reviewer escalate to at most one more.
+pub const STRICT_REVIEWERS: u32 = 2;
+
+/// Hard cap on total reviewers per stage attempt (initial + at most one escalation).
+pub const MAX_REVIEWERS_PER_ATTEMPT: usize = 2;
 
 /// How many independent reviewers an in-stage review at `level` needs.
 pub fn reviewers(level: ReviewLevel) -> u32 {

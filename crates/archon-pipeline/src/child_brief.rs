@@ -10,11 +10,14 @@ pub const CHILD_BRIEF_LIMIT: usize = 16 * 1024;
 pub const BRIEF_BEGIN: &str = "<<<ARCHON ITEM REQUEST: BEGIN>>>";
 pub const BRIEF_END: &str = "<<<ARCHON ITEM REQUEST: END>>>";
 
-pub const REVIEW_PRINCIPLES: &str = "Read the full request and the specs it relies on. Identify \
-    the behaviour changed, the guarantees that must hold, and plausible ways the change could \
-    violate them. Run focused independent checks where possible. Ground each blocker in the \
-    applicable requirement and include evidence another reviewer can verify, with expected and \
-    observed behaviour for any executed check.";
+pub const REVIEW_PRINCIPLES: &str = "Round 1 is exhaustive: inspect every changed file and return \
+    all critiques at once (design, behaviour, brief/operator rules) with evidence where possible \
+    (file:line, command+output, screenshot, brief/doc quote). Block by impact only on wrong \
+    behaviour reachable in normal operation; nits are non-blocking, and skip tampered persisted \
+    state or theoretical races without a reproducer. Stay alive across fix rounds via \
+    `send_message` + `wait_for` (verify fixes and regressions; no new unrelated findings unless \
+    severe). You may request at most ONE extra reviewer via `escalate: {model, focus, reason}` \
+    (hard cap: 2 reviewers, 3 rounds).";
 
 /// The wording shared by the child order and its lead's contract.
 pub const BLOCKER_CITATION: &str = "Give each new blocker a verbatim `citation` from the \

@@ -289,8 +289,10 @@ pub(crate) struct BodyAdditions<'a> {
 pub(crate) fn pr_text(record: &ShipRecord, added: BodyAdditions<'_>) -> String {
     use crate::gate::clip;
     assert!(
-        added.review.is_none_or(|line| !line.contains('\n')),
-        "one line"
+        added
+            .review
+            .is_none_or(|text| text.starts_with("REVIEW: ") && !text.trim().is_empty()),
+        "a review record opens with REVIEW:"
     );
     let mut body = format!(
         "## Technical detail\n\n{}",

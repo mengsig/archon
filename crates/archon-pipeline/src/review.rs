@@ -44,7 +44,11 @@ const REVIEWER_CORRECTIONS: &str = "reviewer_id_corrections";
 const REVIEWED_HEAD: &str = "reviewed_head";
 /// Where the whole pull request a review item passed started, from GitHub's base.
 const REVIEWED_FORK: &str = "reviewed_fork";
-const ARCHON_KEYS: [&str; 13] = [
+/// Why Archon delivered committed work whose review did not end in a pass.
+const INCOMPLETE_REASON: &str = "incomplete_reason";
+/// Open blocking findings recorded beside an incomplete review delivery.
+const OPEN_BLOCKERS: &str = "open_blockers";
+const ARCHON_KEYS: [&str; 15] = [
     REVIEWED_HEAD,
     REVIEWED_FORK,
     REVIEWER_AGENTS,
@@ -52,6 +56,8 @@ const ARCHON_KEYS: [&str; 13] = [
     REVIEWER_VERDICTS,
     REVIEWER_CORRECTIONS,
     IMPLICIT_REVIEWER_AGENTS,
+    INCOMPLETE_REASON,
+    OPEN_BLOCKERS,
     UNVERIFIED,
     REWRITABLE,
     MISSING_REVIEW,
@@ -59,6 +65,14 @@ const ARCHON_KEYS: [&str; 13] = [
     LEGACY_REVIEWER_AGENT,
     LEGACY_REVIEWER_MODEL,
 ];
+
+/// A reviewer's request to bring in one additional reviewer (hard cap: 2 total).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscalationRequest {
+    pub model: String,
+    pub focus: String,
+    pub reason: String,
+}
 
 /// One reviewer of a passed review: an agent Archon found among those the
 /// stage delegated to, and the model Aether ran it on.
@@ -88,6 +102,8 @@ pub struct Verdict {
     pub resolved_findings: Vec<String>,
     /// IDs explicitly held open. None when no authoritative dispositions are available.
     pub open_findings: Option<Vec<String>>,
+    /// Optional request to escalate to one additional reviewer.
+    pub escalate: Option<EscalationRequest>,
 }
 
 /// The delivery gate's decision for each blocking finding it could judge.
@@ -542,7 +558,7 @@ impl Verdict {
             "a structured verdict is read first"
         );
         let stated = |value: Option<&Value>| value.filter(|value| !value.is_null()).cloned();
-        for key in ["head", "base", "findings", "resolved_findings"] {
+        for key in ["head", "base", "findings", "resolved_findings", "escalate"] {
             if stated(fields.get(key)).is_some() {
                 continue;
             }
@@ -574,7 +590,15 @@ impl Verdict {
         };
         let listed = field("findings").and_then(Value::as_array);
         validate_findings(listed)?;
-        let read = Self::judged(pass, head, base, listed, field("resolved_findings"))?;
+        let escalate = escalation_of(field("escalate"))?;
+        let read = Self::judged(
+            pass,
+            head,
+            base,
+            listed,
+            field("resolved_findings"),
+            escalate,
+        )?;
         read.claims_agree(summary, structured)?;
         Ok(read)
     }
@@ -637,7 +661,15 @@ impl Verdict {
         };
         assert!(head.len() >= MIN_COMMIT_CHARS, "a checked commit id");
         let listed = data.get("findings").and_then(Value::as_array);
-        Self::judged(pass, head, base, listed, data.get("resolved_findings"))
+        let escalate = escalation_of(data.get("escalate"))?;
+        Self::judged(
+            pass,
+            head,
+            base,
+            listed,
+            data.get("resolved_findings"),
+            escalate,
+        )
     }
 
     /// The verdict a reviewer stated, `pass` or not, with the findings it `listed`.
@@ -647,6 +679,7 @@ impl Verdict {
         base: Option<String>,
         listed: Option<&Vec<Value>>,
         resolved: Option<&Value>,
+        escalate: Option<EscalationRequest>,
     ) -> Result<Self, String> {
         let listed_findings: Vec<_> = listed
             .into_iter()
@@ -673,6 +706,7 @@ impl Verdict {
             listed_findings,
             resolved_findings,
             open_findings: Some(open_findings),
+            escalate,
         };
         assert!(
             read.blocking <= read.findings,
@@ -934,13 +968,20 @@ fn grounds(finding: &Value) -> Option<String> {
     Some(line)
 }
 
-/// The text of a [`CITATION`] or [`EVIDENCE`] field: a non-empty string, or an object
-/// whose `quote` or `text` is one, after its `path` when it gives one.
+/// The text of a [`CITATION`] or [`EVIDENCE`] field: a non-empty string, an
+/// object whose `quote` or `text` is one (after its `path`), or a non-empty list of entries.
 fn grounding(value: Option<&Value>) -> Option<String> {
+    if let Some(Value::Array(items)) = value {
+        let parts: Vec<String> = items
+            .iter()
+            .filter_map(|item| grounding(Some(item)))
+            .collect();
+        return (!parts.is_empty()).then(|| parts.join("; "));
+    }
     let (text, path) = match value? {
         Value::String(text) => (text.as_str(), None),
         Value::Object(fields) => {
-            let text = ["quote", "text"]
+            let text = ["quote", "text", "output", "command"]
                 .into_iter()
                 .find_map(|key| fields.get(key).and_then(Value::as_str))?;
             (text, fields.get("path").and_then(Value::as_str))
@@ -953,6 +994,32 @@ fn grounding(value: Option<&Value>) -> Option<String> {
     }
     let path = path.map(one_line).filter(|path| !path.is_empty());
     Some(path.map_or_else(|| text.clone(), |path| format!("{path}: {text}")))
+}
+
+/// Parse a reviewer's optional `escalate` request (`{model, focus, reason}`).
+fn escalation_of(value: Option<&Value>) -> Result<Option<EscalationRequest>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(fields) = value.as_object() else {
+        return Err("its `escalate` must be an object {\"model\", \"focus\", \"reason\"}".into());
+    };
+    let model = one_line(fields.get("model").and_then(Value::as_str).unwrap_or(""));
+    let reason = one_line(fields.get("reason").and_then(Value::as_str).unwrap_or(""));
+    if model.is_empty() || reason.is_empty() {
+        return Err("its `escalate` must give non-empty `model` and `reason`".into());
+    }
+    let focus = one_line(fields.get("focus").and_then(Value::as_str).unwrap_or(""));
+    let focus = if focus.is_empty() {
+        "the whole change".to_owned()
+    } else {
+        focus
+    };
+    Ok(Some(EscalationRequest {
+        model,
+        focus,
+        reason,
+    }))
 }
 
 /// Whether `finding` states a concrete [`FAILURE_SCENARIO`].
@@ -1387,6 +1454,11 @@ fn commit_of(value: Option<&Value>) -> Option<String> {
 pub(crate) enum Evidence {
     /// Reviewers Archon found in Aether passed the change as it stands.
     Passed { reviewers: Vec<Reviewer> },
+    /// Committed work delivered even though review did not end in a pass.
+    Incomplete {
+        reason: String,
+        open_blockers: Vec<String>,
+    },
     /// No review ran, for the stated reason.
     Skipped { reason: String },
     /// The run's review level is `none`: nothing was asked for.
@@ -1421,17 +1493,30 @@ impl Evidence {
                 REVIEW_SHAPE,
             )
             .remedied_by(Remedy::Work)),
-            Self::Passed { .. } | Self::Skipped { .. } | Self::NotAsked => Ok(evidence),
+            Self::Passed { .. }
+            | Self::Incomplete { .. }
+            | Self::Skipped { .. }
+            | Self::NotAsked => Ok(evidence),
         }
     }
 
     /// Read `structured.review` whatever the run's review level asked for.
     fn parse(structured: Option<&Value>) -> Result<Self, RecordError> {
+        if let Some(incomplete) = incomplete_evidence(structured) {
+            return Ok(incomplete);
+        }
         let (review, said) = said(structured)?;
         match said {
             Claim::Skipped => Ok(Self::Skipped {
                 reason: reason(review)?,
             }),
+            Claim::Incomplete => Err(RecordError::new(
+                VERDICT_FIELD,
+                "`review.verdict`: \"incomplete\" is recorded by Archon only after a review cap \
+                 or restate limit is reached",
+                REVIEW_SHAPE,
+            )
+            .remedied_by(Remedy::Work)),
             Claim::Pass => passed(
                 review,
                 review
@@ -1453,8 +1538,8 @@ impl Evidence {
         }
     }
 
-    /// The last line of the stage's summary, written by Archon from the
-    /// structured evidence so a later stage need not trust the prose.
+    /// The review note appended to the stage's summary and PR body, written by
+    /// Archon from the structured evidence so later stages need not trust prose.
     pub(crate) fn line(&self) -> String {
         match self {
             Self::Passed { reviewers } => {
@@ -1464,10 +1549,51 @@ impl Evidence {
                     .collect();
                 format!("REVIEW: pass, by {}", named.join(", "))
             }
+            Self::Incomplete {
+                reason,
+                open_blockers,
+            } => {
+                let header = format!(
+                    "REVIEW: incomplete: {reason}; open blocking findings: {}",
+                    open_blockers.len()
+                );
+                if open_blockers.is_empty() {
+                    header
+                } else {
+                    let list = open_blockers
+                        .iter()
+                        .map(|finding| format!("- {finding}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!("{header}\n{list}")
+                }
+            }
             Self::Skipped { reason } => format!("REVIEW: skipped: {reason}"),
             Self::NotAsked => "REVIEW: none, as this item's review level asks".to_owned(),
         }
     }
+}
+
+/// Archon-recorded incomplete review delivery, if `structured.review` holds one.
+fn incomplete_evidence(structured: Option<&Value>) -> Option<Evidence> {
+    let review = structured?.get("review")?;
+    let reason = text(review, INCOMPLETE_REASON);
+    if reason.is_empty() {
+        return None;
+    }
+    let open_blockers = review
+        .get(OPEN_BLOCKERS)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(one_line)
+        .filter(|line| !line.is_empty())
+        .collect();
+    Some(Evidence::Incomplete {
+        reason,
+        open_blockers,
+    })
 }
 
 const VERDICT_FIELD: &str = "review.verdict";
@@ -1482,6 +1608,7 @@ const REVIEW_SHAPE: &str = "`\"review\": {\"verdict\": \"pass\", \"reviewers\": 
 #[serde(rename_all = "snake_case")]
 pub enum Claim {
     Fail,
+    Incomplete,
     Pass,
     Skipped,
 }
@@ -1509,6 +1636,9 @@ fn said(structured: Option<&Value>) -> Result<(&Value, Claim), RecordError> {
     }
     if verdict.eq_ignore_ascii_case("skipped") {
         return Ok((review, Claim::Skipped));
+    }
+    if verdict.eq_ignore_ascii_case("incomplete") {
+        return Ok((review, Claim::Incomplete));
     }
     match Said::of_phrase(&verdict) {
         Some(Said::Pass) => Ok((review, Claim::Pass)),
@@ -1629,6 +1759,7 @@ pub(crate) fn names_no_reviewer(structured: &Value) -> bool {
     };
     let verdict = one_line(review.get("verdict").and_then(Value::as_str).unwrap_or(""));
     let judged_without = verdict.eq_ignore_ascii_case("skipped")
+        || verdict.eq_ignore_ascii_case("incomplete")
         || matches!(Said::of_phrase(&verdict), Some(Said::Fail));
     if judged_without {
         return false;
@@ -1671,6 +1802,35 @@ pub fn record_check(structured: &mut Value, found: Option<Result<Vec<Reviewer>, 
         None => {}
     }
     debug_assert!(!(review.contains_key(REVIEWER_AGENTS) && review.contains_key(UNVERIFIED)));
+}
+
+/// Record an incomplete review delivery on `structured` (Archon-owned fields),
+/// replacing any agent-written review status so committed work delivers with
+/// `REVIEW: incomplete: <reason>; open blocking findings: <count>`.
+pub fn record_incomplete(structured: &mut Value, reason: &str, open_blockers: &[String]) {
+    let reason = one_line(reason);
+    assert!(!reason.is_empty(), "an incomplete delivery states why");
+    let Some(root) = structured.as_object_mut() else {
+        return;
+    };
+    let entry = root
+        .entry("review")
+        .or_insert_with(|| serde_json::json!({"verdict": "incomplete"}));
+    if !entry.is_object() {
+        *entry = serde_json::json!({"verdict": "incomplete"});
+    }
+    let review = entry.as_object_mut().expect("review object");
+    for key in ARCHON_KEYS {
+        review.remove(key);
+    }
+    review.insert("verdict".into(), "incomplete".into());
+    review.insert(INCOMPLETE_REASON.into(), reason.into());
+    let blockers: Vec<Value> = open_blockers
+        .iter()
+        .map(|b| Value::from(one_line(b)))
+        .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+        .collect();
+    review.insert(OPEN_BLOCKERS.into(), Value::Array(blockers));
 }
 
 /// Put on a checked pass what each of the `reads` returned, by reviewer agent id.
@@ -3492,6 +3652,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         record_reads(&mut result, &[("agt_r".into(), read)]);
         record_corrections(&mut result, &["agt_x -> agt_r".to_owned()]);
@@ -3677,6 +3838,58 @@ mod tests {
         assert_eq!(
             on_record(Some(&skipped)).unwrap(),
             "REVIEW: skipped: a typo"
+        );
+    }
+
+    #[test]
+    fn incomplete_delivery_carries_reason_count_and_list_and_cannot_be_forged() {
+        let forged = json!({"review": {"verdict": "incomplete"}});
+        assert!(read_with(Some(&forged), ONE).is_err());
+
+        let mut verified = json!({"commit": HEAD, "review": {"verdict": "pass"}});
+        record_incomplete(
+            &mut verified,
+            "round cap (3 rounds)",
+            &["src/a.rs:12 missing bounds check".into(), "src/b.rs:5 panics on empty".into()],
+        );
+        let held = Evidence::read(Some(&verified), ONE).expect("Archon-recorded incomplete passes");
+        assert_eq!(
+            held.line(),
+            "REVIEW: incomplete: round cap (3 rounds); open blocking findings: 2\n\
+             - src/a.rs:12 missing bounds check\n\
+             - src/b.rs:5 panics on empty"
+        );
+        assert_eq!(on_record(Some(&verified)), Some(held.line()));
+
+        let mut empty = json!({"commit": HEAD});
+        record_incomplete(&mut empty, "unreadable verdict after restate", &[]);
+        let held = Evidence::read(Some(&empty), ONE).unwrap();
+        assert_eq!(
+            held.line(),
+            "REVIEW: incomplete: unreadable verdict after restate; open blocking findings: 0"
+        );
+    }
+
+    #[test]
+    fn escalation_request_parses_from_reviewer_verdict() {
+        let data = json!({
+            "verdict": "fail",
+            "head": HEAD,
+            "findings": [{"title": "lock inversion", "blocking": true, "evidence": ["src/lock.rs:10"]}],
+            "escalate": {
+                "model": "codex/gpt-6.2-astra",
+                "focus": "lock ordering in src/lock.rs",
+                "reason": "touches shared concurrency state"
+            }
+        });
+        let read = Verdict::read(Some(&data)).unwrap();
+        assert_eq!(
+            read.escalate,
+            Some(EscalationRequest {
+                model: "codex/gpt-6.2-astra".into(),
+                focus: "lock ordering in src/lock.rs".into(),
+                reason: "touches shared concurrency state".into(),
+            })
         );
     }
 

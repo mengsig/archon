@@ -204,6 +204,7 @@ fn evidence_lines(evidence: Evidence<'_>) -> Vec<String> {
     ));
     let review = evidence
         .review
+        .and_then(|text| text.lines().next())
         .unwrap_or("no review is on record for this change.");
     lines.push(format!("Review: {review}"));
     lines.push(format!("Label: {}", evidence.label.trim()));

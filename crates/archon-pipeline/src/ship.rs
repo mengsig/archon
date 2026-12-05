@@ -635,6 +635,18 @@ mod tests {
         assert!(grouped.chars().count() <= 1100);
     }
 
+    #[test]
+    fn ids_too_sparse_for_an_inline_mask_reference_the_exact_stage_result() {
+        let findings: Vec<_> = (1..=6000)
+            .map(|n| format!("agt_primary:{}: issue", n * 25))
+            .collect();
+        let text = incomplete_for_pr("round cap", &findings, ("qi_case", "sr_case"), 30_000);
+        assert!(text.contains("open blocking findings: 6000"));
+        assert!(text.contains("queue show qi_case | jq"));
+        assert!(text.contains(r#"select(.id == "sr_case") | .structured.review.open_blockers[]"#));
+        assert!(text.chars().count() <= 30_000);
+    }
+
     fn pass() -> Evidence {
         Evidence::Passed {
             reviewers: vec![crate::review::Reviewer {

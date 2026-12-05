@@ -215,7 +215,7 @@ struct Position {
     /// Stages given their record repair turn: at most one each per run.
     repaired: BTreeSet<usize>,
     /// What the record stage's latest pass left for the delivery.
-    record: Option<Recorded>,
+    record: Option<Box<Recorded>>,
     /// Why the record stage's latest pass left nothing to deliver.
     no_change: Option<String>,
 }
@@ -1368,7 +1368,7 @@ impl RunDriver {
             risk,
             evidence,
             reviewed,
-        } = at
+        } = *at
             .record
             .clone()
             .expect("the caller checked that the record stage passed");
@@ -1859,7 +1859,7 @@ fn note_record(at: &mut Position, members: &[&StageRun], duty: Option<ReviewDuty
     at.no_change = ship::no_change_reason(member.structured.as_ref());
     at.record = match at.no_change {
         Some(_) => None,
-        None => Some(passed_record(members, duty)),
+        None => Some(Box::new(passed_record(members, duty))),
     };
     assert!(
         at.record.is_some() != at.no_change.is_some(),

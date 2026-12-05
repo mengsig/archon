@@ -187,16 +187,20 @@ impl Verdict {
         let lines = Self::plain_summary_verdict(summary, mentions);
         let said = [lines, json.and_then(Self::as_worded)];
         said.into_iter().flatten().any(|said| said != Self::Pass)
-            || Self::other_json_disputes(summary)
+            || Self::other_json_disputes(summary, json)
             || Self::json_taken_back_reading(summary, mentions)
     }
 
     /// An explicit non-pass still holds when the summary has competing JSON blocks.
-    fn other_json_disputes(summary: &str) -> bool {
+    fn other_json_disputes(summary: &str, selected: Option<&serde_json::Value>) -> bool {
         if !summary.contains('{') {
             return false;
         }
-        let non_pass = |data| Self::as_worded(&unwrap_summary(data)) == Some(Self::Fail);
+        let non_pass = |data| {
+            let data = unwrap_summary(data);
+            Some(&data) != selected
+                && Self::from_structured(&data).is_some_and(|verdict| verdict != Self::Pass)
+        };
         let mut rest = summary;
         while let Some((data, after)) = opening_json_object(rest) {
             assert!(data.is_object());
@@ -2162,8 +2166,12 @@ mod tests {
     #[test]
     fn competing_json_verdicts_hold_a_pass() {
         let pass = json!({"verdict": "pass"});
-        for word in ["fail", "incomplete"] {
-            let non_pass = json!({"verdict": word});
+        for non_pass in [
+            json!({"verdict": "fail"}),
+            json!({"verdict": "incomplete"}),
+            json!({"verdict": "pass", "status": "fail"}),
+            json!({"verdict": "approve", "findings": [{"severity": "blocker"}]}),
+        ] {
             for summary in [
                 format!("{non_pass}\n```text\ncheck output\n```\nVERDICT: PASS"),
                 format!("~~~json\n{non_pass}\n~~~\n```json\n{pass}\n```\nVERDICT: PASS"),

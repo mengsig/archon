@@ -684,7 +684,7 @@ fn direct_is_one_work_stage_that_archond_ships() {
 
 #[test]
 fn a_separate_ship_stage_still_requires_the_standard_reviewer() {
-    let mut spec = support::builtin("adaptive");
+    let mut spec = Arc::unwrap_or_clone(support::builtin("adaptive"));
     spec.file.pipeline.ship = None;
     let build = spec.stage("build").unwrap().clone();
     let mut ship = build.clone();

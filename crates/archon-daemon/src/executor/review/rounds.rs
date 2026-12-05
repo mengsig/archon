@@ -249,8 +249,8 @@ async fn parse_submission(
     super::read_settling(outcome, (&child.agent, &recorded), open).await
 }
 
-/// A terminal reviewer cannot take another turn. Request its restatement once,
-/// then release committed work even when the lead settled before the child event.
+/// A terminal reviewer can finish a requested restatement. When its first verdict
+/// is unreadable, the lead must use the remaining reviewer slot to recover.
 pub(super) async fn terminal_unreadable(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -260,16 +260,26 @@ pub(super) async fn terminal_unreadable(
 ) -> Result<(), ArchonError> {
     assert_ne!(lead, reviewer);
     assert!(!why.is_empty());
-    if tally.unreadable_final.is_some() {
+    if tally.unreadable_final.is_some()
+        || tally.replacement.as_ref().is_some_and(|r| r.owner == reviewer.as_str())
+    {
         return Ok(());
     }
-    if !tally.restate_requested.contains_key(reviewer.as_str()) {
-        let note = super::restate::restate_same_reviewer(reviewer, why);
-        let key = format!("archon:restate-reviewer:{}:{reviewer}", stage.id);
-        tell(ctx, reviewer, &note, &key).await?;
-        tally.restate_requested.insert(reviewer.to_string(), 1);
+    if tally.restate_requested.contains_key(reviewer.as_str()) {
+        handle_unreadable(ctx, stage, lead, reviewer, why, tally, None).await?;
+        return Ok(());
     }
-    handle_unreadable(ctx, stage, lead, reviewer, why, tally, None).await?;
+    tally.admit(reviewer);
+    let note = if tally.distinct_reviewer_count(reviewer.as_str()) < MAX_REVIEWERS_PER_ATTEMPT {
+        format!("Reviewer {reviewer} ended before giving a readable verdict ({why}). Delegate a replacement now with the original findings and fix delta. Obtain its pass on the final head before submitting review.")
+    } else {
+        tally.reviewer_cap_hit = true;
+        format!("Reviewer {reviewer} ended with an unreadable verdict ({why}) at the reviewer cap. Submit committed work with the open findings and an incomplete review.")
+    };
+    save(ctx, &stage.id, tally).await?;
+    if let Some(reason) = tell_note(ctx, stage, lead, "terminal-review", &note).await? {
+        tracing::warn!(%reviewer, %lead, %reason, "terminal reviewer notice refused");
+    }
     Ok(())
 }
 
@@ -288,11 +298,7 @@ async fn handle_unreadable(
         .or_insert(0);
     if *count == 0 {
         *count = 1;
-        let reply = format!(
-            "Unreadable verdict ({why}). Restate your verdict once in valid JSON: \
-             {{\"verdict\": \"pass\"|\"fail\", \"head\": \"<commit>\", \"base\": \"<commit>\", \
-             \"findings\": [...]}}."
-        );
+        let reply = super::restate::restate_same_reviewer(reviewer, why);
         if let Some(seq) = inbox {
             tally.last_inbox = Some((seq, Some(reply.clone())));
         }
@@ -843,7 +849,7 @@ async fn findings_note(
     Ok(Some(format!(
         "These blocking findings are open across your reviewer(s). Fix the whole list in one \
          batch, commit, and send the fix commits (`base` and new `head`) to the same persistent \
-         reviewer(s) via `send_message` to verify their own findings.\n\n{list}"
+         reviewer(s) via `send_message` to verify their own findings. If the owner has ended, delegate a replacement within the issued effort limit with the failed base, new head and these IDs.\n\n{list}"
     )))
 }
 
@@ -1004,6 +1010,8 @@ pub(super) struct Tally {
     named: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub admitted_reviewers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) replacement: Option<super::admission::replacement::Replacement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub escalations: Vec<EscalationRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1201,6 +1209,7 @@ impl Tally {
             reports: self.reports,
             prior_findings: self.prior_findings,
             admitted_reviewers: self.admitted_reviewers,
+            replacement: self.replacement,
             escalations: self.escalations,
             restate_requested: self.restate_requested,
             last_inbox: self.last_inbox,

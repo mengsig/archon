@@ -828,7 +828,7 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
         "choose the initial reviewer's model and effort from the allowed models",
         "state one line of why",
         "Delegate ONE persistent read-only reviewer (on `strict`, start the second after the first sends its findings) on the committed change with `wait: false`",
-        "full test suite once (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule",
+        "full test suite once (the fast checks where your Checks section says so), and wait for the reviewer’s round message",
         "With no reviewer owed, checks are the whole step",
         "never end your turn while a check runs",
         "the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`",
@@ -837,7 +837,7 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
         "request ONE additional reviewer (`model`, `focus`, `reason`)",
         "reread the request or spec text it cites",
         "Reuse the SAME persistent reviewer agent(s) across rounds",
-        "never spawn a fresh reviewer per round",
+        "delegate its replacement immediately with the original finding IDs, failed head, and fix head",
         "Hard caps: at most 2 reviewers and 3 review rounds per stage attempt",
         "REVIEW: incomplete: <reason>; open blocking findings: <count>",
         "Archon delivers your commits as they are. Do not push.",
@@ -1006,7 +1006,7 @@ fn direct_escalates_on_risk_not_size() {
     let build = build.split_whitespace().collect::<Vec<_>>().join(" ");
     for said in [
         "Reuse the SAME persistent reviewer agent(s) across rounds",
-        "never spawn a fresh reviewer per round",
+        "delegate its replacement immediately with the original finding IDs, failed head, and fix head",
         "Hard caps: at most 2 reviewers and 3 review rounds per stage attempt",
         "Block by impact only; nits are non-blocking",
     ] {

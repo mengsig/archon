@@ -33,8 +33,7 @@ moves off that head.
 
    Require an exhaustive Round 1 (all critiques at once) with concrete
    evidence (`file:line`, command and output, screenshot for UI, brief/doc
-   quote), blocking by impact only (nits are non-blocking). Reviewer 1 may
-   finish on its own or request ONE additional reviewer (`model`, `focus`,
+   quote), blocking by impact only (nits are non-blocking). Reviewer 1 reports its verdict, waits for release, and may request ONE additional reviewer (`model`, `focus`,
    `reason`), up to the hard cap of 2 reviewers total; give the second
    reviewer the first's findings.
 3. **Verify.** While they read, run the project's build, lint and tests on

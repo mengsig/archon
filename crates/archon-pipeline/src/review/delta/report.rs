@@ -21,7 +21,6 @@ pub(super) fn check_pass<'a>(
 /// Facts the classified record establishes before checking its prose.
 struct PassEvidence {
     all_open_ids_settled: bool,
-    only_follow_ups: bool,
 }
 
 impl PassEvidence {
@@ -35,7 +34,6 @@ impl PassEvidence {
         debug_assert!(confirmed <= open.len());
         Self {
             all_open_ids_settled: confirmed > 0 && confirmed == open.len(),
-            only_follow_ups: !verdict.listed_findings.is_empty(),
         }
     }
 
@@ -80,7 +78,6 @@ impl PassEvidence {
         let (word, explanation) = text.split_once('.').unwrap_or((text, ""));
         let allowed = match Said::of_phrase(word.trim().trim_matches('*')) {
             Some(Said::Pass) => true,
-            Some(Said::Fail) => self.only_follow_ups && word.trim().eq_ignore_ascii_case("fail"),
             _ => false,
         };
         allowed && self.clear_statement(explanation)

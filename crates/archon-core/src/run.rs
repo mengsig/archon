@@ -76,13 +76,13 @@ pub fn names_environment(structured: &serde_json::Value) -> bool {
 }
 
 impl Verdict {
-    /// `structured.verdict`, else a readable `structured.result` or `status`,
-    /// else the summary's last `VERDICT:` line. A pass counts only when
+    /// The structured verdict, else the summary's JSON or `VERDICT:` statement.
+    /// A pass counts only when
     /// nothing else in the result [disputes it](Self::pass_disputed).
     pub fn extract(summary: &str, structured: Option<&serde_json::Value>) -> Self {
         let verdict = structured
             .and_then(Self::from_structured)
-            .or_else(|| Self::from_summary(summary))
+            .or_else(|| Self::summary_worded(summary))
             .unwrap_or(Self::Unknown);
         match verdict {
             Self::Pass if Self::pass_disputed(summary, structured) => Self::Unknown,
@@ -93,8 +93,12 @@ impl Verdict {
     /// Whether a result states a fail where it may give a verdict: a
     /// `structured` field or the summary's last `VERDICT:` line, either alone.
     pub fn states_fail(summary: &str, structured: Option<&serde_json::Value>) -> bool {
-        let in_structured = structured.and_then(Self::as_worded) == Some(Self::Fail);
-        in_structured || Self::from_summary(summary) == Some(Self::Fail)
+        [
+            structured.and_then(Self::as_worded),
+            Self::summary_worded(summary),
+            Self::from_summary(summary),
+        ]
+        .contains(&Some(Self::Fail))
     }
 
     /// Whether anything in a result takes a pass back: the summary's last
@@ -136,43 +140,40 @@ impl Verdict {
 
     /// Whether the summary's words, or a wrapped summary's, read as anything but pass.
     fn words_dispute(summary: &str, mentions: BlockerMentions) -> bool {
-        let inner = wrapped_summary(summary);
-        let inner_disagrees = inner.as_deref().is_some_and(|inner| {
-            let inner_json = summary_json(inner);
-            Self::summary_disagrees(inner, inner_json.as_ref(), mentions)
-        });
-        let json = summary_json(summary);
-        inner_disagrees || Self::summary_disagrees(summary, json.as_ref(), mentions)
+        [Some(summary), wrapped_summary(summary).as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|text| Self::summary_disagrees(text, summary_json(text).as_ref(), mentions))
     }
 
-    /// Whether the text after a JSON verdict opening the summary takes its
-    /// pass back, as text after a `VERDICT:` line would. Only the last
-    /// `VERDICT:` line is left out, as [`Self::from_summary`] judges it.
-    /// A review gate reading that JSON as the verdict checks this too.
+    /// Whether text after a JSON verdict takes a pass back.
     pub fn json_taken_back(summary: &str) -> bool {
         Self::json_taken_back_reading(summary, BlockerMentions::Dispute)
     }
 
     /// [`Self::json_taken_back`], with blocker `mentions` read as the caller found them settled.
     pub fn json_taken_back_reading(summary: &str, mentions: BlockerMentions) -> bool {
-        let Some((data, rest)) = leading_json(summary) else {
+        let Some((data, JsonSource::Leading(rest) | JsonSource::Fenced(rest))) =
+            raw_summary_json(summary)
+        else {
             return false;
         };
-        let data = match is_wrapper(&data) {
-            true => &data["structured"],
-            false => &data,
-        };
-        // JSON that states no verdict (a test report) is evidence; the lines decide.
-        if data.get(VERDICT_KEYS[0]).is_none() {
+        if Self::as_worded(&unwrap_summary(data)).is_none() {
             return false;
         }
-        let last = last_verdict_line(rest).map(|(line, _)| line.as_ptr());
-        let said: Vec<&str> = rest
-            .lines()
-            .filter(|line| Some(line.as_ptr()) != last)
-            .collect();
-        debug_assert!(said.len() + usize::from(last.is_some()) == rest.lines().count());
-        trails_back(&said.join("\n"), mentions)
+        let mut prose = String::new();
+        let mut at = 0;
+        for line in verdict_lines(rest) {
+            if Self::from_word(line.value, mentions) != Self::Pass {
+                return true;
+            }
+            let start = line.label.as_ptr() as usize - rest.as_ptr() as usize;
+            assert!(start >= at, "verdict lines are ordered");
+            prose.push_str(&rest[at..start]);
+            at = line.end(rest);
+        }
+        prose.push_str(&rest[at..]);
+        trails_back(&prose, mentions)
     }
 
     /// Whether the summary's last `VERDICT:` line or its JSON's verdict,
@@ -183,9 +184,17 @@ impl Verdict {
         json: Option<&serde_json::Value>,
         mentions: BlockerMentions,
     ) -> bool {
-        let lines = Self::from_summary_reading(summary, mentions);
+        let lines = Self::plain_summary_verdict(summary, mentions);
         let said = [lines, json.and_then(Self::as_worded)];
         said.into_iter().flatten().any(|said| said != Self::Pass)
+            || Self::json_taken_back_reading(summary, mentions)
+    }
+
+    fn summary_worded(summary: &str) -> Option<Self> {
+        summary_json(summary)
+            .as_ref()
+            .and_then(Self::as_worded)
+            .or_else(|| Self::from_summary(summary))
     }
 
     /// The verdict `structured` states: its `verdict` key whenever it has
@@ -202,12 +211,15 @@ impl Verdict {
     /// The verdict `structured`'s words state, before a pass is held to its
     /// findings: what tells a pass beside a blocking finding from an unreadable word.
     pub fn as_worded(structured: &serde_json::Value) -> Option<Self> {
-        match structured.get(VERDICT_KEYS[0]) {
-            Some(given) => {
-                let text = given.as_str().unwrap_or_default();
-                Some(Self::from_field(text).unwrap_or(Self::Unknown))
-            }
-            None => Self::other_field(structured).map(|(_, verdict)| verdict),
+        let mut others = Self::other_fields(structured);
+        let verdict = if let Some(given) = structured.get(VERDICT_KEYS[0]) {
+            Self::from_field(given.as_str().unwrap_or_default()).unwrap_or(Self::Unknown)
+        } else {
+            others.next()?.1
+        };
+        match verdict {
+            Self::Pass if others.any(|(_, word)| word != Self::Pass) => Some(Self::Unknown),
+            _ => Some(verdict),
         }
     }
 
@@ -261,12 +273,12 @@ impl Verdict {
         marked
     }
 
-    /// The first `result` or `status` that states a verdict, and that verdict.
-    fn other_field(structured: &serde_json::Value) -> Option<(&str, Self)> {
+    /// The secondary fields that state a verdict, in precedence order.
+    fn other_fields(structured: &serde_json::Value) -> impl Iterator<Item = (&str, Self)> {
         VERDICT_KEYS[1..]
             .iter()
             .filter_map(|key| non_empty(structured.get(key)?.as_str()?))
-            .find_map(|text| Some((text, Self::from_field(text)?)))
+            .filter_map(|text| Some((text, Self::from_field(text)?)))
     }
 
     /// A field's verdict: its opening word, after a `VERDICT:` label if it
@@ -277,7 +289,7 @@ impl Verdict {
         if Self::passes_with_follow_ups(text) {
             return Some(Self::Pass);
         }
-        match strip_label(text, "verdict") {
+        match strip_verdict_label(text) {
             Some(value) => Some(Self::from_word(value, BlockerMentions::Dispute)),
             None => Self::leading(text, BlockerMentions::Dispute),
         }
@@ -290,7 +302,7 @@ impl Verdict {
             .any(|word| word.eq_ignore_ascii_case(text.trim()))
     }
 
-    /// What the last `VERDICT: <word>` line of `text` says, in any letter
+    /// What the last `VERDICT: <word>` statement of `text` says, in any letter
     /// case and with light markdown (`**Verdict:** PASS`, `- verdict: fail`);
     /// `Unknown` when that line names no verdict, even if an earlier one did,
     /// or a pass is taken back on its line or the lines after it (a fail word,
@@ -301,21 +313,35 @@ impl Verdict {
 
     /// [`Self::from_summary`], with blocker `mentions` read as given.
     pub fn from_summary_reading(text: &str, mentions: BlockerMentions) -> Option<Self> {
-        let (line, value) = last_verdict_line(text)?;
-        let verdict = Self::from_word(value, mentions);
-        let end = line.as_ptr() as usize - text.as_ptr() as usize + line.len();
-        assert!(
-            text.get(..end).is_some_and(|head| head.ends_with(line)),
-            "a summary line"
-        );
-        let held = verdict == Self::Pass && trails_back(&text[end..], mentions);
-        Some(if held { Self::Unknown } else { verdict })
+        Self::plain_summary_verdict(text, mentions).or_else(|| {
+            let inner = wrapped_summary(text)?;
+            Self::plain_summary_verdict(&inner, mentions)
+        })
+    }
+
+    fn plain_summary_verdict(text: &str, mentions: BlockerMentions) -> Option<Self> {
+        let mut earlier_disagreement = false;
+        let mut lines = verdict_lines(text).peekable();
+        while let Some(line) = lines.next() {
+            let verdict = Self::from_word(line.value, mentions);
+            if lines.peek().is_some() {
+                earlier_disagreement |= verdict != Self::Pass;
+                continue;
+            }
+            let held = earlier_disagreement || trails_back(&text[line.end(text)..], mentions);
+            return Some(if verdict == Self::Pass && held {
+                Self::Unknown
+            } else {
+                verdict
+            });
+        }
+        None
     }
 
     /// The text a result gives as its verdict, readable or not, to quote
     /// when it is refused: a structured field, else a `VERDICT:` line.
     pub fn stated(summary: &str, structured: Option<&serde_json::Value>) -> Option<String> {
-        let line = || last_verdict_line(summary).map(|(line, _)| line.trim());
+        let line = || verdict_lines(summary).last().map(|line| line.label.trim());
         let field = |key| structured?.get(key);
         let quote = |given: &serde_json::Value| match given.as_str() {
             Some(text) => text.trim().to_owned(),
@@ -333,7 +359,9 @@ impl Verdict {
             return Some(quote(given));
         }
         // The order `extract` reads in: a `result` or `status` it skipped is the last resort.
-        let used = structured.and_then(Self::other_field).map(|(text, _)| text);
+        let used = structured
+            .and_then(|data| Self::other_fields(data).next())
+            .map(|(text, _)| text);
         let skipped = || {
             VERDICT_KEYS[1..]
                 .iter()
@@ -359,7 +387,21 @@ impl Verdict {
             .next()
             .and_then(|head| head.split(" - ").next())
             .unwrap_or_default();
-        let qualified = head.chars().any(char::is_alphanumeric);
+        let no_blockers = head
+            .trim_start_matches(['*', '_', '`'])
+            .trim()
+            .strip_prefix(',')
+            .is_some_and(|tail| {
+                [
+                    "0 blockers",
+                    "no blockers",
+                    "zero blockers",
+                    "no blocking findings",
+                ]
+                .iter()
+                .any(|words| tail.trim().eq_ignore_ascii_case(words))
+            });
+        let qualified = head.chars().any(char::is_alphanumeric) && !no_blockers;
         let held = verdict == Self::Pass && holds_back(after, mentions);
         Some(if qualified || held {
             Self::Unknown
@@ -421,7 +463,7 @@ pub const PASS_WORDS: [&str; 8] = [
 
 /// Every word or phrase a verdict fails with, whatever findings it lists.
 /// Archon's contracts ask for `fail`; the rest are read, never asked for.
-pub const FAIL_WORDS: [&str; 11] = [
+pub const FAIL_WORDS: [&str; 12] = [
     "fail",
     "failed",
     "fails",
@@ -433,6 +475,7 @@ pub const FAIL_WORDS: [&str; 11] = [
     "needs work",
     "blocking",
     "block",
+    "incomplete",
 ];
 
 /// What may join the words of a verdict phrase: `changes_requested`,
@@ -453,13 +496,14 @@ const PASS_WITH_FOLLOW_UPS: [&str; 4] = [
 
 /// Words that take a pass back wherever its statement holds them: the other
 /// verdict, a second `verdict`, a negation (`don't` splits into `don`, `t`) or a condition.
-const HOLDS_PASS: [&str; 43] = [
+const HOLDS_PASS: [&str; 44] = [
     "fail",
     "fails",
     "failed",
     "failing",
     "failure",
     "failures",
+    "incomplete",
     "reject",
     "rejects",
     "rejected",
@@ -620,7 +664,7 @@ pub fn summary_json_and_prose(summary: &str) -> (Option<serde_json::Value>, Vec<
         JsonSource::Whole => Vec::new(),
         JsonSource::Leading(rest) => rest.lines().collect(),
         // fenced_json accepted exactly one top-level JSON block.
-        JsonSource::Fenced => markdown_lines(summary)
+        JsonSource::Fenced(_) => markdown_lines(summary)
             .filter(|(kind, _)| {
                 !matches!(
                     kind,
@@ -635,7 +679,7 @@ pub fn summary_json_and_prose(summary: &str) -> (Option<serde_json::Value>, Vec<
 
 enum JsonSource<'a> {
     Whole,
-    Fenced,
+    Fenced(&'a str),
     Leading(&'a str),
 }
 
@@ -644,7 +688,7 @@ fn raw_summary_json(summary: &str) -> Option<(serde_json::Value, JsonSource<'_>)
     serde_json::from_str::<serde_json::Value>(summary)
         .ok()
         .map(|data| (data, JsonSource::Whole))
-        .or_else(|| fenced_json(summary).map(|data| (data, JsonSource::Fenced)))
+        .or_else(|| fenced_json(summary).map(|(data, rest)| (data, JsonSource::Fenced(rest))))
         .or_else(|| leading_json(summary).map(|(data, rest)| (data, JsonSource::Leading(rest))))
 }
 
@@ -686,8 +730,9 @@ fn is_wrapper(data: &serde_json::Value) -> bool {
 
 /// The one fenced block of `text`, top level and untagged or tagged `json`,
 /// as JSON; `None` for no block or several. A nested or quoted example is none.
-fn fenced_json(text: &str) -> Option<serde_json::Value> {
+fn fenced_json(text: &str) -> Option<(serde_json::Value, &str)> {
     let mut blocks: Vec<(Option<&str>, String)> = Vec::new();
+    let mut after = "";
     for (kind, line) in markdown_lines(text) {
         match kind {
             LineKind::FenceOpen => {
@@ -702,6 +747,7 @@ fn fenced_json(text: &str) -> Option<serde_json::Value> {
                 body.push_str(line);
                 body.push('\n');
             }
+            LineKind::FenceClose => after = &text[line_end(text, line)..],
             _ => {}
         }
     }
@@ -711,18 +757,86 @@ fn fenced_json(text: &str) -> Option<serde_json::Value> {
     if !info.is_empty() && !info.eq_ignore_ascii_case("json") {
         return None;
     }
-    serde_json::from_str(body.trim()).ok()
+    Some((serde_json::from_str(body.trim()).ok()?, after))
 }
 
-/// The last line of `text` that reads `VERDICT: …`, and its value. Lines in
-/// fences, block quotes or indented under a list item or as code are examples.
-fn last_verdict_line(text: &str) -> Option<(&str, &str)> {
-    let last = markdown_lines(text)
-        .filter(|(kind, _)| *kind == LineKind::Prose)
-        .filter_map(|(_, line)| Some((line, strip_label(line, "verdict")?)))
-        .last();
-    debug_assert!(last.is_none_or(|(line, _)| text.contains(line)));
-    last
+struct VerdictLine<'a> {
+    label: &'a str,
+    value: &'a str,
+    last_line: &'a str,
+}
+
+impl VerdictLine<'_> {
+    fn end(&self, text: &str) -> usize {
+        line_end(text, self.last_line)
+    }
+}
+
+fn line_end(text: &str, line: &str) -> usize {
+    let end = line.as_ptr() as usize - text.as_ptr() as usize + line.len();
+    assert!(text.get(..end).is_some_and(|prefix| prefix.ends_with(line)));
+    end
+}
+
+fn strip_verdict_label(line: &str) -> Option<&str> {
+    let content = label_content(line);
+    let title = round_verdict_title(content).unwrap_or(content);
+    strip_label(title, "verdict")
+        .or_else(|| strip_label(title, "review verdict"))
+        .or_else(|| {
+            let bare = title.trim_end_matches(['#', '*', '_', '`', ' ']);
+            (atx_heading(line.trim_start())
+                && ["verdict", "review verdict"]
+                    .iter()
+                    .any(|label| bare.eq_ignore_ascii_case(label)))
+            .then_some("")
+        })
+}
+
+fn round_verdict_title(line: &str) -> Option<&str> {
+    let (round, rest) = line.split_once(char::is_whitespace)?;
+    let (number, title) = rest.trim_start().split_once(char::is_whitespace)?;
+    let numbered_round = round.eq_ignore_ascii_case("round")
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit());
+    numbered_round.then(|| title.trim_start())
+}
+
+/// A top-level label and its value, which may wrap onto the next nonblank line.
+fn verdict_lines(text: &str) -> impl Iterator<Item = VerdictLine<'_>> {
+    let mut lines = markdown_lines(text).peekable();
+    std::iter::from_fn(move || {
+        while let Some((kind, label)) = lines.next() {
+            if kind != LineKind::Prose {
+                continue;
+            }
+            let Some(value) = strip_verdict_label(label) else {
+                continue;
+            };
+            let bare = value.trim_matches([' ', '\t', '*', '_', '`']);
+            if bare.is_empty() {
+                while lines.next_if(|(_, line)| line.trim().is_empty()).is_some() {}
+            }
+            let wrapped = lines.next_if(|(kind, next)| {
+                bare.is_empty()
+                    && matches!(kind, LineKind::Prose | LineKind::Indented)
+                    && indent_columns(next) < 4
+                    && strip_verdict_label(next).is_none()
+                    && !next.trim().is_empty()
+            });
+            let (value, last_line) = match wrapped {
+                Some((_, next)) => (next.trim(), next),
+                None => (value, label),
+            };
+            debug_assert!(last_line.trim_end().ends_with(value.trim_end()));
+            return Some(VerdictLine {
+                label,
+                value,
+                last_line,
+            });
+        }
+        None
+    })
 }
 
 /// What a markdown line is to a reader looking for a verdict in it. Only
@@ -915,16 +1029,20 @@ fn non_empty(text: &str) -> Option<&str> {
 /// a block quote (`> label:`) is no label.
 pub fn strip_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     assert!(!label.is_empty(), "a label to strip");
-    let line = line
-        .trim()
-        .trim_start_matches(['*', '-', '_', '`', '#', ' ']);
+    let line = label_content(line);
     let (head, rest) = line.split_at_checked(label.len())?;
     if !head.eq_ignore_ascii_case(label) {
         return None;
     }
-    let rest = rest.trim_start_matches(['*', '_']);
+    let rest = rest.trim_start_matches(['*', '_', '`', ' ', '\t']);
     rest.strip_prefix(':')
         .map(|value| value.trim_start_matches(['*', '_', ' ']))
+}
+
+fn label_content(line: &str) -> &str {
+    let line = line.trim();
+    let start = list_marker_len(line).map_or(line, |marker| &line[marker..]);
+    start.trim_start_matches(['*', '-', '_', '`', '#', ' ', '\t'])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2020,13 +2138,12 @@ mod tests {
         ] {
             assert!(Verdict::json_taken_back(&held), "{held}");
         }
-        // A stage verdict is its line or `structured`, never that JSON: prose before the line stays explanation.
         let stage = format!("{text}\nAll tests passed after the fix.\nVERDICT: PASS");
         assert!(Verdict::json_taken_back(&stage));
-        assert_eq!(Verdict::extract(&stage, None), Verdict::Pass);
+        assert_eq!(Verdict::extract(&stage, None), Verdict::Unknown);
         let structured = json!({"verdict": "pass", "head": "abcdef1"});
         let held = format!("{text}\n\nChanges needed in the parser.");
-        assert_eq!(Verdict::extract(&held, Some(&structured)), Verdict::Pass);
+        assert_eq!(Verdict::extract(&held, Some(&structured)), Verdict::Unknown);
     }
 
     #[test]
@@ -2290,7 +2407,6 @@ mod tests {
             "- Verdict: Pass! Nothing to fix.",
             "Verdict: pass. Fixes the reported bug in the code block parser.",
             "Verdict: pass. No blocking findings…\n\nThe change is small; one non-blocking note.",
-            "Verdict: fail — a regression.\nFixed in the next commit.\nVerdict: pass.",
         ] {
             assert_eq!(Verdict::extract(summary, None), Verdict::Pass, "{summary}");
             assert_eq!(
@@ -2310,6 +2426,7 @@ mod tests {
         assert_eq!(Verdict::extract(unsaid, None), Verdict::Unknown);
         assert_eq!(Verdict::extract(unsaid, Some(&pass)), Verdict::Pass);
         for summary in [
+            "Verdict: fail — a regression.\nFixed in the next commit.\nVerdict: pass.",
             "Verdict: pass or fail, depending on CI",
             "Verdict: pass. Two tests failed.",
             "Verdict: pass. One blocker remains in run.rs.",

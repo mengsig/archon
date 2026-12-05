@@ -3162,7 +3162,7 @@ async fn a_luna_summary_json_verdict_still_needs_to_pass_the_current_commit() {
                 h.dispatch().await;
                 assert!(delivered(&h, &item).await, "{:?}", h.state(&item.id).await);
             }
-            "missing" => assert_incomplete_restatement(&h, &item).await,
+            "missing" => assert_missing_reviewer_pass(&h, &item).await,
             other => {
                 let error = refused_review(&h, &item).await;
                 let why = if other == "fail" {
@@ -3176,23 +3176,17 @@ async fn a_luna_summary_json_verdict_still_needs_to_pass_the_current_commit() {
     }
 }
 
-async fn assert_incomplete_restatement(h: &Harness, item: &archon_core::queue::QueueItem) {
+async fn assert_missing_reviewer_pass(h: &Harness, item: &archon_core::queue::QueueItem) {
     h.dispatch().await;
     let state = h.state(&item.id).await;
-    let QueueState::Succeeded { summary, .. } = state else {
-        panic!("committed work should ship: {state:?}");
-    };
-    assert!(
-        summary.contains(
-            "REVIEW: incomplete: unreadable verdict after restate; open blocking findings: 0"
-        ),
-        "{summary}"
-    );
+    assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert!(h.backend.notes().iter().any(|(_, note)| note.contains("Delegate a replacement")), "the lead gets a recovery action");
+
 }
 
 /// A reviewer whose structured pass its summary states as `Verdict: pass.`
 /// with prose after it passes the gate; one whose prose takes it back is
-/// delivered with an incomplete review after the restatement request.
+/// held for a replacement reviewer if its first unreadable verdict is terminal.
 #[tokio::test]
 async fn a_pass_stated_with_prose_after_it_satisfies_the_review_record() {
     let held = "Verdict: pass. Do not merge until CI is green.";
@@ -3219,7 +3213,7 @@ async fn a_pass_stated_with_prose_after_it_satisfies_the_review_record() {
             assert!(delivered(&h, &item).await, "{:?}", h.state(&item.id).await);
             continue;
         }
-        assert_incomplete_restatement(&h, &item).await;
+        assert_missing_reviewer_pass(&h, &item).await;
     }
 }
 
@@ -4495,10 +4489,10 @@ const YAML_VERDICT: &str = "complete_task:\n  verdict: pass\n  head: 51fb6147\n 
 
 /// A terminal unreadable result cannot establish a pass for the committed work.
 #[tokio::test]
-async fn a_lead_that_names_a_terminal_unreadable_reviewer_records_incomplete() {
+async fn a_terminal_unreadable_reviewer_needs_a_replacement_before_delivery() {
     for child_event in [true, false] {
         let h = Harness::new().await;
-        adaptive_item(&h).await;
+        let item = adaptive_item(&h).await;
         let lead = h.running().await.remove(0);
         let lead_id = lead_agent(&lead);
         let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
@@ -4510,19 +4504,9 @@ async fn a_lead_that_names_a_terminal_unreadable_reviewer_records_incomplete() {
         let named = pass_by(std::slice::from_ref(&unreadable));
         let built = shipped_by(&h, &lead, "Reviewed", named).await;
         h.settle_running(|_| built.clone()).await;
-        let stage = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
-        let review = stage.structured.unwrap()["review"].clone();
-        assert_eq!(review["verdict"], "incomplete", "{review}");
-        assert_eq!(
-            review["incomplete_reason"],
-            "unreadable verdict after restate"
-        );
-        assert!(
-            h.backend
-                .notes()
-                .iter()
-                .any(|(to, note)| to == &unreadable && note.contains("Restate your verdict once"))
-        );
+        assert_missing_reviewer_pass(&h, &item).await;
+        assert!(!h.backend.notes().iter().any(|(to, _)| to == &unreadable), "a terminal task cannot restate");
+
     }
 }
 

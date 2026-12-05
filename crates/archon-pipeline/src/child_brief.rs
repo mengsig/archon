@@ -10,6 +10,20 @@ pub const CHILD_BRIEF_LIMIT: usize = 16 * 1024;
 pub const BRIEF_BEGIN: &str = "<<<ARCHON ITEM REQUEST: BEGIN>>>";
 pub const BRIEF_END: &str = "<<<ARCHON ITEM REQUEST: END>>>";
 
+/// The example shared by reviewer instructions and restatement requests.
+pub const REVIEW_VERDICT_JSON: &str =
+    r#"{"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}"#;
+pub const REVIEW_VERDICT_FORMAT: &str = "Use full `head` and `base` commit hashes. Use `\"pass\"` \
+    with only non-blocking follow-ups or `\"fail\"` with blockers. If review could not run, use `\"unable\"` with a reason. Set `blocking` on every finding \
+    and include `resolved_findings` when verifying fixes.";
+
+pub const REVIEWER_ROUND_LIFECYCLE: &str = "Submit each round's JSON through the structured verdict \
+    channel if available, then notify the lead with `send_message`. Otherwise submit and notify \
+    the lead with `send_message` containing `REVIEW VERDICT: <verdict JSON>`. Immediately call \
+    `wait_for(message_from=<parent>)` after notifying the lead, even after a pass. Resume when \
+    asked to verify fixes or restate. Call `complete_task` with your last verdict only after \
+    the lead explicitly releases you. Use the structured result field when available or the JSON as your summary.";
+
 pub const REVIEW_PRINCIPLES: &str = "Round 1 is exhaustive: inspect every changed file and return \
     all critiques at once (design, behaviour, brief/operator rules) with evidence where possible \
     (file:line, command+output, screenshot, brief/doc quote). Block by impact only on wrong \
@@ -103,7 +117,10 @@ impl ReviewerOrder {
         let (opening, inspection) = match self {
             Self::Persistent => {
                 return format!(
-                    "{REVIEW_PRINCIPLES} {WHOLE_READ} Give the lead all findings and their evidence. Where applicable: {BLOCKER_CITATION} {BLOCKER_PROBE} {INSPECTION_RULE} Judge blockers by impact."
+                    "{REVIEW_PRINCIPLES} {WHOLE_READ} Give the lead all findings and their evidence. \
+                     Where applicable: {BLOCKER_CITATION} {BLOCKER_PROBE} {INSPECTION_RULE} \
+                     Judge blockers by impact. Use the JSON example `{REVIEW_VERDICT_JSON}`. \
+                     {REVIEW_VERDICT_FORMAT} {REVIEWER_ROUND_LIFECYCLE}"
                 );
             }
             Self::BeforeProbes => return REVIEWER_ORDER_BEFORE_PROBES.to_owned(),
@@ -288,6 +305,17 @@ mod tests {
         let note = child_brief_note("qi_1", "Ship the thing.", probes, "/w/r.txt");
         let order = note.find(LEGACY_REVIEW_PRINCIPLES).expect("the order");
         assert!(order > note.find(BRIEF_END).unwrap(), "after the request");
+    }
+
+    #[test]
+    fn a_persistent_reviewer_sends_each_verdict_and_waits_until_release() {
+        let note = reviewer_order_note("qi_1", ReviewerOrder::Persistent);
+        let example: serde_json::Value = serde_json::from_str(REVIEW_VERDICT_JSON).unwrap();
+        assert_eq!(example["verdict"], "pass");
+        assert!(example["findings"].is_array());
+        assert!(note.contains(REVIEW_VERDICT_JSON));
+        assert!(note.contains(REVIEWER_ROUND_LIFECYCLE));
+        assert!(!note.contains("submit_verdict"));
     }
 
     #[test]

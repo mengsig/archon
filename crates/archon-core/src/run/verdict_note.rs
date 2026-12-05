@@ -52,7 +52,7 @@ impl Verdict {
     /// reads one: a `structured` field or a `VERDICT:` line. Metadata such as
     /// `"status": "done"` is none.
     fn states_verdict(summary: &str, structured: Option<&Value>) -> bool {
-        structured.and_then(Self::as_worded).is_some() || Self::from_summary(summary).is_some()
+        structured.and_then(Self::as_worded).is_some() || Self::summary_worded(summary).is_some()
     }
 
     /// Why a result whose verdict reads `Unknown` gives no readable one.
@@ -63,7 +63,7 @@ impl Verdict {
         }
         let worded = structured
             .and_then(Self::as_worded)
-            .or_else(|| Self::from_summary(summary));
+            .or_else(|| Self::summary_worded(summary));
         let only_findings = !Self::words_dispute(summary, BlockerMentions::Dispute)
             && Self::findings_dispute(summary, structured, &|_| false);
         match worded == Some(Self::Pass) && only_findings {
@@ -130,6 +130,43 @@ mod tests {
         let followed =
             json!({"verdict": "pass", "findings": [{"severity": "high", "blocking": false}]});
         assert_eq!(Verdict::read("", Some(&followed)), (Verdict::Pass, None));
+    }
+
+    #[test]
+    fn verdict_format_regression_accepts_wrapped_markdown_and_json() {
+        for summary in [
+            "1. **Review Verdict :**\n   `PaSs`".to_owned(),
+            "~~~JSON\n{\"verdict\":\"PASS\"}\n~~~".to_owned(),
+            json!({"summary": "+ **Verdict:** PASS", "structured": {}}).to_string(),
+        ] {
+            assert_eq!(
+                Verdict::read(&summary, None),
+                (Verdict::Pass, None),
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_format_regression_holds_a_contradictory_pass() {
+        let pass = json!({"verdict": "pass"});
+        for (summary, structured) in [
+            ("VERDICT: FAIL\nVERDICT: PASS".to_owned(), None),
+            (
+                json!({"verdict": "pass", "status": "FAIL"}).to_string(),
+                None,
+            ),
+            (
+                "~~~json\n{\"verdict\":\"pass\"}\n~~~\nDo not merge yet.".to_owned(),
+                Some(&pass),
+            ),
+        ] {
+            assert_eq!(
+                Verdict::read(&summary, structured),
+                (Verdict::Unknown, Some(VerdictNote::HedgedVerdict)),
+                "{summary}"
+            );
+        }
     }
 
     #[test]

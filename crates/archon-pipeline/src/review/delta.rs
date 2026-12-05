@@ -336,18 +336,15 @@ fn keep_stronger(earlier: &mut Value, later: Value) {
 }
 
 fn judge(data: &mut Value, findings: Vec<Value>, rounds: &PriorRounds) -> Result<Verdict, String> {
-    if !matches!(Said::as_worded(data), Some(Said::Pass | Said::Fail)) {
+    let Some(word @ (Said::Pass | Said::Fail)) = Said::as_worded(data) else {
         return Err("a fix review gives `verdict` as `pass` or `fail`".to_owned());
-    }
+    };
     let count = findings.len();
     if count != 0 {
         let fields = data.as_object_mut().expect("a verdict names its commits");
-        let word = if findings.iter().all(Said::is_advisory) {
-            "pass"
-        } else {
-            "fail"
-        };
-        fields.insert("verdict".into(), Value::from(word));
+        if word == Said::Pass && findings.iter().any(|finding| !Said::is_advisory(finding)) {
+            fields.insert("verdict".into(), Value::from("fail"));
+        }
         fields.insert("findings".into(), Value::Array(findings));
     }
     keep_recorded_probes(data, &rounds.probes);
@@ -358,6 +355,7 @@ fn judge(data: &mut Value, findings: Vec<Value>, rounds: &PriorRounds) -> Result
         "each classified finding is kept"
     );
     assert!(!verdict.pass || verdict.blocking_findings.is_empty());
+    assert!(!verdict.pass || word == Said::Pass);
     Ok(verdict)
 }
 
@@ -470,14 +468,14 @@ mod tests {
     }
 
     #[test]
-    fn a_delta_uses_the_findings_even_when_the_report_says_fail() {
+    fn a_delta_keeps_the_fail_when_its_findings_are_follow_ups() {
         let rounds = rounds();
         let advice = json!({"title": "Consider clearer names", "blocking": false});
-        let pass = verdict(&rounds, vec![existing(), advice.clone()]);
-        assert!(pass.pass);
-        assert_eq!(pass.blocking, Some(0));
-        assert_eq!(pass.resolved_findings, [ID]);
-        assert!(verdict(&rounds, vec![advice]).pass);
+        let fail = verdict(&rounds, vec![existing(), advice.clone()]);
+        assert!(!fail.pass);
+        assert_eq!(fail.blocking, Some(0));
+        assert_eq!(fail.resolved_findings, [ID]);
+        assert!(!verdict(&rounds, vec![advice]).pass);
         assert!(!verdict(&rounds, vec![]).pass, "a bare fail still stands");
     }
 
@@ -739,7 +737,7 @@ mod tests {
         let mut issue = existing();
         let stale = format!("{}{}", &BASE[..7], "f".repeat(33));
         let rounds = rounds();
-        for (base, pass) in [(stale.as_str(), false), (BASE, true)] {
+        for (base, blocking) in [(stale.as_str(), 1), (BASE, 0)] {
             issue["paired_heads"]["base"]["head"] = json!(base);
             let submitted = json!({"verdict": "fail", "base": &BASE[..7], "head": HEAD,
                 "findings": [issue]});
@@ -750,8 +748,8 @@ mod tests {
                 &rounds.blockers,
             )
             .unwrap();
-            assert_eq!(read.pass, pass);
-            assert_eq!(read.blocking, Some(usize::from(!pass)));
+            assert!(!read.pass);
+            assert_eq!(read.blocking, Some(blocking));
         }
     }
 
@@ -916,7 +914,7 @@ mod tests {
             assert!(!first_read.pass);
             assert_eq!(first_read.blocking, Some(1));
             let unproven = verdict(rounds, vec![existing()]);
-            assert!(unproven.pass, "the probe rule still applies");
+            assert!(!unproven.pass, "the reported fail stands");
             assert_eq!(unproven.blocking, Some(0));
         }
     }

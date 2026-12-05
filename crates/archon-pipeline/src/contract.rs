@@ -870,8 +870,7 @@ fn review_rules(duty: ReviewDuty) -> String {
         "{REVIEW_HEADING}\n\
          {HOLDS_REVIEW}: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
-         {REVIEWER_VERDICT_RULES}\
-         - For reviewers: {whole_order}\n\
+         - Give each reviewer this order with full `head` and `base` hashes: {whole_order}\n\
          - List follow-ups in your summary{follow_ups}\
          - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
          (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
@@ -1288,17 +1287,6 @@ or, only where the stage prompt lets a change go without review:\n\n\
 pub const REVIEWER_COUNT_RULE: &str =
     "No more, not even to confirm a pass: another only for a read the rules below require.";
 
-const REVIEWER_VERDICT_RULES: &str = "\
-- Paste this verdict JSON shape verbatim into each reviewer's instructions, with full `head` and `base` hashes:\n\n\
-```json\n\
-{\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
-```\n\n\
-A pass lists only non-blocking follow-ups; use `\"fail\"` with blockers or `\"unable\"` with a `reason`. \
-To escalate, add `\"escalate\": {\"model\": \"<allowed>\", \"focus\": \"<area>\", \"reason\": \"<why>\"}`. \
-Submit each round via `mcp__archon__submit_verdict` and notify the lead. Without it send `REVIEW VERDICT: <verdict JSON>` to the lead. After either verdict use `wait_for(message_from=<parent>)`. On release call `complete_task` with your last verdict. \
-If `structured` is unavailable, return only the JSON.\n\n\
-- Mark every finding `\"blocking\": true` or `false`.\n";
-
 /// Distinct heads failed with blockers before incomplete delivery (3 rounds max).
 pub const REVIEW_ROUND_CAP: usize = 3;
 
@@ -1316,7 +1304,7 @@ restate with committed work, finish with your ship record so Archon delivers wit
 
 /// A review-only lead's rounds: one, whose findings it records rather than fixes.
 const REVIEW_ONLY_ROUNDS_RULE: &str = "\
-- Delegate with `wait: false`, then use `wait_for`. This run changes nothing: on a \
+- Delegate with `wait: false`, then wait for its round message. Release each reviewer after its verdict and wait for its task. This run changes nothing: on a \
 blocking fail, fix and commit nothing, and wait for the reviewers still reading (one \
 you cancel counts for nothing). Their blocking findings make your verdict `fail`.\n";
 
@@ -2039,7 +2027,8 @@ mod tests {
             let text = work_contract(owing(reviewers, false));
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             for said in [
-                "Delegate with `wait: false`, then `wait_for`",
+                "`wait_for(message_from=<reviewer>)`",
+                "immediately delegate a replacement",
                 "Reuse the same persistent reviewer across rounds",
                 "send fix commits (`base`, new `head`) via `send_message`",
                 "Round 1 is exhaustive; fix the whole list in one batch",
@@ -3191,12 +3180,10 @@ mod tests {
             "one persistent reviewer agent you delegate to that wrote none of it",
             "{\"review\": {\"verdict\": \"pass\", \"reviewers\": [\"<agent id>\"]}}",
             "{\"review\": {\"verdict\": \"skipped\", \"reason\": \"<why this change needed none>\"}}",
-            "Paste this verdict JSON shape verbatim into each reviewer's instructions",
+            "Give each reviewer this order",
             "{\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\"",
-            "use `\"fail\"` with blockers or `\"unable\"` with a `reason`",
-            "A pass lists only non-blocking follow-ups",
-            "Submit each round via `mcp__archon__submit_verdict`",
-            "If `structured` is unavailable, return only the JSON",
+            crate::child_brief::REVIEWER_ROUND_LIFECYCLE,
+            crate::child_brief::REVIEW_VERDICT_FORMAT,
             "`wait_for` takes `tsk_…` IDs",
             "with full `head` and `base` hashes",
             "Name distinct reviewers you delegated, earlier whole reads included",
@@ -3209,7 +3196,7 @@ mod tests {
         ] {
             assert!(rules.contains(said), "missing {said:?} in {rules}");
         }
-        assert!(rules.contains("Without it send `REVIEW VERDICT: <verdict JSON>`"));
+        assert!(rules.contains("REVIEW VERDICT:"));
         assert!(!rules.contains("end with a `VERDICT:` line"));
     }
 

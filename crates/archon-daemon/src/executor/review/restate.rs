@@ -8,7 +8,8 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
-use archon_core::run::{StageOutcome, StageRun};
+use archon_core::run::{StageOutcome, StageRun, Verdict, VerdictNote};
+use archon_pipeline::child_brief::{REVIEW_VERDICT_FORMAT, REVIEW_VERDICT_JSON};
 use archon_pipeline::review::UNABLE_REFUSAL;
 
 use self::unable::{Told, Unable, record_readable, record_unable};
@@ -49,6 +50,9 @@ pub(in crate::executor) async fn reviewer_unreadable(
     }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage, &beneath)?;
     let open = open_before_reviewer(ctx, (&stage, &beneath), &child.agent, None);
+    let empty_report = matches!(&outcome, StageOutcome::Completed { summary, structured }
+        if summary.trim().is_empty()
+            && Verdict::read(summary, structured.as_ref()).1 == Some(VerdictNote::MissingVerdictLine));
     let why = match read_settling(outcome, (&child.agent, &recorded), open).await? {
         Ok(_) => return replaced_unable(ctx, &stage.id, &beneath, child).await,
         Err(why) => why,
@@ -65,7 +69,62 @@ pub(in crate::executor) async fn reviewer_unreadable(
     }
     let _round = ctx.coordination.review_rounds.hold(&stage.id).await;
     let mut tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
+    if empty_report && notify_terminal_failed_owner(ctx, &stage, lead, reviewer, &tally).await? {
+        return Ok(());
+    }
     rounds::terminal_unreadable(ctx, &stage, (lead, reviewer), &why, &mut tally).await
+}
+
+async fn notify_terminal_failed_owner(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    reviewer: &AetherAgentId,
+    tally: &rounds::Tally,
+) -> Result<bool, ArchonError> {
+    let latest = tally
+        .reports
+        .iter()
+        .rev()
+        .find(|report| report.agent == reviewer.as_str());
+    let Some(base) = latest
+        .filter(|report| report.pass == Some(false))
+        .and_then(|report| report.head.as_deref())
+    else {
+        return Ok(false);
+    };
+    assert_ne!(
+        lead, reviewer,
+        "a stage lead cannot replace itself as reviewer"
+    );
+    assert!(!base.is_empty(), "the recorded fail names its head");
+    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+    let head = crate::executor::restatement::corrections::head_of(&workspace).await?;
+    let findings =
+        super::record::Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1);
+    let owned = findings.findings.values().filter(|finding| {
+        finding.is_open()
+            && finding
+                .id
+                .split_once(':')
+                .is_some_and(|(owner, _)| owner == reviewer.as_str())
+    });
+    let ids: Vec<&str> = owned.map(|finding| finding.id.as_str()).collect();
+    let open = if ids.is_empty() {
+        "No open finding IDs were recorded.".to_owned()
+    } else {
+        format!("Verify the open finding IDs {}.", ids.join(", "))
+    };
+    let text = format!(
+        "Reviewer {reviewer} completed after reporting a fail at {base}. Its recorded fail stands. \
+         Delegate a replacement reviewer and give it the fix delta from base {base} to your new \
+         head (currently {head}). {open}"
+    );
+    let key = format!("archon:replace-terminal-reviewer:{}:{reviewer}", stage.id);
+    if let Some(refusal) = rounds::tell(ctx, lead, &text, &key).await? {
+        tracing::warn!(stage = %stage.id, %lead, %reviewer, %refusal, "replacement note refused");
+    }
+    Ok(true)
 }
 
 /// Why a reviewer whose task failed could not run, from its error; `None` for
@@ -247,9 +306,9 @@ async fn send(
 pub(super) fn restate_same_reviewer(reviewer: &AetherAgentId, why: &str) -> String {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = format!(
-        "Archon could not read your verdict ({why}). Restate your verdict once in valid JSON: \
-         {{\"verdict\": \"pass\" or \"fail\", \"head\": \"<full commit>\", \"base\": \"<commit>\", \
-         \"findings\": [...]}}. If still unreadable, committed work will be delivered as \
+        "Archon could not read your verdict ({why}). Restate your verdict once using \
+         the JSON example `{REVIEW_VERDICT_JSON}`. {REVIEW_VERDICT_FORMAT} \
+         If still unreadable, committed work will be delivered as \
          `REVIEW: incomplete`."
     );
     assert!(!reviewer.as_str().is_empty());
@@ -326,6 +385,8 @@ mod tests {
         let direct = restate_same_reviewer(&reviewer, "its result carries\nno readable verdict");
         assert!(!direct.contains('\n'), "{direct}");
         assert!(direct.contains("Restate your verdict once"), "{direct}");
+        assert!(direct.contains(REVIEW_VERDICT_JSON), "{direct}");
+        assert!(direct.contains(REVIEW_VERDICT_FORMAT), "{direct}");
         assert!(direct.contains("REVIEW: incomplete"), "{direct}");
     }
 

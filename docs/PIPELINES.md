@@ -428,8 +428,8 @@ and the stage delegates that many independent reviewers:
 | Level | Reviewers the stage delegates to |
 | --- | --- |
 | `none` | 0 |
-| `standard` | 1 |
-| `strict` | 3, each working alone |
+| `standard` | One persistent reviewer, with one optional escalation |
+| `strict` | Two persistent reviewers. The second receives the first reviewer's findings. |
 
 Reviewers, delegated ones and a review stage's own, try mutants and repros
 in throwaway copies under `<data>/experiments/<item>`. Archon creates that
@@ -450,55 +450,21 @@ agent may delegate, whatever `allow_delegation` says, because its reviewers
 are agents it delegates to. At `none` it delegates only if the stage allows
 it otherwise.
 
-Archon holds the stage to the level. Its contract gains a
-`## Review on record` section. The lead must copy the completion requirement
-into each reviewer's instructions: call Aether's `complete_task` with a concise
-`summary` and the verdict object in the tool's `structured` argument. Each
-reviewer gives its own verdict on the commits it read, where `base` is the
-commit its diff starts from
-(the merge base for the whole change, or an earlier reviewer's head for a
-delta read). Only the first whole-change read takes as many reviewers as the
-level asks. After a fix the contract asks for one new reviewer that reads
-only the fix (`base` at the head the failed review read), given the fix
-commits and the open findings, and verifies each is fixed with no
-regression; no new whole-change read at the new head is owed. A reviewer
-still reading finishes before the lead edits, so its pass can anchor a
-delta:
+The lead chooses an allowed model and effort for the initial reviewer and gives a one-line rationale. An explicit `<stage>.review` pin takes precedence. The reviewer reports all findings from the first whole-change read, including evidence where possible. For risky work or uncertain coverage it can request one additional reviewer with a model, focus and reason. The second reviewer receives the first list. The lead fixes both lists, sends the fix commits to the same sessions, and each verifies its own findings and regressions. Only severe unrelated findings can block later rounds. Each round names its head and base.
 
 ```json
 {"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}
 ```
 
-Each finding is marked `"blocking": true` or `false`. Blocking findings are
-correctness bugs, security or safety issues, failing or missing tests for
-changed behaviour, and broken documented behaviour; a brief may narrow or
-extend the class. On whole-change reads, ground each new blocker in a
-verbatim `citation` from the request or the applicable spec or doc, with its
-path. Give a rerunnable `probe` with `command`, `expected`, and `observed`,
-all filled. For a defect provable by inspection, the code `path`, positive
-`line`, and verbatim `quote` in `evidence` can stand in for a probe if the
-issued contract allows it. The gate records unsupported blockers as
-follow-ups. A re-review can uphold an earlier blocker by ID and retain its
-proof. Any other finding under the same ID is new. The lead sizes reviewers
-by risk within the effort policy set out in the contract and reports
-follow-ups in its summary and `pr.body`.
+Each finding states whether it blocks. Block by impact in normal operation and give evidence where possible, such as a file and line, command output, a screenshot, or the relevant brief. Nits are follow-ups. The lead returns open findings and the reviewers' verified dispositions by ID.
 
-A `pass` with a supported blocker is refused. A `fail` counts as a review
-round when it has a blocker. A `fail` whose blockers all became follow-ups
-passes with those findings, including when a re-review lists only new test
-gaps.
 A `verdict` (or `result`, `status`) that is exactly
 `approve_with_nonblocking_finding(s)` or `pass_with_nonblocking_finding(s)`
 reads as `pass`, with every rule of a pass: it needs its `head`, and a
 blocking finding beside it refuses it. A `VERDICT:` line or prose saying so
 is not read.
 
-When a reviewer the lead delegated with role `reviewer` completes with a
-result that is no verdict Archon reads, archond interrupts the lead's turn
-and sends it one note: why the result does not count, and the exact shape a
-new reviewer must return, for the lead to delegate in its place (a finished
-agent cannot be asked again). Each reviewer gets one note and a stage
-attempt at most two; the gate still judges the record as before.
+Archon asks the same reviewer once to restate an unreadable verdict. The required reviewers can pass together in any round. If a verdict remains unreadable, a third reviewer is needed, or the third round ends without a pass, Archon delivers committed shippable work with the incomplete reason, open blocking count and findings. A reviewer blocked by parallel capacity waits for a slot.
 
 For providers that auto-complete a task from final text, Archon also accepts
 this object as the entire `summary` when `structured` states no verdict, or the
@@ -1492,8 +1458,8 @@ stage contract and prompt are the shortest of any pipeline that ships.
 Review is the item's choice. `direct` declares
 `[pipeline.review] level = "none"`, so an item that says nothing runs with
 no reviewer and the agent is a leaf that cannot delegate. An item enqueued
-with `review = standard` or `strict` makes the agent delegate one or three
-independent reviewers of its committed change, and Archon verifies them
+with `review = standard` or `strict` makes the agent delegate one persistent reviewer with optional escalation, or two
+reviewers at strict, and Archon verifies them
 (see "A declared review"). Under an operator ceiling of `standard` or
 `strict`, every `direct` item is reviewed at least at that level.
 
@@ -1531,81 +1497,12 @@ and has it reviewed:
   imperative subject where the repository states none), with the configured
   Git identity and no model or tool attribution. Archon delivers those
   commits as they are.
-- **Review, beside the checks.** It delegates the reviewers the item's
-  review level asks for (none, one, or three working alone) on the
-  committed change: each a fresh read-only child, preferably on a different
-  allowed model. It runs the full build, lint and test suite once while
-  they read. A reviewer is handed the acceptance criteria, the exact base
-  and head commits, the changed paths, the checks with their results and
-  the known risks. The lead sizes the review by what the change could break
-  and how serious or reversible the impact would be, within the floor and
-  cap in its issued contract. See the [reviewer effort policy](configuration.md).
-- **Fixes.** Blocking findings are fixed in new commits and the affected
-  checks rerun; the full suite runs again only for a fix with broad impact
-  or where the project's policy demands it. A second look, by new children
-  at the new head, is owed after a failed verdict, and after a pass only
-  when a later commit changes production behaviour, security or an
-  invariant, or adds scope: one new child reads only the fix, given the
-  open findings, whatever the level; only the first whole-change read takes
-  three where the level asks for three. Follow-ups (non-blocking findings)
-  are listed in the `pr.body` and left.
-- **Review orders.** On the initial read, review the whole change against the
-  original request and its specs and report every finding in one verdict.
-  Each blocker needs a verbatim requirement `citation` and a rerunnable
-  `probe` with `command`, `expected`, and `observed`. For a defect provable by
-  inspection, `evidence` containing the code `path`, positive `line`, and
-  verbatim `quote` can replace the probe. Unsupported claims are follow-ups.
-  On a fix review, use the full original request for reference and the list
-  of open IDs and required fixes as the mandate. Read the delta from the
-  last reviewed head. Return confirmed IDs in `resolved_findings` and keep
-  the ID on each finding still open.
-- **New findings on a fix review.** Give each would-be blocker its own
-  `failure_scenario` and `classification`. A `regression` cites changed
-  lines in `delta_lines`. A `serious-security-or-data-loss` finding explains
-  the impact and can block at any age. For `pre-existing`, show the same
-  failure at the same location in `paired_heads`. Give the path and the
-  full commit, line number and matching code for the first failed head
-  (first reviewed head if none failed) and the delivered head. Include the
-  delta base when it differs from the first head. Only a proven pre-existing,
-  non-serious issue becomes a follow-up. An inconclusive comparison keeps
-  the blocker, even without a probe. A newly requested test alone is a
-  follow-up. The gate judges each finding in a mixed list and fails the
-  round if a blocker remains. Put the explanation in the structured record
-  and use a bare verdict in the summary. A positive blocker count, an open
-  blocker, or ambiguous prose anywhere in the report holds a pass. A note
-  about a completed fix needs confirmation in `resolved_findings`.
-- **Already-issued contracts.** A lead issued its contract before the two
-  orders keeps its original reviewer instructions and evidence rules on
-  both reads. Under the probe rule a new blocker missing a citation or a
-  complete probe becomes a follow-up. Under the earlier rule a blocker
-  needs a citation or evidence, and a finding missing both is refused.
-  The lead rereads the cited text before fixing; a finding the request or spec
-  refutes it disputes, quoting that text, instead of changing code, and the
-  next reviewer upholds it with a citation or withdraws it with
-  `"status": "withdrawn"` in `resolved_findings`. Delta reviewers get the
-  request verbatim and each cited text, and check that no fix changed other
-  requested or documented behaviour. A reviewer whose tools cannot run returns
-  `"verdict": "unable"` with a `reason`: no verdict and no round, as is a
-  reviewer whose task failed. Its lead replaces it once, on another reviewer
-  model its contract names. If that fails too, or more than eight
-  reviewers of the attempt could not run, the lead ends the stage with
-  `REVIEWER INFRASTRUCTURE:`, an infrastructure failure that is not a
-  review failure. At three failed rounds, finish committing fixes for every
-  open blocker with `Review-Fix: <id>` trailers and wait for Archon to request
-  one final confirmation; Archon sends it, or ends the stage after 30 minutes
-  with no new commit and nothing the lead delegated running. While trailers are
-  missing it names the IDs and the head they must follow, and says so again when
-  either changes. Large finding lists are linked from the handoff.
-  Missing fixes, a failed confirmation, or early completion escalates. A
-  retry on the same branch keeps the earlier runs' reviews while the branch
-  holds their heads, so its new lead owes only the whole reads they lack and
-  a delta review of its own commits; a
-  fresh retry or a rewritten history owes the whole review again.
+- **Review alongside checks.** Use the declared review level and give the reviewers the brief, commits, changed paths, checks and risks. The initial reviewer covers the entire change and reports all findings together. A second reviewer receives those findings and the requested focus.
+- **Fixes.** Commit fixes for all blockers together, rerun affected checks, and send the commits to the same reviewers. Each confirms its own findings by ID. Keep advisory findings in the PR. A clean result records `REVIEW: pass`. At a cap or after one unsuccessful restatement, finish committed shippable work with `REVIEW: incomplete`, its reason, and the open findings. A failed lead, missing commit or unshippable change still fails.
 
 That review is the pipeline's: `adaptive` declares
 `[pipeline.review] level = "standard"` on `build` (see "A declared
-review"), so Archon fails an item whose `build` put fewer verified
-reviewers on record than its review level asks for. The lead ends with the
+review"), so Archon verifies the reviewer record before delivery. The lead ends with the
 ship record, and archond ships it (see "Shipping"): an uncommitted change
 refuses the delivery, and so does a head tree other than the one the lead
 recorded. Both ship modes work.
@@ -1614,7 +1511,7 @@ Select it with `pipeline = "adaptive"` or as a repository's
 `default_pipeline`. The `review` knob alone never selects it: without a
 named pipeline, an item runs `direct` at the level it asks. With
 `adaptive` named, `review` sets how much review the lead owes: leave it out
-for one reviewer, say `strict` for three, or `none` for a change that needs
+for one reviewer, say `strict` for two, or `none` for a change that needs
 no second reader, where the operator's ceiling allows it. Proposal and
 report knobs work normally: `proposal = lavish` inserts `propose` before
 `build`, `report = with-pr` inserts `report` after it, and `report =

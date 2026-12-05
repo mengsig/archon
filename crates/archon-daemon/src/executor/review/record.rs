@@ -118,10 +118,11 @@ impl Report {
                 Vec::new()
             },
             open_findings: self.open_findings.clone(),
+            escalate: None,
         })
     }
 
-    fn scope_known(&self) -> bool {
+    pub(super) fn scope_known(&self) -> bool {
         // Old reconstructed reports kept no `seen` and wrote a null base.
         self.base
             .as_ref()
@@ -188,6 +189,7 @@ pub(super) struct RecordedIds {
     reported: Vec<(String, Vec<String>)>,
     /// Those of them recorded blocking: a re-review upholds only these without a new probe.
     blocking: BTreeSet<String>,
+    open_blockers: BTreeSet<String>,
     /// The probe each recorded finding's description carries, by ID.
     probes: BTreeMap<String, Value>,
     /// The stage's lead was issued its contract before blockers needed a probe.
@@ -195,9 +197,12 @@ pub(super) struct RecordedIds {
     pub(super) admits_inspection: bool,
     reads: Vec<ReadHead>,
     pub(super) prior_delta: Option<DeltaHistory>,
+    pub(super) persistent: bool,
     pub verdicts: BTreeMap<String, Verdict>,
     created: BTreeMap<String, usize>,
     earlier: Option<Vec<String>>,
+    /// Reviewers that requested escalation to a second reviewer in this attempt.
+    pub(super) escalated_by: BTreeSet<String>,
 }
 
 /// A recorded review: its reviewer, the head it read, and how many children its
@@ -217,6 +222,19 @@ fn issued_contract(store: &Store, stage: &StageRun) -> Result<Option<String>, Ar
     Ok(spawn.map(|spawn| spawn.request.instructions))
 }
 
+pub(super) fn disposition_refusal(reason: &str) -> bool {
+    reason.starts_with("Reviewer ") || reason.starts_with("Verify your open finding ")
+}
+
+pub(super) fn issued_successor_contract(
+    store: &Store,
+    stage: &StageRun,
+) -> Result<bool, ArchonError> {
+    Ok(issued_contract(store, stage)?.is_some_and(|text| {
+        !contract::persistent_review(&text) && text.contains("One new reviewer verifies the fixes")
+    }))
+}
+
 pub(in crate::executor) fn reviewer_order(
     store: &Store,
     stage: &StageRun,
@@ -225,6 +243,9 @@ pub(in crate::executor) fn reviewer_order(
     let Some(issued) = issued.as_deref() else {
         return Ok(ReviewerOrder::Probes);
     };
+    if contract::persistent_review(issued) {
+        return Ok(ReviewerOrder::Persistent);
+    }
     let inspection = contract::admits_inspection(issued);
     let order = if contract::has_fix_review_order(issued) {
         ReviewerOrder::Initial { inspection }
@@ -274,6 +295,21 @@ fn probes_of<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeMap<St
     findings.into_iter().filter_map(carried).collect()
 }
 
+/// Only the owner may give a disposition under the persistent review contract.
+pub(super) fn check_owner(
+    reviewer: &str,
+    id: &str,
+    persistent: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    if let Some((owner, _)) = id.split_once(':')
+        && owner != reviewer
+        && (persistent(owner) || persistent(reviewer))
+    {
+        return Err(format!("Reviewer {owner} must verify its own findings."));
+    }
+    Ok(())
+}
+
 impl RecordedIds {
     /// Whether this resume's recorded child boundary puts `agent` in its own attempt.
     pub(super) fn started_before(&self, agent: &str) -> bool {
@@ -311,6 +347,8 @@ impl RecordedIds {
             issued_before_probes: self.issued_before_probes,
             admits_inspection: self.admits_inspection,
             prior_delta,
+            persistent: self.persistent,
+            created: history.created.clone(),
             ..Self::default()
         })
     }
@@ -329,12 +367,8 @@ impl RecordedIds {
             (&tally.reports, &tally.prior_findings),
             beneath,
         )?;
-        recorded.verdicts = tally
-            .reports
-            .iter()
-            .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
-            .collect();
         recorded.earlier = tally.earlier;
+        recorded.escalated_by = tally.escalations.iter().map(|e| e.by.clone()).collect();
         Ok(recorded)
     }
 
@@ -376,6 +410,7 @@ impl RecordedIds {
         };
         let mut recorded = Self::from_reports(stage, reports, handed_on);
         recorded.created = created;
+        recorded.persistent = issued.as_deref().is_some_and(contract::persistent_review);
         recorded.issued_before_probes = issued
             .as_deref()
             .is_some_and(contract::issued_before_probes);
@@ -386,6 +421,65 @@ impl RecordedIds {
                 .map_or_else(DeltaHistory::default, Prior::history)
         });
         Ok(recorded)
+    }
+
+    pub(super) fn check_dispositions(&self, agent: &str, verdict: &Verdict) -> Result<(), String> {
+        if !self.persistent {
+            return Ok(());
+        }
+        let ids = verdict
+            .resolved_findings
+            .iter()
+            .chain(verdict.open_findings.iter().flatten())
+            .chain(verdict.listed_findings.iter().filter_map(|f| f.id.as_ref()));
+        for id in ids {
+            check_owner(agent, id, |_| self.persistent)?;
+        }
+        if verdict.pass
+            && let Some(id) = self.open_blockers.iter().find(|id| {
+                id.split_once(':').is_some_and(|(owner, _)| owner == agent)
+                    && !verdict.resolved_findings.contains(id)
+            })
+        {
+            return Err(format!(
+                "Verify your open finding {id} and include its disposition before passing."
+            ));
+        }
+        Ok(())
+    }
+
+    /// Blockers this owner must confirm, including those its live pass just closed on this head.
+    pub(super) fn owner_blockers_before_pass(&self, agent: &str, data: &Value) -> BTreeSet<String> {
+        assert!(self.persistent);
+        assert!(!agent.is_empty());
+        let owner = format!("{agent}:");
+        let mut open: BTreeSet<_> = self
+            .open_blockers
+            .iter()
+            .filter(|id| id.starts_with(&owner))
+            .cloned()
+            .collect();
+        if let Some(last) = self.verdicts.get(agent)
+            && last.pass
+            && data["head"]
+                .as_str()
+                .is_some_and(|head| same_commit(head, &last.head))
+        {
+            open.extend(
+                last.resolved_findings
+                    .iter()
+                    .filter(|id| id.starts_with(&owner) && self.blocking.contains(*id))
+                    .cloned(),
+            );
+        }
+        open
+    }
+
+    pub(super) fn unverified_prior(&self, decisions: &BlockerDecisions) -> Option<&str> {
+        self.handed_on
+            .intersection(&self.open_blockers)
+            .find(|id| !decisions.resolved.contains_key(*id))
+            .map(String::as_str)
     }
 
     fn from_reports(stage: &StageRun, reports: &[Report], prior: &[Finding]) -> Self {
@@ -416,6 +510,16 @@ impl RecordedIds {
             handed_on: prior.iter().map(|f| f.id.clone()).collect(),
             reported,
             blocking,
+            open_blockers: rounds
+                .findings
+                .values()
+                .filter(|f| f.blocking && f.is_open())
+                .map(|f| f.id.clone())
+                .collect(),
+            verdicts: reports
+                .iter()
+                .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
+                .collect(),
             probes: probes_of(rounds.findings.values()),
             reads,
             ..Self::default()
@@ -440,14 +544,15 @@ impl RecordedIds {
         let reported = self
             .reported
             .iter()
-            .filter(|(by, _)| precedes(by) == Some(true))
+            .filter(|(by, _)| precedes(by) == Some(true) || (self.persistent && by == agent))
             .flat_map(|(_, found)| found);
         self.handed_on
             .iter()
             .chain(reported)
             .filter(|id| {
-                id.split_once(':')
-                    .is_some_and(|(by, _)| precedes(by) != Some(false))
+                id.split_once(':').is_some_and(|(by, _)| {
+                    precedes(by) != Some(false) || (self.persistent && by == agent)
+                })
             })
             .cloned()
             .collect()
@@ -463,9 +568,9 @@ impl RecordedIds {
         let settled_before =
             |read: &ReadHead| read.seen.zip(own).is_some_and(|(seen, own)| *own >= seen);
         let after_a_fail = !self.handed_on.is_empty()
-            || before
-                .iter()
-                .any(|read| read.failed && settled_before(read));
+            || before.iter().any(|read| {
+                read.failed && settled_before(read) && !self.escalated_by.contains(&read.agent)
+            });
         let failed_heads: BTreeSet<String> = before
             .iter()
             .filter(|r| r.failed)
@@ -490,6 +595,7 @@ impl RecordedIds {
             after_a_fail,
             failed_heads,
             blockers,
+            persistent: self.persistent,
             issued_before_probes: self.issued_before_probes,
             admits_inspection: self.admits_inspection,
             probes,
@@ -582,8 +688,6 @@ struct Review<'a> {
     next_round_resolved: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     inferred_resolutions: Vec<String>,
-    #[serde(skip)]
-    reported: &'a [ReviewFinding],
 }
 
 impl<'a> Rounds<'a> {
@@ -690,34 +794,8 @@ impl<'a> Rounds<'a> {
         }
     }
 
-    pub fn blocking_at(&self, head: &str) -> Vec<(&str, &str)> {
-        self.at_head(head)
-            .map_or_else(Vec::new, |round| round.open_findings(true))
-    }
-
-    pub fn reported_blockers(&self, head: &str) -> Vec<(&str, &str)> {
-        let Some(round) = self.at_head(head) else {
-            return Vec::new();
-        };
-        round
-            .reviews
-            .iter()
-            .flat_map(Review::findings)
-            .filter(|(_, f)| f.blocking)
-            .map(|(id, f)| (id, f.description.as_str()))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-
     fn reviews(&self) -> impl Iterator<Item = &Review<'a>> {
         self.rounds.iter().flat_map(|round| &round.reviews)
-    }
-
-    fn at_head(&self, head: &str) -> Option<&Round<'_>> {
-        self.rounds
-            .iter()
-            .find(|r| r.head.is_some_and(|r| same_commit(r, head)))
     }
 }
 
@@ -753,16 +831,6 @@ fn record_resolution(rounds: &mut [Round<'_>], stage: &str, finding: &mut Findin
     }
 }
 
-impl Review<'_> {
-    fn findings(&self) -> impl Iterator<Item = (&str, &ReviewFinding)> {
-        assert_eq!(self.finding_ids.len(), self.reported.len());
-        self.finding_ids
-            .iter()
-            .map(String::as_str)
-            .zip(self.reported)
-    }
-}
-
 fn group(reports: &[Report]) -> Vec<Vec<&Report>> {
     let mut rounds: Vec<Vec<&Report>> = Vec::new();
     for report in reports {
@@ -781,32 +849,6 @@ fn group(reports: &[Report]) -> Vec<Vec<&Report>> {
 }
 
 impl<'a> Round<'a> {
-    fn open_findings(&self, blocking_only: bool) -> Vec<(&str, &str)> {
-        let mut unlisted: BTreeMap<&str, &str> = self
-            .open
-            .iter()
-            .filter(|f| !blocking_only || f.blocking)
-            .map(|f| (f.id.as_str(), f.description.as_str()))
-            .collect();
-        let mut findings: BTreeSet<_> = self
-            .reviews
-            .iter()
-            .flat_map(Review::findings)
-            .filter(|(id, _)| unlisted.contains_key(id))
-            .map(|(id, f)| (id, f.description.as_str()))
-            .collect();
-        for (id, _) in &findings {
-            unlisted.remove(id);
-        }
-        findings.extend(unlisted);
-        assert!(
-            findings
-                .iter()
-                .all(|(id, text)| !id.is_empty() && !text.is_empty())
-        );
-        findings.into_iter().collect()
-    }
-
     fn record(
         &mut self,
         findings: &mut BTreeMap<String, Finding>,
@@ -860,7 +902,6 @@ impl<'a> Round<'a> {
                 finding_ids,
                 next_round_resolved: None,
                 inferred_resolutions: implicit,
-                reported: &report.findings,
             });
         }
         assert!(!self.reviews.is_empty(), "a round has at least one verdict");
@@ -904,7 +945,11 @@ fn record_finding(
 ) -> String {
     assert!(!agent.is_empty(), "the id names a reviewer");
     if let Some(prior) = finding.id.as_ref().and_then(|id| findings.get_mut(id))
-        && prior.found_in != *at
+        && (prior.found_in != *at
+            || prior
+                .id
+                .split_once(':')
+                .is_some_and(|(owner, _)| owner == agent))
         && !seen.contains(&prior.id)
     {
         prior.blocking |= finding.blocking;
@@ -922,7 +967,24 @@ fn record_finding(
         }
         return prior.id.clone();
     }
-    let id = format!("{agent}:{}", index + 1);
+    let prefix = format!("{agent}:");
+    if let Some((existing_id, existing)) = findings.iter_mut().find(|(id, existing)| {
+        id.starts_with(&prefix)
+            && !seen.contains(*id)
+            && existing.description == finding.description
+    }) {
+        existing.blocking |= finding.blocking;
+        existing.reopen();
+        return existing_id.clone();
+    }
+    let mut seq = index + 1;
+    let id = loop {
+        let candidate = format!("{agent}:{seq}");
+        if !findings.contains_key(&candidate) {
+            break candidate;
+        }
+        seq += 1;
+    };
     let prior = findings.insert(
         id.clone(),
         Finding {
@@ -934,7 +996,7 @@ fn record_finding(
             resolved_by: None,
         },
     );
-    assert!(prior.is_none(), "a reporter uses its own id space once");
+    assert!(prior.is_none(), "each new finding uses a fresh id");
     id
 }
 

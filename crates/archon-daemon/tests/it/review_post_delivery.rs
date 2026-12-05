@@ -88,13 +88,13 @@ async fn a_retry_names_the_kept_reviewers_in_any_order() {
 async fn a_delivering_lead_is_told_of_no_review_to_run() {
     let (h, _head, item, reviewers) = strict_refused_post().await;
     let first = h.backend.requests()[0].instructions.clone();
-    assert!(first.contains("Delegate all 3 yourself"), "{first}");
+    assert!(first.contains("Delegate all 2 yourself"), "{first}");
 
     let told = retried(&h, &item).await;
 
     assert!(told.contains("\n## Kept review to post\n"), "{told}");
     assert!(!told.contains("\n## Review on record\n"), "{told}");
-    assert!(!told.contains("Delegate all 3"), "{told}");
+    assert!(!told.contains("Delegate all 2"), "{told}");
     assert!(
         reviewers.iter().all(|r| told.contains(r.as_str())),
         "{told}"

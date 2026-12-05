@@ -285,7 +285,7 @@ async fn reviewer_keys_pass_through_enqueue_and_reach_the_stage_contract() {
 }
 
 #[tokio::test]
-async fn unnamed_reviewers_receive_the_profile_in_the_spawn_contract() {
+async fn an_unpinned_review_offers_catalog_choices_and_an_effort_default() {
     use archon_core::model_tier::{CatalogModel, ModelCatalog, Tier};
     let mut config = archon_core::config::Config::default();
     config.review.default_tier = Tier::Strong;
@@ -314,9 +314,8 @@ async fn unnamed_reviewers_receive_the_profile_in_the_spawn_contract() {
     let requests = h.backend.requests();
     assert_eq!(requests.len(), 1);
     assert!(
-        requests[0]
-            .instructions
-            .contains("codex/reviewer at tier strong and effort medium"),
+        requests[0].instructions.contains("codex/reviewer")
+            && requests[0].instructions.contains("Default effort medium"),
         "{}",
         requests[0].instructions
     );

@@ -215,7 +215,7 @@ struct Position {
     /// Stages given their record repair turn: at most one each per run.
     repaired: BTreeSet<usize>,
     /// What the record stage's latest pass left for the delivery.
-    record: Option<Recorded>,
+    record: Option<Box<Recorded>>,
     /// Why the record stage's latest pass left nothing to deliver.
     no_change: Option<String>,
 }
@@ -224,8 +224,7 @@ struct Position {
 #[derive(Debug, Clone)]
 struct Recorded {
     record: ShipRecord,
-    /// The line Archon wrote for the review the record stage holds.
-    review: Option<String>,
+    review: Option<(review::Evidence, StageRunId)>,
     risk: risk::Proposal,
     evidence: crate::evidence::Evidence,
     /// The highest risk call of the latest review stage that passed after
@@ -1369,7 +1368,7 @@ impl RunDriver {
             risk,
             evidence,
             reviewed,
-        } = at
+        } = *at
             .record
             .clone()
             .expect("the caller checked that the record stage passed");
@@ -1390,7 +1389,9 @@ impl RunDriver {
             .filter_map(|stage| Some((stage.id.as_str(), passed(stage)?)))
             .collect();
         let added = BodyAdditions {
-            review: review.as_deref(),
+            review: review.as_ref().map(|(review, stage)| {
+                (review, self.base_vars["item.id"].as_str(), stage.as_str())
+            }),
             later: &later,
             report: report_stage.and_then(passed),
         };
@@ -1407,7 +1408,7 @@ impl RunDriver {
             summary,
             risk,
             evidence,
-            review,
+            review: review.map(|(evidence, _)| evidence.line()),
         }
     }
 
@@ -1858,7 +1859,7 @@ fn note_record(at: &mut Position, members: &[&StageRun], duty: Option<ReviewDuty
     at.no_change = ship::no_change_reason(member.structured.as_ref());
     at.record = match at.no_change {
         Some(_) => None,
-        None => Some(passed_record(members, duty)),
+        None => Some(Box::new(passed_record(members, duty))),
     };
     assert!(
         at.record.is_some() != at.no_change.is_some(),
@@ -1876,7 +1877,10 @@ fn passed_record(members: &[&StageRun], duty: Option<ReviewDuty>) -> Recorded {
     let record = ShipRecord::read(structured).expect("the gate passed only with the record");
     let review = duty.map(|duty| {
         let held = review::Evidence::read(structured, duty);
-        held.expect("the gate passed only with the review").line()
+        (
+            held.expect("the gate passed only with the review"),
+            member.id.clone(),
+        )
     });
     Recorded {
         record,

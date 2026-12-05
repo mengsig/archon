@@ -55,64 +55,54 @@ again.
    injected user context; and no attribution of a model or a tool, so no
    `Co-Authored-By` or "Generated with" line, whatever your defaults add.
    Archon delivers your commits as they are. Do not push.
-4. **Verify and review at once.** Delegate the reviewers your contract asks
-   for on the committed change with `wait: false`: each a fresh leaf that
-   shares your workspace and only reads. Several work alone, on different
-   models where the policy allows, and never see each other's findings. While
-   they read, run the project's build, lint/format and full test suite once
-   (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule. Run it in the foreground or
-   wait on it: never end your turn while a check runs. With no reviewer
-   asked for, that run is the whole of this step. Hand a reviewer this and
-   nothing more:
+4. **Verify and review at once.** When review is owed, choose the initial
+   reviewer's model and effort from the allowed models sized to the change's
+   risk and importance, and state one line of why (unless `<stage>.review`
+   pins it). Delegate ONE persistent read-only reviewer (on `strict`, start the second after the first sends its findings) on
+   the committed change with `wait: false`, sharing your workspace. While it
+   reads, run the project's build, lint/format and full test suite once (the
+   fast checks where your Checks section says so), and follow your contract's
+   `wait_for` rule. Run checks in the foreground or wait on them: never end
+   your turn while a check runs. With no reviewer owed, checks are the whole
+   step. Hand the reviewer:
    - the acceptance criteria, in the few lines that settle what done means;
-   - the exact base and head commits (`{{base_commit}}`
-     and `git rev-parse HEAD`; for a change stacked on another item's
-     branch, the base your contract's Dependencies section defines) and the
-     changed paths;
+   - the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`;
+     for a stacked change, the base in your Dependencies section) and changed paths;
    - the checks you ran, their results and the commit they ran on;
    - the risks you know of;
-   - the repository guidance it must apply and only the parts of a spec that
-     bear on the change: no conversation, no project history.
+   - the repository guidance and only the spec parts that bear on the change.
 
-   Size its effort to what the change could break and how serious or
-   reversible that impact would be. Follow the effort policy in your contract.
-   Require the verdict your contract shows, on the head it read, with actionable
-   findings (path, issue, impact, remedy) and the evidence its review order requires.
-   Pass on your contract's bounds for reviewers and its blocking class:
-   only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
-   contract allows one; otherwise use your own and say so in the summary.
+   Require an exhaustive Round 1 (all critiques at once: every file, design
+   and behaviour issues, brief/operator rule violations) with evidence where
+   possible (`file:line`, command and output, screenshot for UI, brief/doc
+   quote). Block by impact only; nits are non-blocking. For important or risky code or uncertain coverage, request the same or a stronger allowed model. Reviewer 1 may finish
+   on its own or request ONE additional reviewer (`model`, `focus`, `reason`).
 5. **Fix.** Before applying a blocking finding, reread the request or spec
-   text it cites. If the finding contradicts it, dispute it as your contract
-   says, quoting that text, and change no code for it. Fix the other
-   blocking findings and failed checks yourself while context is
-   warm, in new commits, and rerun the checks the fix affects. Run the full
-   suite again only for a fix whose broad impact you can name, or where the
-   project's policy demands it; never because a tree that passed was
-   committed. Leave follow-ups open and list them in the `pr.body`.
-   A second look is owed after a failed verdict and for any commit after a
-   pass: Archon delivers only commits a passing reviewer read, so batch
-   fixes. Only the first whole-change read takes as many reviewers as your
-   contract asks; each re-review is ONE new agent that reads only the fix
-   (`base` the head the earlier reviews read), given the request verbatim for reference.
-   Use the contract's fix review order. Send the open IDs and what they require,
-   each beside its fix or dispute and the text it cites. Give the first head for paired evidence.
-   Verify each mandate with no other requested or documented behaviour changed,
-   and classify each new blocker. No new whole-change read is owed once coverage
-   holds. A new commit after a pass needs a delta review. Any missing
-   whole-change read starts at the merge base.
-   Run any review the precheck names as missing. If the
-   operator adds scope while a review runs, let it finish, keep its verdict
-   for the commit it read, and have the whole change read again with the
-   addition. After three failed rounds, follow the contract's cap rule.
-   Settle disputed findings with evidence.
+   text it cites; if it contradicts the text, dispute it with a quote and
+   change no code for it. If Reviewer 1 requested a second reviewer, start
+   that second reviewer with Reviewer 1's findings and collect its list too
+   (hard cap: 2 reviewers total per stage attempt). Fix the whole blocking
+   list and any failed checks in one batch, commit, and rerun the affected
+   checks (full suite only for broad impact or repo policy). Leave nits open
+   and list them in `pr.body`.
+   Reuse the SAME persistent reviewer agent(s) across rounds (by messaging or
+   resuming the same session with the fix commits `base` and new `head`):
+   never spawn a fresh reviewer per round. Each reviewer verifies its own
+   findings and anything the fixes broke, raising no new unrelated findings
+   after Round 1 unless severe. Hard caps: at most 2 reviewers and 3 review
+   rounds per stage attempt. A reviewer blocked by the parallel-agent cap
+   waits for a slot and is never cancelled.
 6. **Finish or fail.** When checks and review pass on the committed head,
-   precheck the record, apply any correction it asks for, and complete the
-   task. If the correction limit is reached, hand in the record so Archon
-   can check it at settlement. An unresolved blocking finding, a failed check,
-   or a required review you could not run fails via `fail_task`. Advice left open fails nothing.
-   Reserve `BLOCKED:` for an action only the operator can take and
-   `ESCALATE:` for work that needs another pipeline. Leave a clean working
-   tree, with every child finished or cancelled.
+   precheck the record, apply any correction it asks for, and call
+   `complete_task`. When your work is finished and committed cleanly but
+   review hit the 3-round cap, an unreadable verdict after one restate request
+   to the same reviewer, or the 2-reviewer cap, commit and call
+   `complete_task` with your ship record so Archon delivers with
+   `REVIEW: incomplete: <reason>; open blocking findings: <count>` and the
+   open findings list. Call `fail_task` when you cannot finish, checks fail,
+   there is no commit, or the work cannot ship. Reserve `BLOCKED:` for an
+   operator action and `ESCALATE:` for another pipeline. Leave a clean tree
+   with every child finished or cancelled.
 
 Call `complete_task` with the `structured` data your contract requires: the
 ship record, the builders record your Builders section names and, where

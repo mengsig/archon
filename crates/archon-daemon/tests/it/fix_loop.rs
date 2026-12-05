@@ -887,13 +887,24 @@ async fn a_resumed_attempt_counts_its_own_missed_rounds_and_no_earlier_ones() {
         .await
         .unwrap();
     let capped = h.ctx.store.lock().await.stage_run(&fix.id).unwrap();
-    let StageState::Failed { error } = capped.state else {
-        panic!("its own three rounds cap it: {:?}", capped.state);
-    };
-    assert!(error.contains("failed 3 rounds"), "{error}");
+    assert_eq!(
+        capped.state,
+        StageState::Running,
+        "round cap notifies the lead instead of killing the stage"
+    );
+    let notes = h.backend.notes();
     assert!(
-        !error.contains("finding 1") && !error.contains("finding 2"),
-        "{error}"
+        notes
+            .iter()
+            .any(|(to, text)| to == &lead && text.contains("Review round cap (3 rounds)")),
+        "lead notified of round cap: {notes:?}"
+    );
+    assert!(
+        !notes
+            .iter()
+            .any(|(to, text)| to == &lead
+                && (text.contains("finding 1") || text.contains("finding 2"))),
+        "earlier attempt findings must not bleed into resumed attempt: {notes:?}"
     );
 }
 

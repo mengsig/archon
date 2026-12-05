@@ -17,7 +17,12 @@ use serde_json::{Value, json};
 
 use crate::common::delivery::{change, record};
 use crate::common::{Harness, REPO_NAME, git};
-use crate::executor::adaptive_item;
+async fn adaptive_item(h: &Harness) -> QueueItem {
+    let item = crate::executor::adaptive_item(h).await;
+    let lead = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(h, &lead).await;
+    item
+}
 use crate::review_rounds::{
     fail, findings_notes, handle, read_tally, reporter, retry_on_branch_of,
 };
@@ -723,16 +728,6 @@ async fn assert_retry_uses_last_reviewed_head(
     let reviewer = delta_review(h, retry, "Reviewed the next delta.", verdict).await;
     let tally = read_tally(h, retry).await;
     assert_eq!(tally["uncounted"][reviewer.as_str()], "NoFail");
-    let notes = h.backend.notes();
-    let rejection = format!("cannot count reviewer {reviewer}");
-    assert!(
-        notes
-            .iter()
-            .any(|(lead, note)| Some(lead) == retry.aether_agent.as_ref()
-                && note.contains(&rejection)
-                && note.contains("fix-review prose")),
-        "{notes:?}"
-    );
 }
 
 #[tokio::test]

@@ -94,8 +94,15 @@ pub struct DaemonShip {
     pub stage: String,
 }
 
-/// Independent reviewers a `strict` in-stage review needs; `standard` needs one.
-pub const STRICT_REVIEWERS: u32 = 3;
+/// Independent reviewers a `strict` in-stage review needs (second reviewer mandatory);
+/// `standard` starts with one and lets that reviewer escalate to at most one more.
+pub const STRICT_REVIEWERS: u32 = 2;
+
+/// Hard cap on total reviewers per stage attempt (initial + at most one escalation).
+pub const MAX_REVIEWERS_PER_ATTEMPT: usize = STRICT_REVIEWERS as usize;
+
+/// Existing model plans may name three candidates, including quota fallbacks.
+const MAX_REVIEWER_MODEL_CHOICES: usize = 3;
 
 /// How many independent reviewers an in-stage review at `level` needs.
 pub fn reviewers(level: ReviewLevel) -> u32 {
@@ -111,8 +118,7 @@ pub fn reviewers(level: ReviewLevel) -> u32 {
 pub struct ReviewDuty {
     /// Independent reviewers that must pass the change; none at level `none`.
     pub reviewers: u32,
-    /// Whether a reasoned `skipped` stands in for the one reviewer: only where
-    /// a ship agent still judges it, as pipelines with a ship stage have.
+    /// Allows old records in which a ship agent judged a reasoned skip.
     pub may_skip: bool,
     /// Whether the review is all its run does (a review-only run's lead, with
     /// reviewers): its result records the verdict, a fail included, through `complete_task`.
@@ -411,18 +417,12 @@ impl PipelineSpec {
             return None;
         }
         let reviewers = reviewers(review.level);
-        let ship_agent = self.file.stages.iter().any(|s| s.kind == StageKind::Ship);
-        let duty = ReviewDuty {
+        Some(ReviewDuty {
             reviewers,
-            may_skip: ship_agent && reviewers == 1,
+            may_skip: false,
             // At level `none` nothing is reviewed, so there is no verdict to record.
             records_verdict: !self.delivers() && reviewers > 0,
-        };
-        assert!(
-            !(duty.may_skip && duty.records_verdict),
-            "a ship agent delivers"
-        );
-        Some(duty)
+        })
     }
 
     /// The effort a plan key gets when it names none: a stage's, or, for the
@@ -488,9 +488,9 @@ impl PipelineSpec {
             .as_ref()
             .and_then(|key| plan.choices_for(key))
             .map_or(0, <[_]>::len);
-        if listed > STRICT_REVIEWERS as usize {
+        if listed > MAX_REVIEWER_MODEL_CHOICES {
             return Err(ArchonError::Invalid(format!(
-                "model_plan lists {listed} reviewer choices; a review has at most {STRICT_REVIEWERS}"
+                "model_plan lists {listed} reviewer choices; a plan has at most {MAX_REVIEWER_MODEL_CHOICES}"
             )));
         }
         Ok(())

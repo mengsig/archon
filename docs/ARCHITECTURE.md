@@ -2851,8 +2851,8 @@ knob of an enqueue sets how many independent reviewers the stage owes:
 | Level | Reviewers (`archon_pipeline::spec::reviewers`) |
 | --- | --- |
 | `none` | 0 |
-| `standard` | 1 |
-| `strict` | 3 (`STRICT_REVIEWERS`), each working alone |
+| `standard` | 1 persistent reviewer (may escalate to 1 additional reviewer; max 2) |
+| `strict` | 2 (`STRICT_REVIEWERS`), second reviewer mandatory |
 
 An enqueue that names no level gets the declared `level`, raised to the
 ceiling's when the ceiling asks for more (§18.2), and one that names a level
@@ -2895,169 +2895,51 @@ included, whose `structured` `head`/`base`, summary JSON and top-level
 `head:`/`base:` lines name different commits is refused. Summary JSON with
 no `verdict` key is evidence, not a verdict. Prose is no verdict.
 
-A completion without the record, with any other verdict, or with a pass
-that names fewer reviewers than the level asks for fails the run at that
-stage with what is missing: nothing loops, no later stage starts and
-nothing ships. At `none` nothing is owed and the contract says to delegate
-no reviewer.
+At settlement Archon verifies a pass against the lead's direct reviewer
+children and the run branch. A whole-change read starts at the fork with the
+target branch. A persistent reviewer's delta advances its earlier read when the
+commits connect and it verifies its open findings. The level determines how
+many independent reviewers must cover the work. The daemon checks the final
+head against the submitted ship record. At `none` the lead verifies its own work.
 
-A pass is checked against Aether and the run branch, not taken from the
-lead (`executor/review.rs`). When the stage settles, `archond` lists the
-lead's descendants once (`list_agents`, the call the owed stop of §6.3
-makes) and reads the task result of each named agent (`get_task`). Each
-must be a different direct child that completed with a verdict: a
-cancelled, failed or running child, a grandchild, or a child that returned
-no verdict (a builder) is refused. The verdicts are then placed on the
-branch in the run's workspace (`executor/review/coverage.rs`): every `head`
-must be a commit the branch holds; a `base` at or before the fork from the
-base branch, or none, means the whole change was read. The fork is the merge
-base of the head with the local base branch and `refs/remotes/origin/<base>`
-together, so after a refresh (§13) merged a newer base the change is read
-from that base, conflict resolutions included; a delta's `base`
-must be a head another named reviewer read. If none is, the lead's other
-direct children that completed a task are read and placed too, those not on
-the branch left out; the ones anchored with the named reads join the check,
-so their fails stand until answered, but only named passes count, and they
-are stored as `review.implicit_reviewer_agents`. Archon reads them only for
-a lead no other stage run of the run names (a kept agent's earlier reviews
-cannot be told from this attempt's), only once none of its direct children
-is still live, and a result Aether cannot show refuses the review rather
-than being left out. Whatever the record names, every fail returned by a
-reviewer of the stage attempt (from the review-round tally, so a resumed
-lead's earlier attempts are not read) stands as a named fail would: the
-review is refused, with the reason, until a counted pass reads past it. A
-fail fails whatever its findings; one listing only follow-ups adds no review
-round, but the tally keeps its head, so it stands after Aether forgets its
-reviewer. A tally an earlier archond began kept only blocking fails' heads:
-there a left-out reviewer Aether forgot refuses the review. A pass counts when it read the
-branch head, or when a counted pass read every commit after its head
-(`base` at or before it). A fail never counts and must be followed by such
-a pass, or by a later fail that read every commit after its head and was
-itself followed so (a fix of a fix, each reviewed as a delta). The level
-counts whole-change reads on the branch, each a pass that holds or an
-answered fail, and one named pass must have read the head: after a fix, an
-anchored delta pass of the final head completes the review. The record
-names the named passes and the named whole-change fails they answered, so
-a strict review whose first reads failed still names three; a review whose
-named reads make a shorter record is refused, as is one with fewer reads.
-Fewer fail the run with the reasons. Review rounds count commits with at least
-one blocking fail.
+The initial review order calls for an exhaustive Round 1 against the original
+request, returning all critiques at once with concrete evidence where possible
+(`file:line`, command and output, screenshot for UI, or brief/doc quote) and
+blocking by impact only (nits are non-blocking). The lead agentically chooses
+the initial reviewer's model and effort from the allowed models sized to the
+change's risk and importance, stating one line of why; if the item's model
+plan pins `<stage>.review`, that pin overrides the lead's choice.
 
-The initial review order calls for an exhaustive whole-change read against the
-original request, with all findings returned in one verdict. A fix review
-checks each open ID and required fix against the delta since the last reviewed
-head, with the full request for reference. For contracts issued with these
-orders, a verdict anchored to a previously reviewed base uses the per-finding
-delta rules below (`review/delta.rs`). Already-issued contracts retain their
-original order and evidence rules for every round.
+One persistent reviewer handles every round of the stage attempt (reused via
+`send_message` or resume rather than spawning a fresh reviewer per round). On
+later rounds the lead fixes the whole list, and the reviewer verifies those
+fixes plus anything the fixes broke, raising no new unrelated findings unless
+severe. Reviewer 1 may finish on its own or request ONE additional reviewer
+(`escalate: {model, focus, reason}`); on `strict`, the second reviewer is
+mandatory. The lead passes Reviewer 1's findings to the second reviewer, fixes
+both lists, and lets each reviewer verify its own findings. Hard caps: at most
+2 reviewers (`MAX_REVIEWERS_PER_ATTEMPT`) and 3 review rounds
+(`REVIEW_ROUND_CAP`) per stage attempt; a third reviewer request is refused.
 
-Outside that delta path, the whole-change reads
-judge the change's tests once; a later read (a re-review, a verdict that answers in
-`resolved_findings` or `findings[].id` an ID Archon recorded before it (handed
-on by an earlier attempt, or of a reviewer created before this one; never an
-unknown ID or one of its own), or any read of a later round as below) that
-finds a missing or weak test anew marks it `"category": "test-gap"`, and Archon reads it as a follow-up
-whatever its `blocking` mark (`Verdict::read_result_settling`). A later fail whose
-only blockers were such gaps reads as a pass with them as follow-ups, so a fix
-round no longer starts another because each reviewer finds one more test to
-ask for. A defect, in the change or in the fix, blocks as before, and so does
-an earlier ID still open or a gap the first whole reads listed. In a later
-round (a re-review; a read after findings an earlier attempt handed on; a
-reviewer delegated after a fail was read, whatever head it reads; or a read
-after a reviewer created before it failed another head), whether or not it
-answers that fail's IDs, a fail whose
-blockers are all new, none a test gap, and none states a `failure_scenario`
-(the input and the wrong result or crash) is refused as no verdict and
-counts for no round. A later round thus fails only on an open finding or a
-concrete new failure. Under the probe rule, a new blocking finding gives `citation`
-(a short verbatim quote of the request, or a spec or doc line with its path)
-and `probe` (`{"command", "expected", "observed"}`, all filled). If the issued
-contract permits inspection proof, a code `evidence` object with `path`, a
-positive `line`, and a verbatim `quote` can replace the probe. Before any
-other check, at the reviewer's `submit_verdict` and at the gate (both also reading a
-later round's new test gap as a follow-up), one lacking
-either is marked `"blocking": false`, a follow-up, never a refused record
-(`unproven_blockers` in `review.rs`), so a reviewer's own opinion of the
-expected behaviour never starts a fix. An ID recorded blocking that a
-re-review lists again needs no new probe, but still `citation` or `evidence`.
-Only the first finding of a list to give an ID upholds it, the one Archon records
-as continuing that finding (`continued_ids`): a later finding under the same ID
-is a new one and needs its own citation and proof. The upheld finding keeps the
-probe recorded for it when it states none (`keep_recorded_probes`, from
-`PriorRounds.probes`, which `recorded_probe` reads back from the finding as
-recorded). Each later blocking listing of the ID can reword that record if
-it preserves the probe or inspection proof (`record_finding`). A resumed
-lead receives the same evidence a live lead receives.
-Both read one classification (`Classified` in `review.rs`), so a head written in
-capitals or abbreviated, or an earlier ID answered only in the summary's JSON, puts the
-live check and the gate in the same round.
-A lead whose contract was issued before probes (`issued_before_probes`: the review
-section of its stored contract lacks the probe rule every such section now states; the
-rule quoted in a later section, a lesson or a brief, is none it was issued) keeps
-its rule: a blocker gives `citation` or `evidence`, and one with neither is
-refused as malformed and counts for no round (`uncited_blocker`). Its reviewers
-are told that rule too (`reviews_before_probes`: its review section holds it to a
-review): the order beneath the request is the earlier one
-(`REVIEWER_ORDER_BEFORE_PROBES`), and so is the shape an unreadable reviewer's
-replacement is given (`restate.rs`). A finding's
-recorded description carries the citation and the probe or inspection proof
-as JSON. Every list of open findings Archon hands a lead carries that text.
-Each report keeps `seen`, how many children the lead
-had when its task settled by Aether's event order (`created_before_settled`),
-however late Archon reads it, so a reviewer created at or past it was delegated
-after that fail. Only the lead's own children count: Aether lists every
-grandchild after them, so a worker's child never shifts a reviewer's place; parallel reads, delegated before it settled, are one round
-(`PriorRounds`). A backend whose events cannot say counts the children at the
-read. A fail an older archond kept without `seen` falls back to the head. One blocker that stands keeps the whole fail, vague
-blockers with it, so no stated defect is lost. Nothing passes by that
-refusal: the lead must replace the reviewer, and the gate reads the
-replacement as before. A delta re-review must confirm each blocking ID before
-the change ships. An explicit still-open disposition after a resolution
-requires another confirmation. At `REVIEW_ROUND_CAP` (three), the lead stays
-live while it commits fixes for all open blockers. The live-stage sweep checks for a descendant
-commit on the run branch and a `Review-Fix: <id>` trailer for every blocker.
-Once those commits exist, the lead delegates one final review of that exact
-delta. Archon can adopt one already-started confirmation and checks its base,
-head, and explicit dispositions against the authorized scope. The cap never
-leaves the lead waiting on a message that does not come.
-Events start the count, but a reviewer's `task.completed` arrives while Aether
-still lists it live and the event after it can be lost, so the sweep counts
-too: each pass for a stage waiting on its lead, and once a minute for every
-other running stage. So a capping fail no event counted still starts the cap,
-and a stop saved but never issued is issued, whether or not the count
-succeeds. A child whose result cannot be read keeps every later child unread,
-so no verdict is read without the finding IDs before it; what was read up to
-it is saved. One that cites a finding ID of an earlier reviewer not read yet,
-still listed live or with its event still to come, waits for it the same way.
-While trailers are missing,
-archond tells the lead which capped IDs have none after which head, and tells
-it again each time that changes, back to an earlier list included. A stage
-whose count or handoff fails (git, Aether) for `REVIEW_CAP_WAIT_MINUTES`
-without one success, while its review is capped or its unread children could
-cap it, is ended too, the error in its reason. A reviewer still listed live
-that one of them waits on counts as unread here. If the children cannot even
-be listed, a review one round short of the cap is bounded the same way.
-After `REVIEW_CAP_WAIT_MINUTES` (30) with no
-child of the lead running, counted for the trailers from the cap or the
-lead's last commit, and for the confirmation reviewer from its instructions,
-archond ends the stage itself with the `ESCALATE:` error below, naming what
-it waited for. A tally saved before the bound existed, with its confirmation
-instructions delivered, is swept too until its confirmation passes, and its
-bound starts at that sweep. The reviewer must explicitly resolve every capped ID and pass the
-delta. A new or unresolved blocker ends the stage. The normal branch and
-coverage checks still apply. When a finding list is too large for an inbox
-message or a resumed objective, it is written in full to an ignored file
-under `.archon/reports/` in the shared worktree.
-When the cap stops the stage, it fails with an
-`ESCALATE:` error, marked first like a stall (§16) so its cancel does not
-settle it as cancelled, and retried by the next sweep when the cancel goes
-unanswered. The error names the last failed head and the orchestrator's three
-choices, ahead of the findings so a clipped summary keeps them: continue with
-a non-fresh `retry_item`; accept the head with a `retry_item` whose
-`brief_append` moves the open findings to follow-ups, and whose new lead has
-the head read whole again by as many reviewers as the level needs; or stop by
-leaving the item failed. The cap is per stage attempt, so the retry's run gets
-three rounds of its own.
+**Admission and delivery on incomplete review.** A reviewer blocked by
+`max_parallel_agents` is paused to wait for a slot (`executor/review/admission.rs`),
+never cancelled, and waiting does not consume the 2-reviewer cap; it resumes
+in FIFO order as slots free. An unreadable verdict triggers at most one restate
+request to the same reviewer. A pass from the required reviewers records
+`REVIEW: pass`, including when both reviewers pass in round three. When the
+lead finishes and commits cleanly but the last round fails, a verdict stays
+unreadable after restatement, or a third reviewer would be needed, Archon delivers the committed work with
+`REVIEW: incomplete: <reason>; open blocking findings: <count>` and the open
+findings list below it in both the stage summary and PR body. The stage still
+fails when the lead fails, there is no commit, or the work cannot ship.
+
+A reviewer submits each round while its session is live and messages its lead.
+Without the submission tool it sends `REVIEW VERDICT: <verdict JSON>`.
+Ordinary questions and status updates do not count as verdicts. Reviewers
+wait for the lead to send fix commits or release them, then complete their
+tasks with their final verdicts. Findings keep their IDs across rounds. The
+same open list feeds fix instructions and the incomplete delivery record.
+Large fix instructions link to the complete list under `.archon/reports/`.
 
 Reviews carry across runs on one branch. When it checks a stage, archond also
 reads the completed `reviewer` children of the same stage's leads in the item's
@@ -3178,8 +3060,9 @@ That includes saved open IDs when a retry carries the rest of the earlier
 review. A carried-only submission also answers the current attempt's
 persisted objections.
 Pathless findings and edits after a fix need
-explicit confirmation within review scope. Standard review's watchdog allows one
-active reviewer and refuses another on a head whose review already holds.
+explicit confirmation within review scope. The watchdog enforces the hard
+2-reviewer cap per stage attempt and pauses reviewers blocked by
+`max_parallel_agents` in a FIFO waiting queue without cancelling them.
 The stage's `structured.review_rounds` records each review's verdict, model
 and finding count by round, and when each finding was discovered and resolved.
 The persisted delivery decision takes precedence over a reviewer's claim of
@@ -3294,37 +3177,9 @@ lead with reviewers of its own, or whose
 run's replaced lead had them, is judged by them alone. Archon never posts
 the comment itself.
 
-A child of a live, owing lead delegated with role `reviewer` that
-completes with no verdict the gate reads (`executor/review/restate.rs`) is
-told to the lead at once: archond records the reviewer under
-`review_restate:<stage run>` and sends one note keyed
-`archon:restate:<stage run>:<reviewer>` with the reason and the result shape
-for a replacement reviewer. The note reaches a running turn at its next model
-call. It does not interrupt the turn: on codex an interrupted turn could end
-with the note read and the lead parked for mail that never came, until the
-item's deadline. A lead that completes first meets the record precheck, which
-refuses the same reviewer. A replayed event resends only the keyed note; a
-stage attempt gets at most `MAX_NOTES` (two) and a resumed one (§6.7) none.
-The note reads nothing as a verdict: the gate judges the record unchanged.
+The reviewer submits each verdict while its session is live. An unreadable verdict gets one restatement request in that session. Inbox replay uses the recipient sequence to recognize the original submission. If a terminal reviewer cannot restate, committed work can ship with an incomplete review.
 
-A reviewer whose tools could not run (a sandbox or mount failure) completes
-with `"verdict": "unable"` and a `reason`, never a fail: it read nothing, so
-`Verdict::read_result` refuses it as no verdict and it counts for no round.
-A reviewer whose task failed (not Aether's cost-budget stop) gave no verdict
-either and is read the same way. Its lead gets a distinct note, recorded
-under `review_unable:<stage run>`: replace that reviewer on one of the other
-reviewer models its contract names (the issuing spawn's `exempt_models`), or
-on the same one when it names no other. Aether does not say which reviewer
-replaces which, so a reviewer delegated after a failure settled (each record
-keeps how many children the lead had then, as reports do) stands for its
-replacement: if it cannot run either, the note asks the lead to `fail_task`
-with `REVIEWER INFRASTRUCTURE:`, and later ones are left to the gate; a
-readable one closes that failure alone, and after a stop closes nothing. A
-parallel reviewer delegated before gets its own replacement. The record holds
-eight failures; each one past it gets the stop note too. An earlier archond's
-record (agents alone) reads as failures any later one replaces. That prefix
-ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a
-sandbox. The run is classed `infrastructure`, never `review`. When
+An `unable` verdict reports an infrastructure failure and consumes no round or restatement. If capacity remains within the two-reviewer limit, the lead can start a replacement. If the replacement also cannot run, the incomplete review records the reviewer cap. When
 the same result is the ship record (§8.7), the branch head must hold the
 record's `tree`, the tree delivery later checks: what ships is what was read.
 
@@ -3340,15 +3195,15 @@ Aether cannot be asked the stage stays live and the pump's reconciliation
 settles it later. What a reviewer concluded is its own report; Archon binds
 that report to the commits it names.
 
-Archon then appends `REVIEW: pass, by <model> (agent <id>), …`, or at
-`none` `REVIEW: none, as this item's review level asks`, as the last line
-of the stage's summary, from the structured data, so a later stage and the
-pull request body carry the record rather than the lead's prose.
+Archon then appends `REVIEW: pass, by <model> (agent <id>), …`,
+`REVIEW: incomplete: <reason>; open blocking findings: <count>` (with the open
+list below it when committed work ships past a review cap or unreadable
+verdict after restate), or at `none` `REVIEW: none, as this item's review
+level asks`, as the last line of the stage's summary, from the structured
+data, so a later stage and the pull request body carry the record rather than
+the lead's prose.
 
-A pipeline that still ends in a `ship` stage of its own may also record
-`{"review": {"verdict": "skipped", "reason": "…"}}` at `standard`, for that
-agent to judge (`REVIEW: skipped: <reason>`). Where archond ships, nothing
-judges a skip, so only a verified pass counts.
+The same reviewer counts apply when a separate `ship` stage delivers the work.
 
 ### 8.3 Stage prompt files
 
@@ -6437,7 +6292,7 @@ can raise. The types are in `archon_core::autonomy`.
 
 | Knob | Values, least to most autonomous | Effect |
 | --- | --- | --- |
-| `review` | `strict`, `standard`, `none` | With no pipeline named, the item runs `direct` at that level. A pipeline that holds its own review (`adaptive`, `direct`; §8.2) runs at the level asked: three, one or no independent reviewers, verified. One with gated review and test stages fixes the level from them, and a `review` that contradicts it is refused. |
+| `review` | `strict`, `standard`, `none` | With no pipeline named, the item runs `direct` at that level. A pipeline that holds its own review (`adaptive`, `direct`; §8.2) runs at the level asked: two (second reviewer mandatory), one (with optional escalation to a second), or no independent reviewers, verified. One with gated review and test stages fixes the level from them, and a `review` that contradicts it is refused. |
 | `proposal` | `lavish`, `off` | `lavish`: a `propose` stage first writes `.archon/reports/proposal/index.html`, and the run waits for the operator (§18.3). The approved proposal, with the operator's note, goes into every later stage's prompt. |
 | `report` | `before-pr`, `with-pr`, `off` | `with-pr`: a report stage before shipping writes `.archon/reports/change/index.html`. The page is published, the report goes into the PR body, and nothing waits. `before-pr` also waits for the operator before shipping (§18.3). |
 | `merge` | `manual`, `auto` | `auto` sets `{{ship.auto_merge}}`: archond asks GitHub to merge the PR once its checks allow (§8.7), and a ship stage of a pipeline that has one merges its own. Under `manual`, the operator can still have one merged on request (§18.6). |

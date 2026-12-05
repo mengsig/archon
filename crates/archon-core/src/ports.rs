@@ -422,6 +422,12 @@ pub trait AgentBackend: Send + Sync {
     /// `Err` when Aether refuses, as it does for an agent that did not fail.
     async fn wake(&self, agent: &AetherAgentId) -> Result<(), ArchonError>;
 
+    /// Pause `agent` alone (without cancelling it) while it waits for an admission slot.
+    async fn pause_agent(&self, agent: &AetherAgentId) -> Result<(), ArchonError>;
+
+    /// Resume a paused `agent` alone once an admission slot is free.
+    async fn resume_agent(&self, agent: &AetherAgentId) -> Result<(), ArchonError>;
+
     /// Why `provider`'s engine cannot run now, as Aether's login state says
     /// it; `None` once it can. Probes an engine held for a failed login.
     async fn engine_login(&self, provider: &str) -> Result<Option<String>, ArchonError>;

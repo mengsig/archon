@@ -98,7 +98,11 @@ pub(crate) use discard::item_stopped;
 pub(crate) use finish::{notification, notify};
 pub(crate) use late_child::lift_new_child;
 pub(crate) use recover::{prune_finished_run_vars, set_run_auto_merge};
-pub(crate) use review::standard_review_already_read;
+pub(crate) use review::{active_slots as active_reviewer_slots, reviewer_waits, reviewer_wakes};
+pub use review::{
+    admit_waiting as admit_waiting_reviewers, on_reviewer_created, on_reviewer_ended,
+    reviewer_message,
+};
 pub(crate) use revive::revived;
 pub(crate) use roster::prune_settled_rosters;
 pub(crate) use run_node::recover_message_node;
@@ -442,42 +446,25 @@ pub async fn stage_deadline_stopped(
 }
 
 /// Called by the event pump when `reviewer`, an agent `lead` delegated to, settled
-/// its task and again when Aether lists it completed: stops the lead's stage, escalating, once its review-fix loop
-/// failed [`archon_pipeline::contract::REVIEW_ROUND_CAP`] rounds, and
-/// otherwise tells the lead at once when the result is no verdict the gate reads.
+/// its task and again when Aether lists it completed: syncs its verdict into the
+/// attempt's review tally and asks it once to restate if unreadable.
 pub async fn reviewer_settled(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
 ) -> Result<(), ArchonError> {
-    let Some(capped) = review::reviewer_settled(ctx, lead, reviewer).await? else {
-        return review::reviewer_unreadable(ctx, lead, reviewer).await;
-    };
-    stop_capped_review(ctx, capped).await
+    review::reviewer_settled(ctx, lead, reviewer).await?;
+    review::reviewer_unreadable(ctx, lead, reviewer).await
 }
 
 /// Called by the event pump when `reviewer`, an agent `lead` delegated to, failed
-/// or was cancelled: stops a capped confirmation, else tells the lead when it could not run.
+/// or was cancelled: notifies the lead when it could not run.
 pub(crate) async fn reviewer_stopped(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
 ) -> Result<(), ArchonError> {
-    let Some(capped) = review::confirmation_reviewer_stopped(ctx, lead, reviewer).await? else {
-        return review::reviewer_unreadable(ctx, lead, reviewer).await;
-    };
-    stop_capped_review(ctx, capped).await
-}
-
-async fn stop_capped_review(
-    ctx: &DaemonContext,
-    capped: review::Capped,
-) -> Result<(), ArchonError> {
-    if stall::escalation_marked(&*ctx.store.lock().await, &capped.stage)? {
-        return Ok(());
-    }
-    let follow = sweep::stop_review_loop(ctx, &capped.stage, &capped.reason).await?;
-    run_follow_up(ctx, follow).await
+    review::reviewer_unreadable(ctx, lead, reviewer).await
 }
 
 /// Called by the event pump when an agent's turn ended: an attempt resumed

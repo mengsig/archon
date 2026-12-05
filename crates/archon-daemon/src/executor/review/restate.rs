@@ -1,20 +1,5 @@
-//! A reviewer whose result Archon cannot read as a verdict counts for nothing,
-//! and its lead used to learn that only from the refusal of its own record,
-//! after the work was done, so the whole stage was repaired. Aether cannot ask
-//! a finished agent again, so archond tells the live lead the moment such a
-//! reviewer settles: one note says why the result does not count and the
-//! exact shape its replacement must return. The note reaches a running turn
-//! at its next model call; the turn is not interrupted, because an engine can
-//! end the interrupted turn with the note read and leave the lead waiting for
-//! mail that never comes. Each reviewer is named once, and at most
-//! [`MAX_NOTES`] per stage attempt; nothing is read as a verdict that the
-//! gate would not read, which still judges the lead's record unchanged.
-//!
-//! A reviewer that says it could not run (`"verdict": "unable"`), or whose task
-//! failed, is no review at all: its lead is told to replace it once on another
-//! reviewer model its contract names. When a replacement cannot run either
-//! ([`unable`] says which reviewer replaces which), the lead is told to stop
-//! the stage as `REVIEWER INFRASTRUCTURE:`.
+//! A live reviewer can restate once. A terminal reviewer cannot start another turn,
+//! so an unanswered restate request leaves committed work eligible for incomplete delivery.
 
 mod unable;
 
@@ -28,43 +13,13 @@ use archon_pipeline::review::UNABLE_REFUSAL;
 
 use self::unable::{Told, Unable, record_readable, record_unable};
 use super::record::RecordedIds;
+use super::rounds;
 use super::{open_before_reviewer, own_children, read_settling, result_of, seen_when_settled};
 use crate::context::DaemonContext;
 use crate::executor::resume;
 
-/// Unreadable reviewers one stage attempt's lead is told about; later ones are left to the gate.
-pub(in crate::executor) const MAX_NOTES: usize = 2;
-
 /// The role a lead delegates its reviewers with, as its contract asks.
 const REVIEWER_ROLE: &str = "reviewer";
-
-/// What a blocking finding must give under a probe-only contract.
-const PROVEN: &str = "\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) and \"probe\" \
-({\"command\", \"expected\", \"observed\"}, all filled, one your parent can rerun; a new finding \
-lacking either is a follow-up)";
-
-/// [`PROVEN`] as a contract issued before blockers needed a probe states it.
-const CITED: &str = "\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) or \"evidence\" \
-(a test name, command output or code line)";
-
-const INSPECTED: &str = "\"citation\" (a verbatim quote of the request, or a spec or doc line with its path) and either \
-\"probe\" (a rerunnable command with \"command\", \"expected\", and \"observed\", all filled) or \
-\"evidence\" (a code citation with \"path\", positive \"line\", and verbatim \"quote\"). A new finding without that support is a follow-up";
-
-/// What the replacement reviewer returns, with the evidence rule for its scope.
-fn shape(grounded: &str) -> String {
-    let shape = format!(
-        "End by calling `complete_task` with `structured` set to \
-{{\"verdict\": \"pass\" or \"fail\", \"head\": \"<full commit you read>\", \"base\": \"<commit the diff starts at>\", \
-\"findings\": [...]}}, each finding marked \"blocking\": true or false, and each blocking one with \
-{grounded}. If your tools cannot run, the verdict \
-is \"unable\" with a \"reason\", never a fail. If you cannot call it, \
-your final message is that JSON object alone: no `complete_task` word, no YAML, nothing before or after it."
-    );
-    assert!(!grounded.is_empty(), "a replacement has an evidence rule");
-    assert!(!shape.contains('\n'), "the lead pastes one line");
-    shape
-}
 
 /// Tell `lead` at once when `reviewer`, its child that just settled, returned
 /// no verdict the review gate reads, if `lead` holds a live stage attempt that
@@ -102,18 +57,15 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if why.starts_with(UNABLE_REFUSAL) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
-    let grounds = match (
-        recorded.prior_delta.is_some(),
-        recorded.issued_before_probes,
-        recorded.admits_inspection,
-    ) {
-        (true, _, _) => "the evidence the contract's order for this scope asks for",
-        (false, true, _) => CITED,
-        (false, false, true) => INSPECTED,
-        (false, false, false) => PROVEN,
-    };
-    let text = note(reviewer, &why, &shape(grounds));
-    tell(ctx, &stage, lead, reviewer, &text).await
+    if super::record::disposition_refusal(&why) {
+        return send(ctx, &stage, lead, reviewer, &why).await;
+    }
+    if !recorded.persistent {
+        return send(ctx, &stage, lead, reviewer, &format!("Archon cannot count reviewer {reviewer}: {why}. Follow your issued contract for the replacement read.")).await;
+    }
+    let _round = ctx.coordination.review_rounds.hold(&stage.id).await;
+    let mut tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
+    rounds::terminal_unreadable(ctx, &stage, (lead, reviewer), &why, &mut tally).await
 }
 
 /// Why a reviewer whose task failed could not run, from its error; `None` for
@@ -167,36 +119,9 @@ fn settled_reviewer<'a>(
     (settled && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)).then_some(child)
 }
 
-/// Send `lead` the note `text` on `reviewer`, unless it was told about it already
-/// or about [`MAX_NOTES`] others. The reviewer is recorded first, so a
-/// repeated event resends the keyed note, which Aether delivers once.
-async fn tell(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    lead: &AetherAgentId,
-    reviewer: &AetherAgentId,
-    text: &str,
-) -> Result<(), ArchonError> {
-    let mut told: Vec<String> = load(ctx, &key(&stage.id)).await?;
-    let repeat = told.iter().any(|agent| agent == reviewer.as_str());
-    if !repeat && told.len() >= MAX_NOTES {
-        tracing::info!(stage = %stage.id, %reviewer, "unreadable reviewer left to the gate: the lead was told {MAX_NOTES} times");
-        return Ok(());
-    }
-    if !repeat {
-        told.push(reviewer.to_string());
-        save(ctx, &key(&stage.id), &told, MAX_NOTES).await?;
-    }
-    assert!(
-        told.len() <= MAX_NOTES,
-        "the notes of one attempt are bounded"
-    );
-    send(ctx, stage, lead, reviewer, text).await
-}
-
 /// Tell `lead`, above the children `beneath`, that `reviewer` could not run:
 /// replace it on another reviewer model, or, if it was a replacement, stop.
-async fn tell_unable(
+pub(super) async fn tell_unable(
     ctx: &DaemonContext,
     stage: &StageRun,
     (lead, beneath): (&AetherAgentId, &[Descendant]),
@@ -216,6 +141,10 @@ async fn tell_unable(
     // A replay, or a stop past a full record, records nothing new.
     if list.len() > recorded {
         save(ctx, &key, &list, unable::MAX_UNABLE).await?;
+    }
+    if told == Told::Stop {
+        let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
+        super::rounds::mark_reviewer_cap_hit(&mut *ctx.store.lock().await, &stage.id)?;
     }
     let retry = retry_models(ctx, stage, &reviewer.model).await?;
     let model = reviewer.model.to_string();
@@ -314,18 +243,17 @@ async fn send(
     }
 }
 
-/// The note on `reviewer`: why its result does not count, and what to do instead,
-/// with the `shape` its replacement must return.
-fn note(reviewer: &AetherAgentId, why: &str, shape: &str) -> String {
-    assert!(!shape.is_empty(), "the note states the shape required");
+/// The one-time restate request sent directly to the same reviewer agent.
+pub(super) fn restate_same_reviewer(reviewer: &AetherAgentId, why: &str) -> String {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = format!(
-        "Archon cannot count reviewer {reviewer}: {why}. A finished agent cannot be asked \
-         again, so before you complete, delegate one new reviewer (role `reviewer`) for the \
-         same read, and name it instead of {reviewer} in `review.reviewers`. Paste this into \
-         its instructions: \"{shape}\""
+        "Archon could not read your verdict ({why}). Restate your verdict once in valid JSON: \
+         {{\"verdict\": \"pass\" or \"fail\", \"head\": \"<full commit>\", \"base\": \"<commit>\", \
+         \"findings\": [...]}}. If still unreadable, committed work will be delivered as \
+         `REVIEW: incomplete`."
     );
-    assert!(text.contains(shape), "the note states the shape required");
+    assert!(!reviewer.as_str().is_empty());
+    assert!(!text.contains('\n'), "restate request is one line");
     text
 }
 
@@ -341,7 +269,7 @@ fn unable_note(
     let stop = StageOutcome::REVIEWER_INFRASTRUCTURE_PREFIX;
     let next = if last {
         format!(
-            "A replacement reviewer could not run either, so no review can run here: call \
+            "A replacement reviewer could not run either, so deliver committed shippable work with an incomplete review. If the work cannot ship, call \
              `fail_task` with an error that opens `{stop}` and names each reviewer's failure. \
              Delegate no other reviewer, and record no review verdict."
         )
@@ -350,7 +278,7 @@ fn unable_note(
             "That is its tools failing, not a verdict, and it counts for no round. Before you \
              complete, delegate one new reviewer (role `reviewer`) for the same read on {retry}, \
              and name it instead of {reviewer} in `review.reviewers`. If it cannot run either, \
-             call `fail_task` with an error that opens `{stop}` and names both failures."
+             deliver committed work with an incomplete review. If the work cannot ship, call `fail_task` with an error that opens `{stop}` and names both failures."
         )
     };
     let text = format!("Archon cannot count reviewer {reviewer} on `{model}`: {why}. {next}");
@@ -362,11 +290,7 @@ fn unable_note(
     text
 }
 
-fn key(stage: &StageRunId) -> String {
-    format!("review_restate:{stage}")
-}
-
-fn unable_key(stage: &StageRunId) -> String {
+pub(super) fn unable_key(stage: &StageRunId) -> String {
     format!("review_unable:{stage}")
 }
 
@@ -397,42 +321,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_note_names_the_reviewer_the_reason_and_the_shape_on_one_line() {
+    fn the_restate_notes_name_the_reviewer_and_incomplete_delivery_on_one_line() {
         let reviewer = AetherAgentId::parse("agt_01M6E466SN1MYBYNPT02P7CBAA").unwrap();
-        let text = note(
-            &reviewer,
-            "its result carries\nno readable verdict",
-            &shape(PROVEN),
-        );
-        assert!(!text.contains('\n'), "{text}");
-        assert!(text.contains(
-            "reviewer agt_01M6E466SN1MYBYNPT02P7CBAA: its result carries no readable verdict."
-        ));
-        assert!(text.contains("instead of agt_01M6E466SN1MYBYNPT02P7CBAA in `review.reviewers`"));
-        assert!(text.contains("\"verdict\": \"pass\" or \"fail\"") && text.contains("no YAML"));
-    }
-
-    /// A lead issued its contract before blockers needed a probe pastes the rule it holds.
-    #[test]
-    fn the_shape_grounds_a_blocker_as_the_leads_contract_was_issued() {
-        let (now, before) = (shape(PROVEN), shape(CITED));
-        assert!(
-            now.contains("and \"probe\"") && now.contains("lacking either is a follow-up"),
-            "{now}"
-        );
-        assert!(
-            before.contains("or \"evidence\" (a test name, command output or code line). If"),
-            "{before}"
-        );
-        assert!(
-            !before.contains("probe") && !before.contains("follow-up"),
-            "{before}"
-        );
-        let reviewer = AetherAgentId::parse("agt_01M6E466SN1MYBYNPT02P7CBAA").unwrap();
-        for shape in [now, before] {
-            let pasted = format!("Paste this into its instructions: \"{shape}\"");
-            assert!(note(&reviewer, "why", &shape).ends_with(&pasted));
-        }
+        let direct = restate_same_reviewer(&reviewer, "its result carries\nno readable verdict");
+        assert!(!direct.contains('\n'), "{direct}");
+        assert!(direct.contains("Restate your verdict once"), "{direct}");
+        assert!(direct.contains("REVIEW: incomplete"), "{direct}");
     }
 
     #[test]

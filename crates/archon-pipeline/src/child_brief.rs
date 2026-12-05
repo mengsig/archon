@@ -10,7 +10,16 @@ pub const CHILD_BRIEF_LIMIT: usize = 16 * 1024;
 pub const BRIEF_BEGIN: &str = "<<<ARCHON ITEM REQUEST: BEGIN>>>";
 pub const BRIEF_END: &str = "<<<ARCHON ITEM REQUEST: END>>>";
 
-pub const REVIEW_PRINCIPLES: &str = "Read the full request and the specs it relies on. Identify \
+pub const REVIEW_PRINCIPLES: &str = "Round 1 is exhaustive: inspect every changed file and return \
+    all critiques at once (design, behaviour, brief/operator rules) with evidence where possible \
+    (file:line, command+output, screenshot, brief/doc quote). Block by impact only on wrong \
+    behaviour reachable in normal operation; nits are non-blocking, and skip tampered persisted \
+    state or theoretical races without a reproducer. Stay alive across fix rounds via \
+    `send_message` + `wait_for` (verify fixes and regressions; no new unrelated findings unless \
+    severe). For risk or uncertain coverage request at most ONE extra reviewer on the same or a stronger allowed model via `escalate: {model, focus, reason}` \
+    (hard cap: 2 reviewers, 3 rounds).";
+
+pub const LEGACY_REVIEW_PRINCIPLES: &str = "Read the full request and the specs it relies on. Identify \
     the behaviour changed, the guarantees that must hold, and plausible ways the change could \
     violate them. Run focused independent checks where possible. Ground each blocker in the \
     applicable requirement and include evidence another reviewer can verify, with expected and \
@@ -57,6 +66,7 @@ pub const FIX_REVIEW_ORDER: &str = "Fix review. Read the delta from the last rev
 /// what it marks blocking is what the gate holds that lead to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewerOrder {
+    Persistent,
     Probes,
     BeforeProbes,
     Inspection,
@@ -91,13 +101,18 @@ impl ReviewerOrder {
     /// The order's words, as the note states them.
     pub fn text(self) -> String {
         let (opening, inspection) = match self {
+            Self::Persistent => {
+                return format!(
+                    "{REVIEW_PRINCIPLES} {WHOLE_READ} Give the lead all findings and their evidence. Where applicable: {BLOCKER_CITATION} {BLOCKER_PROBE} {INSPECTION_RULE} Judge blockers by impact."
+                );
+            }
             Self::BeforeProbes => return REVIEWER_ORDER_BEFORE_PROBES.to_owned(),
             Self::FixDelta => return FIX_REVIEW_ORDER.to_owned(),
             Self::Probes => ("", false),
             Self::Inspection => ("", true),
             Self::Initial { inspection } => ("Initial review. ", inspection),
         };
-        let mut order = format!("{opening}{REVIEW_PRINCIPLES} ");
+        let mut order = format!("{opening}{LEGACY_REVIEW_PRINCIPLES} ");
         if self != Self::Probes {
             order.push_str(WHOLE_READ);
             order.push(' ');
@@ -254,7 +269,7 @@ mod tests {
         assert!(!note.contains("omitted"), "{note}");
         assert!(!note.contains("/w/request.txt"), "no pointer when whole");
         assert!(
-            !note.contains(REVIEW_PRINCIPLES),
+            !note.contains(LEGACY_REVIEW_PRINCIPLES),
             "a worker is not told to review"
         );
     }
@@ -271,7 +286,7 @@ mod tests {
     fn a_reviewer_is_told_to_check_every_requirement() {
         let probes = Some(ReviewerOrder::Probes);
         let note = child_brief_note("qi_1", "Ship the thing.", probes, "/w/r.txt");
-        let order = note.find(REVIEW_PRINCIPLES).expect("the order");
+        let order = note.find(LEGACY_REVIEW_PRINCIPLES).expect("the order");
         assert!(order > note.find(BRIEF_END).unwrap(), "after the request");
     }
 
@@ -332,7 +347,7 @@ mod tests {
         );
         assert!(note.contains(&line), "{}", &note[note.len() - 400..]);
         assert!(
-            note.contains(REVIEW_PRINCIPLES),
+            note.contains(LEGACY_REVIEW_PRINCIPLES),
             "the order survives the cut"
         );
         assert!(note.len() < CHILD_BRIEF_LIMIT + 2048);
@@ -393,7 +408,7 @@ mod tests {
     #[test]
     fn a_reviewer_order_note_never_repeats_the_request() {
         let note = reviewer_order_note("qi_1", ReviewerOrder::Probes);
-        assert!(note.contains(REVIEW_PRINCIPLES), "{note}");
+        assert!(note.contains(LEGACY_REVIEW_PRINCIPLES), "{note}");
         assert!(note.contains("qi_1"), "{note}");
         let block = format!("{BRIEF_BEGIN}\n");
         assert!(!note.contains(&block), "never the request's block: {note}");

@@ -88,7 +88,7 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
 
         if correct {
             assert!(why.contains("exactly one reviewer"), "{why}");
-            assert!(why.contains("`mcp__aether__delegate`"), "{why}");
+            assert!(why.contains("`send_message`"), "{why}");
             let repeat = refusal(precheck(&h, &lead, proposed.clone()).await);
             assert!(
                 repeat.contains("The required work is unchanged"),
@@ -162,14 +162,6 @@ async fn a_verdict_with_no_review_runs_the_missing_step_in_the_repair_turn() {
     ));
 }
 
-/// `verdict` with `field` taken from its first finding.
-fn without(mut verdict: Value, field: &str) -> Value {
-    let finding = verdict["findings"][0].as_object_mut();
-    let removed = finding.expect("a first finding").remove(field);
-    assert!(removed.is_some(), "the finding had `{field}`");
-    verdict
-}
-
 #[tokio::test]
 async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let h = Harness::new().await;
@@ -200,19 +192,7 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         why.contains("pass and lists open blocking findings"),
         "{why}"
     );
-    assert!(why.contains("Call `submit_verdict` again"), "{why}");
-    let unclassified = without(verdict.clone(), "blocking");
-    assert_eq!(refusal(submit(unclassified).await.unwrap()), why);
-    // Without its probe the blocker is a follow-up, so the live check accepts the pass.
-    let unproven = without(verdict.clone(), "probe");
-    assert!(matches!(
-        submit(unproven.clone()).await.unwrap(),
-        Ok(Reply::Ok)
-    ));
-    let mut inspected = unproven;
-    inspected["findings"][0]["evidence"] =
-        json!({"path": "src/lib.rs", "line": 42, "quote": "return Ok(())"});
-    assert_eq!(refusal(submit(inspected).await.unwrap()), why);
+    assert!(why.contains("Restate your verdict once"), "{why}");
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(
         submit(verdict.clone()).await.unwrap(),
@@ -261,32 +241,22 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
         why.contains("1 `resolved_findings` entry names no finding ID (`\"A:1\"`)"),
         "{why}"
     );
-    assert!(why.contains("Call `submit_verdict` again"), "{why}");
-    let why = refusal(
-        submit(json!([{"id": "agt_prior:1", "status": "fixed"}]))
-            .await
-            .unwrap(),
-    );
-    assert!(
-        why.contains(
-            "agt_prior:1 (`\"fixed\"`) is not `\"resolved\"`, `\"withdrawn\"` or `\"open\"`"
-        ),
-        "{why}"
-    );
+    assert!(why.contains("Restate your verdict once"), "{why}");
+    let own_id = format!("{reviewer}:1");
     for readable in [
-        json!([{"id": "agt_prior:1", "summary": "guarded"}]),
-        json!([{"id": "agt_prior:1", "status": "resolved", "note": "not fixed"}]),
-        json!([{"id": "agt_prior:1", "status": "open"}]),
-        json!([{"id": "agt_prior:1", "status": "withdrawn"}]),
+        json!([{"id": own_id, "summary": "guarded"}]),
+        json!([{"id": own_id, "status": "resolved", "note": "not fixed"}]),
+        json!([{"id": own_id, "status": "open"}]),
+        json!([{"id": own_id, "status": "withdrawn"}]),
     ] {
         assert!(matches!(submit(readable).await.unwrap(), Ok(Reply::Ok)));
     }
 }
 
 /// A reviewer's precheck accepts a blocker lacking a citation or a full probe: Archon
-/// records it as a follow-up, never a refusal to restate. A grounded one is accepted too.
+/// preserves the impact the reviewer recorded. A grounded one is accepted too.
 #[tokio::test]
-async fn a_reviewer_s_unproven_blocker_is_accepted_as_a_follow_up() {
+async fn a_persistent_reviewer_can_block_by_impact_with_the_available_evidence() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
@@ -644,7 +614,7 @@ async fn too_few_named_reviewers_are_corrected_within_the_cap() {
         let item = strict_item(&h).await;
         let lead = only_running(&h, "build").await;
         let parent = lead.aether_agent.as_ref().unwrap();
-        let reviewers: Vec<_> = (0..3)
+        let reviewers: Vec<_> = (0..2)
             .map(|_| h.backend.delegate(parent, REVIEW_MODEL))
             .collect();
         let proposed = record(reviewed_by(&h, &lead, SUMMARY, &reviewers).await);
@@ -652,7 +622,7 @@ async fn too_few_named_reviewers_are_corrected_within_the_cap() {
         short["review"] = pass_by(&reviewers[..1])["review"].clone();
         for left in ["2 correction(s) left", "1 correction(s) left"] {
             let told = refusal(precheck(&h, &lead, short.clone()).await);
-            assert!(told.contains("review level needs 3"), "{told}");
+            assert!(told.contains("review level needs 2"), "{told}");
             assert!(told.contains(left), "{told}");
         }
         if correct {
@@ -714,7 +684,7 @@ async fn a_list_the_lead_cannot_fill_is_never_counted() {
         h.backend.complete_delegated(&worker, json!({}));
     }
     let lists = [
-        (vec![one.as_str()], "review level needs 3"),
+        (vec![one.as_str()], "review level needs 2"),
         (vec!["agt_nobody"], "only 1 completed reviewer(s)"),
         (vec![], "names no reviewer"),
     ];
@@ -977,11 +947,15 @@ async fn a_wrong_tree_never_hides_why_the_review_is_refused() {
 /// The carried fail of the same head would refuse these reads; the run's own whole
 /// reviews judge it afresh, whatever tree the record names.
 #[tokio::test]
-async fn a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted() {
+async fn issued_successor_contract_a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted()
+ {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
+    let issued = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &issued).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
+    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let mut proposed = unshipped(&workspace);
     assert_eq!(proposed["commit"], first.head, "the head the fail read");

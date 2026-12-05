@@ -269,8 +269,7 @@ fn delegation_section(
          {sizing}\
          - Wait for every child (`wait_for`) or cancel it (`cancel_agent`) before you \
          finish: Archon cancels whatever still runs when your stage ends, and that work \
-         is lost. A child that finished cannot be asked again: for a second look, \
-         delegate a new one.\n\
+         is lost. A child that finished cannot be asked again. Keep each reviewer alive until you release it.\n\
          {DELEGATE_HAND_OFF}\
          {DELEGATE_CHILD_RULES}\
          {bounds}"
@@ -818,13 +817,16 @@ fn review_delegates(duty: ReviewDuty) -> (String, String) {
     assert!(!duty.may_skip || duty.reviewers == 1);
     match duty.reviewers {
         1 => (
-            "an agent you delegate to that wrote none of it".to_owned(),
+            "one persistent reviewer agent you delegate to that wrote none of it (it may \
+             escalate to at most one second reviewer; hard cap: 2 reviewers per stage attempt)"
+                .to_owned(),
             "\"<agent id>\"".to_owned(),
         ),
         many => (
             format!(
-                "{many} agents you delegate to, each working alone and none of which \
-                 wrote any of it. {}",
+                "{many} persistent reviewer agents you delegate to that wrote none of it \
+                 (second reviewer mandatory at `strict`; hard cap: 2 reviewers per stage attempt). \
+                 The second reviewer receives the first reviewer's findings and gives its own. {}",
                 delegate_all(many, duty.records_verdict)
             ),
             (1..=many)
@@ -857,35 +859,25 @@ fn review_rules(duty: ReviewDuty) -> String {
         ),
         false => (
             " and `pr.body`.\n",
-            "each reviewer the pass rests on, a failed one whose findings you fixed included",
+            "each reviewer the pass rests on",
             REVIEW_ROUNDS_RULE,
             REVIEW_COVERAGE_RULE,
-            "with a blocking finding open, call `fail_task` and say which.",
+            "deliver capped or unreadable reviews as instructed above.",
         ),
     };
-    let fix_review = if duty.records_verdict {
-        String::new()
-    } else {
-        let scope = crate::child_brief::FIX_REVIEW_SCOPE;
-        format!(
-            "- {FIX_REVIEW_RULE} Include `{scope}` on its own line in the delegation. \
-             Archon sends the fix review order and judges the listed findings. Precheck a delta \
-             with only follow-ups before ordering more fixes.\n"
-        )
-    };
-    let whole_order = crate::child_brief::ReviewerOrder::Inspection.text();
+    let whole_order = crate::child_brief::ReviewerOrder::Persistent.text();
     let rules = format!(
         "{REVIEW_HEADING}\n\
          {HOLDS_REVIEW}: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
          {REVIEWER_VERDICT_RULES}\
-         - For whole-change reviewers: {whole_order}\n\
+         - For reviewers: {whole_order}\n\
          - List follow-ups in your summary{follow_ups}\
          - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
          (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
          ```json\n{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [{named}]}}}}\n```\n\n\
          {skip}\
-         {rounds}{fix_review}{coverage}{open}\n\
+         {rounds}{coverage}{open}\n\
          {REVIEW_LINE_RULE}"
     );
     debug_assert!(rules.ends_with('\n'), "sections end with a newline");
@@ -1115,7 +1107,11 @@ fn floored_reviewer_rule(line: &str) -> bool {
     if line.contains(&format!(". {FLOORED_REVIEWERS}: Archon cancels a ")) {
         return true;
     }
-    let Some(profile) = line[REVIEWER_RULE.len()..].strip_prefix(PROFILE_REVIEWERS) else {
+    let rest = &line[REVIEWER_RULE.len()..];
+    if rest.contains(" Give it effort ") && !rest.contains(SIZED_REVIEWERS) {
+        return true;
+    }
+    let Some(profile) = rest.strip_prefix(PROFILE_REVIEWERS) else {
         return false;
     };
     let states_effort = [" at effort ", " and effort "]
@@ -1189,6 +1185,11 @@ pub fn admits_inspection(instructions: &str) -> bool {
     review_section(instructions).is_some_and(|section| {
         section.contains(PROBE_RULE) && section.contains(crate::child_brief::INSPECTION_RULE)
     })
+}
+
+/// The issued review order lets the same agent report and verify its own findings.
+pub fn persistent_review(instructions: &str) -> bool {
+    review_section(instructions).is_some_and(|s| s.contains("REVIEW VERDICT:"))
 }
 
 /// The reviewers contract `instructions` names, as rendered here, each at
@@ -1288,39 +1289,30 @@ pub const REVIEWER_COUNT_RULE: &str =
     "No more, not even to confirm a pass: another only for a read the rules below require.";
 
 const REVIEWER_VERDICT_RULES: &str = "\
-- Paste this `complete_task` `structured` JSON verbatim into each reviewer's instructions. \
-Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
+- Paste this verdict JSON shape verbatim into each reviewer's instructions, with full `head` and `base` hashes:\n\n\
 ```json\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
 ```\n\n\
-A pass lists only follow-ups. Use `\"fail\"` with blockers or `\"unable\"` with a `reason` if tools prevent review. \
-Unable counts for no round. Ask reviewers to precheck with `mcp__archon__submit_verdict` if available. \
+A pass lists only non-blocking follow-ups; use `\"fail\"` with blockers or `\"unable\"` with a `reason`. \
+To escalate, add `\"escalate\": {\"model\": \"<allowed>\", \"focus\": \"<area>\", \"reason\": \"<why>\"}`. \
+Submit each round via `mcp__archon__submit_verdict` and notify the lead. Without it send `REVIEW VERDICT: <verdict JSON>` to the lead. After either verdict use `wait_for(message_from=<parent>)`. On release call `complete_task` with your last verdict. \
 If `structured` is unavailable, return only the JSON.\n\n\
-- Mark every finding `\"blocking\": true` or `false`. Blockers are correctness, security or safety \
-defects, failing or missing tests for changed behaviour, or broken documented behaviour in scope. \
-In a re-review, a new missing or weak test is a follow-up with `\"category\": \"test-gap\"`.\n";
+- Mark every finding `\"blocking\": true` or `false`.\n";
 
-/// Distinct heads failed with blockers before escalation or one confirmation.
-/// Parallel reviewers of one head count as one round in the stage attempt.
+/// Distinct heads failed with blockers before incomplete delivery (3 rounds max).
 pub const REVIEW_ROUND_CAP: usize = 3;
 
-/// Minutes archond waits on a capped lead with no reviewer reading, for its
-/// fix trailers and then for its confirmation reviewer, before it ends the stage.
-pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
-
 const REVIEW_ROUNDS_RULE: &str = "\
-- Delegate with `wait: false`, then use `wait_for`. Wait for all readers before editing. \
-Replace cancelled readers with whole-change reads. Commit a `Review-Fix: <id>` trailer per blocker. \
-Reread its citation first. If the request or spec refutes it, dispute it and commit its trailer with \
-the refuting text and no code change. The reviewer upholds it with `id` and `citation` or gives it \
-`\"status\": \"withdrawn\"` in `resolved_findings`. Give delta reviewers the request verbatim, the first failed \
-head (or first reviewed head if none failed), and each open finding's ID (`reviewer-agent:1-based position in findings`), \
-required fix, cited text and how you addressed it. One new reviewer verifies the fixes and reads only the delta \
-from the last reviewed head, including after a pass. Use the merge base for whole reads. Ask for \
-`resolved_findings` and open `findings[].id`. Carry omissions forward unless a pass covered the committed fix. \
-After 3 heads fail with blockers, commit all fixes and wait for Archon's one final confirmation. Use its base and head. \
-On pass, precheck and complete. The stage ends after 30 minutes with no new commit or running child. \
-Fail if any required fix cannot be committed.\n";
+- Delegate with `wait: false`, then `wait_for`. Reuse the same persistent reviewer across rounds: \
+send fix commits (`base`, new `head`) via `send_message` and include allowed models and efforts in its brief. \
+Round 1 is exhaustive; fix the whole list in one batch. Later rounds verify fixes plus regressions, \
+with no new unrelated findings unless severe. On escalation (or at `strict`, where a second reviewer \
+is mandatory), start ONE second reviewer with the first reviewer's findings, address both lists, \
+and let each verify its own findings. Return verified IDs in `resolved_findings`. Release reviewers at the end. Hard cap: 2 reviewers and 3 rounds per attempt. A reviewer \
+blocked by the parallel-agent cap waits for a slot and is never cancelled. Retry a full delegation slot when available. On an unreadable verdict, \
+ask the same reviewer once to restate. At round cap, reviewer cap, or unreadable verdict after one \
+restate with committed work, finish with your ship record so Archon delivers with \
+`REVIEW: incomplete: <reason>; open blocking findings: <count>`.\n";
 
 /// A review-only lead's rounds: one, whose findings it records rather than fixes.
 const REVIEW_ONLY_ROUNDS_RULE: &str = "\
@@ -2042,53 +2034,29 @@ mod tests {
     }
 
     #[test]
-    fn review_holders_re_review_only_the_fix_with_one_reviewer() {
-        for reviewers in [1, 3] {
+    fn review_holders_use_persistent_reviewer_and_incomplete_delivery() {
+        for reviewers in [1, 2] {
             let text = work_contract(owing(reviewers, false));
-            assert!(has_fix_review_order(&text));
-            let earlier = text.replace(FIX_REVIEW_RULE, "");
-            assert!(!has_fix_review_order(&format!(
-                "{earlier}\n## Learned advice\n{FIX_REVIEW_RULE}"
-            )));
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             for said in [
-                "Delegate with `wait: false`, then use `wait_for`",
-                "Wait for all readers before editing",
-                "Replace cancelled readers with whole-change reads",
-                "Commit a `Review-Fix: <id>` trailer per blocker",
-                "One new reviewer verifies the fixes",
-                "reads only the delta from the last reviewed head, including after a pass",
+                "Delegate with `wait: false`, then `wait_for`",
+                "Reuse the same persistent reviewer across rounds",
+                "send fix commits (`base`, new `head`) via `send_message`",
+                "Round 1 is exhaustive; fix the whole list in one batch",
+                "Later rounds verify fixes plus regressions",
+                "start ONE second reviewer with the first reviewer's findings",
+                "Hard cap: 2 reviewers and 3 rounds per attempt",
+                "A reviewer blocked by the parallel-agent cap waits for a slot and is never cancelled",
+                "On an unreadable verdict, ask the same reviewer once to restate",
+                "REVIEW: incomplete: <reason>; open blocking findings: <count>",
                 "After amend or rebase, get a whole-change pass",
-                "each open finding's ID",
-                "Ask for `resolved_findings` and open `findings[].id`",
-                "Carry omissions forward",
-                "On pass, precheck and complete",
-                FIX_REVIEW_RULE,
-                crate::child_brief::FIX_REVIEW_SCOPE,
-                "Fail if any required fix cannot be committed",
                 "As many as the review asks must have read the whole change",
                 "must have passed the branch head itself, whole or as a delta from a reviewed base",
                 "stands until a pass read past it",
-                &format!(
-                    "After {REVIEW_ROUND_CAP} heads fail with blockers, commit all fixes and wait for Archon's one final confirmation"
-                ),
-                &format!(
-                    "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
-                ),
-                "a new missing or weak test is a follow-up with `\"category\": \"test-gap\"`",
                 crate::child_brief::REVIEW_PRINCIPLES,
-                crate::child_brief::BLOCKER_CITATION,
-                crate::child_brief::BLOCKER_PROBE,
-                crate::child_brief::INSPECTION_RULE,
-                "Archon records a new blocker lacking either as a follow-up",
-                "If the request or spec refutes it, dispute it",
-                "with the refuting text and no code change",
-                "or gives it `\"status\": \"withdrawn\"` in `resolved_findings`",
-                "Give delta reviewers the request verbatim, the first failed head",
             ] {
                 assert!(text.contains(said), "missing {said:?} in {text}");
             }
-            assert!(!text.contains("one new whole-change read at the new head"));
         }
         let delegation = delegation_rules(WorkspaceMode::Worktree, "a/one", 1, None, false);
         assert!(
@@ -2103,13 +2071,15 @@ mod tests {
         const CITATION_RULE: &str = "Archon refuses a blocker with neither.";
         let lesson = |rule: &str| format!("\n## Learned advice\n\n- Observation: \"{rule}\"\n");
         for reviewers in [1, 3] {
-            let issued = work_contract(owing(reviewers, false));
+            let current = work_contract(owing(reviewers, false));
+            assert!(persistent_review(&current));
+            let issued = current.replace("REVIEW VERDICT:", PROBE_RULE);
+            assert!(!persistent_review(&issued));
             assert_eq!(issued.matches(PROBE_RULE).count(), 1, "stated once");
             assert!(!issued_before_probes(&issued));
             assert!(admits_inspection(&issued));
             let probe_only = issued.replace(crate::child_brief::INSPECTION_RULE, "");
             assert!(!issued_before_probes(&probe_only));
-            assert!(has_fix_review_order(&probe_only));
             assert!(!admits_inspection(&probe_only));
             assert!(!admits_inspection(&format!(
                 "{probe_only}{}",
@@ -2775,13 +2745,10 @@ mod tests {
         for (owed, who) in [
             (
                 owing(1, false),
-                "reviewed by an agent you delegate to that wrote none of it. ",
+                "hard cap: 2 reviewers per stage attempt). ",
             ),
-            (owing(3, false), "after their last reviewed head. "),
-            (
-                review_only,
-                "reviewed by an agent you delegate to that wrote none of it. ",
-            ),
+            (owing(2, false), "after their last reviewed head. "),
+            (review_only, "hard cap: 2 reviewers per stage attempt). "),
         ] {
             let text = work_contract(owed);
             let rule = format!("{who}{REVIEWER_COUNT_RULE}");
@@ -2815,9 +2782,11 @@ mod tests {
         assert!(reviewing.contains("passed the whole change at this head"));
         assert_eq!(reviewing.matches("## Verdict").count(), 1);
         let building = work_contract(owing(1, false));
-        assert!(building.contains("with a blocking finding open, call `fail_task` and say which."));
-        assert!(building.contains("Commit a `Review-Fix: <id>` trailer per blocker."));
-        assert!(building.contains("a failed one whose findings you fixed included:"));
+        assert!(building.contains(
+            "Archon delivers with `REVIEW: incomplete: <reason>; open blocking findings: <count>`"
+        ));
+        assert!(building.contains("Reuse the same persistent reviewer across rounds"));
+        assert!(building.contains("Name each reviewer the pass rests on:"));
         assert!(building.contains("follow-ups in your summary and `pr.body`.\n"));
         assert!(!building.contains("## Verdict"));
         assert!(building.ends_with("write no `REVIEW:` line yourself.\n"));
@@ -3219,30 +3188,29 @@ mod tests {
         let rules = &holder[plain.len()..];
         for said in [
             "## Review on record",
-            "reviewed by an agent you delegate to that wrote none of it",
+            "one persistent reviewer agent you delegate to that wrote none of it",
             "{\"review\": {\"verdict\": \"pass\", \"reviewers\": [\"<agent id>\"]}}",
             "{\"review\": {\"verdict\": \"skipped\", \"reason\": \"<why this change needed none>\"}}",
-            "Paste this `complete_task` `structured` JSON verbatim into each reviewer's instructions",
+            "Paste this verdict JSON shape verbatim into each reviewer's instructions",
             "{\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\"",
-            "Use `\"fail\"` with blockers or `\"unable\"` with a `reason`",
-            "A pass lists only follow-ups",
-            "precheck with `mcp__archon__submit_verdict`",
+            "use `\"fail\"` with blockers or `\"unable\"` with a `reason`",
+            "A pass lists only non-blocking follow-ups",
+            "Submit each round via `mcp__archon__submit_verdict`",
             "If `structured` is unavailable, return only the JSON",
             "`wait_for` takes `tsk_…` IDs",
-            "Give full hashes for `head` (reviewed commit) and `base` (diff start)",
+            "with full `head` and `base` hashes",
             "Name distinct reviewers you delegated, earlier whole reads included",
             "must have passed the branch head itself",
-            "Name each reviewer the pass rests on, a failed one whose findings you fixed included",
-            "Blockers are correctness, security or safety defects",
+            "Name each reviewer the pass rests on:",
+            "Block by impact only on wrong behaviour reachable in normal operation",
             "Mark every finding `\"blocking\": true` or `false`",
             "List follow-ups in your summary and `pr.body`",
             "write no `REVIEW:` line yourself",
         ] {
             assert!(rules.contains(said), "missing {said:?} in {rules}");
         }
-        // Told to end with a `VERDICT:` line and no `head:` line, Codex reviewers
-        // appended it to their JSON verdict, and the gate refused it (1.4.11 gate).
-        assert!(!rules.contains("VERDICT:"), "{rules}");
+        assert!(rules.contains("Without it send `REVIEW VERDICT: <verdict JSON>`"));
+        assert!(!rules.contains("end with a `VERDICT:` line"));
     }
 
     /// The item's review level sets how many reviewers the holder delegates
@@ -3275,20 +3243,19 @@ mod tests {
             0,
             "no ship agent judges a skip"
         );
-        let strict = work_contract(owing(3, false));
+        let strict = work_contract(owing(2, false));
         for said in [
-            "reviewed by 3 agents you delegate to, each working alone and none of which wrote any of it",
-            "\"reviewers\": [\"<reviewer 1 agent id>\", \"<reviewer 2 agent id>\", \"<reviewer 3 agent id>\"]",
-            "Delegate all 3 yourself; naming fewer fails the run",
-            // A run continuing a capped review owes the whole reads earlier runs lack, and a delta.
-            "each whole-change read they made still counts toward the 3: delegate only the \
+            "reviewed by 2 persistent reviewer agents you delegate to that wrote none of it",
+            "\"reviewers\": [\"<reviewer 1 agent id>\", \"<reviewer 2 agent id>\"]",
+            "Delegate all 2 yourself; naming fewer fails the run",
+            "each whole-change read they made still counts toward the 2: delegate only the \
              whole-change reviewers they lack, and one delta reviewer of the commits after \
              their last reviewed head",
         ] {
             assert!(strict.contains(said), "missing {said:?} in {strict}");
         }
-        // A frozen review carries nothing, so it owes all three whole reads again.
-        let mut frozen = owing(3, false);
+        // A frozen review carries nothing, so it owes both whole reads again.
+        let mut frozen = owing(2, false);
         frozen.review = frozen.review.map(|duty| ReviewDuty {
             records_verdict: true,
             ..duty
@@ -3296,7 +3263,7 @@ mod tests {
         let frozen = work_contract(frozen);
         assert!(
             frozen.contains(
-                "Delegate all 3 yourself, even in a repair: an earlier run's \
+                "Delegate all 2 yourself, even in a repair: an earlier run's \
                              reviewers count for nothing"
             ),
             "{frozen}"

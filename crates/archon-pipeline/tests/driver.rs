@@ -2057,13 +2057,13 @@ fn reviewed_by_all(models: &[&str], found: &[&str]) -> serde_json::Value {
 }
 
 /// The item's review level, not the pipeline, says how many independent
-/// reviewers the lead owes: none, one, or three working alone.
+/// reviewers the lead owes: none, one, or two (second mandatory at strict).
 #[test]
 fn a_run_s_review_level_sets_how_many_reviewers_its_lead_owes() {
     for (level, owed) in [
         (ReviewLevel::None, 0),
         (ReviewLevel::Standard, 1),
-        (ReviewLevel::Strict, 3),
+        (ReviewLevel::Strict, 2),
     ] {
         let mut sim = sim_reviewed("adaptive", level);
         let first = sim.start();
@@ -2071,19 +2071,18 @@ fn a_run_s_review_level_sets_how_many_reviewers_its_lead_owes() {
         let contract = &spawn_plans(&first)[0].instructions;
         let said = match owed {
             0 => "review level is `none`: delegate no reviewer".to_owned(),
-            1 => "reviewed by an agent you delegate to".to_owned(),
-            n => format!("reviewed by {n} agents you delegate to, each working alone"),
+            1 => "reviewed by one persistent reviewer agent you delegate to".to_owned(),
+            n => format!("reviewed by {n} persistent reviewer agents you delegate to"),
         };
         assert!(contract.contains(&said), "{level:?}: {contract}");
-        let models = ["a/1", "b/2", "c/3"];
-        let agents = ["agt_1", "agt_2", "agt_3"];
+        let models = ["a/1", "b/2"];
+        let agents = ["agt_1", "agt_2"];
         let result = reviewed_by_all(&models[..owed as usize], &agents[..owed as usize]);
         let done = sim.settle("build", 0, Agent::DoneStructured("Built.", result));
         let line = match owed {
             0 => "REVIEW: none, as this item's review level asks".to_owned(),
             1 => "REVIEW: pass, by a/1 (agent agt_1)".to_owned(),
-            _ => "REVIEW: pass, by a/1 (agent agt_1), b/2 (agent agt_2), c/3 (agent agt_3)"
-                .to_owned(),
+            _ => "REVIEW: pass, by a/1 (agent agt_1), b/2 (agent agt_2)".to_owned(),
         };
         assert_eq!(
             shipping(&done).summary,
@@ -2094,17 +2093,17 @@ fn a_run_s_review_level_sets_how_many_reviewers_its_lead_owes() {
 }
 
 /// A strict review that names fewer reviewers than Archon found for it, or
-/// fewer than three, is not the review the item asked for.
+/// fewer than two, is not the review the item asked for.
 #[test]
 fn a_strict_review_with_too_few_reviewers_fails_the_run() {
     let mut sim = sim_reviewed("adaptive", ReviewLevel::Strict);
     sim.start();
-    let two = reviewed_by_all(&["a/1", "b/2"], &["agt_1", "agt_2"]);
-    let done = sim.settle("build", 0, Agent::DoneStructured("Built.", two));
+    let one = reviewed_by_all(&["a/1"], &["agt_1"]);
+    let done = sim.settle("build", 0, Agent::DoneStructured("Built.", one));
     let (stage, error) = failed(&done);
     assert_eq!(stage, "build");
-    assert!(error.contains("needs 3 independent reviewers"), "{error}");
-    assert!(error.contains("the record names 2"), "{error}");
+    assert!(error.contains("needs 2 independent reviewers"), "{error}");
+    assert!(error.contains("the record names 1"), "{error}");
 }
 
 /// `direct` is one agent from start to shipped: no delegation, no review
@@ -2638,8 +2637,8 @@ fn a_disputed_fail_with_a_broken_record_gets_no_repair_turn() {
 fn a_record_with_too_few_reviewers_gets_no_repair_turn() {
     let mut sim = sim_reviewed("adaptive", ReviewLevel::Strict);
     sim.start();
-    let two = reviewed_by_all(&["a/1", "b/2"], &["agt_1", "agt_2"]);
-    let done = sim.settle("build", 0, Agent::DoneStructured("Built.", two));
+    let one = reviewed_by_all(&["a/1"], &["agt_1"]);
+    let done = sim.settle("build", 0, Agent::DoneStructured("Built.", one));
     assert!(spawned(&done).is_empty(), "no repair attempt");
     assert_eq!(failed(&done).0, "build");
 }

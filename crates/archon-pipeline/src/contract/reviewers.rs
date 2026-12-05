@@ -2,7 +2,7 @@
 
 use archon_core::config::ReviewConfig;
 use archon_core::model::{Effort, ModelChoice, ModelRef};
-use archon_core::model_tier::{ModelCatalog, Tier};
+use archon_core::model_tier::ModelCatalog;
 use archon_core::policy::ModelPolicy;
 
 /// [`governed_reviewer_rules`] with no item budget and no effort sizing.
@@ -23,11 +23,11 @@ pub fn provider_reports_cost(provider: &str) -> bool {
     provider == "claude-code"
 }
 
-/// The reviewers' models for the stage's `own` model. Under an item budget
-/// (`governed`) only providers that report a dollar cost qualify, since
-/// Aether refuses to delegate to any other. Explicit plans keep their
-/// contract; unnamed reviewers use the configured profile. `effort_sizing`
-/// (`[models] effort_sizing`) makes each effort a default the rubric may move.
+/// The reviewers' models for the stage's `own` model. Explicit `<stage>.review`
+/// plans pin the reviewer model so the orchestrator can override; otherwise the
+/// lead chooses the initial reviewer's model and effort from the allowed models,
+/// sized to the change's risk and importance, and states one line of why. Under
+/// an item budget (`governed`) only providers that report a dollar cost qualify.
 pub fn governed_reviewer_rules(
     named: Option<&[ModelChoice]>,
     own: &ModelRef,
@@ -39,34 +39,36 @@ pub fn governed_reviewer_rules(
     if let Some(choices) = named.filter(|choices| !choices.is_empty()) {
         return super::named_reviewer_rules(choices, policy.max_effort, effort_sizing);
     }
-    let costed;
-    let catalog = if governed {
-        costed = cost_reporting(catalog);
-        &costed
-    } else {
-        catalog
-    };
-    let tier = profile.default_tier;
-    let (effort, sizing) = profile_effort(profile.default_effort, policy.max_effort, effort_sizing);
-    if let Some((model, resolved)) = resolve_default(tier, own, policy, profile, catalog) {
-        assert!(
-            policy.permits_model(&model),
-            "review defaults respect the model policy"
-        );
-        assert!(resolved <= tier, "review defaults never exceed their tier");
-        if resolved == tier {
-            return format!(
-                "- Delegate every reviewer with role `reviewer`, on {model} at tier {tier} \
-                 and effort {effort}.{sizing}\n"
-            );
-        }
+    let models = allowed_reviewer_models(own, policy, catalog, governed);
+    if models.is_empty() {
         return format!(
-            "- Delegate every reviewer with role `reviewer`, on {model} at effort {effort}: \
-             {tier} unavailable under policy ({}); using {model}.{sizing}\n",
-            policy.describe()
+            "- Delegate no reviewer: the model policy ({}) allows no model{}.\n",
+            policy.describe(),
+            if governed {
+                " whose provider reports a dollar cost"
+            } else {
+                ""
+            }
         );
     }
-    unplaced_rules(own, policy, (&effort, &sizing), catalog, governed)
+    let (effort, sizing) = profile_effort(profile.default_effort, policy.max_effort, effort_sizing);
+    let listed: Vec<String> = models.iter().map(ToString::to_string).collect();
+    let effort_rule = if effort_sizing {
+        format!(" Default effort {effort}.{sizing}")
+    } else {
+        format!(" Give it effort {effort}.")
+    };
+    let preference = if profile.prefer_other_provider {
+        format!(" (prefer another provider than `{own}` when available)")
+    } else {
+        String::new()
+    };
+    format!(
+        "- Delegate every reviewer with role `reviewer`. Choose the initial reviewer's model \
+         and effort from the allowed models ({}), sized to the change's risk and importance{preference}, and state one line of why in \
+         your result.{effort_rule}\n",
+        listed.join(", ")
+    )
 }
 
 /// The unnamed reviewers' effort from `[review] default_effort`, within `cap`,
@@ -94,35 +96,51 @@ fn profile_effort(
     (super::unnamed_reviewer_effort(effort, cap), String::new())
 }
 
-/// The models [`governed_reviewer_rules`] names for the reviewers, so the
-/// lead's delegation policy bounds them alike; empty when it names none.
+/// The models [`governed_reviewer_rules`] allows for reviewers, so the
+/// lead's delegation policy bounds them alike; empty when none are allowed.
 pub fn reviewer_models(
     named: Option<&[ModelChoice]>,
     own: &ModelRef,
     policy: &ModelPolicy,
-    (profile, catalog): (&ReviewConfig, &ModelCatalog),
+    (_profile, catalog): (&ReviewConfig, &ModelCatalog),
     governed: bool,
 ) -> Vec<ModelRef> {
     if let Some(choices) = named.filter(|choices| !choices.is_empty()) {
         return choices.iter().map(|c| c.model.clone()).collect();
     }
-    let costed;
-    let catalog = match governed {
-        true => {
-            costed = cost_reporting(catalog);
-            &costed
-        }
-        false => catalog,
-    };
-    if let Some((model, _)) = resolve_default(profile.default_tier, own, policy, profile, catalog) {
-        return vec![model];
-    }
-    let placed = unplaced_model(own, policy, catalog, governed);
+    let models = allowed_reviewer_models(own, policy, catalog, governed);
     assert!(
-        placed.as_ref().is_none_or(|m| policy.permits_model(m)),
-        "a placed reviewer is one the policy permits"
+        models.iter().all(|m| policy.permits_model(m)),
+        "every allowed reviewer model is permitted by policy"
     );
-    placed.into_iter().collect()
+    models
+}
+
+/// Every non-retired catalog model permitted by `policy` (and cost-reporting when
+/// `governed`), falling back to an allowlisted/untiered model when none are placed.
+fn allowed_reviewer_models(
+    own: &ModelRef,
+    policy: &ModelPolicy,
+    catalog: &ModelCatalog,
+    governed: bool,
+) -> Vec<ModelRef> {
+    let mut models: Vec<ModelRef> = catalog
+        .models()
+        .iter()
+        .filter(|entry| !catalog.is_retired(&entry.model))
+        .filter(|entry| policy.permits_model(&entry.model))
+        .filter(|entry| catalog.picks_unasked(&entry.model, policy))
+        .filter(|entry| !governed || provider_reports_cost(&entry.model.provider))
+        .map(|entry| entry.model.clone())
+        .collect();
+    if models.is_empty()
+        && let Some(placed) = unplaced_model(own, policy, catalog, governed)
+    {
+        models.push(placed);
+    }
+    models.sort();
+    models.dedup();
+    models
 }
 
 /// Why the reviewers owed cannot run under an item budget, `None` when they
@@ -131,7 +149,7 @@ pub fn governed_review_refusal(
     named: Option<&[ModelChoice]>,
     own: &ModelRef,
     policy: &ModelPolicy,
-    (profile, catalog): (&ReviewConfig, &ModelCatalog),
+    (_profile, catalog): (&ReviewConfig, &ModelCatalog),
 ) -> Option<String> {
     let because = "an item budget is a dollar cap, and Aether refuses to delegate to a provider \
                    that reports no dollar cost";
@@ -145,43 +163,13 @@ pub fn governed_review_refusal(
             blind.model
         ));
     }
-    let tier = profile.default_tier;
-    if resolve_default(tier, own, policy, profile, &cost_reporting(catalog)).is_some()
-        || unplaced_model(own, policy, catalog, true).is_some()
-    {
+    if !allowed_reviewer_models(own, policy, catalog, true).is_empty() {
         return None;
     }
     Some(format!(
-        "required review cannot run: no allowed model at or below tier {tier} reports a \
+        "required review cannot run: no allowed model reports a \
          dollar cost; {because}; allow a claude-code model or drop the item budget"
     ))
-}
-
-fn cost_reporting(catalog: &ModelCatalog) -> ModelCatalog {
-    catalog.restricted(|entry| provider_reports_cost(&entry.model.provider))
-}
-
-/// The permitted model nearest the tier from below: the strongest tier first,
-/// then another provider than `own` when the profile prefers one, then name.
-fn resolve_default(
-    tier: Tier,
-    own: &ModelRef,
-    policy: &ModelPolicy,
-    profile: &ReviewConfig,
-    catalog: &ModelCatalog,
-) -> Option<(ModelRef, Tier)> {
-    let providers = catalog.best_tiers(tier, policy);
-    let provider = providers
-        .iter()
-        .max_by_key(|(provider, best)| {
-            let other = profile.prefer_other_provider && **provider != own.provider;
-            (**best, other, std::cmp::Reverse(**provider))
-        })
-        .map(|(provider, _)| *provider)?;
-    let (model, choice) = catalog
-        .resolve(tier, Some(provider), None, policy)
-        .expect("an eligible provider has an allowed model at or below the tier");
-    Some((model, choice.resolved))
 }
 
 /// The model to name when neither the catalog nor the policy places one:
@@ -211,44 +199,11 @@ fn unplaced_model(
         })
 }
 
-/// Neither the catalog nor the policy places a model: name one the policy
-/// permits, never one it would refuse, and never send the agent to look.
-fn unplaced_rules(
-    own: &ModelRef,
-    policy: &ModelPolicy,
-    (effort, sizing): (&str, &str),
-    catalog: &ModelCatalog,
-    governed: bool,
-) -> String {
-    assert!(!effort.is_empty(), "an effort to name");
-    assert!(
-        sizing.is_empty() || sizing.starts_with(' '),
-        "a sizing rule follows a sentence"
-    );
-    let Some(model) = unplaced_model(own, policy, catalog, governed) else {
-        return format!(
-            "- Delegate no reviewer: the model policy ({}) allows no model{}.\n",
-            policy.describe(),
-            if governed {
-                " whose provider reports a dollar cost"
-            } else {
-                ""
-            }
-        );
-    };
-    format!(
-        "- Delegate every reviewer with role `reviewer`, on {model} at effort {effort}: \
-         Archon's cached catalog places no allowed model by tier, and the model policy \
-         ({}) permits it.{sizing}\n",
-        policy.describe()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use archon_core::model::Effort;
-    use archon_core::model_tier::CatalogModel;
+    use archon_core::model_tier::{CatalogModel, Tier};
 
     fn catalog() -> ModelCatalog {
         ModelCatalog::new(
@@ -348,10 +303,8 @@ mod tests {
         let open = ModelPolicy::default();
         let args = (&config, &listed);
         assert!(governed_review_refusal(None, &own, &open, args).is_none());
-        assert_eq!(
-            reviewer_models(None, &own, &open, args, true),
-            vec![own.clone()]
-        );
+        let models = reviewer_models(None, &own, &open, args, true);
+        assert!(models.contains(&own), "{models:?}");
         let rules = governed_reviewer_rules(None, &own, &open, args, true, false);
         assert!(rules.contains("claude-code/old"), "{rules}");
     }
@@ -379,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_reviewers_get_configured_tier_effort_and_other_provider() {
+    fn unnamed_reviewers_let_the_lead_choose_from_allowed_models() {
         let own: ModelRef = "claude-code/sonnet".parse().unwrap();
         let config = ReviewConfig {
             default_tier: Tier::Strong,
@@ -390,37 +343,33 @@ mod tests {
             let rules =
                 reviewer_profile_rules(named, &own, &ModelPolicy::default(), &config, &catalog());
             assert!(
-                rules.contains("codex/strong at tier strong and effort medium"),
+                rules.contains("Choose the initial reviewer's model and effort"),
                 "{rules}"
             );
+            assert!(rules.contains("state one line of why"), "{rules}");
+            assert!(rules.contains("codex/balanced") && rules.contains("codex/strong"));
             assert!(rules.contains("role `reviewer`"));
         }
     }
 
     #[test]
-    fn provider_preference_can_be_disabled_and_policy_always_wins() {
+    fn policy_always_bounds_allowed_reviewer_models_and_effort() {
         let own: ModelRef = "claude-code/sonnet".parse().unwrap();
         let mut config = ReviewConfig::default();
         let rules =
             reviewer_profile_rules(None, &own, &ModelPolicy::default(), &config, &catalog());
-        assert!(rules.contains("codex/balanced at tier balanced and effort medium up to x_high"));
+        assert!(rules.contains("Give it effort medium up to x_high"));
         assert!(
             rules.contains("high up to x_high when you rate the change's risk medium or high"),
             "a configured low effort is raised to the floor: {rules}"
         );
-        config.prefer_other_provider = false;
-        let rules =
-            reviewer_profile_rules(None, &own, &ModelPolicy::default(), &config, &catalog());
-        assert!(
-            rules.contains("claude-code/sonnet at tier balanced and effort medium up to x_high")
-        );
-        config.prefer_other_provider = true;
         config.default_effort = Effort::High;
         let policy =
             ModelPolicy::from_lists(&[], &["codex/balanced".parse().unwrap()], Some(Effort::Low));
         let rules = reviewer_profile_rules(None, &own, &policy, &config, &catalog());
-        assert!(rules.contains("claude-code/sonnet at tier balanced and effort low"));
-        assert!(!rules.contains("third/fast"));
+        assert!(rules.contains("claude-code/sonnet"), "{rules}");
+        assert!(!rules.contains("codex/balanced"), "{rules}");
+        assert!(rules.contains("Give it effort low"), "{rules}");
     }
 
     #[test]
@@ -465,7 +414,7 @@ mod tests {
             "{sized}"
         );
         assert!(
-            sized.contains("codex/balanced at tier balanced and effort medium. That effort is"),
+            sized.contains("Default effort medium. That effort is"),
             "{sized}"
         );
         assert!(
@@ -518,17 +467,13 @@ mod tests {
             is_default: false,
         }]);
         let forms = [
-            (
-                ModelPolicy::default(),
-                catalog(),
-                "at tier balanced and effort",
-            ),
-            (only_fast, catalog(), ": balanced unavailable under policy"),
-            (capped, catalog(), "and effort medium."),
+            (ModelPolicy::default(), catalog(), "allowed models ("),
+            (only_fast, catalog(), "allowed models (third/fast)"),
+            (capped, catalog(), "effort medium."),
             (
                 ModelPolicy::default(),
                 untiered,
-                "Archon's cached catalog places no",
+                "allowed models (claude-code/sonnet)",
             ),
         ];
         for (policy, catalog, form) in &forms {
@@ -558,7 +503,7 @@ mod tests {
         let open = ModelPolicy::default();
         let sized = rules(&open, true);
         assert!(
-            sized.contains("at tier balanced and effort medium. That effort is the default"),
+            sized.contains("Default effort medium. That effort is the default"),
             "{sized}"
         );
         let low_cap = ModelPolicy::from_lists(&[], &[], Some(Effort::Low));
@@ -636,11 +581,8 @@ mod tests {
             &ReviewConfig::default(),
             &single_fast_catalog(),
         );
-        assert!(
-            rules.contains("on codex/luna at effort medium up to x_high"),
-            "{rules}"
-        );
-        assert!(rules.contains("balanced unavailable under policy"));
+        assert!(rules.contains("allowed models (codex/luna)"), "{rules}");
+        assert!(rules.contains("Give it effort medium up to x_high"));
         assert_no_lookup_instruction(&rules);
         assert!(!rules.contains("sonnet") && !rules.contains("sol"));
     }
@@ -658,11 +600,11 @@ mod tests {
         ]);
         let own: ModelRef = "antigravity/gemini-4-neon".parse().unwrap();
         let (open, config) = (ModelPolicy::default(), ReviewConfig::default());
-        let (model, tier) = resolve_default(Tier::Strong, &own, &open, &config, &catalog).unwrap();
+        let models = reviewer_models(None, &own, &open, (&config, &catalog), false);
         assert_eq!(
-            (model.to_string(), tier),
-            ("antigravity/gpt-oss-120b".to_owned(), Tier::Balanced),
-            "only the orphaned secondary route serves, never Neon"
+            models,
+            vec!["antigravity/gpt-oss-120b".parse().unwrap()],
+            "only the secondary route serves unasked, never Neon"
         );
         let gemini_only = catalog.restricted(|m| m.model.model.starts_with("gemini"));
         assert_eq!(unplaced_model(&own, &open, &gemini_only, false), None);
@@ -692,10 +634,8 @@ mod tests {
             &config,
             &untiered,
         );
-        assert!(
-            rules.contains("on third/other at effort medium up to x_high"),
-            "{rules}"
-        );
+        assert!(rules.contains("allowed models (third/other)"), "{rules}");
+        assert!(rules.contains("Give it effort medium up to x_high"));
         assert_no_lookup_instruction(&rules);
         let none = ModelPolicy {
             allow: Some(Default::default()),
@@ -706,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn balanced_models_of_both_providers_still_prefer_the_other_provider() {
+    fn balanced_models_of_both_providers_are_offered_for_agent_choice() {
         let own: ModelRef = "claude-code/sonnet".parse().unwrap();
         let policy = policy_allowing(&["claude-code/sonnet", "codex/sol", "codex/luna"]);
         let rules = reviewer_profile_rules(
@@ -717,9 +657,17 @@ mod tests {
             &single_fast_catalog(),
         );
         assert!(
-            rules.contains("codex/sol at tier balanced and effort medium up to x_high"),
+            rules.contains("codex/sol") && rules.contains("claude-code/sonnet"),
             "{rules}"
         );
+        assert!(rules.contains("prefer another provider than `claude-code/sonnet`"));
+        let config = ReviewConfig {
+            prefer_other_provider: false,
+            ..ReviewConfig::default()
+        };
+        let rules = reviewer_profile_rules(None, &own, &policy, &config, &single_fast_catalog());
+        assert!(!rules.contains("prefer another provider"));
+        assert!(rules.contains("codex/sol") && rules.contains("claude-code/sonnet"));
     }
 
     #[test]
@@ -728,22 +676,16 @@ mod tests {
         let global = policy_allowing(&["codex/luna", "codex/sol", "claude-code/sonnet"]);
         let config = ReviewConfig::default();
         let wide = reviewer_profile_rules(None, &own, &global, &config, &single_fast_catalog());
-        assert!(
-            wide.contains("claude-code/sonnet at tier balanced"),
-            "{wide}"
-        );
+        assert!(wide.contains("claude-code/sonnet"), "{wide}");
         let narrowed = global.narrowed_by(&policy_allowing(&["codex/luna"]));
         let rules = reviewer_profile_rules(None, &own, &narrowed, &config, &single_fast_catalog());
-        assert!(
-            rules.contains("on codex/luna at effort medium up to x_high"),
-            "{rules}"
-        );
+        assert!(rules.contains("allowed models (codex/luna)"), "{rules}");
         assert_no_lookup_instruction(&rules);
         assert!(!rules.contains("sonnet") && !rules.contains("sol"));
     }
 
     #[test]
-    fn a_tier_above_the_catalog_falls_back_to_the_best_permitted_tier() {
+    fn all_permitted_models_in_catalog_are_available_to_the_lead() {
         let own: ModelRef = "claude-code/sonnet".parse().unwrap();
         let config = ReviewConfig {
             default_tier: Tier::Frontier,
@@ -751,11 +693,8 @@ mod tests {
         };
         let rules =
             reviewer_profile_rules(None, &own, &ModelPolicy::default(), &config, &catalog());
-        assert!(
-            rules.contains("on codex/strong at effort medium up to x_high"),
-            "{rules}"
-        );
-        assert!(rules.contains("frontier unavailable under policy"));
+        assert!(rules.contains("codex/strong"), "{rules}");
+        assert!(rules.contains("codex/balanced"), "{rules}");
         assert_no_lookup_instruction(&rules);
     }
 }

@@ -933,6 +933,10 @@ struct FakeState {
     update_keys: BTreeSet<String>,
     /// Every `interrupt` call, in order.
     interrupts: Vec<AetherAgentId>,
+    /// Every `pause_agent` call, in order.
+    paused_agents: Vec<AetherAgentId>,
+    /// Every `resume_agent` call, in order.
+    resumed_agents: Vec<AetherAgentId>,
     next: u32,
     /// The request each key was created with; a replay must repeat it.
     recorded: BTreeMap<String, SpawnRequest>,
@@ -1259,6 +1263,16 @@ impl FakeBackend {
     /// Every agent `interrupt` was asked to stop, in order.
     pub fn interrupts(&self) -> Vec<AetherAgentId> {
         self.state().interrupts.clone()
+    }
+
+    /// Every agent `pause_agent` paused, in order.
+    pub fn paused_agents(&self) -> Vec<AetherAgentId> {
+        self.state().paused_agents.clone()
+    }
+
+    /// Every agent `resume_agent` resumed, in order.
+    pub fn resumed_agents(&self) -> Vec<AetherAgentId> {
+        self.state().resumed_agents.clone()
     }
 
     /// `task_outcome` reports this for `task` from now on.
@@ -2129,6 +2143,16 @@ impl AgentBackend for FakeBackend {
         }
         self.update_agent(agent, update).await?;
         self.state().update_keys.insert(key.to_owned());
+        Ok(())
+    }
+
+    async fn pause_agent(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
+        self.state().paused_agents.push(agent.clone());
+        Ok(())
+    }
+
+    async fn resume_agent(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
+        self.state().resumed_agents.push(agent.clone());
         Ok(())
     }
 

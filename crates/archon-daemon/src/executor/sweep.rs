@@ -105,18 +105,13 @@ fn reviews_due(
     due
 }
 
-/// Read any settled reviewer no event counted, and move each capped wait on.
+/// Read any settled reviewer no event counted.
 async fn sweep_reviews(ctx: &DaemonContext, stages: &[StageRun]) -> Result<(), ArchonError> {
     let mut first_error = None;
     for stage in stages {
         assert_eq!(stage.state, StageState::Running);
         assert!(stage.aether_agent.is_some(), "a review has a running lead");
-        let result = match review::recount(ctx, stage).await {
-            Ok(Some(capped)) => super::stop_capped_review(ctx, capped).await,
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
+        if let Err(error) = review::recount(ctx, stage).await {
             tracing::warn!(stage = %stage.id, %error, "checking a stage's review failed");
             first_error.get_or_insert(error);
         }
@@ -219,9 +214,6 @@ fn track_deadline(
     if running {
         if deadline.is_some_and(|d| held::near(d, now)) {
             stages.nearing.push(stage.clone());
-        }
-        if review::review_fix_waiting(store, &stage.id)? {
-            stages.waiting_on_review.insert(stage.id.clone());
         }
         stages.running.push(stage);
     }
@@ -462,12 +454,6 @@ pub(super) async fn time_out(
     ctx: &DaemonContext,
     id: &StageRunId,
 ) -> Result<FollowUp, ArchonError> {
-    if expired_stage(ctx, id, archon_core::now()).await?.is_none() {
-        return Ok(FollowUp::default());
-    }
-    if let Some(capped) = review::capped_on_failure(ctx, id).await? {
-        return stop_review_loop(ctx, id, &capped.reason).await;
-    }
     let Some(stage) = expired_stage(ctx, id, archon_core::now()).await? else {
         return Ok(FollowUp::default());
     };
@@ -508,21 +494,6 @@ async fn stall(
         return Ok(FollowUp::default());
     };
     stop_if(ctx, &stage.id, &stop.reason, Some(confirmed)).await
-}
-
-/// Fail a `running` stage whose review failed too many rounds with the
-/// `ESCALATE:` `reason`, which ends its run; a second call is a retry.
-pub(super) async fn stop_review_loop(
-    ctx: &DaemonContext,
-    id: &StageRunId,
-    reason: &str,
-) -> Result<FollowUp, ArchonError> {
-    assert!(
-        StageOutcome::ends_run(reason),
-        "a stopped review loop escalates"
-    );
-    tracing::warn!(stage = %id, reason, "review round cap reached; stopping the stage");
-    stop_marked(ctx, id, reason).await
 }
 
 /// Cancel a `running` stage's agent and settle it failed with `reason`, or

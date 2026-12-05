@@ -16,10 +16,11 @@ moves off that head.
 1. **Size.** Read the repository guidance and the pull request's diff from its
    fork point to the head (`git diff {{base_commit}} HEAD`), then the callers
    of what it changes: enough to brief reviewers, not to review it yourself.
-2. **Review.** Delegate the reviewers your contract's Review on record
-   section asks for, each a fresh leaf that shares this workspace and only
-   reads, with `wait: false`. Several work alone, on different models where
-   the policy allows, and never see each other's findings. Hand each:
+2. **Review.** Choose the initial reviewer's model and effort from the allowed
+   models sized to the change's risk and importance, and state one line of why
+   (unless `<stage>.review` pins it). Delegate ONE persistent read-only
+   reviewer (on `strict`, start the second after the first sends its findings) sharing this workspace, with `wait: false`.
+   Hand it:
    - what the pull request claims to do, from its title, description and
      linked issue (`gh pr view <url>`), and the acceptance criteria you read
      from them;
@@ -30,12 +31,12 @@ moves off that head.
      secrets, network or file access, build scripts, CI workflows, new
      dependencies, and anything that runs at install or build time.
 
-   Choose each reviewer's effort, never below one your contract names:
-   medium for ordinary risk, high where security, CI or release machinery
-   is touched. Require the verdict your
-   contract shows, on the head it read, with actionable findings (path,
-   issue, impact, remedy), each marked blocking or not by your contract's
-   blocking class.
+   Require an exhaustive Round 1 (all critiques at once) with concrete
+   evidence (`file:line`, command and output, screenshot for UI, brief/doc
+   quote), blocking by impact only (nits are non-blocking). Reviewer 1 may
+   finish on its own or request ONE additional reviewer (`model`, `focus`,
+   `reason`), up to the hard cap of 2 reviewers total; give the second
+   reviewer the first's findings.
 3. **Verify.** While they read, run the project's build, lint and tests on
    this head once, read-only: build output goes to the cache your contract
    names, never into the tree. A failing check is a blocking finding.

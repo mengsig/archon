@@ -109,6 +109,14 @@ async fn first_run_reviews(h: &Harness) -> FirstRun {
 
 /// Retry `item`, `fresh` or not, and return the new run's lead.
 pub(crate) async fn retried(h: &Harness, item: &QueueItem, fresh: bool) -> StageRun {
+    let prior = h
+        .ctx
+        .store
+        .lock()
+        .await
+        .runs_for_item(&item.id)
+        .unwrap()
+        .len();
     let retry = Request::RetryItem {
         item: item.id.clone(),
         model_plan: None,
@@ -121,7 +129,7 @@ pub(crate) async fn retried(h: &Harness, item: &QueueItem, fresh: bool) -> Stage
     h.dispatch().await;
     let lead = h.running().await.remove(0);
     let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
-    assert_eq!(runs.len(), 2, "the retry is a new run");
+    assert_eq!(runs.len(), prior + 1, "the retry is a new run");
     lead
 }
 
@@ -161,11 +169,14 @@ async fn refused(h: &Harness, item: &QueueItem) -> String {
 /// delegated one delta reviewer of its fix: the record names all four, and not
 /// the worker, whose pass is no review.
 #[tokio::test]
-async fn a_retry_on_the_branch_ships_on_one_delta_pass_of_the_new_commits() {
+async fn an_issued_successor_review_on_retry_ships_on_one_delta_pass_of_the_new_commits() {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
+    let issued = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &issued).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
+    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     assert_ne!(first.lead, lead_agent(&lead), "a new lead");
     let delta = one_delta_pass(&h, &lead, &first.head, Some(&first.reviewers[0])).await;
     assert!(
@@ -188,6 +199,22 @@ async fn a_retry_on_the_branch_ships_on_one_delta_pass_of_the_new_commits() {
     assert_eq!(
         found, expected,
         "the carried whole reads and the delta pass"
+    );
+}
+
+#[tokio::test]
+async fn a_persistent_reviewer_on_retry_cannot_resolve_another_sessions_finding() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let first = first_run_escalates(&h, &item).await;
+    let lead = retried(&h, &item, false).await;
+    let owner = &first.reviewers[0];
+    let reviewer = one_delta_pass(&h, &lead, &first.head, Some(owner)).await;
+    assert_ne!(&reviewer, owner);
+    let error = refused(&h, &item).await;
+    assert!(
+        error.contains(&format!("Reviewer {owner} must verify its own findings")),
+        "{error}"
     );
 }
 
@@ -239,7 +266,13 @@ async fn a_rewritten_history_drops_the_earlier_runs_reviews() {
     );
     assert_ne!(fork, first.head, "the reviewed commit is gone");
     one_delta_pass(&h, &lead, &fork, None).await;
-    let error = refused(&h, &item).await;
+    let branch = h.ctx.store.lock().await.run(&lead.run).unwrap().branch;
+    assert_eq!(
+        pushed(&origin_of(&h), &branch),
+        None,
+        "nothing is delivered"
+    );
+    let error = crate::review_final_read::owed_final_read(&h, &item.id).await;
     assert!(error.contains("1 of the reviewers"), "{error}");
 }
 
@@ -371,11 +404,15 @@ async fn a_listed_workers_recorded_fail_keeps_the_carry() {
 /// The orchestrator accepts the escalated head: its retry moves the open findings
 /// to follow-ups, and the new lead's own whole review of that head stands alone.
 #[tokio::test]
-async fn accepting_the_escalated_head_ships_it_on_a_whole_review_of_its_own() {
+async fn issued_successor_contract_accepting_the_escalated_head_ships_it_on_a_whole_review_of_its_own()
+ {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
+    let issued = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &issued).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
+    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let agent = lead_agent(&lead);
     let again: Vec<AetherAgentId> = (0..3)

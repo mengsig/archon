@@ -1188,8 +1188,7 @@ fn with_open_ids(
         let each = unconfirmed::reasons(history, (beside, &current), open)?;
         why.push_str(&format!(
             ". Open blocking finding IDs: {ids}. Why each is open: {each}. Commit fixes with \
-            `Review-Fix: <id>` trailers. Call `mcp__aether__delegate` with role `reviewer` and \
-            `wait: false` for one reviewer to read {step}. Give it the open IDs and ask it to \
+            `Review-Fix: <id>` trailers. Send {step} to each persistent reviewer with its own open IDs and ask it to \
             return each ID it confirms fixed in `resolved_findings` (`[\"<id>\"]`, or an object \
             with that `id` and an optional `status` of `\"resolved\"` or `\"open\"`) and to list \
             each finding still open again in `findings` with its `id` (an ID in both lists stays \
@@ -2431,6 +2430,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         let named = [("agt_r".to_owned(), verdict)];
 
@@ -2498,6 +2498,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         let named = [("agt_r".to_owned(), verdict)];
         let mut base = Base {
@@ -2526,6 +2527,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         (agent.to_owned(), verdict)
     }
@@ -2749,6 +2751,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         let base = Base {
             branch: "main",
@@ -2797,6 +2800,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         let named = [("agt_r".to_owned(), verdict)];
         let base = Base {

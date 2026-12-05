@@ -51,7 +51,11 @@ async fn an_untallied_review_uses_its_leads_issued_proof_policy() {
                 &h.ctx,
                 &first,
                 "instructions",
-                json!(issued.replace(rule, "")),
+                json!(
+                    issued
+                        .replace("REVIEW VERDICT:", archon_pipeline::contract::PROBE_RULE)
+                        .replace(rule, "")
+                ),
             )
             .await;
         }
@@ -88,59 +92,6 @@ async fn an_untallied_review_uses_its_leads_issued_proof_policy() {
             "{told}"
         );
     }
-}
-
-#[tokio::test]
-async fn an_untallied_fix_review_keeps_its_previously_reviewed_base() {
-    let h = Harness::new().await;
-    let item = reviewed_item(&h, ReviewLevel::Standard).await;
-    let first = h.running().await.remove(0);
-    let lead = lead_agent(&first);
-    let workspace = h.run(&item.id).await.workspace;
-    let base = git(&workspace, &["rev-parse", "HEAD"]);
-    let original = change(&workspace);
-    let whole = reporter(
-        &h,
-        &first,
-        json!({"verdict": "pass", "head": original["commit"], "base": base, "findings": []}),
-    );
-    handle(&h, &whole).await;
-    let tally = read_tally(&h, &first).await;
-    assert_eq!(tally["reports"][0]["head"], original["commit"]);
-
-    let fixed = change(&workspace);
-    let late = h.backend.delegate(&lead, REVIEW_MODEL);
-    retire_model_of(&h, &first).await;
-    h.settle_running(|_| completed("The change is ready."))
-        .await;
-    finish_untallied_review(
-        &h,
-        &late,
-        json!({
-            "verdict": "fail", "head": fixed["commit"], "base": original["commit"],
-            "findings": [{
-                "title": "Missing completion label",
-                "blocking": true,
-                "classification": "pre-existing",
-                "failure_scenario": "Reading the first entry shows a change instead of complete.",
-                "citation": "Each entry must show its completion label.",
-                "evidence": {"path": "change.txt", "line": 1, "quote": "a change"},
-                "paired_heads": {
-                    "path": "change.txt",
-                    "first": {"head": original["commit"], "line": 1, "quote": "a change"},
-                    "delivered": {"head": fixed["commit"], "line": 1, "quote": "a change"}
-                }
-            }]
-        }),
-    );
-    h.dispatch().await;
-    h.dispatch().await;
-    let cold = h.running().await.remove(0);
-    assert_eq!(cold.attempt, 2);
-    assert_ne!(lead_agent(&cold), lead);
-    let told = refusal(precheck(&h, &cold, fixed).await);
-    let (_, names) = offered(&told);
-    assert_eq!(names, [whole.agent.unwrap().to_string(), late.to_string()]);
 }
 
 async fn wake(h: &Harness, first: &StageRun) -> StageRun {
@@ -228,42 +179,6 @@ async fn an_untallied_review_keeps_the_issuing_rule_when_the_resume_spawn_is_mis
         told.contains(&format!("Open blocking finding IDs: {reviewer}:1.")),
         "{told}"
     );
-}
-
-#[tokio::test]
-async fn an_untallied_review_keeps_delta_scope_when_the_resume_spawn_is_missing() {
-    let h = Harness::new().await;
-    let item = reviewed_item(&h, ReviewLevel::Standard).await;
-    let first = h.running().await.remove(0);
-    let workspace = h.run(&item.id).await.workspace;
-    let base = git(&workspace, &["rev-parse", "HEAD"]);
-    let original = change(&workspace);
-    let whole = reporter(
-        &h,
-        &first,
-        json!({"verdict": "pass", "head": original["commit"], "base": base, "findings": []}),
-    );
-    handle(&h, &whole).await;
-    let woken = wake(&h, &first).await;
-    let whole = whole.agent.unwrap();
-    assert_eq!(read_tally(&h, &woken).await["earlier"], json!([whole]));
-    let late = h.backend.delegate(&lead_agent(&woken), REVIEW_MODEL);
-    let delivered = change(&workspace);
-    let cold = retry_failed_lead(&h, &item, &woken).await;
-    forget_resume_spawn(&h, &woken).await;
-
-    let mut finding = pre_existing_completion_label(&original, &delivered);
-    finding["probe"] =
-        json!({"command": "head -n 1 change.txt", "expected": "complete", "observed": "a change"});
-    finish_untallied_review(
-        &h,
-        &late,
-        json!({"verdict": "fail", "head": delivered["commit"], "base": original["commit"],
-            "findings": [finding]}),
-    );
-    let told = refusal(precheck(&h, &cold, delivered).await);
-    let (_, names) = offered(&told);
-    assert_eq!(names, [whole.to_string(), late.to_string()]);
 }
 
 #[tokio::test]
@@ -834,7 +749,7 @@ async fn a_review_no_record_names_beside_an_amended_away_read_is_told_the_level_
     let told = refusal(precheck(&h, &cold, unreviewed.clone()).await);
     assert!(told.contains("of them to name that make it"), "{told}");
     assert!(
-        told.contains("For 3 whole-change review(s) of this head"),
+        told.contains("For 2 whole-change review(s) of this head"),
         "{told}"
     );
     let pass = json!({"verdict": "pass", "head": unreviewed["commit"], "findings": []});
@@ -842,13 +757,11 @@ async fn a_review_no_record_names_beside_an_amended_away_read_is_told_the_level_
     h.backend.complete_delegated(&own[0], pass.clone());
     unreviewed["review"] = pass_by(&own)["review"].clone();
     let one = refusal(precheck(&h, &cold, unreviewed.clone()).await);
-    assert!(one.contains("review level needs 3"), "{one}");
-    // The lead's other reads would stand beside the one it names: they run after the refusal.
-    for _ in 0..2 {
-        own.push(h.backend.delegate(&lead_agent(&cold), REVIEW_MODEL));
-        h.backend
-            .complete_delegated(&own[own.len() - 1], pass.clone());
-    }
+    assert!(one.contains("review level needs 2"), "{one}");
+    // The lead's other read would stand beside the one it names: it runs after the refusal.
+    own.push(h.backend.delegate(&lead_agent(&cold), REVIEW_MODEL));
+    h.backend
+        .complete_delegated(&own[own.len() - 1], pass.clone());
     unreviewed["review"] = pass_by(&own)["review"].clone();
     let accepted = precheck(&h, &cold, unreviewed.clone()).await;
     assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");

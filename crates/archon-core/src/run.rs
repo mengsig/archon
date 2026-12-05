@@ -1616,6 +1616,24 @@ struct StoredTally {
     untold: Vec<TalliedAgent>,
     #[serde(default)]
     named: Vec<TalliedAgent>,
+    #[serde(default)]
+    admitted_reviewers: Vec<TalliedAgent>,
+    #[serde(default)]
+    escalations: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    restate_requested: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    last_inbox: Option<(u64, Option<String>)>,
+    #[serde(default)]
+    pending_notes: Vec<(String, String)>,
+    #[serde(default)]
+    unreadable_final: Option<String>,
+    #[serde(default)]
+    reviewer_cap_hit: bool,
+    #[serde(default)]
+    round_cap_notified: bool,
+    #[serde(default)]
+    migration_notified: bool,
 }
 
 #[derive(Debug, Deserialize)]

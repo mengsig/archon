@@ -899,6 +899,14 @@ impl AgentBackend for AetherBackend {
         self.link.client()?.wake(agent).await.map(|_| ())
     }
 
+    async fn pause_agent(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
+        self.link.client()?.pause_one(agent).await
+    }
+
+    async fn resume_agent(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
+        self.link.client()?.resume(agent).await
+    }
+
     async fn archive(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
         self.link.client()?.archive(agent).await
     }

@@ -22,16 +22,19 @@ async fn lead(h: &Harness) -> (StageRun, AetherAgentId) {
     (lead, agent)
 }
 
-/// The one reviewer model the lead's contract names, as its policy carries it.
+/// A reviewer model the lead's contract allows, as its policy carries it.
 fn named_model(h: &Harness) -> String {
     let policy = h.backend.requests()[0].delegation_policy.clone();
     let named = policy.expect("a lead is bounded").exempt_models;
-    assert_eq!(
-        named.len(),
-        1,
-        "the contract names one reviewer model: {named:?}"
+    assert!(
+        !named.is_empty(),
+        "the contract allows reviewer models: {named:?}"
     );
-    named[0].to_string()
+    named
+        .iter()
+        .find(|m| m.to_string() != REVIEW_MODEL)
+        .unwrap_or(&named[0])
+        .to_string()
 }
 
 /// A reviewer of `lead`'s on `model` whose task failed on the sandbox, as the pump reads it.
@@ -101,9 +104,11 @@ async fn a_reviewer_whose_task_failed_is_replaced_then_stops_the_stage() {
         )),
         "{retry}"
     );
-    let again = format!("on `{named}` again, the only reviewer model your contract names");
     assert!(
-        retry.contains(&again),
+        retry.contains("the other reviewer models your contract names")
+            || retry.contains(&format!(
+                "on `{named}` again, the only reviewer model your contract names"
+            )),
         "never a model the watchdog cancels: {retry}"
     );
     assert!(still_running(&h, &stage).await, "the lead replaces it");
@@ -185,8 +190,11 @@ async fn a_readable_verdict_between_failures_keeps_the_replacement() {
     );
     let later = failed_reviewer(&h, &lead, REVIEW_MODEL).await;
     let note = note_on(&h, &lead, &later);
-    let other = format!("same read on one of `{named}`, the other reviewer models");
-    assert!(note.contains(&other), "{note}");
+    assert!(
+        note.contains(&format!("`{named}`"))
+            && note.contains("the other reviewer models your contract names"),
+        "{note}"
+    );
     assert!(note.contains("delegate one new reviewer"), "{note}");
     assert!(!note.contains("Delegate no other reviewer"), "{note}");
     let replacement = failed_reviewer(&h, &lead, &named).await;

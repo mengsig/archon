@@ -19,7 +19,6 @@ use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use super::notice::HelperNotice;
 use crate::context::DaemonContext;
 use crate::executor::{FollowUp, notify, resume};
 use crate::legacy_owed;
@@ -49,7 +48,7 @@ pub(super) struct Delivery {
     #[serde(default)]
     pub note: RefusedNote,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub helpers: Option<HelperNotice>,
+    pub helpers: Option<String>,
     /// The text is the operator's own note alone, so it goes as their relayed
     /// message; otherwise as Archon's note, as is a step owed before this was kept.
     pub relay: bool,
@@ -156,15 +155,6 @@ pub(super) fn owe(
     stage: &StageRunId,
     delivery: Delivery,
 ) -> Result<(), ArchonError> {
-    let (key, raw) = appended(store, stage, delivery)?;
-    store.kv_set(&key, &raw)
-}
-
-pub(super) fn appended(
-    store: &Store,
-    stage: &StageRunId,
-    delivery: Delivery,
-) -> Result<(String, String), ArchonError> {
     assert!(!delivery.is_empty(), "a delivery brings something");
     assert!(!delivery.key.is_empty(), "a delivery is keyed");
     assert!(
@@ -173,7 +163,7 @@ pub(super) fn appended(
     );
     let mut all = load(store, stage)?;
     all.push(delivery);
-    Ok((key(stage), serde_json::to_string(&all)?))
+    store.kv_set(&key(stage), &serde_json::to_string(&all)?)
 }
 
 /// Whether stage run `stage` is still owed a model step for `choice`, which
@@ -270,7 +260,7 @@ async fn make(
     );
     assert!(!delivery.key.is_empty(), "Aether dedupes by key");
     if delivery.helpers.is_some() {
-        return tell_helpers(ctx, stage, agent, delivery).await;
+        return tell_helpers(ctx, agent, delivery).await;
     }
     // A resumed attempt settles on its turn's last word, so the turn is left to end (§6.7).
     let resumed = stage.aether_task.is_none();
@@ -477,16 +467,16 @@ fn current_limits(
         return Ok(delivery.clone());
     }
     let stored = match crate::executor::load_spawn(store, stage) {
-        Ok(spawn) => spawn,
+        Ok(spawn) => spawn.request,
         Err(ArchonError::NotFound(_)) => return Ok(delivery.clone()),
         Err(error) => return Err(error),
     };
     let deadline = delivery
         .deadline
-        .map(|asked| stored.request.deadline.map_or(asked, |now| now.max(asked)));
+        .map(|asked| stored.deadline.map_or(asked, |now| now.max(asked)));
     let cost_budget_usd = delivery
         .cost_budget_usd
-        .map(|asked| stored.granted_budget().unwrap_or(asked));
+        .map(|asked| stored.cost_budget_usd.unwrap_or(asked));
     assert!(
         deadline >= delivery.deadline,
         "a deadline is only ever raised"
@@ -724,38 +714,19 @@ async fn tell_lead<'a>(
 /// Tell every live agent beneath `lead`; one that ended needs no telling.
 async fn tell_helpers(
     ctx: &DaemonContext,
-    stage: &StageRun,
     lead: &AetherAgentId,
     delivery: &Delivery,
 ) -> Result<bool, ArchonError> {
-    let notice = delivery.helpers.as_ref().expect("a helpers step");
+    let text = delivery.helpers.as_deref().expect("a helpers step");
     let helpers = match ctx.backend.descendants(lead).await {
         Ok(helpers) => helpers,
         Err(error) if resume::unanswered(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if !helpers
-        .iter()
-        .any(|helper| helper.state == DescendantState::Live)
-    {
-        return Ok(true);
-    }
-    let text = notice.text(ctx).await?;
     for helper in helpers.iter().filter(|h| h.state == DescendantState::Live) {
         assert_ne!(&helper.agent, lead, "an agent is not beneath itself");
-        let message = match notice.for_recipient(ctx, &helper.agent, &text).await {
-            Ok(Some(message)) => message,
-            Ok(None) => continue,
-            Err(error) if resume::unanswered(&error) => return Ok(false),
-            Err(error @ ArchonError::Invalid(_)) => {
-                let error = error.with_detail(&format!("scope handoff to {}", helper.agent));
-                refused(ctx, stage, &error, None).await?;
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
         let key = format!("{}:{}", delivery.key, helper.agent);
-        match tell(ctx, &helper.agent, &message, &key, delivery.relay).await {
+        match tell(ctx, &helper.agent, text, &key, delivery.relay).await {
             Ok(()) => {}
             Err(error) if resume::unanswered(&error) => return Ok(false),
             Err(refusal) => {
@@ -786,7 +757,7 @@ mod tests {
         assert!(!step.relay, "no authority without provenance");
         let mark = |said: &str| format!("{UNKNOWN_PROVENANCE} {said}");
         assert_eq!(step.lead, Some(mark("lead")));
-        assert_eq!(step.helpers, Some(HelperNotice::Text(mark("helpers"))));
+        assert_eq!(step.helpers, Some(mark("helpers")));
         assert_eq!(step.note, RefusedNote::Note(Some(mark("note"))));
 
         let mut bare = serde_json::json!({"key": "k", "lead": "lead", "note": "lead"});

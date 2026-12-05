@@ -60,7 +60,6 @@ pub fn item(repo: Option<&Repo>, title: &str) -> QueueItem {
     let mut plan = ModelPlan::default();
     plan.0.insert("implement".into(), vec![choice()]);
     QueueItem {
-        scope: Default::default(),
         intent: None,
         onto: None,
         id: QueueItemId::new(),

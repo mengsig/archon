@@ -12,8 +12,6 @@
 //! a carried fail, anchored or not, stands as one of this attempt would.
 
 mod cut;
-mod repair;
-pub(super) use repair::{Missing, outstanding};
 mod fixes;
 mod unconfirmed;
 
@@ -637,28 +635,22 @@ pub(super) fn one_read_settles(
     }
     // Named reads lead `placed`, so the final read joins them last, before the unnamed.
     let mut with_final = placed.to_vec();
-    with_final.insert(named_count(placed), passing_probe(FINAL_READ, head, None));
-    Ok(counted(history, &with_final, head, owed)?.is_ok())
-}
-
-fn passing_probe(agent: &str, head: &str, base: Option<&str>) -> Placed {
-    assert!(!agent.is_empty());
-    assert!(
-        base.is_none_or(|base| base != head),
-        "a delta must have a diff"
+    with_final.insert(
+        named_count(placed),
+        Placed {
+            agent: FINAL_READ.to_owned(),
+            named: true,
+            left_out: false,
+            carried: false,
+            pass: true,
+            head: head.to_owned(),
+            base: None,
+            scope_known: true,
+            superseded: false,
+            claims: Arc::default(),
+        },
     );
-    Placed {
-        agent: agent.to_owned(),
-        named: true,
-        left_out: false,
-        carried: false,
-        pass: true,
-        head: head.to_owned(),
-        base: base.map(str::to_owned),
-        scope_known: true,
-        superseded: false,
-        claims: Arc::default(),
-    }
+    Ok(counted(history, &with_final, head, owed)?.is_ok())
 }
 
 /// The readers a record of at most `limit` names keeps of `placed`, or `None`.
@@ -2428,8 +2420,18 @@ mod tests {
         git(&repo, &["checkout", "-q", "run"]);
         git(&repo, &["merge", "-q", "--no-edit", &upstream]);
         let head = git(&repo, &["rev-parse", "HEAD"]);
-        let data = serde_json::json!({"verdict": "pass", "head": head, "base": upstream});
-        let verdict = Verdict::read_result("", Some(&data), &BTreeSet::new()).unwrap();
+        let verdict = Verdict {
+            pass: true,
+            head: head.clone(),
+            base: Some(upstream.clone()),
+            scope_known: true,
+            findings: None,
+            blocking: None,
+            blocking_findings: Vec::new(),
+            listed_findings: Vec::new(),
+            resolved_findings: Vec::new(),
+            open_findings: Some(Vec::new()),
+        };
         let named = [("agt_r".to_owned(), verdict)];
 
         let mut history = History::new(&repo);
@@ -2495,7 +2497,6 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
-            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         };
         let named = [("agt_r".to_owned(), verdict)];
@@ -2524,7 +2525,6 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
-            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         };
         (agent.to_owned(), verdict)
@@ -2748,7 +2748,6 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
-            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         };
         let base = Base {
@@ -2797,7 +2796,6 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
-            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
         };
         let named = [("agt_r".to_owned(), verdict)];

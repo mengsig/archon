@@ -45,7 +45,6 @@ async fn enqueue_into(
     autonomy: AutonomyPatch,
 ) -> Result<QueueItem, ArchonError> {
     let request = EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
@@ -1341,7 +1340,6 @@ async fn enqueue_reviewing(
 ) -> Result<QueueItem, ArchonError> {
     let stages = [(stage.to_owned(), plan().0["implement"].clone())];
     let request = EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
@@ -1413,7 +1411,6 @@ async fn a_pipeline_with_review_stages_refuses_another_level() {
     let stages =
         ["implement", "review", "ship"].map(|s| (s.to_owned(), plan().0["implement"].clone()));
     let request = |review| EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

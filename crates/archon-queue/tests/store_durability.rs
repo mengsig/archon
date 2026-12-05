@@ -51,7 +51,6 @@ fn populate(store: &mut Store) -> (Vec<QueueItem>, archon_core::run::PipelineRun
         .insert_item(&item(Some(&repo), "a"), Some("k-a"))
         .unwrap();
     let b = QueueItem {
-        scope: Default::default(),
         intent: None,
         dependencies: vec![a.id.clone()],
         ..item(Some(&repo), "b")
@@ -151,13 +150,11 @@ fn everything_survives_a_reopen() {
         .unwrap();
     assert_eq!(next.seq, 3);
     let again = QueueItem {
-        scope: Default::default(),
         intent: None,
         id: archon_core::id::QueueItemId::new(),
         ..items.last().unwrap().clone()
     };
     let again = QueueItem {
-        scope: Default::default(),
         intent: None,
         state: QueueState::Queued,
         ..again
@@ -425,7 +422,6 @@ fn racing_idempotent_enqueues_create_one_item() {
         .map(|_| {
             let (path, barrier) = (Arc::clone(&path), Arc::clone(&barrier));
             let attempt = QueueItem {
-                scope: Default::default(),
                 intent: None,
                 id: archon_core::id::QueueItemId::new(),
                 ..template.clone()

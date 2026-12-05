@@ -295,7 +295,7 @@ fn outcome_cost_tracks_late_provider_settlement_in_both_directions() {
                 .route_evidence(None, "direct", "implement", None)
                 .unwrap()[0]
                 .median_cost_usd,
-            Some(cost)
+            cost
         );
     }
 }
@@ -344,7 +344,7 @@ fn outcomes_captured_without_estimates_learn_the_codex_estimate() {
     let stats = store.learning_stats(None).unwrap();
     assert_eq!(stats.pipelines[0].median_cost_usd, 0.75);
     let routed = store.route_evidence(None, "direct", "implement", None);
-    assert_eq!(routed.unwrap()[0].median_cost_usd, Some(0.75));
+    assert_eq!(routed.unwrap()[0].median_cost_usd, 0.75);
     assert_eq!(store.spend_for_item(&item.id, false).unwrap(), 0.0);
 }
 

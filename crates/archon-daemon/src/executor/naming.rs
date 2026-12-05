@@ -122,7 +122,6 @@ mod tests {
                 tier: None,
             },
             prompt: "do it".into(),
-            brief_spans: Vec::new(),
             instructions: "contract".into(),
             timeout_minutes: 30,
             allow_delegation: false,

@@ -597,7 +597,6 @@ fn queue_item(repo: &Repo) -> QueueItem {
     let mut plan = ModelPlan::default();
     plan.0.insert("implement".into(), vec![choice()]);
     QueueItem {
-        scope: Default::default(),
         intent: None,
         onto: None,
         id: QueueItemId::new(),

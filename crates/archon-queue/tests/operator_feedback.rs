@@ -68,8 +68,8 @@ fn routing_keeps_a_recorded_alias_apart_from_its_current_target() {
     assert_eq!(
         rows,
         vec![
-            ("claude-code/claude-opus-5-5".to_string(), 1, Some(3.0)),
-            ("claude-code/opus".to_string(), 1, Some(1.0)),
+            ("claude-code/claude-opus-5-5".to_string(), 1, 3.0),
+            ("claude-code/opus".to_string(), 1, 1.0),
         ]
     );
 }

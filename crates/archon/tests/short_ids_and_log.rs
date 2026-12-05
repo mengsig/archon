@@ -39,7 +39,6 @@ struct Fake {
 fn item(id: &str, title: &str) -> QueueItem {
     let now = archon_core::now();
     QueueItem {
-        scope: Default::default(),
         intent: None,
         onto: None,
         id: QueueItemId::parse(id).unwrap(),

@@ -46,8 +46,6 @@ pub(super) struct Report {
     pub finding_count: Option<usize>,
     pub findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub withdrawn_findings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_findings: Option<Vec<String>>,
     /// How many children the lead had when its task settled: a reviewer created
@@ -65,7 +63,6 @@ fn read_base<'de, D: serde::Deserializer<'de>>(
 impl Report {
     /// `child`'s `verdict`, settled when its lead had `seen` children.
     pub fn new(child: &Descendant, verdict: &Verdict, seen: usize) -> Self {
-        assert!(super::admission::is_reviewer(&child.role));
         assert!(!verdict.head.is_empty(), "a verdict identifies its head");
         assert!(seen > 0, "the child is among those its lead had");
         assert_eq!(verdict.findings.unwrap_or(0), verdict.listed_findings.len());
@@ -80,7 +77,6 @@ impl Report {
             finding_count: verdict.findings,
             findings: verdict.listed_findings.clone(),
             resolved_findings: verdict.resolved_findings.clone(),
-            withdrawn_findings: verdict.withdrawn_findings.clone(),
             open_findings: verdict.open_findings.clone(),
             seen: Some(seen),
         }
@@ -118,11 +114,6 @@ impl Report {
             listed_findings: self.findings.clone(),
             resolved_findings: if scope_known {
                 self.resolved_findings.clone()
-            } else {
-                Vec::new()
-            },
-            withdrawn_findings: if scope_known {
-                self.withdrawn_findings.clone()
             } else {
                 Vec::new()
             },
@@ -180,10 +171,6 @@ impl Report {
                 field("resolved_findings"),
                 listed.as_deref().unwrap_or_default(),
             ),
-            withdrawn_findings: ReviewFinding::withdrawn(
-                field("resolved_findings"),
-                listed.as_deref().unwrap_or_default(),
-            ),
             open_findings: Some(ReviewFinding::held_open(field("resolved_findings"))),
             findings: listed.unwrap_or_default(),
             // A review stage is no child of a lead.
@@ -225,10 +212,7 @@ struct ReadHead {
 
 /// The contract `stage`'s lead was issued; `None` for a stage with no stored spawn,
 /// which holds the rules rendered now.
-pub(super) fn issued_contract(
-    store: &Store,
-    stage: &StageRun,
-) -> Result<Option<String>, ArchonError> {
+fn issued_contract(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
     let spawn = crate::executor::issuing_spawn(store, &stage.id)?;
     Ok(spawn.map(|spawn| spawn.request.instructions))
 }
@@ -546,9 +530,6 @@ pub(super) struct Finding {
     pub id: String,
     pub description: String,
     pub blocking: bool,
-    /// Every evidence entry its listings gave, so a relisting that gives less keeps the rest.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    evidence: Vec<Value>,
     found_in: RoundId,
     resolved_in: Option<RoundId>,
     /// The delivery gate credited this reviewer from an earlier stage.
@@ -675,7 +656,6 @@ impl<'a> Rounds<'a> {
                     id: blocker.id.clone(),
                     description: blocker.description.clone(),
                     blocking: true,
-                    evidence: Vec::new(),
                     found_in: RoundId {
                         stage: stage.to_owned(),
                         number: last,
@@ -708,6 +688,11 @@ impl<'a> Rounds<'a> {
                     Some(review.finding_ids.iter().all(|id| resolved.contains(id)));
             }
         }
+    }
+
+    pub fn blocking_at(&self, head: &str) -> Vec<(&str, &str)> {
+        self.at_head(head)
+            .map_or_else(Vec::new, |round| round.open_findings(true))
     }
 
     pub fn reported_blockers(&self, head: &str) -> Vec<(&str, &str)> {
@@ -796,6 +781,32 @@ fn group(reports: &[Report]) -> Vec<Vec<&Report>> {
 }
 
 impl<'a> Round<'a> {
+    fn open_findings(&self, blocking_only: bool) -> Vec<(&str, &str)> {
+        let mut unlisted: BTreeMap<&str, &str> = self
+            .open
+            .iter()
+            .filter(|f| !blocking_only || f.blocking)
+            .map(|f| (f.id.as_str(), f.description.as_str()))
+            .collect();
+        let mut findings: BTreeSet<_> = self
+            .reviews
+            .iter()
+            .flat_map(Review::findings)
+            .filter(|(id, _)| unlisted.contains_key(id))
+            .map(|(id, f)| (id, f.description.as_str()))
+            .collect();
+        for (id, _) in &findings {
+            unlisted.remove(id);
+        }
+        findings.extend(unlisted);
+        assert!(
+            findings
+                .iter()
+                .all(|(id, text)| !id.is_empty() && !text.is_empty())
+        );
+        findings.into_iter().collect()
+    }
+
     fn record(
         &mut self,
         findings: &mut BTreeMap<String, Finding>,
@@ -906,23 +917,9 @@ fn record_finding(
                     && !has_recorded_inspection(&finding.description)));
         // Whether it cites comes from its own field: free text may read like a citation.
         let drops_citation = recorded_citation(&prior.description).is_some() && !finding.cited;
-        // A finding stored before evidence was kept carries it only in its description.
-        if prior.evidence.is_empty() && recorded_evidence(&prior.description) {
-            prior
-                .evidence
-                .push(Value::String(prior.description.clone()));
+        if finding.blocking && !drops_proof && !drops_citation {
+            prior.description = finding.description.clone();
         }
-        let unseen = |entries: &[Value], seen: &[Value]| {
-            let unseen = entries.iter().filter(|entry| !seen.contains(entry));
-            unseen.cloned().collect::<Vec<_>>()
-        };
-        let earlier = unseen(&prior.evidence, &finding.evidence);
-        let later = unseen(&finding.evidence, &prior.evidence);
-        prior.description = match finding.blocking && !drops_proof && !drops_citation {
-            true => with_evidence("earlier", &earlier, &finding.description),
-            false => with_evidence("later", &later, &prior.description),
-        };
-        prior.evidence.extend(later);
         return prior.id.clone();
     }
     let id = format!("{agent}:{}", index + 1);
@@ -932,7 +929,6 @@ fn record_finding(
             id: id.clone(),
             description: finding.description.clone(),
             blocking: finding.blocking,
-            evidence: finding.evidence.clone(),
             found_in: at.clone(),
             resolved_in: None,
             resolved_by: None,
@@ -940,26 +936,6 @@ fn record_finding(
     );
     assert!(prior.is_none(), "a reporter uses its own id space once");
     id
-}
-
-/// `description` led by the evidence `entries` it does not show, from another listing
-/// of the same finding; a probe or inspection still ends it.
-fn with_evidence(label: &str, entries: &[Value], description: &str) -> String {
-    let Some(line) = archon_pipeline::review::evidence_line(entries) else {
-        return description.to_owned();
-    };
-    let led = format!("[{label} evidence: {line}] {description}");
-    assert!(led.ends_with(description) && !led.contains('\n'));
-    led
-}
-
-/// Whether a recorded description renders evidence or an inspection; a probe is no
-/// evidence, as a later probe replaces it.
-fn recorded_evidence(description: &str) -> bool {
-    let marked = [" (evidence: ", "; evidence: "]
-        .iter()
-        .any(|mark| description.contains(mark));
-    marked || has_recorded_inspection(description)
 }
 
 pub(in crate::executor) fn attach(
@@ -1160,7 +1136,6 @@ mod tests {
             findings: ReviewFinding::listed(&serde_json::json!({ "findings": findings }))
                 .expect("a list"),
             resolved_findings: Vec::new(),
-            withdrawn_findings: Vec::new(),
             open_findings: Some(Vec::new()),
             seen: None,
         }
@@ -1269,8 +1244,10 @@ mod tests {
             crate::executor::failure_class::tests::stage(StageState::Running, Effort::Medium);
         let rounds = Rounds::new(&stage, &reports, Vec::new(), 1);
         let racy = &rounds.findings["agt_a:1"].description;
-        let cited = format!("racy (citation: no lost updates; probe: {first})");
-        assert_eq!(racy, &format!("[later evidence: src/a.rs:9] {cited}"));
+        assert_eq!(
+            racy,
+            &format!("racy (citation: no lost updates; probe: {first})")
+        );
         assert_eq!(recorded_citation(racy).as_deref(), Some("no lost updates"));
 
         // A title that reads like a citation is none: only its own field cites.
@@ -1282,10 +1259,7 @@ mod tests {
         ));
         let rounds = Rounds::new(&stage, &reports, Vec::new(), 1);
         let kept = &rounds.findings["agt_a:1"].description;
-        assert!(
-            kept.ends_with(racy.as_str()),
-            "the recorded citation stays: {kept}"
-        );
+        assert_eq!(kept, racy, "the recorded citation stays");
         reports.pop();
 
         reports.push(failed_read(
@@ -1296,8 +1270,10 @@ mod tests {
         ));
         let rounds = Rounds::new(&stage, &reports, Vec::new(), 1);
         let racy = &rounds.findings["agt_a:1"].description;
-        let reworded = format!("racy yet (citation: atomic writes; probe: {first})");
-        assert_eq!(racy, &format!("[earlier evidence: src/a.rs:9] {reworded}"));
+        assert_eq!(
+            racy,
+            &format!("racy yet (citation: atomic writes; probe: {first})")
+        );
     }
 
     #[test]
@@ -1353,71 +1329,5 @@ mod tests {
         let later = RecordedIds::reading(&attempts, "agt_later").expect("read once");
         assert_eq!(answerable(later, "agt_later"), ["agt_first:1"]);
         assert!(RecordedIds::reading(&attempts, "agt_never").is_none());
-    }
-
-    #[test]
-    fn a_relisting_keeps_the_evidence_recorded_before() {
-        let shot = serde_json::json!("before.png");
-        let led = with_evidence(
-            "earlier",
-            &[shot, serde_json::json!(2)],
-            "cropped (evidence: x)",
-        );
-        assert_eq!(
-            led,
-            "[earlier evidence: before.png; 2] cropped (evidence: x)"
-        );
-        assert_eq!(
-            with_evidence("later", &[], "cropped"),
-            "cropped",
-            "nothing to add"
-        );
-    }
-
-    /// A finding stored before evidence was kept loses no evidence its description gives.
-    #[test]
-    fn a_relisting_of_a_finding_stored_before_evidence_keeps_its_description() {
-        use serde_json::json;
-        let inspected = |path: &str| {
-            let quote = json!({"path": path, "line": 8, "quote": "let x = 1;"});
-            format!("cropped (citation: the spec; inspection: {quote})")
-        };
-        for (stored, relisted, cited) in [
-            (
-                "cropped (evidence: before.png)".to_owned(),
-                "still cropped".to_owned(),
-                false,
-            ),
-            (inspected("old.rs"), inspected("new.rs"), true),
-        ] {
-            let legacy = json!({"id": "agt_a:1", "description": stored, "blocking": true,
-                "found_in": {"stage": "review", "number": 1}, "resolved_in": null});
-            let legacy: Finding = serde_json::from_value(legacy).expect("a pre-upgrade finding");
-            assert!(
-                legacy.evidence.is_empty(),
-                "stored without an evidence list"
-            );
-            let mut findings = BTreeMap::from([("agt_a:1".to_owned(), legacy)]);
-            let relisted = ReviewFinding {
-                description: format!("{relisted} (evidence: after.png)"),
-                blocking: true,
-                id: Some("agt_a:1".into()),
-                path: None,
-                category: None,
-                cited,
-                evidence: vec![json!("after.png")],
-            };
-            let at = RoundId {
-                stage: "review".into(),
-                number: 2,
-            };
-            let id = record_finding(&mut findings, "agt_b", 0, &relisted, &at, &[]);
-            let kept = &findings[&id].description;
-            assert!(
-                kept.contains(&stored) && kept.contains("after.png"),
-                "{kept}"
-            );
-            assert_eq!(findings[&id].evidence.len(), 2, "both attachments are kept");
-        }
     }
 }

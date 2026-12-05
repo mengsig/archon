@@ -185,34 +185,20 @@ pub(crate) fn answer(
     if !text.contains("[clarification:") {
         return Ok(());
     }
-    let at = archon_core::now();
     for mut record in records(store, None, true)? {
-        if apply_answer(&mut record, target, text, at) {
-            store.kv_set(&key(&record.id), &serde_json::to_string(&record)?)?;
+        if record.agent != *target || !text.contains(&format!("[clarification:{}]", record.id)) {
+            continue;
         }
+        assert!(!text.trim().is_empty(), "a marked answer contains text");
+        assert_eq!(&record.agent, target);
+        assert!(record.resolution.is_none());
+        record.resolution = Some(ClarificationResolution::Answered {
+            answer: text.into(),
+            at: archon_core::now(),
+        });
+        store.kv_set(&key(&record.id), &serde_json::to_string(&record)?)?;
     }
     Ok(())
-}
-
-pub(crate) fn apply_answer(
-    record: &mut Clarification,
-    target: &AetherAgentId,
-    text: &str,
-    at: Timestamp,
-) -> bool {
-    if record.resolution.is_some()
-        || record.agent != *target
-        || !text.contains(&format!("[clarification:{}]", record.id))
-    {
-        return false;
-    }
-    assert!(!text.trim().is_empty(), "a marked answer contains text");
-    assert!(record.deadline > record.asked_at);
-    record.resolution = Some(ClarificationResolution::Answered {
-        answer: text.into(),
-        at,
-    });
-    true
 }
 
 /// Assumed records without a delivery marker are the outbox, including immediate fallbacks.

@@ -64,7 +64,6 @@ fn shown(head: &str) -> Value {
 /// A `direct` item onto #100, enqueued and dispatched.
 async fn running_onto(h: &Harness) -> QueueItem {
     let asked = EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: Some(OntoTarget::Pr(100)),
         stage_timeouts: Default::default(),

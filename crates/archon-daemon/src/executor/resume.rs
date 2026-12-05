@@ -85,22 +85,13 @@ pub(super) fn takeover(
     }
     // Notes steered in while it was parked reached the reviewers, not it.
     let item = store.run(run)?.item;
-    let location = (&item, issuing.request.workspace.as_path());
     let notes = steer::notes_since(store, &item, parked_at)?
         .into_iter()
-        .map(|record| {
-            steer::note_message(
-                record.note.as_deref().expect("steer note"),
-                record.by,
-                record.scope_version,
-                location,
-            )
-            .map(|text| ParkedNote {
-                text,
-                by: record.by,
-            })
+        .map(|(by, note)| ParkedNote {
+            text: steer::note_message(&note, by),
+            by,
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
     Ok(Takeover::Resume(KeptAgent {
         agent,
         message: message.clone(),
@@ -429,7 +420,7 @@ async fn update_kept(
     assert_eq!(stage.state, StageState::Spawning);
     let cost_budget_usd = {
         let store = ctx.store.lock().await;
-        regranted_cap(&store, stage, agent, stored.granted_budget())?
+        regranted_cap(&store, stage, agent, stored.request.cost_budget_usd)?
     };
     let park = stored
         .item_deadline

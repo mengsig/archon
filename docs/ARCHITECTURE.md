@@ -3013,12 +3013,13 @@ blockers with it, so no stated defect is lost. Nothing passes by that
 refusal: the lead must replace the reviewer, and the gate reads the
 replacement as before. A delta re-review must confirm each blocking ID before
 the change ships. An explicit still-open disposition after a resolution
-requires another confirmation. At `REVIEW_ROUND_CAP` (two), the lead commits
-fixes for all open blockers and finishes, and Archon escalates: no third round. The
-watchdog's reviewer admission refuses any further reviewer once an attempt has failed
-two rounds, or has delegated the reviewers its review asks for and one verifier
-(`review_admitted:` per run, stage, attempt and slot; replays count once). The cap
-never leaves the lead waiting on a message that does not come.
+requires another confirmation. At `REVIEW_ROUND_CAP` (three), the lead stays
+live while it commits fixes for all open blockers. The live-stage sweep checks for a descendant
+commit on the run branch and a `Review-Fix: <id>` trailer for every blocker.
+Once those commits exist, the lead delegates one final review of that exact
+delta. Archon can adopt one already-started confirmation and checks its base,
+head, and explicit dispositions against the authorized scope. The cap never
+leaves the lead waiting on a message that does not come.
 Events start the count, but a reviewer's `task.completed` arrives while Aether
 still lists it live and the event after it can be lost, so the sweep counts
 too: each pass for a stage waiting on its lead, and once a minute for every
@@ -3027,17 +3028,24 @@ and a stop saved but never issued is issued, whether or not the count
 succeeds. A child whose result cannot be read keeps every later child unread,
 so no verdict is read without the finding IDs before it; what was read up to
 it is saved. One that cites a finding ID of an earlier reviewer not read yet,
-still listed live or with its event still to come, waits for it the same way. A stage
+still listed live or with its event still to come, waits for it the same way.
+While trailers are missing,
+archond tells the lead which capped IDs have none after which head, and tells
+it again each time that changes, back to an earlier list included. A stage
 whose count or handoff fails (git, Aether) for `REVIEW_CAP_WAIT_MINUTES`
 without one success, while its review is capped or its unread children could
 cap it, is ended too, the error in its reason. A reviewer still listed live
 that one of them waits on counts as unread here. If the children cannot even
 be listed, a review one round short of the cap is bounded the same way.
-When the capped lead finishes, fails or times out,
-its settle counts the same rounds and fails the stage with the `ESCALATE:`
-error below, whatever a later reviewer said. After `REVIEW_CAP_WAIT_MINUTES` (30) with no
-child of the lead running and no new commit since the cap or the lead's last
-one, archond ends the stage itself with that error, naming what it waited for. When a finding list is too large for an inbox
+After `REVIEW_CAP_WAIT_MINUTES` (30) with no
+child of the lead running, counted for the trailers from the cap or the
+lead's last commit, and for the confirmation reviewer from its instructions,
+archond ends the stage itself with the `ESCALATE:` error below, naming what
+it waited for. A tally saved before the bound existed, with its confirmation
+instructions delivered, is swept too until its confirmation passes, and its
+bound starts at that sweep. The reviewer must explicitly resolve every capped ID and pass the
+delta. A new or unresolved blocker ends the stage. The normal branch and
+coverage checks still apply. When a finding list is too large for an inbox
 message or a resumed objective, it is written in full to an ignored file
 under `.archon/reports/` in the shared worktree.
 When the cap stops the stage, it fails with an
@@ -3049,7 +3057,7 @@ a non-fresh `retry_item`; accept the head with a `retry_item` whose
 `brief_append` moves the open findings to follow-ups, and whose new lead has
 the head read whole again by as many reviewers as the level needs; or stop by
 leaving the item failed. The cap is per stage attempt, so the retry's run gets
-two rounds of its own.
+three rounds of its own.
 
 Reviews carry across runs on one branch. When it checks a stage, archond also
 reads the completed `reviewer` children of the same stage's leads in the item's
@@ -3310,17 +3318,10 @@ on the same one when it names no other. Aether does not say which reviewer
 replaces which, so a reviewer delegated after a failure settled (each record
 keeps how many children the lead had then, as reports do) stands for its
 replacement: if it cannot run either, the note asks the lead to `fail_task`
-with `REVIEWER INFRASTRUCTURE:`. The stop persists and blocks further
-reviewer dispatches, a passing settlement and a retry of that assignment.
-The stage's keyed stop note can follow an earlier retry note and stays owed
-until delivered or the stage ends. A readable reviewer closes its failure
-alone, and a parallel reviewer delegated before the failure gets its own
-replacement. The record holds the identities of the reviewers present at
-settlement, so pruning an earlier child cannot shift the boundary. Replay
-keeps legacy closures without recorded reviewer identities when event order
-is unavailable. Measured order can reopen a legacy closure if it shows the
-reader was parallel. The record grants up to eight replacement
-opportunities and records the first further failure as exhaustion. An earlier archond's
+with `REVIEWER INFRASTRUCTURE:`, and later ones are left to the gate; a
+readable one closes that failure alone, and after a stop closes nothing. A
+parallel reviewer delegated before gets its own replacement. The record holds
+eight failures; each one past it gets the stop note too. An earlier archond's
 record (agents alone) reads as failures any later one replaces. That prefix
 ends the run at once, like `BLOCKED:` and `ESCALATE:`, as no fix loop can mend a
 sandbox. The run is classed `infrastructure`, never `review`. When
@@ -4804,13 +4805,13 @@ can reach the socket (§5.5).
 | `list_repos` | `{}` | `RepoList` |
 | `model_policy` | `{repo?}` | `ModelPolicy` |
 | `register_repo` | `{path, name?, ship?, base_branch?, default_pipeline?}` | `RepoAdd` (never raises a ceiling) |
-| `enqueue` | `{repo?, pipeline?, title, brief, request_excerpt?, priority?, depends_on?, onto?, tags?, model_plan?, model_reasons?, budget_usd?, stage_timeouts?, deadline?, idempotency_key?, autonomy?, origin?}` | `Enqueue` |
+| `enqueue` | `{repo?, pipeline?, title, brief, priority?, depends_on?, onto?, tags?, model_plan?, model_reasons?, budget_usd?, stage_timeouts?, deadline?, idempotency_key?, autonomy?, origin?}` | `Enqueue` |
 | `list_queue` | `{states?, repo?, pipeline?, tag?, limit?}` | `ListItems` |
 | `get_item` | `{item}` | `GetItem` (stage summaries and errors clipped at 1500 characters, naming `get_stage`, and the run unless it is the latest) |
 | `get_stage` | `{item, run?, stage?, attempt?, slot?, offset?, limit?}` | `GetStage` |
 | `update_item` | `{item, priority?, model_plan?, model_reasons?, tags?, add_depends_on?, budget_usd?, stage_timeouts?, deadline?, brief_append?}` | `UpdateItem` (not after success; on a running item `model_plan` and `brief_append` are steered into its run, §6.6; neither while dispatching) |
 | `steer_item` | `{item, note?, stage?, model?, effort?, budget_usd?, stage_timeouts?, extend_minutes?, abort_stage?, then?: retry\|skip\|goto, goto?, insert_stage?: {stage, from?, after?}, switch_pipeline?}` | `SteerItem` (§6.6; at least one change) |
-| `enqueue_initiative` | `{title, contract, atomic?, members: [{repo, brief, request_excerpt?, title?, pipeline?, model_plan?, autonomy?, after?}], idempotency_key?}` | `EnqueueInitiative` (§8.9; members validated as enqueues, created together) |
+| `enqueue_initiative` | `{title, contract, atomic?, members: [{repo, brief, title?, pipeline?, model_plan?, autonomy?, after?}], idempotency_key?}` | `EnqueueInitiative` (§8.9; members validated as enqueues, created together) |
 | `update_initiative` | `{initiative, contract_append \| contract}` | `UpdateInitiative` (§8.9) |
 | `cancel_item` | `{item, reason?}` | `CancelItem` |
 | `retry_item` | `{item, model_plan?, model_reasons?, fresh?, brief_append?}` | `RetryItem` (§13: `fresh` starts again from the base branch) |
@@ -5165,8 +5166,7 @@ to `archon chat`.
   `note` on `steer_item`, `archon queue retry --append`) is appended to the
   brief under a dated `## Amendment (<UTC time>)` heading, so every later
   stage prompt carries it, and a progress note records it against the item.
-  Its exact text is also retained as a new item scope version for later stages
-  and children. A running item's live agents are sent it (§6.6); only an item that is
+  A running item's live agents are sent it (§6.6); only an item that is
   dispatching is refused.
 - Cleanup: after `succeeded` with a completed ship-kind stage in the run's
   frozen pipeline, repository ship mode `pr`, and when

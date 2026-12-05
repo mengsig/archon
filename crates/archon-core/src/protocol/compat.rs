@@ -3,8 +3,7 @@
 use super::graph::TaskEdgeKind;
 use super::{
     Change, ChangeSubject, DESIGN_PROTOCOL_VERSION, ErrorCode, ErrorReply,
-    FIRST_FEATURE_PROTOCOL_VERSION, ItemSummary, Reply, Request, ServerFrame,
-    UPDATE_CONTROL_PROTOCOL_VERSION, WaitingReasonCode,
+    FIRST_FEATURE_PROTOCOL_VERSION, ItemSummary, Reply, Request, ServerFrame, WaitingReasonCode,
 };
 use crate::autonomy::{AutonomyPatch, AutonomyPolicy, ProposalMode};
 use crate::catalog::{StageKind, StageSummary};
@@ -40,7 +39,6 @@ pub struct ClientFeatures {
     enqueue_advice: bool,
     steer_adoption: bool,
     legacy_design_types: bool,
-    legacy_restart_default: bool,
 }
 
 impl ClientFeatures {
@@ -55,7 +53,6 @@ impl ClientFeatures {
             enqueue_advice: features.iter().any(|f| f == client_feature::ENQUEUE_ADVICE),
             steer_adoption: features.iter().any(|f| f == client_feature::STEER_ADOPTION),
             legacy_design_types: false,
-            legacy_restart_default: false,
         }
     }
 
@@ -67,7 +64,6 @@ impl ClientFeatures {
             enqueue_advice: true,
             steer_adoption: true,
             legacy_design_types: false,
-            legacy_restart_default: false,
         }
     }
 
@@ -79,7 +75,6 @@ impl ClientFeatures {
             Self::default()
         };
         client.legacy_design_types = version < DESIGN_PROTOCOL_VERSION;
-        client.legacy_restart_default = version == UPDATE_CONTROL_PROTOCOL_VERSION;
         client
     }
 
@@ -150,10 +145,9 @@ impl ClientFeatures {
             Request::SetSettings {
                 legacy_proposals, ..
             } => *legacy_proposals = self.legacy_design_types,
-            // Protocol 27 clients could send the previous default explicitly.
-            Request::Upgrade(upgrade)
-                if self.legacy_restart_default && upgrade.drain_secs == 30 * 60 =>
-            {
+            // Both releases speak 27, and the earlier one always sent its
+            // default explicitly. The current CLI cannot send this wait.
+            Request::Upgrade(upgrade) if upgrade.drain_secs == 30 * 60 => {
                 upgrade.drain_secs = DEFAULT_DRAIN_SECS;
             }
             _ => {}

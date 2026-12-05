@@ -54,7 +54,6 @@ fn insert_at(
 
 fn member(after: &[usize]) -> InitiativeMember {
     InitiativeMember {
-        request_excerpt: None,
         intent: None,
         repo: RepoRef("alpha".into()),
         brief: "a member".into(),

@@ -109,7 +109,6 @@ fan_out = 2                  # default 1; parallel agents, 1..=16 (a team's is i
 gate = "all_pass"            # default none; none | all_pass | majority | any
 timeout_minutes = 60         # deprecated, stops nothing: default 120, 1..=43200 (30 days); the hang guard stops a stage
 effort = "medium"            # default medium; what a model_plan gets without an effort, above it needs a model_reasons entry
-min_effort = "medium"        # optional minimum effort for learned routing
 min_tier = "strong"          # default: the tier asked for; the lowest tier a weighted provider may offer here
 tier = "strong"              # default: the pipeline's default choice; this stage's tier when the plan names no model
 allow_delegation = false     # true lets the stage agent delegate, whatever the item's tools
@@ -386,35 +385,41 @@ recorded, as nothing was narrowed. This is how an operator's "no sub-agents"
 constraint in a brief is enforced at delegation rather than left as prose; an
 absent key keeps the pipeline default.
 
-Orchestrator enqueues bind the exact words that govern the item in
-`request_excerpt` or select a versioned approved intent. Direct submissions
-can use `archon queue add --request-excerpt-file` to supply a separate source.
-For split work, supply only the words that apply to that item. A bound
-approved intent supplies its selected requirements and their referenced images.
-Direct submissions can also use the brief as their source. Items queued before
-scope provenance was recorded are marked legacy. Each brief append or steer
-note adds an immutable version with the amendment's exact text.
+A lead's brief to a child is its own summary of the request, so Archon also
+sends every child delegated beneath a running stage the item's request
+verbatim, as an Archon note the moment it sees the child created (Aether folds
+it into the child's running turn). The note puts the brief's exact bytes between
+`<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>` lines.
+Past 16 KiB it is cut on a character boundary, followed by one line giving the
+bytes omitted and the path of `.archon/reports/request-<item>.txt` in the run's
+worktree, which holds it whole. A child with role `reviewer` is also told to
+check each stated requirement against the change; children read the documents
+the brief names themselves. Archon records, per stage run, each child the note
+reached and sends a recorded child nothing more; it never reads a child's
+instructions to guess whether it holds the brief. A child created before
+Archon records its stage's spawn reply is noted as pending and briefed once
+the stage runs; a delivery that fails then is retried every dispatch pass. A note Aether refuses is
+skipped only for a child Aether reports ended or no longer knows; for any other,
+the stage's lead is warned to pass the request on itself (the operator, when the
+lead refuses that too). Each work stage's contract puts
+the request's explicit constraints (process, scope, "no sub-agents", file or
+tool limits) above the stage's default process.
 
-Each fresh stage receives the retained scope alongside its work order.
-Archon sends that scope to every delegated child. Inline text sits between
-`<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>`.
-When the framed text exceeds 16 KiB, the note points to the whole text in a
-read-only, versioned attachment in the run's `.archon/reports/` directory.
-Large work orders and live amendments also travel by attachment.
-Reviewers get the order to check the scope under the rules issued to their lead.
-
-With Aether's `child_preamble` feature, a delegating lead's create includes
-this scope. Aether prepends it to the instructions of each child and its
-descendants. Archon sends reviewers their review order and sends the full scope
-note when the inherited version is older. Archon fixes the choice in the lead's
-stored create and reuses that payload on retries. A create with a preamble
-waits for support if Aether reconnects without it. If the feature was absent
-when the lead's create was stored, its children receive the note when Archon
-sees them created. Deferred children are briefed when the stage runs.
-Archon freezes each note before sending it so a
-retry sends the same bytes. If Aether refuses delivery to a live child,
-Archon asks the lead to pass the scope on and informs the operator if that
-request is also refused.
+When Aether advertises the `child_preamble` feature, a lead that may delegate
+is created with that same text, framed alike, as its `config.child_preamble`.
+Aether prepends it, delimited, to the instructions of every child the lead
+delegates and of their descendants, so each starts with the request rather than
+receiving it later. Aether refuses a preamble over 16 KiB, so here the cut
+leaves room for the framing and keeps the whole within it, with the same
+omitted-bytes line; the whole text is the stage run's own snapshot,
+`.archon/reports/request-<item>.<stage run>.txt`, which nothing rewrites. Such a
+lead's children get no note with the request; a `reviewer` is sent only its
+order to check each requirement. A lead whose contract was issued before
+blockers needed a probe has its reviewers sent the order of then, so they mark
+blocking what its review is read by. Once the item's brief is amended, a child
+created after it gets the current request as the note above, since its
+preamble holds the earlier one. Against an Aether without the feature, every
+child gets the note as above.
 
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,
@@ -482,7 +487,7 @@ A `pass` with a supported blocker is refused. A `fail` counts as a review
 round when it has a blocker. A `fail` whose blockers all became follow-ups
 passes with those findings, including when a re-review lists only new test
 gaps.
-A `result` or `status` that is exactly
+A `verdict` (or `result`, `status`) that is exactly
 `approve_with_nonblocking_finding(s)` or `pass_with_nonblocking_finding(s)`
 reads as `pass`, with every rule of a pass: it needs its `head`, and a
 blocking finding beside it refuses it. A `VERDICT:` line or prose saying so
@@ -496,11 +501,12 @@ agent cannot be asked again). Each reviewer gets one note and a stage
 attempt at most two; the gate still judges the record as before.
 
 For providers that auto-complete a task from final text, Archon also accepts
-this object as the entire `summary`, as its one fenced `json` block with prose
-outside it, or the `complete_task` arguments `{"summary": "...", "structured":
-{...}}` written out as the whole summary; it then moves into `structured`
-(see Review record intake). The object opening the summary before other text
-is refused with a correction. A `head` or
+this object as the entire `summary` when `structured` states no verdict, or the
+`complete_task` arguments `{"summary": "...", "structured": {...}}` written
+out as that summary, or this object opening the summary on lines of its own
+at column 0 followed by text, as long as that text holds no fenced block and
+no `{` and does not open with `[`, its final `VERDICT:` line (if any) agrees, and nothing
+else in it takes a pass back as text after a pass line would. A `head` or
 `base` the JSON leaves out or null comes from a `structured` without a
 verdict, else from the summary's `head:`/`base:` lines. A reviewer that
 cannot set `structured` is told to make the object its whole summary.
@@ -535,19 +541,15 @@ missing `pr`, an empty `pr.body`, a short commit hash): finished, reviewed
 work is not lost to a record-format slip. The stage is entered once more with
 the refusal quoted.
 The reviewers it then names are checked as above, so they must be agents it
-delegated itself with role `reviewer`. A lead stopped by a record refusal
-can reuse an independently verified pass in the repair turn when the
-reviewed head is still checked out and the worktree has no pending tracked
-changes or non-ignored untracked product files. Untracked files under
-`.archon/evidence/` and `.archon/reports/` are allowed. An explicit
-`FAIL` still fails the run. The repair attempt is marked as one on its stage run: a
+delegated itself. The repair attempt is marked as one on its stage run: a
 second broken record fails the run, with no fix loop, as does an invalid
 ship record on that attempt, and a kept agent is not asked for its record
 again. Where `[review] auto_repair` is on, the
 item's one automatic retry may still follow that failed run. In a stage that
-owes a record, a fail verdict in `structured` or in the summary's last
-`VERDICT:` line fails the stage as sent, with or without a gate. Other
-operator blockers and escalations end the stage as reported. When a resumed agent
+owes a record, a stated failure always wins over it: a fail verdict in
+`structured` or in the summary's last `VERDICT:` line, or a summary that
+opens with `ESCALATE:` or `BLOCKED:`, fails the stage as sent, with or
+without a gate, gets no repair turn and ships nothing. When a resumed agent
 writes more after its record block, its whole reply is its summary. A stage
 whose outcome was recorded before repair turns existed keeps the decision
 taken then. At `none` the contract tells the agent to delegate no
@@ -606,12 +608,12 @@ same-branch retry gets the finding IDs the delivery gate held open.
 
 A review loop is capped. A round is a commit a reviewer of the lead failed
 with a blocking finding, parallel reviewers of one head being one round. At
-the second failed round in one stage attempt, with no third round, Archon fails
-the stage with an `ESCALATE:` error, whether the lead completes or fails, and the lead
-commits its fixes before it finishes. One attempt also delegates at most the
-reviewers its review asks for and one verifier; Archon cancels any further
-reviewer, and a replayed creation of an admitted one is not counted twice. The error
-lists the open blocking findings (the
+the third failed round in one stage attempt, Archon needs commits with a
+`Review-Fix` trailer for every open blocker and one confirmation of the
+exact fix delta. It can use an already-started confirmation that passes the
+final fixes and explicitly settles each blocker. If confirmation fails or
+the capped wait expires, Archon fails the stage with an `ESCALATE:` error
+that lists the open blocking findings (the
 last round's, each with its place and remedy, then those only earlier rounds
 listed) and names the reviewers whose results hold them in full: the run ends
 and the orchestrator reshapes or retries the item. The stop is marked before
@@ -1093,10 +1095,6 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   `VERDICT: FAIL`. Each finding is marked `"blocking": true` when the stage
   prompt's rule makes it fail the verdict, else `false`; an unmarked finding
   blocks when its severity is `blocking`, `blocker`, `critical` or `high`.
-  A standalone `kind = "review"` stage gives each blocking finding a
-  verbatim `citation` and a rerunnable `probe` with `command`, `expected`,
-  and `observed`. Submission and settlement both enforce the evidence rule
-  in the issued contract. Earlier contracts allow a citation or evidence.
   Archon stores why a verdict reads as unknown beside it (`verdict_note`:
   `disputed_pass`, `missing_verdict_line` or `hedged_verdict`). Before it
   finishes, the agent calls `submit_verdict` with the result it is about to
@@ -1444,13 +1442,6 @@ medium, `strong` high, never above the policy's `max_effort`. Archon refuses a p
 not have, lists more choices than a stage has agents, or picks a model the
 policy does not allow.
 
-Learned routing honors the stage's `min_tier` and `min_effort` when set.
-Archon applies the configured tier and effort caps first. The stage's
-ordinary `tier` and `effort` defaults are advisory for learning. An explicit
-plan still takes precedence, and the usual defaults fill any stage without
-an eligible learned route. `archon lessons why` shows the selected learned
-model and effort, the evidence behind it, and whether its cost is unknown.
-
 ## Overriding a built-in
 
 To change a built-in pipeline, for example to give `refactor` two
@@ -1559,31 +1550,13 @@ and has it reviewed:
   three where the level asks for three. Follow-ups (non-blocking findings)
   are listed in the `pr.body` and left.
 - **Review orders.** On the initial read, review the whole change against the
-  original request and its specs: every changed file, naming the files
-  covered, and report every finding in one verdict, general, design and UX
-  ones included, a recurring pattern named once with every instance listed.
-  Each finding attaches any evidence it has as an `evidence` list of strings
-  or objects (a failing command and its output or stderr, an exit status, a
-  file:line or code quote, a screenshot or artifact path, a doc reference, a
-  URL or text); a `path` is optional. Findings block by impact: wrong,
-  unsafe, not what was asked, or worse than an approved design; style nits
-  and problems the change did not introduce are follow-ups.
-  Where a requirement is written, a blocker quotes it in `citation`; where a
-  check can be rerun, it gives a `probe` with `command`, `expected`, and
-  `observed`. Archon blocks on a finding marked blocking that has at least
-  one evidence entry (a citation or probe counts) or a file location; one
-  with neither is a follow-up, and the reviewer's precheck says so. On a fix
-  review, a finding that passes this rule is then judged by its fix-scope
-  `classification` as below. A standalone review stage has no later round,
-  so its gate refuses a blocker with neither.
+  original request and its specs and report every finding in one verdict.
+  Each blocker needs a verbatim requirement `citation` and a rerunnable
+  `probe` with `command`, `expected`, and `observed`. For a defect provable by
+  inspection, `evidence` containing the code `path`, positive `line`, and
+  verbatim `quote` can replace the probe. Unsupported claims are follow-ups.
   On a fix review, use the full original request for reference and the list
-  of open IDs and required fixes as the mandate, and check only the fixes and
-  what they touched: a new blocker stays blocking when a fix caused it, when
-  it is a serious security or data-loss defect, or when the comparison is
-  inconclusive; only a proven pre-existing, non-serious one is a follow-up. The lead fixes
-  the whole list in one batch, records each finding as fixed, disputed with
-  why, or a follow-up, and corrects a refused review record itself rather
-  than delegating another reviewer for it. Read the delta from the
+  of open IDs and required fixes as the mandate. Read the delta from the
   last reviewed head. Return confirmed IDs in `resolved_findings` and keep
   the ID on each finding still open.
 - **New findings on a fix review.** Give each would-be blocker its own
@@ -1601,42 +1574,11 @@ and has it reviewed:
   and use a bare verdict in the summary. A positive blocker count, an open
   blocker, or ambiguous prose anywhere in the report holds a pass. A note
   about a completed fix needs confirmation in `resolved_findings`.
-- **Review record intake.** Archon normalizes each reviewer's record once,
-  where it enters the daemon, and the precheck and settlement both read the
-  result. There is one record: `structured`, or a summary that is the JSON
-  record with a `verdict` (the whole summary, its one fenced block, or the
-  whole `{summary, structured}` arguments), which moves into `structured`,
-  its absent `head` and `base` filled as the gate fills a summary verdict's.
-  A record beside other text in any other form, two different records, a
-  `structured` without a verdict naming other values (a `status` or `result`
-  stating a verdict counts as one), or summary JSON giving `findings` or
-  `resolved_findings` outside the one record, beside a wrapper's
-  `structured` included, are refused; other
-  JSON without a `verdict`, such as a test report, stays in the summary as
-  evidence. The `verdict`
-  is the word `pass` or `fail` in any case or padding and nothing else; an
-  explanation belongs in the prose or an `explanation` field, which a fix
-  review's pass reads as it reads the prose. Unknown fields
-  are ignored and a null optional field is absent. A finding whose `status` is
-  `withdrawn`, `resolved`, `fixed`, `superseded` or `closed` (any case) never
-  blocks, and with an `id`, even alone, it settles that ID unless an open entry
-  lists the same ID. A file location is a `path` or `file`, a fix review's
-  `delta_lines` (a changed line or a list of them) or its `paired_heads`
-  object's `path`, and the handoff names it; only the first listing of a
-  recorded blocker's ID continues it without support of its own. `evidence`
-  is a list of strings, numbers, flags or objects kept whole with the finding
-  through retries and handoffs, rendered whole however long, and a relisting keeps the evidence recorded
-  before (for a finding recorded before evidence lists, its described
-  evidence or inspection). A fix-scope `classification` is read in any case; on a fix review an
-  open finding's label naming two fix scopes is refused. A known field of the
-  wrong type (a `line` is a number or text; text such as `"8"` reads as 8), a
-  null, blank or nested-list evidence entry, or an unknown `status` is
-  refused, naming the field to correct in the same record: no new reviewer is
-  needed. A reviewer's refused record reads to the gate as an invalid verdict
-  carrying that correction, never as a result Aether could not show.
 - **Already-issued contracts.** A lead issued its contract before the two
-  orders keeps its original reviewer instructions on both reads; the gate
-  holds every record to the evidence-or-location rule above.
+  orders keeps its original reviewer instructions and evidence rules on
+  both reads. Under the probe rule a new blocker missing a citation or a
+  complete probe becomes a follow-up. Under the earlier rule a blocker
+  needs a citation or evidence, and a finding missing both is refused.
   The lead rereads the cited text before fixing; a finding the request or spec
   refutes it disputes, quoting that text, instead of changing code, and the
   next reviewer upholds it with a citation or withdraws it with
@@ -1646,12 +1588,15 @@ and has it reviewed:
   `"verdict": "unable"` with a `reason`: no verdict and no round, as is a
   reviewer whose task failed. Its lead replaces it once, on another reviewer
   model its contract names. If that fails too, or more than eight
-  reviewers of the attempt could not run, Archon records exhaustion,
-  cancels further reviewer dispatches, and settles the stage as
-  `REVIEWER INFRASTRUCTURE:`. At two failed rounds, commit fixes for every
-  open blocker with `Review-Fix: <id>` trailers and finish: Archon escalates,
-  with no third round, or ends the stage after 30 minutes
-  with no new commit and nothing the lead delegated running. A
+  reviewers of the attempt could not run, the lead ends the stage with
+  `REVIEWER INFRASTRUCTURE:`, an infrastructure failure that is not a
+  review failure. At three failed rounds, finish committing fixes for every
+  open blocker with `Review-Fix: <id>` trailers and wait for Archon to request
+  one final confirmation; Archon sends it, or ends the stage after 30 minutes
+  with no new commit and nothing the lead delegated running. While trailers are
+  missing it names the IDs and the head they must follow, and says so again when
+  either changes. Large finding lists are linked from the handoff.
+  Missing fixes, a failed confirmation, or early completion escalates. A
   retry on the same branch keeps the earlier runs' reviews while the branch
   holds their heads, so its new lead owes only the whole reads they lack and
   a delta review of its own commits; a

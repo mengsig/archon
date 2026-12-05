@@ -684,74 +684,6 @@
       ],
       "type": "object"
     },
-    "BriefScope": {
-      "properties": {
-        "amendments": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "baseline": {
-          "description": "The original brief before its first amendment, when no excerpt was supplied.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "source": {
-          "$ref": "#/$defs/BriefSource"
-        }
-      },
-      "required": [
-        "source"
-      ],
-      "type": "object"
-    },
-    "BriefSource": {
-      "oneOf": [
-        {
-          "properties": {
-            "kind": {
-              "const": "legacy",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "const": "submitted_brief",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "const": "request_excerpt",
-              "type": "string"
-            },
-            "text": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "text"
-          ],
-          "type": "object"
-        }
-      ]
-    },
     "BrowserStatus": {
       "description": "The preview browser's state.",
       "oneOf": [
@@ -7431,13 +7363,6 @@
           ],
           "description": "Required unless the pipeline has `requires_repo = false`."
         },
-        "request_excerpt": {
-          "description": "Verbatim text relevant to this item, excluding unrelated conversation.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "stage_timeouts": {
           "additionalProperties": {
             "format": "uint32",
@@ -9096,13 +9021,6 @@
         "repo": {
           "$ref": "#/$defs/RepoRef"
         },
-        "request_excerpt": {
-          "description": "Exact request text relevant to this member's work.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "title": {
           "type": [
             "string",
@@ -10112,15 +10030,6 @@
             "string",
             "null"
           ]
-        },
-        "scope": {
-          "$ref": "#/$defs/BriefScope",
-          "default": {
-            "source": {
-              "kind": "legacy"
-            }
-          },
-          "description": "Provenance and immutable versions of the item's scope."
         },
         "spent_usd": {
           "format": "double",
@@ -14133,15 +14042,6 @@
             "null"
           ]
         },
-        "scope": {
-          "$ref": "#/$defs/BriefScope",
-          "default": {
-            "source": {
-              "kind": "legacy"
-            }
-          },
-          "description": "Provenance and immutable versions of the item's scope."
-        },
         "stage_timeouts": {
           "additionalProperties": {
             "format": "uint32",
@@ -15094,15 +14994,6 @@
                     "null"
                   ]
                 },
-                "scope": {
-                  "$ref": "#/$defs/BriefScope",
-                  "default": {
-                    "source": {
-                      "kind": "legacy"
-                    }
-                  },
-                  "description": "Provenance and immutable versions of the item's scope."
-                },
                 "stage_timeouts": {
                   "additionalProperties": {
                     "format": "uint32",
@@ -15362,15 +15253,6 @@
                     "string",
                     "null"
                   ]
-                },
-                "scope": {
-                  "$ref": "#/$defs/BriefScope",
-                  "default": {
-                    "source": {
-                      "kind": "legacy"
-                    }
-                  },
-                  "description": "Provenance and immutable versions of the item's scope."
                 },
                 "stage_timeouts": {
                   "additionalProperties": {
@@ -22321,15 +22203,6 @@
             "null"
           ]
         },
-        "scope_version": {
-          "description": "Item scope version introduced by this note. Missing on older steers.",
-          "format": "uint",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
         "what": {
           "description": "One line naming everything the steer changed.",
           "type": "string"
@@ -24274,7 +24147,7 @@
     "restart_aether_plan"
   ],
   "min_web_protocol_version": 23,
-  "protocol_version": 28,
+  "protocol_version": 27,
   "server_frame": {
     "$ref": "#/$defs/ServerFrame"
   },

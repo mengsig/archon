@@ -36,7 +36,6 @@ async fn set(
 
 fn enqueue(pipeline: Option<&str>, budget_usd: Option<f64>) -> Request {
     Request::Enqueue(EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         repo: repo(),

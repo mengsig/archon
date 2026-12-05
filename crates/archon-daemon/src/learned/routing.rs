@@ -3,157 +3,36 @@ use archon_core::error::ArchonError;
 use archon_core::feedback::ChoiceStanding;
 use archon_core::id::{QueueItemId, RepoId};
 use archon_core::model::{Effort, ModelChoice, ModelPlan, ModelRef};
-use archon_core::model_tier::{ModelCatalog, Tier};
-use archon_core::outcome::{DiffSize, LearnedRoute};
-use archon_core::plan_origin::{PlanSource, PlannedPlan};
+use archon_core::model_tier::Tier;
+use archon_core::outcome::DiffSize;
 use archon_core::policy::ModelPolicy;
 use archon_pipeline::PipelineSpec;
-use archon_pipeline::spec::StageSpec;
 use archon_queue::Store;
 use archon_queue::store::{CohortEvidence, RouteEvidence, RouteQuery};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-/// The caps on learned choices. With sizing enabled, evidence above the
-/// effort cap may still supply a model, whose effort is held to the cap.
-#[derive(Clone, Copy)]
-pub(crate) struct Limits<'a> {
-    pub policy: &'a ModelPolicy,
-    pub max_tier: Tier,
-    pub sizing_cap: Option<Effort>,
+/// The policy learned routes are chosen within. With effort sizing on, a
+/// route's effort is advice the sizer replaces, so the effort cap rules out no model.
+pub(crate) fn advice_policy(policy: &ModelPolicy, sizing: bool) -> ModelPolicy {
+    let mut advice = policy.clone();
+    if sizing {
+        advice.max_effort = None;
+    }
+    assert!(advice.max_effort.is_none() || advice == *policy);
+    advice
 }
 
-impl<'a> Limits<'a> {
-    pub(crate) fn new(
-        config: &archon_core::config::Config,
-        policy: &'a ModelPolicy,
-        max_tier: Tier,
-    ) -> Self {
-        let sizing = config.models.effort_sizing();
-        let sizing_cap = if sizing {
-            crate::sizing::carried_cap(config, policy)
-        } else {
-            None
-        };
-        assert_eq!(sizing_cap.is_some(), sizing);
-        assert!(sizing_cap.is_none_or(|cap| policy.max_effort.is_none_or(|max| cap <= max)));
-        Self {
-            policy,
-            max_tier,
-            sizing_cap,
-        }
+/// `plan` chosen within [`advice_policy`], each effort held to `cap`, the
+/// policy's, until the sizer decides it.
+pub(crate) fn held_to(mut plan: ModelPlan, cap: Option<Effort>) -> ModelPlan {
+    let Some(cap) = cap else {
+        return plan;
+    };
+    for choice in plan.0.values_mut().flatten() {
+        choice.effort = choice.effort.min(cap);
     }
-
-    pub(crate) fn effective_effort(self, choice: &ModelChoice) -> Effort {
-        let Some(cap) = self.sizing_cap else {
-            return choice.effort;
-        };
-        let effort = choice.effort.min(cap);
-        if effort == Effort::XHigh && !archon_core::effort_sizing::supports_x_high(&choice.model) {
-            return Effort::High;
-        }
-        effort
-    }
-
-    fn allows(
-        self,
-        catalog: &ModelCatalog,
-        stage: Option<&StageSpec>,
-        choice: &ModelChoice,
-    ) -> bool {
-        let listed = eligible_model(catalog, &choice.model, self.max_tier);
-        if listed.as_ref() != Some(&choice.model)
-            || !self.policy.permits_model(&choice.model)
-            || !catalog.picks_unasked(&choice.model, self.policy)
-            || self
-                .policy
-                .check_effort(self.effective_effort(choice))
-                .is_err()
-        {
-            return false;
-        }
-        stage.is_none_or(|stage| self.meets_minima(catalog, stage, choice))
-    }
-
-    fn meets_minima(self, catalog: &ModelCatalog, stage: &StageSpec, choice: &ModelChoice) -> bool {
-        let effort = self.effective_effort(choice);
-        let min_tier = stage.min_tier.map(|floor| floor.min(self.max_tier));
-        let cap = self.sizing_cap.or(self.policy.max_effort);
-        let min_effort = stage
-            .min_effort
-            .map(|floor| cap.map_or(floor, |cap| floor.min(cap)));
-        assert!(effort <= choice.effort);
-        assert!(self.sizing_cap.is_none_or(|cap| effort <= cap));
-        min_tier.is_none_or(|floor| {
-            catalog
-                .tier_of(&choice.model)
-                .is_some_and(|tier| tier >= floor)
-        }) && min_effort.is_none_or(|floor| effort >= floor)
-    }
-
-    /// Retry can fill a learned slot again if its current stage requires more.
-    pub(crate) fn release_below_minima(
-        self,
-        catalog: &ModelCatalog,
-        spec: &PipelineSpec,
-        item: &QueueItemId,
-        plan: &mut PlannedPlan,
-    ) -> Result<(), ArchonError> {
-        for (key, origins) in plan.origins(item) {
-            let ([origin], Some(stage)) = (origins.as_slice(), spec.stage(&key)) else {
-                continue;
-            };
-            let choices = &plan.0[&key];
-            assert_eq!(choices.len(), 1, "the origins describe the carried plan");
-            if origin.model.source != PlanSource::Learned
-                || !origin.model.is_movable()
-                || !origin.effort.is_movable()
-            {
-                continue;
-            }
-            if let Some(tier) = stage.min_tier
-                && let Some(reason) = catalog.not_ready_reason()
-            {
-                return Err(ArchonError::Unavailable(format!(
-                    "check the minimum tier {tier} for stage {key:?} of {item} on retry: {reason}"
-                )));
-            }
-            if !self.meets_minima(catalog, stage, &choices[0]) {
-                let removed = plan.remove_key(&key);
-                assert!(removed, "the rejected slot is released for filling");
-            }
-        }
-        Ok(())
-    }
-
-    fn cap_plan(self, mut plan: ModelPlan) -> Result<ModelPlan, ArchonError> {
-        for choice in plan.0.values_mut().flatten() {
-            choice.effort = self.effective_effort(choice);
-        }
-        self.policy.check_plan(&plan)?;
-        Ok(plan)
-    }
-}
-
-type Selection = (ModelPlan, BTreeMap<String, String>);
-
-/// Store these values with the item plan they describe.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct RoutingUpdate(Vec<(String, String)>);
-
-impl RoutingUpdate {
-    pub(crate) fn entries(&self) -> Vec<(&str, &str)> {
-        self.0
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect()
-    }
-
-    pub(crate) fn save_new(&self, store: &Store) -> Result<(), ArchonError> {
-        for (key, value) in &self.0 {
-            store.save_learning_value(key, value)?;
-        }
-        Ok(())
-    }
+    assert!(plan.0.values().flatten().all(|c| c.effort <= cap));
+    plan
 }
 
 /// What the evidence of `repo` picks for the stages of `spec` within
@@ -162,139 +41,82 @@ pub(crate) fn default_plan(
     store: &Store,
     repo: Option<&RepoId>,
     spec: &PipelineSpec,
-    limits: Limits<'_>,
+    policy: &ModelPolicy,
+    max_tier: Tier,
 ) -> Result<ModelPlan, ArchonError> {
-    let (plan, _) = select_plan(store, repo, spec, limits, None, None, |_| true)?;
+    let (plan, _) = select_plan(store, repo, spec, (policy, max_tier), None, None)?;
     assert!(
         plan.0.keys().all(|stage| spec.stage(stage).is_some()),
         "evidence is read per stage of the pipeline"
     );
-    limits.cap_plan(plan)
+    policy.check_plan(&plan)?;
+    Ok(plan)
 }
 
-/// The learned choices for the stages `prefilled` leaves out, kept for the
+/// The learned choices for the stages `explicit` leaves out, kept for the
 /// item with the evidence behind each so `lessons why` can show it.
 pub(crate) fn plan_for_item(
     store: &Store,
     item: &QueueItemId,
     repo: Option<&RepoId>,
     spec: &PipelineSpec,
-    limits: Limits<'_>,
-    (prefilled, kept_learned): (&ModelPlan, impl Fn(&str) -> bool),
-) -> Result<(ModelPlan, RoutingUpdate), ArchonError> {
+    (policy, max_tier): (&ModelPolicy, Tier),
+    explicit: &ModelPlan,
+) -> Result<ModelPlan, ArchonError> {
     if !store.learning_config()?.enabled {
-        return Ok(Default::default());
+        return Ok(ModelPlan::default());
     }
     let key = format!("learning/routing/{item}");
     let saved_key = format!("learning/choices/{item}");
-    let saved = saved_selection(store, &saved_key, (repo, spec), limits, item)?;
-    let (plan, reasons) = match saved {
-        Some(saved) => saved,
+    let saved = store
+        .kv_get(&saved_key)?
+        .map(|raw| {
+            serde_json::from_str::<(ModelPlan, BTreeMap<String, String>)>(&raw)
+                .map_err(|e| ArchonError::Corrupt(format!("stored model defaults: {e}")))
+        })
+        .transpose()?;
+    let catalog = store.model_catalog();
+    let (mut plan, mut reasons) = match saved {
+        Some(saved)
+            if policy.check_plan(&saved.0).is_ok()
+                && saved.0.0.values().flatten().all(|choice| {
+                    eligible_model(&catalog, &choice.model, max_tier)
+                        .is_some_and(|id| id == choice.model)
+                        && catalog.picks_unasked(&choice.model, policy)
+                }) =>
+        {
+            saved
+        }
         _ => select_plan(
             store,
             repo,
             spec,
-            limits,
+            (policy, max_tier),
             Some(item),
             item_size(store, item)?,
-            |_| true,
         )?,
     };
-    let mut effective = limits.cap_plan(plan.clone())?;
-    let reported = effective_reasons(&effective, &reasons, prefilled, kept_learned);
-    effective
-        .0
-        .retain(|stage, _| !prefilled.0.contains_key(stage));
-    assert!(
-        effective
-            .0
-            .keys()
-            .all(|stage| !prefilled.0.contains_key(stage))
-    );
-    let saved = serde_json::to_string(&(plan, reasons))
-        .map_err(|e| ArchonError::Corrupt(format!("encode learned plan: {e}")))?;
-    let report = serde_json::to_string(&reported)
-        .map_err(|e| ArchonError::Corrupt(format!("encode routing evidence: {e}")))?;
-    Ok((
-        effective,
-        RoutingUpdate(vec![(saved_key, saved), (key, report)]),
-    ))
-}
-
-fn effective_reasons(
-    effective: &ModelPlan,
-    reasons: &BTreeMap<String, String>,
-    prefilled: &ModelPlan,
-    kept_learned: impl Fn(&str) -> bool,
-) -> BTreeMap<String, String> {
-    assert!(reasons.keys().all(|stage| effective.0.contains_key(stage)));
-    let mut reported = BTreeMap::new();
-    for (stage, choices) in &effective.0 {
-        assert_eq!(choices.len(), 1, "one learned choice per stage");
-        if let Some(asked) = prefilled.0.get(stage)
-            && (asked != choices || !kept_learned(stage))
-        {
-            continue;
-        }
-        let prefix = format!("{} {}:", choices[0].model, choices[0].effort);
-        let detail = match reasons.get(stage) {
-            Some(reason) if reason.starts_with(&prefix) => reason.clone(),
-            Some(reason) => {
-                format!(
-                    "{prefix} effective choice within current caps. Historical route was {reason}"
-                )
-            }
-            None => format!(
-                "{prefix} reused the saved learned choice. Historical explanation unavailable."
-            ),
-        };
-        reported.insert(stage.clone(), detail);
-    }
-    reported
-}
-
-fn saved_selection(
-    store: &Store,
-    key: &str,
-    (repo, spec): (Option<&RepoId>, &PipelineSpec),
-    limits: Limits<'_>,
-    item: &QueueItemId,
-) -> Result<Option<Selection>, ArchonError> {
-    let Some(raw) = store.kv_get(key)? else {
-        return Ok(None);
-    };
-    let mut saved: Selection = serde_json::from_str(&raw)
-        .map_err(|e| ArchonError::Corrupt(format!("stored model defaults: {e}")))?;
-    let (plan, reasons) = &mut saved;
-    let catalog = store.model_catalog();
-    let mut invalid = BTreeSet::new();
-    plan.0.retain(|id, choices| {
-        let Some(stage) = spec.stage(id) else {
-            return false;
-        };
-        let eligible = choices.len() == 1 && limits.allows(&catalog, Some(stage), &choices[0]);
-        if !eligible {
-            invalid.insert(id.clone());
-        }
-        eligible
-    });
+    plan.0.retain(|stage, _| spec.stage(stage).is_some());
     reasons.retain(|stage, _| plan.0.contains_key(stage));
-    if !invalid.is_empty() {
-        let (replacements, explanations) = select_plan(
-            store,
-            repo,
-            spec,
-            limits,
-            Some(item),
-            item_size(store, item)?,
-            |stage| invalid.contains(&stage.id),
-        )?;
-        assert!(replacements.0.keys().all(|id| invalid.contains(id)));
-        assert!(replacements.0.keys().all(|id| !plan.0.contains_key(id)));
-        plan.0.extend(replacements.0);
-        reasons.extend(explanations);
+    for (stage, choices) in &explicit.0 {
+        if plan.0.get(stage) != Some(choices) {
+            reasons.remove(stage);
+        }
     }
-    Ok(Some(saved))
+    store.save_learning_value(
+        &saved_key,
+        &serde_json::to_string(&(plan.clone(), reasons.clone()))
+            .map_err(|e| ArchonError::Corrupt(format!("encode learned plan: {e}")))?,
+    )?;
+    plan.0.retain(|stage, _| !explicit.0.contains_key(stage));
+    assert!(plan.0.keys().all(|stage| !explicit.0.contains_key(stage)));
+    policy.check_plan(&plan)?;
+    store.save_learning_value(
+        &key,
+        &serde_json::to_string(&reasons)
+            .map_err(|e| ArchonError::Corrupt(format!("encode routing evidence: {e}")))?,
+    )?;
+    Ok(plan)
 }
 
 pub(crate) fn item_size(
@@ -345,11 +167,10 @@ fn select_plan(
     store: &Store,
     repo: Option<&RepoId>,
     spec: &PipelineSpec,
-    limits: Limits<'_>,
+    (policy, max_tier): (&ModelPolicy, Tier),
     item: Option<&QueueItemId>,
     size: Option<DiffSize>,
-    include: impl Fn(&StageSpec) -> bool,
-) -> Result<Selection, ArchonError> {
+) -> Result<(ModelPlan, BTreeMap<String, String>), ArchonError> {
     let config = store.learning_config()?;
     let mut plan = ModelPlan::default();
     let mut reasons = BTreeMap::new();
@@ -358,7 +179,7 @@ fn select_plan(
     }
     let as_of = archon_core::now();
     let context = route_context(store, item)?;
-    for stage in spec.file.stages.iter().filter(|stage| include(stage)) {
+    for stage in &spec.file.stages {
         let query = RouteQuery {
             repo,
             pipeline: spec.name(),
@@ -366,7 +187,7 @@ fn select_plan(
             size,
             context: context.as_ref(),
         };
-        let mut cohort = stage_evidence(store, &query, limits, stage, as_of)?;
+        let mut cohort = stage_evidence(store, &query, (policy, max_tier), as_of)?;
         if let Some(item) = item {
             cohort.routes.sort_by_key(|e| {
                 super::routing_context::fingerprint(&format!(
@@ -381,6 +202,7 @@ fn select_plan(
         let Some((chosen, explored)) = choose(&cohort.routes, exploring) else {
             continue;
         };
+        policy.check(&chosen.route.choice)?;
         assert!(chosen.route.passed <= chosen.route.runs);
         assert!(!explored || !cohort.corrected);
         reasons.insert(
@@ -411,14 +233,10 @@ fn route_context(
 fn stage_evidence(
     store: &Store,
     query: &RouteQuery<'_>,
-    limits: Limits<'_>,
-    stage: &StageSpec,
+    (policy, max_tier): (&ModelPolicy, Tier),
     as_of: Timestamp,
 ) -> Result<CohortEvidence, ArchonError> {
     let mut cohort = store.cohort_evidence(query, as_of)?;
-    let catalog = store.model_catalog();
-    let eligible = |e: &RouteEvidence| limits.allows(&catalog, Some(stage), &e.route.choice);
-    cohort.routes.retain(eligible);
     let thin = !cohort.routes.iter().any(|e| e.route.runs >= 5);
     if thin && query.repo.is_some() && !cohort.feedback_history {
         let global = RouteQuery {
@@ -426,10 +244,12 @@ fn stage_evidence(
             ..*query
         };
         cohort.routes = store.cohort_evidence(&global, as_of)?.routes;
-        cohort.routes.retain(eligible);
     }
-    seed(&catalog, &mut cohort.routes, query, limits, stage);
-    assert_eq!(stage.id, query.stage);
+    seed(store, &mut cohort.routes, query, policy);
+    let catalog = store.model_catalog();
+    cohort
+        .routes
+        .retain(|e| applies(&catalog, (policy, max_tier), &e.route.choice));
     assert!(cohort.routes.iter().all(|e| e.route.stage == query.stage));
     assert!(cohort.routes.iter().all(|e| e.route.passed <= e.route.runs));
     let local = cohort.routes.iter().all(|e| e.route.repo.is_some());
@@ -437,7 +257,25 @@ fn stage_evidence(
     Ok(cohort)
 }
 
-fn eligible_model(catalog: &ModelCatalog, model: &ModelRef, max_tier: Tier) -> Option<ModelRef> {
+/// Whether evidence recorded on `choice` counts now: it speaks only for the
+/// model it ran, so an alias since moved to another model counts for neither.
+/// An opt-in provider's model counts only once the policy names it.
+fn applies(
+    catalog: &archon_core::model_tier::ModelCatalog,
+    (policy, max_tier): (&ModelPolicy, Tier),
+    choice: &ModelChoice,
+) -> bool {
+    let listed = eligible_model(catalog, &choice.model, max_tier);
+    listed.is_some_and(|id| id == choice.model)
+        && policy.check(choice).is_ok()
+        && catalog.picks_unasked(&choice.model, policy)
+}
+
+fn eligible_model(
+    catalog: &archon_core::model_tier::ModelCatalog,
+    model: &ModelRef,
+    max_tier: Tier,
+) -> Option<ModelRef> {
     // Listed and not retired: supersession steers only Archon's own tier picks.
     match catalog.check(model) {
         Ok(canonical)
@@ -454,73 +292,19 @@ fn eligible_model(catalog: &ModelCatalog, model: &ModelRef, max_tier: Tier) -> O
     }
 }
 
-/// The pooled defaults of the pipeline, including the effective efforts.
-pub(crate) fn pooled_routes(
-    store: &Store,
-    repo: Option<&RepoId>,
-    spec: &PipelineSpec,
-    limits: Limits<'_>,
-) -> Result<Vec<LearnedRoute>, ArchonError> {
-    let as_of = archon_core::now();
-    let mut routes = Vec::new();
-    for stage in &spec.file.stages {
-        let query = RouteQuery {
-            repo,
-            pipeline: spec.name(),
-            stage: &stage.id,
-            size: None,
-            context: None,
-        };
-        let cohort = stage_evidence(store, &query, limits, stage, as_of)?;
-        if let Some(chosen) = archon_queue::store::preferred_route(&cohort.routes) {
-            let mut route = effective_route(chosen, &cohort, limits);
-            route.repo = repo.cloned();
-            routes.push(route);
-        }
-    }
-    assert!(routes.iter().all(|r| r.passed <= r.runs));
-    assert!(
-        routes
-            .iter()
-            .all(|r| r.pipeline == spec.name() && spec.stage(&r.stage).is_some())
-    );
-    Ok(routes)
-}
-
-fn effective_route(
-    chosen: &RouteEvidence,
-    cohort: &CohortEvidence,
-    limits: Limits<'_>,
-) -> LearnedRoute {
-    let mut route = chosen.route.clone();
-    route.choice.effort = limits.effective_effort(&route.choice);
-    assert!(route.choice.effort <= chosen.route.choice.effort);
-    if route.choice.effort != chosen.route.choice.effort {
-        (route.runs, route.passed) = cohort
-            .routes
-            .iter()
-            .find(|observed| observed.route.choice == route.choice)
-            .map_or((0, 0), |observed| {
-                (observed.route.runs, observed.route.passed)
-            });
-    }
-    assert!(route.passed <= route.runs);
-    route
-}
-
 /// The corrected choice's samples in its cohort, read past the policy, and
 /// what a new default of the cohort selects now.
 pub(crate) fn standings(
     store: &Store,
     query: &RouteQuery<'_>,
-    (limits, stage): (Limits<'_>, Option<&StageSpec>),
+    (policy, max_tier): (&ModelPolicy, Tier),
     corrected: Option<&ModelChoice>,
     as_of: Timestamp,
 ) -> Result<(Option<ChoiceStanding>, Option<ChoiceStanding>), ArchonError> {
-    let standing = |route: &LearnedRoute| ChoiceStanding {
-        choice: route.choice.clone(),
-        runs: route.runs,
-        passed: route.passed,
+    let standing = |e: &RouteEvidence| ChoiceStanding {
+        choice: e.route.choice.clone(),
+        runs: e.route.runs,
+        passed: e.route.passed,
     };
     let corrected = match corrected {
         Some(choice) => {
@@ -528,42 +312,35 @@ pub(crate) fn standings(
             routes
                 .iter()
                 .find(|e| &e.route.choice == choice)
-                .map(|e| standing(&e.route))
+                .map(standing)
         }
         None => None,
     };
-    let selected = if let Some(stage) = stage {
-        let cohort = stage_evidence(store, query, limits, stage, as_of)?;
-        archon_queue::store::preferred_route(&cohort.routes)
-            .map(|e| standing(&effective_route(e, &cohort, limits)))
-    } else {
-        None
-    };
+    let cohort = stage_evidence(store, query, (policy, max_tier), as_of)?;
+    let selected = archon_queue::store::preferred_route(&cohort.routes).map(standing);
     assert!(corrected.as_ref().is_none_or(|c| c.passed <= c.runs));
-    assert!(selected.as_ref().is_none_or(|s| s.passed <= s.runs));
+    assert!(selected.as_ref().is_none_or(|s| s.runs >= 5));
     Ok((corrected, selected))
 }
 
 fn seed(
-    catalog: &ModelCatalog,
+    store: &Store,
     evidence: &mut Vec<RouteEvidence>,
     query: &RouteQuery<'_>,
-    limits: Limits<'_>,
-    stage: &StageSpec,
+    policy: &ModelPolicy,
 ) {
-    let mut models: Vec<_> = catalog.models().iter().map(|row| &row.model).collect();
-    models.sort();
-    for model in models {
+    use archon_core::{model::Effort, outcome::LearnedRoute};
+    let ready = store.learning_models();
+    for model in ready {
         let choice = ModelChoice {
-            model: model.clone(),
-            effort: limits
-                .policy
+            model,
+            effort: policy
                 .max_effort
                 .unwrap_or(Effort::Medium)
                 .min(Effort::Medium),
             tier: None,
         };
-        if !limits.allows(catalog, Some(stage), &choice)
+        if policy.check(&choice).is_err()
             || evidence
                 .iter()
                 .any(|e| e.route.choice.model == choice.model)
@@ -571,7 +348,7 @@ fn seed(
             continue;
         }
         evidence.push(RouteEvidence {
-            median_cost_usd: None,
+            median_cost_usd: 0.0,
             route: LearnedRoute {
                 repo: query.repo.cloned(),
                 pipeline: query.pipeline.into(),
@@ -592,10 +369,6 @@ fn explanation(
     cohort: &CohortEvidence,
 ) -> String {
     let (lower, upper) = wilson(e);
-    let cost = e.median_cost_usd.map_or_else(
-        || "median cost unknown".into(),
-        |cost| format!("median ${cost:.4}"),
-    );
     let context = query.context;
     let feedback = if !cohort.penalties.is_empty() {
         let ids: Vec<_> = cohort.penalties.iter().map(|id| id.as_str()).collect();
@@ -611,23 +384,20 @@ fn explanation(
         String::new()
     };
     format!(
-        "{} {}: {}/{} passed (n={}), Wilson 95% [{lower:.2}, {upper:.2}], {cost}; {} evidence; {}; diff-size={}; review={}; revision={}; task={}{feedback}",
+        "{} {}: {}/{} passed (n={}), Wilson 95% [{lower:.2}, {upper:.2}], median ${:.4}; {} evidence; {}; diff-size={}; review={}; revision={}; task={}{feedback}",
         e.route.choice.model,
         e.route.choice.effort,
         e.route.passed,
         e.route.runs,
         e.route.runs,
-        if e.route.runs == 0 {
-            "catalog seed"
-        } else if e.route.repo.is_some() {
+        e.median_cost_usd,
+        if e.route.repo.is_some() {
             "repository"
         } else {
             "global"
         },
         if explored {
             "bounded uncertainty exploration"
-        } else if e.median_cost_usd.is_none() {
-            "conservative quality bound with unknown cost"
         } else {
             "conservative quality bound with cost"
         },
@@ -647,11 +417,7 @@ fn choose(evidence: &[RouteEvidence], explore: bool) -> Option<(&RouteEvidence, 
     let trial = evidence
         .iter()
         .filter(|e| e.route.runs < 5 || wilson(e).1 >= floor)
-        .max_by(|a, b| {
-            exploration_value(a)
-                .total_cmp(&exploration_value(b))
-                .then_with(|| b.cmp_cost(a))
-        });
+        .max_by(|a, b| exploration_value(a).total_cmp(&exploration_value(b)));
     let chosen = trial.or(selected)?;
     assert!(chosen.route.passed <= chosen.route.runs);
     assert!(chosen.route.runs < 5 || wilson(chosen).1 >= floor || selected.is_some());
@@ -663,7 +429,7 @@ fn choose(evidence: &[RouteEvidence], explore: bool) -> Option<(&RouteEvidence, 
 
 fn exploration_value(e: &RouteEvidence) -> f64 {
     let (_, upper) = wilson(e);
-    upper + 1.0 / (f64::from(e.route.runs) + 1.0)
+    upper + 1.0 / f64::from(e.route.runs + 1) - 0.01 * e.median_cost_usd.ln_1p()
 }
 
 fn wilson(e: &RouteEvidence) -> (f64, f64) {
@@ -718,14 +484,6 @@ mod tests {
     use super::*;
     use archon_core::model::{Effort, ModelChoice};
     use archon_core::outcome::LearnedRoute;
-    fn limits(policy: &ModelPolicy) -> Limits<'_> {
-        Limits {
-            policy,
-            max_tier: Tier::Frontier,
-            sizing_cap: None,
-        }
-    }
-
     pub(super) fn evidence(name: &str, cost: f64, runs: u32, passed: u32) -> RouteEvidence {
         RouteEvidence {
             route: LearnedRoute {
@@ -741,7 +499,7 @@ mod tests {
                 runs,
                 passed,
             },
-            median_cost_usd: Some(cost),
+            median_cost_usd: cost,
         }
     }
     #[test]
@@ -760,167 +518,6 @@ mod tests {
         assert!(explored);
         assert!(choose(&options[..1], false).is_none());
     }
-
-    #[test]
-    fn unknown_cost_never_wins_a_cost_comparison() {
-        let priced = evidence("priced", 0.5, 5, 5);
-        let mut unknown = evidence("unknown", 0.0, 5, 5);
-        unknown.median_cost_usd = None;
-        let options = [priced, unknown];
-        for explore in [false, true] {
-            assert_eq!(choose(&options, explore).unwrap().0.route, options[0].route);
-        }
-        assert_eq!(
-            choose(&options[1..], false).unwrap().0.route,
-            options[1].route
-        );
-    }
-
-    #[test]
-    fn unknown_cost_keeps_quality_comparable() {
-        let failed = evidence("failed", 1.0, 5, 0);
-        let reliable = RouteEvidence {
-            median_cost_usd: None,
-            ..evidence("reliable", 0.0, 100, 100)
-        };
-        let options = [failed, reliable];
-        assert!(options[0].quality_interval().1 >= 0.3);
-        assert_eq!(choose(&options, false).unwrap().0.route, options[1].route);
-    }
-
-    fn seed_fixture() -> (Store, PipelineSpec) {
-        use archon_core::model_tier::CatalogModel;
-        let store = Store::open_in_memory().unwrap();
-        store.configure_learning(&Default::default()).unwrap();
-        store.set_model_catalog(ModelCatalog::new(
-            [("codex/fast", Tier::Fast), ("codex/strong", Tier::Strong)]
-                .into_iter()
-                .map(|(model, tier)| CatalogModel {
-                    model: model.parse().unwrap(),
-                    tier: Some(tier),
-                    is_default: false,
-                })
-                .collect(),
-        ));
-        let mut spec = archon_pipeline::Catalog::builtin()
-            .get("refactor")
-            .unwrap()
-            .clone();
-        spec.file.stages[0].min_tier = Some(Tier::Frontier);
-        spec.file.stages[0].min_effort = Some(Effort::High);
-        (store, spec)
-    }
-
-    #[test]
-    fn exploration_seeds_must_meet_both_floors_within_the_caps() {
-        let (store, spec) = seed_fixture();
-        let stage = &spec.file.stages[0];
-        let query = RouteQuery {
-            repo: None,
-            pipeline: spec.name(),
-            stage: &stage.id,
-            size: None,
-            context: None,
-        };
-        let seed_choices = |policy| {
-            let limits = Limits {
-                max_tier: Tier::Strong,
-                ..limits(policy)
-            };
-            stage_evidence(&store, &query, limits, stage, archon_core::now())
-                .unwrap()
-                .routes
-                .into_iter()
-                .map(|e| e.route.choice)
-                .collect::<Vec<_>>()
-        };
-        let capped = ModelPolicy {
-            max_effort: Some(Effort::Medium),
-            ..Default::default()
-        };
-        let strong = ModelChoice::pinned("codex/strong".parse().unwrap(), Effort::Medium);
-        assert_eq!(seed_choices(&capped), [strong], "tier floor limits seeds");
-        let uncapped = ModelPolicy::default();
-        assert!(
-            seed_choices(&uncapped).is_empty(),
-            "medium seeds cannot meet a high floor"
-        );
-    }
-
-    #[test]
-    fn replay_replaces_only_ineligible_choices_and_explains_legacy_choices() {
-        let (store, spec) = seed_fixture();
-        let stage = &spec.file.stages[0].id;
-        let second = &spec.file.stages[1].id;
-        let policy = ModelPolicy {
-            max_effort: Some(Effort::Medium),
-            ..Default::default()
-        };
-        let limits = Limits {
-            max_tier: Tier::Strong,
-            ..limits(&policy)
-        };
-        let item = (0..1000)
-            .map(|n| QueueItemId::parse(&format!("qi_{n:026}")).unwrap())
-            .find(|id| exploration(id, 0.1))
-            .unwrap();
-        let choice = |name: &str, effort| {
-            ModelChoice::pinned(format!("codex/{name}").parse().unwrap(), effort)
-        };
-        let fast = choice("fast", Effort::Medium);
-        let low = choice("strong", Effort::Low);
-        let strong = choice("strong", Effort::Medium);
-        let asked = ModelPlan(BTreeMap::from([(second.clone(), vec![fast.clone()])]));
-        let why = || item_explanation(&store, &item);
-        for (rejected, saved_reason) in [
-            (fast, Some("codex/strong low: frozen evidence")),
-            (low.clone(), None),
-        ] {
-            let saved = ModelPlan(BTreeMap::from([
-                (stage.clone(), vec![rejected]),
-                (second.clone(), vec![low.clone()]),
-            ]));
-            let reasons: BTreeMap<_, _> = saved_reason.map(|r| (second, r)).into_iter().collect();
-            let raw = serde_json::to_string(&(saved, reasons)).unwrap();
-            store
-                .save_learning_value(&format!("learning/choices/{item}"), &raw)
-                .unwrap();
-            let (pinned, routing) =
-                plan_for_item(&store, &item, None, &spec, limits, (&asked, |_| false)).unwrap();
-            routing.save_new(&store).unwrap();
-            assert_eq!(pinned.0.len(), 1);
-            assert_eq!(pinned.0[stage].as_slice(), std::slice::from_ref(&strong));
-            assert!(!why().contains_key(second));
-            let (learned, routing) = plan_for_item(
-                &store,
-                &item,
-                None,
-                &spec,
-                limits,
-                (&ModelPlan::default(), |_| false),
-            )
-            .unwrap();
-            routing.save_new(&store).unwrap();
-            assert_eq!(learned.0[second].as_slice(), std::slice::from_ref(&low));
-            let why = why();
-            assert!(
-                why[stage].starts_with("codex/strong medium:")
-                    && why[stage].contains("cost unknown")
-            );
-            assert!(why[second].starts_with(
-                saved_reason.unwrap_or("codex/strong low: reused the saved learned choice")
-            ));
-        }
-    }
-
-    fn item_explanation(store: &Store, item: &QueueItemId) -> BTreeMap<String, String> {
-        let explanation = store
-            .kv_get(&format!("learning/routing/{item}"))
-            .unwrap()
-            .unwrap();
-        serde_json::from_str(&explanation).unwrap()
-    }
-
     #[test]
     fn evidence_under_an_alias_counts_for_neither_the_alias_nor_its_target() {
         use archon_core::model_tier::{CatalogModel, ModelCatalog};
@@ -932,12 +529,11 @@ mod tests {
             is_default: false,
         }]);
         catalog.add_alias(alias.clone(), current.clone());
-        let policy = ModelPolicy::default();
-        let read = limits(&policy);
+        let read = (&ModelPolicy::default(), Tier::Frontier);
         let ran = |model: &ModelRef| ModelChoice::pinned(model.clone(), Effort::Low);
-        assert!(read.allows(&catalog, None, &ran(&current)));
+        assert!(applies(&catalog, read, &ran(&current)));
         assert!(
-            !read.allows(&catalog, None, &ran(&alias)),
+            !applies(&catalog, read, &ran(&alias)),
             "it ran an older model"
         );
     }
@@ -954,14 +550,13 @@ mod tests {
         let mut catalog = ModelCatalog::new(vec![listed(&old), listed(&new), listed(&gone)]);
         catalog.add_superseded(old.clone(), new.clone());
         catalog.add_retired(gone.clone(), None);
-        let policy = ModelPolicy::default();
-        let read = limits(&policy);
+        let read = (&ModelPolicy::default(), Tier::Frontier);
         let ran = |model: &ModelRef| ModelChoice::pinned(model.clone(), Effort::Low);
         assert!(
-            read.allows(&catalog, None, &ran(&old)),
+            applies(&catalog, read, &ran(&old)),
             "superseded, still listed"
         );
-        assert!(!read.allows(&catalog, None, &ran(&gone)), "retired");
+        assert!(!applies(&catalog, read, &ran(&gone)), "retired");
     }
     #[test]
     fn learned_routing_never_picks_antigravity_until_the_policy_names_it() {
@@ -976,15 +571,15 @@ mod tests {
         let catalog = ModelCatalog::new(vec![listed(&flash), listed(&sonnet)]);
         let ran = |model: &ModelRef| ModelChoice::pinned(model.clone(), Effort::Low);
         let open = ModelPolicy::default();
-        assert!(limits(&open).allows(&catalog, None, &ran(&sonnet)));
+        assert!(applies(&catalog, (&open, Tier::Frontier), &ran(&sonnet)));
         assert!(
-            !limits(&open).allows(&catalog, None, &ran(&flash)),
+            !applies(&catalog, (&open, Tier::Frontier), &ran(&flash)),
             "evidence from an explicit plan never routes another item there"
         );
         let named = ModelPolicy::from_lists(&[flash.clone(), sonnet.clone()], &[], None);
-        assert!(limits(&named).allows(&catalog, None, &ran(&flash)));
+        assert!(applies(&catalog, (&named, Tier::Frontier), &ran(&flash)));
         let denied = ModelPolicy::from_lists(&[], std::slice::from_ref(&flash), None);
-        assert!(!limits(&denied).allows(&catalog, None, &ran(&flash)));
+        assert!(!applies(&catalog, (&denied, Tier::Frontier), &ran(&flash)));
     }
     #[test]
     fn exploration_is_stable_and_ten_percent_is_a_hard_configuration_ceiling() {

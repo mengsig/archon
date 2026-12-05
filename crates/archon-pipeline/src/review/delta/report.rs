@@ -55,13 +55,10 @@ impl PassEvidence {
         let mut words = ["verdict", "result", "status"]
             .into_iter()
             .filter_map(|key| record.get(key));
-        let clear_summary = ["summary", "explanation"].into_iter().all(|key| {
-            let given = record.get(key).filter(|value| !value.is_null());
-            given.is_none_or(|value| {
-                value
-                    .as_str()
-                    .is_some_and(|text| text.lines().all(|line| self.clear_line(line)))
-            })
+        let clear_summary = record.get("summary").is_none_or(|value| {
+            value
+                .as_str()
+                .is_some_and(|text| text.lines().all(|line| self.clear_line(line)))
         });
         clear_summary
             && words.all(|value| {
@@ -92,12 +89,12 @@ impl PassEvidence {
     fn clear_statement(&self, text: &str) -> bool {
         let statement = text.trim();
         match statement
-            .trim_end_matches(['.', '!'])
+            .strip_suffix('.')
+            .unwrap_or(statement)
             .to_ascii_lowercase()
             .as_str()
         {
             "" | "no blockers" | "no blockers remain" | "no blocking findings" => true,
-            "all tests passed" | "all tests pass" | "all checks passed" => true,
             "the blocker was fixed" | "remaining blockers: none" => self.all_open_ids_settled,
             _ => false,
         }

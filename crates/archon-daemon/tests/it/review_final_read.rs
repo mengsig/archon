@@ -5,7 +5,7 @@
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::id::QueueItemId;
 use archon_core::queue::QueueState;
-use archon_core::run::{RunState, StageOutcome, StageRun, StageState};
+use archon_core::run::{RunState, StageRun, StageState};
 use serde_json::{Value, json};
 
 use crate::common::Harness;
@@ -92,7 +92,7 @@ async fn a_passing_final_delta_without_whole_coverage_settles_with_one_final_rea
 /// The lead committed after the last passing review: the final head has no
 /// pass of its own. One read of it settles the gate the same way.
 #[tokio::test]
-async fn a_commit_after_the_last_pass_tells_the_repair_exactly_which_delta_is_owed() {
+async fn a_commit_after_the_last_pass_settles_with_one_final_read() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
@@ -104,80 +104,11 @@ async fn a_commit_after_the_last_pass_tells_the_repair_exactly_which_delta_is_ow
     finish(&h, &after, &[agent(&whole)]).await;
     h.dispatch().await;
 
+    // The repair names the final reader beside the reviewers named before, as told.
     let repair = refused_then_repaired(&h, &item.id).await;
-    let requests = h.backend.requests();
-    let prompt = &requests.last().unwrap().objective;
-    let range = format!(
-        "git diff {} {}",
-        reviewed["commit"].as_str().unwrap(),
-        after["commit"].as_str().unwrap()
-    );
-    assert!(
-        prompt.contains("owes 0 whole-change reads and one delta"),
-        "{prompt}"
-    );
-    assert!(prompt.contains(&range), "{prompt}");
-    let last = reporter(
-        &h,
-        &repair,
-        pass(&after["commit"], Some(&reviewed["commit"])),
-    );
+    let last = reporter(&h, &repair, pass(&after["commit"], None));
     handle(&h, &last).await;
     finish(&h, &after, &[agent(&whole), agent(&last)]).await;
-    h.dispatch().await;
-    let state = h.run(&item.id).await.state;
-    assert!(matches!(state, RunState::Succeeded { .. }), "{state:?}");
-}
-
-#[tokio::test]
-async fn a_record_repair_names_the_blocker_its_delta_must_check() {
-    let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
-    let lead = h.running().await.remove(0);
-    let workspace = h.run(&item.id).await.workspace;
-    let first = change(&workspace);
-    let failed = fail(
-        &h,
-        &lead,
-        &first["commit"],
-        None,
-        json!([{
-            "title": "empty input causes an error",
-            "path": "change.txt",
-            "blocking": true,
-            "citation": "the request",
-            "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}
-        }]),
-    );
-    let id = format!("{}:1", agent(&failed));
-    handle(&h, &failed).await;
-    let fixed = change(&workspace);
-    h.settle_running(|_| StageOutcome::Completed {
-        summary: "Finished the fix.".into(),
-        structured: Some(fixed.clone()),
-    })
-    .await;
-    h.dispatch().await;
-    let repair = h.running().await.remove(0);
-    assert_eq!((repair.stage_id.as_str(), repair.attempt), ("build", 2));
-    let requests = h.backend.requests();
-    let prompt = &requests.last().unwrap().objective;
-    assert!(
-        prompt.contains("owes 0 whole-change reads and one delta"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains(&id) && prompt.contains("resolved_findings"),
-        "{prompt}"
-    );
-    let delta = reporter(
-        &h,
-        &repair,
-        json!({"verdict": "pass", "head": fixed["commit"], "base": first["commit"],
-            "findings": [], "resolved_findings": [id]}),
-    );
-    handle(&h, &delta).await;
-    finish(&h, &fixed, &[agent(&delta)]).await;
     h.dispatch().await;
     let state = h.run(&item.id).await.state;
     assert!(matches!(state, RunState::Succeeded { .. }), "{state:?}");

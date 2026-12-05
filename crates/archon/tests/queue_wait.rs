@@ -17,7 +17,6 @@ use serde_json::Value;
 
 fn item(state: QueueState) -> QueueItem {
     QueueItem {
-        scope: Default::default(),
         intent: None,
         onto: None,
         id: QueueItemId::new(),

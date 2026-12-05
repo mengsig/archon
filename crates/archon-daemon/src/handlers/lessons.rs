@@ -120,53 +120,25 @@ pub(super) async fn stats(
             .map(|id| store.repo(&crate::resolve::repo_ref(id)))
             .transpose()?;
         let env = crate::resolve::RepoEnv::new(repo)?;
-        let spec = match default_enqueue_spec(ctx, &env, &pipeline.pipeline) {
-            Ok(spec) => spec,
-            // Pipelines without an admissible default still have history.
-            Err(
-                ArchonError::NotFound(_)
-                | ArchonError::Pipeline(_)
-                | ArchonError::Forbidden(_)
-                | ArchonError::Invalid(_),
-            ) => continue,
-            Err(error) => return Err(error),
-        };
         let policy = env.resolved_policy(ctx);
-        let limits = crate::learned::RoutingLimits::new(
-            &ctx.config,
-            &policy,
-            env.max_default_tier(&ctx.config),
-        );
-        let routes = crate::learned::pooled_routes(&store, pipeline.repo.as_ref(), &spec, limits)?;
         pipeline.estimated_saving_usd =
-            store.estimated_model_saving(pipeline.repo.as_ref(), &pipeline.pipeline, &routes)?;
-        stats.routes.extend(routes);
+            store.estimated_model_saving(pipeline.repo.as_ref(), &pipeline.pipeline, &policy)?;
+        let outcomes = store.outcomes(pipeline.repo.as_ref())?;
+        let stages: std::collections::BTreeSet<_> = outcomes
+            .iter()
+            .filter(|o| o.pipeline == pipeline.pipeline)
+            .flat_map(|o| o.stages.iter().map(|s| s.stage.clone()))
+            .collect();
+        for stage in stages {
+            let mut choices =
+                store.route_evidence(pipeline.repo.as_ref(), &pipeline.pipeline, &stage, None)?;
+            choices.retain(|choice| policy.check(&choice.route.choice).is_ok());
+            if let Some(chosen) = archon_queue::store::preferred_route(&choices) {
+                stats.routes.push(chosen.route.clone());
+            }
+        }
     }
     assert!(stats.corrected <= stats.outcomes);
     assert!(stats.merged <= stats.outcomes);
     Ok(Reply::LessonStats(Box::new(stats)))
-}
-
-fn default_enqueue_spec(
-    ctx: &DaemonContext,
-    env: &crate::resolve::RepoEnv,
-    name: &str,
-) -> Result<archon_pipeline::PipelineSpec, ArchonError> {
-    use archon_core::autonomy::ProposalMode;
-
-    let resolved = crate::knobs::resolve(ctx, env, Some(name.into()), &Default::default())?;
-    if matches!(
-        resolved.autonomy.proposal,
-        ProposalMode::Lavish | ProposalMode::Live
-    ) {
-        let spec = archon_pipeline::acceptance::augment(&resolved.spec)?;
-        assert_eq!(
-            spec.name(),
-            name,
-            "augmentation preserves the pipeline name"
-        );
-        assert!(spec.stage(archon_pipeline::acceptance::STAGE).is_some());
-        return Ok(spec);
-    }
-    Ok(resolved.spec)
 }

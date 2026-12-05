@@ -43,7 +43,6 @@ fn reviewed_plan(reviewer: &str, effort: &str) -> ModelPlanDraft {
 
 fn request(pipeline: &str, plan: ModelPlanDraft, knobs: &str) -> EnqueueRequest {
     EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

@@ -641,7 +641,7 @@ every outcome to the feed itself and wakes the orchestrator for:
 - an item tagged `notify` (`archon queue add --tag notify`, or the
   orchestrator's own choice when it wants to act on the result);
 - an item a GitHub thread asked for, to post the result there;
-- a review-fix loop that has failed two rounds (commits a reviewer failed
+- a review-fix loop that has failed three rounds (commits a reviewer failed
   with a blocking finding) in one stage attempt: Archon stops the stage with an
   `ESCALATE:` failure that lists the open blocking findings and the last failed
   head, which ends the run. The orchestrator decides: it continues with
@@ -1694,10 +1694,10 @@ built-in tools, CLAUDE.md, hooks and settings. Codex ignores the setting.
 Restart `archond` to reload the config, then use `archon orchestrator restart`
 for a new orchestrator; already created agents and resumed fix attempts keep
 their original context. Run `archon doctor` to see the requested and effective
-policy. If Aether does not advertise support, new agents use full context.
-Frozen lean stage creates wait for support to return. Pending lean run nodes
-fall back to full if support disappears. Stage records and
-`archon model-evidence` retain the effective policy for comparing
+policy. If Aether does not advertise support, Archon creates agents with full
+context and logs a warning. Pending lean requests also fall back to full
+if support disappears, with one warning per changed stage or node. Stage
+records and `archon model-evidence` retain the effective policy for comparing
 cost and outcomes; Codex stages always record full. See the
 [configuration reference](configuration.md) for the full contract.
 

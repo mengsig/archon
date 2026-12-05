@@ -30,7 +30,6 @@ async fn delivering() -> (Harness, FakeGh) {
 /// Enqueue a `direct` change whose review owes one reviewer.
 async fn enqueue(h: &Harness, title: &str) -> QueueItem {
     let request = EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

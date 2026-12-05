@@ -1379,15 +1379,15 @@ async fn a_catalog_change_while_a_legacy_default_is_read_sends_nothing() {
     );
 }
 
-/// A reconnect while the default is read sends nothing, though the new
+/// A reconnect after the default was read sends nothing, though the new
 /// connection lists the same catalog: its default may differ.
 #[tokio::test]
-async fn a_reconnect_while_a_legacy_default_is_read_sends_nothing() {
+async fn a_reconnect_after_a_legacy_default_is_read_sends_nothing() {
     let h = Harness::new().await;
     legacy_unsent_stage(&h).await;
     let ctx = h.ctx.clone();
     h.backend
-        .on_next_network_default(move || reconnect_with_the_same_catalog(&ctx));
+        .on_host_context(0, move || reconnect_with_the_same_catalog(&ctx));
     h.dispatch().await;
     assert_eq!(
         h.backend.checked().len(),

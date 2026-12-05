@@ -6,16 +6,15 @@
 //! that list as its tier rule, so Archon holds the lead to working alone.
 
 use archon_core::aether_ids::AetherAgentId;
-use archon_core::delegation::WorkerPolicy;
+use archon_core::delegation::{REVIEWER_ROLE, WorkerPolicy};
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
-use archon_core::run::StageRun;
 use serde_json::Value;
 
 use crate::context::DaemonContext;
-use crate::executor::{self, StoredSpawn, review_admission};
+use crate::executor::{self, StoredSpawn};
 
 /// Why a child with role `reviewer` of stage agent `parent` breaks the
 /// reviewer models its contract named; `None` for any other child, or when
@@ -27,7 +26,7 @@ pub(super) async fn violation(
     held: &Value,
 ) -> Result<Option<String>, ArchonError> {
     let role = role_of(held);
-    if !review_admission::is_reviewer(role) {
+    if !role.eq_ignore_ascii_case(archon_core::delegation::REVIEWER_ROLE) {
         return Ok(None);
     }
     let Some(named) = named_models(ctx, parent, aliases).await? else {
@@ -68,8 +67,7 @@ pub(super) async fn alone_violation(
 }
 
 /// Reviewers are exempt from Aether's worker slots. A lead owing one review
-/// has a single active reviewer slot of its own, and an attempt admits at
-/// most the reviewers it owes and one verifier.
+/// has a single active reviewer slot of its own.
 pub(super) async fn round_violation(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
@@ -77,20 +75,13 @@ pub(super) async fn round_violation(
     held: &Value,
 ) -> Result<Option<String>, ArchonError> {
     assert_ne!(agent, lead, "a reviewer is a child of the lead");
-    if !review_admission::is_reviewer(role_of(held)) {
+    if !role_of(held).eq_ignore_ascii_case(REVIEWER_ROLE) {
         return Ok(None);
     }
     let Some(id) = stage_run_of(ctx, lead).await? else {
         return Ok(None);
     };
-    let stage = {
-        let store = ctx.store.lock().await;
-        let stage = store.stage_run(&id)?;
-        if review_admission::exhausted(&store, &id)? {
-            return Ok(Some(review_admission::EXHAUSTED.into()));
-        }
-        stage
-    };
+    let stage = ctx.store.lock().await.stage_run(&id)?;
     if stage.state.is_terminal()
         || stage
             .aether_agent
@@ -106,48 +97,17 @@ pub(super) async fn round_violation(
         .drivers
         .get(&stage.run)
         .map_or(0, |driver| driver.reviewers_owed(&stage.stage_id));
-    if owed == 0 {
+    if owed != 1 {
         return Ok(None);
     }
-    {
-        let store = ctx.store.lock().await;
-        let review = review_admission::AttemptReview::of(&store, &stage, owed)?;
-        if review.was_admitted(&store, agent)? {
-            return Ok(None);
-        }
-    }
     let children = ctx.backend.descendants(lead).await?;
-    if review_admission::exhausted_at_dispatch(ctx, &stage, &children).await? {
-        return Ok(Some(review_admission::EXHAUSTED.into()));
-    }
-    // Read after reconciling, so a round counted meanwhile is seen.
-    let review = review_admission::AttemptReview::of(&*ctx.store.lock().await, &stage, owed)?;
-    // A spent attempt says so before a standard slot could ask for a successor.
-    if let Some(why) = review.refusal(&*ctx.store.lock().await)? {
-        return Ok(Some(why));
-    }
-    if owed == 1
-        && let Some(why) = standard_refusal(ctx, &stage, (lead, agent), &children).await?
-    {
-        return Ok(Some(why));
-    }
-    review.admit(&mut *ctx.store.lock().await, agent)
-}
-
-/// Why a standard review's one reviewer slot refuses `agent` now.
-async fn standard_refusal(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    (lead, agent): (&AetherAgentId, &AetherAgentId),
-    children: &[Descendant],
-) -> Result<Option<String>, ArchonError> {
-    if let Some(why) = standard_round_refusal(lead, agent, children) {
+    if let Some(why) = standard_round_refusal(lead, agent, &children) {
         return Ok(Some(why));
     }
     if stage.aether_agent.is_none() {
         return Ok(None);
     }
-    executor::standard_review_already_read(ctx, stage, lead, children).await
+    executor::standard_review_already_read(ctx, &stage, lead, &children).await
 }
 
 fn standard_round_refusal(
@@ -158,7 +118,7 @@ fn standard_round_refusal(
     assert_ne!(agent, lead);
     let mut live = children.iter().filter(|child| {
         child.parent == *lead
-            && review_admission::is_reviewer(&child.role)
+            && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
             && child.state == DescendantState::Live
     });
     let first = live.next()?;

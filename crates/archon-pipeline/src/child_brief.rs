@@ -1,9 +1,10 @@
-//! Render the item scope Archon places in instructions or sends as a note.
+//! The note Archon sends every child delegated beneath a stage's lead: the
+//! item's request verbatim and, for a reviewer, the order its scope requires.
+//! A lead's own brief to a child is its paraphrase; requirements
+//! it drops would otherwise reach no child at all.
 
-use std::fmt::Write as _;
-
-/// Most bytes Aether takes as an agent's child preamble, framing included.
-pub const CHILD_PREAMBLE_LIMIT: usize = 16 * 1024;
+/// Most bytes of the request a note carries; the rest is read from a file.
+pub const CHILD_BRIEF_LIMIT: usize = 16 * 1024;
 
 /// The lines that delimit the verbatim request.
 pub const BRIEF_BEGIN: &str = "<<<ARCHON ITEM REQUEST: BEGIN>>>";
@@ -16,40 +17,27 @@ pub const REVIEW_PRINCIPLES: &str = "Read the full request and the specs it reli
     observed behaviour for any executed check.";
 
 /// The wording shared by the child order and its lead's contract.
-pub const BLOCKER_CITATION: &str = "Where a requirement is written, give the blocker a \
-    verbatim `citation` from the request or from a spec or doc with its path.";
-pub const BLOCKER_PROBE: &str = "Where a check can be rerun, give a `probe` object with \
-    non-empty `command`, `expected`, and `observed` strings that show the violation.";
+pub const BLOCKER_CITATION: &str = "Give each new blocker a verbatim `citation` from the \
+    request or from a spec or doc with its path.";
+pub const BLOCKER_PROBE: &str = "Give a rerunnable `probe` object with non-empty `command`, \
+    `expected`, and `observed` strings that show the violation.";
 pub const INSPECTION_RULE: &str = "For a violation provable by inspection, a code citation in \
     `evidence` with `path`, positive `line`, and verbatim `quote` can stand in place of the probe.";
-pub const DEMOTION_RULE: &str = "A blocker needs at least one `evidence` entry of any kind, a \
-    citation, a probe or a file location; Archon records a blocker with none as a follow-up.";
-/// The [`DEMOTION_RULE`] contracts were issued with while a blocker needed a citation and a
-/// probe: it still marks such a contract as issued after probes.
-pub const ISSUED_PROBE_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
+pub const DEMOTION_RULE: &str = "Archon records a new blocker lacking either as a follow-up.";
 
 /// The rule for a contract issued before blockers needed a probe.
 pub const REVIEWER_ORDER_BEFORE_PROBES: &str = "As a reviewer: check each requirement the \
     request states against the change, and report every one the change misses as a finding \
     with a `citation` or, for a defect that needs no spec, `evidence` another reviewer can verify.";
 
-/// Round 1: one exhaustive read, so a change needs as few review rounds as possible.
-pub const WHOLE_READ: &str = "Read the whole change: every changed file, and say which files \
-    you covered. Return every finding in one verdict, general, design and UX ones and \
-    follow-ups included, even after you find a blocker. Name a recurring pattern once and list \
-    every instance. Attach each finding's evidence as an `evidence` list of any kind: a failing \
-    command with its output or stderr, an exit status, a file:line or code quote, a screenshot \
-    or artifact path, a doc reference, a URL or text; a `path` is optional. Block by impact: \
-    wrong, unsafe, not what was asked, or worse than an approved design. Style nits and problems the change did not \
-    introduce are non-blocking follow-ups.";
+pub const WHOLE_READ: &str = "Read the whole change and return every finding in one verdict, \
+    including follow-ups, even after you find a blocker.";
 
 /// The lead includes this standalone line when delegating a fix review.
 pub const FIX_REVIEW_SCOPE: &str = "Archon review scope: fix delta";
 
 pub const FIX_REVIEW_ORDER: &str = "Fix review. Read the delta from the last reviewed head \
-    and check each finding in the fix mandate. Check only the fixes and what they touched: \
-    a new would-be blocker stays blocking when a fix caused it, when it is serious, or when \
-    the comparison below is inconclusive; only a proven pre-existing non-serious one is a follow-up. Return verified IDs in `resolved_findings` \
+    and check each finding in the fix mandate. Return verified IDs in `resolved_findings` \
     and list any still open with its `id`. Use the original request for reference when \
     checking the fixes and their effects. For each new would-be blocker give the input and wrong \
     result in `failure_scenario` and set `classification` to `regression` (cite changed lines in \
@@ -104,7 +92,7 @@ impl ReviewerOrder {
     pub fn text(self) -> String {
         let (opening, inspection) = match self {
             Self::BeforeProbes => return REVIEWER_ORDER_BEFORE_PROBES.to_owned(),
-            Self::FixDelta => return format!("{FIX_REVIEW_ORDER} {DEMOTION_RULE}"),
+            Self::FixDelta => return FIX_REVIEW_ORDER.to_owned(),
             Self::Probes => ("", false),
             Self::Inspection => ("", true),
             Self::Initial { inspection } => ("Initial review. ", inspection),
@@ -129,101 +117,162 @@ impl ReviewerOrder {
     }
 }
 
-/// One item version, either inline or as a pointer to its complete attachment.
-#[derive(Debug, Clone, Copy)]
-pub struct ScopeNote<'a> {
-    pub item: &'a str,
-    pub version: usize,
-    pub provenance: &'a str,
-    pub text: &'a str,
+/// Whether `brief` is longer than a note carries, so its whole text must be
+/// written where the child can read it.
+pub fn is_cut(brief: &str) -> bool {
+    brief.len() > CHILD_BRIEF_LIMIT
 }
 
-impl ScopeNote<'_> {
-    pub fn attachment_needed(self) -> bool {
-        let footer = format!("\n{BRIEF_END}\n");
-        self.header().len() + BRIEF_BEGIN.len() + 1 + self.text.len() + footer.len()
-            > CHILD_PREAMBLE_LIMIT
-    }
-
-    pub fn render(self, attachment: Option<&str>) -> String {
-        assert!(self.version > 0 && !self.item.trim().is_empty());
-        assert!(attachment.is_some() || !self.attachment_needed());
-        let mut note = self.header();
-        if let Some(path) = attachment {
-            assert!(!path.is_empty() && !path.contains(['\n', '\r']));
-            writeln!(
-                note,
-                "Read the complete request and any amendments in {path}."
-            )
-            .expect("writing to a String");
-        } else {
-            writeln!(note, "{BRIEF_BEGIN}\n{}\n{BRIEF_END}", self.text)
-                .expect("writing to a String");
-        }
-        note
-    }
-
-    fn header(self) -> String {
-        format!(
-            "Archon: scope of item {}, version {}. Source: {}.\nHold your work to this scope. \
-             Apply scope amendments in version order, even when notices arrive out of order. \
-             Ask the lead about conflicts with the work order.\n\n",
-            self.item, self.version, self.provenance
-        )
-    }
+/// Archon's note to a child of item `item`'s stage, whose request is `brief`:
+/// its bytes exactly, up to [`CHILD_BRIEF_LIMIT`] on a character boundary, then
+/// one line with the bytes omitted and `whole`, where the full request is. A
+/// reviewer is told its `order` beneath.
+pub fn child_brief_note(
+    item: &str,
+    brief: &str,
+    order: Option<ReviewerOrder>,
+    whole: &str,
+) -> String {
+    assert!(!item.trim().is_empty(), "a request belongs to an item");
+    assert!(!brief.trim().is_empty(), "an empty request is not sent");
+    assert!(!whole.contains('\n'), "the pointer is one line");
+    let shown = &brief[..floor_char_boundary(brief, CHILD_BRIEF_LIMIT)];
+    let note = render(item, (shown, brief.len() - shown.len()), order, whole);
+    debug_assert!(note.len() <= CHILD_BRIEF_LIMIT + 2048 + whole.len() + item.len());
+    note
 }
 
-/// The review order sent alongside an inline or attached preamble.
+/// Most bytes Aether takes as an agent's `child_preamble`, framing included.
+pub const CHILD_PREAMBLE_LIMIT: usize = 16 * 1024;
+
+/// Whether item `item`'s request `brief`, framed as a preamble, is longer than
+/// [`CHILD_PREAMBLE_LIMIT`], so its whole text must be written to a file.
+pub fn preamble_is_cut(item: &str, brief: &str) -> bool {
+    render(item, (brief, 0), None, "").len() > CHILD_PREAMBLE_LIMIT
+}
+
+/// The `child_preamble` of item `item`'s stage lead: the worker's note, its
+/// request cut on a character boundary so the whole stays within
+/// [`CHILD_PREAMBLE_LIMIT`], with the bytes omitted and `whole` named.
+pub fn child_preamble(item: &str, brief: &str, whole: &str) -> String {
+    assert!(!item.trim().is_empty(), "a request belongs to an item");
+    assert!(!brief.trim().is_empty(), "an empty request is not sent");
+    assert!(!whole.contains('\n'), "the pointer is one line");
+    if !preamble_is_cut(item, brief) {
+        return render(item, (brief, 0), None, whole);
+    }
+    // Omitting every byte has the longest count line: an upper bound on framing.
+    let framing = render(item, ("", brief.len()), None, whole).len();
+    assert!(
+        framing < CHILD_PREAMBLE_LIMIT / 2,
+        "the framing leaves room for the request: {framing} bytes"
+    );
+    let shown = &brief[..floor_char_boundary(brief, CHILD_PREAMBLE_LIMIT - framing)];
+    let preamble = render(item, (shown, brief.len() - shown.len()), None, whole);
+    assert!(
+        preamble.len() <= CHILD_PREAMBLE_LIMIT,
+        "Aether refuses a longer one"
+    );
+    preamble
+}
+
+/// What a reviewer is still sent when the request reached it as its lead's
+/// preamble: its `order` alone, never the request a second time.
 pub fn reviewer_order_note(item: &str, order: ReviewerOrder) -> String {
     assert!(!item.trim().is_empty(), "an order belongs to an item");
+    let order = order.text();
     format!(
-        "Archon: the retained scope of item {item} accompanies your instructions.\n{}\n",
-        order.text()
+        "Archon: item {item}'s original request heads your instructions, between \
+         {BRIEF_BEGIN} and {BRIEF_END}.\n{order}\n"
     )
+}
+
+/// The request's framing around `shown`, the part of it sent, noting the
+/// `omitted` bytes and `whole` when any are, with a reviewer's `order` beneath.
+fn render(
+    item: &str,
+    (shown, omitted): (&str, usize),
+    order: Option<ReviewerOrder>,
+    whole: &str,
+) -> String {
+    let cut = match omitted {
+        0 => String::new(),
+        _ => format!(
+            "Archon: {omitted} bytes of the request are omitted here; read it whole in {whole}\n"
+        ),
+    };
+    let review = match order {
+        Some(order) => format!("\n{}\n", order.text()),
+        None => String::new(),
+    };
+    let relationship = if order == Some(ReviewerOrder::FixDelta) {
+        "Use it as reference for the fix mandate. The request's"
+    } else {
+        "Your parent's brief is its summary; the request's"
+    };
+    format!(
+        "Archon: the original request of item {item}, verbatim. {relationship} \
+         explicit constraints (process, scope, \"no sub-agents\", \
+         file or tool limits) bind your part of the work too, and you read the documents \
+         it names yourself. Ask your parent where the two conflict.\n\n\
+         {BRIEF_BEGIN}\n{shown}\n{BRIEF_END}\n{cut}{review}"
+    )
+}
+
+/// The largest index at most `limit` that starts a character of `text`.
+fn floor_char_boundary(text: &str, limit: usize) -> usize {
+    if limit >= text.len() {
+        return text.len();
+    }
+    let mut at = limit;
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    assert!(
+        at > limit.saturating_sub(4),
+        "a character is at most 4 bytes"
+    );
+    at
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn scope(text: &str) -> ScopeNote<'_> {
-        ScopeNote {
-            item: "qi_1",
-            version: 2,
-            provenance: "request excerpt supplied at enqueue",
-            text,
+    fn block_of(note: &str) -> &str {
+        let start = note.find(BRIEF_BEGIN).unwrap() + BRIEF_BEGIN.len() + 1;
+        let end = note.rfind(BRIEF_END).unwrap() - 1;
+        &note[start..end]
+    }
+
+    #[test]
+    fn a_short_request_is_sent_whole_between_its_delimiters() {
+        let brief = "Fix the parser.\nDo not use sub-agents. See `docs/SPEC.md`.";
+        let note = child_brief_note("qi_1", brief, None, "/w/request.txt");
+        let block = format!("{BRIEF_BEGIN}\n{brief}\n{BRIEF_END}\n");
+        assert!(note.ends_with(&block), "{note}");
+        assert!(!note.contains("omitted"), "{note}");
+        assert!(!note.contains("/w/request.txt"), "no pointer when whole");
+        assert!(
+            !note.contains(REVIEW_PRINCIPLES),
+            "a worker is not told to review"
+        );
+    }
+
+    #[test]
+    fn the_request_keeps_its_leading_and_trailing_whitespace() {
+        for brief in ["\n  Fix the parser.\n\n", "\t Fix it \r\n", " x"] {
+            let note = child_brief_note("qi_1", brief, None, "/w/r.txt");
+            assert_eq!(block_of(&note), brief, "{brief:?}");
         }
     }
 
     #[test]
-    fn the_inline_request_preserves_unicode_and_whitespace() {
-        let text = "\n  Révise the report. Keep its title.  \n";
-        let scope = scope(text);
-        assert!(!scope.attachment_needed());
-        let note = scope.render(None);
-        assert!(note.contains(&format!("{BRIEF_BEGIN}\n{text}\n{BRIEF_END}")));
-        assert!(note.contains("version 2"));
-    }
-
-    #[test]
-    fn an_attachment_omits_the_entire_inline_request() {
-        let text = "révise ".repeat(CHILD_PREAMBLE_LIMIT);
-        let scope = scope(&text);
-        assert!(scope.attachment_needed());
-        let note = scope.render(Some("/w/request.txt"));
-        assert!(note.contains("/w/request.txt"));
-        assert!(!note.contains("révise"));
-        assert!(!note.contains(BRIEF_BEGIN));
-    }
-
-    #[test]
-    fn inline_cutover_counts_framing_and_bytes() {
-        let overhead = scope("").render(None).len();
-        let text = "a".repeat(CHILD_PREAMBLE_LIMIT - overhead);
-        let fits = scope(&text);
-        assert!(!fits.attachment_needed());
-        assert_eq!(fits.render(None).len(), CHILD_PREAMBLE_LIMIT);
-        assert!(scope(&(text + "é")).attachment_needed());
+    fn a_reviewer_is_told_to_check_every_requirement() {
+        let probes = Some(ReviewerOrder::Probes);
+        let note = child_brief_note("qi_1", "Ship the thing.", probes, "/w/r.txt");
+        let order = note.find(REVIEW_PRINCIPLES).expect("the order");
+        assert!(order > note.find(BRIEF_END).unwrap(), "after the request");
     }
 
     #[test]
@@ -235,15 +284,17 @@ mod tests {
         assert_eq!(ReviewerOrder::issued(false), ReviewerOrder::Probes);
         let before = ReviewerOrder::issued(true);
         assert_eq!(before.text(), REVIEWER_ORDER_BEFORE_PROBES);
-        let note = reviewer_order_note("qi_1", before);
-        assert!(note.ends_with(&format!("\n{REVIEWER_ORDER_BEFORE_PROBES}\n")));
-        assert!(!note.contains(blocking_rule), "{note}");
-        assert!(!note.contains("probe"), "{note}");
+        let whole = child_brief_note("qi_1", "Ship the thing.", Some(before), "/w/r.txt");
+        for note in [whole, reviewer_order_note("qi_1", before)] {
+            assert!(note.ends_with(&format!("\n{REVIEWER_ORDER_BEFORE_PROBES}\n")));
+            assert!(!note.contains(blocking_rule), "not its lead's rule: {note}");
+            assert!(!note.contains("probe"), "{note}");
+        }
     }
 
     #[test]
     fn the_fix_scope_is_taken_from_the_delegation_and_only_for_new_contracts() {
-        let request = scope(FIX_REVIEW_SCOPE).render(None);
+        let request = child_preamble("qi_1", FIX_REVIEW_SCOPE, "/w/r.txt");
         let delegation = format!("{request}\n{FIX_REVIEW_SCOPE}\nVerify agt_first:1");
         for inspection in [true, false] {
             let initial = ReviewerOrder::Initial { inspection };
@@ -261,26 +312,82 @@ mod tests {
     }
 
     #[test]
-    fn round_one_reads_exhaustively_and_round_two_verifies_only_the_fixes() {
-        for inspection in [true, false] {
-            let order = ReviewerOrder::Initial { inspection }.text();
-            for said in [
-                "every changed file, and say which files you covered",
-                "general, design and UX ones",
-                "Name a recurring pattern once and list every instance",
-                "a `path` is optional",
-                "Style nits and problems the change did not introduce are non-blocking",
-            ] {
-                assert!(order.contains(said), "{said}: {order}");
-            }
-        }
-        let fix = ReviewerOrder::FixDelta.text();
-        assert!(
-            fix.contains("Check only the fixes and what they touched"),
-            "{fix}"
+    fn a_long_request_is_cut_at_the_limit_and_names_its_file() {
+        // A multi-byte character straddles the limit: the cut never splits it.
+        let brief = format!(
+            "{}é{}",
+            "a".repeat(CHILD_BRIEF_LIMIT - 1),
+            "b ".repeat(2500)
         );
-        assert!(fix.contains("stays blocking when a fix caused it"), "{fix}");
-        assert!(!fix.contains(WHOLE_READ), "{fix}");
+        assert!(is_cut(&brief));
+        let probes = Some(ReviewerOrder::Probes);
+        let note = child_brief_note("qi_long", &brief, probes, "/w/.archon/reports/r.txt");
+        let shown = block_of(&note);
+        assert_eq!(shown.len(), CHILD_BRIEF_LIMIT - 1, "cut before the é");
+        assert!(brief.starts_with(shown), "the part sent is verbatim");
+        let omitted = brief.len() - shown.len();
+        let line = format!(
+            "\n{BRIEF_END}\nArchon: {omitted} bytes of the request are omitted here; \
+             read it whole in /w/.archon/reports/r.txt\n"
+        );
+        assert!(note.contains(&line), "{}", &note[note.len() - 400..]);
+        assert!(
+            note.contains(REVIEW_PRINCIPLES),
+            "the order survives the cut"
+        );
+        assert!(note.len() < CHILD_BRIEF_LIMIT + 2048);
+    }
+
+    #[test]
+    fn a_request_at_the_limit_is_not_cut() {
+        let brief = "a".repeat(CHILD_BRIEF_LIMIT);
+        assert!(!is_cut(&brief));
+        let note = child_brief_note("qi_edge", &brief, None, "/w/r.txt");
+        assert_eq!(block_of(&note), brief);
+        assert!(!note.contains("omitted"));
+    }
+
+    #[test]
+    fn a_preamble_carries_the_workers_note_whole() {
+        let brief = "Fix the parser.\nDo not use sub-agents.";
+        let preamble = child_preamble("qi_1", brief, "/w/r.txt");
+        assert_eq!(preamble, child_brief_note("qi_1", brief, None, "/w/r.txt"));
+        assert!(!preamble_is_cut("qi_1", brief));
+        assert!(
+            !preamble.contains(REVIEW_PRINCIPLES),
+            "the order is a reviewer's note"
+        );
+    }
+
+    #[test]
+    fn a_long_request_is_cut_so_the_preamble_fits_aethers_limit() {
+        let whole = "/w/.archon/reports/request-qi_long.txt";
+        // The note's cut alone would overflow once framed; this one never does.
+        for brief in [
+            "a".repeat(CHILD_BRIEF_LIMIT),
+            format!(
+                "{}é{}",
+                "a".repeat(CHILD_PREAMBLE_LIMIT - 700),
+                "é".repeat(5000)
+            ),
+        ] {
+            assert!(preamble_is_cut("qi_long", &brief));
+            let preamble = child_preamble("qi_long", &brief, whole);
+            assert!(preamble.len() <= CHILD_PREAMBLE_LIMIT, "{}", preamble.len());
+            let shown = block_of(&preamble);
+            assert!(brief.starts_with(shown), "the part sent is verbatim");
+            assert!(shown.len() > CHILD_PREAMBLE_LIMIT - 1024, "{}", shown.len());
+            let omitted = brief.len() - shown.len();
+            let line = format!(
+                "\n{BRIEF_END}\nArchon: {omitted} bytes of the request are omitted here; \
+                 read it whole in {whole}\n"
+            );
+            assert!(
+                preamble.ends_with(&line),
+                "{}",
+                &preamble[preamble.len() - 300..]
+            );
+        }
     }
 
     #[test]

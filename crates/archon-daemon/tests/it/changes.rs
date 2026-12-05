@@ -64,7 +64,6 @@ async fn insert_copies(h: &Harness, like: &QueueItem, count: usize) -> Vec<Queue
         .map(|_| {
             let id = QueueItemId::new();
             let copy = QueueItem {
-                scope: Default::default(),
                 intent: None,
                 model_plan: like.model_plan.copy_for(&like.id, &id, None),
                 id,

@@ -44,7 +44,6 @@ fn repo(name: &str) -> Repo {
 
 fn item(repo: &Repo, pipeline: &str) -> QueueItem {
     QueueItem {
-        scope: Default::default(),
         intent: None,
         onto: None,
         id: QueueItemId::new(),

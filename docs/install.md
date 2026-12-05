@@ -305,9 +305,8 @@ directory, replaced at each start; a start that fails reports Aether's own
 error record and then that stderr.
 `--now` and `--cancel` need an archond that serves restart controls. An
 earlier build on the same protocol takes `--now` as a restart with a
-one-second drain and refuses `--cancel`. The CLI and daemon require matching
-protocol versions. A compatible protocol-27 web connection translates the former
-30-minute default to 30 seconds.
+one-second drain and refuses `--cancel`. A new daemon translates the older
+protocol-27 CLI's default wait of 30 minutes to 30 seconds.
 An earlier daemon with restart controls but without an Aether plan check
 accepts `--now --keep-aether` for a fresh restart and leaves a pending
 handover alone.

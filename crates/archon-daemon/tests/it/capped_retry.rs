@@ -109,6 +109,14 @@ async fn first_run_reviews(h: &Harness) -> FirstRun {
 
 /// Retry `item`, `fresh` or not, and return the new run's lead.
 pub(crate) async fn retried(h: &Harness, item: &QueueItem, fresh: bool) -> StageRun {
+    let prior = h
+        .ctx
+        .store
+        .lock()
+        .await
+        .runs_for_item(&item.id)
+        .unwrap()
+        .len();
     let retry = Request::RetryItem {
         item: item.id.clone(),
         model_plan: None,
@@ -121,7 +129,7 @@ pub(crate) async fn retried(h: &Harness, item: &QueueItem, fresh: bool) -> Stage
     h.dispatch().await;
     let lead = h.running().await.remove(0);
     let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
-    assert_eq!(runs.len(), 2, "the retry is a new run");
+    assert_eq!(runs.len(), prior + 1, "the retry is a new run");
     lead
 }
 

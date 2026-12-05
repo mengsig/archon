@@ -480,35 +480,46 @@ async fn verified_claim(
     .await?;
     if let Ok(pass) = &found {
         let store = ctx.store.lock().await;
-        let mut requests = rounds::load_from(&store, &source.id)?.escalations;
-        for previous in earlier_stages(&store, run, source, lead_of(source)?)? {
-            let earlier = rounds::load_from(&store, &previous.id)?.escalations;
-            requests.extend(earlier.into_iter().filter(|escalation| {
-                pass.reviewers
-                    .iter()
-                    .any(|reviewer| reviewer.agent == escalation.by)
-            }));
+        if let Some(refusal) = unfulfilled_escalation(&store, run, source, pass)? {
+            return Ok(Err(refusal));
         }
-        for escalation in requests {
-            let catalog = store.model_catalog();
+    }
+    Ok(found)
+}
+
+fn unfulfilled_escalation(
+    store: &archon_queue::Store,
+    run: &PipelineRun,
+    source: &StageRun,
+    pass: &Found,
+) -> Result<Option<Refusal>, ArchonError> {
+    let previous = earlier_stages(store, run, source, lead_of(source)?)?;
+    let catalog = store.model_catalog();
+    for stage in std::iter::once(source).chain(&previous) {
+        let tally = rounds::load_from(store, &stage.id)?;
+        for escalation in tally.escalations {
+            if stage.id != source.id && !pass.reviewers.iter().any(|r| r.agent == escalation.by) {
+                continue;
+            }
             let requested: ModelRef =
                 escalation.request.model.parse().map_err(|err| {
                     ArchonError::Corrupt(format!("stored escalation model: {err}"))
                 })?;
             let secondary = pass.reviewers.iter().any(|reviewer| {
                 reviewer.agent != escalation.by
+                    && tally.admitted_reviewers.contains(&reviewer.agent)
                     && reviewer.model.parse::<ModelRef>().is_ok_and(|model| {
                         catalog.canonical_alias(&model) == catalog.canonical_alias(&requested)
                     })
             });
             if !secondary {
-                return Ok(Err(Refusal::work(format!(
+                return Ok(Some(Refusal::work(format!(
                     "Reviewer 1 requested escalation. Start the second reviewer on {requested} and name both in `review.reviewers`."
                 ))));
             }
         }
     }
-    Ok(found)
+    Ok(None)
 }
 
 // A separate ship stage still needs a commit on the item branch before review can release it.
@@ -720,6 +731,13 @@ async fn verify_local(
     )
     .await?;
     let found = found.and_then(|pass| {
+        if recorded.persistent
+            && let Some(id) = recorded.unverified_prior(&pass.decisions)
+        {
+            return Err(Refusal::work(format!(
+                "The owning reviewer must verify its open finding {id}."
+            )));
+        }
         carried.check_resolutions(&pass.decisions, |agent| {
             recorded.persistent && beneath.iter().any(|child| child.agent.as_str() == agent)
         })?;
@@ -2035,7 +2053,17 @@ async fn left_out_reads(
         }
         let saved = tallied.reports.remove(&agent);
         let tallied_head = match saved.as_ref().filter(|_| recorded.persistent) {
-            Some(report) if report.pass == Some(true) => None,
+            Some(report) if report.pass == Some(true) => {
+                if tallied_head.is_some()
+                    && let Some(fix) = &report.head
+                    && !branch_contains_fix(ctx, stage, fix).await?
+                {
+                    return Ok(Err(format!(
+                        "Reviewer {agent} verified a fix at {fix} that is no longer on the branch. Have the owner verify the delivered head."
+                    )));
+                }
+                None
+            }
             Some(report) if report.pass == Some(false) => report.head.clone(),
             _ => tallied_head,
         };
@@ -2077,6 +2105,18 @@ async fn left_out_reads(
         "only fails and open dispositions are judged beside the named reads"
     );
     Ok(Ok(reads))
+}
+
+async fn branch_contains_fix(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    fix: &str,
+) -> Result<bool, ArchonError> {
+    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+    let fix = fix.to_owned();
+    tokio::task::spawn_blocking(move || worktree::is_ancestor(&workspace, &fix, "HEAD"))
+        .await
+        .map_err(|err| ArchonError::io("reviewed fix ancestry", std::io::Error::other(err)))?
 }
 
 async fn omitted_verdict(

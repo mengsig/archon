@@ -453,6 +453,13 @@ impl RecordedIds {
         Ok(())
     }
 
+    pub(super) fn unverified_prior(&self, decisions: &BlockerDecisions) -> Option<&str> {
+        self.handed_on
+            .intersection(&self.open_blockers)
+            .find(|id| !decisions.resolved.contains_key(*id))
+            .map(String::as_str)
+    }
+
     fn from_reports(stage: &StageRun, reports: &[Report], prior: &[Finding]) -> Self {
         let rounds = Rounds::new(stage, reports, prior.to_vec(), 1);
         let reported: Vec<(String, Vec<String>)> = rounds
@@ -912,7 +919,11 @@ fn record_finding(
 ) -> String {
     assert!(!agent.is_empty(), "the id names a reviewer");
     if let Some(prior) = finding.id.as_ref().and_then(|id| findings.get_mut(id))
-        && prior.found_in != *at
+        && (prior.found_in != *at
+            || prior
+                .id
+                .split_once(':')
+                .is_some_and(|(owner, _)| owner == agent))
         && !seen.contains(&prior.id)
     {
         prior.blocking |= finding.blocking;

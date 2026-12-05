@@ -215,6 +215,12 @@ async fn unreadable_retry_retains_the_previous_open_list() {
 
 #[tokio::test]
 async fn a_whole_read_on_retry_still_owes_the_original_finding() {
+    for forget_owner in [false, true] {
+        retry_with_open_finding(forget_owner).await;
+    }
+}
+
+async fn retry_with_open_finding(forget_owner: bool) {
     let (h, _gh, item, stage, workspace) = setup_shipping_adaptive().await;
     let lead = stage.aether_agent.as_ref().unwrap();
     let (r1, _) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
@@ -229,6 +235,9 @@ async fn a_whole_read_on_retry_still_owes_the_original_finding() {
     h.backend.complete_delegated(&r1, fail);
     executor::reviewer_settled(&h.ctx, lead, &r1).await.unwrap();
     let next = retry(&h, &item).await;
+    if forget_owner {
+        h.backend.forget_delegated(&r1);
+    }
     let (r2, _) =
         admit_reviewer(&h, &next, next.aether_agent.as_ref().unwrap(), REVIEW_MODEL).await;
     let pass = passing_verdict(&ship["commit"], None, vec![]);
@@ -244,7 +253,13 @@ async fn a_whole_read_on_retry_still_owes_the_original_finding() {
 }
 
 #[tokio::test]
-async fn a_replacement_can_pass_after_the_owner_verified_its_fix() {
+async fn replacement_requires_the_owner_verified_fix_to_remain_on_the_branch() {
+    for keep_fix in [true, false] {
+        replace_reviewer_after_fix(keep_fix).await;
+    }
+}
+
+async fn replace_reviewer_after_fix(keep_fix: bool) {
     let (h, _gh, item, stage, workspace) = setup_shipping_adaptive().await;
     let lead = stage.aether_agent.as_ref().unwrap();
     let (r1, _) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
@@ -278,13 +293,25 @@ async fn a_replacement_can_pass_after_the_owner_verified_its_fix() {
     executor::reviewer_settled(&h.ctx, lead, &r1).await.unwrap();
     let (r2, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
     assert_eq!(refused, None);
-    let pass2 = passing_verdict(&fixed["commit"], None, vec![]);
+    let delivered = if keep_fix {
+        fixed
+    } else {
+        crate::common::git(
+            &workspace,
+            &["reset", "--hard", initial["commit"].as_str().unwrap()],
+        );
+        initial
+    };
+    let pass2 = passing_verdict(&delivered["commit"], None, vec![]);
     submit_round(&h, &r2, "whole review passed", pass2.clone()).await;
     h.backend.complete_delegated(&r2, pass2);
-    let outcome = finish_with_ship(fixed, Some(pass_by(&[r2])));
+    let outcome = finish_with_ship(delivered, Some(pass_by(&[r2])));
     h.settle_running(|_| outcome.clone()).await;
     h.dispatch().await;
-    assert!(delivered_summary(&h, &item).await.contains("REVIEW: pass"));
+    assert_eq!(
+        matches!(h.state(&item.id).await, QueueState::Succeeded { .. }),
+        keep_fix
+    );
 }
 
 #[tokio::test]
@@ -342,4 +369,65 @@ async fn fallback_counts_the_second_reviewers_updated_terminal_list() {
             && body.contains("secondary terminal regression"),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn same_head_correction_keeps_the_stated_id() {
+    let (h, _gh, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (reviewer, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let initial = change(&workspace);
+    let id = format!("{reviewer}:1");
+    for (title, correction) in [
+        ("missing validation", false),
+        ("missing range validation", true),
+    ] {
+        let mut finding = blocking_finding(title);
+        if correction {
+            finding["id"] = json!(id);
+        }
+        let verdict = failing_verdict(&initial["commit"], None, json!([finding]), None);
+        submit_round(&h, &reviewer, "fail", verdict).await;
+    }
+    let fix = change(&workspace);
+    let confirmed = passing_verdict(&fix["commit"], initial["commit"].as_str(), vec![id]);
+    submit_round(&h, &reviewer, "verified the reported issue", confirmed).await;
+}
+
+#[tokio::test]
+async fn a_review_before_the_request_cannot_supply_an_escalation() {
+    let (h, _gh, item, first, workspace) = setup_shipping_adaptive().await;
+    let lead = first.aether_agent.as_ref().unwrap();
+    let (earlier, refusal) = admit_reviewer(&h, &first, lead, SECOND_REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let ship = change(&workspace);
+    let mut pass = passing_verdict(&ship["commit"], None, vec![]);
+    submit_round(&h, &earlier, "whole read", pass.clone()).await;
+    h.backend.complete_delegated(&earlier, pass.clone());
+    executor::reviewer_settled(&h.ctx, lead, &earlier)
+        .await
+        .unwrap();
+
+    let second = retry(&h, &item).await;
+    let lead = second.aether_agent.as_ref().unwrap();
+    let (primary, refusal) = admit_reviewer(&h, &second, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    pass["escalate"] =
+        json!({"model":SECOND_REVIEW_MODEL,"reason":"risk","focus":"additional review"});
+    submit_round(&h, &primary, "requested second review", pass.clone()).await;
+    h.backend.complete_delegated(&primary, pass);
+    executor::reviewer_settled(&h.ctx, lead, &primary)
+        .await
+        .unwrap();
+    let final_stage = retry(&h, &item).await;
+    let structured = ship_with(ship, pass_by(&[earlier, primary]));
+    let result = submit_verdict(
+        &h,
+        final_stage.aether_agent.as_ref().unwrap(),
+        "ship",
+        Some(structured),
+    )
+    .await;
+    assert!(result.is_err(), "{result:?}");
 }

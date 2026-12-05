@@ -18,7 +18,7 @@ use archon_core::queue::QueueItem;
 use archon_daemon::{dispatcher, executor, pump};
 use archon_pipeline::child_brief::{
     BRIEF_BEGIN, BRIEF_END, CHILD_BRIEF_LIMIT, CHILD_PREAMBLE_LIMIT, FIX_REVIEW_ORDER,
-    INSPECTION_RULE, REVIEW_PRINCIPLES, REVIEWER_ORDER_BEFORE_PROBES, ReviewerOrder,
+    INSPECTION_RULE, LEGACY_REVIEW_PRINCIPLES, REVIEWER_ORDER_BEFORE_PROBES, ReviewerOrder,
     child_preamble, reviewer_order_note,
 };
 use common::Harness;
@@ -177,7 +177,11 @@ async fn every_new_child_gets_the_verbatim_request_once_and_a_reviewer_its_order
         assert!(note.contains(&block), "{note}");
         assert!(note.contains(item.id.as_str()), "{note}");
         let reviews = [&reviewer, &holding_reviewer].contains(&child);
-        assert_eq!(note.contains(REVIEW_PRINCIPLES), reviews, "{child}: {note}");
+        assert_eq!(
+            note.contains(LEGACY_REVIEW_PRINCIPLES),
+            reviews,
+            "{child}: {note}"
+        );
     }
     assert!(
         notes_to(&h, &lead).is_empty(),
@@ -415,7 +419,7 @@ async fn with_child_preamble_a_child_after_an_amendment_gets_the_current_request
         let [note] = notes_to(&h, child).try_into().expect("the current request");
         assert!(note.contains(&block), "{note}");
         assert_eq!(
-            note.contains(REVIEW_PRINCIPLES),
+            note.contains(LEGACY_REVIEW_PRINCIPLES),
             child == &reviewer,
             "{note}"
         );
@@ -581,7 +585,7 @@ fn assert_briefed_reviewer(h: &Harness, item: &QueueItem, lead: &AetherAgentId) 
         .expect("briefed once the stage runs");
     let block = format!("{BRIEF_BEGIN}\n{}\n{BRIEF_END}", item.brief);
     assert!(note.contains(&block), "{note}");
-    assert!(note.contains(REVIEW_PRINCIPLES), "{note}");
+    assert!(note.contains(LEGACY_REVIEW_PRINCIPLES), "{note}");
     assert!(notes_to(h, lead).is_empty(), "nothing to warn the lead of");
 }
 

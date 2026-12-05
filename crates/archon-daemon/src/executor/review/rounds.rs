@@ -157,9 +157,7 @@ pub(super) async fn record_live_submission(
                 "{why}. Infrastructure failure recorded. Complete your task with the same unable verdict."
             )));
         }
-        Err(why)
-            if why.starts_with("Reviewer ") || why.starts_with("Verify your open finding ") =>
-        {
+        Err(why) if record::disposition_refusal(&why) => {
             return Ok(Err(why));
         }
         Err(why) => {
@@ -168,6 +166,18 @@ pub(super) async fn record_live_submission(
             return Ok(Err(reply));
         }
     };
+    accept_live_verdict(ctx, stage, child, beneath, &mut tally, verdict, inbox).await
+}
+
+async fn accept_live_verdict(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+    beneath: &[Descendant],
+    tally: &mut Tally,
+    verdict: Verdict,
+    inbox: Option<u64>,
+) -> Result<Result<(), String>, ArchonError> {
     if tally.beyond_round_limit(&verdict.head) {
         return Ok(Err(format!(
             "Round cap ({REVIEW_ROUND_CAP} rounds) reached; finish with the ship record."
@@ -175,21 +185,21 @@ pub(super) async fn record_live_submission(
     }
     if tally.distinct_reviewer_count(child.agent.as_str()) > MAX_REVIEWERS_PER_ATTEMPT {
         tally.reviewer_cap_hit = true;
-        save(ctx, &stage.id, &tally).await?;
+        save(ctx, &stage.id, tally).await?;
         return Ok(Err("reviewer cap reached: third reviewer refused".into()));
     }
-    if let Some(id) = unresolved_by(stage, &tally, child.agent.as_str(), &verdict) {
+    if let Some(id) = unresolved_by(stage, tally, child.agent.as_str(), &verdict) {
         return Ok(Err(format!(
             "Verify your open finding {id} and include its disposition before passing."
         )));
     }
-    let refused = check_escalation(ctx, stage, &mut tally, child, &verdict).await?;
+    let refused = check_escalation(ctx, stage, tally, child, &verdict).await?;
     tally.restate_requested.remove(child.agent.as_str());
     tally.admit(&child.agent);
     if tally.reports.is_empty() {
         tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
     }
-    let seen = super::own_children(lead, beneath).len().max(1);
+    let seen = super::own_children(&child.parent, beneath).len().max(1);
     let report = Report::new(child, &verdict, seen);
     tally.push_report(report);
     tally.record_round(&child.agent, &verdict);
@@ -201,8 +211,8 @@ pub(super) async fn record_live_submission(
     if let Some(seq) = inbox {
         tally.last_inbox = Some((seq, refused.clone()));
     }
-    save(ctx, &stage.id, &tally).await?;
-    notify_after_round(ctx, stage, lead, &child.agent, &verdict, &mut tally).await?;
+    save(ctx, &stage.id, tally).await?;
+    notify_after_round(ctx, stage, &child.parent, &child.agent, &verdict, tally).await?;
     Ok(refused.map_or(Ok(()), Err))
 }
 
@@ -420,11 +430,20 @@ pub(super) async fn incomplete_delivery(
 ) -> Result<Option<(String, Vec<String>)>, ArchonError> {
     let store = ctx.store.lock().await;
     let tally = load_from(&store, &stage.id)?;
+    let legacy = record::issued_successor_contract(&store, stage)?;
+    let legacy_full = legacy
+        && tally
+            .reports
+            .iter()
+            .map(|r| &r.agent)
+            .collect::<BTreeSet<_>>()
+            .len()
+            >= MAX_REVIEWERS_PER_ATTEMPT;
     let reason = if tally.round_count() >= REVIEW_ROUND_CAP {
         format!("round cap ({REVIEW_ROUND_CAP} rounds)")
     } else if tally.unreadable_final.is_some() {
         "unreadable verdict after restate".to_owned()
-    } else if tally.reviewer_cap_hit {
+    } else if tally.reviewer_cap_hit || legacy_full {
         format!("reviewer cap (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers)")
     } else {
         return Ok(None);
@@ -432,7 +451,7 @@ pub(super) async fn incomplete_delivery(
     // A lead issued an earlier contract still settles by the delivery rules it received.
     if record::reviewer_order(&store, stage)?
         != archon_pipeline::child_brief::ReviewerOrder::Persistent
-        && !record::issued_successor_contract(&store, stage)?
+        && !legacy
     {
         return Ok(None);
     }
@@ -624,6 +643,16 @@ async fn count(
             verdicts.push((child.agent.clone(), verdict));
         }
     }
+    if !matches!(trigger, Trigger::Finished)
+        && !tally.reports.is_empty()
+        && !tally.migration_notified
+        && record::issued_successor_contract(&*ctx.store.lock().await, stage)?
+    {
+        let note = "Your issued review order is being migrated. A successor may verify its predecessor’s findings. Use at most two reviewer sessions and three reviewed heads. Once those sessions are spent, submit committed shippable work with an incomplete review if no pass holds, including if the old order asked for final confirmation.";
+        let sent = tell_note(ctx, stage, lead, "review-migration", note).await?;
+        tally.migration_notified = sent.is_none();
+        changed |= tally.migration_notified;
+    }
     if changed {
         save(ctx, &stage.id, &tally).await?;
     }
@@ -693,8 +722,7 @@ async fn read_child(
             if recorded.persistent
                 && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
                 && !why.starts_with(archon_pipeline::review::UNABLE_REFUSAL)
-                && !why.starts_with("Reviewer ")
-                && !why.starts_with("Verify your open finding ")
+                && !record::disposition_refusal(&why)
                 && !tally
                     .reports
                     .iter()
@@ -947,6 +975,8 @@ pub(super) struct Tally {
     pub reviewer_cap_hit: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub round_cap_notified: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    migration_notified: bool,
 }
 
 impl Tally {

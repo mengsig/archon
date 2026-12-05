@@ -73,7 +73,7 @@ pub async fn on_reviewer_created(
         decide_admission(&mut store, stage, lead, (agent, model), cap, owed)?
     };
     if !matches!(decision, Decision::Refuse(_)) {
-        send_review_context(ctx, stage, lead, agent).await?;
+        send_review_context(ctx, stage, agent).await?;
     }
     match decision {
         Decision::Admitted => Ok(None),
@@ -123,7 +123,7 @@ fn decide_admission(
     if waiting.is_empty()
         && slot_available(
             cap,
-            live.len() - idle_leads(store, &live)?.len(),
+            occupied_lead_slots(store, &live, &active, Some(&stage.id))?,
             active.iter().filter(|a| !a.idle).count(),
         )
     {
@@ -206,21 +206,15 @@ fn level_refusal(
 async fn send_review_context(
     ctx: &DaemonContext,
     stage: &StageRun,
-    lead: &AetherAgentId,
     agent: &AetherAgentId,
 ) -> Result<(), ArchonError> {
     let store = ctx.store.lock().await;
-    let legacy = super::record::issued_successor_contract(&store, stage)?;
     let tally = rounds::load_from(&store, &stage.id)?;
     let Some(first) = tally.reports.first().filter(|r| r.agent != agent.as_str()) else {
         return Ok(());
     };
     let workspace = store.run(&stage.run)?.workspace;
     drop(store);
-    if legacy {
-        let note = "Your issued fix-review contract is being migrated. This successor may verify its predecessor's findings. Use at most two reviewer sessions and three reviewed heads. If a further reviewer or confirmation would be required, submit committed shippable work with an incomplete review. Leave other failures visible.";
-        super::rounds::tell(ctx, lead, note, &format!("review-migration:{}", stage.id)).await?;
-    }
     let findings: Vec<_> = first
         .findings
         .iter()
@@ -295,7 +289,8 @@ pub async fn admit_waiting(ctx: &DaemonContext) -> Result<(), ArchonError> {
             if waiting.is_empty() {
                 return Ok(());
             }
-            let running_leads = live.len() - idle_leads(&store, &live)?.len();
+            let running_leads =
+                occupied_lead_slots(&store, &live, &active, Some(&waiting[0].stage))?;
             if !slot_available(
                 cap,
                 running_leads,
@@ -424,17 +419,33 @@ pub(crate) async fn reviewer_wakes(
 
 pub(crate) fn active_slots(store: &Store, running: u32) -> Result<u32, ArchonError> {
     let active = load_active(store)?;
-    let idle: Vec<StageRunId> = load_json(store, IDLE_LEADS_KEY)?;
-    if active.is_empty() && idle.is_empty() {
+    if active.is_empty() {
         return Ok(running);
     }
     let live = live_stage_ids(store)?;
-    let parked = idle.iter().filter(|stage| live.contains(stage)).count() as u32;
-    let reviewers = prune_active(active, &live)
-        .iter()
-        .filter(|entry| !entry.idle)
-        .count() as u32;
+    let active = prune_active(active, &live);
+    let occupied = occupied_lead_slots(store, &live, &active, None)?;
+    let parked = (live.len() - occupied) as u32;
+    let reviewers = active.iter().filter(|entry| !entry.idle).count() as u32;
     Ok(running.saturating_sub(parked) + reviewers)
+}
+
+fn occupied_lead_slots(
+    store: &Store,
+    live: &BTreeSet<StageRunId>,
+    active: &[ActiveReviewer],
+    candidate: Option<&StageRunId>,
+) -> Result<usize, ArchonError> {
+    let parked = idle_leads(store, live)?
+        .into_iter()
+        .filter(|stage| {
+            candidate == Some(stage)
+                || active
+                    .iter()
+                    .any(|reviewer| !reviewer.idle && reviewer.stage == *stage)
+        })
+        .count();
+    Ok(live.len() - parked)
 }
 
 /// Whether a reviewer can start immediately without exceeding `cap`.

@@ -178,27 +178,55 @@ async fn delta_after_amend() {
 }
 
 #[tokio::test]
-async fn old_contract() {
-    let (h, _gh, _item, stage, workspace) = setup_shipping_adaptive().await;
+async fn an_issued_successor_contract_can_deliver_its_fix() {
+    let (h, _gh, item, stage, workspace) = setup_shipping_adaptive().await;
     let lead = stage.aether_agent.as_ref().unwrap();
     let key = format!("spawn_request:{}", stage.id);
     let mut spawn: Value = serde_json::from_str(&h.kv(&key).await.unwrap()).unwrap();
-    let old = "## Review on record\n\nOne new reviewer verifies the fixes. After 2 heads fail with blockers, commit all fixes and finish.";
-    assert!(old.contains("One new reviewer verifies the fixes"));
-    spawn["request"]["instructions"] = json!(old);
+    spawn["request"]["instructions"] = json!(include_str!("issued-review.txt"));
     h.ctx
         .store
         .lock()
         .await
         .kv_set(&key, &spawn.to_string())
         .unwrap();
-    let (r1, _) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    let (first, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
     let initial = change(&workspace);
-    h.backend.complete_delegated(&r1,failing_verdict(&initial["commit"],None,json!([{"title":"failing check","blocking":true,"citation":"the request","probe":{"command":"cargo test","expected":"ok","observed":"failed"}}]),None));
-    executor::reviewer_settled(&h.ctx, lead, &r1).await.unwrap();
-    let _fixed = change(&workspace);
-    let (_, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
-    assert_eq!(refused, None);
+    let issue = json!({"title":"failing check","blocking":true,"citation":"the request",
+        "probe":{"command":"cargo test","expected":"ok","observed":"failed"}});
+    h.backend.complete_delegated(
+        &first,
+        failing_verdict(&initial["commit"], None, json!([issue]), None),
+    );
+    executor::reviewer_settled(&h.ctx, lead, &first)
+        .await
+        .unwrap();
+    let id = format!("{first}:1");
+    change(&workspace);
+    crate::common::git(
+        &workspace,
+        &[
+            "commit",
+            "--amend",
+            "-m",
+            &format!("fix: correct check\n\nReview-Fix: {id}"),
+        ],
+    );
+    let fixed = crate::common::delivery::record(&workspace);
+    let (second, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    assert!(
+        notes_for(&h, &second)
+            .iter()
+            .any(|note| note.contains("failing check"))
+    );
+    let pass = passing_verdict(&fixed["commit"], initial["commit"].as_str(), vec![id]);
+    h.backend.complete_delegated(&second, pass);
+    let outcome = finish_with_ship(fixed, Some(pass_by(&[first, second])));
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+    assert!(delivered_summary(&h, &item).await.contains("REVIEW: pass"));
 }
 
 #[tokio::test]
@@ -247,7 +275,7 @@ async fn large_incomplete_delivery() {
 }
 
 #[tokio::test]
-async fn second_model() {
+async fn a_secondary_must_use_the_requested_model() {
     let h = Harness::new().await;
     let _gh = FakeGh::install(&h);
     let chosen = "claude-code/claude-opus-5-5";
@@ -263,7 +291,7 @@ async fn second_model() {
         entry(weaker, Tier::Fast),
     ]))
     .await;
-    let item = adaptive_item(&h).await;
+    adaptive_item(&h).await;
     let stage = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&stage.run).unwrap().workspace;
     let lead = stage.aether_agent.as_ref().unwrap();
@@ -274,21 +302,10 @@ async fn second_model() {
     pass["escalate"] = json!({"model":chosen,"reason":"high risk","focus":"settlement"});
     submit_round(&h, &r1, "pass with escalation", pass.clone()).await;
     h.backend.complete_delegated(&r1, pass);
-    let (r2, refusal) = admit_reviewer(&h, &stage, lead, weaker).await;
-    if refusal.is_some() {
-        return;
-    }
-    let pass = passing_verdict(&commit["commit"], None, vec![]);
-    submit_round(&h, &r2, "pass", pass.clone()).await;
-    h.backend.complete_delegated(&r2, pass);
-    let outcome = finish_with_ship(commit, Some(pass_by(&[r1, r2])));
-    h.settle_running(|_| outcome.clone()).await;
-    let run = h.run(&item.id).await;
-    assert!(
-        !matches!(run.state, RunState::Succeeded { .. }),
-        "{:?}",
-        run.state
-    );
+    let (_, refusal) = admit_reviewer(&h, &stage, lead, weaker).await;
+    assert!(refusal.unwrap().contains(chosen));
+    let (_, accepted) = admit_reviewer(&h, &stage, lead, chosen).await;
+    assert_eq!(accepted, None);
 }
 
 #[tokio::test]

@@ -22,6 +22,7 @@ use std::future::Future;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
+use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::protocol::Reply;
 use archon_core::pull_request::OntoPullRequest;
@@ -424,13 +425,27 @@ async fn verified_claim(
         shipped,
     )
     .await?;
-    if let Ok(pass) = &found
-        && pass.reviewers.len() < 2
-        && rounds::escalation_owed(&*ctx.store.lock().await, &source.id)?
-    {
-        return Ok(Some(Err(Refusal::work(
-            "Reviewer 1 requested escalation. Start the second reviewer and name both in `review.reviewers`.",
-        ))));
+    if let Ok(pass) = &found {
+        let store = ctx.store.lock().await;
+        let tally = rounds::load_from(&store, &source.id)?;
+        if let Some(escalation) = tally.escalations.first() {
+            let catalog = store.model_catalog();
+            let requested: ModelRef =
+                escalation.request.model.parse().map_err(|err| {
+                    ArchonError::Corrupt(format!("stored escalation model: {err}"))
+                })?;
+            let secondary = pass.reviewers.iter().any(|reviewer| {
+                reviewer.agent != escalation.by
+                    && reviewer.model.parse::<ModelRef>().is_ok_and(|model| {
+                        catalog.canonical_alias(&model) == catalog.canonical_alias(&requested)
+                    })
+            });
+            if !secondary {
+                return Ok(Some(Err(Refusal::work(format!(
+                    "Reviewer 1 requested escalation. Start the second reviewer on {requested} and name both in `review.reviewers`."
+                )))));
+            }
+        }
     }
     Ok(Some(found))
 }

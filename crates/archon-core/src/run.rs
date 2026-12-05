@@ -1630,6 +1630,8 @@ struct StoredTally {
     reviewer_cap_hit: bool,
     #[serde(default)]
     round_cap_notified: bool,
+    #[serde(default)]
+    migration_notified: bool,
 }
 
 #[derive(Debug, Deserialize)]

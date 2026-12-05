@@ -222,6 +222,10 @@ fn issued_contract(store: &Store, stage: &StageRun) -> Result<Option<String>, Ar
     Ok(spawn.map(|spawn| spawn.request.instructions))
 }
 
+pub(super) fn disposition_refusal(reason: &str) -> bool {
+    reason.starts_with("Reviewer ") || reason.starts_with("Verify your open finding ")
+}
+
 pub(super) fn issued_successor_contract(
     store: &Store,
     stage: &StageRun,

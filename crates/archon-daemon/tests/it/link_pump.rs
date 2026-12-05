@@ -2273,9 +2273,35 @@ async fn strict_admits_up_to_two_reviewers_and_refuses_a_third() {
     push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
     assert!(harness.fake.received_named("cancel").is_empty());
 
+    let early_id = "agt_0104";
+    let early = live_reviewer(&agents, early_id);
+    harness.fake.set_default(
+        "list_agents",
+        Scripted::reply("agents", json!([first, early])),
+    );
+    push(
+        &harness,
+        created(early_id, STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
+    let early_cancels = harness.fake.received_named("cancel");
+    assert_eq!(early_cancels.len(), 1);
+    assert!(
+        early_cancels[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("initial findings")
+    );
+
     let key = archon_core::run::review_tally_key(&stage.id);
     let mut tally: Value = serde_json::from_str(&harness.kv(&key).await.unwrap()).unwrap();
-    tally["reports"] = json!([{"agent":CHILD,"model":format!("{}/{}",ALLOWED.0,ALLOWED.1),"pass":true,"head":"123abcd","base":null,"finding_count":0,"findings":[],"resolved_findings":[]}]);
+    tally["reports"] = json!([{
+        "agent": CHILD, "model": format!("{}/{}", ALLOWED.0, ALLOWED.1),
+        "pass": true, "head": "123abcd", "base": null, "finding_count": 1,
+        "findings": [{"description":"Check the idle transition","blocking":false,"id":null}],
+        "resolved_findings": []
+    }]);
     harness
         .ctx
         .store
@@ -2298,7 +2324,14 @@ async fn strict_admits_up_to_two_reviewers_and_refuses_a_third() {
         keys::CURSOR_FLEET,
     )
     .await;
-    assert!(harness.fake.received_named("cancel").is_empty());
+    assert_eq!(harness.fake.received_named("cancel").len(), 1);
+    assert!(
+        harness
+            .fake
+            .received_named("send_message")
+            .iter()
+            .any(|message| message.to_string().contains("Check the idle transition"))
+    );
 
     let third_id = "agt_0103";
     let third = live_reviewer(&agents, third_id);
@@ -2313,10 +2346,10 @@ async fn strict_admits_up_to_two_reviewers_and_refuses_a_third() {
     )
     .await;
     let cancels = harness.fake.received_named("cancel");
-    assert_eq!(cancels.len(), 1, "{cancels:?}");
-    assert_eq!(cancels[0]["agent"], third_id);
+    assert_eq!(cancels.len(), 2, "{cancels:?}");
+    assert_eq!(cancels[1]["agent"], third_id);
     assert!(
-        cancels[0]["reason"]
+        cancels[1]["reason"]
             .as_str()
             .unwrap()
             .contains("reviewer cap reached")

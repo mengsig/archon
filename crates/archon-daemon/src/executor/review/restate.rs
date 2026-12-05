@@ -57,7 +57,7 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if why.starts_with(UNABLE_REFUSAL) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
-    if why.starts_with("Reviewer ") || why.starts_with("Verify your open finding ") {
+    if super::record::disposition_refusal(&why) {
         return send(ctx, &stage, lead, reviewer, &why).await;
     }
     if !recorded.persistent {

@@ -98,7 +98,10 @@ pub(crate) use discard::item_stopped;
 pub(crate) use finish::{notification, notify};
 pub(crate) use late_child::lift_new_child;
 pub(crate) use recover::{prune_finished_run_vars, set_run_auto_merge};
-pub(crate) use review::reviewer_message;
+pub(crate) use review::{
+    admit_waiting as admit_waiting_reviewers, on_reviewer_created, on_reviewer_ended,
+    reviewer_message,
+};
 pub(crate) use revive::revived;
 pub(crate) use roster::prune_settled_rosters;
 pub(crate) use run_node::recover_message_node;

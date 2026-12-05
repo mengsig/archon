@@ -86,6 +86,10 @@ pub(super) async fn settle_or_leave(
             } else {
                 schedule_retry(&mut table, id);
             }
+            drop(table);
+            if let Err(error) = super::review::admit_waiting(ctx).await {
+                tracing::warn!(stage = %id, %error, "admitting waiting reviewers after settle failed");
+            }
             Ok(follow)
         }
     };

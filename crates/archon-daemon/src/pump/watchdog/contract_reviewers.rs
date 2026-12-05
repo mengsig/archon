@@ -10,7 +10,6 @@ use archon_core::delegation::{REVIEWER_ROLE, WorkerPolicy};
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::model::ModelRef;
-use archon_core::ports::{Descendant, DescendantState};
 use serde_json::Value;
 
 use crate::context::DaemonContext;
@@ -66,8 +65,10 @@ pub(super) async fn alone_violation(
     Ok(alone_refusal(&policy, role_of(held)))
 }
 
-/// Reviewers are exempt from Aether's worker slots. A lead owing one review
-/// has a single active reviewer slot of its own.
+/// Admit a newly created reviewer child under the hard 2-reviewer cap and
+/// `max_parallel_agents` waiting queue. Returns `Some(reason)` only when the
+/// 2-reviewer cap is exceeded; a reviewer blocked by the parallel-agent cap is
+/// paused to wait and never cancelled.
 pub(super) async fn round_violation(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
@@ -90,42 +91,7 @@ pub(super) async fn round_violation(
     {
         return Ok(None);
     }
-    let owed = ctx
-        .runs
-        .lock()
-        .await
-        .drivers
-        .get(&stage.run)
-        .map_or(0, |driver| driver.reviewers_owed(&stage.stage_id));
-    if owed != 1 {
-        return Ok(None);
-    }
-    let children = ctx.backend.descendants(lead).await?;
-    Ok(standard_round_refusal(lead, agent, &children))
-}
-
-fn standard_round_refusal(
-    lead: &AetherAgentId,
-    agent: &AetherAgentId,
-    children: &[Descendant],
-) -> Option<String> {
-    assert_ne!(agent, lead);
-    let mut live = children.iter().filter(|child| {
-        child.parent == *lead
-            && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
-            && child.state == DescendantState::Live
-    });
-    let first = live.next()?;
-    assert_ne!(&first.agent, lead);
-    if first.agent == *agent || !live.any(|child| child.agent == *agent) {
-        return None;
-    }
-    Some(format!(
-        "this stage owes one reviewer per round and {} is already reviewing. \
-        Call `wait_for` on that reviewer. If it finds a blocker, give its findings and \
-        their IDs to one successor after committing the fix",
-        first.agent
-    ))
+    executor::on_reviewer_created(ctx, &stage, lead, agent).await
 }
 
 fn role_of(held: &Value) -> &str {
@@ -255,42 +221,6 @@ async fn stage_run_of(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn standard_round_has_one_live_reviewer_then_one_successor() {
-        let id = |s| AetherAgentId::parse(s).unwrap();
-        let (lead, first, extra, later) = (
-            id("agt_lead"),
-            id("agt_first"),
-            id("agt_extra"),
-            id("agt_later"),
-        );
-        let child = |agent: &AetherAgentId, role: &str| Descendant {
-            agent: agent.clone(),
-            parent: lead.clone(),
-            model: "a/review".parse().unwrap(),
-            role: role.into(),
-            effort: None,
-            state: DescendantState::Live,
-            task: None,
-            deadline: None,
-            cost_budget_usd: None,
-        };
-        let mut children = [
-            child(&id("agt_worker"), "worker"),
-            child(&first, "reviewer"),
-            child(&extra, "reviewer"),
-        ];
-        assert!(standard_round_refusal(&lead, &first, &children).is_none());
-        let refusal = standard_round_refusal(&lead, &extra, &children).unwrap();
-        assert!(
-            refusal.contains(first.as_str()) && refusal.contains("`wait_for`"),
-            "{refusal}"
-        );
-        children[1].state = DescendantState::Completed;
-        children[2] = child(&later, "reviewer");
-        assert!(standard_round_refusal(&lead, &later, &children).is_none());
-    }
 
     #[test]
     fn a_reviewer_off_the_named_models_is_refused_with_them_listed() {

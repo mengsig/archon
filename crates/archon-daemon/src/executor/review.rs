@@ -8,6 +8,7 @@
 //! by other leads, count while it still holds their heads; a lead that delegated no
 //! reviewer rests on them alone while they cover its head.
 
+mod admission;
 mod coverage;
 mod handoff;
 mod record;
@@ -42,6 +43,7 @@ use coverage::{Base, Held, History, Verdicts};
 pub(super) use handoff::{FindingsFile, write_report};
 use record::{RecordedIds, Report, same_run_blockers};
 pub(super) use record::{attach as attach_rounds, prior_handoff, reviewer_order};
+pub(crate) use admission::{admit_waiting, on_reviewer_created, on_reviewer_ended};
 pub(super) use restate::reviewer_unreadable;
 pub(super) use rounds::{attempt_resumed, recount, reviewer_settled};
 

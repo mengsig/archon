@@ -75,12 +75,14 @@ pub(super) async fn handle(ctx: &DaemonContext, event: &AetherEvent) -> Result<(
         | EventKind::TaskCancelled { .. } => task_settled(ctx, event, agent).await,
         EventKind::AgentFailed { .. } | EventKind::AgentCancelled { .. } => {
             inbox_health::ended(ctx, agent).await?;
+            executor::on_reviewer_ended(ctx, agent).await?;
             agent_died(ctx, event, agent).await?;
             turn_ended(ctx);
             Ok(())
         }
         EventKind::AgentCompleted => {
             inbox_health::ended(ctx, agent).await?;
+            executor::on_reviewer_ended(ctx, agent).await?;
             child_completed(ctx, event, agent).await?;
             turn_ended(ctx);
             Ok(())
@@ -210,6 +212,7 @@ async fn child_settled(
     event: &AetherEvent,
     agent: &AetherAgentId,
 ) -> Result<(), ArchonError> {
+    executor::on_reviewer_ended(ctx, agent).await?;
     match (&event.kind, &event.parent) {
         (EventKind::TaskCompleted { .. }, Some(lead)) => {
             executor::reviewer_settled(ctx, lead, agent).await

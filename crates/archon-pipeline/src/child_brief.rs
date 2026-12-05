@@ -17,11 +17,7 @@ pub const REVIEW_VERDICT_FORMAT: &str = "Use full `head` and `base` commit hashe
     with only non-blocking follow-ups or `\"fail\"` with blockers. If review could not run, use `\"unable\"` with a reason. Mark every finding `\"blocking\": true` or `false` \
     and include `resolved_findings` when verifying fixes.";
 
-pub const REVIEWER_ROUND_LIFECYCLE: &str = "Submit each round's JSON through the structured verdict \
-    channel if available, then notify the lead with `send_message`. Otherwise submit and notify \
-    the lead with `send_message` containing `REVIEW VERDICT: <verdict JSON>`. Immediately call \
-    `wait_for(message_from=<parent>)` after notifying the lead, even after a pass. Resume when \
-    asked to verify fixes or restate. Call `complete_task` with your last verdict only after \
+pub const REVIEWER_ROUND_LIFECYCLE: &str = "Submit each round via the structured verdict channel if available, then message the lead. Otherwise send `REVIEW VERDICT: <verdict JSON>`. Immediately call `wait_for(message_from=<parent>)`, even after a pass, for fixes, restatement, or release. Call `complete_task` with your last verdict only after \
     the lead explicitly releases you. Use the structured result field when available or the JSON as your summary.";
 
 pub const REVIEW_PRINCIPLES: &str = "Round 1 is exhaustive: inspect every changed file and return \

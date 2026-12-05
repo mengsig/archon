@@ -1,9 +1,12 @@
-//! A second standard reader may take over a failed owner's open findings only
-//! after Aether confirms that owner has ended.
+//! Transfer an ended standard reviewer's open findings to its one replacement.
+
+use std::path::Path;
+
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
+use archon_core::id::StageRunId;
 use archon_core::ports::DescendantState;
-use archon_core::run::StageRun;
+use archon_core::run::{StageRun, review_tally_key};
 use archon_pipeline::child_brief::ReviewerOrder;
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
@@ -12,72 +15,218 @@ use super::super::{direct_reviewers, handoff, record, rounds};
 use crate::context::DaemonContext;
 use crate::executor::restatement::corrections::head_of;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::executor::review) struct Replacement {
     pub owner: String,
     pub successor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_note: Option<String>,
 }
 
 impl Replacement {
     pub fn authorizes(&self, agent: &str, id: &str) -> bool {
-        agent == self.successor && id.split_once(':').is_some_and(|(owner, _)| owner == self.owner)
+        agent == self.successor
+            && id
+                .split_once(':')
+                .is_some_and(|(owner, _)| owner == self.owner)
     }
 
     pub fn load(store: &Store, stage: &StageRun) -> Result<Option<Self>, ArchonError> {
-        let key = format!("review_replacement:{}", stage.id);
-        Ok(store.kv_get(&key)?.map(|s| serde_json::from_str(&s)).transpose()?)
+        Ok(rounds::load_from(store, &stage.id)?.replacement)
     }
 
-    pub(super) fn save(&self, store: &mut Store, stage: &StageRun) -> Result<(), ArchonError> {
-        assert_ne!(self.owner, self.successor);
-        store.kv_set(&format!("review_replacement:{}", stage.id), &serde_json::to_string(self)?)
+    pub(super) fn reserve(&self, store: &mut Store, stage: &StageRun) -> Result<(), ArchonError> {
+        let mut tally = rounds::load_from(store, &stage.id)?;
+        if let Some(known) = &tally.replacement {
+            assert_eq!(known, self, "admission reuses the attempt's binding");
+            return Ok(());
+        }
+        assert_eq!(
+            first_owner(&tally, &self.successor),
+            Some(self.owner.as_str())
+        );
+        assert!(self.pending_note.is_some());
+        tally.replacement = Some(self.clone());
+        tally.unreadable_final = None;
+        store.kv_set(
+            &review_tally_key(&stage.id),
+            &serde_json::to_string(&tally)?,
+        )
+    }
+
+    pub(super) fn discard_waiter(
+        store: &mut Store,
+        stage: &StageRunId,
+        agent: &AetherAgentId,
+    ) -> Result<(), ArchonError> {
+        let mut tally = rounds::load_from(store, stage)?;
+        let Some(binding) = &tally.replacement else {
+            return Ok(());
+        };
+        if binding.successor != agent.as_str()
+            || tally.admitted_reviewers.contains(&binding.successor)
+        {
+            return Ok(());
+        }
+        assert!(tally.admitted_reviewers.contains(&binding.owner));
+        assert_ne!(binding.owner, binding.successor);
+        tally.replacement = None;
+        store.kv_set(&review_tally_key(stage), &serde_json::to_string(&tally)?)
     }
 
     pub(super) async fn for_admission(
         ctx: &DaemonContext,
         stage: &StageRun,
-        lead: &AetherAgentId,
         agent: &AetherAgentId,
+        ended: Option<&AetherAgentId>,
     ) -> Result<Option<Self>, ArchonError> {
-        let (owner, reviewed, failed, workspace) = {
+        let (owner, tally, workspace) = {
             let store = ctx.store.lock().await;
-            if let Some(known) = Self::load(&store, stage)? {
+            let tally = rounds::load_from(&store, &stage.id)?;
+            if let Some(known) = tally.replacement {
                 return Ok((known.successor == agent.as_str()).then_some(known));
             }
-            let tally = rounds::load_from(&store, &stage.id)?;
-            let Some(first) = tally.reports.last() else { return Ok(None) };
-            if first.agent == agent.as_str() || !tally.escalations.is_empty()
-                || tally.reports.iter().any(|r| r.agent != first.agent)
-                || tally.admitted_reviewers.iter().any(|r| r != &first.agent && r != agent.as_str())
-                || record::reviewer_order(&store, stage)? != ReviewerOrder::Persistent
-            {
+            let Some(owner) =
+                ended.filter(|owner| first_owner(&tally, agent.as_str()) == Some(owner.as_str()))
+            else {
                 return Ok(None);
-            }
-            let Some(reviewed) = first.head.clone() else { return Ok(None) };
-            (first.agent.clone(), reviewed, first.pass == Some(false), store.run(&stage.run)?.workspace)
+            };
+            (owner, tally, store.run(&stage.run)?.workspace)
         };
-        let children = ctx.backend.descendants(lead).await?;
-        let ended = direct_reviewers(lead, &children).any(|r| r.agent.as_str() == owner && r.state != DescendantState::Live);
-        if !ended || (!failed && head_of(&workspace).await? == reviewed) {
-            return Ok(None);
-        }
-        Ok(Some(Self { owner, successor: agent.to_string() }))
+        assert_ne!(owner, agent);
+        let binding = Self {
+            owner: owner.to_string(),
+            successor: agent.to_string(),
+            pending_note: None,
+        };
+        let note = binding.prepare_note(&workspace, stage, tally).await?;
+        Ok(Some(Self {
+            pending_note: Some(note),
+            ..binding
+        }))
     }
 
-    pub(super) async fn handoff(&self, ctx: &DaemonContext, stage: &StageRun, agent: &AetherAgentId) -> Result<(), ArchonError> {
-        assert_eq!(self.successor, agent.as_str());
-        let (workspace, tally) = {
-            let store = ctx.store.lock().await;
-            (store.run(&stage.run)?.workspace, rounds::load_from(&store, &stage.id)?)
+    async fn prepare_note(
+        &self,
+        workspace: &Path,
+        stage: &StageRun,
+        tally: rounds::Tally,
+    ) -> Result<String, ArchonError> {
+        assert_eq!(
+            first_owner(&tally, &self.successor),
+            Some(self.owner.as_str())
+        );
+        let head = head_of(workspace).await?;
+        assert!(!head.is_empty());
+        let base = tally
+            .reports
+            .last()
+            .and_then(|report| report.head.as_deref());
+        let review = match base {
+            Some(base) if !rounds::same_commit(base, &head) => format!(
+                "Verify its findings and the fix delta from {base} to {head}. If the base was discarded, review the whole change at {head}."
+            ),
+            _ => format!("Review the whole change at {head} and verify any open findings below."),
         };
-        let base = tally.reports.iter().rev().find(|r| r.agent == self.owner).and_then(|r| r.head.as_deref())
-            .ok_or_else(|| ArchonError::Corrupt(format!("replacement missing review from {}", self.owner)))?;
-        let head = head_of(&workspace).await?;
         let findings = record::Rounds::new(stage, &tally.reports, tally.prior_findings, 1).findings;
-        let open: Vec<_> = findings.values().filter(|f| f.is_open() && self.authorizes(agent.as_str(), &f.id))
-            .map(|f| (f.id.as_str(), f.description.as_str())).collect();
-        let list = if open.is_empty() { String::new() } else { handoff::findings(&workspace, &open)? };
-        let note = format!("You replace terminal reviewer {}. Verify its findings and the fix delta from {base} to {head}. If the base was discarded, read the whole change. Return verified IDs in `resolved_findings` on the commit you actually read.\n\n{list}", self.owner);
-        ctx.backend.send_note(agent, &note, &format!("review-replacement:{}:{agent}", stage.id)).await
+        let open: Vec<_> = findings
+            .values()
+            .filter(|finding| finding.is_open() && self.authorizes(&self.successor, &finding.id))
+            .map(|finding| (finding.id.as_str(), finding.description.as_str()))
+            .collect();
+        let list = if open.is_empty() {
+            String::new()
+        } else {
+            handoff::findings(workspace, &open)?
+        };
+        Ok(format!(
+            "You replace terminal reviewer {}. {review} Return verified IDs in `resolved_findings` on the commit you actually read.\n\n{list}",
+            self.owner
+        ))
     }
+
+    pub(super) async fn handoff(
+        &self,
+        ctx: &DaemonContext,
+        stage: &StageRun,
+        agent: &AetherAgentId,
+    ) -> Result<(), ArchonError> {
+        assert_eq!(self.successor, agent.as_str());
+        let Some(note) = &self.pending_note else {
+            return Ok(());
+        };
+        ctx.backend
+            .send_note(agent, note, &format!("review-replacement:{agent}"))
+            .await?;
+        let mut store = ctx.store.lock().await;
+        let mut tally = rounds::load_from(&store, &stage.id)?;
+        let binding = tally
+            .replacement
+            .as_mut()
+            .expect("handoff follows reservation");
+        assert_eq!(binding, self);
+        binding.pending_note = None;
+        store.kv_set(
+            &review_tally_key(&stage.id),
+            &serde_json::to_string(&tally)?,
+        )
+    }
+}
+
+pub(super) async fn recount_terminal_owner(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    agent: &AetherAgentId,
+) -> Result<Option<AetherAgentId>, ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    assert_ne!(lead, agent);
+    let owner = {
+        let store = ctx.store.lock().await;
+        let tally = rounds::load_from(&store, &stage.id)?;
+        let Some(owner) = first_owner(&tally, agent.as_str()) else {
+            return Ok(None);
+        };
+        if record::reviewer_order(&store, stage)? != ReviewerOrder::Persistent {
+            return Ok(None);
+        }
+        AetherAgentId::parse(owner)?
+    };
+    let children = ctx.backend.descendants(lead).await?;
+    if !direct_reviewers(lead, &children)
+        .any(|child| child.agent == *agent && child.state == DescendantState::Live)
+    {
+        return Ok(None);
+    }
+    let previous = direct_reviewers(lead, &children).find(|child| child.agent == owner);
+    match previous {
+        Some(child) if child.state == DescendantState::Live => return Ok(None),
+        Some(child) if child.state == DescendantState::Completed && child.task.is_some() => {
+            let task = child
+                .task
+                .as_ref()
+                .expect("a completed reviewer has a task");
+            match ctx.backend.task_outcome(task).await {
+                // It can take time for Aether to publish the result after the agent ends.
+                Ok(None) => {}
+                Err(error) if super::super::transient(&error) => return Err(error),
+                _ => rounds::reviewer_settled(ctx, lead, &owner).await?,
+            }
+        }
+        Some(_) => {}
+        None if !ctx.backend.is_stopped(&owner).await? => return Ok(None),
+        None => {}
+    }
+    Ok(Some(owner))
+}
+
+fn first_owner<'a>(tally: &'a rounds::Tally, candidate: &str) -> Option<&'a str> {
+    let [first] = tally.admitted_reviewers.as_slice() else {
+        return None;
+    };
+    (first != candidate
+        && tally.replacement.is_none()
+        && tally.escalations.is_empty()
+        && tally.reports.iter().all(|report| report.agent == *first))
+    .then_some(first.as_str())
 }

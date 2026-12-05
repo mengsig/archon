@@ -182,6 +182,7 @@ mod tests {
             description: "still deadlocks".into(),
             blocking: true,
             id: Some(TWO.into()),
+            recorded_id: None,
             path: None,
             category: None,
             cited: false,

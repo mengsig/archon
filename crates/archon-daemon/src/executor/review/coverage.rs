@@ -75,11 +75,11 @@ impl FindingClaims {
             .iter()
             .enumerate()
             .map(|(index, finding)| FindingClaim {
-                id: format!("{agent}:{}", index + 1),
+                id: finding.recorded_id.clone().unwrap_or_else(|| format!("{agent}:{}", index + 1)),
                 continued: finding
                     .id
                     .as_ref()
-                    .filter(|id| continued_ids.insert(id.as_str()))
+                    .filter(|id| finding.recorded_id.is_none() && continued_ids.insert(id.as_str()))
                     .cloned(),
                 blocking: finding.blocking,
                 description: finding.description.clone(),

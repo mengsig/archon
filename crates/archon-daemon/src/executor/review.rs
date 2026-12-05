@@ -2153,7 +2153,10 @@ async fn left_out_reads(
             continue;
         }
         let uncounted = tallied.uncounted.get(&agent);
-        if let Some(rounds::UncountedRead::Unreadable(why)) = uncounted {
+        let replaced = recorded.replacement.as_ref().is_some_and(|binding| {
+            binding.owner == agent && picked.iter().any(|c| c.agent.as_str() == binding.successor)
+        });
+        if let Some(rounds::UncountedRead::Unreadable(why)) = uncounted && !replaced {
             return Ok(Err(format!(
                 "reviewer {agent} of this attempt, which the record leaves out, {why}"
             )));
@@ -2185,6 +2188,10 @@ async fn left_out_reads(
             continue;
         }
         if !legacy_pass && matches!(uncounted, Some(rounds::UncountedRead::NoFail)) {
+            continue;
+        }
+        if replaced && matches!(uncounted, Some(rounds::UncountedRead::Unreadable(_))) {
+            // The original result earns no coverage. The named successor must supply it.
             continue;
         }
         let listed = beneath

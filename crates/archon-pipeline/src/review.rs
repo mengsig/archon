@@ -133,6 +133,9 @@ pub struct ReviewFinding {
     pub description: String,
     pub blocking: bool,
     pub id: Option<String>,
+    /// Stable ID assigned by the daemon while replaying its own review journal.
+    #[serde(skip)]
+    pub recorded_id: Option<String>,
     /// Repository-relative path the review identified as affected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -185,6 +188,7 @@ impl ReviewFinding {
             description,
             blocking: !Said::is_advisory(value),
             id: value.get("id").and_then(finding_id).map(str::to_owned),
+            recorded_id: None,
             path: value
                 .get("path")
                 .and_then(Value::as_str)

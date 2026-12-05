@@ -83,9 +83,9 @@ again.
    list and any failed checks in one batch, commit, and rerun the affected
    checks (full suite only for broad impact or repo policy). Leave nits open
    and list them in `pr.body`.
-   Reuse the SAME persistent reviewer agent(s) across rounds (by messaging or
-   resuming the same session with the fix commits `base` and new `head`):
-   If the owner has already ended and cannot receive the fix, delegate its replacement immediately with the original finding IDs, failed head, and fix head. Each reviewer verifies its own
+   Reuse the SAME persistent reviewer agent(s) across rounds. Send the fix
+   commits (failed `base`, new `head`) to the owner. If its session ended,
+   delegate its replacement immediately with the original finding IDs, failed head, and fix head. Use the issued effort limit. Each reviewer verifies its own
    findings and anything the fixes broke, raising no new unrelated findings
    after Round 1 unless severe. Hard caps: at most 2 reviewers and 3 review
    rounds per stage attempt. A reviewer blocked by the parallel-agent cap

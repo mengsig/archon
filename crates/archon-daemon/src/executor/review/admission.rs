@@ -41,9 +41,8 @@ struct ActiveReviewer {
 }
 
 /// Admit a newly created direct `reviewer` child of `lead` for `stage`.
-/// Returns `Some(reason)` only when the hard 2-reviewer cap is exceeded
-/// (so the watchdog cancels that 3rd reviewer). When blocked by
-/// `max_parallel_agents`, pauses `agent` in the waiting queue and returns `None`.
+/// Returns a refusal for the watchdog. When blocked by the parallel-agent cap,
+/// pauses the reviewer in the waiting queue and returns `None`.
 pub async fn on_reviewer_created(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -56,32 +55,33 @@ pub async fn on_reviewer_created(
         !stage.state.is_terminal(),
         "only live stages admit reviewers"
     );
-    let owed = ctx
-        .runs
-        .lock()
-        .await
-        .drivers
-        .get(&stage.run)
-        .and_then(|driver| {
-            let spec = driver.spec();
-            spec.stage(&stage.stage_id)
-                .and_then(|stage| spec.review_duty(stage))
-        })
-        .map(|duty| duty.reviewers);
+    let owed = reviewers_owed(ctx, stage).await;
     let _queue = ctx.coordination.reviewer_admission.lock().await;
+    let ended = if owed == Some(1) {
+        replacement::recount_terminal_owner(ctx, stage, lead, agent).await?
+    } else {
+        None
+    };
     let _rounds = ctx.coordination.review_rounds.hold(&stage.id).await;
     let cap = resolve::caps(ctx).await.max_parallel_agents as usize;
-    let replacement = if owed == Some(1) {
-        Replacement::for_admission(ctx, stage, lead, agent).await?
-    } else { None };
+    let binding = if owed == Some(1) {
+        Replacement::for_admission(ctx, stage, agent, ended.as_ref()).await?
+    } else {
+        None
+    };
     let decision = {
         let mut store = ctx.store.lock().await;
-        let decision = decide_admission(&mut store, stage, lead, (agent, model), cap, (owed, replacement.as_ref()))?;
-        if !matches!(decision, Decision::Refuse(_)) && let Some(binding) = &replacement { binding.save(&mut store, stage)?; }
-        decision
+        decide_admission(
+            &mut store,
+            stage,
+            lead,
+            (agent, model),
+            cap,
+            (owed, binding.as_ref()),
+        )?
     };
     if !matches!(decision, Decision::Refuse(_)) {
-        match replacement {
+        match binding {
             Some(binding) => binding.handoff(ctx, stage, agent).await?,
             None => send_review_context(ctx, stage, agent).await?,
         }
@@ -91,10 +91,22 @@ pub async fn on_reviewer_created(
         Decision::Wait => {
             tracing::info!(stage = %stage.id, %agent, cap, "reviewer waiting for parallel-agent slot");
             ctx.backend.pause_agent(agent).await?;
+            drop(_rounds);
+            drop(_queue);
+            if ended.is_some() {
+                admit_waiting(ctx).await?;
+            }
             Ok(None)
         }
         Decision::Refuse(reason) => Ok(Some(reason)),
     }
+}
+
+async fn reviewers_owed(ctx: &DaemonContext, stage: &StageRun) -> Option<u32> {
+    let runs = ctx.runs.lock().await;
+    let spec = runs.drivers.get(&stage.run)?.spec();
+    let spec_stage = spec.stage(&stage.stage_id)?;
+    spec.review_duty(spec_stage).map(|duty| duty.reviewers)
 }
 
 enum Decision {
@@ -128,7 +140,10 @@ fn decide_admission(
              third reviewer request refused"
         )));
     }
-    if replacement.is_none() && let Some(reason) = level_refusal(store, stage, agent, model, owed, &waiting)? {
+    if let Some(binding) = replacement {
+        binding.reserve(store, stage)?;
+        active.retain(|entry| entry.stage != stage.id || entry.agent.as_str() != binding.owner);
+    } else if let Some(reason) = level_refusal(store, stage, agent, model, owed, &waiting)? {
         return Ok(Decision::Refuse(reason));
     }
     if waiting.is_empty()
@@ -170,15 +185,20 @@ fn level_refusal(
         return Ok(Some("Review level none permits no reviewer.".into()));
     }
     let tally = rounds::load_from(store, &stage.id)?;
-    if tally
-        .admitted_reviewers
-        .iter()
-        .any(|id| id == agent.as_str())
-    {
+    let admitted = &tally.admitted_reviewers;
+    if admitted.iter().any(|id| id == agent.as_str()) {
         return Ok(None);
     }
-    if tally.admitted_reviewers.is_empty() && !waiting.iter().any(|e| e.stage == stage.id) {
+    if admitted.is_empty() && !waiting.iter().any(|e| e.stage == stage.id) {
         return Ok(None);
+    }
+    if tally
+        .replacement
+        .is_some_and(|binding| binding.successor != agent.as_str())
+    {
+        return Ok(Some(
+            "A replacement reviewer is already waiting for a slot.".into(),
+        ));
     }
     if super::record::issued_successor_contract(store, stage)?
         || store
@@ -194,18 +214,18 @@ fn level_refusal(
             .model
             .parse()
             .map_err(|e| ArchonError::Corrupt(format!("stored escalation model: {e}")))?;
-        if !model.is_some_and(|actual| {
+        let requested_model = model.is_some_and(|actual| {
             catalog.canonical_alias(actual) == catalog.canonical_alias(&requested)
-        }) {
-            return Ok(Some(format!(
-                "Start the second reviewer on the requested model {requested}."
-            )));
-        }
-    } else if owed == Some(1) {
+        });
+        return Ok((!requested_model)
+            .then(|| format!("Start the second reviewer on the requested model {requested}.")));
+    }
+    if owed == Some(1) {
         return Ok(Some(
             "A second standard reviewer requires the first reviewer's escalation.".into(),
         ));
-    } else if owed == Some(2) && tally.reports.is_empty() {
+    }
+    if owed == Some(2) && tally.reports.is_empty() {
         return Ok(Some(
             "Start the second strict reviewer after the first reviewer's initial findings arrive."
                 .into(),
@@ -263,14 +283,27 @@ pub async fn on_reviewer_ended(
 ) -> Result<(), ArchonError> {
     let changed = {
         let _queue = ctx.coordination.reviewer_admission.lock().await;
-        let mut store = ctx.store.lock().await;
-        let mut active = load_active(&store)?;
-        let mut waiting = load_waiting(&store)?;
+        let (mut active, mut waiting) = {
+            let store = ctx.store.lock().await;
+            (load_active(&store)?, load_waiting(&store)?)
+        };
+        let waiting_stage = waiting
+            .iter()
+            .find(|entry| entry.agent == *agent)
+            .map(|entry| entry.stage.clone());
         let before = (active.len(), waiting.len());
         active.retain(|a| a.agent != *agent);
         waiting.retain(|w| w.agent != *agent);
         let changed = (active.len(), waiting.len()) != before;
         if changed {
+            let _rounds = match &waiting_stage {
+                Some(stage) => Some(ctx.coordination.review_rounds.hold(stage).await),
+                None => None,
+            };
+            let mut store = ctx.store.lock().await;
+            if let Some(stage) = waiting_stage {
+                Replacement::discard_waiter(&mut store, &stage, agent)?;
+            }
             save_active(&mut store, &active)?;
             save_waiting(&mut store, &waiting)?;
         }

@@ -4453,6 +4453,8 @@ mod tests {
             let text = format!("{}\n{report}", fenced(wrapper));
             assert!(first_read(&text, Some(&pass)).is_err(), "{text}");
         }
+        let blocked = json!({"findings":[{"blocking":true,"summary":"data loss","evidence":["observed missing row"]}]});
+        assert!(first_read(&format!("    {blocked}"), Some(&pass)).is_err());
         let fail = json!({"verdict":"incomplete","head":short});
         assert!(first_read(&format!("- {fail}\n{report}"), Some(&pass)).is_err());
         assert!(first_read(&format!("Head: {first}\nHead: {second}"), Some(&pass)).is_err());

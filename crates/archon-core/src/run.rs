@@ -670,6 +670,11 @@ pub fn summary_json(summary: &str) -> Option<serde_json::Value> {
 
 /// Top-level JSON records in a report, excluding nested and quoted examples.
 pub fn summary_objects(text: &str) -> Vec<serde_json::Value> {
+    if text.trim_start().starts_with('{')
+        && let Ok(record) = serde_json::from_str(text)
+    {
+        return vec![record];
+    }
     let mut records: Vec<_> = fenced_blocks(text)
         .filter_map(|block| block.json())
         .collect();

@@ -462,3 +462,92 @@ async fn retry_requires_all_journaled_blockers_when_the_owner_listing_is_lost() 
         "{why}"
     );
 }
+
+#[tokio::test]
+async fn a_retry_cannot_credit_a_pass_withdrawn_at_completion() {
+    let (h, _, item, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let ship = change(&workspace);
+    submit_round(
+        &h,
+        &owner,
+        "pass",
+        passing_verdict(&ship["commit"], None, vec![]),
+    )
+    .await;
+    h.backend.complete_delegated(
+        &owner,
+        json!({"findings":[blocking_finding("data is lost")]}),
+    );
+    let claim = ship_with(ship, pass_by(&[owner]));
+    assert!(
+        submit_verdict(&h, lead, "ship", Some(claim.clone()))
+            .await
+            .is_err()
+    );
+    let next = retry_after_escalation(&h, &item).await;
+    assert!(
+        submit_verdict(&h, next.aether_agent.as_ref().unwrap(), "ship", Some(claim))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_lost_incomplete_round_still_holds_its_head_on_retry() {
+    let (h, _, item, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let ship = change(&workspace);
+    let incomplete = json!({"verdict":"incomplete","head":ship["commit"],"findings":[]});
+    submit_round(&h, &owner, "incomplete", incomplete.clone()).await;
+    h.backend.complete_delegated(&owner, incomplete);
+    executor::reviewer_settled(&h.ctx, lead, &owner)
+        .await
+        .unwrap();
+    let next = retry_after_escalation(&h, &item).await;
+    h.backend.forget_delegated(&owner);
+    let lead = next.aether_agent.as_ref().unwrap();
+    let (reader, refusal) = admit_reviewer(&h, &next, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    h.backend
+        .complete_delegated(&reader, passing_verdict(&ship["commit"], None, vec![]));
+    let why = submit_verdict(&h, lead, "ship", Some(ship_with(ship, pass_by(&[reader]))))
+        .await
+        .unwrap_err();
+    assert!(why.to_string().contains(owner.as_str()), "{why}");
+}
+
+#[tokio::test]
+async fn a_discarded_resolution_reopens_in_live_intake_and_handoff() {
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let failed = change(&workspace);
+    report_blocker(&h, lead, &owner, &failed).await;
+    let fixed = change(&workspace);
+    let id = format!("{owner}:1");
+    let verified = passing_verdict(
+        &fixed["commit"],
+        failed["commit"].as_str(),
+        vec![id.clone()],
+    );
+    submit_round(&h, &owner, "verified", verified.clone()).await;
+    crate::common::git(
+        &workspace,
+        &["reset", "--hard", failed["commit"].as_str().unwrap()],
+    );
+    let bare = passing_verdict(&failed["commit"], None, vec![]);
+    let why = submit_verdict(&h, &owner, "pass", Some(bare))
+        .await
+        .unwrap_err();
+    assert!(why.to_string().contains(&id), "{why}");
+    h.backend.complete_delegated(&owner, verified);
+    let (successor, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    assert!(notes_for(&h, &successor).join(" ").contains(&id));
+}

@@ -72,27 +72,25 @@ pub async fn on_reviewer_created(
     };
     let rounds = ctx.coordination.review_rounds.hold(&stage.id).await;
     let cap = resolve::caps(ctx).await.max_parallel_agents as usize;
-    let binding = if owed == Some(1) {
-        Replacement::for_admission(ctx, stage, agent, ended.as_ref()).await?
-    } else {
-        None
-    };
-    let decision = {
-        let mut store = ctx.store.lock().await;
-        decide_admission(
-            &mut store,
-            stage,
-            lead,
-            (agent, model),
-            cap,
-            (owed, binding.as_ref()),
-        )?
-    };
+    let binding = Replacement::for_admission(ctx, stage, agent, ended.as_ref()).await?;
+    let decision = decide_admission(
+        &mut *ctx.store.lock().await,
+        stage,
+        lead,
+        (agent, model),
+        cap,
+        (owed, binding.as_ref()),
+    )?;
     if let Decision::Refuse(reason) = decision {
         return Ok(Some(reason));
     }
     let waiting = matches!(decision, Decision::Wait);
-    let handoff = finish_admission(ctx, stage, agent, waiting, binding.as_ref()).await;
+    let terminal = binding.is_some() && reviewer_ended(ctx, stage, agent).await?;
+    let handoff = if terminal {
+        settle_terminal_admission(&mut *ctx.store.lock().await, stage, agent)
+    } else {
+        finish_admission(ctx, stage, agent, waiting, binding.as_ref()).await
+    };
     drop(rounds);
     drop(queue);
     if let Err(error) = handoff {
@@ -100,10 +98,19 @@ pub async fn on_reviewer_created(
             return Err(error);
         }
         on_reviewer_ended(ctx, agent).await?;
-    } else if waiting {
+    } else if waiting || terminal {
         admit_waiting(ctx).await?;
     }
     Ok(None)
+}
+
+fn settle_terminal_admission(
+    store: &mut Store,
+    stage: &StageRun,
+    agent: &AetherAgentId,
+) -> Result<(), ArchonError> {
+    rounds::record_admitted(store, &stage.id, agent)?;
+    remove_reviewer(store, &stage.id, agent)
 }
 
 async fn discard_terminal_admission(
@@ -168,7 +175,7 @@ async fn finish_admission(
     }
 }
 
-async fn reviewers_owed(ctx: &DaemonContext, stage: &StageRun) -> Option<u32> {
+pub(super) async fn reviewers_owed(ctx: &DaemonContext, stage: &StageRun) -> Option<u32> {
     let runs = ctx.runs.lock().await;
     let spec = runs.drivers.get(&stage.run)?.spec();
     let spec_stage = spec.stage(&stage.stage_id)?;
@@ -203,24 +210,20 @@ fn decide_admission(
     active.retain(|entry| entry.agent != *agent);
     if rounds::additional_reviewer_exceeds_cap(store, &stage.id, agent)? {
         rounds::mark_reviewer_cap_hit(store, &stage.id)?;
-        return Ok(Decision::Refuse(format!(
-            "reviewer cap reached (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers per stage attempt): \
-             third reviewer request refused"
-        )));
+        let why = format!(
+            "reviewer cap reached (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers per stage attempt): third reviewer request refused"
+        );
+        return Ok(Decision::Refuse(why));
     }
     if let Some(binding) = replacement {
-        binding.reserve(store, stage)?;
+        if let Some(why) = binding.reserve(store, stage, model)? {
+            return Ok(Decision::Refuse(why));
+        }
         active.retain(|entry| entry.stage != stage.id || entry.agent.as_str() != binding.owner);
     } else if let Some(reason) = level_refusal(store, stage, agent, model, owed, &waiting)? {
         return Ok(Decision::Refuse(reason));
     }
-    if waiting.is_empty()
-        && slot_available(
-            cap,
-            occupied_lead_slots(store, &live, &active, Some(&stage.id))?,
-            active.iter().filter(|a| !a.idle).count(),
-        )
-    {
+    if waiting.is_empty() && reviewer_slot_available(store, &live, &active, &stage.id, cap)? {
         rounds::record_admitted(store, &stage.id, agent)?;
         active.push(ActiveReviewer {
             idle: false,
@@ -261,6 +264,7 @@ fn level_refusal(
     }
     if tally
         .replacement
+        .as_ref()
         .is_some_and(|binding| binding.successor != agent.as_str())
     {
         return Ok(Some(
@@ -282,7 +286,7 @@ fn level_refusal(
             "A second standard reviewer requires the first reviewer's escalation.".into(),
         ));
     }
-    if owed == Some(2) && tally.reports.is_empty() {
+    if owed == Some(2) && tally.reports.is_empty() && !tally.terminal_unreadable_owner() {
         return Ok(Some(
             "Start the second strict reviewer after the first reviewer's initial findings arrive."
                 .into(),
@@ -461,13 +465,7 @@ pub async fn admit_waiting(ctx: &DaemonContext) -> Result<(), ArchonError> {
             if waiting.is_empty() {
                 return Ok(());
             }
-            let running_leads =
-                occupied_lead_slots(&store, &live, &active, Some(&waiting[0].stage))?;
-            if !slot_available(
-                cap,
-                running_leads,
-                active.iter().filter(|a| !a.idle).count(),
-            ) {
+            if !reviewer_slot_available(&store, &live, &active, &waiting[0].stage, cap)? {
                 return Ok(());
             }
             waiting.into_iter().next()
@@ -668,6 +666,18 @@ fn occupied_lead_slots(
         })
         .count();
     Ok(live.len() - parked)
+}
+
+fn reviewer_slot_available(
+    store: &Store,
+    live: &BTreeSet<StageRunId>,
+    active: &[ActiveReviewer],
+    stage: &StageRunId,
+    cap: usize,
+) -> Result<bool, ArchonError> {
+    let leads = occupied_lead_slots(store, live, active, Some(stage))?;
+    let reviewers = active.iter().filter(|reviewer| !reviewer.idle).count();
+    Ok(slot_available(cap, leads, reviewers))
 }
 
 /// Whether a reviewer can start immediately without exceeding `cap`.

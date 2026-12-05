@@ -97,6 +97,24 @@ pub(in crate::executor) async fn reviewer_settled(
     count(ctx, &stage, lead, Trigger::Child(reviewer), None).await
 }
 
+/// Replay only the predecessor before reserving the candidate's admission.
+pub(super) async fn recount_owner(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+    children: &[Descendant],
+) -> Result<(), ArchonError> {
+    let _round = ctx.coordination.review_rounds.hold(&stage.id).await;
+    let mut tally = load(ctx, &stage.id).await?;
+    if !tally.has_read(&child.agent) || tally.was_unreadable(&child.agent) {
+        if let Some(verdict) = read_child(ctx, stage, (child, children), &mut tally).await? {
+            queue_round_notes(ctx, stage, &child.agent, &verdict, &mut tally).await?;
+        }
+        save(ctx, &stage.id, &tally).await?;
+    }
+    flush_notes(ctx, stage, &child.parent, &mut tally).await
+}
+
 /// Sync settled reviewer verdicts from a sweep pass.
 pub(in crate::executor) async fn recount(
     ctx: &DaemonContext,
@@ -127,27 +145,15 @@ pub(super) async fn record_live_submission(
     stage: &StageRun,
     (lead, child, beneath): (&AetherAgentId, &Descendant, &[Descendant]),
     outcome: StageOutcome,
-    inbox: Option<u64>,
+    inbox: Option<(u64, Option<u64>)>,
 ) -> Result<Result<(), String>, ArchonError> {
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
     assert_ne!(lead, &child.agent);
     let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
     let mut tally = load(ctx, &stage.id).await?;
     flush_notes(ctx, stage, lead, &mut tally).await?;
-    if let Some(seq) = inbox
-        && let Some((last, reply)) = &tally.last_inbox
-        && seq <= *last
-    {
-        return Ok(if seq == *last {
-            reply.clone().map_or(Ok(()), Err)
-        } else {
-            Ok(())
-        });
-    }
-    if let Some(why) = &tally.unreadable_final {
-        return Ok(Err(format!(
-            "Review closed after one restate request ({why})."
-        )));
+    if let Some(reply) = tally.submission_reply(&child.agent, inbox) {
+        return Ok(reply);
     }
     let parsed = parse_submission(ctx, stage, child, beneath, &tally, outcome).await?;
     let verdict = match parsed {
@@ -163,8 +169,16 @@ pub(super) async fn record_live_submission(
             return Ok(Err(why));
         }
         Err(why) => {
-            let reply =
-                handle_unreadable(ctx, stage, lead, &child.agent, &why, &mut tally, inbox).await?;
+            let reply = handle_unreadable(
+                ctx,
+                stage,
+                lead,
+                &child.agent,
+                &why,
+                &mut tally,
+                inbox.map(|(seq, _)| seq),
+            )
+            .await?;
             return Ok(Err(reply));
         }
     };
@@ -178,7 +192,7 @@ async fn accept_live_verdict(
     beneath: &[Descendant],
     tally: &mut Tally,
     verdict: Verdict,
-    inbox: Option<u64>,
+    inbox: Option<(u64, Option<u64>)>,
 ) -> Result<Result<(), String>, ArchonError> {
     if tally.beyond_round_limit(&verdict.head) {
         return Ok(Err(format!(
@@ -190,7 +204,16 @@ async fn accept_live_verdict(
         save(ctx, &stage.id, tally).await?;
         return Ok(Err("reviewer cap reached: third reviewer refused".into()));
     }
-    if let Some(id) = unresolved_by(stage, tally, child.agent.as_str(), &verdict) {
+    if inbox.is_some()
+        && verdict.pass
+        && child.state != DescendantState::Live
+        && tally.terminal_objection(&child.agent)
+    {
+        return Ok(Err(
+            "The terminal review superseded this earlier inbox approval.".into(),
+        ));
+    }
+    if let Some(id) = unresolved_by(ctx, stage, tally, child.agent.as_str(), &verdict).await? {
         return Ok(Err(format!(
             "Verify your open finding {id} and include its disposition before passing."
         )));
@@ -208,15 +231,33 @@ async fn accept_live_verdict(
     if let Some(req) = &verdict.escalate
         && refused.is_none()
     {
-        tally.record_escalation(child, (beneath, seen), &verdict.head, req.clone());
+        let existing = escalation_witnesses(ctx, &child.parent, beneath, tally, inbox).await?;
+        tally.remember_escalation(child, existing, &verdict.head, req.clone());
     }
-    if let Some(seq) = inbox {
+    if let Some((seq, _)) = inbox {
         tally.last_inbox = Some((seq, refused.clone()));
     }
     queue_round_notes(ctx, stage, &child.agent, &verdict, tally).await?;
     save(ctx, &stage.id, tally).await?;
     flush_notes(ctx, stage, &child.parent, tally).await?;
     Ok(refused.map_or(Ok(()), Err))
+}
+
+async fn escalation_witnesses(
+    ctx: &DaemonContext,
+    lead: &AetherAgentId,
+    beneath: &[Descendant],
+    tally: &Tally,
+    inbox: Option<(u64, Option<u64>)>,
+) -> Result<Vec<String>, ArchonError> {
+    Ok(match inbox {
+        Some((_, Some(at))) => ctx.store.lock().await.children_created_before(lead, at)?,
+        Some(_) => tally.admitted_reviewers.clone(),
+        None => super::own_children(lead, beneath)
+            .into_iter()
+            .map(ToString::to_string)
+            .collect(),
+    })
 }
 
 async fn parse_submission(
@@ -435,6 +476,7 @@ pub(super) async fn incomplete_delivery(
     ctx: &DaemonContext,
     stage: &StageRun,
 ) -> Result<Option<(String, Vec<String>)>, ArchonError> {
+    let strict = super::admission::reviewers_owed(ctx, stage).await == Some(2);
     let store = ctx.store.lock().await;
     let mut tally = load_from(&store, &stage.id)?;
     let legacy = record::issued_successor_contract(&store, stage)?;
@@ -450,7 +492,10 @@ pub(super) async fn incomplete_delivery(
         format!("round cap ({REVIEW_ROUND_CAP} rounds)")
     } else if tally.unreadable_final.is_some() {
         "unreadable verdict after restate".to_owned()
-    } else if tally.reviewer_cap_hit || legacy_full {
+    } else if tally.reviewer_cap_hit
+        || legacy_full
+        || (strict && tally.spent_after_unreadable_owner())
+    {
         format!("reviewer cap (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers)")
     } else {
         return Ok(None);
@@ -528,13 +573,16 @@ pub(super) async fn promote_persistent_base(
         return Ok(());
     }
     let tally = load(ctx, &stage.id).await?;
-    if unresolved_by(stage, &tally, agent, verdict).is_some() {
+    if unresolved_by(ctx, stage, &tally, agent, verdict)
+        .await?
+        .is_some()
+    {
         return Ok(());
     }
     let owner = tally
         .replacement
         .as_ref()
-        .filter(|r| r.successor == agent)
+        .filter(|r| r.successor == agent && tally.escalations.is_empty())
         .map(|r| r.owner.as_str());
     let chain: Vec<_> = tally
         .reports
@@ -595,26 +643,32 @@ fn strict_ancestor(workspace: &Path, before: &str, after: &str) -> Result<bool, 
 }
 
 /// The first blocker this reviewer still needs to verify on the proposed head.
-fn unresolved_by(
+pub(super) async fn unresolved_by(
+    ctx: &DaemonContext,
     stage: &StageRun,
     tally: &Tally,
     agent: &str,
     verdict: &Verdict,
-) -> Option<String> {
-    if !verdict.pass
-        || !tally
-            .reports
-            .iter()
-            .any(|r| r.agent == agent && r.pass == Some(false))
-    {
-        return None;
+) -> Result<Option<String>, ArchonError> {
+    if !verdict.pass || tally.reports.is_empty() {
+        return Ok(None);
     }
+    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+    let rounds = record::Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1);
     let prefix = format!("{agent}:");
-    open_blockers(stage, tally)
+    Ok(rounds
+        .open_at(&stage.id, &workspace, &verdict.head)
+        .await?
         .into_iter()
-        .filter(|f| f.id.starts_with(&prefix))
-        .find(|f| !verdict.resolved_findings.contains(&f.id))
-        .map(|f| f.id)
+        .find(|f| {
+            (f.id.starts_with(&prefix)
+                || tally
+                    .replacement
+                    .as_ref()
+                    .is_some_and(|r| r.authorizes(agent, &f.id)))
+                && !verdict.resolved_findings.contains(&f.id)
+        })
+        .map(|f| f.id))
 }
 
 /// Use the same finding IDs and dispositions in fix instructions and delivery.
@@ -748,6 +802,19 @@ async fn read_child(
 ) -> Result<Option<Verdict>, ArchonError> {
     assert_eq!(child.state, DescendantState::Completed);
     assert!(child.task.is_some(), "a settled child has a result");
+    if child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
+        && tally.awaiting_admission(&child.agent)
+        && ctx
+            .store
+            .lock()
+            .await
+            .delegated_parent(&child.agent)?
+            .as_ref()
+            == Some(&child.parent)
+    {
+        // The creation event is durable. Its admission binds a successor before its final read.
+        return Ok(None);
+    }
     let outcome = match result_of(ctx, child).await? {
         Ok(outcome) => outcome,
         Err(why) => {
@@ -815,7 +882,7 @@ async fn read_completed(
         .any(|report| report.agent == child.agent.as_str());
     if recorded.persistent
         && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
-        && !why.starts_with(archon_pipeline::review::UNABLE_REFUSAL)
+        && (!why.starts_with(archon_pipeline::review::UNABLE_REFUSAL) || saved)
         && !(saved && super::restate::empty_completion(&outcome))
     {
         terminal_unreadable(ctx, stage, (&child.parent, &child.agent), &why, tally).await?;
@@ -1114,6 +1181,67 @@ pub(super) struct Tally {
 }
 
 impl Tally {
+    pub(super) fn terminal_unreadable_owner(&self) -> bool {
+        self.admitted_reviewers.first().is_some_and(|owner| {
+            matches!(
+                self.uncounted.get(owner),
+                Some(UncountedRead::Unreadable(_))
+            )
+        })
+    }
+
+    fn spent_after_unreadable_owner(&self) -> bool {
+        self.terminal_unreadable_owner()
+            && self.admitted_reviewers.len() == MAX_REVIEWERS_PER_ATTEMPT
+            && self
+                .admitted_reviewers
+                .last()
+                .is_some_and(|second| self.read.contains(second))
+    }
+
+    fn terminal_objection(&self, agent: &AetherAgentId) -> bool {
+        self.has_read(agent)
+            && (self.was_unreadable(agent)
+                || self
+                    .reports
+                    .iter()
+                    .rev()
+                    .find(|report| report.agent == agent.as_str())
+                    .is_some_and(|report| report.pass == Some(false)))
+    }
+
+    fn awaiting_admission(&self, reviewer: &AetherAgentId) -> bool {
+        self.admitted_reviewers.len() == 1 && self.admitted_reviewers[0] != reviewer.as_str()
+    }
+
+    fn submission_reply(
+        &self,
+        reviewer: &AetherAgentId,
+        inbox: Option<(u64, Option<u64>)>,
+    ) -> Option<Result<(), String>> {
+        if let Some((seq, _)) = inbox
+            && let Some((last, reply)) = &self.last_inbox
+            && seq <= *last
+        {
+            return Some(if seq == *last {
+                reply.clone().map_or(Ok(()), Err)
+            } else {
+                Ok(())
+            });
+        }
+        if let Some(why) = &self.unreadable_final {
+            return Some(Err(format!(
+                "Review closed after one restate request ({why})."
+            )));
+        }
+        if self.awaiting_admission(reviewer) {
+            return Some(Err(
+                "Reviewer admission pending. Wait for your review order, then resubmit.".into(),
+            ));
+        }
+        None
+    }
+
     fn round_count(&self) -> usize {
         let heads = self.reports.iter().filter_map(|r| r.head.as_deref());
         let mut distinct: Vec<&str> = Vec::new();
@@ -1200,14 +1328,30 @@ impl Tally {
         head: &str,
         request: EscalationRequest,
     ) {
+        let children = super::own_children(&child.parent, beneath);
+        assert!(seen <= children.len());
+        self.remember_escalation(
+            child,
+            children[..seen].iter().map(ToString::to_string).collect(),
+            head,
+            request,
+        );
+    }
+
+    fn remember_escalation(
+        &mut self,
+        child: &Descendant,
+        mut existing_children: Vec<String>,
+        head: &str,
+        request: EscalationRequest,
+    ) {
         let by = child.agent.to_string();
         if self.escalations.iter().any(|e| e.by == by) {
             return;
         }
-        let children = super::own_children(&child.parent, beneath);
-        assert!(seen <= children.len());
-        let existing_children: Vec<_> = children[..seen].iter().map(ToString::to_string).collect();
-        assert!(existing_children.contains(&by));
+        if !existing_children.contains(&by) {
+            existing_children.push(by.clone());
+        }
         self.escalations.push(EscalationRecord {
             by,
             head: Some(head.into()),

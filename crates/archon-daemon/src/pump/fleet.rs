@@ -58,12 +58,7 @@ pub(super) async fn handle(ctx: &DaemonContext, event: &AetherEvent) -> Result<(
     }
     match &event.kind {
         EventKind::InboxDelivered { seq, message, .. } => {
-            if let Some(message) = message {
-                crate::agent_messages::inbox(ctx, agent, *seq, message).await?;
-                if let archon_core::agent_message::MessageSender::Agent { id } = &message.sender {
-                    executor::reviewer_message(ctx, agent, id, *seq, &message.text).await?;
-                }
-            }
+            record_inbox_message(ctx, agent, event.seq, *seq, message.as_ref()).await?;
             inbox_delivered(ctx, event, agent, *seq).await
         }
         EventKind::InboxConsumed { up_to } => inbox_health::consumed(ctx, agent, *up_to).await,
@@ -101,6 +96,22 @@ pub(super) async fn handle(ctx: &DaemonContext, event: &AetherEvent) -> Result<(
         EventKind::QuestionAsked { question } => question_asked(ctx, event, agent, question).await,
         _ => Ok(()),
     }
+}
+
+async fn record_inbox_message(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    at: u64,
+    seq: u64,
+    message: Option<&archon_aether::events::InboxMessage>,
+) -> Result<(), ArchonError> {
+    if let Some(message) = message {
+        crate::agent_messages::inbox(ctx, agent, seq, message).await?;
+        if let archon_core::agent_message::MessageSender::Agent { id } = &message.sender {
+            executor::reviewer_inbox_event(ctx, agent, id, (seq, Some(at)), &message.text).await?;
+        }
+    }
+    Ok(())
 }
 
 /// A stage agent Aether suspended on its engine's refused login keeps its

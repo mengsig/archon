@@ -75,6 +75,21 @@ pub(super) fn record(
     tx.commit().ctx("commit delegated agent")
 }
 
+pub(super) fn created_before(
+    conn: &Connection,
+    parent: &AetherAgentId,
+    at: u64,
+) -> Result<Vec<String>, ArchonError> {
+    let mut stmt = conn.prepare("SELECT agent FROM delegated_agents WHERE parent = ?1 AND created_seq > 0 AND created_seq < ?2 ORDER BY created_seq").ctx("prepare historical delegations")?;
+    stmt.query_map(
+        params![parent.as_str(), to_i64(at, "inbox event sequence")?],
+        |row| row.get(0),
+    )
+    .ctx("query historical delegations")?
+    .collect::<Result<_, _>>()
+    .ctx("read historical delegations")
+}
+
 /// The agent that delegated to `agent`; `None` for one never recorded.
 pub(super) fn parent_of(
     conn: &Connection,

@@ -437,12 +437,11 @@ async fn an_uncited_blocker_blocks_nothing() {
     let second = delta_review(&h, &lead, "Reviewed the change.", pass).await;
     lead_completes(&h, &shipped, &[&second]).await;
     let state = h.state(&item.id).await;
-    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert!(matches!(state, QueueState::Failed { .. }), "{state:?}");
 }
 
 /// A whole read whose only blocker cites the request but gives no probe the lead
-/// can rerun is a pass with a follow-up: the stage gains no refused record, and
-/// the change ships on that reviewer alone, with no fix and no second read.
+/// can rerun records a follow-up. Its explicit fail still holds the head.
 #[tokio::test]
 async fn an_unprobed_blocker_is_recorded_as_a_follow_up() {
     let h = Harness::new().await;
@@ -458,7 +457,7 @@ async fn an_unprobed_blocker_is_recorded_as_a_follow_up() {
     assert!(findings_notes(&h).is_empty(), "no blocker is handed on");
     lead_completes(&h, &shipped, &[&reviewer]).await;
     let state = h.state(&item.id).await;
-    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert!(matches!(state, QueueState::Failed { .. }), "{state:?}");
 }
 
 /// A lead issued its contract before blockers needed a probe keeps that rule (A10):

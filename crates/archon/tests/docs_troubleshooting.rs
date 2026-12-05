@@ -111,7 +111,7 @@ const BLOCKERS: &[(&str, &str)] = &[
     ),
     (
         "crates/archon-daemon/src/executor/review/rounds.rs",
-        "so Archon stopped it instead of another round",
+        "Commit your work and complete the task with your ship record",
     ),
     (
         "crates/archon-daemon/src/executor/coordination.rs",

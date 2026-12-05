@@ -52,7 +52,7 @@ impl Verdict {
     /// reads one: a `structured` field or a `VERDICT:` line. Metadata such as
     /// `"status": "done"` is none.
     fn states_verdict(summary: &str, structured: Option<&Value>) -> bool {
-        structured.and_then(Self::as_worded).is_some() || Self::summary_worded(summary).is_some()
+        structured.and_then(Self::as_worded).is_some() || Self::from_summary(summary).is_some()
     }
 
     /// Why a result whose verdict reads `Unknown` gives no readable one.
@@ -136,7 +136,6 @@ mod tests {
     fn verdict_format_regression_accepts_wrapped_markdown_and_json() {
         for summary in [
             "1. **Review Verdict :**\n   `PaSs`".to_owned(),
-            "~~~JSON\n{\"verdict\":\"PASS\"}\n~~~".to_owned(),
             json!({"summary": "+ **Verdict:** PASS", "structured": {}}).to_string(),
         ] {
             assert_eq!(
@@ -148,14 +147,25 @@ mod tests {
     }
 
     #[test]
+    fn stage_status_json_requires_an_explicit_stage_verdict() {
+        for summary in [
+            r#"{"status":"passed","checks":["lint"]}"#,
+            r#"{"verdict":"pass"}"#,
+        ] {
+            assert_eq!(
+                Verdict::read(summary, None),
+                (Verdict::Unknown, Some(VerdictNote::MissingVerdictLine))
+            );
+        }
+    }
+
+    #[test]
     fn verdict_format_regression_holds_a_contradictory_pass() {
         let pass = json!({"verdict": "pass"});
+        let contradiction = json!({"verdict":"pass","status":"FAIL"});
         for (summary, structured) in [
             ("VERDICT: FAIL\nVERDICT: PASS".to_owned(), None),
-            (
-                json!({"verdict": "pass", "status": "FAIL"}).to_string(),
-                None,
-            ),
+            ("VERDICT: PASS".to_owned(), Some(&contradiction)),
             (
                 "~~~json\n{\"verdict\":\"pass\"}\n~~~\nDo not merge yet.".to_owned(),
                 Some(&pass),

@@ -76,10 +76,7 @@ impl PassEvidence {
 
     fn clear_verdict(&self, text: &str) -> bool {
         let (word, explanation) = text.split_once('.').unwrap_or((text, ""));
-        let allowed = match Said::of_phrase(word.trim().trim_matches('*')) {
-            Some(Said::Pass) => true,
-            _ => false,
-        };
+        let allowed = Said::of_phrase(word.trim().trim_matches('*')) == Some(Said::Pass);
         allowed && self.clear_statement(explanation)
     }
 

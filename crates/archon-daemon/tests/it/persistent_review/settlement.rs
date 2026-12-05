@@ -302,18 +302,9 @@ async fn replace_reviewer_after_fix(keep_fix: bool) {
     let lead = stage.aether_agent.as_ref().unwrap();
     let (r1, _) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
     let initial = change(&workspace);
-    submit_round(
-        &h,
-        &r1,
-        "failure",
-        failing_verdict(
-            &initial["commit"],
-            None,
-            json!([blocking_finding("missing check")]),
-            None,
-        ),
-    )
-    .await;
+    let findings = json!([blocking_finding("missing check")]);
+    let fail = failing_verdict(&initial["commit"], None, findings, None);
+    submit_round(&h, &r1, "failure", fail).await;
     let fixed = change(&workspace);
     let pass = passing_verdict(
         &fixed["commit"],
@@ -341,7 +332,13 @@ async fn replace_reviewer_after_fix(keep_fix: bool) {
         initial
     };
     let pass2 = passing_verdict(&delivered["commit"], None, vec![]);
-    submit_round(&h, &r2, "whole review passed", pass2.clone()).await;
+    let round = submit_verdict(&h, &r2, "whole review passed", Some(pass2.clone())).await;
+    if keep_fix {
+        assert!(matches!(round, Ok(Reply::Ok)), "{round:?}");
+    } else {
+        let error = round.unwrap_err().to_string();
+        assert!(error.contains(&format!("{r1}:1")), "{error}");
+    }
     h.backend.complete_delegated(&r2, pass2);
     let outcome = finish_with_ship(delivered, Some(pass_by(&[r2])));
     h.settle_running(|_| outcome.clone()).await;
@@ -468,4 +465,31 @@ async fn a_review_before_the_request_cannot_supply_an_escalation() {
     )
     .await;
     assert!(result.is_err(), "{result:?}");
+}
+
+#[tokio::test]
+async fn strict_terminal_loss_allows_the_remaining_read_and_accounts_for_both_slots() {
+    let h = Harness::new().await;
+    FakeGh::install(&h);
+    crate::capped_retry::strict_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let workspace = h.ctx.store.lock().await.run(&stage.run).unwrap().workspace;
+    let ship = change(&workspace);
+    let (first, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    h.backend
+        .complete_delegated(&first, json!({"summary":"unclear"}));
+    executor::reviewer_settled(&h.ctx, lead, &first)
+        .await
+        .unwrap();
+    let (second, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    h.backend
+        .complete_delegated(&second, passing_verdict(&ship["commit"], None, vec![]));
+    executor::reviewer_settled(&h.ctx, lead, &second)
+        .await
+        .unwrap();
+    let incomplete = json!({"review":{"verdict":"incomplete","reviewers":[first,second]}});
+    submit_round(&h, lead, "incomplete", ship_with(ship, incomplete)).await;
 }

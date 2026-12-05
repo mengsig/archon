@@ -203,9 +203,12 @@ async fn a_re_review_held_behind_an_unreadable_one_is_read_by_its_recovered_ids(
 
         let tally = read_tally(&h, &lead).await;
         assert_eq!(tally["fails"].as_array().unwrap().len(), 1, "{tally}");
-        assert_eq!(tally["reports"][1]["pass"], true, "{tally}");
+        assert_eq!(tally["reports"][1]["pass"], passes, "{tally}");
         let reviewers = [later.agent.unwrap()];
-        assert_eq!(refusal(&h, &lead, &workspace, &reviewers).await, None);
+        assert_eq!(
+            refusal(&h, &lead, &workspace, &reviewers).await.is_none(),
+            passes
+        );
     }
 }
 

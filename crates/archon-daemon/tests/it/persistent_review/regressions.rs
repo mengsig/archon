@@ -435,3 +435,66 @@ async fn replay_retries_undelivered_findings_and_escalation() {
         1
     );
 }
+
+#[tokio::test]
+async fn inbox_escalation_uses_the_delivery_event_order() {
+    use archon_aether::events::{AetherEvent, EventKind, InboxMessage};
+    for created in [90, 110] {
+        let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+        let lead = stage.aether_agent.as_ref().unwrap();
+        let (first, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+        assert_eq!(refused, None);
+        let ship = change(&workspace);
+        let mut pass = passing_verdict(&ship["commit"], None, vec![]);
+        pass["escalate"] = json!({"model":SECOND_REVIEW_MODEL,"focus":"boundary","reason":"risk"});
+        let next = h.backend.delegate(lead, SECOND_REVIEW_MODEL);
+        let model = SECOND_REVIEW_MODEL.parse().unwrap();
+        h.ctx
+            .store
+            .lock()
+            .await
+            .record_delegation_event(&next, lead, &model, created)
+            .unwrap();
+        let event = AetherEvent {
+            seq: 100,
+            at: archon_core::now(),
+            agent: Some(lead.clone()),
+            parent: None,
+            task: None,
+            run: None,
+            kind: EventKind::InboxDelivered {
+                seq: 2,
+                from_operator: false,
+                message: Some(InboxMessage {
+                    channel: None,
+                    device: None,
+                    sender: archon_core::agent_message::MessageSender::Agent { id: first.clone() },
+                    text: format!("REVIEW VERDICT: {pass}"),
+                    images: vec![],
+                }),
+            },
+        };
+        crate::review_rounds::handle(&h, &event).await;
+        assert_eq!(
+            executor::on_reviewer_created(&h.ctx, &stage, lead, &next, Some(&model))
+                .await
+                .unwrap(),
+            None
+        );
+        h.backend.complete_delegated(&first, pass);
+        h.backend
+            .complete_delegated(&next, passing_verdict(&ship["commit"], None, vec![]));
+        let result = submit_verdict(
+            &h,
+            lead,
+            "ship",
+            Some(ship_with(ship, pass_by(&[first, next]))),
+        )
+        .await;
+        assert_eq!(
+            matches!(result, Ok(Reply::Ok)),
+            created > event.seq,
+            "{result:?}"
+        );
+    }
+}

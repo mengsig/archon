@@ -446,10 +446,10 @@ async fn admit_owner_at_cap() -> (Harness, StageRun, AetherAgentId) {
     let lead = stage.aether_agent.as_ref().unwrap();
     let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
     assert_eq!(refusal, None);
-    assert_eq!(h.backend.paused_agents(), [owner.clone()]);
+    assert_eq!(h.backend.paused_agents(), std::slice::from_ref(&owner));
     let waiting = lead_waiting(lead, 42);
     crate::review_rounds::handle(&h, &waiting).await;
-    assert_eq!(h.backend.resumed_agents(), [owner.clone()]);
+    assert_eq!(h.backend.resumed_agents(), std::slice::from_ref(&owner));
     let started = AetherEvent {
         seq: 43,
         kind: EventKind::AgentStarted { turn: 2 },
@@ -481,4 +481,108 @@ async fn replace_reviewer(h: &Harness, stage: &StageRun, lead: &AetherAgentId) -
     assert_ne!(&agent, lead);
     assert_eq!(refusal, None, "terminal owner needs a replacement");
     agent
+}
+
+#[tokio::test]
+async fn a_delayed_inbox_fail_transfers_to_a_completed_successor() {
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let first = change(&workspace);
+    let fail = failing_verdict(
+        &first["commit"],
+        None,
+        json!([blocking_finding("dropped record")]),
+        None,
+    );
+    h.backend.end_delegated(&owner, DescendantState::Stopped);
+    let msg = format!("REVIEW VERDICT: {fail}");
+    executor::reviewer_message(&h.ctx, lead, &owner, 7, &msg)
+        .await
+        .unwrap();
+    let id = format!("{owner}:1");
+    assert!(notes_for(&h, lead).join(" ").contains(&id));
+    let next = h.backend.delegate(lead, REVIEW_MODEL);
+    let fixed = change(&workspace);
+    h.backend
+        .complete_delegated(&next, passing_verdict(&fixed["commit"], None, vec![id]));
+    let admission = executor::on_reviewer_created(&h.ctx, &stage, lead, &next, None)
+        .await
+        .unwrap();
+    assert_eq!(admission, None);
+    submit_round(&h, lead, "ship", ship_with(fixed, pass_by(&[next]))).await;
+}
+
+#[tokio::test]
+async fn an_escalated_successor_can_verify_its_terminal_owners_findings() {
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let first = change(&workspace);
+    let request = json!({"model":SECOND_REVIEW_MODEL,"focus":"boundary check","reason":"risk"});
+    let fail = failing_verdict(
+        &first["commit"],
+        None,
+        json!([blocking_finding("drops rows")]),
+        Some(request),
+    );
+    submit_round(&h, &owner, "fail", fail.clone()).await;
+    h.backend.complete_delegated(&owner, fail);
+    let next = h.backend.delegate(lead, SECOND_REVIEW_MODEL);
+    let model = SECOND_REVIEW_MODEL.parse().unwrap();
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_delegation_event(&next, lead, &model, 10)
+        .unwrap();
+    let fixed = change(&workspace);
+    let id = format!("{owner}:1");
+    let pass = passing_verdict(&fixed["commit"], None, vec![id.clone()]);
+    let early = submit_verdict(&h, &next, "pass", Some(pass.clone()))
+        .await
+        .unwrap_err();
+    assert!(early.to_string().contains("admission pending"), "{early}");
+    assert_eq!(
+        executor::on_reviewer_created(&h.ctx, &stage, lead, &next, Some(&model))
+            .await
+            .unwrap(),
+        None
+    );
+    let note = notes_for(&h, &next).join(" ");
+    assert!(
+        note.contains(&id) && note.contains("boundary check"),
+        "{note}"
+    );
+    submit_round(&h, &next, "pass", pass.clone()).await;
+    h.backend.complete_delegated(&next, pass);
+    submit_round(&h, lead, "ship", ship_with(fixed, pass_by(&[owner, next]))).await;
+}
+
+#[tokio::test]
+async fn a_journaled_owner_fail_can_be_named_beside_its_successor() {
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let first = change(&workspace);
+    let fail = failing_verdict(
+        &first["commit"],
+        None,
+        json!([blocking_finding("drops rows")]),
+        None,
+    );
+    submit_round(&h, &owner, "fail", fail).await;
+    h.backend
+        .complete_delegated(&owner, json!({"summary":"unclear"}));
+    let (next, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    let fixed = change(&workspace);
+    h.backend.complete_delegated(
+        &next,
+        passing_verdict(&fixed["commit"], None, vec![format!("{owner}:1")]),
+    );
+    submit_round(&h, lead, "ship", ship_with(fixed, pass_by(&[owner, next]))).await;
 }

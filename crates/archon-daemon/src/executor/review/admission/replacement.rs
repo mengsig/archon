@@ -5,7 +5,7 @@ use std::path::Path;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
-use archon_core::ports::DescendantState;
+use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{StageRun, review_tally_key};
 use archon_pipeline::child_brief::ReviewerOrder;
 use archon_queue::Store;
@@ -35,23 +35,35 @@ impl Replacement {
         Ok(rounds::load_from(store, &stage.id)?.replacement)
     }
 
-    pub(super) fn reserve(&self, store: &mut Store, stage: &StageRun) -> Result<(), ArchonError> {
+    pub(super) fn reserve(
+        &self,
+        store: &mut Store,
+        stage: &StageRun,
+        model: Option<&archon_core::model::ModelRef>,
+    ) -> Result<Option<String>, ArchonError> {
         let mut tally = rounds::load_from(store, &stage.id)?;
         if let Some(known) = &tally.replacement {
             assert_eq!(known, self, "admission reuses the attempt's binding");
-            return Ok(());
+            return Ok(None);
         }
         assert_eq!(
             first_owner(&tally, &self.successor),
             Some(self.owner.as_str())
         );
+        if let Some(request) = tally.escalations.first()
+            && let Some(why) =
+                super::escalation_model_refusal(store, model, &request.request.model)?
+        {
+            return Ok(Some(why));
+        }
         assert!(self.pending_note.is_some());
         tally.replacement = Some(self.clone());
         tally.unreadable_final = None;
         store.kv_set(
             &review_tally_key(&stage.id),
             &serde_json::to_string(&tally)?,
-        )
+        )?;
+        Ok(None)
     }
 
     pub(super) fn retire(
@@ -130,10 +142,19 @@ impl Replacement {
             ),
             _ => format!("Review the whole change at {head} and verify any open findings below."),
         };
-        let findings = record::Rounds::new(stage, &tally.reports, tally.prior_findings, 1).findings;
+        let review = match tally.escalations.first() {
+            Some(escalation) => format!(
+                "Independently review the whole change at {head} with focus {}. {review}",
+                escalation.request.focus
+            ),
+            None => review,
+        };
+        let findings = record::Rounds::new(stage, &tally.reports, tally.prior_findings, 1)
+            .open_at(&stage.id, workspace, &head)
+            .await?;
         let open: Vec<_> = findings
-            .values()
-            .filter(|finding| finding.is_open() && self.authorizes(&self.successor, &finding.id))
+            .iter()
+            .filter(|finding| self.authorizes(&self.successor, &finding.id))
             .map(|finding| (finding.id.as_str(), finding.description.as_str()))
             .collect();
         let list = if open.is_empty() {
@@ -195,11 +216,10 @@ pub(super) async fn recount_terminal_owner(
         AetherAgentId::parse(owner)?
     };
     let children = ctx.backend.descendants(lead).await?;
-    if !direct_reviewers(lead, &children)
-        .any(|child| child.agent == *agent && child.state == DescendantState::Live)
-    {
+    let Some(candidate) = direct_reviewers(lead, &children).find(|child| child.agent == *agent)
+    else {
         return Ok(None);
-    }
+    };
     let previous = direct_reviewers(lead, &children).find(|child| child.agent == owner);
     match previous {
         Some(child) if child.state == DescendantState::Live => return Ok(None),
@@ -208,13 +228,18 @@ pub(super) async fn recount_terminal_owner(
                 .task
                 .as_ref()
                 .expect("a completed reviewer has a task");
+            if candidate.state != DescendantState::Live
+                && !created_after_owner(ctx, child, candidate, &children).await?
+            {
+                return Ok(None);
+            }
             match ctx.backend.task_outcome(task).await {
                 // It can take time for Aether to publish the result after the agent ends.
                 Ok(None) => {}
                 Err(error) if super::super::transient(&error) || error.is_store() => {
                     return Err(error);
                 }
-                Ok(Some(_)) | Err(_) => rounds::reviewer_settled(ctx, lead, &owner).await?,
+                Ok(Some(_)) | Err(_) => rounds::recount_owner(ctx, stage, child, &children).await?,
             }
         }
         Some(_) => {}
@@ -224,13 +249,37 @@ pub(super) async fn recount_terminal_owner(
     Ok(Some(owner))
 }
 
+async fn created_after_owner(
+    ctx: &DaemonContext,
+    owner: &Descendant,
+    candidate: &Descendant,
+    descendants: &[Descendant],
+) -> Result<bool, ArchonError> {
+    assert_eq!(owner.parent, candidate.parent);
+    let task = owner.task.as_ref().expect("a completed owner has a task");
+    let direct: Vec<_> = descendants
+        .iter()
+        .filter(|d| d.parent == owner.parent)
+        .map(|d| d.agent.clone())
+        .collect();
+    let seen = ctx
+        .backend
+        .created_before_settled(&owner.agent, task, &direct)
+        .await?;
+    Ok(seen.is_some_and(|count| {
+        direct
+            .iter()
+            .skip(count)
+            .any(|agent| agent == &candidate.agent)
+    }))
+}
+
 fn first_owner<'a>(tally: &'a rounds::Tally, candidate: &str) -> Option<&'a str> {
     let [first] = tally.admitted_reviewers.as_slice() else {
         return None;
     };
     (first != candidate
         && tally.replacement.is_none()
-        && tally.escalations.is_empty()
         && tally.reports.iter().all(|report| report.agent == *first))
     .then_some(first.as_str())
 }

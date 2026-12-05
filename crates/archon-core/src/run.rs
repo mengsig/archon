@@ -76,13 +76,12 @@ pub fn names_environment(structured: &serde_json::Value) -> bool {
 }
 
 impl Verdict {
-    /// The structured verdict, else the summary's JSON or `VERDICT:` statement.
-    /// A pass counts only when
-    /// nothing else in the result [disputes it](Self::pass_disputed).
+    /// The structured stage verdict or its summary's `VERDICT:` statement.
+    /// A pass counts only when nothing else in the result disputes it.
     pub fn extract(summary: &str, structured: Option<&serde_json::Value>) -> Self {
         let verdict = structured
             .and_then(Self::from_structured)
-            .or_else(|| Self::summary_worded(summary))
+            .or_else(|| Self::from_summary(summary))
             .unwrap_or(Self::Unknown);
         match verdict {
             Self::Pass if Self::pass_disputed(summary, structured) => Self::Unknown,
@@ -188,6 +187,13 @@ impl Verdict {
         let said = [lines, json.and_then(Self::as_worded)];
         said.into_iter().flatten().any(|said| said != Self::Pass)
             || Self::other_json_disputes(summary, json)
+            || markdown_lines(summary).any(|(kind, line)| {
+                kind == LineKind::Prose
+                    && line
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("do not merge")
+            })
             || Self::json_taken_back_reading(summary, mentions)
     }
 
@@ -199,20 +205,10 @@ impl Verdict {
         let non_pass = |data| {
             let data = unwrap_summary(data);
             Some(&data) != selected
-                && Self::from_structured(&data).is_some_and(|verdict| verdict != Self::Pass)
+                && (Self::lists_blocking(&data)
+                    || Self::from_structured(&data).is_some_and(|verdict| verdict != Self::Pass))
         };
-        let mut rest = summary;
-        while let Some((data, after)) = opening_json_object(rest) {
-            assert!(data.is_object());
-            assert!(after.len() < rest.len(), "each object advances the reader");
-            if non_pass(data) {
-                return true;
-            }
-            rest = after;
-        }
-        fenced_blocks(summary)
-            .filter_map(|block| block.json())
-            .any(non_pass)
+        summary_objects(summary).into_iter().any(non_pass)
     }
 
     fn summary_worded(summary: &str) -> Option<Self> {
@@ -350,7 +346,10 @@ impl Verdict {
         while let Some(line) = lines.next() {
             let verdict = Self::from_word(line.value, mentions);
             if lines.peek().is_some() {
-                earlier_disagreement |= verdict != Self::Pass;
+                let next = lines.peek().expect("another verdict line");
+                let end = next.label.as_ptr() as usize - text.as_ptr() as usize;
+                earlier_disagreement |=
+                    verdict != Self::Pass || trails_back(&text[line.end(text)..end], mentions);
                 continue;
             }
             let held = earlier_disagreement || trails_back(&text[line.end(text)..], mentions);
@@ -424,7 +423,11 @@ impl Verdict {
                     "no blocking findings",
                 ]
                 .iter()
-                .any(|words| tail.trim().eq_ignore_ascii_case(words))
+                .any(|words| {
+                    tail.trim()
+                        .trim_end_matches(['*', '_', '`'])
+                        .eq_ignore_ascii_case(words)
+                })
             });
         let qualified = head.chars().any(char::is_alphanumeric) && !no_blockers;
         let held = verdict == Self::Pass && holds_back(after, mentions);
@@ -657,6 +660,39 @@ fn trails_back(rest: &str, mentions: BlockerMentions) -> bool {
 pub fn summary_json(summary: &str) -> Option<serde_json::Value> {
     let (data, _) = raw_summary_json(summary)?;
     Some(unwrap_summary(data))
+}
+
+/// Top-level JSON records in a report, excluding nested and quoted examples.
+pub fn summary_objects(text: &str) -> Vec<serde_json::Value> {
+    let mut records: Vec<_> = fenced_blocks(text)
+        .filter_map(|block| block.json())
+        .collect();
+    let mut consumed = 0;
+    for (kind, line) in markdown_lines(text) {
+        if kind != LineKind::Prose {
+            continue;
+        }
+        let Some((prefix, _)) = line.split_once('{') else {
+            continue;
+        };
+        let label = prefix.trim_end().trim_end_matches(':').to_ascii_lowercase();
+        if !prefix.is_empty()
+            && !(prefix.trim_end().ends_with(':')
+                && label
+                    .split_whitespace()
+                    .any(|word| matches!(word, "result" | "verdict")))
+        {
+            continue;
+        }
+        let start = line.as_ptr() as usize - text.as_ptr() as usize + prefix.len();
+        if start >= consumed
+            && let Some((data, after)) = opening_json_object(&text[start..])
+        {
+            consumed = text.len() - after.len();
+            records.push(data);
+        }
+    }
+    records
 }
 
 fn unwrap_summary(mut data: serde_json::Value) -> serde_json::Value {

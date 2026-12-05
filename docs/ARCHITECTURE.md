@@ -3183,7 +3183,7 @@ lead with reviewers of its own, or whose
 run's replaced lead had them, is judged by them alone. Archon never posts
 the comment itself.
 
-The reviewer submits each verdict while its session is live. An unreadable verdict gets one restatement request in that session. Inbox replay uses the recipient sequence to recognize the original submission. If a terminal reviewer cannot restate, committed work can ship with an incomplete review.
+The reviewer submits each verdict while its session is live. An unreadable verdict gets one restatement request in that session. Inbox replay uses the recipient sequence to recognize the original submission. If a terminal reviewer cannot restate, the lead uses the remaining reviewer slot. When the cap is reached, committed work can ship with an incomplete review.
 
 An `unable` verdict reports an infrastructure failure and consumes no round or restatement. If capacity remains within the two-reviewer limit, the lead can start a replacement. If the replacement also cannot run, the incomplete review records the reviewer cap. When
 the same result is the ship record (§8.7), the branch head must hold the

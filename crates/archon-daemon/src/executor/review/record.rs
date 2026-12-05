@@ -744,6 +744,61 @@ impl<'a> Rounds<'a> {
         Self::build(&stage.id, reports, prior, first, None)
     }
 
+    /// Reopen findings whose confirming commit is absent from the proposed history.
+    pub async fn open_at(
+        self,
+        stage: &StageRunId,
+        workspace: &std::path::Path,
+        head: &str,
+    ) -> Result<Vec<Finding>, ArchonError> {
+        let commits: BTreeMap<_, _> = self
+            .rounds
+            .iter()
+            .filter_map(|round| Some((round.number, round.head?.to_owned())))
+            .collect();
+        let workspace = workspace.to_owned();
+        let head = head.to_owned();
+        let findings = self.findings;
+        let stage = stage.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut ancestry = BTreeMap::new();
+            let mut open = Vec::new();
+            for mut finding in findings.into_values().filter(|f| f.blocking) {
+                if let Some(commit) = finding
+                    .resolved_in
+                    .as_ref()
+                    .filter(|round| round.stage == stage)
+                    .and_then(|r| commits.get(&r.number))
+                {
+                    let present = match ancestry.get(commit) {
+                        Some(present) => *present,
+                        None => {
+                            let fix = crate::worktree::commit_id(&workspace, commit)?;
+                            let tip = crate::worktree::commit_id(&workspace, &head)?;
+                            let present = match (fix, tip) {
+                                (Some(fix), Some(tip)) => {
+                                    crate::worktree::is_ancestor(&workspace, &fix, &tip)?
+                                }
+                                _ => false,
+                            };
+                            ancestry.insert(commit.clone(), present);
+                            present
+                        }
+                    };
+                    if !present {
+                        finding.reopen();
+                    }
+                }
+                if finding.is_open() {
+                    open.push(finding);
+                }
+            }
+            Ok(open)
+        })
+        .await
+        .map_err(|err| ArchonError::io("review resolution ancestry", std::io::Error::other(err)))?
+    }
+
     pub(super) fn assign_ids(
         &mut self,
         stage: &StageRun,

@@ -86,11 +86,11 @@ async fn an_untallied_review_uses_its_leads_issued_proof_policy() {
         assert_eq!(cold.attempt, 2);
         assert_ne!(lead_agent(&cold), lead);
         let told = refusal(precheck(&h, &cold, unreviewed).await);
-        assert_eq!(
-            told.contains("Set `structured.review` to `"),
-            !inspection,
+        assert!(
+            told.contains("failed") || told.contains("blocking"),
             "{told}"
         );
+        assert!(!told.contains("Set `structured.review` to `"), "{told}");
     }
 }
 

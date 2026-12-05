@@ -1078,6 +1078,14 @@ impl Store {
         assert!(seq > 0, "Aether event sequences are one-based");
         delegated::record(&mut self.conn, agent, parent, model, None, Some(seq))
     }
+    /// Direct children created before a global Aether event.
+    pub fn children_created_before(
+        &self,
+        parent: &AetherAgentId,
+        at: u64,
+    ) -> Result<Vec<String>, ArchonError> {
+        delegated::created_before(&self.conn, parent, at)
+    }
     /// The agent that delegated to `agent`, as [`Self::record_delegated`] stored it.
     pub fn delegated_parent(
         &self,

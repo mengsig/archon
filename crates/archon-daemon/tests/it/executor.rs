@@ -4263,8 +4263,8 @@ async fn the_next_stage_waits_until_every_helper_of_the_lead_has_ended() {
     let h = Harness::new().await;
     led_item(&h).await;
     let lead = h.running().await.remove(0).aether_agent.unwrap();
-    let helper = h.backend.delegate(&lead, MODEL);
-    let below = h.backend.delegate(&helper, MODEL);
+    let helper = h.backend.delegate_as(&lead, MODEL, "worker");
+    let below = h.backend.delegate_as(&helper, MODEL, "worker");
     h.backend
         .complete_delegated_with(&helper, completed("helped; its own helper runs on"));
     settle_reviewed(&h, "Built; reviewed").await;

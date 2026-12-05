@@ -367,7 +367,10 @@ async fn a_recorded_fail_aether_forgot_stops_the_carry() {
     .await;
     h.dispatch().await;
     let error = refused(&h, &item).await;
-    assert!(error.contains("names 1 reviewer"), "{error}");
+    assert!(
+        error.contains(&format!("{}:1", first.reviewers[0])),
+        "{error}"
+    );
 }
 
 /// A worker's fail the first run's tally recorded is no lost review while Aether still

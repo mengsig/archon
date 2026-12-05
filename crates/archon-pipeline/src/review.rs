@@ -293,6 +293,14 @@ impl Verdict {
         if let Some(reason) = unable_to_run(summary, structured) {
             return Err(format!("{UNABLE_REFUSAL}: {reason}"));
         }
+        let claims = archon_core::run::summary_objects(summary);
+        if structured.into_iter().chain(&claims).any(|record| {
+            record
+                .get("findings")
+                .is_some_and(|list| !list.is_null() && !list.is_array())
+        }) {
+            return Err("its findings must be a JSON array".into());
+        }
         if let Some(read) = delta::read(summary, structured, rounds, open) {
             return read;
         }
@@ -601,28 +609,29 @@ impl Verdict {
     /// `Err` when any top-level `head:`/`base:` line of the summary, its JSON
     /// or `structured` names another commit than this verdict read.
     fn claims_agree(&self, summary: &str, structured: Option<&Value>) -> Result<(), String> {
-        let json = summary_json(summary);
         let inner = wrapped_summary(summary);
-        let inner_json = inner.as_deref().and_then(summary_json);
+        let mut claims = archon_core::run::summary_objects(summary);
+        claims.extend(
+            inner
+                .as_deref()
+                .into_iter()
+                .flat_map(archon_core::run::summary_objects),
+        );
+        claims.extend(summary_json(summary));
         for (label, read) in [("head", Some(&self.head)), ("base", self.base.as_ref())] {
             let lines = [Some(summary), inner.as_deref()]
                 .into_iter()
                 .flatten()
                 .flat_map(|text| labelled_lines(text, label));
             for line in lines {
-                same_commit(
-                    label,
-                    read,
-                    commit_of(Some(&Value::from(line))),
-                    "summary line",
-                )?;
+                same_commit(label, read, Some(&Value::from(line)), "summary line")?;
             }
-            let field = commit_of(structured.and_then(|data| data.get(label)));
+            let field = structured.and_then(|data| data.get(label));
             same_commit(label, read, field, "structured field")?;
-            let given = commit_of(json.as_ref().and_then(|data| data.get(label)));
-            same_commit(label, read, given, "summary JSON")?;
-            let wrapped = commit_of(inner_json.as_ref().and_then(|data| data.get(label)));
-            same_commit(label, read, wrapped, "wrapped summary JSON")?;
+            for claim in &claims {
+                let given = claim.get(label);
+                same_commit(label, read, given, "summary JSON")?;
+            }
         }
         Ok(())
     }
@@ -1434,11 +1443,18 @@ fn labelled_lines<'a>(text: &'a str, label: &'a str) -> impl Iterator<Item = Str
 fn same_commit(
     label: &str,
     read: Option<&String>,
-    other: Option<String>,
+    claim: Option<&Value>,
     source: &str,
 ) -> Result<(), String> {
-    let (Some(read), Some(other)) = (read, other) else {
+    let Some(claim) = claim.filter(|value| !value.is_null()) else {
         return Ok(());
+    };
+    let other = commit_of(Some(claim))
+        .ok_or_else(|| format!("its {source} names an invalid `{label}` commit"))?;
+    let Some(read) = read else {
+        return Err(format!(
+            "its {source} names `{label}` {other} for a whole-change verdict"
+        ));
     };
     debug_assert!(read.len() >= MIN_COMMIT_CHARS && other.len() >= MIN_COMMIT_CHARS);
     if read.starts_with(other.as_str()) || other.starts_with(read.as_str()) {
@@ -4397,6 +4413,28 @@ mod tests {
         }
         let second = format!("{pass}\nAlso:\n{{\"head\": \"fedcba9876543\"}}");
         assert!(first_read(&second, None).is_err(), "{second}");
+    }
+
+    #[test]
+    fn every_top_level_review_claim_must_agree_before_approval() {
+        let pass = json!({"verdict":"pass","head":HEAD});
+        let hold = json!({"verdict":"incomplete","head":HEAD});
+        let stale = json!({"verdict":"pass","head":"abcdef0"});
+        let blocker = json!({"findings":[{"blocking":true,"summary":"lost input"}]});
+        let approval = format!("**Round 3 verdict: Approve, 0 blockers**\nHead: {HEAD}");
+        assert!(first_read(&approval, None).unwrap().pass);
+        for conflict in [
+            format!("Review result:\n{hold}\n{approval}"),
+            format!("~~~json\n{stale}\n~~~\n~~~json\n{pass}\n~~~\n{approval}"),
+            format!("{blocker}\n~~~json\n{pass}\n~~~"),
+            format!("Verdict: PASS\nDo not merge.\n{approval}"),
+            format!("Final round result: {hold}\n~~~json\n{pass}\n~~~"),
+            format!("{approval}\nbase: not-a-commit"),
+        ] {
+            for data in [None, Some(&pass)] {
+                assert!(first_read(&conflict, data).is_err(), "{conflict}");
+            }
+        }
     }
 
     /// A result `word` gives as its verdict, with `findings`, on each path a

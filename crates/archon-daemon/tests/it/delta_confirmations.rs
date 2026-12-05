@@ -472,10 +472,10 @@ async fn a_lead_issued_the_rule_before_probes_keeps_its_unprobed_blocker() {
     {
         let mut store = h.ctx.store.lock().await;
         let mut saved: Value = serde_json::from_str(&store.kv_get(&key).unwrap().unwrap()).unwrap();
-        let issued = saved["request"]["instructions"]
-            .as_str()
-            .unwrap()
-            .replace("REVIEW VERDICT:", "Archon refuses a blocker with neither.");
+        let issued = saved["request"]["instructions"].as_str().unwrap().replace(
+            archon_pipeline::contract::PROBE_RULE,
+            "Archon refuses a blocker with neither.",
+        );
         saved["request"]["instructions"] = json!(issued);
         store.kv_set(&key, &saved.to_string()).unwrap();
     }

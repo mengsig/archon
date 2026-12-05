@@ -3078,7 +3078,11 @@ async fn a_lead_sizes_its_children_and_reviewers_by_the_rubric_by_default() {
          or trivial diff, `high` for a risky diff or shared code; never above high, the model \
          policy's cap; never below `medium`, even for a trivial diff or when your own effort \
          is lower.";
-    assert!(build.instructions.contains(rubric), "{}", build.instructions);
+    assert!(
+        build.instructions.contains(rubric),
+        "{}",
+        build.instructions
+    );
     assert_eq!(h.issued_effort_contract(&build).await, "rubric");
     let reviewers = &h.stored_spawn(&build).await["issued_reviewers"];
     assert_eq!(*reviewers, serde_json::json!([]), "left to the policy");
@@ -4517,4 +4521,3 @@ async fn a_cap_marked_while_a_completion_is_verified_still_escalates() {
     settling.await.unwrap().unwrap();
     assert_eq!(escalated(&h, &lead).await.as_deref(), Some(reason));
 }
-

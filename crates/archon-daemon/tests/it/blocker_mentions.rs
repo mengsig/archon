@@ -9,8 +9,8 @@ use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_daemon::pump;
 use serde_json::{Value, json};
 
-use crate::common::delivery::{change, record};
 use crate::common::Harness;
+use crate::common::delivery::{change, record};
 use crate::executor::adaptive_item;
 use crate::review_rounds::{fail, finish, handle, read_tally, reporter, retry_on_branch_of};
 
@@ -141,10 +141,7 @@ async fn a_pass_naming_blockers_is_judged_by_the_ids_open_before_it() {
             2 => assert_eq!(refused, None),
             _ => {
                 let why = refused.expect("the delta could not claim both blockers were fixed");
-                assert!(
-                    why.contains("its verdict line reads"),
-                    "{why}"
-                );
+                assert!(why.contains("its verdict line reads"), "{why}");
             }
         }
     }

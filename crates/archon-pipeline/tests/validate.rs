@@ -982,10 +982,7 @@ fn direct_escalates_on_risk_not_size() {
     let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!prompt.contains("few hundred lines"), "{prompt}");
     assert!(prompt.contains("change's potential impact"), "{prompt}");
-    assert!(
-        prompt.contains("your contract's verdict form"),
-        "{prompt}"
-    );
+    assert!(prompt.contains("your contract's verdict form"), "{prompt}");
     assert!(
         prompt.contains("Require exhaustive Round 1 with evidence; block by impact only"),
         "{prompt}"

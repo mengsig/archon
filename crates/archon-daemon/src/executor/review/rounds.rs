@@ -93,7 +93,7 @@ pub(in crate::executor) async fn reviewer_settled(
         return Ok(());
     };
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
-    count(ctx, &stage, lead, Trigger::Child(reviewer)).await
+    count(ctx, &stage, lead, Trigger::Child(reviewer), None).await
 }
 
 /// Sync settled reviewer verdicts from a sweep pass.
@@ -104,18 +104,19 @@ pub(in crate::executor) async fn recount(
     let Some(lead) = &stage.aether_agent else {
         return Ok(());
     };
-    count(ctx, stage, lead, Trigger::Sweep).await
+    count(ctx, stage, lead, Trigger::Sweep, None).await
 }
 
 /// Sync settled reviewer verdicts just before stage completion verifies the review.
 pub(super) async fn sync_at_completion(
     ctx: &DaemonContext,
     stage: &StageRun,
+    children: Option<&[Descendant]>,
 ) -> Result<(), ArchonError> {
     let Some(lead) = &stage.aether_agent else {
         return Ok(());
     };
-    count(ctx, stage, lead, Trigger::Finished).await
+    count(ctx, stage, lead, Trigger::Finished, children).await
 }
 
 /// Record a live round submission from a persistent reviewer (via `submit_verdict`
@@ -141,10 +142,22 @@ pub(super) async fn record_live_submission(
             return Ok(Err(reply));
         }
     };
-    if let Some(refusal) = check_escalation(&mut tally, &child.agent, &verdict) {
-        save(ctx, &stage.id, &tally).await?;
-        return Ok(Err(refusal));
+    if tally.beyond_round_limit(&verdict.head) {
+        return Ok(Err(format!(
+            "Round cap ({REVIEW_ROUND_CAP} rounds) reached; finish with the ship record."
+        )));
     }
+    if tally.distinct_reviewer_count(child.agent.as_str()) > MAX_REVIEWERS_PER_ATTEMPT {
+        tally.reviewer_cap_hit = true;
+        save(ctx, &stage.id, &tally).await?;
+        return Ok(Err("reviewer cap reached: third reviewer refused".into()));
+    }
+    if let Some(id) = unresolved_by(stage, &tally, child.agent.as_str(), &verdict) {
+        return Ok(Err(format!(
+            "Verify your open finding {id} and include its disposition before passing."
+        )));
+    }
+    let refused = check_escalation(&mut tally, &child.agent, &verdict);
     tally.restate_requested.remove(child.agent.as_str());
     tally.admit(&child.agent);
     if tally.reports.is_empty() {
@@ -154,12 +167,14 @@ pub(super) async fn record_live_submission(
     let report = Report::new(child, &verdict, seen);
     tally.push_report(report);
     tally.record_round(&child.agent, &verdict);
-    if let Some(req) = &verdict.escalate {
+    if let Some(req) = &verdict.escalate
+        && refused.is_none()
+    {
         tally.record_escalation(&child.agent, req.clone());
     }
     save(ctx, &stage.id, &tally).await?;
     notify_after_round(ctx, stage, lead, &child.agent, &verdict, &mut tally).await?;
-    Ok(Ok(verdict))
+    Ok(refused.map_or(Ok(verdict), Err))
 }
 
 /// Record one restate attempt for `reviewer`; on a second unreadable verdict,
@@ -174,7 +189,10 @@ pub(super) async fn restate_once_or_exhaust(
     assert_ne!(lead, reviewer);
     let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
     let mut tally = load(ctx, &stage.id).await?;
-    let count = tally.restate_requested.entry(reviewer.to_string()).or_insert(0);
+    let count = tally
+        .restate_requested
+        .entry(reviewer.to_string())
+        .or_insert(0);
     if *count == 0 {
         *count = 1;
         save(ctx, &stage.id, &tally).await?;
@@ -184,11 +202,17 @@ pub(super) async fn restate_once_or_exhaust(
         tally.unreadable_final = Some(why.to_owned());
         save(ctx, &stage.id, &tally).await?;
         let note = format!(
-            "Reviewer {reviewer} returned an unreadable verdict after one restate request \
-             ({why}). Do not spawn another reviewer; commit your work and complete the task so \
+            "Archon cannot count reviewer {reviewer}: unreadable verdict after one restate request ({why}). Do not spawn another reviewer; commit your work and complete the task so \
              Archon delivers with `REVIEW: incomplete`."
         );
-        let _ = tell_note(ctx, stage, lead, &format!("review-unreadable:{reviewer}"), &note).await?;
+        let _ = tell_note(
+            ctx,
+            stage,
+            lead,
+            &format!("review-unreadable:{reviewer}"),
+            &note,
+        )
+        .await?;
     }
     Ok(RestateAction::Exhausted)
 }
@@ -207,7 +231,10 @@ async fn handle_unreadable(
     why: &str,
     tally: &mut Tally,
 ) -> Result<String, ArchonError> {
-    let count = tally.restate_requested.entry(reviewer.to_string()).or_insert(0);
+    let count = tally
+        .restate_requested
+        .entry(reviewer.to_string())
+        .or_insert(0);
     if *count == 0 {
         *count = 1;
         save(ctx, &stage.id, tally).await?;
@@ -223,7 +250,14 @@ async fn handle_unreadable(
         "Reviewer {reviewer} returned an unreadable verdict after one restate request ({why}). \
          Commit your work and complete the task; Archon will deliver with `REVIEW: incomplete`."
     );
-    let _ = tell_note(ctx, stage, lead, &format!("review-unreadable:{reviewer}"), &note).await?;
+    let _ = tell_note(
+        ctx,
+        stage,
+        lead,
+        &format!("review-unreadable:{reviewer}"),
+        &note,
+    )
+    .await?;
     Ok(format!(
         "Unreadable verdict after one restate request ({why}); restate limit reached, \
          committed work will be delivered as `REVIEW: incomplete`."
@@ -264,7 +298,9 @@ async fn notify_after_round(
     if stage.only_reviews == Some(true) {
         return Ok(());
     }
-    if let Some(req) = &verdict.escalate {
+    if let Some(req) = &verdict.escalate
+        && !tally.reviewer_cap_hit
+    {
         let note = format!(
             "Reviewer {reviewer} requested ONE additional reviewer (model `{}`, focus: {}, \
              reason: {}). Start that second reviewer with {reviewer}'s findings, address both \
@@ -272,15 +308,22 @@ async fn notify_after_round(
              {MAX_REVIEWERS_PER_ATTEMPT} reviewers total).",
             req.model, req.focus, req.reason
         );
-        let _ = tell_note(ctx, stage, lead, &format!("review-escalate:{reviewer}"), &note).await?;
+        let _ = tell_note(
+            ctx,
+            stage,
+            lead,
+            &format!("review-escalate:{reviewer}"),
+            &note,
+        )
+        .await?;
     }
     if !verdict.pass && blocks(verdict) {
         let _ = tell_findings(ctx, stage, (lead, reviewer), tally).await?;
     }
-    if rounds_of(&tally.fails) >= REVIEW_ROUND_CAP && !tally.round_cap_notified {
+    if tally.round_count() >= REVIEW_ROUND_CAP && !tally.round_cap_notified {
         tally.round_cap_notified = true;
         save(ctx, &stage.id, tally).await?;
-        let open = open_blocker_lines(tally);
+        let open = open_blockers(stage, tally);
         let note = format!(
             "Review round cap ({REVIEW_ROUND_CAP} rounds) reached with {} open blocking \
              finding(s). Commit your work and complete the task with your ship record; Archon \
@@ -299,9 +342,15 @@ pub(super) async fn incomplete_delivery(
     stage: &StageRun,
 ) -> Result<Option<(String, Vec<String>)>, ArchonError> {
     let tally = load(ctx, &stage.id).await?;
-    let open = open_blocker_lines(&tally);
-    if rounds_of(&tally.fails) >= REVIEW_ROUND_CAP {
-        return Ok(Some((format!("round cap ({REVIEW_ROUND_CAP} rounds)"), open)));
+    let open = open_blockers(stage, &tally)
+        .into_iter()
+        .map(|f| format!("{}: {}", f.id, f.description))
+        .collect();
+    if tally.round_count() >= REVIEW_ROUND_CAP {
+        return Ok(Some((
+            format!("round cap ({REVIEW_ROUND_CAP} rounds)"),
+            open,
+        )));
     }
     if tally.unreadable_final.is_some() {
         return Ok(Some(("unreadable verdict after restate".into(), open)));
@@ -324,11 +373,13 @@ pub(super) fn escalation_owed(
 }
 
 /// How many distinct reviewers have been admitted in `stage`'s attempt (excluding waiting ones).
-pub(super) fn admitted_count(
+pub(super) fn additional_reviewer_exceeds_cap(
     store: &archon_queue::Store,
     stage: &StageRunId,
-) -> Result<usize, ArchonError> {
-    Ok(load_from(store, stage)?.admitted_reviewers.len())
+    agent: &AetherAgentId,
+) -> Result<bool, ArchonError> {
+    let tally = load_from(store, stage)?;
+    Ok(tally.distinct_reviewer_count(agent.as_str()) > MAX_REVIEWERS_PER_ATTEMPT)
 }
 
 /// Record `agent` as admitted for `stage` (idempotent); returns total admitted count.
@@ -357,165 +408,62 @@ pub(super) fn mark_reviewer_cap_hit(
     Ok(())
 }
 
-/// If persistent reviewer `agent` passed a delta (`verdict.base.is_some()`) after
-/// already reading the whole change in an earlier round of this attempt and
-/// resolving all of its own prior blocking findings, promote `verdict.base` to
-/// `None` so coverage credits the same agent's full read.
+/// A delta inherits the base of contiguous reads by this reviewer, once it
+/// confirms its own open findings. Other reviewers cannot close them for it.
 pub(super) async fn promote_persistent_base(
     ctx: &DaemonContext,
-    stage: &StageRunId,
+    stage: &StageRun,
     agent: &str,
     verdict: &mut Verdict,
 ) -> Result<(), ArchonError> {
     if !verdict.pass || verdict.base.is_none() {
         return Ok(());
     }
-    let tally = load(ctx, stage).await?;
-    if let Some(base) = persistent_whole_base(&tally, agent, verdict) {
-        verdict.base = base;
+    let tally = load(ctx, &stage.id).await?;
+    if unresolved_by(stage, &tally, agent, verdict).is_some() {
+        return Ok(());
+    }
+    for report in tally.reports.iter().rev().filter(|r| r.agent == agent) {
+        let Some(base) = &verdict.base else {
+            break;
+        };
+        if report.scope_known() && report.head.as_ref().is_some_and(|h| same_commit(h, base)) {
+            verdict.base = report.base.clone().flatten();
+        }
     }
     Ok(())
 }
 
-/// If persistent reviewer `agent` passed a delta (`verdict.base.is_some()`) after
-/// already reading from an earlier base in this attempt and resolving all of its
-/// own prior blocking findings, return that earlier base (`Some(None)` for whole
-/// change, or `Some(Some(base))` for an explicit fork point) so coverage credits
-/// the same agent's full read.
-pub(super) fn persistent_whole_base(
+/// The first blocker this reviewer still needs to verify on the proposed head.
+fn unresolved_by(
+    stage: &StageRun,
     tally: &Tally,
     agent: &str,
     verdict: &Verdict,
-) -> Option<Option<String>> {
-    if !verdict.pass {
-        return None;
-    }
-    let delta_base = verdict.base.as_deref()?;
-    let earlier: Vec<&Report> = tally
-        .reports
-        .iter()
-        .filter(|r| r.agent == agent && r.head.as_deref() != Some(verdict.head.as_str()))
-        .collect();
-    if earlier.is_empty() {
-        return None;
-    }
-    // Walk backward from verdict.base through earlier rounds by this same reviewer
-    // so there is no unreviewed gap and an explicit Round 1 fork-point base works.
-    let mut cur = delta_base;
-    let mut initial_base: Option<Option<String>> = None;
-    for _ in 0..earlier.len() {
-        let Some(prev) = earlier
+) -> Option<String> {
+    if !verdict.pass
+        || !tally
+            .reports
             .iter()
-            .rev()
-            .find(|r| r.scope_known() && r.head.as_deref().is_some_and(|h| same_commit(h, cur)))
-        else {
-            break;
-        };
-        match prev.base.as_ref()? {
-            None => {
-                initial_base = Some(None);
-                break;
-            }
-            Some(prev_base) => {
-                initial_base = Some(Some(prev_base.clone()));
-                cur = prev_base.as_str();
-            }
-        }
+            .any(|r| r.agent == agent && r.pass == Some(false))
+    {
+        return None;
     }
-    let initial_base = initial_base?;
-    // Confirm none of this reviewer's earlier blocking findings remain unresolved.
-    let mut resolved: BTreeSet<&str> = verdict
-        .resolved_findings
-        .iter()
-        .map(String::as_str)
-        .collect();
-    for prev in &earlier {
-        for id in &prev.resolved_findings {
-            resolved.insert(id.as_str());
-        }
-    }
-    let open_explicit: BTreeSet<&str> = verdict
-        .open_findings
-        .iter()
-        .flatten()
-        .map(String::as_str)
-        .collect();
-    for prev in &earlier {
-        for (idx, f) in prev.findings.iter().enumerate() {
-            if !f.blocking {
-                continue;
-            }
-            let generated;
-            let id = match f.id.as_deref() {
-                Some(id) => id,
-                None => {
-                    generated = format!("{agent}:{}", idx + 1);
-                    generated.as_str()
-                }
-            };
-            if open_explicit.contains(id) {
-                return None;
-            }
-            if !resolved.is_empty() && !resolved.contains(id) {
-                return None;
-            }
-        }
-    }
-    Some(initial_base)
+    let prefix = format!("{agent}:");
+    open_blockers(stage, tally)
+        .into_iter()
+        .filter(|f| f.id.starts_with(&prefix))
+        .find(|f| !verdict.resolved_findings.contains(&f.id))
+        .map(|f| f.id)
 }
 
-/// Current open blocking finding descriptions across all reviewers in `tally`.
-pub(super) fn open_blocker_lines(tally: &Tally) -> Vec<String> {
-    let mut resolved: BTreeSet<String> = BTreeSet::new();
-    let mut latest_pass: BTreeMap<&str, bool> = BTreeMap::new();
-    for report in &tally.reports {
-        for id in &report.resolved_findings {
-            resolved.insert(id.clone());
-        }
-        if let Some(pass) = report.pass {
-            latest_pass.insert(report.agent.as_str(), pass);
-        }
-    }
-    let passed_agents: BTreeSet<&str> = latest_pass
-        .into_iter()
-        .filter_map(|(agent, pass)| pass.then_some(agent))
-        .collect();
-    let mut open: Vec<String> = Vec::new();
-    let mut seen_by_agent: BTreeMap<&str, usize> = BTreeMap::new();
-    for report in &tally.reports {
-        if report.pass != Some(false) || passed_agents.contains(report.agent.as_str()) {
-            continue;
-        }
-        let next_seq = seen_by_agent.entry(report.agent.as_str()).or_insert(0);
-        for f in &report.findings {
-            if !f.blocking {
-                continue;
-            }
-            let id = match &f.id {
-                Some(id) => id.clone(),
-                None => {
-                    *next_seq += 1;
-                    format!("{}:{next_seq}", report.agent)
-                }
-            };
-            if !resolved.contains(&id) && !open.contains(&f.description) {
-                open.push(f.description.clone());
-            }
-        }
-    }
-    if open.is_empty() {
-        for fail in &tally.fails {
-            if passed_agents.contains(fail.agent.as_str()) {
-                continue;
-            }
-            for line in &fail.findings {
-                if !open.contains(line) {
-                    open.push(line.clone());
-                }
-            }
-        }
-    }
-    open
+/// Use the same finding IDs and dispositions in fix instructions and delivery.
+fn open_blockers(stage: &StageRun, tally: &Tally) -> Vec<Finding> {
+    record::Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1)
+        .findings
+        .into_values()
+        .filter(|finding| finding.blocking && finding.is_open())
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -539,6 +487,7 @@ async fn count(
     stage: &StageRun,
     lead: &AetherAgentId,
     trigger: Trigger<'_>,
+    children: Option<&[Descendant]>,
 ) -> Result<(), ArchonError> {
     let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
     if matches!(trigger, Trigger::Sweep)
@@ -553,14 +502,21 @@ async fn count(
         return Ok(());
     }
     let fresh = lead_is_fresh(ctx, stage, lead).await?;
-    let beneath = ctx.backend.descendants(lead).await?;
+    let fetched;
+    let beneath = match children {
+        Some(children) => children,
+        None => {
+            fetched = ctx.backend.descendants(lead).await?;
+            &fetched
+        }
+    };
     let mut tally = load(ctx, &stage.id).await?;
     remember_named(ctx, stage, (fresh, trigger), &mut tally).await?;
     let mut changed = false;
     let mut latest_verdict: Option<(AetherAgentId, Verdict)> = None;
-    for child in unread_children(&tally, &beneath, lead, (fresh, trigger)) {
+    for child in unread_children(&tally, beneath, lead, (fresh, trigger)) {
         changed = true;
-        if let Some(verdict) = read_child(ctx, stage, (child, &beneath), &mut tally).await?
+        if let Some(verdict) = read_child(ctx, stage, (child, beneath), &mut tally).await?
             && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
         {
             latest_verdict = Some((child.agent.clone(), verdict));
@@ -627,6 +583,10 @@ async fn read_child(
     if let Ok(Some(verdict)) = &result
         && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
     {
+        if tally.beyond_round_limit(&verdict.head) {
+            tally.record(&child.agent, Ok(None));
+            return Ok(None);
+        }
         let seen = super::seen_when_settled(ctx, child, beneath).await?;
         if tally.reports.is_empty() {
             tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
@@ -666,42 +626,16 @@ async fn findings_note(
     stage: &StageRun,
     tally: &Tally,
 ) -> Result<Option<String>, ArchonError> {
-    let mut findings: Vec<(String, String)> = Vec::new();
-    let mut resolved: BTreeSet<String> = BTreeSet::new();
-    for r in &tally.reports {
-        for id in &r.resolved_findings {
-            resolved.insert(id.clone());
-        }
-    }
-    for r in &tally.reports {
-        if r.pass != Some(false) {
-            continue;
-        }
-        for (idx, f) in r.findings.iter().enumerate() {
-            if !f.blocking {
-                continue;
-            }
-            let id = format!("{}:{}", r.agent, idx + 1);
-            if !resolved.contains(&id) && !findings.iter().any(|(known, _)| known == &id) {
-                findings.push((id, f.description.clone()));
-            }
-        }
-    }
+    let findings = open_blockers(stage, tally);
     if findings.is_empty() {
         return Ok(None);
     }
     let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
     let refs: Vec<(&str, &str)> = findings
         .iter()
-        .map(|(id, desc)| (id.as_str(), desc.as_str()))
+        .map(|f| (f.id.as_str(), f.description.as_str()))
         .collect();
-    let list = match handoff::findings(&workspace, &refs) {
-        Ok(list) => list,
-        Err(error) => {
-            tracing::warn!(stage = %stage.id, %error, "could not write findings handoff");
-            return Ok(None);
-        }
-    };
+    let list = handoff::findings(&workspace, &refs)?;
     Ok(Some(format!(
         "These blocking findings are open across your reviewer(s). Fix the whole list in one \
          batch, commit, and send the fix commits (`base` and new `head`) to the same persistent \
@@ -891,6 +825,30 @@ pub(super) struct Tally {
 }
 
 impl Tally {
+    fn round_count(&self) -> usize {
+        let heads = self
+            .reports
+            .iter()
+            .filter_map(|r| r.head.as_deref())
+            .chain(self.fails.iter().map(|f| f.head.as_str()));
+        let mut distinct: Vec<&str> = Vec::new();
+        for head in heads {
+            if !distinct.iter().any(|prior| same_commit(prior, head)) {
+                distinct.push(head);
+            }
+        }
+        distinct.len()
+    }
+
+    pub(super) fn beyond_round_limit(&self, head: &str) -> bool {
+        self.round_count() >= REVIEW_ROUND_CAP
+            && !self
+                .reports
+                .iter()
+                .filter_map(|r| r.head.as_deref())
+                .any(|prior| same_commit(prior, head))
+    }
+
     fn has_read(&self, agent: &AetherAgentId) -> bool {
         let agent = agent.as_str();
         self.read.iter().any(|a| a == agent)
@@ -1131,16 +1089,6 @@ pub(super) fn same_commit(a: &str, b: &str) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-fn rounds_of(fails: &[Fail]) -> usize {
-    let mut heads: Vec<&str> = Vec::new();
-    for fail in fails {
-        if !heads.iter().any(|head| same_commit(head, &fail.head)) {
-            heads.push(&fail.head);
-        }
-    }
-    heads.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1173,8 +1121,8 @@ mod tests {
             };
             tally.record_round(&r1, &verdict);
         }
-        assert_eq!(rounds_of(&tally.fails), 3);
-        assert_eq!(open_blocker_lines(&tally).len(), 3);
+        assert_eq!(tally.round_count(), 3);
+        assert!(tally.beyond_round_limit("4444444"));
     }
 
     #[test]

@@ -106,7 +106,9 @@ async fn a_reviewer_whose_task_failed_is_replaced_then_stops_the_stage() {
     );
     assert!(
         retry.contains("the other reviewer models your contract names")
-            || retry.contains(&format!("on `{named}` again, the only reviewer model your contract names")),
+            || retry.contains(&format!(
+                "on `{named}` again, the only reviewer model your contract names"
+            )),
         "never a model the watchdog cancels: {retry}"
     );
     assert!(still_running(&h, &stage).await, "the lead replaces it");

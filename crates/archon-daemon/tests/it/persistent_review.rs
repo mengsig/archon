@@ -68,7 +68,12 @@ fn notes_for(h: &Harness, agent: &AetherAgentId) -> Vec<String> {
         .collect()
 }
 
-fn failing_verdict(head: &Value, base: Option<&str>, findings: Value, escalate: Option<Value>) -> Value {
+fn failing_verdict(
+    head: &Value,
+    base: Option<&str>,
+    findings: Value,
+    escalate: Option<Value>,
+) -> Value {
     let mut obj = json!({
         "verdict": "fail",
         "head": head,
@@ -265,9 +270,11 @@ async fn escalation_starts_one_second_reviewer_and_fixer_gets_both_lists() {
     ));
     let notes_after_r1 = notes_for(&h, &lead);
     assert!(
-        notes_after_r1.iter().any(|n| n.contains(SECOND_REVIEW_MODEL)
-            && n.contains("auth middleware")
-            && n.contains("touches credential verification")),
+        notes_after_r1
+            .iter()
+            .any(|n| n.contains(SECOND_REVIEW_MODEL)
+                && n.contains("auth middleware")
+                && n.contains("touches credential verification")),
         "lead should be told of escalation request: {notes_after_r1:?}"
     );
 
@@ -290,8 +297,9 @@ async fn escalation_starts_one_second_reviewer_and_fixer_gets_both_lists() {
     // Fixer receives BOTH lists in the combined findings handoff note.
     let latest_notes = notes_for(&h, &lead);
     assert!(
-        latest_notes.iter().any(|n| n.contains("missing auth check")
-            && n.contains("token expiry not checked")),
+        latest_notes
+            .iter()
+            .any(|n| n.contains("missing auth check") && n.contains("token expiry not checked")),
         "fixer should receive both reviewers' findings: {latest_notes:?}"
     );
 
@@ -370,7 +378,8 @@ async fn third_reviewer_request_is_refused() {
     let (_r3, refusal) = admit_reviewer(&h, &stage, &lead, "c/third").await;
     let refusal = refusal.expect("3rd reviewer must be refused");
     assert!(
-        refusal.contains("reviewer cap reached") && refusal.contains("third reviewer request refused"),
+        refusal.contains("reviewer cap reached")
+            && refusal.contains("third reviewer request refused"),
         "unexpected refusal: {refusal}"
     );
 }
@@ -394,7 +403,9 @@ async fn round_cap_with_committed_work_delivers_with_incomplete_note_and_count()
         None,
     );
     assert!(matches!(
-        submit_verdict(&h, &r1, "round 1 fail", Some(f1)).await.unwrap(),
+        submit_verdict(&h, &r1, "round 1 fail", Some(f1))
+            .await
+            .unwrap(),
         Reply::Ok
     ));
 
@@ -406,7 +417,9 @@ async fn round_cap_with_committed_work_delivers_with_incomplete_note_and_count()
         None,
     );
     assert!(matches!(
-        submit_verdict(&h, &r1, "round 2 fail", Some(f2)).await.unwrap(),
+        submit_verdict(&h, &r1, "round 2 fail", Some(f2))
+            .await
+            .unwrap(),
         Reply::Ok
     ));
 
@@ -418,12 +431,17 @@ async fn round_cap_with_committed_work_delivers_with_incomplete_note_and_count()
         None,
     );
     assert!(matches!(
-        submit_verdict(&h, &r1, "round 3 fail", Some(f3)).await.unwrap(),
+        submit_verdict(&h, &r1, "round 3 fail", Some(f3))
+            .await
+            .unwrap(),
         Reply::Ok
     ));
 
     // Stage is NOT killed on round cap; lead is notified to commit and deliver.
-    assert!(h.backend.cancelled().is_empty(), "stage must not be cancelled");
+    assert!(
+        h.backend.cancelled().is_empty(),
+        "stage must not be cancelled"
+    );
     let lead_notes = notes_for(&h, &lead);
     assert!(
         lead_notes
@@ -445,15 +463,24 @@ async fn round_cap_with_committed_work_delivers_with_incomplete_note_and_count()
         summary.contains("REVIEW: incomplete: round cap (3 rounds); open blocking findings: 2"),
         "delivered summary missing incomplete line: {summary}"
     );
-    assert!(summary.contains("race condition in cache invalidation"), "{summary}");
-    assert!(summary.contains("unbounded retry loop on timeout"), "{summary}");
+    assert!(
+        summary.contains("race condition in cache invalidation"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("unbounded retry loop on timeout"),
+        "{summary}"
+    );
 
     let (_title, body) = gh.created();
     assert!(
         body.contains("REVIEW: incomplete: round cap (3 rounds); open blocking findings: 2"),
         "PR body missing incomplete line: {body}"
     );
-    assert!(body.contains("race condition in cache invalidation"), "{body}");
+    assert!(
+        body.contains("race condition in cache invalidation"),
+        "{body}"
+    );
     assert!(body.contains("unbounded retry loop on timeout"), "{body}");
 }
 
@@ -467,12 +494,26 @@ async fn unreadable_verdict_restates_once_then_delivers_incomplete() {
     let (r1, refusal) = admit_reviewer(&h, &stage, &lead, REVIEW_MODEL).await;
     assert_eq!(refusal, None);
 
-    // First unreadable verdict via message -> ONE restate request sent back to the SAME reviewer.
-    executor::reviewer_message(&h.ctx, &lead, &r1, "Looks pretty good overall, maybe check logs.")
+    executor::reviewer_message(&h.ctx, &lead, &r1, "Where are the UI screenshots?")
         .await
         .unwrap();
+    assert!(notes_for(&h, &r1).is_empty());
+
+    // First unreadable verdict via message -> ONE restate request sent back to the SAME reviewer.
+    executor::reviewer_message(
+        &h.ctx,
+        &lead,
+        &r1,
+        "REVIEW VERDICT: Looks pretty good overall, maybe check logs.",
+    )
+    .await
+    .unwrap();
     let r1_notes_1 = notes_for(&h, &r1);
-    assert_eq!(r1_notes_1.len(), 1, "exactly one restate request: {r1_notes_1:?}");
+    assert_eq!(
+        r1_notes_1.len(),
+        1,
+        "exactly one restate request: {r1_notes_1:?}"
+    );
     assert!(
         r1_notes_1[0].contains("Restate your verdict once"),
         "{}",
@@ -480,13 +521,19 @@ async fn unreadable_verdict_restates_once_then_delivers_incomplete() {
     );
 
     // Second unreadable verdict -> restate limit reached, lead told to deliver incomplete.
-    executor::reviewer_message(&h.ctx, &lead, &r1, "Still looks fine to me!")
-        .await
-        .unwrap();
+    executor::reviewer_message(
+        &h.ctx,
+        &lead,
+        &r1,
+        "REVIEW VERDICT: Still looks fine to me!",
+    )
+    .await
+    .unwrap();
     let lead_notes = notes_for(&h, &lead);
     assert!(
-        lead_notes.iter().any(|n| n.contains("after one restate request")
-            && n.contains("REVIEW: incomplete")),
+        lead_notes
+            .iter()
+            .any(|n| n.contains("after one restate request") && n.contains("REVIEW: incomplete")),
         "lead should be told to deliver incomplete: {lead_notes:?}"
     );
 
@@ -538,7 +585,10 @@ async fn reviewer_blocked_by_parallel_cap_waits_and_starts_when_slot_frees() {
     let refusal = executor::on_reviewer_created(&h.ctx, &stage1, &lead1, &r1)
         .await
         .unwrap();
-    assert_eq!(refusal, None, "waiting reviewer must never be refused/cancelled");
+    assert_eq!(
+        refusal, None,
+        "waiting reviewer must never be refused/cancelled"
+    );
     assert_eq!(
         h.backend.paused_agents(),
         vec![r1.clone()],
@@ -548,7 +598,10 @@ async fn reviewer_blocked_by_parallel_cap_waits_and_starts_when_slot_frees() {
         h.backend.resumed_agents().is_empty(),
         "reviewer must remain paused while cap is full"
     );
-    assert!(h.backend.cancelled().is_empty(), "never cancelled while waiting");
+    assert!(
+        h.backend.cancelled().is_empty(),
+        "never cancelled while waiting"
+    );
 
     // Stage 2 finishes, freeing a parallel-agent slot -> waiting reviewer resumes!
     let stage2_agent = stage2.aether_agent.as_ref().unwrap().clone();
@@ -634,7 +687,11 @@ async fn pinned_stage_review_overrides_lead_choice() {
         .delegation_policy
         .as_ref()
         .expect("delegation policy sent");
-    let exempt: Vec<String> = policy.exempt_models.iter().map(ToString::to_string).collect();
+    let exempt: Vec<String> = policy
+        .exempt_models
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     assert_eq!(
         exempt,
         vec![pinned_model.to_owned()],

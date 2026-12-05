@@ -88,7 +88,14 @@ pub(super) async fn handle(ctx: &DaemonContext, event: &AetherEvent) -> Result<(
             Ok(())
         }
         EventKind::AgentTurnCompleted { .. } => executor::turn_ended(ctx, agent).await,
-        EventKind::AgentWaiting { idle: true } => executor::lead_idle(ctx, agent, event.seq).await,
+        EventKind::AgentStarted { .. } => executor::reviewer_wakes(ctx, agent).await,
+        EventKind::AgentWaiting { idle } => {
+            executor::reviewer_waits(ctx, agent).await?;
+            if *idle {
+                executor::lead_idle(ctx, agent, event.seq).await?;
+            }
+            Ok(())
+        }
         EventKind::AgentBlocked { reason } => auth_suspended(ctx, agent, reason).await,
         EventKind::AgentUsageUpdated { usage } => record_usage(ctx, event, agent, usage).await,
         EventKind::QuestionAsked { question } => question_asked(ctx, event, agent, question).await,

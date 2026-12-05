@@ -3854,7 +3854,10 @@ mod tests {
         record_incomplete(
             &mut verified,
             "round cap (3 rounds)",
-            &["src/a.rs:12 missing bounds check".into(), "src/b.rs:5 panics on empty".into()],
+            &[
+                "src/a.rs:12 missing bounds check".into(),
+                "src/b.rs:5 panics on empty".into(),
+            ],
         );
         let held = Evidence::read(Some(&verified), ONE).expect("Archon-recorded incomplete passes");
         assert_eq!(

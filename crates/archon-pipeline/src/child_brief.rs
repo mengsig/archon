@@ -16,7 +16,7 @@ pub const REVIEW_PRINCIPLES: &str = "Round 1 is exhaustive: inspect every change
     behaviour reachable in normal operation; nits are non-blocking, and skip tampered persisted \
     state or theoretical races without a reproducer. Stay alive across fix rounds via \
     `send_message` + `wait_for` (verify fixes and regressions; no new unrelated findings unless \
-    severe). You may request at most ONE extra reviewer via `escalate: {model, focus, reason}` \
+    severe). For risk or uncertain coverage request at most ONE extra reviewer on the same or a stronger allowed model via `escalate: {model, focus, reason}` \
     (hard cap: 2 reviewers, 3 rounds).";
 
 /// The wording shared by the child order and its lead's contract.

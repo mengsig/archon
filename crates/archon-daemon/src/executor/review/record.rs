@@ -468,9 +468,7 @@ impl RecordedIds {
             |read: &ReadHead| read.seen.zip(own).is_some_and(|(seen, own)| *own >= seen);
         let after_a_fail = !self.handed_on.is_empty()
             || before.iter().any(|read| {
-                read.failed
-                    && settled_before(read)
-                    && !self.escalated_by.contains(&read.agent)
+                read.failed && settled_before(read) && !self.escalated_by.contains(&read.agent)
             });
         let failed_heads: BTreeSet<String> = before
             .iter()

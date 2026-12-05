@@ -269,8 +269,7 @@ fn delegation_section(
          {sizing}\
          - Wait for every child (`wait_for`) or cancel it (`cancel_agent`) before you \
          finish: Archon cancels whatever still runs when your stage ends, and that work \
-         is lost. A child that finished cannot be asked again: for a second look, \
-         delegate a new one.\n\
+         is lost. A child that finished cannot be asked again. Keep each reviewer alive until you release it.\n\
          {DELEGATE_HAND_OFF}\
          {DELEGATE_CHILD_RULES}\
          {bounds}"
@@ -1292,16 +1291,13 @@ const REVIEWER_VERDICT_RULES: &str = "\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
 ```\n\n\
 A pass lists only non-blocking follow-ups; use `\"fail\"` with blockers or `\"unable\"` with a `reason`. \
-To request ONE extra reviewer, add `\"escalate\": {\"model\": \"<allowed>\", \"focus\": \"<area>\", \"reason\": \"<why>\"}`. \
-On `fail`, the reviewer calls `mcp__archon__submit_verdict`, sends findings via `send_message`, and calls `wait_for(message_from=<parent>)`; it calls `complete_task` when done. \
+For important or risky work or uncertain coverage, request ONE extra reviewer on the same or a stronger allowed model. To request ONE extra reviewer, add `\"escalate\": {\"model\": \"<allowed>\", \"focus\": \"<area>\", \"reason\": \"<why>\"}`. \
+Submit each round via `mcp__archon__submit_verdict` when available and message the verdict to the lead. Without that tool send `REVIEW VERDICT: <verdict JSON>` to the lead. Wait for fix commits or release with `wait_for(message_from=<parent>)` after either verdict. On release call `complete_task` with your last verdict. \
 If `structured` is unavailable, return only the JSON.\n\n\
 - Mark every finding `\"blocking\": true` or `false`. Block by impact only on wrong behaviour reachable in normal operation; attach evidence (`file:line`, command+output, screenshot, brief/doc quote).\n";
 
 /// Distinct heads failed with blockers before incomplete delivery (3 rounds max).
 pub const REVIEW_ROUND_CAP: usize = 3;
-
-/// Minutes archond waits on a capped lead with no reviewer reading, kept for compatibility.
-pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
 
 const REVIEW_ROUNDS_RULE: &str = "\
 - Delegate with `wait: false`, then `wait_for`. Reuse the same persistent reviewer across rounds: \
@@ -1309,8 +1305,8 @@ send fix commits (`base`, new `head`) via `send_message` instead of spawning a f
 Round 1 is exhaustive; fix the whole list in one batch. Later rounds verify fixes plus regressions, \
 with no new unrelated findings unless severe. On escalation (or at `strict`, where a second reviewer \
 is mandatory), start ONE second reviewer with the first reviewer's findings, address both lists, \
-and let each verify its own findings. Hard cap: 2 reviewers and 3 rounds per attempt. A reviewer \
-blocked by the parallel-agent cap waits for a slot and is never cancelled. On an unreadable verdict, \
+and let each verify its own findings. Carry each open finding by ID; list the IDs you verified in `resolved_findings`. Release the reviewers when the review ends. Hard cap: 2 reviewers and 3 rounds per attempt. A reviewer \
+blocked by the parallel-agent cap waits for a slot and is never cancelled. If delegation itself reports no slot, wait for capacity and retry the same request. On an unreadable verdict, \
 ask the same reviewer once to restate. At round cap, reviewer cap, or unreadable verdict after one \
 restate with committed work, finish with your ship record so Archon delivers with \
 `REVIEW: incomplete: <reason>; open blocking findings: <count>`.\n";

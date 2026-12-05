@@ -35,6 +35,7 @@ pub(super) async fn build(
     let mut snapshot = {
         let store = ctx.read_on(on).await?;
         let mut snapshot = store.dispatch_snapshot(now)?;
+        snapshot.running_total += crate::executor::active_reviewer_slots(&store)?;
         if !ctx.config.limits.count_estimated_cost {
             (snapshot.spend_today_usd, snapshot.spend_total_usd) =
                 store.spend_totals(now, false)?;

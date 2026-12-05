@@ -58,7 +58,7 @@ again.
 4. **Verify and review at once.** When review is owed, choose the initial
    reviewer's model and effort from the allowed models sized to the change's
    risk and importance, and state one line of why (unless `<stage>.review`
-   pins it). Delegate ONE persistent read-only reviewer (two on `strict`) on
+   pins it). Delegate ONE persistent read-only reviewer (on `strict`, start the second after the first sends its findings) on
    the committed change with `wait: false`, sharing your workspace. While it
    reads, run the project's build, lint/format and full test suite once (the
    fast checks where your Checks section says so), and follow your contract's
@@ -75,7 +75,7 @@ again.
    Require an exhaustive Round 1 (all critiques at once: every file, design
    and behaviour issues, brief/operator rule violations) with evidence where
    possible (`file:line`, command and output, screenshot for UI, brief/doc
-   quote). Block by impact only; nits are non-blocking. Reviewer 1 may finish
+   quote). Block by impact only; nits are non-blocking. For important or risky code or uncertain coverage, request the same or a stronger allowed model. Reviewer 1 may finish
    on its own or request ONE additional reviewer (`model`, `focus`, `reason`).
 5. **Fix.** Before applying a blocking finding, reread the request or spec
    text it cites; if it contradicts the text, dispute it with a quote and

@@ -19,7 +19,7 @@ moves off that head.
 2. **Review.** Choose the initial reviewer's model and effort from the allowed
    models sized to the change's risk and importance, and state one line of why
    (unless `<stage>.review` pins it). Delegate ONE persistent read-only
-   reviewer (two on `strict`) sharing this workspace, with `wait: false`.
+   reviewer (on `strict`, start the second after the first sends its findings) sharing this workspace, with `wait: false`.
    Hand it:
    - what the pull request claims to do, from its title, description and
      linked issue (`gh pr view <url>`), and the acceptance criteria you read

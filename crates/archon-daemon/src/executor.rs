@@ -98,6 +98,7 @@ pub(crate) use discard::item_stopped;
 pub(crate) use finish::{notification, notify};
 pub(crate) use late_child::lift_new_child;
 pub(crate) use recover::{prune_finished_run_vars, set_run_auto_merge};
+pub(crate) use review::{active_slots as active_reviewer_slots, reviewer_waits, reviewer_wakes};
 pub use review::{
     admit_waiting as admit_waiting_reviewers, on_reviewer_created, on_reviewer_ended,
     reviewer_message,

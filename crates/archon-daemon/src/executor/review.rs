@@ -39,11 +39,12 @@ use crate::context::DaemonContext;
 use crate::worktree;
 use crate::worktree::shadow::Shadow;
 use crate::worktree::stack::{self, is_commit_id};
+pub(crate) use admission::{active_slots, reviewer_waits, reviewer_wakes};
+pub use admission::{admit_waiting, on_reviewer_created, on_reviewer_ended};
 use coverage::{Base, Held, History, Verdicts};
 pub(super) use handoff::{FindingsFile, write_report};
 use record::{RecordedIds, Report, same_run_blockers};
 pub(super) use record::{attach as attach_rounds, prior_handoff, reviewer_order};
-pub use admission::{admit_waiting, on_reviewer_created, on_reviewer_ended};
 pub(super) use restate::reviewer_unreadable;
 pub(super) use rounds::{attempt_resumed, recount, reviewer_settled};
 
@@ -289,7 +290,12 @@ pub async fn reviewer_message(
     reviewer: &AetherAgentId,
     text: &str,
 ) -> Result<(), ArchonError> {
-    if lead == reviewer || text.trim().is_empty() {
+    // Reviewers may also ask questions or report progress to the lead.
+    let Some(text) = text.trim().strip_prefix("REVIEW VERDICT:") else {
+        return Ok(());
+    };
+    let text = text.trim();
+    if lead == reviewer {
         return Ok(());
     }
     let stage = ctx.store.lock().await.stage_run_by_agent(lead)?;
@@ -304,7 +310,7 @@ pub async fn reviewer_message(
     };
     let outcome = StageOutcome::Completed {
         summary: text.to_owned(),
-        structured: None,
+        structured: serde_json::from_str(text).ok(),
     };
     if let Err(reply) =
         rounds::record_live_submission(ctx, &stage, (lead, child, &beneath), outcome).await?
@@ -404,29 +410,18 @@ pub(super) async fn verify(
         }
         other => other,
     };
-    if count > 0 && !matches!(found, Some(Ok(_))) && owed.ship_record && shipped.is_some() {
-        if found.is_none()
-            && let Err(error) = rounds::sync_at_completion(ctx, stage).await
-        {
-            if error.is_store() {
-                return Err(error);
-            }
-            tracing::debug!(
-                stage = %stage.id,
-                %error,
-                "could not sync reviewer rounds at completion"
-            );
-        }
-        if let Some((reason, open)) = rounds::incomplete_delivery(ctx, stage).await? {
-            review::record_incomplete(&mut structured, &reason, &open);
-            return Ok((
-                StageOutcome::Completed {
-                    summary,
-                    structured: Some(structured),
-                },
-                Verified::default(),
-            ));
-        }
+    if count > 0
+        && shipped.is_some()
+        && let Some((reason, open)) = incomplete_if_owed(ctx, stage, &found).await?
+    {
+        review::record_incomplete(&mut structured, &reason, &open);
+        return Ok((
+            StageOutcome::Completed {
+                summary,
+                structured: Some(structured),
+            },
+            Verified::default(),
+        ));
     }
     let verified = record_verified(run, &mut structured, found).await?;
     Ok((
@@ -436,6 +431,23 @@ pub(super) async fn verify(
         },
         verified,
     ))
+}
+
+async fn incomplete_if_owed(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    found: &Option<Finding>,
+) -> Result<Option<(String, Vec<String>)>, ArchonError> {
+    if let Some(Ok(pass)) = found {
+        let store = ctx.store.lock().await;
+        if !rounds::load_from(&store, &stage.id)?.beyond_round_limit(&pass.head) {
+            return Ok(None);
+        }
+    }
+    if found.is_none() {
+        rounds::sync_at_completion(ctx, stage, None).await?;
+    }
+    rounds::incomplete_delivery(ctx, stage).await
 }
 
 async fn record_verified(
@@ -524,6 +536,7 @@ async fn reviewers(
         Ok(beneath) => beneath,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    rounds::sync_at_completion(ctx, stage, Some(&beneath)).await?;
     if let Some(kept) = kept_pass(ctx, (run, stage), (lead, &beneath), selection).await? {
         return Ok(kept);
     }
@@ -2295,8 +2308,7 @@ async fn verdicts_of(
             .filter(|v| has_dispositions(v))
         {
             let mut verdict = saved.clone();
-            rounds::promote_persistent_base(ctx, &stage.id, child.agent.as_str(), &mut verdict)
-                .await?;
+            rounds::promote_persistent_base(ctx, stage, child.agent.as_str(), &mut verdict).await?;
             verdicts.push((child.agent.to_string(), verdict));
             continue;
         }
@@ -2309,7 +2321,7 @@ async fn verdicts_of(
         };
         match read {
             Ok(mut verdict) => {
-                rounds::promote_persistent_base(ctx, &stage.id, child.agent.as_str(), &mut verdict)
+                rounds::promote_persistent_base(ctx, stage, child.agent.as_str(), &mut verdict)
                     .await?;
                 verdicts.push((child.agent.to_string(), verdict));
             }
@@ -2340,8 +2352,7 @@ async fn earlier_verdicts(
             .filter(|v| has_dispositions(v))
         {
             let mut verdict = saved.clone();
-            rounds::promote_persistent_base(ctx, &stage.id, child.agent.as_str(), &mut verdict)
-                .await?;
+            rounds::promote_persistent_base(ctx, stage, child.agent.as_str(), &mut verdict).await?;
             verdicts.push((child.agent.to_string(), verdict));
             continue;
         }
@@ -2353,7 +2364,7 @@ async fn earlier_verdicts(
         let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
         match read_settling(outcome, (&child.agent, recorded), open).await? {
             Ok(mut verdict) => {
-                rounds::promote_persistent_base(ctx, &stage.id, child.agent.as_str(), &mut verdict)
+                rounds::promote_persistent_base(ctx, stage, child.agent.as_str(), &mut verdict)
                     .await?;
                 verdicts.push((child.agent.to_string(), verdict));
             }

@@ -1,20 +1,5 @@
-//! A reviewer whose result Archon cannot read as a verdict counts for nothing,
-//! and its lead used to learn that only from the refusal of its own record,
-//! after the work was done, so the whole stage was repaired. Aether cannot ask
-//! a finished agent again, so archond tells the live lead the moment such a
-//! reviewer settles: one note says why the result does not count and the
-//! exact shape its replacement must return. The note reaches a running turn
-//! at its next model call; the turn is not interrupted, because an engine can
-//! end the interrupted turn with the note read and leave the lead waiting for
-//! mail that never comes. Each reviewer is named once, and at most
-//! [`MAX_NOTES`] per stage attempt; nothing is read as a verdict that the
-//! gate would not read, which still judges the lead's record unchanged.
-//!
-//! A reviewer that says it could not run (`"verdict": "unable"`), or whose task
-//! failed, is no review at all: its lead is told to replace it once on another
-//! reviewer model its contract names. When a replacement cannot run either
-//! ([`unable`] says which reviewer replaces which), the lead is told to stop
-//! the stage as `REVIEWER INFRASTRUCTURE:`.
+//! A live reviewer can restate once. A terminal reviewer cannot start another turn,
+//! so an unanswered restate request leaves committed work eligible for incomplete delivery.
 
 mod unable;
 
@@ -77,15 +62,15 @@ pub(in crate::executor) async fn reviewer_unreadable(
         return Ok(());
     }
     let text = restate_same_reviewer(reviewer, &why);
-    // Ask the SAME reviewer to restate once; if it can no longer receive notes,
-    // tell the lead once so it can ask that reviewer or deliver as incomplete.
     let key = format!("archon:restate-reviewer:{}:{reviewer}", stage.id);
-    if ctx.backend.send_note(reviewer, &text, &key).await.is_ok() {
-        tracing::info!(stage = %stage.id, %lead, %reviewer, "asked reviewer once to restate unreadable verdict");
-        return Ok(());
+    if let Err(error) = ctx.backend.send_note(reviewer, &text, &key).await
+        && (resume::unanswered(&error) || error.is_store())
+    {
+        return Err(error);
     }
-    let lead_note = note(reviewer, &why);
-    send(ctx, &stage, lead, reviewer, &lead_note).await
+    // Aether has already ended this task. Its last verdict is all it can return.
+    restate_once_or_exhaust(ctx, &stage, lead, reviewer, &why).await?;
+    Ok(())
 }
 
 /// Why a reviewer whose task failed could not run, from its error; `None` for
@@ -273,21 +258,6 @@ fn restate_same_reviewer(reviewer: &AetherAgentId, why: &str) -> String {
     text
 }
 
-/// The note on `reviewer` when it could not be messaged directly: ask the same
-/// reviewer once to restate, or commit and finish for `REVIEW: incomplete` delivery.
-fn note(reviewer: &AetherAgentId, why: &str) -> String {
-    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text = format!(
-        "Archon cannot read reviewer {reviewer}'s verdict: {why}. Ask {reviewer} once to restate \
-         its verdict as JSON {{\"verdict\": \"pass\" or \"fail\", \"head\": \"<commit>\", \
-         \"base\": \"<commit>\", \"findings\": [...]}}. Do not spawn a fresh reviewer for this; \
-         if it remains unreadable, commit your work and complete so Archon delivers with \
-         `REVIEW: incomplete`."
-    );
-    assert!(!text.contains('\n'), "the note is one line");
-    text
-}
-
 /// The note on `reviewer`, on `model`, that could not run: replace it on
 /// `retry`, or, when this is the `last` that may fail, end the stage.
 fn unable_note(
@@ -358,11 +328,6 @@ mod tests {
         assert!(!direct.contains('\n'), "{direct}");
         assert!(direct.contains("Restate your verdict once"), "{direct}");
         assert!(direct.contains("REVIEW: incomplete"), "{direct}");
-        let lead = note(&reviewer, "its result carries\nno readable verdict");
-        assert!(!lead.contains('\n'), "{lead}");
-        assert!(lead.contains("reviewer agt_01M6E466SN1MYBYNPT02P7CBAA's verdict"));
-        assert!(lead.contains("Do not spawn a fresh reviewer"));
-        assert!(lead.contains("REVIEW: incomplete"));
     }
 
     #[test]

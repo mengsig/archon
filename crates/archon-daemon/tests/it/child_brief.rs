@@ -18,8 +18,8 @@ use archon_core::queue::QueueItem;
 use archon_daemon::{dispatcher, executor, pump};
 use archon_pipeline::child_brief::{
     BRIEF_BEGIN, BRIEF_END, CHILD_BRIEF_LIMIT, CHILD_PREAMBLE_LIMIT, FIX_REVIEW_ORDER,
-    INSPECTION_RULE, REVIEW_PRINCIPLES, REVIEWER_ORDER_BEFORE_PROBES,
-    ReviewerOrder, child_preamble, reviewer_order_note,
+    INSPECTION_RULE, REVIEW_PRINCIPLES, REVIEWER_ORDER_BEFORE_PROBES, ReviewerOrder,
+    child_preamble, reviewer_order_note,
 };
 use archon_pipeline::contract::PROBE_RULE;
 use common::Harness;

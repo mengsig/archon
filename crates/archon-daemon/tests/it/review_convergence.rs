@@ -13,9 +13,7 @@ use crate::common::delivery::{change, record};
 use crate::common::{Harness, REVIEW_MODEL, git};
 use crate::deadline::stop_at_deadline;
 use crate::executor::adaptive_item;
-use crate::review_rounds::{
-    fail, findings_notes, finish, handle, read_tally, reporter,
-};
+use crate::review_rounds::{fail, findings_notes, finish, handle, read_tally, reporter};
 
 fn rounds(tally: &Value) -> usize {
     tally["fails"].as_array().map_or(0, Vec::len)
@@ -351,7 +349,6 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
     assert_eq!(stage_of(&h, &lead).await.state, StageState::Running);
 }
 
-
 /// Short of the cap an unreadable child starts no bound.
 #[tokio::test]
 async fn an_unreadable_child_far_from_the_cap_ends_nothing() {
@@ -468,4 +465,3 @@ async fn write_tally(h: &Harness, lead: &StageRun, tally: &Value) {
     let mut store = h.ctx.store.lock().await;
     store.kv_set(&key, &tally.to_string()).unwrap();
 }
-

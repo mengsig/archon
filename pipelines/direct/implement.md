@@ -29,8 +29,8 @@ Attempt {{attempt}}: build on what the branch already holds.
    with" line.
 6. When review is owed, choose the reviewer's model and effort from allowed
    models (1-line why) unless `<stage>.review` pins it. Delegate ONE persistent
-   read-only reviewer (two on `strict`) with `wait: false` on committed work:
-   `{{base_commit}}`, head, paths, checks, and your contract's verdict form.
+   read-only reviewer (on `strict`, start the second after the first sends its findings) with `wait: false` on committed work:
+   the base (`{{base_commit}}`) and head commits, paths, checks, and your contract's verdict form.
    Require exhaustive Round 1 with evidence; block by impact only. If Reviewer 1
    requests ONE extra reviewer, pass Reviewer 1's findings (max 2 reviewers, 3
    rounds). Fix the whole list, commit, and reuse the SAME reviewer(s) via

@@ -29,6 +29,8 @@ pub(crate) struct WaitingReviewer {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct ActiveReviewer {
+    #[serde(default)]
+    idle: bool,
     stage: StageRunId,
     agent: AetherAgentId,
 }
@@ -44,7 +46,12 @@ pub async fn on_reviewer_created(
     agent: &AetherAgentId,
 ) -> Result<Option<String>, ArchonError> {
     assert_ne!(lead, agent, "a reviewer is a child of its lead");
-    assert!(!stage.state.is_terminal(), "only live stages admit reviewers");
+    assert!(
+        !stage.state.is_terminal(),
+        "only live stages admit reviewers"
+    );
+    let _queue = ctx.coordination.reviewer_admission.lock().await;
+    let _rounds = ctx.coordination.review_rounds.hold(&stage.id).await;
     let cap = resolve::caps(ctx).await.max_parallel_agents as usize;
     let decision = {
         let mut store = ctx.store.lock().await;
@@ -77,23 +84,26 @@ fn decide_admission(
     let live = live_stage_ids(store)?;
     let mut active = prune_active(load_active(store)?, &live);
     let mut waiting = prune_waiting(load_waiting(store)?, &live);
-    if active.iter().any(|a| a.agent == *agent) {
+    if active.iter().any(|a| a.agent == *agent && !a.idle) {
         return Ok(Decision::Admitted);
     }
     if waiting.iter().any(|w| w.agent == *agent) {
         return Ok(Decision::Wait);
     }
-    let admitted = rounds::admitted_count(store, &stage.id)?;
-    if admitted >= MAX_REVIEWERS_PER_ATTEMPT {
+    active.retain(|entry| entry.agent != *agent);
+    if rounds::additional_reviewer_exceeds_cap(store, &stage.id, agent)? {
         rounds::mark_reviewer_cap_hit(store, &stage.id)?;
         return Ok(Decision::Refuse(format!(
             "reviewer cap reached (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers per stage attempt): \
              third reviewer request refused"
         )));
     }
-    if slot_available(cap, live.len(), active.len()) {
+    if waiting.is_empty()
+        && slot_available(cap, live.len(), active.iter().filter(|a| !a.idle).count())
+    {
         rounds::record_admitted(store, &stage.id, agent)?;
         active.push(ActiveReviewer {
+            idle: false,
             stage: stage.id.clone(),
             agent: agent.clone(),
         });
@@ -118,6 +128,7 @@ pub async fn on_reviewer_ended(
     agent: &AetherAgentId,
 ) -> Result<(), ArchonError> {
     let changed = {
+        let _queue = ctx.coordination.reviewer_admission.lock().await;
         let mut store = ctx.store.lock().await;
         let mut active = load_active(&store)?;
         let mut waiting = load_waiting(&store)?;
@@ -139,85 +150,126 @@ pub async fn on_reviewer_ended(
 
 /// Resume waiting reviewers in FIFO order while parallel-agent slots are free.
 pub async fn admit_waiting(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let _queue = ctx.coordination.reviewer_admission.lock().await;
     let cap = resolve::caps(ctx).await.max_parallel_agents as usize;
-    let (to_resume, to_cancel) = {
-        let mut store = ctx.store.lock().await;
-        let live = live_stage_ids(&store)?;
-        let mut active = prune_active(load_active(&store)?, &live);
-        let mut waiting = prune_waiting(load_waiting(&store)?, &live);
-        let mut to_resume = Vec::new();
-        let mut to_cancel = Vec::new();
-        while !waiting.is_empty() && slot_available(cap, live.len(), active.len()) {
-            let entry = waiting.remove(0);
-            if rounds::admitted_count(&store, &entry.stage)? >= MAX_REVIEWERS_PER_ATTEMPT {
-                rounds::mark_reviewer_cap_hit(&mut store, &entry.stage)?;
-                to_cancel.push(entry.agent);
-                continue;
+    loop {
+        let next = {
+            let mut store = ctx.store.lock().await;
+            let waiting = load_waiting(&store)?;
+            if waiting.is_empty() {
+                return Ok(());
             }
-            rounds::record_admitted(&mut store, &entry.stage, &entry.agent)?;
-            active.push(ActiveReviewer {
-                stage: entry.stage.clone(),
-                agent: entry.agent.clone(),
-            });
-            to_resume.push(entry);
-        }
-        save_active(&mut store, &active)?;
-        save_waiting(&mut store, &waiting)?;
-        (to_resume, to_cancel)
-    };
-    for agent in to_cancel {
+            let live = live_stage_ids(&store)?;
+            let waiting = prune_waiting(waiting, &live);
+            save_waiting(&mut store, &waiting)?;
+            let active = prune_active(load_active(&store)?, &live);
+            if !slot_available(cap, live.len(), active.iter().filter(|a| !a.idle).count()) {
+                return Ok(());
+            }
+            waiting.into_iter().next()
+        };
+        let Some(entry) = next else {
+            return Ok(());
+        };
+        resume_waiter(ctx, &entry).await?;
+    }
+}
+
+async fn resume_waiter(ctx: &DaemonContext, entry: &WaitingReviewer) -> Result<(), ArchonError> {
+    let _rounds = ctx.coordination.review_rounds.hold(&entry.stage).await;
+    let full = rounds::additional_reviewer_exceeds_cap(
+        &*ctx.store.lock().await,
+        &entry.stage,
+        &entry.agent,
+    )?;
+    if full {
         let reason = format!(
             "reviewer cap reached (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers per stage attempt)"
         );
-        if let Err(error) = ctx.backend.cancel(&agent, &reason).await {
-            tracing::warn!(%agent, %error, "could not cancel over-cap waiting reviewer");
-        }
+        ctx.backend.cancel(&entry.agent, &reason).await?;
+    } else {
+        ctx.backend.resume_agent(&entry.agent).await?;
     }
-    let mut requeue = Vec::new();
-    for entry in to_resume {
-        tracing::info!(agent = %entry.agent, "admitting waiting reviewer as slot freed");
-        if let Err(error) = ctx.backend.resume_agent(&entry.agent).await {
-            tracing::warn!(agent = %entry.agent, %error, "could not resume waiting reviewer");
-            if crate::executor::resume::unanswered(&error) {
-                requeue.push(entry);
-            }
-        }
+    let mut store = ctx.store.lock().await;
+    if full {
+        rounds::mark_reviewer_cap_hit(&mut store, &entry.stage)?;
+    } else {
+        rounds::record_admitted(&mut store, &entry.stage, &entry.agent)?;
+        let mut active = prune_active(load_active(&store)?, &live_stage_ids(&store)?);
+        active.push(ActiveReviewer {
+            idle: false,
+            stage: entry.stage.clone(),
+            agent: entry.agent.clone(),
+        });
+        save_active(&mut store, &active)?;
     }
-    if !requeue.is_empty() {
+    let mut waiting = load_waiting(&store)?;
+    assert_eq!(waiting.first(), Some(entry), "only the head is resumed");
+    waiting.remove(0);
+    save_waiting(&mut store, &waiting)
+}
+
+/// Between rounds, an admitted reviewer keeps its identity and releases its execution slot.
+pub(crate) async fn reviewer_waits(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+) -> Result<(), ArchonError> {
+    {
+        let _queue = ctx.coordination.reviewer_admission.lock().await;
         let mut store = ctx.store.lock().await;
         let mut active = load_active(&store)?;
-        let mut waiting = load_waiting(&store)?;
-        for entry in requeue.into_iter().rev() {
-            active.retain(|a| a.agent != entry.agent);
-            if !waiting.iter().any(|w| w.agent == entry.agent) {
-                waiting.insert(0, entry);
-            }
-        }
+        let Some(entry) = active
+            .iter_mut()
+            .find(|entry| entry.agent == *agent && !entry.idle)
+        else {
+            return Ok(());
+        };
+        entry.idle = true;
         save_active(&mut store, &active)?;
-        save_waiting(&mut store, &waiting)?;
+    }
+    admit_waiting(ctx).await
+}
+
+pub(crate) async fn reviewer_wakes(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+) -> Result<(), ArchonError> {
+    let stage = {
+        let store = ctx.store.lock().await;
+        let Some(entry) = load_active(&store)?
+            .into_iter()
+            .find(|entry| entry.agent == *agent && entry.idle)
+        else {
+            return Ok(());
+        };
+        store.stage_run(&entry.stage)?
+    };
+    if !stage.state.is_terminal()
+        && let Some(lead) = &stage.aether_agent
+    {
+        on_reviewer_created(ctx, &stage, lead, agent).await?;
     }
     Ok(())
 }
 
+pub(crate) fn active_slots(store: &Store) -> Result<u32, ArchonError> {
+    let active = load_active(store)?;
+    if active.is_empty() {
+        return Ok(0);
+    }
+    Ok(prune_active(active, &live_stage_ids(store)?)
+        .iter()
+        .filter(|entry| !entry.idle)
+        .count() as u32)
+}
+
 /// Whether a reviewer can start immediately without exceeding `cap`.
-/// A lone running stage with no active reviewers is always allowed one reviewer
-/// so `max_parallel_agents = 1` cannot deadlock.
 fn slot_available(cap: usize, live_stages: usize, active_reviewers: usize) -> bool {
-    if cap == 0 {
-        return true;
-    }
-    if live_stages <= 1 && active_reviewers == 0 {
-        return true;
-    }
-    live_stages.saturating_add(active_reviewers) < cap
+    cap == 0 || live_stages.saturating_add(active_reviewers) < cap
 }
 
 fn live_stage_ids(store: &Store) -> Result<BTreeSet<StageRunId>, ArchonError> {
-    Ok(store
-        .live_stage_runs()?
-        .into_iter()
-        .map(|s| s.id)
-        .collect())
+    Ok(store.live_stage_runs()?.into_iter().map(|s| s.id).collect())
 }
 
 fn prune_active(mut list: Vec<ActiveReviewer>, live: &BTreeSet<StageRunId>) -> Vec<ActiveReviewer> {
@@ -249,12 +301,14 @@ fn save_waiting(store: &mut Store, list: &[WaitingReviewer]) -> Result<(), Archo
     save_json(store, WAITING_KEY, list)
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(store: &Store, key: &str) -> Result<Vec<T>, ArchonError> {
+fn load_json<T: for<'de> Deserialize<'de>>(
+    store: &Store,
+    key: &str,
+) -> Result<Vec<T>, ArchonError> {
     let Some(raw) = store.kv_get(key)? else {
         return Ok(Vec::new());
     };
-    serde_json::from_str(&raw)
-        .map_err(|e| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {e}")))
+    serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {e}")))
 }
 
 fn save_json<T: Serialize>(store: &mut Store, key: &str, list: &[T]) -> Result<(), ArchonError> {
@@ -270,12 +324,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slot_math_blocks_when_cap_reached_without_deadlocking_lone_stage() {
+    fn slot_math_includes_stage_leads_and_active_reviewers() {
         assert!(slot_available(0, 10, 5), "cap 0 is unlimited");
-        assert!(
-            slot_available(1, 1, 0),
-            "lone stage with no active reviewer cannot deadlock"
-        );
+        assert!(!slot_available(1, 1, 0), "the lead occupies the only slot");
         assert!(
             !slot_available(1, 1, 1),
             "second reviewer waits when cap is 1"

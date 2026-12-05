@@ -91,15 +91,14 @@ async fn verify_terminal_count(claim: Option<Value>) {
             None,
         ),
     );
-    h.backend.complete_delegated(
-        &r2,
-        failing_verdict(
-            &third["commit"],
-            None,
-            json!([blocking_finding("second issue")]),
-            None,
-        ),
+    let mut secondary = failing_verdict(
+        &third["commit"],
+        None,
+        json!([blocking_finding("second issue")]),
+        None,
     );
+    secondary["resolved_findings"] = json!([{"id":format!("{r1}:1"),"status":"open"}]);
+    h.backend.complete_delegated(&r2, secondary);
     let outcome = finish_with_ship(third, claim);
     h.settle_running(|_| outcome.clone()).await;
     h.dispatch().await;

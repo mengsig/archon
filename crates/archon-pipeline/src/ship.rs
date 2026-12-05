@@ -559,6 +559,20 @@ mod tests {
     }
 
     #[test]
+    fn oversized_review_ids_preserve_each_owners_ranges_and_gaps() {
+        let review = "REVIEW: incomplete: round cap; open blocking findings: 100";
+        let mut text = review.to_string();
+        for n in (1..=99).chain([101]) {
+            text.push_str(&format!("\n- agt_primary:{n}: an issue"));
+        }
+        let compressed = review_for_pr(&text, 220);
+        assert!(compressed.starts_with(review));
+        assert!(compressed.contains("agt_primary:1–99, 101"), "{compressed}");
+        assert!(compressed.contains("archon queue show"));
+        assert!(compressed.len() <= 220);
+    }
+
+    #[test]
     fn the_body_ends_with_the_item_and_carries_the_change_report() {
         let record = ShipRecord::read(Some(&record())).unwrap();
         let text = pr_text(&record, BodyAdditions::default());

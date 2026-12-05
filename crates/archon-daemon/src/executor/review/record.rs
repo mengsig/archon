@@ -296,10 +296,14 @@ fn probes_of<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeMap<St
 }
 
 /// Only the owner may give a disposition under the persistent review contract.
-pub(super) fn check_owner(persistent: bool, reviewer: &str, id: &str) -> Result<(), String> {
-    if persistent
-        && let Some((owner, _)) = id.split_once(':')
+pub(super) fn check_owner(
+    reviewer: &str,
+    id: &str,
+    persistent: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    if let Some((owner, _)) = id.split_once(':')
         && owner != reviewer
+        && (persistent(owner) || persistent(reviewer))
     {
         return Err(format!("Reviewer {owner} must verify its own findings."));
     }
@@ -434,7 +438,7 @@ impl RecordedIds {
             .chain(verdict.open_findings.iter().flatten())
             .chain(verdict.listed_findings.iter().filter_map(|f| f.id.as_ref()));
         for id in ids {
-            check_owner(self.persistent, agent, id)?;
+            check_owner(agent, id, |_| self.persistent)?;
         }
         if verdict.pass
             && let Some(id) = self.open_blockers.iter().find(|id| {

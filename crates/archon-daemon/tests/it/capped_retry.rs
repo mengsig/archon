@@ -164,6 +164,8 @@ async fn refused(h: &Harness, item: &QueueItem) -> String {
 async fn an_issued_successor_review_on_retry_ships_on_one_delta_pass_of_the_new_commits() {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
+    let issued = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &issued).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
     crate::review_rounds::use_issued_probe_rules(&h, &lead).await;

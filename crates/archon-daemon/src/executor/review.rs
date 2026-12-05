@@ -329,10 +329,10 @@ impl Carried {
         decisions: &BlockerDecisions,
         persistent_local: impl Fn(&str) -> bool,
     ) -> Result<(), Refusal> {
+        let persistent =
+            |agent: &str| self.persistent_reviewers.contains(agent) || persistent_local(agent);
         for (id, resolution) in &decisions.resolved {
-            let agent = &resolution.agent;
-            let persistent = self.persistent_reviewers.contains(agent) || persistent_local(agent);
-            record::check_owner(persistent, agent, id).map_err(Refusal::work)?;
+            record::check_owner(&resolution.agent, id, persistent).map_err(Refusal::work)?;
         }
         Ok(())
     }

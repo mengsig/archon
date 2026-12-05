@@ -776,7 +776,8 @@ fn independent_failure(
     if verdict.pass {
         return None;
     }
-    let own = |id: &String| record::check_owner(recorded.persistent, agent.as_str(), id).is_ok();
+    let own =
+        |id: &String| record::check_owner(agent.as_str(), id, |_| recorded.persistent).is_ok();
     verdict.resolved_findings.retain(own);
     if let Some(open) = &mut verdict.open_findings {
         open.retain(own);

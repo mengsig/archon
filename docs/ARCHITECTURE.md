@@ -2851,8 +2851,8 @@ knob of an enqueue sets how many independent reviewers the stage owes:
 | Level | Reviewers (`archon_pipeline::spec::reviewers`) |
 | --- | --- |
 | `none` | 0 |
-| `standard` | 1 |
-| `strict` | 3 (`STRICT_REVIEWERS`), each working alone |
+| `standard` | 1 persistent reviewer (may escalate to 1 additional reviewer; max 2) |
+| `strict` | 2 (`STRICT_REVIEWERS`), second reviewer mandatory |
 
 An enqueue that names no level gets the declared `level`, raised to the
 ceiling's when the ceiling asks for more (§18.2), and one that names a level
@@ -2943,13 +2943,35 @@ named reads make a shorter record is refused, as is one with fewer reads.
 Fewer fail the run with the reasons. Review rounds count commits with at least
 one blocking fail.
 
-The initial review order calls for an exhaustive whole-change read against the
-original request, with all findings returned in one verdict. A fix review
-checks each open ID and required fix against the delta since the last reviewed
-head, with the full request for reference. For contracts issued with these
-orders, a verdict anchored to a previously reviewed base uses the per-finding
-delta rules below (`review/delta.rs`). Already-issued contracts retain their
-original order and evidence rules for every round.
+The initial review order calls for an exhaustive Round 1 against the original
+request, returning all critiques at once with concrete evidence where possible
+(`file:line`, command and output, screenshot for UI, or brief/doc quote) and
+blocking by impact only (nits are non-blocking). The lead agentically chooses
+the initial reviewer's model and effort from the allowed models sized to the
+change's risk and importance, stating one line of why; if the item's model
+plan pins `<stage>.review`, that pin overrides the lead's choice.
+
+One persistent reviewer handles every round of the stage attempt (reused via
+`send_message` or resume rather than spawning a fresh reviewer per round). On
+later rounds the lead fixes the whole list, and the reviewer verifies those
+fixes plus anything the fixes broke, raising no new unrelated findings unless
+severe. Reviewer 1 may finish on its own or request ONE additional reviewer
+(`escalate: {model, focus, reason}`); on `strict`, the second reviewer is
+mandatory. The lead passes Reviewer 1's findings to the second reviewer, fixes
+both lists, and lets each reviewer verify its own findings. Hard caps: at most
+2 reviewers (`MAX_REVIEWERS_PER_ATTEMPT`) and 3 review rounds
+(`REVIEW_ROUND_CAP`) per stage attempt; a third reviewer request is refused.
+
+**Admission and delivery on incomplete review.** A reviewer blocked by
+`max_parallel_agents` is paused to wait for a slot (`executor/review/admission.rs`),
+never cancelled, and waiting does not consume the 2-reviewer cap; it resumes
+in FIFO order as slots free. An unreadable verdict triggers at most one restate
+request to the same reviewer. When the lead finishes and commits cleanly but
+review does not end in a pass (3-round cap, unreadable verdict after one
+restate request, or 2-reviewer cap), Archon delivers the committed work with
+`REVIEW: incomplete: <reason>; open blocking findings: <count>` and the open
+findings list below it in both the stage summary and PR body. The stage still
+fails when the lead fails, there is no commit, or the work cannot ship.
 
 Outside that delta path, the whole-change reads
 judge the change's tests once; a later read (a re-review, a verdict that answers in
@@ -3340,10 +3362,13 @@ Aether cannot be asked the stage stays live and the pump's reconciliation
 settles it later. What a reviewer concluded is its own report; Archon binds
 that report to the commits it names.
 
-Archon then appends `REVIEW: pass, by <model> (agent <id>), …`, or at
-`none` `REVIEW: none, as this item's review level asks`, as the last line
-of the stage's summary, from the structured data, so a later stage and the
-pull request body carry the record rather than the lead's prose.
+Archon then appends `REVIEW: pass, by <model> (agent <id>), …`,
+`REVIEW: incomplete: <reason>; open blocking findings: <count>` (with the open
+list below it when committed work ships past a review cap or unreadable
+verdict after restate), or at `none` `REVIEW: none, as this item's review
+level asks`, as the last line of the stage's summary, from the structured
+data, so a later stage and the pull request body carry the record rather than
+the lead's prose.
 
 A pipeline that still ends in a `ship` stage of its own may also record
 `{"review": {"verdict": "skipped", "reason": "…"}}` at `standard`, for that
@@ -6437,7 +6462,7 @@ can raise. The types are in `archon_core::autonomy`.
 
 | Knob | Values, least to most autonomous | Effect |
 | --- | --- | --- |
-| `review` | `strict`, `standard`, `none` | With no pipeline named, the item runs `direct` at that level. A pipeline that holds its own review (`adaptive`, `direct`; §8.2) runs at the level asked: three, one or no independent reviewers, verified. One with gated review and test stages fixes the level from them, and a `review` that contradicts it is refused. |
+| `review` | `strict`, `standard`, `none` | With no pipeline named, the item runs `direct` at that level. A pipeline that holds its own review (`adaptive`, `direct`; §8.2) runs at the level asked: two (second reviewer mandatory), one (with optional escalation to a second), or no independent reviewers, verified. One with gated review and test stages fixes the level from them, and a `review` that contradicts it is refused. |
 | `proposal` | `lavish`, `off` | `lavish`: a `propose` stage first writes `.archon/reports/proposal/index.html`, and the run waits for the operator (§18.3). The approved proposal, with the operator's note, goes into every later stage's prompt. |
 | `report` | `before-pr`, `with-pr`, `off` | `with-pr`: a report stage before shipping writes `.archon/reports/change/index.html`. The page is published, the report goes into the PR body, and nothing waits. `before-pr` also waits for the operator before shipping (§18.3). |
 | `merge` | `manual`, `auto` | `auto` sets `{{ship.auto_merge}}`: archond asks GitHub to merge the PR once its checks allow (§8.7), and a ship stage of a pipeline that has one merges its own. Under `manual`, the operator can still have one merged on request (§18.6). |

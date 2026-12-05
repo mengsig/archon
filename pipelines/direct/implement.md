@@ -27,14 +27,15 @@ Attempt {{attempt}}: build on what the branch already holds.
    configured git identity; do not push. A commit message, like the
    `pr.body`, names no model or tool: no `Co-Authored-By` or "Generated
    with" line.
-6. When review is required, delegate with `wait: false` on committed changes:
-   the base (`{{base_commit}}`) and head commits,
-   changed paths, checks and the verdict your contract shows. Follow its effort policy.
-   Apply its command bounds, its blocking class and its one-reviewer re-review of only the fix.
-   Use the whole-change review order and its evidence requirements.
-   For a fix, use the contract's delta order, open IDs and requirements, original
-   request, and first head for paired evidence. Dispute a blocker with the
-   text that refutes it. Start a missing whole-change read at the merge base.
+6. When review is owed, choose the reviewer's model and effort from allowed
+   models (1-line why) unless `<stage>.review` pins it. Delegate ONE persistent
+   read-only reviewer (two on `strict`) with `wait: false` on committed work:
+   `{{base_commit}}`, head, paths, checks, and your contract's verdict form.
+   Require exhaustive Round 1 with evidence; block by impact only. If Reviewer 1
+   requests ONE extra reviewer, pass Reviewer 1's findings (max 2 reviewers, 3
+   rounds). Fix the whole list, commit, and reuse the SAME reviewer(s) via
+   `send_message`. On a cap or unreadable verdict after one restate, complete
+   with your ship record so Archon delivers `REVIEW: incomplete`.
 
 Finish with `complete_task`: the `structured` data your contract requires,
 `pr.summary` and `evidence` included, and a summary of a few lines: what changed, the checks and their results,

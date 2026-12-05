@@ -825,28 +825,21 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
         "Check capacity and the capabilities of the agents available for this request",
         "copy every cross-cutting requirement into the brief of each part it affects",
         "no `Co-Authored-By` or \"Generated with\" line",
-        "Delegate the reviewers your contract asks for on the committed change with `wait: false`",
-        "never see each other's findings",
+        "choose the initial reviewer's model and effort from the allowed models",
+        "state one line of why",
+        "Delegate ONE persistent read-only reviewer (two on `strict`) on the committed change with `wait: false`",
         "full test suite once (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule",
-        "With no reviewer asked for, that run is the whole of this step",
+        "With no reviewer owed, checks are the whole step",
         "never end your turn while a check runs",
         "the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`",
-        "Size its effort to what the change could break and how serious or reversible that impact would be",
-        "Follow the effort policy in your contract",
-        "the evidence its review order requires",
-        "never because a tree that passed was committed",
-        "for any commit after a pass: Archon delivers only commits a passing reviewer read",
-        "Only the first whole-change read takes as many reviewers as your contract asks",
-        "(`base` the head the earlier reviews read), given the request verbatim",
-        "each beside its fix or dispute and the text it cites",
-        "Give the first head for paired evidence",
-        "classify each new blocker",
+        "Require an exhaustive Round 1",
+        "Block by impact only; nits are non-blocking",
+        "request ONE additional reviewer (`model`, `focus`, `reason`)",
         "reread the request or spec text it cites",
-        "with no other requested or documented behaviour changed",
-        "Pass on your contract's bounds for reviewers and its blocking class",
-        "Settle disputed findings with evidence",
-        "An unresolved blocking finding, a failed check",
-        "Advice left open fails nothing",
+        "Reuse the SAME persistent reviewer agent(s) across rounds",
+        "never spawn a fresh reviewer per round",
+        "Hard caps: at most 2 reviewers and 3 review rounds per stage attempt",
+        "REVIEW: incomplete: <reason>; open blocking findings: <count>",
         "Archon delivers your commits as they are. Do not push.",
         "the ship record, the builders record your Builders section names and, where reviewers were asked for, the review record",
     ] {
@@ -929,12 +922,12 @@ fn reviewer_delegating_templates_keep_the_contract_s_effort_floor() {
         (
             "adaptive",
             "build.md",
-            "Follow the effort policy in your contract",
+            "choose the initial reviewer's model and effort from the allowed models",
         ),
         (
             "review",
             "review.md",
-            "never below one your contract names: medium for ordinary risk",
+            "Choose the initial reviewer's model and effort from the allowed models",
         ),
     ] {
         let text = flat(&catalog.get(pipeline).unwrap().prompts[prompt]);
@@ -990,17 +983,15 @@ fn direct_escalates_on_risk_not_size() {
     assert!(!prompt.contains("few hundred lines"), "{prompt}");
     assert!(prompt.contains("change's potential impact"), "{prompt}");
     assert!(
-        prompt.contains("the verdict your contract shows"),
+        prompt.contains("your contract's verdict form"),
         "{prompt}"
     );
     assert!(
-        prompt.contains("its blocking class and its one-reviewer re-review of only the fix"),
+        prompt.contains("Require exhaustive Round 1 with evidence; block by impact only"),
         "{prompt}"
     );
-    assert!(prompt.contains("Use the whole-change review order and its evidence requirements"));
-    assert!(prompt.contains(
-        "open IDs and requirements, original request, and first head for paired evidence"
-    ));
+    assert!(prompt.contains("reuse the SAME reviewer(s)"));
+    assert!(prompt.contains("REVIEW: incomplete"));
     let swarm = support::example("swarm");
     let integrate = &swarm.prompts["integrate.md"];
     let integrate = integrate.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1011,10 +1002,10 @@ fn direct_escalates_on_risk_not_size() {
     let build = &catalog.get("adaptive").unwrap().prompts["build.md"];
     let build = build.split_whitespace().collect::<Vec<_>>().join(" ");
     for said in [
-        "each re-review is ONE new agent that reads only the fix",
-        "No new whole-change read is owed",
-        "After three failed rounds, follow the contract's cap rule",
-        "only blocking findings fail; the rest are follow-ups",
+        "Reuse the SAME persistent reviewer agent(s) across rounds",
+        "never spawn a fresh reviewer per round",
+        "Hard caps: at most 2 reviewers and 3 review rounds per stage attempt",
+        "Block by impact only; nits are non-blocking",
     ] {
         assert!(build.contains(said), "missing {said:?} in {build}");
     }

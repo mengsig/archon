@@ -47,8 +47,11 @@ Treat these reports as claims to check against the code and evidence.
    every modified pre-existing test's justification, ensuring that no
    assertion was weakened to hide a difference. Run relevant repository
    checks yourself if evidence is incomplete or a code path looks suspect.
-4. On retries, verify that each prior finding was resolved or rebutted with
-   evidence. Confirm `git status` is clean so reviewed work is what ships.
+4. Round 1 is exhaustive: report all critiques at once with evidence where
+   possible (`file:line`, command and output, brief/doc quote). Block by impact
+   only; nits are non-blocking. On later rounds, verify prior findings and
+   anything the fixes broke; raise no new unrelated findings unless severe.
+   Confirm `git status` is clean so reviewed work is what ships.
 
 ## Severity and verdict
 

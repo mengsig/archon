@@ -16,7 +16,7 @@ pub(super) mod recovery;
 mod restate;
 mod rounds;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 
 use archon_core::aether_ids::AetherAgentId;
@@ -314,7 +314,7 @@ pub async fn reviewer_message(
 /// branch, each beside the reviewer it names, in the same order.
 #[derive(Debug, Default)]
 struct Carried {
-    persistent_attempts: BTreeMap<String, archon_core::id::StageRunId>,
+    persistent_reviewers: BTreeSet<String>,
     reads: Vec<Read>,
     reviewers: Vec<Reviewer>,
     /// Results that stand beside the carried review without earning coverage.
@@ -324,17 +324,15 @@ struct Carried {
 }
 
 impl Carried {
-    fn check_resolutions(&self, decisions: &BlockerDecisions) -> Result<(), Refusal> {
+    fn check_resolutions(
+        &self,
+        decisions: &BlockerDecisions,
+        persistent_local: impl Fn(&str) -> bool,
+    ) -> Result<(), Refusal> {
         for (id, resolution) in &decisions.resolved {
-            if let Some((owner, _)) = id.split_once(':')
-                && owner != resolution.agent
-                && let Some(attempt) = self.persistent_attempts.get(owner)
-                && self.persistent_attempts.get(&resolution.agent) == Some(attempt)
-            {
-                return Err(Refusal::work(format!(
-                    "Reviewer {owner} must verify its own findings."
-                )));
-            }
+            let agent = &resolution.agent;
+            let persistent = self.persistent_reviewers.contains(agent) || persistent_local(agent);
+            record::check_owner(persistent, agent, id).map_err(Refusal::work)?;
         }
         Ok(())
     }
@@ -394,22 +392,15 @@ pub(super) async fn verify(
         .then(|| ShipRecord::read(Some(&structured)));
     let shipped = record.and_then(Result::ok).map(|record| record.tree);
     let count = owed.review.map_or(0, |duty| duty.reviewers);
-    let found = verified_claim(ctx, run, stage, count, &structured, shipped.clone()).await?;
-    if count > 0
-        && (shipped.is_some() || delegated_ship)
-        && let Some((reason, open)) = incomplete_if_owed(ctx, stage, &found).await?
-        && (shipped.is_some() || has_deliverable_commit(ctx, run).await?)
-    {
-        review::record_incomplete(&mut structured, &reason, &open);
-        return Ok((
-            StageOutcome::Completed {
-                summary,
-                structured: Some(structured),
-            },
-            Verified::default(),
-        ));
-    }
-    let verified = record_verified(run, &mut structured, found).await?;
+    let verified = settle_review(
+        ctx,
+        run,
+        stage,
+        (count, delegated_ship),
+        &mut structured,
+        shipped,
+    )
+    .await?;
     Ok((
         StageOutcome::Completed {
             summary,
@@ -419,26 +410,70 @@ pub(super) async fn verify(
     ))
 }
 
-async fn verified_claim(
+async fn settle_review(
     ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
-    count: u32,
-    structured: &serde_json::Value,
+    (count, delegated_ship): (u32, bool),
+    structured: &mut serde_json::Value,
     shipped: Option<String>,
-) -> Result<Option<Finding>, ArchonError> {
-    let Some(named) = review::claimed_reviewers(structured).filter(|_| count > 0) else {
-        return Ok(None);
+) -> Result<Verified, ArchonError> {
+    let named = review::claimed_reviewers(structured);
+    let may_deliver = shipped.is_some() || delegated_ship;
+    if count == 0 || (!may_deliver && named.is_none()) {
+        return record_verified(run, structured, None).await;
+    }
+    let source = match &named {
+        Some(names) => recovery::source(ctx, stage, names).await?,
+        None => None,
     };
-    let source = recovery::source(ctx, stage, &named).await?;
     let source = source.as_ref().unwrap_or(stage);
+    let children = match settlement_children(ctx, source).await? {
+        Ok(children) => children,
+        Err(refusal) => return record_verified(run, structured, Some(Err(refusal))).await,
+    };
+    let found = match named {
+        Some(names) => Some(
+            verified_claim(
+                ctx,
+                run,
+                source,
+                (&children, &names),
+                count,
+                shipped.clone(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    if may_deliver && source.id != stage.id {
+        rounds::sync_at_completion(ctx, stage, None).await?;
+    }
+    if may_deliver
+        && let Some((reason, open)) = incomplete_if_owed(ctx, stage, &found).await?
+        && (shipped.is_some() || has_deliverable_commit(ctx, run).await?)
+    {
+        review::record_incomplete(structured, &reason, &open);
+        return Ok(Verified::default());
+    }
+    record_verified(run, structured, found).await
+}
+
+async fn verified_claim(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    source: &StageRun,
+    (children, named): (&[Descendant], &[String]),
+    count: u32,
+    shipped: Option<String>,
+) -> Result<Finding, ArchonError> {
     let escalated = rounds::escalation_owed(&*ctx.store.lock().await, &source.id)?;
     let required = if escalated { count.max(2) } else { count };
     let found = reviewers(
         ctx,
         run,
         source,
-        Selection::Named(&named),
+        (children, Selection::Named(named)),
         required,
         shipped,
     )
@@ -459,13 +494,13 @@ async fn verified_claim(
                     })
             });
             if !secondary {
-                return Ok(Some(Err(Refusal::work(format!(
+                return Ok(Err(Refusal::work(format!(
                     "Reviewer 1 requested escalation. Start the second reviewer on {requested} and name both in `review.reviewers`."
-                )))));
+                ))));
             }
         }
     }
-    Ok(Some(found))
+    Ok(found)
 }
 
 // A separate ship stage still needs a commit on the item branch before review can release it.
@@ -503,9 +538,6 @@ async fn incomplete_if_owed(
         if tally.unreadable_final.is_none() && !tally.beyond_round_limit(&pass.head) {
             return Ok(None);
         }
-    }
-    if found.is_none() {
-        rounds::sync_at_completion(ctx, stage, None).await?;
     }
     rounds::incomplete_delivery(ctx, stage).await
 }
@@ -582,7 +614,7 @@ async fn reviewers(
     ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
-    selection: Selection<'_>,
+    (beneath, selection): (&[Descendant], Selection<'_>),
     owed: u32,
     shipped: Option<String>,
 ) -> Result<Finding, ArchonError> {
@@ -592,41 +624,35 @@ async fn reviewers(
     );
     assert!(owed > 0, "a review is owed before checking reviewers");
     let lead = lead_of(stage)?;
-    let beneath = match lead_descendants(ctx, lead).await? {
-        Ok(beneath) => beneath,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-    if direct_reviewers(lead, &beneath).next().is_some() {
-        rounds::sync_at_completion(ctx, stage, Some(&beneath)).await?;
-        if let Selection::Named(names) = selection
-            && names
-                .iter()
-                .any(|id| !direct_reviewers(lead, &beneath).any(|child| child.agent.as_str() == id))
-        {
-            let tally = rounds::attempt_children(ctx, &stage.id).await?;
-            for child in direct_reviewers(lead, &beneath) {
-                if let Some(rounds::UncountedRead::Unreadable(why)) =
-                    tally.uncounted.get(child.agent.as_str())
-                {
-                    return Ok(Err(Refusal::work(format!(
-                        "earlier reviewer {} {why}",
-                        child.agent
-                    ))));
-                }
+    if let Selection::Named(names) = selection
+        && direct_reviewers(lead, beneath).next().is_some()
+        && names
+            .iter()
+            .any(|id| !direct_reviewers(lead, beneath).any(|child| child.agent.as_str() == id))
+    {
+        let tally = rounds::attempt_children(ctx, &stage.id).await?;
+        for child in direct_reviewers(lead, beneath) {
+            if let Some(rounds::UncountedRead::Unreadable(why)) =
+                tally.uncounted.get(child.agent.as_str())
+            {
+                return Ok(Err(Refusal::work(format!(
+                    "earlier reviewer {} {why}",
+                    child.agent
+                ))));
             }
         }
     }
-    if let Some(kept) = kept_pass(ctx, (run, stage), (lead, &beneath), selection).await? {
+    if let Some(kept) = kept_pass(ctx, (run, stage), (lead, beneath), selection).await? {
         return Ok(kept);
     }
     let mut carried = carried_reads(ctx, run, stage, lead).await?;
     if carried.reads.is_empty()
-        && let Some(refusal) = unrun_review(ctx, run, stage, &beneath, owed).await?
+        && let Some(refusal) = unrun_review(ctx, run, stage, beneath, owed).await?
     {
         return Ok(Err(refusal));
     }
-    if !carried.reads.is_empty() && direct_reviewers(lead, &beneath).next().is_none() {
-        if let Err(refusal) = add_attempt_objections(ctx, stage, &beneath, &mut carried).await? {
+    if !carried.reads.is_empty() && direct_reviewers(lead, beneath).next().is_none() {
+        if let Err(refusal) = add_attempt_objections(ctx, stage, beneath, &mut carried).await? {
             return Ok(Err(refusal));
         }
         return carried_only(ctx, run, &carried, (selection, owed), shipped).await;
@@ -634,7 +660,7 @@ async fn reviewers(
     verify_local(
         ctx,
         (run, stage, lead),
-        &beneath,
+        beneath,
         (owed, &carried),
         selection,
         shipped,
@@ -686,12 +712,9 @@ async fn verify_local(
     )
     .await?;
     let found = found.and_then(|pass| {
-        carried.check_resolutions(&pass.decisions)?;
-        for (id, resolution) in &pass.decisions.resolved {
-            recorded
-                .check_owner(&resolution.agent, id)
-                .map_err(Refusal::work)?;
-        }
+        carried.check_resolutions(&pass.decisions, |agent| {
+            recorded.persistent && beneath.iter().any(|child| child.agent.as_str() == agent)
+        })?;
         Ok(pass)
     });
     let Some(refusal) = correction else {
@@ -828,7 +851,7 @@ async fn carried_alone(
         at.is_none_or(|pinned| pinned == head),
         "a pinned check is judged at its pin"
     );
-    if let Err(refusal) = carried.check_resolutions(&held.decisions) {
+    if let Err(refusal) = carried.check_resolutions(&held.decisions, |_| false) {
         return Ok(Err(refusal));
     }
     tracing::info!(%head, reads = carried.reads.len(), named = mine.len(), "earlier leads' reviews stand for an unchanged head");
@@ -1362,14 +1385,14 @@ pub(super) async fn missing_review_precheck(
         "a stage's review is checked with its own run"
     );
     assert!(owed >= 1, "only an owed review is checked");
-    if rounds::incomplete_delivery(ctx, stage).await?.is_some() {
-        return Ok(None);
-    }
     let lead = lead_of(stage)?;
-    let beneath = match lead_descendants(ctx, lead).await? {
+    let beneath = match settlement_children(ctx, stage).await? {
         Ok(beneath) => beneath,
         Err(refusal) => return Ok(Some(refusal)),
     };
+    if rounds::incomplete_delivery(ctx, stage).await?.is_some() {
+        return Ok(None);
+    }
     let mut carried = carried_reads(ctx, run, stage, lead).await?;
     if carried.reads.is_empty() {
         return unrun_review(ctx, run, stage, &beneath, owed).await;
@@ -1401,6 +1424,17 @@ fn lead_of(stage: &StageRun) -> Result<&AetherAgentId, ArchonError> {
     stage.aether_agent.as_ref().ok_or_else(|| {
         ArchonError::Protocol(format!("review-holding stage {} has no lead", stage.id))
     })
+}
+
+async fn settlement_children(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+) -> Result<Result<Vec<Descendant>, Refusal>, ArchonError> {
+    let children = lead_descendants(ctx, lead_of(stage)?).await?;
+    if let Ok(beneath) = &children {
+        rounds::sync_at_completion(ctx, stage, Some(beneath)).await?;
+    }
+    Ok(children)
 }
 
 async fn lead_descendants(
@@ -1707,7 +1741,9 @@ async fn carry_lead(
     for child in done {
         // What cannot be read carries nothing: the run needs its own review instead.
         // Boxed: unboxed, the daemon's future overflows the compiler's query depth.
-        let read = Box::pin(carried_read(ctx, run, child, &records, &carried.reads)).await?;
+        let read: std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> =
+            Box::pin(carried_read(ctx, run, child, &records, &carried.reads));
+        let read = read.await?;
         let verdict = match read {
             Ok(verdict) => verdict,
             Err(why) => {
@@ -1718,16 +1754,7 @@ async fn carry_lead(
         let issued = RecordedIds::reading(&records.attempts, child.agent.as_str())
             .unwrap_or(&records.attempts[0]);
         if issued.persistent {
-            let attempt = records
-                .led
-                .iter()
-                .zip(&records.attempts)
-                .find(|(_, ids)| std::ptr::eq(*ids, issued))
-                .expect("one issuing attempt")
-                .0;
-            carried
-                .persistent_attempts
-                .insert(child.agent.to_string(), attempt.id.clone());
+            carried.persistent_reviewers.insert(child.agent.to_string());
         }
         carried.reads.push((child.agent.to_string(), verdict));
         carried

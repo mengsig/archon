@@ -114,7 +114,19 @@ pub(in crate::executor) async fn decide(
     let Some((stage, run, owed)) = eligible(ctx, id).await? else {
         return Ok(Disposition::AsReported);
     };
-    let Ok(found) = reviewers(ctx, &run, &stage, Selection::Settled, owed, None).await? else {
+    let Ok(children) = super::settlement_children(ctx, &stage).await? else {
+        return Ok(Disposition::AsReported);
+    };
+    let Ok(found) = reviewers(
+        ctx,
+        &run,
+        &stage,
+        (&children, Selection::Settled),
+        owed,
+        None,
+    )
+    .await?
+    else {
         return Ok(Disposition::AsReported);
     };
     let Some(review) = found.submission() else {

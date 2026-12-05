@@ -295,6 +295,17 @@ fn probes_of<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> BTreeMap<St
     findings.into_iter().filter_map(carried).collect()
 }
 
+/// Only the owner may give a disposition under the persistent review contract.
+pub(super) fn check_owner(persistent: bool, reviewer: &str, id: &str) -> Result<(), String> {
+    if persistent
+        && let Some((owner, _)) = id.split_once(':')
+        && owner != reviewer
+    {
+        return Err(format!("Reviewer {owner} must verify its own findings."));
+    }
+    Ok(())
+}
+
 impl RecordedIds {
     /// Whether this resume's recorded child boundary puts `agent` in its own attempt.
     pub(super) fn started_before(&self, agent: &str) -> bool {
@@ -423,7 +434,7 @@ impl RecordedIds {
             .chain(verdict.open_findings.iter().flatten())
             .chain(verdict.listed_findings.iter().filter_map(|f| f.id.as_ref()));
         for id in ids {
-            self.check_owner(agent, id)?;
+            check_owner(self.persistent, agent, id)?;
         }
         if verdict.pass
             && let Some(id) = self.open_blockers.iter().find(|id| {
@@ -434,18 +445,6 @@ impl RecordedIds {
             return Err(format!(
                 "Verify your open finding {id} and include its disposition before passing."
             ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn check_owner(&self, agent: &str, id: &str) -> Result<(), String> {
-        if self.persistent
-            && let Some((owner, _)) = id.split_once(':')
-            && owner != agent
-            && (self.created.contains_key(owner)
-                || self.reported.iter().any(|(reviewer, _)| reviewer == owner))
-        {
-            return Err(format!("Reviewer {owner} must verify its own findings."));
         }
         Ok(())
     }

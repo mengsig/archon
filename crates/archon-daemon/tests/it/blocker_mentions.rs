@@ -97,6 +97,7 @@ async fn carried_into_a_retry(resolved: usize) -> (Option<String>, [String; 2]) 
     .await;
     retry_on_branch_of(&h, &item).await;
     let retried = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &retried).await;
     assert_ne!(lead.run, retried.run, "a retry is a new run");
     assert_ne!(lead.aether_agent, retried.aether_agent);
     let third = change(&workspace);

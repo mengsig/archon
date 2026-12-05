@@ -161,11 +161,12 @@ async fn refused(h: &Harness, item: &QueueItem) -> String {
 /// delegated one delta reviewer of its fix: the record names all four, and not
 /// the worker, whose pass is no review.
 #[tokio::test]
-async fn a_retry_on_the_branch_ships_on_one_delta_pass_of_the_new_commits() {
+async fn an_issued_successor_review_on_retry_ships_on_one_delta_pass_of_the_new_commits() {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
+    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     assert_ne!(first.lead, lead_agent(&lead), "a new lead");
     let delta = one_delta_pass(&h, &lead, &first.head, Some(&first.reviewers[0])).await;
     assert!(
@@ -188,6 +189,22 @@ async fn a_retry_on_the_branch_ships_on_one_delta_pass_of_the_new_commits() {
     assert_eq!(
         found, expected,
         "the carried whole reads and the delta pass"
+    );
+}
+
+#[tokio::test]
+async fn a_persistent_reviewer_on_retry_cannot_resolve_another_sessions_finding() {
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let first = first_run_escalates(&h, &item).await;
+    let lead = retried(&h, &item, false).await;
+    let owner = &first.reviewers[0];
+    let reviewer = one_delta_pass(&h, &lead, &first.head, Some(owner)).await;
+    assert_ne!(&reviewer, owner);
+    let error = refused(&h, &item).await;
+    assert!(
+        error.contains(&format!("Reviewer {owner} must verify its own findings")),
+        "{error}"
     );
 }
 

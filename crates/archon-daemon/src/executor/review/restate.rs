@@ -13,6 +13,7 @@ use archon_pipeline::child_brief::{REVIEW_VERDICT_FORMAT, REVIEW_VERDICT_JSON};
 use archon_pipeline::review::UNABLE_REFUSAL;
 
 use self::unable::{Told, Unable, record_readable, record_unable};
+use super::admission::replacement::Replacement;
 use super::record::RecordedIds;
 use super::rounds;
 use super::{open_before_reviewer, own_children, read_settling, result_of, seen_when_settled};
@@ -33,6 +34,10 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Some(stage) = owing_stage(ctx, lead).await? else {
         return Ok(());
     };
+    let replacement = Replacement::load(&*ctx.store.lock().await, &stage)?;
+    if replacement.is_some_and(|binding| binding.owner == reviewer.as_str()) {
+        return Ok(());
+    }
     let beneath = ctx.backend.descendants(lead).await?;
     let Some(child) = settled_reviewer(&beneath, lead, reviewer) else {
         return Ok(());
@@ -69,37 +74,49 @@ pub(in crate::executor) async fn reviewer_unreadable(
     }
     let _round = ctx.coordination.review_rounds.hold(&stage.id).await;
     let mut tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
-    if empty_report && notify_terminal_failed_owner(ctx, &stage, lead, reviewer, &tally).await? {
+    if empty_report && known_empty_completion(ctx, &stage, (lead, reviewer), &tally).await? {
         return Ok(());
     }
     rounds::terminal_unreadable(ctx, &stage, (lead, reviewer), &why, &mut tally).await
 }
 
-async fn notify_terminal_failed_owner(
+async fn known_empty_completion(
     ctx: &DaemonContext,
     stage: &StageRun,
-    lead: &AetherAgentId,
-    reviewer: &AetherAgentId,
+    (lead, reviewer): (&AetherAgentId, &AetherAgentId),
     tally: &rounds::Tally,
 ) -> Result<bool, ArchonError> {
-    let latest = tally
+    let Some(latest) = tally
         .reports
         .iter()
         .rev()
-        .find(|report| report.agent == reviewer.as_str());
-    let Some(base) = latest
-        .filter(|report| report.pass == Some(false))
-        .and_then(|report| report.head.as_deref())
+        .find(|report| report.agent == reviewer.as_str())
     else {
         return Ok(false);
     };
+    if tally.replacement.is_none()
+        && tally.admitted_reviewers.len() == 1
+        && tally.escalations.is_empty()
+        && latest.pass == Some(false)
+        && let Some(base) = latest.head.as_deref()
+    {
+        notify_terminal_failed_owner(ctx, stage, (lead, reviewer), base, tally).await?;
+    }
+    Ok(true)
+}
+
+async fn notify_terminal_failed_owner(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (lead, reviewer): (&AetherAgentId, &AetherAgentId),
+    base: &str,
+    tally: &rounds::Tally,
+) -> Result<(), ArchonError> {
     assert_ne!(
         lead, reviewer,
         "a stage lead cannot replace itself as reviewer"
     );
     assert!(!base.is_empty(), "the recorded fail names its head");
-    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
-    let head = crate::executor::restatement::corrections::head_of(&workspace).await?;
     let findings =
         super::record::Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1);
     let owned = findings.findings.values().filter(|finding| {
@@ -117,14 +134,17 @@ async fn notify_terminal_failed_owner(
     };
     let text = format!(
         "Reviewer {reviewer} completed after reporting a fail at {base}. Its recorded fail stands. \
-         Delegate a replacement reviewer and give it the fix delta from base {base} to your new \
-         head (currently {head}). {open}"
+         Delegate a replacement reviewer and give it the fix delta from base {base} to your new head. {open}"
     );
-    let key = format!("archon:replace-terminal-reviewer:{}:{reviewer}", stage.id);
+    let key = format!(
+        "archon:replace-terminal-reviewer:{}:{reviewer}:{}",
+        stage.id,
+        super::handoff::digest(&text),
+    );
     if let Some(refusal) = rounds::tell(ctx, lead, &text, &key).await? {
         tracing::warn!(stage = %stage.id, %lead, %reviewer, %refusal, "replacement note refused");
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Why a reviewer whose task failed could not run, from its error; `None` for

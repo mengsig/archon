@@ -12,6 +12,7 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::model::ModelRef;
+use archon_core::ports::DescendantState;
 use archon_core::run::StageRun;
 use archon_pipeline::spec::MAX_REVIEWERS_PER_ATTEMPT;
 use archon_queue::Store;
@@ -30,6 +31,8 @@ pub(crate) struct WaitingReviewer {
     pub stage: StageRunId,
     pub lead: AetherAgentId,
     pub agent: AetherAgentId,
+    #[serde(default)]
+    paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,13 +59,18 @@ pub async fn on_reviewer_created(
         "only live stages admit reviewers"
     );
     let owed = reviewers_owed(ctx, stage).await;
-    let _queue = ctx.coordination.reviewer_admission.lock().await;
+    let queue = ctx.coordination.reviewer_admission.lock().await;
+    if discard_terminal_admission(ctx, stage, agent).await? {
+        drop(queue);
+        admit_waiting(ctx).await?;
+        return Ok(None);
+    }
     let ended = if owed == Some(1) {
         replacement::recount_terminal_owner(ctx, stage, lead, agent).await?
     } else {
         None
     };
-    let _rounds = ctx.coordination.review_rounds.hold(&stage.id).await;
+    let rounds = ctx.coordination.review_rounds.hold(&stage.id).await;
     let cap = resolve::caps(ctx).await.max_parallel_agents as usize;
     let binding = if owed == Some(1) {
         Replacement::for_admission(ctx, stage, agent, ended.as_ref()).await?
@@ -80,25 +88,83 @@ pub async fn on_reviewer_created(
             (owed, binding.as_ref()),
         )?
     };
-    if !matches!(decision, Decision::Refuse(_)) {
-        match binding {
-            Some(binding) => binding.handoff(ctx, stage, agent).await?,
-            None => send_review_context(ctx, stage, agent).await?,
-        }
+    if let Decision::Refuse(reason) = decision {
+        return Ok(Some(reason));
     }
-    match decision {
-        Decision::Admitted => Ok(None),
-        Decision::Wait => {
-            tracing::info!(stage = %stage.id, %agent, cap, "reviewer waiting for parallel-agent slot");
-            ctx.backend.pause_agent(agent).await?;
-            drop(_rounds);
-            drop(_queue);
-            if ended.is_some() {
-                admit_waiting(ctx).await?;
-            }
-            Ok(None)
+    let waiting = matches!(decision, Decision::Wait);
+    let handoff = finish_admission(ctx, stage, agent, waiting, binding.as_ref()).await;
+    drop(rounds);
+    drop(queue);
+    if let Err(error) = handoff {
+        if !ended_after_refusal(ctx, stage, agent, &error).await? {
+            return Err(error);
         }
-        Decision::Refuse(reason) => Ok(Some(reason)),
+        on_reviewer_ended(ctx, agent).await?;
+    } else if waiting {
+        admit_waiting(ctx).await?;
+    }
+    Ok(None)
+}
+
+async fn discard_terminal_admission(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    candidate: &AetherAgentId,
+) -> Result<bool, ArchonError> {
+    let _rounds = ctx.coordination.review_rounds.hold(&stage.id).await;
+    let (tally, queued) = {
+        let store = ctx.store.lock().await;
+        let queued = load_waiting(&store)?
+            .iter()
+            .any(|entry| entry.agent == *candidate);
+        (rounds::load_from(&store, &stage.id)?, queued)
+    };
+    let admitted = &tally.admitted_reviewers;
+    let waiter = tally
+        .replacement
+        .filter(|binding| !admitted.contains(&binding.successor));
+    let terminal = if queued
+        || admitted.iter().any(|agent| agent == candidate.as_str())
+        || waiter
+            .as_ref()
+            .is_some_and(|binding| binding.successor == candidate.as_str())
+    {
+        candidate.clone()
+    } else if let Some(binding) = waiter {
+        assert_ne!(binding.owner, binding.successor);
+        assert!(admitted.contains(&binding.owner));
+        AetherAgentId::parse(&binding.successor)?
+    } else {
+        return Ok(false);
+    };
+    if !reviewer_ended(ctx, stage, &terminal).await? {
+        return Ok(false);
+    }
+    remove_reviewer(&mut *ctx.store.lock().await, &stage.id, &terminal)?;
+    Ok(terminal == *candidate)
+}
+
+async fn finish_admission(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    agent: &AetherAgentId,
+    waiting: bool,
+    replacement: Option<&Replacement>,
+) -> Result<(), ArchonError> {
+    assert!(
+        stage
+            .aether_agent
+            .as_ref()
+            .is_some_and(|lead| lead != agent)
+    );
+    assert!(!stage.state.is_terminal());
+    if waiting {
+        tracing::info!(stage = %stage.id, %agent, "reviewer waiting for parallel-agent slot");
+        pause_waiter(ctx, &stage.id, agent).await?;
+    }
+    match replacement {
+        Some(binding) => binding.handoff(ctx, stage, agent).await,
+        None => send_review_context(ctx, stage, agent).await,
     }
 }
 
@@ -123,6 +189,8 @@ fn decide_admission(
     cap: usize,
     (owed, replacement): (Option<u32>, Option<&Replacement>),
 ) -> Result<Decision, ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    assert_ne!(lead, agent);
     let live = live_stage_ids(store)?;
     let mut active = prune_active(load_active(store)?, &live);
     let mut waiting = prune_waiting(load_waiting(store)?, &live);
@@ -159,17 +227,16 @@ fn decide_admission(
             stage: stage.id.clone(),
             agent: agent.clone(),
         });
-        save_active(store, &active)?;
-        save_waiting(store, &waiting)?;
+        save_admission(store, &active, &waiting)?;
         return Ok(Decision::Admitted);
     }
     waiting.push(WaitingReviewer {
         stage: stage.id.clone(),
         lead: lead.clone(),
         agent: agent.clone(),
+        paused: false,
     });
-    save_active(store, &active)?;
-    save_waiting(store, &waiting)?;
+    save_admission(store, &active, &waiting)?;
     Ok(Decision::Wait)
 }
 
@@ -208,17 +275,7 @@ fn level_refusal(
         return Ok(None);
     }
     if let Some(escalation) = tally.escalations.first() {
-        let catalog = store.model_catalog();
-        let requested: ModelRef = escalation
-            .request
-            .model
-            .parse()
-            .map_err(|e| ArchonError::Corrupt(format!("stored escalation model: {e}")))?;
-        let requested_model = model.is_some_and(|actual| {
-            catalog.canonical_alias(actual) == catalog.canonical_alias(&requested)
-        });
-        return Ok((!requested_model)
-            .then(|| format!("Start the second reviewer on the requested model {requested}.")));
+        return escalation_model_refusal(store, model, &escalation.request.model);
     }
     if owed == Some(1) {
         return Ok(Some(
@@ -232,6 +289,22 @@ fn level_refusal(
         ));
     }
     Ok(None)
+}
+
+fn escalation_model_refusal(
+    store: &Store,
+    model: Option<&ModelRef>,
+    requested: &str,
+) -> Result<Option<String>, ArchonError> {
+    let requested: ModelRef = requested
+        .parse()
+        .map_err(|e| ArchonError::Corrupt(format!("stored escalation model: {e}")))?;
+    let catalog = store.model_catalog();
+    let requested_model = model.is_some_and(|actual| {
+        catalog.canonical_alias(actual) == catalog.canonical_alias(&requested)
+    });
+    Ok((!requested_model)
+        .then(|| format!("Start the second reviewer on the requested model {requested}.")))
 }
 
 async fn send_review_context(
@@ -275,44 +348,99 @@ async fn send_review_context(
     Ok(())
 }
 
-/// Release any slot held by `agent` (or remove it from the wait queue if it
-/// ended while waiting) and resume waiting reviewers as slots open.
+/// Release a terminal agent's slot and resume waiting reviewers as slots open.
 pub async fn on_reviewer_ended(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
 ) -> Result<(), ArchonError> {
-    let changed = {
+    {
         let _queue = ctx.coordination.reviewer_admission.lock().await;
-        let (mut active, mut waiting) = {
+        let stage = {
             let store = ctx.store.lock().await;
-            (load_active(&store)?, load_waiting(&store)?)
-        };
-        let waiting_stage = waiting
-            .iter()
-            .find(|entry| entry.agent == *agent)
-            .map(|entry| entry.stage.clone());
-        let before = (active.len(), waiting.len());
-        active.retain(|a| a.agent != *agent);
-        waiting.retain(|w| w.agent != *agent);
-        let changed = (active.len(), waiting.len()) != before;
-        if changed {
-            let _rounds = match &waiting_stage {
-                Some(stage) => Some(ctx.coordination.review_rounds.hold(stage).await),
-                None => None,
+            let active = load_active(&store)?;
+            let waiting = load_waiting(&store)?;
+            let stage = active
+                .iter()
+                .find(|entry| entry.agent == *agent)
+                .map(|entry| &entry.stage)
+                .or_else(|| {
+                    waiting
+                        .iter()
+                        .find(|entry| entry.agent == *agent)
+                        .map(|entry| &entry.stage)
+                });
+            let Some(stage) = stage else {
+                return Ok(());
             };
-            let mut store = ctx.store.lock().await;
-            if let Some(stage) = waiting_stage {
-                Replacement::discard_waiter(&mut store, &stage, agent)?;
-            }
-            save_active(&mut store, &active)?;
-            save_waiting(&mut store, &waiting)?;
+            store.stage_run(stage)?
+        };
+        if !reviewer_ended(ctx, &stage, agent).await? {
+            return Ok(());
         }
-        changed
-    };
-    if changed {
-        admit_waiting(ctx).await?;
+        let _rounds = ctx.coordination.review_rounds.hold(&stage.id).await;
+        remove_reviewer(&mut *ctx.store.lock().await, &stage.id, agent)?;
     }
-    Ok(())
+    admit_waiting(ctx).await
+}
+
+async fn reviewer_ended(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    agent: &AetherAgentId,
+) -> Result<bool, ArchonError> {
+    if let Some(lead) = &stage.aether_agent {
+        assert_ne!(lead, agent, "a stage lead has no reviewer slot");
+        let children = ctx.backend.descendants(lead).await?;
+        if let Some(child) =
+            super::direct_reviewers(lead, &children).find(|child| child.agent == *agent)
+        {
+            return Ok(child.state != DescendantState::Live);
+        }
+    }
+    ctx.backend.is_stopped(agent).await
+}
+
+async fn ended_after_refusal(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    agent: &AetherAgentId,
+    error: &ArchonError,
+) -> Result<bool, ArchonError> {
+    if !matches!(
+        error,
+        ArchonError::Aether(_)
+            | ArchonError::Invalid(_)
+            | ArchonError::InvalidTransition(_)
+            | ArchonError::NotFound(_)
+    ) || !reviewer_ended(ctx, stage, agent).await?
+    {
+        return Ok(false);
+    }
+    tracing::info!(stage = %stage.id, %agent, %error, "reviewer ended during admission");
+    Ok(true)
+}
+
+fn remove_reviewer(
+    store: &mut Store,
+    stage: &StageRunId,
+    agent: &AetherAgentId,
+) -> Result<(), ArchonError> {
+    let mut active = load_active(store)?;
+    let mut waiting = load_waiting(store)?;
+    assert!(
+        active
+            .iter()
+            .all(|entry| entry.agent != *agent || entry.stage == *stage)
+    );
+    assert!(
+        waiting
+            .iter()
+            .all(|entry| entry.agent != *agent || entry.stage == *stage)
+    );
+    active.retain(|entry| entry.agent != *agent);
+    waiting.retain(|entry| entry.agent != *agent);
+    Replacement::retire(store, stage, agent)?;
+    save_admission(store, &active, &waiting)
 }
 
 /// Resume waiting reviewers in FIFO order while parallel-agent slots are free.
@@ -353,36 +481,86 @@ pub async fn admit_waiting(ctx: &DaemonContext) -> Result<(), ArchonError> {
 
 async fn resume_waiter(ctx: &DaemonContext, entry: &WaitingReviewer) -> Result<(), ArchonError> {
     let _rounds = ctx.coordination.review_rounds.hold(&entry.stage).await;
+    let stage = ctx.store.lock().await.stage_run(&entry.stage)?;
+    if stage.state.is_terminal() || reviewer_ended(ctx, &stage, &entry.agent).await? {
+        return remove_reviewer(&mut *ctx.store.lock().await, &entry.stage, &entry.agent);
+    }
     let full = rounds::additional_reviewer_exceeds_cap(
         &*ctx.store.lock().await,
         &entry.stage,
         &entry.agent,
     )?;
-    if full {
+    let resumed = if full {
         let reason = format!(
             "reviewer cap reached (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers per stage attempt)"
         );
-        ctx.backend.cancel(&entry.agent, &reason).await?;
+        ctx.backend.cancel(&entry.agent, &reason).await
     } else {
-        ctx.backend.resume_agent(&entry.agent).await?;
+        prepare_waiter(ctx, &stage, entry).await
+    };
+    if let Err(error) = resumed {
+        if !ended_after_refusal(ctx, &stage, &entry.agent, &error).await? {
+            return Err(error);
+        }
+        return remove_reviewer(&mut *ctx.store.lock().await, &entry.stage, &entry.agent);
     }
     let mut store = ctx.store.lock().await;
+    let mut active = prune_active(load_active(&store)?, &live_stage_ids(&store)?);
     if full {
         rounds::mark_reviewer_cap_hit(&mut store, &entry.stage)?;
+        Replacement::retire(&mut store, &entry.stage, &entry.agent)?;
     } else {
         rounds::record_admitted(&mut store, &entry.stage, &entry.agent)?;
-        let mut active = prune_active(load_active(&store)?, &live_stage_ids(&store)?);
+        assert!(active.iter().all(|active| active.agent != entry.agent));
         active.push(ActiveReviewer {
             idle: false,
             stage: entry.stage.clone(),
             agent: entry.agent.clone(),
         });
-        save_active(&mut store, &active)?;
     }
     let mut waiting = load_waiting(&store)?;
-    assert_eq!(waiting.first(), Some(entry), "only the head is resumed");
+    assert_eq!(
+        waiting.first().map(|head| &head.agent),
+        Some(&entry.agent),
+        "only the head is resumed"
+    );
     waiting.remove(0);
-    save_waiting(&mut store, &waiting)
+    save_admission(&mut store, &active, &waiting)
+}
+
+async fn prepare_waiter(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    entry: &WaitingReviewer,
+) -> Result<(), ArchonError> {
+    assert_eq!(stage.id, entry.stage);
+    assert_eq!(stage.aether_agent.as_ref(), Some(&entry.lead));
+    pause_waiter(ctx, &entry.stage, &entry.agent).await?;
+    let binding = Replacement::load(&*ctx.store.lock().await, stage)?;
+    if let Some(binding) = binding.filter(|binding| binding.successor == entry.agent.as_str()) {
+        binding.handoff(ctx, stage, &entry.agent).await?;
+    }
+    ctx.backend.resume_agent(&entry.agent).await
+}
+
+async fn pause_waiter(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    agent: &AetherAgentId,
+) -> Result<(), ArchonError> {
+    let mut waiting = load_waiting(&*ctx.store.lock().await)?;
+    let entry = waiting
+        .iter_mut()
+        .find(|entry| entry.agent == *agent)
+        .expect("queue holds the waiter");
+    assert_eq!(&entry.stage, stage);
+    assert_ne!(entry.lead, entry.agent);
+    if !entry.paused {
+        ctx.backend.pause_agent(agent).await?;
+        entry.paused = true;
+        save_waiting(&mut *ctx.store.lock().await, &waiting)?;
+    }
+    Ok(())
 }
 
 fn idle_leads(store: &Store, live: &BTreeSet<StageRunId>) -> Result<Vec<StageRunId>, ArchonError> {
@@ -528,6 +706,33 @@ fn load_waiting(store: &Store) -> Result<Vec<WaitingReviewer>, ArchonError> {
 
 fn save_waiting(store: &mut Store, list: &[WaitingReviewer]) -> Result<(), ArchonError> {
     save_json(store, WAITING_KEY, list)
+}
+
+fn save_admission(
+    store: &mut Store,
+    active: &[ActiveReviewer],
+    waiting: &[WaitingReviewer],
+) -> Result<(), ArchonError> {
+    debug_assert!(waiting.iter().all(|entry| entry.lead != entry.agent));
+    let active = (!active.is_empty())
+        .then(|| serde_json::to_string(active))
+        .transpose()?;
+    let waiting = (!waiting.is_empty())
+        .then(|| serde_json::to_string(waiting))
+        .transpose()?;
+    let mut set = Vec::new();
+    let mut delete = Vec::new();
+    for (key, value) in [
+        (ACTIVE_KEY, active.as_deref()),
+        (WAITING_KEY, waiting.as_deref()),
+    ] {
+        if let Some(raw) = value {
+            set.push((key, raw));
+        } else {
+            delete.push(key);
+        }
+    }
+    store.kv_update(&set, &delete)
 }
 
 fn load_json<T: for<'de> Deserialize<'de>>(

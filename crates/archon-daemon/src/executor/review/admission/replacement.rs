@@ -54,7 +54,7 @@ impl Replacement {
         )
     }
 
-    pub(super) fn discard_waiter(
+    pub(super) fn retire(
         store: &mut Store,
         stage: &StageRunId,
         agent: &AetherAgentId,
@@ -63,14 +63,16 @@ impl Replacement {
         let Some(binding) = &tally.replacement else {
             return Ok(());
         };
-        if binding.successor != agent.as_str()
-            || tally.admitted_reviewers.contains(&binding.successor)
-        {
+        if binding.successor != agent.as_str() {
             return Ok(());
         }
         assert!(tally.admitted_reviewers.contains(&binding.owner));
         assert_ne!(binding.owner, binding.successor);
-        tally.replacement = None;
+        if tally.admitted_reviewers.contains(&binding.successor) {
+            tally.reviewer_cap_hit = true;
+        } else {
+            tally.replacement = None;
+        }
         store.kv_set(&review_tally_key(stage), &serde_json::to_string(&tally)?)
     }
 
@@ -209,8 +211,10 @@ pub(super) async fn recount_terminal_owner(
             match ctx.backend.task_outcome(task).await {
                 // It can take time for Aether to publish the result after the agent ends.
                 Ok(None) => {}
-                Err(error) if super::super::transient(&error) => return Err(error),
-                _ => rounds::reviewer_settled(ctx, lead, &owner).await?,
+                Err(error) if super::super::transient(&error) || error.is_store() => {
+                    return Err(error);
+                }
+                Ok(Some(_)) | Err(_) => rounds::reviewer_settled(ctx, lead, &owner).await?,
             }
         }
         Some(_) => {}

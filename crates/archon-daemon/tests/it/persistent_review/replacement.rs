@@ -1,6 +1,9 @@
 use std::time::Duration;
 
 use archon_aether::events::{AetherEvent, EventKind};
+use archon_aether::wire::TaskResult;
+use archon_core::error::ArchonError;
+use archon_core::ports::AgentBackend;
 
 use super::*;
 
@@ -12,6 +15,56 @@ async fn terminal_owner_is_replaced_and_the_fix_passes_precheck_on_first_submit(
 #[tokio::test]
 async fn replacement_admission_counts_a_completed_result_before_its_event() {
     completed_owner_replacement(false).await;
+}
+
+#[tokio::test]
+async fn a_task_result_does_not_release_a_reviewer_that_can_still_receive_a_fix() {
+    let (h, _gh, _item, stage, work) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let initial = change(&work);
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let fail = failing_verdict(
+        &initial["commit"],
+        None,
+        json!([blocking_finding("unchecked input")]),
+        None,
+    );
+    h.backend.settle_delegated_task(&owner, fail.clone());
+    let event = AetherEvent {
+        seq: 42,
+        at: archon_core::now(),
+        agent: Some(owner.clone()),
+        task: None,
+        parent: Some(lead.clone()),
+        run: None,
+        kind: EventKind::TaskCompleted {
+            result: TaskResult {
+                summary: String::new(),
+                structured: Some(fail),
+                artifacts: Vec::new(),
+            },
+        },
+    };
+    crate::review_rounds::handle(&h, &event).await;
+    let active = h.kv("review_active").await.unwrap();
+    assert!(active.contains(owner.as_str()), "{active}");
+    let fixed = change(&work);
+    let fix = format!(
+        "Verify fix: base={} head={}",
+        initial["commit"], fixed["commit"]
+    );
+    h.backend
+        .send_message(&owner, &fix, "review-fix")
+        .await
+        .unwrap();
+    assert!(h.backend.messages().contains(&(owner.clone(), fix)));
+    let (_extra, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert!(
+        refusal
+            .unwrap()
+            .contains("requires the first reviewer's escalation")
+    );
 }
 
 async fn completed_owner_replacement(settled_event: bool) {
@@ -26,13 +79,21 @@ async fn completed_owner_replacement(settled_event: bool) {
         json!([blocking_finding("unchecked input")]),
         None,
     );
-    h.backend.complete_delegated(&owner, fail);
     if settled_event {
+        submit_round(&h, &owner, "fail", fail).await;
+        h.backend.complete_delegated(&owner, json!({}));
         executor::reviewer_settled(&h.ctx, lead, &owner)
             .await
             .unwrap();
+        assert!(notes_for(&h, lead).iter().any(|note| {
+            note.contains("completed after reporting a fail")
+                && note.contains(&format!("{owner}:1"))
+        }));
+    } else {
+        h.backend.complete_delegated(&owner, fail);
     }
     let fixed = change(&work);
+    assert_fix_message_refused(&h, lead, &owner, &initial, &fixed).await;
     let id = format!("{owner}:1");
     let replacement = replace_reviewer(&h, &stage, lead).await;
     let notes = notes_for(&h, &replacement);
@@ -44,7 +105,11 @@ async fn completed_owner_replacement(settled_event: bool) {
     );
     let pass = passing_verdict(&fixed["commit"], initial["commit"].as_str(), vec![id]);
     submit_round(&h, &replacement, "pass", pass.clone()).await;
-    h.backend.complete_delegated(&replacement, pass);
+    let final_result = if settled_event { json!({}) } else { pass };
+    h.backend.complete_delegated(&replacement, final_result);
+    executor::on_reviewer_ended(&h.ctx, &replacement)
+        .await
+        .unwrap();
     executor::reviewer_settled(&h.ctx, lead, &replacement)
         .await
         .unwrap();
@@ -58,6 +123,38 @@ async fn completed_owner_replacement(settled_event: bool) {
     .await;
     assert!(delivered_summary(&h, &item).await.contains("REVIEW: pass"));
     assert!(gh.created().1.contains("REVIEW: pass"));
+}
+
+async fn assert_fix_message_refused(
+    h: &Harness,
+    lead: &AetherAgentId,
+    owner: &AetherAgentId,
+    base: &Value,
+    head: &Value,
+) {
+    assert!(
+        h.backend
+            .descendants(lead)
+            .await
+            .unwrap()
+            .iter()
+            .any(|child| { child.agent == *owner && child.state == DescendantState::Completed })
+    );
+    let refusal = "cannot send message to a completed agent";
+    h.backend
+        .fail_next_message(ArchonError::Invalid(refusal.into()));
+    let fix = format!(
+        "Verify fix: base={} head={}",
+        base["commit"], head["commit"]
+    );
+    let result = h.backend.send_message(owner, &fix, "review-fix").await;
+    assert!(matches!(result, Err(ArchonError::Invalid(reason)) if reason == refusal));
+    assert!(
+        h.backend
+            .messages()
+            .iter()
+            .all(|(to, text)| to != owner || text != &fix)
+    );
 }
 
 #[tokio::test]
@@ -96,6 +193,50 @@ async fn stopped_owner_can_be_replaced_but_its_blockers_need_dispositions() {
 #[tokio::test]
 async fn stopped_owner_without_a_result_is_replaced_with_a_whole_change_review() {
     replace_owner_without_a_verdict(DescendantState::Stopped).await;
+}
+
+#[tokio::test]
+async fn a_stopped_replacement_exhausts_the_cap_without_a_third_request() {
+    let (h, gh, item, stage, work) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let initial = change(&work);
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let fail = failing_verdict(
+        &initial["commit"],
+        None,
+        json!([blocking_finding("unchecked input")]),
+        None,
+    );
+    submit_round(&h, &owner, "fail", fail).await;
+    h.backend.end_delegated(&owner, DescendantState::Stopped);
+    let fixed = change(&work);
+    let successor = replace_reviewer(&h, &stage, lead).await;
+    let incomplete = json!({"review":{"verdict":"incomplete","reviewers":[owner]}});
+    let record = ship_with(fixed, incomplete);
+    executor::on_reviewer_ended(&h.ctx, &successor)
+        .await
+        .unwrap();
+    let while_live = submit_verdict(&h, lead, "ship", Some(record.clone())).await;
+    assert!(while_live.is_err(), "a live replacement can keep reviewing");
+
+    h.backend
+        .end_delegated(&successor, DescendantState::Stopped);
+    executor::on_reviewer_ended(&h.ctx, &successor)
+        .await
+        .unwrap();
+
+    let precheck = submit_verdict(&h, lead, "ship", Some(record.clone())).await;
+    assert!(matches!(precheck, Ok(Reply::Ok)), "{precheck:?}");
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Committed the fix.".into(),
+        structured: Some(record.clone()),
+    })
+    .await;
+    let summary = delivered_summary(&h, &item).await;
+    assert!(summary.contains("reviewer cap"), "{summary}");
+    assert!(summary.contains("open blocking findings: 1"), "{summary}");
+    assert!(gh.created().1.contains("REVIEW: incomplete"));
 }
 
 #[tokio::test]
@@ -172,6 +313,13 @@ async fn replacement_handoff_is_stable_when_admission_replays_after_head_moves()
     .expect("replay must keep the first handoff");
     assert_eq!(replay, None);
     assert_eq!(notes_for(&h, &successor), notes);
+    let old_admission = executor::on_reviewer_created(&h.ctx, &stage, lead, &owner, None).await;
+    assert!(matches!(old_admission, Ok(None)), "{old_admission:?}");
+    let active = h.kv("review_active").await.unwrap();
+    assert!(
+        active.contains(successor.as_str()) && !active.contains(owner.as_str()),
+        "{active}"
+    );
     let pass = passing_verdict(&final_head["commit"], initial["commit"].as_str(), vec![]);
     submit_round(&h, &successor, "pass", pass.clone()).await;
     h.backend.complete_delegated(&successor, pass);
@@ -181,7 +329,115 @@ async fn replacement_handoff_is_stable_when_admission_replays_after_head_moves()
 }
 
 #[tokio::test]
+async fn a_late_owner_failure_must_be_disposed_of_before_shipping() {
+    let (h, _gh, _item, stage, work) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let base = change(&work);
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    h.backend.unsettle_delegated(&owner);
+    let fixed = change(&work);
+    let successor = replace_reviewer(&h, &stage, lead).await;
+    assert!(notes_for(&h, &successor)[0].contains("whole change"));
+    let pass = passing_verdict(&fixed["commit"], None, vec![]);
+    submit_round(&h, &successor, "pass", pass).await;
+
+    let failing = failing_verdict(
+        &base["commit"],
+        None,
+        json!([blocking_finding("late finding")]),
+        None,
+    );
+    h.backend.complete_delegated(&owner, failing);
+    executor::reviewer_settled(&h.ctx, lead, &owner)
+        .await
+        .unwrap();
+    let record = ship_with(fixed.clone(), pass_by(std::slice::from_ref(&successor)));
+    let refused = submit_verdict(&h, lead, "ship", Some(record.clone())).await;
+    assert!(
+        refused.is_err(),
+        "a pass cannot drop the late finding: {refused:?}"
+    );
+
+    let verified = passing_verdict(&fixed["commit"], None, vec![format!("{owner}:1")]);
+    submit_round(&h, &successor, "pass with disposition", verified.clone()).await;
+    h.backend.complete_delegated(&successor, verified);
+    let precheck = submit_verdict(&h, lead, "ship", Some(record)).await;
+    assert!(matches!(precheck, Ok(Reply::Ok)), "{precheck:?}");
+}
+
+#[tokio::test]
+async fn a_queued_replacement_retries_its_handoff_before_it_resumes() {
+    let (h, stage, owner) = admit_owner_at_cap().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    h.backend.end_delegated(&owner, DescendantState::Stopped);
+    let successor = h.backend.delegate(lead, REVIEW_MODEL);
+    h.backend
+        .fail_next_message(ArchonError::Unavailable("handoff reply lost".into()));
+    let result = executor::on_reviewer_created(&h.ctx, &stage, lead, &successor, None).await;
+    assert!(
+        matches!(result, Err(ArchonError::Unavailable(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        h.backend.paused_agents(),
+        [owner.clone(), successor.clone()]
+    );
+    assert!(notes_for(&h, &successor).is_empty());
+
+    let work = h.ctx.store.lock().await.run(&stage.run).unwrap().workspace;
+    let old = crate::common::delivery::record(&work);
+    let next = change(&work);
+    crate::review_rounds::handle(&h, &lead_waiting(lead, 44)).await;
+    assert_eq!(h.backend.resumed_agents(), [owner, successor.clone()]);
+    let notes = notes_for(&h, &successor);
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].contains(old["commit"].as_str().unwrap()),
+        "{notes:?}"
+    );
+    assert!(
+        !notes[0].contains(next["commit"].as_str().unwrap()),
+        "{notes:?}"
+    );
+}
+
+#[tokio::test]
 async fn stopped_replacement_waiter_does_not_spend_the_second_admission() {
+    replace_stopped_waiter(true).await;
+}
+
+#[tokio::test]
+async fn replacement_admission_can_remove_a_stopped_waiter_before_its_event() {
+    replace_stopped_waiter(false).await;
+}
+
+async fn replace_stopped_waiter(ended_event: bool) {
+    let (h, stage, owner) = admit_owner_at_cap().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    h.backend.end_delegated(&owner, DescendantState::Stopped);
+    let waiter = replace_reviewer(&h, &stage, lead).await;
+    assert_eq!(h.backend.paused_agents(), [owner.clone(), waiter.clone()]);
+    h.backend.end_delegated(&waiter, DescendantState::Stopped);
+    if ended_event {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            executor::on_reviewer_ended(&h.ctx, &waiter),
+        )
+        .await
+        .expect("terminal waiter removal must finish")
+        .unwrap();
+    }
+
+    let successor = replace_reviewer(&h, &stage, lead).await;
+    assert_eq!(
+        h.backend.paused_agents(),
+        [owner, waiter, successor.clone()]
+    );
+    assert_eq!(notes_for(&h, &successor).len(), 1);
+}
+
+async fn admit_owner_at_cap() -> (Harness, StageRun, AetherAgentId) {
     let mut config = Config::default();
     config.limits.max_parallel_agents = 1;
     let h = Harness::with_config(config).await;
@@ -191,15 +447,7 @@ async fn stopped_replacement_waiter_does_not_spend_the_second_admission() {
     let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
     assert_eq!(refusal, None);
     assert_eq!(h.backend.paused_agents(), [owner.clone()]);
-    let waiting = AetherEvent {
-        seq: 42,
-        at: archon_core::now(),
-        agent: Some(lead.clone()),
-        task: None,
-        parent: None,
-        run: None,
-        kind: EventKind::AgentWaiting { idle: false },
-    };
+    let waiting = lead_waiting(lead, 42);
     crate::review_rounds::handle(&h, &waiting).await;
     assert_eq!(h.backend.resumed_agents(), [owner.clone()]);
     let started = AetherEvent {
@@ -208,25 +456,19 @@ async fn stopped_replacement_waiter_does_not_spend_the_second_admission() {
         ..waiting
     };
     crate::review_rounds::handle(&h, &started).await;
+    (h, stage, owner)
+}
 
-    h.backend.end_delegated(&owner, DescendantState::Stopped);
-    let waiter = replace_reviewer(&h, &stage, lead).await;
-    assert_eq!(h.backend.paused_agents(), [owner.clone(), waiter.clone()]);
-    h.backend.end_delegated(&waiter, DescendantState::Stopped);
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        executor::on_reviewer_ended(&h.ctx, &waiter),
-    )
-    .await
-    .expect("terminal waiter removal must finish")
-    .unwrap();
-
-    let successor = replace_reviewer(&h, &stage, lead).await;
-    assert_eq!(
-        h.backend.paused_agents(),
-        [owner, waiter, successor.clone()]
-    );
-    assert_eq!(notes_for(&h, &successor).len(), 1);
+fn lead_waiting(lead: &AetherAgentId, seq: u64) -> AetherEvent {
+    AetherEvent {
+        seq,
+        at: archon_core::now(),
+        agent: Some(lead.clone()),
+        task: None,
+        parent: None,
+        run: None,
+        kind: EventKind::AgentWaiting { idle: false },
+    }
 }
 
 async fn replace_reviewer(h: &Harness, stage: &StageRun, lead: &AetherAgentId) -> AetherAgentId {

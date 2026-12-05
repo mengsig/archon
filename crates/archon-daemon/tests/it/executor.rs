@@ -3108,8 +3108,7 @@ async fn adaptive_refuses_a_pass_whose_reviewer_aether_does_not_show() {
     assert!(review["unverified"].as_str().is_some());
 }
 
-/// A completed child is not a reviewer by completing: the builder the lead
-/// names returned no verdict, even on the model the 1.0 record named.
+/// A worker cannot attest to its own work while the delegated reviewer is still reading.
 #[tokio::test]
 async fn a_completed_builder_named_as_the_reviewer_is_no_review() {
     let h = Harness::new().await;
@@ -3121,8 +3120,9 @@ async fn a_completed_builder_named_as_the_reviewer_is_no_review() {
     let mut named = pass_by(std::slice::from_ref(&builder));
     named["review"]["reviewer_model"] = REVIEW_MODEL.into();
     let built = shipped_by(&h, &lead, "Built with a helper", named).await;
-    let work = serde_json::json!({"summary": "implemented the parser", "files": 3});
-    h.backend.complete_delegated(&builder, work);
+    h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
+    h.backend
+        .complete_delegated(&builder, verdict_on(&built, "pass"));
     h.settle_running(|_| built.clone()).await;
     let error = refused_review(&h, &item).await;
     assert!(error.contains(builder.as_str()), "{error}");

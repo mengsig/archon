@@ -8,7 +8,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
-use archon_core::run::{StageOutcome, StageRun, Verdict, VerdictNote};
+use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::child_brief::{REVIEW_VERDICT_FORMAT, REVIEW_VERDICT_JSON};
 use archon_pipeline::review::UNABLE_REFUSAL;
 
@@ -55,9 +55,7 @@ pub(in crate::executor) async fn reviewer_unreadable(
     }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage, &beneath)?;
     let open = open_before_reviewer(ctx, (&stage, &beneath), &child.agent, None);
-    let empty_report = matches!(&outcome, StageOutcome::Completed { summary, structured }
-        if summary.trim().is_empty()
-            && Verdict::read(summary, structured.as_ref()).1 == Some(VerdictNote::MissingVerdictLine));
+    let empty_report = empty_completion(&outcome);
     let why = match read_settling(outcome, (&child.agent, &recorded), open).await? {
         Ok(_) => return replaced_unable(ctx, &stage.id, &beneath, child).await,
         Err(why) => why,
@@ -78,6 +76,12 @@ pub(in crate::executor) async fn reviewer_unreadable(
         return Ok(());
     }
     rounds::terminal_unreadable(ctx, &stage, (lead, reviewer), &why, &mut tally).await
+}
+
+pub(super) fn empty_completion(outcome: &StageOutcome) -> bool {
+    matches!(outcome, StageOutcome::Completed { summary, structured }
+        if summary.trim().is_empty() && structured.as_ref().is_none_or(|data|
+            data.is_null() || data.as_object().is_some_and(|fields| fields.is_empty())))
 }
 
 async fn known_empty_completion(

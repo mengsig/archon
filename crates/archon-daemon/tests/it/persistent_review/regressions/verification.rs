@@ -3,6 +3,89 @@ use archon_core::error::ArchonError;
 use super::*;
 
 #[tokio::test]
+async fn terminal_blockers_without_a_verdict_hold_the_earlier_live_pass() {
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let ship = change(&workspace);
+    let pass = passing_verdict(&ship["commit"], None, vec![]);
+    submit_round(&h, &owner, "pass", pass).await;
+    let terminal = json!({"findings": [blocking_finding("observed a failing check")]});
+    h.backend.complete_delegated(&owner, terminal);
+    let record = ship_with(ship, pass_by(std::slice::from_ref(&owner)));
+    let error = submit_verdict(&h, lead, "ship", Some(record))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(owner.as_str()), "{error}");
+    assert!(
+        notes_for(&h, lead)
+            .iter()
+            .any(|note| note.contains("replacement"))
+    );
+}
+
+#[tokio::test]
+async fn invalid_journaled_finding_id_names_the_record_to_repair() {
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let ship = change(&workspace);
+    report_blocker(&h, lead, &owner, &ship).await;
+    let key = archon_core::run::review_tally_key(&stage.id);
+    let mut journal: Value = serde_json::from_str(&h.kv(&key).await.unwrap()).unwrap();
+    let ids = journal["reports"][0]["finding_ids"].as_array_mut().unwrap();
+    assert_eq!(ids.as_slice(), [json!(format!("{owner}:1"))]);
+    ids[0] = json!("");
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &journal.to_string())
+        .unwrap();
+
+    let record = ship_with(ship, pass_by(std::slice::from_ref(&owner)));
+    let error = submit_verdict(&h, lead, "ship", Some(record))
+        .await
+        .unwrap_err();
+    let reason = error.to_string();
+    assert!(reason.contains(&key), "{reason}");
+    assert!(
+        reason.contains(owner.as_str()) && reason.contains("nonempty ID"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn same_head_restatement_keeps_the_owners_finding_id() {
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (owner, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let first = change(&workspace);
+    report_blocker(&h, lead, &owner, &first).await;
+
+    let id = format!("{owner}:1");
+    let mut finding = blocking_finding("bounds check is missing before indexing");
+    finding["id"] = json!(id);
+    let clarified = failing_verdict(&first["commit"], None, json!([finding]), None);
+    submit_round(&h, &owner, "clarified the same finding", clarified).await;
+    let notes = notes_for(&h, lead);
+    let latest = notes.last().unwrap();
+    assert!(latest.contains(&format!("{id}: bounds check")), "{latest}");
+    assert!(!latest.contains(&format!("{owner}:2")), "{latest}");
+
+    let fixed = change(&workspace);
+    let pass = passing_verdict(&fixed["commit"], first["commit"].as_str(), vec![id]);
+    submit_round(&h, &owner, "verified the bounds check", pass.clone()).await;
+    h.backend.complete_delegated(&owner, pass);
+    let record = ship_with(fixed, pass_by(&[owner]));
+    let accepted = submit_verdict(&h, lead, "ship", Some(record)).await;
+    assert!(matches!(accepted, Ok(Reply::Ok)), "{accepted:?}");
+}
+
+#[tokio::test]
 async fn named_result_lookup_is_retried_on_the_next_submission() {
     let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
     let lead = stage.aether_agent.as_ref().unwrap();

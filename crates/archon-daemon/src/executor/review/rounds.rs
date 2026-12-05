@@ -816,7 +816,7 @@ async fn read_completed(
     if recorded.persistent
         && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
         && !why.starts_with(archon_pipeline::review::UNABLE_REFUSAL)
-        && !saved
+        && !(saved && super::restate::empty_completion(&outcome))
     {
         terminal_unreadable(ctx, stage, (&child.parent, &child.agent), &why, tally).await?;
     } else {
@@ -1390,14 +1390,19 @@ pub(super) fn load_from(
     };
     let mut tally: Tally = serde_json::from_str(&raw)
         .map_err(|e| ArchonError::Corrupt(format!("review journal {key}: {e}")))?;
-    if tally
-        .reports
-        .iter()
-        .any(|r| !r.finding_ids.is_empty() && r.finding_ids.len() != r.findings.len())
-    {
-        return Err(ArchonError::Corrupt(format!(
-            "review journal {key}: report finding and ID counts differ"
-        )));
+    for report in tally.reports.iter().filter(|r| !r.finding_ids.is_empty()) {
+        let mut seen = BTreeSet::new();
+        if report.finding_ids.len() != report.findings.len()
+            || report
+                .finding_ids
+                .iter()
+                .any(|id| id.is_empty() || !seen.insert(id))
+        {
+            return Err(ArchonError::Corrupt(format!(
+                "review journal {key}: each finding in the report by {} needs a distinct nonempty ID",
+                report.agent
+            )));
+        }
     }
     record::fill_legacy_ids(stage, &mut tally.reports, &tally.prior_findings);
     Ok(tally)

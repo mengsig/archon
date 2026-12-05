@@ -132,6 +132,7 @@ pub(super) async fn record_live_submission(
     assert_ne!(lead, &child.agent);
     let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
     let mut tally = load(ctx, &stage.id).await?;
+    flush_notes(ctx, stage, lead, &mut tally).await?;
     if let Some(seq) = inbox
         && let Some((last, reply)) = &tally.last_inbox
         && seq <= *last
@@ -211,8 +212,9 @@ async fn accept_live_verdict(
     if let Some(seq) = inbox {
         tally.last_inbox = Some((seq, refused.clone()));
     }
+    queue_round_notes(ctx, stage, &child.agent, &verdict, tally).await?;
     save(ctx, &stage.id, tally).await?;
-    notify_after_round(ctx, stage, &child.parent, &child.agent, &verdict, tally).await?;
+    flush_notes(ctx, stage, &child.parent, tally).await?;
     Ok(refused.map_or(Ok(()), Err))
 }
 
@@ -305,19 +307,15 @@ async fn handle_unreadable(
         tally.last_inbox = Some((seq, Some(reply.clone())));
     }
     tally.unreadable_final = Some(why.to_owned());
-    save(ctx, &stage.id, tally).await?;
     let note = format!(
         "Archon cannot count reviewer {reviewer}: unreadable verdict after one restate request ({why}). \
          Commit your work and complete the task; Archon will deliver with `REVIEW: incomplete`."
     );
-    let _ = tell_note(
-        ctx,
-        stage,
-        lead,
-        &format!("review-unreadable:{reviewer}"),
-        &note,
-    )
-    .await?;
+    tally
+        .pending_notes
+        .push((format!("review-unreadable:{reviewer}"), note));
+    save(ctx, &stage.id, tally).await?;
+    flush_notes(ctx, stage, lead, tally).await?;
     Ok(reply)
 }
 
@@ -371,10 +369,9 @@ async fn check_escalation(
     Ok((forbidden || weaker).then(|| format!("Escalation to {model} is unavailable. Request the same or a stronger model from the allowed list.")))
 }
 
-async fn notify_after_round(
+async fn queue_round_notes(
     ctx: &DaemonContext,
     stage: &StageRun,
-    lead: &AetherAgentId,
     reviewer: &AetherAgentId,
     verdict: &Verdict,
     tally: &mut Tally,
@@ -395,21 +392,20 @@ async fn notify_after_round(
              {MAX_REVIEWERS_PER_ATTEMPT} reviewers total).",
             req.model, req.focus, req.reason
         );
-        let _ = tell_note(
-            ctx,
-            stage,
-            lead,
-            &format!("review-escalate:{reviewer}"),
-            &note,
-        )
-        .await?;
+        tally
+            .pending_notes
+            .push((format!("review-escalate:{reviewer}"), note));
     }
-    if !verdict.pass && blocks(verdict) {
-        let _ = tell_findings(ctx, stage, (lead, reviewer), tally).await?;
+    if blocks(verdict)
+        && stage.only_reviews != Some(true)
+        && let Some(note) = findings_note(ctx, stage, tally).await?
+    {
+        tally
+            .pending_notes
+            .push((format!("review-findings:{reviewer}"), note));
     }
     if !verdict.pass && tally.round_count() >= REVIEW_ROUND_CAP && !tally.round_cap_notified {
         tally.round_cap_notified = true;
-        save(ctx, &stage.id, tally).await?;
         let open = open_blockers(stage, tally);
         let note = format!(
             "Review round cap ({REVIEW_ROUND_CAP} rounds) reached with {} open blocking \
@@ -417,7 +413,7 @@ async fn notify_after_round(
              will deliver with `REVIEW: incomplete`.",
             open.len()
         );
-        let _ = tell_note(ctx, stage, lead, "review-round-cap", &note).await?;
+        tally.pending_notes.push(("review-round-cap".into(), note));
     }
     Ok(())
 }
@@ -653,13 +649,16 @@ async fn count(
         tally.migration_notified = sent.is_none();
         changed |= tally.migration_notified;
     }
+    if !matches!(trigger, Trigger::Finished) {
+        for (reviewer, verdict) in verdicts {
+            queue_round_notes(ctx, stage, &reviewer, &verdict, &mut tally).await?;
+        }
+    }
     if changed {
         save(ctx, &stage.id, &tally).await?;
     }
     if !matches!(trigger, Trigger::Finished) {
-        for (reviewer, verdict) in verdicts {
-            notify_after_round(ctx, stage, lead, &reviewer, &verdict, &mut tally).await?;
-        }
+        flush_notes(ctx, stage, lead, &mut tally).await?;
     }
     Ok(())
 }
@@ -716,8 +715,17 @@ async fn read_child(
     };
     let open =
         super::open_before_reviewer(ctx, (stage, beneath), &child.agent, Some(&tally.reports));
-    let verdict = match super::read_settling(outcome, (&child.agent, &recorded), open).await? {
+    let verdict = match super::read_settling(outcome.clone(), (&child.agent, &recorded), open)
+        .await?
+    {
         Ok(verdict) => verdict,
+        Err(why) if record::disposition_refusal(&why) => {
+            let Some(failure) = independent_failure(&outcome, &child.agent, &recorded) else {
+                tally.record(&child.agent, Ok(None));
+                return Ok(None);
+            };
+            failure
+        }
         Err(why) => {
             if recorded.persistent
                 && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
@@ -759,21 +767,50 @@ async fn read_child(
     Ok(Some(verdict))
 }
 
-async fn tell_findings(
+fn independent_failure(
+    outcome: &StageOutcome,
+    agent: &AetherAgentId,
+    recorded: &RecordedIds,
+) -> Option<Verdict> {
+    let mut verdict = super::parsed_verdict(outcome, agent, recorded, &BTreeSet::new()).ok()?;
+    if verdict.pass {
+        return None;
+    }
+    let own = |id: &String| recorded.check_owner(agent.as_str(), id).is_ok();
+    verdict.resolved_findings.retain(own);
+    if let Some(open) = &mut verdict.open_findings {
+        open.retain(own);
+    }
+    verdict
+        .listed_findings
+        .retain(|finding| finding.id.as_ref().is_none_or(own));
+    verdict.findings = Some(verdict.listed_findings.len());
+    verdict.blocking_findings = verdict
+        .listed_findings
+        .iter()
+        .filter(|finding| finding.blocking)
+        .map(|finding| finding.description.clone())
+        .collect();
+    verdict.blocking = Some(verdict.blocking_findings.len());
+    (!verdict.blocking_findings.is_empty()).then_some(verdict)
+}
+
+async fn flush_notes(
     ctx: &DaemonContext,
     stage: &StageRun,
-    (lead, reviewer): (&AetherAgentId, &AetherAgentId),
+    lead: &AetherAgentId,
     tally: &mut Tally,
-) -> Result<Option<String>, ArchonError> {
-    assert_ne!(lead, reviewer);
-    if stage.only_reviews == Some(true) {
-        return Ok(None);
+) -> Result<(), ArchonError> {
+    if tally.pending_notes.is_empty() {
+        return Ok(());
     }
-    let Some(note) = findings_note(ctx, stage, tally).await? else {
-        return Ok(None);
-    };
-    let purpose = format!("review-findings:{reviewer}");
-    tell_note(ctx, stage, lead, &purpose, &note).await
+    for (purpose, note) in &tally.pending_notes {
+        if let Some(reason) = tell_note(ctx, stage, lead, purpose, note).await? {
+            tracing::warn!(%lead, %purpose, %reason, "review note refused by recipient");
+        }
+    }
+    tally.pending_notes.clear();
+    save(ctx, &stage.id, tally).await
 }
 
 async fn findings_note(
@@ -969,6 +1006,8 @@ pub(super) struct Tally {
     pub restate_requested: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_inbox: Option<(u64, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_notes: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable_final: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1153,6 +1192,7 @@ impl Tally {
             escalations: self.escalations,
             restate_requested: self.restate_requested,
             last_inbox: self.last_inbox,
+            pending_notes: self.pending_notes,
             unreadable_final: self.unreadable_final,
             reviewer_cap_hit: self.reviewer_cap_hit,
             round_cap_notified: self.round_cap_notified,

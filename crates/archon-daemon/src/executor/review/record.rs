@@ -333,6 +333,7 @@ impl RecordedIds {
             admits_inspection: self.admits_inspection,
             prior_delta,
             persistent: self.persistent,
+            created: history.created.clone(),
             ..Self::default()
         })
     }
@@ -419,6 +420,7 @@ impl RecordedIds {
         let ids = verdict
             .resolved_findings
             .iter()
+            .chain(verdict.open_findings.iter().flatten())
             .chain(verdict.listed_findings.iter().filter_map(|f| f.id.as_ref()));
         for id in ids {
             self.check_owner(agent, id)?;
@@ -440,7 +442,8 @@ impl RecordedIds {
         if self.persistent
             && let Some((owner, _)) = id.split_once(':')
             && owner != agent
-            && self.reported.iter().any(|(reviewer, _)| reviewer == owner)
+            && (self.created.contains_key(owner)
+                || self.reported.iter().any(|(reviewer, _)| reviewer == owner))
         {
             return Err(format!("Reviewer {owner} must verify its own findings."));
         }

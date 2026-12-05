@@ -71,10 +71,11 @@ async fn check_inferred_resolution(successor_contract: bool) {
     finish(&h, &fixed, &reviewers).await;
     h.dispatch().await;
     if !successor_contract {
-        let RunState::Failed { error, .. } = h.run(&item.id).await.state else {
-            panic!("a second reviewer cannot implicitly close its predecessor's blocker");
-        };
-        assert!(error.contains("must verify its own findings"), "{error}");
+        assert_owner_refusal(&h, &item).await;
+        crate::capped_retry::retried(&h, &item, false).await;
+        finish(&h, &fixed, &reviewers).await;
+        h.dispatch().await;
+        assert_owner_refusal(&h, &item).await;
         return;
     }
     assert!(matches!(
@@ -88,6 +89,13 @@ async fn check_inferred_resolution(successor_contract: bool) {
         review["rounds"][1]["reviews"][0]["inferred_resolutions"],
         json!([id])
     );
+}
+
+async fn assert_owner_refusal(h: &Harness, item: &archon_core::queue::QueueItem) {
+    let RunState::Failed { error, .. } = h.run(&item.id).await.state else {
+        panic!("a second reviewer cannot implicitly close its predecessor's blocker");
+    };
+    assert!(error.contains("must verify its own findings"), "{error}");
 }
 
 #[derive(Clone, Copy, Debug)]

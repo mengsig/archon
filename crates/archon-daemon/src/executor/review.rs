@@ -16,7 +16,7 @@ pub(super) mod recovery;
 mod restate;
 mod rounds;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 
 use archon_core::aether_ids::AetherAgentId;
@@ -314,12 +314,30 @@ pub async fn reviewer_message(
 /// branch, each beside the reviewer it names, in the same order.
 #[derive(Debug, Default)]
 struct Carried {
+    persistent_attempts: BTreeMap<String, archon_core::id::StageRunId>,
     reads: Vec<Read>,
     reviewers: Vec<Reviewer>,
     /// Results that stand beside the carried review without earning coverage.
     objections: Vec<Read>,
     /// An earlier recorded fail could not be read, so nothing is carried.
     lost: bool,
+}
+
+impl Carried {
+    fn check_resolutions(&self, decisions: &BlockerDecisions) -> Result<(), Refusal> {
+        for (id, resolution) in &decisions.resolved {
+            if let Some((owner, _)) = id.split_once(':')
+                && owner != resolution.agent
+                && let Some(attempt) = self.persistent_attempts.get(owner)
+                && self.persistent_attempts.get(&resolution.agent) == Some(attempt)
+            {
+                return Err(Refusal::work(format!(
+                    "Reviewer {owner} must verify its own findings."
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What checking the verdicts against the branch came to.
@@ -578,13 +596,7 @@ async fn reviewers(
         Ok(beneath) => beneath,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    // Unknown IDs already trigger a read of every completed reviewer below.
-    let named_local = match selection {
-        Selection::Named(names) => direct_reviewers(lead, &beneath)
-            .any(|child| names.iter().any(|name| name == child.agent.as_str())),
-        Selection::Settled => false,
-    };
-    if named_local {
+    if direct_reviewers(lead, &beneath).next().is_some() {
         rounds::sync_at_completion(ctx, stage, Some(&beneath)).await?;
     }
     if let Some(kept) = kept_pass(ctx, (run, stage), (lead, &beneath), selection).await? {
@@ -657,6 +669,7 @@ async fn verify_local(
     )
     .await?;
     let found = found.and_then(|pass| {
+        carried.check_resolutions(&pass.decisions)?;
         for (id, resolution) in &pass.decisions.resolved {
             recorded
                 .check_owner(&resolution.agent, id)
@@ -798,6 +811,9 @@ async fn carried_alone(
         at.is_none_or(|pinned| pinned == head),
         "a pinned check is judged at its pin"
     );
+    if let Err(refusal) = carried.check_resolutions(&held.decisions) {
+        return Ok(Err(refusal));
+    }
     tracing::info!(%head, reads = carried.reads.len(), named = mine.len(), "earlier leads' reviews stand for an unchanged head");
     Ok(Ok(carried_found(carried, &mine, held, head)))
 }
@@ -1682,6 +1698,20 @@ async fn carry_lead(
                 continue;
             }
         };
+        let issued = RecordedIds::reading(&records.attempts, child.agent.as_str())
+            .unwrap_or(&records.attempts[0]);
+        if issued.persistent {
+            let attempt = records
+                .led
+                .iter()
+                .zip(&records.attempts)
+                .find(|(_, ids)| std::ptr::eq(*ids, issued))
+                .expect("one issuing attempt")
+                .0;
+            carried
+                .persistent_attempts
+                .insert(child.agent.to_string(), attempt.id.clone());
+        }
         carried.reads.push((child.agent.to_string(), verdict));
         carried
             .reviewers
@@ -2639,6 +2669,17 @@ fn verdict_in(
     recorded: &RecordedIds,
     open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
+    let verdict = parsed_verdict(outcome, reviewer, recorded, open)?;
+    recorded.check_dispositions(reviewer.as_str(), &verdict)?;
+    Ok(verdict)
+}
+
+fn parsed_verdict(
+    outcome: &StageOutcome,
+    reviewer: &AetherAgentId,
+    recorded: &RecordedIds,
+    open: &BTreeSet<String>,
+) -> Result<Verdict, String> {
     match outcome {
         StageOutcome::Completed {
             summary,
@@ -2646,14 +2687,7 @@ fn verdict_in(
         } => {
             let earlier = recorded.for_reviewer(reviewer.as_str());
             let rounds = recorded.rounds_before(reviewer.as_str());
-            let verdict = Verdict::read_result_settling(
-                summary,
-                structured.as_ref(),
-                (&earlier, &rounds),
-                open,
-            )?;
-            recorded.check_dispositions(reviewer.as_str(), &verdict)?;
-            Ok(verdict)
+            Verdict::read_result_settling(summary, structured.as_ref(), (&earlier, &rounds), open)
         }
         _ => Err("did not complete its task".into()),
     }

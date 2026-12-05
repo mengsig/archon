@@ -1625,6 +1625,8 @@ struct StoredTally {
     #[serde(default)]
     last_inbox: Option<(u64, Option<String>)>,
     #[serde(default)]
+    pending_notes: Vec<(String, String)>,
+    #[serde(default)]
     unreadable_final: Option<String>,
     #[serde(default)]
     reviewer_cap_hit: bool,

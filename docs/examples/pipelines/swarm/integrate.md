@@ -55,7 +55,7 @@ The workers report (claims to verify, not evidence):
    file, which is not part of the change. Do not push.
 5. **Review.** Follow the level in the stage contract. Choose an allowed model and effort for the first reviewer, honoring the review pin, and state why. Give it the base, head, scope, checks and risks. Ask for every critique and evidence in round one. Start the second reviewer with the first findings when requested, or always at strict.
 6. **Fix findings.** Fix both lists, commit, rerun the affected checks and message the same reviewers. Each verifies its own findings plus regressions. Keep non-blocking follow-ups in the PR.
-7. **Finish.** After three rounds, two reviewers, or one unsuccessful restatement, deliver finished committed work with the incomplete reason and open blocking findings. Fail for failed checks, missing commits or unshippable work. Wait for parallel capacity when needed.
+7. **Finish.** Record a pass when the required reviewers pass. Two reviewers can keep checking their own fixes within the three rounds. If the third round ends without a pass, a third reviewer is refused, or the same reviewer cannot restate an unreadable verdict once, submit the committed work for delivery. Archon records the incomplete reason and open blocking findings. Fail for failed checks, missing commits or unshippable work. Wait for parallel capacity when needed.
 
 Call `complete_task` with the `structured` data your contract requires:
 the ship record and, where reviewers were asked for, the review record

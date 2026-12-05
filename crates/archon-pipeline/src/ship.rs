@@ -299,7 +299,8 @@ pub(crate) fn pr_text(record: &ShipRecord, added: BodyAdditions<'_>) -> String {
         .filter(|review| review.starts_with("REVIEW: incomplete:"));
     let mut body = String::from("## Technical detail\n\n");
     if let Some(review) = incomplete {
-        body.push_str(&review_for_pr(review, MAX_BODY_CHARS / 5));
+        let available = MAX_BODY_CHARS / 2 - body.len() - 2;
+        body.push_str(&review_for_pr(review, available));
         body.push_str("\n\n");
     }
     let technical_budget = MAX_BODY_CHARS / 2 - body.chars().count();
@@ -333,21 +334,57 @@ fn review_for_pr(review: &str, budget: usize) -> String {
         .filter_map(|line| line.strip_prefix("- ")?.split_once(": "))
         .collect();
     let mut text = format!("{header}\n{note}");
-    let mut room = budget.saturating_sub(text.chars().count());
-    let line_budget = room / findings.len().max(1);
-    for (id, description) in findings {
-        let id_size = id.chars().count() + 3;
-        if room < id_size {
-            break;
+    let room = budget.saturating_sub(text.chars().count());
+    let ids_size: usize = findings.iter().map(|(id, _)| id.chars().count() + 3).sum();
+    if ids_size > room {
+        let grouped = grouped_ids(&findings);
+        if grouped.chars().count() <= room {
+            text.push_str(&grouped);
+        } else {
+            text.push_str("\nThe full ID list is in the stage summary.");
         }
+        return text;
+    }
+    let width = (room - ids_size) / findings.len().max(1);
+    for (id, description) in findings {
         text.push_str(&format!("\n- {id}"));
-        room -= id_size;
-        let width = line_budget.saturating_sub(id_size + 2);
-        if width > 0 {
-            let short: String = description.chars().take(width).collect();
+        if width > 2 {
             text.push_str(": ");
-            text.push_str(&short);
-            room -= short.chars().count() + 2;
+            text.extend(description.chars().take(width - 2));
+        }
+    }
+    text
+}
+
+fn grouped_ids(findings: &[(&str, &str)]) -> String {
+    use std::collections::BTreeMap;
+    use std::fmt::Write;
+
+    let mut owners = BTreeMap::<&str, Vec<usize>>::new();
+    for &(id, _) in findings {
+        let (owner, number) = id.rsplit_once(':').expect("Archon assigned the finding ID");
+        owners
+            .entry(owner)
+            .or_default()
+            .push(number.parse().expect("finding sequence number"));
+    }
+    let mut text = String::new();
+    for (owner, mut numbers) in owners {
+        numbers.sort_unstable();
+        let mut ranges = numbers.into_iter().peekable();
+        write!(text, "\n- {owner}:").expect("writing to a String");
+        while let Some(start) = ranges.next() {
+            let mut end = start;
+            while ranges.next_if(|n| end.checked_add(1) == Some(*n)).is_some() {
+                end += 1;
+            }
+            write!(text, "{start}").expect("writing to a String");
+            if end != start {
+                write!(text, "–{end}").expect("writing to a String");
+            }
+            if ranges.peek().is_some() {
+                text.push_str(", ");
+            }
         }
     }
     text

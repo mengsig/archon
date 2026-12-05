@@ -44,6 +44,15 @@ async fn late_reviewer_wake_at_cap_one() {
 
 #[tokio::test]
 async fn cap_with_terminal_second_result() {
+    for claim in [
+        None,
+        Some(json!({"review":{"verdict":"pass","reviewers":["agt_unknown"]}})),
+    ] {
+        verify_terminal_count(claim).await;
+    }
+}
+
+async fn verify_terminal_count(claim: Option<Value>) {
     let (h, gh, item, stage, workspace) = setup_shipping_adaptive().await;
     let lead = stage.aether_agent.as_ref().unwrap();
     let (r1, _) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
@@ -91,7 +100,7 @@ async fn cap_with_terminal_second_result() {
             None,
         ),
     );
-    let outcome = finish_with_ship(third, None);
+    let outcome = finish_with_ship(third, claim);
     h.settle_running(|_| outcome.clone()).await;
     h.dispatch().await;
     let line = delivered_summary(&h, &item).await;
@@ -117,6 +126,15 @@ async fn terminal_other_agent_resolution() {
     submit_round(&h, &r1, "fail", f1.clone()).await;
     let (r2, refusal) = admit_reviewer(&h, &stage, lead, SECOND_REVIEW_MODEL).await;
     assert_eq!(refusal, None);
+    let mut foreign = passing_verdict(&initial["commit"], None, vec![]);
+    foreign["resolved_findings"] = json!([{"id":format!("{r2}:1"),"status":"open"}]);
+    let rejected = submit_verdict(&h, &r1, "hold secondary finding open", Some(foreign)).await;
+    assert!(
+        rejected
+            .unwrap_err()
+            .to_string()
+            .contains("must verify its own findings")
+    );
     submit_round(
         &h,
         &r2,
@@ -137,7 +155,10 @@ async fn terminal_other_agent_resolution() {
             .is_err()
     );
     h.backend.complete_delegated(&r2, approval);
-    let outcome = finish_with_ship(fixed, Some(pass_by(&[r1.clone(), r2.clone()])));
+    let outcome = finish_with_ship(
+        fixed,
+        Some(json!({"review":{"verdict":"pass","reviewers":["agt_unknown"]}})),
+    );
     h.settle_running(|_| outcome.clone()).await;
     let run = h.run(&item.id).await;
     assert!(
@@ -248,7 +269,7 @@ async fn large_incomplete_delivery() {
     let (h, gh, item, stage, workspace) = setup_shipping_adaptive().await;
     let lead = stage.aether_agent.as_ref().unwrap();
     let (r1, _) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
-    let items: Vec<_> = (1..=160)
+    let items: Vec<_> = (1..=360)
         .map(|n| blocking_finding(&format!("failure {n} {}", "detail ".repeat(53))))
         .collect();
     let mut latest = Value::Null;
@@ -269,9 +290,16 @@ async fn large_incomplete_delivery() {
     assert!(
         delivered_summary(&h, &item)
             .await
-            .contains("open blocking findings: 160")
+            .contains("open blocking findings: 360")
     );
-    assert!(gh.created().1.contains("open blocking findings: 160"));
+    let body = gh.created().1;
+    assert!(body.contains("open blocking findings: 360"));
+    for n in 1..=360 {
+        assert!(
+            body.contains(&format!("- {r1}:{n}:")),
+            "missing finding {n}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -370,5 +398,39 @@ async fn replayed_verdict_message() {
             .iter()
             .any(|line| line.contains("after one restate request")),
         "{notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn replay_retries_undelivered_findings_and_escalation() {
+    use archon_core::error::ArchonError;
+    let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (reviewer, _) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    let head = change(&workspace);
+    let verdict = failing_verdict(
+        &head["commit"],
+        None,
+        json!([blocking_finding("retry the notification")]),
+        Some(json!({"model":SECOND_REVIEW_MODEL,"reason":"risk","focus":"notifications"})),
+    );
+    let message = format!("REVIEW VERDICT: {verdict}");
+    h.backend
+        .fail_next_message(ArchonError::Unavailable("transient disconnect".into()));
+    let send = || executor::reviewer_message(&h.ctx, lead, &reviewer, 7, &message);
+    assert!(matches!(send().await, Err(ArchonError::Unavailable(_))));
+    send().await.unwrap();
+    send().await.unwrap();
+    let notes = notes_for(&h, lead);
+    assert_eq!(
+        notes.iter().filter(|s| s.contains("requested ONE")).count(),
+        1
+    );
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|s| s.contains("retry the notification"))
+            .count(),
+        1
     );
 }

@@ -228,50 +228,28 @@ async fn parse_submission(
     super::read_settling(outcome, (&child.agent, &recorded), open).await
 }
 
-/// Record one restate attempt for `reviewer`; on a second unreadable verdict,
-/// mark the stage ready for `REVIEW: incomplete` delivery instead of asking again.
-pub(super) async fn restate_once_or_exhaust(
+/// A terminal reviewer cannot take another turn. Request its restatement once,
+/// then release committed work even when the lead settled before the child event.
+pub(super) async fn terminal_unreadable(
     ctx: &DaemonContext,
     stage: &StageRun,
-    lead: &AetherAgentId,
-    reviewer: &AetherAgentId,
+    (lead, reviewer): (&AetherAgentId, &AetherAgentId),
     why: &str,
-) -> Result<RestateAction, ArchonError> {
+    tally: &mut Tally,
+) -> Result<(), ArchonError> {
     assert_ne!(lead, reviewer);
-    let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
-    let mut tally = load(ctx, &stage.id).await?;
-    let count = tally
-        .restate_requested
-        .entry(reviewer.to_string())
-        .or_insert(0);
-    if *count == 0 {
-        *count = 1;
-        save(ctx, &stage.id, &tally).await?;
-        return Ok(RestateAction::RequestOnce);
+    assert!(!why.is_empty());
+    if tally.unreadable_final.is_some() {
+        return Ok(());
     }
-    if tally.unreadable_final.is_none() {
-        tally.unreadable_final = Some(why.to_owned());
-        save(ctx, &stage.id, &tally).await?;
-        let note = format!(
-            "Archon cannot count reviewer {reviewer}: unreadable verdict after one restate request ({why}). Do not spawn another reviewer; commit your work and complete the task so \
-             Archon delivers with `REVIEW: incomplete`."
-        );
-        let _ = tell_note(
-            ctx,
-            stage,
-            lead,
-            &format!("review-unreadable:{reviewer}"),
-            &note,
-        )
-        .await?;
+    if !tally.restate_requested.contains_key(reviewer.as_str()) {
+        let note = super::restate::restate_same_reviewer(reviewer, why);
+        let key = format!("archon:restate-reviewer:{}:{reviewer}", stage.id);
+        tell(ctx, reviewer, &note, &key).await?;
+        tally.restate_requested.insert(reviewer.to_string(), 1);
     }
-    Ok(RestateAction::Exhausted)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RestateAction {
-    RequestOnce,
-    Exhausted,
+    handle_unreadable(ctx, stage, lead, reviewer, why, tally).await?;
+    Ok(())
 }
 
 async fn handle_unreadable(
@@ -658,34 +636,55 @@ async fn read_child(
     assert_eq!(child.state, DescendantState::Completed);
     assert!(child.task.is_some(), "a settled child has a result");
     let recorded = recorded_in(ctx, stage, tally, beneath).await?;
-    let reports = Some(tally.reports.as_slice());
-    let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, reports);
-    let result = verdict_of(ctx, child, &recorded, open).await?;
-    let mut parsed = None;
-    if let Ok(Some(verdict)) = &result
-        && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
-    {
-        if recorded.persistent && tally.beyond_round_limit(&verdict.head) {
+    let outcome = match result_of(ctx, child).await? {
+        Ok(outcome) => outcome,
+        Err(why) => {
+            tally.record(&child.agent, Err(why));
+            return Ok(None);
+        }
+    };
+    let open =
+        super::open_before_reviewer(ctx, (stage, beneath), &child.agent, Some(&tally.reports));
+    let verdict = match super::read_settling(outcome, (&child.agent, &recorded), open).await? {
+        Ok(verdict) => verdict,
+        Err(why) => {
+            if recorded.persistent
+                && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
+                && !why.starts_with(archon_pipeline::review::UNABLE_REFUSAL)
+                && !tally
+                    .reports
+                    .iter()
+                    .any(|report| report.agent == child.agent.as_str())
+            {
+                terminal_unreadable(ctx, stage, (&child.parent, &child.agent), &why, tally).await?;
+            }
             tally.record(&child.agent, Ok(None));
             return Ok(None);
         }
-        let seen = super::seen_when_settled(ctx, child, beneath).await?;
-        if tally.reports.is_empty() {
-            tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
-        }
-        tally.admit(&child.agent);
-        tally.push_report(Report::new(child, verdict, seen));
-        if let Some(req) = &verdict.escalate
-            && check_escalation(ctx, stage, tally, child, verdict)
-                .await?
-                .is_none()
-        {
-            tally.record_escalation(&child.agent, &verdict.head, req.clone());
-        }
-        parsed = Some(verdict.clone());
+    };
+    if !child.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
+        tally.record(&child.agent, Ok(Some(verdict)));
+        return Ok(None);
     }
-    tally.record(&child.agent, result);
-    Ok(parsed)
+    if recorded.persistent && tally.beyond_round_limit(&verdict.head) {
+        tally.record(&child.agent, Ok(None));
+        return Ok(None);
+    }
+    let seen = super::seen_when_settled(ctx, child, beneath).await?;
+    if tally.reports.is_empty() {
+        tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
+    }
+    tally.admit(&child.agent);
+    tally.push_report(Report::new(child, &verdict, seen));
+    if let Some(req) = &verdict.escalate
+        && check_escalation(ctx, stage, tally, child, &verdict)
+            .await?
+            .is_none()
+    {
+        tally.record_escalation(&child.agent, &verdict.head, req.clone());
+    }
+    tally.record(&child.agent, Ok(Some(verdict.clone())));
+    Ok(Some(verdict))
 }
 
 async fn tell_findings(
@@ -787,20 +786,6 @@ async fn recorded_in(
     let mut recorded = RecordedIds::in_tally(&store, stage, reports, beneath)?;
     recorded.escalated_by = tally.escalations.iter().map(|e| e.by.clone()).collect();
     Ok(recorded)
-}
-
-async fn verdict_of(
-    ctx: &DaemonContext,
-    child: &Descendant,
-    recorded: &RecordedIds,
-    open: impl Future<Output = Result<BTreeSet<String>, ArchonError>>,
-) -> Result<Result<Option<Verdict>, String>, ArchonError> {
-    let outcome = match result_of(ctx, child).await? {
-        Ok(outcome) => outcome,
-        Err(why) => return Ok(Err(why)),
-    };
-    let read = super::read_settling(outcome, (&child.agent, recorded), open).await?;
-    Ok(Ok(read.ok()))
 }
 
 /// The settled children a stage attempt read, and whether its tally kept each fail's head.

@@ -13,7 +13,7 @@ use archon_pipeline::review::UNABLE_REFUSAL;
 
 use self::unable::{Told, Unable, record_readable, record_unable};
 use super::record::RecordedIds;
-use super::rounds::{RestateAction, restate_once_or_exhaust};
+use super::rounds;
 use super::{open_before_reviewer, own_children, read_settling, result_of, seen_when_settled};
 use crate::context::DaemonContext;
 use crate::executor::resume;
@@ -57,20 +57,9 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if why.starts_with(UNABLE_REFUSAL) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
-    if restate_once_or_exhaust(ctx, &stage, lead, reviewer, &why).await? == RestateAction::Exhausted
-    {
-        return Ok(());
-    }
-    let text = restate_same_reviewer(reviewer, &why);
-    let key = format!("archon:restate-reviewer:{}:{reviewer}", stage.id);
-    if let Err(error) = ctx.backend.send_note(reviewer, &text, &key).await
-        && (resume::unanswered(&error) || error.is_store())
-    {
-        return Err(error);
-    }
-    // Aether has already ended this task. Its last verdict is all it can return.
-    restate_once_or_exhaust(ctx, &stage, lead, reviewer, &why).await?;
-    Ok(())
+    let _round = ctx.coordination.review_rounds.hold(&stage.id).await;
+    let mut tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
+    rounds::terminal_unreadable(ctx, &stage, (lead, reviewer), &why, &mut tally).await
 }
 
 /// Why a reviewer whose task failed could not run, from its error; `None` for
@@ -249,7 +238,7 @@ async fn send(
 }
 
 /// The one-time restate request sent directly to the same reviewer agent.
-fn restate_same_reviewer(reviewer: &AetherAgentId, why: &str) -> String {
+pub(super) fn restate_same_reviewer(reviewer: &AetherAgentId, why: &str) -> String {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = format!(
         "Archon could not read your verdict ({why}). Restate your verdict once in valid JSON: \

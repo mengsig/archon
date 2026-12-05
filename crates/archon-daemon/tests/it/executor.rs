@@ -4474,30 +4474,34 @@ const YAML_VERDICT: &str = "complete_task:\n  verdict: pass\n  head: 51fb6147\n 
 /// A terminal unreadable result cannot establish a pass for the committed work.
 #[tokio::test]
 async fn a_lead_that_names_a_terminal_unreadable_reviewer_records_incomplete() {
-    let h = Harness::new().await;
-    adaptive_item(&h).await;
-    let lead = h.running().await.remove(0);
-    let lead_id = lead_agent(&lead);
-    let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
-    executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
-        .await
-        .unwrap();
-    assert!(
-        h.backend
-            .notes()
-            .iter()
-            .any(|(to, note)| to == &unreadable && note.contains("Restate your verdict once"))
-    );
-    let named = pass_by(std::slice::from_ref(&unreadable));
-    let built = shipped_by(&h, &lead, "Reviewed", named).await;
-    h.settle_running(|_| built.clone()).await;
-    let stage = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
-    let review = stage.structured.unwrap()["review"].clone();
-    assert_eq!(review["verdict"], "incomplete", "{review}");
-    assert_eq!(
-        review["incomplete_reason"],
-        "unreadable verdict after restate"
-    );
+    for child_event in [true, false] {
+        let h = Harness::new().await;
+        adaptive_item(&h).await;
+        let lead = h.running().await.remove(0);
+        let lead_id = lead_agent(&lead);
+        let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
+        if child_event {
+            executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+                .await
+                .unwrap();
+        }
+        let named = pass_by(std::slice::from_ref(&unreadable));
+        let built = shipped_by(&h, &lead, "Reviewed", named).await;
+        h.settle_running(|_| built.clone()).await;
+        let stage = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+        let review = stage.structured.unwrap()["review"].clone();
+        assert_eq!(review["verdict"], "incomplete", "{review}");
+        assert_eq!(
+            review["incomplete_reason"],
+            "unreadable verdict after restate"
+        );
+        assert!(
+            h.backend
+                .notes()
+                .iter()
+                .any(|(to, note)| to == &unreadable && note.contains("Restate your verdict once"))
+        );
+    }
 }
 
 /// The cap stops the stage while its lead's completion is being verified:

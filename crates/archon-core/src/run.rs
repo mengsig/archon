@@ -1623,6 +1623,8 @@ struct StoredTally {
     #[serde(default)]
     restate_requested: std::collections::BTreeMap<String, u32>,
     #[serde(default)]
+    last_inbox: Option<(u64, Option<String>)>,
+    #[serde(default)]
     unreadable_final: Option<String>,
     #[serde(default)]
     reviewer_cap_hit: bool,

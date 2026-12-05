@@ -19,6 +19,12 @@ pub const REVIEW_PRINCIPLES: &str = "Round 1 is exhaustive: inspect every change
     severe). For risk or uncertain coverage request at most ONE extra reviewer on the same or a stronger allowed model via `escalate: {model, focus, reason}` \
     (hard cap: 2 reviewers, 3 rounds).";
 
+pub const LEGACY_REVIEW_PRINCIPLES: &str = "Read the full request and the specs it relies on. Identify \
+    the behaviour changed, the guarantees that must hold, and plausible ways the change could \
+    violate them. Run focused independent checks where possible. Ground each blocker in the \
+    applicable requirement and include evidence another reviewer can verify, with expected and \
+    observed behaviour for any executed check.";
+
 /// The wording shared by the child order and its lead's contract.
 pub const BLOCKER_CITATION: &str = "Give each new blocker a verbatim `citation` from the \
     request or from a spec or doc with its path.";
@@ -106,7 +112,7 @@ impl ReviewerOrder {
             Self::Inspection => ("", true),
             Self::Initial { inspection } => ("Initial review. ", inspection),
         };
-        let mut order = format!("{opening}{REVIEW_PRINCIPLES} ");
+        let mut order = format!("{opening}{LEGACY_REVIEW_PRINCIPLES} ");
         if self != Self::Probes {
             order.push_str(WHOLE_READ);
             order.push(' ');
@@ -263,7 +269,7 @@ mod tests {
         assert!(!note.contains("omitted"), "{note}");
         assert!(!note.contains("/w/request.txt"), "no pointer when whole");
         assert!(
-            !note.contains(REVIEW_PRINCIPLES),
+            !note.contains(LEGACY_REVIEW_PRINCIPLES),
             "a worker is not told to review"
         );
     }
@@ -280,7 +286,7 @@ mod tests {
     fn a_reviewer_is_told_to_check_every_requirement() {
         let probes = Some(ReviewerOrder::Probes);
         let note = child_brief_note("qi_1", "Ship the thing.", probes, "/w/r.txt");
-        let order = note.find(REVIEW_PRINCIPLES).expect("the order");
+        let order = note.find(LEGACY_REVIEW_PRINCIPLES).expect("the order");
         assert!(order > note.find(BRIEF_END).unwrap(), "after the request");
     }
 
@@ -341,7 +347,7 @@ mod tests {
         );
         assert!(note.contains(&line), "{}", &note[note.len() - 400..]);
         assert!(
-            note.contains(REVIEW_PRINCIPLES),
+            note.contains(LEGACY_REVIEW_PRINCIPLES),
             "the order survives the cut"
         );
         assert!(note.len() < CHILD_BRIEF_LIMIT + 2048);
@@ -402,7 +408,7 @@ mod tests {
     #[test]
     fn a_reviewer_order_note_never_repeats_the_request() {
         let note = reviewer_order_note("qi_1", ReviewerOrder::Probes);
-        assert!(note.contains(REVIEW_PRINCIPLES), "{note}");
+        assert!(note.contains(LEGACY_REVIEW_PRINCIPLES), "{note}");
         assert!(note.contains("qi_1"), "{note}");
         let block = format!("{BRIEF_BEGIN}\n");
         assert!(!note.contains(&block), "never the request's block: {note}");

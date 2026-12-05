@@ -137,9 +137,15 @@ async fn admit_reviewer(
         .await
         .record_delegation_event(&reviewer, lead, &model.parse().unwrap(), 1)
         .unwrap();
-    let refusal = executor::on_reviewer_created(&h.ctx, stage, lead, &reviewer)
-        .await
-        .unwrap();
+    let refusal = executor::on_reviewer_created(
+        &h.ctx,
+        stage,
+        lead,
+        &reviewer,
+        Some(&model.parse().unwrap()),
+    )
+    .await
+    .unwrap();
     (reviewer, refusal)
 }
 
@@ -436,7 +442,7 @@ async fn unreadable_verdict_restates_once_then_delivers_incomplete() {
     let (r1, refusal) = admit_reviewer(&h, &stage, &lead, REVIEW_MODEL).await;
     assert_eq!(refusal, None);
 
-    executor::reviewer_message(&h.ctx, &lead, &r1, "Where are the UI screenshots?")
+    executor::reviewer_message(&h.ctx, &lead, &r1, 1, "Where are the UI screenshots?")
         .await
         .unwrap();
     assert!(notes_for(&h, &r1).is_empty());
@@ -446,6 +452,7 @@ async fn unreadable_verdict_restates_once_then_delivers_incomplete() {
         &h.ctx,
         &lead,
         &r1,
+        2,
         "REVIEW VERDICT: Looks pretty good overall, maybe check logs.",
     )
     .await
@@ -459,6 +466,7 @@ async fn unreadable_verdict_restates_once_then_delivers_incomplete() {
         &h.ctx,
         &lead,
         &r1,
+        3,
         "REVIEW VERDICT: Still looks fine to me!",
     )
     .await
@@ -510,9 +518,15 @@ async fn reviewer_blocked_by_parallel_cap_waits_and_starts_when_slot_frees() {
 
     // Stage 1 delegates reviewer r1 while cap=2 is full -> paused to wait, NEVER cancelled!
     let r1 = h.backend.delegate(&lead1, REVIEW_MODEL);
-    let refusal = executor::on_reviewer_created(&h.ctx, &stage1, &lead1, &r1)
-        .await
-        .unwrap();
+    let refusal = executor::on_reviewer_created(
+        &h.ctx,
+        &stage1,
+        &lead1,
+        &r1,
+        Some(&REVIEW_MODEL.parse().unwrap()),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         refusal, None,
         "waiting reviewer must never be refused/cancelled"
@@ -634,3 +648,5 @@ async fn pinned_stage_review_overrides_lead_choice() {
         "exempt_models must hold only the pinned reviewer model"
     );
 }
+
+mod regressions;

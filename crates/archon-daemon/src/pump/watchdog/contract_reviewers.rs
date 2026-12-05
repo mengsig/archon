@@ -73,6 +73,7 @@ pub(super) async fn round_violation(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     agent: &AetherAgentId,
+    model: &ModelRef,
     held: &Value,
 ) -> Result<Option<String>, ArchonError> {
     assert_ne!(agent, lead, "a reviewer is a child of the lead");
@@ -91,7 +92,7 @@ pub(super) async fn round_violation(
     {
         return Ok(None);
     }
-    executor::on_reviewer_created(ctx, &stage, lead, agent).await
+    executor::on_reviewer_created(ctx, &stage, lead, agent, Some(model)).await
 }
 
 fn role_of(held: &Value) -> &str {

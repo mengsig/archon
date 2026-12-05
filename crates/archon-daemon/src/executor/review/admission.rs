@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
+use archon_core::model::ModelRef;
 use archon_core::run::StageRun;
 use archon_pipeline::spec::MAX_REVIEWERS_PER_ATTEMPT;
 use archon_queue::Store;
@@ -18,12 +19,11 @@ use crate::context::DaemonContext;
 use crate::resolve;
 
 const WAITING_KEY: &str = "review_waiting";
+const IDLE_LEADS_KEY: &str = "review_idle_stages";
 const ACTIVE_KEY: &str = "review_active";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct WaitingReviewer {
-    #[serde(default)]
-    lead_waiting: bool,
     pub stage: StageRunId,
     pub lead: AetherAgentId,
     pub agent: AetherAgentId,
@@ -46,6 +46,7 @@ pub async fn on_reviewer_created(
     stage: &StageRun,
     lead: &AetherAgentId,
     agent: &AetherAgentId,
+    model: Option<&ModelRef>,
 ) -> Result<Option<String>, ArchonError> {
     assert_ne!(lead, agent, "a reviewer is a child of its lead");
     assert!(
@@ -69,8 +70,11 @@ pub async fn on_reviewer_created(
     let cap = resolve::caps(ctx).await.max_parallel_agents as usize;
     let decision = {
         let mut store = ctx.store.lock().await;
-        decide_admission(&mut store, stage, lead, agent, cap, owed)?
+        decide_admission(&mut store, stage, lead, (agent, model), cap, owed)?
     };
+    if !matches!(decision, Decision::Refuse(_)) {
+        send_review_context(ctx, stage, lead, agent).await?;
+    }
     match decision {
         Decision::Admitted => Ok(None),
         Decision::Wait => {
@@ -92,7 +96,7 @@ fn decide_admission(
     store: &mut Store,
     stage: &StageRun,
     lead: &AetherAgentId,
-    agent: &AetherAgentId,
+    (agent, model): (&AetherAgentId, Option<&ModelRef>),
     cap: usize,
     owed: Option<u32>,
 ) -> Result<Decision, ArchonError> {
@@ -113,11 +117,15 @@ fn decide_admission(
              third reviewer request refused"
         )));
     }
-    if let Some(reason) = level_refusal(store, &stage.id, agent, owed, &waiting)? {
+    if let Some(reason) = level_refusal(store, stage, agent, model, owed, &waiting)? {
         return Ok(Decision::Refuse(reason));
     }
     if waiting.is_empty()
-        && slot_available(cap, live.len(), active.iter().filter(|a| !a.idle).count())
+        && slot_available(
+            cap,
+            live.len() - idle_leads(store, &live)?.len(),
+            active.iter().filter(|a| !a.idle).count(),
+        )
     {
         rounds::record_admitted(store, &stage.id, agent)?;
         active.push(ActiveReviewer {
@@ -130,7 +138,6 @@ fn decide_admission(
         return Ok(Decision::Admitted);
     }
     waiting.push(WaitingReviewer {
-        lead_waiting: false,
         stage: stage.id.clone(),
         lead: lead.clone(),
         agent: agent.clone(),
@@ -142,35 +149,105 @@ fn decide_admission(
 
 fn level_refusal(
     store: &Store,
-    stage: &StageRunId,
+    stage: &StageRun,
     agent: &AetherAgentId,
+    model: Option<&ModelRef>,
     owed: Option<u32>,
     waiting: &[WaitingReviewer],
 ) -> Result<Option<String>, ArchonError> {
     if owed == Some(0) {
         return Ok(Some("Review level none permits no reviewer.".into()));
     }
-    if owed == Some(1) {
-        let tally = rounds::load_from(store, stage)?;
-        let another = tally
-            .admitted_reviewers
-            .iter()
-            .any(|id| id != agent.as_str())
-            || waiting.iter().any(|entry| &entry.stage == stage);
-        if another
-            && !tally
-                .admitted_reviewers
-                .iter()
-                .any(|id| id == agent.as_str())
-            && tally.escalations.is_empty()
-            && store.kv_get(&super::restate::unable_key(stage))?.is_none()
-        {
-            return Ok(Some(
-                "A second standard reviewer requires the first reviewer's escalation.".into(),
-            ));
+    let tally = rounds::load_from(store, &stage.id)?;
+    if tally
+        .admitted_reviewers
+        .iter()
+        .any(|id| id == agent.as_str())
+    {
+        return Ok(None);
+    }
+    if tally.admitted_reviewers.is_empty() && !waiting.iter().any(|e| e.stage == stage.id) {
+        return Ok(None);
+    }
+    if super::record::issued_successor_contract(store, stage)?
+        || store
+            .kv_get(&super::restate::unable_key(&stage.id))?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    if let Some(escalation) = tally.escalations.first() {
+        let catalog = store.model_catalog();
+        let requested: ModelRef = escalation
+            .request
+            .model
+            .parse()
+            .map_err(|e| ArchonError::Corrupt(format!("stored escalation model: {e}")))?;
+        if !model.is_some_and(|actual| {
+            catalog.canonical_alias(actual) == catalog.canonical_alias(&requested)
+        }) {
+            return Ok(Some(format!(
+                "Start the second reviewer on the requested model {requested}."
+            )));
         }
+    } else if owed == Some(1) {
+        return Ok(Some(
+            "A second standard reviewer requires the first reviewer's escalation.".into(),
+        ));
+    } else if owed == Some(2) && tally.reports.is_empty() {
+        return Ok(Some(
+            "Start the second strict reviewer after the first reviewer's initial findings arrive."
+                .into(),
+        ));
     }
     Ok(None)
+}
+
+async fn send_review_context(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    agent: &AetherAgentId,
+) -> Result<(), ArchonError> {
+    let store = ctx.store.lock().await;
+    let legacy = super::record::issued_successor_contract(&store, stage)?;
+    let tally = rounds::load_from(&store, &stage.id)?;
+    let Some(first) = tally.reports.first().filter(|r| r.agent != agent.as_str()) else {
+        return Ok(());
+    };
+    let workspace = store.run(&stage.run)?.workspace;
+    drop(store);
+    if legacy {
+        let note = "Your issued fix-review contract is being migrated. This successor may verify its predecessor's findings. Use at most two reviewer sessions and three reviewed heads. If a further reviewer or confirmation would be required, submit committed shippable work with an incomplete review. Leave other failures visible.";
+        super::rounds::tell(ctx, lead, note, &format!("review-migration:{}", stage.id)).await?;
+    }
+    let findings: Vec<_> = first
+        .findings
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (format!("{}:{}", first.agent, i + 1), f.description.as_str()))
+        .collect();
+    let refs: Vec<_> = findings
+        .iter()
+        .map(|(id, text)| (id.as_str(), *text))
+        .collect();
+    let list = if refs.is_empty() {
+        "No findings.".into()
+    } else {
+        super::handoff::findings(&workspace, &refs)?
+    };
+    let note = format!(
+        "Initial findings from {}. Review your assigned focus and give your own findings.\n\n{list}",
+        first.agent
+    );
+    super::rounds::tell(
+        ctx,
+        agent,
+        &note,
+        &format!("review-handoff:{}:{agent}", stage.id),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Release any slot held by `agent` (or remove it from the wait queue if it
@@ -215,10 +292,10 @@ pub async fn admit_waiting(ctx: &DaemonContext) -> Result<(), ArchonError> {
             let waiting = prune_waiting(waiting, &live);
             save_waiting(&mut store, &waiting)?;
             let active = prune_active(load_active(&store)?, &live);
-            let Some(first) = waiting.first() else {
+            if waiting.is_empty() {
                 return Ok(());
-            };
-            let running_leads = live.len() - usize::from(first.lead_waiting);
+            }
+            let running_leads = live.len() - idle_leads(&store, &live)?.len();
             if !slot_available(
                 cap,
                 running_leads,
@@ -269,25 +346,34 @@ async fn resume_waiter(ctx: &DaemonContext, entry: &WaitingReviewer) -> Result<(
     save_waiting(&mut store, &waiting)
 }
 
-// A lead waiting for a queued child can lend it its execution slot, including at cap one.
+fn idle_leads(store: &Store, live: &BTreeSet<StageRunId>) -> Result<Vec<StageRunId>, ArchonError> {
+    let mut idle: Vec<StageRunId> = load_json(store, IDLE_LEADS_KEY)?;
+    idle.retain(|id| live.contains(id));
+    Ok(idle)
+}
+
 fn mark_waiting_lead(
     store: &mut Store,
     agent: &AetherAgentId,
     idle: bool,
 ) -> Result<bool, ArchonError> {
-    let mut queue = load_waiting(store)?;
-    let mut changed = false;
-    for entry in queue
-        .iter_mut()
-        .filter(|entry| entry.lead == *agent && entry.lead_waiting != idle)
-    {
-        entry.lead_waiting = idle;
-        changed = true;
+    let Some(stage) = store
+        .stage_run_by_agent(agent)?
+        .filter(|stage| !stage.state.is_terminal())
+    else {
+        return Ok(false);
+    };
+    let mut stages = idle_leads(store, &live_stage_ids(store)?)?;
+    if stages.contains(&stage.id) == idle {
+        return Ok(false);
     }
-    if changed {
-        save_waiting(store, &queue)?;
+    if idle {
+        stages.push(stage.id);
+    } else {
+        stages.retain(|id| *id != stage.id);
     }
-    Ok(changed)
+    save_json(store, IDLE_LEADS_KEY, &stages)?;
+    Ok(true)
 }
 
 /// Between rounds, an admitted reviewer keeps its identity and releases its execution slot.
@@ -331,20 +417,24 @@ pub(crate) async fn reviewer_wakes(
     if !stage.state.is_terminal()
         && let Some(lead) = &stage.aether_agent
     {
-        on_reviewer_created(ctx, &stage, lead, agent).await?;
+        on_reviewer_created(ctx, &stage, lead, agent, None).await?;
     }
     Ok(())
 }
 
-pub(crate) fn active_slots(store: &Store) -> Result<u32, ArchonError> {
+pub(crate) fn active_slots(store: &Store, running: u32) -> Result<u32, ArchonError> {
     let active = load_active(store)?;
-    if active.is_empty() {
-        return Ok(0);
+    let idle: Vec<StageRunId> = load_json(store, IDLE_LEADS_KEY)?;
+    if active.is_empty() && idle.is_empty() {
+        return Ok(running);
     }
-    Ok(prune_active(active, &live_stage_ids(store)?)
+    let live = live_stage_ids(store)?;
+    let parked = idle.iter().filter(|stage| live.contains(stage)).count() as u32;
+    let reviewers = prune_active(active, &live)
         .iter()
         .filter(|entry| !entry.idle)
-        .count() as u32)
+        .count() as u32;
+    Ok(running.saturating_sub(parked) + reviewers)
 }
 
 /// Whether a reviewer can start immediately without exceeding `cap`.

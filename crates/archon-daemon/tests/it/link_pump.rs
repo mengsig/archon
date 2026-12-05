@@ -2273,6 +2273,20 @@ async fn strict_admits_up_to_two_reviewers_and_refuses_a_third() {
     push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
     assert!(harness.fake.received_named("cancel").is_empty());
 
+    let key = archon_core::run::review_tally_key(&stage.id);
+    let mut tally: Value = serde_json::from_str(&harness.kv(&key).await.unwrap()).unwrap();
+    tally["reports"] = json!([{"agent":CHILD,"model":format!("{}/{}",ALLOWED.0,ALLOWED.1),"pass":true,"head":"123abcd","base":null,"finding_count":0,"findings":[],"resolved_findings":[]}]);
+    harness
+        .ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &tally.to_string())
+        .unwrap();
+    harness
+        .fake
+        .set_default("send_message", Scripted::reply("message_sent", json!({})));
+
     let second = live_reviewer(&agents, CHILD_2);
     harness.fake.set_default(
         "list_agents",

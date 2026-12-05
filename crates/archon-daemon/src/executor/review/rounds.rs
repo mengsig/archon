@@ -126,11 +126,22 @@ pub(super) async fn record_live_submission(
     stage: &StageRun,
     (lead, child, beneath): (&AetherAgentId, &Descendant, &[Descendant]),
     outcome: StageOutcome,
-) -> Result<Result<Verdict, String>, ArchonError> {
+    inbox: Option<u64>,
+) -> Result<Result<(), String>, ArchonError> {
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
     assert_ne!(lead, &child.agent);
     let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
     let mut tally = load(ctx, &stage.id).await?;
+    if let Some(seq) = inbox
+        && let Some((last, reply)) = &tally.last_inbox
+        && seq <= *last
+    {
+        return Ok(if seq == *last {
+            reply.clone().map_or(Ok(()), Err)
+        } else {
+            Ok(())
+        });
+    }
     if let Some(why) = &tally.unreadable_final {
         return Ok(Err(format!(
             "Review closed after one restate request ({why})."
@@ -139,8 +150,21 @@ pub(super) async fn record_live_submission(
     let parsed = parse_submission(ctx, stage, child, beneath, &tally, outcome).await?;
     let verdict = match parsed {
         Ok(verdict) => verdict,
+        Err(why) if why.starts_with(archon_pipeline::review::UNABLE_REFUSAL) => {
+            drop(_hold);
+            super::restate::tell_unable(ctx, stage, (lead, beneath), child, &why).await?;
+            return Ok(Err(format!(
+                "{why}. Infrastructure failure recorded. Complete your task with the same unable verdict."
+            )));
+        }
+        Err(why)
+            if why.starts_with("Reviewer ") || why.starts_with("Verify your open finding ") =>
+        {
+            return Ok(Err(why));
+        }
         Err(why) => {
-            let reply = handle_unreadable(ctx, stage, lead, &child.agent, &why, &mut tally).await?;
+            let reply =
+                handle_unreadable(ctx, stage, lead, &child.agent, &why, &mut tally, inbox).await?;
             return Ok(Err(reply));
         }
     };
@@ -174,9 +198,12 @@ pub(super) async fn record_live_submission(
     {
         tally.record_escalation(&child.agent, &verdict.head, req.clone());
     }
+    if let Some(seq) = inbox {
+        tally.last_inbox = Some((seq, refused.clone()));
+    }
     save(ctx, &stage.id, &tally).await?;
     notify_after_round(ctx, stage, lead, &child.agent, &verdict, &mut tally).await?;
-    Ok(refused.map_or(Ok(verdict), Err))
+    Ok(refused.map_or(Ok(()), Err))
 }
 
 async fn parse_submission(
@@ -204,24 +231,6 @@ async fn parse_submission(
         if let Some(why) = review::unread_resolutions(data) {
             return Ok(Err(why));
         }
-        if let Some(others) = data
-            .get("resolved_findings")
-            .and_then(serde_json::Value::as_array)
-        {
-            for resolution in others {
-                let id = resolution
-                    .as_str()
-                    .or_else(|| resolution.get("id")?.as_str());
-                if let Some((owner, _)) = id.and_then(|id| id.split_once(':'))
-                    && owner != child.agent.as_str()
-                    && tally.admitted_reviewers.iter().any(|agent| agent == owner)
-                {
-                    return Ok(Err(format!(
-                        "Reviewer {owner} must verify its own findings."
-                    )));
-                }
-            }
-        }
     }
     let reports = Some(tally.reports.as_slice());
     let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, reports);
@@ -248,7 +257,7 @@ pub(super) async fn terminal_unreadable(
         tell(ctx, reviewer, &note, &key).await?;
         tally.restate_requested.insert(reviewer.to_string(), 1);
     }
-    handle_unreadable(ctx, stage, lead, reviewer, why, tally).await?;
+    handle_unreadable(ctx, stage, lead, reviewer, why, tally, None).await?;
     Ok(())
 }
 
@@ -259,6 +268,7 @@ async fn handle_unreadable(
     reviewer: &AetherAgentId,
     why: &str,
     tally: &mut Tally,
+    inbox: Option<u64>,
 ) -> Result<String, ArchonError> {
     let count = tally
         .restate_requested
@@ -266,12 +276,23 @@ async fn handle_unreadable(
         .or_insert(0);
     if *count == 0 {
         *count = 1;
-        save(ctx, &stage.id, tally).await?;
-        return Ok(format!(
+        let reply = format!(
             "Unreadable verdict ({why}). Restate your verdict once in valid JSON: \
              {{\"verdict\": \"pass\"|\"fail\", \"head\": \"<commit>\", \"base\": \"<commit>\", \
              \"findings\": [...]}}."
-        ));
+        );
+        if let Some(seq) = inbox {
+            tally.last_inbox = Some((seq, Some(reply.clone())));
+        }
+        save(ctx, &stage.id, tally).await?;
+        return Ok(reply);
+    }
+    let reply = format!(
+        "Unreadable verdict after one restate request ({why}); restate limit reached, \
+         committed work will be delivered as `REVIEW: incomplete`."
+    );
+    if let Some(seq) = inbox {
+        tally.last_inbox = Some((seq, Some(reply.clone())));
     }
     tally.unreadable_final = Some(why.to_owned());
     save(ctx, &stage.id, tally).await?;
@@ -287,10 +308,7 @@ async fn handle_unreadable(
         &note,
     )
     .await?;
-    Ok(format!(
-        "Unreadable verdict after one restate request ({why}); restate limit reached, \
-         committed work will be delivered as `REVIEW: incomplete`."
-    ))
+    Ok(reply)
 }
 
 /// Refuse an escalation request that would exceed the hard cap of 2 reviewers.
@@ -414,6 +432,7 @@ pub(super) async fn incomplete_delivery(
     // A lead issued an earlier contract still settles by the delivery rules it received.
     if record::reviewer_order(&store, stage)?
         != archon_pipeline::child_brief::ReviewerOrder::Persistent
+        && !record::issued_successor_contract(&store, stage)?
     {
         return Ok(None);
     }
@@ -483,14 +502,37 @@ pub(super) async fn promote_persistent_base(
     if unresolved_by(stage, &tally, agent, verdict).is_some() {
         return Ok(());
     }
-    for report in tally.reports.iter().rev().filter(|r| r.agent == agent) {
-        let Some(base) = &verdict.base else {
-            break;
-        };
-        if report.scope_known() && report.head.as_ref().is_some_and(|h| same_commit(h, base)) {
-            verdict.base = report.base.clone().flatten();
-        }
+    let chain: Vec<_> = tally
+        .reports
+        .into_iter()
+        .rev()
+        .filter(|r| r.agent == agent && r.scope_known())
+        .filter_map(|r| Some((r.head?, r.base?)))
+        .collect();
+    if chain.is_empty() {
+        return Ok(());
     }
+    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+    let mut head = verdict.head.clone();
+    let mut base = verdict.base.clone();
+    verdict.base = tokio::task::spawn_blocking(move || -> Result<_, ArchonError> {
+        for (reviewed, prior_base) in chain {
+            let Some(from) = &base else {
+                break;
+            };
+            if !same_commit(&reviewed, from) {
+                continue;
+            }
+            if !crate::worktree::is_ancestor(&workspace, from, &head)? {
+                break;
+            }
+            head = reviewed;
+            base = prior_base;
+        }
+        Ok(base)
+    })
+    .await
+    .map_err(|error| ArchonError::io("review ancestry", std::io::Error::other(error)))??;
     Ok(())
 }
 
@@ -651,6 +693,8 @@ async fn read_child(
             if recorded.persistent
                 && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
                 && !why.starts_with(archon_pipeline::review::UNABLE_REFUSAL)
+                && !why.starts_with("Reviewer ")
+                && !why.starts_with("Verify your open finding ")
                 && !tally
                     .reports
                     .iter()
@@ -713,12 +757,20 @@ async fn findings_note(
     if findings.is_empty() {
         return Ok(None);
     }
-    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+    let store = ctx.store.lock().await;
+    let legacy = record::issued_successor_contract(&store, stage)?;
+    let workspace = store.run(&stage.run)?.workspace;
+    drop(store);
     let refs: Vec<(&str, &str)> = findings
         .iter()
         .map(|f| (f.id.as_str(), f.description.as_str()))
         .collect();
     let list = handoff::findings(&workspace, &refs)?;
+    if legacy {
+        return Ok(Some(format!(
+            "Fix the following findings and send the fix commits to the successor reviewer allowed by your issued contract.\n\n{list}"
+        )));
+    }
     Ok(Some(format!(
         "These blocking findings are open across your reviewer(s). Fix the whole list in one \
          batch, commit, and send the fix commits (`base` and new `head`) to the same persistent \
@@ -888,6 +940,8 @@ pub(super) struct Tally {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restate_requested: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_inbox: Option<(u64, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable_final: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviewer_cap_hit: bool,
@@ -897,11 +951,7 @@ pub(super) struct Tally {
 
 impl Tally {
     fn round_count(&self) -> usize {
-        let heads = self
-            .reports
-            .iter()
-            .filter_map(|r| r.head.as_deref())
-            .chain(self.fails.iter().map(|f| f.head.as_str()));
+        let heads = self.reports.iter().filter_map(|r| r.head.as_deref());
         let mut distinct: Vec<&str> = Vec::new();
         for head in heads {
             if !distinct.iter().any(|prior| same_commit(prior, head)) {
@@ -1072,6 +1122,7 @@ impl Tally {
             admitted_reviewers: self.admitted_reviewers,
             escalations: self.escalations,
             restate_requested: self.restate_requested,
+            last_inbox: self.last_inbox,
             unreadable_final: self.unreadable_final,
             reviewer_cap_hit: self.reviewer_cap_hit,
             round_cap_notified: self.round_cap_notified,
@@ -1194,6 +1245,19 @@ mod tests {
                 open_findings: Some(Vec::new()),
                 escalate: None,
             };
+            tally.reports.push(Report {
+                version: None,
+                agent: r1.to_string(),
+                model: "a/b".into(),
+                pass: Some(false),
+                head: Some(head.into()),
+                base: Some(None),
+                finding_count: Some(1),
+                findings: verdict.listed_findings.clone(),
+                resolved_findings: vec![],
+                open_findings: None,
+                seen: Some(1),
+            });
             tally.record_round(&r1, &verdict);
         }
         assert_eq!(tally.round_count(), 3);

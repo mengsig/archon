@@ -57,6 +57,12 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if why.starts_with(UNABLE_REFUSAL) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
+    if why.starts_with("Reviewer ") || why.starts_with("Verify your open finding ") {
+        return send(ctx, &stage, lead, reviewer, &why).await;
+    }
+    if !recorded.persistent {
+        return send(ctx, &stage, lead, reviewer, &format!("Archon cannot count reviewer {reviewer}: {why}. Follow your issued contract for the replacement read.")).await;
+    }
     let _round = ctx.coordination.review_rounds.hold(&stage.id).await;
     let mut tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
     rounds::terminal_unreadable(ctx, &stage, (lead, reviewer), &why, &mut tally).await
@@ -115,7 +121,7 @@ fn settled_reviewer<'a>(
 
 /// Tell `lead`, above the children `beneath`, that `reviewer` could not run:
 /// replace it on another reviewer model, or, if it was a replacement, stop.
-async fn tell_unable(
+pub(super) async fn tell_unable(
     ctx: &DaemonContext,
     stage: &StageRun,
     (lead, beneath): (&AetherAgentId, &[Descendant]),

@@ -314,7 +314,7 @@ async fn violation(
             return Ok(Some(refusal));
         }
         if let Some(refusal) =
-            contract_reviewers::round_violation(ctx, parent, agent, &held).await?
+            contract_reviewers::round_violation(ctx, parent, agent, model, &held).await?
         {
             return Ok(Some(refusal));
         }
@@ -336,7 +336,9 @@ async fn violation(
     if let Some(refusal) = reviewer_refusal(&named, model, &held, issued) {
         return Ok(Some(refusal));
     }
-    if let Some(refusal) = contract_reviewers::round_violation(ctx, parent, agent, &held).await? {
+    if let Some(refusal) =
+        contract_reviewers::round_violation(ctx, parent, agent, model, &held).await?
+    {
         return Ok(Some(refusal));
     }
     contract_reviewers::alone_violation(ctx, parent, &held).await

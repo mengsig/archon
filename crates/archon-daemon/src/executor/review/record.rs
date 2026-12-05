@@ -189,6 +189,7 @@ pub(super) struct RecordedIds {
     reported: Vec<(String, Vec<String>)>,
     /// Those of them recorded blocking: a re-review upholds only these without a new probe.
     blocking: BTreeSet<String>,
+    open_blockers: BTreeSet<String>,
     /// The probe each recorded finding's description carries, by ID.
     probes: BTreeMap<String, Value>,
     /// The stage's lead was issued its contract before blockers needed a probe.
@@ -219,6 +220,15 @@ struct ReadHead {
 fn issued_contract(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
     let spawn = crate::executor::issuing_spawn(store, &stage.id)?;
     Ok(spawn.map(|spawn| spawn.request.instructions))
+}
+
+pub(super) fn issued_successor_contract(
+    store: &Store,
+    stage: &StageRun,
+) -> Result<bool, ArchonError> {
+    Ok(issued_contract(store, stage)?.is_some_and(|text| {
+        !contract::persistent_review(&text) && text.contains("One new reviewer verifies the fixes")
+    }))
 }
 
 pub(in crate::executor) fn reviewer_order(
@@ -398,6 +408,35 @@ impl RecordedIds {
         Ok(recorded)
     }
 
+    pub(super) fn check_dispositions(&self, agent: &str, verdict: &Verdict) -> Result<(), String> {
+        if !self.persistent {
+            return Ok(());
+        }
+        let ids = verdict
+            .resolved_findings
+            .iter()
+            .chain(verdict.listed_findings.iter().filter_map(|f| f.id.as_ref()));
+        for id in ids {
+            if let Some((owner, _)) = id.split_once(':')
+                && owner != agent
+                && self.reported.iter().any(|(reviewer, _)| reviewer == owner)
+            {
+                return Err(format!("Reviewer {owner} must verify its own findings."));
+            }
+        }
+        if verdict.pass
+            && let Some(id) = self.open_blockers.iter().find(|id| {
+                id.split_once(':').is_some_and(|(owner, _)| owner == agent)
+                    && !verdict.resolved_findings.contains(id)
+            })
+        {
+            return Err(format!(
+                "Verify your open finding {id} and include its disposition before passing."
+            ));
+        }
+        Ok(())
+    }
+
     fn from_reports(stage: &StageRun, reports: &[Report], prior: &[Finding]) -> Self {
         let rounds = Rounds::new(stage, reports, prior.to_vec(), 1);
         let reported: Vec<(String, Vec<String>)> = rounds
@@ -426,6 +465,12 @@ impl RecordedIds {
             handed_on: prior.iter().map(|f| f.id.clone()).collect(),
             reported,
             blocking,
+            open_blockers: rounds
+                .findings
+                .values()
+                .filter(|f| f.blocking && f.is_open())
+                .map(|f| f.id.clone())
+                .collect(),
             probes: probes_of(rounds.findings.values()),
             reads,
             ..Self::default()

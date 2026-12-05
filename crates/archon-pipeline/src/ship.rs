@@ -294,11 +294,17 @@ pub(crate) fn pr_text(record: &ShipRecord, added: BodyAdditions<'_>) -> String {
             .is_none_or(|text| text.starts_with("REVIEW: ") && !text.trim().is_empty()),
         "a review record opens with REVIEW:"
     );
-    let mut body = format!(
-        "## Technical detail\n\n{}",
-        clip(&record.body, MAX_BODY_CHARS / 2)
-    );
-    if let Some(review) = added.review {
+    let incomplete = added
+        .review
+        .filter(|review| review.starts_with("REVIEW: incomplete:"));
+    let mut body = String::from("## Technical detail\n\n");
+    if let Some(review) = incomplete {
+        body.push_str(&review_for_pr(review, MAX_BODY_CHARS / 5));
+        body.push_str("\n\n");
+    }
+    let technical_budget = MAX_BODY_CHARS / 2 - body.chars().count();
+    body.push_str(&clip(&record.body, technical_budget));
+    if let Some(review) = added.review.filter(|_| incomplete.is_none()) {
         body.push_str(&format!("\n\n{review}"));
     }
     if !added.later.is_empty() {
@@ -314,6 +320,37 @@ pub(crate) fn pr_text(record: &ShipRecord, added: BodyAdditions<'_>) -> String {
     let body = crate::layout::defused(&body);
     debug_assert!(body.chars().count() < MAX_BODY_CHARS);
     body
+}
+
+fn review_for_pr(review: &str, budget: usize) -> String {
+    if review.chars().count() <= budget {
+        return review.to_owned();
+    }
+    let mut lines = review.lines();
+    let header = lines.next().expect("an incomplete review has a header");
+    let note = "Full findings are in the stage summary (`archon queue show <item> --full`).";
+    let findings: Vec<_> = lines
+        .filter_map(|line| line.strip_prefix("- ")?.split_once(": "))
+        .collect();
+    let mut text = format!("{header}\n{note}");
+    let mut room = budget.saturating_sub(text.chars().count());
+    let line_budget = room / findings.len().max(1);
+    for (id, description) in findings {
+        let id_size = id.chars().count() + 3;
+        if room < id_size {
+            break;
+        }
+        text.push_str(&format!("\n- {id}"));
+        room -= id_size;
+        let width = line_budget.saturating_sub(id_size + 2);
+        if width > 0 {
+            let short: String = description.chars().take(width).collect();
+            text.push_str(": ");
+            text.push_str(&short);
+            room -= short.chars().count() + 2;
+        }
+    }
+    text
 }
 
 /// The pull request body archond sends: `text` from [`ShipPlan::body`], then

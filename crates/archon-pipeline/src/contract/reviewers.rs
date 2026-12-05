@@ -58,10 +58,14 @@ pub fn governed_reviewer_rules(
     } else {
         format!(" Give it effort {effort}.")
     };
+    let preference = if profile.prefer_other_provider {
+        format!(" (prefer another provider than `{own}` when available)")
+    } else {
+        String::new()
+    };
     format!(
         "- Delegate every reviewer with role `reviewer`. Choose the initial reviewer's model \
-         and effort from the allowed models ({}), sized to the change's risk and importance \
-         (prefer another provider than `{own}` when available), and state one line of why in \
+         and effort from the allowed models ({}), sized to the change's risk and importance{preference}, and state one line of why in \
          your result.{effort_rule}\n",
         listed.join(", ")
     )
@@ -657,6 +661,13 @@ mod tests {
             "{rules}"
         );
         assert!(rules.contains("prefer another provider than `claude-code/sonnet`"));
+        let config = ReviewConfig {
+            prefer_other_provider: false,
+            ..ReviewConfig::default()
+        };
+        let rules = reviewer_profile_rules(None, &own, &policy, &config, &single_fast_catalog());
+        assert!(!rules.contains("prefer another provider"));
+        assert!(rules.contains("codex/sol") && rules.contains("claude-code/sonnet"));
     }
 
     #[test]

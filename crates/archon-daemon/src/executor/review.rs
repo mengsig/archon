@@ -258,7 +258,7 @@ pub(super) async fn check_submission(
         summary: sent.summary.to_owned(),
         structured: sent.structured.cloned(),
     };
-    rounds::record_live_submission(ctx, stage, (lead, child, &beneath), outcome)
+    rounds::record_live_submission(ctx, stage, (lead, child, &beneath), outcome, None)
         .await?
         .map(|_| Reply::Ok)
         .map_err(ArchonError::Invalid)
@@ -269,6 +269,7 @@ pub async fn reviewer_message(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
+    seq: u64,
     text: &str,
 ) -> Result<(), ArchonError> {
     // Reviewers may also ask questions or report progress to the lead.
@@ -294,10 +295,11 @@ pub async fn reviewer_message(
         structured: serde_json::from_str(text).ok(),
     };
     if let Err(reply) =
-        rounds::record_live_submission(ctx, &stage, (lead, child, &beneath), outcome).await?
+        rounds::record_live_submission(ctx, &stage, (lead, child, &beneath), outcome, Some(seq))
+            .await?
     {
         let key = format!(
-            "archon:review-msg-reply:{}:{}:{}",
+            "archon:review-msg-reply:{}:{}:{seq}:{}",
             stage.id,
             reviewer,
             handoff::digest(&reply)
@@ -470,9 +472,6 @@ async fn incomplete_if_owed(
         }
     }
     if found.is_none() {
-        if let Some(incomplete) = rounds::incomplete_delivery(ctx, stage).await? {
-            return Ok(Some(incomplete));
-        }
         rounds::sync_at_completion(ctx, stage, None).await?;
     }
     rounds::incomplete_delivery(ctx, stage).await
@@ -2624,7 +2623,14 @@ fn verdict_in(
         } => {
             let earlier = recorded.for_reviewer(reviewer.as_str());
             let rounds = recorded.rounds_before(reviewer.as_str());
-            Verdict::read_result_settling(summary, structured.as_ref(), (&earlier, &rounds), open)
+            let verdict = Verdict::read_result_settling(
+                summary,
+                structured.as_ref(),
+                (&earlier, &rounds),
+                open,
+            )?;
+            recorded.check_dispositions(reviewer.as_str(), &verdict)?;
+            Ok(verdict)
         }
         _ => Err("did not complete its task".into()),
     }

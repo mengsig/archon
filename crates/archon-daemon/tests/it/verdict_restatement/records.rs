@@ -242,11 +242,12 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
         "{why}"
     );
     assert!(why.contains("Restate your verdict once"), "{why}");
+    let own_id = format!("{reviewer}:1");
     for readable in [
-        json!([{"id": "agt_prior:1", "summary": "guarded"}]),
-        json!([{"id": "agt_prior:1", "status": "resolved", "note": "not fixed"}]),
-        json!([{"id": "agt_prior:1", "status": "open"}]),
-        json!([{"id": "agt_prior:1", "status": "withdrawn"}]),
+        json!([{"id": own_id, "summary": "guarded"}]),
+        json!([{"id": own_id, "status": "resolved", "note": "not fixed"}]),
+        json!([{"id": own_id, "status": "open"}]),
+        json!([{"id": own_id, "status": "withdrawn"}]),
     ] {
         assert!(matches!(submit(readable).await.unwrap(), Ok(Reply::Ok)));
     }

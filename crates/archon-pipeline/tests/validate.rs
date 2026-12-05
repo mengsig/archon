@@ -993,7 +993,9 @@ fn direct_escalates_on_risk_not_size() {
     let integrate = &swarm.prompts["integrate.md"];
     let integrate = integrate.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        integrate.contains("one new reviewer reads only the fix, given the open findings"),
+        integrate.contains(
+            "message the same reviewers. Each verifies its own findings plus regressions"
+        ),
         "{integrate}"
     );
     let build = &catalog.get("adaptive").unwrap().prompts["build.md"];

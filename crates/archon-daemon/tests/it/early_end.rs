@@ -244,6 +244,7 @@ pub(crate) async fn cold_after_a_fail_the_next_commit_s_reader_answered(
     h: &Harness,
 ) -> (StageRun, Vec<AetherAgentId>, String) {
     let first = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(h, &first).await;
     let agent = lead_agent(&first);
     let built = shipped_by(h, &first, "the reviewed head", json!({})).await;
     let reviewed = verdict_on(&built, "pass")["head"].clone();
@@ -359,6 +360,7 @@ pub(crate) async fn cold_after_an_amend_and_a_fail_one_delta_answered(
     h: &Harness,
 ) -> (StageRun, AetherAgentId, AetherAgentId) {
     let first = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(h, &first).await;
     let agent = lead_agent(&first);
     let reviewed = amended_after_passes(h, &first, 1).await;
     for _ in 0..10 {
@@ -396,6 +398,7 @@ pub(crate) async fn cold_after_separately_answered_blockers(
     use archon_pipeline::review::MAX_NAMED_REVIEWERS;
 
     let stage = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(h, &stage).await;
     let agent = lead_agent(&stage);
     let start = amended_after_passes(h, &stage, MAX_NAMED_REVIEWERS).await;
     let failed = h.backend.delegate(&agent, REVIEW_MODEL);

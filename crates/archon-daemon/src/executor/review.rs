@@ -598,6 +598,21 @@ async fn reviewers(
     };
     if direct_reviewers(lead, &beneath).next().is_some() {
         rounds::sync_at_completion(ctx, stage, Some(&beneath)).await?;
+        if let Selection::Named(names) = selection
+            && needs_known_id_rewrite(lead, &beneath, names)
+        {
+            let tally = rounds::attempt_children(ctx, &stage.id).await?;
+            for child in direct_reviewers(lead, &beneath) {
+                if let Some(rounds::UncountedRead::Unreadable(why)) =
+                    tally.uncounted.get(child.agent.as_str())
+                {
+                    return Ok(Err(Refusal::work(format!(
+                        "earlier reviewer {} {why}",
+                        child.agent
+                    ))));
+                }
+            }
+        }
     }
     if let Some(kept) = kept_pass(ctx, (run, stage), (lead, &beneath), selection).await? {
         return Ok(kept);

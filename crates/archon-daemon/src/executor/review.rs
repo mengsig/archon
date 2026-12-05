@@ -51,7 +51,7 @@ pub(super) use rounds::{attempt_resumed, recount, reviewer_settled};
 
 /// Direct reviewer children of `lead` in `beneath`.
 pub(super) fn direct_reviewers<'a>(
-    lead: &'a AetherAgentId,
+    lead: &AetherAgentId,
     beneath: &'a [Descendant],
 ) -> impl Iterator<Item = &'a Descendant> {
     beneath
@@ -480,8 +480,16 @@ async fn verified_claim(
     .await?;
     if let Ok(pass) = &found {
         let store = ctx.store.lock().await;
-        let tally = rounds::load_from(&store, &source.id)?;
-        if let Some(escalation) = tally.escalations.first() {
+        let mut requests = rounds::load_from(&store, &source.id)?.escalations;
+        for previous in earlier_stages(&store, run, source, lead_of(source)?)? {
+            let earlier = rounds::load_from(&store, &previous.id)?.escalations;
+            requests.extend(earlier.into_iter().filter(|escalation| {
+                pass.reviewers
+                    .iter()
+                    .any(|reviewer| reviewer.agent == escalation.by)
+            }));
+        }
+        for escalation in requests {
             let catalog = store.model_catalog();
             let requested: ModelRef =
                 escalation.request.model.parse().map_err(|err| {
@@ -1613,7 +1621,13 @@ async fn check_chosen(
         holding(ctx, run, read, earlier_attempts, (owed, None))
     };
     // A run whose own whole reviews read the final head judges it afresh.
-    if !carried.reads.is_empty() && picked.len() >= owed as usize {
+    if !carried.reads.is_empty()
+        && picked.len() >= owed as usize
+        && !carried.reads.iter().any(|(agent, read)| {
+            (recorded.persistent || carried.persistent_reviewers.contains(agent))
+                && keeps_review_open(read)
+        })
+    {
         let alone = check_with(None, false).await?;
         if matches!(&alone, Checked::Held(held, ..) if held.whole_at_head >= owed as usize) {
             return Ok(alone);
@@ -1744,16 +1758,18 @@ async fn carry_lead(
         let read: std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> =
             Box::pin(carried_read(ctx, run, child, &records, &carried.reads));
         let read = read.await?;
-        let verdict = match read {
+        let mut verdict = match read {
             Ok(verdict) => verdict,
             Err(why) => {
                 tracing::warn!(agent = %child.agent, %why, "an earlier run's review is not carried");
                 continue;
             }
         };
-        let issued = RecordedIds::reading(&records.attempts, child.agent.as_str())
-            .unwrap_or(&records.attempts[0]);
+        let (stage, issued) = records
+            .reading(child.agent.as_str())
+            .unwrap_or((records.led[0], &records.attempts[0]));
         if issued.persistent {
+            rounds::promote_persistent_base(ctx, stage, child.agent.as_str(), &mut verdict).await?;
             carried.persistent_reviewers.insert(child.agent.to_string());
         }
         carried.reads.push((child.agent.to_string(), verdict));
@@ -1773,6 +1789,16 @@ struct CarriedRecords<'a> {
 }
 
 impl CarriedRecords<'_> {
+    fn reading(&self, agent: &str) -> Option<(&StageRun, &RecordedIds)> {
+        assert_eq!(self.led.len(), self.attempts.len());
+        let ids = RecordedIds::reading(&self.attempts, agent)?;
+        self.led
+            .iter()
+            .copied()
+            .zip(&self.attempts)
+            .find(|(_, attempt)| std::ptr::eq(*attempt, ids))
+    }
+
     fn untallied(
         &self,
         store: &archon_queue::Store,
@@ -1803,21 +1829,19 @@ async fn carried_read(
     records: &CarriedRecords<'_>,
     before: &[Read],
 ) -> Result<Result<Verdict, String>, ArchonError> {
-    let CarriedRecords {
-        led,
-        attempts,
-        in_order,
-    } = records;
-    assert_eq!(led.len(), attempts.len(), "one record per attempt led");
+    assert!(
+        !records.attempts.is_empty(),
+        "a carried reviewer has an issuing attempt"
+    );
     assert!(
         before
             .iter()
             .all(|(agent, _)| agent != child.agent.as_str()),
         "a carried reviewer is read once"
     );
-    let recorded = RecordedIds::reading(attempts, child.agent.as_str());
+    let recorded = records.reading(child.agent.as_str());
     if let Some(saved) = recorded
-        .and_then(|r| r.verdicts.get(child.agent.as_str()))
+        .and_then(|(_, ids)| ids.verdicts.get(child.agent.as_str()))
         .filter(|v| has_dispositions(v))
     {
         return Ok(Ok(saved.clone()));
@@ -1826,7 +1850,7 @@ async fn carried_read(
         Ok(outcome) => outcome,
         Err(why) => return Ok(Err(why)),
     };
-    let Some(recorded) = recorded else {
+    let Some((stage, recorded)) = recorded else {
         let ids = records.untallied(&*ctx.store.lock().await, child.agent.as_str())?;
         let verdict = verdict_in(&outcome, &child.agent, &ids, &BTreeSet::new());
         return Ok(verdict.map(|mut verdict| {
@@ -1838,16 +1862,11 @@ async fn carried_read(
             verdict
         }));
     };
-    let read_in = if *in_order {
-        let mut ran = led.iter().zip(attempts);
-        ran.find_map(|(stage, ids)| std::ptr::eq(ids, recorded).then_some(*stage))
-    } else {
-        None
-    };
     let open = async {
-        Ok(match read_in {
-            Some(stage) => open_ids(ctx, (run, stage), Vec::new(), (before, &[])).await,
-            None => BTreeSet::new(),
+        Ok(if records.in_order {
+            open_ids(ctx, (run, stage), Vec::new(), (before, &[])).await
+        } else {
+            BTreeSet::new()
         })
     };
     read_settling(outcome, (&child.agent, recorded), open).await
@@ -2015,6 +2034,11 @@ async fn left_out_reads(
             continue;
         }
         let saved = tallied.reports.remove(&agent);
+        let tallied_head = match saved.as_ref().filter(|_| recorded.persistent) {
+            Some(report) if report.pass == Some(true) => None,
+            Some(report) if report.pass == Some(false) => report.head.clone(),
+            _ => tallied_head,
+        };
         if let Some(head) = tallied_head {
             reads.push((agent, tallied_fail(head, saved)));
             continue;
@@ -2310,7 +2334,7 @@ async fn completed_readers<'a>(
     owed: u32,
     unknown: &str,
 ) -> Result<Result<(Vec<&'a Descendant>, Vec<Read>), String>, ArchonError> {
-    let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
+    let children: Vec<&Descendant> = direct_reviewers(lead, beneath).collect();
     let refuse = |why: &str| {
         format!(
             "{}, and {why}: name the reviewers by the ids listed",
@@ -2550,7 +2574,7 @@ fn earlier_reviewers<'a>(
     picked: &[&Descendant],
 ) -> Result<Vec<&'a Descendant>, String> {
     assert!(!picked.is_empty(), "earlier reviewers anchor named ones");
-    let children = || beneath.iter().filter(|d| d.parent == *lead);
+    let children = || direct_reviewers(lead, beneath);
     let running: Vec<&Descendant> = children()
         .filter(|d| d.state == DescendantState::Live)
         .collect();

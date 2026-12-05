@@ -947,11 +947,15 @@ async fn a_wrong_tree_never_hides_why_the_review_is_refused() {
 /// The carried fail of the same head would refuse these reads; the run's own whole
 /// reviews judge it afresh, whatever tree the record names.
 #[tokio::test]
-async fn a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted() {
+async fn issued_successor_contract_a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted()
+ {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
+    let issued = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &issued).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
+    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let mut proposed = unshipped(&workspace);
     assert_eq!(proposed["commit"], first.head, "the head the fail read");

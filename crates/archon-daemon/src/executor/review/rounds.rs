@@ -425,7 +425,7 @@ pub(super) async fn incomplete_delivery(
     stage: &StageRun,
 ) -> Result<Option<(String, Vec<String>)>, ArchonError> {
     let store = ctx.store.lock().await;
-    let tally = load_from(&store, &stage.id)?;
+    let mut tally = load_from(&store, &stage.id)?;
     let legacy = record::issued_successor_contract(&store, stage)?;
     let legacy_full = legacy
         && tally
@@ -450,6 +450,9 @@ pub(super) async fn incomplete_delivery(
         && !legacy
     {
         return Ok(None);
+    }
+    if tally.reports.is_empty() {
+        tally.prior_findings = record::prior_findings(&store, stage)?;
     }
     let open = open_blockers(stage, &tally)
         .into_iter()
@@ -1078,11 +1081,19 @@ impl Tally {
     }
 
     fn push_report(&mut self, report: Report) {
-        let duplicate = self.reports.iter().any(|existing| {
-            existing.agent == report.agent
-                && existing.head == report.head
-                && existing.pass == report.pass
-        });
+        let duplicate = self
+            .reports
+            .iter()
+            .rfind(|old| old.agent == report.agent)
+            .is_some_and(|old| {
+                old.head == report.head
+                    && old.base == report.base
+                    && old.pass == report.pass
+                    && old.findings == report.findings
+                    && old.finding_count == report.finding_count
+                    && old.resolved_findings == report.resolved_findings
+                    && old.open_findings == report.open_findings
+            });
         if !duplicate {
             self.reports.push(report);
         }

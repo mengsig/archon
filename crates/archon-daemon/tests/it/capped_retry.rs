@@ -396,11 +396,15 @@ async fn a_listed_workers_recorded_fail_keeps_the_carry() {
 /// The orchestrator accepts the escalated head: its retry moves the open findings
 /// to follow-ups, and the new lead's own whole review of that head stands alone.
 #[tokio::test]
-async fn accepting_the_escalated_head_ships_it_on_a_whole_review_of_its_own() {
+async fn issued_successor_contract_accepting_the_escalated_head_ships_it_on_a_whole_review_of_its_own()
+ {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
+    let issued = h.running().await.remove(0);
+    crate::review_rounds::use_issued_probe_rules(&h, &issued).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
+    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let agent = lead_agent(&lead);
     let again: Vec<AetherAgentId> = (0..3)

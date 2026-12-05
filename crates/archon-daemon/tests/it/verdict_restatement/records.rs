@@ -1,5 +1,4 @@
 use archon_core::error::ArchonError;
-use archon_core::model::{Effort, ModelPlan};
 use archon_core::protocol::Reply;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{RecordRepair, RunState, StageOutcome, StageRun};
@@ -9,7 +8,7 @@ use super::{call, forwarded_reply, only_running, settle};
 use crate::capped_retry::{first_run_escalates, lead_agent, retried, strict_item};
 use crate::common::delivery::record as unshipped;
 use crate::common::delivery::{change, pass_by, reviewed_by, shipped_by, verdict_on};
-use crate::common::{Harness, MODEL, REVIEW_MODEL, choice, git};
+use crate::common::{Harness, REVIEW_MODEL, git};
 use crate::executor::adaptive_item;
 
 const SUMMARY: &str = "Built and reviewed.";
@@ -204,13 +203,12 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
     let unclassified = without(verdict.clone(), "blocking");
     assert_eq!(refusal(submit(unclassified).await.unwrap()), why);
-    // With no evidence and no location the blocker is a follow-up: the pass stands, said so.
-    let unproven = without(without(verdict.clone(), "probe"), "citation");
-    let accepted = submit(unproven.clone()).await.unwrap();
-    assert!(
-        matches!(&accepted, Ok(Reply::Guide { text }) if text.contains("reads it as a follow-up")),
-        "{accepted:?}"
-    );
+    // Without its probe the blocker is a follow-up, so the live check accepts the pass.
+    let unproven = without(verdict.clone(), "probe");
+    assert!(matches!(
+        submit(unproven.clone()).await.unwrap(),
+        Ok(Reply::Ok)
+    ));
     let mut inspected = unproven;
     inspected["findings"][0]["evidence"] =
         json!({"path": "src/lib.rs", "line": 42, "quote": "return Ok(())"});
@@ -231,38 +229,6 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         h.state(&item.id).await,
         QueueState::Succeeded { .. }
     ));
-}
-
-/// A malformed field is refused by name for the same reviewer to correct; evidence of
-/// any kind, with no path, supports a blocking fail, whatever the verdict's letter case.
-#[tokio::test]
-async fn a_reviewer_corrects_a_malformed_finding_in_the_same_record() {
-    let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
-    let lead = only_running(&h, "build").await;
-    let parent = lead.aether_agent.as_ref().unwrap();
-    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
-    h.ctx
-        .store
-        .lock()
-        .await
-        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
-        .unwrap();
-    let proposed = change(&h.run(&item.id).await.workspace);
-    let submit = |evidence: Value| {
-        let verdict = json!({"verdict": " Fail ", "head": proposed["commit"], "findings": [
-            {"title": "the frontend looks bad", "blocking": true, "evidence": evidence}]});
-        let request = call(Some(&reviewer), "Reviewed.", verdict, false);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            forwarded_reply(&h, &reviewer, request),
-        )
-    };
-    let why = refusal(submit(json!(["https://example.test", null])).await.unwrap());
-    assert!(why.contains("`findings[0].evidence[1]`"), "{why}");
-    assert!(why.contains("no new reviewer is needed"), "{why}");
-    let shown = json!(["https://example.test/pr/1", ".archon/evidence/after.png"]);
-    assert!(matches!(submit(shown).await.unwrap(), Ok(Reply::Ok)));
 }
 
 /// A confirmation the gate cannot read, naming no finding or giving an unknown
@@ -297,13 +263,13 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
     );
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
     let why = refusal(
-        submit(json!([{"id": "agt_prior:1", "status": "maybe"}]))
+        submit(json!([{"id": "agt_prior:1", "status": "fixed"}]))
             .await
             .unwrap(),
     );
     assert!(
         why.contains(
-            "agt_prior:1 (`\"maybe\"`) is not `\"resolved\"`, `\"withdrawn\"` or `\"open\"`"
+            "agt_prior:1 (`\"fixed\"`) is not `\"resolved\"`, `\"withdrawn\"` or `\"open\"`"
         ),
         "{why}"
     );
@@ -312,14 +278,13 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
         json!([{"id": "agt_prior:1", "status": "resolved", "note": "not fixed"}]),
         json!([{"id": "agt_prior:1", "status": "open"}]),
         json!([{"id": "agt_prior:1", "status": "withdrawn"}]),
-        json!([{"id": "agt_prior:1", "status": " Fixed "}]),
     ] {
         assert!(matches!(submit(readable).await.unwrap(), Ok(Reply::Ok)));
     }
 }
 
-/// A reviewer's precheck accepts a blocker resting on nothing and says it reads as a
-/// follow-up, never a refusal to restate. Any citation, probe or evidence is accepted as is.
+/// A reviewer's precheck accepts a blocker lacking a citation or a full probe: Archon
+/// records it as a follow-up, never a refusal to restate. A grounded one is accepted too.
 #[tokio::test]
 async fn a_reviewer_s_unproven_blocker_is_accepted_as_a_follow_up() {
     let h = Harness::new().await;
@@ -344,12 +309,8 @@ async fn a_reviewer_s_unproven_blocker_is_accepted_as_a_follow_up() {
     };
     let probe = json!({"command": "curl -i /x", "expected": "404", "observed": "400"});
     let citation = "docs/api.md:12: \"an unknown id answers 404\"";
-    let bare = json!({"title": "should answer 404", "blocking": true, "failure_scenario": "GET /x answers 400"});
-    let Ok(Reply::Guide { text }) = submit(bare).await.unwrap() else {
-        panic!("a bare blocker is accepted with a notice");
-    };
-    assert!(text.contains("reads it as a follow-up"), "{text}");
     for finding in [
+        json!({"title": "should answer 404", "blocking": true, "failure_scenario": "GET /x answers 400"}),
         json!({"title": "should answer 404", "blocking": true, "probe": probe}),
         json!({"title": "should answer 404", "blocking": true, "citation": citation}),
         json!({"title": "should answer 404", "blocking": true, "citation": citation,
@@ -451,78 +412,6 @@ async fn handoff_replaces_a_stopped_id_with_the_verified_reviewer_on_resubmissio
 }
 
 #[tokio::test]
-async fn a_stopped_reviewer_cannot_make_a_worker_pass_count() {
-    let h = Harness::new().await;
-    crate::common::delivery::add_origin(&h);
-    let plan = ModelPlan(
-        [
-            ("build".into(), vec![choice(MODEL, Effort::Medium)]),
-            ("build.workers".into(), vec![choice(MODEL, Effort::Medium)]),
-        ]
-        .into(),
-    );
-    let item = h
-        .enqueue_in("adaptive", "build with a worker", plan)
-        .await
-        .unwrap();
-    h.dispatch().await;
-    let lead = only_running(&h, "build").await;
-    assert!(
-        !h.backend.requests()[0]
-            .delegation_policy
-            .as_ref()
-            .unwrap()
-            .workers
-            .is_empty()
-    );
-    let parent = lead.aether_agent.as_ref().unwrap();
-    let stopped = h.backend.delegate(parent, REVIEW_MODEL);
-    h.backend
-        .stop_delegated(&stopped, StageOutcome::Cancelled { reason: None });
-    let worker = h.backend.delegate_as(parent, MODEL, "worker");
-    let proposed = record(reviewed_by(&h, &lead, SUMMARY, &[worker]).await);
-    let told = refusal(precheck(&h, &lead, proposed.clone()).await);
-    assert!(told.contains("role `worker`"), "{told}");
-    let mut unknown = proposed.clone();
-    unknown["review"]["reviewers"] = json!(["agt_unknown"]);
-    let told = refusal(precheck(&h, &lead, unknown).await);
-    assert!(told.contains("only 0 completed reviewer(s)"), "{told}");
-    settle(&h, SUMMARY, proposed).await;
-    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-        panic!("a worker verdict cannot deliver the change");
-    };
-    assert!(error.contains("role `worker`"), "{error}");
-}
-
-#[tokio::test]
-async fn a_worker_cannot_anchor_a_reviewers_delta() {
-    let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
-    let stage = only_running(&h, "build").await;
-    let lead = stage.aether_agent.as_ref().unwrap();
-    let worker = h.backend.delegate_as(lead, MODEL, "worker");
-    let prior = record(reviewed_by(&h, &stage, SUMMARY, &[worker]).await);
-    let reviewer = h.backend.delegate(lead, REVIEW_MODEL);
-    let latest = shipped_by(
-        &h,
-        &stage,
-        SUMMARY,
-        pass_by(std::slice::from_ref(&reviewer)),
-    )
-    .await;
-    let mut verdict = verdict_on(&latest, "pass");
-    verdict["base"] = prior["commit"].clone();
-    assert_ne!(verdict["base"], verdict["head"]);
-    h.backend.complete_delegated(&reviewer, verdict);
-    let proposed = record(latest);
-    let told = refusal(precheck(&h, &stage, proposed.clone()).await);
-    assert!(told.contains("read only from"), "{told}");
-    settle(&h, SUMMARY, proposed).await;
-    let error = crate::review_final_read::owed_final_read(&h, &item.id).await;
-    assert!(error.contains("read only from"), "{error}");
-}
-
-#[tokio::test]
 async fn handoff_repairs_a_blocked_review_record() {
     repaired_handoff("BLOCKED: the review record was refused", true).await;
 }
@@ -600,7 +489,6 @@ async fn handoff_keeps_a_real_blocker_visible_even_with_a_passing_review() {
     for error in [
         "BLOCKED: The work is complete and the review record was accepted, but I need credentials to run the checks",
         "BLOCKED: the review record was refused\n\nBLOCKED: I need credentials to run the checks",
-        "BLOCKED: the review record was refused\nVERDICT: FAIL",
     ] {
         let h = Harness::new().await;
         let (item, _, _) = reviewed_lead(&h).await;
@@ -632,124 +520,6 @@ async fn handoff_cannot_use_a_dirty_worktree() {
     let head = git(&workspace, &["rev-parse", "HEAD"]);
     assert_eq!(Some(head.as_str()), proposed["commit"].as_str());
     assert_handoff_stops(&h, &item, "BLOCKED: the review record was refused").await;
-}
-
-#[tokio::test]
-async fn handoff_checks_untracked_product_files_but_allows_evidence() {
-    for restart in [false, true] {
-        for source_file in [false, true] {
-            untracked_handoff(restart, source_file).await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_reopened_handoff_rechecks_the_reviewed_worktree() {
-    let mut h = Harness::new().await;
-    let (item, _, proposed) = reviewed_lead(&h).await;
-    stop_handoff(&h, "BLOCKED: the review record was refused").await;
-    h.dispatch().await;
-    let repair = only_running(&h, "build").await;
-    assert_eq!(repair.record_repair, Some(RecordRepair::Spent));
-    reopen(&mut h, true).await;
-    let workspace = h.run(&item.id).await.workspace;
-    std::fs::write(workspace.join("missing.rs"), "untracked").unwrap();
-    let told = refusal(precheck(&h, &repair, proposed.clone()).await);
-    assert!(told.contains("clean reviewed commit"), "{told}");
-    settle(&h, SUMMARY, proposed).await;
-    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-        panic!("the reopened repair cannot ship with untracked source");
-    };
-    assert!(error.contains("clean reviewed commit"), "{error}");
-}
-
-async fn untracked_handoff(restart: bool, source_file: bool) {
-    let mut h = Harness::new().await;
-    let (item, lead, proposed) = reviewed_lead(&h).await;
-    let workspace = h.run(&item.id).await.workspace;
-    let path = if source_file {
-        "missing.rs"
-    } else {
-        ".archon/evidence/read.txt"
-    };
-    let path = workspace.join(path);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, "untracked").unwrap();
-    assert!(
-        git(
-            &workspace,
-            &["status", "--porcelain", "--untracked-files=no"]
-        )
-        .is_empty()
-    );
-    assert!(
-        git(
-            &workspace,
-            &["status", "--porcelain", "--untracked-files=all"]
-        )
-        .contains("?? ")
-    );
-    reopen(&mut h, restart).await;
-
-    let error = "BLOCKED: the review record was refused";
-    if source_file {
-        assert_handoff_stops(&h, &item, error).await;
-        assert!(
-            h.ctx
-                .store
-                .lock()
-                .await
-                .stage_run(&lead.id)
-                .unwrap()
-                .stopped_review_handoff()
-                .is_none()
-        );
-    } else {
-        stop_handoff(&h, error).await;
-        h.dispatch().await;
-        let repair = only_running(&h, "build").await;
-        assert_eq!(repair.record_repair, Some(RecordRepair::Spent));
-        settle(&h, SUMMARY, proposed).await;
-        assert!(matches!(
-            h.state(&item.id).await,
-            QueueState::Succeeded { .. }
-        ));
-    }
-}
-
-#[tokio::test]
-async fn an_explicit_fail_takes_precedence_over_a_record_refusal_handoff() {
-    for restart in [false, true] {
-        for in_summary in [false, true] {
-            explicit_fail_handoff(restart, in_summary).await;
-        }
-    }
-}
-
-async fn explicit_fail_handoff(restart: bool, in_summary: bool) {
-    let mut h = Harness::new().await;
-    let (item, lead, mut proposed) = reviewed_lead(&h).await;
-    let summary = if in_summary {
-        "BLOCKED: the review record was refused\nVERDICT: FAIL"
-    } else {
-        proposed["verdict"] = json!("fail");
-        "BLOCKED: the review record was refused"
-    };
-    reopen(&mut h, restart).await;
-    settle(&h, summary, proposed).await;
-    assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
-    assert!(h.running().await.is_empty(), "there is no repair turn");
-    let saved = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
-    assert_eq!(saved.verdict, Some(archon_core::run::Verdict::Fail));
-    assert!(saved.stopped_review_handoff().is_none());
-}
-
-async fn reopen(h: &mut Harness, restart: bool) {
-    if restart {
-        h.restart();
-        archon_daemon::executor::recover(&h.ctx).await.unwrap();
-        assert_eq!(h.running().await.len(), 1);
-    }
 }
 
 #[tokio::test]

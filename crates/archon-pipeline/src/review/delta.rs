@@ -1,10 +1,9 @@
 mod report;
 
-use super::intake::{closed, single_fix_scope};
 use super::{
-    BlockerMentions, PriorRounds, Said, Value, Verdict, commit_of, continued_ids, describe,
-    finding_id, is_new_test_gap, keep_recorded_probes, labelled_lines, states_failure, supported,
-    validate_findings, wrapped_summary,
+    BlockerMentions, PriorRounds, Said, Value, Verdict, commit_of, describe, finding_id,
+    is_new_test_gap, keep_recorded_probes, labelled_lines, states_failure, validate_findings,
+    wrapped_summary,
 };
 use archon_core::run::summary_json_and_prose;
 use serde::{Deserialize, Serialize};
@@ -97,9 +96,7 @@ pub(super) fn read(
         let (mut data, [primary, secondary]) =
             primary_result(summary, structured, json.as_ref())
                 .ok_or("a fix review gives a readable pass or fail verdict")?;
-        let classify = |finding: &Value, continued: Option<&str>| {
-            blocks(finding, continued, rounds, (first, comparison_base, head))
-        };
+        let classify = |finding: &Value| blocks(finding, rounds, (first, comparison_base, head));
         let findings = gathered_findings([primary, secondary, inner_json.as_ref()], classify)?;
         let fields = data.as_object_mut().expect("a review result is an object");
         fields.insert("base".into(), Value::from(base));
@@ -290,7 +287,7 @@ fn finding_matches(earlier: &[Value], later: &[Value]) -> Vec<Option<usize>> {
 
 fn gathered_findings(
     sources: [Option<&Value>; 3],
-    classify: impl Fn(&Value, Option<&str>) -> bool,
+    classify: impl Fn(&Value) -> bool,
 ) -> Result<Vec<Value>, String> {
     let mut findings = Vec::new();
     for data in sources.into_iter().flatten() {
@@ -302,10 +299,8 @@ fn gathered_findings(
             .ok_or("a fix review gives `findings` as an array")?;
         validate_findings(Some(list))?;
         let matches = finding_matches(&findings, list);
-        let continued = continued_ids(list);
-        for (at, (stated, matched)) in list.iter().zip(matches).enumerate() {
-            single_fix_scope(at, stated)?;
-            let blocks = classify(stated, continued[at]);
+        for (stated, matched) in list.iter().zip(matches) {
+            let blocks = classify(stated);
             let mut finding = match stated {
                 Value::String(title) => serde_json::json!({"title": title}),
                 _ => stated.clone(),
@@ -363,17 +358,8 @@ fn judge(data: &mut Value, findings: Vec<Value>, rounds: &PriorRounds) -> Result
     Ok(verdict)
 }
 
-/// Whether a fix review's finding blocks; `continued` is the ID it is the first in its
-/// list to give, the one listing that may continue a recorded blocker.
-fn blocks(
-    finding: &Value,
-    continued: Option<&str>,
-    rounds: &PriorRounds,
-    heads: (Option<&str>, &str, &str),
-) -> bool {
-    if closed(finding) || unsupported(finding, continued, rounds) {
-        return false;
-    }
+fn blocks(finding: &Value, rounds: &PriorRounds, heads: (Option<&str>, &str, &str)) -> bool {
+    let continued = finding.get("id").and_then(finding_id);
     let class = finding.get("classification").and_then(Value::as_str);
     match class {
         Some("pre-existing") => {
@@ -383,26 +369,6 @@ fn blocks(
         None if is_new_test_gap(finding) => false,
         _ => !Said::is_advisory(finding),
     }
-}
-
-/// Whether a fix review reads a finding, whatever its fix scope, as a follow-up for want
-/// of evidence and location; one `continued` from a recorded blocker needs none of its own.
-fn unsupported(finding: &Value, continued: Option<&str>, rounds: &PriorRounds) -> bool {
-    let reopens = continued.is_some_and(|id| rounds.blockers.contains(id));
-    !reopens && !closed(finding) && !supported(finding)
-}
-
-/// For each of a fix review's `findings`, whether it is marked blocking and the gate
-/// reads it as a follow-up for want of evidence and location.
-pub(super) fn unsupported_blockers(findings: &[Value], rounds: &PriorRounds) -> Vec<bool> {
-    let continued = continued_ids(findings);
-    let read: Vec<bool> = findings
-        .iter()
-        .zip(continued)
-        .map(|(finding, id)| !Said::is_advisory(finding) && unsupported(finding, id, rounds))
-        .collect();
-    assert_eq!(read.len(), findings.len(), "one answer per finding");
-    read
 }
 
 fn paired(finding: &Value, (first, base, head): (Option<&str>, &str, &str)) -> bool {
@@ -517,7 +483,7 @@ mod tests {
         let regression = json!({"title": "One item is skipped", "blocking": false,
             "classification": "regression", "delta_lines": "src/list.rs:8"});
         let serious = json!({"title": "The saved list is deleted", "blocking": false,
-            "classification": "serious-security-or-data-loss", "evidence": ["save.log"]});
+            "classification": "serious-security-or-data-loss"});
         let read = verdict(&rounds(), vec![existing(), regression, serious]);
         assert!(!read.pass);
         assert_eq!(read.blocking, Some(2));
@@ -528,7 +494,7 @@ mod tests {
     #[test]
     fn alternate_and_split_results_keep_classified_blockers() {
         let serious = json!({"title": "Saved values disappear", "blocking": true,
-            "classification": "serious-security-or-data-loss", "evidence": ["save.log"]});
+            "classification": "serious-security-or-data-loss"});
         let status = json!({"status": "fail", "base": BASE, "head": HEAD, "findings": [serious]});
         let lines = format!("VERDICT: FAIL\nhead: {HEAD}\nbase: {BASE}");
         let blank = json!({"verdict": "pass", "base": BASE, "head": HEAD, "findings": []});
@@ -562,7 +528,7 @@ mod tests {
         let primary = json!({"verdict": "pass", "head": HEAD, "findings": []});
         let summary = json!({"head": HEAD, "base": BASE, "findings": [{
             "title": "Saved values disappear", "blocking": false,
-            "classification": "serious-security-or-data-loss", "evidence": ["save.log"]
+            "classification": "serious-security-or-data-loss"
         }]})
         .to_string();
         let rounds = rounds();
@@ -677,16 +643,6 @@ mod tests {
                     assert_eq!(read(settled).is_ok_and(|v| v.pass), confirmed, "{report}");
                 }
                 assert!(read("No blockers remain.").unwrap().pass);
-                assert!(read("All tests passed!").unwrap().pass, "{report}");
-                let mut warned = report.clone();
-                warned["explanation"] = json!("Do not ship. One blocker remains.");
-                let summary = format!("head: {HEAD}\nbase: {BASE}\nVERDICT: PASS");
-                let before = (&rounds.blockers, &rounds);
-                let read = Verdict::read_result_settling(&summary, Some(&warned), before, before.0);
-                assert!(read.is_err(), "an explanation is read as prose: {warned}");
-                warned["explanation"] = Value::Null;
-                let read = Verdict::read_result_settling(&summary, Some(&warned), before, before.0);
-                assert!(read.unwrap().pass, "a null explanation is absent: {warned}");
             }
         }
     }
@@ -825,8 +781,7 @@ mod tests {
             "findings": [{"title": "Check the list", "blocking": false}]});
         let first_named = json!({"verdict": "fail", "head": HEAD, "base": BASE, "findings": [
             {"id": ID, "title": "Check the list", "blocking": false},
-            {"id": ID, "title": "The list loses an item", "classification": "regression",
-                "path": "src/list.rs"}
+            {"id": ID, "title": "The list loses an item", "classification": "regression"}
         ]});
         let summary = first_named.to_string();
         for (text, structured) in [("", &first_named), (summary.as_str(), &first)] {
@@ -945,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_read_or_legacy_contract_keeps_one_evidence_rule() {
+    fn a_whole_read_or_legacy_contract_keeps_its_original_evidence_rules() {
         let mut current = rounds();
         let mut proven = existing();
         proven["citation"] = json!("Handle empty lists");
@@ -957,13 +912,8 @@ mod tests {
             let first_read = verdict(rounds, vec![proven.clone()]);
             assert!(!first_read.pass);
             assert_eq!(first_read.blocking, Some(1));
-            let located = verdict(rounds, vec![existing()]);
-            assert_eq!(located.blocking, Some(1), "a file location supports it");
-            let mut bare = existing();
-            bare.as_object_mut().unwrap().remove("path");
-            bare.as_object_mut().unwrap().remove("paired_heads");
-            let unproven = verdict(rounds, vec![bare]);
-            assert!(unproven.pass, "the evidence rule still applies");
+            let unproven = verdict(rounds, vec![existing()]);
+            assert!(unproven.pass, "the probe rule still applies");
             assert_eq!(unproven.blocking, Some(0));
         }
     }

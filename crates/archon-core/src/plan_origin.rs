@@ -835,14 +835,6 @@ impl PlanWriter {
         &self.plan
     }
 
-    /// How the plan writer's current model for this slot was chosen.
-    pub fn model_source(&self, key: &str, slot: usize) -> Option<PlanSource> {
-        self.entries
-            .get(key)?
-            .get(slot)
-            .map(|entry| entry.model.source)
-    }
-
     /// The entries `resolved` from `draft` by a request of `by`: each field
     /// the draft names is explicit; a tier's model and a missing effort are
     /// the daemon's.

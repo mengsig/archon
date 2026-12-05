@@ -1006,9 +1006,6 @@ pub struct QueueAddArgs {
     /// UTF-8 brief file, or - to read stdin.
     #[arg(long, value_name = "PATH|-")]
     pub brief_file: PathBuf,
-    /// UTF-8 file with the exact request text relevant to this item.
-    #[arg(long, value_name = "PATH")]
-    pub request_excerpt_file: Option<PathBuf>,
     /// JSON or TOML stage-to-choice-array map, as MCP model_plan. Stages it
     /// leaves out, or all without it, get the daemon's defaults. Each choice
     /// names `model` as `provider/model` (not a bare model name) or a `tier`

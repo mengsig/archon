@@ -1616,7 +1616,7 @@ impl FakeBackend {
         self.complete_delegated_with(
             agent,
             StageOutcome::Completed {
-                summary: reviewer_summary(&structured).into(),
+                summary: String::new(),
                 structured: Some(structured),
             },
         );
@@ -1638,7 +1638,7 @@ impl FakeBackend {
             .clone()
             .expect("a delegated agent has a task");
         let outcome = StageOutcome::Completed {
-            summary: reviewer_summary(&structured).into(),
+            summary: String::new(),
             structured: Some(structured),
         };
         state.settle(task, outcome);
@@ -1726,20 +1726,6 @@ impl FakeBackend {
         assert_eq!(state.delegated.len() + 1, before, "a delegated agent");
     }
 
-    pub fn forget_settlement_order(&self, agent: &AetherAgentId) {
-        let mut state = self.state();
-        let task = state
-            .delegated
-            .iter()
-            .find(|child| child.agent == *agent)
-            .and_then(|child| child.task.clone())
-            .expect("a delegated task");
-        assert!(state.outcomes.contains_key(&task));
-        state
-            .event_order
-            .retain(|event| *event != Event::Settled(task.clone()));
-    }
-
     /// The next `descendants` calls fail with these errors, in order.
     pub fn fail_next_descendants(&self, error: ArchonError) {
         self.state().descendant_failures.push_back(error);
@@ -1805,14 +1791,6 @@ impl FakeBackend {
     }
 }
 
-pub(crate) fn reviewer_summary(verdict: &serde_json::Value) -> &'static str {
-    match verdict["verdict"].as_str() {
-        Some("pass") => "Verdict: PASS",
-        Some("fail") => "Verdict: FAIL",
-        _ => "reviewed",
-    }
-}
-
 /// A plain enqueue of `title` into `pipeline` of the repository `repo`.
 pub fn enqueue_request(
     repo: &str,
@@ -1821,7 +1799,6 @@ pub fn enqueue_request(
     model_plan: ModelPlan,
 ) -> EnqueueRequest {
     EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

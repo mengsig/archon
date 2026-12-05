@@ -18,7 +18,6 @@ async fn text_errand(with_repo: bool) {
     let before_status = git(&h.repo, &["status", "--porcelain"]);
     let before_worktrees = git(&h.repo, &["worktree", "list", "--porcelain"]);
     let request = EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

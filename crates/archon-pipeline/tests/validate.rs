@@ -1013,7 +1013,7 @@ fn direct_escalates_on_risk_not_size() {
     for said in [
         "each re-review is ONE new agent that reads only the fix",
         "No new whole-change read is owed",
-        "After two failed rounds, follow the contract's cap rule",
+        "After three failed rounds, follow the contract's cap rule",
         "only blocking findings fail; the rest are follow-ups",
     ] {
         assert!(build.contains(said), "missing {said:?} in {build}");

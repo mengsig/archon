@@ -13,9 +13,7 @@ use crate::common::delivery::{change, record};
 use crate::common::{Harness, REVIEW_MODEL};
 use crate::executor::adaptive_item;
 use crate::review_convergence::assert_ends_after_the_bound;
-use crate::review_rounds::{
-    fail, finish, handle, read_tally, reporter, retry_on_branch_of, use_issued_probe_rules,
-};
+use crate::review_rounds::{fail, finish, handle, read_tally, reporter, retry_on_branch_of};
 
 const FIXED: &str = "Verdict: PASS. The blocker was fixed.";
 
@@ -54,21 +52,13 @@ async fn two_blockers(h: &Harness, lead: &StageRun, head: &Value) -> (AetherAgen
     (reviewer, ids)
 }
 
-/// Use the probe-era contract for the legacy review cases.
+/// The first lead of an adaptive item and its workspace.
 async fn led() -> (Harness, archon_core::queue::QueueItem, StageRun, PathBuf) {
-    let (h, item, lead, workspace) = lead_with_fix_order().await;
-    use_issued_probe_rules(&h, &lead).await;
-    (h, item, lead, workspace)
-}
-
-async fn lead_with_fix_order() -> (Harness, archon_core::queue::QueueItem, StageRun, PathBuf) {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    let run = h.ctx.store.lock().await.run(&lead.run).unwrap();
-    assert_eq!(run.item, item.id);
-    assert!(run.workspace.is_absolute());
-    (h, item, lead, run.workspace)
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    (h, item, lead, workspace)
 }
 
 async fn stage_of(h: &Harness, lead: &StageRun) -> StageRun {
@@ -107,7 +97,6 @@ async fn carried_into_a_retry(resolved: usize) -> (Option<String>, [String; 2]) 
     .await;
     retry_on_branch_of(&h, &item).await;
     let retried = h.running().await.remove(0);
-    use_issued_probe_rules(&h, &retried).await;
     assert_ne!(lead.run, retried.run, "a retry is a new run");
     assert_ne!(lead.aether_agent, retried.aether_agent);
     let third = change(&workspace);
@@ -141,27 +130,22 @@ async fn a_carried_pass_leaving_a_blocker_open_resolves_nothing() {
 
 #[tokio::test]
 async fn a_pass_naming_blockers_is_judged_by_the_ids_open_before_it() {
-    for (legacy, resolved, expected_refusal) in [
-        (false, 2, None),
-        (false, 1, Some("its fix-review prose disputes the pass")),
-        (true, 2, None),
-        (true, 1, Some("it passes but")),
-    ] {
-        let (h, _, lead, workspace) = lead_with_fix_order().await;
-        if legacy {
-            use_issued_probe_rules(&h, &lead).await;
-        }
+    for resolved in [2, 1] {
+        let (h, _, lead, workspace) = led().await;
         let first = change(&workspace);
         let (_, ids) = two_blockers(&h, &lead, &first["commit"]).await;
         let second = change(&workspace);
         let heads = (&second["commit"], &first["commit"]);
         let pass = says_fixed(&h, &lead, heads, &ids[..resolved]).await;
         let refused = refusal(&h, &lead, &workspace, &[pass]).await;
-        match expected_refusal {
-            None => assert_eq!(refused, None),
-            Some(expected) => {
+        match resolved {
+            2 => assert_eq!(refused, None),
+            _ => {
                 let why = refused.expect("the delta could not claim both blockers were fixed");
-                assert!(why.contains(expected), "expected {expected:?}: {why}");
+                assert!(
+                    why.contains("its fix-review prose disputes the pass"),
+                    "{why}"
+                );
             }
         }
     }

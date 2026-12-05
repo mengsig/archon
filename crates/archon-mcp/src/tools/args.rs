@@ -429,7 +429,6 @@ fn enqueue(args: &mut Args) -> Result<EnqueueRequest, ToolError> {
     }
     let model_plan = args.optional_plan("model_plan")?.unwrap_or_default();
     let mut request = EnqueueRequest {
-        request_excerpt: args.optional_text("request_excerpt")?,
         intent: args.optional("intent")?,
         onto: args.optional("onto")?,
         repo: args.optional("repo")?,

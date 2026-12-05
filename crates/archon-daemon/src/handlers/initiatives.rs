@@ -80,7 +80,6 @@ async fn prepare_member(
     )
     .await?;
     let intent = items::resolve_pull_request_intent(ctx, intent.as_ref(), onto.as_ref()).await?;
-    items::require_scope_source(by, member.request_excerpt.is_some() || intent.is_some())?;
     if intent.is_some()
         || matches!(
             resolved.autonomy.proposal,
@@ -104,9 +103,6 @@ async fn prepare_member(
         .collect();
     assert!(!title.trim().is_empty());
     Ok(QueueItem {
-        scope: Box::new(archon_core::brief::BriefScope::submitted(
-            member.request_excerpt.clone(),
-        )),
         intent: intent.map(Box::new),
         onto: onto.map(Box::new),
         id,
@@ -166,7 +162,7 @@ async fn member_plan(
 ) -> Result<PlannedPlan, ArchonError> {
     let spec = &resolved.spec;
     let given = items::resolve_draft(ctx, (env, route), spec, (draft, reasons), (by, None)).await?;
-    let plan = items::filled_new_plan(ctx, route, env, &resolved.base, spec, given, None).await?;
+    let plan = items::filled_plan(ctx, route, env, &resolved.base, spec, given, None).await?;
     items::check_plan(ctx, env, spec, &plan)?;
     items::check_reasons(spec, reasons)?;
     Ok(plan)

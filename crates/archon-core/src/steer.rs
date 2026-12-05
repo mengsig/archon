@@ -43,9 +43,6 @@ pub struct SteerRecord {
     /// The note it amended the brief with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Item scope version introduced by this note. Missing on older steers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_version: Option<usize>,
 }
 
 /// What the run does once a stage was aborted.

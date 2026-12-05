@@ -47,7 +47,6 @@ async fn deliver_editing(
     edit: Option<(&str, &str)>,
 ) -> (QueueItem, String, String) {
     let request = EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         repo: Some(RepoRef(REPO_NAME.into())),

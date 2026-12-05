@@ -24,8 +24,7 @@ chrono = { workspace = true }
 futures-util = { workspace = true }
 rustix = { workspace = true, features = ["event"] }
 serde = { workspace = true }
-# Persisted Aether creates must round-trip their exact dollar caps.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

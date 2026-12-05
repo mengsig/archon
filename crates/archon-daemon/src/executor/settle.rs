@@ -62,7 +62,7 @@ pub(super) async fn settle_or_leave(
     } else {
         None
     };
-    let outcome = Box::pin(failure_at_review_cap(ctx, id, outcome)).await?;
+    let outcome = failure_at_review_cap(ctx, id, outcome).await?;
     // Keep the large verification future out of its callers' debug stack frames.
     let settled = match Box::pin(settle_verified(ctx, id, outcome)).await {
         Err(error) if super::gh::is_failure(&error) => {
@@ -98,21 +98,8 @@ async fn failure_at_review_cap(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<StageOutcome, ArchonError> {
-    let terminal_stop = matches!(&outcome, StageOutcome::Failed { error, .. }
-        if StageOutcome::ends_run(error));
-    if !terminal_stop
-        && matches!(
-            outcome,
-            StageOutcome::Failed { .. } | StageOutcome::TimedOut
-        )
-        && super::review::admission::exhausted_before_retry(ctx, id).await?
-    {
-        return super::review::admission::enforce_exhaustion(&*ctx.store.lock().await, id, outcome);
-    }
-    if matches!(
-        outcome,
-        StageOutcome::Failed { .. } | StageOutcome::TimedOut
-    ) && let Some(capped) = super::review::capped_on_failure(ctx, id).await?
+    if matches!(outcome, StageOutcome::Failed { .. })
+        && let Some(capped) = super::review::capped_on_failure(ctx, id).await?
     {
         assert_eq!(capped.stage, *id, "the cap belongs to the failed stage");
         assert!(StageOutcome::ends_run(&capped.reason));
@@ -194,9 +181,6 @@ async fn settle_verified(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<FollowUp, ArchonError> {
-    let outcome =
-        super::review::admission::enforce_exhaustion(&*ctx.store.lock().await, id, outcome)?;
-    let outcome = canonical_standalone(&ctx.store.lock().await.stage_run(id)?, outcome);
     if let Some(error) = handoff::reported(&outcome) {
         match handoff::decide(ctx, id).await? {
             handoff::Disposition::AsReported => {}
@@ -222,193 +206,94 @@ async fn settle_verified(
         };
         return settle_locked(ctx, &mut table, id, outcome).await;
     }
-    let Some(completing) = completion_context(ctx, id, &outcome).await? else {
-        return Ok(FollowUp::default());
+    let (stage, run, owed, daemon_ships, planner, record_stage, records_build, as_sent) = {
+        let table = ctx.runs.lock().await;
+        let store = ctx.store.lock().await;
+        let stage = store.stage_run(id)?;
+        if stage.state.is_terminal() {
+            return Ok(FollowUp::default());
+        }
+        let run = store.run(&stage.run)?;
+        let driver = table.drivers.get(&run.id);
+        let owed = driver
+            .and_then(|d| {
+                d.spec()
+                    .stage(&stage.stage_id)
+                    .map(|spec| d.spec().owed(spec))
+            })
+            .unwrap_or_default();
+        let daemon_ships = driver.is_some_and(|d| d.ships_by_daemon());
+        let planner = driver.and_then(|d| swarm::Planner::of(d.spec(), &stage.stage_id));
+        let record_stage = driver.and_then(|d| {
+            let spec = d.spec();
+            let record = spec.ship_record_stage()?;
+            let after = spec.stage_index(&stage.stage_id)? > spec.stage_index(&record.id)?;
+            after.then(|| record.id.clone())
+        });
+        let records_build = driver.is_some_and(|d| {
+            archon_pipeline::acceptance::reports_requirements(d.spec(), &stage.stage_id)
+        });
+        let as_sent = driver.is_some_and(|d| decided_as_sent(d, &stage, &outcome));
+        (
+            stage,
+            run,
+            owed,
+            daemon_ships,
+            planner,
+            record_stage,
+            records_build,
+            as_sent,
+        )
     };
-    Box::pin(settle_completion(ctx, completing, outcome)).await
-}
-
-struct Completing {
-    stage: StageRun,
-    run: PipelineRun,
-    owed: archon_pipeline::spec::Owed,
-    daemon_ships: bool,
-    planner: Option<swarm::Planner>,
-    record_stage: Option<String>,
-    records_build: bool,
-    as_sent: bool,
-}
-
-async fn completion_context(
-    ctx: &DaemonContext,
-    id: &StageRunId,
-    outcome: &StageOutcome,
-) -> Result<Option<Completing>, ArchonError> {
-    assert!(matches!(outcome, StageOutcome::Completed { .. }));
-    let table = ctx.runs.lock().await;
-    let store = ctx.store.lock().await;
-    let stage = store.stage_run(id)?;
-    if stage.state.is_terminal() {
-        return Ok(None);
-    }
-    let run = store.run(&stage.run)?;
-    let driver = table.drivers.get(&run.id);
-    let owed = driver
-        .and_then(|d| {
-            d.spec()
-                .stage(&stage.stage_id)
-                .map(|spec| d.spec().owed(spec))
-        })
-        .unwrap_or_default();
-    let daemon_ships = driver.is_some_and(|d| d.ships_by_daemon());
-    let planner = driver.and_then(|d| swarm::Planner::of(d.spec(), &stage.stage_id));
-    let record_stage = driver.and_then(|d| {
-        let spec = d.spec();
-        let record = spec.ship_record_stage()?;
-        let after = spec.stage_index(&stage.stage_id)? > spec.stage_index(&record.id)?;
-        after.then(|| record.id.clone())
-    });
-    let records_build = driver.is_some_and(|d| {
-        archon_pipeline::acceptance::reports_requirements(d.spec(), &stage.stage_id)
-    });
-    let as_sent = driver.is_some_and(|d| decided_as_sent(d, &stage, outcome));
-    Ok(Some(Completing {
-        stage,
-        run,
-        owed,
-        daemon_ships,
-        planner,
-        record_stage,
-        records_build,
-        as_sent,
-    }))
-}
-
-async fn settle_completion(
-    ctx: &DaemonContext,
-    completing: Completing,
-    outcome: StageOutcome,
-) -> Result<FollowUp, ArchonError> {
-    let Completing {
-        stage,
-        run,
-        owed,
-        as_sent,
-        ..
-    } = &completing;
-    assert_eq!(stage.run, run.id);
-    assert!(!stage.state.is_terminal());
-    let id = &stage.id;
     if owed.review.is_some_and(|duty| duty.reviewers > 0)
-        && let Some(capped) = super::review::capped_at_completion(ctx, stage).await?
+        && let Some(capped) = super::review::capped_at_completion(ctx, &stage).await?
     {
         return settle_capped(ctx, id, capped).await;
     }
-    if super::review::admission::exhausted(&*ctx.store.lock().await, id)? {
-        let mut table = ctx.runs.lock().await;
-        return settle_locked(
-            ctx,
-            &mut table,
-            id,
-            super::review::admission::exhausted_outcome(),
-        )
-        .await;
-    }
     if owed.ship_record
-        && let Some(follow) = resume_premature(ctx, stage, &outcome).await?
+        && let Some(follow) = resume_premature(ctx, &stage, &outcome).await?
     {
         return Ok(follow);
     }
-    if *as_sent {
-        return settle_as_sent(ctx, stage, run, outcome, None).await;
+    if as_sent {
+        return settle_as_sent(ctx, &stage, &run, outcome, None).await;
     }
-    let verification: super::steer::Erased<'_, _> =
-        Box::pin(verify_completion(ctx, &completing, outcome));
-    let Some(verified) = verification.await? else {
-        return Ok(FollowUp::default());
-    };
-    Box::pin(settle_checked_completion(ctx, (stage, run), verified)).await
-}
-
-struct CheckedCompletion {
-    outcome: StageOutcome,
-    verified: super::review::Verified,
-    assigned: Option<RunEdit>,
-    refused: bool,
-}
-
-async fn verify_completion(
-    ctx: &DaemonContext,
-    completing: &Completing,
-    outcome: StageOutcome,
-) -> Result<Option<CheckedCompletion>, ArchonError> {
-    let (stage, run, owed) = (&completing.stage, &completing.run, completing.owed);
     // Leave the stage live until verification is persisted. If interrupted,
     // reconnect reconciliation reads the task outcome and verifies it again.
-    let outcome = restatement::corrections::bound(ctx, run, stage, outcome).await?;
-    let outcome = super::intent::verify(ctx, run, stage, outcome).await?;
+    let outcome = restatement::corrections::bound(ctx, &run, &stage, outcome).await?;
+    let outcome = super::intent::verify(ctx, &run, &stage, outcome).await?;
     let proposal_refused = matches!(&outcome, StageOutcome::Failed { error, .. }
         if super::intent::is_refusal(error));
-    let outcome = ship::verify(ctx, run, stage, completing.daemon_ships, outcome).await?;
-    let outcome = match (owed.ship_record, &completing.record_stage) {
-        (true, _) => ship::verify_record(ctx, run, outcome).await?,
+    let outcome = ship::verify(ctx, &run, &stage, daemon_ships, outcome).await?;
+    let outcome = match (owed.ship_record, &record_stage) {
+        (true, _) => ship::verify_record(ctx, &run, outcome).await?,
         (false, Some(record)) => {
-            ship::verify_standing_no_change(ctx, run, record, stage, outcome).await?
+            ship::verify_standing_no_change(ctx, &run, record, &stage, outcome).await?
         }
         (false, None) => outcome,
     };
     let Some(outcome) = Box::pin(super::acceptance::verify(
         ctx,
-        run,
-        stage,
-        completing.records_build,
+        &run,
+        &stage,
+        records_build,
         outcome,
     ))
     .await?
     else {
-        return Ok(None);
+        return Ok(FollowUp::default());
     };
-    let outcome = super::refresh::verify_unreviewed(ctx, run, owed, outcome).await?;
-    let (outcome, verified) = super::review::verify(ctx, run, stage, owed, outcome).await?;
-    let planned = completing.planner.is_some();
+    let outcome = super::refresh::verify_unreviewed(ctx, &run, owed, outcome).await?;
+    let (outcome, verified) = super::review::verify(ctx, &run, &stage, owed, outcome).await?;
+    let planned = planner.is_some();
     let was_completed = matches!(outcome, StageOutcome::Completed { .. });
-    let (outcome, assigned) =
-        swarm::verify(ctx, run, stage, completing.planner.clone(), outcome).await?;
+    let (outcome, assigned) = swarm::verify(ctx, &run, &stage, planner, outcome).await?;
     // Refused plans and proposal drafts return through the bounded correction path.
     let refused = proposal_refused
         || (planned && was_completed && matches!(outcome, StageOutcome::Failed { .. }));
-    assert!(
-        assigned.is_none() || planned,
-        "only a planner assigns roles"
-    );
-    assert!(
-        verified.review.is_none() || was_completed,
-        "only a completion can hold a review"
-    );
-    Ok(Some(CheckedCompletion {
-        outcome,
-        verified,
-        assigned,
-        refused,
-    }))
-}
-
-async fn settle_checked_completion(
-    ctx: &DaemonContext,
-    (stage, run): (&StageRun, &PipelineRun),
-    checked: CheckedCompletion,
-) -> Result<FollowUp, ArchonError> {
-    let CheckedCompletion {
-        outcome,
-        verified,
-        assigned,
-        refused,
-    } = checked;
-    assert_eq!(stage.run, run.id);
-    let id = &stage.id;
     let mut table = ctx.runs.lock().await;
     let (stage, run, all) = {
-        let store = ctx.store.lock().await;
+        let mut store = ctx.store.lock().await;
         let current_stage = store.stage_run(id)?;
         let current_run = store.run(&stage.run)?;
         if current_stage.state != stage.state || current_run.state != run.state {
@@ -422,14 +307,24 @@ async fn settle_checked_completion(
             drop(store);
             return settle_locked(ctx, &mut table, id, escalated).await;
         }
-        if super::review::admission::exhausted(&store, id)? {
-            let stopped = super::review::admission::exhausted_outcome();
-            drop(store);
-            return settle_locked(ctx, &mut table, id, stopped).await;
-        }
         let all = store.stage_runs(&current_run.id)?;
-        assert_eq!(current_stage.run, current_run.id);
-        assert!(all.iter().any(|s| s.id == current_stage.id));
+        assert_eq!(
+            current_stage.run, current_run.id,
+            "a stage settles into its own run"
+        );
+        // Only a pass the review gate held may later anchor a refresh's waiver.
+        let completed = matches!(outcome, StageOutcome::Completed { .. });
+        if let Some(review) = verified.review.as_ref().filter(|_| completed) {
+            assert!(
+                was_completed,
+                "only a completed stage holds a verified review"
+            );
+            store.record_run_review(&current_run.id, review)?;
+        }
+        assert!(
+            all.iter().any(|s| s.id == current_stage.id),
+            "the run lists the stage it settles"
+        );
         (current_stage, current_run, all)
     };
     if refused
@@ -449,7 +344,7 @@ async fn settle_checked_completion(
         stage,
         run,
         &all,
-        (outcome, Some(verified)),
+        (outcome, verified.decisions.as_deref()),
     ))
     .await
 }
@@ -674,7 +569,6 @@ pub(super) async fn settle_locked(
         let stage = store.stage_run(id)?;
         let run = store.run(&stage.run)?;
         let all = store.stage_runs(&run.id)?;
-        let outcome = super::review::admission::enforce_exhaustion(&store, id, outcome)?;
         let flagged = matches!(outcome, StageOutcome::Failed { infra: true, .. });
         let lost = stage.aether_agent.is_none() && lost_before_spawn(&run, &outcome);
         let outcome = blame_missing_workspace(&store, &stage, &run, outcome)?;
@@ -794,46 +688,67 @@ pub(super) async fn end_designs(ctx: &DaemonContext, run: &PipelineRun) {
 async fn persist(
     ctx: &DaemonContext,
     table: &mut RunTable,
-    mut stage: StageRun,
+    stage: StageRun,
     run: PipelineRun,
     all: &[StageRun],
-    (outcome, verified): (StageOutcome, Option<super::review::Verified>),
+    (outcome, decisions): (
+        StageOutcome,
+        Option<&archon_pipeline::review::BlockerDecisions>,
+    ),
 ) -> Result<FollowUp, ArchonError> {
-    assert_eq!(stage.run, run.id, "a stage settles into its own run");
-    assert!(!stage.state.is_terminal(), "a stage settles once");
-    let (settled, owes_stop, kept, design_end) = {
+    let design_end =
+        (stage.kind == Some(archon_core::catalog::StageKind::Design)).then_some(match &outcome {
+            StageOutcome::Completed { .. } => crate::design::StageEnd::Completed,
+            StageOutcome::Failed { .. } => crate::design::StageEnd::Failed,
+            StageOutcome::Cancelled { .. } => crate::design::StageEnd::Cancelled,
+            StageOutcome::TimedOut => crate::design::StageEnd::TimedOut,
+        });
+    let mut settled = settled_stage(stage, outcome, archon_core::now());
+    if let Some(driver) = table.drivers.get(&run.id) {
+        let holds = driver.holds_verdict(&settled.stage_id);
+        unnote_missing_verdict(&mut settled, holds);
+    }
+    let (settled, owes_stop, kept) = {
         let mut store = ctx.store.lock().await;
-        let outcome = standalone_review_outcome(&stage, outcome);
-        let outcome = admit_outcome(&store, &mut stage, outcome)?;
-        let design_end = design_end(&stage, &outcome);
-        let mut settled = settled_stage(stage, outcome, archon_core::now());
-        if let Some(driver) = table.drivers.get(&run.id) {
-            let holds = driver.holds_verdict(&settled.stage_id);
-            unnote_missing_verdict(&mut settled, holds);
-        }
+        // A final restated verdict that is no pass stands over the result.
         let mut settled = restatement::bound(&store, settled)?;
-        let decisions = verified
-            .as_ref()
-            .and_then(|checked| checked.decisions.as_deref());
         let previous_review = super::review::attach_rounds(&store, &mut settled, decisions)?;
         let kept = resume::after_settle(&store, &settled)?;
         let owes_stop = descendants::owe(&mut store, &settled, false)?;
-        // Only a pass the review gate held may later anchor a refresh's waiver.
-        if settled.state == StageState::Completed
-            && let Some(review) = verified.and_then(|checked| checked.review)
-        {
-            store.record_run_review(&run.id, &review)?;
-        }
         if let Some((stage, rounds)) = previous_review {
             store.upsert_stage_with_previous_review(&settled, &stage, &rounds)?;
         } else {
             store.upsert_stage_run(&settled)?;
         }
         restatement::forget(&mut store, &settled)?;
-        (settled, owes_stop, kept, design_end)
+        (settled, owes_stop, kept)
     };
     table.spawn_errors.remove(&settled.id);
-    settle_design(ctx, &run, &settled, design_end).await?;
+    // A confirmed session outlives its completed stage: the gate builds the
+    // ledger from it, and ends it when the operator decides (proposal.rs).
+    let awaiting_gate = match design_end {
+        Some(crate::design::StageEnd::Completed) => {
+            let store = ctx.store.lock().await;
+            let confirmed = ctx
+                .design
+                .session_of(&store, &run.id, &settled.stage_id, settled.attempt)?
+                .filter(|s| s.state == archon_core::design::SessionState::Confirmed);
+            if let Some(session) = &confirmed {
+                // Its browser is not needed while the gate waits.
+                ctx.design.park_browser(&session.id, "stage completed");
+            }
+            confirmed.is_some()
+        }
+        _ => false,
+    };
+    if let Some(end) = design_end.filter(|_| !awaiting_gate)
+        && let Err(error) = ctx
+            .design
+            .stage_settled(&ctx.arc(), &run.id, &settled.stage_id, settled.attempt, end)
+            .await
+    {
+        tracing::warn!(%error, stage = %settled.id, "design session did not settle");
+    }
     let mut follow = decide(ctx, table, run, &settled, all).await?;
     follow.kept.extend(kept);
     follow.reap.push(settled.id.clone());
@@ -841,103 +756,6 @@ async fn persist(
         follow.descendant_stops.push(settled.id);
     }
     Ok(follow)
-}
-
-fn admit_outcome(
-    store: &archon_queue::Store,
-    stage: &mut StageRun,
-    outcome: StageOutcome,
-) -> Result<StageOutcome, ArchonError> {
-    let repair = stage
-        .structured
-        .as_ref()
-        .is_some_and(|s| s.get(REVIEW_HANDOFF_KEY).is_some());
-    if repair && super::review::admission::exhausted(store, &stage.id)? {
-        assert!(!stage.state.is_terminal());
-        assert!(matches!(outcome, StageOutcome::Failed { .. }));
-        stage.structured = None;
-        return Ok(super::review::admission::exhausted_outcome());
-    }
-    super::review::admission::enforce_exhaustion(store, &stage.id, outcome)
-}
-
-fn design_end(stage: &StageRun, outcome: &StageOutcome) -> Option<crate::design::StageEnd> {
-    (stage.kind == Some(archon_core::catalog::StageKind::Design)).then_some(match outcome {
-        StageOutcome::Completed { .. } => crate::design::StageEnd::Completed,
-        StageOutcome::Failed { .. } => crate::design::StageEnd::Failed,
-        StageOutcome::Cancelled { .. } => crate::design::StageEnd::Cancelled,
-        StageOutcome::TimedOut => crate::design::StageEnd::TimedOut,
-    })
-}
-
-async fn settle_design(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    settled: &StageRun,
-    end: Option<crate::design::StageEnd>,
-) -> Result<(), ArchonError> {
-    assert!(settled.state.is_terminal());
-    assert_eq!(settled.run, run.id);
-    let Some(end) = end else {
-        return Ok(());
-    };
-    // A confirmed session outlives its completed stage; the operator's gate ends it.
-    if matches!(end, crate::design::StageEnd::Completed) {
-        let store = ctx.store.lock().await;
-        let confirmed = ctx
-            .design
-            .session_of(&store, &run.id, &settled.stage_id, settled.attempt)?
-            .filter(|s| s.state == archon_core::design::SessionState::Confirmed);
-        if let Some(session) = confirmed {
-            ctx.design.park_browser(&session.id, "stage completed");
-            return Ok(());
-        }
-    }
-    if let Err(error) = ctx
-        .design
-        .stage_settled(&ctx.arc(), &run.id, &settled.stage_id, settled.attempt, end)
-        .await
-    {
-        tracing::warn!(%error, stage = %settled.id, "design session did not settle");
-    }
-    Ok(())
-}
-
-/// A standalone review's `outcome` with its record canonical before settlement reads it;
-/// a refused record is left as given, for [`standalone_review_outcome`] to refuse.
-fn canonical_standalone(stage: &StageRun, mut outcome: StageOutcome) -> StageOutcome {
-    if stage.kind != Some(archon_core::catalog::StageKind::Review) {
-        return outcome;
-    }
-    if let StageOutcome::Completed {
-        summary,
-        structured,
-    } = &mut outcome
-    {
-        let (mut text, mut record) = (summary.clone(), structured.clone());
-        if archon_pipeline::review::normalize_submission(&mut text, &mut record).is_ok() {
-            (*summary, *structured) = (text, record);
-        }
-    }
-    outcome
-}
-
-/// A standalone review's `outcome` with its record in canonical form, or why it is refused.
-fn standalone_review_outcome(stage: &StageRun, mut outcome: StageOutcome) -> StageOutcome {
-    assert!(!stage.state.is_terminal());
-    if let StageOutcome::Completed {
-        summary,
-        structured,
-    } = &mut outcome
-        && let Some(why) = super::review::admission::standalone(stage, summary, structured)
-    {
-        assert!(!why.is_empty(), "a refused verdict explains the defect");
-        return StageOutcome::Failed {
-            error: format!("standalone review verdict refused: {why}"),
-            infra: false,
-        };
-    }
-    outcome
 }
 
 /// Drop the `missing_verdict_line` note of a stage whose contract asks for no
@@ -1197,15 +1015,6 @@ pub(super) async fn deadline_stopped(
     ctx: &DaemonContext,
     id: &StageRunId,
 ) -> Result<FollowUp, ArchonError> {
-    if Box::pin(super::review::admission::exhausted_before_retry(ctx, id)).await? {
-        return settle_locked(
-            ctx,
-            &mut *ctx.runs.lock().await,
-            id,
-            super::review::admission::exhausted_outcome(),
-        )
-        .await;
-    }
     if let Some(capped) = super::review::capped_on_failure(ctx, id).await? {
         return settle_capped(ctx, id, capped).await;
     }
@@ -1627,9 +1436,6 @@ fn persist_retry(
         !retry.premature || retry.wake.is_some(),
         "a warm retry keeps its lead"
     );
-    if super::review::admission::exhausted(store, &failed.id)? {
-        return Ok(None);
-    }
     // Owed before the replacement exists, so it never starts beside them.
     let woken = retry.wake.is_some();
     // A lead resumed warm goes on owning what it delegated: nothing is stopped.
@@ -2165,50 +1971,15 @@ async fn queue_spawns(
             store.update_run(&run)?;
         }
     }
-    let owed = table
-        .drivers
-        .get(&run.id)
-        .map_or(0, |driver| driver.reviewers_owed(&first.stage_id));
     let queue = table.pending.entry(run.id.clone()).or_default();
-    for mut plan in spawns {
+    for plan in spawns {
         let queued = queue.iter().any(|q| {
             (q.stage_id.as_str(), q.attempt, q.fan_index)
                 == (plan.stage_id.as_str(), plan.attempt, plan.fan_index)
         });
         if !queued {
-            Box::pin(brief_record_repair(ctx, &run, &mut plan, owed)).await?;
             queue.push(plan);
         }
-    }
-    Ok(())
-}
-
-async fn brief_record_repair(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    plan: &mut SpawnPlan,
-    owed: u32,
-) -> Result<(), ArchonError> {
-    if plan.record_repair != RecordRepair::Spent || owed == 0 {
-        return Ok(());
-    }
-    assert!(plan.attempt > 1, "an attempt precedes a repair");
-    assert!(
-        plan.reviewers.is_some(),
-        "the repair holds the stage's review"
-    );
-    let stages = ctx.store.lock().await.stage_runs(&run.id)?;
-    let repair = stages.iter().any(|prior| {
-        prior.stage_id == plan.stage_id
-            && prior.fan_index == plan.fan_index
-            && prior.attempt == plan.attempt - 1
-            && prior.record_repair == Some(RecordRepair::Open)
-            && prior.stopped_review_handoff().is_none()
-    });
-    if repair {
-        let advice = super::review::repair_advice(ctx, run, &plan.stage_id, owed).await?;
-        plan.prompt
-            .push_str(&super::repair::advice_section(&plan.stage_id, &advice));
     }
     Ok(())
 }
@@ -2274,32 +2045,6 @@ mod tests {
             cost_usd: 0.0,
             started_at: now,
             finished_at: None,
-        }
-    }
-
-    /// A standalone review's summary record is canonical before settlement reads it; a
-    /// refused one is left for the refusal, and another stage's record is untouched.
-    #[test]
-    fn a_standalone_review_is_canonical_before_settlement_reads_it() {
-        let given = |verdict: &str| StageOutcome::Completed {
-            summary: serde_json::json!({"verdict": verdict, "findings": []}).to_string(),
-            structured: None,
-        };
-        let mut review = running("review");
-        review.kind = Some(archon_core::catalog::StageKind::Review);
-        let StageOutcome::Completed { structured, .. } =
-            canonical_standalone(&review, given(" PASS "))
-        else {
-            panic!("a completion stays one");
-        };
-        assert_eq!(
-            structured.unwrap()["verdict"],
-            "pass",
-            "moved and canonical"
-        );
-        for (stage, verdict) in [(&review, "PASS. No blockers."), (&running("build"), "pass")] {
-            let kept = canonical_standalone(stage, given(verdict));
-            assert_eq!(kept, given(verdict), "left as given");
         }
     }
 

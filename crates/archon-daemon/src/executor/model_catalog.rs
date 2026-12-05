@@ -67,8 +67,7 @@ fn repair_item_in(
     let route = ItemRoute::new(item).by(weights.as_ref(), quota.as_ref());
     let tiers = unrouted.routed(route);
     let learned = if catalog.not_ready_reason().is_none() {
-        let limits = crate::learned::RoutingLimits::new(&ctx.config, &policy, max_tier);
-        crate::learned::default_plan(store, item.repo.as_ref(), spec, limits)?
+        crate::learned::default_plan(store, item.repo.as_ref(), spec, &policy, max_tier)?
     } else {
         ModelPlan::default()
     };
@@ -511,7 +510,6 @@ mod tests {
             carried_slots: Default::default(),
             choice: old.clone(),
             prompt: "task".into(),
-            brief_spans: Vec::new(),
             instructions: "contract".into(),
             timeout_minutes: 1,
             allow_delegation: true,
@@ -551,7 +549,6 @@ mod tests {
             carried_slots: Default::default(),
             choice,
             prompt: "task".into(),
-            brief_spans: Vec::new(),
             instructions: "contract".into(),
             timeout_minutes: 1,
             allow_delegation: false,

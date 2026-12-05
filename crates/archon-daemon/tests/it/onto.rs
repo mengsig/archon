@@ -161,7 +161,6 @@ async fn setup() -> (Harness, Gh, String) {
 
 fn request(title: &str, onto: Option<OntoTarget>, depends_on: &[&QueueItem]) -> EnqueueRequest {
     EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto,
         stage_timeouts: Default::default(),
@@ -307,13 +306,10 @@ async fn keyed_enqueue_replays_after_adoption_clears_the_destination() {
     gh.show(100, &head, json!({}));
     let mut keyed = request("onto 100", Some(OntoTarget::Pr(100)), &[]);
     keyed.idempotency_key = Some("rerouted".into());
-    let excerpt = "  Preserve the existing flag.\n";
-    keyed.request_excerpt = Some(excerpt.into());
     let Reply::Item(mut adopted) = h.cli(Request::Enqueue(keyed.clone())).await.unwrap() else {
         panic!("enqueue replied no item");
     };
     let frozen = adopted.onto.take().expect("enqueued onto the PR");
-    assert_eq!(adopted.scope.original(&adopted.brief), excerpt);
     adopted.title = "edited after enqueue".into();
     h.ctx.store.lock().await.update_item(&adopted).unwrap();
     gh.show(100, &head, json!({"state": "MERGED"}));
@@ -345,9 +341,7 @@ async fn assert_adopted_replay(h: &Harness, keyed: &EnqueueRequest, adopted: &Qu
     other_pr.onto = Some(OntoTarget::Pr(101));
     let mut untargeted = keyed.clone();
     untargeted.onto = None;
-    let mut rescoped = keyed.clone();
-    rescoped.request_excerpt = Some("Change the existing flag.".into());
-    for changed in [retitled, other_pr, untargeted, rescoped] {
+    for changed in [retitled, other_pr, untargeted] {
         let refused = h.cli(Request::Enqueue(changed)).await.unwrap_err();
         assert!(
             refused.to_string().contains("used for a different request"),

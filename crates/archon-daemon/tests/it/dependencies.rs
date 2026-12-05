@@ -53,7 +53,6 @@ async fn enqueue_after(
         _ => plan(),
     };
     let request = EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

@@ -77,8 +77,7 @@ again.
    Size its effort to what the change could break and how serious or
    reversible that impact would be. Follow the effort policy in your contract.
    Require the verdict your contract shows, on the head it read, with actionable
-   findings (path, issue, impact, remedy) and the evidence its review order requires,
-   all from one exhaustive read: every changed file, every finding at once.
+   findings (path, issue, impact, remedy) and the evidence its review order requires.
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
    contract allows one; otherwise use your own and say so in the summary.
@@ -86,10 +85,8 @@ again.
    text it cites. If the finding contradicts it, dispute it as your contract
    says, quoting that text, and change no code for it. Fix the other
    blocking findings and failed checks yourself while context is
-   warm, the whole list in one batch, in new commits, and rerun the checks
-   the fix affects. Record each finding as fixed, disputed with why, or a
-   follow-up. When the precheck refuses a review record's format, correct
-   the record; delegate no reviewer for it. Run the full suite again only for a fix whose broad impact you can name, or where the
+   warm, in new commits, and rerun the checks the fix affects. Run the full
+   suite again only for a fix whose broad impact you can name, or where the
    project's policy demands it; never because a tree that passed was
    committed. Leave follow-ups open and list them in the `pr.body`.
    A second look is owed after a failed verdict and for any commit after a
@@ -106,7 +103,7 @@ again.
    Run any review the precheck names as missing. If the
    operator adds scope while a review runs, let it finish, keep its verdict
    for the commit it read, and have the whole change read again with the
-   addition. After two failed rounds, follow the contract's cap rule.
+   addition. After three failed rounds, follow the contract's cap rule.
    Settle disputed findings with evidence.
 6. **Finish or fail.** When checks and review pass on the committed head,
    precheck the record, apply any correction it asks for, and complete the

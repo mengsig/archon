@@ -71,7 +71,23 @@ pub fn instructions(
     {
         out.push_str(&run_tree_rule(branch));
     }
-    append_verdict_rules(&mut out, stage, mode, owed);
+    if needs_verdict(stage) {
+        out.push_str(VERDICT_RULES);
+        if stage.kind == StageKind::Review && mode != WorkspaceMode::Scratch {
+            out.push_str("- In a Git workspace, include the reviewed commit as `head`.\n");
+        }
+    }
+    if owed.review.is_some_and(|duty| duty.records_verdict) {
+        out.push_str(LEAD_VERDICT_RULES);
+    }
+    if holds_verdict(stage, owed) {
+        out.push_str(SUBMIT_VERDICT_RULE);
+        if owed.requires_records() {
+            out.push_str("- Check your records with it too. Fix and resubmit any refused record (a malformed one gets 2 corrections per head). If asked to restate, keep `restating: true` on the corrected submission.\n");
+        }
+    } else if owed.requires_records() {
+        out.push_str(SUBMIT_RECORDS_RULE);
+    }
     if stage.scenarios == Scenarios::Strict {
         out.push_str(STRICT_SCENARIO_RULES);
         out.push_str(&strict_fail_route(stage));
@@ -96,36 +112,6 @@ pub fn instructions(
         out.push_str(EVIDENCE_RULES);
     }
     out
-}
-
-fn append_verdict_rules(out: &mut String, stage: &StageSpec, mode: WorkspaceMode, owed: Owed) {
-    assert!(
-        stage.fan_out >= 1,
-        "verdict rules are issued to a stage agent"
-    );
-    if needs_verdict(stage) {
-        out.push_str(VERDICT_RULES);
-        if stage.kind == StageKind::Review {
-            out.push_str(STANDALONE_EVIDENCE_RULE);
-            if mode != WorkspaceMode::Scratch {
-                out.push_str("- In a Git workspace, include the reviewed commit as `head`.\n");
-            }
-        } else {
-            out.push_str(VERDICT_CITATION_RULE);
-        }
-        out.push_str(VERDICT_SUMMARY_RULE);
-    }
-    if owed.review.is_some_and(|duty| duty.records_verdict) {
-        out.push_str(LEAD_VERDICT_RULES);
-    }
-    if holds_verdict(stage, owed) {
-        out.push_str(SUBMIT_VERDICT_RULE);
-        if owed.requires_records() {
-            out.push_str("- Check your records with it too. Fix and resubmit any refused record (a malformed one gets 2 corrections per head). If asked to restate, keep `restating: true` on the corrected submission.\n");
-        }
-    } else if owed.requires_records() {
-        out.push_str(SUBMIT_RECORDS_RULE);
-    }
 }
 
 /// The section naming when Archon stops a stage of `kind` in `mode` at its
@@ -1179,15 +1165,10 @@ fn review_section(instructions: &str) -> Option<&str> {
     Some(section)
 }
 
-/// Whether a review section states [`PROBE_RULE`] in the words of any contract issued since.
-fn states_probe_rule(section: &str) -> bool {
-    section.contains(PROBE_RULE) || section.contains(crate::child_brief::ISSUED_PROBE_RULE)
-}
-
 /// Whether contract `instructions` were issued before [`PROBE_RULE`] (A10): their own
 /// review section does not state it. Only that section tells, never a quoted rule.
 pub fn issued_before_probes(instructions: &str) -> bool {
-    review_section(instructions).is_none_or(|section| !states_probe_rule(section))
+    review_section(instructions).is_none_or(|section| !section.contains(PROBE_RULE))
 }
 
 /// Whether contract `instructions` hold their lead to a review read as before
@@ -1200,13 +1181,13 @@ pub fn reviews_before_probes(instructions: &str) -> bool {
 /// The lead was issued separate whole-change and fix review orders.
 pub fn has_fix_review_order(instructions: &str) -> bool {
     review_section(instructions)
-        .is_some_and(|section| section.contains(FIX_REVIEW_RULE) && states_probe_rule(section))
+        .is_some_and(|section| section.contains(FIX_REVIEW_RULE) && section.contains(PROBE_RULE))
 }
 
 /// Whether the issued contract allows inspection evidence on a whole-change read.
 pub fn admits_inspection(instructions: &str) -> bool {
     review_section(instructions).is_some_and(|section| {
-        states_probe_rule(section) && section.contains(crate::child_brief::INSPECTION_RULE)
+        section.contains(PROBE_RULE) && section.contains(crate::child_brief::INSPECTION_RULE)
     })
 }
 
@@ -1319,18 +1300,16 @@ If `structured` is unavailable, return only the JSON.\n\n\
 defects, failing or missing tests for changed behaviour, or broken documented behaviour in scope. \
 In a re-review, a new missing or weak test is a follow-up with `\"category\": \"test-gap\"`.\n";
 
-/// Distinct heads failed with blockers before the stage escalates.
+/// Distinct heads failed with blockers before escalation or one confirmation.
 /// Parallel reviewers of one head count as one round in the stage attempt.
-pub const REVIEW_ROUND_CAP: usize = 2;
+pub const REVIEW_ROUND_CAP: usize = 3;
 
-/// Minutes archond waits on a capped lead to finish, from the cap or its last
-/// commit, with nothing it delegated running, before it ends the stage.
+/// Minutes archond waits on a capped lead with no reviewer reading, for its
+/// fix trailers and then for its confirmation reviewer, before it ends the stage.
 pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
 
 const REVIEW_ROUNDS_RULE: &str = "\
 - Delegate with `wait: false`, then use `wait_for`. Wait for all readers before editing. \
-Fix the whole finding list in one batch and record each finding as fixed, disputed with why, or a follow-up. \
-When Archon refuses a review record's format, correct the record; never delegate another reviewer for it. \
 Replace cancelled readers with whole-change reads. Commit a `Review-Fix: <id>` trailer per blocker. \
 Reread its citation first. If the request or spec refutes it, dispute it and commit its trailer with \
 the refuting text and no code change. The reviewer upholds it with `id` and `citation` or gives it \
@@ -1339,8 +1318,7 @@ head (or first reviewed head if none failed), and each open finding's ID (`revie
 required fix, cited text and how you addressed it. One new reviewer verifies the fixes and reads only the delta \
 from the last reviewed head, including after a pass. Use the merge base for whole reads. Ask for \
 `resolved_findings` and open `findings[].id`. Carry omissions forward unless a pass covered the committed fix. \
-After 2 heads fail with blockers, commit all fixes and finish: Archon escalates, with no third round. \
-An empty dispute commit qualifies with its trailer and needs explicit withdrawal to pass. \
+After 3 heads fail with blockers, commit all fixes and wait for Archon's one final confirmation. Use its base and head. \
 On pass, precheck and complete. The stage ends after 30 minutes with no new commit or running child. \
 Fail if any required fix cannot be committed.\n";
 
@@ -1652,43 +1630,11 @@ finding and always fails; a review with only advice is a `pass`.\n\
 - Mark each finding `\"blocking\": true` when that rule makes it fail the verdict, \
 else `false`: a pass beside a blocking finding counts as a fail, and an unmarked \
 finding blocks when its severity is critical or high.\n\
-";
-
-const VERDICT_CITATION_RULE: &str = "- A blocker quotes the request, or a spec or doc line with \
-its path, in `citation`, or gives `evidence`: a test name, command output or code line.\n";
-
-const STANDALONE_EVIDENCE_RULE: &str = "- A blocking finding needs an `evidence` entry of any \
-kind (output, screenshot, file:line, URL, doc or text), a `citation`, a `probe` or a `path`; \
-Archon refuses one with none.\n";
-
-const STANDALONE_PROOF_RULE: &str = "- Each blocking review finding needs a verbatim `citation` \
-(request or spec/doc with path) and a rerunnable `probe` (`command`, `expected`, `observed`).\n";
-
-const STANDALONE_PROOF_RULE_LONG: &str = "- Each blocking review finding gives a `citation` (a verbatim \
-quote of the request, or a spec or doc line with its path) and a rerunnable `probe` with \
-`command`, `expected`, and `observed` all filled. Archon refuses a blocker lacking either.\n";
-
-const VERDICT_SUMMARY_RULE: &str = "\
+- A blocker quotes the request, or a spec or doc line with its path, in `citation`, \
+or gives `evidence`: a test name, command output or code line.\n\
 - End the `summary` with a final line that is exactly `VERDICT: PASS` or \
 `VERDICT: FAIL`, matching the structured verdict. A missing or unreadable verdict \
 counts as a fail.\n";
-
-/// Whether the review stage was issued the rule requiring a citation and a probe.
-pub fn standalone_review_requires_proof(instructions: &str) -> bool {
-    let Some((_, verdict)) = instructions.split_once("\n## Verdict\n") else {
-        return false;
-    };
-    let section = verdict
-        .split_once(SECTION_HEADING)
-        .map_or(verdict, |(own, _)| own);
-    let proof_rules = [
-        STANDALONE_EVIDENCE_RULE,
-        STANDALONE_PROOF_RULE,
-        STANDALONE_PROOF_RULE_LONG,
-    ]
-    .map(str::trim_end);
-    section.lines().any(|line| proof_rules.contains(&line))
-}
 
 /// The verdict of a review-only run's lead: the review is the run's whole
 /// outcome, so a fail is recorded, not reported as a stage failure.
@@ -1806,7 +1752,6 @@ mod tests {
             gate,
             timeout_minutes: 10,
             effort: archon_core::model::Effort::Medium,
-            min_effort: None,
             min_tier: None,
             tier: None,
             allow_delegation: false,
@@ -1982,21 +1927,6 @@ mod tests {
     }
 
     #[test]
-    fn standalone_review_retains_its_issued_proof_rule() {
-        for rule in [
-            STANDALONE_EVIDENCE_RULE,
-            STANDALONE_PROOF_RULE,
-            STANDALONE_PROOF_RULE_LONG,
-        ] {
-            let issued = format!("\n## Verdict\n\n{rule}");
-            assert!(standalone_review_requires_proof(&issued));
-
-            let legacy = format!("\n## Verdict\n\n{VERDICT_CITATION_RULE}\n## Example\n\n{rule}");
-            assert!(!standalone_review_requires_proof(&legacy));
-        }
-    }
-
-    #[test]
     fn review_and_test_contracts_demand_a_verdict() {
         for kind in [StageKind::Review, StageKind::Test] {
             let text = instructions(
@@ -2015,11 +1945,7 @@ mod tests {
             assert!(text.contains("a review with only advice is a `pass`"));
             assert!(text.contains("\"blocking\": true | false"), "{kind:?}");
             assert!(text.contains("finding blocks when its severity is critical or high"));
-            assert_eq!(text.contains(CITED_BLOCKER), kind == StageKind::Test);
-            assert_eq!(
-                standalone_review_requires_proof(&text),
-                kind == StageKind::Review
-            );
+            assert!(text.contains(CITED_BLOCKER), "{kind:?}");
             assert!(text.contains("\"citation\": \"…\"}]"), "{kind:?}");
         }
         let work = instructions(
@@ -2128,9 +2054,6 @@ mod tests {
             for said in [
                 "Delegate with `wait: false`, then use `wait_for`",
                 "Wait for all readers before editing",
-                "Fix the whole finding list in one batch",
-                "fixed, disputed with why, or a follow-up",
-                "correct the record; never delegate another reviewer for it",
                 "Replace cancelled readers with whole-change reads",
                 "Commit a `Review-Fix: <id>` trailer per blocker",
                 "One new reviewer verifies the fixes",
@@ -2147,7 +2070,7 @@ mod tests {
                 "must have passed the branch head itself, whole or as a delta from a reviewed base",
                 "stands until a pass read past it",
                 &format!(
-                    "After {REVIEW_ROUND_CAP} heads fail with blockers, commit all fixes and finish: Archon escalates"
+                    "After {REVIEW_ROUND_CAP} heads fail with blockers, commit all fixes and wait for Archon's one final confirmation"
                 ),
                 &format!(
                     "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
@@ -2157,7 +2080,7 @@ mod tests {
                 crate::child_brief::BLOCKER_CITATION,
                 crate::child_brief::BLOCKER_PROBE,
                 crate::child_brief::INSPECTION_RULE,
-                crate::child_brief::DEMOTION_RULE,
+                "Archon records a new blocker lacking either as a follow-up",
                 "If the request or spec refutes it, dispute it",
                 "with the refuting text and no code change",
                 "or gives it `\"status\": \"withdrawn\"` in `resolved_findings`",

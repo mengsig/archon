@@ -172,9 +172,6 @@ pub struct InitiativeMember {
     pub intent: Option<crate::intent::IntentBinding>,
     pub repo: RepoRef,
     pub brief: String,
-    /// Exact request text relevant to this member's work.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_excerpt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,10 +223,6 @@ impl EnqueueInitiative {
                     "member {position} needs a nonempty brief"
                 )));
             }
-            if let Some(excerpt) = &member.request_excerpt {
-                let field = format!("member {position} request_excerpt");
-                crate::queue::check_scope_text(&field, excerpt)?;
-            }
             if let Some(bad) = member.after.iter().find(|after| **after >= position) {
                 return Err(ArchonError::Invalid(format!(
                     "member {position} lists after {bad}; a member waits only for earlier members"
@@ -273,7 +266,6 @@ mod tests {
 
     fn member(after: &[usize]) -> InitiativeMember {
         InitiativeMember {
-            request_excerpt: None,
             intent: None,
             onto: None,
             repo: RepoRef("api".into()),

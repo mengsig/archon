@@ -557,59 +557,7 @@ async fn a_new_budget_reaches_the_running_agent() {
     assert_eq!(updates[0].1.choice, None);
     assert!(h.backend.interrupts().is_empty() && h.backend.messages().is_empty());
     let spawn = stored(h.kv(&key).await);
-    assert_eq!(spawn["request"]["cost_budget_usd"], 10.0);
-    assert_eq!(spawn["steered_cost_budget_usd"], 25.0);
-}
-
-#[tokio::test]
-async fn a_frozen_stages_new_grant_and_patch_commit_together() {
-    let mut config = archon_core::config::Config::default();
-    config.limits.budget_usd_per_item = 10.0;
-    let mut h = harness_with(config).await;
-    let item = h.enqueue("lower a frozen grant").await;
-    h.backend
-        .fail_next(ArchonError::Unavailable("create unanswered".into()));
-    h.dispatch().await;
-    let [stage] = h.stages(&item.id).await.try_into().unwrap();
-    assert_eq!(stage.state, StageState::Spawning);
-    enforce_budget(&h, &stage).await;
-    let spawn_key = format!("spawn_request:{}", stage.id);
-    let owed_key = format!("steer_owed:{}", stage.id);
-    let frozen = h.kv(&spawn_key).await.expect("the frozen spawn");
-
-    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER refuse_steer_owed BEFORE INSERT ON kv
-         WHEN NEW.key LIKE 'steer_owed:%'
-         BEGIN SELECT RAISE(ABORT, 'simulated stop before patch'); END;",
-    )
-    .unwrap();
-    let asked = Steer {
-        budget_usd: Some(2.0),
-        ..Steer::default()
-    };
-    let error = steer(&h, &item.id, asked.clone()).await.unwrap_err();
-    assert!(error.is_store(), "{error}");
-    assert_eq!(h.item(&item.id).await.budget_usd, item.budget_usd);
-    assert_eq!(h.kv(&spawn_key).await.as_deref(), Some(frozen.as_str()));
-    assert!(h.kv(&owed_key).await.is_none());
-
-    db.execute_batch("DROP TRIGGER refuse_steer_owed").unwrap();
-    drop(db);
-    let steered = steer(&h, &item.id, asked).await.unwrap();
-    assert_eq!(steered.budget_usd, Some(2.0));
-    assert!(h.kv(&owed_key).await.is_some());
-    h.restart();
-    archon_daemon::executor::recover(&h.ctx).await.unwrap();
-    h.dispatch().await;
-    h.dispatch().await;
-    let requests = h.backend.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].cost_budget_usd, Some(10.0));
-    let patches = h.backend.updates();
-    assert_eq!(patches.len(), 1);
-    assert_eq!(patches[0].1.cost_budget_usd, Some(2.0));
-    assert!(h.kv(&owed_key).await.is_none());
+    assert_eq!(spawn["request"]["cost_budget_usd"], 25.0);
 }
 
 #[tokio::test]
@@ -1310,7 +1258,6 @@ async fn a_failed_revival_rolls_back_its_routing_observation_shape_and_item() {
 /// it: the run then waits for the operator.
 async fn at_proposal_gate(h: &Harness, title: &str) -> QueueItem {
     let request = EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
@@ -1441,7 +1388,6 @@ async fn inserting_a_stage_preserves_the_delegated_reviewer_plan() {
     );
     let Reply::Item(queued) = h
         .cli(Request::Enqueue(EnqueueRequest {
-            request_excerpt: None,
             intent: None,
             onto: None,
             repo: Some(RepoRef(REPO_NAME.into())),

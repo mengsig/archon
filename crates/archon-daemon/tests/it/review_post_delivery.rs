@@ -146,11 +146,10 @@ async fn a_worker_the_delivering_lead_delegates_is_no_reviewer_of_its_own() {
     deliver(&h, &item, &[&reviewer]).await;
 
     let tally = h.kv(&review_tally_key(&lead.id)).await;
+    let tally = tally.expect("the attempt read its children");
     assert!(
-        tally
-            .as_deref()
-            .is_none_or(|tally| !tally.contains(worker.as_str())),
-        "the worker is absent from the review tally: {tally:?}"
+        tally.contains(worker.as_str()),
+        "the worker was read: {tally}"
     );
     let stages = latest_stages(&h, &item).await;
     assert_eq!(reviewed_head(&stages), Some(head), "the kept pass stands");
@@ -185,8 +184,9 @@ async fn a_failed_retry_that_delegated_only_a_worker_keeps_the_pass() {
     assert_eq!(kept["body"], comment(&head));
 }
 
-/// A worker returns a failing check of `head` without adding a review result.
-async fn worker_fails_its_check(h: &Harness, lead: &StageRun, head: &str) {
+/// A worker `lead` delegated returns a failing check of `head`, which Archon
+/// tallies as a fail no reviewer reported.
+async fn worker_fails_its_check(h: &Harness, lead: &StageRun, head: &str) -> AetherAgentId {
     let agent = lead.aether_agent.as_ref().expect("a running lead");
     let worker = h.backend.delegate_as(agent, REVIEW_MODEL, "worker");
     let finding =
@@ -195,14 +195,17 @@ async fn worker_fails_its_check(h: &Harness, lead: &StageRun, head: &str) {
     h.backend.complete_delegated(&worker, failing);
     archon_daemon::executor::reviewer_settled(&h.ctx, agent, &worker)
         .await
-        .expect("the worker settlement is handled");
+        .expect("the worker's result is read");
     let tally = h.kv(&review_tally_key(&lead.id)).await;
+    let tally: Value = serde_json::from_str(&tally.expect("the attempt read its children"))
+        .expect("a tally is JSON");
+    let failed = format!("{}{}", tally["fails"], tally["other_fails"]);
     assert!(
-        tally
-            .as_deref()
-            .is_none_or(|tally| !tally.contains(worker.as_str())),
-        "the worker's fail is absent from the review tally: {tally:?}"
+        failed.contains(worker.as_str()),
+        "its fail is tallied: {tally}"
     );
+    assert!(tally["reports"].is_null(), "no reviewer reported: {tally}");
+    worker
 }
 
 #[tokio::test]

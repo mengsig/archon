@@ -98,7 +98,6 @@ pub(crate) use discard::item_stopped;
 pub(crate) use finish::{notification, notify};
 pub(crate) use late_child::lift_new_child;
 pub(crate) use recover::{prune_finished_run_vars, set_run_auto_merge};
-pub(crate) use review::admission as review_admission;
 pub(crate) use review::standard_review_already_read;
 pub(crate) use revive::revived;
 pub(crate) use roster::prune_settled_rosters;
@@ -458,13 +457,16 @@ pub async fn reviewer_settled(
 }
 
 /// Called by the event pump when `reviewer`, an agent `lead` delegated to, failed
-/// or was cancelled: tells the lead when it could not run.
+/// or was cancelled: stops a capped confirmation, else tells the lead when it could not run.
 pub(crate) async fn reviewer_stopped(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
 ) -> Result<(), ArchonError> {
-    review::reviewer_unreadable(ctx, lead, reviewer).await
+    let Some(capped) = review::confirmation_reviewer_stopped(ctx, lead, reviewer).await? else {
+        return review::reviewer_unreadable(ctx, lead, reviewer).await;
+    };
+    stop_capped_review(ctx, capped).await
 }
 
 async fn stop_capped_review(
@@ -621,8 +623,7 @@ pub(crate) async fn run_follow_up(
     // Each round settles or spawns something, so chains end (a spawn's check
     // can settle it, whose driver only queues pending spawns).
     while !follow.is_empty() {
-        let round: steer::Erased<'_, _> = Box::pin(follow_up_round(ctx, follow));
-        let (next, error) = round.await;
+        let (next, error) = follow_up_round(ctx, follow).await;
         poke |= next.poke;
         if let Some(error) = error {
             match first_error {

@@ -57,7 +57,6 @@ pub fn kind_in_pipeline(stage: &str) -> StageKind {
     match stage {
         "implement" => StageKind::Work,
         "review" => StageKind::Review,
-        "report" => StageKind::Report,
         "ship" => StageKind::Ship,
         other => panic!("the harness pipeline has no stage {other:?}"),
     }

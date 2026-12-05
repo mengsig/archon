@@ -11,8 +11,8 @@ Archon 1.7.0 requires Aether 1.5.1 or later (1.6.7 required 1.4.4).
 Upgrade an older Aether with `aether update --version v1.5.1` and restart
 aetherd, then run `archon update --yes --version v1.7.0`. A confirmed update
 run by 1.6.5 or later selects the required Aether only for an older
-installation. There is no store migration. Protocol 28 adds request excerpts
-to enqueues. A shared-mode Aether registration needs `withdraw_question = "mutation"` in
+installation. There is no store migration. The protocol is now 27: a
+shared-mode Aether registration needs `withdraw_question = "mutation"` in
 its `classes` before the orchestrator can use `withdraw_question`.
 
 ## Live design sessions in 1.6.6

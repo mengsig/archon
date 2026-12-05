@@ -23,7 +23,6 @@ fn named_model(stage: &str, model: &str) -> ModelPlanDraft {
 
 fn enqueue(plan: ModelPlanDraft) -> Request {
     Request::Enqueue(EnqueueRequest {
-        request_excerpt: Some("Apply the supplied fix.".into()),
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

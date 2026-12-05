@@ -14,9 +14,7 @@ pub(crate) mod intent;
 mod item_agents;
 mod item_views;
 mod items;
-pub(crate) use items::{
-    ItemDetailView, check_amended_detail, check_plan, check_reasons, check_stage_timeouts,
-};
+pub(crate) use items::{check_plan, check_reasons, check_stage_timeouts};
 mod learning;
 
 pub use learning::memory_feedback::{

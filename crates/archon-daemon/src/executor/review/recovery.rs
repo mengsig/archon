@@ -1,8 +1,7 @@
 use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
-use archon_core::run::{PipelineRun, RecordRepair, StageOutcome, StageRun, Verdict};
-use archon_pipeline::Refusal;
+use archon_core::run::{PipelineRun, RecordRepair, StageOutcome, StageRun};
 use serde_json::{Value, json};
 
 use super::{Capped, Selection, capped_at_completion, reviewers, verified_review};
@@ -12,23 +11,21 @@ use crate::worktree::{self, daemon_git::DaemonGit};
 /// A lead's report can request a repair turn. Only verified review evidence
 /// can authorize it, and its repair must still pass every normal gate.
 pub(in crate::executor) fn reported(outcome: &StageOutcome) -> Option<&str> {
-    let (error, structured) = match outcome {
+    let error = match outcome {
         StageOutcome::Failed {
             error,
             infra: false,
-        } => (error, None),
+        } => error,
         StageOutcome::Completed {
             summary,
             structured,
-        } => (summary, structured.as_ref()),
+        } if archon_pipeline::review::Claim::of(structured.as_ref())
+            != Some(archon_pipeline::review::Claim::Fail) =>
+        {
+            summary
+        }
         _ => return None,
     };
-    if Verdict::states_fail(error, structured)
-        || archon_pipeline::review::Claim::of(structured)
-            == Some(archon_pipeline::review::Claim::Fail)
-    {
-        return None;
-    }
     let error = error.trim();
     let (prefix, reason) = error.split_once(':')?;
     let mut lines = reason.lines();
@@ -146,7 +143,6 @@ async fn eligible(
         || stage.aether_agent.is_none()
         || stage.only_reviews == Some(true)
         || stage.record_repair != Some(RecordRepair::Open)
-        || super::admission::exhausted(&store, id)?
         || super::super::stall::escalation_marked(&store, &stage.id)?
     {
         return Ok(None);
@@ -173,10 +169,7 @@ async fn eligible(
         .then_some((stage, run, duty.reviewers)))
 }
 
-pub(super) async fn still_committed(
-    run: &PipelineRun,
-    reviewed: &str,
-) -> Result<bool, ArchonError> {
+async fn still_committed(run: &PipelineRun, reviewed: &str) -> Result<bool, ArchonError> {
     assert!(run.workspace.is_absolute());
     assert!(worktree::stack::is_commit_id(reviewed));
     let (workspace, branch, reviewed) = (
@@ -185,7 +178,12 @@ pub(super) async fn still_committed(
         reviewed.to_owned(),
     );
     tokio::task::spawn_blocking(move || {
-        Ok(only_evidence_uncommitted(&workspace)?
+        let clean = DaemonGit::sealed_in(&workspace)
+            .args(["status", "--porcelain", "--untracked-files=no"])
+            .text()?
+            .trim()
+            .is_empty();
+        Ok(clean
             && worktree::head(&workspace)?.is_branch(&branch)
             && worktree::commit_id(&workspace, "HEAD")?.as_deref() == Some(reviewed.as_str()))
     })
@@ -193,46 +191,15 @@ pub(super) async fn still_committed(
     .map_err(|error| ArchonError::io("verify stopped handoff head", std::io::Error::other(error)))?
 }
 
-async fn holds_handoff_tree(run: &PipelineRun, record: &Value) -> Result<bool, ArchonError> {
-    let reviewed = record
-        .get("commit")
-        .and_then(Value::as_str)
-        .filter(|id| worktree::stack::is_commit_id(id))
-        .ok_or_else(|| ArchonError::Corrupt("saved review handoff has no full commit ID".into()))?;
-    still_committed(run, reviewed).await
-}
-
-fn only_evidence_uncommitted(workspace: &std::path::Path) -> Result<bool, ArchonError> {
-    assert!(workspace.is_absolute());
-    let status = DaemonGit::sealed_in(workspace)
-        .args([
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ])
-        .output()?;
-    if !status.status.success() {
-        return Err(status.failure());
-    }
-    assert!(status.stdout.is_empty() || status.stdout.ends_with(&[0]));
-    let mut entries = status.stdout.split_inclusive(|byte| *byte == 0);
-    Ok(entries.all(|entry| {
-        entry.starts_with(b"?? .archon/evidence/") || entry.starts_with(b"?? .archon/reports/")
-    }))
-}
-
 /// The repair can reuse only the daemon's recorded IDs from the immediately
 /// preceding handoff, and only before this lead has delegated any new work.
 pub(super) async fn source(
     ctx: &DaemonContext,
-    run: &PipelineRun,
     stage: &StageRun,
     named: &[String],
-) -> Result<Result<Option<StageRun>, Refusal>, ArchonError> {
+) -> Result<Option<StageRun>, ArchonError> {
     if stage.record_repair != Some(RecordRepair::Spent) {
-        return Ok(Ok(None));
+        return Ok(None);
     }
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let previous = stages.into_iter().find(|previous| {
@@ -242,19 +209,13 @@ pub(super) async fn source(
             && previous.stopped_review_handoff().is_some()
     });
     let Some(previous) = previous else {
-        return Ok(Ok(None));
+        return Ok(None);
     };
     assert_eq!(previous.stage_id, stage.stage_id);
     assert_eq!(stage.run, previous.run);
-    let record = previous
+    let saved = previous
         .stopped_review_handoff()
-        .expect("the preceding handoff kept its verified record");
-    if !holds_handoff_tree(run, record).await? {
-        return Ok(Err(Refusal::work(
-            "the worktree no longer holds the clean reviewed commit of the handoff",
-        )));
-    }
-    let saved = archon_pipeline::review::claimed_reviewers(record);
+        .and_then(archon_pipeline::review::claimed_reviewers);
     let matches = saved
         .is_some_and(|ids| ids.len() == named.len() && ids.iter().all(|id| named.contains(id)));
     if !matches
@@ -268,7 +229,7 @@ pub(super) async fn source(
             .await?
             .is_empty()
     {
-        return Ok(Ok(None));
+        return Ok(None);
     }
-    Ok(Ok(Some(previous)))
+    Ok(Some(previous))
 }

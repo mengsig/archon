@@ -10,6 +10,7 @@ use archon_core::id::QueueItemId;
 use std::collections::{BTreeMap, BTreeSet};
 
 use archon_core::model::{ModelPlan, ModelPlanDraft, ModelReasons, REVIEWERS_KEY_SUFFIX};
+use archon_core::plan_origin::PlannedPlan;
 use archon_core::protocol::{Adoption, ItemPatch, PlanAdoption, Reply};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::steer::{RunEdit, Steer, SteerRecord, SteeredBy};
@@ -20,7 +21,6 @@ use super::revise::{self, Ceiling};
 use crate::context::DaemonContext;
 use crate::executor::steer::{self as live, Asked, Current, Erased, Sources, Steered};
 use crate::executor::{frozen, revived};
-use crate::handlers::{ItemDetailView, check_amended_detail};
 use crate::knobs;
 use crate::resolve::RepoEnv;
 use crate::sizing;
@@ -107,7 +107,6 @@ async fn steer_running_then_update(
     let item = ctx.store.lock().await.item(id)?;
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let sources = Sources::read(&env, &item, &steer)?;
-    let detail_view = ItemDetailView::for_amendment(ctx, id, steer.note.as_deref()).await?;
     let asked = Asked {
         by,
         env: &env,
@@ -115,8 +114,6 @@ async fn steer_running_then_update(
         steer: &steer,
         plan: None,
         catalog: catalog.as_ref(),
-        detail_view: detail_view.as_ref(),
-        reply_patch: None,
     };
     let Some((steered, revised)) = steer_and_update(ctx, &asked, id, patch).await? else {
         return Ok(None);
@@ -237,11 +234,7 @@ async fn steer_and_update(
 ) -> Result<Option<(Steered, Reply)>, ArchonError> {
     let (follow, steered, stored) = {
         let mut table = ctx.runs.lock().await;
-        let full = Asked {
-            reply_patch: Some(&patch),
-            ..asked.clone()
-        };
-        let steering: Erased<'_, _> = Box::pin(live::steer_stored(ctx, &mut table, &full, id));
+        let steering: Erased<'_, _> = Box::pin(live::steer_stored(ctx, &mut table, asked, id));
         let Some((follow, steered)) = steering.await? else {
             return Ok(None);
         };
@@ -319,7 +312,6 @@ async fn steer_by(
     assert_eq!(&item.id, id, "the store returns the item asked for");
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let sources = Sources::read(&env, &item, &steer)?;
-    let detail_view = ItemDetailView::for_amendment(ctx, id, steer.note.as_deref()).await?;
     let asked = Asked {
         by,
         env: &env,
@@ -327,8 +319,6 @@ async fn steer_by(
         steer: &steer,
         plan: None,
         catalog: catalog.as_ref(),
-        detail_view: detail_view.as_ref(),
-        reply_patch: None,
     };
     steer_as(ctx, &asked, id).await
 }
@@ -386,7 +376,6 @@ pub(super) async fn update(
             "brief_append is empty; give the text to add to the brief".into(),
         ));
     }
-    let detail_view = ItemDetailView::for_amendment(ctx, id, steer.note.as_deref()).await?;
     let asked = Asked {
         by,
         env: &env,
@@ -394,8 +383,6 @@ pub(super) async fn update(
         steer: &steer,
         catalog: None,
         plan: running_plan(ctx, (&env, by), run, &mut patch).await?,
-        detail_view: detail_view.as_ref(),
-        reply_patch: None,
     };
     assert!(patch.brief_append.is_none() && patch.model_plan.is_none());
     let ended = || {
@@ -405,11 +392,7 @@ pub(super) async fn update(
     };
     if !ctx.config.models.effort_sizing() {
         // As 1.6.3: the note is delivered before the rest of the patch is stored.
-        let full = Asked {
-            reply_patch: Some(&patch),
-            ..asked
-        };
-        let steered = live::steer_run(ctx, &full, id).await?.ok_or_else(ended)?;
+        let steered = live::steer_run(ctx, &asked, id).await?.ok_or_else(ended)?;
         let reply = items::update(ctx, id, patch, by.into()).await?;
         let adoption = after_update(steered, &reply);
         return Ok(with_adoption(reply, adoption));
@@ -428,7 +411,7 @@ async fn running_plan(
     (env, by): (&RepoEnv, SteeredBy),
     run: &archon_core::id::PipelineRunId,
     patch: &mut ItemPatch,
-) -> Result<Option<(crate::learned::FilledPlan, Option<ModelReasons>)>, ArchonError> {
+) -> Result<Option<(PlannedPlan, Option<ModelReasons>)>, ArchonError> {
     let Some(plan) = patch.model_plan.take() else {
         return Ok(None);
     };
@@ -448,12 +431,9 @@ async fn running_plan(
     let given =
         items::resolve_draft(ctx, (env, route), &reviewed, asked, (by.into(), None)).await?;
     let plan = items::filled_plan(ctx, route, env, &spec, &spec, given, None).await?;
-    items::check_plan(ctx, env, &spec, &plan.plan)?;
+    items::check_plan(ctx, env, &spec, &plan)?;
     items::check_reasons(&spec, reasons.as_ref())?;
-    assert!(
-        plan.plan.0.len() >= spec.file.stages.len(),
-        "a choice per stage"
-    );
+    assert!(plan.0.len() >= spec.file.stages.len(), "a choice per stage");
     Ok(Some((plan, reasons)))
 }
 
@@ -649,7 +629,6 @@ async fn store_steer(
         loaded.id, item.id,
         "a steer changes the item it was asked for"
     );
-    let scope_version = asked.steer.note.as_ref().map(|_| item.scope.version());
     let now = archon_core::now();
     let mut store = ctx.store.lock().await;
     if let Some((edit, _)) = &shape
@@ -666,14 +645,8 @@ async fn store_steer(
         at: now,
         by: asked.by,
         what: what.clone(),
-        note: asked.steer.note.clone(),
-        scope_version,
+        note: asked.steer.note.as_ref().map(|note| note.trim().to_owned()),
     };
-    if let Some(view) = asked.detail_view {
-        let mut detail = view.project_amendment(ctx, &store, item.clone(), None)?;
-        live::append_record(&mut detail.steers, record.clone());
-        check_amended_detail(detail)?;
-    }
     let (key, value) = live::history_update(&store, &item.id, record)?;
     let item = if let Some((edit, stages)) = &shape {
         let shape = waiting_shape(&store, asked, &item, edit, stages)?;

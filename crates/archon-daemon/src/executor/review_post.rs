@@ -1009,7 +1009,6 @@ mod tests {
             review_only: true,
         };
         QueueItem {
-            scope: Default::default(),
             intent: None,
             onto: Some(Box::new(onto)),
             id: QueueItemId::new(),

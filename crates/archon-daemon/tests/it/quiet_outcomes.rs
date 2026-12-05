@@ -26,7 +26,6 @@ fn passing(stage: &StageRun) -> StageOutcome {
 
 fn request(title: &str) -> EnqueueRequest {
     EnqueueRequest {
-        request_excerpt: Some(format!("brief for {title}")),
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

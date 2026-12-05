@@ -653,16 +653,10 @@ async fn a_switched_pipeline_survives_a_restart() {
         .requests()
         .pop()
         .expect("the switched-in stage's request");
-    let (work_order, scope) = ship
-        .objective
-        .split_once("\n\nArchon: scope of item ")
-        .expect("the retained scope follows the switched-in prompt");
     assert_eq!(
-        work_order.trim(),
+        ship.objective.trim(),
         "Ship switched, then restarted unreviewed: implemented in one go"
     );
-    assert!(scope.starts_with(item.id.as_str()));
-    assert!(scope.contains(&item.brief));
     h.settle_running(|_| completed("shipped")).await;
     h.dispatch().await;
     assert_eq!(ran(&h, &item.id).await, ["implement", "ship"]);

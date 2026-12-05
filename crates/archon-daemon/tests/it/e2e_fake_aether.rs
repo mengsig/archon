@@ -1046,146 +1046,6 @@ async fn a_budget_decision_is_persisted_before_create_and_replayed_after_capabil
 }
 
 #[tokio::test]
-async fn a_lost_preamble_create_replays_the_same_wire_payload_after_a_restart() {
-    use archon_aether::wire::CHILD_PREAMBLE_FEATURE;
-    use archon_core::protocol::{Reply, Request};
-    use archon_core::steer::Steer;
-
-    let dir = tempfile::tempdir().unwrap();
-    let aether = start_aether(dir.path()).await;
-    let grant = 9.61656196729238e-20;
-    let (mut h, item, original) = pending_preamble_create(&aether, grant).await;
-    let [stage] = h.stages(&item.id).await.try_into().unwrap();
-    assert_eq!(stage.state, StageState::Spawning);
-    assert_eq!(original["idempotency_key"], stage.id.as_str());
-    let preamble = original["config"]["child_preamble"].as_str().unwrap();
-    assert_eq!(preamble.matches(&item.brief).count(), 1);
-    assert_eq!(original["config"]["cost_budget"], grant);
-
-    let payload = |frame| serde_json::to_vec(&repository_root::without_request_id(frame)).unwrap();
-    aether.script("create_agent", Scripted::Silent);
-    h.dispatch().await;
-    let [_, _, replay] = aether.received_named("create_agent").try_into().unwrap();
-    assert_eq!(payload(original.clone()), payload(replay));
-    assert_eq!(h.stages(&item.id).await[0].state, StageState::Spawning);
-
-    aether.set_features(vec![]);
-    repository_root::restart(&mut h, &aether).await;
-    let steer = Steer {
-        budget_usd: Some(4.0),
-        ..Steer::default()
-    };
-    let reply = h
-        .cli(Request::SteerItem {
-            item: item.id.clone(),
-            steer,
-        })
-        .await
-        .unwrap();
-    assert!(matches!(reply, Reply::Item(item) if item.budget_usd == Some(4.0)));
-    h.dispatch().await;
-    assert_eq!(aether.received_named("create_agent").len(), 3);
-    assert_eq!(h.stages(&item.id).await[0].state, StageState::Spawning);
-
-    aether.set_features(vec![CHILD_PREAMBLE_FEATURE.into()]);
-    repository_root::reconnect(&h, &aether).await;
-    h.dispatch().await;
-    let [_, _, _, replay] = aether.received_named("create_agent").try_into().unwrap();
-    assert_eq!(payload(original), payload(replay));
-    let [running] = h.running().await.try_into().unwrap();
-    assert_eq!(running.id, stage.id);
-    let [patch] = aether.received_named("update_agent").try_into().unwrap();
-    assert_eq!(patch["id"], running.aether_agent.unwrap().as_str());
-    assert_eq!(patch["patch"]["cost_budget"], 4.0);
-}
-
-async fn pending_preamble_create(
-    aether: &FakeAether,
-    grant: f64,
-) -> (Harness, archon_core::queue::QueueItem, Value) {
-    use super::child_brief::{DELEGATING, DELEGATING_TOML};
-    use archon_aether::wire::CHILD_PREAMBLE_FEATURE;
-
-    aether.set_features(vec![CHILD_PREAMBLE_FEATURE.into()]);
-    let fleet = script_fleet(aether);
-    script_budget_models(aether);
-    aether.script(
-        "create_agent",
-        Scripted::reply("agent", fake::agent(&node_id(1), None)),
-    );
-    aether.set_responder(
-        "update_agent",
-        Arc::new(|frame: &Value| {
-            let id = frame["id"].as_str().expect("an agent patch is addressed");
-            Scripted::reply("agent", fake::agent(id, None))
-        }),
-    );
-    fleet.lock().unwrap().lose_next_reply = true;
-    let mut config = Config::default();
-    config.design.enabled = false;
-    config.limits.budget_usd_per_item = grant;
-    let h = harness_with_config(aether, ClientOptions::default(), config).await;
-    h.add_pipeline(DELEGATING, DELEGATING_TOML);
-    repository_root::reconnect(&h, aether).await;
-    let item = h
-        .enqueue_in(DELEGATING, "lost lead reply", common::plan())
-        .await
-        .unwrap();
-    h.dispatch().await;
-    let [_, original] = aether.received_named("create_agent").try_into().unwrap();
-    let key = original["idempotency_key"].as_str().unwrap();
-    assert!(
-        fleet.lock().unwrap().by_key.contains_key(key),
-        "the create landed"
-    );
-    (h, item, original)
-}
-
-#[tokio::test]
-async fn a_frozen_stage_rechecks_the_accounting_policy_after_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let aether = start_aether(dir.path()).await;
-    let fleet = script_fleet(&aether);
-    script_budget_models(&aether);
-    aether.script(
-        "create_agent",
-        Scripted::reply("agent", fake::agent(&node_id(1), None)),
-    );
-    aether.script("create_agent", Scripted::Silent);
-    let mut config = Config::default();
-    config.design.enabled = false;
-    config.limits.budget_usd_per_item = 2.0;
-    let mut h = harness_with_config(&aether, ClientOptions::default(), config.clone()).await;
-    repository_root::reconnect(&h, &aether).await;
-    let mut plan = common::plan();
-    plan.0.get_mut("implement").unwrap()[0] = common::choice(REVIEW_MODEL, Effort::Low);
-    let item = h
-        .enqueue_with("restart with estimates disabled", plan)
-        .await
-        .unwrap();
-    h.dispatch().await;
-    let [stage] = h.stages(&item.id).await.try_into().unwrap();
-    assert_eq!(stage.state, StageState::Spawning);
-    assert!(
-        fleet.lock().unwrap().by_key.is_empty(),
-        "no agent accepted the create"
-    );
-    assert_eq!(aether.received_named("create_agent").len(), 2);
-
-    config.limits.count_estimated_cost = false;
-    repository_root::restart_with(&mut h, &aether, config).await;
-    h.dispatch().await;
-    let StageState::Failed { error } = &h.stages(&item.id).await[0].state else {
-        panic!("the frozen create must obey the current accounting policy");
-    };
-    assert!(
-        error.contains("count_estimated_cost is disabled"),
-        "{error}"
-    );
-    assert_eq!(aether.received_named("create_agent").len(), 2);
-}
-
-#[tokio::test]
 async fn host_context_is_frozen_for_nodes_and_stage_agents() {
     use archon_core::config::HostContext;
     let claude = "claude-code/claude-haiku-5-5";
@@ -1278,60 +1138,68 @@ async fn pending_lean_creation(
 }
 
 #[tokio::test]
-async fn a_pending_lean_node_falls_back_to_full() {
-    let (_dir, aether, h, item) = pending_lean_creation(false, false).await;
-    h.dispatch().await;
-    let creates = aether.received_named("create_agent");
-    assert_eq!(creates[0]["idempotency_key"], creates[1]["idempotency_key"]);
-    assert!(creates[1]["config"].get("host_context").is_none());
-    let stage = &h.stages(&item.id).await[0];
-    assert_eq!(stage.state, StageState::Running);
-    assert!(stage.host_context.is_full());
-    let run = h.run(&item.id).await;
-    let raw = h.kv(&format!("run_node:{}", run.id)).await.unwrap();
-    let node: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(node["request"]["host_context"], "full");
+async fn pending_lean_stage_and_node_creations_fall_back_to_full() {
+    for stage_pending in [false, true] {
+        let (_dir, aether, h, item) = pending_lean_creation(stage_pending, false).await;
+        h.dispatch().await;
+        let creates = aether.received_named("create_agent");
+        let original = usize::from(stage_pending);
+        assert_eq!(
+            creates[original]["idempotency_key"],
+            creates[original + 1]["idempotency_key"]
+        );
+        assert!(
+            creates[original + 1]["config"]
+                .get("host_context")
+                .is_none()
+        );
+        let stage = &h.stages(&item.id).await[0];
+        assert_eq!(stage.state, StageState::Running);
+        assert!(stage.host_context.is_full());
+        let raw = h.kv(&format!("spawn_request:{}", stage.id)).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap()["request"]["host_context"],
+            "full"
+        );
+        let run = h.run(&item.id).await;
+        let raw = h.kv(&format!("run_node:{}", run.id)).await.unwrap();
+        let node: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            node["request"]["host_context"],
+            if stage_pending { "lean" } else { "full" }
+        );
+    }
 }
 
 #[tokio::test]
-async fn aether_rejecting_a_changed_lean_replay_replaces_the_node() {
-    let (_dir, aether, h, item) = pending_lean_creation(false, true).await;
-    h.dispatch().await;
-    let creates = aether.received_named("create_agent");
-    assert_eq!(creates[0]["idempotency_key"], creates[1]["idempotency_key"]);
-    assert!(creates[1]["config"].get("host_context").is_none());
-    let stage = &h.stages(&item.id).await[0];
-    assert!(stage.host_context.is_full());
-    assert_eq!(stage.state, StageState::Running);
-    let run = h.run(&item.id).await;
-    assert_eq!(creates[2]["idempotency_key"], format!("{}:node:2", run.id));
-    assert_eq!(creates[3]["parent"], node_id(2));
-}
-
-#[tokio::test]
-async fn a_frozen_lean_stage_waits_for_host_context_support() {
-    let (_dir, aether, h, item) = pending_lean_creation(true, true).await;
-    let [_, original] = aether.received_named("create_agent").try_into().unwrap();
-    h.dispatch().await;
-    assert_eq!(aether.received_named("create_agent").len(), 2);
-    let stage = &h.stages(&item.id).await[0];
-    assert_eq!(stage.state, StageState::Spawning);
-    assert_eq!(stage.host_context, archon_core::config::HostContext::Lean);
-    let raw = h.kv(&format!("spawn_request:{}", stage.id)).await.unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&raw).unwrap()["request"]["host_context"],
-        "lean"
-    );
-
-    aether.set_features(vec!["host_context".into()]);
-    repository_root::reconnect(&h, &aether).await;
-    h.dispatch().await;
-    let [_, _, replay] = aether.received_named("create_agent").try_into().unwrap();
-    assert_eq!(
-        repository_root::without_request_id(original),
-        repository_root::without_request_id(replay)
-    );
-    assert_eq!(h.stages(&item.id).await[0].state, StageState::Running);
+async fn aether_rejecting_a_changed_lean_replay_refuses_stages_and_replaces_nodes() {
+    for stage_pending in [false, true] {
+        let (_dir, aether, h, item) = pending_lean_creation(stage_pending, true).await;
+        h.dispatch().await;
+        let creates = aether.received_named("create_agent");
+        let replay = usize::from(stage_pending) + 1;
+        assert_eq!(
+            creates[replay - 1]["idempotency_key"],
+            creates[replay]["idempotency_key"]
+        );
+        assert!(creates[replay]["config"].get("host_context").is_none());
+        let stage = &h.stages(&item.id).await[0];
+        assert!(stage.host_context.is_full());
+        if stage_pending {
+            let StageState::Failed { error } = &stage.state else {
+                panic!("stage must be refused")
+            };
+            assert!(error.contains("a different request needs a new key"));
+            assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
+            h.dispatch().await;
+            assert_eq!(aether.received_named("create_agent").len(), 3);
+        } else {
+            assert_eq!(stage.state, StageState::Running);
+            let run = h.run(&item.id).await;
+            assert_eq!(creates[2]["idempotency_key"], format!("{}:node:2", run.id));
+            assert_eq!(creates[3]["parent"], node_id(2));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1354,7 +1222,6 @@ async fn a_stored_agent_context_mismatch_is_refused_without_panicking() {
     let (_dir, _aether, h, item) = pending_lean_creation(true, false).await;
     let mut stage = h.stages(&item.id).await.remove(0);
     stage.aether_agent = Some(AetherAgentId::parse("agt_already_created").unwrap());
-    stage.host_context = archon_core::config::HostContext::Full;
     h.ctx.store.lock().await.upsert_stage_run(&stage).unwrap();
     h.dispatch().await;
     let StageState::Failed { error } = &h.stages(&item.id).await[0].state else {
@@ -1363,30 +1230,41 @@ async fn a_stored_agent_context_mismatch_is_refused_without_panicking() {
     assert!(error.contains("cannot change its agent's host context"));
     assert_eq!(
         h.stages(&item.id).await[0].host_context,
-        archon_core::config::HostContext::Full
+        archon_core::config::HostContext::Lean
     );
 }
 
 #[tokio::test]
-async fn a_downgraded_node_stays_full_when_host_context_support_returns() {
-    let (_dir, aether, h, item) = pending_lean_creation(false, false).await;
-    aether.script("create_agent", Scripted::Silent);
-    h.dispatch().await;
-    let before = aether.received_named("create_agent");
-    let full = before.last().unwrap().clone();
-    assert!(full["config"].get("host_context").is_none());
-    assert_eq!(h.stages(&item.id).await[0].state, StageState::Spawning);
-    aether.set_features(vec!["host_context".into()]);
-    repository_root::reconnect(&h, &aether).await;
-    h.dispatch().await;
-    let after = aether.received_named("create_agent");
-    assert_eq!(
-        repository_root::without_request_id(full),
-        repository_root::without_request_id(after[before.len()].clone())
-    );
-    let stage = &h.stages(&item.id).await[0];
-    assert_eq!(stage.host_context, archon_core::config::HostContext::Lean);
-    assert_eq!(stage.state, StageState::Running);
+async fn downgraded_requests_stay_full_when_host_context_support_returns() {
+    for stage_pending in [false, true] {
+        let (_dir, aether, h, item) = pending_lean_creation(stage_pending, false).await;
+        aether.script("create_agent", Scripted::Silent);
+        h.dispatch().await;
+        let before = aether.received_named("create_agent");
+        let mut full = before.last().unwrap().clone();
+        assert!(full["config"].get("host_context").is_none());
+        assert_eq!(h.stages(&item.id).await[0].state, StageState::Spawning);
+        aether.set_features(vec!["host_context".into()]);
+        let options = ClientOptions {
+            request_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let client = AetherClient::connect_with(&aether.endpoint(), options)
+            .await
+            .unwrap();
+        h.ctx.aether.replace(Some(Arc::new(client))).unwrap();
+        h.dispatch().await;
+        let after = aether.received_named("create_agent");
+        let mut replay = after[before.len()].clone();
+        full.as_object_mut().unwrap().remove("req");
+        replay.as_object_mut().unwrap().remove("req");
+        assert_eq!(replay, full);
+        assert_eq!(
+            h.stages(&item.id).await[0].host_context.is_full(),
+            stage_pending
+        );
+        assert_eq!(h.stages(&item.id).await[0].state, StageState::Running);
+    }
 }
 
 #[tokio::test]
@@ -1420,10 +1298,8 @@ async fn frozen_creates_wait_for_a_listed_model_before_replay() {
         );
         assert_eq!(aether.received_named("create_agent").len(), before);
         common::catalog::answer(&aether, &common::catalog::default_models());
-        if stage {
-            aether.set_features(vec!["host_context".into()]);
-        }
-        repository_root::reconnect(&h, &aether).await;
+        let client = AetherClient::connect(&aether.endpoint()).await.unwrap();
+        h.ctx.aether.replace(Some(Arc::new(client))).unwrap();
         h.dispatch().await;
         assert!(aether.received_named("create_agent").len() > before);
         assert_eq!(h.stages(&item.id).await[0].state, StageState::Running);

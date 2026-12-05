@@ -181,8 +181,8 @@ invisible, bidirectional and private-use characters are refused.
 `GET /ws` upgrades to a WebSocket with the subprotocol `archon` (version
 13 only). It carries archond's own protocol
 ([ARCHITECTURE §10](ARCHITECTURE.md)), one JSON frame per text message: the
-first message must be `hello` with protocol 23 to 28 (archond's own is
-28), and archond answers `welcome`, which names the device and its role from
+first message must be `hello` with protocol 23 to 27 (archond's own is
+27), and archond answers `welcome`, which names the device and its role from
 24. After that each `{"req": N, "cmd": …}` is
 answered by a `reply` frame with the same id, and `subscribe_feed` streams
 `feed` frames, as on the Unix socket.

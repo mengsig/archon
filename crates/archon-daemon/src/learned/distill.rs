@@ -295,7 +295,6 @@ fn errand(
     )]));
     plan.filled(chosen, (PlanSource::Fallback, PlanSource::Fallback));
     Ok(QueueItem {
-        scope: Box::new(archon_core::brief::BriefScope::submitted(None)),
         intent: None,
         onto: None,
         id,

@@ -201,7 +201,7 @@ impl Warned {
             && !self.host_context
         {
             tracing::warn!(
-                "Aether lacks host_context. New agents use full context. Frozen lean stage creates wait for support."
+                "Aether lacks host_context; new and pending lean creations fall back to full; existing agents keep their context"
             );
             self.host_context = true;
         }

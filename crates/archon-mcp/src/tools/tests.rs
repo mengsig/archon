@@ -83,10 +83,6 @@ pub(super) fn samples() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
-            "enqueue",
-            json!({"title": "Fix login redirect", "brief": "Fix the redirect.", "request_excerpt": "Fix the login redirect without changing sign-out."}),
-        ),
-        (
             "update_item",
             json!({"item": qi(), "title": "Renamed", "priority": "low", "model_plan": plan(), "model_reasons": {"implement": "Apply supplied fix"}, "tags": [], "add_depends_on": [qi()], "budget_usd": 2.5, "stage_timeouts": {"implement": 90}, "deadline": "2026-12-01T18:00:00Z", "brief_append": "Do Y.", "autonomy": {"merge": "auto", "tools": "yolo"}, "idempotency_key": "lower-1"}),
         ),
@@ -176,8 +172,8 @@ fn adaptive_samples() -> Vec<(&'static str, Value)> {
         (
             "enqueue_initiative",
             json!({"title": "Rename the account field", "contract": "The field is `account_id`.", "atomic": true, "idempotency_key": "rename-1", "members": [
-                {"repo": "api", "brief": "Rename it in the API.", "request_excerpt": "Rename the API field to account_id."},
-                {"repo": "web", "brief": "Follow the API.", "request_excerpt": "Update the web client to use account_id.", "title": "Web rename", "pipeline": "direct", "after": [0], "model_plan": {"implement": [{"model": "codex/astra", "effort": "high"}]}}
+                {"repo": "api", "brief": "Rename it in the API."},
+                {"repo": "web", "brief": "Follow the API.", "title": "Web rename", "pipeline": "direct", "after": [0], "model_plan": {"implement": [{"model": "codex/astra", "effort": "high"}]}}
             ]}),
         ),
         (
@@ -477,18 +473,15 @@ fn register_repo_never_turns_on_auto_merge_or_a_github_watch() {
 
 #[test]
 fn enqueue_maps_its_fields_and_both_model_spellings() {
-    let (_, mut arguments) = samples()
+    let (_, arguments) = samples()
         .into_iter()
         .find(|(t, _)| *t == "enqueue")
         .unwrap();
-    let excerpt = "\n  Keep the old login path.  \n";
-    arguments["request_excerpt"] = json!(excerpt);
     let Ok(Request::Enqueue(request)) = to_request("enqueue", arguments) else {
         panic!("enqueue maps to Enqueue");
     };
     assert_eq!(request.pipeline.as_deref(), Some("refactor"));
     assert_eq!(request.priority, Priority::High);
-    assert_eq!(request.request_excerpt.as_deref(), Some(excerpt));
     let review = request.model_plan.0.get("review").expect("review stage");
     assert_eq!(
         review[0].model.as_ref().unwrap().to_string(),
@@ -846,7 +839,6 @@ fn retries_default_to_the_old_worktree_and_amendments_alone_are_a_change() {
 
 pub(super) fn item(state: QueueState) -> QueueItem {
     QueueItem {
-        scope: Default::default(),
         intent: None,
         onto: None,
         id: QueueItemId::new(),
@@ -1457,7 +1449,6 @@ fn get_item_lists_the_steers_made_to_the_item() {
         worker_policies: Default::default(),
         stage_notes: Default::default(),
         steers: vec![SteerRecord {
-            scope_version: None,
             at,
             by: SteeredBy::Operator,
             what: "amended the brief; set the budget to $40.00".into(),

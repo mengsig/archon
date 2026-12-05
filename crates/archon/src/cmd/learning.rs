@@ -205,7 +205,7 @@ fn standing_line(view: &FeedbackView) -> Option<String> {
     );
     match &view.selected {
         Some(selected) if selected.choice != corrected.choice => line.push_str(&format!(
-            " New defaults select {} ({}), with {}/{} successful results at that effort.",
+            " New defaults select {} ({}) from {}/{} results.",
             selected.choice.model, selected.choice.effort, selected.passed, selected.runs
         )),
         Some(_) => line.push_str(" New defaults still select it."),

@@ -13,7 +13,6 @@ fn running_run() -> (Store, PipelineRun) {
     let mut store = Store::open_in_memory().unwrap();
     let now = archon_core::now();
     let item = QueueItem {
-        scope: Default::default(),
         intent: None,
         onto: None,
         id: QueueItemId::new(),
@@ -93,7 +92,8 @@ fn predecessors_tied_on_their_start_are_selected_in_order() {
         store.upsert_stage_run(stage).unwrap();
     }
 
-    let carried_from = earlier_stages(&store, &run, &current.stage_id, Some(&current)).unwrap();
+    let lead = current.aether_agent.clone().expect("the cold lead");
+    let carried_from = earlier_stages(&store, &run, &current, &lead).unwrap();
     let ids: Vec<_> = carried_from.iter().map(|stage| &stage.id).collect();
     assert_eq!(
         ids,

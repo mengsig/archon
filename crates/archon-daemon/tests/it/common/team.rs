@@ -72,7 +72,6 @@ pub async fn enqueue_team(h: &Harness, title: &str) -> QueueItem {
 /// The enqueue of a team item titled `title` in the harness repository.
 pub fn team_request(title: &str) -> Request {
     Request::Enqueue(EnqueueRequest {
-        request_excerpt: None,
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),

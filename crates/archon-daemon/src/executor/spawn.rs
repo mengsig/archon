@@ -1,4 +1,5 @@
 //! Freeze stage requests before creation and replay them under the same key.
+//! Unsupported lean context may fall back to full before an agent is recorded.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -10,7 +11,7 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherRunId};
 use archon_core::autonomy::ToolsMode;
 use archon_core::catalog::{StageKind, WorkspaceMode};
-use archon_core::config::{BuildCache, Config, HostContext};
+use archon_core::config::{BuildCache, Config};
 use archon_core::cost::ItemBudget;
 use archon_core::deadline;
 use archon_core::delegation::Narrowed;
@@ -19,7 +20,7 @@ use archon_core::id::{PipelineRunId, QueueItemId, StageRunId};
 use archon_core::lesson::CONTRACT_LESSONS;
 use archon_core::model::{EffortContract, ModelChoice, ModelPlan, ModelRef};
 use archon_core::policy::ModelPolicy;
-use archon_core::ports::{CheckedOn, NetworkPolicy, SpawnRequest, SpawnedAgent};
+use archon_core::ports::{CheckedOn, SpawnRequest, SpawnedAgent};
 use archon_core::queue::QueueItem;
 use archon_core::reference::ReferenceKind;
 use archon_core::repo::affected::{Affected, selects};
@@ -63,9 +64,6 @@ pub(super) const WORKSPACE_MISSING: &str = StageOutcome::WORKSPACE_MISSING;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StoredSpawn {
     pub request: SpawnRequest,
-    /// Steers patch the live agent's grant without changing its keyed create.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) steered_cost_budget_usd: Option<f64>,
     pub timeout_minutes: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) timing: Option<StageTiming>,
@@ -133,8 +131,6 @@ pub(crate) struct StoredSpawn {
     pub wake_retune: Option<ModelChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_findings: Option<super::review::FindingsFile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    work_order: Option<super::child_brief::WorkOrderFile>,
     /// The item's deadline as the spawn was reserved: no move of
     /// `request.deadline` (a wake, a hold, a steer, a delayed retry) passes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,30 +146,6 @@ pub(crate) struct StoredSpawn {
 }
 
 impl StoredSpawn {
-    pub(super) fn granted_budget(&self) -> Option<f64> {
-        self.steered_cost_budget_usd
-            .or(self.request.cost_budget_usd)
-    }
-
-    pub(super) fn scope_in_create(&self) -> bool {
-        self.parent == ParentBinding::Pending && self.resume.is_none()
-    }
-
-    fn install_handoffs(&self, workspace: Option<&Path>) -> Result<(), String> {
-        let Some(workspace) = workspace else {
-            return Ok(());
-        };
-        assert_eq!(workspace, self.request.workspace);
-        assert!(workspace.is_absolute());
-        if let Some(file) = &self.review_findings {
-            file.install(workspace).map_err(|error| error.to_string())?;
-        }
-        if let Some(file) = &self.work_order {
-            file.install(workspace).map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    }
-
     /// Whether its agent is kept past its attempt for a later one (§6.7); one
     /// that only [`Self::outlives_task`] for a warm resume is not.
     pub(crate) fn keeps_agent(&self) -> bool {
@@ -380,7 +352,7 @@ pub(super) fn due(store: &Store, id: &StageRunId, now: Timestamp) -> Result<bool
 fn record_host_context(
     store: &mut Store,
     id: &StageRunId,
-    host_context: HostContext,
+    host_context: archon_core::config::HostContext,
 ) -> Result<(), ArchonError> {
     let mut stage = store.stage_run(id)?;
     assert_eq!(&stage.id, id, "the stored stage matches its key");
@@ -1292,25 +1264,11 @@ fn reserve_one(
     let effort = EffortContract::of(target.config.models.effort_sizing());
     let issued = (&id, workers.as_ref(), effort);
     let mut request = build_request(target, plan, issued, budget, window, nth);
-    let work_order = match &target.told.delivery {
-        Some(_) => None,
-        None => {
-            super::child_brief::prepare_work_order(target.item, &mut request, &plan.brief_spans)
-        }
-    };
     let observes = super::acceptance::observes_requirements(store, target.run, &plan.stage_id)?;
     let intent = (target.references, plan.reports_requirements || observes);
     super::acceptance::attach(store, target.item, &mut request, intent)?;
     omit_oversized_references(&mut request)?;
-    let mut spawn = stored_request(
-        target,
-        plan,
-        request,
-        timing,
-        effort,
-        wake_retune,
-        work_order,
-    );
+    let mut spawn = stored_request(target, plan, request, timing, effort, wake_retune);
     bind_takeover(store, &target.run.id, plan, &mut spawn, now, retry)?;
     let note = workers.and_then(|narrowed| narrowed.note);
     record_reserved_stage(store, target, plan, &id, now, note.as_deref(), &mut spawn)?;
@@ -1324,7 +1282,6 @@ fn stored_request(
     timing: Option<StageTiming>,
     effort: EffortContract,
     wake_retune: Option<ModelChoice>,
-    work_order: Option<super::child_brief::WorkOrderFile>,
 ) -> StoredSpawn {
     assert!(plan.timeout_minutes > 0, "a stage has an expected duration");
     assert_eq!(
@@ -1333,7 +1290,6 @@ fn stored_request(
     );
     StoredSpawn {
         request,
-        steered_cost_budget_usd: None,
         timeout_minutes: plan.timeout_minutes,
         timing,
         parent: ParentBinding::Pending,
@@ -1356,7 +1312,6 @@ fn stored_request(
         issued_reviewers: plan.reviewers.clone(),
         wake_retune,
         review_findings: None,
-        work_order,
         item_deadline: target.item.deadline,
         hang_guarded: true,
         deadline_cap_pending: false,
@@ -1824,7 +1779,7 @@ fn replacement_budget(
     if plan.team.is_none() {
         return Ok(Some(left));
     }
-    let Some(granted) = load_spawn(store, &failed.id)?.granted_budget() else {
+    let Some(granted) = load_spawn(store, &failed.id)?.request.cost_budget_usd else {
         return Ok(Some(slot_budget(left, plan)));
     };
     assert!(granted.is_finite(), "budgets are finite amounts");
@@ -1927,7 +1882,12 @@ async fn issue_claimed(ctx: &DaemonContext, id: &StageRunId) -> Result<FollowUp,
     let worker = worker.filter(|_| prepare);
     let ready = ready_to_spawn(ctx, id, (worker, workspace), reviews, &item)
         .await
-        .and_then(|()| spawn.install_handoffs(workspace));
+        .and_then(|()| {
+            if let (Some(file), Some(workspace)) = (&spawn.review_findings, workspace) {
+                file.install(workspace).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        });
     if let Err(error) = ready {
         let mut table = ctx.runs.lock().await;
         let was_claimed = table.in_flight.remove(id);
@@ -2261,42 +2221,36 @@ fn still_checked(
     }
 }
 
-/// Freeze a new stage's create with its node binding and send it as stored.
+/// Bind a new stage to its run node and freeze its parent, network and context.
+/// Replays preserve these inputs except for a fallback from unsupported lean.
 async fn spawn_bound(
     ctx: &DaemonContext,
     stage: &StageRun,
     mut spawn: StoredSpawn,
     checked: &archon_core::model_tier::ModelCatalog,
 ) -> Result<Issued, ArchonError> {
-    if spawn.parent == ParentBinding::Bound
-        && spawn.request.cost_budget_usd.is_some()
-        && !ctx.config.limits.count_estimated_cost
-    {
-        // Check today's accounting policy without modifying the frozen create.
-        let mut budget_check = spawn.request.clone();
-        ctx.backend.prepare_spawn(&mut budget_check, false).await?;
+    if spawn.request.cost_budget_usd.is_some() {
+        let unresolved = spawn.request.aether_cost_budget.is_none();
+        ctx.backend
+            .prepare_spawn(&mut spawn.request, ctx.config.limits.count_estimated_cost)
+            .await?;
+        if unresolved {
+            save_spawn(&mut *ctx.store.lock().await, &stage.id, &spawn)?;
+        }
     }
     if spawn.parent == ParentBinding::Pending
         && let Some(refused) = bind_pending(ctx, stage, &mut spawn, checked).await?
     {
         return Ok(refused);
     }
-    assert_eq!(spawn.parent, ParentBinding::Bound);
-    assert_eq!(spawn.request.idempotency_key, stage.id.as_str());
     let (network_default, default_on) = legacy_network_default(ctx, &spawn.request).await?;
-    let connection = {
-        let mut store = ctx.store.lock().await;
-        let connection = still_checked(ctx, &store, checked)?;
-        if default_on.is_some_and(|read_on| read_on != connection) {
-            return Err(ArchonError::Unavailable(
-                "aether reconnected after the stage's network default was read; it is read again"
-                    .into(),
-            ));
-        }
-        // Old bindings recorded the effective stage context in a later write.
-        record_host_context(&mut store, &stage.id, spawn.request.host_context)?;
-        connection
-    };
+    let connection = settle_host_context(ctx, stage, &mut spawn, checked).await?;
+    if default_on.is_some_and(|read_on| read_on != connection) {
+        return Err(ArchonError::Unavailable(
+            "aether reconnected after the stage's network default was read; it is read again"
+                .into(),
+        ));
+    }
     let checked = CheckedOn {
         connection,
         network_default,
@@ -2343,7 +2297,9 @@ pub(super) fn create_refused_model(error: &ArchonError, model: &ModelRef) -> boo
     })
 }
 
-/// Prepare the binding on a single checked connection before storing the create.
+/// Bind a new stage to its run node and freeze its parent, network and
+/// context, only while `checked` is still the catalog of the connection the
+/// network default was read on: a reconnect or catalog change freezes nothing.
 async fn bind_pending(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -2356,11 +2312,6 @@ async fn bind_pending(
         "a pending binding names no parent and no network"
     );
     let (default, read_on) = network_default_on(ctx).await?;
-    if spawn.request.cost_budget_usd.is_some() {
-        ctx.backend
-            .prepare_spawn(&mut spawn.request, ctx.config.limits.count_estimated_cost)
-            .await?;
-    }
     let model = &spawn.request.choice.model;
     let node = match run_node::ensure(ctx, &stage.run, model, default).await {
         Ok(node) => node,
@@ -2378,68 +2329,64 @@ async fn bind_pending(
         }
         Err(error) => return Err(error),
     };
-    spawn.request.host_context = ctx
+    let host_context = ctx
         .backend
         .host_context(ctx.config.aether.host_context.for_model(model))
         .await?;
+    let preamble =
+        match !spawn.request.leaf && ctx.aether.client()?.welcome().supports_child_preamble() {
+            true => super::child_brief::preamble_for(ctx, stage).await?,
+            false => None,
+        };
     let mut store = ctx.store.lock().await;
-    if still_checked(ctx, &store, checked)? != read_on {
+    if still_checked(ctx, &store, checked)? != read_on || ctx.aether.generation()? != read_on {
         return Err(ArchonError::Unavailable(
             "aether reconnected while the stage was bound to its run; it is bound again".into(),
         ));
     }
-    let client = ctx.aether.client_on(read_on)?;
-    *spawn = freeze_create(
-        &mut store,
-        &stage.id,
-        &spawn.request,
-        node,
-        default,
-        client.welcome().supports_child_preamble(),
-    )?;
+    spawn.request.host_context = host_context;
+    if let Some((_, brief)) = &preamble {
+        super::child_brief::freeze_preamble(&mut store, stage, brief)?;
+    }
+    spawn.request.child_preamble = preamble.map(|(text, _)| text);
+    (spawn.request.repository, spawn.request.repository_root) = node.repository.parts();
+    spawn.request.parent = Some(node.agent);
+    spawn.request.network = Some(node.network.narrower(default));
+    spawn.parent = ParentBinding::Bound;
+    save_spawn(&mut store, &stage.id, spawn)?;
     Ok(None)
 }
 
-fn freeze_create(
-    store: &mut Store,
-    id: &StageRunId,
-    prepared: &SpawnRequest,
-    node: run_node::RunNode,
-    default: NetworkPolicy,
-    preamble: bool,
-) -> Result<StoredSpawn, ArchonError> {
-    assert_eq!(prepared.idempotency_key, id.as_str());
-    let mut stage = store.stage_run(id)?;
-    if stage.state != StageState::Spawning || store.run(&stage.run)?.state.is_terminal() {
-        return Err(ArchonError::Unavailable(format!(
-            "stage run {id} finished before its create was frozen"
-        )));
-    }
-    assert!(stage.aether_agent.is_none(), "an unsent stage has no agent");
-    let mut spawn = load_spawn(store, id)?;
+/// Freeze the host context the create sends, then return the connection it
+/// may go out on: the one whose catalog `checked` still is (`still_checked`).
+async fn settle_host_context(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    spawn: &mut StoredSpawn,
+    checked: &archon_core::model_tier::ModelCatalog,
+) -> Result<u64, ArchonError> {
     assert_eq!(
         spawn.parent,
-        ParentBinding::Pending,
-        "only one binding claim"
+        ParentBinding::Bound,
+        "bound before its context"
     );
-    let request = &mut spawn.request;
-    assert_eq!(request.choice, prepared.choice, "the prepared model");
-    request.host_context = prepared.host_context;
-    request.aether_cost_budget = prepared.aether_cost_budget;
-    request.cost_billing = prepared.cost_billing;
-    (request.repository, request.repository_root) = node.repository.parts();
-    request.parent = Some(node.agent);
-    request.network = Some(node.network.narrower(default));
-    let scope = super::child_brief::for_spawn(store, &stage, &request.workspace)?;
-    request.objective.push_str("\n\n");
-    request.objective.push_str(&scope);
-    request.child_preamble = (preamble && !request.leaf).then_some(scope);
-    stage.host_context = request.host_context;
-    spawn.parent = ParentBinding::Bound;
-    let key = request_key(id);
-    let raw = serde_json::to_string(&spawn)?;
-    store.upsert_stage_run_with_kv(&stage, &[(&key, &raw)])?;
-    Ok(spawn)
+    let effective = ctx
+        .backend
+        .host_context(
+            spawn
+                .request
+                .host_context
+                .for_model(&spawn.request.choice.model),
+        )
+        .await?;
+    let mut store = ctx.store.lock().await;
+    record_host_context(&mut store, &stage.id, effective)?;
+    if effective != spawn.request.host_context {
+        spawn.request.host_context = effective;
+        save_spawn(&mut store, &stage.id, spawn)?;
+        tracing::warn!(stage = %stage.id, "lean host context unavailable for this engine or Aether; frozen stage request falls back to full");
+    }
+    still_checked(ctx, &store, checked)
 }
 
 /// A `spawning` stage of a finished run with no agent: its create was
@@ -2877,23 +2824,28 @@ async fn spawned_ok(
             ..FollowUp::default()
         });
     }
-    let preamble = load_spawn(&store, &stage.id)?.request.child_preamble;
-    let key = super::child_brief::preamble_key(&stage.run, &spawned.agent);
-    let preamble = preamble.as_deref().map(|text| (key.as_str(), text));
     current.aether_agent = Some(spawned.agent);
     current.aether_task = Some(spawned.task.clone());
     current.state = StageState::Running;
+    if load_spawn(&store, &stage.id)?
+        .request
+        .child_preamble
+        .is_some()
+    {
+        let lead = current.aether_agent.as_ref().expect("just bound");
+        super::child_brief::mark_preamble(&mut store, &current, lead)?;
+    }
     let mut run = store.run(&stage.run)?;
     if run.state.is_terminal() {
         // Its node's retirement owes the archives once every agent stopped.
-        store.upsert_stage_run_with_kv(&current, preamble.as_slice())?;
+        store.upsert_stage_run(&current)?;
         return Ok(FollowUp {
             stop: vec![run.id],
             ..FollowUp::default()
         });
     }
     // The caller holds the run table, as `save_spawned` needs.
-    let owed = archive::save_spawned(&mut store, &current, preamble)?;
+    let owed = archive::save_spawned(&mut store, &current)?;
     archive::announce(ctx, &owed);
     if run.aether_run.is_none() {
         run.aether_run = Some(spawned.run);

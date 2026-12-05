@@ -162,14 +162,6 @@ async fn a_verdict_with_no_review_runs_the_missing_step_in_the_repair_turn() {
     ));
 }
 
-/// `verdict` with `field` taken from its first finding.
-fn without(mut verdict: Value, field: &str) -> Value {
-    let finding = verdict["findings"][0].as_object_mut();
-    let removed = finding.expect("a first finding").remove(field);
-    assert!(removed.is_some(), "the finding had `{field}`");
-    verdict
-}
-
 #[tokio::test]
 async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let h = Harness::new().await;
@@ -200,19 +192,7 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         why.contains("pass and lists open blocking findings"),
         "{why}"
     );
-    assert!(why.contains("Call `submit_verdict` again"), "{why}");
-    let unclassified = without(verdict.clone(), "blocking");
-    assert_eq!(refusal(submit(unclassified).await.unwrap()), why);
-    // Without its probe the blocker is a follow-up, so the live check accepts the pass.
-    let unproven = without(verdict.clone(), "probe");
-    assert!(matches!(
-        submit(unproven.clone()).await.unwrap(),
-        Ok(Reply::Ok)
-    ));
-    let mut inspected = unproven;
-    inspected["findings"][0]["evidence"] =
-        json!({"path": "src/lib.rs", "line": 42, "quote": "return Ok(())"});
-    assert_eq!(refusal(submit(inspected).await.unwrap()), why);
+    assert!(why.contains("Restate your verdict once"), "{why}");
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(
         submit(verdict.clone()).await.unwrap(),
@@ -261,18 +241,7 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
         why.contains("1 `resolved_findings` entry names no finding ID (`\"A:1\"`)"),
         "{why}"
     );
-    assert!(why.contains("Call `submit_verdict` again"), "{why}");
-    let why = refusal(
-        submit(json!([{"id": "agt_prior:1", "status": "fixed"}]))
-            .await
-            .unwrap(),
-    );
-    assert!(
-        why.contains(
-            "agt_prior:1 (`\"fixed\"`) is not `\"resolved\"`, `\"withdrawn\"` or `\"open\"`"
-        ),
-        "{why}"
-    );
+    assert!(why.contains("Restate your verdict once"), "{why}");
     for readable in [
         json!([{"id": "agt_prior:1", "summary": "guarded"}]),
         json!([{"id": "agt_prior:1", "status": "resolved", "note": "not fixed"}]),
@@ -284,9 +253,9 @@ async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing(
 }
 
 /// A reviewer's precheck accepts a blocker lacking a citation or a full probe: Archon
-/// records it as a follow-up, never a refusal to restate. A grounded one is accepted too.
+/// preserves the impact the reviewer recorded. A grounded one is accepted too.
 #[tokio::test]
-async fn a_reviewer_s_unproven_blocker_is_accepted_as_a_follow_up() {
+async fn a_persistent_reviewer_can_block_by_impact_with_the_available_evidence() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;

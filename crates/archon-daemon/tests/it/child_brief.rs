@@ -21,7 +21,6 @@ use archon_pipeline::child_brief::{
     INSPECTION_RULE, REVIEW_PRINCIPLES, REVIEWER_ORDER_BEFORE_PROBES, ReviewerOrder,
     child_preamble, reviewer_order_note,
 };
-use archon_pipeline::contract::PROBE_RULE;
 use common::Harness;
 use serde_json::{Value, json};
 
@@ -254,8 +253,8 @@ async fn a_reviewer_of_a_lead_issued_before_probes_is_told_the_order_of_then() {
         let spawn = h.kv(&format!("spawn_request:{}", stage.id)).await;
         let spawn: Value = serde_json::from_str(&spawn.expect("a stored spawn")).unwrap();
         let issued = spawn["request"]["instructions"].as_str().unwrap();
-        assert!(issued.contains(PROBE_RULE), "today's contract states it");
-        let before = issued.replace(PROBE_RULE, "Archon refuses a blocker with neither.");
+        assert!(archon_pipeline::contract::persistent_review(issued));
+        let before = issued.replace("REVIEW VERDICT:", "Archon refuses a blocker with neither.");
         let amended = json!(before);
         crate::link_common::amend_spawn_request(&h.ctx, &stage, "instructions", amended).await;
 
@@ -293,7 +292,7 @@ async fn the_child_receives_the_persistent_reviewer_order() {
                 ("reviewer", "Read the whole change".to_owned()),
             )]),
         );
-        let expected = ReviewerOrder::Inspection.text();
+        let expected = ReviewerOrder::Persistent.text();
         assert!(expected.contains(INSPECTION_RULE));
         handle(&h, &created_on(&model, &lead, &first, 71)).await;
         let [note] = notes_to(&h, &first).try_into().expect("one note");

@@ -60,6 +60,9 @@ pub(super) fn read(
     rounds: &PriorRounds,
     open: &BTreeSet<String>,
 ) -> Option<Result<Verdict, String>> {
+    if rounds.persistent {
+        return None;
+    }
     let history = rounds.delta.as_ref()?;
     let (json, prose) = summary_json_and_prose(summary);
     let inner = wrapped_summary(summary);

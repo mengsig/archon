@@ -215,6 +215,8 @@ so a review whose findings are all follow-ups or advice is a pass";
 /// that reviewers created before it failed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PriorRounds {
+    /// A persistent reviewer determines impact and supplies evidence where available.
+    pub persistent: bool,
     pub after_a_fail: bool,
     pub failed_heads: BTreeSet<String>,
     /// The IDs recorded blocking before it: one a re-review upholds needs no new probe.
@@ -302,7 +304,9 @@ impl Verdict {
             return Ok(read);
         }
         let stated = [reclassified.as_ref(), reclassified_json.as_ref()];
-        Self::refuse_ungrounded(stated, later, earlier)?;
+        if !rounds.persistent {
+            Self::refuse_ungrounded(stated, later, earlier)?;
+        }
         let blocked = Said::findings_dispute(summary, reclassified.as_ref(), &follow_up);
         // Structured findings left no blocker, so one only its summary lists needs restating.
         let unread = unproven > 0 || later;
@@ -768,6 +772,15 @@ struct Classified {
 impl Classified {
     fn of(summary: &str, structured: Option<&Value>, (earlier, rounds): Before<'_>) -> Self {
         let json = summary_json(summary);
+        if rounds.persistent {
+            return Self {
+                later: false,
+                unproven: 0,
+                unproven_stated: Vec::new(),
+                structured: structured.cloned(),
+                json,
+            };
+        }
         let inner = wrapped_summary(summary).as_deref().and_then(summary_json);
         let stated = [structured, json.as_ref(), inner.as_ref()];
         let answers = |data: &Value| answers_earlier(data, earlier);
@@ -1006,15 +1019,10 @@ fn escalation_of(value: Option<&Value>) -> Result<Option<EscalationRequest>, Str
     };
     let model = one_line(fields.get("model").and_then(Value::as_str).unwrap_or(""));
     let reason = one_line(fields.get("reason").and_then(Value::as_str).unwrap_or(""));
-    if model.is_empty() || reason.is_empty() {
-        return Err("its `escalate` must give non-empty `model` and `reason`".into());
-    }
     let focus = one_line(fields.get("focus").and_then(Value::as_str).unwrap_or(""));
-    let focus = if focus.is_empty() {
-        "the whole change".to_owned()
-    } else {
-        focus
-    };
+    if model.is_empty() || reason.is_empty() || focus.is_empty() {
+        return Err("its `escalate` must give non-empty `model`, `focus` and `reason`".into());
+    }
     Ok(Some(EscalationRequest {
         model,
         focus,

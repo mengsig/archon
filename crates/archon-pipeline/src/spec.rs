@@ -99,7 +99,10 @@ pub struct DaemonShip {
 pub const STRICT_REVIEWERS: u32 = 2;
 
 /// Hard cap on total reviewers per stage attempt (initial + at most one escalation).
-pub const MAX_REVIEWERS_PER_ATTEMPT: usize = 2;
+pub const MAX_REVIEWERS_PER_ATTEMPT: usize = STRICT_REVIEWERS as usize;
+
+/// Existing model plans may name three candidates, including quota fallbacks.
+const MAX_REVIEWER_MODEL_CHOICES: usize = 3;
 
 /// How many independent reviewers an in-stage review at `level` needs.
 pub fn reviewers(level: ReviewLevel) -> u32 {
@@ -492,9 +495,9 @@ impl PipelineSpec {
             .as_ref()
             .and_then(|key| plan.choices_for(key))
             .map_or(0, <[_]>::len);
-        if listed > STRICT_REVIEWERS as usize {
+        if listed > MAX_REVIEWER_MODEL_CHOICES {
             return Err(ArchonError::Invalid(format!(
-                "model_plan lists {listed} reviewer choices; a review has at most {STRICT_REVIEWERS}"
+                "model_plan lists {listed} reviewer choices; a plan has at most {MAX_REVIEWER_MODEL_CHOICES}"
             )));
         }
         Ok(())

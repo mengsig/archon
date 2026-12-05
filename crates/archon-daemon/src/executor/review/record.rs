@@ -196,6 +196,7 @@ pub(super) struct RecordedIds {
     pub(super) admits_inspection: bool,
     reads: Vec<ReadHead>,
     pub(super) prior_delta: Option<DeltaHistory>,
+    persistent: bool,
     pub verdicts: BTreeMap<String, Verdict>,
     created: BTreeMap<String, usize>,
     earlier: Option<Vec<String>>,
@@ -228,6 +229,9 @@ pub(in crate::executor) fn reviewer_order(
     let Some(issued) = issued.as_deref() else {
         return Ok(ReviewerOrder::Probes);
     };
+    if contract::persistent_review(issued) {
+        return Ok(ReviewerOrder::Persistent);
+    }
     let inspection = contract::admits_inspection(issued);
     let order = if contract::has_fix_review_order(issued) {
         ReviewerOrder::Initial { inspection }
@@ -314,6 +318,7 @@ impl RecordedIds {
             issued_before_probes: self.issued_before_probes,
             admits_inspection: self.admits_inspection,
             prior_delta,
+            persistent: self.persistent,
             ..Self::default()
         })
     }
@@ -380,6 +385,7 @@ impl RecordedIds {
         };
         let mut recorded = Self::from_reports(stage, reports, handed_on);
         recorded.created = created;
+        recorded.persistent = issued.as_deref().is_some_and(contract::persistent_review);
         recorded.issued_before_probes = issued
             .as_deref()
             .is_some_and(contract::issued_before_probes);
@@ -444,14 +450,15 @@ impl RecordedIds {
         let reported = self
             .reported
             .iter()
-            .filter(|(by, _)| precedes(by) == Some(true))
+            .filter(|(by, _)| precedes(by) == Some(true) || (self.persistent && by == agent))
             .flat_map(|(_, found)| found);
         self.handed_on
             .iter()
             .chain(reported)
             .filter(|id| {
-                id.split_once(':')
-                    .is_some_and(|(by, _)| precedes(by) != Some(false))
+                id.split_once(':').is_some_and(|(by, _)| {
+                    precedes(by) != Some(false) || (self.persistent && by == agent)
+                })
             })
             .cloned()
             .collect()
@@ -494,6 +501,7 @@ impl RecordedIds {
             after_a_fail,
             failed_heads,
             blockers,
+            persistent: self.persistent,
             issued_before_probes: self.issued_before_probes,
             admits_inspection: self.admits_inspection,
             probes,

@@ -60,6 +60,7 @@ pub const FIX_REVIEW_ORDER: &str = "Fix review. Read the delta from the last rev
 /// what it marks blocking is what the gate holds that lead to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewerOrder {
+    Persistent,
     Probes,
     BeforeProbes,
     Inspection,
@@ -94,6 +95,11 @@ impl ReviewerOrder {
     /// The order's words, as the note states them.
     pub fn text(self) -> String {
         let (opening, inspection) = match self {
+            Self::Persistent => {
+                return format!(
+                    "{REVIEW_PRINCIPLES} {WHOLE_READ} Give the lead all findings and their evidence. Where applicable: {BLOCKER_CITATION} {BLOCKER_PROBE} {INSPECTION_RULE} Judge blockers by impact."
+                );
+            }
             Self::BeforeProbes => return REVIEWER_ORDER_BEFORE_PROBES.to_owned(),
             Self::FixDelta => return FIX_REVIEW_ORDER.to_owned(),
             Self::Probes => ("", false),

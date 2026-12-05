@@ -103,6 +103,7 @@ pub(crate) async fn use_issued_probe_rules(h: &Harness, lead: &StageRun) {
     let issued = spawn["request"]["instructions"].as_str().unwrap();
     let marker = archon_pipeline::contract::FIX_REVIEW_RULE;
     let prior = issued
+        .replace("REVIEW VERDICT:", archon_pipeline::contract::PROBE_RULE)
         .replace(marker, "")
         .replace(archon_pipeline::child_brief::INSPECTION_RULE, "");
     assert!(!archon_pipeline::contract::has_fix_review_order(&prior));

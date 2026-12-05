@@ -147,6 +147,10 @@ async fn tell_unable(
     if list.len() > recorded {
         save(ctx, &key, &list, unable::MAX_UNABLE).await?;
     }
+    if told == Told::Stop {
+        let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
+        super::rounds::mark_reviewer_cap_hit(&mut *ctx.store.lock().await, &stage.id)?;
+    }
     let retry = retry_models(ctx, stage, &reviewer.model).await?;
     let model = reviewer.model.to_string();
     let text = unable_note(&reviewer.agent, (&model, &retry), why, told == Told::Stop);
@@ -270,7 +274,7 @@ fn unable_note(
     let stop = StageOutcome::REVIEWER_INFRASTRUCTURE_PREFIX;
     let next = if last {
         format!(
-            "A replacement reviewer could not run either, so no review can run here: call \
+            "A replacement reviewer could not run either, so deliver committed shippable work with an incomplete review. If the work cannot ship, call \
              `fail_task` with an error that opens `{stop}` and names each reviewer's failure. \
              Delegate no other reviewer, and record no review verdict."
         )
@@ -279,7 +283,7 @@ fn unable_note(
             "That is its tools failing, not a verdict, and it counts for no round. Before you \
              complete, delegate one new reviewer (role `reviewer`) for the same read on {retry}, \
              and name it instead of {reviewer} in `review.reviewers`. If it cannot run either, \
-             call `fail_task` with an error that opens `{stop}` and names both failures."
+             deliver committed work with an incomplete review. If the work cannot ship, call `fail_task` with an error that opens `{stop}` and names both failures."
         )
     };
     let text = format!("Archon cannot count reviewer {reviewer} on `{model}`: {why}. {next}");
@@ -291,7 +295,7 @@ fn unable_note(
     text
 }
 
-fn unable_key(stage: &StageRunId) -> String {
+pub(super) fn unable_key(stage: &StageRunId) -> String {
     format!("review_unable:{stage}")
 }
 

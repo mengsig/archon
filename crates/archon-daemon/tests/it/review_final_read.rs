@@ -34,7 +34,9 @@ pub(crate) async fn owed_final_read(h: &Harness, item: &QueueItemId) -> String {
     let stages = h.stages(item).await;
     let refused = stages
         .iter()
-        .find(|s| s.stage_id == repair.stage_id && s.attempt == repair.attempt - 1)
+        .find(|s| {
+            s.run == repair.run && s.stage_id == repair.stage_id && s.attempt == repair.attempt - 1
+        })
         .expect("the refused attempt is stored");
     let review = &refused.structured.as_ref().expect("a settled record")["review"];
     assert_eq!(review[OWED], json!(true), "{review}");

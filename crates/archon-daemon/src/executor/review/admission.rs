@@ -50,12 +50,24 @@ pub async fn on_reviewer_created(
         !stage.state.is_terminal(),
         "only live stages admit reviewers"
     );
+    let owed = ctx
+        .runs
+        .lock()
+        .await
+        .drivers
+        .get(&stage.run)
+        .and_then(|driver| {
+            let spec = driver.spec();
+            spec.stage(&stage.stage_id)
+                .and_then(|stage| spec.review_duty(stage))
+        })
+        .map(|duty| duty.reviewers);
     let _queue = ctx.coordination.reviewer_admission.lock().await;
     let _rounds = ctx.coordination.review_rounds.hold(&stage.id).await;
     let cap = resolve::caps(ctx).await.max_parallel_agents as usize;
     let decision = {
         let mut store = ctx.store.lock().await;
-        decide_admission(&mut store, stage, lead, agent, cap)?
+        decide_admission(&mut store, stage, lead, agent, cap, owed)?
     };
     match decision {
         Decision::Admitted => Ok(None),
@@ -80,6 +92,7 @@ fn decide_admission(
     lead: &AetherAgentId,
     agent: &AetherAgentId,
     cap: usize,
+    owed: Option<u32>,
 ) -> Result<Decision, ArchonError> {
     let live = live_stage_ids(store)?;
     let mut active = prune_active(load_active(store)?, &live);
@@ -97,6 +110,33 @@ fn decide_admission(
             "reviewer cap reached (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers per stage attempt): \
              third reviewer request refused"
         )));
+    }
+    if owed == Some(0) {
+        return Ok(Decision::Refuse(
+            "Review level none permits no reviewer.".into(),
+        ));
+    }
+    if owed == Some(1) {
+        let tally = rounds::load_from(store, &stage.id)?;
+        let another = tally
+            .admitted_reviewers
+            .iter()
+            .any(|id| id != agent.as_str())
+            || waiting.iter().any(|entry| entry.stage == stage.id);
+        if another
+            && !tally
+                .admitted_reviewers
+                .iter()
+                .any(|id| id == agent.as_str())
+            && tally.escalations.is_empty()
+            && store
+                .kv_get(&super::restate::unable_key(&stage.id))?
+                .is_none()
+        {
+            return Ok(Decision::Refuse(
+                "A second standard reviewer requires the first reviewer's escalation.".into(),
+            ));
+        }
     }
     if waiting.is_empty()
         && slot_available(cap, live.len(), active.iter().filter(|a| !a.idle).count())

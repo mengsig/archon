@@ -2258,11 +2258,11 @@ async fn a_reviewer_off_the_contract_s_named_models_is_cancelled() {
 }
 
 #[tokio::test]
-async fn standard_admits_up_to_two_reviewers_and_refuses_a_third() {
+async fn strict_admits_up_to_two_reviewers_and_refuses_a_third() {
     let harness = Harness::new().await;
     let repo = tempfile::tempdir().unwrap();
     let stage = running_stage(&harness.ctx, repo.path(), STAGE, STAGE_TASK).await;
-    standard_review_driver(&harness, &stage).await;
+    strict_review_driver(&harness, &stage).await;
     let (agents, pump) = running_pump_beside(&harness, &[STAGE]).await;
     harness.fake.set_default("cancel", Scripted::ok());
 
@@ -2323,19 +2323,19 @@ fn live_reviewer(agents: &Agents, id: &str) -> Value {
     agent
 }
 
-async fn standard_review_driver(harness: &Harness, stage: &StageRun) {
+async fn strict_review_driver(harness: &Harness, stage: &StageRun) {
     use archon_core::{autonomy::ReviewLevel, model::ModelPlan};
     use archon_pipeline::{Catalog, RunDriver, template::RUN_VARIABLES};
     let catalog = Catalog::builtin();
     let mut spec = catalog.get("direct").unwrap().clone();
-    spec.file.pipeline.review.as_mut().unwrap().level = ReviewLevel::Standard;
+    spec.file.pipeline.review.as_mut().unwrap().level = ReviewLevel::Strict;
     let plan = ModelPlan([(stage.stage_id.clone(), vec![stage.choice.clone()])].into());
     let vars = RUN_VARIABLES
         .iter()
         .map(|key| ((*key).to_owned(), "/work".to_owned()))
         .collect();
     let driver = RunDriver::new(Arc::new(spec), plan, vars).unwrap();
-    assert_eq!(driver.reviewers_owed(&stage.stage_id), 1);
+    assert_eq!(driver.reviewers_owed(&stage.stage_id), 2);
     harness
         .ctx
         .runs

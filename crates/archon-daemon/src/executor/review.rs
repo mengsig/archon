@@ -254,25 +254,6 @@ pub(super) async fn check_submission(
             "only a live reviewer can submit its verdict".into(),
         ));
     };
-    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
-    let earlier = recorded.for_reviewer(agent.as_str());
-    let rounds_before = recorded.rounds_before(agent.as_str());
-    if let Some(data) = sent.structured
-        && review::pass_with_open_blockers(sent.summary, data, (&earlier, &rounds_before))
-    {
-        return Err(ArchonError::Invalid(
-            "Your verdict is pass and lists open blocking findings. Submit verdict fail with the \
-            blocker IDs and details, or use blocking: false for genuine follow-ups. Call \
-            `submit_verdict` again with the corrected verdict before `complete_task`."
-                .into(),
-        ));
-    }
-    if let Some(why) = sent.structured.and_then(review::unread_resolutions) {
-        return Err(ArchonError::Invalid(format!(
-            "In your verdict, {why}. Call `submit_verdict` again with the corrected verdict \
-             before `complete_task`."
-        )));
-    }
     let outcome = StageOutcome::Completed {
         summary: sent.summary.to_owned(),
         structured: sent.structured.cloned(),
@@ -400,7 +381,8 @@ pub(super) async fn verify(
     let found = match found {
         Some(Ok(found))
             if required < 2
-                && found.reads.iter().any(|(_, v)| v.escalate.is_some())
+                && (rounds::escalation_owed(&*ctx.store.lock().await, &stage.id)?
+                    || found.reads.iter().any(|(_, v)| v.escalate.is_some()))
                 && found.reviewers.len() < 2 =>
         {
             Some(Err(Refusal::work(

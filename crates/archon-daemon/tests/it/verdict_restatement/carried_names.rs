@@ -51,7 +51,11 @@ async fn an_untallied_review_uses_its_leads_issued_proof_policy() {
                 &h.ctx,
                 &first,
                 "instructions",
-                json!(issued.replace(rule, "")),
+                json!(
+                    issued
+                        .replace("REVIEW VERDICT:", archon_pipeline::contract::PROBE_RULE)
+                        .replace(rule, "")
+                ),
             )
             .await;
         }

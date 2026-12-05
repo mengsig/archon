@@ -10,7 +10,7 @@
       "nudges": {
         "tier": "balanced",
         "independent_reviewers": true,
-        "notes": "Use when one lead should keep its context through implementation, fixes and verification. Split when independent work can run in parallel with clear ownership, interfaces and end-to-end acceptance. The item's review level sets how many independent reviewers the lead owes: none, standard (one) or strict (three)."
+        "notes": "Use when one lead should keep its context through implementation, fixes and verification. Split when independent work can run in parallel with clear ownership, interfaces and end-to-end acceptance. The item's review level sets how many independent reviewers the lead owes: none, standard (one persistent reviewer, optional escalation to a second) or strict (two, second mandatory)."
       },
       "stages": [
         {
@@ -522,7 +522,7 @@
       "nudges": {
         "tier": "balanced",
         "independent_reviewers": true,
-        "notes": "Queue it `onto` the pull request (`onto: {pr: <n>}`), a fork's included: it pushes nothing. A pass records the head its reviewers passed; `request_merge` of this item then merges that pull request only while its head is still there. An item that `depends_on` it starts from that head and ships those commits unchanged beneath its own. The item's review level sets the reviewers: standard (one) by default, strict (three) for risky changes; none records no review and so allows no merge."
+        "notes": "Queue it `onto` the pull request (`onto: {pr: <n>}`), a fork's included: it pushes nothing. A pass records the head its reviewers passed; `request_merge` of this item then merges that pull request only while its head is still there. An item that `depends_on` it starts from that head and ships those commits unchanged beneath its own. The item's review level sets the reviewers: standard (one persistent reviewer, optional escalation to a second) by default, strict (two, second mandatory) for risky changes; none records no review and so allows no merge."
       },
       "stages": [
         {

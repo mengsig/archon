@@ -163,7 +163,7 @@ async fn pass_in_round_1() {
     ));
     h.backend.complete_delegated(&r1, pass);
 
-    let outcome = finish_with_ship(committed, Some(pass_by(&[r1.clone()])));
+    let outcome = finish_with_ship(committed, Some(pass_by(std::slice::from_ref(&r1))));
     h.settle_running(|_| outcome.clone()).await;
 
     let saved = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
@@ -227,7 +227,7 @@ async fn fail_fix_then_pass_in_round_2_with_same_reviewer() {
     ));
     h.backend.complete_delegated(&r1, pass2);
 
-    let outcome = finish_with_ship(round2, Some(pass_by(&[r1.clone()])));
+    let outcome = finish_with_ship(round2, Some(pass_by(std::slice::from_ref(&r1))));
     h.settle_running(|_| outcome.clone()).await;
 
     let saved = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
@@ -348,8 +348,17 @@ async fn third_reviewer_request_is_refused() {
     let lead = stage.aether_agent.as_ref().unwrap().clone();
     let committed = change(&workspace);
 
-    let (_r1, refusal) = admit_reviewer(&h, &stage, &lead, REVIEW_MODEL).await;
+    let (r1, refusal) = admit_reviewer(&h, &stage, &lead, REVIEW_MODEL).await;
     assert_eq!(refusal, None);
+    let mut pass = passing_verdict(&committed["commit"], None, vec![]);
+    pass["escalate"] =
+        json!({"model":SECOND_REVIEW_MODEL,"focus":"the whole change","reason":"coverage"});
+    assert!(matches!(
+        submit_verdict(&h, &r1, "pass with escalation", Some(pass))
+            .await
+            .unwrap(),
+        Reply::Ok
+    ));
     let (r2, refusal) = admit_reviewer(&h, &stage, &lead, SECOND_REVIEW_MODEL).await;
     assert_eq!(refusal, None);
 

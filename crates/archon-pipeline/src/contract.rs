@@ -867,7 +867,7 @@ fn review_rules(duty: ReviewDuty) -> String {
              `REVIEW: incomplete`.",
         ),
     };
-    let whole_order = crate::child_brief::ReviewerOrder::Inspection.text();
+    let whole_order = crate::child_brief::ReviewerOrder::Persistent.text();
     let rules = format!(
         "{REVIEW_HEADING}\n\
          {HOLDS_REVIEW}: the change as it finally stands is reviewed \
@@ -1189,6 +1189,11 @@ pub fn admits_inspection(instructions: &str) -> bool {
     })
 }
 
+/// The issued review order lets the same agent report and verify its own findings.
+pub fn persistent_review(instructions: &str) -> bool {
+    review_section(instructions).is_some_and(|s| s.contains("REVIEW VERDICT:"))
+}
+
 /// The reviewers contract `instructions` names, as rendered here, each at
 /// its stated effort: empty when its rule leaves them to the model policy,
 /// `None` when it states no reviewer rule or one this cannot read.
@@ -1301,7 +1306,7 @@ pub const REVIEW_ROUND_CAP: usize = 3;
 
 const REVIEW_ROUNDS_RULE: &str = "\
 - Delegate with `wait: false`, then `wait_for`. Reuse the same persistent reviewer across rounds: \
-send fix commits (`base`, new `head`) via `send_message` instead of spawning a fresh reviewer. \
+send fix commits (`base`, new `head`) via `send_message` instead of spawning a fresh reviewer. Give it the allowed reviewer models and efforts when delegating. \
 Round 1 is exhaustive; fix the whole list in one batch. Later rounds verify fixes plus regressions, \
 with no new unrelated findings unless severe. On escalation (or at `strict`, where a second reviewer \
 is mandatory), start ONE second reviewer with the first reviewer's findings, address both lists, \
@@ -2068,7 +2073,10 @@ mod tests {
         const CITATION_RULE: &str = "Archon refuses a blocker with neither.";
         let lesson = |rule: &str| format!("\n## Learned advice\n\n- Observation: \"{rule}\"\n");
         for reviewers in [1, 3] {
-            let issued = work_contract(owing(reviewers, false));
+            let current = work_contract(owing(reviewers, false));
+            assert!(persistent_review(&current));
+            let issued = current.replace("REVIEW VERDICT:", PROBE_RULE);
+            assert!(!persistent_review(&issued));
             assert_eq!(issued.matches(PROBE_RULE).count(), 1, "stated once");
             assert!(!issued_before_probes(&issued));
             assert!(admits_inspection(&issued));

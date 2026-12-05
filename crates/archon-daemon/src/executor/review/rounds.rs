@@ -131,10 +131,12 @@ pub(super) async fn record_live_submission(
     assert_ne!(lead, &child.agent);
     let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
     let mut tally = load(ctx, &stage.id).await?;
-    let recorded = recorded_in(ctx, stage, &tally, beneath).await?;
-    let reports = Some(tally.reports.as_slice());
-    let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, reports);
-    let parsed = super::read_settling(outcome, (&child.agent, &recorded), open).await?;
+    if let Some(why) = &tally.unreadable_final {
+        return Ok(Err(format!(
+            "Review closed after one restate request ({why})."
+        )));
+    }
+    let parsed = parse_submission(ctx, stage, child, beneath, &tally, outcome).await?;
     let verdict = match parsed {
         Ok(verdict) => verdict,
         Err(why) => {
@@ -175,6 +177,37 @@ pub(super) async fn record_live_submission(
     save(ctx, &stage.id, &tally).await?;
     notify_after_round(ctx, stage, lead, &child.agent, &verdict, &mut tally).await?;
     Ok(refused.map_or(Ok(verdict), Err))
+}
+
+async fn parse_submission(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+    beneath: &[Descendant],
+    tally: &Tally,
+    outcome: StageOutcome,
+) -> Result<Result<Verdict, String>, ArchonError> {
+    let recorded = recorded_in(ctx, stage, tally, beneath).await?;
+    if let StageOutcome::Completed {
+        summary,
+        structured: Some(data),
+    } = &outcome
+    {
+        use archon_pipeline::review;
+        let earlier = recorded.for_reviewer(child.agent.as_str());
+        let rounds = recorded.rounds_before(child.agent.as_str());
+        if review::pass_with_open_blockers(summary, data, (&earlier, &rounds)) {
+            return Ok(Err(
+                "Your verdict is pass and lists open blocking findings".into()
+            ));
+        }
+        if let Some(why) = review::unread_resolutions(data) {
+            return Ok(Err(why));
+        }
+    }
+    let reports = Some(tally.reports.as_slice());
+    let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, reports);
+    super::read_settling(outcome, (&child.agent, &recorded), open).await
 }
 
 /// Record one restate attempt for `reviewer`; on a second unreadable verdict,
@@ -295,9 +328,6 @@ async fn notify_after_round(
     verdict: &Verdict,
     tally: &mut Tally,
 ) -> Result<(), ArchonError> {
-    if stage.only_reviews == Some(true) {
-        return Ok(());
-    }
     if let Some(req) = &verdict.escalate
         && !tally.reviewer_cap_hit
     {
@@ -320,7 +350,7 @@ async fn notify_after_round(
     if !verdict.pass && blocks(verdict) {
         let _ = tell_findings(ctx, stage, (lead, reviewer), tally).await?;
     }
-    if tally.round_count() >= REVIEW_ROUND_CAP && !tally.round_cap_notified {
+    if !verdict.pass && tally.round_count() >= REVIEW_ROUND_CAP && !tally.round_cap_notified {
         tally.round_cap_notified = true;
         save(ctx, &stage.id, tally).await?;
         let open = open_blockers(stage, tally);
@@ -513,22 +543,22 @@ async fn count(
     let mut tally = load(ctx, &stage.id).await?;
     remember_named(ctx, stage, (fresh, trigger), &mut tally).await?;
     let mut changed = false;
-    let mut latest_verdict: Option<(AetherAgentId, Verdict)> = None;
+    let mut verdicts = Vec::new();
     for child in unread_children(&tally, beneath, lead, (fresh, trigger)) {
         changed = true;
         if let Some(verdict) = read_child(ctx, stage, (child, beneath), &mut tally).await?
             && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
         {
-            latest_verdict = Some((child.agent.clone(), verdict));
+            verdicts.push((child.agent.clone(), verdict));
         }
     }
     if changed {
         save(ctx, &stage.id, &tally).await?;
     }
-    if !matches!(trigger, Trigger::Finished)
-        && let Some((reviewer, verdict)) = latest_verdict
-    {
-        notify_after_round(ctx, stage, lead, &reviewer, &verdict, &mut tally).await?;
+    if !matches!(trigger, Trigger::Finished) {
+        for (reviewer, verdict) in verdicts {
+            notify_after_round(ctx, stage, lead, &reviewer, &verdict, &mut tally).await?;
+        }
     }
     Ok(())
 }
@@ -716,7 +746,7 @@ async fn verdict_of(
         Err(why) => return Ok(Err(why)),
     };
     let read = super::read_settling(outcome, (&child.agent, recorded), open).await?;
-    Ok(Ok(read.ok()))
+    Ok(read.map(Some))
 }
 
 /// The settled children a stage attempt read, and whether its tally kept each fail's head.

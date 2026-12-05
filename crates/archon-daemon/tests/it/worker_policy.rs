@@ -168,13 +168,11 @@ async fn a_staffed_lead_is_sent_balanced_workers_and_its_reviewer_as_its_policy(
         (Some(Tier::Balanced), Some(Effort::Medium), Some(2))
     );
     assert_eq!(policy.exempt_roles, ["reviewer"]);
-    assert_eq!(policy.exempt_models.len(), 1, "{policy:?}");
+    assert!(!policy.exempt_models.is_empty(), "{policy:?}");
     let named = policy.exempt_models[0].to_string();
     assert!(
-        build
-            .instructions
-            .contains(&format!("on {named} at tier balanced")),
-        "the contract names the reviewer the policy allows: {}",
+        build.instructions.contains("allowed models (") && build.instructions.contains(&named),
+        "the contract names the reviewers the policy allows: {}",
         build.instructions
     );
     let rule = format!(
@@ -225,14 +223,18 @@ async fn a_worker_fallback_keeps_the_lead_s_reviewer_exemptions() {
         "the narrowest policy: one worker at the lowest effort"
     );
     assert_eq!(policy.exempt_roles, ["reviewer"]);
-    assert_eq!(policy.exempt_models.len(), 1, "{policy:?}");
-    assert!(allowed.contains(&policy.exempt_models[0]), "{policy:?}");
+    assert!(!policy.exempt_models.is_empty(), "{policy:?}");
+    assert!(
+        policy.exempt_models.iter().all(|m| allowed.contains(m)),
+        "{policy:?}"
+    );
     let named = policy.exempt_models[0].to_string();
     assert!(
         build
             .instructions
-            .contains(&format!("with role `reviewer`, on {named} at")),
-        "the contract names the reviewer the policy exempts: {}",
+            .contains("Delegate every reviewer with role `reviewer`. Choose the initial")
+            && build.instructions.contains(&named),
+        "the contract names the reviewers the policy exempts: {}",
         build.instructions
     );
 }
@@ -584,9 +586,12 @@ async fn an_alone_lead_builds_alone_and_owes_only_its_reviewers() {
     for (level, owed) in [
         (
             ReviewLevel::Standard,
-            "reviewed by an agent you delegate to",
+            "reviewed by one persistent reviewer agent you delegate to",
         ),
-        (ReviewLevel::Strict, "reviewed by 3 agents you delegate to"),
+        (
+            ReviewLevel::Strict,
+            "reviewed by 2 persistent reviewer agents you delegate to",
+        ),
     ] {
         let h = Harness::with_config(allowing(&[MODEL, FAST, REVIEW_MODEL])).await;
         set_catalog(&h, &[(FAST, Tier::Fast), (REVIEW_MODEL, Tier::Balanced)]).await;
@@ -682,7 +687,7 @@ async fn an_adaptive_lead_is_offered_builders_and_peer_messaging_unless_switched
         "You may let builders talk to each other",
         "roster message with `send_message`",
         "  - Never block on a peer for long.",
-        "reviewed by an agent you delegate to",
+        "reviewed by one persistent reviewer agent you delegate to",
     ] {
         assert!(contract.contains(said), "missing {said:?} in {contract}");
     }
@@ -693,7 +698,7 @@ async fn an_adaptive_lead_is_offered_builders_and_peer_messaging_unless_switched
         objective.contains("lead when shared context, integration or validation dominates"),
         "{objective}"
     );
-    for gone in ["talk", "roster", "send_message", "peer"] {
+    for gone in ["talk", "roster", "peer"] {
         assert!(
             !objective.contains(gone),
             "{gone:?} in the prompt: {objective}"

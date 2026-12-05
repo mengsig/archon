@@ -2938,7 +2938,7 @@ counts whole-change reads on the branch, each a pass that holds or an
 answered fail, and one named pass must have read the head: after a fix, an
 anchored delta pass of the final head completes the review. The record
 names the named passes and the named whole-change fails they answered, so
-a strict review whose first reads failed still names three; a review whose
+a strict review whose first reads failed still names two; a review whose
 named reads make a shorter record is refused, as is one with fewer reads.
 Fewer fail the run with the reasons. Review rounds count commits with at least
 one blocking fail.
@@ -3035,51 +3035,15 @@ blockers with it, so no stated defect is lost. Nothing passes by that
 refusal: the lead must replace the reviewer, and the gate reads the
 replacement as before. A delta re-review must confirm each blocking ID before
 the change ships. An explicit still-open disposition after a resolution
-requires another confirmation. At `REVIEW_ROUND_CAP` (three), the lead stays
-live while it commits fixes for all open blockers. The live-stage sweep checks for a descendant
-commit on the run branch and a `Review-Fix: <id>` trailer for every blocker.
-Once those commits exist, the lead delegates one final review of that exact
-delta. Archon can adopt one already-started confirmation and checks its base,
-head, and explicit dispositions against the authorized scope. The cap never
-leaves the lead waiting on a message that does not come.
-Events start the count, but a reviewer's `task.completed` arrives while Aether
-still lists it live and the event after it can be lost, so the sweep counts
-too: each pass for a stage waiting on its lead, and once a minute for every
-other running stage. So a capping fail no event counted still starts the cap,
-and a stop saved but never issued is issued, whether or not the count
-succeeds. A child whose result cannot be read keeps every later child unread,
-so no verdict is read without the finding IDs before it; what was read up to
-it is saved. One that cites a finding ID of an earlier reviewer not read yet,
-still listed live or with its event still to come, waits for it the same way.
-While trailers are missing,
-archond tells the lead which capped IDs have none after which head, and tells
-it again each time that changes, back to an earlier list included. A stage
-whose count or handoff fails (git, Aether) for `REVIEW_CAP_WAIT_MINUTES`
-without one success, while its review is capped or its unread children could
-cap it, is ended too, the error in its reason. A reviewer still listed live
-that one of them waits on counts as unread here. If the children cannot even
-be listed, a review one round short of the cap is bounded the same way.
-After `REVIEW_CAP_WAIT_MINUTES` (30) with no
-child of the lead running, counted for the trailers from the cap or the
-lead's last commit, and for the confirmation reviewer from its instructions,
-archond ends the stage itself with the `ESCALATE:` error below, naming what
-it waited for. A tally saved before the bound existed, with its confirmation
-instructions delivered, is swept too until its confirmation passes, and its
-bound starts at that sweep. The reviewer must explicitly resolve every capped ID and pass the
-delta. A new or unresolved blocker ends the stage. The normal branch and
-coverage checks still apply. When a finding list is too large for an inbox
-message or a resumed objective, it is written in full to an ignored file
-under `.archon/reports/` in the shared worktree.
-When the cap stops the stage, it fails with an
-`ESCALATE:` error, marked first like a stall (§16) so its cancel does not
-settle it as cancelled, and retried by the next sweep when the cancel goes
-unanswered. The error names the last failed head and the orchestrator's three
-choices, ahead of the findings so a clipped summary keeps them: continue with
-a non-fresh `retry_item`; accept the head with a `retry_item` whose
-`brief_append` moves the open findings to follow-ups, and whose new lead has
-the head read whole again by as many reviewers as the level needs; or stop by
-leaving the item failed. The cap is per stage attempt, so the retry's run gets
-three rounds of its own.
+requires another verification. At `REVIEW_ROUND_CAP` (three), archond notifies
+the lead instead of killing the stage: the lead commits its work and finishes
+with its ship record, and Archon delivers it with
+`REVIEW: incomplete: round cap (3 rounds); open blocking findings: <count>` and
+the open blocking list below it so the orchestrator can decide what follows.
+When a finding list is too large for an inbox message or a resumed objective,
+it is written in full to an ignored file under `.archon/reports/` in the shared
+worktree. The cap is per stage attempt, so a retry gets three rounds and up to
+two reviewers of its own.
 
 Reviews carry across runs on one branch. When it checks a stage, archond also
 reads the completed `reviewer` children of the same stage's leads in the item's
@@ -3200,8 +3164,9 @@ That includes saved open IDs when a retry carries the rest of the earlier
 review. A carried-only submission also answers the current attempt's
 persisted objections.
 Pathless findings and edits after a fix need
-explicit confirmation within review scope. Standard review's watchdog allows one
-active reviewer and refuses another on a head whose review already holds.
+explicit confirmation within review scope. The watchdog enforces the hard
+2-reviewer cap per stage attempt and pauses reviewers blocked by
+`max_parallel_agents` in a FIFO waiting queue without cancelling them.
 The stage's `structured.review_rounds` records each review's verdict, model
 and finding count by round, and when each finding was discovered and resolved.
 The persisted delivery decision takes precedence over a reviewer's claim of

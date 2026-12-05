@@ -373,9 +373,6 @@ pub(super) async fn verify(
         .then(|| ShipRecord::read(Some(&structured)));
     let shipped = record.and_then(Result::ok).map(|record| record.tree);
     let count = owed.review.map_or(0, |duty| duty.reviewers);
-    if count > 0 {
-        rounds::sync_at_completion(ctx, stage).await?;
-    }
     let escalated = count > 0 && rounds::escalation_owed(&*ctx.store.lock().await, &stage.id)?;
     let required = if escalated { count.max(2) } else { count };
     let found = match review::claimed_reviewers(&structured) {
@@ -394,20 +391,42 @@ pub(super) async fn verify(
         }
         _ => None,
     };
-    if count > 0
-        && !matches!(found, Some(Ok(_)))
-        && owed.ship_record
-        && shipped.is_some()
-        && let Some((reason, open)) = rounds::incomplete_delivery(ctx, stage).await?
-    {
-        review::record_incomplete(&mut structured, &reason, &open);
-        return Ok((
-            StageOutcome::Completed {
-                summary,
-                structured: Some(structured),
-            },
-            Verified::default(),
-        ));
+    let found = match found {
+        Some(Ok(found))
+            if required < 2
+                && found.reads.iter().any(|(_, v)| v.escalate.is_some())
+                && found.reviewers.len() < 2 =>
+        {
+            Some(Err(Refusal::work(
+                "reviewer 1 requested escalation to a second reviewer; start that second reviewer \
+                 and name both passes in `review.reviewers`",
+            )))
+        }
+        other => other,
+    };
+    if count > 0 && !matches!(found, Some(Ok(_))) && owed.ship_record && shipped.is_some() {
+        if found.is_none()
+            && let Err(error) = rounds::sync_at_completion(ctx, stage).await
+        {
+            if error.is_store() {
+                return Err(error);
+            }
+            tracing::debug!(
+                stage = %stage.id,
+                %error,
+                "could not sync reviewer rounds at completion"
+            );
+        }
+        if let Some((reason, open)) = rounds::incomplete_delivery(ctx, stage).await? {
+            review::record_incomplete(&mut structured, &reason, &open);
+            return Ok((
+                StageOutcome::Completed {
+                    summary,
+                    structured: Some(structured),
+                },
+                Verified::default(),
+            ));
+        }
     }
     let verified = record_verified(run, &mut structured, found).await?;
     Ok((

@@ -644,7 +644,7 @@ async fn too_few_named_reviewers_are_corrected_within_the_cap() {
         let item = strict_item(&h).await;
         let lead = only_running(&h, "build").await;
         let parent = lead.aether_agent.as_ref().unwrap();
-        let reviewers: Vec<_> = (0..3)
+        let reviewers: Vec<_> = (0..2)
             .map(|_| h.backend.delegate(parent, REVIEW_MODEL))
             .collect();
         let proposed = record(reviewed_by(&h, &lead, SUMMARY, &reviewers).await);
@@ -652,7 +652,7 @@ async fn too_few_named_reviewers_are_corrected_within_the_cap() {
         short["review"] = pass_by(&reviewers[..1])["review"].clone();
         for left in ["2 correction(s) left", "1 correction(s) left"] {
             let told = refusal(precheck(&h, &lead, short.clone()).await);
-            assert!(told.contains("review level needs 3"), "{told}");
+            assert!(told.contains("review level needs 2"), "{told}");
             assert!(told.contains(left), "{told}");
         }
         if correct {
@@ -714,7 +714,7 @@ async fn a_list_the_lead_cannot_fill_is_never_counted() {
         h.backend.complete_delegated(&worker, json!({}));
     }
     let lists = [
-        (vec![one.as_str()], "review level needs 3"),
+        (vec![one.as_str()], "review level needs 2"),
         (vec!["agt_nobody"], "only 1 completed reviewer(s)"),
         (vec![], "names no reviewer"),
     ];

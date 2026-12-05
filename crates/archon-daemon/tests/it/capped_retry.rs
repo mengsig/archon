@@ -239,7 +239,9 @@ async fn a_rewritten_history_drops_the_earlier_runs_reviews() {
     );
     assert_ne!(fork, first.head, "the reviewed commit is gone");
     one_delta_pass(&h, &lead, &fork, None).await;
-    let error = refused(&h, &item).await;
+    let branch = h.run(&item.id).await.branch;
+    assert_eq!(pushed(&origin_of(&h), &branch), None, "nothing is delivered");
+    let error = crate::review_final_read::owed_final_read(&h, &item.id).await;
     assert!(error.contains("1 of the reviewers"), "{error}");
 }
 

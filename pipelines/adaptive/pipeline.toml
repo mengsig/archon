@@ -24,7 +24,7 @@ max_parallel = 4
 [nudges]
 tier = "balanced"
 independent_reviewers = true
-notes = "Use when one lead should keep its context through implementation, fixes and verification. Split when independent work can run in parallel with clear ownership, interfaces and end-to-end acceptance. The item's review level sets how many independent reviewers the lead owes: none, standard (one) or strict (three)."
+notes = "Use when one lead should keep its context through implementation, fixes and verification. Split when independent work can run in parallel with clear ownership, interfaces and end-to-end acceptance. The item's review level sets how many independent reviewers the lead owes: none, standard (one persistent reviewer, optional escalation to a second) or strict (two, second mandatory)."
 
 [[stage]]
 id = "build"

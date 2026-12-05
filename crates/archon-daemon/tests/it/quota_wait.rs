@@ -177,17 +177,29 @@ async fn due_review(h: &Harness, alternates: &[&str]) -> (StageRun, AetherAgentI
 
 async fn due_review_at(h: &Harness, alternates: &[(&str, Effort)]) -> (StageRun, AetherAgentId) {
     let lead = common::choice("codex/small", Effort::Medium);
-    let reviewers = std::iter::once((common::REVIEW_MODEL, Effort::Medium))
-        .chain(alternates.iter().copied())
-        .map(|(model, effort)| common::choice(model, effort))
-        .collect();
-    let plan = ModelPlan(
-        [
-            ("build".into(), vec![lead]),
-            ("build.review".into(), reviewers),
-        ]
-        .into(),
-    );
+    let mut plan_map = std::collections::BTreeMap::from([("build".into(), vec![lead])]);
+    if alternates.len() <= 1 {
+        let reviewers = std::iter::once((common::REVIEW_MODEL, Effort::Medium))
+            .chain(alternates.iter().copied())
+            .map(|(model, effort)| common::choice(model, effort))
+            .collect();
+        plan_map.insert("build.review".into(), reviewers);
+    } else {
+        // Unpinned review offers all allowed catalog models (up to any count),
+        // whereas pinned `<stage>.review` is bounded by MAX_REVIEWERS_PER_ATTEMPT (2).
+        let entry = |model: &str| archon_core::model_tier::CatalogModel {
+            model: model.parse().unwrap(),
+            tier: Some(archon_core::model_tier::Tier::Balanced),
+            is_default: false,
+        };
+        let models = std::iter::once(common::REVIEW_MODEL)
+            .chain(alternates.iter().map(|(m, _)| *m))
+            .map(entry)
+            .collect();
+        h.set_catalog(archon_core::model_tier::ModelCatalog::new(models))
+            .await;
+    }
+    let plan = ModelPlan(plan_map);
     let mut request = common::enqueue_request(common::REPO_NAME, "adaptive", "review quota", plan);
     if alternates
         .iter()

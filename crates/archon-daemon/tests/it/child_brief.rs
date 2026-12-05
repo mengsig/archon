@@ -18,7 +18,7 @@ use archon_core::queue::QueueItem;
 use archon_daemon::{dispatcher, executor, pump};
 use archon_pipeline::child_brief::{
     BRIEF_BEGIN, BRIEF_END, CHILD_BRIEF_LIMIT, CHILD_PREAMBLE_LIMIT, FIX_REVIEW_ORDER,
-    FIX_REVIEW_SCOPE, INSPECTION_RULE, REVIEW_PRINCIPLES, REVIEWER_ORDER_BEFORE_PROBES,
+    INSPECTION_RULE, REVIEW_PRINCIPLES, REVIEWER_ORDER_BEFORE_PROBES,
     ReviewerOrder, child_preamble, reviewer_order_note,
 };
 use archon_pipeline::contract::PROBE_RULE;
@@ -277,7 +277,7 @@ async fn a_reviewer_of_a_lead_issued_before_probes_is_told_the_order_of_then() {
 }
 
 #[tokio::test]
-async fn the_child_receives_only_the_order_for_its_review_scope() {
+async fn the_child_receives_the_persistent_reviewer_order() {
     for features in [&[CHILD_PREAMBLE_FEATURE][..], &[]] {
         let h = Harness::new().await;
         let aether = common::connect_aether_featuring(&h, features).await;
@@ -286,38 +286,23 @@ async fn the_child_receives_only_the_order_for_its_review_scope() {
         let policy = h.backend.requests()[0].delegation_policy.clone().unwrap();
         let model = policy.exempt_models.first().unwrap().to_string();
         let first = h.backend.delegate_as(&lead, &model, "reviewer");
-        let fix = h.backend.delegate_as(&lead, &model, "reviewer");
         hold_children(
             &aether,
-            Held::from([
-                (
-                    first.to_string(),
-                    ("reviewer", "Read the whole change".to_owned()),
-                ),
-                (
-                    fix.to_string(),
-                    (
-                        "reviewer",
-                        format!("{FIX_REVIEW_SCOPE}\nVerify agt_first:1"),
-                    ),
-                ),
-            ]),
+            Held::from([(
+                first.to_string(),
+                ("reviewer", "Read the whole change".to_owned()),
+            )]),
         );
-        let initial = ReviewerOrder::Initial { inspection: true }.text();
-        assert!(initial.contains(INSPECTION_RULE));
-        for (seq, child, expected, other) in [
-            (71, &first, initial.as_str(), FIX_REVIEW_ORDER),
-            (72, &fix, FIX_REVIEW_ORDER, initial.as_str()),
-        ] {
-            handle(&h, &created_on(&model, &lead, child, seq)).await;
-            let [note] = notes_to(&h, child).try_into().expect("one note");
-            assert!(note.contains(expected), "{note}");
-            assert!(!note.contains(other), "{note}");
-            assert_eq!(
-                note.contains(&format!("{BRIEF_BEGIN}\n")),
-                features.is_empty()
-            );
-        }
+        let expected = ReviewerOrder::Inspection.text();
+        assert!(expected.contains(INSPECTION_RULE));
+        handle(&h, &created_on(&model, &lead, &first, 71)).await;
+        let [note] = notes_to(&h, &first).try_into().expect("one note");
+        assert!(note.contains(&expected), "{note}");
+        assert!(!note.contains(FIX_REVIEW_ORDER), "{note}");
+        assert_eq!(
+            note.contains(&format!("{BRIEF_BEGIN}\n")),
+            features.is_empty()
+        );
     }
 }
 

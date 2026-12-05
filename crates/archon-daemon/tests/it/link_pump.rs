@@ -2112,6 +2112,15 @@ async fn reviewers_cancelled(harness: &Harness) -> Vec<(String, String)> {
         ("agt_0104", ALLOWED, "low"),
         ("agt_0105", ALLOWED, "xhigh"),
     ] {
+        // Test each candidate's model/effort policy independently of the 2-reviewer cap.
+        {
+            let mut store = harness.ctx.store.lock().await;
+            for (k, _) in store.kv_prefix("review_rounds:").unwrap() {
+                store.kv_delete(&k).unwrap();
+            }
+            store.kv_delete("review_active").unwrap();
+            store.kv_delete("review_waiting").unwrap();
+        }
         let mut agent = agents.set(id, "running");
         agent["role"] = json!("reviewer");
         agent["config"] = json!({"effort": effort});
@@ -2249,7 +2258,7 @@ async fn a_reviewer_off_the_contract_s_named_models_is_cancelled() {
 }
 
 #[tokio::test]
-async fn standard_admits_one_reviewer_then_a_single_successor() {
+async fn standard_admits_up_to_two_reviewers_and_refuses_a_third() {
     let harness = Harness::new().await;
     let repo = tempfile::tempdir().unwrap();
     let stage = running_stage(&harness.ctx, repo.path(), STAGE, STAGE_TASK).await;
@@ -2263,10 +2272,11 @@ async fn standard_admits_one_reviewer_then_a_single_successor() {
         .set_default("list_agents", Scripted::reply("agents", json!([first])));
     push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
     assert!(harness.fake.received_named("cancel").is_empty());
-    let extra = live_reviewer(&agents, CHILD_2);
+
+    let second = live_reviewer(&agents, CHILD_2);
     harness.fake.set_default(
         "list_agents",
-        Scripted::reply("agents", json!([first, extra])),
+        Scripted::reply("agents", json!([first, second])),
     );
     push(
         &harness,
@@ -2274,33 +2284,29 @@ async fn standard_admits_one_reviewer_then_a_single_successor() {
         keys::CURSOR_FLEET,
     )
     .await;
+    assert!(harness.fake.received_named("cancel").is_empty());
+
+    let third_id = "agt_0103";
+    let third = live_reviewer(&agents, third_id);
+    harness.fake.set_default(
+        "list_agents",
+        Scripted::reply("agents", json!([first, second, third])),
+    );
+    push(
+        &harness,
+        created(third_id, STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
     let cancels = harness.fake.received_named("cancel");
     assert_eq!(cancels.len(), 1, "{cancels:?}");
-    assert_eq!(cancels[0]["agent"], CHILD_2);
+    assert_eq!(cancels[0]["agent"], third_id);
     assert!(
         cancels[0]["reason"]
             .as_str()
             .unwrap()
-            .contains("one reviewer per round")
+            .contains("reviewer cap reached")
     );
-
-    let mut first = first;
-    first["status"] = json!({"state": "completed"});
-    let mut extra = extra;
-    extra["status"] = json!({"state": "cancelled"});
-    let successor = "agt_0103";
-    let next = live_reviewer(&agents, successor);
-    harness.fake.set_default(
-        "list_agents",
-        Scripted::reply("agents", json!([first, extra, next])),
-    );
-    push(
-        &harness,
-        created(successor, STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    assert_eq!(harness.fake.received_named("cancel").len(), 1);
     pump.abort();
 }
 

@@ -221,8 +221,18 @@ async fn fail_fix_then_pass_in_round_2_with_same_reviewer() {
         round1["commit"].as_str(),
         vec![format!("{r1}:1")],
     );
-    submit_round(&h, &r1, "round 2 pass", pass2.clone()).await;
-    h.backend.complete_delegated(&r1, pass2);
+    let summary = "Verdict: PASS. The blocker was fixed.";
+    submit_round(&h, &r1, summary, pass2.clone()).await;
+    h.backend.complete_delegated_with(
+        &r1,
+        StageOutcome::Completed {
+            summary: summary.into(),
+            structured: Some(pass2),
+        },
+    );
+    executor::reviewer_settled(&h.ctx, &lead, &r1)
+        .await
+        .unwrap();
 
     let outcome = finish_with_ship(round2, Some(pass_by(std::slice::from_ref(&r1))));
     h.settle_running(|_| outcome.clone()).await;

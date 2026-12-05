@@ -495,8 +495,10 @@ fn unfulfilled_escalation(
 ) -> Result<Option<Refusal>, ArchonError> {
     let previous = earlier_stages(store, run, source, lead_of(source)?)?;
     let catalog = store.model_catalog();
-    for stage in std::iter::once(source).chain(&previous) {
+    let mut admitted_since = BTreeSet::new();
+    for stage in std::iter::once(source).chain(previous.iter().rev()) {
         let tally = rounds::load_from(store, &stage.id)?;
+        admitted_since.extend(tally.admitted_reviewers);
         for escalation in tally.escalations {
             if stage.id != source.id && !pass.reviewers.iter().any(|r| r.agent == escalation.by) {
                 continue;
@@ -507,7 +509,7 @@ fn unfulfilled_escalation(
                 })?;
             let secondary = pass.reviewers.iter().any(|reviewer| {
                 reviewer.agent != escalation.by
-                    && tally.admitted_reviewers.contains(&reviewer.agent)
+                    && admitted_since.contains(&reviewer.agent)
                     && reviewer.model.parse::<ModelRef>().is_ok_and(|model| {
                         catalog.canonical_alias(&model) == catalog.canonical_alias(&requested)
                     })
@@ -2809,22 +2811,27 @@ async fn read_settling(
     open: impl Future<Output = Result<BTreeSet<String>, ArchonError>>,
 ) -> Result<Result<Verdict, String>, ArchonError> {
     let unsettled = verdict_in(&outcome, reviewer, recorded, &BTreeSet::new());
-    let earlier = recorded.for_reviewer(reviewer.as_str());
-    let rounds = recorded.rounds_before(reviewer.as_str());
-    let could = matches!(
-        &outcome,
-        StageOutcome::Completed { summary, structured: Some(data) }
-            if review::could_settle_as_read(summary, data, (&earlier, &rounds))
-    );
-    if unsettled.is_ok() || !could {
+    if unsettled.is_ok() {
         return Ok(unsettled);
     }
-    Ok(verdict_in(
-        &outcome,
-        reviewer,
-        recorded,
-        &Box::pin(open).await?,
-    ))
+    let StageOutcome::Completed {
+        summary,
+        structured: Some(data),
+    } = &outcome
+    else {
+        return Ok(unsettled);
+    };
+    let earlier = recorded.for_reviewer(reviewer.as_str());
+    let rounds = recorded.rounds_before(reviewer.as_str());
+    if !review::could_settle_as_read(summary, data, (&earlier, &rounds)) {
+        return Ok(unsettled);
+    }
+    let open = if recorded.persistent {
+        recorded.owner_blockers_before_pass(reviewer.as_str(), data)
+    } else {
+        Box::pin(open).await?
+    };
+    Ok(verdict_in(&outcome, reviewer, recorded, &open))
 }
 
 /// The IDs `reviewer` of the live attempt `stage` must resolve, from the attempt's `reports`

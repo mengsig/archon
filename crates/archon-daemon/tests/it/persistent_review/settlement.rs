@@ -39,6 +39,44 @@ async fn retry_keeps_the_requested_second_review() {
 }
 
 #[tokio::test]
+async fn a_strict_retry_admits_the_requested_second_reviewer() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::capped_retry::strict_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let workspace = h.ctx.store.lock().await.run(&stage.run).unwrap().workspace;
+    let ship = change(&workspace);
+    let pass = passing_verdict(&ship["commit"], None, vec![]);
+
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let (r1, refusal) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    let mut request = pass.clone();
+    request["escalate"] =
+        json!({"model":SECOND_REVIEW_MODEL,"focus":"runtime","reason":"high risk"});
+    submit_round(&h, &r1, "requested second review", request.clone()).await;
+    h.backend.complete_delegated(&r1, request);
+    executor::reviewer_settled(&h.ctx, lead, &r1).await.unwrap();
+
+    let next = retry(&h, &item).await;
+    let lead = next.aether_agent.as_ref().unwrap();
+    let (r2, refusal) = admit_reviewer(&h, &next, lead, SECOND_REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    submit_round(&h, &r2, "second whole read passed", pass.clone()).await;
+    h.backend.complete_delegated(&r2, pass);
+    executor::reviewer_settled(&h.ctx, lead, &r2).await.unwrap();
+
+    let outcome = finish_with_ship(ship, Some(pass_by(&[r1, r2])));
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    assert!(gh.created().1.contains("REVIEW: pass"));
+}
+
+#[tokio::test]
 async fn retry_keeps_the_verified_delta() {
     let (h, _gh, item, stage, workspace) = setup_shipping_adaptive().await;
     let lead = stage.aether_agent.as_ref().unwrap();

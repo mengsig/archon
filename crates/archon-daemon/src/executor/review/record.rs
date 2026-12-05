@@ -367,11 +367,6 @@ impl RecordedIds {
             (&tally.reports, &tally.prior_findings),
             beneath,
         )?;
-        recorded.verdicts = tally
-            .reports
-            .iter()
-            .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
-            .collect();
         recorded.earlier = tally.earlier;
         recorded.escalated_by = tally.escalations.iter().map(|e| e.by.clone()).collect();
         Ok(recorded)
@@ -453,6 +448,33 @@ impl RecordedIds {
         Ok(())
     }
 
+    /// Blockers this owner must confirm, including those its live pass just closed on this head.
+    pub(super) fn owner_blockers_before_pass(&self, agent: &str, data: &Value) -> BTreeSet<String> {
+        assert!(self.persistent);
+        assert!(!agent.is_empty());
+        let owner = format!("{agent}:");
+        let mut open: BTreeSet<_> = self
+            .open_blockers
+            .iter()
+            .filter(|id| id.starts_with(&owner))
+            .cloned()
+            .collect();
+        if let Some(last) = self.verdicts.get(agent)
+            && last.pass
+            && data["head"]
+                .as_str()
+                .is_some_and(|head| same_commit(head, &last.head))
+        {
+            open.extend(
+                last.resolved_findings
+                    .iter()
+                    .filter(|id| id.starts_with(&owner) && self.blocking.contains(*id))
+                    .cloned(),
+            );
+        }
+        open
+    }
+
     pub(super) fn unverified_prior(&self, decisions: &BlockerDecisions) -> Option<&str> {
         self.handed_on
             .intersection(&self.open_blockers)
@@ -493,6 +515,10 @@ impl RecordedIds {
                 .values()
                 .filter(|f| f.blocking && f.is_open())
                 .map(|f| f.id.clone())
+                .collect(),
+            verdicts: reports
+                .iter()
+                .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
                 .collect(),
             probes: probes_of(rounds.findings.values()),
             reads,

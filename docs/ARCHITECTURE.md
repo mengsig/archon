@@ -2914,12 +2914,18 @@ One persistent reviewer handles every round of the stage attempt (reused via
 `send_message` or resume rather than spawning a fresh reviewer per round). On
 later rounds the lead fixes the whole list, and the reviewer verifies those
 fixes plus anything the fixes broke, raising no new unrelated findings unless
-severe. Reviewer 1 may finish on its own or request ONE additional reviewer
+severe. Reviewer 1 can pass the change or request ONE additional reviewer
 (`escalate: {model, focus, reason}`); on `strict`, the second reviewer is
 mandatory. The lead passes Reviewer 1's findings to the second reviewer, fixes
 both lists, and lets each reviewer verify its own findings. Hard caps: at most
 2 reviewers (`MAX_REVIEWERS_PER_ATTEMPT`) and 3 review rounds
 (`REVIEW_ROUND_CAP`) per stage attempt; a third reviewer request is refused.
+
+If the standard reviewer's session ends early, its replacement can use the
+second slot without an escalation. The daemon records the owner and successor
+so the successor can verify the original finding IDs. The lead supplies the
+failed head and fix head for that read. An owner with no usable review leaves
+the whole change for its successor to read.
 
 **Admission and delivery on incomplete review.** A reviewer blocked by
 `max_parallel_agents` is paused to wait for a slot (`executor/review/admission.rs`),

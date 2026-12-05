@@ -3162,7 +3162,9 @@ async fn a_luna_summary_json_verdict_still_needs_to_pass_the_current_commit() {
                 h.dispatch().await;
                 assert!(delivered(&h, &item).await, "{:?}", h.state(&item.id).await);
             }
-            "missing" => assert_missing_reviewer_pass(&h, &item).await,
+            "missing" => {
+                assert_replacement_requested(&h, &item, &lead_agent(&lead), &reviewer).await
+            }
             other => {
                 let error = refused_review(&h, &item).await;
                 let why = if other == "fail" {
@@ -3176,12 +3178,22 @@ async fn a_luna_summary_json_verdict_still_needs_to_pass_the_current_commit() {
     }
 }
 
-async fn assert_missing_reviewer_pass(h: &Harness, item: &archon_core::queue::QueueItem) {
+async fn assert_replacement_requested(
+    h: &Harness,
+    item: &archon_core::queue::QueueItem,
+    lead: &AetherAgentId,
+    reviewer: &AetherAgentId,
+) {
     h.dispatch().await;
     let state = h.state(&item.id).await;
     assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
-    assert!(h.backend.notes().iter().any(|(_, note)| note.contains("Delegate a replacement")), "the lead gets a recovery action");
-
+    let notes = h.backend.notes();
+    assert!(
+        notes.iter().any(|(to, note)| to == lead
+            && note.contains(reviewer.as_str())
+            && note.contains("replacement")),
+        "the lead should receive the replacement request for {reviewer}: {notes:?}"
+    );
 }
 
 /// A reviewer whose structured pass its summary states as `Verdict: pass.`
@@ -3213,7 +3225,7 @@ async fn a_pass_stated_with_prose_after_it_satisfies_the_review_record() {
             assert!(delivered(&h, &item).await, "{:?}", h.state(&item.id).await);
             continue;
         }
-        assert_missing_reviewer_pass(&h, &item).await;
+        assert_replacement_requested(&h, &item, &lead_agent(&lead), &reviewer).await;
     }
 }
 
@@ -4504,9 +4516,11 @@ async fn a_terminal_unreadable_reviewer_needs_a_replacement_before_delivery() {
         let named = pass_by(std::slice::from_ref(&unreadable));
         let built = shipped_by(&h, &lead, "Reviewed", named).await;
         h.settle_running(|_| built.clone()).await;
-        assert_missing_reviewer_pass(&h, &item).await;
-        assert!(!h.backend.notes().iter().any(|(to, _)| to == &unreadable), "a terminal task cannot restate");
-
+        assert_replacement_requested(&h, &item, &lead_id, &unreadable).await;
+        assert!(
+            !h.backend.notes().iter().any(|(to, _)| to == &unreadable),
+            "a terminal task cannot restate"
+        );
     }
 }
 

@@ -458,6 +458,8 @@ The lead chooses an allowed model and effort for the initial reviewer and gives 
 
 Each finding states whether it blocks. Block by impact in normal operation and give evidence where possible, such as a file and line, command output, a screenshot, or the relevant brief. Nits are follow-ups. The lead returns open findings and the reviewers' verified dispositions by ID.
 
+After each round, the reviewer sends the lead its verdict and waits for fixes or explicit release. If a standard reviewer's session ends before verification, the lead delegates a replacement within the issued model and effort limits. Archon gives the replacement the original findings and fix delta. Its pass must cover the final head and explicitly resolve the inherited blockers. When the first reviewer supplied no usable read, the replacement reviews the whole change.
+
 A `verdict` (or `result`, `status`) that is exactly
 `approve_with_nonblocking_finding(s)` or `pass_with_nonblocking_finding(s)`
 reads as `pass`, with every rule of a pass: it needs its `head`, and a

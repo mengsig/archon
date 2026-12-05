@@ -3519,10 +3519,9 @@ async fn a_left_out_reviewer_an_earlier_archond_s_tally_read_is_never_guessed_pa
     }
 }
 
-/// A reviewer failed the first head and the lead left it out; the reviewer
-/// it names passed the fix as part of the whole change, so the fail is answered.
+/// An omitted reviewer retains ownership of its findings when the lead names a different reader.
 #[tokio::test]
-async fn a_left_out_fail_of_an_earlier_head_is_answered_by_a_pass_of_the_fix() {
+async fn only_the_omitted_finding_owner_can_pass_its_fix() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
@@ -3537,8 +3536,11 @@ async fn a_left_out_fail_of_an_earlier_head_is_answered_by_a_pass_of_the_fix() {
     passed["resolved_findings"] = serde_json::json!([format!("{failing}:1")]);
     h.backend.complete_delegated(&rereview, passed);
     h.settle_running(|_| fixed.clone()).await;
-    h.dispatch().await;
-    assert!(delivered(&h, &item).await, "{:?}", h.state(&item.id).await);
+    let reason = refused_review(&h, &item).await;
+    assert!(
+        reason.contains(&format!("Reviewer {failing} must verify its own findings")),
+        "{reason}"
+    );
 }
 
 /// The lead's attempt failed for infrastructure after a reviewer failed its

@@ -2309,9 +2309,7 @@ async fn strict_admits_up_to_two_reviewers_and_refuses_a_third() {
         .await
         .kv_set(&key, &tally.to_string())
         .unwrap();
-    harness
-        .fake
-        .set_default("send_message", Scripted::reply("message_sent", json!({})));
+    harness.fake.set_default("trigger", Scripted::ok());
 
     let second = live_reviewer(&agents, CHILD_2);
     harness.fake.set_default(
@@ -2328,9 +2326,12 @@ async fn strict_admits_up_to_two_reviewers_and_refuses_a_third() {
     assert!(
         harness
             .fake
-            .received_named("send_message")
+            .received_named("trigger")
             .iter()
-            .any(|message| message.to_string().contains("Check the idle transition"))
+            .any(|message| message["agent"] == CHILD_2
+                && message["payload"]["note"]
+                    .as_str()
+                    .is_some_and(|note| note.contains("Check the idle transition")))
     );
 
     let third_id = "agt_0103";

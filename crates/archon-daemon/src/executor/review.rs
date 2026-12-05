@@ -2526,6 +2526,12 @@ fn pick_named<'a>(
         let Some(child) = children.iter().find(|d| d.agent.as_str() == name) else {
             return Err(wrong_list(missing(&children, name)));
         };
+        if !child.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
+            return Err(wrong_list(format!(
+                "it names {name}, delegated as `{}` instead of `reviewer`",
+                child.role
+            )));
+        }
         if !finished(child) {
             let action = match (&child.state, &child.task) {
                 (DescendantState::Live, Some(task)) => format!("Call `wait_for` with tasks [\"{task}\"]"),

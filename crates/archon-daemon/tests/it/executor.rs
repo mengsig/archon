@@ -3115,7 +3115,9 @@ async fn a_completed_builder_named_as_the_reviewer_is_no_review() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    let builder = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
+    let builder = h
+        .backend
+        .delegate_as(&lead_agent(&lead), REVIEW_MODEL, "worker");
     let mut named = pass_by(std::slice::from_ref(&builder));
     named["review"]["reviewer_model"] = REVIEW_MODEL.into();
     let built = shipped_by(&h, &lead, "Built with a helper", named).await;
@@ -3123,8 +3125,8 @@ async fn a_completed_builder_named_as_the_reviewer_is_no_review() {
     h.backend.complete_delegated(&builder, work);
     h.settle_running(|_| built.clone()).await;
     let error = refused_review(&h, &item).await;
-    assert!(error.contains(&format!("reviewer {builder}")), "{error}");
-    assert!(error.contains("no readable verdict"), "{error}");
+    assert!(error.contains(builder.as_str()), "{error}");
+    assert!(error.contains("delegated as `worker`"), "{error}");
 }
 
 /// Codex can finish with JSON text that Aether stores only as the summary.
@@ -3155,25 +3157,42 @@ async fn a_luna_summary_json_verdict_still_needs_to_pass_the_current_commit() {
             },
         );
         h.settle_running(|_| built.clone()).await;
-        if verdict == "pass" {
-            h.dispatch().await;
-            assert!(delivered(&h, &item).await, "{:?}", h.state(&item.id).await);
-        } else {
-            let error = refused_review(&h, &item).await;
-            let why = match verdict {
-                "fail" => "0 of the reviewers named passed",
-                "missing" => "no `verdict`",
-                "stale" => "read the base branch, not the change",
-                _ => unreachable!(),
-            };
-            assert!(error.contains(why), "{verdict}: {error}");
+        match verdict {
+            "pass" => {
+                h.dispatch().await;
+                assert!(delivered(&h, &item).await, "{:?}", h.state(&item.id).await);
+            }
+            "missing" => assert_incomplete_restatement(&h, &item).await,
+            other => {
+                let error = refused_review(&h, &item).await;
+                let why = if other == "fail" {
+                    "0 of the reviewers named passed"
+                } else {
+                    "read the base branch, not the change"
+                };
+                assert!(error.contains(why), "{verdict}: {error}");
+            }
         }
     }
 }
 
+async fn assert_incomplete_restatement(h: &Harness, item: &archon_core::queue::QueueItem) {
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    let QueueState::Succeeded { summary, .. } = state else {
+        panic!("committed work should ship: {state:?}");
+    };
+    assert!(
+        summary.contains(
+            "REVIEW: incomplete: unreadable verdict after restate; open blocking findings: 0"
+        ),
+        "{summary}"
+    );
+}
+
 /// A reviewer whose structured pass its summary states as `Verdict: pass.`
 /// with prose after it passes the gate; one whose prose takes it back is
-/// refused with the line Archon read.
+/// delivered with an incomplete review after the restatement request.
 #[tokio::test]
 async fn a_pass_stated_with_prose_after_it_satisfies_the_review_record() {
     let held = "Verdict: pass. Do not merge until CI is green.";
@@ -3200,8 +3219,7 @@ async fn a_pass_stated_with_prose_after_it_satisfies_the_review_record() {
             assert!(delivered(&h, &item).await, "{:?}", h.state(&item.id).await);
             continue;
         }
-        let error = refused_review(&h, &item).await;
-        assert!(error.contains(&format!("reads {held:?}")), "{error}");
+        assert_incomplete_restatement(&h, &item).await;
     }
 }
 

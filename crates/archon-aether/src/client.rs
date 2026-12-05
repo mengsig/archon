@@ -860,6 +860,15 @@ impl AetherClient {
         self.request(command, expected).await.map(drop)
     }
 
+    /// Pause `agent` alone without cancelling it (e.g., waiting for a parallel slot).
+    pub async fn pause_one(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
+        let command = Command::Pause {
+            agent: agent.clone(),
+            subtree: false,
+        };
+        self.request(command, "paused").await.map(drop)
+    }
+
     /// Resume `agent` alone: lift its pause, its wait or the inspection it
     /// is blocked for. `Err` when Aether refuses, as for a running agent.
     pub async fn resume(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {

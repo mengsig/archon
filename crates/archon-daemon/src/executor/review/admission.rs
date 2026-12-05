@@ -3,6 +3,9 @@
 //! paused to wait for a slot (never cancelled, and never consumes the
 //! 2-reviewer cap while waiting) and resumed in FIFO order as slots free.
 
+pub(super) mod replacement;
+
+use replacement::Replacement;
 use std::collections::BTreeSet;
 
 use archon_core::aether_ids::AetherAgentId;
@@ -68,12 +71,20 @@ pub async fn on_reviewer_created(
     let _queue = ctx.coordination.reviewer_admission.lock().await;
     let _rounds = ctx.coordination.review_rounds.hold(&stage.id).await;
     let cap = resolve::caps(ctx).await.max_parallel_agents as usize;
+    let replacement = if owed == Some(1) {
+        Replacement::for_admission(ctx, stage, lead, agent).await?
+    } else { None };
     let decision = {
         let mut store = ctx.store.lock().await;
-        decide_admission(&mut store, stage, lead, (agent, model), cap, owed)?
+        let decision = decide_admission(&mut store, stage, lead, (agent, model), cap, (owed, replacement.as_ref()))?;
+        if !matches!(decision, Decision::Refuse(_)) && let Some(binding) = &replacement { binding.save(&mut store, stage)?; }
+        decision
     };
     if !matches!(decision, Decision::Refuse(_)) {
-        send_review_context(ctx, stage, agent).await?;
+        match replacement {
+            Some(binding) => binding.handoff(ctx, stage, agent).await?,
+            None => send_review_context(ctx, stage, agent).await?,
+        }
     }
     match decision {
         Decision::Admitted => Ok(None),
@@ -98,7 +109,7 @@ fn decide_admission(
     lead: &AetherAgentId,
     (agent, model): (&AetherAgentId, Option<&ModelRef>),
     cap: usize,
-    owed: Option<u32>,
+    (owed, replacement): (Option<u32>, Option<&Replacement>),
 ) -> Result<Decision, ArchonError> {
     let live = live_stage_ids(store)?;
     let mut active = prune_active(load_active(store)?, &live);
@@ -117,7 +128,7 @@ fn decide_admission(
              third reviewer request refused"
         )));
     }
-    if let Some(reason) = level_refusal(store, stage, agent, model, owed, &waiting)? {
+    if replacement.is_none() && let Some(reason) = level_refusal(store, stage, agent, model, owed, &waiting)? {
         return Ok(Decision::Refuse(reason));
     }
     if waiting.is_empty()

@@ -315,6 +315,7 @@ pub async fn reviewer_message(
 #[derive(Debug, Default)]
 struct Carried {
     persistent_reviewers: BTreeSet<String>,
+    replacements: Vec<admission::replacement::Replacement>,
     reads: Vec<Read>,
     reviewers: Vec<Reviewer>,
     /// Results that stand beside the carried review without earning coverage.
@@ -328,10 +329,14 @@ impl Carried {
         &self,
         decisions: &BlockerDecisions,
         persistent_local: impl Fn(&str) -> bool,
+        replacement: Option<&admission::replacement::Replacement>,
     ) -> Result<(), Refusal> {
         let persistent =
             |agent: &str| self.persistent_reviewers.contains(agent) || persistent_local(agent);
         for (id, resolution) in &decisions.resolved {
+            if !resolution.inferred && self.replacements.iter().chain(replacement).any(|r| r.authorizes(&resolution.agent, id)) {
+                continue;
+            }
             record::check_owner(&resolution.agent, id, persistent).map_err(Refusal::work)?;
         }
         Ok(())
@@ -742,7 +747,7 @@ async fn verify_local(
         }
         carried.check_resolutions(&pass.decisions, |agent| {
             recorded.persistent && beneath.iter().any(|child| child.agent.as_str() == agent)
-        })?;
+        }, recorded.replacement.as_ref())?;
         Ok(pass)
     });
     let Some(refusal) = correction else {
@@ -879,7 +884,7 @@ async fn carried_alone(
         at.is_none_or(|pinned| pinned == head),
         "a pinned check is judged at its pin"
     );
-    if let Err(refusal) = carried.check_resolutions(&held.decisions, |_| false) {
+    if let Err(refusal) = carried.check_resolutions(&held.decisions, |_| false, None) {
         return Ok(Err(refusal));
     }
     tracing::info!(%head, reads = carried.reads.len(), named = mine.len(), "earlier leads' reviews stand for an unchanged head");
@@ -1761,6 +1766,7 @@ async fn carry_lead(
     let led = stages
         .iter()
         .filter(|s| s.aether_agent.as_ref() == Some(earlier));
+    carried.replacements.extend(attempts.iter().filter_map(|a| a.replacement.clone()));
     let records = CarriedRecords {
         led: led.collect(),
         attempts,

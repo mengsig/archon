@@ -61,8 +61,7 @@ again.
    pins it). Delegate ONE persistent read-only reviewer (on `strict`, start the second after the first sends its findings) on
    the committed change with `wait: false`, sharing your workspace. While it
    reads, run the project's build, lint/format and full test suite once (the
-   fast checks where your Checks section says so), and follow your contract's
-   `wait_for` rule. Run checks in the foreground or wait on them: never end
+   fast checks where your Checks section says so), and wait for the reviewer’s round message. Wait for task completion only after releasing the reviewer. Run checks in the foreground or wait on them: never end
    your turn while a check runs. With no reviewer owed, checks are the whole
    step. Hand the reviewer:
    - the acceptance criteria, in the few lines that settle what done means;
@@ -75,8 +74,7 @@ again.
    Require an exhaustive Round 1 (all critiques at once: every file, design
    and behaviour issues, brief/operator rule violations) with evidence where
    possible (`file:line`, command and output, screenshot for UI, brief/doc
-   quote). Block by impact only; nits are non-blocking. For important or risky code or uncertain coverage, request the same or a stronger allowed model. Reviewer 1 may finish
-   on its own or request ONE additional reviewer (`model`, `focus`, `reason`).
+   quote). Block by impact only; nits are non-blocking. For important or risky code or uncertain coverage, request the same or a stronger allowed model. Reviewer 1 stays available for fixes and may request ONE additional reviewer (`model`, `focus`, `reason`).
 5. **Fix.** Before applying a blocking finding, reread the request or spec
    text it cites; if it contradicts the text, dispute it with a quote and
    change no code for it. If Reviewer 1 requested a second reviewer, start
@@ -87,7 +85,7 @@ again.
    and list them in `pr.body`.
    Reuse the SAME persistent reviewer agent(s) across rounds (by messaging or
    resuming the same session with the fix commits `base` and new `head`):
-   never spawn a fresh reviewer per round. Each reviewer verifies its own
+   If the owner has already ended and cannot receive the fix, delegate its replacement immediately with the original finding IDs, failed head, and fix head. Each reviewer verifies its own
    findings and anything the fixes broke, raising no new unrelated findings
    after Round 1 unless severe. Hard caps: at most 2 reviewers and 3 review
    rounds per stage attempt. A reviewer blocked by the parallel-agent cap

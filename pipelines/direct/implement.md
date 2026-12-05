@@ -34,7 +34,7 @@ Attempt {{attempt}}: build on what the branch already holds.
    Require exhaustive Round 1 with evidence; block by impact only. If Reviewer 1
    requests ONE extra reviewer, pass Reviewer 1's findings (max 2 reviewers, 3
    rounds). Fix the whole list, commit, and reuse the SAME reviewer(s) via
-   `send_message`. On a cap or unreadable verdict after one restate, complete
+   `send_message`. If the owner has ended, delegate its replacement with the failed head, fix head, and open IDs. On a cap or unreadable verdict after one restate, complete
    with your ship record so Archon delivers `REVIEW: incomplete`.
 
 Finish with `complete_task`: the `structured` data your contract requires,

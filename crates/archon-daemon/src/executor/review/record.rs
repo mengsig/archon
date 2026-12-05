@@ -17,6 +17,7 @@ use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::admission::replacement::Replacement;
 use super::rounds::{load_from, same_commit};
 pub(in crate::executor) use previous::prior_handoff;
 use previous::{Prior, previous, update_previous};
@@ -198,6 +199,7 @@ pub(super) struct RecordedIds {
     reads: Vec<ReadHead>,
     pub(super) prior_delta: Option<DeltaHistory>,
     pub(super) persistent: bool,
+    pub(super) replacement: Option<Replacement>,
     pub verdicts: BTreeMap<String, Verdict>,
     created: BTreeMap<String, usize>,
     earlier: Option<Vec<String>>,
@@ -410,6 +412,7 @@ impl RecordedIds {
         };
         let mut recorded = Self::from_reports(stage, reports, handed_on);
         recorded.created = created;
+        recorded.replacement = Replacement::load(store, stage)?;
         recorded.persistent = issued.as_deref().is_some_and(contract::persistent_review);
         recorded.issued_before_probes = issued
             .as_deref()
@@ -433,11 +436,13 @@ impl RecordedIds {
             .chain(verdict.open_findings.iter().flatten())
             .chain(verdict.listed_findings.iter().filter_map(|f| f.id.as_ref()));
         for id in ids {
-            check_owner(agent, id, |_| self.persistent)?;
+            if !self.replacement.as_ref().is_some_and(|r| r.authorizes(agent, id)) {
+                check_owner(agent, id, |_| self.persistent)?;
+            }
         }
         if verdict.pass
             && let Some(id) = self.open_blockers.iter().find(|id| {
-                id.split_once(':').is_some_and(|(owner, _)| owner == agent)
+                self.owns(agent, id)
                     && !verdict.resolved_findings.contains(id)
             })
         {
@@ -448,15 +453,19 @@ impl RecordedIds {
         Ok(())
     }
 
+    fn owns(&self, agent: &str, id: &str) -> bool {
+        id.split_once(':').is_some_and(|(owner, _)| owner == agent)
+            || self.replacement.as_ref().is_some_and(|r| r.authorizes(agent, id))
+    }
+
     /// Blockers this owner must confirm, including those its live pass just closed on this head.
     pub(super) fn owner_blockers_before_pass(&self, agent: &str, data: &Value) -> BTreeSet<String> {
         assert!(self.persistent);
         assert!(!agent.is_empty());
-        let owner = format!("{agent}:");
         let mut open: BTreeSet<_> = self
             .open_blockers
             .iter()
-            .filter(|id| id.starts_with(&owner))
+            .filter(|id| self.owns(agent, id))
             .cloned()
             .collect();
         if let Some(last) = self.verdicts.get(agent)
@@ -468,7 +477,7 @@ impl RecordedIds {
             open.extend(
                 last.resolved_findings
                     .iter()
-                    .filter(|id| id.starts_with(&owner) && self.blocking.contains(*id))
+                    .filter(|id| self.owns(agent, id) && self.blocking.contains(*id))
                     .cloned(),
             );
         }

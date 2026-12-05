@@ -1303,12 +1303,12 @@ If `structured` is unavailable, return only the JSON.\n\n\
 pub const REVIEW_ROUND_CAP: usize = 3;
 
 const REVIEW_ROUNDS_RULE: &str = "\
-- Delegate with `wait: false`, then `wait_for`. Reuse the same persistent reviewer across rounds: \
+- Delegate with `wait: false`, then wait for the reviewer’s round message using `wait_for(message_from=<reviewer>)`. Reuse the same persistent reviewer across rounds: \
 send fix commits (`base`, new `head`) via `send_message` and include allowed models and efforts in its brief. \
 Round 1 is exhaustive; fix the whole list in one batch. Later rounds verify fixes plus regressions, \
 with no new unrelated findings unless severe. On escalation (or at `strict`, where a second reviewer \
 is mandatory), start ONE second reviewer with the first reviewer's findings, address both lists, \
-and let each verify its own findings. Return verified IDs in `resolved_findings`. Release reviewers at the end. Hard cap: 2 reviewers and 3 rounds per attempt. A reviewer \
+and let each verify its own findings. Return verified IDs in `resolved_findings`. If the owner finishes early, commit the fixes, then immediately delegate a replacement with its open IDs, failed base and new head. Release reviewers at the end and wait for their tasks before submitting the ship record. Hard cap: 2 reviewers and 3 rounds per attempt. A reviewer \
 blocked by the parallel-agent cap waits for a slot and is never cancelled. Retry a full delegation slot when available. On an unreadable verdict, \
 ask the same reviewer once to restate. At round cap, reviewer cap, or unreadable verdict after one \
 restate with committed work, finish with your ship record so Archon delivers with \

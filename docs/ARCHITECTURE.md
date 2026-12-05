@@ -2925,9 +2925,10 @@ both lists, and lets each reviewer verify its own findings. Hard caps: at most
 `max_parallel_agents` is paused to wait for a slot (`executor/review/admission.rs`),
 never cancelled, and waiting does not consume the 2-reviewer cap; it resumes
 in FIFO order as slots free. An unreadable verdict triggers at most one restate
-request to the same reviewer. When the lead finishes and commits cleanly but
-review does not end in a pass (3-round cap, unreadable verdict after one
-restate request, or 2-reviewer cap), Archon delivers the committed work with
+request to the same reviewer. A pass from the required reviewers records
+`REVIEW: pass`, including when both reviewers pass in round three. When the
+lead finishes and commits cleanly but the last round fails, a verdict stays
+unreadable after restatement, or a third reviewer would be needed, Archon delivers the committed work with
 `REVIEW: incomplete: <reason>; open blocking findings: <count>` and the open
 findings list below it in both the stage summary and PR body. The stage still
 fails when the lead fails, there is no commit, or the work cannot ship.

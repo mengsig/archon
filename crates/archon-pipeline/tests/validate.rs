@@ -998,6 +998,10 @@ fn direct_escalates_on_risk_not_size() {
         ),
         "{integrate}"
     );
+    assert!(integrate.contains("Record a pass when the required reviewers pass."));
+    assert!(
+        integrate.contains("If the third round ends without a pass, a third reviewer is refused")
+    );
     let build = &catalog.get("adaptive").unwrap().prompts["build.md"];
     let build = build.split_whitespace().collect::<Vec<_>>().join(" ");
     for said in [

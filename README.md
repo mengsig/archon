@@ -115,7 +115,7 @@ standing directives, Lavish, GitHub, questions and lessons.
   it back to fix.
 - **Review level:** `none`, `standard` or `strict`. With no pipeline named
   an item runs `direct`. `direct` and `adaptive` delegate no reviewers at `none`, one with optional escalation at `standard`,
-  and two at `strict`. Any other pipeline's level follows its
+  and two at `strict`. A pass from the required reviewers records `REVIEW: pass`. Any other pipeline's level follows its
   gated stages, not a reviewer count: a gated review or test stage makes it
   `standard`, both make it `strict`, so `refactor` is `strict` with one
   reviewer.

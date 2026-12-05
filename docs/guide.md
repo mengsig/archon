@@ -1349,6 +1349,7 @@ pull request, under the usual confirmation or `grant_merge`, only:
 - by the first method the repository allows, pinned to that head, so GitHub
   credits the contributor as the author; `merge = auto` never applies.
 
+A pass from the required reviewers, including both at strict, records `REVIEW: pass`.
 The review covers the pull request from where it forked off its base at
 review time. A base branch force-pushed back past some of its commits
 afterwards brings those commits into the merge unread; branch protection

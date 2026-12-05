@@ -464,7 +464,7 @@ reads as `pass`, with every rule of a pass: it needs its `head`, and a
 blocking finding beside it refuses it. A `VERDICT:` line or prose saying so
 is not read.
 
-Archon asks the same reviewer once to restate an unreadable verdict. If it remains unreadable, or the review reaches the two-reviewer or three-round cap without passing, Archon delivers committed shippable work with the incomplete reason, open blocking count and findings. A reviewer blocked by parallel capacity waits for a slot.
+Archon asks the same reviewer once to restate an unreadable verdict. The required reviewers can pass together in any round. If a verdict remains unreadable, a third reviewer is needed, or the third round ends without a pass, Archon delivers committed shippable work with the incomplete reason, open blocking count and findings. A reviewer blocked by parallel capacity waits for a slot.
 
 For providers that auto-complete a task from final text, Archon also accepts
 this object as the entire `summary` when `structured` states no verdict, or the

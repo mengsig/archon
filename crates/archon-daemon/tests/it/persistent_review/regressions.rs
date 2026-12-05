@@ -438,7 +438,6 @@ async fn replay_retries_undelivered_findings_and_escalation() {
 
 #[tokio::test]
 async fn inbox_escalation_uses_the_delivery_event_order() {
-    use archon_aether::events::{AetherEvent, EventKind, InboxMessage};
     for created in [90, 110] {
         let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
         let lead = stage.aether_agent.as_ref().unwrap();
@@ -455,25 +454,7 @@ async fn inbox_escalation_uses_the_delivery_event_order() {
             .await
             .record_delegation_event(&next, lead, &model, created)
             .unwrap();
-        let event = AetherEvent {
-            seq: 100,
-            at: archon_core::now(),
-            agent: Some(lead.clone()),
-            parent: None,
-            task: None,
-            run: None,
-            kind: EventKind::InboxDelivered {
-                seq: 2,
-                from_operator: false,
-                message: Some(InboxMessage {
-                    channel: None,
-                    device: None,
-                    sender: archon_core::agent_message::MessageSender::Agent { id: first.clone() },
-                    text: format!("REVIEW VERDICT: {pass}"),
-                    images: vec![],
-                }),
-            },
-        };
+        let event = verdict_event(100, lead, &first, &pass);
         crate::review_rounds::handle(&h, &event).await;
         assert_eq!(
             executor::on_reviewer_created(&h.ctx, &stage, lead, &next, Some(&model))

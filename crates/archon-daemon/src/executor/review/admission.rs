@@ -443,6 +443,7 @@ fn remove_reviewer(
     );
     active.retain(|entry| entry.agent != *agent);
     waiting.retain(|entry| entry.agent != *agent);
+    rounds::record_ended(store, stage, agent)?;
     Replacement::retire(store, stage, agent)?;
     save_admission(store, &active, &waiting)
 }

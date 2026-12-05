@@ -295,7 +295,12 @@ pub(crate) async fn reviewer_inbox_event(
     let Some(stage) = stage.filter(|s| !s.state.is_terminal()) else {
         return Ok(());
     };
-    let beneath = ctx.backend.descendants(lead).await?;
+    let mut beneath = ctx.backend.descendants(lead).await?;
+    if !beneath.iter().any(|child| child.agent == *reviewer)
+        && let Some(saved) = admitted_sender(&*ctx.store.lock().await, &stage, lead, reviewer)?
+    {
+        beneath.push(saved);
+    }
     let Some(child) = direct_reviewers(lead, &beneath).find(|d| d.agent == *reviewer) else {
         return Ok(());
     };
@@ -328,6 +333,35 @@ pub(crate) async fn reviewer_inbox_event(
         let _ = rounds::tell(ctx, reviewer, &reply, &key).await?;
     }
     Ok(())
+}
+
+fn admitted_sender(
+    store: &archon_queue::Store,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    agent: &AetherAgentId,
+) -> Result<Option<Descendant>, ArchonError> {
+    let tally = rounds::load_from(store, &stage.id)?;
+    if !tally.admitted_reviewers.contains(&agent.to_string())
+        || store.delegated_parent(agent)?.as_ref() != Some(lead)
+    {
+        return Ok(None);
+    }
+    let delegated = store
+        .delegated_beneath(lead, false)?
+        .into_iter()
+        .find(|d| &d.agent == agent && &d.parent == lead);
+    Ok(delegated.map(|d| Descendant {
+        agent: d.agent,
+        parent: d.parent,
+        model: d.model,
+        effort: d.effort,
+        role: REVIEWER_ROLE.into(),
+        state: DescendantState::Stopped,
+        task: None,
+        deadline: None,
+        cost_budget_usd: None,
+    }))
 }
 
 /// The verdicts of the reviewers earlier leads of a stage delegated to on its run's
@@ -498,7 +532,7 @@ async fn verified_claim(
     count: u32,
     shipped: Option<String>,
 ) -> Result<Finding, ArchonError> {
-    let escalated = rounds::escalation_owed(&*ctx.store.lock().await, &source.id)?;
+    let escalated = attempt_escalated(&*ctx.store.lock().await, run, source)?;
     let required = if escalated { count.max(2) } else { count };
     let found = reviewers(
         ctx,
@@ -518,6 +552,22 @@ async fn verified_claim(
     Ok(found)
 }
 
+fn attempt_escalated(
+    store: &archon_queue::Store,
+    run: &PipelineRun,
+    source: &StageRun,
+) -> Result<bool, ArchonError> {
+    if rounds::escalation_owed(store, &source.id)? {
+        return Ok(true);
+    }
+    for stage in earlier_stages(store, run, source, lead_of(source)?)? {
+        if rounds::escalation_owed(store, &stage.id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn unfulfilled_escalation(
     store: &archon_queue::Store,
     run: &PipelineRun,
@@ -534,9 +584,11 @@ fn unfulfilled_escalation(
                 escalation.request.model.parse().map_err(|err| {
                     ArchonError::Corrupt(format!("stored escalation model: {err}"))
                 })?;
-            let secondary = pass.reviewers.iter().any(|reviewer| {
+            let requester = pass.reviewers.iter().any(|r| r.agent == escalation.by);
+            let mut secondary = false;
+            for reviewer in &pass.reviewers {
                 let later = admitted_since.contains(&reviewer.agent);
-                (later || tally.admitted_reviewers.contains(&reviewer.agent))
+                let eligible = (later || tally.admitted_reviewers.contains(&reviewer.agent))
                     && escalation.accepts_reader(&reviewer.agent, (later, &tally.reports))
                     && pass.reads_whole(&reviewer.agent)
                     && pass
@@ -545,9 +597,13 @@ fn unfulfilled_escalation(
                         .any(|(agent, read)| agent == &reviewer.agent && read.pass)
                     && reviewer.model.parse::<ModelRef>().is_ok_and(|model| {
                         catalog.canonical_alias(&model) == catalog.canonical_alias(&requested)
-                    })
-            });
-            if !secondary {
+                    });
+                if eligible && escalation.created_after_request(store, &reviewer.agent)? {
+                    secondary = true;
+                    break;
+                }
+            }
+            if !requester || !secondary {
                 return Ok(Some(Refusal::work(format!(
                     "Reviewer 1 requested escalation. Start the second reviewer on {requested} and name both in `review.reviewers`."
                 ))));

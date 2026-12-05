@@ -1078,6 +1078,11 @@ impl Store {
         assert!(seq > 0, "Aether event sequences are one-based");
         delegated::record(&mut self.conn, agent, parent, model, None, Some(seq))
     }
+    /// Whether the recorded creation of this agent follows a global Aether event.
+    pub fn delegated_after(&self, agent: &AetherAgentId, at: u64) -> Result<bool, ArchonError> {
+        delegated::created_after(&self.conn, agent, at)
+    }
+
     /// Direct children created before a global Aether event.
     pub fn children_created_before(
         &self,

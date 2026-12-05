@@ -25,6 +25,36 @@ use crate::executor::adaptive_item;
 
 const SECOND_REVIEW_MODEL: &str = "codex/sol";
 
+fn verdict_event(
+    order: u64,
+    lead: &AetherAgentId,
+    reviewer: &AetherAgentId,
+    verdict: &Value,
+) -> archon_aether::events::AetherEvent {
+    use archon_aether::events::{AetherEvent, EventKind, InboxMessage};
+    AetherEvent {
+        seq: order,
+        at: archon_core::now(),
+        agent: Some(lead.clone()),
+        parent: None,
+        task: None,
+        run: None,
+        kind: EventKind::InboxDelivered {
+            seq: 2,
+            from_operator: false,
+            message: Some(InboxMessage {
+                channel: None,
+                device: None,
+                sender: archon_core::agent_message::MessageSender::Agent {
+                    id: reviewer.clone(),
+                },
+                text: format!("REVIEW VERDICT: {verdict}"),
+                images: vec![],
+            }),
+        },
+    }
+}
+
 async fn submit_verdict(
     h: &Harness,
     agent: &AetherAgentId,
@@ -661,5 +691,6 @@ async fn pinned_stage_review_overrides_lead_choice() {
 
 mod regressions;
 mod replacement;
+mod replay;
 mod settlement;
 mod verdict_formats;

@@ -293,7 +293,7 @@ impl Verdict {
         if let Some(reason) = unable_to_run(summary, structured) {
             return Err(format!("{UNABLE_REFUSAL}: {reason}"));
         }
-        let claims = archon_core::run::summary_objects(summary);
+        let (claims, _) = archon_core::run::review_claims(summary);
         if structured.into_iter().chain(&claims).any(|record| {
             record
                 .get("findings")
@@ -511,13 +511,13 @@ impl Verdict {
         json: Option<Value>,
     ) -> Result<Self, String> {
         if structured.is_some_and(|data| Said::from_structured(data).is_some()) {
-            let read = Self::read(structured)?;
+            let mut read = Self::read(structured)?;
             read.claims_agree(summary, structured)?;
             return Ok(read);
         }
         // JSON that states no verdict (a test report) is evidence; the lines decide.
         if let Some(data) = json.clone().filter(|data| Said::as_worded(data).is_some()) {
-            let read = Self::read(Some(&Self::json_fields(data, summary, structured)))?;
+            let mut read = Self::read(Some(&Self::json_fields(data, summary, structured)))?;
             read.claims_agree(summary, structured)?;
             return match Said::from_summary(summary) {
                 None => Ok(read),
@@ -594,7 +594,7 @@ impl Verdict {
         let listed = field("findings").and_then(Value::as_array);
         validate_findings(listed)?;
         let escalate = escalation_of(field("escalate"))?;
-        let read = Self::judged(
+        let mut read = Self::judged(
             pass,
             head,
             base,
@@ -608,31 +608,27 @@ impl Verdict {
 
     /// `Err` when any top-level `head:`/`base:` line of the summary, its JSON
     /// or `structured` names another commit than this verdict read.
-    fn claims_agree(&self, summary: &str, structured: Option<&Value>) -> Result<(), String> {
-        let inner = wrapped_summary(summary);
-        let mut claims = archon_core::run::summary_objects(summary);
-        claims.extend(
-            inner
-                .as_deref()
-                .into_iter()
-                .flat_map(archon_core::run::summary_objects),
-        );
+    fn claims_agree(&mut self, summary: &str, structured: Option<&Value>) -> Result<(), String> {
+        let (mut claims, wrappers) = archon_core::run::review_claims(summary);
         claims.extend(summary_json(summary));
-        for (label, read) in [("head", Some(&self.head)), ("base", self.base.as_ref())] {
-            let lines = [Some(summary), inner.as_deref()]
-                .into_iter()
-                .flatten()
-                .flat_map(|text| labelled_lines(text, label));
-            for line in lines {
-                same_commit(label, read, Some(&Value::from(line)), "summary line")?;
+        let mut head = Some(self.head.clone());
+        for (label, agreed) in [("head", &mut head), ("base", &mut self.base)] {
+            for text in std::iter::once(summary).chain(wrappers.iter().map(String::as_str)) {
+                for line in labelled_lines(text, label) {
+                    agree_commit(label, agreed, Some(&Value::from(line)), "summary line")?;
+                }
             }
-            let field = structured.and_then(|data| data.get(label));
-            same_commit(label, read, field, "structured field")?;
+            agree_commit(
+                label,
+                agreed,
+                structured.and_then(|data| data.get(label)),
+                "structured field",
+            )?;
             for claim in &claims {
-                let given = claim.get(label);
-                same_commit(label, read, given, "summary JSON")?;
+                agree_commit(label, agreed, claim.get(label), "summary JSON")?;
             }
         }
+        self.head = head.expect("the selected verdict names its head");
         Ok(())
     }
 
@@ -1440,9 +1436,9 @@ fn labelled_lines<'a>(text: &'a str, label: &'a str) -> impl Iterator<Item = Str
 
 /// `Err` when `other`, from `source`, names another commit as `label` than
 /// the verdict `read`; an abbreviation of the other counts as the same commit.
-fn same_commit(
+fn agree_commit(
     label: &str,
-    read: Option<&String>,
+    agreed: &mut Option<String>,
     claim: Option<&Value>,
     source: &str,
 ) -> Result<(), String> {
@@ -1451,13 +1447,17 @@ fn same_commit(
     };
     let other = commit_of(Some(claim))
         .ok_or_else(|| format!("its {source} names an invalid `{label}` commit"))?;
-    let Some(read) = read else {
+    let Some(read) = agreed.as_ref() else {
         return Err(format!(
             "its {source} names `{label}` {other} for a whole-change verdict"
         ));
     };
     debug_assert!(read.len() >= MIN_COMMIT_CHARS && other.len() >= MIN_COMMIT_CHARS);
-    if read.starts_with(other.as_str()) || other.starts_with(read.as_str()) {
+    if other.starts_with(read.as_str()) {
+        *agreed = Some(other);
+        return Ok(());
+    }
+    if read.starts_with(other.as_str()) {
         return Ok(());
     }
     Err(format!(
@@ -2549,7 +2549,7 @@ mod tests {
         assert!(!first_read("", Some(&in_result)).unwrap().pass);
         let abbreviated = format!("VERDICT: PASS\nhead: {}", &HEAD[..7]);
         let read = first_read(&abbreviated, Some(&findings)).unwrap();
-        assert_eq!(read.head, HEAD[..7]);
+        assert_eq!(read.head, HEAD);
         let json_verdict = json!({"verdict": "pass"}).to_string();
         let commits = json!({"head": HEAD, "findings": []});
         let read = first_read(&json_verdict, Some(&commits)).unwrap();
@@ -4435,6 +4435,31 @@ mod tests {
                 assert!(first_read(&conflict, data).is_err(), "{conflict}");
             }
         }
+    }
+
+    #[test]
+    fn compare_wrapped_claims_and_agree_on_the_longest_commit() {
+        let short = "aaaaaaa";
+        let first = format!("{short}{}", "0".repeat(33));
+        let second = format!("{short}{}", "1".repeat(33));
+        let pass = json!({"verdict":"pass","head":short});
+        let fenced = |val: Value| format!("~~~json\n{val}\n~~~");
+        let report = fenced(pass.clone());
+        for wrapper in [
+            json!({"summary":"Verdict: PASS","structured":{"verdict":"pass","head":"bbbbbbb"}}),
+            json!({"summary":"Verdict: FAIL","structured":pass}),
+            json!({"summary":"Verdict: PASS\nHead: bbbbbbb","structured":pass}),
+        ] {
+            let text = format!("{}\n{report}", fenced(wrapper));
+            assert!(first_read(&text, Some(&pass)).is_err(), "{text}");
+        }
+        let fail = json!({"verdict":"incomplete","head":short});
+        assert!(first_read(&format!("- {fail}\n{report}"), Some(&pass)).is_err());
+        assert!(first_read(&format!("Head: {first}\nHead: {second}"), Some(&pass)).is_err());
+        let agrees = format!("Verdict: PASS\n\n> Verdict: FAIL\n\nVerdict: PASS\nHead: {first}");
+        let accepted = first_read(&agrees, Some(&pass)).unwrap();
+        assert!(accepted.pass);
+        assert_eq!(accepted.head, first);
     }
 
     /// A result `word` gives as its verdict, with `findings`, on each path a

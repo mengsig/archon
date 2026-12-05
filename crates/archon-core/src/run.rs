@@ -126,13 +126,11 @@ impl Verdict {
         structured: Option<&serde_json::Value>,
         follow_up: &dyn Fn(&serde_json::Value) -> bool,
     ) -> bool {
-        let json = summary_json(summary);
-        // A summary written as `{summary, structured}` holds a summary of its own, read one level deep.
-        let inner_json = wrapped_summary(summary).as_deref().and_then(summary_json);
+        let (records, _) = review_claims(summary);
         let blocks = |finding: &serde_json::Value| Self::blocks(finding) && !follow_up(finding);
-        [structured, json.as_ref(), inner_json.as_ref()]
+        structured
             .into_iter()
-            .flatten()
+            .chain(&records)
             .filter_map(|data| data.get("findings")?.as_array())
             .any(|findings| findings.iter().any(blocks))
     }
@@ -186,7 +184,7 @@ impl Verdict {
         let lines = Self::plain_summary_verdict(summary, mentions);
         let said = [lines, json.and_then(Self::as_worded)];
         said.into_iter().flatten().any(|said| said != Self::Pass)
-            || Self::other_json_disputes(summary, json)
+            || Self::other_json_disputes(summary, json, mentions)
             || markdown_lines(summary).any(|(kind, line)| {
                 kind == LineKind::Prose
                     && line
@@ -198,17 +196,22 @@ impl Verdict {
     }
 
     /// An explicit non-pass still holds when the summary has competing JSON blocks.
-    fn other_json_disputes(summary: &str, selected: Option<&serde_json::Value>) -> bool {
+    fn other_json_disputes(
+        summary: &str,
+        selected: Option<&serde_json::Value>,
+        mentions: BlockerMentions,
+    ) -> bool {
         if !summary.contains('{') {
             return false;
         }
-        let non_pass = |data| {
-            let data = unwrap_summary(data);
-            Some(&data) != selected
-                && (Self::lists_blocking(&data)
-                    || Self::from_structured(&data).is_some_and(|verdict| verdict != Self::Pass))
-        };
-        summary_objects(summary).into_iter().any(non_pass)
+        let (records, summaries) = review_claims(summary);
+        summaries.iter().any(|inner| {
+            Self::plain_summary_verdict(inner, mentions)
+                .is_some_and(|verdict| verdict != Self::Pass)
+                || Self::json_taken_back_reading(inner, mentions)
+        }) || records.iter().any(|data| {
+            Some(data) != selected && (Self::as_worded(data).is_some_and(|v| v != Self::Pass))
+        })
     }
 
     fn summary_worded(summary: &str) -> Option<Self> {
@@ -645,7 +648,10 @@ fn trails_back(rest: &str, mentions: BlockerMentions) -> bool {
         let value = value.trim().trim_matches(['`', '*']);
         !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit())
     };
-    let lines: Vec<&str> = rest.lines().collect();
+    let lines: Vec<&str> = markdown_lines(rest)
+        .filter(|(kind, _)| *kind == LineKind::Prose)
+        .map(|(_, line)| line)
+        .collect();
     lines.iter().enumerate().any(|(at, line)| {
         let commit = strip_label(line, "head").or_else(|| strip_label(line, "base"));
         let next = lines[at + 1..].iter().find(|l| !l.trim().is_empty());
@@ -677,6 +683,7 @@ pub fn summary_objects(text: &str) -> Vec<serde_json::Value> {
         };
         let label = prefix.trim_end().trim_end_matches(':').to_ascii_lowercase();
         if !prefix.is_empty()
+            && !matches!(prefix, "- " | "* " | "+ ")
             && !(prefix.trim_end().ends_with(':')
                 && label
                     .split_whitespace()
@@ -693,6 +700,27 @@ pub fn summary_objects(text: &str) -> Vec<serde_json::Value> {
         }
     }
     records
+}
+
+/// Collect top-level review records and the summary text of each task-result wrapper.
+pub fn review_claims(summary: &str) -> (Vec<serde_json::Value>, Vec<String>) {
+    let mut records = Vec::new();
+    let mut summaries = Vec::new();
+    for mut record in summary_objects(summary) {
+        if is_wrapper(&record) {
+            let inner = record["summary"]
+                .take()
+                .as_str()
+                .expect("a wrapper has a summary")
+                .to_owned();
+            records.extend(summary_objects(&inner));
+            summaries.push(inner);
+            records.push(record["structured"].take());
+        } else {
+            records.push(record);
+        }
+    }
+    (records, summaries)
 }
 
 fn unwrap_summary(mut data: serde_json::Value) -> serde_json::Value {

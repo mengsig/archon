@@ -75,6 +75,19 @@ pub(super) fn record(
     tx.commit().ctx("commit delegated agent")
 }
 
+pub(super) fn created_after(
+    conn: &Connection,
+    agent: &AetherAgentId,
+    at: u64,
+) -> Result<bool, ArchonError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delegated_agents WHERE agent = ?1 AND created_seq > ?2)",
+        params![agent.as_str(), to_i64(at, "inbox event sequence")?],
+        |row| row.get(0),
+    )
+    .ctx("check reviewer creation after escalation")
+}
+
 pub(super) fn created_before(
     conn: &Connection,
     parent: &AetherAgentId,

@@ -219,20 +219,18 @@ async fn accept_live_verdict(
         )));
     }
     let refused = check_escalation(ctx, stage, tally, child, &verdict).await?;
-    tally.restate_requested.remove(child.agent.as_str());
-    tally.admit(&child.agent);
-    if tally.reports.is_empty() {
-        tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
-    }
-    let seen = super::own_children(&child.parent, beneath).len().max(1);
-    let report = Report::new(child, &verdict, seen);
-    tally.push_report(stage, report);
-    tally.record_round(&child.agent, &verdict);
+    journal_live_round(ctx, stage, child, beneath, tally, &verdict, inbox.is_some()).await?;
     if let Some(req) = &verdict.escalate
         && refused.is_none()
     {
         let existing = escalation_witnesses(ctx, &child.parent, beneath, tally, inbox).await?;
-        tally.remember_escalation(child, existing, &verdict.head, req.clone());
+        tally.remember_escalation(
+            child,
+            existing,
+            &verdict.head,
+            req.clone(),
+            inbox.and_then(|(_, at)| at),
+        );
     }
     if let Some((seq, _)) = inbox {
         tally.last_inbox = Some((seq, refused.clone()));
@@ -241,6 +239,35 @@ async fn accept_live_verdict(
     save(ctx, &stage.id, tally).await?;
     flush_notes(ctx, stage, &child.parent, tally).await?;
     Ok(refused.map_or(Ok(()), Err))
+}
+
+async fn journal_live_round(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+    beneath: &[Descendant],
+    tally: &mut Tally,
+    verdict: &Verdict,
+    from_inbox: bool,
+) -> Result<(), ArchonError> {
+    tally.restate_requested.remove(child.agent.as_str());
+    tally.admit(&child.agent);
+    if tally.reports.is_empty() {
+        tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
+    }
+    let seen = super::own_children(&child.parent, beneath).len().max(1);
+    let report = Report::new(child, verdict, seen);
+    tally.push_report(stage, report);
+    tally.record_round(&child.agent, verdict);
+    if from_inbox
+        && !verdict.pass
+        && child.state == DescendantState::Completed
+        && child.task.is_some()
+    {
+        // Re-read the later terminal result against this earlier, now-journaled objection.
+        tally.read.retain(|agent| agent != child.agent.as_str());
+    }
+    Ok(())
 }
 
 async fn escalation_witnesses(
@@ -458,7 +485,8 @@ async fn queue_round_notes(
     }
     if !verdict.pass && tally.round_count() >= REVIEW_ROUND_CAP && !tally.round_cap_notified {
         tally.round_cap_notified = true;
-        let open = open_blockers(stage, tally);
+        let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+        let open = open_blockers(stage, tally, &workspace).await?;
         let note = format!(
             "Review round cap ({REVIEW_ROUND_CAP} rounds) reached with {} open blocking \
              finding(s). Commit your work and complete the task with your ship record; Archon \
@@ -510,7 +538,10 @@ pub(super) async fn incomplete_delivery(
     if tally.reports.is_empty() {
         tally.prior_findings = record::prior_findings(&store, stage)?;
     }
-    let open = open_blockers(stage, &tally)
+    let workspace = store.run(&stage.run)?.workspace;
+    drop(store);
+    let open = open_blockers(stage, &tally, &workspace)
+        .await?
         .into_iter()
         .map(|f| format!("{}: {}", f.id, f.description))
         .collect();
@@ -546,6 +577,20 @@ pub(super) fn record_admitted(
     let count = tally.admitted_reviewers.len();
     store.kv_set(&review_tally_key(stage), &serde_json::to_string(&tally)?)?;
     Ok(count)
+}
+
+pub(super) fn record_ended(
+    store: &mut archon_queue::Store,
+    stage: &StageRunId,
+    agent: &AetherAgentId,
+) -> Result<(), ArchonError> {
+    let mut tally = load_from(store, stage)?;
+    if tally.admitted_reviewers.contains(&agent.to_string())
+        && tally.ended_reviewers.insert(agent.to_string())
+    {
+        store.kv_set(&review_tally_key(stage), &serde_json::to_string(&tally)?)?;
+    }
+    Ok(())
 }
 
 /// Record that a 3rd reviewer request was refused by the 2-reviewer cap.
@@ -672,12 +717,14 @@ pub(super) async fn unresolved_by(
 }
 
 /// Use the same finding IDs and dispositions in fix instructions and delivery.
-fn open_blockers(stage: &StageRun, tally: &Tally) -> Vec<Finding> {
+async fn open_blockers(
+    stage: &StageRun,
+    tally: &Tally,
+    workspace: &Path,
+) -> Result<Vec<Finding>, ArchonError> {
     record::Rounds::new(stage, &tally.reports, tally.prior_findings.clone(), 1)
-        .findings
-        .into_values()
-        .filter(|finding| finding.blocking && finding.is_open())
-        .collect()
+        .open_at(&stage.id, workspace, "HEAD")
+        .await
 }
 
 #[derive(Clone, Copy)]
@@ -944,14 +991,14 @@ async fn findings_note(
     stage: &StageRun,
     tally: &Tally,
 ) -> Result<Option<String>, ArchonError> {
-    let findings = open_blockers(stage, tally);
-    if findings.is_empty() {
-        return Ok(None);
-    }
     let store = ctx.store.lock().await;
     let legacy = record::issued_successor_contract(&store, stage)?;
     let workspace = store.run(&stage.run)?.workspace;
     drop(store);
+    let findings = open_blockers(stage, tally, &workspace).await?;
+    if findings.is_empty() {
+        return Ok(None);
+    }
     let refs: Vec<(&str, &str)> = findings
         .iter()
         .map(|f| (f.id.as_str(), f.description.as_str()))
@@ -1106,9 +1153,22 @@ pub(super) struct EscalationRecord {
     pub request: EscalationRequest,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     existing_children: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivered_at: Option<u64>,
 }
 
 impl EscalationRecord {
+    pub(super) fn created_after_request(
+        &self,
+        store: &archon_queue::Store,
+        agent: &str,
+    ) -> Result<bool, ArchonError> {
+        let Some(at) = self.delivered_at else {
+            return Ok(true);
+        };
+        store.delegated_after(&AetherAgentId::parse(agent)?, at)
+    }
+
     pub(super) fn accepts_reader(
         &self,
         agent: &str,
@@ -1160,6 +1220,8 @@ pub(super) struct Tally {
     named: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub admitted_reviewers: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    ended_reviewers: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replacement: Option<super::admission::replacement::Replacement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1186,17 +1248,17 @@ impl Tally {
             matches!(
                 self.uncounted.get(owner),
                 Some(UncountedRead::Unreadable(_))
-            )
+            ) || (self.ended_reviewers.contains(owner)
+                && !self.reports.iter().any(|r| &r.agent == owner))
         })
     }
 
     fn spent_after_unreadable_owner(&self) -> bool {
         self.terminal_unreadable_owner()
             && self.admitted_reviewers.len() == MAX_REVIEWERS_PER_ATTEMPT
-            && self
-                .admitted_reviewers
-                .last()
-                .is_some_and(|second| self.read.contains(second))
+            && self.admitted_reviewers.last().is_some_and(|second| {
+                self.read.contains(second) || self.ended_reviewers.contains(second)
+            })
     }
 
     fn terminal_objection(&self, agent: &AetherAgentId) -> bool {
@@ -1335,6 +1397,7 @@ impl Tally {
             children[..seen].iter().map(ToString::to_string).collect(),
             head,
             request,
+            None,
         );
     }
 
@@ -1344,6 +1407,7 @@ impl Tally {
         mut existing_children: Vec<String>,
         head: &str,
         request: EscalationRequest,
+        delivered_at: Option<u64>,
     ) {
         let by = child.agent.to_string();
         if self.escalations.iter().any(|e| e.by == by) {
@@ -1357,6 +1421,7 @@ impl Tally {
             head: Some(head.into()),
             request,
             existing_children,
+            delivered_at,
         });
     }
 

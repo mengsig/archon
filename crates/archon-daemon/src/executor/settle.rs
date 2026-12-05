@@ -62,7 +62,6 @@ pub(super) async fn settle_or_leave(
     } else {
         None
     };
-    let outcome = failure_at_review_cap(ctx, id, outcome).await?;
     // Keep the large verification future out of its callers' debug stack frames.
     let settled = match Box::pin(settle_verified(ctx, id, outcome)).await {
         Err(error) if super::gh::is_failure(&error) => {
@@ -91,24 +90,6 @@ pub(super) async fn settle_or_leave(
         }
     };
     settled.map(Some)
-}
-
-async fn failure_at_review_cap(
-    ctx: &DaemonContext,
-    id: &StageRunId,
-    outcome: StageOutcome,
-) -> Result<StageOutcome, ArchonError> {
-    if matches!(outcome, StageOutcome::Failed { .. })
-        && let Some(capped) = super::review::capped_on_failure(ctx, id).await?
-    {
-        assert_eq!(capped.stage, *id, "the cap belongs to the failed stage");
-        assert!(StageOutcome::ends_run(&capped.reason));
-        return Ok(StageOutcome::Failed {
-            error: capped.reason,
-            infra: false,
-        });
-    }
-    Ok(outcome)
 }
 
 async fn claim_verification(
@@ -184,7 +165,6 @@ async fn settle_verified(
     if let Some(error) = handoff::reported(&outcome) {
         match handoff::decide(ctx, id).await? {
             handoff::Disposition::AsReported => {}
-            handoff::Disposition::Capped(capped) => return settle_capped(ctx, id, capped).await,
             handoff::Disposition::Repair(repair) => {
                 let stop = StageOutcome::Failed {
                     error: error.to_owned(),
@@ -245,11 +225,6 @@ async fn settle_verified(
             as_sent,
         )
     };
-    if owed.review.is_some_and(|duty| duty.reviewers > 0)
-        && let Some(capped) = super::review::capped_at_completion(ctx, &stage).await?
-    {
-        return settle_capped(ctx, id, capped).await;
-    }
     if owed.ship_record
         && let Some(follow) = resume_premature(ctx, &stage, &outcome).await?
     {
@@ -443,27 +418,6 @@ pub(super) async fn settle_unresumed(
         follow.descendant_stops.push(ended.id.clone());
     }
     Ok(follow)
-}
-
-/// Settle a completion of a stage whose review already failed the round
-/// cap, its reviewers' events having been missed, as the cap's escalation.
-async fn settle_capped(
-    ctx: &DaemonContext,
-    id: &StageRunId,
-    capped: super::review::Capped,
-) -> Result<FollowUp, ArchonError> {
-    assert_eq!(capped.stage, *id, "the cap of the stage settling");
-    assert!(
-        StageOutcome::ends_run(&capped.reason),
-        "a capped review escalates"
-    );
-    tracing::warn!(stage = %id, "review round cap reached with reviewer events missed");
-    let escalated = StageOutcome::Failed {
-        error: capped.reason,
-        infra: false,
-    };
-    let mut table = ctx.runs.lock().await;
-    settle_locked(ctx, &mut table, id, escalated).await
 }
 
 /// Record the roles a swarm plan gives a team stage and drop the run's
@@ -1015,9 +969,6 @@ pub(super) async fn deadline_stopped(
     ctx: &DaemonContext,
     id: &StageRunId,
 ) -> Result<FollowUp, ArchonError> {
-    if let Some(capped) = super::review::capped_on_failure(ctx, id).await? {
-        return settle_capped(ctx, id, capped).await;
-    }
     let mut table = ctx.runs.lock().await;
     let (stage, run, all, outcome) = {
         let store = ctx.store.lock().await;

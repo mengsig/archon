@@ -118,10 +118,11 @@ impl Report {
                 Vec::new()
             },
             open_findings: self.open_findings.clone(),
+            escalate: None,
         })
     }
 
-    fn scope_known(&self) -> bool {
+    pub(super) fn scope_known(&self) -> bool {
         // Old reconstructed reports kept no `seen` and wrote a null base.
         self.base
             .as_ref()
@@ -582,8 +583,6 @@ struct Review<'a> {
     next_round_resolved: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     inferred_resolutions: Vec<String>,
-    #[serde(skip)]
-    reported: &'a [ReviewFinding],
 }
 
 impl<'a> Rounds<'a> {
@@ -690,34 +689,8 @@ impl<'a> Rounds<'a> {
         }
     }
 
-    pub fn blocking_at(&self, head: &str) -> Vec<(&str, &str)> {
-        self.at_head(head)
-            .map_or_else(Vec::new, |round| round.open_findings(true))
-    }
-
-    pub fn reported_blockers(&self, head: &str) -> Vec<(&str, &str)> {
-        let Some(round) = self.at_head(head) else {
-            return Vec::new();
-        };
-        round
-            .reviews
-            .iter()
-            .flat_map(Review::findings)
-            .filter(|(_, f)| f.blocking)
-            .map(|(id, f)| (id, f.description.as_str()))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-
     fn reviews(&self) -> impl Iterator<Item = &Review<'a>> {
         self.rounds.iter().flat_map(|round| &round.reviews)
-    }
-
-    fn at_head(&self, head: &str) -> Option<&Round<'_>> {
-        self.rounds
-            .iter()
-            .find(|r| r.head.is_some_and(|r| same_commit(r, head)))
     }
 }
 
@@ -753,16 +726,6 @@ fn record_resolution(rounds: &mut [Round<'_>], stage: &str, finding: &mut Findin
     }
 }
 
-impl Review<'_> {
-    fn findings(&self) -> impl Iterator<Item = (&str, &ReviewFinding)> {
-        assert_eq!(self.finding_ids.len(), self.reported.len());
-        self.finding_ids
-            .iter()
-            .map(String::as_str)
-            .zip(self.reported)
-    }
-}
-
 fn group(reports: &[Report]) -> Vec<Vec<&Report>> {
     let mut rounds: Vec<Vec<&Report>> = Vec::new();
     for report in reports {
@@ -781,32 +744,6 @@ fn group(reports: &[Report]) -> Vec<Vec<&Report>> {
 }
 
 impl<'a> Round<'a> {
-    fn open_findings(&self, blocking_only: bool) -> Vec<(&str, &str)> {
-        let mut unlisted: BTreeMap<&str, &str> = self
-            .open
-            .iter()
-            .filter(|f| !blocking_only || f.blocking)
-            .map(|f| (f.id.as_str(), f.description.as_str()))
-            .collect();
-        let mut findings: BTreeSet<_> = self
-            .reviews
-            .iter()
-            .flat_map(Review::findings)
-            .filter(|(id, _)| unlisted.contains_key(id))
-            .map(|(id, f)| (id, f.description.as_str()))
-            .collect();
-        for (id, _) in &findings {
-            unlisted.remove(id);
-        }
-        findings.extend(unlisted);
-        assert!(
-            findings
-                .iter()
-                .all(|(id, text)| !id.is_empty() && !text.is_empty())
-        );
-        findings.into_iter().collect()
-    }
-
     fn record(
         &mut self,
         findings: &mut BTreeMap<String, Finding>,
@@ -860,7 +797,6 @@ impl<'a> Round<'a> {
                 finding_ids,
                 next_round_resolved: None,
                 inferred_resolutions: implicit,
-                reported: &report.findings,
             });
         }
         assert!(!self.reviews.is_empty(), "a round has at least one verdict");

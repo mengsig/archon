@@ -60,6 +60,9 @@ pub(super) async fn handle(ctx: &DaemonContext, event: &AetherEvent) -> Result<(
         EventKind::InboxDelivered { seq, message, .. } => {
             if let Some(message) = message {
                 crate::agent_messages::inbox(ctx, agent, *seq, message).await?;
+                if let archon_core::agent_message::MessageSender::Agent { id } = &message.sender {
+                    executor::reviewer_message(ctx, agent, id, &message.text).await?;
+                }
             }
             inbox_delivered(ctx, event, agent, *seq).await
         }

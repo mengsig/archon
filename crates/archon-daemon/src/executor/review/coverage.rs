@@ -2431,6 +2431,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         let named = [("agt_r".to_owned(), verdict)];
 
@@ -2498,6 +2499,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         let named = [("agt_r".to_owned(), verdict)];
         let mut base = Base {
@@ -2526,6 +2528,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         (agent.to_owned(), verdict)
     }
@@ -2749,6 +2752,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         let base = Base {
             branch: "main",
@@ -2797,6 +2801,7 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             open_findings: Some(Vec::new()),
+            escalate: None,
         };
         let named = [("agt_r".to_owned(), verdict)];
         let base = Base {

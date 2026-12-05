@@ -101,13 +101,7 @@ pub(super) async fn round_violation(
         return Ok(None);
     }
     let children = ctx.backend.descendants(lead).await?;
-    if let Some(why) = standard_round_refusal(lead, agent, &children) {
-        return Ok(Some(why));
-    }
-    if stage.aether_agent.is_none() {
-        return Ok(None);
-    }
-    executor::standard_review_already_read(ctx, &stage, lead, &children).await
+    Ok(standard_round_refusal(lead, agent, &children))
 }
 
 fn standard_round_refusal(

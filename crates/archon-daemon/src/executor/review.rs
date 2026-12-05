@@ -373,38 +373,7 @@ pub(super) async fn verify(
         .then(|| ShipRecord::read(Some(&structured)));
     let shipped = record.and_then(Result::ok).map(|record| record.tree);
     let count = owed.review.map_or(0, |duty| duty.reviewers);
-    let escalated = count > 0 && rounds::escalation_owed(&*ctx.store.lock().await, &stage.id)?;
-    let required = if escalated { count.max(2) } else { count };
-    let found = match review::claimed_reviewers(&structured) {
-        Some(named) if required > 0 => {
-            let source = recovery::source(ctx, stage, &named).await?;
-            let selection = Selection::Named(&named);
-            let checked = reviewers(
-                ctx,
-                run,
-                source.as_ref().unwrap_or(stage),
-                selection,
-                required,
-                shipped.clone(),
-            );
-            Some(checked.await?)
-        }
-        _ => None,
-    };
-    let found = match found {
-        Some(Ok(found))
-            if required < 2
-                && (rounds::escalation_owed(&*ctx.store.lock().await, &stage.id)?
-                    || found.reads.iter().any(|(_, v)| v.escalate.is_some()))
-                && found.reviewers.len() < 2 =>
-        {
-            Some(Err(Refusal::work(
-                "reviewer 1 requested escalation to a second reviewer; start that second reviewer \
-                 and name both passes in `review.reviewers`",
-            )))
-        }
-        other => other,
-    };
+    let found = verified_claim(ctx, run, stage, count, &structured, shipped.clone()).await?;
     if count > 0
         && (shipped.is_some() || delegated_ship)
         && let Some((reason, open)) = incomplete_if_owed(ctx, stage, &found).await?
@@ -427,6 +396,41 @@ pub(super) async fn verify(
         },
         verified,
     ))
+}
+
+async fn verified_claim(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    count: u32,
+    structured: &serde_json::Value,
+    shipped: Option<String>,
+) -> Result<Option<Finding>, ArchonError> {
+    let Some(named) = review::claimed_reviewers(structured).filter(|_| count > 0) else {
+        return Ok(None);
+    };
+    let source = recovery::source(ctx, stage, &named).await?;
+    let source = source.as_ref().unwrap_or(stage);
+    let escalated = rounds::escalation_owed(&*ctx.store.lock().await, &source.id)?;
+    let required = if escalated { count.max(2) } else { count };
+    let found = reviewers(
+        ctx,
+        run,
+        source,
+        Selection::Named(&named),
+        required,
+        shipped,
+    )
+    .await?;
+    if let Ok(pass) = &found
+        && pass.reviewers.len() < 2
+        && rounds::escalation_owed(&*ctx.store.lock().await, &source.id)?
+    {
+        return Ok(Some(Err(Refusal::work(
+            "Reviewer 1 requested escalation. Start the second reviewer and name both in `review.reviewers`.",
+        ))));
+    }
+    Ok(Some(found))
 }
 
 // A separate ship stage still needs a commit on the item branch before review can release it.

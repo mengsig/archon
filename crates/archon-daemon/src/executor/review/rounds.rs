@@ -172,7 +172,7 @@ pub(super) async fn record_live_submission(
     if let Some(req) = &verdict.escalate
         && refused.is_none()
     {
-        tally.record_escalation(&child.agent, req.clone());
+        tally.record_escalation(&child.agent, &verdict.head, req.clone());
     }
     save(ctx, &stage.id, &tally).await?;
     notify_after_round(ctx, stage, lead, &child.agent, &verdict, &mut tally).await?;
@@ -326,11 +326,13 @@ async fn check_escalation(
     let Some(request) = &verdict.escalate else {
         return Ok(None);
     };
-    if tally
-        .escalations
-        .iter()
-        .any(|e| e.by == child.agent.as_str() && &e.request == request)
-    {
+    if tally.escalations.iter().any(|e| {
+        e.by == child.agent.as_str()
+            && &e.request == request
+            && e.head
+                .as_ref()
+                .is_none_or(|head| same_commit(head, &verdict.head))
+    }) {
         return Ok(None);
     }
     if tally.distinct_reviewer_count(child.agent.as_str()) >= MAX_REVIEWERS_PER_ATTEMPT
@@ -372,10 +374,13 @@ async fn notify_after_round(
     tally: &mut Tally,
 ) -> Result<(), ArchonError> {
     if let Some(req) = &verdict.escalate
-        && tally
-            .escalations
-            .iter()
-            .any(|e| e.by == reviewer.as_str() && &e.request == req)
+        && tally.escalations.iter().any(|e| {
+            e.by == reviewer.as_str()
+                && &e.request == req
+                && e.head
+                    .as_ref()
+                    .is_none_or(|head| same_commit(head, &verdict.head))
+        })
     {
         let note = format!(
             "Reviewer {reviewer} requested ONE additional reviewer (model `{}`, focus: {}, \
@@ -675,7 +680,7 @@ async fn read_child(
                 .await?
                 .is_none()
         {
-            tally.record_escalation(&child.agent, req.clone());
+            tally.record_escalation(&child.agent, &verdict.head, req.clone());
         }
         parsed = Some(verdict.clone());
     }
@@ -864,6 +869,8 @@ struct Fail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct EscalationRecord {
+    #[serde(default)]
+    head: Option<String>,
     pub by: String,
     pub request: EscalationRequest,
 }
@@ -976,10 +983,14 @@ impl Tally {
         }
     }
 
-    fn record_escalation(&mut self, by: &AetherAgentId, request: EscalationRequest) {
+    fn record_escalation(&mut self, by: &AetherAgentId, head: &str, request: EscalationRequest) {
         let by = by.to_string();
         if !self.escalations.iter().any(|e| e.by == by) {
-            self.escalations.push(EscalationRecord { by, request });
+            self.escalations.push(EscalationRecord {
+                by,
+                head: Some(head.into()),
+                request,
+            });
         }
     }
 
@@ -1202,37 +1213,5 @@ mod tests {
         }
         assert_eq!(tally.round_count(), 3);
         assert!(tally.beyond_round_limit("4444444"));
-    }
-
-    #[test]
-    fn third_reviewer_escalation_is_refused() {
-        let mut tally = Tally::default();
-        let r1 = AetherAgentId::parse("agt_r1").unwrap();
-        let r2 = AetherAgentId::parse("agt_r2").unwrap();
-        tally.admit(&r1);
-        let req = EscalationRequest {
-            model: "codex/gpt-6.2-astra".into(),
-            focus: "auth".into(),
-            reason: "risky".into(),
-        };
-        let verdict = Verdict {
-            pass: false,
-            head: "1111111".into(),
-            base: None,
-            scope_known: true,
-            findings: Some(0),
-            blocking: Some(0),
-            blocking_findings: Vec::new(),
-            listed_findings: Vec::new(),
-            resolved_findings: Vec::new(),
-            open_findings: Some(Vec::new()),
-            escalate: Some(req.clone()),
-        };
-        assert!(check_escalation(&mut tally, &r1, &verdict).is_none());
-        tally.record_escalation(&r1, req);
-        tally.admit(&r2);
-        let refused = check_escalation(&mut tally, &r2, &verdict).expect("3rd reviewer refused");
-        assert!(refused.contains("reviewer cap"), "{refused}");
-        assert!(tally.reviewer_cap_hit);
     }
 }

@@ -9,19 +9,18 @@
 //! 8. A pinned `<stage>.review` overrides the lead's choice.
 
 use archon_core::aether_ids::AetherAgentId;
-use archon_core::autonomy::AutonomyPatch;
 use archon_core::config::Config;
-use archon_core::model::ModelPlanDraft;
+use archon_core::model::ModelPlan;
 use archon_core::model_tier::{CatalogModel, ModelCatalog, Tier};
 use archon_core::ports::DescendantState;
-use archon_core::protocol::{EnqueueRequest, Reply, RepoRef, Request};
+use archon_core::protocol::{Reply, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{RunState, StageOutcome, StageRun, StageState};
 use archon_daemon::executor;
 use serde_json::{Value, json};
 
 use crate::common::delivery::{FakeGh, add_origin, change, pass_by};
-use crate::common::{Harness, REPO_NAME, REVIEW_MODEL};
+use crate::common::{Harness, REVIEW_MODEL};
 use crate::executor::adaptive_item;
 
 const SECOND_REVIEW_MODEL: &str = "codex/sol";
@@ -39,6 +38,13 @@ async fn submit_verdict(
         restating: false,
     })
     .await
+}
+
+async fn submit_round(h: &Harness, reviewer: &AetherAgentId, summary: &str, verdict: Value) {
+    let reply = submit_verdict(h, reviewer, summary, Some(verdict))
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Ok), "{reply:?}");
 }
 
 fn ship_with(mut ship: Value, extra: Value) -> Value {
@@ -155,12 +161,7 @@ async fn pass_in_round_1() {
     let (r1, refusal) = admit_reviewer(&h, &stage, &lead, REVIEW_MODEL).await;
     assert_eq!(refusal, None);
     let pass = passing_verdict(&committed["commit"], None, Vec::new());
-    assert!(matches!(
-        submit_verdict(&h, &r1, "clean pass", Some(pass.clone()))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_round(&h, &r1, "clean pass", pass.clone()).await;
     h.backend.complete_delegated(&r1, pass);
 
     let outcome = finish_with_ship(committed, Some(pass_by(std::slice::from_ref(&r1))));
@@ -197,12 +198,7 @@ async fn fail_fix_then_pass_in_round_2_with_same_reviewer() {
         json!([blocking_finding("missing null check")]),
         None,
     );
-    assert!(matches!(
-        submit_verdict(&h, &r1, "round 1 fail", Some(fail1))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_round(&h, &r1, "round 1 fail", fail1).await;
     let lead_notes = notes_for(&h, &lead);
     assert!(
         lead_notes
@@ -219,12 +215,7 @@ async fn fail_fix_then_pass_in_round_2_with_same_reviewer() {
         round1["commit"].as_str(),
         vec![format!("{r1}:1")],
     );
-    assert!(matches!(
-        submit_verdict(&h, &r1, "round 2 pass", Some(pass2.clone()))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_round(&h, &r1, "round 2 pass", pass2.clone()).await;
     h.backend.complete_delegated(&r1, pass2);
 
     let outcome = finish_with_ship(round2, Some(pass_by(std::slice::from_ref(&r1))));
@@ -262,12 +253,7 @@ async fn escalation_starts_one_second_reviewer_and_fixer_gets_both_lists() {
         json!([blocking_finding("missing auth check")]),
         Some(escalate),
     );
-    assert!(matches!(
-        submit_verdict(&h, &r1, "fail + escalate", Some(fail1))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_round(&h, &r1, "fail + escalate", fail1).await;
     let notes_after_r1 = notes_for(&h, &lead);
     assert!(
         notes_after_r1
@@ -287,12 +273,7 @@ async fn escalation_starts_one_second_reviewer_and_fixer_gets_both_lists() {
         json!([blocking_finding("token expiry not checked")]),
         None,
     );
-    assert!(matches!(
-        submit_verdict(&h, &r2, "second reviewer fail", Some(fail2))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_round(&h, &r2, "second reviewer fail", fail2).await;
 
     // Fixer receives BOTH lists in the combined findings handoff note.
     let latest_notes = notes_for(&h, &lead);
@@ -315,18 +296,8 @@ async fn escalation_starts_one_second_reviewer_and_fixer_gets_both_lists() {
         round1["commit"].as_str(),
         vec![format!("{r2}:1")],
     );
-    assert!(matches!(
-        submit_verdict(&h, &r1, "r1 pass", Some(pass1.clone()))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
-    assert!(matches!(
-        submit_verdict(&h, &r2, "r2 pass", Some(pass2.clone()))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_round(&h, &r1, "r1 pass", pass1.clone()).await;
+    submit_round(&h, &r2, "r2 pass", pass2.clone()).await;
     h.backend.complete_delegated(&r1, pass1);
     h.backend.complete_delegated(&r2, pass2);
 
@@ -353,12 +324,7 @@ async fn third_reviewer_request_is_refused() {
     let mut pass = passing_verdict(&committed["commit"], None, vec![]);
     pass["escalate"] =
         json!({"model":SECOND_REVIEW_MODEL,"focus":"the whole change","reason":"coverage"});
-    assert!(matches!(
-        submit_verdict(&h, &r1, "pass with escalation", Some(pass))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_round(&h, &r1, "pass with escalation", pass).await;
     let (r2, refusal) = admit_reviewer(&h, &stage, &lead, SECOND_REVIEW_MODEL).await;
     assert_eq!(refusal, None);
 
@@ -411,12 +377,7 @@ async fn round_cap_with_committed_work_delivers_with_incomplete_note_and_count()
         ]),
         None,
     );
-    assert!(matches!(
-        submit_verdict(&h, &r1, "round 1 fail", Some(f1))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_round(&h, &r1, "round 1 fail", f1).await;
 
     let h2 = change(&workspace);
     let f2 = failing_verdict(
@@ -425,12 +386,7 @@ async fn round_cap_with_committed_work_delivers_with_incomplete_note_and_count()
         json!([blocking_finding("race condition in cache invalidation")]),
         None,
     );
-    assert!(matches!(
-        submit_verdict(&h, &r1, "round 2 fail", Some(f2))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_round(&h, &r1, "round 2 fail", f2).await;
 
     let h3 = change(&workspace);
     let f3 = failing_verdict(
@@ -439,12 +395,7 @@ async fn round_cap_with_committed_work_delivers_with_incomplete_note_and_count()
         json!([blocking_finding("race condition in cache invalidation")]),
         None,
     );
-    assert!(matches!(
-        submit_verdict(&h, &r1, "round 3 fail", Some(f3))
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_round(&h, &r1, "round 3 fail", f3).await;
 
     // Stage is NOT killed on round cap; lead is notified to commit and deliver.
     assert!(
@@ -467,30 +418,17 @@ async fn round_cap_with_committed_work_delivers_with_incomplete_note_and_count()
 
     let saved = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
     assert_eq!(saved.state, StageState::Completed);
-    let summary = delivered_summary(&h, &item).await;
-    assert!(
-        summary.contains("REVIEW: incomplete: round cap (3 rounds); open blocking findings: 2"),
-        "delivered summary missing incomplete line: {summary}"
-    );
-    assert!(
-        summary.contains("race condition in cache invalidation"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("unbounded retry loop on timeout"),
-        "{summary}"
-    );
-
-    let (_title, body) = gh.created();
-    assert!(
-        body.contains("REVIEW: incomplete: round cap (3 rounds); open blocking findings: 2"),
-        "PR body missing incomplete line: {body}"
-    );
-    assert!(
-        body.contains("race condition in cache invalidation"),
-        "{body}"
-    );
-    assert!(body.contains("unbounded retry loop on timeout"), "{body}");
+    for text in [delivered_summary(&h, &item).await, gh.created().1] {
+        assert!(
+            text.contains("REVIEW: incomplete: round cap (3 rounds); open blocking findings: 2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("race condition in cache invalidation"),
+            "{text}"
+        );
+        assert!(text.contains("unbounded retry loop on timeout"), "{text}");
+    }
 }
 
 /// 6. Unreadable verdict: one restate request to the same reviewer, then delivery with the note.
@@ -517,17 +455,9 @@ async fn unreadable_verdict_restates_once_then_delivers_incomplete() {
     )
     .await
     .unwrap();
-    let r1_notes_1 = notes_for(&h, &r1);
-    assert_eq!(
-        r1_notes_1.len(),
-        1,
-        "exactly one restate request: {r1_notes_1:?}"
-    );
-    assert!(
-        r1_notes_1[0].contains("Restate your verdict once"),
-        "{}",
-        r1_notes_1[0]
-    );
+    let notes = notes_for(&h, &r1);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("Restate your verdict once"), "{notes:?}");
 
     // Second unreadable verdict -> restate limit reached, lead told to deliver incomplete.
     executor::reviewer_message(
@@ -554,20 +484,14 @@ async fn unreadable_verdict_restates_once_then_delivers_incomplete() {
 
     let saved = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
     assert_eq!(saved.state, StageState::Completed);
-    let summary = delivered_summary(&h, &item).await;
-    assert!(
-        summary.contains(
-            "REVIEW: incomplete: unreadable verdict after restate; open blocking findings: 0"
-        ),
-        "delivered summary missing unreadable incomplete note: {summary}"
-    );
-    let (_title, body) = gh.created();
-    assert!(
-        body.contains(
-            "REVIEW: incomplete: unreadable verdict after restate; open blocking findings: 0"
-        ),
-        "PR body missing unreadable incomplete note: {body}"
-    );
+    for text in [delivered_summary(&h, &item).await, gh.created().1] {
+        assert!(
+            text.contains(
+                "REVIEW: incomplete: unreadable verdict after restate; open blocking findings: 0"
+            ),
+            "{text}"
+        );
+    }
 }
 
 /// 7. A reviewer blocked by the parallel cap waits (never cancelled, does not consume reviewer cap)
@@ -677,33 +601,15 @@ async fn pinned_stage_review_overrides_lead_choice() {
     ]))
     .await;
 
-    let plan: ModelPlanDraft = serde_json::from_value(json!({
+    let plan: ModelPlan = serde_json::from_value(json!({
         "build": [{"model": lead_model, "effort": "medium"}],
         "build.review": [{"model": pinned_model, "effort": "medium"}],
     }))
     .unwrap();
-    let req = EnqueueRequest {
-        intent: None,
-        onto: None,
-        stage_timeouts: Default::default(),
-        deadline: None,
-        repo: Some(RepoRef(REPO_NAME.into())),
-        pipeline: Some("adaptive".into()),
-        title: "pinned review test".into(),
-        brief: "verify build.review pin overrides lead choice".into(),
-        priority: Default::default(),
-        depends_on: Vec::new(),
-        tags: Vec::new(),
-        model_plan: plan,
-        model_reasons: None,
-        budget_usd: None,
-        idempotency_key: None,
-        autonomy: AutonomyPatch::default(),
-        origin: None,
-    };
-    let Reply::Item(item) = h.cli(Request::Enqueue(req)).await.unwrap() else {
-        panic!("expected enqueued item");
-    };
+    let item = h
+        .enqueue_in("adaptive", "pinned reviewer", plan)
+        .await
+        .unwrap();
     assert_eq!(item.state, QueueState::Queued);
     h.dispatch().await;
 
